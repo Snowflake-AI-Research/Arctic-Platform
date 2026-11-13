@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import types
+
 import pytest
 import torch
 from torch import nn
@@ -141,3 +143,83 @@ def test_forward_passes_the_configured_token_budget():
     assert out.shape == hidden.shape
     assert seen["token_budget"] == 128
     assert torch.equal(seen["cu_seqlens"], cu_seqlens)
+
+
+def _instance_forward(
+    self, hidden_states, position_ids=None, cu_seq_lens_q=None, cu_seq_lens_k=None, seq_idx=None, **kw
+):
+    self.calls.append("instance")
+    return hidden_states
+
+
+def test_tiles_an_instance_level_forward(monkeypatch):
+    # fp32_parity sets the attention forward on the instance; it shadows the class, so it must be tiled itself.
+    runtime = pytest.importorskip(_RUNTIME)
+    calls = []
+
+    def _compute(fn, hidden, cu_seqlens, shards=None, token_budget=None, compute_params=None, **kwargs):
+        calls.append("compute")
+        return fn(hidden, cu_seqlens=cu_seqlens)
+
+    monkeypatch.setattr(runtime, "packed_seq_tiled_rematerialize_compute", _compute)
+    monkeypatch.setattr(runtime, "classify_packed_kwarg", lambda name, value, num_samples: "pass")
+    model = _Model("flash_attention_2")
+    attn = model.layer.self_attn
+    attn.calls = calls
+    attn.forward = types.MethodType(_instance_forward, attn)
+    install_packed_seq_tiled_remat(model, 128)
+    hidden = torch.zeros(1, 4, 8)
+    out = attn(hidden, cu_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32))
+    assert calls == ["compute", "instance"]
+    assert out.shape == hidden.shape
+
+
+def test_rejects_an_instance_forward_not_bound_to_the_mixer():
+    pytest.importorskip(_RUNTIME)
+    model = _Model("flash_attention_2")
+    model.layer.self_attn.forward = lambda hidden_states, **kw: hidden_states
+    with pytest.raises(RuntimeError, match="instance-level forward"):
+        install_packed_seq_tiled_remat(model, 128)
+
+
+def test_installing_twice_does_not_tile_twice():
+    pytest.importorskip(_RUNTIME)
+    model = _Model("flash_attention_2")
+    install_packed_seq_tiled_remat(model, 128)
+    tiled = _Attn.forward
+    install_packed_seq_tiled_remat(model, 128)
+    assert _Attn.forward is tiled
+
+
+def test_tiles_full_attention_under_fp32_parity(monkeypatch):
+    # Regression: with fp32_parity on, the Qwen3.5 full-attention layers ran untiled (instance forward shadowing).
+    pytest.importorskip(_RUNTIME)
+    from transformers.models.qwen3_5 import modeling_qwen3_5
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    from arctic_platform.model.implementations.gpu import qwen3_5_dense_parity
+    from arctic_platform.model.patches import packed_seq_tiled_remat
+
+    attention_cls = modeling_qwen3_5.Qwen3_5Attention
+    monkeypatch.setattr(attention_cls, "forward", vars(attention_cls)["forward"])
+    config = Qwen3_5TextConfig(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        intermediate_size=64,
+        vocab_size=64,
+        layer_types=["full_attention", "full_attention"],
+        tie_word_embeddings=False,
+    )
+    config._attn_implementation = "sdpa"
+    model = modeling_qwen3_5.Qwen3_5ForCausalLM(config)
+    # Build on sdpa (no flash package needed on CPU); the installer only checks the configured implementation.
+    model.config._attn_implementation = "flash_attention_2"
+    assert qwen3_5_dense_parity.apply_fp32_parity(model, sequence_parallel=False) == 1
+    attns = [m for m in model.modules() if isinstance(m, attention_cls)]
+    assert attns and all("forward" in m.__dict__ for m in attns)
+    install_packed_seq_tiled_remat(model, 128)
+    assert all(packed_seq_tiled_remat._runs_tiled(m) for m in attns)
+

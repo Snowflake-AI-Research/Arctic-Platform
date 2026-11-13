@@ -25,6 +25,7 @@ from __future__ import annotations
 import inspect
 import logging
 import sys
+import types
 
 import torch
 import torch.nn as nn
@@ -35,6 +36,8 @@ from arctic_platform.model.patch import register_patch
 logger = logging.getLogger(__name__)
 
 _FLASH_IMPLEMENTATIONS = ("flash_attention_2", "flash_attention_3", "flash_attention_4")
+# Set on every function _make_tiled_forward returns, so a mixer that already runs tiled is recognised.
+_TILED_MARK = "_arctic_tiled_remat"
 _HF_PACKED_MAX_LEN_NAMES = ("max_length_q", "max_length_k", "max_seqlen_q", "max_seqlen_k")
 _GDN_BOUNDARY_RESET_KERNELS = (
     ("torch_chunk_gated_delta_rule", "cu_seqlens", "recurrent state", "fla (flash-linear-attention)"),
@@ -355,7 +358,15 @@ def _make_tiled_forward(orig, fwd_sig, cls_budget, needs_seq_idx, prepare_fa, cl
             return out
         return (out,) + (None,) * (orig_tuple_len[0] - 1)
 
+    setattr(tiled_forward, _TILED_MARK, True)
     return tiled_forward
+
+
+def _runs_tiled(mixer: nn.Module) -> bool:
+    # An instance attribute shadows the class method, so the instance's own forward decides.
+    instance_fwd = mixer.__dict__.get("forward")
+    fwd = getattr(instance_fwd, "__func__", None) if instance_fwd is not None else type(mixer).forward
+    return bool(getattr(fwd, _TILED_MARK, False))
 
 
 def _zero_dropout(model: nn.Module) -> None:
@@ -408,10 +419,39 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int) -> list[
     mixers, linear_attn_classes = _text_mixers(model)
     _require_boundary_resets(linear_attn_classes)
 
+    def _tile(orig, linear_attn):
+        return _make_tiled_forward(
+            orig,
+            inspect.signature(orig),
+            token_budget,
+            linear_attn,
+            prepare_fa_kwargs_from_position_ids,
+            classify_packed_kwarg,
+            packed_seq_tiled_rematerialize_compute,
+            z3_leaf_parameter,
+        )
+
     patched: list[type] = []
+    tiled_instance_forwards: dict = {}
     for mixer in mixers:
         cls = type(mixer)
-        if cls in patched:
+        instance_fwd = mixer.__dict__.get("forward")
+        if instance_fwd is not None:
+            # A forward set on the instance (fp32_parity's fp32-rope attention forward, for one) shadows the class
+            # method, so patching cls.forward alone would leave this mixer untiled. Tile the instance's own function;
+            # mixers that share one function share one tiled wrapper.
+            inner = getattr(instance_fwd, "__func__", None)
+            if inner is None or getattr(instance_fwd, "__self__", None) is not mixer:
+                raise RuntimeError(
+                    f"tiled_remat: {cls.__name__} has an instance-level forward that is not a method bound to it, "
+                    "so it cannot be tiled"
+                )
+            if not getattr(inner, _TILED_MARK, False):
+                if inner not in tiled_instance_forwards:
+                    tiled_instance_forwards[inner] = _tile(inner, cls in linear_attn_classes)
+                mixer.forward = types.MethodType(tiled_instance_forwards[inner], mixer)
+            continue
+        if cls in patched or getattr(cls.forward, _TILED_MARK, False):
             continue
         orig_fwd = cls.forward
         sig = inspect.signature(orig_fwd)
@@ -428,15 +468,19 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int) -> list[
         )
         patched.append(cls)
 
-    n_modules = sum(1 for module in model.modules() if type(module) in patched)
+    if not mixers:
+        raise RuntimeError("tiled_remat requested but no self_attn/linear_attn mixer modules found")
+    # Count the mixers whose effective forward is tiled, not the modules of a patched class.
+    n_modules = sum(1 for mixer in mixers if _runs_tiled(mixer))
     logger.info(
-        "tiled_remat token_budget=%s classes=%s modules=%s",
+        "tiled_remat token_budget=%s classes=%s modules=%s instance_forwards=%s",
         token_budget,
         [cls.__name__ for cls in patched],
         n_modules,
+        len(tiled_instance_forwards),
     )
-    if n_modules == 0:
-        raise RuntimeError("tiled_remat requested but no self_attn/linear_attn mixer modules found")
+    if n_modules != len(mixers):
+        raise RuntimeError(f"tiled_remat: {len(mixers) - n_modules} of {len(mixers)} mixers would run untiled")
     return patched
 
 
