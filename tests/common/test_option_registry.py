@@ -49,6 +49,7 @@ EXPECTED_KEYS = {
     "checkpointing.offload": ("trainer", "memory"),
     "tiled_mlp.token_chunk_size": ("trainer", "memory"),
     "tiled_remat.token_budget": ("trainer", "memory"),
+    "tiled_remat.tile_forward": ("trainer", "memory"),
     "lm_head.fp32": ("both", "parity"),
     "lm_head.token_chunk_size": ("trainer", "memory"),
     "lm_head.vocab_chunk_size": ("trainer", "memory"),
@@ -536,7 +537,7 @@ class TestCommandLine(TestCasePlus):
     def test_check_passes_on_real_data(self):
         out = self._run("check")
         assert len(out) == 1
-        assert out[0].startswith("check passed: 26 options x 10 profiles = 260 cells, ")
+        assert out[0].startswith("check passed: 27 options x 10 profiles = 270 cells, ")
 
     def test_matrix_write_reproduces_committed_file(self):
         tmp_dir = Path(self.get_auto_remove_tmp_dir())

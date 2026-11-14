@@ -38,6 +38,7 @@ from transformers import AutoTokenizer
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
 from arctic_platform.sft.eval.arms import PROBE_STEPS
 from arctic_platform.sft.eval.arms import WARMUP_STEPS
+from arctic_platform.sft.eval import arms as eval_arms
 from arctic_platform.sft.eval.arms import job_config
 from arctic_platform.sft.eval.packing import load_ultrachat_texts
 from arctic_platform.sft.eval.packing import pack_exact_length
@@ -100,6 +101,11 @@ def main() -> None:
     parser.add_argument("--arm", required=True, choices=["gc", "tiling", "offload", "tiling_offload"])
     parser.add_argument("--start-length", type=int, default=None, help="defaults to the AT wall for this arm")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--tile-forward",
+        action="store_true",
+        help="tiling arms: also tile the first, no-grad mixer forward (tiled_remat.tile_forward)",
+    )
     parser.add_argument("--hf-home", default=os.environ.get("HF_HOME", "/data/hf_cache"))
     args = parser.parse_args()
 
@@ -107,6 +113,8 @@ def main() -> None:
     os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(Path(args.hf_home) / "hub"))
     os.environ.setdefault("TRANSFORMERS_CACHE", str(Path(args.hf_home) / "hub"))
 
+    if args.tile_forward:
+        eval_arms.TILED_REMAT_TILE_FORWARD = True  # job_config reads it when it builds the worker config
     start = args.start_length if args.start_length is not None else at_wall(args.model, args.arm)
     print(f"eval_start model={args.model} arm={args.arm} start_length={start}")
 

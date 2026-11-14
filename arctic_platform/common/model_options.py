@@ -79,6 +79,14 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "tiled_remat.tile_forward",
+        runs_in="trainer",
+        goal="memory",
+        why="Tile the first, no-grad mixer forward too, so the layer recompute does not hold full-row mixer buffers.",
+        source="`patches.tiled_remat.tile_forward`",
+        registry=registry,
+    )
+    register_option(
         "lm_head.fp32",
         runs_in="both",
         goal="parity",

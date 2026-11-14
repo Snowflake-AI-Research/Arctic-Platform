@@ -37,6 +37,7 @@ def register(registry: Registry) -> None:
         ],
         unsupported={
             "tiled_remat.token_budget": "packed mixer tiling is only on the huggingface SFT path",
+            "tiled_remat.tile_forward": "packed mixer tiling is only on the huggingface SFT path",
             "checkpointing.mode": (
                 "the loader has no activation checkpointing; it rejects `patches.gradient_checkpointing`"
             ),

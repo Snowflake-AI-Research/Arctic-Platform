@@ -34,6 +34,7 @@ ATTN = "flash_attention_3"  # plan named FA2; user required FA3 on H200
 LIGER = True
 TILED_MLP_TOKEN_CHUNK_SIZE = 4096  # user answer
 TILED_REMAT_TOKEN_BUDGET = 4096  # TiledRematPatch default / plan budget
+TILED_REMAT_TILE_FORWARD = False  # set by `--tile-forward`: tile the first, no-grad mixer forward too
 WARMUP_STEPS = 1
 PROBE_STEPS = 3  # plan: 3 steps after 1 warmup
 
@@ -79,6 +80,8 @@ def ds_worker_config(arm: str) -> dict[str, Any]:
     }
     if arm in {"tiling", "tiling_offload"}:
         cfg["tiled_remat_token_budget"] = TILED_REMAT_TOKEN_BUDGET
+        if TILED_REMAT_TILE_FORWARD:
+            cfg["tiled_remat_tile_forward"] = True
     if arm in {"offload", "tiling_offload"}:
         cfg["enable_activation_offload"] = True
     return cfg

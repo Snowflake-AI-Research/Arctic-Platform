@@ -178,6 +178,8 @@ The option `tiled_remat.token_budget` (default 4096, huggingface profile only) r
 
 Model profiles other than huggingface reject the option.
 
+By default only the backward recompute runs tile by tile; the first, no-grad mixer forward runs over the whole packed row, and per-layer gradient checkpointing repeats that forward when it recomputes the layer in backward. `tiled_remat.tile_forward` (default false) runs that forward tile by tile as well, so the recompute no longer holds full-row mixer buffers.
+
 Wall probes and arm configs for the packed integration plan live in `arctic_platform.sft.eval` (`python -m arctic_platform.sft.eval`). The matched settings are ZeRO-2 with optimizer offload to CPU, bf16, FlashAttention 3, liger on, tiled MLP chunk 4096, and UltraChat packed to the exact target length.
 
 ## Loss functions: `sft` vs `sft_ce`

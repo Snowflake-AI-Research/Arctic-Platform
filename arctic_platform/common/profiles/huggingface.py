@@ -49,6 +49,7 @@ def register(registry: Registry) -> None:
             "checkpointing.offload",
             "tiled_mlp.token_chunk_size",
             "tiled_remat.token_budget",
+            "tiled_remat.tile_forward",
             "lm_head.fp32",
             "lm_head.token_chunk_size",
             "lm_head.vocab_chunk_size",

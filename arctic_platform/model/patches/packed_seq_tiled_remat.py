@@ -326,7 +326,9 @@ def _run_one_tile(orig, mixer, hidden, kw, had_batch_dim, squeezed_names, seq_id
     return result.squeeze(0) if had_batch_dim else result
 
 
-def _make_tiled_forward(orig, fwd_sig, cls_budget, needs_seq_idx, prepare_fa, classify, compute, z3_leaf_parameter):
+def _make_tiled_forward(
+    orig, fwd_sig, cls_budget, needs_seq_idx, prepare_fa, classify, compute, z3_leaf_parameter, tile_forward=False
+):
     def tiled_forward(self, hidden_states, *args, **kwargs):
         call_kw = _bind_call_kwargs(fwd_sig, self, hidden_states, args, kwargs)
         cu_seqlens = _take_packed_cu_seqlens(call_kw)
@@ -352,6 +354,7 @@ def _make_tiled_forward(orig, fwd_sig, cls_budget, needs_seq_idx, prepare_fa, cl
             compute_params=params,
             kwargs_to_token_shard=to_shard,
             kwargs_to_pass=to_pass,
+            tile_forward=tile_forward,
         )
         out = out2d.unsqueeze(0) if had_batch_dim else out2d
         if not orig_tuple_len:
@@ -403,8 +406,12 @@ def _require_boundary_resets(linear_attn_classes) -> None:
             )
 
 
-def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int) -> list[type]:
-    """Tile every text decoder's ``self_attn`` or ``linear_attn`` forward along the packed token axis."""
+def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int, tile_forward: bool = False) -> list[type]:
+    """Tile every text decoder's ``self_attn`` or ``linear_attn`` forward along the packed token axis.
+
+    By default only the backward recompute runs tile by tile; the first, no-grad forward runs over the whole packed
+    row. ``tile_forward`` tiles that forward too.
+    """
     impl = _attn_implementation(model)
     if impl not in _FLASH_IMPLEMENTATIONS:
         raise ValueError(
@@ -429,6 +436,7 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int) -> list[
             classify_packed_kwarg,
             packed_seq_tiled_rematerialize_compute,
             z3_leaf_parameter,
+            tile_forward,
         )
 
     patched: list[type] = []
@@ -465,6 +473,7 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int) -> list[
             classify_packed_kwarg,
             packed_seq_tiled_rematerialize_compute,
             z3_leaf_parameter,
+            tile_forward,
         )
         patched.append(cls)
 
@@ -473,8 +482,9 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int) -> list[
     # Count the mixers whose effective forward is tiled, not the modules of a patched class.
     n_modules = sum(1 for mixer in mixers if _runs_tiled(mixer))
     logger.info(
-        "tiled_remat token_budget=%s classes=%s modules=%s instance_forwards=%s",
+        "tiled_remat token_budget=%s tile_forward=%s classes=%s modules=%s instance_forwards=%s",
         token_budget,
+        tile_forward,
         [cls.__name__ for cls in patched],
         n_modules,
         len(tiled_instance_forwards),
@@ -489,4 +499,4 @@ def apply_tiled_remat(model: nn.Module, ctx: LoaderContext) -> None:
     settings = ctx.spec.patches.tiled_remat
     if settings is None:
         raise ValueError("tiled_remat patch requires patches.tiled_remat configuration")
-    install_packed_seq_tiled_remat(model, settings.token_budget)
+    install_packed_seq_tiled_remat(model, settings.token_budget, tile_forward=settings.tile_forward)

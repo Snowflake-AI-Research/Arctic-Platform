@@ -191,6 +191,14 @@ class TiledRematPatch(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
     token_budget: PositiveInt = Field(4096, description="Maximum tokens per packed mixer tile.")
+    tile_forward: bool = Field(
+        False,
+        description=(
+            "Also run the first, no-grad mixer forward tile by tile instead of over the whole packed row, so that "
+            "per-layer gradient checkpointing does not rebuild the full-sequence mixer workspace when it recomputes "
+            "the layer in backward."
+        ),
+    )
 
 
 class Patches(BaseModel):

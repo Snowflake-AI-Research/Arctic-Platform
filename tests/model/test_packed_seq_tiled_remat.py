@@ -223,3 +223,20 @@ def test_tiles_full_attention_under_fp32_parity(monkeypatch):
     install_packed_seq_tiled_remat(model, 128)
     assert all(packed_seq_tiled_remat._runs_tiled(m) for m in attns)
 
+
+@pytest.mark.parametrize("tile_forward", [False, True])
+def test_forward_passes_tile_forward(monkeypatch, tile_forward):
+    runtime = pytest.importorskip(_RUNTIME)
+    seen = {}
+
+    def _compute(fn, hidden, cu_seqlens, shards=None, token_budget=None, compute_params=None, **kwargs):
+        seen["tile_forward"] = kwargs.get("tile_forward")
+        return hidden
+
+    monkeypatch.setattr(runtime, "packed_seq_tiled_rematerialize_compute", _compute)
+    monkeypatch.setattr(runtime, "classify_packed_kwarg", lambda name, value, num_samples: "pass")
+    model = _Model("flash_attention_2")
+    install_packed_seq_tiled_remat(model, 128, tile_forward=tile_forward)
+    model.layer.self_attn(torch.zeros(1, 4, 8), cu_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32))
+    assert seen["tile_forward"] is tile_forward
+

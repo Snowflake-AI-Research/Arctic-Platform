@@ -271,3 +271,10 @@ def test_ds_worker_config_accepts_zorro_train_with_eager():
 
     assert spec.attn_implementation == "eager"
     assert spec.patches.zorro_train is not None
+
+
+def test_tiled_remat_maps_tile_forward():
+    dense = _spec(training_options={"tiled_remat_token_budget": 4096, "tiled_remat_tile_forward": True})
+    assert dense.patches.tiled_remat.tile_forward is True
+    assert _spec(training_options={"tiled_remat_token_budget": 4096}).patches.tiled_remat.tile_forward is False
+
