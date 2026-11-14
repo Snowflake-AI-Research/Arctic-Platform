@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import types
 
 import pytest
@@ -222,6 +223,9 @@ def test_tiles_full_attention_under_fp32_parity(monkeypatch):
     assert attns and all("forward" in m.__dict__ for m in attns)
     install_packed_seq_tiled_remat(model, 128)
     assert all(packed_seq_tiled_remat._runs_tiled(m) for m in attns)
+    if importlib.util.find_spec("deepspeed.runtime.activation_checkpointing.tiled_rowwise") is not None:
+        norms = [m for m in model.modules() if hasattr(m, qwen3_5_dense_parity._NORM_EPSILON_ATTRIBUTE)]
+        assert norms and all(getattr(m, qwen3_5_dense_parity._ROW_CHUNK_ATTRIBUTE) == 128 for m in norms)
 
 
 @pytest.mark.parametrize("tile_forward", [False, True])
@@ -239,4 +243,52 @@ def test_forward_passes_tile_forward(monkeypatch, tile_forward):
     install_packed_seq_tiled_remat(model, 128, tile_forward=tile_forward)
     model.layer.self_attn(torch.zeros(1, 4, 8), cu_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32))
     assert seen["tile_forward"] is tile_forward
+
+
+@pytest.mark.parametrize("fp32_residual", [False, True])
+def test_parity_norm_row_chunks_match_the_whole_row(fp32_residual):
+    pytest.importorskip("deepspeed.runtime.activation_checkpointing.tiled_rowwise")
+    from transformers.models.qwen3_5 import modeling_qwen3_5
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    from arctic_platform.model.implementations.gpu import qwen3_5_dense_parity as parity
+
+    config = Qwen3_5TextConfig(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        intermediate_size=64,
+        vocab_size=64,
+        layer_types=["full_attention"],
+    )
+    config._attn_implementation = "sdpa"
+    model = modeling_qwen3_5.Qwen3_5ForCausalLM(config).to(torch.bfloat16)
+    parity.apply_fp32_parity(model, sequence_parallel=False)
+    norm = model.model.layers[0].input_layernorm
+    with torch.no_grad():
+        norm.weight.normal_(0.0, 0.2)
+    g = torch.Generator().manual_seed(0)
+    x0 = torch.randn(1, 37, 32, generator=g).to(torch.bfloat16)
+    r0 = torch.randn(1, 37, 32, generator=g).to(torch.bfloat16)
+    g_out = torch.randn(1, 37, 32, generator=g)
+    g_res = torch.randn(1, 37, 32, generator=g)
+
+    def run(row_chunk):
+        if row_chunk is None:
+            norm.__dict__.pop(parity._ROW_CHUNK_ATTRIBUTE, None)
+        else:
+            setattr(norm, parity._ROW_CHUNK_ATTRIBUTE, row_chunk)
+        norm.weight.grad = None
+        x, r = x0.clone().requires_grad_(), r0.clone().requires_grad_()
+        out, residual = parity._fused_add_rms_norm(norm, x, r, fp32_residual)
+        (out.float() * g_out).sum().add_((residual.float() * g_res).sum()).backward()
+        return out, residual, x.grad, r.grad, norm.weight.grad.clone()
+
+    ref = run(None)
+    got = run(5)
+    for a, b in zip(got[:4], ref[:4]):
+        assert torch.equal(a, b)
+    torch.testing.assert_close(got[4].float(), ref[4].float(), rtol=1e-2, atol=1e-2)
 

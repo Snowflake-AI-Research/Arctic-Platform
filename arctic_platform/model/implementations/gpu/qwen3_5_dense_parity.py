@@ -85,6 +85,8 @@ _FP32_RESIDUAL_ATTRIBUTE = "_arctic_fp32_residual"
 _BETA_HOOK_ATTRIBUTE = "_arctic_fp32_parity_beta_hook"
 # Each norm's epsilon, resolved when the patch is applied so that the forward reads a plain attribute.
 _NORM_EPSILON_ATTRIBUTE = "_arctic_fp32_parity_norm_epsilon"
+# Set by chunk_fused_norms: run the fused add+RMSNorm in row chunks of this many tokens.
+_ROW_CHUNK_ATTRIBUTE = "_arctic_fp32_parity_norm_row_chunk"
 
 
 def _digest(source: str) -> str:
@@ -232,7 +234,35 @@ def _fused_add_rms_norm(
     so the forward runs no source inspection and can be compiled as one graph.
     """
     function = FusedAddRMSNormFp32Residual if fp32_residual else FusedAddRMSNorm
-    return function.apply(x, residual, norm.weight, getattr(norm, _NORM_EPSILON_ATTRIBUTE))
+    eps = getattr(norm, _NORM_EPSILON_ATTRIBUTE)
+    row_chunk = getattr(norm, _ROW_CHUNK_ATTRIBUTE, None)
+    if row_chunk is not None and x.shape[-2] > row_chunk:
+        # The norm's backward holds several fp32 [T, hidden] copies; chunk it along the token axis. The weight is
+        # handed to each chunk in fp32 (the norm upcasts it anyway, so the values are unchanged) so its gradient sums
+        # over chunks in fp32.
+        from deepspeed.runtime.activation_checkpointing.tiled_rowwise import tiled_rowwise_compute
+
+        return tiled_rowwise_compute(
+            lambda a, b, weight: function.apply(a, b, weight, eps),
+            x,
+            residual,
+            shared=(norm.weight,),
+            token_budget=row_chunk,
+            token_dim=-2,
+            shared_grad_dtype=torch.float32,
+        )
+    return function.apply(x, residual, norm.weight, eps)
+
+
+def chunk_fused_norms(model: nn.Module, token_budget: int) -> int:
+    """Run every fp32-parity fused add+RMSNorm in ``model`` in row chunks of ``token_budget`` tokens; return the count.
+
+    Needs DeepSpeed's ``tiled_rowwise_compute``. Norms of a model without fp32 parity are left alone.
+    """
+    norms = [module for module in model.modules() if hasattr(module, _NORM_EPSILON_ATTRIBUTE)]
+    for norm in norms:
+        setattr(norm, _ROW_CHUNK_ATTRIBUTE, int(token_budget))
+    return len(norms)
 
 
 def _fp32_residual_seed(hidden_states: torch.Tensor) -> torch.Tensor:

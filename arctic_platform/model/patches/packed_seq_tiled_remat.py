@@ -491,7 +491,24 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int, tile_for
     )
     if n_modules != len(mixers):
         raise RuntimeError(f"tiled_remat: {len(mixers) - n_modules} of {len(mixers)} mixers would run untiled")
+    _chunk_parity_norms(model, token_budget)
     return patched
+
+
+def _chunk_parity_norms(model: nn.Module, token_budget: int) -> int:
+    """Give fp32-parity fused norms the mixer token budget, so their fp32 backward does not span the whole row."""
+    from arctic_platform.model.implementations.gpu import qwen3_5_dense_parity
+
+    if not any(hasattr(m, qwen3_5_dense_parity._NORM_EPSILON_ATTRIBUTE) for m in model.modules()):
+        return 0
+    try:
+        from deepspeed.runtime.activation_checkpointing import tiled_rowwise  # noqa: F401
+    except ImportError:
+        logger.warning("tiled_remat: DeepSpeed has no tiled_rowwise; fp32-parity norms run over the whole row")
+        return 0
+    n_norms = qwen3_5_dense_parity.chunk_fused_norms(model, token_budget)
+    logger.info("tiled_remat: fp32-parity fused norms chunked at %s tokens: %s", token_budget, n_norms)
+    return n_norms
 
 
 @register_patch("tiled_remat")
