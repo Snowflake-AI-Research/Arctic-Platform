@@ -25,6 +25,7 @@ import torch
 from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.common.packing import mrope_position_ids
+from arctic_platform.common.packing import text_position_ids
 from arctic_platform.common.packing import vision_position_ids
 
 
@@ -272,3 +273,31 @@ def test_partly_used_video_is_rejected():
         mrope_position_ids(
             _types(0, 2, 2, 2, 2), _cu(5), spatial_merge_size=2, video_grid_thw=torch.tensor([[2, 4, 4]])
         )
+
+
+def test_text_positions_are_the_mrope_text_channel_alone():
+    types = _types(0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0)  # rows of 6, 3, 4 + 3 tail pad
+    cu_seqlens = _cu(6, 3, 4)
+    media = {"image_grid_thw": torch.tensor([[1, 4, 4], [1, 4, 4]])}
+
+    position_ids = text_position_ids(media, types, cu_seqlens, 2)
+
+    assert position_ids.shape == (1, 16)
+    assert position_ids.dtype == torch.long
+    expected = mrope_position_ids(types, cu_seqlens, spatial_merge_size=2, image_grid_thw=media["image_grid_thw"])
+    torch.testing.assert_close(position_ids, expected[0])
+    assert position_ids[0].tolist() == [0, 1, 2, 3, 4, 5, 0, 1, 2, 0, 1, 2, 3, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "cu_seqlens, match",
+    [
+        (torch.tensor([1, 4]), "do not describe rows"),
+        (torch.tensor([0, 5]), "do not describe rows"),
+        (torch.tensor([0, 3, 2, 4]), "non-decreasing"),
+    ],
+    ids=["late-start", "past-the-end", "decreasing"],
+)
+def test_text_positions_refuse_rows_outside_the_call(cu_seqlens, match):
+    with pytest.raises(MediaBatchError, match=match):
+        text_position_ids({}, _types(0, 0, 0, 0), cu_seqlens, 1)

@@ -94,6 +94,7 @@ from .mrope import MROPE_CHANNELS
 from .mrope import TEXT_TOKEN_TYPE
 from .mrope import VIDEO_TOKEN_TYPE
 from .mrope import mrope_position_ids
+from .mrope import text_position_ids
 from .mrope import vision_position_ids
 from .pack import IGNORE_INDEX
 from .pack import ROW_BROADCAST_KEYS
@@ -157,6 +158,7 @@ __all__ = [
     "singleton_microbatch_groups",
     "split_microbatches",
     "TEXT_TOKEN_TYPE",
+    "text_position_ids",
     "token_budget_groups",
     "token_budget_microbatch_groups",
     "token_shard",

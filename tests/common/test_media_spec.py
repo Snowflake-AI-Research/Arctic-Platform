@@ -32,6 +32,7 @@ from arctic_platform.common.packing import mrope_position_ids
 from arctic_platform.common.packing import register_media_spec
 from arctic_platform.common.packing import registered_media_keys
 from arctic_platform.common.packing import registered_media_kinds
+from arctic_platform.common.packing import text_position_ids
 
 
 @pytest.fixture
@@ -160,6 +161,32 @@ def test_a_spec_states_its_positions_by_a_builder_not_a_layout_name():
     ids, merge = QWEN_VL_MEDIA_SPEC.placeholder_ids, QWEN_VL_MEDIA_SPEC.spatial_merge_size
     with pytest.raises(TypeError, match="positions"):
         MediaSpec((IMAGE_MEDIA,), ids, merge, positions="1d", position_ids=QWEN_VL_MEDIA_SPEC.position_ids)
+
+
+def test_nemotron_h_omni_gets_an_image_only_spec_with_text_positions():
+    spec = media_spec_for("nemotron_h_omni")
+    assert spec is media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    assert spec.modalities == ("image",)
+    assert spec.kind("image") is IMAGE_MEDIA
+    assert spec.position_ids is text_position_ids
+
+
+def test_nemotron_h_omni_placeholder_id_under_either_name():
+    spec = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    # transformers' config, and the checkpoint's own config.json.
+    assert spec.placeholder_ids({"image_token_id": 18}) == {"image": 18}
+    assert spec.placeholder_ids({"img_context_token_id": 18, "llm_config": {}}) == {"image": 18}
+    assert spec.placeholder_ids({"vocab_size": 64}) == {}
+
+
+def test_nemotron_h_omni_merge_factor_from_the_downsample_ratio():
+    spec = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    assert spec.spatial_merge_size({"downsample_ratio": 0.5}) == 2
+    assert spec.spatial_merge_size({"downsample_ratio": 0.25}) == 4
+    with pytest.raises(ValueError, match="needs downsample_ratio"):
+        spec.spatial_merge_size({})
+    with pytest.raises(ValueError, match="not 1 / an integer"):
+        spec.spatial_merge_size({"downsample_ratio": 0.4})
 
 
 def test_register_a_second_spec(registry):

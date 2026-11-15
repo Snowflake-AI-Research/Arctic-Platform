@@ -39,13 +39,18 @@ An image grid has ``t == 1``, as the processors emit it, so the text after an im
 merged side, as Hugging Face's ``get_rope_index`` places it; an image grid with another ``t`` is refused. A
 video is laid out as ``t`` frames of ``[1, h, w]``, each placed like an image, which is the Qwen3-VL layout;
 consecutive frames with no text between them advance the position frame by frame.
+
+``text_position_ids`` builds channel 0 alone, ``[1, T]``, for a model without M-RoPE that places its media by token
+id rather than by position.
 """
 
 from __future__ import annotations
 
 import itertools
+from typing import Any
 from typing import Iterator
 from typing import List
+from typing import Mapping
 from typing import Optional
 
 import torch
@@ -245,4 +250,28 @@ def mrope_position_ids(
     for leftover, what in ((images, "image"), (frames, "video")):
         if leftover is not None and next(leftover, None) is not None:
             raise MediaBatchError(f"{what}_grid_thw has rows no {what} tokens use")
+    return position_ids
+
+
+def text_position_ids(
+    media: Mapping[str, Any],
+    mm_token_type_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    spatial_merge_size: int,
+) -> torch.Tensor:
+    """``[1, T]`` text positions for a packed call: ``0 .. len - 1`` within every row, 0 on tail padding.
+
+    The ``MediaSpec.position_ids`` of a model whose media take plain text positions; ``media`` and
+    ``spatial_merge_size`` are not read. ``mm_token_type_ids`` gives only the call's length ``T``.
+    """
+    total_tokens = int(mm_token_type_ids.numel())
+    boundaries = [int(value) for value in cu_seqlens.tolist()]
+    if not boundaries or boundaries[0] != 0 or boundaries[-1] > total_tokens:
+        raise MediaBatchError(f"cu_seqlens {boundaries} do not describe rows inside {total_tokens} packed tokens")
+    device = mm_token_type_ids.device
+    position_ids = torch.zeros(1, total_tokens, dtype=torch.long, device=device)
+    for row_start, row_end in zip(boundaries[:-1], boundaries[1:]):
+        if row_end < row_start:
+            raise MediaBatchError(f"cu_seqlens must be non-decreasing, got {boundaries}")
+        position_ids[0, row_start:row_end] = torch.arange(row_end - row_start, device=device)
     return position_ids

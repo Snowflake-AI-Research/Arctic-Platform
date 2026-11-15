@@ -43,6 +43,7 @@ from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
 from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import media_spec as media_spec_module
 from arctic_platform.common.packing import mrope_position_ids
+from arctic_platform.common.packing import text_position_ids
 from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
@@ -553,6 +554,33 @@ def test_media_positions_are_the_ones_the_spec_builds(model, monkeypatch, pack):
     assert lengths == sorted([len(rows[0]["tokens"]), len(rows[2]["tokens"])])
     assert merge == model.config.vision_config.spatial_merge_size
     assert call["position_ids"] is positions
+
+
+@pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
+def test_media_for_a_text_position_spec_gets_positions_that_restart_every_row(model, monkeypatch, pack):
+    spec = dataclasses.replace(QWEN_VL_MEDIA_SPEC, kinds=(IMAGE_MEDIA,), position_ids=text_position_ids)
+    _with_spec(monkeypatch, "qwen4_exp", spec)
+    rows = _with_pixels(model, _rows())
+    rows = [rows[0], rows[2], rows[3]]
+    batch = _padded_batch(rows)
+
+    call = _first_model_call(model, batch, pack=pack)
+
+    # Read the call's row order back off its tokens (the packed splitter reorders rows; every row's tokens differ).
+    packed_ids = call["input_ids"][0].tolist()
+    order = []
+    while sum(len(rows[index]["tokens"]) for index in order) < len(packed_ids):
+        offset = sum(len(rows[index]["tokens"]) for index in order)
+        (index,) = [i for i, row in enumerate(rows) if packed_ids[offset:][: len(row["tokens"])] == row["tokens"]]
+        order.append(index)
+    assert sorted(order) == [0, 1, 2]
+    expected = torch.cat([torch.arange(len(rows[index]["tokens"])) for index in order])[None]
+    torch_assert_equal(call["position_ids"], expected)
+    image_owners = [index for index in order if "image_grid" in rows[index]]
+    torch_assert_equal(call["pixel_values"], torch.cat([rows[index]["pixel_values"] for index in image_owners]))
+    torch_assert_equal(call["image_grid_thw"], torch.cat([rows[index]["image_grid"] for index in image_owners]))
+    assert "attention_mask" not in call
+    assert "mm_token_type_ids" not in call and "image_row_ids" not in call
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
