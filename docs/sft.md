@@ -180,6 +180,8 @@ Model profiles other than huggingface reject the option.
 
 By default only the backward recompute runs tile by tile; the first, no-grad mixer forward runs over the whole packed row, and per-layer gradient checkpointing repeats that forward when it recomputes the layer in backward. `tiled_remat.tile_forward` (default false) runs that forward tile by tile as well, so the recompute no longer holds full-row mixer buffers.
 
+Activation offload (`patches.activation_offload`, worker option `ac_config.offload_config`) streams checkpointed layer boundaries to CPU. Its `engine` field picks the implementation: `"arctic"` (default), Arctic Platform's saved-tensor hooks tuned by the other fields, or `"deepspeed"`, DeepSpeed's native non-reentrant CPU-offload checkpoint (`enable_native_activation_checkpoint_offload`), which needs gradient checkpointing on every layer and ignores the Arctic tuning fields. The eval harness selects it with `--offload-engine`.
+
 Wall probes and arm configs for the packed integration plan live in `arctic_platform.sft.eval` (`python -m arctic_platform.sft.eval`). The matched settings are ZeRO-2 with optimizer offload to CPU, bf16, FlashAttention 3, liger on, tiled MLP chunk 4096, and UltraChat packed to the exact target length.
 
 ## Loss functions: `sft` vs `sft_ce`

@@ -102,6 +102,12 @@ def main() -> None:
     parser.add_argument("--start-length", type=int, default=None, help="defaults to the AT wall for this arm")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
+        "--offload-engine",
+        choices=["arctic", "deepspeed"],
+        default="arctic",
+        help="offload arms: activation_offload.engine (Arctic Platform hooks or DeepSpeed's native checkpoint)",
+    )
+    parser.add_argument(
         "--tile-forward",
         action="store_true",
         help="tiling arms: also tile the first, no-grad mixer forward (tiled_remat.tile_forward)",
@@ -113,10 +119,14 @@ def main() -> None:
     os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(Path(args.hf_home) / "hub"))
     os.environ.setdefault("TRANSFORMERS_CACHE", str(Path(args.hf_home) / "hub"))
 
+    start = args.start_length if args.start_length is not None else at_wall(args.model, args.arm)
+    eval_arms.OFFLOAD_ENGINE = args.offload_engine
     if args.tile_forward:
         eval_arms.TILED_REMAT_TILE_FORWARD = True  # job_config reads it when it builds the worker config
-    start = args.start_length if args.start_length is not None else at_wall(args.model, args.arm)
-    print(f"eval_start model={args.model} arm={args.arm} start_length={start}")
+    print(
+        f"eval_start model={args.model} arm={args.arm} start_length={start} "
+        f"tile_forward={eval_arms.TILED_REMAT_TILE_FORWARD} offload_engine={eval_arms.OFFLOAD_ENGINE}"
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     if tokenizer.pad_token_id is None:

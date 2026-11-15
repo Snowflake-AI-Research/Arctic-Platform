@@ -278,3 +278,10 @@ def test_tiled_remat_maps_tile_forward():
     assert dense.patches.tiled_remat.tile_forward is True
     assert _spec(training_options={"tiled_remat_token_budget": 4096}).patches.tiled_remat.tile_forward is False
 
+
+def test_activation_offload_maps_engine():
+    options = {"activation_checkpointing": True, "ac_config": {"offload_config": {"enabled": True, "engine": "deepspeed"}}}
+    assert _spec(training_options=options).patches.activation_offload.engine == "deepspeed"
+    options["ac_config"]["offload_config"].pop("engine")
+    assert _spec(training_options=options).patches.activation_offload.engine == "arctic"
+

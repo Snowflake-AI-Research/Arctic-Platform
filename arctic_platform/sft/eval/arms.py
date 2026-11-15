@@ -35,6 +35,7 @@ LIGER = True
 TILED_MLP_TOKEN_CHUNK_SIZE = 4096  # user answer
 TILED_REMAT_TOKEN_BUDGET = 4096  # TiledRematPatch default / plan budget
 TILED_REMAT_TILE_FORWARD = False  # set by `--tile-forward`: tile the first, no-grad mixer forward too
+OFFLOAD_ENGINE = "arctic"  # set by `--offload-engine`: activation_offload.engine for the offload arms
 WARMUP_STEPS = 1
 PROBE_STEPS = 3  # plan: 3 steps after 1 warmup
 
@@ -83,7 +84,10 @@ def ds_worker_config(arm: str) -> dict[str, Any]:
         if TILED_REMAT_TILE_FORWARD:
             cfg["tiled_remat_tile_forward"] = True
     if arm in {"offload", "tiling_offload"}:
-        cfg["enable_activation_offload"] = True
+        offload: dict[str, Any] = {"enabled": True}
+        if OFFLOAD_ENGINE != "arctic":
+            offload["engine"] = OFFLOAD_ENGINE
+        cfg["ac_config"] = {"offload_config": offload}
     return cfg
 
 
