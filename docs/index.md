@@ -27,6 +27,7 @@ live in the [project README](../README.md).
 | [**RL**](rl.md) | Reinforcement learning — engines, client API, ZoRRo, prompt-deduplicated packets, integrations |
 | [**Common**](common.md) | Shared server infra — HTTP CLI, jobs/endpoints, DeepSpeed worker, metrics, env |
 | [**Long-sequence tuning**](long-seqlen-tuning-guide.md) | Memory controls, tuning order, measured ceilings, and allocator diagnostics across `arctic-platform` and `dss-platform` |
+| [**Model plugins**](model-plugins/spec.md) | Draft contract for bringing a new architecture as a plugin: manifest, hooks, SP/EP, weight sync, conformance |
 
 ## Quick paths
 
