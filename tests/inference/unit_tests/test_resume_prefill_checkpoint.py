@@ -246,7 +246,8 @@ def test_requests_that_are_not_preempted_are_untouched(prompts):
 
 def test_without_the_key_the_scheduler_keeps_vllms_split():
     native = Scheduler.__dict__["_mamba_block_aligned_split"]
-    assert native.__module__ == "vllm.v1.core.sched.scheduler"
+    # The required patches replace vLLM's split on the class (#542's SchedulerPatch); the key binds none there.
+    assert native.__module__ == "arctic_platform.inference.vllm.hybrid_state_fixes"
     assert "_mamba_block_aligned_split" not in vars(_scheduler(False))
     assert vars(_scheduler(True))["_mamba_block_aligned_split"] is not native
     with pytest.raises(ValueError, match=RESUME_PREFILL_CHECKPOINT_KEY):
