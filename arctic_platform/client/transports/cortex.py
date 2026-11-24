@@ -49,6 +49,8 @@ from arctic_platform import wire
 from arctic_platform.client.config import ArcticClientConfig
 from arctic_platform.client.config import CortexConfig
 from arctic_platform.client.config import JobId
+from arctic_platform.client.credentials import CredentialProvider
+from arctic_platform.client.credentials import provider_for
 from arctic_platform.client.requests import cancel_job_request
 from arctic_platform.client.requests import get_job_request
 from arctic_platform.client.transport import JOB_TYPES
@@ -575,9 +577,12 @@ class CortexTransport(Transport):
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     # A loop and its thread are not picklable; the receiving side starts its own.
+    # The credential provider is rebuilt from `config` on first use, so the pickle
+    # carries no more credentials than `config` already does.
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
         del state["_loop"], state["_session"]
+        state.pop("_credentials", None)
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -756,14 +761,16 @@ class CortexTransport(Transport):
         database, schema = quote(cx.database, safe="$"), quote(cx.schema_, safe="$")
         return f"{base}/api/v2/databases/{database}/schemas/{schema}/{cx.endpoint}"
 
+    @property
+    def credentials(self) -> CredentialProvider:
+        provider = self.__dict__.get("_credentials")
+        if provider is None:  # built from config on first use, and again after unpickling
+            provider = self._credentials = provider_for(self.config.base_url, self.config.pat)
+        return provider
+
     def _auth_headers(self) -> dict[str, str]:
-        cx = self.config
-        if cx.base_url is not None:  # local/dev host: no PAT auth
-            return {}
-        return {  # config validated the PAT is present for host/PAT auth
-            "Authorization": f"Bearer {cx.pat.get_secret_value()}",
-            "X-Snowflake-Authorization-Token-Type": "PROGRAMMATIC_ACCESS_TOKEN",
-        }
+        # Asked on every request, so a provider can rotate its token between two.
+        return self.credentials.headers()
 
     def _job(self) -> dict:
         route = replace(_route("get-job"), policy=_JOB_VISIBILITY_READ) if self._awaiting_job_visibility else None
@@ -778,14 +785,15 @@ class CortexTransport(Transport):
 
         if self._session is None:
             connector = aiohttp.TCPConnector(ssl=self.config.verify_ssl)
-            self._session = aiohttp.ClientSession(headers=self._auth_headers(), connector=connector)
+            self._session = aiohttp.ClientSession(connector=connector)
         session = self._session
         retries = self.config.max_retries if policy.max_retries is None else policy.max_retries
         timeout = min(self.config.request_timeout, policy.timeout or self.config.request_timeout)
         kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
 
         async def attempt() -> dict:
-            async with session.request(method, url, **kwargs) as resp:
+            headers = {**(kwargs.get("headers") or {}), **self._auth_headers()}
+            async with session.request(method, url, **{**kwargs, "headers": headers}) as resp:
                 if resp.status >= 400:
                     await _raise_for_status(resp)
                 body = await resp.read()

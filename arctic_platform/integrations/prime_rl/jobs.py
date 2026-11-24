@@ -31,6 +31,9 @@ from tenacity import retry_if_exception
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential_jitter
 
+from arctic_platform.client.credentials import CredentialProvider
+from arctic_platform.client.credentials import StaticPatProvider
+
 from .config import CortexConnectionConfig
 from .config import CortexRLConfig
 
@@ -160,21 +163,18 @@ class CortexJobs:
         pat = os.environ.get(connection.pat_env_var)
         if not pat:
             raise ValueError(f"Cortex needs a programmatic access token in ${connection.pat_env_var}.")
+        self.credentials: CredentialProvider = StaticPatProvider(pat)
         self.prefix = (
             f"https://{connection.host}/api/v2/databases/{connection.database}"
             f"/schemas/{connection.schema_name}/{connection.endpoint}"
         )
-        self.client = httpx.Client(
-            headers={
-                "Authorization": f"Bearer {pat}",
-                "X-Snowflake-Authorization-Token-Type": "PROGRAMMATIC_ACCESS_TOKEN",
-            },
-            timeout=request_timeout,
-        )
+        # Auth headers go on each request, from the provider, not on the client.
+        self.client = httpx.Client(timeout=request_timeout)
 
     def _send(self, method: str, path: str, *, retry_on=_is_transient, **kwargs: Any) -> dict[str, Any]:
         def attempt() -> dict[str, Any]:
-            response = self.client.request(method, f"{self.prefix}{path}", **kwargs)
+            headers = {**(kwargs.get("headers") or {}), **self.credentials.headers()}
+            response = self.client.request(method, f"{self.prefix}{path}", **{**kwargs, "headers": headers})
             if response.is_error:
                 # Carry the server's reason (e.g. a model-catalog rejection) into the error.
                 raise httpx.HTTPStatusError(
