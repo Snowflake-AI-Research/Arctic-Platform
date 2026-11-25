@@ -22,6 +22,7 @@ position on experts distinct per request, admission and position, so a capture r
 import hashlib
 from threading import Lock
 from types import SimpleNamespace
+from weakref import finalize
 
 import numpy as np
 import pytest
@@ -85,6 +86,7 @@ class _Engine:
         w._buffer = RoutedExpertsBuffer(np.dtype(np.uint16), (L, K), BLOCK, 8, budget + 8, 1)
         w._requests, w._generation, w._step_metadata, w._pending_outputs = {}, 0, None, []
         w._lock, w._max_concurrent_batches = Lock(), 1
+        finalize(self, w.close)
         self.budget = budget
         self.live, self.attempt, self.hits, self.blocks, self.pages = {}, {}, {}, {}, {}
         self.used, self.capture, self.steps = {}, {}, 0
@@ -147,6 +149,8 @@ class _Engine:
         starts = np.array([r.num_computed_tokens for r, _ in batch], np.int64)
         rows = np.concatenate([self.own(r, r.num_computed_tokens, n) for r, n in batch])
         rejected = np.array([(drafts or {}).get(r.request_id, 0) for r, _ in batch], np.int64)
+        for end, count in zip(qsl[1:], rejected):
+            rows[end - count : end] = np.iinfo(rows.dtype).max
         sampled = np.array([int(r.num_computed_tokens + n >= r.num_prompt_tokens) for r, n in batch])
         output = self.worker._commit_output(SimpleNamespace(
             request_ids=[r.request_id for r, _ in batch], token_starts=starts, query_start_loc=qsl,
@@ -160,8 +164,9 @@ class _Engine:
             if emit:
                 r.append_output_token_ids(50_000 + len(r.output_token_ids))
                 got = self.aux.take_output(r, output)
-                if got is not None:
-                    self.capture.setdefault(r.request_id, []).extend(got)
+                capture = self.capture.setdefault(r.request_id, [])
+                assert got is not None and len(capture) + len(got) == r.num_tokens - 1
+                capture.extend(got)
             if r.num_output_tokens == r.sampling_params.max_tokens:
                 self.finish(r)
 
@@ -263,6 +268,20 @@ def test_a_reexecution_after_a_prefix_cache_reset_returns_its_own_experts():
     assert engine.manager.reset_prefix_cache()
     engine.run(_request("b", SHARED + list(range(3000, 3053))))
     assert engine.mismatch("b") == []
+
+
+@pytest.mark.parametrize("finish_prefill", [True, False], ids=["emit", "shutdown"])
+def test_staged_prefill_is_released(finish_prefill):
+    engine = _Engine(1)
+    a = _request("a", list(range(1000, 1080)))
+    engine.step([a])
+    assert "a" in engine.worker._buffer._own
+    if finish_prefill:
+        engine.step()
+        assert a.num_output_tokens == 1
+    else:
+        engine.worker.close()
+    assert "a" not in engine.worker._buffer._own
 
 
 def test_rejected_draft_positions_are_neither_returned_nor_kept():

@@ -22,10 +22,10 @@ store keeps the earlier payload. When the request's output spans earlier steps, 
 connector reads the output back from the store, so the request reported the other computation's experts for blocks
 it computed itself.
 
-The buffer now stages each request's own rows from the first position it computes in an admission, which is the
-model runner's ``num_computed_tokens`` for the request's first step: the scheduler's prefix-cache hit. Output rows at
-or past that position are the request's own; rows below it, the positions the hit served from the cache, still come
-from the store.
+The buffer stages the request's rows starting at the model runner's ``num_computed_tokens`` for its first step
+in an admission: the effective forward start the scheduler admitted it with (its local and external hit, less any
+prefix replay, whose positions the forward executes again). The store supplies the positions before that start and
+the stage supplies every position the request executes.
 """
 
 from functools import cache
@@ -57,20 +57,22 @@ class RoutedExpertsBufferOwnRowsPatch(ArcticPatch[RoutedExpertsBuffer]):
         self._own: dict = {}
 
     def capture(self, request_id, token_start, rows):
-        # The connector captures each request contiguously; its first capture after admission starts at the hit.
+        # The connector supplies contiguous accepted rows within an admission.
         self._own.setdefault(request_id, _OwnRows(token_start)).rows.append(np.array(rows))
         return self._orig_capture(request_id, token_start, rows)
 
     def own_output(self, request_id, output: AuxRequestOutput) -> AuxRequestOutput:
         """``output`` with the request's own rows at the positions it computed; those rows leave the stage."""
-        own = self._own[request_id]
-        end = output.token_start + len(output.rows)
-        staged = np.concatenate(own.rows)
-        served = output.rows[: max(own.start - output.token_start, 0)]  # positions the prefix-cache hit served
-        rows = np.concatenate((served, staged[max(output.token_start - own.start, 0) : end - own.start]))
-        own.rows = [staged[end - own.start :]]
-        own.start = end
-        return AuxRequestOutput(output.token_start, rows)
+        # The worker emits through capture_cursor, including the current step.
+        own = self._own.pop(request_id)
+        if len(own.rows) == 1 and output.token_start >= own.start:
+            return output
+        parts = [output.rows[: max(own.start - output.token_start, 0)]]
+        skip = max(output.token_start - own.start, 0)
+        for chunk in own.rows:
+            parts.append(chunk[skip:])
+            skip = max(skip - len(chunk), 0)
+        return AuxRequestOutput(output.token_start, np.concatenate(parts))
 
     def discard(self, request_id):
         self._own.pop(request_id, None)
@@ -83,10 +85,18 @@ class RoutedExpertsBufferOwnRowsPatch(ArcticPatch[RoutedExpertsBuffer]):
 
 class AuxOutputWorkerOwnRowsPatch(ArcticPatch[AuxOutputWorkerConnector]):
     _orig_commit_output = AuxOutputWorkerConnector._commit_output
+    _orig_close = AuxOutputWorkerConnector.close
 
     def _commit_output(self, pending):
         outputs = self._orig_commit_output(pending)
         return {request_id: self._buffer.own_output(request_id, output) for request_id, output in outputs.items()}
+
+    def close(self):
+        try:
+            self._orig_close()
+        finally:
+            if self._buffer is not None:
+                self._buffer._own.clear()
 
 
 @cache
