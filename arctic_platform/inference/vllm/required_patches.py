@@ -15,6 +15,22 @@
 
 """Required vLLM compatibility patches independent of Arctic optimizations."""
 
+import importlib.metadata
+import json
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+def _package_identity() -> str:
+    # PEP 610: only a VCS install records its commit; an import from PYTHONPATH has no distribution metadata.
+    try:
+        dist = importlib.metadata.distribution("arctic_platform")
+    except importlib.metadata.PackageNotFoundError:
+        return "Arctic-Platform (not installed)"
+    commit = json.loads(dist.read_text("direct_url.json") or "{}").get("vcs_info", {}).get("commit_id", "unknown")
+    return f"Arctic-Platform {dist.version} (commit {commit})"
+
 
 def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
@@ -30,15 +46,20 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.tp_spec_decode_sync import ensure_tp_spec_decode_sync
     from arctic_platform.inference.vllm.xgrammar_stop_mask import ensure_xgrammar_stop_mask_fix
 
-    ensure_router_replay_vllm_patches()
-    ensure_xgrammar_stop_mask_fix()
-    ensure_dense_prompt_logprobs_patch()
-    ensure_spec_decode_grammar_fix()
-    apply_hybrid_state_fixes()
-    ensure_tp_spec_decode_sync()
-    ensure_glm5next_lora()
-    ensure_kv_group_size_patch()
-    ensure_dflash_max_position_patch()
-    ensure_mrope_yarn_fix()
-    ensure_mamba_completion_refresh()
-    ensure_deepseek_v41_lora()
+    patches = (
+        ensure_router_replay_vllm_patches,
+        ensure_xgrammar_stop_mask_fix,
+        ensure_dense_prompt_logprobs_patch,
+        ensure_spec_decode_grammar_fix,
+        apply_hybrid_state_fixes,
+        ensure_tp_spec_decode_sync,
+        ensure_glm5next_lora,
+        ensure_kv_group_size_patch,
+        ensure_dflash_max_position_patch,
+        ensure_mrope_yarn_fix,
+        ensure_mamba_completion_refresh,
+        ensure_deepseek_v41_lora,
+    )
+    for patch in patches:
+        patch()
+    logger.info("%s ran required vLLM patches: %s", _package_identity(), ", ".join(p.__name__ for p in patches))
