@@ -20,19 +20,24 @@ import json
 import logging
 
 logger = logging.getLogger(__name__)
+_ran_patch_helpers = "(batch not invoked)"
 
 
 def _package_identity() -> str:
     # PEP 610: only a VCS install records its commit; an import from PYTHONPATH has no distribution metadata.
     try:
         dist = importlib.metadata.distribution("arctic_platform")
+        version = dist.version
+        commit = json.loads(dist.read_text("direct_url.json") or "{}").get("vcs_info", {}).get("commit_id", "unknown")
     except importlib.metadata.PackageNotFoundError:
         return "Arctic-Platform (not installed)"
-    commit = json.loads(dist.read_text("direct_url.json") or "{}").get("vcs_info", {}).get("commit_id", "unknown")
-    return f"Arctic-Platform {dist.version} (commit {commit})"
+    except Exception:  # Package metadata is optional startup telemetry.
+        return "Arctic-Platform (unreadable metadata)"
+    return f"Arctic-Platform {version} (commit {commit})"
 
 
 def apply_required_vllm_patches() -> None:
+    global _ran_patch_helpers
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
@@ -62,4 +67,8 @@ def apply_required_vllm_patches() -> None:
     )
     for patch in patches:
         patch()
-    logger.info("%s ran required vLLM patches: %s", _package_identity(), ", ".join(p.__name__ for p in patches))
+    _ran_patch_helpers = ", ".join(p.__name__ for p in patches)
+
+
+def log_required_vllm_patches() -> None:
+    logger.info("%s ran required vLLM patches: %s", _package_identity(), _ran_patch_helpers)

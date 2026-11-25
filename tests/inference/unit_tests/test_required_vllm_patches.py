@@ -130,9 +130,11 @@ class _Distribution:
             "Arctic-Platform 9.9.9rc1 (commit 0123abcd)",
         ),
         (_Distribution('{"url": "file:///src", "dir_info": {}}'), "Arctic-Platform 9.9.9rc1 (commit unknown)"),
+        (_Distribution(None), "Arctic-Platform 9.9.9rc1 (commit unknown)"),
+        (_Distribution("{"), "Arctic-Platform (unreadable metadata)"),
         (None, "Arctic-Platform (not installed)"),
     ],
-    ids=["vcs-install", "directory-install", "not-installed"],
+    ids=["vcs-install", "directory-install", "wheel", "invalid-provenance", "not-installed"],
 )
 def test_one_startup_line_names_the_package_and_every_patch_it_ran(monkeypatch, caplog, distribution, identity):
     for module, name in PATCHES:
@@ -153,6 +155,8 @@ def test_one_startup_line_names_the_package_and_every_patch_it_ran(monkeypatch, 
     caplog.set_level(logging.INFO, logger="arctic_platform.inference")
 
     required_patches.apply_required_vllm_patches()
+    required_patches.apply_required_vllm_patches()
+    required_patches.log_required_vllm_patches()
 
     assert [r.getMessage() for r in caplog.records] == [
         f"{identity} ran required vLLM patches: {', '.join(name for _, name in PATCHES)}"
