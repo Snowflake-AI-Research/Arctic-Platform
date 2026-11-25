@@ -2,11 +2,14 @@
 import asyncio
 import importlib
 import json
+import subprocess
 import sys
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import psutil
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -57,6 +60,30 @@ class SamplingCounterContract(unittest.TestCase):
         self.assertEqual(again['snapshots'], [])
         self.assertEqual(again['engine_totals'], totals)
         self.assertEqual(json.loads(json.dumps(payload)), payload)
+
+    def test_drain_reports_the_worker_process_tree_rss_and_node_available_memory(self):
+        metrics._COLLECTORS[0] = metrics.WorkerMetricsCollector()
+        actor = worker.InferenceWorker.__new__(worker.InferenceWorker)
+
+        async def drain():
+            return actor.drain_metrics()
+
+        sched = scheduler.Scheduler([NS(drain_metrics=NS(remote=drain), set_replica_id=NS(remote=lambda _: None))],
+                                    capacity=1)
+        # A child holding 64 MiB of written pages stands in for the engine core process.
+        child = subprocess.Popen([sys.executable, '-c', 'import sys; b = b"x" * (64 << 20); print(flush=True); '
+                                  'sys.stdin.read()'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            child.stdout.readline()
+            payload = asyncio.run(sched.drain_metrics())
+            own = psutil.Process().memory_info().rss
+        finally:
+            child.stdin.close()
+            child.wait()
+        memory = json.loads(json.dumps(payload))['replicas'][0]['host_memory']
+        self.assertGreater(memory['process_tree_rss_bytes'], own + (64 << 20))
+        self.assertLess(0, memory['node_available_bytes'])
+        self.assertLess(memory['node_available_bytes'], psutil.virtual_memory().total)
 
     def test_request_metrics_are_serialized_only_when_vllm_supplies_them(self):
         detail = dict(num_draft_tokens=6, num_accepted_draft_tokens=3,
