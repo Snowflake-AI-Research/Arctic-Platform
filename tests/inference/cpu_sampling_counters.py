@@ -49,8 +49,10 @@ class SamplingCounterContract(unittest.TestCase):
             for _ in range(3):
                 collector.push_snapshot(stats, iteration)
         collector.push_snapshot(None, iteration)
-        payload = asyncio.run(sched.drain_metrics())
+        with patch.dict(sys.modules, psutil=None):
+            payload = asyncio.run(sched.drain_metrics())
         replica = payload['replicas'][0]
+        self.assertEqual(replica['host_memory'], {})
         self.assertEqual(len(replica['snapshots']), 1)
         totals = replica['engine_totals']
         self.assertEqual({k: v for k, v in totals.items() if k != 'started_at'},

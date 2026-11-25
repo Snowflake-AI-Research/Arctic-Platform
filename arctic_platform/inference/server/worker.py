@@ -18,7 +18,6 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-import psutil
 import ray
 
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
@@ -646,12 +645,18 @@ def _sampled_logprobs_for_output(choice: Any) -> list[float]:
 def _host_memory() -> dict[str, int]:
     """RSS summed over this worker and its child processes (engine core, local TP workers), and the node's
     available memory."""
-    process = psutil.Process()
-    rss = process.memory_info().rss
-    for child in process.children(recursive=True):
-        with contextlib.suppress(psutil.NoSuchProcess):  # exited since it was listed
-            rss += child.memory_info().rss
-    return {"process_tree_rss_bytes": rss, "node_available_bytes": psutil.virtual_memory().available}
+    try:
+        import psutil
+
+        process = psutil.Process()
+        rss = process.memory_info().rss
+        for child in process.children(recursive=True):
+            with contextlib.suppress(psutil.NoSuchProcess):  # exited since it was listed
+                rss += child.memory_info().rss
+        return {"process_tree_rss_bytes": rss, "node_available_bytes": psutil.virtual_memory().available}
+    except Exception as exc:  # Optional telemetry must not lose snapshots already drained.
+        logger.warning("Host memory read failed: %s: %s", type(exc).__name__, exc)
+        return {}
 
 
 def _result_from_output(
