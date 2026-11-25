@@ -80,10 +80,76 @@ def _gdn_boundary_reset_gaps(mixer_cls):
     return gaps
 
 
-def _seq_idx_from_cu_seqlens(cu_seqlens, dtype):
+def _seq_idx_from_cu_seqlens(cu_seqlens, dtype, output_size=None):
+    # Without output_size, repeat_interleave over device lengths reads the total back to the host (one sync).
     lengths = cu_seqlens.diff().long()
     sample_ids = torch.arange(lengths.numel(), device=cu_seqlens.device, dtype=dtype)
-    return torch.repeat_interleave(sample_ids, lengths)
+    return torch.repeat_interleave(sample_ids, lengths, output_size=output_size)
+
+
+_GDN_KERNEL_PARAMS = {}
+
+
+def _gdn_kernel_takes(mixer, param):
+    """Whether this GatedDeltaNet mixer's chunk kernel accepts ``param`` (fla takes ``cu_seqlens_cpu`` and
+    ``chunk_indices``; the PyTorch fallback neither).
+
+    The kernel is the module global the Transformers forward calls, resolved at call time since loaders rebind it.
+    Transformers' use_kernel_func_from_hub_with_fallback wraps the PyTorch reference under its signature, dispatches
+    to fla, and keeps only the kwargs fla's own signature lists (``applicable_params`` in its closure).
+    """
+    cls = type(mixer)
+    if "GatedDeltaNet" not in cls.__name__:
+        return False
+    kernel = getattr(sys.modules.get(cls.__module__), "torch_chunk_gated_delta_rule", None)
+    key = (id(kernel), param)
+    if key not in _GDN_KERNEL_PARAMS:
+        takes = False
+        fn = kernel
+        while fn is not None and not takes:
+            try:
+                takes = param in inspect.signature(fn, follow_wrapped=False).parameters
+            except (TypeError, ValueError):
+                pass
+            if not takes:
+                try:
+                    nonlocals = inspect.getclosurevars(fn).nonlocals
+                except (TypeError, ValueError):
+                    nonlocals = {}
+                takes = bool(nonlocals.get("is_new_implementation", True)) and param in nonlocals.get(
+                    "applicable_params", ())
+            fn = getattr(fn, "__wrapped__", None) or getattr(fn, "func", None)
+        _GDN_KERNEL_PARAMS[key] = takes
+        (logger.info if takes else logger.warning)(
+            "tiled_remat: %s chunk kernel %r (%s) %s %s",
+            cls.__name__,
+            getattr(kernel, "__qualname__", kernel),
+            getattr(kernel, "__module__", "?"),
+            "takes" if takes else "does not take",
+            param,
+        )
+    return _GDN_KERNEL_PARAMS[key]
+
+
+# fla's chunk_gated_delta_rule runs its varlen kernels on 64-token chunks.
+_FLA_CHUNK_SIZE = 64
+
+
+def _fla_chunk_indices(tile_cu_seqlens_cpu, device):
+    """``fla.ops.utils.index.prepare_chunk_indices(cu_seqlens, 64)`` for one tile, computed on the host.
+
+    DeepSpeed calls this once per tile per step (tile_kwargs_fn) and every GDN layer and pass then reuses the result,
+    so fla neither rebuilds the indices per call nor copies them to the device from pageable memory.
+    """
+    lens = tile_cu_seqlens_cpu.diff().long()
+    counts = (lens + _FLA_CHUNK_SIZE - 1) // _FLA_CHUNK_SIZE
+    seg_id = torch.repeat_interleave(torch.arange(counts.numel()), counts)
+    seg_start = torch.nn.functional.pad(counts.cumsum(0), (1, 0))[:-1]
+    intra = torch.arange(seg_id.numel()) - seg_start[seg_id]
+    indices = torch.stack([seg_id, intra], 1).to(tile_cu_seqlens_cpu.dtype)
+    if device.type != "cpu":
+        indices = indices.pin_memory().to(device, non_blocking=True)
+    return {"chunk_indices": indices}
 
 
 def _is_text_decoder_layer(mod):
@@ -218,7 +284,8 @@ def _resolve_cu_seqlens(mixer_name, cu_seqlens, position_ids, prepare_fa_kwargs_
 def _resolve_seq_idx(mixer_name, call_kw, cu_seqlens, position_ids, needs_seq_idx):
     seq_idx = call_kw.pop("seq_idx", None)
     if seq_idx is None and needs_seq_idx and position_ids is not None:
-        seq_idx = _seq_idx_from_cu_seqlens(cu_seqlens, torch.int32).reshape(position_ids.shape)
+        seq_idx = _seq_idx_from_cu_seqlens(cu_seqlens, torch.int32, output_size=position_ids.numel()).reshape(
+            position_ids.shape)
     if seq_idx is None and needs_seq_idx:
         raise RuntimeError(
             f"tiled_remat: {mixer_name}.forward needs seq_idx, or position_ids so it can be "
@@ -226,7 +293,7 @@ def _resolve_seq_idx(mixer_name, call_kw, cu_seqlens, position_ids, needs_seq_id
         )
     if seq_idx is None:
         return None
-    expected_seq_idx = _seq_idx_from_cu_seqlens(cu_seqlens, seq_idx.dtype)
+    expected_seq_idx = _seq_idx_from_cu_seqlens(cu_seqlens, seq_idx.dtype, output_size=seq_idx.numel())
     if not torch.equal(seq_idx.reshape(-1), expected_seq_idx):
         raise RuntimeError("tiled_remat: seq_idx disagrees with cu_seq_lens_q")
     return seq_idx
@@ -309,7 +376,14 @@ def _mixer_tensor(mixer_name, out, orig_tuple_len):
 
 def _run_one_tile(orig, mixer, hidden, kw, had_batch_dim, squeezed_names, seq_idx, orig_tuple_len):
     tile_cu_seqlens = kw.pop("cu_seqlens")
-    local_max = int(tile_cu_seqlens.diff().max())
+    tile_cu_seqlens_cpu = kw.pop("cu_seqlens_cpu", None)
+    if tile_cu_seqlens_cpu is not None:
+        # Host copy from DeepSpeed's tile plan: the max length and token count need no device sync.
+        local_max = int(tile_cu_seqlens_cpu.diff().max())
+        tile_tokens = int(tile_cu_seqlens_cpu[-1])
+    else:
+        local_max = int(tile_cu_seqlens.diff().max())
+        tile_tokens = None
     for name in squeezed_names:
         if name not in kw:
             continue
@@ -319,11 +393,31 @@ def _run_one_tile(orig, mixer, hidden, kw, had_batch_dim, squeezed_names, seq_id
     kw["max_length_q"] = local_max
     kw["max_length_k"] = local_max
     if seq_idx is not None:
-        tile_seq_idx = _seq_idx_from_cu_seqlens(tile_cu_seqlens, seq_idx.dtype)
+        tile_seq_idx = _seq_idx_from_cu_seqlens(tile_cu_seqlens, seq_idx.dtype, output_size=tile_tokens)
         kw["seq_idx"] = tile_seq_idx.reshape(*seq_idx.shape[:-1], -1)
+    if tile_cu_seqlens_cpu is not None and _gdn_kernel_takes(mixer, "cu_seqlens_cpu"):
+        kw["cu_seqlens_cpu"] = tile_cu_seqlens_cpu.long()
     hidden_in = hidden.unsqueeze(0) if had_batch_dim else hidden
     result = _mixer_tensor(type(mixer).__name__, orig(mixer, hidden_in, **kw), orig_tuple_len)
     return result.squeeze(0) if had_batch_dim else result
+
+
+def _compute_takes(compute, param):
+    # DeepSpeed's packed_seq_tiled_rematerialize_compute gained pass_cu_seqlens_cpu and tile_kwargs_fn; older
+    # versions lack them.
+    try:
+        return param in inspect.signature(compute).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _host_metadata_kwargs(compute, mixer):
+    kw = {}
+    if _compute_takes(compute, "pass_cu_seqlens_cpu"):
+        kw["pass_cu_seqlens_cpu"] = True
+    if _compute_takes(compute, "tile_kwargs_fn") and _gdn_kernel_takes(mixer, "chunk_indices"):
+        kw["tile_kwargs_fn"] = _fla_chunk_indices
+    return kw
 
 
 def _make_tiled_forward(
@@ -355,6 +449,7 @@ def _make_tiled_forward(
             kwargs_to_token_shard=to_shard,
             kwargs_to_pass=to_pass,
             tile_forward=tile_forward,
+            **_host_metadata_kwargs(compute, self),
         )
         out = out2d.unsqueeze(0) if had_batch_dim else out2d
         if not orig_tuple_len:

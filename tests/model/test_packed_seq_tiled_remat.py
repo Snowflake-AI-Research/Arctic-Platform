@@ -292,3 +292,25 @@ def test_parity_norm_row_chunks_match_the_whole_row(fp32_residual):
         assert torch.equal(a, b)
     torch.testing.assert_close(got[4].float(), ref[4].float(), rtol=1e-2, atol=1e-2)
 
+
+def test_fla_chunk_indices_follow_the_varlen_chunk_layout():
+    from arctic_platform.model.patches.packed_seq_tiled_remat import _fla_chunk_indices
+
+    # Lengths 1, 63, 1, 135: one 64-token chunk each, except three for the last sample.
+    cu_seqlens = torch.tensor([0, 1, 64, 65, 200], dtype=torch.int32)
+    indices = _fla_chunk_indices(cu_seqlens, torch.device("cpu"))["chunk_indices"]
+    assert indices.dtype == cu_seqlens.dtype
+    assert indices.tolist() == [[0, 0], [1, 0], [2, 0], [3, 0], [3, 1], [3, 2]]
+
+
+def test_fla_chunk_indices_match_fla():
+    index = pytest.importorskip("fla.ops.utils.index")
+    from arctic_platform.model.patches.packed_seq_tiled_remat import _fla_chunk_indices
+
+    gen = torch.Generator().manual_seed(0)
+    for _ in range(5):
+        lens = torch.randint(1, 300, (12,), generator=gen)
+        cu_seqlens = torch.nn.functional.pad(lens.cumsum(0), (1, 0)).to(torch.int32)
+        ours = _fla_chunk_indices(cu_seqlens, torch.device("cpu"))["chunk_indices"]
+        assert torch.equal(ours, index.prepare_chunk_indices(cu_seqlens, 64))
+
