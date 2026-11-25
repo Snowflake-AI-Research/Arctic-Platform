@@ -704,18 +704,21 @@ def _result_from_output(
             ]
 
     if choice.logprobs is not None:
-        sampled = _sampled_logprobs_for_output(choice)
-        if non_finite := [i for i, value in enumerate(sampled) if not math.isfinite(value)]:
+        if return_sampled_logprobs_only:
+            sampled = result["logprobs"] = _sampled_logprobs_for_output(choice)
+            nonfinite_positions = (i for i, value in enumerate(sampled) if not math.isfinite(value))
+        else:
+            positions = result["logprobs"] = [_serialize_logprobs_position(pos) for pos in choice.logprobs]
+            nonfinite_positions = (
+                i for i, (token, pos) in enumerate(zip(choice.token_ids, positions))
+                if pos and (entry := pos.get(token) or pos.get(str(token))) and not math.isfinite(entry["logprob"])
+            )
+        if (first := next(nonfinite_positions, None)) is not None:
+            count = 1 + sum(1 for _ in nonfinite_positions)
             logger.warning(
                 "Non-finite sampled logprob in request %s at position %d (token %d); %d of %d positions non-finite",
-                request_id, non_finite[0], choice.token_ids[non_finite[0]], len(non_finite), len(sampled),
+                request_id, first, choice.token_ids[first], count, len(choice.token_ids),
             )
-        if return_sampled_logprobs_only:
-            result["logprobs"] = sampled
-        else:
-            result["logprobs"] = [
-                _serialize_logprobs_position(pos) for pos in choice.logprobs
-            ]
 
     _maybe_cache_routed_experts(
         result,
