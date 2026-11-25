@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import logging
+import math
 import os
 import random
 import re
@@ -703,8 +704,14 @@ def _result_from_output(
             ]
 
     if choice.logprobs is not None:
+        sampled = _sampled_logprobs_for_output(choice)
+        if non_finite := [i for i, value in enumerate(sampled) if not math.isfinite(value)]:
+            logger.warning(
+                "Non-finite sampled logprob in request %s at position %d (token %d); %d of %d positions non-finite",
+                request_id, non_finite[0], choice.token_ids[non_finite[0]], len(non_finite), len(sampled),
+            )
         if return_sampled_logprobs_only:
-            result["logprobs"] = _sampled_logprobs_for_output(choice)
+            result["logprobs"] = sampled
         else:
             result["logprobs"] = [
                 _serialize_logprobs_position(pos) for pos in choice.logprobs
