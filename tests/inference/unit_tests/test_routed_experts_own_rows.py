@@ -299,6 +299,8 @@ def test_known_limit_a_short_continuation_reads_the_first_registered_page():
     """Not desired, documented: identical prompts at DCP 8 each compute the prompt's last page and each register its
     final hash boundary. When a continuation's decoded tail ends inside the block of that boundary, the lookup returns
     the first-registered page, so B's continuation runs on A's KV while B's capture carries the experts B computed."""
+    # The hit inside a DCP page needs the endpoint the decoded-tail prefix-hit patch retains.
+    pytest.importorskip("arctic_platform.inference.vllm.decoded_tail_prefix_hit")
     engine = _Engine(8, budget=128)
     prompt = SHARED + list(range(2000, 2020))
     a, b = _request("a", prompt), _request("b", prompt)
