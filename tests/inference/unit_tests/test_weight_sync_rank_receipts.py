@@ -56,8 +56,11 @@ def test_broadcast_keeps_checksums_with_parameter_traces(worker, monkeypatch):
     }.items()
 
 
-def test_broadcast_marks_a_rank_without_an_installed_sum_of_squares(worker):
-    ranks = [{"recv_l2_sq": 32.5, "model_l2_sq_after": 20.0}, {"recv_l2_sq": 32.5}]
+@pytest.mark.parametrize(
+    "rank_field", [{}, {"model_l2_sq_after": float("nan")}, {"model_l2_sq_after": float("inf")}]
+)
+def test_broadcast_marks_a_rank_without_an_installed_sum_of_squares(worker, rank_field):
+    ranks = [{"recv_l2_sq": 32.5, "model_l2_sq_after": 20.0}, {"recv_l2_sq": 32.5, **rank_field}]
     result = _worker_load(worker, "sync_weights_broadcast", ranks, "localhost", 12345, 1, 3)
     assert result["rank_model_l2_sq_after"] == [20.0, None]
 

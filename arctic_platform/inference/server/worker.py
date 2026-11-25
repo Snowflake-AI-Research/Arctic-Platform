@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import logging
+import math
 import os
 import random
 import re
@@ -1838,9 +1839,11 @@ class InferenceWorker(StreamingWorkerMixin):
         from arctic_platform.inference import envs
         head = dict(results[0]) if engine_only else _with_rank_recv_l2_sq(results)
         if not engine_only:
-            head["rank_model_l2_sq_after"] = [
-                r.get("model_l2_sq_after") if isinstance(r, dict) else None for r in results
-            ]
+            rank_sums = []
+            for result in results:
+                value = result.get("model_l2_sq_after") if isinstance(result, dict) else None
+                rank_sums.append(value if isinstance(value, float) and math.isfinite(value) else None)
+            head["rank_model_l2_sq_after"] = rank_sums
         if not envs.ARCTIC_INFERENCE_DUMP_PARAM_L2:
             return head
         # Verification path only: preserve the original full-model trace and
