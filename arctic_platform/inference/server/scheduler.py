@@ -515,9 +515,9 @@ class Scheduler:
         self._drain()
 
     def _finish(self, req: _Request, submitted_time: float, result: Any) -> None:
-        if not req.future.done():
-            req.future.set_result(result)
         if isinstance(result, dict):
+            # The pool index that served the request: the replica_id of drain_metrics.
+            result["replica_id"] = req.worker_idx
             completion_time = time.time()
             first, last = result.get("first_token_ts"), result.get("last_token_ts")
             self._request_records.push(RequestRecord(
@@ -533,6 +533,8 @@ class Scheduler:
                 # record stays on this host's clock like arrival_time and completion_time.
                 first_delta_time=completion_time - (last - first) if first and last else None,
             ))
+        if not req.future.done():
+            req.future.set_result(result)
 
     # ------------------------------------------------------------------
     # Metrics

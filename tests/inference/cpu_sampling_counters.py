@@ -102,6 +102,28 @@ class SamplingCounterContract(unittest.TestCase):
         self.assertLess(abs(stamped.first_delta_time - stamped.arrival_time), 60)
         self.assertIsNone(unstamped.first_delta_time)
 
+    def test_each_result_names_the_replica_that_served_it(self):
+        def handle(idx):
+            async def generate(prompt, sampling_params):
+                choice = NS(text=f'w{idx}', token_ids=[42], finish_reason='stop', logprobs=None,
+                            spec_decode_metrics=None)
+                output = NS(outputs=[choice], prompt_token_ids=prompt, num_cached_tokens=0, prompt_logprobs=None)
+                return worker._result_from_output(output, return_sampled_logprobs_only=True)
+
+            def remote(*args):
+                return NS(as_future=lambda: asyncio.ensure_future(generate(*args)))
+
+            return NS(generate=NS(remote=remote), set_replica_id=NS(remote=lambda _: None))
+
+        sched = scheduler.Scheduler([handle(0), handle(1)], capacity=1024)
+        sched._keys.update(a=0, b=1)
+
+        async def run():
+            return await asyncio.gather(*(sched.submit([41], {}, routing_key=key) for key in 'abab'))
+
+        results = json.loads(json.dumps(asyncio.run(run())))
+        self.assertEqual([(r['text'], r['replica_id']) for r in results], [('w0', 0), ('w1', 1)] * 2)
+
 
 if __name__ == '__main__':
     unittest.main()

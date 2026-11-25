@@ -396,7 +396,7 @@ def test_router_replay_sends_without_waiting_for_inflight_requests():
             worker.abort_stream.remote.assert_not_awaited()
             unary_release.set()
             stream_release.set()
-            assert await asyncio.wait_for(unary, 1) == {"text": "done"}
+            assert await asyncio.wait_for(unary, 1) == {"text": "done", "replica_id": 0}
             assert (await asyncio.wait_for(stream_result, 1))[-1]["type"] == "completed"
         finally:
             unary_release.set()
@@ -443,7 +443,8 @@ def test_router_replay_queues_after_pause_unary_and_streaming_requests():
             await asyncio.wait_for(replay, 1)
 
             assert await asyncio.wait_for(unary, 1) == {
-                "text": "queued request completed"
+                "text": "queued request completed",
+                "replica_id": 0,
             }
             stream_release.set()
             events = await asyncio.wait_for(stream_result, 1)
