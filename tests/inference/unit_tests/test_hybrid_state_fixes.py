@@ -1,8 +1,15 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from arctic_platform.inference.vllm.hybrid_state_fixes import (
@@ -10,6 +17,7 @@ from arctic_platform.inference.vllm.hybrid_state_fixes import (
     MambaManagerPatch,
     SingleTypeKVCacheManagerPatch,
     _sanitize_stale_gdn_metadata,
+    apply_hybrid_state_fixes,
 )
 
 
@@ -197,3 +205,46 @@ def test_packed_cache_bound_to_kernel_blocks_matches_upstream_zeroer():
             torch.testing.assert_close(actual, reference)
         else:
             assert actual == reference
+
+
+def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks):
+    apply_hybrid_state_fixes()
+    mamba = MambaSpec(
+        block_size=640,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        num_prefill_checkpoint_blocks=checkpoint_blocks,
+        prefill_checkpoint_alignment=16 if checkpoint_blocks else None,
+    )
+    mla = MLAAttentionSpec(
+        block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["kda"], mamba),
+                         KVCacheGroupSpec(["mla"], mla)],
+    )
+    return KVCacheManager(
+        config,
+        max_model_len=1 << 16,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        scheduler_block_size=640 * dcp,
+        dcp_world_size=dcp,
+    )
+
+
+def test_hits_inside_a_checkpointed_mamba_block_are_refused():
+    """64-token hits inside 640-token state blocks: a replay hitting 960 can
+    run one chunk to an exported checkpoint, and the slot still holding the
+    state after 960 tokens is cached as the state after 1,280."""
+    with pytest.raises(ValueError, match="prefix_match_unit"):
+        _hybrid_kv_cache_manager(hash_block_size=64, dcp=1, checkpoint_blocks=1)
+
+
+@pytest.mark.parametrize("hash_block_size, dcp, checkpoint_blocks",
+                         [(640, 1, 1), (640, 8, 1), (64, 1, 0)])
+def test_block_aligned_hits_or_no_checkpoints_are_accepted(
+        hash_block_size, dcp, checkpoint_blocks):
+    _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks)
