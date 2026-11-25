@@ -1556,45 +1556,54 @@ class ReplicaPool:
         }
 
     async def _send_router_replay_frozen(self, scheduler: Scheduler) -> list[Any]:
+        # Every replica is a rank of the transfer's collectives, so none can send while one is dead.
+        dead = scheduler.dead_worker_indices()
+        if len(dead) > 0:
+            raise RuntimeError(f"Failed to send router replay: inference workers {dead} died")
         # A scheduler or engine that was already paused stays paused: it
         # belongs to a sleeping pool or a failed weight sync, resume or sleep.
         owns_pause = not scheduler.paused
         scheduler.pause()
-        # Keep mode holds in-flight requests in place so no engine step runs
-        # on the sampling GPUs during the send.
-        freezes = await asyncio.gather(
-            *[worker.freeze_generation.remote() for worker in self._workers],
-            return_exceptions=True,
-        )
-        failed = _failed_worker_indices(freezes)
-        # A failed freeze may still have paused its engine.
-        frozen = [
-            i for i, result in enumerate(freezes)
-            if i in failed or result.get("status") == "frozen"
-        ]
         try:
-            if failed:
-                raise RuntimeError(
-                    f"Failed to freeze inference workers {failed}: "
-                    f"{_worker_error_messages(freezes, failed)}"
-                )
-            return await asyncio.gather(
-                *[worker.send_router_replay.remote() for worker in self._workers],
+            # Keep mode holds in-flight requests in place so no engine step runs
+            # on the sampling GPUs during the send.
+            freezes = await asyncio.gather(
+                *[worker.freeze_generation.remote() for worker in self._workers],
                 return_exceptions=True,
             )
+            failed = _failed_worker_indices(freezes)
+            # A failed freeze may still have paused its engine.
+            frozen = [
+                i for i, result in enumerate(freezes)
+                if i in failed or result.get("status") == "frozen"
+            ]
+            try:
+                if failed:
+                    raise RuntimeError(
+                        f"Failed to freeze inference workers {failed}: "
+                        f"{_worker_error_messages(freezes, failed)}"
+                    )
+                return await asyncio.gather(
+                    *[worker.send_router_replay.remote() for worker in self._workers],
+                    return_exceptions=True,
+                )
+            finally:
+                await self._resume_workers(frozen)
         finally:
-            # Scheduling reopens only once every frozen engine has resumed.
-            await self._resume_workers(frozen)
+            # Scheduling reopens once every frozen engine's resume has settled, failed or not.
             if owns_pause:
                 scheduler.resume()
 
     async def discard_router_replay(self, sample_ids: list[str]) -> dict[str, Any]:
-        if self._workers is None:
+        if self._scheduler is None:
             raise RuntimeError("ReplicaPool not initialized")
+        # A dead replica never sends again, so its captures need no discard.
+        dead = self._scheduler.dead_worker_indices()
         results = await asyncio.gather(
             *[
                 worker.discard_router_replay.remote(sample_ids)
-                for worker in self._workers
+                for i, worker in enumerate(self._workers)
+                if i not in dead
             ],
             return_exceptions=True,
         )

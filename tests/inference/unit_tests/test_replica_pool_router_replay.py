@@ -129,6 +129,9 @@ class _RecordingScheduler:
         self.paused = False
         self.events.append("scheduler.resume")
 
+    def dead_worker_indices(self):
+        return []
+
     async def drain(self):
         self.events.append("scheduler.drain")
 
@@ -336,7 +339,7 @@ def test_router_replay_after_partial_sleep_failure_leaves_no_engine_frozen():
         (False, True, r"Failed to resume inference workers \[1\]"),
     ],
 )
-def test_router_replay_failure_never_reopens_scheduling_onto_a_frozen_engine(
+def test_router_replay_failure_resumes_every_frozen_engine_then_reopens_scheduling(
     freeze_fails, resume_fails, error,
 ):
     async def run():
@@ -354,7 +357,7 @@ def test_router_replay_failure_never_reopens_scheduling_onto_a_frozen_engine(
 
         assert {"resume_generation:0", "resume_generation:1"} <= set(events)
         assert not pool._workers[0].engine_paused
-        assert pool._scheduler.paused is resume_fails
+        assert not pool._scheduler.paused
         sent = any(event.startswith("send_router_replay") for event in events)
         assert sent is not freeze_fails
 
