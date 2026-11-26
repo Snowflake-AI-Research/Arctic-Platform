@@ -1382,7 +1382,9 @@ class ReplicaPool:
             )
         return clear_cache
 
-    async def _resume_workers(self, indices: list[int] | None = None) -> None:
+    async def _resume_workers(
+        self, indices: list[int] | None = None, *, exclude_failed_from: Scheduler | None = None
+    ) -> None:
         if indices is None:
             indices = list(range(len(self._workers)))
         resume_results = await asyncio.gather(
@@ -1390,6 +1392,12 @@ class ReplicaPool:
             return_exceptions=True,
         )
         failed_workers = _failed_worker_indices(resume_results)
+        if exclude_failed_from is not None:
+            for pos in failed_workers:
+                idx = indices[pos]
+                exclude_failed_from.mark_worker_unavailable(idx)
+                if isinstance(error := resume_results[pos], Exception):
+                    exclude_failed_from.record_worker_error(self._workers[idx], error)
         if failed_workers:
             raise RuntimeError(
                 f"Failed to resume inference workers {[indices[i] for i in failed_workers]}: "
@@ -1556,9 +1564,9 @@ class ReplicaPool:
         }
 
     async def _send_router_replay_frozen(self, scheduler: Scheduler) -> list[Any]:
-        # Every replica is a rank of the transfer's collectives, so none can send while one is dead.
+        # The exchange needs every actor rank, and a dead engine cannot confirm a freeze.
         dead = scheduler.dead_worker_indices()
-        if len(dead) > 0:
+        if dead:
             raise RuntimeError(f"Failed to send router replay: inference workers {dead} died")
         # A scheduler or engine that was already paused stays paused: it
         # belongs to a sleeping pool or a failed weight sync, resume or sleep.
@@ -1588,9 +1596,8 @@ class ReplicaPool:
                     return_exceptions=True,
                 )
             finally:
-                await self._resume_workers(frozen)
+                await self._resume_workers(frozen, exclude_failed_from=scheduler)
         finally:
-            # Scheduling reopens once every frozen engine's resume has settled, failed or not.
             if owns_pause:
                 scheduler.resume()
 

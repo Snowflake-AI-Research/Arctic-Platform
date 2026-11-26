@@ -102,9 +102,10 @@ async def test_router_replay_send_after_a_death_fails_and_leaves_the_live_replic
     # The transfer's collectives need every rank, so no live rank may enter them without the dead one.
     live.send_router_replay.remote.assert_not_called()
     assert live.freeze_generation.remote.call_count == live.resume_generation.remote.call_count == int(not recorded)
-    # Routed to the dead replica first: an unrecorded death is recorded there and the request finishes on the live one.
+    assert pool._scheduler.dead_worker_indices() == [0]
     pool._scheduler._keys["group"] = 0
     assert await asyncio.wait_for(pool.generate([1], {}, routing_key="group"), 1) == [{"text": [1]}]
+    dead.generate.remote.assert_not_called()
     assert await pool.discard_router_replay(["s"]) == {
         "requested": 1, "removed": 1, "workers": [{"status": "ok", "removed": 1}]
     }
