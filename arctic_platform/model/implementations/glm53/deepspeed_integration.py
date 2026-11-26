@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from functools import partial
 
@@ -73,10 +74,41 @@ def _shared_expert_forward(feed_forward: BCFeedForward, hidden_states: torch.Ten
     return BCFeedForward.forward(feed_forward, hidden_states)
 
 
+def _widest(config) -> tuple:
+    # String-valued constexprs, such as a dot precision, are not tile widths.
+    widths = tuple(value for _, value in sorted(config.kwargs.items()) if isinstance(value, int))
+    return widths, config.num_warps, -config.num_stages
+
+
+def _pin_fla_autotuners(_config: ModelConfig) -> None:
+    """Narrow every loaded flash-linear-attention Triton autotuner to one configuration, before any kernel runs.
+
+    An autotuned kernel times its candidates on its first call in each process and keeps the fastest. The keys
+    hold no sequence length and the candidates differ in reduction tile width, so two processes whose first calls
+    had different shapes can reduce the same row in a different floating-point order. With one configuration Triton
+    benchmarks nothing, so every process runs the same kernels. The one kept has the widest tiles (so the widest
+    reduction tile offered), then the most warps, then the fewest pipeline stages.
+    """
+    import fla.modules.fused_norm_gate  # noqa: F401  # the KDA output norm
+    import fla.ops.kda  # noqa: F401  # every kernel chunk_kda launches
+    from triton.runtime.autotuner import Autotuner
+    from triton.runtime.jit import KernelInterface
+
+    for name, module in list(sys.modules.items()):
+        if name.split(".")[0] != "fla":
+            continue
+        for kernel in vars(module).values():
+            while isinstance(kernel, KernelInterface) and not isinstance(kernel, Autotuner):
+                kernel = kernel.fn
+            if isinstance(kernel, Autotuner):
+                kernel.configs = [max(kernel.configs, key=_widest)]
+
+
 def _adapter(attn_implementation: str = GLM53_ATTN_BACKEND) -> MoEDeepSpeedAdapter:
     return replace(
         qwen_ds._generic_adapter(),
         get_model=_get_model,
+        configure_family_backend=_pin_fla_autotuners,
         shared_expert_type=BCFeedForward,
         shared_expert_forward=_shared_expert_forward,
         build_model_config=_build_model_config,
