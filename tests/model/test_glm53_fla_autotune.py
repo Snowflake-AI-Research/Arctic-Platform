@@ -56,7 +56,10 @@ def test_glm53_build_hook_leaves_every_fla_autotuner_one_configuration():
 
 
 def _first_use_worker(rank: int, first_tokens: list[int], output_dir: str) -> None:
-    """Make one first call at this rank's shape, then run the same row through KDA and the gated norm."""
+    """Make one first call at this rank's shape, then run the same row through KDA and the gated norm.
+
+    Both workers stay on the first visible GPU: the gated norm's backward splits its weight reduction by SM count.
+    """
     import torch
     import torch.nn.functional as F
     from fla.modules.fused_norm_gate import rms_norm_gated
@@ -65,7 +68,6 @@ def _first_use_worker(rank: int, first_tokens: list[int], output_dir: str) -> No
     from arctic_platform.model.implementations.glm53.deepspeed_integration import _adapter
 
     _adapter().configure_family_backend(None)
-    torch.cuda.set_device(rank % torch.cuda.device_count())
 
     def forward_backward(tokens: int, seed: int) -> list:
         generator = torch.Generator(device="cuda").manual_seed(seed)
@@ -109,4 +111,6 @@ def test_glm53_fla_results_do_not_depend_on_the_first_call_shape(tmp_path):
     small_first, large_first = (torch.load(tmp_path / f"{rank}.pt") for rank in (0, 1))
     names = ["output", "dq", "dk", "dv", "dg", "dbeta", "dgate", "dweight"]
     for name, a, b in zip(names, small_first, large_first):
-        assert torch.equal(a, b), f"{name} differs by {(a.float() - b.float()).abs().max().item():.3e}"
+        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)), (
+            f"{name} differs in its bits, by up to {(a.float() - b.float()).abs().max().item():.3e} in value"
+        )

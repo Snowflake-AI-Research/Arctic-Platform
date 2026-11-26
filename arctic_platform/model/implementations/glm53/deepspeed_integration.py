@@ -83,11 +83,11 @@ def _widest(config) -> tuple:
 def _pin_fla_autotuners(_config: ModelConfig) -> None:
     """Narrow every loaded flash-linear-attention Triton autotuner to one configuration, before any kernel runs.
 
-    An autotuned kernel times its candidates on its first call in each process and keeps the fastest. The keys
-    hold no sequence length and the candidates differ in reduction tile width, so two processes whose first calls
-    had different shapes can reduce the same row in a different floating-point order. With one configuration Triton
-    benchmarks nothing, so every process runs the same kernels. The one kept has the widest tiles (so the widest
-    reduction tile offered), then the most warps, then the fewest pipeline stages.
+    An autotuned kernel times its candidates on its first call per key in each process and keeps the fastest. The
+    keys hold no sequence length, or only a coarse bucket of it, and the candidates differ in tile widths and warp
+    counts, which set the floating-point reduction order; so two processes whose first calls had different shapes can
+    reduce the same row differently. With one configuration Triton benchmarks nothing. The one kept has the widest
+    tiles (so the widest reduction tile offered), then the most warps, then the fewest pipeline stages.
     """
     import fla.modules.fused_norm_gate  # noqa: F401  # the KDA output norm
     import fla.ops.kda  # noqa: F401  # every kernel chunk_kda launches
