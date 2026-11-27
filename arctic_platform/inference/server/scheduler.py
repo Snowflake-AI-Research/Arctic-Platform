@@ -497,8 +497,8 @@ class Scheduler:
         future.add_done_callback(functools.partial(self._done, req, ws, time.time()))
 
         def cancel_call(caller: asyncio.Future) -> None:
-            # Cancelling the caller's future stops only the wait; cancel the worker call so its engine request aborts.
-            if caller.cancelled() and not future.done():
+            # A weight update may already have cancelled the local wait while the engine is still decoding.
+            if caller.cancelled() and (not future.done() or future.cancelled()):
                 ray.cancel(ref, recursive=False)
 
         req.future.add_done_callback(cancel_call)
@@ -509,7 +509,9 @@ class Scheduler:
         ws.active_requests -= 1
         if future.cancelled():
             error: BaseException | None = RuntimeError("Request cancelled for weight update")
-        elif (error := future.exception()) is not None and not req.future.cancelled():
+        elif (error := future.exception()) is not None and not (
+            req.future.cancelled() and isinstance(error, ray.exceptions.TaskCancelledError)
+        ):
             logger.warning(
                 "Worker %d generate failed for request %d: %s: %s",
                 req.worker_idx, req.id, type(error).__name__, error, exc_info=error,

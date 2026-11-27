@@ -22,6 +22,7 @@ does.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -113,15 +114,36 @@ def _run(scenario):
     asyncio.run(asyncio.wait_for(scenario(), timeout=60))
 
 
-def test_cancel_while_running_aborts_the_engine_request_and_stores_no_capture(worker):
+@pytest.mark.parametrize("skip_weight_update", [False, True], ids=["decoding", "weight-skip"])
+def test_cancel_while_running_aborts_the_engine_request_and_stores_no_capture(worker, caplog, skip_weight_update):
     async def scenario():
-        future = Scheduler([worker], 8).submit(list(PROMPT), dict(PARAMS))
+        scheduler = Scheduler([worker], 8)
+        future = scheduler.submit(list(PROMPT), dict(PARAMS))
         await worker.wait_started.remote()
+        if skip_weight_update:
+            assert scheduler.cancel_worker_inflight(0) == 1
         future.cancel()
         await _settled(worker, lambda observed: observed["aborted"])
         await worker.release.remote()  # an engine request still running would now finish and store its capture
         await asyncio.sleep(0.5)
         assert await worker.observed.remote() == {"aborted": 1, "held": []}
+        await scheduler.drain()
+        assert "generate failed" not in caplog.text
+
+    _run(scenario)
+
+
+def test_worker_failure_is_logged_if_caller_cancels_before_done_callback(caplog):
+    async def scenario():
+        completion = asyncio.get_running_loop().create_future()
+        worker = Mock()
+        worker.generate.remote.return_value.as_future.return_value = completion
+        scheduler = Scheduler([worker], 8)
+        caller = scheduler.submit(list(PROMPT), dict(PARAMS))
+        completion.set_exception(ValueError("router-replay capture length mismatch"))
+        caller.cancel()
+        await scheduler.drain()
+        assert "generate failed for request 0: ValueError: router-replay capture length mismatch" in caplog.text
 
     _run(scenario)
 
