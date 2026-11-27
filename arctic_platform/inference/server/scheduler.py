@@ -487,13 +487,21 @@ class Scheduler:
         if ws is None:
             return False
         try:
-            future = ws.handle.generate.remote(req.prompt, req.sampling_params).as_future()
+            ref = ws.handle.generate.remote(req.prompt, req.sampling_params)
+            future = ref.as_future()
         except Exception as exc:
             ws.active_requests -= 1
             req.future.set_exception(exc)
             return True
         ws.inflight.add(future)
         future.add_done_callback(functools.partial(self._done, req, ws, time.time()))
+
+        def cancel_call(caller: asyncio.Future) -> None:
+            # Cancelling the caller's future stops only the wait; cancel the worker call so its engine request aborts.
+            if caller.cancelled() and not future.done():
+                ray.cancel(ref, recursive=False)
+
+        req.future.add_done_callback(cancel_call)
         return True
 
     def _done(self, req: _Request, ws: WorkerState, submitted_time: float, future: asyncio.Future) -> None:
@@ -501,7 +509,7 @@ class Scheduler:
         ws.active_requests -= 1
         if future.cancelled():
             error: BaseException | None = RuntimeError("Request cancelled for weight update")
-        elif (error := future.exception()) is not None:
+        elif (error := future.exception()) is not None and not req.future.cancelled():
             logger.warning(
                 "Worker %d generate failed for request %d: %s: %s",
                 req.worker_idx, req.id, type(error).__name__, error, exc_info=error,
