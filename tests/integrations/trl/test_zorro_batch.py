@@ -363,3 +363,54 @@ def test_zorro_requires_server_side_loss_and_response_len():
         ArcticTrainingClient(client=object(), zorro_train_enable=True, response_len=4)
     with pytest.raises(ValueError, match="response_len"):
         ArcticTrainingClient(client=object(), zorro_train_enable=True, server_side_loss=True)
+
+
+def test_prefix_sharing_requires_server_side_loss_and_response_len_and_no_zorro():
+    with pytest.raises(ValueError, match="server_side_loss"):
+        ArcticTrainingClient(client=object(), prefix_sharing=True, response_len=4)
+    with pytest.raises(ValueError, match="response_len"):
+        ArcticTrainingClient(client=object(), prefix_sharing=True, server_side_loss=True)
+    with pytest.raises(ValueError, match="exclusive"):
+        ArcticTrainingClient(
+            client=object(), prefix_sharing=True, zorro_train_enable=True, server_side_loss=True, response_len=4
+        )
+
+
+def _roll_frame_logprobs(input_ids):
+    """What the plain pipeline returns: column ``c`` holds the logprob of token ``c + 1`` (here, its id)."""
+    return torch.roll(input_ids, shifts=-1, dims=-1).to(torch.float32)
+
+
+def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back():
+    layout = _zorro_layout(SEQ_LENS, PACKED_COMPLETION_MASK)
+    mp = layout["max_prompt_len"]
+    batch, _ = _zorro_structured_batch(PACKED_INPUT_IDS, PACKED_COMPLETION_MASK, SEQ_LENS, PAD, RESPONSE_LEN)
+    server_logprobs = _roll_frame_logprobs(batch["input_ids"])
+    client = _RecordingClient(server_logprobs, server_logprobs.clone(), avg_loss=0.5)
+    adapter = ArcticTrainingClient(
+        client=client, server_side_loss=True, prefix_sharing=True, response_len=RESPONSE_LEN, rollout_n=2
+    )
+    filled = _completion_positions(layout)
+    mask = filled.to(torch.float32).unsqueeze(0)
+    old = torch.arange(1, layout["T"], dtype=torch.float32).unsqueeze(0)
+    out = adapter.forward_backward(
+        PACKED_INPUT_IDS,
+        PACKED_POSITION_IDS,
+        PACKED_COMPLETION_MASK,
+        **_loss_kwargs(old, torch.zeros_like(old), mask, torch.tensor(float(filled.sum()))),
+    )
+
+    payload = client.last_payload
+    meta = payload["meta"]
+    assert meta["zorro_train_enable"] is False
+    assert meta["balance_batch"] is True
+    assert meta["max_prompt_len"] == mp
+    # The loss mask covers the positions that predict each response token: one column before the response.
+    response = batch["response_mask"].bool()
+    assert torch.equal(payload["batch"]["loss_mask"].bool(), torch.roll(response, shifts=-1, dims=-1))
+    # TRL's shifted index q holds the logprob of packed token q + 1.
+    expected = torch.where(filled, PACKED_INPUT_IDS[0, 1:].to(torch.float32), torch.zeros(layout["T"] - 1))
+    assert torch.equal(out.log_probs[0], expected)
+    # Old logprobs placed for the server round-trip back to the same TRL indices.
+    placed = payload["batch"]["old_log_probs"]
+    assert torch.equal(_response_window_to_shifted(placed, layout, RESPONSE_LEN, -1)[0], old[0] * filled)

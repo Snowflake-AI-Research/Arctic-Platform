@@ -72,6 +72,7 @@ def build_client(
     seed: int = 42,
     colocate: bool = False,
     zorro_train_enable: bool = False,
+    prefix_sharing: bool = False,
     gpu_mem_util: float = 0.3,
     grad_accum_steps: int = 1,
 ):
@@ -100,6 +101,7 @@ def build_client(
         # FA2 required: varlen packing uses block-diagonal cu_seqlens.
         attn_implementation=os.environ.get("ARCTIC_ATTN_IMPL", "flash_attention_2"),
         zorro_train_enable=zorro_train_enable,
+        prefix_sharing=prefix_sharing,
         response_len=response_len,
         max_token_len=MAX_TOKEN_LEN_PER_GPU,
         rollout_n=rollout_n,
@@ -210,6 +212,12 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("ARCTIC_ZORRO_LOAD_BALANCER", "0") not in ("0", "false", "False"),
     )
+    ap.add_argument(
+        "--prefix-sharing",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("ARCTIC_PREFIX_SHARING", "0") not in ("0", "false", "False"),
+        help="Server packs each prompt group into shared calls (ds_worker_config.prefix_sharing); excludes --zorro.",
+    )
     ap.add_argument("--tensor-parallel", type=int, default=int(os.environ.get("TENSOR_PARALLEL", "1")))
     ap.add_argument("--server-startup-timeout", type=float, default=1800.0)
     ap.add_argument(
@@ -234,6 +242,11 @@ def main() -> None:
             f"--transport={args.transport} disagrees with ARCTIC_TRANSPORT={_TRANSPORT!r} (which already set GPU "
             f"visibility at import). Export ARCTIC_TRANSPORT={args.transport} before launching."
         )
+
+    if args.zorro and args.prefix_sharing:
+        raise SystemExit("--prefix-sharing and --zorro are exclusive: prefix sharing replaces the ZoRRo patcher.")
+    if args.prefix_sharing and args.loss_placement != "server":
+        raise SystemExit("--prefix-sharing needs --loss-placement server (the client-side surrogate is not shared).")
 
     if args.zorro and args.zorro_load_balancer:
         # LB needs per_device_bsz to be a multiple of num_generations * training_gpus.
@@ -334,6 +347,7 @@ def main() -> None:
             seed=args.seed,
             colocate=args.colocate,
             zorro_train_enable=args.zorro,
+            prefix_sharing=args.prefix_sharing,
             gpu_mem_util=args.gpu_mem_util,
             grad_accum_steps=args.grad_accum,
         )
@@ -403,6 +417,7 @@ def main() -> None:
             zorro_train_enable=args.zorro,
             response_len=args.max_completion_length,
             zorro_load_balancer=args.zorro_load_balancer,
+            prefix_sharing=args.prefix_sharing,
             **_logits_opt_from_env(),
         )
         prefix_cache = os.environ.get("VLLM_PREFIX_CACHING", "1") not in ("0", "false", "False")
@@ -412,7 +427,7 @@ def main() -> None:
             raw_group_batch if raw_group_batch >= 1 else max(1, max_seqs // max(1, args.num_generations))
         )
         print(
-            f"[e2e] loss_placement={args.loss_placement} zorro={args.zorro} "
+            f"[e2e] loss_placement={args.loss_placement} zorro={args.zorro} prefix_sharing={args.prefix_sharing} "
             f"zorro_load_balancer={args.zorro_load_balancer} ds_gas={args.grad_accum} trl_gas=1 "
             f"prefix_cache={prefix_cache} generate_group_batch={generate_group_batch} "
             f"liger={os.environ.get('USE_LIGER', '0')} logits_opt={os.environ.get('ARCTIC_LOGITS_OPT', 'none')} "

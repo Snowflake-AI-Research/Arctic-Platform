@@ -5,6 +5,8 @@
 # NUM_GEN, PER_DEVICE_BSZ, GRAD_ACCUM, MAX_COMPLETION_LEN, MAX_SEQ_LEN,
 # MAX_TOKEN_LEN_PER_GPU, VAL_EVERY, VAL_MAX_SAMPLES, TRAINING_GPUS, SAMPLING_GPUS,
 # ARCTIC_LOGITS_OPT, USE_LIGER, ROLLOUT_GROUP_BATCH, REPORT_TO, WANDB_*.
+# ARCTIC_PREFIX_SHARING=1 has the server share each prompt group's prefix (ds_worker_config.prefix_sharing);
+# it needs ARCTIC_LOGITS_OPT none or compute, since memory is the ZoRRo patcher's.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${HERE}"

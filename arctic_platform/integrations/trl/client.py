@@ -93,6 +93,9 @@ class ArcticTrainingClient:
             When ``False`` (default), evaluate the clipped surrogate here and ship its
             log-prob gradient.
         server_loss_fn: Server GRPO loss name/dotted-path used when ``server_side_loss``.
+        prefix_sharing: Send the ZoRRo-shaped batch (left-padded prompts) without ``zorro_train_enable``,
+            for a server whose ``ds_worker_config.prefix_sharing`` packs each prompt group into shared calls.
+            Requires ``server_side_loss`` and ``response_len``; excludes ``zorro_train_enable``.
     """
 
     def __init__(
@@ -112,6 +115,7 @@ class ArcticTrainingClient:
         zorro_train_enable: bool = False,
         response_len: int | None = None,
         zorro_load_balancer: bool = False,
+        prefix_sharing: bool = False,
     ) -> None:
         self.client = client
         self.temperature = temperature
@@ -133,6 +137,15 @@ class ArcticTrainingClient:
         # into equal rank bins, so the default keeps arrival order. Opt in only
         # when every prompt group fits a rank.
         self.zorro_load_balancer = zorro_load_balancer
+        self.prefix_sharing = prefix_sharing
+        if prefix_sharing:
+            if zorro_train_enable:
+                raise ValueError("prefix_sharing and zorro_train_enable are exclusive; the server shares prefixes")
+            if not server_side_loss or not response_len or response_len <= 0:
+                raise ValueError(
+                    "prefix_sharing requires server_side_loss=True and response_len (== max_completion_length) "
+                    "to build the left-padded [B, max_prompt_len + response_len] batch."
+                )
         if zorro_train_enable:
             if not server_side_loss:
                 raise ValueError(
@@ -192,10 +205,10 @@ class ArcticTrainingClient:
         if self.zorro_train_enable or self.server_side_loss:
             _reject_multiprocess_trl(world_size)
 
-        if self.zorro_train_enable:
-            # Zorro needs verl-style structured [B, max_prompt_len + response_len] batches (built from the
-            # packed rows + completion_mask), not the plain right-padded [B, S] the other paths use.
-            return self._forward_backward_server_loss_zorro(
+        if self.zorro_train_enable or self.prefix_sharing:
+            # Zorro and prefix sharing need verl-style structured [B, max_prompt_len + response_len] batches
+            # (built from the packed rows + completion_mask), not the plain right-padded [B, S] the other paths use.
+            return self._forward_backward_server_loss_structured(
                 ingredients, input_ids, completion_mask, seq_lens, input_ids.device
             )
 
@@ -318,7 +331,7 @@ class ArcticTrainingClient:
             entropy=entropy.detach(),
         )
 
-    def _forward_backward_server_loss_zorro(
+    def _forward_backward_server_loss_structured(
         self,
         ing: dict,
         input_ids: torch.Tensor,
@@ -326,27 +339,29 @@ class ArcticTrainingClient:
         seq_lens: torch.Tensor,
         device: torch.device,
     ) -> ForwardBackwardOutput:
-        """Server-side GRPO loss over a ZoRRo-shaped batch (prompt-prefix dedup in the training forward).
+        """Server-side GRPO loss over a ZoRRo-shaped batch (ZoRRo or server prefix sharing).
 
         Zorro assumes verl's structured layout: a fixed-width ``[B, max_prompt_len + response_len]`` batch
         with left-padded prompts (so a rollout group's shared prefix is byte-identical for ``find_prompt_groups``)
         and right-padded responses. This builds that batch from TRL's packed rows + ``completion_mask``, ships
         the explicit GRPO tensors in the response window exactly like verl's
         ``_send_update_actor`` left-pad, and maps the response-aligned logprobs/entropy back to TRL's shifted
-        ``[1, T-1]`` packed frame.
+        ``[1, T-1]`` packed frame. Prefix sharing runs the plain pipeline, whose logprobs are in the roll(-1)
+        frame, so its window starts one column earlier.
         """
         batch, layout = _zorro_structured_batch(
             input_ids, completion_mask, seq_lens, self.pad_token_id, self.response_len
         )
-        if self.zorro_load_balancer:
+        if self.zorro_load_balancer and self.zorro_train_enable:
             # Fail fast on ragged groups before the opaque server-side "shouldn't reach here" (see helper).
             _assert_uniform_prompt_groups(batch["prompts"], self.rollout_n)
+        shift = 0 if self.zorro_train_enable else -1
         # GRPO ingredients: TRL-shifted [1, T-1] -> response window of [B, max_prompt_len + response_len]
         # (matches verl's response-only tensors left-padded into the full sequence).
-        old_lp = _place_response_window(ing["old_log_probs"], layout, self.response_len, torch.float32)
-        adv = _place_response_window(ing["advantages"], layout, self.response_len, torch.float32)
+        old_lp = _place_response_window(ing["old_log_probs"], layout, self.response_len, torch.float32, shift)
+        adv = _place_response_window(ing["advantages"], layout, self.response_len, torch.float32, shift)
         mask = _place_response_window(
-            ing["completion_mask"].to(torch.float32), layout, self.response_len, torch.float32
+            ing["completion_mask"].to(torch.float32), layout, self.response_len, torch.float32, shift
         )
 
         tokens_per_rank = ing["tokens_per_rank"]
@@ -358,8 +373,9 @@ class ArcticTrainingClient:
             **self._meta(calculate_entropy=True),
             "max_prompt_len": layout["max_prompt_len"],
             "max_response_len": self.response_len,
-            # False keeps arrival order. True packs prompt groups across ranks.
-            "balance_batch": self.zorro_load_balancer,
+            # False keeps arrival order. True packs prompt groups across ranks; under prefix sharing groups
+            # that cannot fill equal rank bins keep arrival order.
+            "balance_batch": self.zorro_load_balancer or self.prefix_sharing,
             "epsilon_low": ing["epsilon_low"],
             "epsilon_high": ing["epsilon_high"],
             "batch_num_tokens": batch_num_tokens,
@@ -383,10 +399,10 @@ class ArcticTrainingClient:
         )
 
         out = response["batch"]
-        # Zorro returns response-aligned logprobs/entropy scattered into [B, max_prompt_len + response_len];
-        # map them back to TRL's shifted [1, T-1] packed frame at the completion indices.
-        log_probs = _response_window_to_shifted(out["logprobs"], layout, self.response_len).to(device)
-        entropy = _response_window_to_shifted(out["entropy"], layout, self.response_len).to(device)
+        # The server returns logprobs/entropy in [B, max_prompt_len + response_len] (response-aligned under
+        # ZoRRo, roll(-1) otherwise); map them back to TRL's shifted [1, T-1] packed frame at the completion indices.
+        log_probs = _response_window_to_shifted(out["logprobs"], layout, self.response_len, shift).to(device)
+        entropy = _response_window_to_shifted(out["entropy"], layout, self.response_len, shift).to(device)
 
         loss_val = float(response.get("avg_loss", 0.0))
         loss = torch.tensor(loss_val, device=device, dtype=torch.float32, requires_grad=True)
@@ -622,23 +638,34 @@ def _zorro_structured_batch(
     return batch, layout
 
 
-def _place_response_window(shifted: torch.Tensor, layout: dict, response_len: int, dtype: torch.dtype) -> torch.Tensor:
-    """TRL-shifted ``[1, T-1]`` -> response window of ``[B, max_prompt_len + response_len]`` (zeros elsewhere)."""
+def _place_response_window(
+    shifted: torch.Tensor, layout: dict, response_len: int, dtype: torch.dtype, shift: int = 0
+) -> torch.Tensor:
+    """TRL-shifted ``[1, T-1]`` -> response window of ``[B, max_prompt_len + response_len]`` (zeros elsewhere).
+
+    Response token ``j`` lands in column ``max_prompt_len + shift + j``: ``shift=0`` is ZoRRo's response-aligned
+    frame, ``shift=-1`` the roll(-1) frame where a token's logprob sits at the position that predicts it.
+    """
     b = layout["B"]
-    mp = layout["max_prompt_len"]
+    c0 = layout["max_prompt_len"] + shift
     flat = shifted.reshape(-1)
-    out = torch.zeros((b, mp + response_len), dtype=dtype, device=flat.device)
+    out = torch.zeros((b, layout["max_prompt_len"] + response_len), dtype=dtype, device=flat.device)
     for i in range(b):
         pl = layout["prompt_lens"][i]
         rl = layout["resp_lens"][i]
         q0 = layout["starts"][i] + pl - 1  # packed index of response token j=0 (predicted from last prompt token)
-        out[i, mp : mp + rl] = flat[q0 : q0 + rl].to(dtype)
+        out[i, c0 : c0 + rl] = flat[q0 : q0 + rl].to(dtype)
     return out
 
 
-def _response_window_to_shifted(full_2d: torch.Tensor, layout: dict, response_len: int) -> torch.Tensor:
-    """Response window of ``[B, max_prompt_len + response_len]`` -> TRL-shifted ``[1, T-1]`` (zeros elsewhere)."""
-    mp = layout["max_prompt_len"]
+def _response_window_to_shifted(
+    full_2d: torch.Tensor, layout: dict, response_len: int, shift: int = 0
+) -> torch.Tensor:
+    """Response window of ``[B, max_prompt_len + response_len]`` -> TRL-shifted ``[1, T-1]`` (zeros elsewhere).
+
+    The inverse of :func:`_place_response_window` for the same ``shift``.
+    """
+    c0 = layout["max_prompt_len"] + shift
     t = layout["T"]
     out = torch.zeros((1, max(t - 1, 0)), dtype=full_2d.dtype, device=full_2d.device)
     flat = out.reshape(-1)
@@ -646,7 +673,7 @@ def _response_window_to_shifted(full_2d: torch.Tensor, layout: dict, response_le
         pl = layout["prompt_lens"][i]
         rl = layout["resp_lens"][i]
         q0 = layout["starts"][i] + pl - 1
-        flat[q0 : q0 + rl] = full_2d[i, mp : mp + rl]
+        flat[q0 : q0 + rl] = full_2d[i, c0 : c0 + rl]
     return out
 
 
