@@ -101,6 +101,36 @@ def test_batch_shape_and_zero_stage_are_typed_engine_inputs():
     assert ds_config["zero_optimization"] == {"stage": 1}
 
 
+@pytest.mark.parametrize(
+    "key, value",
+    [("train_micro_batch_size_per_gpu", 4), ("gradient_accumulation_steps", 8), ("train_batch_size", 64)],
+)
+def test_an_override_that_changes_the_batch_shape_is_refused(key, value):
+    spec = _spec(
+        world_size=4, train_micro_batch_size_per_gpu=2, gradient_accumulation_steps=3, ds_overrides={key: value}
+    )
+
+    with pytest.raises(ValueError, match=key):
+        build_deepspeed_config(spec)
+
+
+def test_an_override_that_repeats_the_batch_shape_is_accepted():
+    ds_config = build_deepspeed_config(
+        _spec(
+            world_size=4,
+            train_micro_batch_size_per_gpu=2,
+            gradient_accumulation_steps=3,
+            ds_overrides={
+                "train_micro_batch_size_per_gpu": 2,
+                "gradient_accumulation_steps": 3,
+                "train_batch_size": 24,
+            },
+        )
+    )
+
+    assert ds_config["train_batch_size"] == 24
+
+
 def test_existing_deepspeed_config_translates_optimizer_and_preserves_scheduler():
     source = {
         "train_micro_batch_size_per_gpu": 2,

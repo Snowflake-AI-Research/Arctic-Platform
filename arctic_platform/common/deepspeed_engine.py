@@ -178,6 +178,7 @@ def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
         zero_config["reduce_bucket_size"] = spec.zero_bucket_size
         zero_config["allgather_bucket_size"] = spec.zero_bucket_size
     if spec.ds_overrides:
+        _refuse_batch_shape_overrides(ds_config, spec.ds_overrides)
         ds_config.update(spec.ds_overrides)
     apply_default_grad_accum_dtype(ds_config, bf16_only=True)
     _require_fp32_gradient_reduction(ds_config)
@@ -188,6 +189,24 @@ def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
         ds_config.get("communication_data_type"),
     )
     return ds_config
+
+
+_BATCH_SHAPE_KEYS = ("train_micro_batch_size_per_gpu", "gradient_accumulation_steps", "train_batch_size")
+
+
+def _refuse_batch_shape_overrides(ds_config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    """An override may repeat the spec's batch shape but not change it; the spec's fields are the one source."""
+    conflicts = {
+        key: (ds_config[key], overrides[key])
+        for key in _BATCH_SHAPE_KEYS
+        if key in overrides and overrides[key] != ds_config[key]
+    }
+    if conflicts:
+        detail = ", ".join(f"{key}: spec {spec} vs override {value!r}" for key, (spec, value) in conflicts.items())
+        raise ValueError(
+            f"ds_overrides conflict with the engine spec's batch shape ({detail}); "
+            "set these through TrainingEngineSpec fields, not ds_overrides"
+        )
 
 
 def apply_default_grad_accum_dtype(ds_config: dict[str, Any], *, bf16_only: bool = False) -> None:
