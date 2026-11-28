@@ -616,7 +616,8 @@ The calls accumulate into the next `step()`. A request with
 `zorro_train_enable` and SFT's microbatch lists keep the worker's
 `gradient_accumulation_steps` loop.
 
-`ds_worker_config.prefix_sharing: True` also stores each prompt group's shared prompt once per call. Rows share the
+`ds_worker_config.prefix_sharing: True` (verl: `remote_backend.train.prefix_sharing`)
+also stores each prompt group's shared prompt once per call. Rows share the
 tokens they agree on before the first position a loss reads, rounded down to
 the model's GatedDeltaNet chunk. The worker refuses the flag at load unless
 every sequence mixer supports prefix continuation and the flash kernels align

@@ -46,6 +46,10 @@ train:
   # ZoRRo packing. False preserves arrival order.
   balance_batch: True
 
+  # Store each prompt group's shared prompt once per packed model call (models that support prefix continuation
+  # only). Replaces zorro_train.enable; set at most one of them.
+  prefix_sharing: False
+
   # ZoRRO training path. Server reads these flat (`zorro_train_<key>`) from ds_worker_config and per-call meta.
   zorro_train:
 

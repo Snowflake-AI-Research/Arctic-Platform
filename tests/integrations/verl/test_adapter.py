@@ -256,6 +256,20 @@ def test_update_actor_balance_off_skips_the_prompt_block_check(verl_stub) -> Non
     assert "prompt_group_ids" not in client.payloads[0]["meta"]
 
 
+@pytest.mark.parametrize("prefix_sharing", [False, True])
+def test_prefix_sharing_reaches_the_worker_config(verl_stub, prefix_sharing) -> None:
+    adapter = _adapter(verl_stub)
+    wrapper = adapter.ArcticRLClientWrapper.__new__(adapter.ArcticRLClientWrapper)
+    wrapper.use_liger = False
+    wrapper.zorro_train_enable = False
+    wrapper.prefix_sharing = prefix_sharing
+    model = SimpleNamespace(override_config={}, enable_gradient_checkpointing=False)
+    wrapper.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(model=model))
+    ds_worker_config = wrapper._create_ds_worker_config()
+    assert ds_worker_config.get("prefix_sharing", False) is prefix_sharing
+    assert "zorro_train_enable" not in ds_worker_config
+
+
 def test_legacy_load_balancer_false_warns_and_balances(verl_stub, caplog) -> None:
     adapter = _adapter(verl_stub)
     with caplog.at_level("WARNING", logger=adapter.logger.name):

@@ -176,6 +176,9 @@ class ArcticRLClientWrapper(RemoteBackend):
         _logits_cfg = _train_cfg.logits
         self.zorro_train_enable = _train_cfg.zorro_train.enable
         self.zorro_train_max_rollouts = _train_cfg.zorro_train.max_rollouts
+        self.prefix_sharing = bool(_train_cfg.get("prefix_sharing", False))
+        if self.prefix_sharing and self.zorro_train_enable:
+            raise ValueError("remote_backend.train.prefix_sharing replaces zorro_train.enable; set only one of them")
         # Set False for non-arange position_ids (mrope / 3D rope).
         self.drop_position_ids = self._backend_config.comms.get("drop_position_ids", True)
         self.logits_optimization = _logits_cfg.get("optimization", "none")
@@ -480,6 +483,8 @@ class ArcticRLClientWrapper(RemoteBackend):
             enable_gradient_checkpointing=self.config.actor_rollout_ref.model.enable_gradient_checkpointing,
             attn_implementation=attn_implementation,
         )
+        if self.prefix_sharing:
+            ds_worker_config["prefix_sharing"] = True
 
         if self.zorro_train_enable:
             # XXX: can't find where it's configured
