@@ -122,6 +122,12 @@ def test_request_plan_gives_every_shard_gas_calls_without_a_budget():
     assert not any(call.has_sharing for plan in plans for call in plan)
 
 
+def test_request_plan_balances_tokens_over_gas_calls_without_a_budget():
+    shards = [_verl_batch([[1, 2]] * 16, [[3, 4]] * 16)]
+    plans = plan_request_calls(shards, {}, CallPlanSettings(gradient_accumulation_steps=4))
+    assert [call.tokens for call in plans[0]] == [16] * 4
+
+
 def test_request_plan_shares_prompts_within_the_budget():
     prompt = list(range(1, 9))
     shards = [_verl_batch([prompt] * 4, [[20], [21], [22], [23]]), _verl_batch([[1]], [[2]])]

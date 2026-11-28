@@ -190,6 +190,39 @@ def test_an_all_pad_row_is_never_split_into_a_call_of_its_own(sharing):
     assert plans[0][-1].is_boundary and plans[1][-1].is_boundary
 
 
+@pytest.mark.parametrize("lengths", [[150, 0], [0, 150], [150, 0, 120]])
+def test_an_all_pad_row_joins_a_call_even_when_every_call_is_over_budget(lengths):
+    calls = plan_shard_calls(lengths, 100)
+    assert all(call.tokens > 0 for call in calls)
+    assert sorted(row for call in calls for row in call.rows) == list(range(len(lengths)))
+
+
+def test_no_budget_balances_tokens_over_exactly_min_calls():
+    plans = plan_calls([[100] * 16, [700] + [100] * 9], None, min_calls=4)
+    assert [len(plan) for plan in plans] == [4, 4]
+    assert [call.tokens for call in plans[0]] == [400] * 4
+    assert sorted(call.tokens for call in plans[1]) == [300, 300, 300, 700]
+    assert not any(call.is_padding for plan in plans for call in plan)
+
+
+def test_no_budget_splits_a_shared_group_and_pads_only_when_nothing_is_left_to_split():
+    plans = plan_calls(
+        [[100, 110, 120, 0], [50]],
+        None,
+        shard_prompt_groups=[[[0, 1, 2], [3]], [[0]]],
+        shard_shared=[[90, 0], [0]],
+        min_calls=3,
+    )
+    assert [call.is_padding for call in plans[0]] == [False, False, False]
+    assert all(call.tokens > 0 for call in plans[0])
+    assert [call.is_padding for call in plans[1]] == [False, True, True]
+
+
+def test_no_budget_needs_a_call_count():
+    with pytest.raises(ValueError, match="min_calls"):
+        plan_shard_calls([5, 5], None)
+
+
 def test_a_shard_of_only_all_pad_rows_is_refused():
     with pytest.raises(ValueError, match="all-pad"):
         plan_shard_calls([0, 0], 100)

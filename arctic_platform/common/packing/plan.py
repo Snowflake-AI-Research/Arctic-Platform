@@ -165,7 +165,11 @@ def _units(
 
 
 def _first_fit_decreasing(units: Sequence[CallGroup], lengths: Sequence[int], budget: int) -> List[List[CallGroup]]:
-    """Largest unit first; a unit larger than the budget gets a call of its own. Mirrors ``token_budget_groups``."""
+    """Largest unit first; a unit larger than the budget gets a call of its own. Mirrors ``token_budget_groups``.
+
+    An all-pad row adds no tokens, so where every call is already over the budget it joins the first one rather than
+    a call of its own, which would have nothing to run.
+    """
     order = sorted(range(len(units)), key=lambda index: _unit_tokens(units[index], lengths), reverse=True)
     calls: List[List[CallGroup]] = []
     loads: List[int] = []
@@ -178,8 +182,28 @@ def _first_fit_decreasing(units: Sequence[CallGroup], lengths: Sequence[int], bu
                 loads[call_index] += tokens
                 break
         else:
-            calls.append([unit])
-            loads.append(tokens)
+            if tokens == 0 and calls:
+                calls[0].append(unit)
+            else:
+                calls.append([unit])
+                loads.append(tokens)
+    return _sorted_calls(calls)
+
+
+def _balance_to_count(units: Sequence[CallGroup], lengths: Sequence[int], count: int) -> List[List[CallGroup]]:
+    """At most ``count`` calls of about equal tokens: largest unit first, into the lightest call.
+
+    There are fewer calls only when there are fewer units with tokens; all-pad rows join the first call.
+    """
+    real = [unit for unit in units if _unit_tokens(unit, lengths) > 0]
+    empty = [unit for unit in units if _unit_tokens(unit, lengths) == 0]
+    calls: List[List[CallGroup]] = [[] for _ in range(min(count, len(real)))]
+    loads = [0] * len(calls)
+    for unit in sorted(real, key=lambda u: _unit_tokens(u, lengths), reverse=True):
+        index = min(range(len(calls)), key=lambda i: loads[i])
+        calls[index].append(unit)
+        loads[index] += _unit_tokens(unit, lengths)
+    calls[0].extend(empty)
     return _sorted_calls(calls)
 
 
@@ -244,7 +268,7 @@ def _costliest_first(
 
 def plan_shard_calls(
     valid_lengths: Sequence[int],
-    max_tokens_per_mb: int,
+    max_tokens_per_mb: Optional[int],
     *,
     prompt_groups: Optional[Sequence[Sequence[int]]] = None,
     shared: Optional[Sequence[int]] = None,
@@ -255,9 +279,12 @@ def plan_shard_calls(
     ``prompt_groups`` partitions the shard's rows; ``shared[i]`` is how many valid tokens group ``i`` stores once
     (see :func:`shared_lengths`). Omit both for an unshared plan. ``min_calls`` raises the call count to a
     request-wide schedule by splitting; a shard with too little to split comes back short and is padded by
-    :func:`schedule_calls`.
+    :func:`schedule_calls`. ``max_tokens_per_mb=None`` plans ``min_calls`` calls of about equal tokens instead.
     """
-    if max_tokens_per_mb <= 0:
+    if max_tokens_per_mb is None:
+        if min_calls < 1:
+            raise ValueError(f"a plan without a token budget needs min_calls >= 1, got {min_calls}")
+    elif max_tokens_per_mb <= 0:
         raise ValueError(f"max_tokens_per_mb must be positive, got {max_tokens_per_mb}")
     lengths = [int(length) for length in valid_lengths]
     if not lengths:
@@ -266,11 +293,15 @@ def plan_shard_calls(
         raise ValueError(f"valid lengths must be non-negative, got {lengths}")
     if not any(lengths):
         raise ValueError(f"a shard of only all-pad rows has no tokens for a model call, got lengths {lengths}")
-    units = _units(lengths, prompt_groups, shared, max_tokens_per_mb)
-    calls = _first_fit_decreasing(units, lengths, max_tokens_per_mb)
+    budget = sum(lengths) if max_tokens_per_mb is None else max_tokens_per_mb
+    units = _units(lengths, prompt_groups, shared, budget)
+    if max_tokens_per_mb is None:
+        calls = _balance_to_count(units, lengths, min_calls)
+    else:
+        calls = _first_fit_decreasing(units, lengths, budget)
     if min_calls > len(calls):
         calls = _split_to_count(calls, lengths, min_calls)
-    calls = _costliest_first(calls, lengths, max_tokens_per_mb)
+    calls = _costliest_first(calls, lengths, budget)
     planned = [
         PlannedCall(groups=tuple(call), tokens=_call_tokens(call, lengths), source_index=index)
         for index, call in enumerate(calls)
@@ -309,7 +340,7 @@ def schedule_calls(calls: Sequence[PlannedCall], call_count: Optional[int] = Non
 
 def plan_calls(
     shard_lengths: Sequence[Sequence[int]],
-    max_tokens_per_mb: int,
+    max_tokens_per_mb: Optional[int],
     *,
     shard_prompt_groups: Optional[Sequence[Optional[Sequence[Sequence[int]]]]] = None,
     shard_shared: Optional[Sequence[Optional[Sequence[int]]]] = None,
@@ -319,7 +350,7 @@ def plan_calls(
 
     The count is the largest any shard needs on its own, or ``min_calls`` if that is more; a shard that needs fewer
     splits to reach it, which costs nothing because the tokens are the same, and pads only when it runs out of things
-    to split.
+    to split. ``max_tokens_per_mb=None`` gives every shard ``min_calls`` calls of about equal tokens.
     """
     n_shards = len(shard_lengths)
     groups_of = shard_prompt_groups or [None] * n_shards

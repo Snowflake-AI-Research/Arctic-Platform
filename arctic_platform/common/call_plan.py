@@ -176,8 +176,6 @@ def plan_request_calls(shards: Sequence[dict], meta: dict, settings: CallPlanSet
     require_unpacked_request(meta)
     lengths = [[int(n) for n in _valid_mask(shard).sum(-1).tolist()] for shard in shards]
     budget, min_calls = call_budget(settings, meta)
-    if budget is None:
-        budget = max([1] + [sum(shard) for shard in lengths])
     groups = shared = None
     if settings.prefix_sharing:
         sharing = [shard_sharing(shard, settings) for shard in shards]
