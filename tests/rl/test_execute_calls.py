@@ -442,6 +442,60 @@ def test_forward_only_matches_and_runs_no_backward():
     assert on["batch"]["logprobs"].shape == batch["input_ids"].shape
 
 
+def _tiny_hf_sdpa_model():
+    from transformers import Qwen3Config
+    from transformers import Qwen3ForCausalLM
+
+    config = Qwen3Config(
+        vocab_size=VOCAB,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=64,
+        attn_implementation="sdpa",
+    )
+    torch.manual_seed(0)
+    return Qwen3ForCausalLM(config).double()
+
+
+def test_hf_sdpa_keeps_an_unshared_packed_call_within_each_row():
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    model = _tiny_hf_sdpa_model()
+    weights = torch.randn(
+        *batch["input_ids"].shape, VOCAB, generator=torch.Generator().manual_seed(2), dtype=torch.float64
+    )
+    mask = batch["attention_mask"].bool()
+
+    packed_loss = 0.0
+    packed_logits = torch.zeros(*batch["input_ids"].shape, VOCAB, dtype=torch.float64)
+    plan = _plan(batch, budget=24)
+    assert sum(1 for call in plan if len(call.rows) > 1) >= 1
+    for call in plan:
+        packed = pack_call(batch, META, call, "cpu")
+        assert "attention_mask" not in packed.model_batch
+        logits = model(
+            input_ids=packed.model_batch["input_ids"], position_ids=packed.model_batch["position_ids"], use_cache=False
+        ).logits
+        rows = list(call.rows)
+        call_logits = packed.layout.unpack(logits)
+        packed_loss = packed_loss + (call_logits * weights[rows])[mask[rows]].sum()
+        packed_logits[rows] = call_logits.detach()
+    packed_grads = torch.autograd.grad(packed_loss, list(model.parameters()))
+
+    row_loss = 0.0
+    for row in range(batch["input_ids"].shape[0]):
+        valid = mask[row]
+        logits = model(input_ids=batch["input_ids"][row, valid][None], use_cache=False).logits[0]
+        torch_assert_close(packed_logits[row, valid], logits.detach(), atol=ATOL, rtol=0)
+        row_loss = row_loss + (logits * weights[row, valid]).sum()
+    row_grads = torch.autograd.grad(row_loss, list(model.parameters()))
+    for packed_grad, row_grad in zip(packed_grads, row_grads):
+        torch_assert_close(packed_grad, row_grad, atol=ATOL, rtol=0)
+
+
 def _verl_request(batch):
     """The verl adapter's update_actor rows: response tensors left-padded to the full width, global token count."""
     rows = int(batch["input_ids"].shape[0])
