@@ -30,6 +30,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.common.packing.layout import PREFIX_ALIGNMENT_ATTR
 from arctic_platform.common.packing.layout import PREFIX_CONTINUATION_ATTR
 from arctic_platform.common.packing.layout import PackedLayout
 from arctic_platform.common.packing.layout import get_sharing_layout
@@ -1182,6 +1183,7 @@ def _adapt_gated_delta_net_module(
         PREFIX_CONTINUATION_ATTR,
         gated_delta_net_prefix_continuation_check(module, original_causal_convolution, original_gated_delta_rule),
     )
+    setattr(module, PREFIX_ALIGNMENT_ATTR, (GATED_DELTA_CHUNK_SIZE, int(module.conv_kernel_size) - 1))
 
 
 def _install_global_boundary_wrapper(model: nn.Module, modules: list, process_group) -> None:

@@ -99,6 +99,7 @@ ids disagree on the prefix are not shared.
 from __future__ import annotations
 
 import inspect
+import math
 import re
 import sys
 import threading
@@ -132,6 +133,9 @@ _HF_PREFIX_MARK = "_arctic_prefix_attention"
 # Instance attribute: ``check(layout) -> reason | None``. A mixer that continues prefixes itself (the GatedDeltaNet
 # adapter) sets it on each module it installs on; a class attribute does not count.
 PREFIX_CONTINUATION_ATTR = "_arctic_prefix_continuation"
+# Instance attribute: ``(chunk, min_shared)``, the multiple a shared root's length must be and its least length, on a
+# mixer that continues only from whole chunks (GatedDeltaNet). A planner reads it through prefix_sharing_alignment.
+PREFIX_ALIGNMENT_ATTR = "_arctic_prefix_alignment"
 _MISSING = object()
 _ModuleType = TypeVar("_ModuleType", bound=type)
 
@@ -1173,6 +1177,21 @@ def _is_sequence_mixer(module: torch.nn.Module) -> bool:
 
 def sequence_mixers(model: torch.nn.Module) -> list[torch.nn.Module]:
     return [module for module in model.modules() if _is_sequence_mixer(module)]
+
+
+def prefix_sharing_alignment(model: torch.nn.Module) -> tuple[int | None, int]:
+    """``(chunk, min_shared)`` every shared root of ``model`` must meet: a multiple of ``chunk`` (``None``: any
+    length) and at least ``min_shared`` tokens. Planning roots this way keeps the mixers' layout checks from firing.
+    """
+    chunk, min_shared = None, 1
+    for module in sequence_mixers(model):
+        alignment = module.__dict__.get(PREFIX_ALIGNMENT_ATTR)
+        if alignment is None:
+            continue
+        module_chunk, module_min = (int(value) for value in alignment)
+        chunk = module_chunk if chunk is None else math.lcm(chunk, module_chunk)
+        min_shared = max(min_shared, module_min)
+    return chunk, min_shared
 
 
 def _prefix_continuation_check(module: torch.nn.Module) -> Callable[[PackedLayout | None], str | None] | None:

@@ -16,6 +16,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils import logging
 
+from arctic_platform.common.packing.layout import PREFIX_ALIGNMENT_ATTR
 from arctic_platform.common.packing.layout import PREFIX_CONTINUATION_ATTR
 from arctic_platform.common.packing.layout import PackedLayout
 from arctic_platform.common.packing.layout import dense_causal_attention
@@ -32,6 +33,7 @@ from arctic_platform.model.implementations.fp8 import make_linear
 from arctic_platform.model.implementations.gpu.action_masks import slice_action_masks_for_logits_to_keep
 from arctic_platform.model.implementations.gpu.lm_head import inherit_lm_head_target_validation
 from arctic_platform.model.implementations.gpu.lm_head import slice_temperature_for_logits_to_keep
+from arctic_platform.model.implementations.gpu.sp.gated_delta_net import GATED_DELTA_CHUNK_SIZE
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import gated_delta_net_prefix_continuation_blocker
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import head_parallel_gated_delta_net
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
@@ -284,6 +286,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self._causal_conv1d_fn = causal_conv1d_fn
         self._chunk_gated_delta_rule = chunk_gated_delta_rule or torch_chunk_gated_delta_rule
         setattr(self, PREFIX_CONTINUATION_ATTR, self._prefix_continuation_blocker)
+        setattr(self, PREFIX_ALIGNMENT_ATTR, (GATED_DELTA_CHUNK_SIZE, int(self.conv_kernel_size) - 1))
 
     def _prefix_continuation_blocker(self, layout: PackedLayout | None) -> str | None:
         return gated_delta_net_prefix_continuation_blocker(

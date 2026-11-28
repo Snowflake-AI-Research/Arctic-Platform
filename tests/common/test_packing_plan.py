@@ -1,0 +1,197 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""``plan_calls``: which rows share a model call, with prompt prefixes stored once per call."""
+
+import random
+
+import pytest
+import torch
+
+from arctic_platform.common.packing import CallGroup
+from arctic_platform.common.packing import plan_calls
+from arctic_platform.common.packing import plan_shard_calls
+from arctic_platform.common.packing import schedule_calls
+from arctic_platform.common.packing import shared_lengths
+from arctic_platform.common.packing import token_budget_microbatch_groups
+
+
+def _batch(lengths):
+    mask = torch.zeros(len(lengths), max(lengths), dtype=torch.long)
+    for row, length in enumerate(lengths):
+        mask[row, :length] = 1
+    return {"input_ids": torch.zeros_like(mask), "attention_mask": mask}
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_unshared_plan_is_todays_token_budget_plan(seed):
+    rng = random.Random(seed)
+    lengths = [rng.randint(0 if seed % 4 == 0 else 1, 300) for _ in range(rng.randint(1, 24))]
+    budget = rng.choice([64, 256, 600, 4096])
+    min_calls = rng.randint(0, len(lengths) + 2)
+    want = token_budget_microbatch_groups(_batch(lengths), budget, min_groups=min_calls)
+    got = plan_shard_calls(lengths, budget, min_calls=min_calls)
+    assert [list(call.rows) for call in got] == want
+    singletons = [[row] for row in range(len(lengths))]
+    grouped = plan_shard_calls(
+        lengths, budget, prompt_groups=singletons, shared=[0] * len(lengths), min_calls=min_calls
+    )
+    assert [list(call.rows) for call in grouped] == want
+    unshared_groups = plan_shard_calls(lengths, budget, prompt_groups=[list(range(len(lengths)))], shared=[0])
+    assert [list(call.rows) for call in unshared_groups] == token_budget_microbatch_groups(_batch(lengths), budget)
+
+
+def test_shared_group_is_billed_its_unique_tokens():
+    lengths = [100, 110, 120, 130]
+    (call,) = plan_shard_calls(lengths, 200, prompt_groups=[[0, 1, 2, 3]], shared=[90])
+    assert call.groups == (CallGroup(rows=(0, 1, 2, 3), shared=90),)
+    assert call.tokens == 90 + 10 + 20 + 30 + 40
+    assert call.has_sharing
+    assert call.local_groups() == ([[0, 1, 2, 3]], [90])
+
+
+def test_group_too_big_for_one_call_copies_its_root_into_every_fragment():
+    lengths = [100, 110, 120, 130, 140]
+    calls = plan_shard_calls(lengths, 160, prompt_groups=[[0, 1, 2, 3, 4]], shared=[90])
+    assert sorted(row for call in calls for row in call.rows) == [0, 1, 2, 3, 4]
+    for call in calls:
+        assert call.tokens <= 160
+        for group in call.groups:
+            assert group.shared in (0, 90)
+            assert group.is_shared == (len(group.rows) > 1)
+    shared_fragments = [group for call in calls for group in call.groups if group.is_shared]
+    assert len(shared_fragments) >= 2
+    roots_billed = sum(group.shared for group in shared_fragments)
+    assert roots_billed == 90 * len(shared_fragments)
+
+
+def test_row_too_long_for_a_root_and_its_continuation_is_left_unshared():
+    lengths = [100, 400]
+    calls = plan_shard_calls(lengths, 300, prompt_groups=[[0, 1]], shared=[90])
+    assert sorted(call.rows for call in calls) == [(0,), (1,)]
+    assert not any(call.has_sharing for call in calls)
+
+
+def test_shared_and_unshared_groups_fill_calls_together():
+    lengths = [100, 100, 100, 50, 60]
+    (call,) = plan_shard_calls(lengths, 400, prompt_groups=[[0, 1, 2], [3], [4]], shared=[80, 0, 0])
+    assert call.rows == (0, 1, 2, 3, 4)
+    assert call.tokens == 80 + 3 * 20 + 50 + 60
+    assert call.local_groups() == ([[0, 1, 2], [3], [4]], [80, 0, 0])
+
+
+def test_split_to_count_moves_whole_groups_before_splitting_one():
+    lengths = [100, 100, 100, 50, 60]
+    calls = plan_shard_calls(lengths, 400, prompt_groups=[[0, 1, 2], [3], [4]], shared=[80, 0, 0], min_calls=2)
+    assert len(calls) == 2
+    assert any(call.groups == (CallGroup(rows=(0, 1, 2), shared=80),) for call in calls)
+
+
+def test_split_to_count_splits_a_lone_shared_group_and_keeps_the_rest_shared():
+    lengths = [100, 110, 120]
+    calls = plan_shard_calls(lengths, 1000, prompt_groups=[[0, 1, 2]], shared=[90], min_calls=2)
+    assert sorted(call.rows for call in calls) == [(0, 1), (2,)]
+    by_rows = {call.rows: call for call in calls}
+    assert by_rows[(0, 1)].groups == (CallGroup(rows=(0, 1), shared=90),)
+    assert not by_rows[(2,)].has_sharing
+    three = plan_shard_calls(lengths, 1000, prompt_groups=[[0, 1, 2]], shared=[90], min_calls=3)
+    assert sorted(call.rows for call in three) == [(0,), (1,), (2,)]
+    assert not any(call.has_sharing for call in three)
+
+
+def test_request_plan_gives_every_shard_the_same_call_count():
+    shard_lengths = [[100, 100, 100, 100], [100], [100, 100]]
+    plans = plan_calls(
+        shard_lengths,
+        150,
+        shard_prompt_groups=[[[0, 1, 2, 3]], [[0]], [[0], [1]]],
+        shard_shared=[[0], [0], [0, 0]],
+    )
+    assert [len(plan) for plan in plans] == [4, 4, 4]
+    for plan in plans:
+        assert [call.is_boundary for call in plan] == [False, False, False, True]
+    assert [call.is_padding for call in plans[1]] == [False, True, True, True]
+    assert {call.source_index for call in plans[1]} == {0}
+    assert [call.is_padding for call in plans[2]] == [False, False, True, True]
+
+
+def test_shared_request_plan_splits_short_shards_before_padding():
+    plans = plan_calls(
+        [[100, 110, 120], [300, 300]],
+        320,
+        shard_prompt_groups=[[[0, 1, 2]], [[0], [1]]],
+        shard_shared=[[90], [0, 0]],
+    )
+    assert [len(plan) for plan in plans] == [2, 2]
+    assert not any(call.is_padding for plan in plans for call in plan)
+    assert any(call.has_sharing for call in plans[0])
+
+
+def test_request_plan_pads_to_min_calls_when_no_shard_can_split_that_far():
+    plans = plan_calls([[100], [100, 100]], 1000, min_calls=4)
+    assert [len(plan) for plan in plans] == [4, 4]
+    assert [call.is_padding for call in plans[0]] == [False, True, True, True]
+    assert [call.is_padding for call in plans[1]] == [False, False, True, True]
+
+
+def test_schedule_of_nothing_is_empty():
+    assert schedule_calls([], 3) == []
+    empty, one = plan_calls([[], [5]], 10)
+    assert empty == []
+    assert [(call.rows, call.is_boundary) for call in one] == [((0,), True)]
+
+
+def test_shared_lengths_round_to_the_chunk_and_drop_short_prefixes():
+    first_weighted = [130, 140, 200, 63, 70, 500]
+    groups = [[0, 1], [2], [3, 4], [5]]
+    assert shared_lengths(first_weighted, groups) == [130, 0, 63, 0]
+    assert shared_lengths(first_weighted, groups, chunk=64) == [128, 0, 0, 0]
+    assert shared_lengths(first_weighted, [[0, 1]], min_shared=200) == [0]
+
+
+def test_plan_rejects_bad_groups():
+    with pytest.raises(ValueError, match="partition"):
+        plan_shard_calls([10, 10], 100, prompt_groups=[[0]], shared=[0])
+    with pytest.raises(ValueError, match="continuation"):
+        plan_shard_calls([10, 10], 100, prompt_groups=[[0, 1]], shared=[10])
+    with pytest.raises(ValueError, match="one value per prompt group"):
+        plan_shard_calls([10, 10], 100, prompt_groups=[[0, 1]], shared=None)
+    with pytest.raises(ValueError, match="non-negative"):
+        plan_shard_calls([10, -1], 100)
+
+
+def test_all_pad_row_is_planned_but_never_shared():
+    calls = plan_shard_calls([0, 100, 110], 1000, prompt_groups=[[0, 1, 2]], shared=[90])
+    assert [call.rows for call in calls] == [(0, 1, 2)]
+    assert calls[0].groups == (CallGroup(rows=(0,), shared=0), CallGroup(rows=(1, 2), shared=90))
+    assert calls[0].tokens == 90 + 10 + 20
+
+
+@pytest.mark.parametrize("sharing", [False, True])
+def test_an_all_pad_row_is_never_split_into_a_call_of_its_own(sharing):
+    groups = dict(shard_prompt_groups=[[[0, 1, 2]], [[0], [1], [2]]], shard_shared=[[5], [0, 0, 0]]) if sharing else {}
+    plans = plan_calls([[0, 6, 6], [6, 6, 6]], 6, **groups)
+    assert [len(plan) for plan in plans] == [3, 3]
+    assert all(call.tokens > 0 for plan in plans for call in plan)
+    assert [call.is_padding for call in plans[0]] == [False, False, True]
+    assert sorted(row for call in plans[0] if not call.is_padding for row in call.rows) == [0, 1, 2]
+    assert plans[0][-1].is_boundary and plans[1][-1].is_boundary
+
+
+def test_a_shard_of_only_all_pad_rows_is_refused():
+    with pytest.raises(ValueError, match="all-pad"):
+        plan_shard_calls([0, 0], 100)
+    with pytest.raises(ValueError, match="all-pad"):
+        plan_calls([[0, 0], [6, 6]], 100)

@@ -33,6 +33,9 @@ The contract, in the order the pieces get used:
    ``token_budget_microbatch_groups(batch, max_tokens_per_mb, min_groups)`` applies the pair to a whole batch,
    then ``costliest_first``.
    ``costliest_first`` reorders a plan's calls by estimated cost, so call ``k`` lines up across DP shards.
+   ``plan_calls`` is the same plan for a whole request with prompt prefixes shared: it bills a shared group's
+   unique tokens, copies the root into every call that holds a fragment of a split group, and gives every shard
+   the same call count, padding with zero-loss repeats where a shard runs out of things to split.
 2. ``pack_microbatch(data)`` turns that group's valid tokens into one ``[1, T, ...]`` model call plus a
    ``PackMetadata`` recording where each row lives. Padding is gone: ``T`` is the sum of the rows' real lengths.
 3. ``pad_packed_microbatch(packed, metadata, multiple)`` right-pads ``T`` to a multiple, which a token-axis split
@@ -71,6 +74,7 @@ from .groups import token_validity_mask
 from .layout import PackedLayout
 from .layout import active_layout_requires_token_mean
 from .layout import pack_with_layout
+from .layout import prefix_sharing_alignment
 from .layout import require_identical_prefixes
 from .layout import require_no_prefix_sharing
 from .layout import require_prefix_continuation
@@ -87,6 +91,12 @@ from .pack import packed_token_index
 from .pack import pad_packed_microbatch
 from .pack import sequence_pad_value
 from .pack import unpack_output
+from .plan import CallGroup
+from .plan import PlannedCall
+from .plan import plan_calls
+from .plan import plan_shard_calls
+from .plan import schedule_calls
+from .plan import shared_lengths
 from .walk import DROP
 from .walk import map_batch_values
 from .windows import cu_seqlens_from_position_ids
@@ -96,11 +106,13 @@ from .windows import window_cu_seqlens
 from .windows import window_row_pieces
 
 __all__ = [
+    "CallGroup",
     "DROP",
     "IGNORE_INDEX",
     "MicrobatchSplit",
     "PackMetadata",
     "PackedLayout",
+    "PlannedCall",
     "ROW_BROADCAST_KEYS",
     "active_layout_requires_token_mean",
     "batch_input_ids",
@@ -115,14 +127,19 @@ __all__ = [
     "pack_with_layout",
     "packed_token_index",
     "pad_packed_microbatch",
+    "plan_calls",
+    "plan_shard_calls",
+    "prefix_sharing_alignment",
     "require_identical_prefixes",
     "require_no_prefix_sharing",
     "require_prefix_continuation",
     "require_router_replay_decision",
     "require_token_mean_if_sharing",
+    "schedule_calls",
     "select_rows",
     "sequence_pad_value",
     "shard_valid_lengths",
+    "shared_lengths",
     "shared_prefix_length",
     "singleton_microbatch_groups",
     "skip_share_if_router_disagree",

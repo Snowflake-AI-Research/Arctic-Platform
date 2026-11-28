@@ -1,0 +1,364 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Which rows go into which packed model call, with shared prompt prefixes stored once per call.
+
+A plan is a pure function of the rows' valid lengths, their prompt groups and each group's shared length, so
+every rank derives the identical plan from the identical inputs without communicating. Without sharing it is
+exactly :func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`.
+
+A shared group is placed whole when it fits the budget, billed for its unique tokens: the root once plus every
+row's continuation. A group that does not fit is cut into fragments, and every fragment holds its own copy of the
+root, because a continuation whose root sits in another call has no keys and no recurrent state to continue
+from. Copies are billed in the call that holds them.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List
+from typing import Optional
+from typing import Sequence
+
+from .layout import shared_prefix_length
+
+
+@dataclass(frozen=True)
+class CallGroup:
+    """One prompt group, or one fragment of it, inside a call. ``shared == 0`` or a single row means no sharing."""
+
+    rows: tuple[int, ...]
+    shared: int
+
+    @property
+    def is_shared(self) -> bool:
+        return self.shared > 0 and len(self.rows) > 1
+
+
+@dataclass(frozen=True)
+class PlannedCall:
+    """One packed model call of a shard.
+
+    ``groups`` are in shard-row terms. :meth:`local_groups` gives them as indices into ``rows``, which is what
+    :meth:`PackedLayout.build` takes for the call's selected rows. A padding call repeats ``source_index``'s rows
+    with its loss zeroed, so a shard with less work still enters every collective its peers do.
+    """
+
+    groups: tuple[CallGroup, ...]
+    tokens: int
+    source_index: int
+    is_padding: bool = False
+    is_boundary: bool = False
+
+    @property
+    def rows(self) -> tuple[int, ...]:
+        return tuple(sorted(row for group in self.groups for row in group.rows))
+
+    @property
+    def has_sharing(self) -> bool:
+        return any(group.is_shared for group in self.groups)
+
+    def local_groups(self) -> tuple[list[list[int]], list[int]]:
+        position = {row: index for index, row in enumerate(self.rows)}
+        groups = [[position[row] for row in group.rows] for group in self.groups]
+        return groups, [group.shared if group.is_shared else 0 for group in self.groups]
+
+
+def _unit_tokens(unit: CallGroup, lengths: Sequence[int]) -> int:
+    if not unit.is_shared:
+        return sum(lengths[row] for row in unit.rows)
+    return unit.shared + sum(lengths[row] - unit.shared for row in unit.rows)
+
+
+def _call_tokens(units: Sequence[CallGroup], lengths: Sequence[int]) -> int:
+    return sum(_unit_tokens(unit, lengths) for unit in units)
+
+
+def _attention_cost(units: Sequence[CallGroup], lengths: Sequence[int]) -> int:
+    """``sum(len**2)`` over attention segments: a root attends to itself, a continuation to its root and itself."""
+    cost = 0
+    for unit in units:
+        if unit.is_shared:
+            cost += unit.shared * unit.shared
+            cost += sum((lengths[row] - unit.shared) * lengths[row] for row in unit.rows)
+        else:
+            cost += sum(lengths[row] * lengths[row] for row in unit.rows)
+    return cost
+
+
+def _single(row: int) -> CallGroup:
+    return CallGroup(rows=(row,), shared=0)
+
+
+def _fragments(rows: Sequence[int], shared: int, lengths: Sequence[int], budget: int) -> List[CallGroup]:
+    """Cut one shared group into fragments that each fit ``budget`` with their own copy of the root.
+
+    First-fit-decreasing on continuation length. A row that cannot fit beside a root at all is left unshared, as
+    is a fragment that ends up with one row; either is then billed its full length like any unshared row.
+    """
+    whole = CallGroup(rows=tuple(rows), shared=shared)
+    if _unit_tokens(whole, lengths) <= budget:
+        return [whole]
+    bins: List[List[int]] = []
+    loads: List[int] = []
+    alone: List[int] = []
+    for row in sorted(rows, key=lambda r: lengths[r] - shared, reverse=True):
+        continuation = lengths[row] - shared
+        if shared + continuation > budget:
+            alone.append(row)
+            continue
+        for index, load in enumerate(loads):
+            if load + continuation <= budget:
+                bins[index].append(row)
+                loads[index] += continuation
+                break
+        else:
+            bins.append([row])
+            loads.append(shared + continuation)
+    pieces = [CallGroup(rows=tuple(sorted(b)), shared=shared if len(b) > 1 else 0) for b in bins]
+    return pieces + [_single(row) for row in alone]
+
+
+def _units(
+    lengths: Sequence[int],
+    prompt_groups: Optional[Sequence[Sequence[int]]],
+    shared: Optional[Sequence[int]],
+    budget: int,
+) -> List[CallGroup]:
+    n_rows = len(lengths)
+    if prompt_groups is None:
+        return [_single(row) for row in range(n_rows)]
+    if shared is None or len(shared) != len(prompt_groups):
+        raise ValueError("shared lengths must give one value per prompt group")
+    covered = sorted(int(row) for rows in prompt_groups for row in rows)
+    if covered != list(range(n_rows)):
+        raise ValueError(f"prompt groups must partition rows [0, {n_rows}), got {list(map(list, prompt_groups))}")
+    units: List[CallGroup] = []
+    for rows, n in zip(prompt_groups, shared):
+        rows = sorted(int(row) for row in rows)
+        n = int(n)
+        if n < 0:
+            raise ValueError(f"shared length must be >= 0, got {n}")
+        # An all-pad row packs nothing, so it has no continuation to share a root with.
+        units.extend(_single(row) for row in rows if lengths[row] == 0)
+        rows = [row for row in rows if lengths[row] > 0]
+        if n == 0 or len(rows) <= 1:
+            units.extend(_single(row) for row in rows)
+            continue
+        if any(n >= lengths[row] for row in rows):
+            raise ValueError(f"shared length {n} must leave every row of group {rows} a continuation token")
+        units.extend(_fragments(rows, n, lengths, budget))
+    # Row order, so budget ties break as ``token_budget_groups`` breaks them whatever order the groups came in.
+    return sorted(units, key=lambda unit: unit.rows[0])
+
+
+def _first_fit_decreasing(units: Sequence[CallGroup], lengths: Sequence[int], budget: int) -> List[List[CallGroup]]:
+    """Largest unit first; a unit larger than the budget gets a call of its own. Mirrors ``token_budget_groups``."""
+    order = sorted(range(len(units)), key=lambda index: _unit_tokens(units[index], lengths), reverse=True)
+    calls: List[List[CallGroup]] = []
+    loads: List[int] = []
+    for index in order:
+        unit = units[index]
+        tokens = _unit_tokens(unit, lengths)
+        for call_index, load in enumerate(loads):
+            if load + tokens <= budget:
+                calls[call_index].append(unit)
+                loads[call_index] += tokens
+                break
+        else:
+            calls.append([unit])
+            loads.append(tokens)
+    return _sorted_calls(calls)
+
+
+def _first_row(units: Sequence[CallGroup]) -> int:
+    return min(row for unit in units for row in unit.rows)
+
+
+def _sorted_calls(calls: Sequence[Sequence[CallGroup]]) -> List[List[CallGroup]]:
+    ordered = [sorted(call, key=lambda unit: unit.rows[0]) for call in calls]
+    return sorted(ordered, key=_first_row)
+
+
+def _split_to_count(calls: List[List[CallGroup]], lengths: Sequence[int], target: int) -> List[List[CallGroup]]:
+    """Split calls until there are ``target``, as ``split_groups_to_count`` does for rows.
+
+    The call holding the most tokens gives up its largest unit. A call with one unit that holds tokens, a shared
+    group, gives up the row with the longest continuation instead, which keeps the rest shared; once a group is
+    down to one row it is unshared. All-pad rows stay where they are, so no split leaves a call with no tokens to
+    run. Splitting never raises a call's token count, so the budget still holds.
+    """
+    if target < len(calls):
+        raise ValueError(f"cannot reduce {len(calls)} call(s) to {target}")
+
+    def real_units(call: Sequence[CallGroup]) -> List[CallGroup]:
+        return [unit for unit in call if _unit_tokens(unit, lengths) > 0]
+
+    def can_split(call: Sequence[CallGroup]) -> bool:
+        real = real_units(call)
+        return len(real) > 1 or (len(real) == 1 and len(real[0].rows) > 1)
+
+    result = [list(call) for call in calls]
+    while len(result) < target:
+        splittable = [index for index, call in enumerate(result) if can_split(call)]
+        if not splittable:
+            break
+        source = max(splittable, key=lambda index: _call_tokens(result[index], lengths))
+        call = result[source]
+        real = real_units(call)
+        if len(real) > 1:
+            unit = max(real, key=lambda u: _unit_tokens(u, lengths))
+            call.remove(unit)
+            result.append([unit])
+            continue
+        (group,) = real
+        row = max(group.rows, key=lambda r: lengths[r])
+        rest = tuple(r for r in group.rows if r != row)
+        call[call.index(group)] = CallGroup(rows=rest, shared=group.shared if len(rest) > 1 else 0)
+        result.append([_single(row)])
+    return _sorted_calls(result)
+
+
+def _costliest_first(
+    calls: Sequence[Sequence[CallGroup]], lengths: Sequence[int], budget: int
+) -> List[List[CallGroup]]:
+    """Execution order, as ``costliest_first``: per-token work plus attention, highest first; ties by first row."""
+
+    def scaled_cost(call: Sequence[CallGroup]) -> int:
+        return _call_tokens(call, lengths) * budget + _attention_cost(call, lengths)
+
+    return sorted((list(call) for call in calls), key=lambda call: (-scaled_cost(call), _first_row(call)))
+
+
+def plan_shard_calls(
+    valid_lengths: Sequence[int],
+    max_tokens_per_mb: int,
+    *,
+    prompt_groups: Optional[Sequence[Sequence[int]]] = None,
+    shared: Optional[Sequence[int]] = None,
+    min_calls: int = 0,
+) -> List[PlannedCall]:
+    """One shard's real calls, in execution order, without padding.
+
+    ``prompt_groups`` partitions the shard's rows; ``shared[i]`` is how many valid tokens group ``i`` stores once
+    (see :func:`shared_lengths`). Omit both for an unshared plan. ``min_calls`` raises the call count to a
+    request-wide schedule by splitting; a shard with too little to split comes back short and is padded by
+    :func:`schedule_calls`.
+    """
+    if max_tokens_per_mb <= 0:
+        raise ValueError(f"max_tokens_per_mb must be positive, got {max_tokens_per_mb}")
+    lengths = [int(length) for length in valid_lengths]
+    if not lengths:
+        return []
+    if any(length < 0 for length in lengths):
+        raise ValueError(f"valid lengths must be non-negative, got {lengths}")
+    if not any(lengths):
+        raise ValueError(f"a shard of only all-pad rows has no tokens for a model call, got lengths {lengths}")
+    units = _units(lengths, prompt_groups, shared, max_tokens_per_mb)
+    calls = _first_fit_decreasing(units, lengths, max_tokens_per_mb)
+    if min_calls > len(calls):
+        calls = _split_to_count(calls, lengths, min_calls)
+    calls = _costliest_first(calls, lengths, max_tokens_per_mb)
+    planned = [
+        PlannedCall(groups=tuple(call), tokens=_call_tokens(call, lengths), source_index=index)
+        for index, call in enumerate(calls)
+    ]
+    covered = sorted(row for call in planned for row in call.rows)
+    if covered != list(range(len(lengths))):
+        raise ValueError(f"planned calls must partition rows [0, {len(lengths)}), got {[c.rows for c in planned]}")
+    return planned
+
+
+def schedule_calls(calls: Sequence[PlannedCall], call_count: Optional[int] = None) -> List[PlannedCall]:
+    """Pad ``calls`` to ``call_count`` by repeating the last one with ``is_padding``, and mark the last as boundary.
+
+    Every rank of a request runs the same number of calls: ZeRO reduces over the whole world and expert-parallel
+    groups span data-parallel shards, so a rank that stops early leaves its peers in a collective with no partner.
+    A shard with no calls has nothing to repeat and gets an empty schedule.
+    """
+    if not calls:
+        return []
+    count = max(len(calls), int(call_count or len(calls)))
+    last = len(calls) - 1
+    scheduled = []
+    for index in range(count):
+        source = calls[min(index, last)]
+        scheduled.append(
+            PlannedCall(
+                groups=source.groups,
+                tokens=source.tokens,
+                source_index=min(index, last),
+                is_padding=index > last,
+                is_boundary=index == count - 1,
+            )
+        )
+    return scheduled
+
+
+def plan_calls(
+    shard_lengths: Sequence[Sequence[int]],
+    max_tokens_per_mb: int,
+    *,
+    shard_prompt_groups: Optional[Sequence[Optional[Sequence[Sequence[int]]]]] = None,
+    shard_shared: Optional[Sequence[Optional[Sequence[int]]]] = None,
+    min_calls: int = 0,
+) -> List[List[PlannedCall]]:
+    """Every shard's call schedule for one request: the same call count on every shard, padding where short.
+
+    The count is the largest any shard needs on its own, or ``min_calls`` if that is more; a shard that needs fewer
+    splits to reach it, which costs nothing because the tokens are the same, and pads only when it runs out of things
+    to split.
+    """
+    n_shards = len(shard_lengths)
+    groups_of = shard_prompt_groups or [None] * n_shards
+    shared_of = shard_shared or [None] * n_shards
+    if len(groups_of) != n_shards or len(shared_of) != n_shards:
+        raise ValueError("shard_prompt_groups and shard_shared need one entry per shard")
+    own = [
+        plan_shard_calls(lengths, max_tokens_per_mb, prompt_groups=groups, shared=shared, min_calls=min_calls)
+        for lengths, groups, shared in zip(shard_lengths, groups_of, shared_of)
+    ]
+    count = max([min_calls] + [len(calls) for calls in own])
+    plans = []
+    for lengths, groups, shared, calls in zip(shard_lengths, groups_of, shared_of, own):
+        if len(calls) < count:
+            calls = plan_shard_calls(lengths, max_tokens_per_mb, prompt_groups=groups, shared=shared, min_calls=count)
+        plans.append(schedule_calls(calls, count))
+    return plans
+
+
+def shared_lengths(
+    first_weighted: Sequence[int],
+    prompt_groups: Sequence[Sequence[int]],
+    *,
+    chunk: Optional[int] = None,
+    min_shared: int = 1,
+) -> List[int]:
+    """How many valid tokens each prompt group can store once.
+
+    ``first_weighted[row]`` is the row's first loss-weighted position in valid-token terms (in the predict-next
+    frame, ``prompt_len - 1``). A group shares the smallest of its rows' lengths, rounded down to ``chunk`` when the
+    model has a GatedDeltaNet (which continues only from whole chunks), and nothing if that is below
+    ``min_shared`` (e.g. a conv kernel's ``k - 1``) or the group has one row.
+    """
+    out = []
+    for rows in prompt_groups:
+        rows = list(rows)
+        if len(rows) < 2:
+            out.append(0)
+            continue
+        n = shared_prefix_length(min(int(first_weighted[row]) for row in rows), chunk)
+        out.append(n if n >= max(min_shared, 1) else 0)
+    return out
