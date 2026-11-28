@@ -1231,6 +1231,45 @@ def single_rank_process_group():
             dist.destroy_process_group()
 
 
+# --- packed model calls --- #
+
+
+class _EngineWithModule:
+    """A stub engine whose layout stash target is an empty module, for stubs that are not ``nn.Module`` s."""
+
+    def __init__(self, engine):
+        import torch
+
+        self._engine = engine
+        self.module = torch.nn.Module()
+
+    def __call__(self, *args, **kwargs):
+        return self._engine(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+
+def run_token_budget_calls(
+    engine, batch, meta, processing, *, max_tokens_per_mb=None, backward=True, device="cpu", **kwargs
+):
+    """Plan ``batch``'s rows into unshared calls of at most ``max_tokens_per_mb`` tokens and run them on one shard.
+
+    This is the worker's call path with the server's token-budget plan, for tests that drive it with a stub engine.
+    """
+    import torch
+
+    from arctic_platform.common.packing import plan_calls
+    from arctic_platform.rl.processors import execute_calls
+    from arctic_platform.rl.processors.microbatch import DEFAULT_MAX_TOKENS_PER_MB
+
+    budget = DEFAULT_MAX_TOKENS_PER_MB if max_tokens_per_mb is None else max_tokens_per_mb
+    (calls,) = plan_calls([batch["attention_mask"].sum(-1).tolist()], budget)
+    if not isinstance(getattr(engine, "module", engine), torch.nn.Module):
+        engine = _EngineWithModule(engine)
+    return execute_calls(engine, batch, meta, processing, calls, backward=backward, device=device, **kwargs)
+
+
 class _RunOutput:
     def __init__(self, returncode, stdout, stderr):
         self.returncode = returncode

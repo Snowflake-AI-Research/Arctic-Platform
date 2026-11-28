@@ -28,7 +28,7 @@ from deepspeed.utils import groups
 
 from arctic_platform.rl.processors.grpo import grpo_loss
 from arctic_platform.rl.processors.packed_reduction import resolve_packed_loss_reduction
-from arctic_platform.rl.processors.pipeline import run_pipeline
+from arctic_platform.testing_utils import run_token_budget_calls
 
 # Two rows of lengths 1 and 3 with different per-token advantages, so per-row and per-pack means differ.
 LENGTHS = (1, 3)
@@ -101,6 +101,10 @@ class _Engine:
     def train(self):
         pass
 
+    def backward(self, loss, scale_wrt_gas=True):
+        assert scale_wrt_gas is False
+        loss.backward()
+
 
 @pytest.mark.parametrize("contract", ["grpo", "grpo_echo_v1"])
 @pytest.mark.parametrize("mode", ["seq-mean-token-mean", "seq-mean-token-sum"])
@@ -125,19 +129,14 @@ def test_packing_width_does_not_change_the_loss(contract, mode):
     results = []
     for width in (4, 3):
         engine = _Engine()
-        result = run_pipeline(
+        result = run_token_budget_calls(
             engine,
-            (),
-            dict(input_ids=ids, attention_mask=mask),
-            context,
+            dict(input_ids=ids, attention_mask=mask, **context),
+            dict(pad_token_id=0),
             dict(loss_fn=contract, config=config),
-            "cpu",
-            backward="loss_only",
             max_tokens_per_mb=width,
-            return_tensors=True,
         )
-        (grad,) = torch.autograd.grad(result["loss_tensor"], engine.logprobs)
-        results.append((result["loss_tensor"].detach(), grad))
+        results.append((torch.tensor(result["avg_loss"]), engine.logprobs.grad))
     torch.testing.assert_close(results[0], results[1])
 
 

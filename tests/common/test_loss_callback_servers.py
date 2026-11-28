@@ -198,10 +198,11 @@ def test_ray_forward_runs_loss_callbacks_around_real_split(monkeypatch):
     assert response["batch"]["output"].shape == (4, 2)
 
 
-class _GroupedPolicyEngine:
+class _GroupedPolicyEngine(torch.nn.Module):
     global_rank = 0
 
     def __init__(self, value=0.0):
+        super().__init__()
         self.parameter = torch.tensor(float(value), requires_grad=True)
         self.group_shapes = []
 

@@ -15,9 +15,9 @@
 
 """The on-prem server's model-call plan: every DP shard's packed calls for one request, planned together.
 
-Given a request's DP shards, :func:`plan_request_calls` plans each shard's calls with
-:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls. A shard carries its
-calls under :data:`CALL_PLAN_KEY`.
+``_split_batch`` cuts the request into DP shards, then :func:`plan_request_calls` plans each shard's calls with
+:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls, and attaches them
+to the shard under :data:`CALL_PLAN_KEY`. The worker runs them with ``execute_calls``.
 
 A call's token budget is the job's ``mb_spec.max_tokens_per_mb``, else the request's ``max_token_len_per_gpu``,
 else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls, as many as the worker made

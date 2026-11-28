@@ -46,8 +46,8 @@ from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors.functional import RatioMasks
 from arctic_platform.rl.processors.grpo import grpo_loss
-from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import TestCasePlus
+from arctic_platform.testing_utils import run_token_budget_calls
 from arctic_platform.testing_utils import torch_assert_close
 
 FLAG = "ratio_mask_rebalance"
@@ -558,16 +558,6 @@ class TestRatioRebalance(TestCasePlus):
             "post": [],
             "config": {"use_cispo_loss": True, "is_weight_clip_max": 5.0, FLAG: True, **RATIO_GATES},
         }
-        # max_tokens_per_mb=3 splits the two rows into two microbatches, i.e. two model calls on this worker.
+        # max_tokens_per_mb=3 plans the two rows into two model calls on this worker.
         with self.assertRaisesRegex(ValueError, counts_message([2])):
-            run_pipeline(
-                Engine(),
-                (),
-                batch,
-                {"pad_token_id": 0},
-                processing,
-                "cpu",
-                backward=True,
-                pack=True,
-                max_tokens_per_mb=3,
-            )
+            run_token_budget_calls(Engine(), batch, {"pad_token_id": 0}, processing, max_tokens_per_mb=3)

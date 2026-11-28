@@ -72,32 +72,14 @@ from .grpo import grpo_echo_v1_loss
 from .grpo import grpo_loss
 from .grpo import grpo_mixed_v1_loss
 
-# Micro-batch splitting
+# Default token budget per model call
 from .microbatch import DEFAULT_MAX_TOKENS_PER_MB
-from .microbatch import MicroBatchList
-from .microbatch import MicroBatchSpec
-from .microbatch import _allocate_balanced_mbs
-from .microbatch import _ceil_div
-from .microbatch import _dict_of_list2list_of_dict
-from .microbatch import _ffd_allocate
-from .microbatch import _ffd_allocate_inner
-from .microbatch import _flat2d_mb
-from .microbatch import _is_multi_modal_key
-from .microbatch import _reorder_list
-from .microbatch import split_padded_tensor_dict_into_mb_list
 from .packed_reduction import PackedLossReduction
 from .packed_reduction import apply_packed_loss_reduction
 from .packed_reduction import combine_packed_losses
 from .packed_reduction import combine_packed_metrics
 from .packed_reduction import local_mean_packed_loss_reduction
 from .packed_reduction import resolve_packed_loss_reduction
-
-# Packing utilities
-from .packing import N_TOKENS_PER_PAGE
-from .packing import _align
-from .packing import pack_sequences
-from .packing import pad_packed_for_model
-from .packing import unpack_sequences
 
 # Pipeline registry and runner
 from .pipeline import LOSS_FNS
@@ -138,6 +120,9 @@ from .weighted_cross_entropy import weighted_cross_entropy_loss
 # Generic client-side surrogate (importing registers "weighted_logprob_sum")
 from .weighted_logprob import weighted_logprob_sum
 
+# One shard's planned packed calls (imports the pipeline)
+from .execute import execute_calls  # isort: skip
+
 __all__ = [
     # pipeline
     "POST_PROCESSORS",
@@ -151,6 +136,7 @@ __all__ = [
     "register_loss_fn",
     "_resolve_fn",
     "run_pipeline",
+    "execute_calls",
     "identity_post",
     "compute_entropy_and_logprobs_post",
     "compute_logprobs_post",
@@ -166,25 +152,8 @@ __all__ = [
     "GroupedDistillationLoss",
     "GRPOGroupedDistillationLoss",
     "grouped_divergence",
-    # packing
-    "N_TOKENS_PER_PAGE",
-    "_align",
-    "pack_sequences",
-    "unpack_sequences",
-    "pad_packed_for_model",
     # microbatch
     "DEFAULT_MAX_TOKENS_PER_MB",
-    "MicroBatchSpec",
-    "MicroBatchList",
-    "split_padded_tensor_dict_into_mb_list",
-    "_ffd_allocate",
-    "_ffd_allocate_inner",
-    "_allocate_balanced_mbs",
-    "_flat2d_mb",
-    "_reorder_list",
-    "_dict_of_list2list_of_dict",
-    "_is_multi_modal_key",
-    "_ceil_div",
     # stats_tracker
     "DistributedStatsTracker",
     "ReduceType",

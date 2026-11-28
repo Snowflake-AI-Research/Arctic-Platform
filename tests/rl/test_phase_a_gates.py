@@ -63,8 +63,8 @@ from arctic_platform.rl.processors.packed_reduction import combine_packed_metric
 from arctic_platform.rl.processors.packed_reduction import metric_is_summed
 from arctic_platform.rl.processors.packed_reduction import resolve_packed_loss_reduction
 from arctic_platform.rl.processors.pipeline import metric_is_summed as pipeline_metric_is_summed
-from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import TestCasePlus
+from arctic_platform.testing_utils import run_token_budget_calls
 
 
 class TestA1RegistryHygiene(TestCasePlus):
@@ -281,44 +281,51 @@ class TestA3PackedApply(TestCasePlus):
                 raise AssertionError("invalid later microbatch must fail before forward")
 
         with self.assertRaises(ValueError):
-            run_pipeline(
+            run_token_budget_calls(
                 Engine(),
-                (),
                 {
                     "input_ids": torch.tensor([[1, 2], [3, 4]]),
                     "attention_mask": torch.ones(2, 2, dtype=torch.long),
+                    "loss_mask": torch.tensor([[1.0, 0.0], [float("nan"), 0.0]]),
                 },
-                {"loss_mask": torch.tensor([[1.0, 0.0], [float("nan"), 0.0]])},
+                {"pad_token_id": 0},
                 {"loss_fn": "causal_cross_entropy", "post": [], "config": {}},
-                "cpu",
                 max_tokens_per_mb=2,
             )
 
-    def test_missing_packed_metadata_rejects_multiple_microbatches(self):
+    def test_missing_packed_metadata_accumulates_each_call_unscaled(self):
         @register_loss_fn("_phase_a_no_packed")
         def _no_packed(model_outputs, batch, meta, config, device):
             return model_outputs["logprobs"].sum(), {}
 
-        class Engine:
-            def __call__(self, *args, **kwargs):
-                raise AssertionError("missing reduction metadata must fail before forward")
+        class Engine(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.tensor(1.0))
 
+            def __call__(self, input_ids, **kwargs):
+                return {"logprobs": self.weight * input_ids.float()}
+
+            def backward(self, loss, scale_wrt_gas=True):
+                assert scale_wrt_gas is False
+                loss.backward()
+
+        engine = Engine()
         try:
-            with self.assertRaises(ValueError):
-                run_pipeline(
-                    Engine(),
-                    (),
-                    {
-                        "input_ids": torch.tensor([[1, 2], [3, 4]]),
-                        "attention_mask": torch.ones(2, 2, dtype=torch.long),
-                    },
-                    {},
-                    {"loss_fn": "_phase_a_no_packed", "config": {}},
-                    "cpu",
-                    max_tokens_per_mb=2,
-                )
+            out = run_token_budget_calls(
+                engine,
+                {
+                    "input_ids": torch.tensor([[1, 2], [3, 4]]),
+                    "attention_mask": torch.ones(2, 2, dtype=torch.long),
+                },
+                {"pad_token_id": 0},
+                {"loss_fn": "_phase_a_no_packed", "config": {}},
+                max_tokens_per_mb=2,
+            )
         finally:
             LOSS_FNS.pop("_phase_a_no_packed", None)
+        self.assertEqual(engine.weight.grad.item(), 10.0)
+        self.assertEqual(out["avg_loss"], 5.0)
 
 
 class TestA4Metrics(TestCasePlus):
@@ -779,15 +786,11 @@ class TestA5Compat(TestCasePlus):
             "attention_mask": torch.tensor([[1, 1, 0, 0], [1, 1, 1, 0]]),
             "loss_mask": torch.tensor([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0]]),
         }
-        out = run_pipeline(
+        out = run_token_budget_calls(
             engine,
-            (),
             batch,
             {"pad_token_id": 0},
             {"loss_fn": "causal_cross_entropy", "post": [], "config": {}},
-            "cpu",
-            backward=True,
-            pack=True,
             max_tokens_per_mb=3,
         )
         self.assertIn("avg_loss", out)
@@ -811,15 +814,11 @@ class TestA5Compat(TestCasePlus):
             "old_log_probs_shifted": torch.zeros(2, 4),
         }
         with self.assertRaisesRegex(ValueError, "requires exactly one synchronized model call"):
-            run_pipeline(
+            run_token_budget_calls(
                 Engine(),
-                (),
                 batch,
                 {"pad_token_id": 0},
                 {"loss_fn": "ap_grpo", "post": [], "config": {"ratio_m2_threshold": 0.1}},
-                "cpu",
-                backward=True,
-                pack=True,
                 max_tokens_per_mb=3,
             )
 
@@ -877,13 +876,9 @@ class TestA5Compat(TestCasePlus):
         }
         meta = {"pad_token_id": 0, "batch_num_tokens": 5.0, "dp_size": 2, "global_batch_size": 2}
         processing = {"loss_fn": "causal_cross_entropy", "post": [], "config": {}}
-        one = run_pipeline(
-            self._cce_pack_engine(), (), batch, meta, processing, "cpu", backward=True, pack=True, max_tokens_per_mb=16
-        )
+        one = run_token_budget_calls(self._cce_pack_engine(), batch, meta, processing, max_tokens_per_mb=16)
         split_engine = self._cce_pack_engine()
-        two = run_pipeline(
-            split_engine, (), batch, meta, processing, "cpu", backward=True, pack=True, max_tokens_per_mb=3
-        )
+        two = run_token_budget_calls(split_engine, batch, meta, processing, max_tokens_per_mb=3)
         self.assertGreater(len(split_engine.backward_losses), 1)
         self.assertAlmostEqual(one["avg_loss"], two["avg_loss"], places=5)
         self.assertTrue(all(scale is False for _, scale in split_engine.backward_losses))

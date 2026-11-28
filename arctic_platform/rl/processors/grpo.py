@@ -106,7 +106,7 @@ def _tensor_scalar_stats():
 
 
 def _packed_singleton_to_1d(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    """Squeeze ``pack_sequences``' singleton [1, T] layout to canonical 1-D [T]."""
+    """Squeeze a packed call's singleton [1, T] layout to canonical 1-D [T]."""
     if tensor is not None and tensor.ndim == 2 and tensor.shape[0] == 1:
         return tensor.squeeze(0)
     return tensor
@@ -1019,11 +1019,10 @@ def _grpo_loss(
 
     cu_seqlens = context.get("cu_seqlens")
     if cu_seqlens is not None:
-        # Canonicalize the packed layout ONCE at the loss entry. pack_sequences
-        # emits every per-token tensor as singleton [1, T] and the
-        # already-packed run_pipeline path forwards them unsqueezed, while the
-        # microbatching path delivers 1-D [T] context tensors next to [1, T]
-        # model logprobs. Downstream consumers branch on tensor rank (the
+        # Canonicalize the packed layout ONCE at the loss entry. A packed call
+        # forwards its model inputs as singleton [1, T] and its context
+        # tensors as 1-D [T] or [1, T], next to [1, T] model logprobs.
+        # Downstream consumers branch on tensor rank (the
         # sequence-level ratio path treats 2-D input as padded rows and would
         # silently collapse a packed call into one sequence), so exactly one
         # packed representation — 1-D [T] — may exist past this point.

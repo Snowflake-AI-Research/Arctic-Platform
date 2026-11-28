@@ -98,7 +98,7 @@ client2 = create_arctic_rl_client(rc)
 | `ds_config` | `{}` | Training DeepSpeed config |
 | `training_config` | `None` | Optimizer / scheduler / `training_horizon` |
 | `log_prob_ds_config` | `None` | Log-prob DeepSpeed engine |
-| `ds_worker_config` | `None` | Worker knobs, including **`zorro_train_enable`** |
+| `ds_worker_config` | `None` | Worker knobs, including **`zorro_train_enable`** and **`prefix_sharing`** |
 | `vllm_config` | `None` | Sampling / vLLM log-prob |
 | `arctic_inference_config` | `None` | **`zorro_inference`**, speculative decoding |
 | `checkpoint_path` | `None` | Required for new training jobs |
@@ -383,14 +383,11 @@ with more than one model call on any worker is rejected before any forward, with
 a message that names `ratio_mask_rebalance` and the per-worker counts. DSS checks
 it once, when it prepares the request, on the counts of all workers, and gives
 every worker the same request-wide count. The native worker and
-`run_pipeline(pack=True)` check it on each worker, before their first forward,
-and do not exchange the verdict: the worker passes its number of
-gradient-accumulation microbatches, the pipeline its number of packed
-microbatches, which the splitter first raises to the maximum over the ranks when
-`torch.distributed` is initialised (a rank with fewer rows than that maximum
-fails in the splitter instead). Under data parallelism every worker must
-therefore see a count of one, that is one gradient-accumulation step and, with
-`pack=True`, every worker's tokens within `max_tokens_per_mb`: a worker that
+`execute_calls` check it on each worker, before their first forward, and do not
+exchange the verdict: the worker passes its number of gradient-accumulation
+microbatches, `execute_calls` the length of its call schedule, which
+`plan_calls` makes the same on every shard of the request. Under data
+parallelism every worker must therefore see a count of one: a worker that
 rejects the request while a peer has passed the check leaves that peer waiting in
 the restoration's world collective until the process-group timeout, instead of
 the request failing. Exact multi-microbatch support requires a request-wide
@@ -603,6 +600,30 @@ Shell override: `remote_backend.train.zorro_train.enable=True`.
 
 > README shorthand `zorro_train.enable` refers to the **verl yaml** path. The
 > server/client flat key is `ds_worker_config.zorro_train_enable`.
+
+## Model calls and prefix sharing
+
+The on-prem server plans every RL `fwd_bwd` / `fwd_no_grad` request's model
+calls before it dispatches the DP shards (`arctic_platform/common/call_plan.py`).
+Each shard's rows are packed into calls of at most `max_tokens_per_mb` unique
+tokens, and every shard gets the same number of calls, padded with zero-loss
+repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
+(`training_config`, then `ds_worker_config`), else the request's
+`meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else
+none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
+The calls accumulate into the next `step()`. A request with
+`zorro_train_enable` and SFT's microbatch lists keep the worker's
+`gradient_accumulation_steps` loop.
+
+`ds_worker_config.prefix_sharing: True` also stores each prompt group's shared prompt once per call. Rows share the
+tokens they agree on before the first position a loss reads, rounded down to
+the model's GatedDeltaNet chunk. The worker refuses the flag at load unless
+every sequence mixer supports prefix continuation and the flash kernels align
+causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
+Sharing is token-mean only.
+
+A request that fails after its first backward leaves partial gradients, so the
+worker refuses later `fwd_bwd` and `step()` calls; reload the job.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 

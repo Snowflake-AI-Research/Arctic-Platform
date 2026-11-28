@@ -78,12 +78,7 @@ from arctic_platform.rl.utils.debug import see_memory_usage
 
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
-from .microbatch import DEFAULT_MAX_TOKENS_PER_MB
-from .packed_reduction import apply_packed_loss_reduction
-from .packed_reduction import combine_packed_losses
-from .packed_reduction import combine_packed_metrics
 from .packed_reduction import metric_is_summed  # noqa: F401  # re-exported
-from .packed_reduction import resolve_packed_loss_reduction
 
 try:
     from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
@@ -196,6 +191,42 @@ def _normalize_meta_fwd_scalars(batch: dict, meta: dict) -> dict:
         else:
             meta["calculate_entropy"] = _as_entropy_flag(meta["calculate_entropy"])
     return meta
+
+
+def _call_meta(batch: dict, meta: dict) -> dict:
+    """``meta`` as one model call sees it, a fresh dict so the shared per-request meta is never mutated.
+
+    Forward scalars are normalized before packing: a 0-d temperature whose numel equals B*S is otherwise
+    treated as a token row and packed into a tensor. Entropy is switched off when it cannot affect the loss
+    (``entropy_coeff == 0``), since it needs a full-vocab softmax. In the non-zorro path it is built by
+    ``compute_entropy_and_logprobs_post``; in the zorro path it is computed inside the model forward, which
+    reads ``calculate_entropy`` from engine kwargs. This only applies when ``actor_config`` carries an
+    ``entropy_coeff`` (the update_actor / loss path); the fwd-no-grad ``compute_log_prob`` passes request
+    entropy for logging and send no ``actor_config``, so they are left untouched.
+    """
+    meta = _normalize_meta_fwd_scalars(batch, meta)
+    if meta.get("calculate_entropy"):
+        actor_config = meta.get("actor_config")
+        if isinstance(actor_config, dict) and "entropy_coeff" in actor_config:
+            try:
+                entropy_used = float(actor_config["entropy_coeff"]) != 0.0
+            except (TypeError, ValueError):
+                entropy_used = bool(actor_config["entropy_coeff"])
+            if not entropy_used:
+                meta = {**meta, "calculate_entropy": False}
+    return meta
+
+
+def validate_packed_call(batch: dict, meta: dict, processing: dict, loss_object: BaseLoss) -> None:
+    """Run ``loss_object``'s validation callback on the context :func:`run_pipeline` gives an already packed call.
+
+    The executor validates every call this way before the first forward, so a request it would reject fails
+    before any gradient accumulates.
+    """
+    if "cu_seqlens" not in meta:
+        raise ValueError("validate_packed_call needs a packed call, which carries cu_seqlens on meta")
+    batch = dict(batch)
+    loss_object.validation_callback({**_call_meta(batch, meta), **batch}, processing.get("config", {}))
 
 
 def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
@@ -389,14 +420,16 @@ def run_pipeline(
     device: str,
     *,
     backward: bool | str = True,
-    pack: bool = True,
-    max_tokens_per_mb: int = DEFAULT_MAX_TOKENS_PER_MB,
     return_tensors: bool = False,
     validate_loss_callback: bool = True,
     loss_object: BaseLoss | None = None,
 ) -> dict:
     global c
-    """Execute forward, post-processors, and optionally loss + backward.
+    """Execute forward, post-processors, and optionally loss + backward, as one model call.
+
+    The call is either a padded ``[B, S]`` batch, which is unpadded to one packed row here, or an already-packed
+    one: ``cu_seqlens`` on ``meta`` marks it. Planning several calls, packing them and accumulating their
+    gradients is :func:`~arctic_platform.rl.processors.execute.execute_calls`'s job.
 
     Parameters
     ----------
@@ -420,21 +453,6 @@ def run_pipeline(
         Set to ``"loss_only"`` to compute the loss in train mode and return
         the raw loss tensor (requires_grad=True) without calling backward —
         the caller is responsible for scaling and calling engine.backward().
-    pack
-        If *True* (default), automatically handle sequence packing for flash
-        attention: splits the input into microbatches by token budget, packs
-        each microbatch from ``[B_mb, S]`` to ``[1, T]``, runs the pipeline,
-        then unpacks and concatenates the results.  The caller passes padded
-        ``[B, S]`` tensors and receives ``[B, S]`` outputs — packing is
-        fully transparent.  Requires ``attention_mask`` in ``batch``.
-        Auto-detects already-packed input: ``cu_seqlens`` is added by
-        ``pack_for_dss`` and is the definitive sign that packing already
-        happened — skip to avoid double-packing. ``pack=True`` is therefore
-        safe to pass unconditionally.
-    max_tokens_per_mb
-        Token budget per microbatch when ``pack=True``.  Sequences are
-        grouped by a first-fit-decreasing algorithm so no microbatch
-        exceeds this limit.
     validate_loss_callback
         Invoke the selected loss's public validation callback before model
         execution. Callers that repeat an already validated packed window
@@ -461,58 +479,17 @@ def run_pipeline(
         raise ValueError("cu_seqlens is meta-only; do not put it on batch")
 
     batch = dict(batch)
-    # Normalize before packing. A 0-d temperature whose numel equals B*S is
-    # otherwise treated as a token row and packed into a tensor.
-    meta = _normalize_meta_fwd_scalars(batch, meta)
+    meta = _call_meta(batch, meta)
 
     loss_fn_name = _require_loss_fn(processing, backward=backward)
     if loss_object is None and loss_fn_name is not None:
         loss_object = resolve_loss(loss_fn_name)
-
-    if pack:
-        # Auto-detect already-packed input: pack_for_dss adds cu_seqlens as the
-        # definitive signal that packing already happened — skip to avoid
-        # double-packing. Any other case (including missing attention_mask) falls
-        # through to packing, which will fail fast with a clear assertion error.
-        if "cu_seqlens" not in meta:
-            return _run_pipeline_with_packing(
-                engine,
-                args,
-                batch,
-                meta,
-                processing,
-                device,
-                backward=backward,
-                max_tokens_per_mb=max_tokens_per_mb,
-                validate_loss_callback=validate_loss_callback,
-                loss_object=loss_object,
-            )
 
     rank = _engine_rank(engine)
     tname_e2e = timers.start(f"run_pipeline e2e {rank}")
     see_memory_usage("before fwd", force=True)
     post_names = processing.get("post", [])
     config = processing.get("config", {})
-
-    # Skip entropy computation when it cannot affect the loss (entropy_coeff == 0).
-    # Entropy is expensive: it requires a full-vocab softmax. In the non-zorro path
-    # it is built by ``compute_entropy_and_logprobs_post``; in the zorro path it is
-    # computed inside the model forward, which reads ``calculate_entropy`` from
-    # engine kwargs. Only override when ``actor_config`` explicitly carries an
-    # ``entropy_coeff`` (i.e. the update_actor / loss path); the fwd-no-grad
-    # ``compute_log_prob`` passes intentionally request entropy for logging and do
-    # not send ``actor_config``, so they are left untouched. A fresh dict so the
-    # shared per-call meta is not mutated across GAS microbatches.
-    entropy_flag = meta.get("calculate_entropy")
-    if entropy_flag:
-        actor_config = meta.get("actor_config")
-        if isinstance(actor_config, dict) and "entropy_coeff" in actor_config:
-            try:
-                entropy_used = float(actor_config["entropy_coeff"]) != 0.0
-            except (TypeError, ValueError):
-                entropy_used = bool(actor_config["entropy_coeff"])
-            if not entropy_used:
-                meta = {**meta, "calculate_entropy": False}
 
     # --- forward ---
     pack_with_unpad = True  # XXX: make configurable?
@@ -546,7 +523,7 @@ def run_pipeline(
     if pack_with_unpad:
         if "attention_mask" not in batch or "pad_token_id" not in meta:
             raise ValueError(
-                "pack=False without cu_seqlens requires attention_mask in batch and "
+                "a call without cu_seqlens requires attention_mask in batch and "
                 "pad_token_id in meta so the 2D batch can be unpadded; send cu_seqlens "
                 "on meta if the input is already packed"
             )
@@ -693,134 +670,6 @@ def run_pipeline(
     timers.stop_and_print_elapsed(tname_e2e)
 
     return pipeline_outputs
-
-
-def _run_pipeline_with_packing(
-    engine,
-    args: tuple,
-    batch: dict,
-    meta: dict,
-    processing: dict,
-    device: str,
-    *,
-    backward: bool | str,
-    max_tokens_per_mb: int,
-    validate_loss_callback: bool,
-    loss_object: BaseLoss | None,
-) -> dict:
-    """Run the pipeline with automatic sequence packing/unpacking.
-
-    Splits batch into microbatches, packs each to [1, T] for flash
-    attention, runs the pipeline on each, then unpacks and concatenates.
-    """
-    from .microbatch import MicroBatchSpec
-    from .microbatch import split_padded_tensor_dict_into_mb_list
-    from .packing import pack_sequences
-    from .packing import unpack_sequences
-
-    # Combine for splitting — meta tensors are split the same way as batch
-    all_input = {**meta, **batch}  # batch takes priority on key collision
-    mb_spec = MicroBatchSpec(max_tokens_per_mb=max_tokens_per_mb)
-    mb_list = split_padded_tensor_dict_into_mb_list(all_input, mb_spec)
-    n_mbs = len(mb_list.mbs)
-    if loss_object is not None:
-        loss_object.model_call_count_callback([n_mbs], processing.get("config") or {})
-
-    reduction = resolve_packed_loss_reduction(
-        processing,
-        mb_list.mbs,
-        loss_object=loss_object,
-    )
-    captured_losses: list[float] = []
-    captured_loss_tensors: list[torch.Tensor] = []
-    captured_metrics: list[dict] = []
-    collected_batch: dict[str, list[torch.Tensor]] = {}
-
-    for i, mb in enumerate(mb_list.mbs):
-        packed = pack_sequences(mb)
-        pack_meta = packed.pop("_pack_meta")
-
-        # 1D meta: packed tensors have shape [1, T] — squeeze for loss fns
-        mb_1d = {
-            k: v.squeeze(0) if torch.is_tensor(v) and v.ndim == 2 and v.shape[0] == 1 else v for k, v in packed.items()
-        }
-        mb_1d["packed_loss_scale_factor"] = pack_meta["S"]
-
-        # Model receives packed [1, T] keys that were on the original batch.
-        # A model input that exists only on meta must not reach the engine:
-        # meta is replicated, so that tensor would be the unsharded full batch.
-        # position_ids are regenerated by pack_sequences. use_cache defaults
-        # off unless the caller put it on batch.
-        if "use_cache" in batch and "use_cache" in packed:
-            mb_kwargs = {"use_cache": packed["use_cache"]}
-        else:
-            mb_kwargs = {"use_cache": False}
-        for key in _ENGINE_FWD_KEYS:
-            if key in packed and key in batch:
-                mb_kwargs[key] = packed[key]
-        if "position_ids" in packed:
-            mb_kwargs["position_ids"] = packed["position_ids"]
-
-        if backward is True and hasattr(engine, "set_gradient_accumulation_boundary"):
-            engine.set_gradient_accumulation_boundary(i == n_mbs - 1)
-
-        inner_backward = "loss_only" if backward is True else backward
-        result = run_pipeline(
-            engine,
-            args,
-            mb_kwargs,
-            mb_1d,
-            processing,
-            device,
-            backward=inner_backward,
-            pack=False,
-            return_tensors=True,
-            validate_loss_callback=validate_loss_callback,
-            loss_object=loss_object,
-        )
-
-        if "avg_loss" in result:
-            captured_losses.append(result["avg_loss"])
-            loss_tensor = result.pop("loss_tensor", None)
-            if loss_tensor is not None:
-                scaled = apply_packed_loss_reduction(
-                    engine,
-                    loss_tensor,
-                    reduction.loss_scales[i],
-                    backward=backward,
-                )
-                if scaled is not None:
-                    captured_loss_tensors.append(scaled)
-            captured_metrics.append(result.get("metrics") or {})
-
-        for k, v in result.get("batch", {}).items():
-            if torch.is_tensor(v):
-                v_1d = v.squeeze(0) if v.ndim == 2 and v.shape[0] == 1 else v
-                unpacked = unpack_sequences(v_1d, pack_meta)
-                collected_batch.setdefault(k, []).append(unpacked)
-
-    # Restore original sequence order if microbatches were reordered
-    idx = None
-    if mb_list.backward_indices is not None:
-        idx = torch.tensor(mb_list.backward_indices, dtype=torch.long)
-
-    def _concat(tensors: list[torch.Tensor]) -> torch.Tensor:
-        cat = torch.cat(tensors, dim=0)
-        return cat[idx] if idx is not None else cat
-
-    batch_out = {k: _concat(v) for k, v in collected_batch.items()}
-
-    if captured_losses:
-        avg_loss = combine_packed_losses(captured_losses, reduction)
-        averaged_metrics = combine_packed_metrics(captured_metrics, reduction.reporting_weights)
-        result = {"avg_loss": avg_loss, "metrics": averaged_metrics}
-        if batch_out:
-            result["batch"] = detensorize(batch_out)
-        if backward == "loss_only" and captured_loss_tensors:
-            result["loss_tensor"] = sum(captured_loss_tensors)
-        return result
-
-    return {"batch": detensorize(batch_out), "metrics": {}}
 
 
 # ---------------------------------------------------------------------------

@@ -372,7 +372,7 @@ def agg_loss(
         # per-rollout sums using cu_seqlens segment boundaries, then group.
         # In the non-packed [B, S] case, sum(dim=-1) gives one value per rollout.
         # Packed input arrives as canonical 1-D [T] (the loss entry squeezes
-        # pack_sequences' singleton [1, T] form) or as [1, T] from direct
+        # a packed call's singleton [1, T] form) or as [1, T] from direct
         # callers — treat both as packed; only genuinely padded B > 1 rows
         # take the per-row reduction below.
         seq_sum, seq_cnt = _per_sequence_loss_totals(loss_mat, loss_mask, cu_seqlens)
@@ -572,10 +572,9 @@ def echo_env_prediction_loss_fn(
         )
     # Two exact, mutually exclusive layouts, nothing else: padded logprobs
     # share the masks' [B, S] shape (no cu_seqlens); packed logprobs are
-    # [1, T] against 1-D [T] masks — or against singleton [1, T] masks, the
-    # representation ``pack_sequences`` emits and the already-packed
-    # ``run_pipeline`` path forwards without squeezing (cu_seqlens required,
-    # checked below). Any other combination — a transposed [S, B] with equal
+    # [1, T] against 1-D [T] masks — or against singleton [1, T] masks, which
+    # an already-packed ``run_pipeline`` call forwards without squeezing
+    # (cu_seqlens required, checked below). Any other combination — a transposed [S, B] with equal
     # numel, or cu_seqlens alongside padded B > 1 rows — would reshape or
     # resegment into silently wrong per-sequence attribution.
     logprobs_match_masks = logprobs.shape == sft_mask.shape or (
@@ -1160,14 +1159,12 @@ def _rebalance_ratio_mask_mass(
     ``_grpo_model_call_count_callback`` (grpo.py) checks before any forward. DSS runs the check once, when it
     prepares the request, on the counts of all shards, and its dispatch gives every shard the same request-wide count.
     The native paths run it on each worker and do not exchange the verdict: the native worker (deepspeed_worker.py)
-    passes the number of gradient-accumulation microbatches it received, and ``run_pipeline(pack=True)`` (pipeline.py)
-    its number of packed microbatches, which the splitter has first raised to the maximum over the ranks when
-    torch.distributed is initialised (a rank with fewer rows than that maximum fails in the splitter instead). Under
-    data parallelism every worker must therefore see a count of one (one gradient-accumulation step and, with
-    ``pack=True``, every worker's tokens within ``max_tokens_per_mb``): a worker that rejects the request on its own
-    while a peer has passed the check leaves that peer waiting in this collective until the timeout instead of the
-    request failing. A caller that reaches ``cispo_actor_loss_fn`` without that guard, or on only some ranks of the
-    group, hangs instead of failing.
+    passes the number of gradient-accumulation microbatches it received, and ``execute_calls`` (execute.py) the length
+    of its call schedule, which ``plan_calls`` makes the same on every shard of the request. Under data parallelism
+    every worker must therefore see a count of one: a worker that rejects the request on its own while a peer has
+    passed the check leaves that peer waiting in this collective until the timeout instead of the request failing. A
+    caller that reaches ``cispo_actor_loss_fn`` without that guard, or on only some ranks of the group, hangs instead
+    of failing.
     """
     # This worker's pre-mask and kept masses of the two signs, read from the named measurements. What is reduced is the
     # dropped mass (pre - kept) and the kept mass, not pre and kept: on a worker that dropped nothing of a sign the two

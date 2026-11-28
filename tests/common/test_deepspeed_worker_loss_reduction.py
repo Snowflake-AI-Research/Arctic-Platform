@@ -92,18 +92,19 @@ class _ShadowSFTLoss(BaseLoss):
         model_outputs.pop("objective_score")
 
 
-class _Engine:
+class _Engine(torch.nn.Module):
     global_rank = 0
 
     def __init__(self):
+        super().__init__()
         self.parameter = torch.tensor(-2.0, requires_grad=True)
         self.steps = 0
 
     def gradient_accumulation_steps(self):
         return 2
 
-    def train(self):
-        pass
+    def train(self, mode=True):
+        return self
 
     def __call__(self, input_ids, **_kwargs):
         return {"logprobs": self.parameter.expand_as(input_ids)}
@@ -328,3 +329,143 @@ def test_native_worker_sums_globally_normalized_gas_losses_without_rescaling_gra
     assert response["avg_loss"] == 2.0
     assert worker.engine.parameter.grad.item() == -1.0
     assert worker.engine.steps == 1
+
+
+class _BoundaryEngine(_ScoreEngine):
+    def __init__(self, fail_forward=False, fail_backward=False):
+        super().__init__()
+        self.boundaries = []
+        self.calls = 0
+        self.fail_forward = fail_forward
+        self.fail_backward = fail_backward
+
+    def set_gradient_accumulation_boundary(self, value):
+        self.boundaries.append(value)
+
+    def __call__(self, input_ids, **kwargs):
+        if self.fail_forward:
+            raise RuntimeError("forward failed")
+        self.calls += 1
+        return super().__call__(input_ids, **kwargs)
+
+    def backward(self, loss, scale_wrt_gas=False):
+        if self.fail_backward:
+            raise RuntimeError("backward failed")
+        super().backward(loss, scale_wrt_gas)
+
+
+def _rows_request(rows, **meta):
+    return {
+        "batch": {
+            "input_ids": torch.ones(rows, 2, dtype=torch.long),
+            "attention_mask": torch.ones(rows, 2, dtype=torch.long),
+        },
+        "meta": {"pad_token_id": 0, **meta},
+        "processing": {"loss_fn": _ShadowSFTLoss.name, "config": {}},
+    }
+
+
+def test_native_worker_runs_the_servers_planned_calls_and_leaves_the_step_to_the_caller():
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.packing import plan_calls
+
+    request = _rows_request(3)
+    (request[CALL_PLAN_KEY],) = plan_calls([[2, 2, 2]], 4)
+    worker = _worker(_BoundaryEngine())
+
+    response = worker.forward_backward(request)
+
+    assert worker.engine.calls == 2
+    assert worker.engine.boundaries == [False, True]
+    assert worker.engine.steps == 0
+    # A loss without packed reduction metadata accumulates each call's loss unscaled, as GAS microbatches did.
+    assert response["avg_loss"] == 2.0
+    assert worker.engine.parameter.grad.item() == pytest.approx(-2.0)
+
+
+def test_native_worker_plans_gas_calls_itself_only_without_a_token_budget():
+    worker = _worker(_BoundaryEngine())
+    worker.forward_backward(_rows_request(3))
+    assert worker.engine.calls == worker.engine.gradient_accumulation_steps() == 2
+
+    with pytest.raises(ValueError, match="needs the server's call plan"):
+        _worker(_BoundaryEngine()).forward_backward(_rows_request(3, max_token_len_per_gpu=4))
+
+
+def test_a_pre_packed_request_is_refused_before_any_call_runs():
+    from arctic_platform.common.call_plan import CallPlanSettings
+    from arctic_platform.common.call_plan import plan_request_calls
+
+    worker = _worker(_BoundaryEngine())
+    with pytest.raises(ValueError, match="pre-packed"):
+        worker.forward_backward(_rows_request(2, cu_seqlens=torch.tensor([0, 2, 4])))
+    assert worker.engine.calls == 0
+    request = _rows_request(2, cu_seqlens=torch.tensor([0, 2, 4]))
+    with pytest.raises(ValueError, match="pre-packed"):
+        plan_request_calls([request["batch"]], request["meta"], CallPlanSettings())
+
+
+def test_native_worker_refuses_to_continue_after_a_backward_failed():
+    worker = _worker(_BoundaryEngine(fail_backward=True))
+    with pytest.raises(RuntimeError, match="backward failed"):
+        worker.forward_backward(_rows_request(2))
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+    worker.engine.fail_backward = False
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.forward_backward(_rows_request(2))
+    assert worker.forward_no_grad(_rows_request(2))["batch"] is not None
+
+
+def test_native_worker_failure_before_any_backward_leaves_the_engine_usable():
+    worker = _worker(_BoundaryEngine(fail_forward=True))
+    with pytest.raises(RuntimeError, match="forward failed"):
+        worker.forward_backward(_rows_request(2))
+    worker.engine.fail_forward = False
+    worker.forward_backward(_rows_request(2))
+    assert worker.engine.boundaries[-1] is True
+
+
+def test_worker_reports_the_jobs_planning_settings():
+    from arctic_platform.common.call_plan import CallPlanSettings
+    from arctic_platform.common.deepspeed_worker import _job_max_tokens_per_mb
+    from arctic_platform.common.deepspeed_worker import _prefix_sharing_flag
+
+    assert _job_max_tokens_per_mb({}) is None
+    assert _job_max_tokens_per_mb({"ds_worker_config": {"mb_spec": {"max_tokens_per_mb": 64}}}) == 64
+    assert (
+        _job_max_tokens_per_mb(
+            {"training_config": {"mb_spec": {"max_tokens_per_mb": 32}}, "ds_worker_config": {"mb_spec": {}}}
+        )
+        == 32
+    )
+    assert _prefix_sharing_flag({}) is False
+    with pytest.raises(ValueError, match="must be a bool"):
+        _prefix_sharing_flag({"prefix_sharing": "yes"})
+    worker = _worker(_Engine())
+    assert worker.call_plan_settings() == CallPlanSettings(gradient_accumulation_steps=2)
+    worker._call_plan = {"max_tokens_per_mb": 64, "prefix_sharing": True, "prefix_chunk": 64, "min_shared": 3}
+    assert worker.call_plan_settings() == CallPlanSettings(2, 64, True, 64, 3)
+
+
+def test_server_asks_rank_zero_for_the_settings_once_per_job():
+    import asyncio
+
+    import arctic_platform.common.ray_server as ray_server
+    from arctic_platform.common.call_plan import CallPlanSettings
+
+    asked = []
+
+    class Report:
+        async def remote(self):
+            asked.append(1)
+            return CallPlanSettings(gradient_accumulation_steps=4, prefix_sharing=True)
+
+    server = object.__new__(ray_server.ArcticRLRayServer)
+    server.jobs = {1: {"job_type": "training"}, 2: {"job_type": "training"}}
+    workers = [type("Worker", (), {"call_plan_settings": Report()})()]
+    for _ in range(2):
+        settings = asyncio.run(server._call_plan_settings(1, workers))
+    assert settings == CallPlanSettings(gradient_accumulation_steps=4, prefix_sharing=True)
+    assert asked == [1]
+    assert asyncio.run(server._call_plan_settings(2, [object()])) is None

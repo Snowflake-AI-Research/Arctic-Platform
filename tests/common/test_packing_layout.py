@@ -248,10 +248,29 @@ def test_unpack_accepts_batch_dim_and_single_token():
     torch_assert_equal(layout.unpack(packed, batched=False), layout.unpack(packed))
 
 
-def test_build_rejects_all_pad_row():
+def test_all_pad_row_gets_no_segment_and_unpacks_as_pad():
     mask = torch.tensor([[1, 1, 1], [0, 0, 0]])
-    with pytest.raises(ValueError, match=r"rows \[1\] have no valid tokens"):
-        PackedLayout.build(mask, *unshared_groups(2))
+    layout = PackedLayout.build(mask, *unshared_groups(2))
+    assert layout.num_segments == 1 and layout.num_tokens == 3
+    assert (layout.row_index[1] == -1).all()
+    values = torch.tensor([[1.0, 2.0, 3.0], [7.0, 8.0, 9.0]])
+    torch_assert_equal(layout.unpack(layout.pack(values), pad_value=-1.0), torch.tensor([[1.0, 2.0, 3.0], [-1.0] * 3]))
+    assert pack_with_layout({"attention_mask": mask, "x": values}, layout)["x"].shape == (1, 3)
+
+    ids = torch.tensor([[5, 6, 7, 8], [5, 6, 7, 9], [0, 0, 0, 0]])
+    group_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 1, 1], [0, 0, 0, 0]])
+    shared = PackedLayout.build(group_mask, [[0, 1, 2]], [3], input_ids=ids)
+    assert shared.has_sharing and shared.num_tokens == 3 + 1 + 1
+    lone = PackedLayout.build(group_mask, [[0, 2], [1]], [3, 0], input_ids=ids)
+    assert not lone.has_sharing and lone.num_tokens == 8
+    empty = PackedLayout.build(torch.zeros(2, 3, dtype=torch.long), [[0, 1]], [2], input_ids=ids[:2, :3])
+    assert empty.num_segments == 0 and empty.num_tokens == 0
+
+
+def test_build_refuses_multi_plane_positions():
+    mask = torch.ones(2, 3, dtype=torch.long)
+    with pytest.raises(ValueError, match="mrope"):
+        PackedLayout.build(mask, *unshared_groups(2), position_ids=torch.zeros(3, 2, 3, dtype=torch.long))
 
 
 def test_layout_compares_by_identity():

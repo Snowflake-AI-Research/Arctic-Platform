@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import logging
 import math
@@ -884,6 +885,18 @@ class ArcticRLRayServer:
         if info["job_type"] not in expected_types:
             raise ValueError(f"Job {job_id} is not a {', '.join(expected_types)} job")
 
+    async def _call_plan_settings(self, job_id: int, workers: list[Any]):
+        """The job's call-planning settings, asked of rank 0 once; ``None`` for workers that plan nothing."""
+        from arctic_platform.common.call_plan import CallPlanSettings
+
+        info = self.jobs[job_id]
+        if "call_plan_settings" not in info:
+            report = getattr(workers[0], "call_plan_settings", None)
+            settings = None if report is None else await report.remote()
+            info["call_plan_settings"] = None if settings is None else dataclasses.asdict(settings)
+        settings = info["call_plan_settings"]
+        return None if settings is None else CallPlanSettings(**settings)
+
     async def health(self):
         return {"status": "OK"}
 
@@ -929,7 +942,12 @@ class ArcticRLRayServer:
 
         loss_object = prepare_request_loss(batch)
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
-        shards, reorder_indices = ray_split_batch(batch, len(workers), sp_size=self.jobs[job_id].get("sp_size", 1))
+        shards, reorder_indices = ray_split_batch(
+            batch,
+            len(workers),
+            sp_size=self.jobs[job_id].get("sp_size", 1),
+            call_plan=await self._call_plan_settings(job_id, workers),
+        )
         _attach_loss_object_to_shards(shards, loss_object)
         # The verl driver's ``update_actor`` only consumes ``metrics`` from the
         # fwd_bwd response (see arctic_rl_client.update_actor) -- the per-token
@@ -1003,7 +1021,12 @@ class ArcticRLRayServer:
             raise ValueError(f"Job {job_id} ({job_type}) has no DeepSpeed workers")
 
         loss_object = prepare_request_loss(batch)
-        shards, reorder_indices = ray_split_batch(batch, len(workers), sp_size=info.get("sp_size", 1))
+        shards, reorder_indices = ray_split_batch(
+            batch,
+            len(workers),
+            sp_size=info.get("sp_size", 1),
+            call_plan=await self._call_plan_settings(job_id, workers),
+        )
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True
 

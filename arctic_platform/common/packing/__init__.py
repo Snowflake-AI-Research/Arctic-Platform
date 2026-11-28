@@ -19,10 +19,9 @@ Every training path that packs rows has to agree on where a row begins and ends,
 here. Entry points are pure functions of their arguments -- no process group, no rank lookups, no config
 objects -- which is what lets dispatch and a worker call the same code from opposite sides of the wire.
 
-DSS dispatch and the zone worker import this package and keep no copy of their own. Nothing in
-``run_pipeline`` calls it. The written contract is ``docs/packing.md``. ``arctic_platform.rl.processors.packing``
-(``pack_sequences``) is a different layout: it page-aligns, rewrites ``position_ids``, and does not walk a
-nested ``context``. ``arctic_platform.model.implementations.gpu.packing`` re-exports ``IGNORE_INDEX`` and
+DSS dispatch and the zone worker import this package and keep no copy of their own, and on-prem
+``execute_calls`` packs its planned calls with it. The written contract is ``docs/packing.md``.
+``arctic_platform.model.implementations.gpu.packing`` re-exports ``IGNORE_INDEX`` and
 ``cu_seqlens_from_position_ids`` from here so the model stack and this package share one definition.
 
 The contract, in the order the pieces get used:
@@ -75,6 +74,7 @@ from .layout import PackedLayout
 from .layout import active_layout_requires_token_mean
 from .layout import pack_with_layout
 from .layout import prefix_sharing_alignment
+from .layout import require_bottom_right_causal_flash
 from .layout import require_identical_prefixes
 from .layout import require_no_prefix_sharing
 from .layout import require_prefix_continuation
@@ -130,6 +130,7 @@ __all__ = [
     "plan_calls",
     "plan_shard_calls",
     "prefix_sharing_alignment",
+    "require_bottom_right_causal_flash",
     "require_identical_prefixes",
     "require_no_prefix_sharing",
     "require_prefix_continuation",

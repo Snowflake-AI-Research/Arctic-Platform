@@ -336,7 +336,7 @@ def reconstruct_position_ids_(batch_data: dict) -> None:
     batch_data["position_ids"] = (attention_mask_long.cumsum(dim=-1) - 1).clamp_(min=0) * attention_mask_long
 
 
-def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
+def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None) -> list[dict]:
     """Split a batch across workers and stamp the DP loss scale.
 
     The cutter produces ``num_workers`` disjoint row shards and stamps
@@ -346,8 +346,12 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
     ``zip(workers, shards)`` stays 1:1.
 
     Supports two wire shapes for ``batch["batch"]``:
-      * **dict** of tensors (legacy / demos): one concatenated mini-batch, later
-        re-split by ``gradient_accumulation_steps`` inside the worker.
+      * **dict** of tensors: one concatenated mini-batch. With ``call_plan``
+        (the job's :class:`~arctic_platform.common.call_plan.CallPlanSettings`)
+        every shard carries its packed model calls under ``CALL_PLAN_KEY``,
+        planned for the whole request; without it the worker re-splits the
+        shard by ``gradient_accumulation_steps``. A ``prefix_sharing`` plan
+        keeps each prompt group on one shard where the cut allows.
       * **list** of microbatch dicts (Arctic SFT trainer, H3): each entry is one
         GAS microbatch already; DP-shard each microbatch independently so the
         worker skips concat→``split_dict`` and avoids cross-GAS re-padding.
@@ -388,23 +392,41 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
     if meta_data.get("drop_position_ids", False) and "position_ids" not in batch_data:
         reconstruct_position_ids_(batch_data)
 
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.call_plan import plan_request_calls
+    from arctic_platform.common.call_plan import request_prompt_group_ids
     from arctic_platform.common.utils.balanced_batch import assign_balanced_batch
 
+    if meta_data.get("zorro_train_enable") is True:
+        if call_plan is not None and call_plan.prefix_sharing:
+            raise ValueError("a prefix_sharing job shares prefixes itself; do not send zorro_train_enable")
+        call_plan = None
+    group_ids = batch_data.get("prompt_group_ids")
+    if (
+        call_plan is not None
+        and call_plan.prefix_sharing
+        and group_ids is None
+        and "prompt_group_ids" not in meta_data
+    ):
+        group_ids = request_prompt_group_ids(batch_data)
     assignment = assign_balanced_batch(
         num_workers,
         meta_data,
         input_ids=batch_data.get("input_ids"),
         attention_mask=batch_data.get("attention_mask"),
-        prompt_group_ids=batch_data.get("prompt_group_ids"),
+        prompt_group_ids=group_ids,
     )
     reorder_indices = _flatten_assignment(assignment)
     if reorder_indices is not None:
         _reorder_rows(batch_data, reorder_indices)
 
     batch_data_shards = split_dict(batch_data, num_workers)
+    plans = plan_request_calls(batch_data_shards, meta_data, call_plan) if call_plan is not None else None
     shards = []
     for i in range(num_workers):
         shard = dict(batch=batch_data_shards[i], meta=meta_data, processing=processing)
+        if plans is not None:
+            shard[CALL_PLAN_KEY] = plans[i]
         shards.append(shard)
     return shards, reorder_indices
 

@@ -26,9 +26,9 @@ from arctic_platform.model.implementations.gpu.lm_head import chunked_lm_head_lo
 from arctic_platform.model.implementations.moe.layers.lm_head import FusedOutputLinear
 from arctic_platform.rl.processors import LOSS_FNS
 from arctic_platform.rl.processors import resolve_loss
-from arctic_platform.rl.processors import run_pipeline
 from arctic_platform.rl.processors.grouped_distillation import Divergence
 from arctic_platform.rl.processors.grouped_distillation import grouped_divergence
+from arctic_platform.testing_utils import run_token_budget_calls
 from arctic_platform.testing_utils import set_seed
 
 _B, _S, _V, _M = 2, 6, 40, 4
@@ -143,20 +143,17 @@ class _Bigram:
 def _run(frame, config, *, loss_fn="grpo", max_tokens_per_mb=12, context_extra=None, engine=None):
     engine = engine or _Bigram(frame["table"])
     context = {key: frame[key] for key in _CONTEXT} | (context_extra or {})
-    result = run_pipeline(
+    result = run_token_budget_calls(
         engine,
-        (),
-        {key: frame[key] for key in ("input_ids", "attention_mask", "labels")}
+        {key: frame[key] for key in ("input_ids", "attention_mask")}
+        | {key: value for key, value in context.items() if value is not None}
         | ({"dss_compute_logprobs": True} if engine.grouped else {}),
-        {key: value for key, value in context.items() if value is not None},
+        {"pad_token_id": 0},
         {
             "loss_fn": loss_fn,
             "post": [] if engine.grouped else ["compute_logprobs"],
             "config": config,
         },
-        "cpu",
-        backward=True,
-        pack=True,
         max_tokens_per_mb=max_tokens_per_mb or 10_000,
     )
     return engine, result
@@ -274,7 +271,7 @@ def test_native_packing_validates_each_final_window_once_before_model(monkeypatc
     )
 
     assert engine.forward_calls == 2
-    assert events == ["validation", "model", "validation", "model"]
+    assert events == ["validation", "validation", "model", "model"]
 
 
 @pytest.mark.parametrize(

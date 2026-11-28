@@ -45,8 +45,6 @@ __all__ = [
     "register_post_processor",
     "grpo_loss",
     "sft_loss",
-    "pack_sequences",
-    "unpack_sequences",
 ]
 
 _LAZY: dict[str, tuple[str, str]] = {
@@ -62,8 +60,6 @@ _LAZY: dict[str, tuple[str, str]] = {
     "register_post_processor": ("arctic_platform.rl.processors", "register_post_processor"),
     "grpo_loss": ("arctic_platform.rl.processors", "grpo_loss"),
     "sft_loss": ("arctic_platform.sft", "sft_loss"),
-    "pack_sequences": ("arctic_platform.rl.processors", "pack_sequences"),
-    "unpack_sequences": ("arctic_platform.rl.processors", "unpack_sequences"),
 }
 
 

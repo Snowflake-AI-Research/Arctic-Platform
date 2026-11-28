@@ -19,6 +19,7 @@ import pytest
 import torch
 from torch import nn
 
+from arctic_platform.common.call_plan import CALL_PLAN_KEY
 from arctic_platform.common.call_plan import CallPlanSettings
 from arctic_platform.common.call_plan import call_budget
 from arctic_platform.common.call_plan import first_weighted_positions
@@ -28,6 +29,7 @@ from arctic_platform.common.call_plan import request_prompt_group_ids
 from arctic_platform.common.call_plan import shard_sharing
 from arctic_platform.common.packing import prefix_sharing_alignment
 from arctic_platform.common.packing.layout import PREFIX_ALIGNMENT_ATTR
+from arctic_platform.common.utils.batch import _split_batch
 
 SHARING = CallPlanSettings(prefix_sharing=True)
 
@@ -151,6 +153,42 @@ def test_request_plan_shares_prompts_within_the_budget():
     assert plans[0][0].has_sharing and plans[0][0].tokens == 7 + 4 * 2
     unshared = plan_request_calls(shards, {"max_token_len_per_gpu": 16}, CallPlanSettings())
     assert [len(plan) for plan in unshared] == [4, 4]
+
+
+def _request(batch, **meta):
+    return {"batch": dict(batch), "meta": meta, "processing": {"loss_fn": "ap_grpo"}}
+
+
+def test_split_batch_attaches_one_plan_per_shard_only_when_given_settings():
+    batch = _verl_batch([[1, 2], [3], [4, 5, 6], [7]], [[8], [9, 10], [11], [12, 13, 14]])
+    shards, _ = _split_batch(_request(batch, balance_batch=False), 2)
+    assert all(CALL_PLAN_KEY not in shard for shard in shards)
+    shards, _ = _split_batch(_request(batch, balance_batch=False), 2, call_plan=CallPlanSettings())
+    assert [len(shard[CALL_PLAN_KEY]) for shard in shards] == [1, 1]
+    for shard in shards:
+        rows = shard["batch"]["input_ids"].shape[0]
+        assert sorted(row for call in shard[CALL_PLAN_KEY] for row in call.rows) == list(range(rows))
+
+
+def test_split_batch_leaves_zorro_requests_unplanned_and_refuses_them_on_a_sharing_job():
+    batch = _verl_batch([[1, 2], [1, 2]], [[3], [4]])
+    request = _request(batch, balance_batch=False, zorro_train_enable=True)
+    shards, _ = _split_batch(request, 2, call_plan=CallPlanSettings())
+    assert all(CALL_PLAN_KEY not in shard for shard in shards)
+    with pytest.raises(ValueError, match="zorro_train_enable"):
+        _split_batch(_request(batch, balance_batch=False, zorro_train_enable=True), 2, call_plan=SHARING)
+
+
+def test_sharing_job_keeps_each_prompt_group_on_one_shard():
+    prompts = [[1, 2, 3]] * 2 + [[4, 5]] * 2 + [[6]] * 2 + [[7, 8, 9, 10]] * 2
+    responses = [[11] * n for n in (1, 9, 2, 8, 3, 7, 4, 6)]
+    unshared, _ = _split_batch(_request(_verl_batch(prompts, responses)), 2, call_plan=CallPlanSettings())
+    assert any(len(rows) == 1 for shard in unshared for rows in prompt_groups(shard["batch"]))
+    shards, _ = _split_batch(_request(_verl_batch(prompts, responses)), 2, call_plan=SHARING)
+    for shard in shards:
+        groups = prompt_groups(shard["batch"])
+        assert all(len(rows) == 2 for rows in groups)
+        assert any(call.has_sharing for call in shard[CALL_PLAN_KEY])
 
 
 class _GatedDeltaNet(nn.Module):

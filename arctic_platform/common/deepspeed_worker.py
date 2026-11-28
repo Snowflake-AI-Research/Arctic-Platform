@@ -31,10 +31,18 @@ import torch
 import torch.distributed as dist
 from deepspeed.accelerator import get_accelerator
 
+from arctic_platform.common.call_plan import CALL_PLAN_KEY
+from arctic_platform.common.call_plan import CallPlanSettings
+from arctic_platform.common.call_plan import call_budget
+from arctic_platform.common.call_plan import plan_request_calls
+from arctic_platform.common.call_plan import require_unpacked_request
 from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
 from arctic_platform.common.deepspeed_engine import apply_default_grad_accum_dtype
 from arctic_platform.common.deepspeed_engine import build_deepspeed_config
 from arctic_platform.common.deepspeed_engine import initialize_training_engine
+from arctic_platform.common.packing import prefix_sharing_alignment
+from arctic_platform.common.packing import require_bottom_right_causal_flash
+from arctic_platform.common.packing import require_prefix_continuation
 from arctic_platform.common.ray_cluster import primary_ip
 from arctic_platform.common.utils import combine_metric_microbatches
 from arctic_platform.common.utils import dp_sp_world_size
@@ -81,6 +89,22 @@ else:
 # ---------------------------------------------------------------------------
 
 
+def _prefix_sharing_flag(ds_worker_config: dict) -> bool:
+    value = ds_worker_config.get("prefix_sharing", False)
+    if not isinstance(value, bool):
+        raise ValueError(f"ds_worker_config.prefix_sharing must be a bool, got {value!r}")
+    return value
+
+
+def _job_max_tokens_per_mb(job_config: dict) -> int | None:
+    """The job's ``mb_spec.max_tokens_per_mb`` (training config first, then worker config), or ``None``."""
+    for block in (job_config.get("training_config"), job_config.get("ds_worker_config")):
+        budget = ((block or {}).get("mb_spec") or {}).get("max_tokens_per_mb")
+        if budget is not None:
+            return int(budget)
+    return None
+
+
 async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_options):
     """Create DeepSpeed ranks and initialize them. Destroy every spawned actor if any step fails.
 
@@ -102,6 +126,12 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
 @ray.remote
 class DeepSpeedWorker:
     """Single-GPU worker for DeepSpeed training."""
+
+    # The job's ``CallPlanSettings`` fields other than the engine's gradient accumulation steps.
+    _call_plan: dict = {}
+    # Set once a failed request's backward has started: its gradients are partial, so no later backward or step may
+    # run on this engine.
+    _accumulation_broken: str | None = None
 
     def __init__(self, rank: int, world_size: int, master_port: int):
         self.rank = rank
@@ -201,6 +231,14 @@ class DeepSpeedWorker:
 
         zorro_train_enable = ds_worker_config.get("zorro_train_enable", False)
         self.dedup_actor_model_once_patcher = getattr(model, "_arctic_zorro_once_patcher", None)
+        self._call_plan = {"max_tokens_per_mb": _job_max_tokens_per_mb(job_config)}
+        if _prefix_sharing_flag(ds_worker_config):
+            if zorro_train_enable:
+                raise ValueError("prefix_sharing replaces zorro_train_enable; set only one of them")
+            require_prefix_continuation(model)
+            require_bottom_right_causal_flash(model)
+            prefix_chunk, min_shared = prefix_sharing_alignment(model)
+            self._call_plan.update(prefix_sharing=True, prefix_chunk=prefix_chunk, min_shared=min_shared)
 
         if self._has_optimizer:
             # No mpu is passed, so DeepSpeed counts every rank as data-parallel.
@@ -240,6 +278,12 @@ class DeepSpeedWorker:
         )
 
         return True
+
+    def call_plan_settings(self) -> CallPlanSettings:
+        """What the server needs to plan this job's model calls; the same on every rank."""
+        return CallPlanSettings(
+            gradient_accumulation_steps=int(self.engine.gradient_accumulation_steps()), **self._call_plan
+        )
 
     def ds_training_config(self, job_config: dict, ds_config: dict, ds_worker_config: dict) -> dict:
         """Build the DeepSpeed config for a trainable engine (with optimizer).
@@ -420,7 +464,10 @@ class DeepSpeedWorker:
         from arctic_platform import sft_profile
         from arctic_platform.rl.processors.base_loss import _pop_loss_object
 
+        if backward and self._accumulation_broken is not None:
+            raise RuntimeError(self._accumulation_broken)
         loss_object = _pop_loss_object(batch)
+        calls = batch.pop(CALL_PLAN_KEY, None)
         args, batch_data, meta_data, processing = unpack_batch(batch)
         with sft_profile.timed("h2d"):
             if isinstance(batch_data, list):
@@ -442,6 +489,81 @@ class DeepSpeedWorker:
             for k, v in batch_data.items():
                 pr0(f"[DeepSpeedWorker] {tag}: {k=}: shape={getattr(v, 'shape', type(v).__name__)}")
 
+        return_tensors = meta_data.get("worker_return_tensors", False)
+
+        # Resolve before selecting a specialized pipeline so class registry
+        # precedence applies equally to SFT and RL names. Do not fill a missing
+        # loss_fn: a backward pass requires the name in processing.
+        loss_fn = processing.get("loss_fn")
+        from arctic_platform.common.registry import LOSS_FNS
+        from arctic_platform.rl.processors import resolve_loss
+        from arctic_platform.sft.processor import SFT_LOSS_FNS
+
+        if loss_object is None and loss_fn is not None:
+            loss_object = resolve_loss(loss_fn)
+        legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
+        use_sft_pipeline = (
+            legacy_sft_loss is not None
+            and loss_object is not None
+            and loss_object.is_legacy_adapter_for(legacy_sft_loss)
+        )
+
+        if not use_sft_pipeline and isinstance(batch_data, dict) and meta_data.get("zorro_train_enable") is not True:
+            pipeline_outputs = self._execute_planned_calls(
+                batch_data, meta_data, processing, calls, backward, loss_object, return_tensors
+            )
+        else:
+            pipeline_outputs = self._run_gas_microbatches(
+                tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
+            )
+        return self._finish_forward(tag, pipeline_outputs, PROFILE)
+
+    def _execute_planned_calls(
+        self, batch_data, meta_data, processing, calls, backward, loss_object, return_tensors
+    ) -> dict:
+        """Run the server's planned calls for this shard; a failure once a backward has started breaks the engine."""
+        from arctic_platform.rl.processors import execute_calls
+
+        require_unpacked_request(meta_data)
+        settings = self.call_plan_settings()
+        budgeted = call_budget(settings, meta_data)[0] is not None
+        if calls is None:
+            if budgeted:
+                raise ValueError("a token-budget request needs the server's call plan on every shard")
+            (calls,) = plan_request_calls([batch_data], meta_data, settings)
+        pr0(f"[DeepSpeedWorker] model calls {len(calls)}: {[call.tokens for call in calls]}")
+        backward_started = False
+
+        def on_backward_start():
+            nonlocal backward_started
+            backward_started = True
+
+        try:
+            return execute_calls(
+                self.engine,
+                batch_data,
+                meta_data,
+                processing,
+                calls,
+                backward=backward,
+                device=self._device,
+                loss_object=loss_object,
+                return_tensors=return_tensors,
+                on_backward_start=on_backward_start,
+                budgeted=budgeted,
+            )
+        except BaseException as err:
+            if backward and backward_started:
+                self._accumulation_broken = (
+                    f"a forward_backward failed after its gradients started to accumulate ({type(err).__name__}: "
+                    f"{err}); this engine holds partial gradients, so reload the job"
+                )
+            raise
+
+    def _run_gas_microbatches(
+        self, tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
+    ) -> dict:
+        """The SFT and ``zorro_train_enable`` loop: ``gradient_accumulation_steps`` row chunks, one call each."""
         grad_accum_steps = self.engine.gradient_accumulation_steps()
         # H3: list-of-microbatches from the client skips concat→split_dict.
         if isinstance(batch_data, list):
@@ -456,28 +578,11 @@ class DeepSpeedWorker:
         num_micro_batches = len(micro_batch_data)
         pipeline_micro_batch_outputs = []
         return_tensors = meta_data.get("worker_return_tensors", False)
-
-        # Resolve before selecting a specialized pipeline so class registry
-        # precedence applies equally to SFT and RL names. Do not fill a missing
-        # loss_fn: a backward pass requires the name in processing.
-        loss_fn = processing.get("loss_fn")
-        from arctic_platform.common.registry import LOSS_FNS
-        from arctic_platform.rl.processors import resolve_loss
-        from arctic_platform.sft.processor import SFT_LOSS_FNS
-
-        if loss_object is None and loss_fn is not None:
-            loss_object = resolve_loss(loss_fn)
         if loss_object is not None:
             loss_object.model_call_count_callback(
                 [num_micro_batches],
                 processing.get("config") or {},
             )
-        legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
-        use_sft_pipeline = (
-            legacy_sft_loss is not None
-            and loss_object is not None
-            and loss_object.is_legacy_adapter_for(legacy_sft_loss)
-        )
 
         if use_sft_pipeline:
             self._inject_sft_global_token_meta(loss_fn, batch_data, meta_data)
@@ -551,7 +656,6 @@ class DeepSpeedWorker:
                     processing,
                     device=self._device,
                     backward=pipeline_backward,
-                    pack=False,
                     return_tensors=return_tensors,
                     loss_object=loss_object,
                 )
@@ -595,7 +699,9 @@ class DeepSpeedWorker:
                     pipeline_outputs[k] = combine_packed_losses(values, loss_reduction)
                 else:
                     pipeline_outputs[k] = sum(values) / len(values)
+        return pipeline_outputs
 
+    def _finish_forward(self, tag: str, pipeline_outputs: dict, PROFILE: bool) -> dict:
         pipeline_outputs = self._move_batch_to_device(pipeline_outputs, self.cpu_device)
 
         see_memory_usage("_forward_maybe_backward end", force=True)
@@ -655,6 +761,8 @@ class DeepSpeedWorker:
     def step(self) -> dict:
         from arctic_platform import sft_profile
 
+        if self._accumulation_broken is not None:
+            raise RuntimeError(self._accumulation_broken)
         with sft_profile.timed("step"):
             self._engine_step()
             if sft_profile.enabled() and torch.cuda.is_available():
