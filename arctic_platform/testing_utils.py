@@ -1256,6 +1256,7 @@ def run_token_budget_calls(
     """Plan ``batch``'s rows into unshared calls of at most ``max_tokens_per_mb`` tokens and run them on one shard.
 
     This is the worker's call path with the server's token-budget plan, for tests that drive it with a stub engine.
+    Pass ``budgeted=False`` to run the same calls as a fixed-count plan instead.
     """
     import torch
 
@@ -1267,6 +1268,7 @@ def run_token_budget_calls(
     (calls,) = plan_calls([batch["attention_mask"].sum(-1).tolist()], budget)
     if not isinstance(getattr(engine, "module", engine), torch.nn.Module):
         engine = _EngineWithModule(engine)
+    kwargs.setdefault("budgeted", True)
     return execute_calls(engine, batch, meta, processing, calls, backward=backward, device=device, **kwargs)
 
 

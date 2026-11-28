@@ -121,6 +121,16 @@ SFT_LOSS_FNS = {"sft", "sft_ce"}
 SFT_GLOBAL_TOKEN_LOSS_FNS = {"sft_ce"}
 
 
+def takes_sft_pipeline(loss_fn: Any, loss_object: Any) -> bool:
+    """Whether the worker runs a request through ``run_sft_pipeline`` rather than planned packed calls."""
+    from arctic_platform.common.registry import LOSS_FNS
+
+    legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
+    return (
+        legacy_sft_loss is not None and loss_object is not None and loss_object.is_legacy_adapter_for(legacy_sft_loss)
+    )
+
+
 @register_loss_fn("sft_ce")
 def sft_ce_loss(
     model_outputs: dict,

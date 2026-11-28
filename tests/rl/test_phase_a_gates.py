@@ -293,7 +293,31 @@ class TestA3PackedApply(TestCasePlus):
                 max_tokens_per_mb=2,
             )
 
-    def test_missing_packed_metadata_accumulates_each_call_unscaled(self):
+    def test_missing_packed_metadata_is_refused_when_a_budget_cuts_several_calls(self):
+        @register_loss_fn("_phase_a_no_packed")
+        def _no_packed(model_outputs, batch, meta, config, device):
+            return model_outputs["logprobs"].sum(), {}
+
+        class Engine:
+            def __call__(self, *args, **kwargs):
+                raise AssertionError("missing reduction metadata must fail before forward")
+
+        try:
+            with self.assertRaisesRegex(ValueError, "declares no packed reduction"):
+                run_token_budget_calls(
+                    Engine(),
+                    {
+                        "input_ids": torch.tensor([[1, 2], [3, 4]]),
+                        "attention_mask": torch.ones(2, 2, dtype=torch.long),
+                    },
+                    {"pad_token_id": 0},
+                    {"loss_fn": "_phase_a_no_packed", "config": {}},
+                    max_tokens_per_mb=2,
+                )
+        finally:
+            LOSS_FNS.pop("_phase_a_no_packed", None)
+
+    def test_missing_packed_metadata_accumulates_each_call_unscaled_over_a_fixed_count(self):
         @register_loss_fn("_phase_a_no_packed")
         def _no_packed(model_outputs, batch, meta, config, device):
             return model_outputs["logprobs"].sum(), {}
@@ -321,6 +345,7 @@ class TestA3PackedApply(TestCasePlus):
                 {"pad_token_id": 0},
                 {"loss_fn": "_phase_a_no_packed", "config": {}},
                 max_tokens_per_mb=2,
+                budgeted=False,
             )
         finally:
             LOSS_FNS.pop("_phase_a_no_packed", None)

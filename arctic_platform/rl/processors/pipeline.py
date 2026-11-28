@@ -420,6 +420,7 @@ def run_pipeline(
     device: str,
     *,
     backward: bool | str = True,
+    pack: bool = False,
     return_tensors: bool = False,
     validate_loss_callback: bool = True,
     loss_object: BaseLoss | None = None,
@@ -453,6 +454,9 @@ def run_pipeline(
         Set to ``"loss_only"`` to compute the loss in train mode and return
         the raw loss tensor (requires_grad=True) without calling backward —
         the caller is responsible for scaling and calling engine.backward().
+    pack
+        Must be *False*; kept so existing ``pack=False`` callers keep working until the argument is deleted.
+        ``True`` (planning and packing several calls) raises: that is ``execute_calls``'s job.
     validate_loss_callback
         Invoke the selected loss's public validation callback before model
         execution. Callers that repeat an already validated packed window
@@ -475,6 +479,11 @@ def run_pipeline(
         When ``backward="loss_only"``: same as loss path but also includes
         ``"loss_tensor"`` (undetached, caller handles backward).
     """
+    if pack:
+        raise ValueError(
+            "run_pipeline(pack=True) is removed: plan and pack a request's model calls with plan_calls and "
+            "execute_calls"
+        )
     if "cu_seqlens" in batch:
         raise ValueError("cu_seqlens is meta-only; do not put it on batch")
 

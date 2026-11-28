@@ -113,12 +113,21 @@ class TestMissingLabels(TestCasePlus):
 class TestDispatchDrift(TestCasePlus):
     def test_worker_dispatches_via_sft_loss_fns(self):
         """SFT routing uses the canonical set after class-first loss resolution."""
+        from arctic_platform.rl.processors import resolve_loss
+        from arctic_platform.sft.processor import takes_sft_pipeline
+
         worker_path = Path(__file__).resolve().parents[2] / "arctic_platform" / "common" / "deepspeed_worker.py"
         src = worker_path.read_text()
-        self.assertIn("loss_fn in SFT_LOSS_FNS", src)
-        self.assertIn("loss_object.is_legacy_adapter_for(legacy_sft_loss)", src)
+        self.assertIn("takes_sft_pipeline(loss_fn, loss_object)", src)
         self.assertNotIn('loss_fn in ("sft", "sft_ce")', src)
+        processor_src = (worker_path.parents[1] / "sft" / "processor.py").read_text()
+        self.assertIn("loss_fn in SFT_LOSS_FNS", processor_src)
+        self.assertIn("loss_object.is_legacy_adapter_for(legacy_sft_loss)", processor_src)
         self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
+        for name in SFT_LOSS_FNS:
+            self.assertTrue(takes_sft_pipeline(name, resolve_loss(name)))
+        self.assertFalse(takes_sft_pipeline("grpo", resolve_loss("grpo")))
+        self.assertFalse(takes_sft_pipeline("sft", None))
 
 
 class TestInitFailureShutdown(TestCasePlus):

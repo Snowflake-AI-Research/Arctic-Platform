@@ -211,6 +211,21 @@ class TestIsolation(TestCasePlus):
         self.assertIn("input_ids", engine.last_kwargs)
         self.assertIn("calculate_entropy", engine.last_kwargs)
 
+    def test_explicit_pack_false_is_accepted_and_pack_true_raises(self):
+        batch = {
+            "input_ids": torch.arange(4).view(1, 4),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+            "position_ids": torch.arange(4).view(1, 4),
+        }
+        meta = {"cu_seqlens": torch.tensor([0, 4], dtype=torch.int32)}
+        processing = {"loss_fn": None, "post": [], "config": {}}
+        engine = _StubEngine()
+        run_pipeline(engine, (), dict(batch), dict(meta), processing, "cpu", backward=False, pack=False)
+        self.assertIsNotNone(engine.last_kwargs)
+        with self.assertRaises(ValueError) as ctx:
+            run_pipeline(_StubEngine(), (), dict(batch), dict(meta), processing, "cpu", backward=False, pack=True)
+        self.assertIn("pack=True", str(ctx.exception))
+
     def test_cu_seqlens_on_batch_raises(self):
         engine = _StubEngine()
         batch = {

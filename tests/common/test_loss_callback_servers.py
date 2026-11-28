@@ -198,6 +198,40 @@ def test_ray_forward_runs_loss_callbacks_around_real_split(monkeypatch):
     assert response["batch"]["output"].shape == (4, 2)
 
 
+@pytest.mark.parametrize("loss_fn", ["sft", "grpo"])
+def test_ray_forward_backward_plans_calls_only_for_requests_the_worker_runs_planned(monkeypatch, loss_fn):
+    import dataclasses
+
+    import arctic_platform.common.ray_server as ray_server
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.call_plan import CallPlanSettings
+
+    shards = []
+
+    class Remote:
+        def remote(self, shard):
+            shards.append(shard)
+            return _awaitable({"avg_loss": 1.0, "metrics": {}})
+
+    server = _training_server(ray_server)
+    settings = dataclasses.asdict(CallPlanSettings(gradient_accumulation_steps=2))
+    server.jobs = {1: {"job_type": "training", "sp_size": 1, "call_plan_settings": settings}}
+    server.training_workers = [type("Worker", (), {"forward_backward": Remote()})() for _ in range(2)]
+    monkeypatch.setattr(ray_server.ray, "get", lambda refs: refs)
+    if loss_fn == "sft":
+        # A packed SFT batch carries no attention_mask, which planning needs; the worker never reads a plan for it.
+        kwargs = {"input_ids": torch.arange(8).reshape(2, 4), "position_ids": torch.arange(4).repeat(2, 1)}
+        kwargs["labels"] = kwargs["input_ids"].clone()
+        request = {"kwargs": kwargs, "processing": {"loss_fn": "sft"}}
+    else:
+        request = _request()
+
+    asyncio.run(server.forward_backward(1, request))
+
+    assert len(shards) == 2
+    assert all((CALL_PLAN_KEY in shard) == (loss_fn != "sft") for shard in shards)
+
+
 class _GroupedPolicyEngine(torch.nn.Module):
     global_rank = 0
 
