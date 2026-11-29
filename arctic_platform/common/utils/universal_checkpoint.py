@@ -164,23 +164,33 @@ def _has_model_parallelism(state: dict | None) -> bool:
     return isinstance(dims, dict) and dims.get(CHECKPOINT_PP_DEGREE, 1) != 1
 
 
-def require_complete_checkpoint(tag_dir: str) -> int:
+class IncompleteCheckpointError(RuntimeError):
+    """A checkpoint directory lacks files that converting it to a universal checkpoint reads."""
+
+
+def require_complete_checkpoint(tag_dir: str, *, node_local_storage: bool = False) -> int:
     """Return the saved DP size after checking ``tag_dir`` holds exactly the optimizer shards of DP ranks ``0..N-1``.
 
     The converter infers the DP size from the shards it finds, so a partial set, or a reused tag directory that still
     holds a larger DP size's shards, would convert without error into wrong tensors. A node-local checkpoint written
-    by a multi-node job holds only that node's shards.
+    by a multi-node job holds only that node's shards; under ``node_local_storage`` the error says so.
     """
+    hint = (
+        " Under node-local storage each node's copy of the checkpoint must hold the whole tag: use shared storage, or "
+        "replicate the tag to every node."
+        if node_local_storage
+        else ""
+    )
     saved = saved_dp_world_size(tag_dir)
     if saved is None:
-        raise RuntimeError(f"no {_MODEL_STATES} with a dp_world_size under {tag_dir!r}")
+        raise IncompleteCheckpointError(f"no {_MODEL_STATES} with a dp_world_size under {tag_dir!r}.{hint}")
     with os.scandir(tag_dir) as entries:
         present = optimizer_shard_ranks(entry.name for entry in entries if entry.is_file())
     missing = sorted(set(range(saved)) - present)
     if missing:
-        raise RuntimeError(
+        raise IncompleteCheckpointError(
             f"{tag_dir!r} was saved at DP size {saved} but lacks the optimizer shards of rank(s) {missing}; "
-            "converting it to a universal checkpoint needs every rank's shard."
+            f"converting it to a universal checkpoint needs every rank's shard.{hint}"
         )
     extra = sorted(present - set(range(saved)))
     if extra:
@@ -630,7 +640,8 @@ def load_checkpoint_with_dp_resize(
     <copy tag>, universal=True, **load_kwargs)``, and it is removed, also when the conversion or any rank's load fails.
 
     - The copy is written by rank 0, or by one rank per node under ``node_local_storage`` (see
-      ``is_universal_converter``), and that rank needs every DP rank's optimizer shard under ``load_dir/tag``.
+      ``is_universal_converter``), and that rank needs every DP rank's optimizer shard under ``load_dir/tag``; it
+      raises ``IncompleteCheckpointError`` otherwise.
     - ``saved_dp``: see ``resize_source_tag``. The converting rank checks it against the model states.
     - ``load_fn`` defaults to ``load_deepspeed_checkpoint``, for checkpoints saved by ``engine.save_checkpoint`` or in
       the expert-parallel format of ``save_expert_parallel_checkpoint``. A checkpoint of an expert-parallel engine
@@ -659,6 +670,8 @@ def load_checkpoint_with_dp_resize(
     expert_parallel = bool(expert_parallel_parameter_names(engine.module))
     out_root = scratch_dir or load_dir
     out_tag = f"{source}{UNIVERSAL_TAG_SUFFIX}_{_from_rank0(uuid.uuid4().hex[:8])}"
+    if node_local_storage is None:
+        node_local_storage = engine.use_node_local_storage()
     converter = is_universal_converter(engine, node_local_storage=node_local_storage)
     try:
         # Created before converting: joining a new group is bounded by the default timeout, not ``conversion_timeout_s``.
@@ -667,7 +680,7 @@ def load_checkpoint_with_dp_resize(
             if converter:
                 try:
                     src = os.path.join(load_dir, source)
-                    saved = require_complete_checkpoint(src)
+                    saved = require_complete_checkpoint(src, node_local_storage=node_local_storage)
                     if saved_dp is not None and saved != saved_dp:
                         raise RuntimeError(
                             f"{src!r} was saved at DP size {saved}, but its listing has {saved_dp} optimizer shards"

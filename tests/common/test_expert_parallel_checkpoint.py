@@ -84,7 +84,7 @@ def _with_experts(monkeypatch, items):
 
 def _save(monkeypatch, items, tag_dir):
     _with_experts(monkeypatch, items)
-    epc.save_expert_shards(SimpleNamespace(), str(tag_dir))
+    epc.save_expert_shards(SimpleNamespace(use_node_local_storage=lambda: False), str(tag_dir))
 
 
 def _load(monkeypatch, items, tag_dir):
@@ -694,10 +694,19 @@ class TestExpertShardPaths:
             epc.expert_shard_paths(self._engine(monkeypatch, 2), str(tmp_path))
 
 
-def _save_as_world(monkeypatch, tmp_path, *, world: int, ep_rank_of, edp_groups) -> list[int]:
-    """Run ``save_expert_shards`` as each rank of ``world`` in turn; returns the ranks that wrote."""
+def _save_as_world(
+    monkeypatch, tmp_path, *, world: int, ep_rank_of, edp_groups, hosts=None, node_local=False
+) -> list[int]:
+    """Run ``save_expert_shards`` as each rank of ``world`` in turn; returns the ranks that wrote.
+
+    Under ``node_local`` storage each host's ranks save into their own ``tmp_path/<host>``.
+    """
     items = _expert_params(torch.float32)
-    entries = [(ep_rank_of(r), next(g for g in edp_groups if r in g)) for r in range(world)]
+    hosts = hosts or ["host"] * world
+    entries = [
+        (ep_rank_of(r), next(g for g in edp_groups if r in g), hosts[r] if node_local else "") for r in range(world)
+    ]
+    engine = SimpleNamespace(use_node_local_storage=lambda: node_local)
     writers = []
     real_replace = os.replace
 
@@ -712,7 +721,7 @@ def _save_as_world(monkeypatch, tmp_path, *, world: int, ep_rank_of, edp_groups)
         monkeypatch.setattr(epc, "expert_params_and_ranks", lambda engine, r=rank: (items, entries[r][0], 0))
         monkeypatch.setattr(epc, "expert_data_parallel_ranks", lambda engine, r=rank: (len(edp_groups), entries[r][1]))
         monkeypatch.setattr(epc, "_world", lambda r=rank: (r, world))
-        epc.save_expert_shards(SimpleNamespace(), str(tmp_path))
+        epc.save_expert_shards(engine, str(tmp_path / hosts[rank] if node_local else tmp_path))
     return writers
 
 
@@ -727,6 +736,28 @@ def test_save_records_every_ep_ranks_expert_data_parallel_group(tmp_path, monkey
     ]
     layout = json.loads((tmp_path / epc.EXPERT_LAYOUT_FILE).read_text())
     assert layout == {"format_version": 1, "ep_size": 2, "expert_data_parallel_ranks": [[0, 2], [1, 3]]}
+
+
+@pytest.mark.parametrize("node_local, writers", [(False, [0, 1]), (True, [0, 1, 4, 5])])
+def test_node_local_storage_writes_the_expert_files_on_every_node(tmp_path, monkeypatch, node_local, writers):
+    # EP 2 on two hosts of four ranks: each host's ranks load both EP ranks' files from that host's copy.
+    hosts = ["a"] * 4 + ["b"] * 4
+    edp_groups = [[0, 2, 4, 6], [1, 3, 5, 7]]
+    found = _save_as_world(
+        monkeypatch,
+        tmp_path,
+        world=8,
+        ep_rank_of=lambda r: r % 2,
+        edp_groups=edp_groups,
+        hosts=hosts,
+        node_local=node_local,
+    )
+    assert found == writers
+    expected = sorted([epc.EXPERT_LAYOUT_FILE, epc.expert_shard_name(0), epc.expert_shard_name(1)])
+    copies = [tmp_path / "a", tmp_path / "b"] if node_local else [tmp_path]
+    for copy in copies:
+        assert sorted(p.name for p in copy.iterdir()) == expected, copy
+        assert json.loads((copy / epc.EXPERT_LAYOUT_FILE).read_text())["expert_data_parallel_ranks"] == edp_groups
 
 
 def _layout_checkpoint(tag_dir: Path, groups, *, dp: int, data_before_expert: bool | None = None) -> None:
