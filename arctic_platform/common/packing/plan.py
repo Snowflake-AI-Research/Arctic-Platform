@@ -288,7 +288,7 @@ def plan_shard_calls(
         raise ValueError(f"max_tokens_per_mb must be positive, got {max_tokens_per_mb}")
     lengths = [int(length) for length in valid_lengths]
     if not lengths:
-        return []
+        raise ValueError("a shard with no rows has no model call; every shard of a request needs at least one row")
     if any(length < 0 for length in lengths):
         raise ValueError(f"valid lengths must be non-negative, got {lengths}")
     if not any(lengths):
@@ -317,11 +317,13 @@ def schedule_calls(calls: Sequence[PlannedCall], call_count: Optional[int] = Non
 
     Every rank of a request runs the same number of calls: ZeRO reduces over the whole world and expert-parallel
     groups span data-parallel shards, so a rank that stops early leaves its peers in a collective with no partner.
-    A shard with no calls has nothing to repeat and gets an empty schedule.
+    That is why a ``call_count`` below ``len(calls)``, or no calls to repeat, is refused rather than scheduled.
     """
     if not calls:
-        return []
-    count = max(len(calls), int(call_count or len(calls)))
+        raise ValueError("a schedule needs at least one call to repeat")
+    count = len(calls) if call_count is None else int(call_count)
+    if count < len(calls):
+        raise ValueError(f"cannot schedule {len(calls)} call(s) into {count}")
     last = len(calls) - 1
     scheduled = []
     for index in range(count):
@@ -380,8 +382,8 @@ def shared_lengths(
     """How many valid tokens each prompt group can store once.
 
     ``first_weighted[row]`` is the row's first loss-weighted position in valid-token terms (in the predict-next
-    frame, ``prompt_len - 1``). A group shares the smallest of its rows' lengths, rounded down to ``chunk`` when the
-    model has a GatedDeltaNet (which continues only from whole chunks), and nothing if that is below
+    frame, ``prompt_len - 1``). A group shares the smallest ``first_weighted`` of its rows, rounded down to ``chunk``
+    when the model has a GatedDeltaNet (which continues only from whole chunks), and nothing if that is below
     ``min_shared`` (e.g. a conv kernel's ``k - 1``) or the group has one row.
     """
     out = []

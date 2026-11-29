@@ -146,11 +146,14 @@ def test_request_plan_pads_to_min_calls_when_no_shard_can_split_that_far():
     assert [call.is_padding for call in plans[1]] == [False, False, True, True]
 
 
-def test_schedule_of_nothing_is_empty():
-    assert schedule_calls([], 3) == []
-    empty, one = plan_calls([[], [5]], 10)
-    assert empty == []
-    assert [(call.rows, call.is_boundary) for call in one] == [((0,), True)]
+def test_a_schedule_refuses_what_would_give_ranks_different_call_counts():
+    (call,) = plan_shard_calls([5], 10)
+    with pytest.raises(ValueError, match="at least one call"):
+        schedule_calls([], 3)
+    with pytest.raises(ValueError, match="cannot schedule 2"):
+        schedule_calls([call, call], 1)
+    with pytest.raises(ValueError, match="no rows"):
+        plan_calls([[], [5]], 10)
 
 
 def test_shared_lengths_round_to_the_chunk_and_drop_short_prefixes():

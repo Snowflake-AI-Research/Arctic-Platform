@@ -106,11 +106,26 @@ def test_a_group_shares_only_the_prefix_its_positions_and_routes_agree_on(key):
     assert shard_sharing({**batch, key: value}, SHARING) == ([[0, 1], [2]], [6, 0])
 
 
-def test_a_group_with_an_all_pad_row_shares_nothing():
+def test_an_all_pad_row_leaves_its_group_sharing_to_the_rows_with_tokens():
     prompt = list(range(10, 20))
-    batch = _verl_batch([prompt, prompt], [[30], [40]])
+    batch = _verl_batch([prompt, prompt, prompt], [[30], [40], [50]])
     batch["attention_mask"][1] = 0
-    assert shard_sharing(batch, SHARING) == ([[0, 1]], [0])
+    assert shard_sharing(batch, SHARING) == ([[0, 1, 2]], [9])
+    batch["attention_mask"][2] = 0
+    assert shard_sharing(batch, SHARING) == ([[0, 1, 2]], [0])
+
+
+def test_identical_rows_that_nothing_reads_keep_a_continuation_each():
+    tokens = torch.arange(1, 11).repeat(2, 1)
+    batch = {
+        "input_ids": tokens,
+        "attention_mask": torch.ones_like(tokens),
+        "loss_mask": torch.zeros_like(tokens),
+        "prompt_group_ids": torch.tensor([0, 0]),
+    }
+    assert shard_sharing(batch, SHARING) == ([[0, 1]], [9])
+    (plan,) = plan_request_calls([batch], {"max_token_len_per_gpu": 100}, SHARING)
+    assert [call.tokens for call in plan] == [11]
 
 
 def test_request_plan_gives_every_shard_gas_calls_without_a_budget():

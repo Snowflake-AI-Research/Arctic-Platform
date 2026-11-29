@@ -35,7 +35,7 @@ import torch
 
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import plan_calls
-from arctic_platform.common.packing import shared_prefix_length
+from arctic_platform.common.packing import shared_lengths
 from arctic_platform.common.packing.layout import LOSS_WEIGHT_KEYS
 
 CALL_PLAN_KEY = "_arctic_platform_model_calls"
@@ -136,9 +136,11 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     """One shard's ``(prompt_groups, shared)`` for :func:`plan_calls`, or ``(None, None)`` to share nothing.
 
     A group shares the valid tokens before its earliest read position, cut to the tokens all its rows agree on and
-    rounded down to ``settings.prefix_chunk``; below ``settings.min_shared`` it shares nothing. Rows must agree on
-    ``position_ids`` and replayed ``routed_experts`` too, since the root is one row's: the worker refuses a shared
-    prefix whose positions differ and unshares one whose routes differ, which would pack more than the plan billed.
+    to one short of its shortest row, so every row keeps a continuation, then rounded down to
+    ``settings.prefix_chunk``; below ``settings.min_shared`` it shares nothing. All-pad rows take no part: they leave
+    the group's sharing to the rows that have tokens. Rows must agree on ``position_ids`` and replayed
+    ``routed_experts`` too, since the root is one row's: the worker refuses a shared prefix whose positions differ
+    and unshares one whose routes differ, which would pack more than the plan billed.
     """
     groups = prompt_groups(batch)
     first = first_weighted_positions(batch)
@@ -146,19 +148,24 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     if groups is None or first is None or not torch.is_tensor(input_ids):
         return None, None
     valid = _valid_mask(batch)
+    lengths = [int(n) for n in valid.sum(-1).tolist()]
     per_token = [input_ids] + [
         value
         for value in (_per_token(batch, key, valid) for key in ("position_ids", "routed_experts"))
         if value is not None
     ]
-    shared = []
+    reads = list(first)
+    live_groups = []
     for rows in groups:
-        if len(rows) < 2:
-            shared.append(0)
+        live = [row for row in rows if lengths[row] > 0]
+        live_groups.append(live)
+        if len(live) < 2:
             continue
-        agreed = min(_common_prefix([value[row][valid[row]] for row in rows]) for value in per_token)
-        length = shared_prefix_length(min(agreed, *(first[row] for row in rows)), settings.prefix_chunk)
-        shared.append(length if length >= max(settings.min_shared, 1) else 0)
+        agreed = min(_common_prefix([value[row][valid[row]] for row in live]) for value in per_token)
+        cap = min(agreed, min(lengths[row] for row in live) - 1)
+        for row in live:
+            reads[row] = min(reads[row], cap)
+    shared = shared_lengths(reads, live_groups, chunk=settings.prefix_chunk, min_shared=settings.min_shared)
     return groups, shared
 
 
