@@ -212,14 +212,20 @@ class _MoEModel(torch.nn.Module):
         return h.float().sum()
 
 
-def _ep_engine(world: int, stage: int, ep_size: int):
+def _ep_engine(world: int, stage: int, ep_size: int, sp_size: int = 1):
     import deepspeed
     import deepspeed.runtime.engine as ds_engine
     import torch.distributed as dist
     from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
     from deepspeed.utils import groups
 
-    groups._create_expert_and_data_parallel(ep_size)
+    mpu = None
+    if sp_size > 1:
+        from arctic_platform.model.parallel.groups import setup_parallel_groups
+
+        mpu = setup_parallel_groups(sp_size, ep_size, world_size=world, gpus_per_node=world).mpu
+    else:
+        groups._create_expert_and_data_parallel(ep_size)
     group_name = f"ep_size_{ep_size}"
     model = _MoEModel(dist.get_rank(groups._get_expert_parallel_group(group_name)), ep_size)
     for block in model.layers:
@@ -240,7 +246,7 @@ def _ep_engine(world: int, stage: int, ep_size: int):
     optimizer = torch.optim.AdamW(param_groups, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
     config = {
         "train_micro_batch_size_per_gpu": 1,
-        "train_batch_size": world,
+        "train_batch_size": world // sp_size,
         "gradient_accumulation_steps": 1,
         "gradient_clipping": 1.0,
         "bf16": {"enabled": True},
@@ -248,7 +254,7 @@ def _ep_engine(world: int, stage: int, ep_size: int):
         "communication_data_type": "fp32",
     }
     try:
-        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
     finally:
         ds_engine.DeepSpeedEngine._configure_distributed_model = original
     return engine, group_name
@@ -335,6 +341,51 @@ def _ep_load(rank: int, world: int, port: int, root: str, stage: int, ep_size: i
         dist.destroy_process_group()
 
 
+def _ep_mesh_save(rank: int, world: int, port: int, root: str) -> None:
+    import json
+
+    import torch.distributed as dist
+
+    from arctic_platform.common.utils.expert_parallel_checkpoint import EXPERT_LAYOUT_FILE
+    from arctic_platform.common.utils.expert_parallel_checkpoint import save_expert_parallel_checkpoint
+
+    _init(rank, world, port)
+    try:
+        engine, _ = _ep_engine(world, 2, 2, sp_size=2)
+        _ep_train_step(engine)
+        save_expert_parallel_checkpoint(engine, str(Path(root) / "ckpt"))
+        dist.barrier()
+        layout = json.loads((Path(root) / "ckpt" / _EP_TAG / EXPERT_LAYOUT_FILE).read_text())
+        assert layout["expert_data_parallel_ranks"] == [[0, 1], [2, 3]], layout
+    finally:
+        dist.destroy_process_group()
+
+
+def _ep_refused_load(rank: int, world: int, port: int, root: str) -> None:
+    import torch.distributed as dist
+
+    from arctic_platform.common.utils.universal_checkpoint import CheckpointPeerFailed
+    from arctic_platform.common.utils.universal_checkpoint import load_checkpoint_with_dp_resize
+
+    _init(rank, world, port)
+    try:
+        engine, _ = _ep_engine(world, 2, 2)
+        ckpt = Path(root) / "ckpt"
+        before = sorted(p.name for p in ckpt.iterdir())
+        try:
+            load_checkpoint_with_dp_resize(engine, str(ckpt))
+        except CheckpointPeerFailed:
+            assert rank != 0
+        except RuntimeError as e:
+            assert rank == 0 and "not resizable yet" in str(e), e
+        else:
+            raise AssertionError("the resize of an expert layout the converter misreads was not refused")
+        dist.barrier()
+        assert sorted(p.name for p in ckpt.iterdir()) == before
+    finally:
+        dist.destroy_process_group()
+
+
 @require_deepspeed
 @require_torch_multi_gpu
 class TestUniversalCheckpointResize(TestCasePlus):
@@ -384,3 +435,10 @@ class TestUniversalCheckpointResize(TestCasePlus):
 
     def test_expert_parallel_zero1_grow(self):
         self._check_ep(1, 2, [(4, True)])
+
+    def test_expert_parallel_on_the_sequence_parallel_mesh_is_refused(self):
+        # Saved at SP 2 x EP 2 on 4 ranks through setup_parallel_groups, whose mesh puts EP rank 0's replicas on
+        # ranks 0 and 1 where the converter expects 0 and 2; loaded at DP 2 without SP.
+        root = self.get_auto_remove_tmp_dir()
+        self._spawn(4, _ep_mesh_save, root)
+        self._spawn(2, _ep_refused_load, root)
