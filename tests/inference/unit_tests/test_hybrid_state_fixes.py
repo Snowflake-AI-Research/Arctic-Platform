@@ -207,7 +207,7 @@ def test_packed_cache_bound_to_kernel_blocks_matches_upstream_zeroer():
             assert actual == reference
 
 
-def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks):
+def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks, max_model_len=1 << 16):
     apply_hybrid_state_fixes()
     mamba = MambaSpec(
         block_size=640,
@@ -227,7 +227,7 @@ def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks):
     )
     return KVCacheManager(
         config,
-        max_model_len=1 << 16,
+        max_model_len=max_model_len,
         enable_caching=True,
         hash_block_size=hash_block_size,
         scheduler_block_size=640 * dcp,
@@ -235,12 +235,14 @@ def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks):
     )
 
 
-def test_hits_inside_a_checkpointed_mamba_block_are_refused():
-    """64-token hits inside 640-token state blocks: a replay hitting 960 can
-    run one chunk to an exported checkpoint, and the slot still holding the
-    state after 960 tokens is cached as the state after 1,280."""
-    with pytest.raises(ValueError, match="prefix_match_unit"):
-        _hybrid_kv_cache_manager(hash_block_size=64, dcp=1, checkpoint_blocks=1)
+@pytest.mark.parametrize("dcp", [1, 8])
+def test_hits_inside_a_checkpointed_mamba_block_are_refused(dcp):
+    with pytest.raises(ValueError, match="prefix_match_unit=640"):
+        _hybrid_kv_cache_manager(hash_block_size=64, dcp=dcp, checkpoint_blocks=1)
+
+
+def test_short_context_cannot_run_past_an_internal_checkpoint():
+    _hybrid_kv_cache_manager(64, 1, 1, max_model_len=1280)
 
 
 @pytest.mark.parametrize("hash_block_size, dcp, checkpoint_blocks",

@@ -156,18 +156,18 @@ class KVCacheManagerPatch(ArcticPatch[KVCacheManager]):
                  if isinstance(m, MambaManager)]
         # Prefill checkpoints let a chunk resumed inside a state block run past
         # its end, and the slot still holding the resumed state is then cached.
-        if not (self.enable_caching and mamba
+        if not (self.enable_caching
                 and all(m.has_prefill_checkpoint_blocks for m in mamba)):
             return
         for m in mamba:
-            if m.cache_hit_alignment_tokens < m.block_size:
+            # An internal checkpoint must fit strictly between the resume and running columns.
+            if (m.cache_hit_alignment_tokens < m.block_size
+                    and self.max_model_len > 2 * m.block_size):
                 raise ValueError(
-                    f"Prefix-cache hits land every "
-                    f"{m.cache_hit_alignment_tokens} tokens, inside "
-                    f"{m.block_size}-token Mamba state blocks with prefill "
-                    "checkpoints; this vLLM can then cache a prefill resumed "
-                    "inside a block as that block's end state. Set "
-                    f"prefix_match_unit to a multiple of {m.block_size}.")
+                    f"Prefix hits aligned to {m.cache_hit_alignment_tokens} tokens "
+                    f"can key a partial Mamba state as a full {m.block_size}-token block. "
+                    f"Use prefix_match_unit={m.block_size} if all groups support "
+                    "that state-block alignment, or disable prefix caching.")
 
 
 class KVBlockZeroerPatch(ArcticPatch[KVBlockZeroer]):
