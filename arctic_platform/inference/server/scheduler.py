@@ -349,6 +349,10 @@ class Scheduler:
             if ws.handle is handle and ws.record_death(error):
                 self._notify()
 
+    def dead_worker_indices(self) -> list[int]:
+        """Indices of the workers whose actor or engine died."""
+        return [i for i, ws in enumerate(self._workers) if ws.death is not None]
+
     def mark_worker_unavailable(self, idx: int) -> None:
         self._check_idx(idx)
         self._workers[idx].available = False
