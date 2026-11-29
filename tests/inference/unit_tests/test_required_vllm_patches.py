@@ -8,6 +8,7 @@ from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
+from arctic_platform.inference.vllm import sparse_mla_verify_rows
 from arctic_platform.inference.vllm import spec_decode_grammar
 from arctic_platform.inference.vllm import tp_spec_decode_sync
 from arctic_platform.inference.vllm import xgrammar_stop_mask
@@ -73,6 +74,12 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("deepseek_v41_lora"),
     )
 
+    monkeypatch.setattr(
+        sparse_mla_verify_rows,
+        "ensure_sparse_mla_verify_rows_skip_dense_mha",
+        lambda: calls.append("sparse_mla_verify_rows"),
+    )
+
     required_patches.apply_required_vllm_patches()
 
     assert calls == [
@@ -88,4 +95,5 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "mrope_yarn",
         "mamba_completion_refresh",
         "deepseek_v41_lora",
+        "sparse_mla_verify_rows",
     ]
