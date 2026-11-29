@@ -157,10 +157,11 @@ def _has_model_parallelism(state: dict | None) -> bool:
 
 
 def require_complete_checkpoint(tag_dir: str) -> int:
-    """Return the saved DP size after checking ``tag_dir`` holds every DP rank's optimizer shard.
+    """Return the saved DP size after checking ``tag_dir`` holds exactly the optimizer shards of DP ranks ``0..N-1``.
 
-    The converter infers the DP size from the shards it finds, so a partial set would convert without error into
-    wrong tensors. A node-local checkpoint written by a multi-node job holds only that node's shards.
+    The converter infers the DP size from the shards it finds, so a partial set, or a reused tag directory that still
+    holds a larger DP size's shards, would convert without error into wrong tensors. A node-local checkpoint written
+    by a multi-node job holds only that node's shards.
     """
     saved = saved_dp_world_size(tag_dir)
     if saved is None:
@@ -172,6 +173,12 @@ def require_complete_checkpoint(tag_dir: str) -> int:
         raise RuntimeError(
             f"{tag_dir!r} was saved at DP size {saved} but lacks the optimizer shards of rank(s) {missing}; "
             "converting it to a universal checkpoint needs every rank's shard."
+        )
+    extra = sorted(present - set(range(saved)))
+    if extra:
+        raise RuntimeError(
+            f"{tag_dir!r} was saved at DP size {saved} but also holds optimizer shards of rank(s) {extra}, left by "
+            "another save into the same tag directory; the converter would read them as part of this checkpoint."
         )
     return saved
 

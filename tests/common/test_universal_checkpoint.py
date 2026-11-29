@@ -173,6 +173,16 @@ class TestCheckpointInspection(TestCasePlus):
         _write_checkpoint(root / TAG, dp=4)
         self.assertEqual(uc.require_complete_checkpoint(str(root / TAG)), 4)
 
+    def test_extra_optimizer_shards_are_refused(self):
+        # A DP 2 save into a tag directory that a DP 4 save used: the converter would infer DP 4 from the files.
+        root = Path(self.get_auto_remove_tmp_dir())
+        _write_checkpoint(root / TAG, dp=4)
+        _write_checkpoint(root / TAG, dp=2)
+        with self.assertRaisesRegex(
+            RuntimeError, r"saved at DP size 2 but also holds optimizer shards of rank\(s\) \[2, 3\]"
+        ):
+            uc.require_complete_checkpoint(str(root / TAG))
+
 
 @require_deepspeed
 class TestConversion(TestCasePlus):
