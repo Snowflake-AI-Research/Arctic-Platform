@@ -478,6 +478,36 @@ def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: S
     )
 
 
+def remove_stale_universal_copies(out_root: str, source: str, max_age_s: float) -> list[str]:
+    """Remove ``<source>_universal_*`` and ``*.autoep-input`` entries of ``out_root`` older than ``max_age_s``.
+
+    A converting rank killed before its cleanup (by an OOM killer or a preemption) leaves them behind. Best effort;
+    returns the names removed.
+    """
+    prefix = f"{source}{UNIVERSAL_TAG_SUFFIX}_"
+    cutoff = time.time() - max_age_s
+    removed = []
+    try:
+        with os.scandir(out_root) as scan:
+            entries = [e for e in scan if e.name.startswith(prefix) or e.name.endswith(_AUTOEP_INPUT_SUFFIX)]
+    except FileNotFoundError:
+        return removed
+    for entry in entries:
+        try:
+            if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                os.remove(entry.path)
+        except OSError:
+            continue
+        removed.append(entry.name)
+    if removed:
+        logger.info("removed universal copies older than %.0fs under %s: %s", max_age_s, out_root, removed)
+    return removed
+
+
 def expert_parallel_parameter_names(module) -> list[str]:
     """Names of ``module``'s parameters that DeepSpeed shards over an expert-parallel group."""
     return [
@@ -749,6 +779,8 @@ def load_checkpoint_with_dp_resize(
                     logger.info(
                         "resizing %s from DP %d to DP %d via %s", src, saved, engine.seq_dp_world_size, out_tag
                     )
+                    # A live load's copy is younger: its ranks give up after ``conversion_timeout_s``.
+                    remove_stale_universal_copies(out_root, source, conversion_timeout_s)
                     convert_to_universal(src, os.path.join(out_root, out_tag), expert_shards=shards)
                 except Exception as exc:
                     error = exc
