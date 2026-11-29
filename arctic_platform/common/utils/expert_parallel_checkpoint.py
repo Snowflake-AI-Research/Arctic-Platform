@@ -44,6 +44,7 @@ from typing import Any
 from .universal_checkpoint import _gather
 from .universal_checkpoint import _saved_model_state
 from .universal_checkpoint import _world
+from .universal_checkpoint import checkpoint_copy_key
 from .universal_checkpoint import expert_parallel_parameter_names
 from .universal_checkpoint import is_copy_leader
 from .universal_checkpoint import latest_tag
@@ -248,18 +249,20 @@ def keep_local_expert_params(engine) -> Iterator[None]:
 def save_expert_shards(engine, tag_dir: str) -> None:
     """Write this EP rank's experts and the expert-parallel layout to ``tag_dir``. Collective.
 
-    Expert-data-parallel replicas match, so each EP rank's file has one writer, its lowest rank. Every writer also
-    writes ``expert_parallel_layout.json``, with the same content.
+    Expert-data-parallel replicas match, so each EP rank's file is written once per copy of the checkpoint
+    directory: by its lowest rank, or under ``engine.use_node_local_storage()`` by its lowest rank on each node, so
+    that every node's copy holds the expert files its ranks load. Every writer also writes
+    ``expert_parallel_layout.json``, with the same content.
     """
     import torch
 
     items, ep_rank, _ = expert_params_and_ranks(engine)
     ep_size, edp_ranks = expert_data_parallel_ranks(engine)
     rank, _ = _world()
-    entries = _gather((ep_rank, edp_ranks))
-    if not is_copy_leader([entry_ep_rank for entry_ep_rank, _ in entries], rank):
+    entries = _gather((ep_rank, edp_ranks, checkpoint_copy_key(engine.use_node_local_storage())))
+    if not is_copy_leader([(entry_ep_rank, key) for entry_ep_rank, _, key in entries], rank):
         return
-    groups = dict(entries)
+    groups = {entry_ep_rank: ranks for entry_ep_rank, ranks, _ in entries}
     os.makedirs(tag_dir, exist_ok=True)
     path = os.path.join(tag_dir, expert_shard_name(ep_rank))
     partial = path + ".partial"
