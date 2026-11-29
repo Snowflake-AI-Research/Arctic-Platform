@@ -168,7 +168,7 @@ class TestCheckpointInspection(TestCasePlus):
     def test_partial_checkpoint_is_refused(self):
         root = Path(self.get_auto_remove_tmp_dir())
         _write_checkpoint(root / TAG, dp=4, shards=[0, 1])
-        with self.assertRaisesRegex(RuntimeError, r"lacks the optimizer shards of rank\(s\) \[2, 3\]"):
+        with self.assertRaisesRegex(uc.IncompleteCheckpointError, r"lacks the optimizer shards of rank\(s\) \[2, 3\]"):
             uc.require_complete_checkpoint(str(root / TAG))
         _write_checkpoint(root / TAG, dp=4)
         self.assertEqual(uc.require_complete_checkpoint(str(root / TAG)), 4)
@@ -623,6 +623,22 @@ class TestLoadWithDpResize(TestCasePlus):
                 if uc.is_universal_converter(engine, node_local_storage=node_local):
                     found.append(rank)
             self.assertEqual(found, converters, node_local)
+
+    def test_a_partial_node_local_copy_says_each_node_needs_the_whole_tag(self):
+        # A multi-node job's node-local copy holds only its node's optimizer shards, and only node 0's holds the
+        # model states.
+        hint = "each node's copy of the checkpoint must hold the whole tag: use shared storage, or replicate the tag"
+        _write_checkpoint(self.root / TAG, dp=4, shards=[0, 1])
+        for node_local in (True, False):
+            with self.subTest(node_local=node_local):
+                engine = _FakeEngine(dp=2, node_local=node_local)
+                with self.assertRaisesRegex(uc.IncompleteCheckpointError, r"rank\(s\) \[2, 3\]") as raised:
+                    uc.load_checkpoint_with_dp_resize(engine, str(self.root))
+                self.assertEqual(hint in str(raised.exception), node_local)
+                self.assertEqual(engine.loads, [])
+        (self.root / TAG / "mp_rank_00_model_states.pt").unlink()
+        with self.assertRaisesRegex(uc.IncompleteCheckpointError, f"no mp_rank_00_model_states.pt .*{hint}"):
+            uc.require_complete_checkpoint(str(self.root / TAG), node_local_storage=True)
 
     def test_partial_checkpoint_fails_before_loading(self):
         _write_checkpoint(self.root / TAG, dp=4, shards=[0, 1, 2])
