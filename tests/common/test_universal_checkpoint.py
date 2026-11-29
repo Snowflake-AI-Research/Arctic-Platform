@@ -414,18 +414,33 @@ class TestResizeSupport(TestCasePlus):
         with self.assertRaisesRegex(RuntimeError, "ZeRO stages 1 and 2, not stage 3"):
             uc.require_resize_support(_FakeEngine(dp=2, stage=3))
 
-    def test_sequence_parallel_needs_a_fixed_deepspeed(self):
-        import deepspeed
+    def test_sequence_parallel_needs_a_deepspeed_that_records_one_replica(self):
+        import deepspeed.runtime.engine as ds_engine
+        from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
+        from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size
+        from deepspeed.utils.bwc import bwc_tensor_model_parallel_world_size
+
+        def reads_tp_from_the_mpu(mpu):
+            # What a DeepSpeed without the fix records: the mpu's model-parallel size, which Ulysses sets to the SP size.
+            tp, pp = bwc_tensor_model_parallel_world_size(mpu), bwc_pipeline_parallel_world_size(mpu)
+            return {CHECKPOINT_PARALLEL_DIMS: {"tp_degree": tp, "pp_degree": pp}}
+
+        def ignores_a_sequence_parallel_mpu(mpu):
+            return reads_tp_from_the_mpu(None if hasattr(mpu, "initialize_sequence_parallel") else mpu)
 
         sp_mpu = SimpleNamespace(initialize_sequence_parallel=lambda size: None)
-        original = deepspeed.__version__
-        self.addCleanup(setattr, deepspeed, "__version__", original)
-        deepspeed.__version__ = "0.20.1"
-        with self.assertRaisesRegex(RuntimeError, r"deepspeed>=0\.20\.2, found 0\.20\.1"):
+        patcher = mock.patch.object(ds_engine, "_checkpoint_parallel_metadata", reads_tp_from_the_mpu, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertFalse(uc.deepspeed_records_sequence_parallel_as_one_replica())
+        with self.assertRaisesRegex(RuntimeError, "records the sequence-parallel size as TP"):
             uc.require_resize_support(_FakeEngine(dp=2, mpu=sp_mpu))
         uc.require_resize_support(_FakeEngine(dp=2))
-        deepspeed.__version__ = uc.SEQUENCE_PARALLEL_MIN_DEEPSPEED
+        ds_engine._checkpoint_parallel_metadata = ignores_a_sequence_parallel_mpu
+        self.assertTrue(uc.deepspeed_records_sequence_parallel_as_one_replica())
         uc.require_resize_support(_FakeEngine(dp=2, mpu=sp_mpu))
+        del ds_engine._checkpoint_parallel_metadata
+        self.assertFalse(uc.deepspeed_records_sequence_parallel_as_one_replica())
 
 
 @require_deepspeed
@@ -623,6 +638,26 @@ class TestLoadWithDpResize(TestCasePlus):
                 if uc.is_universal_converter(engine, node_local_storage=node_local):
                     found.append(rank)
             self.assertEqual(found, converters, node_local)
+
+    def test_sequence_parallel_resize_needs_a_checkpoint_recorded_as_one_replica(self):
+        from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
+
+        original = uc.deepspeed_records_sequence_parallel_as_one_replica
+        self.addCleanup(setattr, uc, "deepspeed_records_sequence_parallel_as_one_replica", original)
+        uc.deepspeed_records_sequence_parallel_as_one_replica = lambda: True
+        sp_mpu = SimpleNamespace(initialize_sequence_parallel=lambda size: None)
+        # Saved at SP 2 by a DeepSpeed that records the SP size as TP.
+        _write_checkpoint(self.root / TAG, dp=4, **{CHECKPOINT_PARALLEL_DIMS: {"tp_degree": 2, "pp_degree": 1}})
+        with self.assertRaisesRegex(RuntimeError, r"records parallel dims \{'tp_degree': 2, 'pp_degree': 1\}"):
+            uc.load_checkpoint_with_dp_resize(_FakeEngine(dp=2, mpu=sp_mpu), str(self.root))
+        self.assertEqual(self.converted, [])
+        # Without sequence parallelism the converter, not this check, reads the dims.
+        uc.load_checkpoint_with_dp_resize(_FakeEngine(dp=2), str(self.root))
+        self.assertEqual(len(self.converted), 1)
+        _write_checkpoint(self.root / TAG, dp=4, **{CHECKPOINT_PARALLEL_DIMS: {"tp_degree": 1, "pp_degree": 1}})
+        engine = _FakeEngine(dp=2, mpu=sp_mpu)
+        uc.load_checkpoint_with_dp_resize(engine, str(self.root))
+        self.assertEqual([universal for _dir, _tag, universal, _kwargs in engine.loads], [True])
 
     def test_a_partial_node_local_copy_says_each_node_needs_the_whole_tag(self):
         # A multi-node job's node-local copy holds only its node's optimizer shards, and only node 0's holds the

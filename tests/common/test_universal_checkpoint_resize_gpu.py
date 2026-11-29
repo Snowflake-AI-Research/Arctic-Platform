@@ -412,13 +412,12 @@ class TestUniversalCheckpointResize(TestCasePlus):
         self._check(1, (2, 1), [(2, 1, True), (4, 1, True)])
 
     def test_ulysses_sequence_parallel(self):
-        import deepspeed
-        from packaging.version import Version
+        from arctic_platform.common.utils.universal_checkpoint import (
+            deepspeed_records_sequence_parallel_as_one_replica,
+        )
 
-        from arctic_platform.common.utils.universal_checkpoint import SEQUENCE_PARALLEL_MIN_DEEPSPEED
-
-        if Version(deepspeed.__version__) < Version(SEQUENCE_PARALLEL_MIN_DEEPSPEED):
-            self.skipTest(f"Ulysses SP universal resize needs deepspeed>={SEQUENCE_PARALLEL_MIN_DEEPSPEED}")
+        if not deepspeed_records_sequence_parallel_as_one_replica():
+            self.skipTest("this DeepSpeed records Ulysses sequence parallelism as TP, so SP checkpoints do not resize")
         # Saved at SP 2 x DP 2; loaded at SP 2 x DP 1 and at DP 1 without SP.
         self._check(2, (4, 2), [(2, 2, True), (1, 1, True)])
 
