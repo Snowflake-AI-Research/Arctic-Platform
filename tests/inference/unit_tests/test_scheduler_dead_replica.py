@@ -44,8 +44,8 @@ async def test_requests_routed_to_a_dead_replica_finish_on_a_live_one(death):
     scheduler._keys["group"] = 0
     futures = [scheduler.submit(f"p{i}", {}, routing_key="group") for i in range(4)]
     assert len(scheduler._workers[0].waiting) == 2
-    assert await asyncio.wait_for(asyncio.gather(*futures), timeout=1) == [{"text": f"p{i}"} for i in range(4)]
-    assert await asyncio.wait_for(scheduler.submit("next", {}, routing_key="group"), 1) == {"text": "next"}
+    assert await asyncio.wait_for(asyncio.gather(*futures), timeout=1) == [{"text": f"p{i}", "replica_id": 1} for i in range(4)]
+    assert await asyncio.wait_for(scheduler.submit("next", {}, routing_key="group"), 1) == {"text": "next", "replica_id": 1}
     assert [scheduler.is_worker_available(i) for i in range(2)] == [False, True]
     assert all(ws.active_requests == 0 and not ws.inflight for ws in scheduler._workers)
     scheduler.mark_worker_unavailable(1)
@@ -84,7 +84,7 @@ async def test_late_death_does_not_quarantine_a_replacement():
     scheduler.mark_worker_unavailable(0)
     scheduler.update_worker_handle(0, _worker())
     scheduler.mark_worker_available(0)
-    assert await asyncio.wait_for(future, timeout=1) == {"text": "p"}
+    assert (await asyncio.wait_for(future, timeout=1))["text"] == "p"
     assert scheduler.is_worker_available(0)
 
 
@@ -107,7 +107,7 @@ async def test_health_monitor_removes_a_dead_engine_before_generate(monkeypatch)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     await asyncio.wait_for(pool._monitor_health(), 1)
     pool._scheduler._keys["group"] = 0
-    assert await pool.generate([1], {}, routing_key="group") == [{"text": [1]}]
+    assert await pool.generate([1], {}, routing_key="group") == [{"text": [1], "replica_id": 1}]
     dead.generate.remote.assert_not_called()
     pool._scheduler.remove_last_worker()
     with pytest.raises(EngineDeadError):
