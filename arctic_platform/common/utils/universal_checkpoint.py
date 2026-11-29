@@ -47,13 +47,12 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 UNIVERSAL_TAG_SUFFIX = "_universal"
-# First DeepSpeed release that records and loads Ulysses sequence-parallel checkpoints as TP=1.
-SEQUENCE_PARALLEL_MIN_DEEPSPEED = "0.20.2"
 # How long the other ranks wait for one rank's ds_to_universal. It reads and rewrites the whole checkpoint, which on
 # shared storage outlasts DeepSpeed's default process-group timeout.
 DEFAULT_CONVERSION_TIMEOUT_S = 4 * 3600
@@ -500,19 +499,69 @@ def universal_load(engine) -> Iterator[None]:
         config.load_universal_checkpoint = saved
 
 
+def _is_sequence_parallel(engine) -> bool:
+    return hasattr(engine.mpu, "initialize_sequence_parallel")
+
+
+def deepspeed_records_sequence_parallel_as_one_replica() -> bool:
+    """Whether the installed DeepSpeed saves a Ulysses sequence-parallel engine's checkpoint as TP=1 and PP=1.
+
+    A Ulysses mpu reports its sequence-parallel group through the model-parallel accessors. A DeepSpeed that reads the
+    TP size from them records the SP size as TP (fixed by https://github.com/deepspeedai/DeepSpeed/pull/9178), and
+    the converter then expects a model-states file per TP rank that the save never wrote.
+    """
+    try:
+        from deepspeed.runtime.engine import _checkpoint_parallel_metadata
+    except ImportError:
+        return False
+    from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
+    from deepspeed.checkpoint.constants import CHECKPOINT_PP_DEGREE
+    from deepspeed.checkpoint.constants import CHECKPOINT_TP_DEGREE
+
+    sp_size = 2
+    ulysses_mpu = SimpleNamespace(
+        initialize_sequence_parallel=lambda size: None,
+        get_sequence_parallel_world_size=lambda: sp_size,
+        get_model_parallel_world_size=lambda: sp_size,
+        get_model_parallel_rank=lambda: 0,
+        get_model_parallel_group=lambda: None,
+    )
+    dims = _checkpoint_parallel_metadata(ulysses_mpu).get(CHECKPOINT_PARALLEL_DIMS, {})
+    return dims.get(CHECKPOINT_TP_DEGREE) == 1 and dims.get(CHECKPOINT_PP_DEGREE) == 1
+
+
 def require_resize_support(engine) -> None:
     """Raise unless ``engine`` can load a universal checkpoint converted from another DP size."""
     import deepspeed
-    from packaging.version import Version
 
     stage = engine.zero_optimization_stage()
     if stage not in (1, 2):
         raise RuntimeError(f"universal-checkpoint DP resize supports ZeRO stages 1 and 2, not stage {stage}")
-    sequence_parallel = hasattr(engine.mpu, "initialize_sequence_parallel")
-    if sequence_parallel and Version(deepspeed.__version__) < Version(SEQUENCE_PARALLEL_MIN_DEEPSPEED):
+    if _is_sequence_parallel(engine) and not deepspeed_records_sequence_parallel_as_one_replica():
         raise RuntimeError(
-            "universal-checkpoint DP resize with Ulysses sequence parallelism needs "
-            f"deepspeed>={SEQUENCE_PARALLEL_MIN_DEEPSPEED}, found {deepspeed.__version__}"
+            "universal-checkpoint DP resize with Ulysses sequence parallelism needs a DeepSpeed that records "
+            f"sequence-parallel checkpoints as TP=1 and PP=1; deepspeed {deepspeed.__version__} records the "
+            "sequence-parallel size as TP (see https://github.com/deepspeedai/DeepSpeed/pull/9178)"
+        )
+
+
+def require_single_replica_dims(tag_dir: str) -> None:
+    """Raise unless the model states under ``tag_dir`` record TP=1 and PP=1.
+
+    A sequence-parallel engine resizes only such a checkpoint: a Ulysses save by a DeepSpeed without the fix of
+    ``deepspeed_records_sequence_parallel_as_one_replica`` records the SP size as TP.
+    """
+    from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
+    from deepspeed.checkpoint.constants import CHECKPOINT_PP_DEGREE
+    from deepspeed.checkpoint.constants import CHECKPOINT_TP_DEGREE
+
+    state = _saved_model_state(tag_dir)
+    dims = state.get(CHECKPOINT_PARALLEL_DIMS) if state is not None else None
+    if not isinstance(dims, dict) or dims.get(CHECKPOINT_TP_DEGREE) != 1 or dims.get(CHECKPOINT_PP_DEGREE) != 1:
+        raise RuntimeError(
+            f"{tag_dir!r} records parallel dims {dims!r}, not TP=1 and PP=1; a sequence-parallel resize needs a "
+            "checkpoint saved by a DeepSpeed that records Ulysses sequence parallelism as TP=1 (an older one records "
+            "the sequence-parallel size as TP)"
         )
 
 
@@ -685,6 +734,8 @@ def load_checkpoint_with_dp_resize(
                         raise RuntimeError(
                             f"{src!r} was saved at DP size {saved}, but its listing has {saved_dp} optimizer shards"
                         )
+                    if _is_sequence_parallel(engine):
+                        require_single_replica_dims(src)
                     shards = None
                     if expert_parallel:
                         if not has_expert_shards(src):
