@@ -22,19 +22,30 @@ at the same EP size.
 
 Expert parameters are the ones DeepSpeed shards over an expert-parallel group: ``allreduce=False`` and a
 ``group_name``. Torch and DeepSpeed are imported lazily.
+
+The checkpoint also records, in ``expert_parallel_layout.json``, the ZeRO DP ranks of each EP rank's
+expert-data-parallel group, which hold that EP rank's expert optimizer state. ``ds_to_universal`` assumes DeepSpeed's
+own expert-data-parallel layout, so a resize refuses a checkpoint whose recorded layout differs (see
+``require_resizable_expert_layout``).
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import pickle
 import re
 from collections.abc import Iterator
+from collections.abc import Sequence
 from typing import Any
 
+from .universal_checkpoint import _gather
+from .universal_checkpoint import _saved_model_state
+from .universal_checkpoint import _world
 from .universal_checkpoint import expert_parallel_parameter_names
+from .universal_checkpoint import is_copy_leader
 from .universal_checkpoint import latest_tag
 from .universal_checkpoint import universal_load
 
@@ -42,6 +53,8 @@ logger = logging.getLogger(__name__)
 
 EXPERT_SHARD_FMT = "experts_ep_rank_{ep_rank:03d}.pt"
 _EXPERT_SHARD_RE = re.compile(r"experts_ep_rank_\d{3,}\.pt")
+EXPERT_LAYOUT_FILE = "expert_parallel_layout.json"
+_EXPERT_LAYOUT_VERSION = 1
 
 
 def expert_shard_name(ep_rank: int) -> str:
@@ -64,6 +77,103 @@ def expert_params_and_ranks(engine) -> tuple[list[tuple[str, Any]], int, int]:
     ep_rank = dist.get_rank(group=ds_groups._get_expert_parallel_group(group_name))
     edp_rank = dist.get_rank(group=ds_groups._get_expert_data_parallel_group(group_name))
     return items, ep_rank, edp_rank
+
+
+def expert_data_parallel_ranks(engine) -> tuple[int, list[int]]:
+    """The EP size and the sorted global ranks of this rank's expert-data-parallel group.
+
+    A global rank is the rank's ZeRO DP rank: the expert-parallel format converts only without TP or PP.
+    """
+    import deepspeed.utils.groups as ds_groups
+    import torch.distributed as dist
+
+    items, _, _ = expert_params_and_ranks(engine)
+    group_name = items[0][1].group_name
+    ep_size = dist.get_world_size(group=ds_groups._get_expert_parallel_group(group_name))
+    edp_group = ds_groups._get_expert_data_parallel_group(group_name)
+    return ep_size, sorted(dist.get_process_group_ranks(edp_group))
+
+
+def expert_layout(ep_size: int, groups: Sequence[Sequence[int]]) -> dict:
+    """The content of ``expert_parallel_layout.json``: ``groups[r]`` holds EP rank ``r``'s ZeRO DP ranks."""
+    return {
+        "format_version": _EXPERT_LAYOUT_VERSION,
+        "ep_size": ep_size,
+        "expert_data_parallel_ranks": [sorted(ranks) for ranks in groups],
+    }
+
+
+def _write_expert_layout(tag_dir: str, layout: dict, rank: int) -> None:
+    path = os.path.join(tag_dir, EXPERT_LAYOUT_FILE)
+    # The writers of every EP rank may share the directory, so each stages its own file.
+    partial = f"{path}.{rank}.partial"
+    try:
+        with open(partial, "w", encoding="utf-8") as f:
+            json.dump(layout, f)
+        os.replace(partial, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial)
+        raise
+
+
+def _layout_groups(layout: Any) -> list[list[int]] | None:
+    """The recorded groups of a well-formed layout, else ``None``."""
+    if not isinstance(layout, dict) or layout.get("format_version") != _EXPERT_LAYOUT_VERSION:
+        return None
+    ep_size, groups = layout.get("ep_size"), layout.get("expert_data_parallel_ranks")
+    if not isinstance(ep_size, int) or isinstance(ep_size, bool) or ep_size < 1:
+        return None
+    if not isinstance(groups, list) or len(groups) != ep_size:
+        return None
+    for ranks in groups:
+        if not isinstance(ranks, list) or not ranks:
+            return None
+        if not all(isinstance(r, int) and not isinstance(r, bool) for r in ranks):
+            return None
+    return [sorted(ranks) for ranks in groups]
+
+
+def require_resizable_expert_layout(tag_dir: str, dp_size: int) -> None:
+    """Raise unless the layout recorded under ``tag_dir`` is the one ``ds_to_universal`` reads at ``dp_size``.
+
+    The converter takes EP rank ``r``'s expert fragments from the ZeRO DP ranks of DeepSpeed's expert-data-parallel
+    layout, chosen by the checkpoint's ``use_data_before_expert_parallelism``. A checkpoint whose expert-data-parallel
+    groups are other ranks, as on a mesh that strides expert parallelism over sequence parallelism, would convert
+    into scrambled expert masters and moments.
+    """
+    from deepspeed.checkpoint.autoep_universal import _autoep_zero12_dp_ranks
+
+    path = os.path.join(tag_dir, EXPERT_LAYOUT_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            layout = json.load(f)
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"{tag_dir!r} has no {EXPERT_LAYOUT_FILE}: it was saved before expert-parallel checkpoints recorded "
+            "their layout. Save it once with this version to load it at another DP size."
+        ) from None
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"{path!r} is malformed: {e}") from e
+    groups = _layout_groups(layout)
+    if groups is None:
+        raise RuntimeError(f"{path!r} is malformed: {layout!r}")
+    state = _saved_model_state(tag_dir)
+    ds_config = state.get("ds_config", {}) if state is not None else None
+    data_before_expert = (
+        ds_config.get("use_data_before_expert_parallelism", False) if isinstance(ds_config, dict) else None
+    )
+    if not isinstance(data_before_expert, bool):
+        raise RuntimeError(f"{tag_dir!r} records no boolean use_data_before_expert_parallelism in its model states")
+    ep_size = len(groups)
+    expected = [list(_autoep_zero12_dp_ranks(r, dp_size, ep_size, data_before_expert)) for r in range(ep_size)]
+    if groups != expected:
+        raise RuntimeError(
+            f"{tag_dir!r} was saved with expert-data-parallel groups {groups} (the ZeRO DP ranks of each EP rank), "
+            f"but ds_to_universal reads them as {expected} at DP size {dp_size} with "
+            f"use_data_before_expert_parallelism={data_before_expert}; this expert-parallel layout is not "
+            "resizable yet."
+        )
 
 
 def has_expert_shards(tag_dir: str) -> bool:
@@ -136,12 +246,20 @@ def keep_local_expert_params(engine) -> Iterator[None]:
 
 
 def save_expert_shards(engine, tag_dir: str) -> None:
-    """Write this EP rank's experts to ``tag_dir``; one writer per EP rank, since expert-data-parallel replicas match."""
+    """Write this EP rank's experts and the expert-parallel layout to ``tag_dir``. Collective.
+
+    Expert-data-parallel replicas match, so each EP rank's file has one writer, its lowest rank. Every writer also
+    writes ``expert_parallel_layout.json``, with the same content.
+    """
     import torch
 
-    items, ep_rank, edp_rank = expert_params_and_ranks(engine)
-    if edp_rank != 0:
+    items, ep_rank, _ = expert_params_and_ranks(engine)
+    ep_size, edp_ranks = expert_data_parallel_ranks(engine)
+    rank, _ = _world()
+    entries = _gather((ep_rank, edp_ranks))
+    if not is_copy_leader([entry_ep_rank for entry_ep_rank, _ in entries], rank):
         return
+    groups = dict(entries)
     os.makedirs(tag_dir, exist_ok=True)
     path = os.path.join(tag_dir, expert_shard_name(ep_rank))
     partial = path + ".partial"
@@ -181,6 +299,7 @@ def save_expert_shards(engine, tag_dir: str) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.remove(partial)
         raise
+    _write_expert_layout(tag_dir, expert_layout(ep_size, [groups[r] for r in range(ep_size)]), rank)
     logger.info("saved %d expert params (ep_rank=%d) to %s", len(items), ep_rank, path)
 
 

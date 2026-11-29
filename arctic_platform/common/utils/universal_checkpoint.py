@@ -535,8 +535,9 @@ def load_checkpoint_with_dp_resize(
     - ``saved_dp``: see ``resize_source_tag``. The converting rank checks it against the model states.
     - ``load_fn`` defaults to ``load_deepspeed_checkpoint``, for checkpoints saved by ``engine.save_checkpoint`` or in
       the expert-parallel format of ``save_expert_parallel_checkpoint``. A checkpoint of an expert-parallel engine
-      converts through its per-EP-rank expert files and keeps the EP size. Another ``load_fn`` must load a universal
-      copy as ``load_deepspeed_checkpoint(universal=True)`` does.
+      converts through its per-EP-rank expert files and keeps the EP size, and its recorded expert-data-parallel
+      layout must be the one the converter reads (see ``require_resizable_expert_layout``). Another ``load_fn`` must
+      load a universal copy as ``load_deepspeed_checkpoint(universal=True)`` does.
     - A rank whose conversion or load fails raises its own error; the others raise ``peer_error(message)``. Ranks wait
       for each other up to ``conversion_timeout_s``.
 
@@ -545,6 +546,7 @@ def load_checkpoint_with_dp_resize(
     from .expert_parallel_checkpoint import expert_shard_paths
     from .expert_parallel_checkpoint import has_expert_shards
     from .expert_parallel_checkpoint import load_deepspeed_checkpoint
+    from .expert_parallel_checkpoint import require_resizable_expert_layout
 
     if load_fn is None:
 
@@ -580,6 +582,7 @@ def load_checkpoint_with_dp_resize(
                                 "load them at another DP size"
                             )
                         shards = expert_shard_paths(engine, src)
+                        require_resizable_expert_layout(src, saved)
                     logger.info(
                         "resizing %s from DP %d to DP %d via %s", src, saved, engine.seq_dp_world_size, out_tag
                     )

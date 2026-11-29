@@ -23,7 +23,9 @@ without running it. The DeepSpeed engine is stubbed for the save and load entry 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import re
 import struct
 import tempfile
 import threading
@@ -73,7 +75,11 @@ def _expert_params(dtype, *, flat_views=False, seed=0, shapes=_SMALL_SHAPES, tai
 
 
 def _with_experts(monkeypatch, items):
+    # One rank of an EP 4 world without expert data parallelism.
     monkeypatch.setattr(epc, "expert_params_and_ranks", lambda engine: (items, EP_RANK, 0))
+    monkeypatch.setattr(epc, "expert_data_parallel_ranks", lambda engine: (4, [EP_RANK]))
+    monkeypatch.setattr(epc, "_world", lambda: (EP_RANK, 4))
+    monkeypatch.setattr(epc, "_gather", lambda value: [(r, [r], *value[2:]) for r in range(4)])
 
 
 def _save(monkeypatch, items, tag_dir):
@@ -686,3 +692,113 @@ class TestExpertShardPaths:
         self._write(tmp_path, [0, 2])
         with pytest.raises(RuntimeError, match="expected"):
             epc.expert_shard_paths(self._engine(monkeypatch, 2), str(tmp_path))
+
+
+def _save_as_world(monkeypatch, tmp_path, *, world: int, ep_rank_of, edp_groups) -> list[int]:
+    """Run ``save_expert_shards`` as each rank of ``world`` in turn; returns the ranks that wrote."""
+    items = _expert_params(torch.float32)
+    entries = [(ep_rank_of(r), next(g for g in edp_groups if r in g)) for r in range(world)]
+    writers = []
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if dst.endswith(epc.EXPERT_LAYOUT_FILE):
+            writers.append(rank)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(epc, "_gather", lambda value: list(entries))
+    for rank in range(world):
+        monkeypatch.setattr(epc, "expert_params_and_ranks", lambda engine, r=rank: (items, entries[r][0], 0))
+        monkeypatch.setattr(epc, "expert_data_parallel_ranks", lambda engine, r=rank: (len(edp_groups), entries[r][1]))
+        monkeypatch.setattr(epc, "_world", lambda r=rank: (r, world))
+        epc.save_expert_shards(SimpleNamespace(), str(tmp_path))
+    return writers
+
+
+def test_save_records_every_ep_ranks_expert_data_parallel_group(tmp_path, monkeypatch):
+    # DeepSpeed's expert-plus-data layout at EP 2 on 4 ranks: EP rank r's replicas are ranks r and r + 2.
+    writers = _save_as_world(monkeypatch, tmp_path, world=4, ep_rank_of=lambda r: r % 2, edp_groups=[[0, 2], [1, 3]])
+    assert writers == [0, 1]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        epc.EXPERT_LAYOUT_FILE,
+        epc.expert_shard_name(0),
+        epc.expert_shard_name(1),
+    ]
+    layout = json.loads((tmp_path / epc.EXPERT_LAYOUT_FILE).read_text())
+    assert layout == {"format_version": 1, "ep_size": 2, "expert_data_parallel_ranks": [[0, 2], [1, 3]]}
+
+
+def _layout_checkpoint(tag_dir: Path, groups, *, dp: int, data_before_expert: bool | None = None) -> None:
+    tag_dir.mkdir(parents=True, exist_ok=True)
+    ds_config = {} if data_before_expert is None else {"use_data_before_expert_parallelism": data_before_expert}
+    torch.save({"dp_world_size": dp, "ds_config": ds_config}, tag_dir / "mp_rank_00_model_states.pt")
+    epc._write_expert_layout(str(tag_dir), epc.expert_layout(len(groups), groups), rank=0)
+
+
+def _mesh_edp_groups(world: int, sp: int, ep: int) -> list[list[int]]:
+    # Expert parallelism strided over sequence parallelism: a rank holds EP rank (rank // sp) % ep.
+    return [[r for r in range(world) if (r // sp) % ep == e] for e in range(ep)]
+
+
+@require_deepspeed
+class TestExpertLayoutCheck:
+    @pytest.mark.parametrize("world", [4, 8])
+    def test_sequence_parallel_mesh_is_refused(self, tmp_path, world):
+        # At SP 2, EP 2 the mesh's replicas of EP rank 0 are {0, 1} (and 4, 5), which the converter reads as {0, 2}.
+        groups = _mesh_edp_groups(world, 2, 2)
+        _layout_checkpoint(tmp_path, groups, dp=world)
+        with pytest.raises(
+            RuntimeError, match=rf"saved with expert-data-parallel groups {re.escape(str(groups))}.*not resizable yet"
+        ):
+            epc.require_resizable_expert_layout(str(tmp_path), world)
+
+    @pytest.mark.parametrize(
+        "groups",
+        [
+            _mesh_edp_groups(8, 1, 2),  # no SP: DeepSpeed's expert-plus-data groups
+            [[r for r in range(8) if r % 2 == e] for e in range(2)],  # intra-node EP blocks (node-local, decoupled)
+            [[r] for r in range(8)],  # EP 8: no expert data parallelism
+        ],
+        ids=["sp1", "intra_node", "ep_eq_dp"],
+    )
+    def test_layouts_the_converter_reads_are_accepted(self, tmp_path, groups):
+        _layout_checkpoint(tmp_path, groups, dp=8)
+        epc.require_resizable_expert_layout(str(tmp_path), 8)
+
+    def test_data_before_expert_ordering_is_read_from_the_model_states(self, tmp_path):
+        contiguous, strided = [[0, 1, 2, 3], [4, 5, 6, 7]], [[0, 2, 4, 6], [1, 3, 5, 7]]
+        for name, groups, data_before_expert, accepted in [
+            ("contiguous", contiguous, True, True),
+            ("strided", strided, True, False),
+            ("contiguous_default", contiguous, None, False),
+            ("strided_off", strided, False, True),
+        ]:
+            _layout_checkpoint(tmp_path / name, groups, dp=8, data_before_expert=data_before_expert)
+            if accepted:
+                epc.require_resizable_expert_layout(str(tmp_path / name), 8)
+            else:
+                with pytest.raises(RuntimeError, match="not resizable yet"):
+                    epc.require_resizable_expert_layout(str(tmp_path / name), 8)
+
+    def test_missing_layout_is_refused(self, tmp_path):
+        torch.save({"dp_world_size": 4, "ds_config": {}}, tmp_path / "mp_rank_00_model_states.pt")
+        with pytest.raises(RuntimeError, match=f"no {epc.EXPERT_LAYOUT_FILE}.*Save it once with this version"):
+            epc.require_resizable_expert_layout(str(tmp_path), 4)
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "{not json",
+            json.dumps({"format_version": 2, "ep_size": 2, "expert_data_parallel_ranks": [[0, 2], [1, 3]]}),
+            json.dumps({"format_version": 1, "ep_size": 2, "expert_data_parallel_ranks": [[0, 2]]}),
+            json.dumps({"format_version": 1, "ep_size": 2, "expert_data_parallel_ranks": [[0, 2], ["1", 3]]}),
+            json.dumps([[0, 2], [1, 3]]),
+        ],
+        ids=["not_json", "version", "short", "non_int", "not_a_dict"],
+    )
+    def test_malformed_layout_is_refused(self, tmp_path, content):
+        _layout_checkpoint(tmp_path, [[0, 2], [1, 3]], dp=4)
+        (tmp_path / epc.EXPERT_LAYOUT_FILE).write_text(content)
+        with pytest.raises(RuntimeError, match="is malformed"):
+            epc.require_resizable_expert_layout(str(tmp_path), 4)

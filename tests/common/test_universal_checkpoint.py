@@ -48,12 +48,20 @@ def _expert_shard_paths(tag_dir: Path) -> list[str]:
     return [str(tag_dir / f"experts_ep_rank_{rank:03d}.pt") for rank in range(2)]
 
 
-def _write_expert_parallel_checkpoint(tag_dir: Path) -> dict:
-    """A DP 2 x EP 2 checkpoint with two local experts per rank; returns each EP rank's expert tensors."""
+def _write_expert_parallel_checkpoint(tag_dir: Path, dp: int = 2, edp_groups=None) -> dict:
+    """A DP ``dp`` x EP 2 checkpoint with two local experts per rank; returns each EP rank's expert tensors.
+
+    ``edp_groups`` defaults to DeepSpeed's expert-data-parallel groups, EP rank r's replicas being ranks r, r + 2, ...
+    """
     import torch
 
+    from arctic_platform.common.utils import expert_parallel_checkpoint as epc
+
     param_shapes = [{"dense.weight": (4, 4)}, {f"{_EXPERTS}.{w}": shape for w, shape in _EXPERT_SHAPES.items()}]
-    _write_checkpoint(tag_dir, dp=2, param_shapes=param_shapes, module={"dense.weight": torch.zeros(4, 4)})
+    _write_checkpoint(tag_dir, dp=dp, param_shapes=param_shapes, module={"dense.weight": torch.zeros(4, 4)})
+    if edp_groups is None:
+        edp_groups = [list(range(r, dp, 2)) for r in range(2)]
+    epc._write_expert_layout(str(tag_dir), epc.expert_layout(2, edp_groups), rank=0)
     shards = {}
     for rank, path in enumerate(_expert_shard_paths(tag_dir)):
         shards[rank] = {
@@ -466,6 +474,23 @@ class TestLoadWithDpResize(TestCasePlus):
         ((out_tag, universal, kwargs),) = loads
         self.assertEqual((universal, kwargs), (True, {}))
         self.assertTrue(out_tag.startswith(TAG + uc.UNIVERSAL_TAG_SUFFIX))
+
+    def test_expert_parallel_layout_the_converter_misreads_is_refused(self):
+        from arctic_platform.common.utils import expert_parallel_checkpoint as epc
+
+        # Saved at SP 2 x DP 2 on a mesh that strides EP over SP: EP rank 0 is on ranks 0 and 1, but the converter
+        # would take its experts' optimizer state from ranks 0 and 2.
+        _write_expert_parallel_checkpoint(self.root / TAG, dp=4, edp_groups=[[0, 1], [2, 3]])
+        expert = SimpleNamespace(allreduce=False, group_name="ep_size_2")
+        engine = _FakeEngine(dp=2, params={f"{_EXPERTS}.w1": expert, "dense.weight": SimpleNamespace()})
+        original = epc.expert_shard_paths
+        epc.expert_shard_paths = lambda engine, src: _expert_shard_paths(Path(src))
+        self.addCleanup(setattr, epc, "expert_shard_paths", original)
+        with self.assertRaisesRegex(
+            RuntimeError, r"\[\[0, 1\], \[2, 3\]\].*\[\[0, 2\], \[1, 3\]\].*not resizable yet"
+        ):
+            uc.load_checkpoint_with_dp_resize(engine, str(self.root), load_fn=lambda *a, **kw: None)
+        self.assertEqual(self.converted, [])
 
     def test_load_fn_loads_at_the_saved_and_at_another_dp(self):
         _write_checkpoint(self.root / TAG, dp=2)
