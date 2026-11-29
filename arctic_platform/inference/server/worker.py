@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import logging
 import math
 import os
@@ -642,6 +643,23 @@ def _sampled_logprobs_for_output(choice: Any) -> list[float]:
     if len(logprobs) < len(token_ids):
         logprobs.extend([0.0] * (len(token_ids) - len(logprobs)))
     return logprobs
+
+
+def _host_memory() -> dict[str, int]:
+    """RSS summed over this worker and its child processes (engine core, local TP workers), and the node's
+    available memory."""
+    try:
+        import psutil
+
+        process = psutil.Process()
+        rss = process.memory_info().rss
+        for child in process.children(recursive=True):
+            with contextlib.suppress(psutil.NoSuchProcess):  # exited since it was listed
+                rss += child.memory_info().rss
+        return {"process_tree_rss_bytes": rss, "node_available_bytes": psutil.virtual_memory().available}
+    except Exception as exc:  # Optional telemetry must not lose snapshots already drained.
+        logger.warning("Host memory read failed: %s: %s", type(exc).__name__, exc)
+        return {}
 
 
 def _result_from_output(
@@ -1602,6 +1620,7 @@ class InferenceWorker(StreamingWorkerMixin):
             "engine_totals": get_collector().totals(),
             "spec_decoding": get_collector().spec_decoding_totals(),
             "action_mask_replay_cache": action_mask_replay_cache_stats(),
+            "host_memory": _host_memory(),
         }
 
     def num_waiting_reqs(self) -> int:

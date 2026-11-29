@@ -625,7 +625,7 @@ class Scheduler:
           * ``requests``: list of :class:`RequestRecord` dicts (one per
             generation call completed since the last drain).
           * ``replicas``: snapshots, lifetime engine totals, speculative-decoding
-            counters, and replay-cache counters.
+            counters, replay-cache counters, and host memory.
 
         Calling this is idempotent and does not block scheduling.
         """
@@ -648,6 +648,7 @@ class Scheduler:
                 "engine_totals": res.get("engine_totals", {}),
                 "spec_decoding": res.get("spec_decoding", {}),
                 "action_mask_replay_cache": res.get("action_mask_replay_cache", {}),
+                "host_memory": res.get("host_memory", {}),
             })
 
         requests_payload = [r.to_dict() for r in self._request_records.drain()]
