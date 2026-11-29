@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import socket
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -523,6 +524,23 @@ class TestLoadWithDpResize(TestCasePlus):
             uc.load_checkpoint_with_dp_resize(engine, str(self.root))
         self.assertEqual(engine.loads, [])
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), [TAG, "latest"])
+
+    def test_copies_left_by_a_killed_converter_are_removed_once_stale(self):
+        _write_checkpoint(self.root / TAG, dp=4)
+        stale = [f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_dead0000", f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_dead0000.autoep-input"]
+        fresh = [f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_live0000", f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_live0000.autoep-input"]
+        other_source = f"global_step30{uc.UNIVERSAL_TAG_SUFFIX}_dead0000"
+        for name in stale + fresh + [other_source]:
+            (self.root / name / "zero").mkdir(parents=True)
+        an_hour_ago = time.time() - 3600
+        for name in stale + [other_source, TAG]:
+            os.utime(self.root / name, (an_hour_ago, an_hour_ago))
+        uc.load_checkpoint_with_dp_resize(_FakeEngine(dp=2), str(self.root), conversion_timeout_s=60)
+        left = sorted(p.name for p in self.root.iterdir())
+        self.assertEqual(left, sorted([TAG, "latest", other_source] + fresh))
+
+    def test_sweeping_a_missing_scratch_dir_is_a_no_op(self):
+        self.assertEqual(uc.remove_stale_universal_copies(str(self.root / "missing"), TAG, 60), [])
 
     def test_ranks_wait_for_a_conversion_longer_than_the_default_timeout(self):
         import torch.multiprocessing as mp
