@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -69,6 +70,13 @@ _AUTOEP_INPUT_SUFFIX = ".autoep-input"
 _MAX_MERGE_WORKERS = 16
 # A DeepSpeed release that does not memory-map the shard holds a whole one per extract worker, plus its fragments.
 _EXTRACT_BYTES_PER_SHARD_BYTE = 2
+# A merge worker holds one optimizer state's mapped fp32 fragments of a parameter and their concatenation while the
+# previous state's concatenation is still referenced: about four fp32 copies of the parameter.
+_MERGE_BYTES_PER_ELEMENT = 16
+_CGROUP_ROOT = "/sys/fs/cgroup"
+_MEMINFO = "/proc/meminfo"
+# cgroup v1 reports an unlimited memory limit as the largest page-aligned 64-bit value.
+_UNLIMITED_BYTES = 1 << 62
 
 
 def optimizer_shard_ranks(names: Iterable[str]) -> set[int]:
@@ -294,27 +302,108 @@ def stage_autoep_input(src_tag_dir: str, staging_dir: str, expert_shards: Sequen
     return layers
 
 
+def _read_cgroup_values(name: str) -> list[str] | None:
+    try:
+        with open(os.path.join(_CGROUP_ROOT, name), encoding="utf-8") as f:
+            return f.read().split()
+    except OSError:
+        return None
+
+
+def _cgroup_cpu_limit() -> float | None:
+    """CPUs the cgroup's CFS quota allows (v2 ``cpu.max``, else v1), or ``None`` without a quota."""
+    try:
+        values = _read_cgroup_values("cpu.max")
+        if values is not None:
+            return None if values[0] == "max" else int(values[0]) / int(values[1])
+        quota = _read_cgroup_values("cpu/cpu.cfs_quota_us")
+        period = _read_cgroup_values("cpu/cpu.cfs_period_us")
+        if quota is None or period is None or int(quota[0]) <= 0:
+            return None
+        return int(quota[0]) / int(period[0])
+    except (ValueError, IndexError, ZeroDivisionError):
+        return None
+
+
 def _usable_cpus() -> int:
+    """CPUs this process may run on, bounded by the cgroup's CPU quota."""
     if hasattr(os, "sched_getaffinity"):
-        return len(os.sched_getaffinity(0))
-    return os.cpu_count() or 1
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    limit = _cgroup_cpu_limit()
+    if limit is not None:
+        cpus = min(cpus, max(1, math.ceil(limit)))
+    return cpus
+
+
+def _cgroup_memory_headroom() -> int | None:
+    """Bytes the cgroup may still allocate (v2, else v1), or ``None`` without a memory limit."""
+    for limit_name, usage_name in (
+        ("memory.max", "memory.current"),
+        ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes"),
+    ):
+        limit, usage = _read_cgroup_values(limit_name), _read_cgroup_values(usage_name)
+        if not limit or not usage or limit[0] == "max":
+            continue
+        try:
+            limit_bytes, usage_bytes = int(limit[0]), int(usage[0])
+        except ValueError:
+            continue
+        if limit_bytes < _UNLIMITED_BYTES:
+            return max(0, limit_bytes - usage_bytes)
+    return None
 
 
 def _available_memory_bytes() -> int | None:
+    """Host memory available to this process: ``MemAvailable``, bounded by the cgroup's memory headroom."""
+    available = None
     try:
-        with open("/proc/meminfo", encoding="utf-8") as f:
+        with open(_MEMINFO, encoding="utf-8") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
+                    available = int(line.split()[1]) * 1024
+                    break
     except (OSError, ValueError, IndexError):
         pass
-    return None
+    bounds = [value for value in (available, _cgroup_memory_headroom()) if value is not None]
+    return min(bounds) if bounds else None
+
+
+def _largest_merged_numel(input_dir: str) -> int | None:
+    """Elements of the largest parameter ``ds_to_universal`` merges from ``input_dir``, or ``None`` if unknown.
+
+    An AutoEP expert weight is merged at its consolidated size, every EP rank's experts.
+    """
+    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
+    from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
+    from deepspeed.checkpoint.constants import AUTOEP_NUM_EXPERTS
+    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
+    from deepspeed.checkpoint.constants import PARAM_SHAPES
+
+    state = _saved_model_state(input_dir)
+    if state is None:
+        return None
+    ep_sizes = {
+        layer[AUTOEP_EXPERT_KEY_PREFIX]: layer[AUTOEP_NUM_EXPERTS] // layer[AUTOEP_NUM_LOCAL_EXPERTS]
+        for layer in state.get(AUTOEP_LAYERS_KEY) or []
+    }
+    largest = 0
+    for group in state.get(PARAM_SHAPES) or []:
+        for name, shape in group.items():
+            numel = math.prod(shape)
+            match = _EXPERT_WEIGHT_RE.match(name)
+            if match is not None and match.group(1) in ep_sizes:
+                numel *= ep_sizes[match.group(1)]
+            largest = max(largest, numel)
+    return largest or None
 
 
 def _converter_parallelism(input_dir: str) -> tuple[int, int, int]:
     """``ds_to_universal`` extract workers, merge workers and threads per worker for converting ``input_dir``.
 
     Each extract worker takes one optimizer shard, so more workers than shards, CPUs or host memory allow do not help.
+    Each merge worker merges one parameter at a time, so host memory bounds them by the largest one.
     """
     shards = [os.path.join(input_dir, name) for name in os.listdir(input_dir) if _OPTIM_SHARD_RE.search(name)]
     cpus = _usable_cpus()
@@ -324,6 +413,9 @@ def _converter_parallelism(input_dir: str) -> tuple[int, int, int]:
         largest = max(os.path.getsize(path) for path in shards)
         extract = max(1, min(extract, memory // max(1, _EXTRACT_BYTES_PER_SHARD_BYTE * largest)))
     merge = max(1, min(_MAX_MERGE_WORKERS, cpus))
+    largest_numel = _largest_merged_numel(input_dir)
+    if memory is not None and largest_numel:
+        merge = max(1, min(merge, memory // (_MERGE_BYTES_PER_ELEMENT * largest_numel)))
     threads = max(1, cpus // max(extract, merge))
     return extract, merge, threads
 
