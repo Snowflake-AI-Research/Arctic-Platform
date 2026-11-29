@@ -52,6 +52,7 @@ import torch
 _APPLIED = False
 _NO_OVERRIDE = object()
 _OVERRIDE_ATTR = "_arctic_grammar_sample_metadata"
+_PROPOSED_ATTR = "_arctic_proposed_drafts"
 
 
 def attach_spec_token_ids(grammar_output: Any, scheduler_output: Any) -> Any:
@@ -70,15 +71,64 @@ def attach_spec_token_ids(grammar_output: Any, scheduler_output: Any) -> Any:
         if req_id in spec_tokens
     }
     object.__setattr__(grammar_output, "spec_token_ids", recorded)
-    # Requests whose -1s replace drafts the grammar refused this step
-    # (``update_draft_token_ids_in_output``), as opposed to placeholders.
-    refused = getattr(scheduler_output, "num_invalid_spec_tokens", None) or {}
-    object.__setattr__(
-        grammar_output,
-        "grammar_refused",
-        frozenset(req_id for req_id in recorded if refused.get(req_id)),
-    )
     return grammar_output
+
+
+def record_proposed_drafts(scheduler_output: Any, draft_token_ids: Any) -> None:
+    """Keep the drafter's ids before ``update_draft_token_ids_in_output``
+    replaces the ones the grammar refuses with -1."""
+    proposed = {
+        req_id: [int(token) for token in drafts]
+        for req_id, drafts in zip(
+            draft_token_ids.req_ids, draft_token_ids.draft_token_ids
+        )
+    }
+    object.__setattr__(scheduler_output, _PROPOSED_ATTR, proposed)
+
+
+def keep_refused_drafts(scheduler: Any, grammar_output: Any, scheduler_output: Any) -> None:
+    """Verify the first draft each request's grammar refused instead of masking it.
+
+    The scheduler replaces drafts with -1 from the first one the grammar
+    refuses, and sampling then draws that position from the target row. With
+    a probabilistic proposal this makes the choice between the ratio test and
+    the target row depend on the drawn id, so the emitted token stops
+    following the target row. That position's bitmask row is filled from the
+    grammar before the -1 is seen and excludes the refused id, so the standard
+    ratio test always rejects it there and samples the rejection residual, as
+    speculative sampling requires. Raising the request's acceptable-draft count
+    by one lets that one draft reach the test; the drafts after it, whose rows
+    carry no grammar, stay rejected.
+
+    Kept only where that holds: standard rejection sampling without adaptive
+    verification, no thinking-token budget (its forcing can lift a masked
+    logit after the grammar), a real proposed id at that position, and its own
+    bitmask row excluding that id.
+    """
+    if getattr(grammar_output, "num_acceptable_drafts", None) is None:
+        return
+    spec = scheduler.vllm_config.speculative_config
+    if (
+        spec is None
+        or spec.rejection_sample_method != "standard"
+        or spec.enable_adaptive_verification
+    ):
+        return
+    refused = getattr(scheduler_output, "num_invalid_spec_tokens", None) or {}
+    proposed = getattr(scheduler_output, _PROPOSED_ATTR, {})
+    bitmask = grammar_output.grammar_bitmask
+    ids = grammar_output.structured_output_request_ids
+    stride = bitmask.shape[0] // len(ids)
+    for i, req_id in enumerate(ids):
+        k = grammar_output.num_acceptable_drafts[i]
+        drafts = proposed.get(req_id, ())
+        if not refused.get(req_id) or k >= len(drafts) or drafts[k] < 0:
+            continue
+        if scheduler.requests[req_id].sampling_params.thinking_token_budget is not None:
+            continue
+        token = drafts[k]
+        if not (int(bitmask[i * stride + k, token >> 5]) >> (token & 31)) & 1:
+            grammar_output.num_acceptable_drafts[i] = k + 1
 
 
 def reject_unvalidated_drafts(
@@ -113,59 +163,29 @@ def reject_unvalidated_drafts(
     )
 
 
-def refused_drafts_v2(grammar_output: Any, input_batch: Any) -> dict[str, int]:
-    """Model Runner V2: per request, the index of a draft its grammar refused.
-
-    The scheduler replaces drafts with -1 from the first one the grammar
-    refuses. Drawing that position from the target row, as for a placeholder,
-    makes the choice between the ratio test and the target row depend on the
-    drawn id, so the emitted token stops following the target row whenever
-    the proposal has mass on refused ids. The row at that index carries the
-    grammar and gives the refused id probability 0, so verifying the draft
-    there always rejects it and the token comes from the rejection residual,
-    as speculative sampling requires. Kept only where that row excludes the
-    drafter's id.
-    """
-    refused = getattr(grammar_output, "grammar_refused", ())
-    if not refused or grammar_output.num_acceptable_drafts is None:
-        return {}
-    row_of = {r: i for i, r in enumerate(grammar_output.structured_output_request_ids)}
-    bitmask = grammar_output.grammar_bitmask
-    stride = bitmask.shape[0] // len(row_of)
-    keep = {}
-    for i, req_id in enumerate(input_batch.req_ids):
-        num_drafts = int(input_batch.num_draft_tokens_per_req[i])
-        scheduled = list(grammar_output.spec_token_ids.get(req_id, ()))[:num_drafts]
-        if req_id not in refused or -1 not in scheduled:
-            continue
-        k = scheduled.index(-1)
-        index = input_batch.logits_indices[int(input_batch.cu_num_logits_np[i]) + 1 + k]
-        token = int(input_batch.input_ids[index])
-        word = int(bitmask[row_of[req_id] * stride + k, token >> 5])
-        if token >= 0 and not (word >> (token & 31)) & 1:
-            keep[req_id] = k
-    return keep
-
-
-def mask_unvalidated_drafts_v2(
-    grammar_output: Any, input_batch: Any, refused: dict[str, int] | None = None
-) -> Any:
+def mask_unvalidated_drafts_v2(grammar_output: Any, input_batch: Any) -> Any:
     """Model Runner V2: the batch to verify, with -1 from each first unchecked draft.
 
     V2 verifies ``input_ids[logits_indices]``: request ``i`` owns logits rows
     ``cu_num_logits_np[i]`` up to the next entry, and its draft ``k`` sits at
     ``logits_indices[cu_num_logits_np[i] + 1 + k]`` (adaptive verification off,
     the default). Only the copy handed to sampling changes; the drafter keeps
-    the real ids. A draft in ``refused`` (``refused_drafts_v2``) keeps its id.
+    the real ids. A request's ``num_acceptable_drafts``, when present, sets
+    where its masking starts (``keep_refused_drafts`` may raise it by one).
     """
-    refused = refused or {}
+    acceptable = dict(
+        zip(
+            grammar_output.structured_output_request_ids,
+            getattr(grammar_output, "num_acceptable_drafts", None) or (),
+        )
+    )
     rows = []
     for i, req_id in enumerate(input_batch.req_ids):
         num_drafts = int(input_batch.num_draft_tokens_per_req[i])
         scheduled = list(grammar_output.spec_token_ids.get(req_id, ()))[:num_drafts]
         if -1 in scheduled:
             first = int(input_batch.cu_num_logits_np[i]) + 1
-            start = scheduled.index(-1) + (req_id in refused)
+            start = acceptable.get(req_id, scheduled.index(-1))
             rows.extend(range(first + start, first + num_drafts))
     if not rows:
         return input_batch
@@ -227,11 +247,24 @@ def ensure_spec_decode_grammar_fix() -> None:
 
         def get_grammar_bitmask(self, scheduler_output):
             grammar_output = original_get_grammar_bitmask(self, scheduler_output)
-            return attach_spec_token_ids(grammar_output, scheduler_output)
+            grammar_output = attach_spec_token_ids(grammar_output, scheduler_output)
+            keep_refused_drafts(self, grammar_output, scheduler_output)
+            return grammar_output
 
         get_grammar_bitmask._arctic_spec_grammar = True
         get_grammar_bitmask._orig = original_get_grammar_bitmask
         Scheduler.get_grammar_bitmask = get_grammar_bitmask
+
+    update_drafts = Scheduler.update_draft_token_ids_in_output
+    if not getattr(update_drafts, "_arctic_spec_grammar", False):
+
+        def update_draft_token_ids_in_output(self, draft_token_ids, scheduler_output):
+            record_proposed_drafts(scheduler_output, draft_token_ids)
+            return update_drafts(self, draft_token_ids, scheduler_output)
+
+        update_draft_token_ids_in_output._arctic_spec_grammar = True
+        update_draft_token_ids_in_output._orig = update_drafts
+        Scheduler.update_draft_token_ids_in_output = update_draft_token_ids_in_output
 
     if not getattr(GPUModelRunner.sample_tokens, "_arctic_spec_grammar", False):
         original_sample_tokens = GPUModelRunner.sample_tokens
@@ -268,21 +301,7 @@ def ensure_spec_decode_grammar_fix() -> None:
 
         def sample_v2(self, hidden_states, input_batch, grammar_output):
             if grammar_output is not None and input_batch.num_draft_tokens:
-                refused = refused_drafts_v2(grammar_output, input_batch)
-                input_batch = mask_unvalidated_drafts_v2(
-                    grammar_output, input_batch, refused
-                )
-                if refused:
-                    grammar_output = replace(
-                        grammar_output,
-                        num_acceptable_drafts=[
-                            refused[req_id] + 1 if req_id in refused else n
-                            for req_id, n in zip(
-                                grammar_output.structured_output_request_ids,
-                                grammar_output.num_acceptable_drafts,
-                            )
-                        ],
-                    )
+                input_batch = mask_unvalidated_drafts_v2(grammar_output, input_batch)
             return original_sample_v2(self, hidden_states, input_batch, grammar_output)
 
         sample_v2._arctic_spec_grammar = True

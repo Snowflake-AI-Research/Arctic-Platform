@@ -13,7 +13,8 @@ emitted tokens are independent draws of the emitted law. The law is compared
 with the target row p by a chi-square test.
 
 Harness substitutions, none of them in the logic under test:
-- the three vLLM classes the patch wraps are stand-ins;
+- the three vLLM classes the patch wraps are stand-ins; the scheduler's draft
+  update pads refused drafts with -1 as vLLM 0.33.0 does;
 - an empty ``CUDA_VISIBLE_DEVICES`` keeps vLLM on real Triton without a driver;
 - libdevice ``log1p``, which the interpreter lacks, runs as ``log(1 + x)``;
 - the bitmask is applied to the logits directly, as
@@ -83,14 +84,28 @@ def _emitted(arm):
     req_ids = [f"r{i}" for i in range(N)]
     words = np.array([int(sum(1 << i for i in range(8) if valid[i]))],
                      dtype=np.int32)
-    refused = {r: 1 for r, x in zip(req_ids, draft) if grammar and not valid[x]}
-    scheduled = {r: [int(x)] if r not in refused else [-1]
-                 for r, x in zip(req_ids, draft)}
-
     class Scheduler:
+        vllm_config = types.SimpleNamespace(speculative_config=types.SimpleNamespace(
+            rejection_sample_method="standard", enable_adaptive_verification=False))
+        requests = {r: types.SimpleNamespace(sampling_params=types.SimpleNamespace(
+            thinking_token_budget=None)) for r in req_ids}
+
+        def update_draft_token_ids_in_output(self, draft_token_ids, scheduler_output):
+            # vLLM 0.33.0: keep the grammar-valid prefix, pad the rest with -1.
+            refused = {}
+            for r, drafts in zip(draft_token_ids.req_ids,
+                                 draft_token_ids.draft_token_ids):
+                ok = drafts if not grammar or valid[drafts[0]] else []
+                scheduler_output.scheduled_spec_decode_tokens[r] = (
+                    list(ok) + [-1] * (len(drafts) - len(ok)))
+                if len(ok) < len(drafts):
+                    refused[r] = len(drafts) - len(ok)
+            scheduler_output.num_invalid_spec_tokens = refused
+
         def get_grammar_bitmask(self, scheduler_output):
             if not grammar:
                 return None
+            scheduled = scheduler_output.scheduled_spec_decode_tokens
             return GrammarOutput(
                 req_ids, np.tile(words, (2 * N, 1)),
                 [len(scheduled[r]) - scheduled[r].count(-1) for r in req_ids])
@@ -165,7 +180,12 @@ def _emitted(arm):
         torch.arange(N, dtype=torch.int32).repeat_interleave(2),
         torch.tensor([0, 1] * N, dtype=torch.int32))
     scheduler_output = types.SimpleNamespace(
-        scheduled_spec_decode_tokens=scheduled, num_invalid_spec_tokens=refused)
+        scheduled_spec_decode_tokens={r: [-1] for r in req_ids},
+        num_invalid_spec_tokens=None)
+    Scheduler().update_draft_token_ids_in_output(
+        types.SimpleNamespace(req_ids=req_ids,
+                              draft_token_ids=[[int(x)] for x in draft]),
+        scheduler_output)
     grammar_output = Scheduler().get_grammar_bitmask(scheduler_output)
     got = GPUModelRunnerV2().sample(None, batch, grammar_output)
     counts = np.bincount(got, minlength=8)
