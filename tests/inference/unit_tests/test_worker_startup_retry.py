@@ -193,6 +193,51 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch, c
     assert isinstance(worker.llm, FakeAsyncLLM)
 
 
+@pytest.mark.parametrize(
+    "assigned, extra_env, at_engine_start",
+    [
+        ("5,0,4,3,7,6,1,2", None, "0,1,2,3,4,5,6,7"),
+        ("6,4,7,5", None, "4,5,6,7"),
+        ("10,2,9", None, "2,9,10"),
+        ("5,0,4,3", {"CUDA_VISIBLE_DEVICES": "3,0,4,5"}, "3,0,4,5"),
+        ("3", None, "3"),
+        ("GPU-b,GPU-a", None, "GPU-b,GPU-a"),
+        ("", None, None),
+        (None, None, None),
+    ],
+)
+def test_initialize_starts_engine_on_ascending_visible_devices(monkeypatch, assigned, extra_env, at_engine_start):
+    seen = []
+
+    class FakeEngineArgs:
+        def create_engine_config(self):
+            return types.SimpleNamespace(
+                structured_outputs_config=types.SimpleNamespace(enable_in_reasoning=False),
+                model_config=types.SimpleNamespace(skip_tokenizer_init=True, architecture="LlamaForCausalLM"),
+            )
+
+    class FakeAsyncLLM:
+        @classmethod
+        def from_vllm_config(cls, vllm_config, stat_loggers):
+            seen.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+            return cls()
+
+    _install_fake_vllm(monkeypatch, FakeAsyncLLM)
+    for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches",
+                 "ensure_xgrammar_stop_mask_fix", "ensure_spec_decode_grammar_fix"):
+        monkeypatch.setattr(worker_mod, name, lambda: None)
+    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
+    if assigned is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", assigned)
+
+    worker = InferenceWorker.__ray_metadata__.modified_class()
+    asyncio.run(worker.initialize({"model": "test-model"}, extra_env=extra_env))
+
+    assert seen == [at_engine_start]
+
+
 def test_initialize_drops_reasoning_parser_when_tokenizer_lacks_think_tokens(
     monkeypatch,
 ):

@@ -1007,6 +1007,10 @@ class InferenceWorker(StreamingWorkerMixin):
     ) -> None:
         if extra_env:
             os.environ.update(extra_env)
+        # vLLM rank k runs on the k-th visible GPU; Ray lists them in any order, which sets NCCL's summation order.
+        devices = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        if "CUDA_VISIBLE_DEVICES" not in (extra_env or {}) and all(d.isdecimal() for d in devices):
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(sorted(devices, key=int))
 
         # Multi-node coordinators use num_gpus=0 (CVD=''). Clear before any CUDA
         # touch so router-replay NCCL can use a local GPU.
