@@ -23,7 +23,7 @@ covers the step's own first tokens too, so every row of the request attends to t
 A verify row reaches that path when the builder's reorder threshold is below the verify length. Under decode context
 parallelism with ``cp_kv_cache_interleave_size != 1`` the threshold is 1, so every multi-token decode is built as a
 prefill. Such rows run sparse MQA instead, which reads the device sequence lengths and the indexer's per-row top-k.
-Batches of prefilling rows keep dense MHA.
+Eager batches of prefilling rows keep their original path. FULL graphs use the path selected at capture.
 """
 
 from functools import wraps
@@ -31,20 +31,34 @@ from functools import wraps
 
 def ensure_sparse_mla_verify_rows_skip_dense_mha() -> None:
     from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonMetadataBuilder
+    from vllm.v1.worker import ubatch_utils
 
     original = SparseMLACommonMetadataBuilder.build
     if getattr(original, "_arctic_verify_rows", False):
         return
 
+    make_slice = ubatch_utils._make_metadata_with_slice
+
+    @wraps(make_slice)
+    def slice_with_phase(ubatch_slice, attn_metadata):
+        result = make_slice(ubatch_slice, attn_metadata)
+        if attn_metadata.is_prefilling is not None:
+            result.is_prefilling = attn_metadata.is_prefilling[ubatch_slice.request_slice]
+        return result
+
     @wraps(original)
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = original(self, common_prefix_len, common_attn_metadata, fast_build)
         is_prefilling = common_attn_metadata.is_prefilling
-        # Microbatch slices (vllm/v1/worker/ubatch_utils.py) carry no is_prefilling.
-        if metadata.prefill is not None and metadata.prefill.use_dense_mha and is_prefilling is not None:
+        prefill = metadata.prefill
+        if prefill is not None and prefill.use_dense_mha and is_prefilling is not None:
             rows = slice(metadata.num_decodes, metadata.num_decodes + metadata.num_prefills)
-            metadata.prefill.use_dense_mha = bool(is_prefilling[rows].all())
+            if not is_prefilling[rows].all():
+                prefill.use_dense_mha = False
+                # The masked-MHA selector can otherwise re-enter unmasked forward_mha below index_topk.
+                prefill.topk_mask_workspace = None
         return metadata
 
     build._arctic_verify_rows = True
+    ubatch_utils._make_metadata_with_slice = slice_with_phase
     SparseMLACommonMetadataBuilder.build = build
