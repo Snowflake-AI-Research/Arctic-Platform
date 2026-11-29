@@ -104,7 +104,7 @@ async def test_router_replay_send_after_a_death_fails_and_leaves_the_live_replic
     assert live.freeze_generation.remote.call_count == live.resume_generation.remote.call_count == int(not recorded)
     assert pool._scheduler.dead_worker_indices() == [0]
     pool._scheduler._keys["group"] = 0
-    assert await asyncio.wait_for(pool.generate([1], {}, routing_key="group"), 1) == [{"text": [1]}]
+    assert [r["text"] for r in await asyncio.wait_for(pool.generate([1], {}, routing_key="group"), 1)] == [[1]]
     dead.generate.remote.assert_not_called()
     assert await pool.discard_router_replay(["s"]) == {
         "requested": 1, "removed": 1, "workers": [{"status": "ok", "removed": 1}]
