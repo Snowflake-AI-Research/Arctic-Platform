@@ -615,6 +615,14 @@ def test_universal_load_reads_no_expert_file(stub_experts):
     assert (stub_experts, engine._config.load_universal_checkpoint) == ([], False)
 
 
+def test_universal_module_only_load_is_refused(stub_experts):
+    # A universal load takes the experts from the fp32 masters that a module-only load skips.
+    engine = _Engine()
+    with pytest.raises(ValueError, match="module-only"):
+        epc.load_expert_parallel_checkpoint(engine, "/universal", "copy", universal=True, load_module_only=True)
+    assert (engine.calls, stub_experts) == ([], [])
+
+
 def test_failed_dense_load_reads_no_expert_file(stub_experts):
     engine = _Engine()
     engine.load_checkpoint = lambda *a, **k: (None, None)

@@ -475,7 +475,13 @@ def load_expert_parallel_checkpoint(
     fp32 master; DeepSpeed hands each EP rank its contiguous block and rewrites the bf16 experts from it, so no expert
     file is read. Otherwise this rank's experts come from its file, which holds weights, not optimizer state, so it is
     read for a module-only load too. ``load_lr_scheduler_states`` defaults to a full (not module-only) optimizer load.
+    A universal load cannot be module-only: it would leave the experts at their initial values.
     """
+    if universal and load_module_only:
+        raise ValueError(
+            "a universal load restores the experts from their fp32 masters, which a module-only load skips; load a "
+            "module-only checkpoint without universal=True"
+        )
     if load_lr_scheduler_states is None:
         load_lr_scheduler_states = load_optimizer_states and not load_module_only
     tag = resolve_tag(load_dir, tag)
