@@ -1,5 +1,8 @@
+import ast
 import importlib.metadata
+import inspect
 import logging
+import textwrap
 
 import pytest
 
@@ -96,20 +99,21 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
     ]
 
 
-PATCHES = [
-    (router_replay, "ensure_router_replay_vllm_patches"),
-    (xgrammar_stop_mask, "ensure_xgrammar_stop_mask_fix"),
-    (dense_prompt_logprobs, "ensure_dense_prompt_logprobs_patch"),
-    (spec_decode_grammar, "ensure_spec_decode_grammar_fix"),
-    (hybrid_state_fixes, "apply_hybrid_state_fixes"),
-    (tp_spec_decode_sync, "ensure_tp_spec_decode_sync"),
-    (glm5next_lora, "ensure_glm5next_lora"),
-    (kv_group_size, "ensure_kv_group_size_patch"),
-    (config, "ensure_dflash_max_position_patch"),
-    (mrope_yarn, "ensure_mrope_yarn_fix"),
-    (mamba_completion_refresh, "ensure_mamba_completion_refresh"),
-    (deepseek_v41_lora, "ensure_deepseek_v41_lora"),
-]
+def _stub_every_patch_helper(monkeypatch):
+    # The helpers are whatever apply_required_vllm_patches imports, so the test holds on any base that adds one.
+    calls = []
+    source = textwrap.dedent(inspect.getsource(required_patches.apply_required_vllm_patches))
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            module = importlib.import_module(node.module)
+            for alias in node.names:
+
+                def stub(name=alias.name):
+                    calls.append(name)
+
+                stub.__name__ = alias.name
+                monkeypatch.setattr(module, alias.name, stub)
+    return calls
 
 
 class _Distribution:
@@ -137,13 +141,7 @@ class _Distribution:
     ids=["vcs-install", "directory-install", "wheel", "invalid-provenance", "not-installed"],
 )
 def test_one_startup_line_names_the_package_and_every_patch_it_ran(monkeypatch, caplog, distribution, identity):
-    for module, name in PATCHES:
-
-        def stub():
-            pass
-
-        stub.__name__ = name
-        monkeypatch.setattr(module, name, stub)
+    calls = _stub_every_patch_helper(monkeypatch)
 
     def find(name):
         if distribution is None:
@@ -158,6 +156,7 @@ def test_one_startup_line_names_the_package_and_every_patch_it_ran(monkeypatch, 
     required_patches.apply_required_vllm_patches()
     required_patches.log_required_vllm_patches()
 
-    assert [r.getMessage() for r in caplog.records] == [
-        f"{identity} ran required vLLM patches: {', '.join(name for _, name in PATCHES)}"
+    ran = list(dict.fromkeys(calls))
+    assert [r.getMessage() for r in caplog.records if r.name == required_patches.logger.name] == [
+        f"{identity} ran required vLLM patches: {', '.join(ran)}"
     ]
