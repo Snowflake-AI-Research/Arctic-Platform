@@ -229,3 +229,84 @@ def test_fix_reaches_model_runner_v2(monkeypatch):
                         4, -1, -1, -1, 5, 50, 51]
     assert batch.input_ids[batch.logits_indices].tolist()[9:13] == [
         4, 40, 41, 42], "the drafter keeps the real ids"
+
+
+def test_v2_verifies_a_grammar_refused_draft_against_its_row(monkeypatch):
+    # The scheduler pads b's drafts with -1 from the one its grammar refused
+    # (num_invalid_spec_tokens) and c's because its row allows the drafter's
+    # id; d's -1s are placeholders. Only b's refused draft reaches
+    # verification with its id; the rows after it stay rejected.
+    import sys
+    import types
+
+    import numpy as np
+
+    import arctic_platform.inference.utils as utils
+    import arctic_platform.inference.vllm.spec_decode_grammar as sdg
+
+    @dataclass
+    class _GrammarOutput:
+        structured_output_request_ids: list
+        grammar_bitmask: np.ndarray
+        num_acceptable_drafts: list
+
+    seen = {}
+
+    class Scheduler:
+        def get_grammar_bitmask(self, scheduler_output):
+            bitmask = np.full((12, 2), -1, dtype=np.int32)  # 4 rows per request
+            bitmask[0 * 4 + 1, 0] = ~(1 << 21)  # b's row for draft 1 refuses id 21
+            return _GrammarOutput(["b", "c", "d"], bitmask, [1, 1, 0])
+
+    class GPUModelRunnerV2:
+        def sample(self, hidden_states, input_batch, grammar_output):
+            seen["acceptable"] = grammar_output.num_acceptable_drafts
+            return input_batch.input_ids[input_batch.logits_indices].tolist()
+
+    leaves = {
+        "vllm.v1.core.sched.scheduler": {"Scheduler": Scheduler},
+        "vllm.v1.worker.gpu_model_runner": {"GPUModelRunner": type(
+            "GPUModelRunner", (), {"sample_tokens": lambda self, g: None,
+                                   "_sample": lambda self, logits, m: None})},
+        "vllm.v1.worker.gpu.model_runner": {"GPUModelRunner": GPUModelRunnerV2},
+    }
+    for name, attrs in leaves.items():
+        parts = name.split(".")
+        for i in range(1, len(parts) + 1):
+            monkeypatch.setitem(
+                sys.modules, ".".join(parts[:i]),
+                types.ModuleType(".".join(parts[:i])))
+        for key, value in attrs.items():
+            setattr(sys.modules[name], key, value)
+    monkeypatch.setattr(
+        utils, "require_supported_vllm_version", lambda *args: "0.33.0")
+    monkeypatch.setattr(sdg, "_APPLIED", False)
+    sdg.ensure_spec_decode_grammar_fix()
+
+    queries = {"b": [2, 20, 21, 22], "c": [3, 30, 31, 32], "d": [4, 40, 41, 42]}
+    input_ids = [t for q in queries.values() for t in q]
+
+    @dataclass
+    class _InputBatch:
+        req_ids: list
+        num_draft_tokens: int
+        num_draft_tokens_per_req: np.ndarray
+        cu_num_logits_np: np.ndarray
+        input_ids: torch.Tensor
+        logits_indices: torch.Tensor
+
+    batch = _InputBatch(
+        list(queries), 9, np.array([3, 3, 3], dtype=np.int32),
+        np.array([0, 4, 8, 12], dtype=np.int32),
+        torch.tensor(input_ids, dtype=torch.int32),
+        torch.arange(len(input_ids), dtype=torch.int64))
+    grammar = Scheduler().get_grammar_bitmask(SimpleNamespace(
+        scheduled_spec_decode_tokens={
+            "b": [20, -1, -1], "c": [30, -1, -1], "d": [-1, -1, -1]},
+        num_invalid_spec_tokens={"b": 2, "c": 2}))
+
+    verified = GPUModelRunnerV2().sample(None, batch, grammar)
+
+    assert verified == [2, 20, 21, -1, 3, 30, -1, -1, 4, -1, -1, -1]
+    assert seen["acceptable"] == [2, 1, 0]
+    assert grammar.num_acceptable_drafts == [1, 1, 0], "the scheduler's copy"

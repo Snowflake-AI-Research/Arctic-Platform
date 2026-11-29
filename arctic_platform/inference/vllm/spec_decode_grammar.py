@@ -70,6 +70,14 @@ def attach_spec_token_ids(grammar_output: Any, scheduler_output: Any) -> Any:
         if req_id in spec_tokens
     }
     object.__setattr__(grammar_output, "spec_token_ids", recorded)
+    # Requests whose -1s replace drafts the grammar refused this step
+    # (``update_draft_token_ids_in_output``), as opposed to placeholders.
+    refused = getattr(scheduler_output, "num_invalid_spec_tokens", None) or {}
+    object.__setattr__(
+        grammar_output,
+        "grammar_refused",
+        frozenset(req_id for req_id in recorded if refused.get(req_id)),
+    )
     return grammar_output
 
 
@@ -105,22 +113,60 @@ def reject_unvalidated_drafts(
     )
 
 
-def mask_unvalidated_drafts_v2(grammar_output: Any, input_batch: Any) -> Any:
+def refused_drafts_v2(grammar_output: Any, input_batch: Any) -> dict[str, int]:
+    """Model Runner V2: per request, the index of a draft its grammar refused.
+
+    The scheduler replaces drafts with -1 from the first one the grammar
+    refuses. Drawing that position from the target row, as for a placeholder,
+    makes the choice between the ratio test and the target row depend on the
+    drawn id, so the emitted token stops following the target row whenever
+    the proposal has mass on refused ids. The row at that index carries the
+    grammar and gives the refused id probability 0, so verifying the draft
+    there always rejects it and the token comes from the rejection residual,
+    as speculative sampling requires. Kept only where that row excludes the
+    drafter's id.
+    """
+    refused = getattr(grammar_output, "grammar_refused", ())
+    if not refused or grammar_output.num_acceptable_drafts is None:
+        return {}
+    row_of = {r: i for i, r in enumerate(grammar_output.structured_output_request_ids)}
+    bitmask = grammar_output.grammar_bitmask
+    stride = bitmask.shape[0] // len(row_of)
+    keep = {}
+    for i, req_id in enumerate(input_batch.req_ids):
+        num_drafts = int(input_batch.num_draft_tokens_per_req[i])
+        scheduled = list(grammar_output.spec_token_ids.get(req_id, ()))[:num_drafts]
+        if req_id not in refused or -1 not in scheduled:
+            continue
+        k = scheduled.index(-1)
+        index = input_batch.logits_indices[int(input_batch.cu_num_logits_np[i]) + 1 + k]
+        token = int(input_batch.input_ids[index])
+        word = int(bitmask[row_of[req_id] * stride + k, token >> 5])
+        if token >= 0 and not (word >> (token & 31)) & 1:
+            keep[req_id] = k
+    return keep
+
+
+def mask_unvalidated_drafts_v2(
+    grammar_output: Any, input_batch: Any, refused: dict[str, int] | None = None
+) -> Any:
     """Model Runner V2: the batch to verify, with -1 from each first unchecked draft.
 
     V2 verifies ``input_ids[logits_indices]``: request ``i`` owns logits rows
     ``cu_num_logits_np[i]`` up to the next entry, and its draft ``k`` sits at
     ``logits_indices[cu_num_logits_np[i] + 1 + k]`` (adaptive verification off,
     the default). Only the copy handed to sampling changes; the drafter keeps
-    the real ids.
+    the real ids. A draft in ``refused`` (``refused_drafts_v2``) keeps its id.
     """
+    refused = refused or {}
     rows = []
     for i, req_id in enumerate(input_batch.req_ids):
         num_drafts = int(input_batch.num_draft_tokens_per_req[i])
         scheduled = list(grammar_output.spec_token_ids.get(req_id, ()))[:num_drafts]
         if -1 in scheduled:
             first = int(input_batch.cu_num_logits_np[i]) + 1
-            rows.extend(range(first + scheduled.index(-1), first + num_drafts))
+            start = scheduled.index(-1) + (req_id in refused)
+            rows.extend(range(first + start, first + num_drafts))
     if not rows:
         return input_batch
     input_ids = input_batch.input_ids.clone()
@@ -222,7 +268,21 @@ def ensure_spec_decode_grammar_fix() -> None:
 
         def sample_v2(self, hidden_states, input_batch, grammar_output):
             if grammar_output is not None and input_batch.num_draft_tokens:
-                input_batch = mask_unvalidated_drafts_v2(grammar_output, input_batch)
+                refused = refused_drafts_v2(grammar_output, input_batch)
+                input_batch = mask_unvalidated_drafts_v2(
+                    grammar_output, input_batch, refused
+                )
+                if refused:
+                    grammar_output = replace(
+                        grammar_output,
+                        num_acceptable_drafts=[
+                            refused[req_id] + 1 if req_id in refused else n
+                            for req_id, n in zip(
+                                grammar_output.structured_output_request_ids,
+                                grammar_output.num_acceptable_drafts,
+                            )
+                        ],
+                    )
             return original_sample_v2(self, hidden_states, input_batch, grammar_output)
 
         sample_v2._arctic_spec_grammar = True
