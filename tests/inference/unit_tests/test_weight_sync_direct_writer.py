@@ -1015,6 +1015,71 @@ def test_broadcast_distinguishes_full_and_loaded_parameter_traces(monkeypatch):
     assert result["loaded_destination_trace_collected"] is True
 
 
+class _ShardingModel(nn.Module):
+    """Installs its TP rank's row of ``proj`` and all of ``norm``; ``fault`` breaks rank 1's install."""
+
+    def __init__(self, rank, fault):
+        super().__init__()
+        self.rank, self.fault = rank, fault if rank == 1 else None
+        self.proj = nn.Parameter(torch.zeros(3, dtype=torch.bfloat16))
+        self.norm = nn.Parameter(torch.zeros(3))
+
+    def load_weights(self, weights):
+        for name, tensor in weights:
+            value = tensor[self.rank] if name == "proj" else tensor
+            if self.fault == "unapplied" or (self.fault == "dropped" and name == "norm"):
+                continue
+            if self.fault == "partial" and name == "proj":
+                value = torch.cat([value[:1], self.proj.data[1:].float()])
+            getattr(self, name).data.copy_(value)
+        return {name for name, _ in weights}
+
+
+def _broadcast_replica(monkeypatch, fault):
+    """One TP-2 replica's reply: each rank loads the same received tensors, then the worker gathers the ranks."""
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    parallel_state = types.ModuleType("vllm.distributed.parallel_state")
+    parallel_state.get_tensor_model_parallel_world_size = lambda: 2
+    parallel_state.get_world_group = lambda: SimpleNamespace(rank=0)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", parallel_state)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    weights = [("proj", torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])), ("norm", torch.tensor([1.0, 1.0, 2.0]))]
+    ranks = []
+    for rank in range(2):
+        extension = SimpleNamespace(
+            device=torch.device("cpu"),
+            model_runner=SimpleNamespace(model=_ShardingModel(rank, fault)),
+            model_config=SimpleNamespace(quantization=None),
+            _get_or_create_broadcast_engine=lambda *args: SimpleNamespace(receive_weights=lambda *a: iter(weights)),
+            _build_result=lambda *args: {"status": "done"},
+        )
+        extension._load_batched = lambda model, engine, ext=extension: WeightSyncExtension._load_batched(
+            ext, model, engine
+        )
+        ranks.append(WeightSyncExtension.sync_weights_broadcast(extension, "127.0.0.1", 1234, 1, 5))
+
+    class FakeLLM:
+        async def collective_rpc(self, *args, **kwargs):
+            return ranks
+
+    worker = SimpleNamespace(llm=FakeLLM(), abort_all_streams=_noop_abort_all_streams)
+    worker_class = InferenceWorker.__ray_metadata__.modified_class
+    return asyncio.run(worker_class.sync_weights_broadcast(worker, "127.0.0.1", 1234, 1, 5))
+
+
+@pytest.mark.parametrize("fault", ["unapplied", "partial", "dropped"])
+def test_broadcast_returns_every_ranks_installed_sum_of_squares(monkeypatch, fault):
+    """A rank that kept old weights, wrote part of a tensor or dropped one differs from the same rank elsewhere."""
+    healthy = _broadcast_replica(monkeypatch, fault=None)
+    faulty = _broadcast_replica(monkeypatch, fault=fault)
+
+    assert healthy["rank_recv_l2_sq"] == faulty["rank_recv_l2_sq"]
+    assert healthy["rank_model_l2_sq_after"][0] == faulty["rank_model_l2_sq_after"][0]
+    assert healthy["rank_model_l2_sq_after"][1] != faulty["rank_model_l2_sq_after"][1]
+
+
 def _ipc_tensor(*args):
     return torch.ones(1)
 
