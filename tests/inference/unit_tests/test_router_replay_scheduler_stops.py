@@ -1,10 +1,10 @@
-import importlib.util
-import itertools
+import runpy
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 from vllm.sampling_params import RepetitionDetectionParams
-from vllm.v1.core.sched import utils as sched_utils
+from vllm.v1.core.sched import scheduler, utils as sched_utils
 from vllm.v1.request import RequestStatus
 
 from arctic_platform.inference.vllm import patches
@@ -42,7 +42,8 @@ class _Request:
 
 def _check_stop(request, max_model_len=1024):
     patches._patch_scheduler_check_stop()
-    return sched_utils.check_stop(request, max_model_len)
+    assert scheduler.check_stop is sched_utils.check_stop
+    return scheduler.check_stop(request, max_model_len)
 
 
 def test_scheduler_visible_stop_token_sequence_matches_token_ids():
@@ -123,60 +124,31 @@ def test_scheduler_visible_stop_preserves_eos_and_stop_token_ids():
     assert token_request.stop_reason == 77
 
 
-def _load_vllm_check_stop():
-    # A fresh copy of vLLM's module: the imported one is patched by the tests above.
-    spec = importlib.util.spec_from_file_location("_vllm_sched_utils", sched_utils.__file__)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.check_stop
+# Load the on-disk function even if a previous import installed the patch.
+_VLLM_CHECK_STOP = runpy.run_path(sched_utils.__file__)["check_stop"]
 
 
-_VLLM_CHECK_STOP = _load_vllm_check_stop()
-_MAX_MODEL_LEN = 1024
-_LAST_TOKENS = {"ordinary": 5, "eos": 99, "stop_token_id": 77}
-_MIN_TOKENS = {"min_tokens=0": (0, 4), "below_min_tokens": (8, 4), "at_min_tokens": (8, 8)}  # (min_tokens, outputs)
-_LENGTHS = ("below_caps", "at_max_model_len", "at_max_tokens")
-_DSS_STOP = [510, 1773, 29]
-
-
-def _stop_request(last_token, min_state, length, repetition):
-    min_tokens, num_outputs = _MIN_TOKENS[min_state]
-    tail = _DSS_STOP if last_token == "dss_sequence" else [_LAST_TOKENS[last_token]]
+@pytest.mark.parametrize("min_tokens", [0, 2, 3], ids=["no_min", "at_min", "below_min"])
+@pytest.mark.parametrize(
+    "max_model_len,max_tokens", [(32, 8), (12, 8), (32, 2)], ids=["below_caps", "at_model_cap", "at_output_cap"]
+)
+@pytest.mark.parametrize("detect_repetition", [False, True])
+@pytest.mark.parametrize(
+    "output_ids", [[5, 5], [5, 6], [5, 99], [5, 77], [29, 29]],
+    ids=["repeat", "ordinary", "eos", "stop_id", "dss_sequence"],
+)
+def test_scheduler_stop_precedence(output_ids, detect_repetition, max_model_len, max_tokens, min_tokens):
     params = _SamplingParams(
         min_tokens=min_tokens,
         stop_token_ids=[77],
-        extra_args={"dss_stop_token_sequences": [{"token_ids": _DSS_STOP, "text": "</answer>"}]},
-        repetition_detection=RepetitionDetectionParams(max_pattern_size=1, min_count=2) if repetition else None,
+        repetition_detection=RepetitionDetectionParams(max_pattern_size=1, min_count=2) if detect_repetition else None,
+        extra_args={"dss_stop_token_sequences": [[5, 99], [5, 77], [29, 29]]},
     )
-    return _Request(
-        [5] * (num_outputs - len(tail)) + tail,
-        params,
-        num_tokens=_MAX_MODEL_LEN if length == "at_max_model_len" else 100 + num_outputs,
-        max_tokens=num_outputs if length == "at_max_tokens" else 128,
-    )
+    request = _Request(output_ids, params, num_tokens=12, max_tokens=max_tokens)
+    if output_ids == [29, 29] and len(output_ids) >= min_tokens:
+        expected = (True, RequestStatus.FINISHED_STOPPED, "dss_stop_token_sequence")
+    else:
+        reference = deepcopy(request)
+        expected = (_VLLM_CHECK_STOP(reference, max_model_len), reference.status, reference.stop_reason)
 
-
-def _decision(check_stop, request):
-    return check_stop(request, _MAX_MODEL_LEN), request.status, request.stop_reason
-
-
-_STATES = list(itertools.product(_MIN_TOKENS, _LENGTHS))
-
-
-@pytest.mark.parametrize("repetition", [False, True])
-@pytest.mark.parametrize("min_state,length", _STATES)
-@pytest.mark.parametrize("last_token", _LAST_TOKENS)
-def test_check_stop_decides_like_vllm(last_token, min_state, length, repetition):
-    expected = _decision(_VLLM_CHECK_STOP, _stop_request(last_token, min_state, length, repetition))
-
-    assert _decision(_check_stop, _stop_request(last_token, min_state, length, repetition)) == expected
-
-
-@pytest.mark.parametrize("min_state,length", _STATES)
-def test_dss_stop_sequence_after_min_tokens_precedes_length_cap(min_state, length):
-    # vLLM's own check_stop does not know DSS sequences; once min_tokens is reached they stop the request first.
-    expected = _decision(_VLLM_CHECK_STOP, _stop_request("dss_sequence", min_state, length, False))
-    if min_state != "below_min_tokens":
-        expected = (True, RequestStatus.FINISHED_STOPPED, "</answer>")
-
-    assert _decision(_check_stop, _stop_request("dss_sequence", min_state, length, False)) == expected
+    assert (_check_stop(request, max_model_len), request.status, request.stop_reason) == expected

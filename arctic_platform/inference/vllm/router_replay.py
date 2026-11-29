@@ -70,7 +70,7 @@ def patch_scheduler_check_stop() -> None:
             request.stop_reason = last_token_id
             return True
 
-        # Like vLLM's stop strings, DSS stop sequences count only from min_tokens on.
+        # Once min_tokens is reached, a matching DSS suffix wins over the length cap.
         min_tokens_reached = request.num_output_tokens >= sampling_params.min_tokens
         if min_tokens_reached and _stop_token_sequence_matched(request):
             return True
