@@ -219,9 +219,9 @@ class TestConversion(TestCasePlus):
         with self.assertRaisesRegex(RuntimeError, r"(?s)exit 3.*AssertionError: boom"):
             uc.convert_to_universal(str(root / TAG), str(root / "out"))
 
-    def _convert_with(self, *, cpus: int, memory: int | None, dp: int = 4, shard_bytes: int = 0):
+    def _convert_with(self, *, cpus: int, memory: int | None, dp: int = 4, shard_bytes: int = 0, **state):
         root = Path(self.get_auto_remove_tmp_dir())
-        _write_checkpoint(root / TAG, dp=dp)
+        _write_checkpoint(root / TAG, dp=dp, **state)
         for shard in (root / TAG).glob("*_optim_states.pt"):
             shard.write_bytes(b"\0" * shard_bytes)
         runs = []
@@ -255,6 +255,65 @@ class TestConversion(TestCasePlus):
         self.assertEqual(extract, 2)
         extract, merge, threads = self._convert_with(cpus=1, memory=None)
         self.assertEqual((extract, merge, threads), (1, 1, 1))
+
+    def test_converter_fits_merge_workers_in_host_memory(self):
+        # The largest parameter has 1000 elements, so each merge worker needs 16 kB.
+        param_shapes = [{"a": (10, 100), "b": (7,)}]
+        _, merge, threads = self._convert_with(cpus=64, memory=3 * 16_000 + 1, param_shapes=param_shapes)
+        self.assertEqual((merge, threads), (3, 16))
+        _, merge, _ = self._convert_with(cpus=64, memory=100, param_shapes=param_shapes)
+        self.assertEqual(merge, 1)
+
+    def test_expert_weights_count_at_their_consolidated_size(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        _write_expert_parallel_checkpoint(root / TAG)
+        uc.stage_autoep_input(str(root / TAG), str(root / "staging"), _expert_shard_paths(root / TAG))
+        # Each EP rank's w1 is 2 x 3 x 4; consolidated over EP 2 it has 48 elements, more than the 4 x 4 dense weight.
+        self.assertEqual(uc._largest_merged_numel(str(root / "staging")), 48)
+        self.assertEqual(uc._largest_merged_numel(str(root / TAG)), 24)
+
+    def _fake_cgroup(self, files: dict[str, str], *, cpus: int = 64, mem_available_kb: int | None = None) -> None:
+        root = Path(self.get_auto_remove_tmp_dir())
+        for name, content in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(content + "\n")
+        meminfo = root / "meminfo"
+        meminfo.write_text(
+            "MemTotal: 1 kB\n" + ("" if mem_available_kb is None else f"MemAvailable: {mem_available_kb} kB\n")
+        )
+        for name, value in (("_CGROUP_ROOT", str(root)), ("_MEMINFO", str(meminfo))):
+            self.addCleanup(setattr, uc, name, getattr(uc, name))
+            setattr(uc, name, value)
+        patcher = mock.patch.object(uc.os, "sched_getaffinity", lambda pid: set(range(cpus)), create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_cpus_are_bounded_by_the_cgroup_quota(self):
+        for files, expected in [
+            ({"cpu.max": "250000 100000"}, 3),
+            ({"cpu.max": "max 100000"}, 64),
+            ({"cpu/cpu.cfs_quota_us": "150000", "cpu/cpu.cfs_period_us": "100000"}, 2),
+            ({"cpu/cpu.cfs_quota_us": "-1", "cpu/cpu.cfs_period_us": "100000"}, 64),
+            ({"cpu.max": "50000 100000"}, 1),
+            ({}, 64),
+        ]:
+            with self.subTest(files=files):
+                self._fake_cgroup(files)
+                self.assertEqual(uc._usable_cpus(), expected)
+
+    def test_memory_is_bounded_by_the_cgroup_headroom(self):
+        for files, mem_available_kb, expected in [
+            ({"memory.max": "8192", "memory.current": "3072"}, 1000, 5120),
+            ({"memory.max": "max", "memory.current": "3072"}, 1000, 1024000),
+            ({"memory.max": "8192", "memory.current": "3072"}, None, 5120),
+            ({"memory/memory.limit_in_bytes": "8192", "memory/memory.usage_in_bytes": "2048"}, 1000, 6144),
+            ({"memory/memory.limit_in_bytes": "9223372036854771712", "memory/memory.usage_in_bytes": "2048"}, 1, 1024),
+            ({"memory.max": "4096", "memory.current": "5000"}, 1000, 0),
+            ({}, None, None),
+        ]:
+            with self.subTest(files=files, mem_available_kb=mem_available_kb):
+                self._fake_cgroup(files, mem_available_kb=mem_available_kb)
+                self.assertEqual(uc._available_memory_bytes(), expected)
 
     def test_expert_shards_are_staged_as_autoep_input_and_removed(self):
         root = Path(self.get_auto_remove_tmp_dir())
