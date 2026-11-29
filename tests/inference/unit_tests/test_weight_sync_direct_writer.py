@@ -101,6 +101,8 @@ if "vllm" not in sys.modules:
         "vllm.distributed": {},
         "vllm.distributed.aux_output_connector": {},
         "vllm.distributed.aux_output_connector.connector": dict(AuxOutputSchedulerConnector=object),
+        # Route-capture patches need vLLM's connector classes; this file loads none of them.
+        "arctic_platform.inference.vllm.own_route_rows": dict(ensure_own_route_rows=lambda: None),
         "vllm.v1.core.sched.output": dict(NewRequestData=NewRequestData),
         "vllm.v1.worker": {},
         "vllm.v1.worker.gpu": {},
