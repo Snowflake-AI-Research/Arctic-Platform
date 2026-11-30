@@ -29,7 +29,6 @@ def configure_wandb(
     per_device_bsz: int,
     grad_accum: int,
     zorro: bool = False,
-    prefix_sharing: bool = False,
     seed: int | None = None,
 ) -> tuple[str, str | None]:
     """Return ``(report_to, run_name)`` and set W&B env defaults in-place."""
@@ -53,8 +52,6 @@ def configure_wandb(
         ]
         if zorro:
             parts.append("zorro")
-        if prefix_sharing:
-            parts.append("share")
         if seed is not None:
             parts.append(f"seed{seed}")
         parts.append(datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))

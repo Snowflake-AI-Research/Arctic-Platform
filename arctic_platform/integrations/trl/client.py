@@ -61,12 +61,9 @@ def _meta_dict(
     logits_optimization: str = "none",
     logits_optimization_peak_mem_size_in_gib: int = 4,
     logits_compute_in_fp32: bool = False,
-    zorro_train_enable: bool = False,
 ) -> dict:
     """``meta`` for ``run_pipeline`` (same keys as verl-GRPO ``base_meta``)."""
     return dict(
-        zorro_train_enable=zorro_train_enable,
-        zorro_train_max_rollouts=rollout_n,
         rollout_n=rollout_n,
         max_prompt_len=0,
         max_response_len=0,
@@ -93,9 +90,9 @@ class ArcticTrainingClient:
             When ``False`` (default), evaluate the clipped surrogate here and ship its
             log-prob gradient.
         server_loss_fn: Server GRPO loss name/dotted-path used when ``server_side_loss``.
-        prefix_sharing: Send the ZoRRo-shaped batch (left-padded prompts) without ``zorro_train_enable``,
-            for a server whose ``ds_worker_config.prefix_sharing`` packs each prompt group into shared calls.
-            Requires ``server_side_loss`` and ``response_len``; excludes ``zorro_train_enable``.
+        zorro_train_enable: Send the left-padded ``[B, max_prompt_len + response_len]`` batch for a server whose
+            ``ds_worker_config.prefix_sharing`` packs each prompt group into shared calls (the ZoRRo patcher is not
+            used). Requires ``server_side_loss`` and ``response_len``; refuses ``logits_optimization='memory'``.
     """
 
     def __init__(
@@ -114,8 +111,6 @@ class ArcticTrainingClient:
         server_loss_fn: str = "arctic_platform.integrations.trl.loss.trl_grpo",
         zorro_train_enable: bool = False,
         response_len: int | None = None,
-        zorro_load_balancer: bool = False,
-        prefix_sharing: bool = False,
     ) -> None:
         self.client = client
         self.temperature = temperature
@@ -129,38 +124,24 @@ class ArcticTrainingClient:
         self.server_side_loss = server_side_loss
         self.server_loss_fn = server_loss_fn
         self.zorro_train_enable = zorro_train_enable
-        # Padded response width (== configured max_completion_length == server ds_worker_config.response_len).
-        # Zorro emits verl-style structured [B, max_prompt_len + response_len] batches, so this must be set.
+        # Padded response width (== configured max_completion_length). zorro_train_enable sends fixed-width
+        # [B, max_prompt_len + response_len] batches, so this must be set.
         self.response_len = response_len
-        # Off by default. The server ignores load_balancer and balances unless
-        # balance_batch is false. TRL microbatches are not guaranteed to divide
-        # into equal rank bins, so the default keeps arrival order. Opt in only
-        # when every prompt group fits a rank.
-        self.zorro_load_balancer = zorro_load_balancer
-        self.prefix_sharing = prefix_sharing
-        if prefix_sharing:
-            if zorro_train_enable:
-                raise ValueError("prefix_sharing and zorro_train_enable are exclusive; the server shares prefixes")
-            if logits_optimization == "memory":
-                raise ValueError(
-                    "prefix_sharing runs the plain pipeline, which refuses logits_optimization='memory' "
-                    "(ZoRRo only); use 'compute' or 'none'"
-                )
-            if not server_side_loss or not response_len or response_len <= 0:
-                raise ValueError(
-                    "prefix_sharing requires server_side_loss=True and response_len (== max_completion_length) "
-                    "to build the left-padded [B, max_prompt_len + response_len] batch."
-                )
         if zorro_train_enable:
             if not server_side_loss:
                 raise ValueError(
-                    "zorro_train_enable requires server_side_loss=True (the zorro path is server-side only; "
-                    "the two-pass client-side surrogate is not zorro-shaped)."
+                    "zorro_train_enable requires server_side_loss=True (prefix sharing is server-side only; "
+                    "the two-pass client-side surrogate is not shared)."
                 )
             if not response_len or response_len <= 0:
                 raise ValueError(
                     "zorro_train_enable requires response_len (== max_completion_length) so the adapter can build "
-                    "the fixed-width [B, max_prompt_len + response_len] zorro batch."
+                    "the fixed-width [B, max_prompt_len + response_len] batch."
+                )
+            if logits_optimization == "memory":
+                raise ValueError(
+                    "zorro_train_enable runs server prefix sharing, which does not support "
+                    "logits_optimization='memory'; use 'compute' or 'none'"
                 )
 
     def _meta(self, *, calculate_entropy: bool) -> dict:
@@ -174,7 +155,6 @@ class ArcticTrainingClient:
             logits_optimization=self.logits_optimization,
             logits_optimization_peak_mem_size_in_gib=self.logits_optimization_peak_mem_size_in_gib,
             logits_compute_in_fp32=self.logits_compute_in_fp32,
-            zorro_train_enable=self.zorro_train_enable,
         )
 
     def forward_backward(
@@ -210,9 +190,9 @@ class ArcticTrainingClient:
         if self.zorro_train_enable or self.server_side_loss:
             _reject_multiprocess_trl(world_size)
 
-        if self.zorro_train_enable or self.prefix_sharing:
-            # Zorro and prefix sharing need verl-style structured [B, max_prompt_len + response_len] batches
-            # (built from the packed rows + completion_mask), not the plain right-padded [B, S] the other paths use.
+        if self.zorro_train_enable:
+            # Prefix sharing needs verl-style structured [B, max_prompt_len + response_len] batches (built from
+            # the packed rows + completion_mask), not the plain right-padded [B, S] the other paths use.
             return self._forward_backward_server_loss_structured(
                 ingredients, input_ids, completion_mask, seq_lens, input_ids.device
             )
@@ -344,23 +324,19 @@ class ArcticTrainingClient:
         seq_lens: torch.Tensor,
         device: torch.device,
     ) -> ForwardBackwardOutput:
-        """Server-side GRPO loss over a ZoRRo-shaped batch (ZoRRo or server prefix sharing).
+        """Server-side GRPO loss over a structured batch for server prefix sharing.
 
-        Zorro assumes verl's structured layout: a fixed-width ``[B, max_prompt_len + response_len]`` batch
-        with left-padded prompts (so a rollout group's shared prefix is byte-identical for ``find_prompt_groups``)
-        and right-padded responses. This builds that batch from TRL's packed rows + ``completion_mask``, ships
-        the explicit GRPO tensors in the response window exactly like verl's
-        ``_send_update_actor`` left-pad, and maps the response-aligned logprobs/entropy back to TRL's shifted
-        ``[1, T-1]`` packed frame. Prefix sharing runs the plain pipeline, whose logprobs are in the roll(-1)
-        frame, so its window starts one column earlier.
+        Prefix sharing groups rows by their left-padded prompts, so this sends verl's structured layout: a
+        fixed-width ``[B, max_prompt_len + response_len]`` batch with left-padded prompts (a rollout group's
+        shared prefix is byte-identical) and right-padded responses. This builds that batch from TRL's packed
+        rows + ``completion_mask``, ships the explicit GRPO tensors in the response window like verl's
+        ``_send_update_actor`` left-pad, and maps the logprobs/entropy back to TRL's shifted ``[1, T-1]`` packed
+        frame. The server returns the roll(-1) frame, so the window starts one column before the responses.
         """
         batch, layout = _zorro_structured_batch(
             input_ids, completion_mask, seq_lens, self.pad_token_id, self.response_len
         )
-        if self.zorro_load_balancer and self.zorro_train_enable:
-            # Fail fast on ragged groups before the opaque server-side "shouldn't reach here" (see helper).
-            _assert_uniform_prompt_groups(batch["prompts"], self.rollout_n)
-        shift = 0 if self.zorro_train_enable else -1
+        shift = -1
         # GRPO ingredients: TRL-shifted [1, T-1] -> response window of [B, max_prompt_len + response_len]
         # (matches verl's response-only tensors left-padded into the full sequence).
         old_lp = _place_response_window(ing["old_log_probs"], layout, self.response_len, torch.float32, shift)
@@ -378,9 +354,8 @@ class ArcticTrainingClient:
             **self._meta(calculate_entropy=True),
             "max_prompt_len": layout["max_prompt_len"],
             "max_response_len": self.response_len,
-            # False keeps arrival order. True packs prompt groups across ranks; under prefix sharing groups
-            # that cannot fill equal rank bins keep arrival order.
-            "balance_batch": self.zorro_load_balancer or self.prefix_sharing,
+            # Packs whole prompt groups across ranks; groups that cannot fill equal rank bins keep arrival order.
+            "balance_batch": True,
             "epsilon_low": ing["epsilon_low"],
             "epsilon_high": ing["epsilon_high"],
             "batch_num_tokens": batch_num_tokens,
@@ -404,8 +379,8 @@ class ArcticTrainingClient:
         )
 
         out = response["batch"]
-        # The server returns logprobs/entropy in [B, max_prompt_len + response_len] (response-aligned under
-        # ZoRRo, roll(-1) otherwise); map them back to TRL's shifted [1, T-1] packed frame at the completion indices.
+        # The server returns roll(-1) logprobs/entropy in [B, max_prompt_len + response_len]; map them back to
+        # TRL's shifted [1, T-1] packed frame at the completion indices.
         log_probs = _response_window_to_shifted(out["logprobs"], layout, self.response_len, shift).to(device)
         entropy = _response_window_to_shifted(out["entropy"], layout, self.response_len, shift).to(device)
 
@@ -533,43 +508,20 @@ def _to_server_bs(shifted: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tensor
     return _unpack_to_padded(_unshift_from_trl(shifted), seq_lens)
 
 
-# --- ZoRRo Train: verl-style structured [B, max_prompt_len + response_len] batches ---
+# --- Prefix sharing: verl-style structured [B, max_prompt_len + response_len] batches ---
 #
-# Zorro (prompt-prefix dedup in the training forward) assumes verl's dense layout, NOT TRL's varlen packing:
-#   * prompts LEFT-padded so a rollout group's shared prefix is byte-identical (find_prompt_groups uses
-#     torch.equal on input_ids[:, :max_prompt_len]);
-#   * responses RIGHT-padded to a FIXED width == configured max_completion_length (== ds_worker_config.response_len);
+# Server prefix sharing groups rows by verl's dense layout, NOT TRL's varlen packing:
+#   * prompts LEFT-padded so a rollout group's shared prefix is byte-identical;
+#   * responses RIGHT-padded to a FIXED width == configured max_completion_length;
 #   * attention_mask 0 on both pad regions; position_ids omitted (drop_position_ids reconstructs from the mask).
 #
 # The response-token index correspondence (both directions) is:
-#   server cell [i, max_prompt_len + j]  <->  TRL shifted-packed index  q = start_i + prompt_len_i + j - 1
-# for response token j in [0, resp_len_i). This is the same roll(-1)/global-drop frame the non-zorro adapter
-# uses (see _shift_for_trl), so it is consistent with TRL's shifted_old_log_probs. Per-row it is a contiguous
-# slice starting at q0 = start_i + prompt_len_i - 1. These helpers must NOT be replaced by _repack_to_row /
-# _shift_for_trl / _to_server_bs: those assume the plain right-padded [B, S] roll frame, not the response window.
-
-
-def _assert_uniform_prompt_groups(prompts_2d: torch.Tensor, rollout_n: int) -> None:
-    """Fail fast when a balanced ZoRRo batch holds ragged prompt groups.
-
-    ``balance_batch`` true packs whole prompt groups into rank bins and assumes
-    every group has exactly ``rollout_n`` rollouts. TRL's async buffer drops
-    individual stale samples, so a fixed-count micro-batch can straddle group
-    boundaries. Prompts are left-padded, so a group's rows are byte-identical;
-    group by row identity and require every group to have ``rollout_n`` members.
-    """
-    from collections import Counter
-
-    sizes = Counter(tuple(row.tolist()) for row in prompts_2d.detach().cpu())
-    if any(n != rollout_n for n in sizes.values()):
-        counts = sorted(sizes.values(), reverse=True)
-        raise ValueError(
-            f"zorro_load_balancer: forward batch has ragged prompt groups (sizes={counts}); every group must have "
-            f"exactly rollout_n={rollout_n} rollouts so balance_batch can keep whole groups on one rank. "
-            "This usually means the async rollout buffer dropped stale samples mid-group. Fixes: raise max_staleness "
-            "so groups aren't split, keep per_device_bsz a multiple of rollout_n*training_gpus, or disable "
-            "zorro_load_balancer."
-        )
+#   server cell [i, max_prompt_len + shift + j]  <->  TRL shifted-packed index  q = start_i + prompt_len_i + j - 1
+# for response token j in [0, resp_len_i), with shift=-1 for the server's roll(-1) frame. This is the same
+# roll(-1)/global-drop frame the plain adapter uses (see _shift_for_trl), so it is consistent with TRL's
+# shifted_old_log_probs. Per-row it is a contiguous slice starting at q0 = start_i + prompt_len_i - 1. These
+# helpers must NOT be replaced by _repack_to_row / _shift_for_trl / _to_server_bs: those assume the plain
+# right-padded [B, S] roll frame, not the response window.
 
 
 def _zorro_layout(seq_lens: torch.Tensor, completion_mask: torch.Tensor) -> dict:

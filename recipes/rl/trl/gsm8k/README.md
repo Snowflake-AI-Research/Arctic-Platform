@@ -64,7 +64,7 @@ Common overrides (env vars consumed by the scripts):
 MAX_STEPS=30
 NUM_PROMPTS=128
 NUM_GEN=8
-ARCTIC_ZORRO=1                    # Arctic only; also set ARCTIC_ZORRO_LOAD_BALANCER=1
+ARCTIC_ZORRO=1                    # Arctic only: server prefix sharing; needs ARCTIC_LOGITS_OPT none or compute
 ARCTIC_COLOCATE=0 TRAINING_GPUS=4 SAMPLING_GPUS=4   # disaggregated, matches txt2sql
 REPORT_TO=none                    # default wandb on the BIRD recipe; GSM8K follows each script
 ```
@@ -76,7 +76,7 @@ with long shared-prefix SQL prompts and a SQLite exec-match reward.
 
 | File | What it is |
 | --- | --- |
-| `run_qwen3_1.7b_gsm8k_grpo_arl.sh` | Arctic GRPO (optional ZoRRo via `ARCTIC_ZORRO`) |
+| `run_qwen3_1.7b_gsm8k_grpo_arl.sh` | Arctic GRPO (optional prefix sharing via `ARCTIC_ZORRO`) |
 | `run_qwen3_1.7b_gsm8k_grpo_arl.py` | Arctic trainer (owns the Arctic HTTP/Ray server) |
 | `run_qwen3_1.7b_gsm8k_grpo_baseline.sh` | Native TRL A/B baseline |
 | `run_qwen3_1.7b_gsm8k_grpo_baseline.py` | Native trainer + in-process `vllm serve` |

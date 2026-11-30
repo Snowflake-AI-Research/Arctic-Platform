@@ -273,8 +273,8 @@ def test_zorro_forward_backward_wiring():
     assert meta["max_prompt_len"] == mp
     assert meta["max_response_len"] == RESPONSE_LEN
     assert meta["return_fwd_batch"] is True
-    assert meta["zorro_train_enable"] is True
-    assert meta["balance_batch"] is False
+    assert "zorro_train_enable" not in meta
+    assert meta["balance_batch"] is True
     assert "load_balancer" not in meta
     assert payload["processing"]["loss_fn"] == "arctic_platform.integrations.trl.loss.trl_grpo"
 
@@ -285,30 +285,8 @@ def test_zorro_forward_backward_wiring():
     out.loss.backward()  # leaf tensor: must not raise
 
 
-def test_zorro_load_balancer_opt_in():
-    # Fixture has two uniform groups of 2 (seq0/seq1 share a prompt, seq2/seq3 share a prompt), so rollout_n=2 passes
-    # the uniform-group fail-fast and balance_batch true reaches the wire.
-    adapter = ArcticTrainingClient(
-        client=_RecordingClient(torch.zeros(4, 7), torch.zeros(4, 7), 0.0),
-        server_side_loss=True,
-        zorro_train_enable=True,
-        response_len=RESPONSE_LEN,
-        zorro_load_balancer=True,
-        rollout_n=2,
-    )
-    adapter.forward_backward(
-        PACKED_INPUT_IDS,
-        PACKED_POSITION_IDS,
-        PACKED_COMPLETION_MASK,
-        **_loss_kwargs(torch.zeros(1, 18), torch.zeros(1, 18), torch.zeros(1, 18), torch.tensor(9.0)),
-    )
-    assert adapter.client.last_payload["meta"]["balance_batch"] is True
-    assert "load_balancer" not in adapter.client.last_payload["meta"]
-
-
-# Ragged groups for the load-balancer fail-fast: group [5,6,7] has 2 rollouts but group [1,2] has only 1 (a stale
-# mid-group drop). With rollout_n=2 the group sizes are {2, 1} -> the server bin-packer would raise the opaque
-# "shouldn't reach here"; the client must reject it first with a clear error.
+# A stale mid-group drop: group [5,6,7] has 2 rollouts but group [1,2] has only 1. The server keeps arrival
+# order for groups that cannot fill equal rank bins, so the client sends them as is.
 #   seq0: prompt [5,6,7] resp [8,9]   len 5
 #   seq1: prompt [5,6,7] resp [8,10]  len 5   (same prompt as seq0)
 #   seq2: prompt [1,2]   resp [3,4]   len 4   (lone survivor of a dropped group)
@@ -317,34 +295,12 @@ RAGGED_POSITION_IDS = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3]])
 RAGGED_COMPLETION_MASK = torch.tensor([[0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1]])
 
 
-def test_zorro_load_balancer_ragged_groups_raise():
+def test_zorro_sends_ragged_groups_with_balance_on():
     adapter = ArcticTrainingClient(
         client=_RecordingClient(torch.zeros(3, 6), torch.zeros(3, 6), 0.0),
         server_side_loss=True,
         zorro_train_enable=True,
         response_len=RESPONSE_LEN,
-        zorro_load_balancer=True,
-        rollout_n=2,
-    )
-    n = RAGGED_INPUT_IDS.shape[1] - 1  # 13
-    zeros = torch.zeros(1, n)
-    with pytest.raises(ValueError, match="ragged prompt groups"):
-        adapter.forward_backward(
-            RAGGED_INPUT_IDS,
-            RAGGED_POSITION_IDS,
-            RAGGED_COMPLETION_MASK,
-            **_loss_kwargs(zeros, zeros, zeros, torch.tensor(6.0)),
-        )
-
-
-def test_zorro_load_balancer_off_allows_ragged_groups():
-    # Without the load balancer the server does not bin-pack groups, so ragged groups are fine (no fail-fast).
-    adapter = ArcticTrainingClient(
-        client=_RecordingClient(torch.zeros(3, 6), torch.zeros(3, 6), 0.0),
-        server_side_loss=True,
-        zorro_train_enable=True,
-        response_len=RESPONSE_LEN,
-        zorro_load_balancer=False,
         rollout_n=2,
     )
     n = RAGGED_INPUT_IDS.shape[1] - 1
@@ -355,29 +311,23 @@ def test_zorro_load_balancer_off_allows_ragged_groups():
         RAGGED_COMPLETION_MASK,
         **_loss_kwargs(zeros, zeros, zeros, torch.tensor(6.0)),
     )
-    assert adapter.client.last_payload["meta"]["balance_batch"] is False
+    assert adapter.client.last_payload["meta"]["balance_batch"] is True
 
 
-def test_zorro_requires_server_side_loss_and_response_len():
+def test_zorro_requires_server_side_loss_and_response_len_and_refuses_logits_memory():
     with pytest.raises(ValueError, match="server_side_loss"):
         ArcticTrainingClient(client=object(), zorro_train_enable=True, response_len=4)
     with pytest.raises(ValueError, match="response_len"):
         ArcticTrainingClient(client=object(), zorro_train_enable=True, server_side_loss=True)
-
-
-def test_prefix_sharing_requires_server_side_loss_and_response_len_and_no_zorro():
-    with pytest.raises(ValueError, match="server_side_loss"):
-        ArcticTrainingClient(client=object(), prefix_sharing=True, response_len=4)
-    with pytest.raises(ValueError, match="response_len"):
-        ArcticTrainingClient(client=object(), prefix_sharing=True, server_side_loss=True)
-    with pytest.raises(ValueError, match="exclusive"):
-        ArcticTrainingClient(
-            client=object(), prefix_sharing=True, zorro_train_enable=True, server_side_loss=True, response_len=4
-        )
     with pytest.raises(ValueError, match="logits_optimization='memory'"):
         ArcticTrainingClient(
-            client=object(), prefix_sharing=True, server_side_loss=True, response_len=4, logits_optimization="memory"
+            client=object(),
+            zorro_train_enable=True,
+            server_side_loss=True,
+            response_len=4,
+            logits_optimization="memory",
         )
+    ArcticTrainingClient(client=object(), logits_optimization="memory")
 
 
 def _roll_frame_logprobs(input_ids):
@@ -400,7 +350,7 @@ FULL_SEQ_LENS = torch.tensor([6, 6])
     ],
     ids=["short", "full_width"],
 )
-def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back(
+def test_zorro_sends_the_roll_frame_for_prefix_sharing_and_maps_it_back(
     input_ids, position_ids, completion_mask, seq_lens
 ):
     layout = _zorro_layout(seq_lens, completion_mask)
@@ -409,7 +359,7 @@ def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back(
     server_logprobs = _roll_frame_logprobs(batch["input_ids"])
     client = _RecordingClient(server_logprobs, server_logprobs.clone(), avg_loss=0.5)
     adapter = ArcticTrainingClient(
-        client=client, server_side_loss=True, prefix_sharing=True, response_len=RESPONSE_LEN, rollout_n=2
+        client=client, server_side_loss=True, zorro_train_enable=True, response_len=RESPONSE_LEN, rollout_n=2
     )
     filled = _completion_positions(layout)
     mask = filled.to(torch.float32).unsqueeze(0)
@@ -424,7 +374,7 @@ def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back(
 
     payload = client.last_payload
     meta = payload["meta"]
-    assert meta["zorro_train_enable"] is False
+    assert "zorro_train_enable" not in meta
     assert meta["balance_batch"] is True
     assert meta["max_prompt_len"] == mp
     # The loss mask covers the positions that predict each response token: one column before the response.

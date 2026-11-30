@@ -516,11 +516,9 @@ prompt on two ranks.
 
 The ZoRRo packer assumes every group has exactly `rollout_n` (or
 `zorro_train_max_rollouts`) rows, and that the batch size divides the number
-of ranks. TRL's async buffer can drop stale samples mid-group. When
-`zorro_load_balancer` is on, the TRL client raises if a group's size is not
-`rollout_n`. Fixes: raise `max_staleness` so groups are not split, keep
-`per_device_bsz` a multiple of `rollout_n * training_gpus`, or leave
-`zorro_load_balancer` off (`balance_batch: false`).
+of ranks. TRL's async buffer can drop stale samples mid-group; the TRL client
+sends `zorro_train_enable=True` as server prefix sharing, not this packer, and
+the server keeps arrival order for groups that cannot fill equal rank bins.
 
 ### Balancing
 
@@ -616,7 +614,8 @@ The calls accumulate into the next `step()`. A request with
 `zorro_train_enable` and SFT's microbatch lists keep the worker's
 `gradient_accumulation_steps` loop.
 
-`ds_worker_config.prefix_sharing: True` also stores each prompt group's shared prompt once per call. Rows share the
+`ds_worker_config.prefix_sharing: True` (TRL: `ArcticTrainingClient(zorro_train_enable=True)` with the recipes'
+`--zorro`) also stores each prompt group's shared prompt once per call. Rows share the
 tokens they agree on before the first position a loss reads, rounded down to
 the model's GatedDeltaNet chunk. The worker refuses the flag at load unless
 every sequence mixer supports prefix continuation and the flash kernels align

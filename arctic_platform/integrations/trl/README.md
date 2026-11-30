@@ -38,11 +38,11 @@ loss. Only tensors cross the wire.
   `weighted_logprob_sum` (`rl/processors`).
 - **server**: one fused `fwd_bwd` runs forward + GRPO + backward. The same explicit
   tensors are realigned into the server's roll(-1) `[B, S]` frame and passed to
-  `trl_grpo` (`integrations/trl/loss.py`). ZoRRo and server prefix sharing
-  (`prefix_sharing=True`) use this path and build a fixed-width
-  `[B, max_prompt_len + response_len]` batch with left-padded prompts instead of the
-  plain padded rows. Prefix sharing runs the plain pipeline, so its response window
-  starts one column earlier, in the roll(-1) frame.
+  `trl_grpo` (`integrations/trl/loss.py`). `zorro_train_enable=True` runs server
+  prefix sharing (`ds_worker_config.prefix_sharing`, not the ZoRRo patcher) on this
+  path and builds a fixed-width `[B, max_prompt_len + response_len]` batch with
+  left-padded prompts instead of the plain padded rows. Its response window starts
+  one column before the responses, in the roll(-1) frame.
 
 `trl_grpo` is the clipped surrogate (no dual-clip, KL, or reference model) and
 normalizes as `masked_sum / batch_num_tokens * dp_size`. `batch_num_tokens` is the

@@ -72,7 +72,6 @@ def build_client(
     seed: int = 42,
     colocate: bool = False,
     zorro_train_enable: bool = False,
-    prefix_sharing: bool = False,
     gpu_mem_util: float = 0.3,
     grad_accum_steps: int = 1,
 ):
@@ -100,8 +99,8 @@ def build_client(
         use_liger=os.environ.get("USE_LIGER", "0") not in ("0", "false", "False"),
         # FA2 required: varlen packing uses block-diagonal cu_seqlens.
         attn_implementation=os.environ.get("ARCTIC_ATTN_IMPL", "flash_attention_2"),
-        zorro_train_enable=zorro_train_enable,
-        prefix_sharing=prefix_sharing,
+        # --zorro runs as server prefix sharing, not the ZoRRo patcher.
+        prefix_sharing=zorro_train_enable,
         response_len=response_len,
         max_token_len=MAX_TOKEN_LEN_PER_GPU,
         rollout_n=rollout_n,
@@ -206,17 +205,7 @@ def main() -> None:
         "--zorro",
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("ARCTIC_ZORRO", "0") not in ("0", "false", "False"),
-    )
-    ap.add_argument(
-        "--zorro-load-balancer",
-        action=argparse.BooleanOptionalAction,
-        default=os.environ.get("ARCTIC_ZORRO_LOAD_BALANCER", "0") not in ("0", "false", "False"),
-    )
-    ap.add_argument(
-        "--prefix-sharing",
-        action=argparse.BooleanOptionalAction,
-        default=os.environ.get("ARCTIC_PREFIX_SHARING", "0") not in ("0", "false", "False"),
-        help="Server packs each prompt group into shared calls (ds_worker_config.prefix_sharing); excludes --zorro.",
+        help="Server packs each prompt group into shared calls (ds_worker_config.prefix_sharing).",
     )
     ap.add_argument("--tensor-parallel", type=int, default=int(os.environ.get("TENSOR_PARALLEL", "1")))
     ap.add_argument("--server-startup-timeout", type=float, default=1800.0)
@@ -243,37 +232,8 @@ def main() -> None:
             f"visibility at import). Export ARCTIC_TRANSPORT={args.transport} before launching."
         )
 
-    if args.zorro and args.prefix_sharing:
-        raise SystemExit("--prefix-sharing and --zorro are exclusive: prefix sharing replaces the ZoRRo patcher.")
-    if args.prefix_sharing and args.loss_placement != "server":
-        raise SystemExit("--prefix-sharing needs --loss-placement server (the client-side surrogate is not shared).")
-    if args.prefix_sharing and args.zorro_load_balancer:
-        raise SystemExit("--zorro-load-balancer does nothing with --prefix-sharing, which always balances groups.")
-
-    if args.zorro and args.zorro_load_balancer:
-        # LB needs per_device_bsz to be a multiple of num_generations * training_gpus.
-        lb_unit = args.num_generations * args.training_gpus
-        if args.per_device_bsz % lb_unit != 0 or args.per_device_bsz < lb_unit:
-            # Round up so each DP rank gets whole prompt groups.
-            new_bsz = max(lb_unit, -(-args.per_device_bsz // lb_unit) * lb_unit)
-            print(
-                f"[e2e] zorro_load_balancer: per_device_bsz={args.per_device_bsz} is not a positive multiple of "
-                f"num_generations*training_gpus={lb_unit}; rounding UP to {new_bsz} so balance_batch can hand "
-                f"whole prompt groups to each of {args.training_gpus} DP workers (else 'shouldn't reach here').",
-                flush=True,
-            )
-            args.per_device_bsz = new_bsz
-        # Deduped group is one micro-batch: max_token_len >= max_seq_len + response_len * n.
-        global MAX_TOKEN_LEN_PER_GPU
-        need = args.max_seq_len + args.max_completion_length * args.num_generations
-        if MAX_TOKEN_LEN_PER_GPU < need:
-            print(
-                f"[e2e] zorro_load_balancer: raising max_token_len_per_gpu {MAX_TOKEN_LEN_PER_GPU} -> {need} to hold "
-                f"a deduped group (prompt up to max_seq_len={args.max_seq_len} + "
-                f"{args.num_generations}x{args.max_completion_length} responses).",
-                flush=True,
-            )
-            MAX_TOKEN_LEN_PER_GPU = need
+    if args.zorro and args.loss_placement != "server":
+        raise SystemExit("--zorro needs --loss-placement server (the client-side surrogate is not shared).")
 
     import bird_task
     from transformers import AutoTokenizer
@@ -349,7 +309,6 @@ def main() -> None:
             seed=args.seed,
             colocate=args.colocate,
             zorro_train_enable=args.zorro,
-            prefix_sharing=args.prefix_sharing,
             gpu_mem_util=args.gpu_mem_util,
             grad_accum_steps=args.grad_accum,
         )
@@ -370,7 +329,6 @@ def main() -> None:
             per_device_bsz=args.per_device_bsz,
             grad_accum=args.grad_accum,
             zorro=bool(args.zorro),
-            prefix_sharing=bool(args.prefix_sharing),
             seed=args.seed,
         )
         print(
@@ -406,8 +364,8 @@ def main() -> None:
 
         if args.zorro and args.old_logprobs_source != "sampler":
             raise SystemExit(
-                "--zorro requires --old-logprobs-source sampler (the trainer-source recompute is not "
-                "zorro-shaped and crashes under the global zorro model patch)."
+                "--zorro requires --old-logprobs-source sampler (the trainer-source recompute sends plain "
+                "padded rows, not the structured batch prefix sharing groups by)."
             )
 
         training_client = ArcticTrainingClient(
@@ -419,8 +377,6 @@ def main() -> None:
             server_side_loss=(args.loss_placement == "server"),
             zorro_train_enable=args.zorro,
             response_len=args.max_completion_length,
-            zorro_load_balancer=args.zorro_load_balancer,
-            prefix_sharing=args.prefix_sharing,
             **_logits_opt_from_env(),
         )
         prefix_cache = os.environ.get("VLLM_PREFIX_CACHING", "1") not in ("0", "false", "False")
@@ -430,8 +386,8 @@ def main() -> None:
             raw_group_batch if raw_group_batch >= 1 else max(1, max_seqs // max(1, args.num_generations))
         )
         print(
-            f"[e2e] loss_placement={args.loss_placement} zorro={args.zorro} prefix_sharing={args.prefix_sharing} "
-            f"zorro_load_balancer={args.zorro_load_balancer} ds_gas={args.grad_accum} trl_gas=1 "
+            f"[e2e] loss_placement={args.loss_placement} zorro={args.zorro} (prefix sharing) "
+            f"ds_gas={args.grad_accum} trl_gas=1 "
             f"prefix_cache={prefix_cache} generate_group_batch={generate_group_batch} "
             f"liger={os.environ.get('USE_LIGER', '0')} logits_opt={os.environ.get('ARCTIC_LOGITS_OPT', 'none')} "
             "gc=ds_worker_default(True unless enable_gradient_checkpointing set)",
