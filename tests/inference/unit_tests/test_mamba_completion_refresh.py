@@ -127,6 +127,7 @@ def manager_methods(monkeypatch):
         ("kv_group_size", "ensure_kv_group_size_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
         ("glm5next_lora", "ensure_glm5next_lora"),
+        ("sparse_mla_verify_rows", "ensure_sparse_mla_verify_rows_skip_dense_mha"),
         ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")
