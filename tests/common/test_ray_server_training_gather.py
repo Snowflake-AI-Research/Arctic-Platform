@@ -842,6 +842,20 @@ class TestGatherTrainingRefs(TestCasePlus):
 
         asyncio.run(_run())
 
+    def test_load_forwards_the_resize_flag_to_every_worker(self):
+        loads = []
+
+        async def _load(path, universal_checkpoint_resize):
+            loads.append((path, universal_checkpoint_resize))
+            return 5
+
+        server = _server([type("W", (), {"load_checkpoint": _Remote(_load)})() for _ in range(2)])
+        for body, resize in (({}, False), ({"universal_checkpoint_resize": True}, True)):
+            loads.clear()
+            out = asyncio.run(server.load_checkpoint(1, {"path": "/ckpt/checkpoint-5", **body}))
+            self.assertEqual(out, {"job_id": 1, "path": "/ckpt/checkpoint-5", "global_step": 5})
+            self.assertEqual(loads, [("/ckpt/checkpoint-5", resize)] * 2)
+
     def test_save_refuses_after_the_training_latch_without_advancing_latest(self):
         saved = []
 
