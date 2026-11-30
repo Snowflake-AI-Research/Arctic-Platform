@@ -189,13 +189,13 @@ def topk_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
 
 
 @functools.cache
-def _deep_gemm_mqa_logits(capability_major: int):
-    """DeepGEMM's FP8 MQA-logits kernel, bundled with vLLM, on SM90/SM100; else ``None``.
+def _deep_gemm_mqa_logits(device: torch.device):
+    """DeepGEMM's FP8 MQA-logits kernel, bundled with vLLM, on SM90; else ``None``.
 
-    It scores exactly what ``_triton_fp8_indexer_kernel`` does, 2-3x faster on B200/B300, and
-    skips key blocks outside each row's ``[ks, ke)``.
+    It scores exactly what ``_triton_fp8_indexer_kernel`` does and skips key blocks outside each
+    row's ``[ks, ke)``. On SM100 it takes MX-packed scales and BF16 weights, so SM100 uses Triton.
     """
-    if capability_major not in (9, 10):
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] != 9:
         return None
     try:
         from vllm.third_party.deep_gemm import fp8_fp4_mqa_logits
@@ -277,7 +277,7 @@ def fp8_indexer(q, k, w, ks, ke, topk, weight_scale=1.0):
     w = (w * q_scales).contiguous()
     k_scales = k_scales.view(N)
 
-    mqa_logits = _deep_gemm_mqa_logits(torch.cuda.get_device_capability(device)[0]) if q.is_cuda else None
+    mqa_logits = _deep_gemm_mqa_logits(device)
     if mqa_logits is None:
         q_fp8 = q_fp8.view(M, H, D).permute(1, 0, 2).contiguous()
     else:
@@ -288,23 +288,18 @@ def fp8_indexer(q, k, w, ks, ke, topk, weight_scale=1.0):
     for start in range(0, M, rows):
         stop = min(start + rows, M)
         ks_c, ke_c = ks[start:stop], ke[start:stop]
-        # DeepGEMM needs 16-byte-aligned key scales; keys before a row's ``ks`` are masked anyway.
-        lo, hi = int(ks_c.min()) // 64 * 64, int(ke_c.max())
-        width = max(hi - lo, 1)
         if mqa_logits is not None:
-            logits = mqa_logits(
-                (q_fp8[start:stop], None),
-                (k_fp8[lo : lo + width], k_scales[lo : lo + width]),
-                w[start:stop],
-                ks_c - lo,
-                ke_c - lo,
-                clean_logits=True,
-            )
-            # DeepGEMM pads each row past ``width``. Top-k reads whole rows, so take the padded rows
-            # with the padding masked instead of copying the block; picks there become the sentinel.
+            # Row i holds keys [ks_c[i], ke_c[i]) from column 0; nothing after them is cleaned.
+            lengths = ke_c - ks_c
+            width = max(int(lengths.max()), 1)
+            logits = mqa_logits((q_fp8[start:stop], None), (k_fp8, k_scales), w[start:stop], ks_c, ke_c, width)
+            # Top-k reads whole padded rows, so mask them in place instead of copying the block.
             logits = logits.as_strided((stop - start, logits.stride(0)), (logits.stride(0), 1))
-            logits[:, width:] = float("-inf")
+            logits.masked_fill_(torch.arange(logits.shape[1], device=device) >= lengths.unsqueeze(1), float("-inf"))
+            lo = ks_c.unsqueeze(1)
         else:
+            lo, hi = int(ks_c.min()) // 64 * 64, int(ke_c.max())
+            width = max(hi - lo, 1)
             logits = weighted_relu_scores(
                 q_fp8[:, start:stop], k_fp8[lo:], k_scales[lo:], w[start:stop], ks_c - lo, ke_c - lo, width
             )
