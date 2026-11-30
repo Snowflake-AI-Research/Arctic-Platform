@@ -551,6 +551,18 @@ def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing):
         assert result["metrics"][key] == pytest.approx(value, abs=1e-9), key
 
 
+@pytest.mark.parametrize(
+    "mode, total", [("token-mean", "batch_num_tokens"), ("seq-mean-token-mean", "global_batch_size")]
+)
+def test_verl_grpo_refuses_a_request_without_the_total_it_divides_by(mode, total):
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": mode}
+    meta[total] = None
+    with pytest.raises(ValueError, match=f"needs the request's {total}"):
+        run_pipeline(Engine(), (), dict(verl), meta, VERL_PROCESSING, "cpu", return_tensors=True)
+
+
 def test_a_budget_refuses_an_undeclared_reduction_unless_the_loss_normalizes_by_request_tokens():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)

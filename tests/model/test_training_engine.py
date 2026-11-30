@@ -114,6 +114,23 @@ def test_an_override_that_changes_the_batch_shape_is_refused(key, value):
         build_deepspeed_config(spec)
 
 
+def test_a_null_or_string_override_of_the_spec_batch_shape_keeps_the_spec_value():
+    ds_config = build_deepspeed_config(
+        _spec(
+            world_size=4,
+            train_micro_batch_size_per_gpu=2,
+            gradient_accumulation_steps=3,
+            ds_overrides={"train_batch_size": None, "gradient_accumulation_steps": "3", "steps_per_print": 7},
+        )
+    )
+    assert (ds_config["train_batch_size"], ds_config["gradient_accumulation_steps"]) == (24, 3)
+    assert ds_config["steps_per_print"] == 7
+    with pytest.raises(ValueError, match="gradient_accumulation_steps"):
+        build_deepspeed_config(
+            _spec(world_size=4, train_micro_batch_size_per_gpu=2, ds_overrides={"gradient_accumulation_steps": "8"})
+        )
+
+
 def test_an_override_that_repeats_the_batch_shape_is_accepted():
     ds_config = build_deepspeed_config(
         _spec(

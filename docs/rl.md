@@ -172,7 +172,7 @@ the packed row as one sequence. `seq-mean-token-mean` therefore averages each
 sequence's tokens and then the sequences. `seq-mean-token-sum-norm` divides
 by the context's `packed_loss_scale_factor` when GRPO receives one, which is
 the padded row width `S`: DSS sets it from `pack_meta.sequence_length`, and
-this package's packing pipeline from `pack_meta["S"]`. When none is supplied,
+this package's planned calls from `PackedLayout.packed_loss_scale_factor`. When none is supplied,
 it divides by the longest packed segment, after summing each segment's length
 over sequence-parallel ranks. Earlier releases divided packed input by the
 packed row's token count. Without `global_batch_size`, all three divide by the
@@ -606,7 +606,8 @@ Shell override: `remote_backend.train.zorro_train.enable=True`.
 The on-prem server plans every RL `fwd_bwd` / `fwd_no_grad` request's model
 calls before it dispatches the DP shards (`arctic_platform/common/call_plan.py`).
 Each shard's rows are packed into calls of at most `max_tokens_per_mb` unique
-tokens, and every shard gets the same number of calls, padded with zero-loss
+tokens (a row longer than the budget gets a call of its own, over it), and
+every shard gets the same number of calls, padded with zero-loss
 repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
 (`training_config`, then `ds_worker_config`), else the request's
 `meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else

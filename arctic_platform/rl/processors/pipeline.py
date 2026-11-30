@@ -504,7 +504,7 @@ def run_pipeline(
     pack_with_unpad = True  # XXX: make configurable?
     already_packed = "cu_seqlens" in meta
     if already_packed:
-        # Inner packing call and pack_for_dss already flattened sequences.
+        # execute_calls and DSS dispatch already flattened sequences.
         # Unpad expects attention_mask / prompts that packed mb_kwargs omit.
         pack_with_unpad = False
 

@@ -369,6 +369,10 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None
         )
     dp_sp_world_size(num_workers, sp_size)
     meta_data.update(dp_size=num_workers)
+    # The server and worker route on ``is True`` while run_pipeline branches on truthiness, so only a bool agrees.
+    zorro_train_enable = meta_data.get("zorro_train_enable")
+    if zorro_train_enable is not None and not isinstance(zorro_train_enable, bool):
+        raise ValueError(f"meta zorro_train_enable must be a bool, got {zorro_train_enable!r}")
 
     if isinstance(batch_data, list):
         if not batch_data:

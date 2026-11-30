@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The token budget a model call gets when a job's ``mb_spec`` sets none.
+"""A default token budget for test and correctness-harness callers that send an explicit ``mb_spec``.
 
-Calls are planned by :func:`arctic_platform.common.packing.plan_calls`.
+The server does not read it: with no job or request budget, :func:`arctic_platform.common.call_plan.call_budget`
+plans ``gradient_accumulation_steps`` calls instead.
 """
 
 DEFAULT_MAX_TOKENS_PER_MB = 10240

@@ -641,6 +641,10 @@ class DeepSpeedWorker:
                 from arctic_platform.rl.processors import apply_packed_loss_reduction
                 from arctic_platform.rl.processors import run_pipeline
 
+                # A planned request leaves the engine's boundary flag set, so this loop sets it too.
+                if backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
+                    self.engine.set_gradient_accumulation_boundary(i == num_micro_batches - 1)
+
                 pipeline_backward = "loss_only" if backward and loss_reduction is not None else backward
                 micro_batch_output = run_pipeline(
                     self.engine,

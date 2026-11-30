@@ -383,6 +383,22 @@ def test_native_worker_runs_the_servers_planned_calls_and_leaves_the_step_to_the
     assert worker.engine.parameter.grad.item() == pytest.approx(-2.0)
 
 
+def test_a_gas_loop_after_a_planned_request_sets_its_own_boundaries():
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.packing import plan_calls
+
+    planned = _rows_request(3)
+    (planned[CALL_PLAN_KEY],) = plan_calls([[2, 2, 2]], 2)
+    worker = _worker(_BoundaryEngine())
+    worker.forward_backward(planned)
+    assert worker.engine.boundaries == [False, False, True]
+
+    microbatches = _rows_request(1)
+    microbatches["batch"] = [dict(microbatches["batch"]), dict(microbatches["batch"])]
+    worker.forward_backward(microbatches)
+    assert worker.engine.boundaries[3:] == [False, True]
+
+
 def test_native_worker_plans_gas_calls_itself_only_without_a_token_budget():
     worker = _worker(_BoundaryEngine())
     worker.forward_backward(_rows_request(3))
