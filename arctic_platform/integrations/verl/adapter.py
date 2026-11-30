@@ -151,26 +151,25 @@ def _balance_batch_setting(train_cfg) -> bool:
     return bool(setting)
 
 
-def _prefix_sharing_setting(train_cfg, *, zorro_train_enable, logits_optimization, loss_agg_mode) -> bool:
-    """Return ``remote_backend.train.prefix_sharing``; a missing key is off.
+def _prefix_sharing_setting(train_cfg, *, logits_optimization, loss_agg_mode) -> bool:
+    """Return ``remote_backend.train.zorro_train.enable``, which runs server prefix sharing.
 
     Settings the server refuses under prefix sharing are refused here, since the
     server would reject them only at the first forward, after rollout has started.
     """
-    setting = train_cfg.get("prefix_sharing", False)
+    setting = train_cfg.zorro_train.enable
     if not isinstance(setting, bool):
-        raise ValueError(f"remote_backend.train.prefix_sharing must be a bool, got {setting!r}")
+        raise ValueError(f"remote_backend.train.zorro_train.enable must be a bool, got {setting!r}")
     if not setting:
         return False
-    if zorro_train_enable:
-        raise ValueError("remote_backend.train.prefix_sharing replaces zorro_train.enable; set only one of them")
     if logits_optimization == "memory":
         raise ValueError(
-            "remote_backend.train.prefix_sharing needs logits.optimization 'none' or 'compute'; 'memory' is ZoRRo only"
+            "remote_backend.train.zorro_train.enable runs server prefix sharing, which needs "
+            "logits.optimization 'none' or 'compute'; 'memory' is not supported"
         )
     if loss_agg_mode != "token-mean":
         raise ValueError(
-            f"remote_backend.train.prefix_sharing needs actor.loss_agg_mode='token-mean', got {loss_agg_mode!r}"
+            f"remote_backend.train.zorro_train.enable needs actor.loss_agg_mode='token-mean', got {loss_agg_mode!r}"
         )
     return True
 
@@ -198,21 +197,22 @@ class ArcticRLClientWrapper(RemoteBackend):
         self._client = None
         _train_cfg = self._backend_config.train
         _logits_cfg = _train_cfg.logits
-        self.zorro_train_enable = _train_cfg.zorro_train.enable
-        self.zorro_train_max_rollouts = _train_cfg.zorro_train.max_rollouts
         # Set False for non-arange position_ids (mrope / 3D rope).
         self.drop_position_ids = self._backend_config.comms.get("drop_position_ids", True)
         self.logits_optimization = _logits_cfg.get("optimization", "none")
         self.logits_optimization_peak_mem_size_in_gib = _logits_cfg.get("optimization_peak_mem_size_in_gib", 4)
         self.logits_compute_in_fp32 = _logits_cfg.get("compute_in_fp32", False)
-        self.logits_compute_from_fp32_inputs = _logits_cfg.get("compute_from_fp32_inputs", False)
+        if _logits_cfg.get("compute_from_fp32_inputs", False):
+            raise ValueError(
+                "remote_backend.train.logits.compute_from_fp32_inputs is a ZoRRo patcher setting; "
+                "verl runs zorro_train.enable as server prefix sharing, which does not support it"
+            )
         self.prefix_sharing = _prefix_sharing_setting(
             _train_cfg,
-            zorro_train_enable=self.zorro_train_enable,
             logits_optimization=self.logits_optimization,
             loss_agg_mode=self.config.actor_rollout_ref.actor.get("loss_agg_mode", "token-mean"),
         )
-        # False keeps arrival order. True balances sample lengths, or whole ZoRRo prompt groups.
+        # False keeps arrival order. True balances sample lengths, or whole prompt groups under prefix sharing.
         self.balance_batch = _balance_batch_setting(_train_cfg)
         # CUDA-IPC bypasses NCCL for weight sync; only valid when colocate=True.
         self.cuda_ipc_weight_sync = self._backend_config.weight_sync.cuda_ipc
@@ -289,8 +289,6 @@ class ArcticRLClientWrapper(RemoteBackend):
             data, pad_token_id, drop_position_ids=self.drop_position_ids
         )
         meta = dict(
-            zorro_train_enable=self.zorro_train_enable,
-            zorro_train_max_rollouts=self.zorro_train_max_rollouts,
             rollout_n=rollout_n,
             max_prompt_len=max_prompt_len,
             max_response_len=max_response_len,
@@ -307,7 +305,7 @@ class ArcticRLClientWrapper(RemoteBackend):
         stamp_client_balance(
             meta,
             balance_batch=False,
-            zorro_train_enable=self.zorro_train_enable,
+            zorro_train_enable=False,
             rollout_n=rollout_n,
         )
         payload = dict(batch=batch, meta=meta)
@@ -365,8 +363,6 @@ class ArcticRLClientWrapper(RemoteBackend):
 
         per_step_global_bsz = self.config.actor_rollout_ref.actor.ppo_mini_batch_size * rollout_n
         meta = dict(
-            zorro_train_enable=self.zorro_train_enable,
-            zorro_train_max_rollouts=self.zorro_train_max_rollouts,
             rollout_n=rollout_n,
             max_prompt_len=max_prompt_len,
             max_response_len=max_response_len,
@@ -421,7 +417,7 @@ class ArcticRLClientWrapper(RemoteBackend):
                 stamp_client_balance(
                     meta_chunk,
                     balance_batch=self.balance_batch,
-                    zorro_train_enable=self.zorro_train_enable,
+                    zorro_train_enable=False,
                     rollout_n=rollout_n,
                     prompts=batch_chunk.get("prompts"),
                     input_ids=batch_chunk["input_ids"],
@@ -512,27 +508,6 @@ class ArcticRLClientWrapper(RemoteBackend):
         )
         if self.prefix_sharing:
             ds_worker_config["prefix_sharing"] = True
-
-        if self.zorro_train_enable:
-            # XXX: can't find where it's configured
-            use_unpad = True
-
-            ds_worker_config.update(
-                zorro_train_enable=True,
-                response_len=self.config.data.max_response_length,
-                # Matches recipe/rl-correctness: read per-GPU token budget
-                # from actor.ppo_max_token_len_per_gpu (the budget the train
-                # engine sees), not rollout.max_num_batched_tokens.
-                max_token_len=self.config.actor_rollout_ref.actor.ppo_max_token_len_per_gpu,
-                rollout_n=self.config.actor_rollout_ref.rollout.n,
-                temperature=self.config.actor_rollout_ref.rollout.temperature,
-                use_unpad=use_unpad,
-                # Server reads these from ds_worker_config (arctic_platform/rl/deepspeed_worker.py), not per-call meta.
-                logits_optimization=self.logits_optimization,
-                logits_optimization_peak_mem_size_in_gib=self.logits_optimization_peak_mem_size_in_gib,
-                logits_compute_from_fp32_inputs=self.logits_compute_from_fp32_inputs,
-                logits_compute_in_fp32=self.logits_compute_in_fp32,
-            )
 
         return ds_worker_config
 

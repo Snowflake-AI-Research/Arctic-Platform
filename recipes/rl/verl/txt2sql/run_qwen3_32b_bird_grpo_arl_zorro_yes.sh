@@ -214,7 +214,7 @@ python3 -m verl.trainer.main_ppo \
     remote_backend.log_prob_gpus=0 \
     remote_backend.weight_sync.cuda_ipc=True \
     remote_backend.weight_sync.low_memory=False \
-    remote_backend.train.logits.optimization=memory \
+    remote_backend.train.logits.optimization=compute \
     remote_backend.rollout.zorro_inference.enable=True \
     remote_backend.rollout.speculative_decoding.model=Snowflake/Arctic-LSTM-Speculator-Qwen3-32B-bird \
     remote_backend.train.zorro_train.enable=True \

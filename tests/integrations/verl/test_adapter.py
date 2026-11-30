@@ -102,18 +102,16 @@ def test_destroy_is_idempotent(verl_stub) -> None:
     assert wrapper._client is None
 
 
-def _balance_wrapper(adapter, *, balance_batch: bool, zorro: bool):
+def _balance_wrapper(adapter, *, balance_batch: bool):
     """A wrapper with the fields the balance stamp reads, and no Ray client."""
     wrapper = adapter.ArcticRLClientWrapper.__new__(adapter.ArcticRLClientWrapper)
     wrapper.balance_batch = balance_batch
-    wrapper.zorro_train_enable = zorro
-    wrapper.zorro_train_max_rollouts = 2
+    wrapper.prefix_sharing = True
     wrapper.drop_position_ids = True
     wrapper._max_token_len_per_gpu = 128
     wrapper.logits_optimization = "none"
     wrapper.logits_optimization_peak_mem_size_in_gib = 4
     wrapper.logits_compute_in_fp32 = False
-    wrapper.logits_compute_from_fp32_inputs = False
     actor = SimpleNamespace(ppo_mini_batch_size=2, ppo_epochs=1)
     wrapper.config = SimpleNamespace(
         data=SimpleNamespace(train_batch_size=2),
@@ -175,7 +173,7 @@ class _RecordingClient:
 
 def test_logprob_stamps_balance_off_like_skyrl(verl_stub) -> None:
     adapter = _adapter(verl_stub)
-    wrapper = _balance_wrapper(adapter, balance_batch=True, zorro=True)
+    wrapper = _balance_wrapper(adapter, balance_batch=True)
     client = _RecordingClient()
     wrapper._client = client
 
@@ -192,14 +190,15 @@ def test_logprob_stamps_balance_off_like_skyrl(verl_stub) -> None:
     asyncio.run(_run())
     assert client.payloads[0]["meta"]["balance_batch"] is False
     assert "prompt_group_ids" not in client.payloads[0]["meta"]
+    assert "zorro_train_enable" not in client.payloads[0]["meta"]
     sent_prompts = client.payloads[0]["batch"]["prompts"]
     assert sent_prompts.ndim == 2 and not sent_prompts.is_nested
     assert torch.equal(sent_prompts, torch.tensor([[7, 7], [7, 7]]))
 
 
-def test_update_actor_stamps_balance_and_checks_prompt_blocks(verl_stub) -> None:
+def test_update_actor_balances_and_leaves_prompt_groups_to_the_server(verl_stub) -> None:
     adapter = _adapter(verl_stub)
-    wrapper = _balance_wrapper(adapter, balance_batch=True, zorro=True)
+    wrapper = _balance_wrapper(adapter, balance_batch=True)
     client = _RecordingClient()
     wrapper._client = client
     actor_config = SimpleNamespace(calculate_entropy=False, use_kl_loss=False, policy_loss=None)
@@ -207,19 +206,18 @@ def test_update_actor_stamps_balance_and_checks_prompt_blocks(verl_stub) -> None
     async def _run(batch):
         await wrapper.update_actor(batch, actor_config=actor_config, pad_token_id=0, rollout_n=2, temperature=1.0)
 
-    asyncio.run(_run(_two_row_batch(same_prompt=True, dense_prompts=True)))
-    assert client.payloads[0]["meta"]["balance_batch"] is True
-    assert client.payloads[0]["meta"]["prompt_group_ids"].tolist() == [0, 0]
-
-    client.payloads.clear()
-    asyncio.run(_run(_two_row_batch(same_prompt=False, dense_prompts=True)))
-    assert client.payloads[0]["meta"]["balance_batch"] is True
-    assert "prompt_group_ids" not in client.payloads[0]["meta"]
+    for same_prompt in (True, False):
+        client.payloads.clear()
+        asyncio.run(_run(_two_row_batch(same_prompt=same_prompt, dense_prompts=True)))
+        meta = client.payloads[0]["meta"]
+        assert meta["balance_batch"] is True
+        assert "prompt_group_ids" not in meta
+        assert "zorro_train_enable" not in meta
 
 
 def test_update_actor_densifies_jagged_prompts(verl_stub) -> None:
     adapter = _adapter(verl_stub)
-    wrapper = _balance_wrapper(adapter, balance_batch=True, zorro=True)
+    wrapper = _balance_wrapper(adapter, balance_batch=True)
     client = _RecordingClient()
     wrapper._client = client
     actor_config = SimpleNamespace(calculate_entropy=False, use_kl_loss=False, policy_loss=None)
@@ -232,12 +230,11 @@ def test_update_actor_densifies_jagged_prompts(verl_stub) -> None:
     sent_prompts = client.payloads[0]["batch"]["prompts"]
     assert sent_prompts.ndim == 2 and not sent_prompts.is_nested
     assert torch.equal(sent_prompts, torch.tensor([[7, 7], [7, 7]]))
-    assert client.payloads[0]["meta"]["prompt_group_ids"].tolist() == [0, 0]
 
 
-def test_update_actor_balance_off_skips_the_prompt_block_check(verl_stub) -> None:
+def test_update_actor_balance_off_keeps_arrival_order(verl_stub) -> None:
     adapter = _adapter(verl_stub)
-    wrapper = _balance_wrapper(adapter, balance_batch=False, zorro=True)
+    wrapper = _balance_wrapper(adapter, balance_batch=False)
     client = _RecordingClient()
     wrapper._client = client
     actor_config = SimpleNamespace(calculate_entropy=False, use_kl_loss=False, policy_loss=None)
@@ -257,33 +254,48 @@ def test_update_actor_balance_off_skips_the_prompt_block_check(verl_stub) -> Non
 
 
 @pytest.mark.parametrize("prefix_sharing", [False, True])
-def test_prefix_sharing_reaches_the_worker_config(verl_stub, prefix_sharing) -> None:
+def test_zorro_train_enable_sends_prefix_sharing_not_the_zorro_patcher(verl_stub, prefix_sharing) -> None:
     adapter = _adapter(verl_stub)
     wrapper = adapter.ArcticRLClientWrapper.__new__(adapter.ArcticRLClientWrapper)
     wrapper.use_liger = False
-    wrapper.zorro_train_enable = False
     wrapper.prefix_sharing = prefix_sharing
     model = SimpleNamespace(override_config={}, enable_gradient_checkpointing=False)
     wrapper.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(model=model))
     ds_worker_config = wrapper._create_ds_worker_config()
     assert ds_worker_config.get("prefix_sharing", False) is prefix_sharing
-    assert "zorro_train_enable" not in ds_worker_config
+    assert not {"zorro_train_enable", "response_len", "max_token_len", "use_unpad"} & ds_worker_config.keys()
 
 
-def test_prefix_sharing_setting_is_a_strict_bool_and_refuses_what_the_server_would(verl_stub) -> None:
+def _zorro_train_cfg(enable):
+    from omegaconf import OmegaConf
+
+    return OmegaConf.create({"zorro_train": {"enable": enable}})
+
+
+def test_prefix_sharing_setting_reads_zorro_train_enable_and_refuses_what_the_server_would(verl_stub) -> None:
     setting = _adapter(verl_stub)._prefix_sharing_setting
-    ok = dict(zorro_train_enable=False, logits_optimization="compute", loss_agg_mode="token-mean")
-    assert setting({}, **ok) is False
-    assert setting({"prefix_sharing": False}, **{**ok, "logits_optimization": "memory"}) is False
-    assert setting({"prefix_sharing": True}, **ok) is True
+    ok = dict(logits_optimization="compute", loss_agg_mode="token-mean")
+    assert setting(_zorro_train_cfg(False), **ok) is False
+    assert setting(_zorro_train_cfg(False), **{**ok, "logits_optimization": "memory"}) is False
+    assert setting(_zorro_train_cfg(True), **ok) is True
+    assert setting(_zorro_train_cfg(True), **{**ok, "logits_optimization": "none"}) is True
     with pytest.raises(ValueError, match="must be a bool"):
-        setting({"prefix_sharing": "false"}, **ok)
-    with pytest.raises(ValueError, match="replaces zorro_train.enable"):
-        setting({"prefix_sharing": True}, **{**ok, "zorro_train_enable": True})
-    with pytest.raises(ValueError, match="'memory' is ZoRRo only"):
-        setting({"prefix_sharing": True}, **{**ok, "logits_optimization": "memory"})
+        setting(_zorro_train_cfg("false"), **ok)
+    with pytest.raises(ValueError, match="'memory' is not supported"):
+        setting(_zorro_train_cfg(True), **{**ok, "logits_optimization": "memory"})
     with pytest.raises(ValueError, match="loss_agg_mode='token-mean'"):
-        setting({"prefix_sharing": True}, **{**ok, "loss_agg_mode": "seq-mean-token-mean"})
+        setting(_zorro_train_cfg(True), **{**ok, "loss_agg_mode": "seq-mean-token-mean"})
+
+
+def test_compute_from_fp32_inputs_is_refused(verl_stub) -> None:
+    from omegaconf import OmegaConf
+
+    adapter = _adapter(verl_stub)
+    config = OmegaConf.create(
+        {"remote_backend": {"train": {"logits": {"compute_from_fp32_inputs": True}}, "comms": {}}}
+    )
+    with pytest.raises(ValueError, match="compute_from_fp32_inputs is a ZoRRo patcher setting"):
+        adapter.ArcticRLClientWrapper(config)
 
 
 def test_legacy_load_balancer_false_warns_and_balances(verl_stub, caplog) -> None:

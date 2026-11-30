@@ -42,36 +42,33 @@ weight_sync:
 # Training-side settings: ZoRRO, logits, determinism, and the DeepSpeed training/log-prob engine config.
 train:
 
-  # Rank assignment: sample-length LPT normally, prompt-group length after
-  # ZoRRo packing. False preserves arrival order.
+  # Rank assignment: sample-length LPT normally, whole prompt groups under
+  # zorro_train.enable. False preserves arrival order.
   balance_batch: True
 
-  # Store each prompt group's shared prompt once per packed model call (models that support prefix continuation
-  # only). Replaces zorro_train.enable; set at most one of them.
-  prefix_sharing: False
-
-  # ZoRRO training path. Server reads these flat (`zorro_train_<key>`) from ds_worker_config and per-call meta.
   zorro_train:
 
-    # whether to use zorro packing for off-policy log-probs
+    # Run server prefix sharing (ds_worker_config.prefix_sharing): each prompt group's shared prompt is stored once
+    # per packed model call. Models that support prefix continuation only; needs logits.optimization none or compute
+    # and actor.loss_agg_mode token-mean.
     enable: False
 
-    # should equal actor_rollout_ref.rollout.n for best perf
+    # Unused by prefix sharing; kept so existing overrides still resolve.
     max_rollouts: ${actor_rollout_ref.rollout.n}
 
   # Logprob/entropy compute strategy over vocab logits; only move off `none` on OOM.
   logits:
 
-    # none = fused single-call (fastest, ~2x peak logits mem); memory = never manifests full logits, recompute in backward (zorro_train.enable=True only); compute = manifest once then chunk softmax/entropy.
+    # none = fused single-call (fastest, ~2x peak logits mem); compute = manifest once then chunk softmax/entropy. memory is not supported: it was the ZoRRo patcher's.
     optimization: none
 
-    # Per-chunk peak memory budget (GiB) for `memory` / `compute` modes. Smaller -> more chunks, less peak, more compute.
+    # Per-chunk peak memory budget (GiB) for `compute`. Smaller -> more chunks, less peak, more compute.
     optimization_peak_mem_size_in_gib: 4
 
     # Upcast produced logits to fp32 before logprob/entropy/loss math; no-op if already fp32.
     compute_in_fp32: False
 
-    # Upcast the LM-head input to fp32 so the logits projection runs in fp32 (better precision, extra head compute/mem); ZoRRO path only.
+    # Upcast the LM-head input to fp32 so the logits projection runs in fp32 (better precision, extra head compute/mem). ZoRRo patcher only, so verl refuses True.
     compute_from_fp32_inputs: False
 
   # Full-determinism controls for the RL server's DeepSpeed worker.
