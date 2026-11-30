@@ -29,6 +29,7 @@ from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors import run_pipeline
 from arctic_platform.rl.processors.grouped_distillation import Divergence
 from arctic_platform.rl.processors.grouped_distillation import grouped_divergence
+from arctic_platform.rl.processors.grpo import _request_grpo_contexts
 from arctic_platform.testing_utils import set_seed
 
 _B, _S, _V, _M = 2, 6, 40, 4
@@ -366,7 +367,11 @@ def test_grpo_kd_off_matches_legacy_function_exactly():
 def test_grpo_kd_off_bypasses_other_kd_only_validation_and_delegates(monkeypatch, kd_config):
     config = {**_POLICY, **kd_config}
     loss_object = resolve_loss("grpo")
-    request = {"processing": {"loss_fn": "grpo", "config": config}}
+    request = {
+        "input_ids": torch.ones((1, 2), dtype=torch.long),
+        "loss_mask": torch.tensor([[True, False]]),
+        "processing": {"loss_fn": "grpo", "config": config},
+    }
 
     loss_object.batching_callback(request)
     assert "labels" not in request
@@ -502,6 +507,38 @@ def test_grpo_grouped_batching_rejects_structured_request_without_policy_mask():
         "processing": {"loss_fn": "grpo", "config": {"kd_coef": 0.0}},
     }
     with pytest.raises(ValueError, match=r"requires context\['loss_mask'\]"):
+        resolve_loss("grpo").batching_callback(request)
+
+
+def _policy_request_layouts(inputs: dict, processing: dict) -> dict:
+    return {
+        "flat": {**inputs, "processing": processing},
+        "flat_with_empty_kwargs": {**inputs, "kwargs": {}, "processing": processing},
+        "kwargs": {"kwargs": inputs, "processing": processing},
+    }
+
+
+def test_request_grpo_contexts_do_not_depend_on_an_empty_kwargs_beside_flat_inputs():
+    inputs = {"input_ids": torch.ones((1, 2), dtype=torch.long), "loss_mask": torch.tensor([[True, False]])}
+    for request in _policy_request_layouts(inputs, {"loss_fn": "grpo", "config": {}}).values():
+        assert _request_grpo_contexts(request) == [inputs]
+
+
+@pytest.mark.parametrize("layout", ["flat", "flat_with_empty_kwargs", "kwargs"])
+@pytest.mark.parametrize("loss_fn", ["grpo", "ap_grpo"])
+def test_grpo_batching_preflight_runs_for_every_request_layout(loss_fn, layout):
+    inputs = {"input_ids": torch.ones((1, 2), dtype=torch.long), "loss_mask": torch.tensor([[1.0, 0.5]])}
+    request = _policy_request_layouts(inputs, {"loss_fn": loss_fn, "config": {}})[layout]
+    with pytest.raises(ValueError, match="loss_mask must be binary"):
+        resolve_loss(loss_fn).batching_callback(request)
+
+
+def test_grpo_batching_refuses_request_without_policy_input_ids():
+    request = {
+        "context": {"loss_mask": torch.tensor([[True, False]])},
+        "processing": {"loss_fn": "grpo", "config": {"kd_coef": 0.0}},
+    }
+    with pytest.raises(ValueError, match="require tensor input_ids"):
         resolve_loss("grpo").batching_callback(request)
 
 
@@ -666,8 +703,9 @@ def test_grpo_batching_and_objective_share_canonical_underflowed_weights():
     kd_mask[0, 0] = 1e-50
     config = _grpo_config(frame, kd_coef=0.5)
     request = {
+        "input_ids": frame["input_ids"],
         "processing": {"loss_fn": "grpo", "config": config},
-        "context": {"kd_mask": kd_mask},
+        "context": {"kd_mask": kd_mask, "loss_mask": frame["loss_mask"]},
     }
     loss_object = resolve_loss("grpo")
     loss_object.batching_callback(request)
@@ -707,12 +745,14 @@ def test_grpo_batching_and_objective_share_canonical_underflowed_weights():
 
 def test_grpo_batching_rejects_weights_that_overflow_float32():
     request = {
+        "input_ids": torch.ones((1, 2), dtype=torch.long),
         "processing": {"loss_fn": "grpo", "config": {"kd_coef": 0.5}},
         "context": {
             "kd_mask": torch.tensor(
-                [[torch.finfo(torch.float64).max]],
+                [[torch.finfo(torch.float64).max, 0.0]],
                 dtype=torch.float64,
-            )
+            ),
+            "loss_mask": torch.tensor([[True, False]]),
         },
     }
 
