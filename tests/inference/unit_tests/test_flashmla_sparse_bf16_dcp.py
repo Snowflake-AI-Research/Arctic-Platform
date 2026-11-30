@@ -38,7 +38,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-LATENT, TOPK, BLOCK, INTERLEAVE = 512, 128, 64, 2
+LATENT, TOPK, BLOCK = 512, 128, 64
 SEQ_LENS = (517, 300)
 
 
@@ -56,24 +56,24 @@ def _sparse_attention(q, kv, indices, sm_scale, *, topk_length, out):
     return output.to(q.dtype), scores.amax(-1), lse
 
 
-def _selections(generator, dcp_size):
+def _selections(generator, dcp_size, interleave):
     """A decode selecting only rank zero, a prefill chunk spanning ranks, and an empty graph-padding row."""
     prefill_positions = range(SEQ_LENS[1] - 8, SEQ_LENS[1])
     topk = torch.full((2 + len(prefill_positions), TOPK), -1, dtype=torch.int32)
     positions = torch.arange(SEQ_LENS[0])
-    owned = positions[(positions // INTERLEAVE) % dcp_size == 0][:TOPK]
+    owned = positions[(positions // interleave) % dcp_size == 0][:TOPK]
     topk[0, : len(owned)] = owned
     for row, position in enumerate(prefill_positions, start=1):
         topk[row] = torch.randperm(position + 1, generator=generator)[:TOPK]
     return topk
 
 
-def _paged_cache(latents, dcp_rank, dcp_size):
+def _paged_cache(latents, dcp_rank, dcp_size, interleave):
     """Pack each request's owned tokens in order, with another layer's pages between physical blocks."""
     blocks_per_request = -(-max(SEQ_LENS) // BLOCK)
     cache = torch.zeros(len(latents), blocks_per_request, BLOCK, latents[0].shape[-1], dtype=torch.bfloat16)
     for pages, request_latents in zip(cache, latents, strict=True):
-        owner = (torch.arange(len(request_latents)) // INTERLEAVE) % dcp_size
+        owner = (torch.arange(len(request_latents)) // interleave) % dcp_size
         local = request_latents[owner == dcp_rank]
         pages.flatten(0, 1)[: len(local)] = local
     pages = cache.flatten(0, 1)
@@ -81,7 +81,7 @@ def _paged_cache(latents, dcp_rank, dcp_size):
     return torch.stack((pages, torch.zeros_like(pages)), dim=1).to(DEVICE)[:, 0], block_table.to(DEVICE)
 
 
-def _forward(monkeypatch, q, topk_buffer, latents, dcp_size, dcp_rank, cache_dtype):
+def _forward(monkeypatch, q, topk_buffer, latents, dcp_size, dcp_rank, cache_dtype, interleave):
     backend = flashmla_sparse.FlashMLASparseBackend
     heads, width = q.shape[1:]
     rope_dim = width - LATENT
@@ -93,7 +93,7 @@ def _forward(monkeypatch, q, topk_buffer, latents, dcp_size, dcp_rank, cache_dty
         parallel_config=ParallelConfig(
             tensor_parallel_size=dcp_size,
             decode_context_parallel_size=dcp_size,
-            cp_kv_cache_interleave_size=INTERLEAVE,
+            cp_kv_cache_interleave_size=interleave,
             dcp_comm_backend="ag_rs",
             distributed_executor_backend="mp",  # The test runs the logical ranks sequentially on one device.
         ),
@@ -138,7 +138,7 @@ def _forward(monkeypatch, q, topk_buffer, latents, dcp_size, dcp_rank, cache_dty
             **dims,
         )
 
-    cache, block_table = _paged_cache(latents, dcp_rank, dcp_size)
+    cache, block_table = _paged_cache(latents, dcp_rank, dcp_size, interleave)
     starts = torch.tensor([0, 1, len(q) - 1], dtype=torch.int32)
     metadata = builder.build(
         0,
@@ -168,11 +168,18 @@ def workspace():
 
 
 @pytest.mark.parametrize(
-    ("heads", "dcp_size", "width", "cache_dtype"),
-    [(64, 8, 512, "auto"), (32, 4, 512, "bfloat16"), (64, 8, 576, "bfloat16")],
+    ("heads", "dcp_size", "width", "cache_dtype", "interleave"),
+    [
+        (64, 8, 512, "auto", 2),
+        (32, 4, 512, "bfloat16", 2),
+        (64, 8, 576, "bfloat16", 2),
+        # An indexer compressing 4 tokens per state needs the DCP interleave to be a multiple of 4.
+        (64, 8, 512, "auto", 4),
+        (64, 8, 576, "bfloat16", 4),
+    ],
 )
 def test_bf16_sparse_mla_dcp_ranks_merge_to_the_single_rank_output(
-    monkeypatch, workspace, heads, dcp_size, width, cache_dtype
+    monkeypatch, workspace, heads, dcp_size, width, cache_dtype, interleave
 ):
     apply_required_vllm_patches()
     if DEVICE == "cpu":
@@ -187,13 +194,16 @@ def test_bf16_sparse_mla_dcp_ranks_merge_to_the_single_rank_output(
 
     generator = torch.Generator().manual_seed(0)
     latents = [torch.randn(length, width, generator=generator).to(torch.bfloat16) for length in SEQ_LENS]
-    topk = _selections(generator, dcp_size)
+    topk = _selections(generator, dcp_size, interleave)
     q = torch.randn(len(topk), heads, width, generator=generator).to(torch.bfloat16).to(DEVICE)
     topk_buffer = topk.to(DEVICE)
 
-    expected, _ = _forward(monkeypatch, q, topk_buffer, latents, 1, 0, "auto")
+    expected, _ = _forward(monkeypatch, q, topk_buffer, latents, 1, 0, "auto", interleave)
     outs, lses = zip(
-        *(_forward(monkeypatch, q, topk_buffer, latents, dcp_size, rank, cache_dtype) for rank in range(dcp_size)),
+        *(
+            _forward(monkeypatch, q, topk_buffer, latents, dcp_size, rank, cache_dtype, interleave)
+            for rank in range(dcp_size)
+        ),
         strict=True,
     )
     merged = _lse_weighted_combine(torch.stack(outs), torch.stack(lses))
