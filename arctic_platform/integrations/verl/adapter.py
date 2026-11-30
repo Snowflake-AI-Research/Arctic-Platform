@@ -151,6 +151,30 @@ def _balance_batch_setting(train_cfg) -> bool:
     return bool(setting)
 
 
+def _prefix_sharing_setting(train_cfg, *, zorro_train_enable, logits_optimization, loss_agg_mode) -> bool:
+    """Return ``remote_backend.train.prefix_sharing``; a missing key is off.
+
+    Settings the server refuses under prefix sharing are refused here, since the
+    server would reject them only at the first forward, after rollout has started.
+    """
+    setting = train_cfg.get("prefix_sharing", False)
+    if not isinstance(setting, bool):
+        raise ValueError(f"remote_backend.train.prefix_sharing must be a bool, got {setting!r}")
+    if not setting:
+        return False
+    if zorro_train_enable:
+        raise ValueError("remote_backend.train.prefix_sharing replaces zorro_train.enable; set only one of them")
+    if logits_optimization == "memory":
+        raise ValueError(
+            "remote_backend.train.prefix_sharing needs logits.optimization 'none' or 'compute'; 'memory' is ZoRRo only"
+        )
+    if loss_agg_mode != "token-mean":
+        raise ValueError(
+            f"remote_backend.train.prefix_sharing needs actor.loss_agg_mode='token-mean', got {loss_agg_mode!r}"
+        )
+    return True
+
+
 @RemoteBackendRegistry.register("arctic")
 class ArcticRLClientWrapper(RemoteBackend):
     """Arctic backend: a thin wrapper around ArcticRL's ``AsyncArcticRLClient``.
@@ -176,15 +200,18 @@ class ArcticRLClientWrapper(RemoteBackend):
         _logits_cfg = _train_cfg.logits
         self.zorro_train_enable = _train_cfg.zorro_train.enable
         self.zorro_train_max_rollouts = _train_cfg.zorro_train.max_rollouts
-        self.prefix_sharing = bool(_train_cfg.get("prefix_sharing", False))
-        if self.prefix_sharing and self.zorro_train_enable:
-            raise ValueError("remote_backend.train.prefix_sharing replaces zorro_train.enable; set only one of them")
         # Set False for non-arange position_ids (mrope / 3D rope).
         self.drop_position_ids = self._backend_config.comms.get("drop_position_ids", True)
         self.logits_optimization = _logits_cfg.get("optimization", "none")
         self.logits_optimization_peak_mem_size_in_gib = _logits_cfg.get("optimization_peak_mem_size_in_gib", 4)
         self.logits_compute_in_fp32 = _logits_cfg.get("compute_in_fp32", False)
         self.logits_compute_from_fp32_inputs = _logits_cfg.get("compute_from_fp32_inputs", False)
+        self.prefix_sharing = _prefix_sharing_setting(
+            _train_cfg,
+            zorro_train_enable=self.zorro_train_enable,
+            logits_optimization=self.logits_optimization,
+            loss_agg_mode=self.config.actor_rollout_ref.actor.get("loss_agg_mode", "token-mean"),
+        )
         # False keeps arrival order. True balances sample lengths, or whole ZoRRo prompt groups.
         self.balance_batch = _balance_batch_setting(_train_cfg)
         # CUDA-IPC bypasses NCCL for weight sync; only valid when colocate=True.

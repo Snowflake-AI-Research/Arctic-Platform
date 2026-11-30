@@ -270,6 +270,22 @@ def test_prefix_sharing_reaches_the_worker_config(verl_stub, prefix_sharing) -> 
     assert "zorro_train_enable" not in ds_worker_config
 
 
+def test_prefix_sharing_setting_is_a_strict_bool_and_refuses_what_the_server_would(verl_stub) -> None:
+    setting = _adapter(verl_stub)._prefix_sharing_setting
+    ok = dict(zorro_train_enable=False, logits_optimization="compute", loss_agg_mode="token-mean")
+    assert setting({}, **ok) is False
+    assert setting({"prefix_sharing": False}, **{**ok, "logits_optimization": "memory"}) is False
+    assert setting({"prefix_sharing": True}, **ok) is True
+    with pytest.raises(ValueError, match="must be a bool"):
+        setting({"prefix_sharing": "false"}, **ok)
+    with pytest.raises(ValueError, match="replaces zorro_train.enable"):
+        setting({"prefix_sharing": True}, **{**ok, "zorro_train_enable": True})
+    with pytest.raises(ValueError, match="'memory' is ZoRRo only"):
+        setting({"prefix_sharing": True}, **{**ok, "logits_optimization": "memory"})
+    with pytest.raises(ValueError, match="loss_agg_mode='token-mean'"):
+        setting({"prefix_sharing": True}, **{**ok, "loss_agg_mode": "seq-mean-token-mean"})
+
+
 def test_legacy_load_balancer_false_warns_and_balances(verl_stub, caplog) -> None:
     adapter = _adapter(verl_stub)
     with caplog.at_level("WARNING", logger=adapter.logger.name):
