@@ -64,7 +64,7 @@ def token_shard(
         if torch.is_tensor(value) and value.ndim >= 2:
             token_count = int(value.shape[1])
             if token_count == metadata.padded_tokens:
-                return value[:, start:end].clone()
+                return value[:, start:end].clone(memory_format=torch.contiguous_format)
             if token_count == unpadded_tokens != metadata.padded_tokens:
                 raise ValueError(
                     f"{key!r} still has the unpadded token width ({token_count}, packed width is "
