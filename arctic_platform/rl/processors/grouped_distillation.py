@@ -45,7 +45,6 @@ from .functional import canonicalize_loss_mask
 from .functional import resolve_global_loss_scale
 from .grpo import _CORTEX_GRPO_VARIANT
 from .grpo import _raise_synchronized_validation_error
-from .grpo import _request_grpo_contexts
 from .grpo import _validate_plain_grpo_context
 
 _DISTILLATION_METRICS = (
@@ -943,9 +942,7 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
 
     def batching_callback(self, request: dict) -> None:
         callback = getattr(LOSS_FNS[self.name], BATCHING_CALLBACK_ATTR, None)
-        request_contexts = _request_grpo_contexts(request)
-        has_policy_request = any(torch.is_tensor(context.get("input_ids")) for context in request_contexts)
-        if callback is not None and has_policy_request:
+        if callback is not None:
             callback(_policy_request(request))
         processing = request.get("processing")
         if not isinstance(processing, dict):
