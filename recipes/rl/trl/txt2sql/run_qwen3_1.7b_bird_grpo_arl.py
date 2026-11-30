@@ -247,6 +247,8 @@ def main() -> None:
         raise SystemExit("--prefix-sharing and --zorro are exclusive: prefix sharing replaces the ZoRRo patcher.")
     if args.prefix_sharing and args.loss_placement != "server":
         raise SystemExit("--prefix-sharing needs --loss-placement server (the client-side surrogate is not shared).")
+    if args.prefix_sharing and args.zorro_load_balancer:
+        raise SystemExit("--zorro-load-balancer does nothing with --prefix-sharing, which always balances groups.")
 
     if args.zorro and args.zorro_load_balancer:
         # LB needs per_device_bsz to be a multiple of num_generations * training_gpus.
@@ -368,6 +370,7 @@ def main() -> None:
             per_device_bsz=args.per_device_bsz,
             grad_accum=args.grad_accum,
             zorro=bool(args.zorro),
+            prefix_sharing=bool(args.prefix_sharing),
             seed=args.seed,
         )
         print(

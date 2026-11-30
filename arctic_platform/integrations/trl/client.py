@@ -141,6 +141,11 @@ class ArcticTrainingClient:
         if prefix_sharing:
             if zorro_train_enable:
                 raise ValueError("prefix_sharing and zorro_train_enable are exclusive; the server shares prefixes")
+            if logits_optimization == "memory":
+                raise ValueError(
+                    "prefix_sharing runs the plain pipeline, which refuses logits_optimization='memory' "
+                    "(ZoRRo only); use 'compute' or 'none'"
+                )
             if not server_side_loss or not response_len or response_len <= 0:
                 raise ValueError(
                     "prefix_sharing requires server_side_loss=True and response_len (== max_completion_length) "

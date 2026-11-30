@@ -374,6 +374,10 @@ def test_prefix_sharing_requires_server_side_loss_and_response_len_and_no_zorro(
         ArcticTrainingClient(
             client=object(), prefix_sharing=True, zorro_train_enable=True, server_side_loss=True, response_len=4
         )
+    with pytest.raises(ValueError, match="logits_optimization='memory'"):
+        ArcticTrainingClient(
+            client=object(), prefix_sharing=True, server_side_loss=True, response_len=4, logits_optimization="memory"
+        )
 
 
 def _roll_frame_logprobs(input_ids):
@@ -381,10 +385,27 @@ def _roll_frame_logprobs(input_ids):
     return torch.roll(input_ids, shifts=-1, dims=-1).to(torch.float32)
 
 
-def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back():
-    layout = _zorro_layout(SEQ_LENS, PACKED_COMPLETION_MASK)
+# Two rollouts whose completions fill the whole response window, so the roll's wraparound column is a real token.
+FULL_INPUT_IDS = torch.tensor([[5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 11]])
+FULL_POSITION_IDS = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]])
+FULL_COMPLETION_MASK = torch.tensor([[0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1]])
+FULL_SEQ_LENS = torch.tensor([6, 6])
+
+
+@pytest.mark.parametrize(
+    "input_ids, position_ids, completion_mask, seq_lens",
+    [
+        (PACKED_INPUT_IDS, PACKED_POSITION_IDS, PACKED_COMPLETION_MASK, SEQ_LENS),
+        (FULL_INPUT_IDS, FULL_POSITION_IDS, FULL_COMPLETION_MASK, FULL_SEQ_LENS),
+    ],
+    ids=["short", "full_width"],
+)
+def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back(
+    input_ids, position_ids, completion_mask, seq_lens
+):
+    layout = _zorro_layout(seq_lens, completion_mask)
     mp = layout["max_prompt_len"]
-    batch, _ = _zorro_structured_batch(PACKED_INPUT_IDS, PACKED_COMPLETION_MASK, SEQ_LENS, PAD, RESPONSE_LEN)
+    batch, _ = _zorro_structured_batch(input_ids, completion_mask, seq_lens, PAD, RESPONSE_LEN)
     server_logprobs = _roll_frame_logprobs(batch["input_ids"])
     client = _RecordingClient(server_logprobs, server_logprobs.clone(), avg_loss=0.5)
     adapter = ArcticTrainingClient(
@@ -392,11 +413,12 @@ def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back():
     )
     filled = _completion_positions(layout)
     mask = filled.to(torch.float32).unsqueeze(0)
-    old = torch.arange(1, layout["T"], dtype=torch.float32).unsqueeze(0)
+    # TRL's frame: old logprob q is that of packed token q + 1, here its id, as the server's roll frame holds it.
+    old = input_ids[:, 1:].to(torch.float32)
     out = adapter.forward_backward(
-        PACKED_INPUT_IDS,
-        PACKED_POSITION_IDS,
-        PACKED_COMPLETION_MASK,
+        input_ids,
+        position_ids,
+        completion_mask,
         **_loss_kwargs(old, torch.zeros_like(old), mask, torch.tensor(float(filled.sum()))),
     )
 
@@ -409,8 +431,10 @@ def test_prefix_sharing_sends_the_roll_frame_without_zorro_and_maps_it_back():
     response = batch["response_mask"].bool()
     assert torch.equal(payload["batch"]["loss_mask"].bool(), torch.roll(response, shifts=-1, dims=-1))
     # TRL's shifted index q holds the logprob of packed token q + 1.
-    expected = torch.where(filled, PACKED_INPUT_IDS[0, 1:].to(torch.float32), torch.zeros(layout["T"] - 1))
+    expected = torch.where(filled, input_ids[0, 1:].to(torch.float32), torch.zeros(layout["T"] - 1))
     assert torch.equal(out.log_probs[0], expected)
-    # Old logprobs placed for the server round-trip back to the same TRL indices.
+    # Old logprobs land in the server's columns for the same tokens, and round-trip back to TRL's indices.
     placed = payload["batch"]["old_log_probs"]
+    loss_mask = payload["batch"]["loss_mask"].bool()
+    assert torch.equal(placed[loss_mask], server_logprobs[loss_mask])
     assert torch.equal(_response_window_to_shifted(placed, layout, RESPONSE_LEN, -1)[0], old[0] * filled)
