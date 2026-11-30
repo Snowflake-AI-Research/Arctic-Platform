@@ -15,6 +15,8 @@
 
 """Packing-module unit tests: pure tensor plumbing, no ray/arctic_training/GPU."""
 
+import pickle
+
 import pytest
 import torch
 
@@ -396,6 +398,25 @@ def test_token_shard_slices_context_leaves_to_the_same_width_as_model_inputs():
     assert int(window["input_ids"].shape[1]) == 49
     for key, value in window["context"].items():
         assert int(value.shape[1]) == 49, f"context[{key!r}] was not sharded"
+
+
+def test_token_shard_windows_own_their_storage_and_pickle_to_their_own_size():
+    """A window is sent to its rank on its own; as a view it would carry every other rank's tokens with it."""
+    packed, metadata = _packed_with_context(4096, 8)
+    packed["context"]["features"] = torch.arange(4096 * 6).reshape(1, 4096, 2, 3).transpose(2, 3)
+
+    for index in range(8):
+        window = token_shard(packed, metadata, 8, index)
+        start, end = token_window(metadata.padded_tokens, 8, index)
+        for name, value, source in (
+            ("input_ids", window["input_ids"], packed["input_ids"]),
+            *((f"context[{key!r}]", leaf, packed["context"][key]) for key, leaf in window["context"].items()),
+        ):
+            element_bytes = value.numel() * value.element_size()
+            assert value.is_contiguous(), name
+            assert value.untyped_storage().nbytes() == element_bytes, f"{name} is a view of the whole call"
+            assert len(pickle.dumps(value)) < element_bytes + 4096, f"{name} pickles more than its window"
+            assert torch.equal(value, source[:, start:end]), f"{name} changed contents"
 
 
 def test_token_shard_rejects_a_token_tensor_that_escaped_the_divisibility_padding():
