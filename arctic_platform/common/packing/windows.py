@@ -53,6 +53,9 @@ def token_shard(
 
     Concatenating the shards' windows in index order reproduces the packed sequence exactly, which is what the
     provider adapters rely on when they all-gather ``position_ids`` to rebuild global varlen boundaries.
+
+    Each window owns its storage. A slice of a ``[1, T]`` tensor is already contiguous, so ``contiguous()`` would
+    return a view of the whole call, and pickling a view copies its whole storage.
     """
     start, end = token_window(metadata.padded_tokens, shard_count, shard_index)
     unpadded_tokens = int(metadata.cu_seqlens[-1])
@@ -61,7 +64,7 @@ def token_shard(
         if torch.is_tensor(value) and value.ndim >= 2:
             token_count = int(value.shape[1])
             if token_count == metadata.padded_tokens:
-                return value[:, start:end].contiguous()
+                return value[:, start:end].clone()
             if token_count == unpadded_tokens != metadata.padded_tokens:
                 raise ValueError(
                     f"{key!r} still has the unpadded token width ({token_count}, packed width is "
