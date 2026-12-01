@@ -205,14 +205,9 @@ def _prompt_mean_rank_main(rank, rendezvous, out_dir):
     import deepspeed.comm
     from deepspeed.utils import groups
 
-    deepspeed.comm.init_distributed(
-        "gloo",
-        auto_mpi_discovery=False,
-        init_method=rendezvous,
-        rank=rank,
-        world_size=4,
-        timeout=timedelta(seconds=120),
-    )
+    # On a CUDA host DeepSpeed's own init binds a device, and gloo's new_group then fails on the split.
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=120))
+    deepspeed.comm.init_distributed("gloo", auto_mpi_discovery=False)
     sequence_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
     groups.mpu = SimpleNamespace(
         get_sequence_parallel_group=lambda: sequence_groups[rank // 2],
