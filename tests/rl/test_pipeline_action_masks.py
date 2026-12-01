@@ -233,6 +233,18 @@ def test_masks_the_forward_would_drop_or_misplace_are_refused_before_it(batch, m
     assert not engine.calls
 
 
+def test_full_sequence_log_probs_refuse_masks_before_the_forward():
+    worker_module = pytest.importorskip("arctic_platform.common.deepspeed_worker")
+    worker = object.__new__(worker_module.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker._device = torch.device("cpu")
+    worker.engine = _RecordingEngine()
+    batch = _batch([_mask(3, [1]), None])
+
+    with pytest.raises(ValueError, match="compute_log_probs"):
+        worker.compute_log_probs({"batch": batch, "meta": {}, "processing": {}})
+    assert not worker.engine.calls
+
+
 def test_already_packed_call_takes_one_mapping():
     packed = _mask(5, [2])
     batch = {
