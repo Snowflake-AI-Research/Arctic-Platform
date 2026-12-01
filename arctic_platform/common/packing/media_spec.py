@@ -178,11 +178,45 @@ def _nemotron_spatial_merge_size(config: Any) -> int:
     return merge
 
 
+# The RADIO patch size of the Nemotron Omni checkpoints (their config's patch_size).
+_NEMOTRON_PATCH_SIZE = 16
+
+
+def _nemotron_processor_layout(kind: MediaKind, data: Any) -> Tuple[Any, Any]:
+    """vLLM's Super VL processor output for one item, as the batch's row-major ``(C, p, p)`` patches and grid.
+
+    An image comes as one dynamic-resolution ``[3, H, W]`` tensor (``pixel_values_flat``), a video as its sampled
+    frames ``[F, 3, H, W]`` (``pixel_values_flat_video``), paired into tubelets as the training model pairs them.
+    """
+    import torch
+
+    from .errors import MediaBatchError
+
+    patch = _NEMOTRON_PATCH_SIZE
+    if kind.name == "video":
+        from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import video_patches_from_frames
+
+        rows, grid = video_patches_from_frames(data["pixel_values_flat_video"], patch_size=patch)
+        return rows, grid.reshape(1, 3)
+    pixels = data["pixel_values_flat"]
+    if pixels.dim() == 4:
+        if pixels.shape[0] != 1:
+            raise MediaBatchError(
+                f"Nemotron Omni takes an image as one dynamic-resolution tile, got {pixels.shape[0]}"
+            )
+        pixels = pixels[0]
+    channels, height, width = pixels.shape
+    h, w = height // patch, width // patch
+    rows = pixels.reshape(channels, h, patch, w, patch).permute(1, 3, 0, 2, 4).reshape(h * w, channels * patch**2)
+    return rows, torch.tensor([[1, h, w]])
+
+
 NEMOTRON_H_OMNI_MEDIA_SPEC = MediaSpec(
     kinds=(IMAGE_MEDIA, VIDEO_MEDIA),
     placeholder_ids=_nemotron_placeholder_ids,
     spatial_merge_size=_nemotron_spatial_merge_size,
     positions="1d",
+    processor_layout=_nemotron_processor_layout,
     # vLLM's Super VL processor finds a video by the tokens of "<video>", which is not a special token.
     placeholder_texts={"video": "<video>"},
 )

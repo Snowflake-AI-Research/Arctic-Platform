@@ -18,10 +18,12 @@
 import dataclasses
 
 import pytest
+import torch
 
 from arctic_platform.common.packing import IMAGE_MEDIA
 from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
 from arctic_platform.common.packing import VIDEO_MEDIA
+from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import MediaKind
 from arctic_platform.common.packing import MediaSpec
 from arctic_platform.common.packing import media_spec as media_spec_module
@@ -153,6 +155,34 @@ def test_placeholder_texts_must_name_the_spec_kinds():
             positions="1d",
             placeholder_texts={"video": "<video>"},
         )
+
+
+def test_nemotron_h_omni_lays_out_vllms_image_as_row_major_patches():
+    layout = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC.processor_layout
+    pixels = torch.arange(3 * 32 * 48, dtype=torch.float32).reshape(3, 32, 48)
+
+    for data in ({"pixel_values_flat": pixels}, {"pixel_values_flat": pixels[None]}):
+        rows, grid = layout(IMAGE_MEDIA, data)
+        assert grid.tolist() == [[1, 2, 3]]
+        assert rows.shape == (6, 3 * 16 * 16)
+        for h in range(2):
+            for w in range(3):
+                patch = pixels[:, 16 * h : 16 * h + 16, 16 * w : 16 * w + 16].reshape(-1)
+                assert torch.equal(rows[h * 3 + w], patch)
+    with pytest.raises(MediaBatchError, match="one dynamic-resolution tile, got 2"):
+        layout(IMAGE_MEDIA, {"pixel_values_flat": pixels.expand(2, -1, -1, -1)})
+
+
+def test_nemotron_h_omni_lays_out_vllms_video_frames_as_the_model_pairs_them():
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import video_patches_from_frames
+
+    frames = torch.randn(5, 3, 32, 32)
+    rows, grid = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC.processor_layout(
+        VIDEO_MEDIA, {"pixel_values_flat_video": frames}
+    )
+    expected_rows, expected_grid = video_patches_from_frames(frames, patch_size=16)
+    assert torch.equal(rows, expected_rows)
+    assert grid.tolist() == [expected_grid.tolist()] == [[3, 2, 2]]
 
 
 def test_nemotron_h_omni_merge_factor_from_the_downsample_ratio():
