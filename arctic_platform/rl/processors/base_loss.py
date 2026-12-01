@@ -29,6 +29,7 @@ from arctic_platform.common.registry import LOSS_CAPABILITIES_ATTR
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
+from arctic_platform.common.registry import NORMALIZES_BY_REQUEST_TOKENS  # noqa: F401
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
 from arctic_platform.common.registry import resolve_fn
@@ -39,9 +40,6 @@ from arctic_platform.registry import get_registered_class
 REQUIRES_ALIGNED_TOKEN_LOGPROBS = "requires_aligned_token_logprobs"
 REQUIRES_TOKEN_LOGPROBS = "requires_token_logprobs"
 PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG = "preserves_explicit_loss_scale_config"
-# The loss divides by a request-wide token count from meta, so each model call's loss is already its share of the
-# request's and the calls' losses add up without a packed reduction, however many calls a token budget cuts.
-NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
 _LOSS_OBJECT_KEY = "_arctic_platform_loss_object"
 
 

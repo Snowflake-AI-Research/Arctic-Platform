@@ -32,6 +32,9 @@ MODEL_CALL_COUNT_CALLBACK_ATTR = "_arctic_model_call_count_callback"
 METRICS_CALLBACK_ATTR = "_arctic_metrics_callback"
 SUMMED_METRICS_ATTR = "_arctic_summed_metrics"
 LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
+# The loss divides by a request-wide token count from meta, so each model call's loss is already its share of the
+# request's and the calls' losses add up without a packed reduction, however many calls a token budget cuts.
+NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
 
 # Metric names a loss fn declared additive via ``register_loss_fn(...,
 # summed_metrics=...)``. Flat union rather than per-loss-fn: the reducers in
