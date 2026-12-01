@@ -45,16 +45,18 @@ Two model types are registered:
   the layout ``media_token_spans`` checks. Its tokens use the image placeholder, so ``mm_token_type_ids`` tells the
   two kinds apart. The model prunes video tokens (EVS) only when ``video_pruning_rate > 0``; Arctic's forward never
   prunes, so a video's token count is known before the forward runs, and a sampler must run with pruning off to
-  match. The placeholder ids name the image only: vLLM expands a Super VL video from the three-token ``<video>``
-  string, which a single placeholder id cannot stand for, so the sampler keeps refusing video for now.
+  match. Its placeholder ids name the image only; vLLM expands a Super VL video from the three-token ``<video>``
+  string, which the spec gives as a placeholder text for the sampler to encode.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Any
 from typing import Callable
 from typing import Dict
+from typing import Mapping
 from typing import Optional
 from typing import Tuple
 
@@ -79,6 +81,9 @@ class MediaSpec:
     * ``processor_layout(kind, data)`` -- one item's ``(values, grid)`` in the batch layout from vLLM's processor
       output ``data`` (``MediaPreprocessor``), for a model whose processor returns another layout. ``None`` reads
       the batch's own leaf names, as vLLM's Qwen-VL processors return them.
+    * ``placeholder_texts`` -- ``{modality: text}`` for a modality whose prompt marker is a string of several tokens
+      rather than one placeholder id; a sampler encodes it with the model's tokenizer and puts those tokens where
+      the item goes, as vLLM's processor expects.
     """
 
     kinds: Tuple[MediaKind, ...]
@@ -86,6 +91,7 @@ class MediaSpec:
     spatial_merge_size: Callable[[Any], int]
     positions: str
     processor_layout: Optional[Callable[[MediaKind, Any], Tuple[Any, Any]]] = None
+    placeholder_texts: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         names = [kind.name for kind in self.kinds]
@@ -93,6 +99,9 @@ class MediaSpec:
             raise ValueError(f"a media spec needs one or more distinct media kinds, got {names}")
         if self.positions not in POSITION_LAYOUTS:
             raise ValueError(f"positions must be one of {POSITION_LAYOUTS}, got {self.positions!r}")
+        unknown = sorted(set(self.placeholder_texts) - set(names))
+        if unknown:
+            raise ValueError(f"placeholder_texts names {unknown}, which are not among the spec's media kinds {names}")
 
     @property
     def modalities(self) -> Tuple[str, ...]:
@@ -174,6 +183,8 @@ NEMOTRON_H_OMNI_MEDIA_SPEC = MediaSpec(
     placeholder_ids=_nemotron_placeholder_ids,
     spatial_merge_size=_nemotron_spatial_merge_size,
     positions="1d",
+    # vLLM's Super VL processor finds a video by the tokens of "<video>", which is not a special token.
+    placeholder_texts={"video": "<video>"},
 )
 
 _MEDIA_SPECS: Dict[str, MediaSpec] = {}

@@ -1407,6 +1407,28 @@ def test_worker_media_modalities_use_engine_kwargs_and_its_own_libraries(monkeyp
     assert worker.media_modalities() == {"image": 901}
 
 
+def test_worker_media_modalities_encode_a_spec_placeholder_text(monkeypatch):
+    # Super VL: one image id from the config, the video marker "<video>" encoded with the engine's tokenizer.
+    import vllm.tokenizers
+
+    seen = []
+
+    class Tokenizer:
+        def encode(self, text, add_special_tokens=True):
+            seen.append((text, add_special_tokens))
+            return [1060, 24073, 1062]
+
+    def tokenizer_from_config(*, model_config):
+        seen.append(model_config)
+        return Tokenizer()
+
+    monkeypatch.setattr(vllm.tokenizers, "cached_tokenizer_from_config", tokenizer_from_config, raising=False)
+    _video_libraries(monkeypatch, "torchcodec")
+    worker = _media_worker(hf_config=SimpleNamespace(model_type="nemotron_h_omni", img_context_token_id=18))
+    assert worker.media_modalities() == {"image": 18, "video": [1060, 24073, 1062]}
+    assert seen == [worker.llm.model_config, ("<video>", False)]
+
+
 def test_worker_media_modalities_follow_its_env(monkeypatch):
     worker = _media_worker({})
     _video_libraries(monkeypatch, "PyNvVideoCodec", backend="pynvvideocodec")

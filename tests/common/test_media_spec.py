@@ -137,6 +137,24 @@ def test_nemotron_h_omni_placeholder_id_under_either_name():
     assert spec.placeholder_ids({"vocab_size": 64}) == {}
 
 
+def test_nemotron_h_omni_marks_video_with_the_video_string():
+    # vLLM's processor finds a Super VL video by the tokens of "<video>", which is not one special token.
+    spec = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    assert spec.placeholder_texts == {"video": "<video>"}
+    assert QWEN_VL_MEDIA_SPEC.placeholder_texts == {}
+
+
+def test_placeholder_texts_must_name_the_spec_kinds():
+    with pytest.raises(ValueError, match=r"placeholder_texts names \['video'\]"):
+        media_spec_module.MediaSpec(
+            kinds=(IMAGE_MEDIA,),
+            placeholder_ids=lambda config: {"image": 1},
+            spatial_merge_size=lambda config: 1,
+            positions="1d",
+            placeholder_texts={"video": "<video>"},
+        )
+
+
 def test_nemotron_h_omni_merge_factor_from_the_downsample_ratio():
     spec = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
     assert spec.spatial_merge_size({"downsample_ratio": 0.5}) == 2

@@ -834,22 +834,32 @@ def _media_hashes(
     return hashes
 
 
-def _placeholder_ids(hf_config: Any) -> dict[str, int]:
-    """``{modality: placeholder token id}`` from a loaded HF config.
+def _placeholder_ids(model_config: Any) -> dict[str, int | list[int]]:
+    """``{modality: placeholder token id, or the ids of a several-token marker}`` from a loaded model config.
 
     The media spec of the config's ``model_type`` gives them; a model type
     without one falls back to the config's ``image_token_id`` /
-    ``video_token_id``, read as the Qwen-VL spec reads them.
+    ``video_token_id``, read as the Qwen-VL spec reads them. A spec's
+    ``placeholder_texts`` (Super VL's ``"<video>"``) are encoded with the
+    engine's tokenizer into the token list vLLM's processor looks for.
     """
     # Imported here, not at module level: this keeps ``common.packing`` (and
     # the ``torch.nn.functional`` it imports) off worker.py's import path.
     from arctic_platform.common.packing.media_spec import config_placeholder_ids
     from arctic_platform.common.packing.media_spec import media_spec_for
 
+    hf_config = model_config.hf_config
     spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
-    if spec is not None:
-        return spec.placeholder_ids(hf_config)
-    return config_placeholder_ids(hf_config)
+    if spec is None:
+        return config_placeholder_ids(hf_config)
+    ids: dict[str, int | list[int]] = dict(spec.placeholder_ids(hf_config))
+    if spec.placeholder_texts:
+        from vllm.tokenizers import cached_tokenizer_from_config
+
+        tokenizer = cached_tokenizer_from_config(model_config=model_config)
+        for modality, text in spec.placeholder_texts.items():
+            ids[modality] = [int(token) for token in tokenizer.encode(text, add_special_tokens=False)]
+    return ids
 
 
 def _maybe_cache_routed_experts(
@@ -1693,8 +1703,12 @@ class InferenceWorker(StreamingWorkerMixin):
     def get_state(self) -> str:
         return self.state.value
 
-    def media_modalities(self) -> dict[str, int]:
+    def media_modalities(self) -> dict[str, int | list[int]]:
         """``{modality: placeholder token id}`` for each modality this worker's ``generate`` decodes.
+
+        A modality whose prompt marker is several tokens (a spec's
+        ``placeholder_texts``) maps to that token list instead of one id; a
+        caller puts all of them where the item goes.
 
         Computed here, in the process that decodes and that holds the loaded
         model: the modalities from this engine's resolved ``media_io_kwargs``
@@ -1711,7 +1725,7 @@ class InferenceWorker(StreamingWorkerMixin):
         mm_config = model_config.multimodal_config
         if mm_config is None:
             return {}
-        ids = _placeholder_ids(model_config.hf_config)
+        ids = _placeholder_ids(model_config)
         decodable = decodable_modalities(mm_config.media_io_kwargs)
         return {modality: ids[modality] for modality in sorted(decodable) if modality in ids}
 
