@@ -1514,8 +1514,8 @@ def _reject_entropy_coeff(config: dict, name: str) -> None:
     entropy_coeff = config.get("entropy_coeff", 0.0)
     if isinstance(entropy_coeff, bool) or not isinstance(entropy_coeff, (int, float)) or entropy_coeff != 0.0:
         raise ValueError(
-            f"{name} does not support config entropy_coeff={entropy_coeff!r}; it must be 0.0 or omitted: the GRPO "
-            "entropy term is the detached sampled-token surprisal, which adds a constant to the loss and trains nothing"
+            f"{name} does not support config entropy_coeff={entropy_coeff!r}; it must be 0.0 or omitted: the GRPO"
+            " entropy term is the detached sampled-token surprisal, a constant in the loss that trains nothing"
         )
 
 

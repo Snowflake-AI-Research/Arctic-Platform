@@ -369,8 +369,9 @@ class TestGrpoLoss(TestCasePlus):
                     with self.assertRaisesRegex(ValueError, f"{name} does not support config entropy_coeff="):
                         LOSS_FNS[name](outputs, ctx, {}, config, "cpu")
             for config in (extra, {**extra, "entropy_coeff": 0.0}):
+                request = {"kwargs": ctx, "processing": {"loss_fn": name, "config": config}}
                 with self.subTest(name=name, config=config):
-                    resolve_loss(name).batching_callback({"kwargs": ctx, "processing": {"loss_fn": name, "config": config}})
+                    resolve_loss(name).batching_callback(request)
                     LOSS_FNS[name](outputs, ctx, {}, config, "cpu")
 
     def test_kl_loss_branch(self):
