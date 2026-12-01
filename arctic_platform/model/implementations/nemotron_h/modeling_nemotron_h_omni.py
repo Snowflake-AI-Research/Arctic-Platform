@@ -50,6 +50,7 @@ from .converting_nemotron_h_omni import DROPPED_PREFIXES
 from .converting_nemotron_h_omni import convert_checkpoint_to_prime
 from .converting_nemotron_h_omni import convert_prime_to_checkpoint
 from .converting_nemotron_h_omni import is_checkpoint_state_dict
+from .converting_nemotron_h import vllm_lora_name
 from .converting_nemotron_h_omni import is_prime_state_dict
 from .modeling_nemotron_h import NemotronHModel
 from .modeling_nemotron_h import NemotronHPreTrainedModel
@@ -197,6 +198,8 @@ class NemotronHOmniModelPrimeRL(nn.Module):
 
 class NemotronHOmniForConditionalGenerationPrimeRL(NemotronHPreTrainedModel, GenerationMixin):
     """Nemotron-H Omni with Arctic's LM head contract; ``model`` is ``NemotronHOmniModelPrimeRL``."""
+
+    vllm_lora_name = staticmethod(vllm_lora_name)
 
     config_class = NemotronH_Omni_Reasoning_V3_Config
     config: NemotronH_Omni_Reasoning_V3_Config
