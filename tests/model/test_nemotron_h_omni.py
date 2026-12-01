@@ -158,7 +158,7 @@ def test_registration():
     config = _config()
     assert get_custom_vlm_cls(config) is NemotronHOmniForConditionalGenerationPrimeRL
     spec = media_spec_for("nemotron_h_omni")
-    assert spec.positions == "1d" and spec.modalities == ("image",)
+    assert spec.positions == "1d" and spec.modalities == ("image", "video")
     assert spec.placeholder_ids(config) == {"image": IMAGE_TOKEN_ID}
     assert spec.spatial_merge_size(config) == 2
 
@@ -290,8 +290,10 @@ def test_image_inputs_are_checked(cpu_experts):
         )
     with pytest.raises(ValueError, match="passed together"):
         _logits(model, pixel_values=pixel_values)
-    with pytest.raises(NotImplementedError, match="images only"):
-        _logits(model, pixel_values_videos=torch.zeros(1), video_grid_thw=torch.tensor([[2, 2, 2]]))
+    with pytest.raises(ValueError, match="holds 1 patches but video_grid_thw describes 8"):
+        _logits(model, pixel_values_videos=torch.zeros(1, 96), video_grid_thw=torch.tensor([[2, 2, 2]]))
+    with pytest.raises(ValueError, match="passed together"):
+        _logits(model, pixel_values_videos=torch.zeros(8, 96))
 
 
 def test_lora_leaves_the_image_path_alone():
@@ -422,3 +424,104 @@ def test_parallelism_metadata_comes_from_the_language_model(tmp_path):
 def test_a_complete_export_needs_the_source_checkpoint():
     with pytest.raises(RuntimeError, match="not loaded from a checkpoint"):
         next(_model().iter_hf_checkpoint_passthrough())
+
+
+# One clip of 3 frames at 8x16 pixels: 2 tubelets (the odd frame repeated) of a 2x4 patch grid, 2 tokens each after
+# the 2x2 pixel shuffle, with text between the tubelets as the processor writes their timestamps.
+VIDEO_FRAMES = 3
+VIDEO_INPUT_IDS = torch.tensor([[1, 5, 7] + [IMAGE_TOKEN_ID] * 2 + [9] + [IMAGE_TOKEN_ID] * 2 + [11, 12]])
+
+
+def _video_frames() -> torch.Tensor:
+    torch.manual_seed(2)
+    return torch.randn(VIDEO_FRAMES, _config().vision_config.num_channels, 8, 16)
+
+
+def _video_logits(model, input_ids=VIDEO_INPUT_IDS, **kwargs) -> torch.Tensor:
+    return model(input_ids=input_ids, position_ids=torch.arange(input_ids.shape[1])[None], **kwargs)["logits"]
+
+
+def test_video_patches_round_trip_to_tubelet_frames():
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import video_frames_from_patches
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import video_patches_from_frames
+
+    frames = _video_frames()
+    rows, grid = video_patches_from_frames(frames, patch_size=4)
+    assert grid.tolist() == [2, 2, 4]
+    assert tuple(rows.shape) == (16, 2 * 3 * 4 * 4)
+    (back,) = video_frames_from_patches(rows, grid[None], num_channels=3, patch_size=4)
+    # The odd frame count is filled by repeating the last frame, as transformers' video path does.
+    torch.testing.assert_close(back, torch.cat([frames, frames[-1:]]), rtol=0, atol=0)
+
+
+def test_matches_transformers_with_video(tmp_path, cpu_experts):
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import video_patches_from_frames
+
+    model = _model().eval()
+    with torch.no_grad():
+        model.model.visual.vision_final_layernorm.weight.fill_(1.0)
+        model.model.visual.vision_final_layernorm.bias.zero_()
+        # The tiny model's frozen video embedder would otherwise keep its unseeded init in only one of the two copies.
+        model.model.visual.vision_model.embeddings.video_patch_projection.weight.normal_(0, 0.2)
+    checkpoint = convert_prime_to_checkpoint({name: tensor.clone() for name, tensor in model.state_dict().items()})
+    _config(native=True).save_pretrained(tmp_path)
+    save_file({name: tensor.contiguous() for name, tensor in checkpoint.items()}, str(tmp_path / "model.safetensors"))
+    reference = NemotronH_Omni_Reasoning_V3.from_pretrained(tmp_path, config=_config(native=True), dtype=torch.float32)
+    assert reference.config.video_pruning_rate == 0
+
+    inject_prime_lm_head(model)
+    frames = _video_frames()
+    rows, grid = video_patches_from_frames(frames, patch_size=4)
+    with torch.no_grad():
+        # transformers 5.20's forward torch.cat()s the single tensor its get_video_features returns; hand it the
+        # encoder output per tubelet instead, which its forward then places and runs as it would.
+        pooled = reference.get_video_features(frames, return_dict=True)
+        pooled.pooler_output = tuple(pooled.pooler_output)
+        expected = reference.eval()(input_ids=VIDEO_INPUT_IDS, mm_encoder_outputs={"video": pooled}).logits
+        actual = _video_logits(model, pixel_values_videos=rows, video_grid_thw=grid[None])
+        text_only = _video_logits(model)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    assert not torch.allclose(actual, text_only)
+
+
+def test_images_and_videos_are_placed_by_token_type(cpu_experts):
+    from arctic_platform.common.packing.mrope import IMAGE_TOKEN_TYPE
+    from arctic_platform.common.packing.mrope import VIDEO_TOKEN_TYPE
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import video_patches_from_frames
+
+    model = _model().eval()
+    inject_prime_lm_head(model)
+    rows, grid = video_patches_from_frames(_video_frames(), patch_size=4)
+    video_types = (VIDEO_INPUT_IDS == IMAGE_TOKEN_ID).long() * VIDEO_TOKEN_TYPE
+    with torch.no_grad():
+        alone = _video_logits(model, pixel_values_videos=rows, video_grid_thw=grid[None])
+        typed = _video_logits(model, pixel_values_videos=rows, video_grid_thw=grid[None], mm_token_type_ids=video_types)
+    torch.testing.assert_close(typed, alone, rtol=0, atol=0)
+
+    # An image (2x2 patches: 1 token) before the clip: only the token types say which placeholder is whose.
+    input_ids = torch.cat([torch.tensor([[3, IMAGE_TOKEN_ID, 4]]), VIDEO_INPUT_IDS], dim=1)
+    types = torch.cat([torch.tensor([[0, IMAGE_TOKEN_TYPE, 0]]), video_types], dim=1)
+    both = dict(
+        pixel_values=_pixel_values(IMAGE_GRIDS_HW[1:]),
+        image_grid_thw=_grid_thw(IMAGE_GRIDS_HW[1:]),
+        pixel_values_videos=rows,
+        video_grid_thw=grid[None],
+    )
+    with torch.no_grad():
+        mixed = _video_logits(model, input_ids=input_ids, mm_token_type_ids=types, **both)
+    assert torch.isfinite(mixed).all()
+    with pytest.raises(ValueError, match="needs mm_token_type_ids"):
+        _video_logits(model, input_ids=input_ids, **both)
+    # Token types that miss the image's placeholder: refused, not silently placed.
+    with pytest.raises(ValueError, match="hold 0 image tokens but the images encode to 1"):
+        _video_logits(model, input_ids=input_ids, mm_token_type_ids=types.roll(1, dims=1), **both)
+
+
+def test_media_spec_takes_video_but_names_only_the_image_placeholder():
+    from arctic_platform.common.packing import media_spec_for
+
+    spec = media_spec_for("nemotron_h_omni")
+    assert spec.modalities == ("image", "video")
+    assert spec.positions == "1d"
+    # The sampler advertises a modality only with a placeholder id; Super VL's video needs three tokens.
+    assert spec.placeholder_ids({"image_token_id": IMAGE_TOKEN_ID}) == {"image": IMAGE_TOKEN_ID}

@@ -55,7 +55,43 @@ from .converting_nemotron_h_omni import is_prime_state_dict
 from .modeling_nemotron_h import NemotronHModel
 from .modeling_nemotron_h import NemotronHPreTrainedModel
 
-_VIDEO_KEYS = ("pixel_values_videos", "video_grid_thw", "video_row_ids")
+from arctic_platform.common.packing.mrope import IMAGE_TOKEN_TYPE
+from arctic_platform.common.packing.mrope import VIDEO_TOKEN_TYPE
+
+
+def video_frames_from_patches(pixel_values_videos: Tensor, video_grid_thw: Tensor, num_channels: int, patch_size: int):
+    """Each video's frames ``[2 * t, C, H, W]`` from its tubelet patch rows (the inverse of
+    ``video_patches_from_frames``); ``video_grid_thw`` rows are ``[t tubelets, h, w]`` patches."""
+    per_item = video_grid_thw.to(torch.long).prod(dim=1).tolist()
+    if sum(per_item) != pixel_values_videos.shape[0]:
+        raise ValueError(
+            f"pixel_values_videos holds {pixel_values_videos.shape[0]} patches but video_grid_thw describes {sum(per_item)}"
+        )
+    videos = []
+    for rows, (t, h, w) in zip(pixel_values_videos.split(per_item), video_grid_thw.tolist()):
+        tubelets = rows.reshape(t, h, w, 2 * num_channels, patch_size, patch_size).permute(0, 3, 1, 4, 2, 5)
+        frames = tubelets.reshape(t, 2, num_channels, h * patch_size, w * patch_size)
+        videos.append(frames.reshape(2 * t, num_channels, h * patch_size, w * patch_size))
+    return videos
+
+
+def video_patches_from_frames(frames: Tensor, patch_size: int, temporal_patch_size: int = 2) -> tuple[Tensor, Tensor]:
+    """A clip's ``[F, C, H, W]`` frames (the video processor's ``pixel_values_videos``) as the media contract's rows.
+
+    Frames are paired into tubelets as the model's video embedder pairs them (an odd last frame repeated, as
+    transformers does), and each tubelet's ``[2 * C, H, W]`` is cut into row-major ``(2 * C, p, p)`` patches, the
+    image processor's patch order. Returns ``(rows [t * h * w, 2 * C * p * p], grid [t, h, w])``.
+    """
+    if temporal_patch_size != 2:
+        raise ValueError(f"Nemotron-H Omni pairs frames into tubelets of 2, got {temporal_patch_size}")
+    num_frames, channels, height, width = frames.shape
+    if height % patch_size or width % patch_size:
+        raise ValueError(f"frames of {height}x{width} are not whole {patch_size}-pixel patches")
+    if num_frames % 2:
+        frames = torch.cat([frames, frames[-1:]], dim=0)
+    t, h, w = frames.shape[0] // 2, height // patch_size, width // patch_size
+    tubelets = frames.reshape(t, 2 * channels, h, patch_size, w, patch_size).permute(0, 2, 4, 1, 3, 5)
+    return tubelets.reshape(t * h * w, 2 * channels * patch_size**2), torch.tensor([t, h, w], dtype=torch.long)
 
 
 def _language_model_config(config: NemotronH_Omni_Reasoning_V3_Config) -> NemotronHConfig:
@@ -80,11 +116,14 @@ class NemotronHOmniVisionPrimeRL(nn.Module):
 
     # transformers' image path, which reads exactly these attribute names.
     get_image_features = NemotronH_Omni_Reasoning_V3.get_image_features
+    get_video_features = NemotronH_Omni_Reasoning_V3.get_video_features
+    project_vision_features = NemotronH_Omni_Reasoning_V3.project_vision_features
     pixel_shuffle = NemotronH_Omni_Reasoning_V3.pixel_shuffle
 
     def __init__(self, config: NemotronH_Omni_Reasoning_V3_Config):
         super().__init__()
         self.config = config
+        self.video_temporal_patch_dim = int(config.video_temporal_patch_size)
         self.vision_model = AutoModel.from_config(config.vision_config)
         self.vision_model.make_preprocessor_external()
         # Checkpoint state a complete export writes back (weight sync leaves buffers out).
@@ -96,7 +135,8 @@ class NemotronHOmniVisionPrimeRL(nn.Module):
                 layer.layer_scale2 = nn.Identity()
         video_embedder = getattr(self.vision_model.embeddings, "video_patch_projection", None)
         if video_embedder is not None:
-            # Images never reach it: trainable, it would be a parameter no backward ever gives a gradient.
+            # Kept frozen even for video: the dummy forward that keeps ZeRO's buckets in step on media-free
+            # microbatches runs the image path only, so a trainable video embedder would get no gradient there.
             video_embedder.requires_grad_(False)
         self.vision_final_layernorm = (
             nn.LayerNorm(config.vision_hidden_size, eps=config.vision_config.layer_norm_eps)
@@ -112,6 +152,21 @@ class NemotronHOmniVisionPrimeRL(nn.Module):
     def forward(self, pixel_values: Tensor, image_grid_hw: Tensor) -> Tensor:
         """Every image's embeddings, concatenated in order: ``[sum(h * w) / merge**2, hidden]``."""
         return torch.cat(self.get_image_features(pixel_values, image_grid_hw, return_dict=True).pooler_output)
+
+    def video_forward(self, pixel_values_videos: Tensor, video_grid_thw: Tensor) -> Tensor:
+        """Every video's embeddings, concatenated in order, tubelet by tubelet: ``[sum(t * h * w) / merge**2, hidden]``.
+
+        The rows are tubelet patches (see ``video_patches_from_frames``); transformers' video path takes frames, so
+        each video is put back together and encoded on its own (videos may differ in size).
+        """
+        vision = self.config.vision_config
+        embeds = []
+        for frames in video_frames_from_patches(
+            pixel_values_videos, video_grid_thw, vision.num_channels, vision.patch_size
+        ):
+            pooled = self.get_video_features(frames, return_dict=True).pooler_output
+            embeds.append(pooled.reshape(-1, pooled.shape[-1]))
+        return torch.cat(embeds)
 
     def dummy_forward(self) -> Tensor:
         """The image path on its smallest input: one image of one pixel-shuffle window of zero patches."""
@@ -148,27 +203,40 @@ class NemotronHOmniModelPrimeRL(nn.Module):
         routed_experts: Optional[torch.LongTensor] = None,
         **kwargs,
     ):
-        videos = sorted(key for key in _VIDEO_KEYS if kwargs.get(key) is not None)
-        if videos:
-            raise NotImplementedError(f"Nemotron-H Omni training takes images only, not {videos}")
+        pixel_values_videos = kwargs.get("pixel_values_videos")
+        video_grid_thw = kwargs.get("video_grid_thw")
+        if (pixel_values_videos is None) != (video_grid_thw is None):
+            raise ValueError("pixel_values_videos and video_grid_thw must be passed together")
+        mm_token_type_ids = kwargs.get("mm_token_type_ids")
         grid_hw = self._image_grid_hw(image_grid_thw, image_grid_hw)
         if (pixel_values is None) != (grid_hw is None):
             raise ValueError("pixel_values and the image grid must be passed together")
         if inputs_embeds is None:
             inputs_embeds = self.language_model.embed_tokens(input_ids)
+        media = []
         if pixel_values is not None:
+            media.append(("image", IMAGE_TOKEN_TYPE, lambda: self.visual(pixel_values, grid_hw)))
+        if pixel_values_videos is not None:
+            media.append(("video", VIDEO_TOKEN_TYPE, lambda: self.visual.video_forward(pixel_values_videos, video_grid_thw)))
+        if media:
             if input_ids is None:
-                raise ValueError("image inputs need input_ids to locate the image tokens")
-            image_embeds = self.visual(pixel_values, grid_hw).to(inputs_embeds.device, inputs_embeds.dtype)
-            image_mask = input_ids == self.image_token_id
-            image_tokens = int(image_mask.sum())
-            if image_tokens != image_embeds.shape[0]:
-                raise ValueError(
-                    f"input_ids hold {image_tokens} image tokens but the images encode to {image_embeds.shape[0]}"
-                )
-            inputs_embeds = inputs_embeds.masked_scatter(
-                image_mask.unsqueeze(-1).expand_as(inputs_embeds), image_embeds
-            )
+                raise ValueError("media inputs need input_ids to locate their tokens")
+            placeholder = input_ids == self.image_token_id
+            for name, token_type, encode in media:
+                # Videos are written with the image token too (one <img>...</img> run per tubelet), so a call with both
+                # kinds tells them apart by mm_token_type_ids; a call with one kind may leave it out.
+                if mm_token_type_ids is not None:
+                    mask = placeholder & (mm_token_type_ids.to(input_ids.device) == token_type)
+                elif len(media) == 1:
+                    mask = placeholder
+                else:
+                    raise ValueError("a call with both images and videos needs mm_token_type_ids to place them")
+                embeds = encode().to(inputs_embeds.device, inputs_embeds.dtype)
+                if int(mask.sum()) != embeds.shape[0]:
+                    raise ValueError(
+                        f"input_ids hold {int(mask.sum())} {name} tokens but the {name}s encode to {embeds.shape[0]}"
+                    )
+                inputs_embeds = inputs_embeds.masked_scatter(mask.unsqueeze(-1).expand_as(inputs_embeds), embeds)
         elif self._needs_dummy_vision_forward():
             # A trainable vision tower must take part in every microbatch's backward so every rank produces (zero)
             # gradients for it and ZeRO's bucketed reduction stays in step. It runs after the embedding, where the

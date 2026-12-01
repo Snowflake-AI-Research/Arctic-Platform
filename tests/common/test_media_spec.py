@@ -120,11 +120,12 @@ def test_qwen_vl_leaf_names_are_the_ones_media_uses():
         QWEN_VL_MEDIA_SPEC.kind("audio")
 
 
-def test_nemotron_h_omni_gets_an_image_only_1d_spec():
+def test_nemotron_h_omni_gets_an_image_and_video_1d_spec():
     spec = media_spec_for("nemotron_h_omni")
     assert spec is media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
-    assert spec.modalities == ("image",)
+    assert spec.modalities == ("image", "video")
     assert spec.kind("image") is IMAGE_MEDIA
+    assert spec.kind("video") is VIDEO_MEDIA
     assert spec.positions == "1d"
 
 

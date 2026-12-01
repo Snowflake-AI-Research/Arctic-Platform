@@ -35,12 +35,18 @@ Two model types are registered:
   same: Arctic's own ``qwen3_5_moe`` modeling flattens ``position_ids.view(-1)`` to find its packed rows and has no
   ``pixel_values_videos`` parameter, and ``qwen3_vl``, ``qwen3_vl_moe`` and ``qwen3_5`` have no Arctic modeling that
   reads ``[4, 1, T]`` positions. Spec'd media for them would reach a forward that misreads it.
-* ``nemotron_h_omni`` (Nemotron 3.5 Super VL), images only, with ``"1d"`` positions: its Nemotron-H language model
-  has no rotary embedding, so the packed text positions only mark where rows start. Its processor returns a
+* ``nemotron_h_omni`` (Nemotron 3.5 Super VL), images and videos, with ``"1d"`` positions: its Nemotron-H language
+  model has no rotary embedding, so the packed text positions only mark where rows start. Its processor returns a
   ``[images, 2]`` ``image_grid_hw``; a caller sends it as ``image_grid_thw`` rows ``[1, h, w]``, so each image takes
   ``h * w / merge**2`` tokens like a Qwen image, with the merge factor from its pixel shuffle
-  (``1 / downsample_ratio``). Video is left out: the model's video frames share the image placeholder and are pruned
-  inside its forward, so their tokens cannot be placed before the forward runs.
+  (``1 / downsample_ratio``). A video is sent as tubelet patches (two frames per tubelet, as its video embedder pairs
+  them; ``modeling_nemotron_h_omni.video_patches_from_frames``) with ``video_grid_thw`` rows ``[t tubelets, h, w]``:
+  each tubelet is one ``<img>...</img>`` run of ``h * w / merge**2`` tokens with its frame timestamps between runs,
+  the layout ``media_token_spans`` checks. Its tokens use the image placeholder, so ``mm_token_type_ids`` tells the
+  two kinds apart. The model prunes video tokens (EVS) only when ``video_pruning_rate > 0``; Arctic's forward never
+  prunes, so a video's token count is known before the forward runs, and a sampler must run with pruning off to
+  match. The placeholder ids name the image only: vLLM expands a Super VL video from the three-token ``<video>``
+  string, which a single placeholder id cannot stand for, so the sampler keeps refusing video for now.
 """
 
 from __future__ import annotations
@@ -164,7 +170,7 @@ def _nemotron_spatial_merge_size(config: Any) -> int:
 
 
 NEMOTRON_H_OMNI_MEDIA_SPEC = MediaSpec(
-    kinds=(IMAGE_MEDIA,),
+    kinds=(IMAGE_MEDIA, VIDEO_MEDIA),
     placeholder_ids=_nemotron_placeholder_ids,
     spatial_merge_size=_nemotron_spatial_merge_size,
     positions="1d",
