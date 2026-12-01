@@ -134,10 +134,11 @@ class TestCheckpointInspection(TestCasePlus):
         names = [
             "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt",
             "global_step3/zero_pp_rank_2_mp_rank_00_optim_states.pt",
+            "fp16_zero_pp_rank_3_mp_rank_00_optim_states.pt",
             "mp_rank_00_model_states.pt",
             "bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt.tmp",
         ]
-        self.assertEqual(uc.optimizer_shard_ranks(names), {0, 2})
+        self.assertEqual(uc.optimizer_shard_ranks(names), {0, 2, 3})
 
     def test_saved_dp_and_latest_tag(self):
         root = Path(self.get_auto_remove_tmp_dir())
@@ -181,6 +182,33 @@ class TestCheckpointInspection(TestCasePlus):
         _write_checkpoint(root / TAG, dp=2)
         with self.assertRaisesRegex(
             RuntimeError, r"saved at DP size 2 but also holds optimizer shards of rank\(s\) \[2, 3\]"
+        ):
+            uc.require_complete_checkpoint(str(root / TAG))
+
+    def test_shards_of_saves_with_different_precisions_are_refused(self):
+        # A bf16 save into a tag directory that an fp32 (or fp16) save used: every DP rank has a shard, but the
+        # converter reads the first prefix it finds, the other save's.
+        for stale, read in (("zero_pp_rank_", r"zero_pp_rank_\*"), ("fp16_zero_pp_rank_", r"fp16_zero_pp_rank_\*")):
+            with self.subTest(stale=stale):
+                root = Path(self.get_auto_remove_tmp_dir())
+                _write_checkpoint(root / TAG, dp=2)
+                (root / TAG / f"{stale}0_mp_rank_00_optim_states.pt").write_bytes(b"")
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    rf"different precisions: \['bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt', "
+                    rf"'bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt', '{stale}0_mp_rank_00_optim_states.pt'\]"
+                    rf"\. The converter would read only the {read} files",
+                ):
+                    uc.require_complete_checkpoint(str(root / TAG))
+
+    def test_more_than_one_shard_for_a_dp_rank_is_refused(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        _write_checkpoint(root / TAG, dp=2)
+        (root / TAG / "bf16_zero_pp_rank_1_mp_rank_01_optim_states.pt").write_bytes(b"")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"more than one optimizer shard for a DP rank: \['bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt', "
+            r"'bf16_zero_pp_rank_1_mp_rank_01_optim_states.pt'\]",
         ):
             uc.require_complete_checkpoint(str(root / TAG))
 
