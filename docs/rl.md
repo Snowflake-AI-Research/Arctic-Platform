@@ -640,7 +640,8 @@ SP=1 runs the dense one. The `log_prob` job splits and merges the same way; its
 cells at padding hold zero, and its positions restart at each row's first
 token where SP=1 counts left padding. The
 worker refuses at load other model types, providers and attention
-implementations, `prefix_sharing`, `zorro_train_enable` and expert
+implementations, Liger (`model_provider="liger"` or `use_liger`),
+`prefix_sharing`, `zorro_train_enable` and expert
 parallelism, and it refuses SFT and microbatch-list requests. The server
 refuses a request with vocabulary `action_masks` before it dispatches any shard.
 

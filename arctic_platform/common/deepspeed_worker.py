@@ -310,6 +310,8 @@ class DeepSpeedWorker:
         refused = []
         if model_provider != "huggingface":
             refused.append(f"model_provider={model_provider!r} (only 'huggingface')")
+        elif spec.patches.liger:
+            refused.append("use_liger")
         if spec.attn_implementation not in _SP_ATTN_IMPLEMENTATIONS:
             refused.append(
                 f"attn_implementation={spec.attn_implementation!r} (only {sorted(_SP_ATTN_IMPLEMENTATIONS)})"

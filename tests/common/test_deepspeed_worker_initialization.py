@@ -118,6 +118,22 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     assert observed["ds_config"]["train_batch_size"] == 8
 
 
+@pytest.mark.parametrize("liger", [{"model_provider": "liger"}, {"model_provider": "huggingface", "use_liger": True}])
+def test_sp_refuses_liger_in_either_spelling(tmp_path, liger):
+    pytest.importorskip("ray")
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_worker as mod
+    from arctic_platform.model.dense_spec import ds_worker_dense_model_spec
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    config = {"attn_implementation": "flash_attention_2", **liger}
+    spec = ds_worker_dense_model_spec(str(tmp_path), config, dtype="bfloat16", sequence_parallel=2)
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.sp_size, worker.world_size = 2, 2
+    with pytest.raises(ValueError, match="does not support model_provider='liger'|does not support use_liger"):
+        worker._register_sequence_parallel(spec, config, config["model_provider"])
+
+
 @pytest.mark.parametrize("on", ["kwargs", "context"])
 def test_sp_log_probs_refuse_action_masks_before_any_forward(on):
     pytest.importorskip("ray")
