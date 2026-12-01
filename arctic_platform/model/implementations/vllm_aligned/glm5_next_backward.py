@@ -173,6 +173,46 @@ def _resumed_spans(layout) -> list | None:
     return spans if spans and any(resume is not None for _, _, resume in spans) else None
 
 
+def _kda_schedule(spans: list) -> tuple[list[list[int]], list[list[tuple[int, int]]]]:
+    """Each span's cuts (the offsets other spans resume at, and its end), and its pieces in batches, each batch as early
+    as its inputs allow: a span's first piece once its provider has reached the offset it resumes at, each later piece
+    after the span's previous one. A turn plan's spans chain (each turn resumes from the one before), so this runs a
+    row in about one batch per span, where level by level took one per piece."""
+    wanted = {resume for _, _, resume in spans if resume is not None}
+    cuts = [sorted({offset for span, offset in wanted if span == i} | {length}) for i, (_, length, _) in enumerate(spans)]
+    reached: set = set()
+    next_cut = [0] * len(spans)
+    batches = []
+    while any(j < len(c) for j, c in zip(next_cut, cuts)):
+        batch = [(i, next_cut[i]) for i, (_, _, resume) in enumerate(spans)
+                 if next_cut[i] < len(cuts[i]) and (next_cut[i] > 0 or resume is None or resume in reached)]  # fmt: skip
+        if not batch:
+            raise ValueError("a KDA span resumes from a state no span reaches")
+        for i, j in batch:
+            reached.add((i, cuts[i][j]))
+            next_cut[i] += 1
+        batches.append(batch)
+    return cuts, batches
+
+
+def _run_kda_schedule(spans: list, zero: torch.Tensor, run: Callable) -> list[torch.Tensor]:
+    """Each span's outputs, its pieces run by :func:`_kda_schedule`'s batches: ``run(pieces, states)`` takes the batch's
+    ``[lo, hi)`` token ranges and initial states and returns their outputs and final states."""
+    cuts, batches = _kda_schedule(spans)
+    saved, state, done, outputs = {}, {}, [0] * len(spans), [[] for _ in spans]
+    for batch in batches:
+        for i, j in batch:
+            if j == 0:
+                state[i] = zero if spans[i][2] is None else saved[spans[i][2]]
+        pieces = [(spans[i][0] + done[i], spans[i][0] + cuts[i][j]) for i, j in batch]
+        out, h = run(pieces, torch.stack([state[i] for i, _ in batch]))
+        for (i, j), o, h_i in zip(batch, out.split([hi - lo for lo, hi in pieces]), h):
+            outputs[i].append(o)
+            state[i], done[i] = h_i, cuts[i][j]
+            saved[(i, cuts[i][j])] = h_i
+    return [o for span_out in outputs for o in span_out]
+
+
 def ref_causal_conv_silu(x: torch.Tensor, weight: torch.Tensor, cu_seqlens: torch.Tensor, layout=None,
                          **_) -> torch.Tensor:  # fmt: skip
     """Depthwise causal conv (``weight [C, W]``) with SiLU over each packed request, zero initial state: ``x [T, C]``.
@@ -295,8 +335,8 @@ def _fused(*tensors: torch.Tensor) -> bool:
 
 def _fla_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: float, layout=None) -> torch.Tensor:
     """:func:`ref_kda_core` by FLA's ``chunk_kda``: vLLM's bounded gate and sigmoid beta computed here, then the
-    gated delta rule with l2-normalized q/k and FLA's chunked forward and backward. A turn plan's spans run level by
-    level and cut by cut as in the reference, each batch of pieces one varlen call from the states its spans reached
+    gated delta rule with l2-normalized q/k and FLA's chunked forward and backward. A turn plan's spans run in
+    :func:`_kda_schedule`'s batches as in the reference, each batch one varlen call from the states its spans reached
     (FLA's ``[H, K, V]`` layout), so a resumed span's gradient reaches its provider through ``initial_state``."""
     from fla.ops.kda import chunk_kda
 
@@ -315,28 +355,14 @@ def _fla_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: flo
     spans = _resumed_spans(layout)
     if spans is None:
         return call(None, cu_seqlens.to(torch.long), None)[0].to(dtype)
-    wanted = {resume for _, _, resume in spans if resume is not None}
-    cuts = [sorted({offset for span, offset in wanted if span == i} | {length}) for i, (_, length, _) in enumerate(spans)]
-    levels: list[int] = []
-    for _, _, resume in spans:
-        levels.append(0 if resume is None else levels[resume[0]] + 1)
-    saved, outputs = {}, [[] for _ in spans]
+
+    def run(pieces, h0):
+        index = torch.cat([torch.arange(lo, hi, device=q.device) for lo, hi in pieces])
+        lengths = torch.tensor([0] + [hi - lo for lo, hi in pieces])
+        return call(index, torch.cumsum(lengths, 0).to(q.device), h0)
+
     zero = q.new_zeros((heads, dim, v.shape[-1]), dtype=torch.float32)
-    for level in range(max(levels) + 1):
-        members = [i for i, value in enumerate(levels) if value == level]
-        state = {i: zero if spans[i][2] is None else saved[spans[i][2]] for i in members}
-        done = {i: 0 for i in members}
-        for j in range(max(len(cuts[i]) for i in members)):
-            batch = [i for i in members if j < len(cuts[i])]
-            pieces = [(spans[i][0] + done[i], spans[i][0] + cuts[i][j]) for i in batch]
-            index = torch.cat([torch.arange(lo, hi, device=q.device) for lo, hi in pieces])
-            lengths = torch.tensor([0] + [hi - lo for lo, hi in pieces])
-            out, ht = call(index, torch.cumsum(lengths, 0).to(q.device), torch.stack([state[i] for i in batch]))
-            for i, o, h_i in zip(batch, out.split([hi - lo for lo, hi in pieces]), ht):
-                outputs[i].append(o)
-                state[i], done[i] = h_i, cuts[i][j]
-                saved[(i, cuts[i][j])] = h_i
-    return torch.cat([o for span_out in outputs for o in span_out]).to(dtype)
+    return torch.cat(_run_kda_schedule(spans, zero, run)).to(dtype)
 
 
 def ref_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: float, chunk: int = 64,
@@ -348,8 +374,8 @@ def ref_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: floa
     ``stepwise``: token by token, :func:`_kda_steps`), checkpointed per chunk.
 
     With a turn plan's spans (``layout.spans``) a span resuming at offset ``o`` of its provider starts from the
-    provider's state after its first ``o`` tokens, so its gradient flows back into the provider's tokens; spans run
-    level by level, each cut where other spans resume from it."""
+    provider's state after its first ``o`` tokens, so its gradient flows back into the provider's tokens; spans are
+    cut where other spans resume from them, and the pieces run in :func:`_kda_schedule`'s batches."""
     if not stepwise and _fused(q):
         return _fla_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound, layout)
     q, k, v, g = (t.reshape(t.shape[-3:]) for t in (q, k, v, g))
@@ -362,26 +388,9 @@ def ref_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: floa
         pieces = list(zip(bounds[:-1], bounds[1:]))
         h = q.new_zeros((len(pieces), heads, v.shape[-1], dim), dtype=torch.float32)
         return _kda_pieces(q, k, v, g, beta, pieces, h, *args)[0].to(dtype)
-    wanted = {resume for _, _, resume in spans if resume is not None}
-    cuts = [sorted({offset for span, offset in wanted if span == i} | {length}) for i, (_, length, _) in enumerate(spans)]
-    levels: list[int] = []
-    for _, _, resume in spans:
-        levels.append(0 if resume is None else levels[resume[0]] + 1)
-    saved, outputs = {}, [[] for _ in spans]
     zero = q.new_zeros((heads, v.shape[-1], dim), dtype=torch.float32)
-    for level in range(max(levels) + 1):
-        members = [i for i, value in enumerate(levels) if value == level]
-        state = {i: zero if spans[i][2] is None else saved[spans[i][2]] for i in members}
-        done = {i: 0 for i in members}
-        for j in range(max(len(cuts[i]) for i in members)):
-            batch = [i for i in members if j < len(cuts[i])]
-            pieces = [(spans[i][0] + done[i], spans[i][0] + cuts[i][j]) for i in batch]
-            out, h = _kda_pieces(q, k, v, g, beta, pieces, torch.stack([state[i] for i in batch]), *args)
-            for i, o, h_i in zip(batch, out.split([hi - lo for lo, hi in pieces]), h):
-                outputs[i].append(o)
-                state[i], done[i] = h_i, cuts[i][j]
-                saved[(i, cuts[i][j])] = h_i
-    return torch.cat([o for span_out in outputs for o in span_out]).to(dtype)
+    run = lambda pieces, h0: _kda_pieces(q, k, v, g, beta, pieces, h0, *args)  # noqa: E731
+    return torch.cat(_run_kda_schedule(spans, zero, run)).to(dtype)
 
 
 def _sparse_mla_chunk(q_rope, q_v, k_all, v_all, idx, mask, softmax_scale):

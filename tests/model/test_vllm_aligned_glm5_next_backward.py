@@ -218,6 +218,29 @@ def test_mhc_pre_reference_mixes_streams_with_a_doubly_normalized_comb():
     assert bool((post > 0).all() and (post < 2.0).all())
 
 
+def test_kda_reference_runs_a_chain_of_turns_in_one_batch_per_turn_with_each_turns_prefix():
+    import types
+
+    torch.manual_seed(11)
+    heads, dim = 2, 4
+    # Three turns, each resuming inside the one before: (start, length, resume).
+    spans = [(0, 8, None), (8, 6, (0, 5)), (14, 5, (1, 4))]
+    cuts, batches = bw._kda_schedule(spans)
+    assert cuts == [[5, 8], [4, 6], [5]]
+    # Each turn starts as soon as the one before reaches its resume point: 3 batches, where level by level took 5.
+    assert batches == [[(0, 0)], [(0, 1), (1, 0)], [(1, 1), (2, 0)]]
+    tokens = 19
+    base = [torch.randn(1, tokens, heads, dim) for _ in range(4)] + [torch.randn(tokens, heads), torch.randn(heads),
+                                                                     torch.randn(heads * dim)]  # fmt: skip
+    cu = torch.tensor([0, 8, 14, tokens])
+    out = bw.ref_kda_core(*base[:5], *base[5:], cu, -5.0, chunk=4, layout=types.SimpleNamespace(spans=spans))
+    # Turn 3 is turn 1's first 5 tokens, turn 2's first 4, then its own 5, as one request.
+    joined = torch.cat([torch.arange(5), torch.arange(8, 12), torch.arange(14, tokens)])
+    whole = bw.ref_kda_core(*[t[:, joined] if t.dim() == 4 else t[joined] for t in base[:5]], *base[5:],
+                            torch.tensor([0, 14]), -5.0, chunk=4)  # fmt: skip
+    assert torch.allclose(out[14:], whole[9:], atol=1e-5)
+
+
 def test_kda_and_conv_references_resume_a_span_from_its_providers_prefix():
     import types
 
