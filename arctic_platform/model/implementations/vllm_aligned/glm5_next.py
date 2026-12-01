@@ -73,8 +73,9 @@ MOE_DISPATCH_ENV = "ARCTIC_VLLM_ALIGNED_MOE_DISPATCH"
 # Bytes of indexer scores and top-k keys one chunk of query rows may hold (default 4 GiB): a long call's rows are
 # scored and selected a chunk at a time. Each row's logits and top-k are its own, so the bits do not change.
 INDEXER_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_INDEXER_CHUNK_BYTES"
-# "1": each layer's input streams wait for the backward in pinned host memory instead of on the GPU (same values),
-# as the stock trainer's activation offload keeps its checkpoints: about 0.65 GB a layer at 13k tokens a rank.
+# "1": each layer's input streams, and its kept mixer and MoE outputs (KEEP_OUTPUTS_ENV), wait for the backward in
+# pinned host memory instead of on the GPU (same values), as the stock trainer's activation offload keeps its
+# checkpoints: about 0.65 GB a layer of streams at 13k tokens a rank.
 OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
 # "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
 # instead (same bits), rather than each computing all of them.
@@ -337,6 +338,26 @@ def _mhc_pre_kernel(streams, fn, scale, base, norm_weight, *, rms_eps, pre_eps, 
 def hc_post(x: torch.Tensor, streams: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
     """vLLM's ``mhc_post``: ``post_j * x + sum_i comb_ij * streams_i``, the residual streams after a sublayer."""
     return _op(torch.ops.vllm.mhc_post_tilelang, "ref_mhc_post", x, streams, post, comb)
+
+
+class _Parked:
+    """A tensor the backward reads, kept in pinned host memory (:data:`OFFLOAD_ENV`) until then."""
+
+    __slots__ = ("host", "device")
+
+    def __init__(self, t: torch.Tensor):
+        # On the current stream, so the caching allocator cannot hand out `t`'s memory before the copy ends.
+        self.host = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+        self.host.copy_(t, non_blocking=True)
+        self.device = t.device
+
+
+def _park(t: torch.Tensor) -> Any:
+    return _Parked(t) if os.environ.get(OFFLOAD_ENV) == "1" and t.is_cuda else t
+
+
+def _unpark(v: Any) -> Any:
+    return v.host.to(v.device, non_blocking=True) if isinstance(v, _Parked) else v
 
 
 class _AlignedLayer(torch.autograd.Function):
@@ -1628,7 +1649,7 @@ def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: di
         # expert onto every rank, which the full model has no memory left for in its backward.
         shared = shared_expert_partials(mlp.shared_expert, x, config.swiglu_limit, tp)
         reference = tp_sum(shared) + stock_routed_experts(mlp, x, ids, weights).to(x.dtype)
-        return substitute(reference, record.pop("out"))
+        return substitute(reference, _unpark(record.pop("out")))
     experts = _routed_experts_ranks
     if (ep_group is not None and torch.distributed.get_world_size(ep_group) > 1
             and not callable(getattr(mlp.experts.w1, "full_tensor", None))
@@ -1640,7 +1661,7 @@ def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: di
     shared = shared_expert_partials(mlp.shared_expert, x, config.swiglu_limit, tp)
     out = tp_sum([s + r for s, r in zip(shared, routed)])
     if keep_out and record is not None:
-        record["out"] = out.detach()
+        record["out"] = _park(out.detach())
     return out
 
 
@@ -1773,7 +1794,7 @@ def aligned_layer(layer: Any, streams: torch.Tensor, config: Any, ctx: Any) -> t
     with _phase(f"mixer.{layer.block_type}"):
         mixed = _mixer(layer, x, ctx)
     if getattr(ctx, "keep_mixer_out", False) and not _DIFFERENTIABLE.get():
-        _record(ctx, layer)["mixer_out"] = mixed
+        _record(ctx, layer)["mixer_out"] = _park(mixed)
     with _phase("hc"):
         streams = hc_post(mixed, streams, post, comb)
         post, comb, x = hc_pre(streams, layer.ffn_hc, layer.post_attention_layernorm, config)
@@ -2034,7 +2055,7 @@ def _vllm_backward_runner(input_ids: torch.Tensor, position_ids: torch.Tensor, k
                     mixed = _mark(_mixer(layer, x, ctx), f"{mixer}.out")
                 mixed_exact = mixed.detach()
             else:
-                mixed_exact = record.pop("mixer_out", None)  # the forward's (ctx.keep_mixer_out)
+                mixed_exact = _unpark(record.pop("mixer_out", None))  # the forward's (ctx.keep_mixer_out)
                 if mixed_exact is None:
                     with torch.no_grad(), _phase(f"exact.mixer.{layer.block_type}"):
                         mixed_exact = _mixer(layer, exact[2], ctx)
@@ -2057,7 +2078,7 @@ def _vllm_backward_runner(input_ids: torch.Tensor, position_ids: torch.Tensor, k
                 with differentiable():
                     out = _mlp(layer, x, ctx)
                 return post_(layer, fused, post, comb, out, out.detach(), streams, exact)
-            mlp_exact = record.pop("out", None)  # the forward's MoE output (ctx.keep_moe_out)
+            mlp_exact = _unpark(record.pop("out", None))  # the forward's MoE output (ctx.keep_moe_out)
             if mlp_exact is None:
                 with torch.no_grad(), _phase("exact.mlp"):
                     mlp_exact = _mlp(layer, exact[2], ctx)
