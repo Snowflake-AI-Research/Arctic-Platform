@@ -634,7 +634,9 @@ group and keeps one result per group. Each rank runs its window of every call
 (the call padded at its end to a multiple of `sp_size`), and the loss runs on
 the per-token outputs gathered back to the whole call, so loss, metrics and
 log-probs are SP=1's up to kernel rounding. Full logits stay on each window,
-so grouped KD builds its candidate buckets from them before the gather. Each call passes its segment
+so grouped KD builds its candidate buckets from them before the gather, and
+GRPO with no log-prob post scores them there (the response then also carries
+those `logprobs`). Each call passes its segment
 boundaries to flash attention, so a one-row call runs the varlen kernel where
 SP=1 runs the dense one. The `log_prob` job splits and merges the same way; its
 cells at padding hold zero, and its positions restart at each row's first

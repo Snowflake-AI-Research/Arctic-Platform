@@ -44,6 +44,7 @@ from .functional import _resolve_dp_size
 from .functional import canonicalize_loss_mask
 from .functional import resolve_global_loss_scale
 from .grpo import _CORTEX_GRPO_VARIANT
+from .grpo import _grpo_window_outputs_callback
 from .grpo import _raise_synchronized_validation_error
 from .grpo import _request_grpo_contexts
 from .grpo import _validate_plain_grpo_context
@@ -937,6 +938,10 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
 
     def requires_loss_mask_normalization(self) -> bool:
         return True
+
+    def window_outputs_callback(self, model_outputs: dict, context: dict, config: dict) -> None:
+        super().window_outputs_callback(model_outputs, context, config)
+        _grpo_window_outputs_callback(model_outputs, context, config)
 
     def _distillation_enabled(self, config: dict) -> bool:
         return _kd_coefficient(config) > 0

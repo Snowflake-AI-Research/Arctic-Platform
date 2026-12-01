@@ -73,7 +73,10 @@ SIZES = (2, 3)
 CASES = [(loss, budget, True) for loss in ("ap_grpo", "verl_grpo") for budget in (24, 4096)] + [
     ("ap_grpo", 24, False),
     ("cispo_m2", 4096, True),
+    ("ap_grpo_entropy_post", 24, True),
 ]
+# No log-prob post: ap_grpo scores the logits itself.
+ENTROPY_PROCESSING = {**PROCESSING, "post": ["compute_entropy"]}
 # M2 ranks a request's tokens in one model call, which under SP is the whole call gathered.
 M2_PROCESSING = {
     **PROCESSING,
@@ -130,8 +133,9 @@ def _run_grouped_kd(sequence_group=None, *, grouped):
 
 def _request(loss):
     batch, _, _ = _shard(PROMPTS, RESPONSES)
-    if loss in ("ap_grpo", "cispo_m2"):
-        return batch, META, PROCESSING if loss == "ap_grpo" else M2_PROCESSING, batch["loss_mask"].bool()
+    processing = {"ap_grpo": PROCESSING, "cispo_m2": M2_PROCESSING, "ap_grpo_entropy_post": ENTROPY_PROCESSING}
+    if loss in processing:
+        return batch, META, processing[loss], batch["loss_mask"].bool()
     verl, meta = _verl_request(batch)
     return verl, meta, VERL_PROCESSING, verl["response_mask"].bool()
 
@@ -156,7 +160,8 @@ def _run(case, engine, sequence_group=None):
         "backwards": engine.backwards,
         "avg_loss": result.get("avg_loss"),
         "metrics": result.get("metrics", {}),
-        "logprobs": result["batch"]["logprobs"],
+        # The post's per-token output. Under SP the entropy-only case also returns the log-probs ap_grpo scored.
+        "per_token": result["batch"]["entropy" if "entropy" in result["batch"] else "logprobs"],
     }
 
 
@@ -270,10 +275,10 @@ def test_sp_calls_match_one_rank(sp_ranks, index):
         assert rank["metrics"].keys() == want["metrics"].keys()
         for key, value in want["metrics"].items():
             assert rank["metrics"][key] == pytest.approx(value, rel=DERIVED_RTOL, abs=DERIVED_ATOL), key
-        torch_assert_close(rank["logprobs"][weighted], want["logprobs"][weighted], atol=LOGPROB_ATOL, rtol=0)
+        torch_assert_close(rank["per_token"][weighted], want["per_token"][weighted], atol=LOGPROB_ATOL, rtol=0)
     for rank in ranks[1:]:
         assert rank["avg_loss"] == ranks[0]["avg_loss"] and rank["metrics"] == ranks[0]["metrics"]
-        torch_assert_equal(rank["logprobs"], ranks[0]["logprobs"])
+        torch_assert_equal(rank["per_token"], ranks[0]["per_token"])
 
 
 @pytest.mark.parametrize("grouped", [True, False], ids=["group_head", "logits"])
@@ -394,14 +399,14 @@ def test_sp_loss_refuses_window_local_logits_and_scalars(monkeypatch):
     monkeypatch.setattr(dist, "get_rank", lambda group=None: 0 if group is sp_group else get_rank(group))
     engine = Engine()
     engine.module = ScalarLossLM(engine.module)
-    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    batch, meta, processing, _ = _request("verl_grpo")
     with pytest.raises(ValueError, match="none but logits and scalars"):
         execute_calls(
             engine,
             batch,
-            META,
-            {**PROCESSING, "post": []},
-            _plan(batch, budget=24),
+            meta,
+            {**processing, "post": []},
+            _plan(_shard(PROMPTS, RESPONSES)[0], budget=24),
             backward=True,
             device="cpu",
             sequence_group=sp_group,

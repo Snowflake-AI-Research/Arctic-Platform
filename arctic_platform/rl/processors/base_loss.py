@@ -31,6 +31,7 @@ from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
+from arctic_platform.common.registry import WINDOW_OUTPUTS_CALLBACK_ATTR
 from arctic_platform.common.registry import resolve_fn
 from arctic_platform.registry import RegistryMeta
 from arctic_platform.registry import RegistryValidationError
@@ -203,6 +204,11 @@ class _LegacyLossAdapter(BaseLoss):
         callback = getattr(self._loss_fn, METRICS_CALLBACK_ATTR, None)
         if callback is not None:
             callback(worker_metrics, metrics)
+
+    def window_outputs_callback(self, model_outputs: dict, context: dict, config: dict) -> None:
+        callback = getattr(self._loss_fn, WINDOW_OUTPUTS_CALLBACK_ATTR, None)
+        if callback is not None:
+            callback(model_outputs, context, config)
 
     def packed_reduction_callback(
         self,
