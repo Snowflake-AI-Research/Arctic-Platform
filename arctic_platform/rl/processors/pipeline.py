@@ -264,14 +264,17 @@ def _check_prepacked_media(engine, batch: dict) -> dict:
 
     The caller packed the call, so this path builds no M-RoPE positions and moves no media: it forwards the batch
     as sent. A model type with no media spec gets the same refusals as on the unpacked path (``_media_spec``). With
-    a spec, media needs the caller's own ``[4, 1, T]`` M-RoPE ``position_ids`` over the call's ``T`` tokens (as
-    ``mrope_position_ids`` builds them): text positions would silently mis-place every image and video token. A
+    an ``"mrope"`` spec, media needs the caller's own ``[4, 1, T]`` M-RoPE ``position_ids`` over the call's ``T``
+    tokens (as ``mrope_position_ids`` builds them): text positions would silently mis-place every image and video
+    token. A ``"1d"`` spec's model places media by its token ids, so it takes plain ``[1, T]`` positions. A
     media kind with no item in the call (``token_shard`` keeps empty kinds in a window with none) is left out, as on
     the unpacked path, so a window with no image or video runs the text-only path and its dummy vision forward.
     """
     _, media = split_media(batch)
-    if _media_spec(engine, media) is None:
+    found = _media_spec(engine, media)
+    if found is None:
         return batch
+    spec, _ = found
     empty = [
         kind
         for kind in MEDIA_KINDS
@@ -285,6 +288,14 @@ def _check_prepacked_media(engine, batch: dict) -> dict:
     positions = batch.get("position_ids")
     input_ids = batch.get("input_ids")
     tokens = input_ids.shape[-1] if torch.is_tensor(input_ids) else None
+    if spec.positions == "1d":
+        if not (torch.is_tensor(positions) and positions.dim() <= 2 and positions.shape[-1] == tokens):
+            shape = tuple(positions.shape) if torch.is_tensor(positions) else None
+            raise ValueError(
+                f"an already-packed call (cu_seqlens on meta) with media for a 1-D-position model needs [1, {tokens}]"
+                f" position_ids, got {shape}"
+            )
+        return batch
     if not (
         torch.is_tensor(positions)
         and positions.dim() == 3
