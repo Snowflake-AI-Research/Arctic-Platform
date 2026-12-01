@@ -93,7 +93,8 @@ at save).
   `training_config` + `ds_worker_config`).
 - **`log_prob`** — forward-only (`log_prob_config`); no optimizer state.
 
-**Pipeline dispatch** (per `fwd_bwd` call, from `processing.loss_fn`):
+**Pipeline dispatch** (per `fwd_bwd` call, by batch shape; `processing.loss_fn`
+picks the loss):
 
 ```text
 one [B, S] batch → planned calls → execute_calls → run_pipeline, or the loss's model_call_runner

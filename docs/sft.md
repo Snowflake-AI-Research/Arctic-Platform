@@ -118,15 +118,15 @@ the client must not touch CUDA.
     "batch": [                              # microbatches (list), or one dict
         {
             "input_ids": LongTensor[B, S_i],
-            "attention_mask": LongTensor[B, S_i],  # optional when sample_packing
+            "attention_mask": LongTensor[B, S_i],  # optional; segment ids mark packed documents
             "labels": LongTensor[B, S_i],          # -100 = ignore (prompt / pad)
-            "position_ids": LongTensor[B, S_i],    # required for sample packing
+            "position_ids": LongTensor[B, S_i],    # optional; restarts mark packed documents
         },
         # ...
     ],
     "meta": {
         "pad_token_id": int,
-        "sample_packing": bool,             # optional; True requires document marks
+        "sample_packing": bool,             # optional, accepted and ignored
     },
     "processing": {"loss_fn": "sft"},       # or "sft_ce"
 }
@@ -140,7 +140,8 @@ server's SFT batching callback makes the request one `[B, S]` row per document:
 
 - A list of microbatches is concatenated; its split does not set the model
   calls, so `len(batch)` need not equal `gradient_accumulation_steps`. Every
-  microbatch must carry the same tensors.
+  microbatch must carry the same tensors besides `attention_mask` and
+  `position_ids`, which each microbatch may omit.
 - Every row's first label is masked. The model never predicts a row's first
   token; in a packed call it would be predicted from the previous row.
 - A document without targets (`labels == -100` everywhere) adds nothing to
@@ -151,16 +152,19 @@ server's SFT batching callback makes the request one `[B, S]` row per document:
   without targets trains nothing: every call's loss is scaled to 0.
 
 Missing `labels` raises a clear `ValueError`, and so does a request without
-the `batch` or `kwargs` envelope, a batch value that is not a tensor, a tensor
+the `batch` or `kwargs` envelope, a batch value that is neither a tensor nor
+`None` (which is skipped), a tensor
 that is neither `[B, S, ...]` nor `[B]`, a label other than -100 on a padding
 cell, and a document whose `position_ids` do not count 0, 1, ... from its first
 token (so a left-padded row must start its `position_ids` at 0 on its first
 real token, not count the padding). So does a loss-weight mask (`loss_mask`,
 `response_mask`, ...) or `prompts`, which would let the planner share prompt
-prefixes across rows, and `sample_packing=True` on a request with neither
-`position_ids` nor a segment-id `attention_mask`. All-masked labels contribute
+prefixes across rows. All-masked labels contribute
 `(loss.sum=0, loss.tokens=0)` so they cancel cleanly in the global
-token-mean.
+token-mean. Training with `sft` needs a model whose loss honors
+`num_items_in_batch`: a call without targets passes `num_items_in_batch=1` to
+keep the model's zero loss on the graph, and a non-finite loss there is
+refused.
 
 The worker refuses an SFT request that bypasses the planned calls: a
 microbatch list that skipped the batching callback, or `zorro_train_enable`.
@@ -172,8 +176,8 @@ When Axolotl `sample_packing: true`, each dataloader row is a concatenated
 multi-document sequence with **`position_ids` that reset to 0 at each document
 boundary** (or a segment-id `attention_mask`). The Arctic trainer forwards
 those `position_ids` and sets `meta["sample_packing"]=True`; the server cuts
-rows on the restarts whether or not the flag is set, and refuses the flag when
-nothing marks the documents.
+rows on the restarts (or segment-id changes) whether or not the flag is set. A
+row with neither trains as one document.
 
 The batching callback cuts each such row into one row per document, and the
 server packs them into model calls itself, keeping documents apart. A packed
@@ -208,8 +212,9 @@ the gradient's scale away, so their update barely changes, but `grad_norm` is
 about that factor smaller under `gradient_accumulation_steps > 1`: a gradient
 clipping threshold tuned for the old `sft` clips less, and SGD's update shrinks
 by that factor. `sft_ce` already divided by the
-request's target count; it changes only for sample-packed rows, which lose the
-target between documents.
+request's target count; it changes only where the callback masks a document's
+first label: the target between sample-packed documents, and a left-padded
+row's first real token, which the dense loop predicted from a pad cell.
 
 ### `sft_ce` — recompute CE from logits
 

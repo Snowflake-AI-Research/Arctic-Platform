@@ -356,8 +356,8 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None
       * **list** of microbatch dicts: each entry is one GAS microbatch already,
         for a loss on the worker's gradient-accumulation loop; DP-shard each
         microbatch independently so the worker skips concat→``split_dict`` and
-        avoids cross-GAS re-padding. An SFT request's list arrives here already
-        concatenated by its batching callback.
+        avoids cross-GAS re-padding. A loss whose batching callback concatenates
+        its list arrives here as a dict.
     """
     _, batch_data, meta_data, processing = unpack_batch(batch)
 

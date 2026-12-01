@@ -13,11 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SFT as planned calls (``execute_calls``) against the GAS loop it replaces, on a tiny float64 HF model (CPU).
+"""SFT as planned calls (``execute_calls``) against a dense reference, on a tiny float64 HF model (CPU).
 
-The reference is the old dense loop: one ``run_sft_pipeline`` call per row chunk, on the unpacked rows.
-``sft_ce`` matches it for any partition. ``sft`` now backpropagates the request's token mean, so its reference is the
-old loop with one call over every row.
+The reference calls ``run_sft_pipeline`` once per row chunk, on the unpacked rows. ``sft_ce`` matches it for any
+partition. ``sft`` backpropagates the request's token mean, so its reference is one call over every row.
 """
 
 import pytest
@@ -38,7 +37,7 @@ from arctic_platform.testing_utils import torch_assert_close
 
 VOCAB = 32
 PAD = 0
-# HF's causal-LM loss and sft_ce both upcast the float64 logits to float32, so the planned calls and the old loop
+# HF's causal-LM loss and sft_ce both upcast the float64 logits to float32, so the planned calls and the reference
 # agree to float32 rounding of the CE, not to float64; a wrong scale or a cross-row target is orders larger.
 ATOL = 1e-6
 LENGTHS = (7, 3, 9, 5, 4, 8)
@@ -125,7 +124,7 @@ def _request(batch, loss_fn, config=None, **meta):
     }
 
 
-def _old_loop(chunks, loss_fn, config=None, backward=True):
+def _dense_reference(chunks, loss_fn, config=None, backward=True):
     """The dense reference loop: one ``run_sft_pipeline`` call per chunk on the unpacked rows."""
     engine = Engine()
     meta = {"pad_token_id": PAD}
@@ -181,10 +180,10 @@ def _assert_dp_grads(engines, reference):
 
 @pytest.mark.parametrize("budget", [None, 12])
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
-def test_a_dict_request_matches_its_old_loop_reference(loss_fn, budget):
+def test_a_dict_request_matches_its_dense_reference(loss_fn, budget):
     batch = _rows(LENGTHS, PROMPTS)
     chunks = [batch] if loss_fn == "sft" else split_dict(batch, 3)
-    reference, want_loss = _old_loop(chunks, loss_fn)
+    reference, want_loss = _dense_reference(chunks, loss_fn)
     engines, loss, plans, _ = _planned(_request(batch, loss_fn), budget=budget)
     assert len(plans[0]) > 1
     assert engines[0].boundaries == [False] * (len(plans[0]) - 1) + [True]
@@ -195,7 +194,7 @@ def test_a_dict_request_matches_its_old_loop_reference(loss_fn, budget):
 @pytest.mark.parametrize("budget, gas", [(None, 1), (None, 3), (9, 3), (20, 2)])
 def test_sft_trains_the_request_token_mean_however_the_calls_are_cut(budget, gas):
     batch = _rows(LENGTHS, PROMPTS)
-    one_call, _ = _old_loop([batch], "sft")
+    one_call, _ = _dense_reference([batch], "sft")
     engines, _, plans, _ = _planned(_request(batch, "sft"), budget=budget, gas=gas)
     assert len(plans[0]) == gas or budget is not None
     _assert_dp_grads(engines, one_call)
@@ -205,7 +204,7 @@ def test_sft_trains_the_request_token_mean_however_the_calls_are_cut(budget, gas
 def test_a_microbatch_list_is_concatenated_and_replanned(loss_fn):
     microbatches = [_rows((7, 3, 9), (2, 1, 3)), _rows((5, 4), (1, 2), seed=2)]
     chunks = [_cat(microbatches)] if loss_fn == "sft" else microbatches
-    reference, want_loss = _old_loop(chunks, loss_fn)
+    reference, want_loss = _dense_reference(chunks, loss_fn)
     engines, loss, plans, request = _planned(_request(microbatches, loss_fn, gas_microbatches=True), budget=12)
     assert isinstance(request["batch"], dict) and "gas_microbatches" not in request["meta"]
     _assert_dp_grads(engines, reference)
@@ -215,7 +214,7 @@ def test_a_microbatch_list_is_concatenated_and_replanned(loss_fn):
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
 def test_dp_shards_with_padding_calls_and_a_row_without_targets_match_one_rank(loss_fn):
     batch = _rows((9, 9, 4, 5, 4), (3, 2, 4, 1, 2))
-    reference, want_loss = _old_loop([batch], loss_fn)
+    reference, want_loss = _dense_reference([batch], loss_fn)
     # Arrival order cuts rows (9, 9, 4) and (5, 4); the third row has no targets. Calls of at most 9 tokens give the
     # first rank three calls and the second fewer real ones, padded to three.
     request = _request(batch, loss_fn, balance_batch=False)
@@ -227,8 +226,9 @@ def test_dp_shards_with_padding_calls_and_a_row_without_targets_match_one_rank(l
     assert loss == pytest.approx(want_loss, abs=ATOL)
 
 
-def _packed(documents, width, segment_ids):
-    """Sample-packed rows: each row concatenates its documents, ``position_ids`` restart at each one."""
+def _packed(documents, width, marks):
+    """Sample-packed rows: each row concatenates its documents, marked by ``position_ids`` that restart at each one,
+    a segment-id ``attention_mask``, or both."""
     rows = {"input_ids": [], "labels": [], "position_ids": [], "attention_mask": []}
     for docs in documents:
         ids = torch.full((width,), PAD)
@@ -245,18 +245,20 @@ def _packed(documents, width, segment_ids):
         for key, value in zip(rows, (ids, labels, positions, segments)):
             rows[key].append(value)
     batch = {key: torch.stack(values) for key, values in rows.items()}
-    if not segment_ids:
+    if marks == "positions":
         batch.pop("attention_mask")
+    elif marks == "segments":
+        batch.pop("position_ids")
     return batch
 
 
-@pytest.mark.parametrize("segment_ids", [False, True])
+@pytest.mark.parametrize("marks", ["positions", "segments", "both"])
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
-def test_sample_packed_rows_train_as_their_documents(loss_fn, segment_ids):
+def test_sample_packed_rows_train_as_their_documents(loss_fn, marks):
     docs = _rows((5, 3, 4, 6), (1, 1, 2, 1))
     split = [(docs["input_ids"][r, :n], docs["labels"][r, :n]) for r, n in enumerate((5, 3, 4, 6))]
-    packed = _packed([split[:2], split[2:]], width=12, segment_ids=segment_ids)
-    reference, want_loss = _old_loop([docs] if loss_fn == "sft" else split_dict(docs, 2), loss_fn)
+    packed = _packed([split[:2], split[2:]], width=12, marks=marks)
+    reference, want_loss = _dense_reference([docs] if loss_fn == "sft" else split_dict(docs, 2), loss_fn)
     engines, loss, _, request = _planned(_request(packed, loss_fn, sample_packing=True), budget=12)
     assert int(request["batch"]["input_ids"].shape[0]) == 4
     _assert_dp_grads(engines, reference)
@@ -265,7 +267,7 @@ def test_sample_packed_rows_train_as_their_documents(loss_fn, segment_ids):
 
 def test_hidden_state_sft_ce_matches_the_full_logits_loop():
     batch = _rows(LENGTHS, PROMPTS)
-    reference, want_loss = _old_loop(split_dict(batch, 3), "sft_ce")
+    reference, want_loss = _dense_reference(split_dict(batch, 3), "sft_ce")
     config = {"logits_optimization": "compute", "logits_optimization_peak_mem_size_in_gib": 1e-6}
     engines, loss, plans, _ = _planned(_request(batch, "sft_ce", config=config), budget=12)
     assert len(plans[0]) > 1
@@ -274,9 +276,9 @@ def test_hidden_state_sft_ce_matches_the_full_logits_loop():
 
 
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
-def test_forward_only_reports_the_gas_loop_loss_and_runs_no_backward(loss_fn):
+def test_forward_only_reports_the_dense_reference_loss_and_runs_no_backward(loss_fn):
     batch = _rows(LENGTHS, PROMPTS)
-    _, want_loss = _old_loop(split_dict(batch, 3), loss_fn, backward=False)
+    _, want_loss = _dense_reference(split_dict(batch, 3), loss_fn, backward=False)
     engines, loss, _, _ = _planned(_request(batch, loss_fn), budget=12, backward=False)
     assert engines[0].backwards == 0 and not engines[0].grads()
     assert loss == pytest.approx(want_loss, abs=ATOL)
@@ -293,11 +295,6 @@ def test_the_loss_mask_that_would_share_an_sft_requests_prefixes_is_refused():
     assert any(call.has_sharing for call in calls)
     with pytest.raises(ValueError, match="must not carry 'loss_mask'"):
         sft_batching_callback(_request(batch, "sft"))
-
-
-def test_a_sample_packed_request_without_document_marks_is_refused():
-    with pytest.raises(ValueError, match="sample_packing=True must mark its documents"):
-        sft_batching_callback(_request(_rows((5, 3), (2, 1)), "sft", sample_packing=True))
 
 
 def test_a_request_without_the_servers_envelope_is_refused():
@@ -360,7 +357,7 @@ def test_the_worker_refuses_sft_off_the_planned_path(batch_kind):
 
 def test_a_request_with_as_many_rows_as_workers_keeps_its_rows_without_targets():
     batch = _rows((7, 4, 5), (2, 4, 5))
-    reference, _ = _old_loop([batch], "sft")
+    reference, _ = _dense_reference([batch], "sft")
     engines, _, _, request = _planned(_request(batch, "sft", balance_batch=False), num_workers=3)
     assert int(request["batch"]["input_ids"].shape[0]) == 3
     assert request["meta"]["global_num_tokens"] == 5
@@ -378,10 +375,10 @@ def test_a_request_without_targets_trains_nothing(loss_fn):
 
 
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
-def test_unmasked_first_labels_train_as_their_old_loop_reference(loss_fn):
+def test_unmasked_first_labels_train_as_their_dense_reference(loss_fn):
     batch = _rows(LENGTHS, PROMPTS)
     batch["labels"] = torch.where(batch["attention_mask"] != 0, batch["input_ids"], -100)
-    reference, want_loss = _old_loop([batch] if loss_fn == "sft" else split_dict(batch, 3), loss_fn)
+    reference, want_loss = _dense_reference([batch] if loss_fn == "sft" else split_dict(batch, 3), loss_fn)
     engines, loss, _, request = _planned(_request(batch, loss_fn), budget=12)
     assert bool((request["batch"]["labels"][:, 0] == -100).all())
     _assert_dp_grads(engines, reference)
@@ -418,7 +415,7 @@ def test_all_pad_rows_are_dropped():
     batch = _rows((7, 5, 4), (2, 1, 1))
     batch["attention_mask"][2] = 0
     batch["labels"][2] = -100
-    reference, _ = _old_loop([{key: value[:2] for key, value in batch.items()}], "sft")
+    reference, _ = _dense_reference([{key: value[:2] for key, value in batch.items()}], "sft")
     engines, _, _, request = _planned(_request(batch, "sft", balance_batch=False), num_workers=2)
     assert int(request["batch"]["input_ids"].shape[0]) == 2
     _assert_dp_grads(engines, reference)
@@ -443,7 +440,9 @@ def test_every_sft_call_opens_the_router_replay_call_its_backward_closes(monkeyp
     assert events == ["begin", "complete"] * len(plans[0])
 
 
-def test_a_class_loss_runs_its_calls_through_the_sft_runner():
+@pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
+def test_a_class_loss_under_another_name_runs_its_calls_through_its_sft_runner(loss_fn):
+    from arctic_platform.common.registry import NORMALIZES_BY_REQUEST_TOKENS
     from arctic_platform.registry import RegistryMeta
     from arctic_platform.rl.processors import BaseLoss
     from arctic_platform.sft import processor
@@ -453,7 +452,8 @@ def test_a_class_loss_runs_its_calls_through_the_sft_runner():
     try:
 
         class ClassSft(BaseLoss):
-            name = "_class_sft_probe"
+            name = f"_class_{loss_fn}_probe"
+            capabilities = frozenset({NORMALIZES_BY_REQUEST_TOKENS}) if loss_fn == "sft_ce" else frozenset()
 
             def batching_callback(self, request):
                 processor.sft_batching_callback(request)
@@ -462,16 +462,19 @@ def test_a_class_loss_runs_its_calls_through_the_sft_runner():
                 processor._validate_sft_call(context, config)
 
             def packed_reduction_callback(self, microbatches, config, loss_fn_name):
-                return processor._sft_packed_reduction(microbatches, config, loss_fn_name)
+                if loss_fn == "sft":
+                    return processor._sft_packed_reduction(microbatches, config, loss_fn_name)
+                return None
 
             def model_call_runner(self):
-                return processor._run_sft_call
+                return processor._run_sft_call if loss_fn == "sft" else processor._run_sft_ce_call
 
             def loss(self, model_outputs, batch, meta, config, device):
-                return processor.sft_loss(model_outputs, batch, meta, config, device)
+                fn = processor.sft_loss if loss_fn == "sft" else processor.sft_ce_loss
+                return fn(model_outputs, batch, meta, config, device)
 
         batch = _rows(LENGTHS, PROMPTS)
-        reference, _ = _old_loop([batch], "sft")
+        reference, _ = _dense_reference([batch], loss_fn)
         request = _request(batch, ClassSft.name)
         loss_object = ClassSft()
         loss_object.batching_callback(request)

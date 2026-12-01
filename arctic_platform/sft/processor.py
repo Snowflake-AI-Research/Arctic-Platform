@@ -218,15 +218,6 @@ def sft_batching_callback(request: dict) -> None:
             f"{type(batch).__name__}"
             + (f" of {sorted({type(microbatch).__name__ for microbatch in batch})}" if isinstance(batch, list) else "")
         )
-    if meta.get("sample_packing") and not any(
-        microbatch.get("position_ids") is not None
-        or (torch.is_tensor(microbatch.get("attention_mask")) and int(microbatch["attention_mask"].max()) > 1)
-        for microbatch in microbatches
-    ):
-        raise ValueError(
-            "an SFT request with sample_packing=True must mark its documents with position_ids or a segment-id "
-            "attention_mask, but has neither, so each row would train as one document"
-        )
     keys = [_row_tensors(microbatch) for microbatch in microbatches]
     for index, microbatch_keys in enumerate(keys):
         if microbatch_keys != keys[0]:
@@ -312,12 +303,23 @@ def _sft_packed_reduction(microbatches, config: dict, loss_fn_name: str):
     )
 
 
-def _run_sft_call(
-    engine, args, batch, meta, processing, device, *, backward, return_tensors, validate_loss_callback, loss_object
-) -> dict:
-    """The SFT losses' ``model_call_runner``: one planned call on the plain HF causal-LM surface. An SFT call takes no
-    positional model args and returns no per-token tensors, and ``execute_calls`` has already validated it."""
-    return run_sft_pipeline(engine, batch, meta, processing, device, backward=backward, loss_object=loss_object)
+def _sft_call_runner(forward: str):
+    """An SFT loss's ``model_call_runner``: one planned call on the plain HF causal-LM surface, with ``forward``
+    fixed by the loss rather than its name. An SFT call takes no positional model args and returns no per-token
+    tensors, and ``execute_calls`` has already validated it."""
+
+    def run(
+        engine, args, batch, meta, processing, device, *, backward, return_tensors, validate_loss_callback, loss_object
+    ) -> dict:
+        return run_sft_pipeline(
+            engine, batch, meta, processing, device, backward=backward, loss_object=loss_object, forward=forward
+        )
+
+    return run
+
+
+_run_sft_call = _sft_call_runner("labels")
+_run_sft_ce_call = _sft_call_runner("logits")
 
 
 def _paired_loss_metrics(loss_sum: float, tokens: float) -> dict:
@@ -344,9 +346,9 @@ def sft_loss(
     Expected ``model_outputs``: ``loss`` — scalar from ``AutoModelForCausalLM``.
     Expected ``batch``: ``labels`` ``[B, S]`` with ``-100`` on ignored positions.
 
-    Emits paired ``loss.sum`` / ``loss.tokens`` so
-    ``combine_metric_shards`` / ``combine_metric_microbatches`` produce a
-    global token-mean across DP ranks and gas microbatches.
+    Emits paired ``loss.sum`` / ``loss.tokens`` so ``combine_packed_metrics``
+    (across model calls) and ``combine_metric_shards`` (across DP ranks)
+    produce a global token-mean.
     """
     loss = model_outputs["loss"]
     if loss is None:
@@ -383,7 +385,7 @@ SFT_LOSS_FNS = {"sft", "sft_ce"}
     "sft_ce",
     batching_callback=sft_batching_callback,
     validation_callback=_validate_sft_call,
-    model_call_runner=_run_sft_call,
+    model_call_runner=_run_sft_ce_call,
 )
 @declare_loss_capabilities(NORMALIZES_BY_REQUEST_TOKENS)
 def sft_ce_loss(
@@ -568,12 +570,14 @@ def run_sft_pipeline(
     *,
     backward: bool | str = True,
     loss_object: Any = None,
+    forward: str | None = None,
 ) -> dict:
     """Forward (+ optional loss/backward) for one SFT model call.
 
-    ``processing["loss_fn"]`` picks the forward: labels into the model (``sft``), full logits (``sft_ce``), or
-    hidden states (``sft_ce`` with ``logits_optimization`` ``compute`` / ``memory``, which computes its CE here).
-    The first two compute the loss with ``loss_object``'s loss when given, else the loss registered under the name.
+    ``forward`` is ``"labels"`` (labels into the model, as ``sft``) or ``"logits"`` (as ``sft_ce``: full logits,
+    or hidden states with ``logits_optimization`` ``compute`` / ``memory``, which computes its CE here); a direct
+    caller may omit it to pick by ``processing["loss_fn"]``. The first two compute the loss with ``loss_object``'s
+    loss when given, else the loss registered under ``processing["loss_fn"]``.
 
     ``execute_calls`` passes a packed call (``cu_seqlens`` on ``meta``): ``input_ids``, ``labels`` and per-row
     ``position_ids`` as ``[1, T]``, no ``attention_mask``, so HF FA2 / SDPA keep each row apart. A dense ``[B, S]``
@@ -586,6 +590,10 @@ def run_sft_pipeline(
     see_memory_usage("run_sft_pipeline start", force=True)
     loss_fn_name = processing.get("loss_fn", "sft")
     config = processing.get("config", {}) or {}
+    if forward is None:
+        forward = "logits" if loss_fn_name in LOGIT_LOSS_FNS else "labels"
+    if forward not in ("labels", "logits"):
+        raise ValueError(f"run_sft_pipeline's forward must be 'labels' or 'logits', got {forward!r}")
 
     # sft_ce can trade the full [B, S, V] logits for a hidden-state CE that runs
     # in token chunks (``compute``) or tiles that never manifest the full logits
@@ -596,11 +604,11 @@ def run_sft_pipeline(
             f"logits_optimization must be one of {sorted(SFT_CE_LOGITS_OPTIMIZATIONS)}, got {logits_opt!r}"
         )
     peak_mem_gib = float(config.get("logits_optimization_peak_mem_size_in_gib", 4) or 4)
-    hidden_ce = loss_fn_name == "sft_ce" and logits_opt in ("compute", "memory")
+    hidden_ce = forward == "logits" and logits_opt in ("compute", "memory")
 
     # ``need_logits`` = keep the full logits tensor for the loss (only the classic
     # sft_ce path). ``omit_labels`` also drops HF's own CE when we compute it.
-    need_logits = loss_fn_name in LOGIT_LOSS_FNS and not hidden_ce
+    need_logits = forward == "logits" and not hidden_ce
     omit_labels = need_logits or hidden_ce
 
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
@@ -616,7 +624,7 @@ def run_sft_pipeline(
     packed = "cu_seqlens" in meta or _batch_is_packed(batch, meta)
     pr0(
         f"run_sft_pipeline: {model_kwargs['input_ids'].shape=} {backward=} "
-        f"{loss_fn_name=} {packed=} {logits_opt=} keys={sorted(model_kwargs)}"
+        f"{loss_fn_name=} {forward=} {packed=} {logits_opt=} keys={sorted(model_kwargs)}"
     )
 
     def _cuda_sync() -> None:
