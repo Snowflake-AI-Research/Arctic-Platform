@@ -330,6 +330,16 @@ class TestConversion(TestCasePlus):
                 self._fake_cgroup(files)
                 self.assertEqual(uc._usable_cpus(), expected)
 
+    def test_cpus_are_bounded_by_a_v1_quota_under_cpu_cpuacct(self):
+        # A cgroup v1 host that mounts the CPU controller only as cpu,cpuacct/, without a cpu/ link.
+        for files, expected in [
+            ({"cpu,cpuacct/cpu.cfs_quota_us": "150000", "cpu,cpuacct/cpu.cfs_period_us": "100000"}, 2),
+            ({"cpu,cpuacct/cpu.cfs_quota_us": "-1", "cpu,cpuacct/cpu.cfs_period_us": "100000"}, 64),
+        ]:
+            with self.subTest(files=files):
+                self._fake_cgroup(files)
+                self.assertEqual(uc._usable_cpus(), expected)
+
     def test_memory_is_bounded_by_the_cgroup_headroom(self):
         for files, mem_available_kb, expected in [
             ({"memory.max": "8192", "memory.current": "3072"}, 1000, 5120),

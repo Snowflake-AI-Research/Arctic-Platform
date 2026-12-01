@@ -346,11 +346,16 @@ def _cgroup_cpu_limit() -> float | None:
         values = _read_cgroup_values("cpu.max")
         if values is not None:
             return None if values[0] == "max" else int(values[0]) / int(values[1])
-        quota = _read_cgroup_values("cpu/cpu.cfs_quota_us")
-        period = _read_cgroup_values("cpu/cpu.cfs_period_us")
-        if quota is None or period is None or int(quota[0]) <= 0:
-            return None
-        return int(quota[0]) / int(period[0])
+        # cgroup v1 mounts the CPU controller as cpu/, or as cpu,cpuacct/ without a cpu/ link on some hosts.
+        for controller in ("cpu", "cpu,cpuacct"):
+            quota = _read_cgroup_values(f"{controller}/cpu.cfs_quota_us")
+            if quota is None:
+                continue
+            period = _read_cgroup_values(f"{controller}/cpu.cfs_period_us")
+            if period is None or int(quota[0]) <= 0:
+                return None
+            return int(quota[0]) / int(period[0])
+        return None
     except (ValueError, IndexError, ZeroDivisionError):
         return None
 
