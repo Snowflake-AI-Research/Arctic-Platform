@@ -163,11 +163,12 @@ def test_a_spec_states_its_positions_by_a_builder_not_a_layout_name():
         MediaSpec((IMAGE_MEDIA,), ids, merge, positions="1d", position_ids=QWEN_VL_MEDIA_SPEC.position_ids)
 
 
-def test_nemotron_h_omni_gets_an_image_only_spec_with_text_positions():
+def test_nemotron_h_omni_gets_an_image_and_video_spec_with_text_positions():
     spec = media_spec_for("nemotron_h_omni")
     assert spec is media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
-    assert spec.modalities == ("image",)
+    assert spec.modalities == ("image", "video")
     assert spec.kind("image") is IMAGE_MEDIA
+    assert spec.kind("video") is VIDEO_MEDIA
     assert spec.position_ids is text_position_ids
 
 
