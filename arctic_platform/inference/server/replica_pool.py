@@ -1302,7 +1302,7 @@ class ReplicaPool:
 
     async def media_modalities(
         self, model_id: str | None = None, *, timeout: float = 600.0
-    ) -> dict[str, int]:
+    ) -> dict[str, int | list[int]]:
         """``{modality: placeholder token id}`` the loaded model's workers decode (see ``InferenceWorker.media_modalities``).
 
         Asked of one worker the scheduler can route to, in its own process:
