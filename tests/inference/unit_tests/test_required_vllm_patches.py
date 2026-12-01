@@ -16,6 +16,7 @@ from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
+from arctic_platform.inference.vllm import packed_kv_pages
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
@@ -84,6 +85,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("kv_group_size"),
     )
     monkeypatch.setattr(
+        packed_kv_pages,
+        "ensure_packed_kv_pages_patch",
+        lambda: calls.append("packed_kv_pages"),
+    )
+    monkeypatch.setattr(
         mrope_yarn,
         "ensure_mrope_yarn_fix",
         lambda: calls.append("mrope_yarn"),
@@ -120,6 +126,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "sparse_topk_order",
         "glm5next_lora",
         "kv_group_size",
+        "packed_kv_pages",
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",

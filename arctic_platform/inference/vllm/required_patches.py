@@ -48,6 +48,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
+    from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch
     from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
     from arctic_platform.inference.vllm.sparse_topk_order import apply_sparse_topk_order_fix
     from arctic_platform.inference.vllm.spec_decode_grammar import ensure_spec_decode_grammar_fix
@@ -67,6 +68,7 @@ def apply_required_vllm_patches() -> None:
         apply_sparse_topk_order_fix,
         ensure_glm5next_lora,
         ensure_kv_group_size_patch,
+        ensure_packed_kv_pages_patch,
         ensure_dflash_max_position_patch,
         ensure_mrope_yarn_fix,
         ensure_mamba_completion_refresh,
