@@ -58,7 +58,9 @@ UNIVERSAL_TAG_SUFFIX = "_universal"
 DEFAULT_CONVERSION_TIMEOUT_S = 4 * 3600
 
 _MODEL_STATES = "mp_rank_00_model_states.pt"
-_OPTIM_SHARD_RE = re.compile(r"(?:^|/)(?:bf16_)?zero_pp_rank_(\d+)_mp_rank_\d+_optim_states\.pt$")
+_OPTIM_SHARD_RE = re.compile(r"(?:^|/)((?:bf16_|fp16_)?zero_pp_rank_)(\d+)_mp_rank_\d+_optim_states\.pt$")
+# ds_to_universal reads every ZeRO-1/2 optimizer shard with the first of these prefixes that it finds.
+_ZERO_SHARD_PREFIX_READ_ORDER = ("zero_pp_rank_", "fp16_zero_pp_rank_", "bf16_zero_pp_rank_")
 _OUTPUT_TAIL_CHARS = 4000
 # The fused expert weights DeepSpeed's AutoEP conversion consolidates: [local experts, ...] blocks along dim 0.
 _EXPERT_WEIGHT_RE = re.compile(r"^(.+\.experts)\.(w[123])$")
@@ -80,7 +82,7 @@ _UNLIMITED_BYTES = 1 << 62
 
 def optimizer_shard_ranks(names: Iterable[str]) -> set[int]:
     """DP ranks with a ZeRO optimizer shard among the file names or paths in ``names``."""
-    return {int(m.group(1)) for name in names if (m := _OPTIM_SHARD_RE.search(name))}
+    return {int(m.group(2)) for name in names if (m := _OPTIM_SHARD_RE.search(name))}
 
 
 def saved_dp_from_files(names: Iterable[str]) -> int | None:
@@ -168,11 +170,12 @@ class IncompleteCheckpointError(RuntimeError):
 
 
 def require_complete_checkpoint(tag_dir: str, *, node_local_storage: bool = False) -> int:
-    """Return the saved DP size after checking ``tag_dir`` holds exactly the optimizer shards of DP ranks ``0..N-1``.
+    """Return the saved DP size after checking ``tag_dir`` holds exactly one optimizer shard per DP rank ``0..N-1``.
 
-    The converter infers the DP size from the shards it finds, so a partial set, or a reused tag directory that still
-    holds a larger DP size's shards, would convert without error into wrong tensors. A node-local checkpoint written
-    by a multi-node job holds only that node's shards; under ``node_local_storage`` the error says so.
+    The converter infers the DP size from the shards it finds and reads only those of one file prefix, so a partial
+    set, or a reused tag directory that still holds a larger DP size's shards or another precision's shards, would
+    convert without error into wrong tensors. A node-local checkpoint written by a multi-node job holds only that
+    node's shards; under ``node_local_storage`` the error says so.
     """
     hint = (
         " Under node-local storage each node's copy of the checkpoint must hold the whole tag: use shared storage, or "
@@ -184,7 +187,25 @@ def require_complete_checkpoint(tag_dir: str, *, node_local_storage: bool = Fals
     if saved is None:
         raise IncompleteCheckpointError(f"no {_MODEL_STATES} with a dp_world_size under {tag_dir!r}.{hint}")
     with os.scandir(tag_dir) as entries:
-        present = optimizer_shard_ranks(entry.name for entry in entries if entry.is_file())
+        shards = {entry.name: m for entry in entries if entry.is_file() and (m := _OPTIM_SHARD_RE.search(entry.name))}
+    prefixes = {m.group(1) for m in shards.values()}
+    if len(prefixes) > 1:
+        read = next(prefix for prefix in _ZERO_SHARD_PREFIX_READ_ORDER if prefix in prefixes)
+        raise RuntimeError(
+            f"{tag_dir!r} holds optimizer shards of saves with different precisions: {sorted(shards)}. The converter "
+            f"would read only the {read}* files, which need not belong to this checkpoint's model states; remove the "
+            "other save's shards or save into a new tag directory."
+        )
+    by_rank: dict[int, list[str]] = {}
+    for name, m in shards.items():
+        by_rank.setdefault(int(m.group(2)), []).append(name)
+    duplicated = sorted(name for names in by_rank.values() if len(names) > 1 for name in names)
+    if duplicated:
+        raise RuntimeError(
+            f"{tag_dir!r} holds more than one optimizer shard for a DP rank: {duplicated}; converting it to a "
+            "universal checkpoint needs exactly one per rank."
+        )
+    present = set(by_rank)
     missing = sorted(set(range(saved)) - present)
     if missing:
         raise IncompleteCheckpointError(
