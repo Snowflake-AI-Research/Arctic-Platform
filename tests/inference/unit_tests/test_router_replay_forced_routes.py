@@ -62,7 +62,7 @@ def test_masked_rows_take_the_stored_experts_with_the_trainers_replay_weights(mo
 
         monkeypatch.setattr(type(plain), "_compute_routing", cpu_topk)
     hooked = copy(plain)
-    forced = ForcedRoutes(1, (2, K), torch.zeros((8, 2, K), dtype=torch.int32))
+    forced = ForcedRoutes(1, torch.zeros((8, 2, K), dtype=torch.int32))
     forced.start[0], forced.end[0] = 11, 14
     forced.rows[0] = np.stack([np.zeros((3, K), np.uint16), stored.numpy().astype(np.uint16)], axis=1)
     # The request computes positions 10-15 in batch rows 0-5; its stored rows cover positions 11-13 (rows 1-3).
@@ -114,15 +114,17 @@ class _MoERunner(MoERunner):
 class _V2Runner:
     """The Model Runner V2 methods ``patch_model_runner`` wraps, reduced to their request bookkeeping."""
 
-    def __init__(self, model, data_parallel_size=1, num_prefill_lookahead_tokens=1, kv_transfer_config=None):
+    def __init__(self, model, data_parallel_size=1, num_prefill_lookahead_tokens=1, kv_transfer_config=None,
+                 extra_rows=0):
         self.model, self.device, self.aux_output_connector = model, torch.device("cpu"), None
+        self.capture_rows = L + extra_rows  # rows past the routing ones, as GLM-5.3's pool selections add
         parallel = SimpleNamespace(data_parallel_size=data_parallel_size)
         self.vllm_config = SimpleNamespace(parallel_config=parallel, kv_transfer_config=kv_transfer_config,
                                            num_prefill_lookahead_tokens=num_prefill_lookahead_tokens)
         self.max_num_reqs, self.req_states, self.pooling_runner = 8, SimpleNamespace(req_id_to_index={}), None
 
     def initialize_kv_cache(self):
-        capturer = SimpleNamespace(device_buffer=torch.zeros(64, L, K, dtype=torch.int32))
+        capturer = SimpleNamespace(device_buffer=torch.zeros(64, self.capture_rows, K, dtype=torch.int32))
         self.aux_output_connector = SimpleNamespace(_capturer=capturer)
 
     def add_requests(self, scheduler_output):
@@ -150,7 +152,7 @@ def test_tail_intersects_only_recomputed_prompt_positions():
     runner.initialize_kv_cache()
     rows = np.broadcast_to(np.arange(4, 8, dtype=np.uint8)[:, None, None], (4, L, K))
     params = SamplingParams(extra_args={forced_routes.FORCED_ROUTES_KEY: {
-        "start": 4, "dtype": rows.dtype.str, "rows": rows.tobytes()}})
+        "start": 4, "dtype": rows.dtype.str, "rows": rows.tobytes(), "layers": L}})
     # The scheduler sends rows to the first three requests only.
     reqs = [SimpleNamespace(req_id=name, prompt_len=n, sampling_params=params if name != "short" else SamplingParams())
             for name, n in [("early", 10), ("late", 10), ("full", 10), ("short", 7)]]
@@ -183,7 +185,7 @@ def test_compiled_router_observes_request_removal_and_reused_padded_rows():
     assert all(torch.equal(a, b) for a, b in zip(route(logits, logits), plain))
 
     rows = np.broadcast_to(np.arange(K, dtype=np.uint8), (3, L, K))
-    payload = {"start": 0, "dtype": rows.dtype.str, "rows": rows.tobytes()}
+    payload = {"start": 0, "dtype": rows.dtype.str, "rows": rows.tobytes(), "layers": L}
     req = SimpleNamespace(req_id="reused", prompt_len=4, sampling_params=SamplingParams(
         extra_args={forced_routes.FORCED_ROUTES_KEY: payload}))
     runner.add_requests(SimpleNamespace(scheduled_new_reqs=[req]))
@@ -231,8 +233,11 @@ class _ToyEngine:
             cached = max(min(common, len(prompt) - 1) // B - (BLOCKS - 1), 0) * B
             if cached > hit:
                 hit, source = cached, routes
+        used = np.zeros((len(prompt) + params.max_tokens - 1, self.runner.capture_rows, K), np.uint8)
+        extra = np.arange((self.runner.capture_rows - L) * K).reshape(-1, K)
+        used[:, L:] = len(prompt) + np.arange(len(used))[:, None, None] + extra
         request = SimpleNamespace(id=request_id, params=params, prompt=prompt, hit=hit, done=asyncio.Future(),
-                                  used=np.zeros((len(prompt) + params.max_tokens - 1, L, K), np.uint8), out=[])
+                                  used=used, out=[])
         request.used[:hit] = source[:hit] if hit else 0
         request.computed = max(0, hit - self.replay_window)
         request.prefill_shift = 0.5 * torch.randn(L, 64, E, generator=torch.Generator().manual_seed(len(prompt)))
@@ -279,7 +284,7 @@ class _ToyEngine:
         captured = torch.stack(self.captured, 1).numpy()
         for (r, n), at in zip(batch, qsl):
             rows = slice(int(at), int(at) + n)
-            r.used[r.computed : r.computed + n] = captured[rows]
+            r.used[r.computed : r.computed + n, :L] = captured[rows]
             forced = mask[rows].nonzero().flatten() + r.computed
             if len(forced):
                 self.forced_steps[-1][r.id] = forced.tolist()
@@ -305,6 +310,7 @@ def _two_turns(engine, between=None, skip_reads=False):
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     worker = InferenceWorker.__ray_metadata__.modified_class()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
+    worker._route_layers = L
     forced_routes.ensure_forced_routes_patch()
 
     async def collective_rpc(method):
@@ -367,6 +373,24 @@ def test_recomputed_positions_use_the_named_parents_experts(mode, window):
         assert sum(ran["a2"].id in step for step in engine.forced_steps) >= 2
 
 
+@pytest.mark.parametrize("extra_rows", [0, 4])
+def test_the_engine_receives_only_the_routing_rows_of_a_wider_capture(extra_rows):
+    engine = _ToyEngine(extra_rows=extra_rows)
+    returned, ran, _ = _two_turns(engine)
+    for child, parent, hit in (("a2", "a1", 4), ("b2", "b1", 8)):
+        r = ran[child]
+        # Only the stored routing rows cross to the engine; they are the whole capture without further rows.
+        assert r.params.extra_args[forced_routes.FORCED_ROUTES_KEY]["rows"] == returned[parent][:, :L].tobytes()
+        positions = [p for step in engine.forced_steps for p in step.get(r.id, [])]
+        assert positions == list(range(hit, len(returned[parent])))
+        n = len(returned[parent])
+        np.testing.assert_array_equal(r.used[:n, :L], returned[parent][:, :L])
+        if extra_rows:
+            assert np.all(r.used[hit:n, L:] != returned[parent][hit:, L:])
+        np.testing.assert_array_equal(returned[child][:n], returned[parent])
+        np.testing.assert_array_equal(returned[child][n:], r.used[n:])
+
+
 def test_an_unsupported_engine_keeps_its_own_routes_and_splices_the_parent_as_before(caplog):
     engine = _ToyEngine(data_parallel_size=2)
     with caplog.at_level("WARNING"):
@@ -389,7 +413,7 @@ def test_a_continuation_whose_capture_is_gone_keeps_the_routes_it_ran():
     returned, ran, markers = _two_turns(engine, between=drop)
 
     # A missing parent leaves the request tracking only its own accepted rows.
-    assert all(p.extra_args[forced_routes.FORCED_ROUTES_KEY] == {} for p in engine.params)
+    assert all(p.extra_args[forced_routes.FORCED_ROUTES_KEY] == {"layers": L} for p in engine.params)
     for name in ("a2", "b2"):
         assert (returned[name] == ran[name].used).all()
         assert markers[name]["prefix_len"] == 0

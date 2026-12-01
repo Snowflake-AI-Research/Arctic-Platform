@@ -1155,6 +1155,8 @@ class InferenceWorker(StreamingWorkerMixin):
                 _end_engine_startup_capture(startup_error_dir)
         self._maybe_init_router_replay_tx(engine_kwargs, router_replay_engine_kwargs)
         if engine_kwargs.get("enable_return_routed_experts"):
+            # The engine forces only the decoder layers' routing rows, which lead every capture row.
+            self._route_layers = vllm_config.model_config.get_total_num_hidden_layers()
             await self._init_forced_routes()
         # The live grammar now always masks the sampler's stop set, so replay
         # mirrors it unconditionally. get_tokenizer() raises under
@@ -1452,17 +1454,21 @@ class InferenceWorker(StreamingWorkerMixin):
         completion splice, or None when it is not here. An empty record still tracks the request's own rows."""
         import numpy as np
 
-        history, prefix = {}, None
+        history, prefix = {"layers": self._route_layers}, None
         if prefix_id is not None:
             try:
-                rows = self._router_replay_tx.get(prefix_id).cpu().numpy()
+                cached = self._router_replay_tx.get(prefix_id)
             except KeyError:  # another replica served the earlier request, or the cache evicted it
                 pass
             else:
-                history = {"rows": rows.tobytes(), "dtype": rows.dtype.str}
-                # A view of the sent bytes: the request holds no reference to the cached tensor.
-                prefix = np.frombuffer(history["rows"], rows.dtype).reshape(rows.shape)
-                params.routed_experts_prompt_start = len(rows)
+                routing_only = cached.shape[1] == self._route_layers
+                # The splice keeps every row and no reference to the cached tensor: a copy of a wider capture, else a
+                # view of the sent bytes.
+                prefix = cached.to("cpu", copy=not routing_only).numpy()
+                history.update(rows=prefix[:, : self._route_layers].tobytes(), dtype=prefix.dtype.str)
+                if routing_only:
+                    prefix = np.frombuffer(history["rows"], prefix.dtype).reshape(prefix.shape)
+                params.routed_experts_prompt_start = len(prefix)
         params.extra_args = {**(params.extra_args or {}), FORCED_ROUTES_KEY: history}
         return prefix
 

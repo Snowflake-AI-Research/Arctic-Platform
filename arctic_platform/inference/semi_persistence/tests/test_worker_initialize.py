@@ -48,7 +48,7 @@ def _vllm_config(kwargs):
     ns = types.SimpleNamespace
     return ns(
         structured_outputs_config=ns(enable_in_reasoning=False),
-        model_config=ns(skip_tokenizer_init=True, architecture="QwenForCausalLM"),
+        model_config=ns(skip_tokenizer_init=True, architecture="QwenForCausalLM", get_total_num_hidden_layers=lambda: 2),
         kwargs=dict(kwargs),
     )
 
@@ -270,12 +270,13 @@ def test_semi_p_loads_the_checkpoint_adapter_into_the_restored_engine(
 def test_semi_p_serves_router_replay(env):
     worker = _initialize(env, semi_p=True, enable_return_routed_experts=True,
                          router_replay_max_cache_bytes=1024)
-    [(kwargs, _, _)] = env.called("restore_and_attach")
+    [(kwargs, _, vllm_config)] = env.called("restore_and_attach")
     assert kwargs["enable_return_routed_experts"] is True
     assert "router_replay_max_cache_bytes" not in kwargs
     assert env.called("router_replay_shm") == [("job-1",)]
     assert env.called("router_replay_tx") == [(True,)]
     assert worker._force_routes_enabled
+    assert worker._route_layers == vllm_config.model_config.get_total_num_hidden_layers()
 
 
 def test_semi_p_without_forced_route_support_captures_only(env, caplog):
