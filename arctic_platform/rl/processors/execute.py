@@ -219,15 +219,15 @@ def execute_calls(
                 require_declared=False,
                 loss_object=loss_object,
             )
-        if reduction is None and budgeted and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities:
-            raise ValueError(
-                f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
-                f"{len(packed)} model calls a token budget cut this shard into; register it with "
-                "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide "
-                "token count, or drop the token budget"
-            )
-        for index in range(len(packed)):
-            validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+            if reduction is None and budgeted and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities:
+                raise ValueError(
+                    f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
+                    f"{len(packed)} model calls a token budget cut this shard into; register it with "
+                    "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a "
+                    "request-wide token count, or drop the token budget"
+                )
+            for index in range(len(packed)):
+                validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
 
     model = _model(engine)
     counters = _routing_counters(model)

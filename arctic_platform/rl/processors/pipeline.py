@@ -618,6 +618,8 @@ def run_pipeline(
     prof_post_fwd.report()
 
     if sequence_window is not None:
+        if loss_object is not None:
+            loss_object.window_outputs_callback(model_outputs, {**post_meta, **batch}, config)
         # Full-vocabulary logits stay on the window: gathered, every rank would hold the whole call's. A scalar
         # (the model's own loss over its labels) is this window's alone, and nothing gathers it into the call's.
         model_outputs = {

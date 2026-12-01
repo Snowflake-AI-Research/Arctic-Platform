@@ -69,7 +69,15 @@ DERIVED_RTOL = 1e-6
 GRAD_ATOL = 1e-8
 SIZES = (2, 3)
 # (objective, call budget, backward): several calls whose windows need padding, then the whole shard in one call.
-CASES = [(loss, budget, True) for loss in ("ap_grpo", "verl_grpo") for budget in (24, 4096)] + [("ap_grpo", 24, False)]
+CASES = [(loss, budget, True) for loss in ("ap_grpo", "verl_grpo") for budget in (24, 4096)] + [
+    ("ap_grpo", 24, False),
+    ("cispo_m2", 4096, True),
+]
+# M2 ranks a request's tokens in one model call, which under SP is the whole call gathered.
+M2_PROCESSING = {
+    **PROCESSING,
+    "config": {**PROCESSING["config"], "use_cispo_loss": True, "is_weight_clip_max": 5.0, "ratio_m2_threshold": 1e-3},
+}
 # A ``compute_log_probs`` shard with left- and right-padded rows (0 is padding); 11 tokens, so every SP size pads.
 LOG_PROB_IDS = torch.tensor([[0, 0, 5, 6, 7], [8, 9, 0, 0, 0], [1, 2, 3, 4, 5], [0, 3, 0, 0, 0]])
 
@@ -98,17 +106,21 @@ class WindowBigram(_Bigram):
         return super().__call__(input_ids=input_ids, labels=labels.clamp(min=0), **kwargs)
 
 
-def _run_grouped_kd(sequence_group=None):
-    """``grpo`` with its grouped KD term: the model's own ``group_log_probs`` reach the loss with no post."""
+def _run_grouped_kd(sequence_group=None, *, grouped):
+    """``grpo`` with its grouped KD term, read from the model's own ``group_log_probs`` or else its full logits."""
     frame = _frame()
     frame["attention_mask"][1, -1] = 0  # 11 tokens, so every SP size pads a call
-    engine = WindowBigram(frame["table"], grouped=True)
+    engine = WindowBigram(frame["table"], grouped=grouped)
     result = run_token_budget_calls(
         engine,
         {key: frame[key] for key in ("input_ids", "attention_mask", *GROUPED_CONTEXT)}
-        | {"dss_compute_logprobs": True},
+        | ({"dss_compute_logprobs": True} if grouped else {}),
         {"pad_token_id": 0},
-        {"loss_fn": "grpo", "post": [], "config": _grpo_config(frame) | _kd_config(frame)},
+        {
+            "loss_fn": "grpo",
+            "post": [] if grouped else ["compute_logprobs"],
+            "config": _grpo_config(frame) | _kd_config(frame),
+        },
         max_tokens_per_mb=6,
         sequence_group=sequence_group,
     )
@@ -117,8 +129,8 @@ def _run_grouped_kd(sequence_group=None):
 
 def _request(loss):
     batch, _, _ = _shard(PROMPTS, RESPONSES)
-    if loss == "ap_grpo":
-        return batch, META, PROCESSING, batch["loss_mask"].bool()
+    if loss in ("ap_grpo", "cispo_m2"):
+        return batch, META, PROCESSING if loss == "ap_grpo" else M2_PROCESSING, batch["loss_mask"].bool()
     verl, meta = _verl_request(batch)
     return verl, meta, VERL_PROCESSING, verl["response_mask"].bool()
 
@@ -176,7 +188,7 @@ def _rank_main(rank, size, rendezvous, out_dir):
         log_probs = sequence_parallel_log_probs(
             lambda **kwargs: SimpleNamespace(**model(**kwargs)), LOG_PROB_IDS, LOG_PROB_IDS != 0, dist.group.WORLD
         )
-        grouped_kd = _run_grouped_kd(dist.group.WORLD)
+        grouped_kd = {grouped: _run_grouped_kd(dist.group.WORLD, grouped=grouped) for grouped in (True, False)}
         torch.save({"calls": calls, "log_probs": log_probs, "grouped_kd": grouped_kd}, f"{out_dir}/rank{rank}.pt")
     finally:
         dist.destroy_process_group()
@@ -263,11 +275,13 @@ def test_sp_calls_match_one_rank(sp_ranks, index):
         torch_assert_equal(rank["logprobs"], ranks[0]["logprobs"])
 
 
-def test_sp_grouped_kd_reads_the_models_gathered_group_log_probs(sp_ranks):
-    want = _run_grouped_kd()
-    torch_assert_close(sum(outputs["grouped_kd"]["grad"] for outputs in sp_ranks), want["grad"], atol=1e-6, rtol=0)
+@pytest.mark.parametrize("grouped", [True, False], ids=["group_head", "logits"])
+def test_sp_grouped_kd_matches_one_rank(sp_ranks, grouped):
+    want = _run_grouped_kd(grouped=grouped)
+    summed = sum(outputs["grouped_kd"][grouped]["grad"] for outputs in sp_ranks)
+    torch_assert_close(summed, want["grad"], atol=1e-6, rtol=0)
     for outputs in sp_ranks:
-        got = outputs["grouped_kd"]
+        got = outputs["grouped_kd"][grouped]
         assert got["avg_loss"] == pytest.approx(want["avg_loss"], rel=DERIVED_RTOL, abs=DERIVED_ATOL)
         assert got["metrics"].keys() == want["metrics"].keys()
         for key, value in want["metrics"].items():

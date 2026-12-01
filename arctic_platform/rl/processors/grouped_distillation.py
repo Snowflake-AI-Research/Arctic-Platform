@@ -159,6 +159,17 @@ def _student_groups_from_logits(
     return torch.cat([work.gather(-1, slots), tail], -1).log_softmax(-1)
 
 
+def _student_groups(logits: torch.Tensor, token_ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Every position's candidate buckets and tail, ``[positions, M+1]``, from full logits in checkpointed slices."""
+    flat_weights = weights.reshape(-1).to(logits.device)
+    positions = flat_weights.numel()
+    flat_logits = logits.reshape(positions, -1)
+    flat_ids = token_ids.reshape(positions, token_ids.shape[-1]).to(logits.device)
+    shard_count = max(1, math.ceil(flat_logits.numel() * 16 / _LOGPROB_SLICE_BYTES))
+    slices = zip(flat_logits.chunk(shard_count), flat_ids.chunk(shard_count), flat_weights.eq(0).chunk(shard_count))
+    return torch.cat([checkpoint(_student_groups_from_logits, *rows, use_reentrant=False) for rows in slices])
+
+
 def _selected_rows(
     tensor: torch.Tensor,
     index: torch.Tensor,
@@ -358,15 +369,7 @@ def grouped_divergence(
             )
         if student.numel() != positions * student.shape[-1]:
             raise ValueError(f"logits shape {tuple(student.shape)} does not cover {positions} positions")
-        flat_logits = student.reshape(positions, -1)
-        flat_ids = token_ids.reshape(positions, width).to(student.device)
-        shard_count = max(1, math.ceil(flat_logits.numel() * 16 / _LOGPROB_SLICE_BYTES))
-        slices = zip(
-            flat_logits.chunk(shard_count),
-            flat_ids.chunk(shard_count),
-            flat_weights.eq(0).chunk(shard_count),
-        )
-        student = torch.cat([checkpoint(_student_groups_from_logits, *rows, use_reentrant=False) for rows in slices])
+        student = _student_groups(student, token_ids, flat_weights)
     student_rows = _selected_rows(student, index, positions, width + 1, "group_log_probs")
     log_teacher, log_student = (
         value.double().masked_fill(padding.to(value.device), -math.inf) for value in (log_teacher, student_rows)
@@ -737,6 +740,15 @@ class _GroupedLossCallbacks:
         )
         if "group_log_probs" not in output_keys:
             output_keys.append("group_log_probs")
+
+    def window_outputs_callback(self, model_outputs: dict, context: dict, config: dict) -> None:
+        logits = model_outputs.get("logits")
+        if logits is None or "group_log_probs" in model_outputs or not self._distillation_enabled(config):
+            return
+        context = _validation_context(context)
+        weights = self._weights(context)
+        token_ids = _signed_teacher_token_ids(context, weights)
+        model_outputs["group_log_probs"] = _student_groups(logits, token_ids, weights).reshape(*weights.shape, -1)
 
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         _sum_metrics(worker_metrics, metrics, self.metric_names)

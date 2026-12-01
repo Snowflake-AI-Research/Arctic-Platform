@@ -119,6 +119,12 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
     ) -> None:
         """Amend model kwargs and name objective-owned model outputs."""
 
+    def window_outputs_callback(self, model_outputs: dict, context: dict, config: dict) -> None:
+        """Amend a sequence-parallel window's model outputs before they are gathered to the whole call.
+
+        ``logits`` and scalars stay on the window, so derive here any per-token output the loss would read from them.
+        """
+
     def packed_reduction_callback(
         self,
         microbatches: Sequence[dict],
