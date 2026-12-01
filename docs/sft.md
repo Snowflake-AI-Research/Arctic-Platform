@@ -17,8 +17,9 @@ Docs index: [index.md](index.md) · Shared server: [common.md](common.md) · RL:
                        ▼
 ┌──────────────────────────────────────────────┐
 │  Arctic Platform server (GPUs)               │
-│  DeepSpeed workers → run_sft_pipeline        │
-│                     → sft / sft_ce loss      │
+│  plan calls → DeepSpeed workers              │
+│    → execute_calls → run_sft_pipeline        │
+│    → sft / sft_ce loss                       │
 └──────────────────────────────────────────────┘
 ```
 
@@ -125,7 +126,7 @@ the client must not touch CUDA.
     ],
     "meta": {
         "pad_token_id": int,
-        "sample_packing": bool,             # optional
+        "sample_packing": bool,             # optional, accepted and ignored
     },
     "processing": {"loss_fn": "sft"},       # or "sft_ce"
 }
@@ -143,16 +144,19 @@ server's SFT batching callback makes the request one `[B, S]` row per document:
   token; in a packed call it would be predicted from the previous row.
 - A document without targets (`labels == -100` everywhere) adds nothing to
   the loss and is dropped, except that a row without targets keeps its first
-  document. The request so keeps at least as many rows as it arrived with,
-  one per DP worker.
+  document. Every row with tokens so keeps one row; an all-pad row is dropped.
+  The request needs at least one row with tokens per DP worker.
 - `meta["global_num_tokens"]` becomes the request's target count. A request
   without targets trains nothing: every call's loss is scaled to 0.
 
 Missing `labels` raises a clear `ValueError`, and so does a batch value that
-is not a tensor, a tensor that is neither `[B, S, ...]` nor `[B]`, or a
-document whose `position_ids` do not count 0, 1, ... from its first token.
-All-masked labels contribute `(loss.sum=0, loss.tokens=0)` so they cancel
-cleanly in the global token-mean.
+is not a tensor, a tensor that is neither `[B, S, ...]` nor `[B]`, a
+document whose `position_ids` do not count 0, 1, ... from its first token,
+and a loss-weight mask (`loss_mask`, `response_mask`, ...) or `prompts`,
+which would let the planner share prompt prefixes across rows. The old path
+ignored such keys. All-masked labels contribute
+`(loss.sum=0, loss.tokens=0)` so they cancel cleanly in the global
+token-mean.
 
 The worker refuses an SFT request that bypasses the planned calls: a
 microbatch list that skipped the batching callback, or `zorro_train_enable`.
@@ -163,7 +167,8 @@ A model call also needs the stamped `global_num_tokens`.
 When Axolotl `sample_packing: true`, each dataloader row is a concatenated
 multi-document sequence with **`position_ids` that reset to 0 at each document
 boundary** (or a segment-id `attention_mask`). The Arctic trainer forwards
-those `position_ids` and sets `meta["sample_packing"]=True`.
+those `position_ids` and sets `meta["sample_packing"]=True`; the server cuts
+rows on the restarts whether or not the flag is set.
 
 The batching callback cuts each such row into one row per document, and the
 server packs them into model calls itself, keeping documents apart. A packed
@@ -189,13 +194,15 @@ is normalized**.
 4. Metrics reconstruct `loss.sum = loss × n_valid` for the reported
    token-mean.
 
-Before planned calls, the worker backpropagated each microbatch's token mean
-unscaled, so the `sft` gradient was the *sum* of the microbatches' means:
-about `gradient_accumulation_steps` × the token mean. It is now the token mean
-itself, so a run that tuned its learning rate for `sft` under
-`gradient_accumulation_steps > 1` needs it raised by about that factor to keep
-the same update. `sft_ce` already divided by the request's target count and is
-unchanged.
+Before planned calls, each rank backpropagated each microbatch's token mean
+unscaled and DeepSpeed averaged the ranks, so the `sft` gradient was the ranks'
+mean of the sum of their microbatches' means: about
+`gradient_accumulation_steps` × the token mean, and weighted per rank rather
+than per token. It is now the request's token mean, so a run that tuned its
+learning rate for `sft` under `gradient_accumulation_steps > 1` needs it raised
+by about that factor to keep the same update. `sft_ce` already divided by the
+request's target count; it changes only for sample-packed rows, which lose the
+target between documents.
 
 ### `sft_ce` — recompute CE from logits
 

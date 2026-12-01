@@ -133,7 +133,9 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
     def model_call_runner(self) -> Callable | None:
         """The loss's own runner for each planned model call, in place of ``run_pipeline``, or ``None``.
 
-        ``execute_calls`` calls it with ``run_pipeline``'s arguments. A loss with one runs only as planned calls.
+        ``execute_calls`` calls it with ``run_pipeline``'s arguments, ``loss_object`` included, and it returns what
+        ``run_pipeline`` does: ``{"avg_loss", "metrics", "batch"}``, plus the unscaled ``"loss_tensor"`` when
+        ``backward="loss_only"``. A loss with one runs only as planned calls.
         """
         return None
 

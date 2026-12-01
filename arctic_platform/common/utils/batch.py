@@ -15,6 +15,7 @@
 
 import os
 from typing import Any
+from typing import Iterable
 
 # import itertools
 import torch
@@ -479,6 +480,18 @@ _SUMMED_METRIC_PREFIXES = ("loss_term_",)
 _SUMMED_METRIC_SUFFIXES = ("_sum", "_count")
 
 
+def paired_metric_keys(keys: Iterable[str]) -> set[str]:
+    """The ``{name}.sum`` / ``{name}.tokens`` keys among ``keys`` that come as a pair, both of each pair."""
+    keys = set(keys)
+    paired: set[str] = set()
+    for key in keys:
+        if key.endswith(_METRIC_PAIR_SUM_SUFFIX):
+            tokens_key = key[: -len(_METRIC_PAIR_SUM_SUFFIX)] + _METRIC_PAIR_TOKENS_SUFFIX
+            if tokens_key in keys:
+                paired |= {key, tokens_key}
+    return paired
+
+
 def metric_is_summed(key: str) -> bool:
     """Whether a scalar metric is additive across microbatches and DP ranks.
 
@@ -639,16 +652,8 @@ def combine_metric_microbatches(per_microbatch_metric_dicts: list[dict]) -> dict
             else:
                 passthrough.setdefault(k, v)
 
-    # Identify paired ``.sum`` / ``.tokens`` keys; those need to be summed
-    # so the server-side combiner can do ``Σ sum / Σ tokens``.
-    paired_keys: set[str] = set()
-    for k in numeric_totals:
-        if k.endswith(_METRIC_PAIR_SUM_SUFFIX):
-            base = k[: -len(_METRIC_PAIR_SUM_SUFFIX)]
-            tokens_key = base + _METRIC_PAIR_TOKENS_SUFFIX
-            if tokens_key in numeric_totals:
-                paired_keys.add(k)
-                paired_keys.add(tokens_key)
+    # Paired keys need to be summed so the server-side combiner can do ``Σ sum / Σ tokens``.
+    paired_keys = paired_metric_keys(numeric_totals)
 
     out: dict = {}
     for k, total in numeric_totals.items():

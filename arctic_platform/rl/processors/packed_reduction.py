@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import torch
 
 from arctic_platform.common.utils.batch import metric_is_summed
+from arctic_platform.common.utils.batch import paired_metric_keys
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_complete_router_replay_call
 
@@ -219,8 +220,7 @@ def combine_packed_metrics(
             "packed metrics mix a rate key with its sum pair: "
             + ", ".join(f"{key!r} and {key + '.sum'!r}" for key in colliding)
         )
-    paired = {key for key in all_keys if key.endswith(".sum") and key[: -len(".sum")] + ".tokens" in all_keys}
-    paired |= {key[: -len(".sum")] + ".tokens" for key in paired}
+    paired = paired_metric_keys(all_keys)
     summed: dict[str, float] = {}
     averaged: dict[str, float] = {}
     averaged_weight: dict[str, float] = {}

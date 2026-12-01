@@ -277,8 +277,8 @@ class TestSamplePackingKwargs(TestCasePlus):
 
 
 class TestGasMicrobatchList(TestCasePlus):
-    """``_split_batch`` on the list-of-microbatches wire format. An SFT request reaches it already concatenated by
-    ``sft_batching_callback``; these cut a list directly, as for a loss still on the gradient-accumulation loop."""
+    """``_split_batch`` on the list-of-microbatches wire format, for a loss on the gradient-accumulation loop. An SFT
+    request reaches it already concatenated by ``sft_batching_callback``."""
 
     def test_split_batch_list_shards_each_microbatch(self):
         from arctic_platform.common.utils.batch import _split_batch
@@ -296,7 +296,7 @@ class TestGasMicrobatchList(TestCasePlus):
         envelope = {
             "batch": [mb0, mb1],
             "meta": {"pad_token_id": 0, "gas_microbatches": True},
-            "processing": {"loss_fn": "sft"},
+            "processing": {"loss_fn": "ap_grpo"},
         }
         shards, reorder = _split_batch(envelope, num_workers=2)
         self.assertIsNone(reorder)

@@ -33,6 +33,7 @@ from arctic_platform.common.utils.batch import split_dict
 from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.sft.processor import run_sft_pipeline
 from arctic_platform.sft.processor import sft_batching_callback
+from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
 
 VOCAB = 32
@@ -59,7 +60,7 @@ def _model():
         max_position_embeddings=64,
         attn_implementation="sdpa",
     )
-    torch.manual_seed(0)
+    set_seed(0)
     return Qwen3ForCausalLM(config).double()
 
 
@@ -180,7 +181,7 @@ def _assert_dp_grads(engines, reference):
 
 @pytest.mark.parametrize("budget", [None, 12])
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
-def test_a_dict_request_matches_the_gas_loop(loss_fn, budget):
+def test_a_dict_request_matches_its_old_loop_reference(loss_fn, budget):
     batch = _rows(LENGTHS, PROMPTS)
     chunks = [batch] if loss_fn == "sft" else split_dict(batch, 3)
     reference, want_loss = _old_loop(chunks, loss_fn)
@@ -281,9 +282,15 @@ def test_forward_only_reports_the_gas_loop_loss_and_runs_no_backward(loss_fn):
     assert loss == pytest.approx(want_loss, abs=ATOL)
 
 
-def test_prefix_sharing_never_shares_an_sft_request():
-    _, _, plans, _ = _planned(_request(_rows(LENGTHS, PROMPTS), "sft"), budget=12, prefix_sharing=True)
+def test_prefix_sharing_leaves_an_sft_request_with_prompt_groups_unshared():
+    batch = _rows((9, 9, 9, 8), (4, 4, 4, 4))
+    batch["input_ids"][1, :6] = batch["input_ids"][0, :6]
+    batch["labels"][1, 4:9] = batch["input_ids"][1, 4:9]
+    reference, _ = _old_loop([dict(batch)], "sft")
+    batch["prompt_group_ids"] = torch.tensor([0, 0, 1, 2])
+    engines, _, plans, _ = _planned(_request(batch, "sft"), budget=40, prefix_sharing=True)
     assert not any(call.has_sharing for call in plans[0])
+    _assert_dp_grads(engines, reference)
 
 
 def test_an_unmasked_row_start_is_refused_before_any_backward():
@@ -359,7 +366,7 @@ def test_a_request_without_targets_trains_nothing(loss_fn):
 
 
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
-def test_unmasked_first_labels_train_as_the_gas_loop(loss_fn):
+def test_unmasked_first_labels_train_as_their_old_loop_reference(loss_fn):
     batch = _rows(LENGTHS, PROMPTS)
     batch["labels"] = torch.where(batch["attention_mask"] != 0, batch["input_ids"], -100)
     reference, want_loss = _old_loop([batch] if loss_fn == "sft" else split_dict(batch, 3), loss_fn)
@@ -369,9 +376,10 @@ def test_unmasked_first_labels_train_as_the_gas_loop(loss_fn):
     assert loss == pytest.approx(want_loss, abs=ATOL)
 
 
-def test_a_zero_target_sft_call_stays_on_the_graph():
+@pytest.mark.parametrize("lengths", [(5, 3), (1,)])
+def test_a_zero_target_sft_call_stays_on_the_graph(lengths):
     engine = Engine()
-    batch = _rows((5, 3), (5, 3))
+    batch = _rows(lengths, lengths)
     result = run_sft_pipeline(engine, batch, {"pad_token_id": PAD}, {"loss_fn": "sft"}, "cpu", backward="loss_only")
     loss = result["loss_tensor"]
     assert loss.grad_fn is not None and float(loss.detach()) == 0.0
@@ -379,6 +387,99 @@ def test_a_zero_target_sft_call_stays_on_the_graph():
     grads = engine.grads()
     assert grads.keys() == {name for name, _ in engine.module.named_parameters()}
     assert all(not grad.any() for grad in grads.values())
+
+
+def test_only_a_zero_target_sft_call_divides_the_models_loss_by_one():
+    seen = []
+
+    class Recording(Engine):
+        def __call__(self, **kwargs):
+            seen.append(kwargs.get("num_items_in_batch"))
+            return super().__call__(**kwargs)
+
+    for prompts in ((5, 3), (2, 1)):
+        run_sft_pipeline(Recording(), _rows((5, 3), prompts), {}, {"loss_fn": "sft"}, "cpu", backward="loss_only")
+    assert seen == [1, None]
+
+
+def test_all_pad_rows_are_dropped():
+    batch = _rows((7, 5, 4), (2, 1, 1))
+    batch["attention_mask"][2] = 0
+    batch["labels"][2] = -100
+    reference, _ = _old_loop([{key: value[:2] for key, value in batch.items()}], "sft")
+    engines, _, _, request = _planned(_request(batch, "sft", balance_batch=False), num_workers=2)
+    assert int(request["batch"]["input_ids"].shape[0]) == 2
+    _assert_dp_grads(engines, reference)
+
+
+def test_an_sft_call_without_dp_size_is_refused():
+    batch = _rows(LENGTHS, PROMPTS)
+    meta = {"pad_token_id": PAD, "global_num_tokens": 30}
+    (calls,) = plan_request_calls([batch], meta, CallPlanSettings(max_tokens_per_mb=12))
+    with pytest.raises(ValueError, match="requires an explicit dp_size"):
+        execute_calls(Engine(), batch, meta, {"loss_fn": "sft"}, calls, backward=True, device="cpu", budgeted=True)
+
+
+def test_every_sft_call_opens_the_router_replay_call_its_backward_closes(monkeypatch):
+    import arctic_platform.rl.processors.packed_reduction as packed_reduction
+    import arctic_platform.sft.processor as processor
+
+    events = []
+    monkeypatch.setattr(processor, "maybe_begin_router_replay_call", lambda *a, **k: events.append("begin"))
+    monkeypatch.setattr(packed_reduction, "maybe_complete_router_replay_call", lambda *a: events.append("complete"))
+    _, _, plans, _ = _planned(_request(_rows(LENGTHS, PROMPTS), "sft"), budget=12)
+    assert events == ["begin", "complete"] * len(plans[0])
+
+
+def test_a_class_loss_runs_its_calls_through_the_sft_runner():
+    from arctic_platform.registry import RegistryMeta
+    from arctic_platform.rl.processors import BaseLoss
+    from arctic_platform.sft import processor
+
+    original = RegistryMeta._registry
+    RegistryMeta._registry = {family: dict(entries) for family, entries in original.items()}
+    try:
+
+        class ClassSft(BaseLoss):
+            name = "_class_sft_probe"
+
+            def batching_callback(self, request):
+                processor.sft_batching_callback(request)
+
+            def validation_callback(self, context, config):
+                processor._validate_sft_call(context, config)
+
+            def packed_reduction_callback(self, microbatches, config, loss_fn_name):
+                return processor._sft_packed_reduction(microbatches, config, loss_fn_name)
+
+            def model_call_runner(self):
+                return processor._run_sft_call
+
+            def loss(self, model_outputs, batch, meta, config, device):
+                return processor.sft_loss(model_outputs, batch, meta, config, device)
+
+        batch = _rows(LENGTHS, PROMPTS)
+        reference, _ = _old_loop([batch], "sft")
+        request = _request(batch, ClassSft.name)
+        loss_object = ClassSft()
+        loss_object.batching_callback(request)
+        settings = CallPlanSettings(gradient_accumulation_steps=1, max_tokens_per_mb=12)
+        (shard,), _ = _split_batch(request, 1, call_plan=settings)
+        engine = Engine()
+        execute_calls(
+            engine,
+            shard["batch"],
+            dict(shard["meta"]),
+            shard["processing"],
+            shard.pop(CALL_PLAN_KEY),
+            backward=True,
+            device="cpu",
+            loss_object=loss_object,
+            budgeted=True,
+        )
+        _assert_dp_grads([engine], reference)
+    finally:
+        RegistryMeta._registry = original
 
 
 def test_an_sft_call_without_the_request_target_count_is_refused():
@@ -399,6 +500,8 @@ def test_an_sft_call_without_the_request_target_count_is_refused():
         (lambda b: b.update(weights=torch.ones(6, 3)), "neither \\[B, S, ...\\] nor \\[B\\]"),
         (lambda b: b.update(tag="x"), "'tag' is a str, not a tensor"),
         (lambda b: b.update(position_ids=torch.arange(9).expand(6, 9) + 1), "row 0's document at column 0 has"),
+        (lambda b: b.update(loss_mask=b["attention_mask"]), "must not carry 'loss_mask'"),
+        (lambda b: b.update(prompts=b["input_ids"][:, :2]), "must not carry 'prompts'"),
     ],
 )
 def test_the_batching_callback_refuses_a_malformed_request(change, match):

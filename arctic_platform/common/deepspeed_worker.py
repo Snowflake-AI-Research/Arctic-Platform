@@ -480,8 +480,7 @@ class DeepSpeedWorker:
             raise ValueError(
                 f"loss_fn {loss_fn!r} runs its own model calls, so it runs only as planned calls: one [B, S] batch "
                 f"without zorro_train_enable; got a {type(batch_data).__name__} batch with "
-                f"zorro_train_enable={meta_data.get('zorro_train_enable')!r} (the server's batching callback "
-                "concatenates a list of microbatches)"
+                f"zorro_train_enable={meta_data.get('zorro_train_enable')!r}"
             )
         else:
             pipeline_outputs = self._run_gas_microbatches(

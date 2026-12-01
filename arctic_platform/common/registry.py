@@ -34,7 +34,9 @@ MODEL_CALL_RUNNER_ATTR = "_arctic_model_call_runner"
 SUMMED_METRICS_ATTR = "_arctic_summed_metrics"
 LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
 # The loss divides by a request-wide token count from meta, so each model call's loss is already its share of the
-# request's and the calls' losses add up without a packed reduction, however many calls a token budget cuts.
+# request's and the calls' losses add up without a packed reduction, however many calls a token budget cuts. Defined
+# here rather than with the other capability names in ``rl.processors.base_loss`` so the SFT losses can declare it
+# without importing ``rl.processors``, which imports them.
 NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
 
 # Metric names a loss fn declared additive via ``register_loss_fn(...,
@@ -128,8 +130,9 @@ def register_loss_fn(
     worker aggregation.
 
     ``model_call_runner`` replaces ``run_pipeline`` for each of the loss's planned
-    model calls; ``execute_calls`` passes it the same arguments. A loss with one
-    runs only as planned calls, never in the worker's gradient-accumulation loop.
+    model calls; ``execute_calls`` passes it the same arguments and reads the same
+    result (see ``BaseLoss.model_call_runner``). A loss with one runs only as
+    planned calls, never in the worker's gradient-accumulation loop.
 
     ``summed_metrics`` names the metrics this loss fn emits that are additive
     across packed microbatches, gradient accumulation, and DP ranks, so the
