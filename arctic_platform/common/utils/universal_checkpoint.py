@@ -31,6 +31,7 @@ experts, so the EP size must not change.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import logging
 import math
 import os
@@ -66,6 +67,7 @@ _OUTPUT_TAIL_CHARS = 4000
 _EXPERT_WEIGHT_RE = re.compile(r"^(.+\.experts)\.(w[123])$")
 _EXPERT_WEIGHTS = ("w1", "w2", "w3")
 _AUTOEP_INPUT_SUFFIX = ".autoep-input"
+_COPY_LOCK_SUFFIX = ".lock"
 # ds_to_universal's CLI defaults (4 extract and 2 merge workers) leave most of a GPU node's cores idle, and a process
 # started by torchrun inherits OMP_NUM_THREADS=1, which makes every converter worker single-threaded.
 _MAX_MERGE_WORKERS = 16
@@ -472,7 +474,7 @@ def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: S
     if expert_shards is not None:
         staging = out_tag_dir.rstrip("/") + _AUTOEP_INPUT_SUFFIX
         shutil.rmtree(staging, ignore_errors=True)
-    try:
+    with _owned_copy(staging) if staging is not None else contextlib.nullcontext():
         if staging is not None:
             stage_autoep_input(src_tag_dir, staging, expert_shards)
             input_dir = staging
@@ -485,9 +487,6 @@ def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: S
         env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
         started = time.monotonic()
         result = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    finally:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
     if result.returncode != 0:
         raise RuntimeError(
             f"ds_to_universal failed on {src_tag_dir!r} (exit {result.returncode}):\n"
@@ -504,10 +503,75 @@ def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: S
     )
 
 
-def remove_stale_universal_copies(out_root: str, source: str, max_age_s: float) -> list[str]:
-    """Remove ``<source>_universal_*`` and ``*.autoep-input`` entries of ``out_root`` older than ``max_age_s``.
+def _copy_lock_path(path: str) -> str:
+    # Hidden, so that it matches none of the names remove_stale_universal_copies sweeps as copies.
+    head, name = os.path.split(path.rstrip("/"))
+    return os.path.join(head, f".{name}{_COPY_LOCK_SUFFIX}")
 
-    A converting rank killed before its cleanup (by an OOM killer or a preemption) leaves them behind. Best effort;
+
+def _remove_path(path: str) -> None:
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+
+
+@contextlib.contextmanager
+def _owned_copy(path: str) -> Iterator[None]:
+    """Own the universal copy or staging directory ``path`` while it is written and read, then remove it.
+
+    Holds an exclusive ``flock`` on a lock file beside ``path``, which ``remove_stale_universal_copies`` must take
+    before it removes ``path``. The kernel releases the lock when the owner dies, so a killed owner's copy is swept.
+    """
+    lock = _copy_lock_path(path)
+    os.makedirs(os.path.dirname(lock) or ".", exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            logger.warning("cannot lock %s (%s): a sweep may remove %s by age alone", lock, exc, path)
+        yield
+    finally:
+        # The lock file first: an owner killed between the two leaves a copy without one, which is swept by age.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lock)
+        _remove_path(path)
+        os.close(fd)
+
+
+def _remove_unless_owned(path: str) -> bool:
+    """Remove ``path`` and its lock file unless a live owner holds the lock; ``path`` may already be gone."""
+    lock = _copy_lock_path(path)
+    try:
+        fd = os.open(lock, os.O_RDWR)
+    except FileNotFoundError:
+        # Written by a version that did not lock its copies.
+        _remove_path(path)
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except OSError:
+            # A filesystem without flock: age alone, as for an unlocked copy.
+            pass
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lock)
+        _remove_path(path)
+        return True
+    finally:
+        os.close(fd)
+
+
+def remove_stale_universal_copies(out_root: str, source: str, max_age_s: float) -> list[str]:
+    """Remove the ``<source>_universal_*`` and ``*.autoep-input`` entries of ``out_root`` that no live load owns.
+
+    A converting rank killed before its cleanup (by an OOM killer or a preemption) leaves them behind. An entry goes
+    when it is older than ``max_age_s`` and nobody holds its lock (see ``_owned_copy``); one without a lock file, left
+    by an older version, goes by age alone. So does a lock file whose owner died before its copy existed. Best effort;
     returns the names removed.
     """
     prefix = f"{source}{UNIVERSAL_TAG_SUFFIX}_"
@@ -515,20 +579,28 @@ def remove_stale_universal_copies(out_root: str, source: str, max_age_s: float) 
     removed = []
     try:
         with os.scandir(out_root) as scan:
-            entries = [e for e in scan if e.name.startswith(prefix) or e.name.endswith(_AUTOEP_INPUT_SUFFIX)]
+            entries = {entry.name: entry for entry in scan}
     except FileNotFoundError:
         return removed
-    for entry in entries:
+
+    def is_copy(name: str) -> bool:
+        return name.startswith(prefix) or name.endswith(_AUTOEP_INPUT_SUFFIX)
+
+    for name, entry in entries.items():
+        copy = name
+        if name.startswith(".") and name.endswith(_COPY_LOCK_SUFFIX):
+            copy = name[1 : -len(_COPY_LOCK_SUFFIX)]
+            if copy in entries:
+                continue
+        if not is_copy(copy):
+            continue
         try:
             if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
                 continue
-            if entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path, ignore_errors=True)
-            else:
-                os.remove(entry.path)
         except OSError:
             continue
-        removed.append(entry.name)
+        if _remove_unless_owned(os.path.join(out_root, copy)):
+            removed.append(name)
     if removed:
         logger.info("removed universal copies older than %.0fs under %s: %s", max_age_s, out_root, removed)
     return removed
@@ -778,9 +850,10 @@ def load_checkpoint_with_dp_resize(
     if node_local_storage is None:
         node_local_storage = engine.use_node_local_storage()
     converter = is_universal_converter(engine, node_local_storage=node_local_storage)
+    copy = os.path.join(out_root, out_tag)
     try:
         # Created before converting: joining a new group is bounded by the default timeout, not ``conversion_timeout_s``.
-        with _wait_group(conversion_timeout_s) as group:
+        with _owned_copy(copy) if converter else contextlib.nullcontext(), _wait_group(conversion_timeout_s) as group:
             error = None
             if converter:
                 try:
@@ -805,9 +878,8 @@ def load_checkpoint_with_dp_resize(
                     logger.info(
                         "resizing %s from DP %d to DP %d via %s", src, saved, engine.seq_dp_world_size, out_tag
                     )
-                    # A live load's copy is younger: its ranks give up after ``conversion_timeout_s``.
                     remove_stale_universal_copies(out_root, source, conversion_timeout_s)
-                    convert_to_universal(src, os.path.join(out_root, out_tag), expert_shards=shards)
+                    convert_to_universal(src, copy, expert_shards=shards)
                 except Exception as exc:
                     error = exc
             _raise_if_any_failed(error, "universal checkpoint conversion", group, peer_error)
@@ -820,7 +892,6 @@ def load_checkpoint_with_dp_resize(
             return result
     finally:
         if converter:
-            shutil.rmtree(os.path.join(out_root, out_tag), ignore_errors=True)
             # ds_to_universal also points ``latest_universal`` at the copy it wrote.
             marker = os.path.join(out_root, "latest_universal")
             with contextlib.suppress(OSError):

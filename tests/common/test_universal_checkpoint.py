@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import socket
 import subprocess
@@ -363,6 +364,10 @@ class TestConversion(TestCasePlus):
         def fake_run(cmd, **kwargs):
             input_dir = Path(cmd[cmd.index("--input_folder") + 1])
             staged.append((input_dir, sorted(p.name for p in input_dir.iterdir())))
+            # A concurrent sweep must not remove the staged input while the converter reads it, however old.
+            an_hour_ago = time.time() - 3600
+            os.utime(input_dir, (an_hour_ago, an_hour_ago))
+            self.assertEqual(uc.remove_stale_universal_copies(str(out.parent), TAG, 60), [])
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         original = uc.subprocess.run
@@ -373,7 +378,7 @@ class TestConversion(TestCasePlus):
         self.assertEqual(input_dir, Path(str(out) + ".autoep-input"))
         self.assertIn("layer_0_expert_3_mp_rank_00_model_states.pt", names)
         self.assertIn("bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt", names)
-        self.assertFalse(input_dir.exists())
+        self.assertEqual(list(out.parent.iterdir()), [])
 
     def test_universal_load_flips_the_engine_flag_for_one_load(self):
         engine = _FakeEngine(dp=2)
@@ -576,6 +581,64 @@ class TestLoadWithDpResize(TestCasePlus):
         uc.load_checkpoint_with_dp_resize(_FakeEngine(dp=2), str(self.root), conversion_timeout_s=60)
         left = sorted(p.name for p in self.root.iterdir())
         self.assertEqual(left, sorted([TAG, "latest", other_source] + fresh))
+
+    def _old_copy(self, name: str, *, lock: bool) -> Path:
+        path = self.root / name
+        (path / "zero").mkdir(parents=True)
+        an_hour_ago = time.time() - 3600
+        os.utime(path, (an_hour_ago, an_hour_ago))
+        if lock:
+            Path(uc._copy_lock_path(str(path))).touch()
+        return path
+
+    def _hold_lock(self, path: Path) -> None:
+        fd = os.open(uc._copy_lock_path(str(path)), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def test_a_live_loads_copy_survives_a_sweep_however_old(self):
+        # Another load of the same checkpoint into the same directory sweeps while this load still reads its copy,
+        # which may be older than the sweep's age cutoff.
+        _write_checkpoint(self.root / TAG, dp=4)
+        swept = []
+
+        def load_while_another_load_sweeps(load_dir, tag, *, universal, **kwargs):
+            copy = Path(load_dir) / tag
+            an_hour_ago = time.time() - 3600
+            os.utime(copy, (an_hour_ago, an_hour_ago))
+            swept.append((uc.remove_stale_universal_copies(load_dir, TAG, 60), copy.is_dir()))
+
+        uc.load_checkpoint_with_dp_resize(_FakeEngine(dp=2), str(self.root), load_fn=load_while_another_load_sweeps)
+        self.assertEqual(swept, [([], True)])
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [TAG, "latest"])
+
+    def test_a_sweep_removes_an_old_copy_only_when_nobody_holds_its_lock(self):
+        held = self._old_copy(f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_held0000", lock=True)
+        free = self._old_copy(f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_free0000.autoep-input", lock=True)
+        unlocked = self._old_copy(f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_unlocked", lock=False)
+        fresh = self.root / f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_fresh000"
+        fresh.mkdir()
+        Path(uc._copy_lock_path(str(fresh))).touch()
+        self._hold_lock(held)
+
+        removed = uc.remove_stale_universal_copies(str(self.root), TAG, 60)
+
+        self.assertEqual(sorted(removed), sorted([free.name, unlocked.name]))
+        self.assertEqual(
+            sorted(p.name for p in self.root.iterdir()),
+            sorted([held.name, f".{held.name}.lock", fresh.name, f".{fresh.name}.lock"]),
+        )
+
+    def test_a_sweep_removes_an_old_lock_file_whose_copy_was_never_written(self):
+        an_hour_ago = time.time() - 3600
+        dead, live = (self.root / f".{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_{name}.lock" for name in ("dead0000", "live0000"))
+        for lock in (dead, live):
+            lock.touch()
+            os.utime(lock, (an_hour_ago, an_hour_ago))
+        self._hold_lock(self.root / f"{TAG}{uc.UNIVERSAL_TAG_SUFFIX}_live0000")
+
+        self.assertEqual(uc.remove_stale_universal_copies(str(self.root), TAG, 60), [dead.name])
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [live.name])
 
     def test_sweeping_a_missing_scratch_dir_is_a_no_op(self):
         self.assertEqual(uc.remove_stale_universal_copies(str(self.root / "missing"), TAG, 60), [])
