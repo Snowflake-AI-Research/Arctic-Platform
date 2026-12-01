@@ -1141,6 +1141,7 @@ _NATIVE_SOURCE_ROLES = {
     "expert_checkpointer",
     "base_checkpointer",
     "training",
+    "worker",
     "zero",
     "zero_base",
     "engine",
@@ -1341,7 +1342,7 @@ def _native_runtime_sources(worker, sources: dict) -> None:
     checkpointer, engine = worker._checkpointer, worker._engine
     zero = engine.optimizer
     selected = {
-        "training": type(worker).save,
+        "worker": type(worker).save,
         "expert_checkpointer": type(checkpointer).save_resumable,
         "base_checkpointer": type(checkpointer).save_adapters,
         "engine": type(engine).save_checkpoint,

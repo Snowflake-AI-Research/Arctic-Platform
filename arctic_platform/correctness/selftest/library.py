@@ -9722,6 +9722,7 @@ def native_runtime_worker(native_scope_training_actor):
         worker._engine.optimizer = Optimizer()
         sources = {
             "training": training_source,
+            "worker": training_source,
             "expert_checkpointer": _callback_source_descriptor(Checkpointer.save_resumable),
             "base_checkpointer": _callback_source_descriptor(Checkpointer.save_adapters),
             "engine": _callback_source_descriptor(Engine.save_checkpoint),
