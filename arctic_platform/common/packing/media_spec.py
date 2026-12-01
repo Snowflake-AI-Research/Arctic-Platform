@@ -62,12 +62,16 @@ class MediaSpec:
     * ``spatial_merge_size(config)`` -- the vision tower's spatial merge factor, read from the model's config.
     * ``positions`` -- ``"mrope"`` for ``[4, 1, T]`` multimodal positions (``mrope_position_ids``), ``"1d"`` for
       plain text positions.
+    * ``processor_layout(kind, data)`` -- one item's ``(values, grid)`` in the batch layout from vLLM's processor
+      output ``data`` (``MediaPreprocessor``), for a model whose processor returns another layout. ``None`` reads
+      the batch's own leaf names, as vLLM's Qwen-VL processors return them.
     """
 
     kinds: Tuple[MediaKind, ...]
     placeholder_ids: Callable[[Any], Dict[str, int]]
     spatial_merge_size: Callable[[Any], int]
     positions: str
+    processor_layout: Optional[Callable[[MediaKind, Any], Tuple[Any, Any]]] = None
 
     def __post_init__(self) -> None:
         names = [kind.name for kind in self.kinds]
