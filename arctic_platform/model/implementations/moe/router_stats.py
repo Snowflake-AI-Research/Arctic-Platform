@@ -28,8 +28,12 @@ zero-fills, as ``top_k`` tokens on expert 0. These statistics keep their own per
   1.0 by construction.
 
 Totals are taken on every ``call_stride``-th router call only. Scheduled padding calls and activation-checkpoint
-reruns are not counted. Forward-only calls, including reference logprobs, are included; ``post_step`` reduces
-one packed tensor across all ranks and publishes the totals from rank 0.
+reruns are not counted. Forward-only calls, including reference logprobs, are included.
+
+Each forward-backward or forward-only request starts from zero and, once it returns on this rank, logs this rank's
+totals with ``Reduce.SUM``. The caller sums a request's reports over the ranks only once it succeeded on all of them,
+and a step's over its requests, so a failed request adds nothing; no collective runs, so nothing here can fail or
+delay an optimizer step.
 """
 
 from __future__ import annotations
@@ -38,7 +42,6 @@ from typing import Any
 from typing import Mapping
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 
 from arctic_platform.common.callbacks import MetricsCallback
@@ -86,6 +89,18 @@ class RouterStatsCallback(MetricsCallback):
             )
         install_recompute_detector()
 
+    def pre_fwd_bwd(self, trainer: Trainer) -> None:
+        self._drop()
+
+    def pre_fwd_only(self, trainer: Trainer) -> None:
+        self._drop()
+
+    def post_fwd_bwd(self, trainer: Trainer, result: dict) -> None:
+        self._report()
+
+    def post_fwd_only(self, trainer: Trainer, result: dict) -> None:
+        self._report()
+
     def pre_fwd_bwd_microbatch(self, trainer: Trainer, is_padding: bool) -> None:
         self._counting = not is_padding
 
@@ -98,15 +113,14 @@ class RouterStatsCallback(MetricsCallback):
     def post_fwd_only_microbatch(self, trainer: Trainer, is_padding: bool) -> None:
         self._counting = True
 
-    def post_step(self, trainer: Trainer) -> None:
-        packed = torch.cat([totals for _, totals in self._layers])
-        # WORLD includes the sequence shards and expert ranks, not just the optimizer's replica group.
-        dist.all_reduce(packed)
+    def _drop(self) -> None:
+        """Start from zero, whatever a request that failed on this rank left behind."""
+        self._counting = True
         for _, totals in self._layers:
             totals.zero_()
-        if trainer.rank != 0:
-            return
-        rows = packed.cpu().numpy()
+
+    def _report(self) -> None:
+        rows = torch.cat([totals for _, totals in self._layers]).cpu().numpy()
         offset, width = 0, len(_TOTALS)
         report = {}
         for name, totals in self._layers:
@@ -116,23 +130,7 @@ class RouterStatsCallback(MetricsCallback):
                 **dict(zip(_TOTALS, map(float, row[-width:]), strict=True)),
             }
             offset += totals.numel()
-        self.log("router_stats", report, reduce=Reduce.RANK0)
-
-    def on_error(self, trainer: Trainer, stage: str, exc: BaseException) -> None:
-        # fwd_bwd / forward_only can leave partial totals; clear those so a retry
-        # does not double-count. step failures must keep the completed fwd_bwd
-        # totals so a step-only retry still publishes them via post_step.
-        if stage in {"fwd_bwd", "forward_only"}:
-            self._reset()
-        else:
-            self._counting = True
-
-    def _reset(self) -> None:
-        """Drop partial totals and count the next router call."""
-        self._counting = True
-        self._calls = [0 for _ in self._calls]
-        for _, totals in self._layers:
-            totals.zero_()
+        self.log("router_stats", report, reduce=Reduce.SUM)
 
     def _hook(self, layer: int, totals: torch.Tensor):
         @torch.compiler.disable
