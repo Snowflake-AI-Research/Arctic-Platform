@@ -33373,12 +33373,12 @@ def test_stateless_requires_explicit_fp32_accumulation_and_a_catalog_path(tmp_pa
         catalog_entry(tmp_path / "client" / "model-catalog" / "models" / "m" / "standard" / "x.json")
 
 
-def test_stateless_list_json_names_covered_entries(capsys):
+def test_stateless_entries_lists_covered_catalog_entries(capsys):
     from arctic_platform.correctness.api import main
 
-    assert main(["list", "--json"]) == 0
+    assert main(["stateless-entries"]) == 0
     listing = json.loads(capsys.readouterr().out)
-    assert listing["schema"] == 1 and any(test["test_id"] == "single-step-grads" for test in listing["tests"])
+    assert listing["schema"] == 1
     entry = next(row for row in listing["stateless"] if row["entry"] == "qwen3-0.6b/standard/h200-training-full")
     assert entry["recipe"] == "model-catalog/models/qwen3-0.6b/standard/h200-training-full.json"
     assert entry["tests"] == ["single-step-grads"] and entry["num_hidden_layers"] == 4
@@ -33490,3 +33490,42 @@ def test_stateless_reference_writes_one_result_file(tmp_path, monkeypatch):
     assert stateless.validate_result_file(result, prepared, check_fingerprints=True) == []
     protected = stateless._protected_roots()[0] / "unit.json"
     assert stateless.cmd_reference(SimpleNamespace(**vars(args), out=str(protected))) == 2
+
+
+def test_stateless_hosted_target_without_a_participation_inventory(monkeypatch):
+    from arctic_platform.correctness.harness import norms
+    from arctic_platform.correctness.harness import stateless
+    from arctic_platform.correctness.harness.gateway import StepResult
+
+    parameters = {name: {"shape": [4, 2], "state": "active", "evidence": None} for name in _STATELESS_NORMS}
+    answer = {
+        "grad_norms": dict(_STATELESS_NORMS),
+        "loss": 2.0,
+        "microbatches": 1,
+        "participation": {"schema": "trainable-parameter-participation-v1", "parameters": parameters},
+    }
+    hosted = StepResult(avg_loss=2.0, grad_norms=dict(_STATELESS_NORMS))
+    usable, note = stateless.comparable_answer(answer, hosted)
+    assert "participation" not in usable and usable["grad_norms"] == answer["grad_norms"]
+    assert "all 2 parameters active" in note
+    # An inactive reference parameter is exactly what the inventory exists to check, so nothing is dropped.
+    inactive = {**parameters, "model.embed_tokens.weight": {"shape": [4, 2], "state": "inactive"}}
+    monkeypatch.setattr(norms, "validate_participation", lambda record: inactive)
+    kept, note = stateless.comparable_answer(answer, hosted)
+    assert kept is answer and "1 inactive" in note
+    reported = StepResult(avg_loss=2.0, grad_norms=dict(_STATELESS_NORMS), participation={"schema": "x"})
+    assert stateless.comparable_answer(answer, reported) == (answer, "compared")
+    summary = stateless.target_summary(hosted)
+    assert summary["grad_norm_count"] == 2 and summary["participation_reported"] is False
+
+
+def test_stateless_settings_check_reads_the_customer_field_name():
+    from arctic_platform.correctness.harness.stateless import settings_check
+
+    report = {"runtime_settings": {"gradient_accumulation_dtype": "fp32", "model": {"num_hidden_layers": 4}}}
+    check = settings_check(report, accumulation_dtype="fp32", num_hidden_layers=4)
+    assert check["status"] == "match" and check["fields"]["grad_accum_dtype"]["reported"] == "fp32"
+    bf16 = settings_check(
+        {"runtime_settings": {"gradient_accumulation_dtype": "bf16"}}, accumulation_dtype="fp32", num_hidden_layers=4
+    )
+    assert bf16["status"] == "mismatch"

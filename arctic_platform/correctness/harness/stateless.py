@@ -24,7 +24,7 @@ gradient norms with the existing ``single-step-grads`` check. With a prod image 
 is new.
 
 Neither command reads or writes ``specs/`` or ``reference_data/``, and neither needs a local gateway. Module
-imports stay light so ``list --json`` can read the covered entries without importing torch.
+imports stay light so ``stateless-entries`` can read the covered entries without importing torch.
 """
 
 from __future__ import annotations
@@ -487,10 +487,14 @@ def settings_check(report: dict | None, *, accumulation_dtype: str, num_hidden_l
     """Compare the settings the job says it used with the ones the result file assumed."""
     if report is None:
         return {"status": "unavailable", "reason": "job status carries no config_report", "fields": {}}
-    expected = {"grad_accum_dtype": accumulation_dtype, "num_hidden_layers": num_hidden_layers}
+    # Each setting may be reported under more than one name: DeepSpeed's own key, or the customer-facing one.
+    expected = {
+        "grad_accum_dtype": (accumulation_dtype, ("gradient_accumulation_dtype", "grad_accum_dtype")),
+        "num_hidden_layers": (num_hidden_layers, ("num_hidden_layers",)),
+    }
     fields, mismatched = {}, []
-    for key, want in expected.items():
-        got = _find_key(report, key)
+    for key, (want, names) in expected.items():
+        got = next((value for value in (_find_key(report, name) for name in names) if value is not None), None)
         fields[key] = {"expected": want, "reported": got}
         if got is not None and str(got).lower() != str(want).lower():
             mismatched.append(key)
@@ -544,6 +548,52 @@ def run_hosted_arm(session, prepared, overrides: dict, arm, role: str, image_tag
         record["error"] = f"{type(exc).__name__}: {exc}"
     record["seconds"] = round(time.monotonic() - started, 1)
     return record
+
+
+def comparable_answer(answer: dict, target) -> tuple[dict, str]:
+    """The reference answer to judge a hosted target against, and how participation was handled.
+
+    The participation inventory is captured by the harness's own worker overlay, which only exists when the
+    harness owns the gateway; a stock hosted worker never returns one. When the reference marks every parameter
+    active, the inventory only filters nothing out, so the check still compares every name, every finite norm and
+    the gate without it. When the reference has inactive parameters, nothing is dropped and the check fails.
+    """
+    from .norms import validate_participation
+
+    reference = answer.get("participation")
+    if reference is None or getattr(target, "participation", None) is not None:
+        return answer, "compared" if reference is not None else "not recorded on either side"
+    parameters = validate_participation(reference)
+    inactive = sorted(name for name, entry in parameters.items() if entry.get("state") != "active")
+    if inactive:
+        return (
+            answer,
+            (
+                f"hosted job reported no participation inventory and the reference has {len(inactive)} inactive "
+                "parameters, so it cannot be compared without one"
+            ),
+        )
+    without = {key: value for key, value in answer.items() if key != "participation"}
+    return (
+        without,
+        (
+            "hosted job reported no participation inventory; the reference marks all "
+            f"{len(parameters)} parameters active, so names, finite norms and the gate are compared without it"
+        ),
+    )
+
+
+def target_summary(target) -> dict:
+    """What the hosted job returned, kept in the report so a failure can be read without rerunning."""
+    norms = dict(target.grad_norms)
+    return {
+        "avg_loss": target.avg_loss,
+        "model_calls": target.model_calls,
+        "packed_rows": target.packed_rows,
+        "participation_reported": target.participation is not None,
+        "grad_norm_count": len(norms),
+        "grad_norms": norms,
+    }
 
 
 def judge(prepared, answers: dict, gate: float, arm, target):
@@ -699,13 +749,16 @@ def build_compare(args, *, session_factory=None) -> dict:
                     num_hidden_layers=prepared.num_hidden_layers,
                 )
                 row = {"job": record, "config_report": config_report, "settings": settings}
+                if target is not None:
+                    row["hosted"] = target_summary(target)
                 if target is None:
                     row["outcome"], row["result"] = "error", None
                 elif settings["status"] == "mismatch":
                     row["outcome"], row["result"] = "error", None
                     row["reason"] = settings["reason"]
                 else:
-                    judged = judge(prepared, answers, gate, arm, target)
+                    answer, row["participation"] = comparable_answer(answers[arm.name], target)
+                    judged = judge(prepared, {**answers, arm.name: answer}, gate, arm, target)
                     row["result"] = _result_row(judged)
                     row["outcome"] = "pass" if row["result"]["outcome"] == "pass" else "fail"
                 outcomes[role, arm.name] = row
@@ -751,6 +804,12 @@ def render_markdown(report: dict) -> str:
         detail = f"{result['outcome'].upper()}: {result['summary']}"
         if "max_abs_diff" in metrics:
             detail += f"; max abs diff {metrics['max_abs_diff']:.6g}"
+        if row.get("hosted"):
+            detail += (
+                f"; hosted returned {row['hosted']['grad_norm_count']} norms, loss {row['hosted']['avg_loss']:.6g}"
+            )
+        if result.get("reason"):
+            detail += f" ({result['reason']})"
         return detail
 
     gate = report.get("gate") or {}
@@ -801,6 +860,15 @@ def render_markdown(report: dict) -> str:
                     for key, value in settings["fields"].items()
                 )
                 lines.append(f"| {row['arm']} | {role} | {settings['status']} | {settings['reason'] or fields} |")
+        notes = [
+            (row["arm"], role, row[role]["participation"])
+            for row in report["arms"]
+            for role in ("candidate", "prod")
+            if row.get(role) and row[role].get("participation")
+        ]
+        if notes:
+            lines += ["", "## Participation", "", "| Arm | Role | Handling |", "|---|---|---|"]
+            lines += [f"| {arm} | {role} | {note} |" for arm, role, note in notes]
         lines += ["", "## Jobs", "", "| Role | Arm | Image | Job | Seconds | Error |", "|---|---|---|---|---|---|"]
         for job in report.get("jobs") or []:
             lines.append(

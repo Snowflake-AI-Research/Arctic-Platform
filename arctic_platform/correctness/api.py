@@ -633,7 +633,7 @@ def aggregate_exit_code(results: Sequence[TestResult]) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in {"list", "report-runnable"}:
+    if argv and argv[0] in {"list", "report-runnable", "stateless-entries"}:
         parser = ArgumentParser(prog="arctic_platform.correctness")
         add_discovery_parsers(parser.add_subparsers(dest="command", required=True))
         args = parser.parse_args(argv)
@@ -645,16 +645,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def cmd_list(args: Namespace) -> int:
     """List only onboardable tests; do not inspect configurations or import executors."""
-    if getattr(args, "json", False):
-        from .harness.stateless import stateless_listing
-
-        tests = [
-            {"test_id": test.test_id, "title": test.title, "criterion": test.criterion}
-            for test in sorted(test_definitions().values(), key=lambda test: test.test_id)
-            if not test.requires_hosted_control_plane
-        ]
-        print(json.dumps({"schema": 1, "tests": tests, "stateless": stateless_listing()}, indent=2))
-        return 0
     print("Tests:")
     for test in sorted(test_definitions().values(), key=lambda test: test.test_id):
         if test.requires_hosted_control_plane:
@@ -664,14 +654,21 @@ def cmd_list(args: Namespace) -> int:
     return 0
 
 
+def cmd_stateless_entries(args: Namespace) -> int:
+    """Print, as JSON, the catalog entries and checks the stateless reference/compare suite covers."""
+    from .harness.stateless import stateless_listing
+
+    print(json.dumps({"schema": 1, "stateless": stateless_listing()}, indent=2))
+    return 0
+
+
 def add_discovery_parsers(subparsers) -> None:
     listing = subparsers.add_parser("list", help="show onboardable tests")
-    listing.add_argument(
-        "--json",
-        action="store_true",
-        help="machine-readable tests plus the catalog entries the stateless suite covers",
-    )
     listing.set_defaults(func=cmd_list)
+    entries = subparsers.add_parser(
+        "stateless-entries", help="print the catalog entries and checks the stateless suite covers, as JSON"
+    )
+    entries.set_defaults(func=cmd_stateless_entries)
     report = subparsers.add_parser(
         "report-runnable", help="write a config-by-test Markdown report from local onboarding metadata"
     )
