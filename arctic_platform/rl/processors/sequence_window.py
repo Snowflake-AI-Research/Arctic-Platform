@@ -18,8 +18,9 @@
 Every rank of an SP group receives the same DP shard and plan, so each holds the whole call. The forward and the
 post-processors run on this rank's contiguous window of it, the call padded at its end to a multiple of the group
 size; the posts' per-token outputs are then all-gathered back to the whole call, and the loss runs on the whole call
-as it does at SP=1. The posts read the whole call's next tokens, windowed like ``input_ids``
-(:data:`NEXT_TOKEN_LABELS`), so a window's last token still predicts the token that sits on the next rank.
+as it does at SP=1. Without request ``labels`` (windowed like any per-token tensor), the posts read the whole call's
+next tokens, windowed like ``input_ids`` (:data:`NEXT_TOKEN_LABELS`), so a window's last token still predicts the
+token that sits on the next rank.
 
 Each rank's loss is then the whole call's, with the whole loss's gradient for every window. The gather's backward
 keeps this rank's window of it, so each rank's backward reaches the model through its own tokens only, and ZeRO's sum
@@ -205,14 +206,16 @@ def unpack_rows(packed: torch.Tensor, attention_mask: torch.Tensor) -> torch.Ten
 def sequence_parallel_log_probs(engine, input_ids: torch.Tensor, attention_mask: torch.Tensor, group) -> torch.Tensor:
     """``compute_log_probs`` under sequence parallelism: the shard's rows packed into one call, windowed, gathered.
 
-    Every rank of ``group`` holds the same ``[B, S]`` shard. Returns ``[B, S - 1]`` as at SP=1: position ``j`` is the
-    log-prob of ``input_ids[:, j + 1]``. Where cell ``j`` or ``j + 1`` is padding there is no prediction to match;
-    SP=1 scores the pad token there, and this path holds zero or the next row's first token.
+    Every rank of ``group`` holds the same ``[B, S]`` shard. Returns ``[B, S - 1]`` as at SP=1: cell ``j`` is the
+    log-prob of ``input_ids[:, j + 1]`` given its row's tokens up to ``j``, a pad token included. A cell whose own
+    token is padding holds zero, where SP=1 runs the model on the pad token.
     """
+    valid = attention_mask.bool()
     tokens, positions = packed_rows(input_ids, attention_mask)
     window = SequenceWindow.of_group(group, tokens.numel())
-    labels = window.cut(torch.roll(tokens, shifts=-1, dims=0), 0, 0)
-    row_lengths = attention_mask.bool().sum(-1)
+    next_tokens = torch.cat([input_ids[:, 1:], input_ids[:, -1:]], dim=1)[valid]
+    labels = window.cut(next_tokens, 0, 0)
+    row_lengths = valid.sum(-1)
     cu_seqlens = torch.cat([row_lengths.new_zeros(1), row_lengths[row_lengths > 0].cumsum(0)])
     logits = engine(
         input_ids=window.cut(tokens, 0, 0).unsqueeze(0),

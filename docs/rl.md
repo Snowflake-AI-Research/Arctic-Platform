@@ -623,6 +623,17 @@ every sequence mixer supports prefix continuation and the flash kernels align
 causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
 Sharing is token-mean only.
 
+`ds_worker_config.sp_size > 1` runs planned calls under Ulysses sequence
+parallelism for a dense Qwen3 through the Hugging Face provider with flash
+attention. The server sends each DP shard and its plan to every rank of its SP
+group and keeps one result per group. Each rank runs its window of every call
+(the call padded at its end to a multiple of `sp_size`), and the loss runs on
+the posts' outputs gathered back to the whole call, so loss, metrics and
+log-probs are SP=1's. The `log_prob` job splits and merges the same way. The
+worker refuses at load other model types, providers and attention
+implementations, `prefix_sharing`, `zorro_train_enable` and expert
+parallelism, and it refuses SFT and microbatch-list requests.
+
 A request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job.
 

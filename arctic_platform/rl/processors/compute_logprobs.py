@@ -82,9 +82,9 @@ def compute_logprobs_post(model_outputs: dict, batch: dict, meta: dict, device: 
         raise ValueError("compute_logprobs requires model outputs containing either 'logprobs' or 'logits'")
 
     context = {**meta, **batch}
-    labels = context.get(NEXT_TOKEN_LABELS)
+    labels = context.get("labels")
     if labels is None:
-        labels = context.get("labels")
+        labels = context.get(NEXT_TOKEN_LABELS)
     if labels is None:
         input_ids = context.get("input_ids")
         if input_ids is None:

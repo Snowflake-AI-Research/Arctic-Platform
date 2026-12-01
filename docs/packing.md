@@ -23,7 +23,7 @@ Every training path needs this, and all of them have to agree on where a row beg
 
 `token_budget_groups` and `split_groups_to_count` return groups in ascending row order. `costliest_first(groups, valid_lengths, max_tokens_per_mb)` turns a plan into an execution order: costliest call first, scored as tokens plus `sum(len**2) / max_tokens_per_mb`, ties kept in first-row order. Each call ends at a collective that spans DP shards, so call `k` costs the slowest shard's `k`-th call; ordering every shard by cost lines those calls up, where row order pairs one shard's long call with another's short one. Apply it after `split_groups_to_count`, which re-sorts by row. A shard short of the call count pads by repeating its last call, which is then its cheapest.
 
-Sequence parallelism runs this same table with `shard_count = sp_size`. The DSS `docs/sequence_parallelism.md` covers the schedule that drives it.
+Sequence parallelism runs this same table with `shard_count = sp_size`. The DSS `docs/sequence_parallelism.md` covers the schedule that drives it. This package's on-prem RL server dispatches differently: every rank of an SP group gets the whole DP shard and its call plan, and each worker cuts its own window of every packed call (`arctic_platform/rl/processors/sequence_window.py`, see `docs/rl.md`). [What a worker receives](#what-a-worker-receives) describes the DSS dispatch.
 
 Invariants to preserve:
 

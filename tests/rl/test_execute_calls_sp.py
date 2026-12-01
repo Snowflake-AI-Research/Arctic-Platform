@@ -42,11 +42,13 @@ from torch import nn
 
 from arctic_platform.common.packing import layout as layout_module
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
+from arctic_platform.rl.processors.compute_logprobs import compute_logprobs_post
 from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.rl.processors.sequence_window import NEXT_TOKEN_LABELS
 from arctic_platform.rl.processors.sequence_window import SequenceWindow
 from arctic_platform.rl.processors.sequence_window import assemble_windows
 from arctic_platform.rl.processors.sequence_window import packed_rows
+from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
 from arctic_platform.rl.processors.sequence_window import unpack_rows
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
@@ -60,6 +62,8 @@ GRAD_ATOL = 1e-8
 SIZES = (2, 3)
 # (objective, call budget, backward): several calls whose windows need padding, then the whole shard in one call.
 CASES = [(loss, budget, True) for loss in ("ap_grpo", "verl_grpo") for budget in (24, 4096)] + [("ap_grpo", 24, False)]
+# A ``compute_log_probs`` shard with left- and right-padded rows (0 is padding); 11 tokens, so every SP size pads.
+LOG_PROB_IDS = torch.tensor([[0, 0, 5, 6, 7], [8, 9, 0, 0, 0], [1, 2, 3, 4, 5], [0, 3, 0, 0, 0]])
 
 
 class SequenceParallelLM(nn.Module):
@@ -131,12 +135,16 @@ def _rank_main(rank, size, rendezvous, out_dir):
         get_sequence_parallel_rank=lambda: rank,
     )
     try:
-        outputs = []
+        calls = []
         for case in CASES:
             engine = Engine()
             engine.module = SequenceParallelLM(copy.deepcopy(engine.module), dist.group.WORLD)
-            outputs.append(_run(case, engine, dist.group.WORLD))
-        torch.save(outputs, f"{out_dir}/rank{rank}.pt")
+            calls.append(_run(case, engine, dist.group.WORLD))
+        model = SequenceParallelLM(Engine().module, dist.group.WORLD)
+        log_probs = sequence_parallel_log_probs(
+            lambda **kwargs: SimpleNamespace(**model(**kwargs)), LOG_PROB_IDS, LOG_PROB_IDS != 0, dist.group.WORLD
+        )
+        torch.save({"calls": calls, "log_probs": log_probs}, f"{out_dir}/rank{rank}.pt")
     finally:
         dist.destroy_process_group()
 
@@ -161,7 +169,7 @@ def test_sp_calls_match_one_rank(sp_ranks, index):
     case = CASES[index]
     want = _run(case, Engine())
     weighted = _request(case[0])[3]
-    ranks = [outputs[index] for outputs in sp_ranks]
+    ranks = [outputs["calls"][index] for outputs in sp_ranks]
     if case[2]:
         summed = {name: sum(rank["grads"][name] for rank in ranks) for name in ranks[0]["grads"]}
         assert summed.keys() == want["grads"].keys()
@@ -179,6 +187,35 @@ def test_sp_calls_match_one_rank(sp_ranks, index):
     for rank in ranks[1:]:
         assert rank["avg_loss"] == ranks[0]["avg_loss"] and rank["metrics"] == ranks[0]["metrics"]
         torch_assert_equal(rank["logprobs"], ranks[0]["logprobs"])
+
+
+def test_sp_log_probs_score_each_rows_next_tokens(sp_ranks):
+    lm = Engine().module
+    want = torch.zeros(LOG_PROB_IDS.shape, dtype=torch.float64)
+    for row, ids in enumerate(LOG_PROB_IDS):
+        valid = ids != 0
+        logits = lm(input_ids=ids[valid], position_ids=torch.arange(int(valid.sum())))["logits"][0]
+        targets = torch.cat([ids[1:], ids[-1:]])[valid]
+        want[row, valid] = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    for outputs in sp_ranks:
+        torch_assert_close(outputs["log_probs"], want[:, :-1], atol=LOGPROB_ATOL, rtol=0)
+
+
+def test_logprob_post_reads_request_labels_in_every_window():
+    tokens = 7
+    generator = torch.Generator().manual_seed(0)
+    input_ids = torch.randint(1, 32, (1, tokens), generator=generator)
+    logits = torch.randn(1, tokens, 32, dtype=torch.float64, generator=generator)
+    labels = torch.tensor([3, -100, 1, 4, -100, 0, 2])
+    context = {"input_ids": input_ids[0], "labels": labels}
+    want = compute_logprobs_post({"logits": logits}, {}, context, "cpu")["logprobs"][0]
+    assert bool((want[labels == -100] == 0).all())
+    windows = []
+    for rank in range(2):
+        window = SequenceWindow(None, 2, rank, tokens)
+        windowed = window.context(context, input_ids, pad_token_id=0)
+        windows.append(compute_logprobs_post({"logits": window.cut(logits, 1, 0)}, {}, windowed, "cpu")["logprobs"][0])
+    torch_assert_equal(assemble_windows(windows, tokens), want)
 
 
 def test_sp_refuses_prefix_sharing_calls(monkeypatch):
