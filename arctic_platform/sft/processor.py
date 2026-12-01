@@ -218,6 +218,15 @@ def sft_batching_callback(request: dict) -> None:
             f"{type(batch).__name__}"
             + (f" of {sorted({type(microbatch).__name__ for microbatch in batch})}" if isinstance(batch, list) else "")
         )
+    if meta.get("sample_packing") and not any(
+        microbatch.get("position_ids") is not None
+        or (torch.is_tensor(microbatch.get("attention_mask")) and int(microbatch["attention_mask"].max()) > 1)
+        for microbatch in microbatches
+    ):
+        raise ValueError(
+            "an SFT request with sample_packing=True must mark its documents with position_ids or a segment-id "
+            "attention_mask, but has neither, so each row would train as one document"
+        )
     keys = [_row_tensors(microbatch) for microbatch in microbatches]
     for index, microbatch_keys in enumerate(keys):
         if microbatch_keys != keys[0]:
@@ -277,15 +286,25 @@ def _validate_sft_call(context: dict, config: dict) -> None:
         )
 
 
+def _sft_dp_size(dp_size, global_num_tokens) -> int:
+    from arctic_platform.rl.processors.functional import _resolve_dp_size
+
+    if dp_size is None:
+        raise ValueError(
+            f"an SFT call with global_num_tokens={global_num_tokens} needs the request's dp_size, which the server "
+            "stamps; without it the gradient would shrink by the data-parallel factor"
+        )
+    return _resolve_dp_size(dp_size, global_num_tokens)
+
+
 def _sft_packed_reduction(microbatches, config: dict, loss_fn_name: str):
     """Scale each call's token mean by its share of the request's targets (``× dp_size``, which DP averaging
     undoes), so the gradient is the request's token mean. A request without targets scales every call to 0."""
-    from arctic_platform.rl.processors.functional import _resolve_dp_size
     from arctic_platform.rl.processors.packed_reduction import PackedLossReduction
 
     targets = [_call_targets(microbatch) for microbatch in microbatches]
     total = _request_target_count(microbatches[0])
-    dp_size = _resolve_dp_size(microbatches[0].get("dp_size"), total)
+    dp_size = _sft_dp_size(microbatches[0].get("dp_size"), total)
     return PackedLossReduction(
         loss_scales=tuple(n * dp_size / total if total else 0.0 for n in targets),
         reporting_weights=tuple(float(n) for n in targets) if sum(targets) else (1.0,) * len(targets),
@@ -406,12 +425,10 @@ def _scale_ce_sum(ce_sum: torch.Tensor, n_valid: int, meta: dict) -> torch.Tenso
     """Token-mean CE. With ``meta["global_num_tokens"]``: ``ce_sum / T_global * dp_size``
     so DP all-reduce (which averages) reconstructs the global mean, and 0 for a request without targets; else
     per-shard."""
-    from arctic_platform.rl.processors.functional import _resolve_dp_size
-
     global_tokens = meta.get("global_num_tokens")
     if global_tokens is None:
         return ce_sum / float(max(n_valid, 1))
-    dp_size = _resolve_dp_size(meta.get("dp_size"), global_tokens)
+    dp_size = _sft_dp_size(meta.get("dp_size"), global_tokens)
     return ce_sum / float(global_tokens) * dp_size if global_tokens else ce_sum * 0.0
 
 

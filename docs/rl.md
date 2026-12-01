@@ -20,16 +20,16 @@ rewards, and advantage estimation; Arctic owns the heavy compute.
 ```
 
 Shared server details (CLI, endpoints, metrics, colocation):
-[`common.md`](common.md). Training-only SFT (no sampling) is planned in a
-forthcoming SFT PR.
+[`common.md`](common.md). Training-only SFT (no sampling) is in
+[`sft.md`](sft.md).
 
-## vs planned SFT
+## vs SFT
 
-| | SFT (planned) | RL |
+| | SFT | RL |
 |---|---|---|
 | Jobs | training only | training + sampling (+ optional log_prob) |
-| Client | forthcoming `arctic_platform.sft` | `arctic_platform.rl` factory (async HTTP/Ray) |
-| Loss path | planned `sft` / `sft_ce` | `run_pipeline` (e.g. GRPO) |
+| Client | `arctic_platform.sft` | `arctic_platform.rl` factory (async HTTP/Ray) |
+| Loss path | `sft` / `sft_ce` through `run_sft_pipeline` | `run_pipeline` (e.g. GRPO) |
 | Extra ops | — | `generate`, `log_probs`, `sync_weights`, sleep/wake |
 
 ## Entry points

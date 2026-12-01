@@ -96,11 +96,13 @@ at save).
 **Pipeline dispatch** (per `fwd_bwd` call, from `processing.loss_fn`):
 
 ```text
-loss_fn → run_pipeline (arctic_platform.rl GRPO, …)
+one [B, S] batch → planned calls → execute_calls → run_pipeline, or the loss's model_call_runner
+microbatch list, or zorro_train_enable → per-microbatch run_pipeline
 ```
 
-A forthcoming SFT PR will add an SFT loss path (`sft` / `sft_ce`) on the same
-worker; that API is not present in this tree yet.
+The server plans the calls (see [`rl.md`](rl.md#model-calls-and-prefix-sharing)).
+`sft` / `sft_ce` run each call through their `model_call_runner`, so the worker
+refuses them off the planned path (see [`sft.md`](sft.md)).
 
 If `ds_worker_config["zorro_train_enable"]` is true at init, the worker patches
 the HF model for ZoRRo Train (see [`rl.md`](rl.md#zorro-train)).
@@ -160,7 +162,8 @@ Forwarded in the `initialize` payload (`JobConfig`):
 
 Workers emit paired metrics `{name}.sum` / `{name}.tokens`:
 
-1. Per-rank microbatches → `combine_metric_microbatches`
+1. Per-rank model calls → `combine_metric_microbatches`, or `combine_packed_metrics`
+   for a loss with a packed reduction
 2. Across DP ranks on the server → `combine_metric_shards`
 
 Resulting client metric:

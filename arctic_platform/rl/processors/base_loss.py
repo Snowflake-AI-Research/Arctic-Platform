@@ -135,7 +135,8 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
 
         ``execute_calls`` calls it with ``run_pipeline``'s arguments, ``loss_object`` included, and it returns what
         ``run_pipeline`` does: ``{"avg_loss", "metrics", "batch"}``, plus the unscaled ``"loss_tensor"`` when
-        ``backward="loss_only"``. A loss with one runs only as planned calls.
+        ``backward="loss_only"``. It replaces all of ``run_pipeline``, so ``model_forward_callback`` and
+        ``output_callback`` run only if it calls them. A loss with one runs only as planned calls.
         """
         return None
 

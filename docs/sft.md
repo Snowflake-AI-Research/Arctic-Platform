@@ -126,7 +126,7 @@ the client must not touch CUDA.
     ],
     "meta": {
         "pad_token_id": int,
-        "sample_packing": bool,             # optional, accepted and ignored
+        "sample_packing": bool,             # optional; True requires document marks
     },
     "processing": {"loss_fn": "sft"},       # or "sft_ce"
 }
@@ -145,8 +145,8 @@ server's SFT batching callback makes the request one `[B, S]` row per document:
   token; in a packed call it would be predicted from the previous row.
 - A document without targets (`labels == -100` everywhere) adds nothing to
   the loss and is dropped, except that a row without targets keeps its first
-  document. Every row with tokens so keeps at least one row; an all-pad row is
-  dropped. The request needs at least as many rows left as DP workers.
+  document. Every row with tokens so keeps at least one document; an all-pad
+  row is dropped. The request needs at least as many rows left as DP workers.
 - `meta["global_num_tokens"]` becomes the request's target count. A request
   without targets trains nothing: every call's loss is scaled to 0.
 
@@ -157,8 +157,8 @@ cell, and a document whose `position_ids` do not count 0, 1, ... from its first
 token (so a left-padded row must start its `position_ids` at 0 on its first
 real token, not count the padding). So does a loss-weight mask (`loss_mask`,
 `response_mask`, ...) or `prompts`, which would let the planner share prompt
-prefixes across rows; before planned calls the server ignored such keys.
-All-masked labels contribute
+prefixes across rows, and `sample_packing=True` on a request with neither
+`position_ids` nor a segment-id `attention_mask`. All-masked labels contribute
 `(loss.sum=0, loss.tokens=0)` so they cancel cleanly in the global
 token-mean.
 
@@ -172,7 +172,8 @@ When Axolotl `sample_packing: true`, each dataloader row is a concatenated
 multi-document sequence with **`position_ids` that reset to 0 at each document
 boundary** (or a segment-id `attention_mask`). The Arctic trainer forwards
 those `position_ids` and sets `meta["sample_packing"]=True`; the server cuts
-rows on the restarts whether or not the flag is set.
+rows on the restarts whether or not the flag is set, and refuses the flag when
+nothing marks the documents.
 
 The batching callback cuts each such row into one row per document, and the
 server packs them into model calls itself, keeping documents apart. A packed
@@ -198,7 +199,7 @@ is normalized**.
 4. Metrics reconstruct `loss.sum = loss × n_valid` for the reported
    token-mean.
 
-Before planned calls, each rank backpropagated each microbatch's token mean
+**Behaviour change.** Before planned calls, each rank backpropagated each microbatch's token mean
 unscaled and DeepSpeed averaged the ranks, so the `sft` gradient was the ranks'
 mean of the sum of their microbatches' means: about
 `gradient_accumulation_steps` × the token mean, and weighted per rank rather

@@ -15,7 +15,7 @@
 
 """SFT as planned calls (``execute_calls``) against the GAS loop it replaces, on a tiny float64 HF model (CPU).
 
-The old loop is reproduced by calling ``run_sft_pipeline`` once per row chunk, as ``_run_gas_microbatches`` did.
+The reference is the old dense loop: one ``run_sft_pipeline`` call per row chunk, on the unpacked rows.
 ``sft_ce`` matches it for any partition. ``sft`` now backpropagates the request's token mean, so its reference is the
 old loop with one call over every row.
 """
@@ -126,7 +126,7 @@ def _request(batch, loss_fn, config=None, **meta):
 
 
 def _old_loop(chunks, loss_fn, config=None, backward=True):
-    """``_run_gas_microbatches``'s SFT branch: one ``run_sft_pipeline`` call per chunk on the unpacked rows."""
+    """The dense reference loop: one ``run_sft_pipeline`` call per chunk on the unpacked rows."""
     engine = Engine()
     meta = {"pad_token_id": PAD}
     if loss_fn == "sft_ce":
@@ -295,6 +295,11 @@ def test_the_loss_mask_that_would_share_an_sft_requests_prefixes_is_refused():
         sft_batching_callback(_request(batch, "sft"))
 
 
+def test_a_sample_packed_request_without_document_marks_is_refused():
+    with pytest.raises(ValueError, match="sample_packing=True must mark its documents"):
+        sft_batching_callback(_request(_rows((5, 3), (2, 1)), "sft", sample_packing=True))
+
+
 def test_a_request_without_the_servers_envelope_is_refused():
     with pytest.raises(ValueError, match="got keys \\['attention_mask', 'input_ids', 'labels', 'processing'\\]"):
         sft_batching_callback({**_rows((3,), (1,)), "processing": {"loss_fn": "sft"}})
@@ -423,7 +428,7 @@ def test_an_sft_call_without_dp_size_is_refused():
     batch = _rows(LENGTHS, PROMPTS)
     meta = {"pad_token_id": PAD, "global_num_tokens": 30}
     (calls,) = plan_request_calls([batch], meta, CallPlanSettings(max_tokens_per_mb=12))
-    with pytest.raises(ValueError, match="requires an explicit dp_size"):
+    with pytest.raises(ValueError, match="an SFT call with global_num_tokens=.* needs the request's dp_size"):
         execute_calls(Engine(), batch, meta, {"loss_fn": "sft"}, calls, backward=True, device="cpu", budgeted=True)
 
 
