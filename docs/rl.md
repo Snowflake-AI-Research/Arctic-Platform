@@ -220,6 +220,9 @@ unprefixed `grpo` additionally accepts its grouped-distillation `kd_coef`,
 rejected by name in the batching and validation callbacks and again in the
 loss, so a misspelled key such as `teacher_tao` fails instead of training
 without its term.
+Every GRPO name refuses an `entropy_coeff` other than `0.0` (including `null`;
+omit it instead): its entropy is the detached sampled-token surprisal, so the
+term would add a constant to the loss and train nothing.
 `ap_grpo_echo_v1` requires `aux_ce_weight` and `echo_global_num_sequences`;
 its `echo_observation_token_counts` batch column supplies the full observation
 denominator when sequence parallelism splits observation tokens, and the
