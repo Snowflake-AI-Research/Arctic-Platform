@@ -60,6 +60,7 @@ from .pipeline import _ENGINE_FWD_KEYS
 from .pipeline import run_pipeline
 from .pipeline import validate_packed_call
 from .sequence_window import SequenceWindow
+from .sequence_window import refuse_action_masks
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,8 @@ def execute_calls(
     sequence_size = dist.get_world_size(sequence_group) if sequence_group is not None else 1
     if sequence_size > 1 and any(call.has_sharing for call in calls):
         raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
+    if sequence_size > 1:
+        refuse_action_masks(batch, meta)
     packed: dict[int, PackedCall] = {}
     for call in calls:
         if call.source_index not in packed:

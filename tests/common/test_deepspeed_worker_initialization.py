@@ -116,3 +116,19 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     assert observed["engine"]["ep_size"] == 8
     assert observed["engine"]["mpu"] is None
     assert observed["ds_config"]["train_batch_size"] == 8
+
+
+@pytest.mark.parametrize("on", ["kwargs", "context"])
+def test_sp_log_probs_refuse_action_masks_before_any_forward(on):
+    pytest.importorskip("ray")
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_worker as mod
+
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.sp_size, worker.sp_group, worker._device = 2, object(), "cpu"
+    worker.engine = None  # any forward would fail on it
+    input_ids = torch.tensor([[1, 2, 3]])
+    request = {"kwargs": {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}, "context": {}}
+    request[on]["action_masks"] = [{"seq_len": 3, "vocab_size": 8, "positions": [1]}]
+    with pytest.raises(ValueError, match="action_masks under sequence parallelism"):
+        worker.compute_log_probs(request)

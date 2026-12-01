@@ -45,6 +45,18 @@ _PER_ROW_KEYS = frozenset({"cu_seqlens", "response_lens", "sequence_offsets"})
 _IGNORE_INDEX = -100
 
 
+def refuse_action_masks(*sources: dict) -> None:
+    """Raise when a request carries vocabulary ``action_masks``: no window packs or projects them yet.
+
+    A row-aligned list whose rows are all ``None`` constrains nothing and passes.
+    """
+    for source in sources:
+        masks = source.get("action_masks")
+        rows = masks if isinstance(masks, (list, tuple)) else [masks]
+        if any(mask is not None for mask in rows):
+            raise ValueError("vocabulary action_masks under sequence parallelism are not supported yet; set sp_size=1")
+
+
 def _pad_value(key: str, pad_token_id: int) -> float:
     if key in ("input_ids", NEXT_TOKEN_LABELS):
         return pad_token_id

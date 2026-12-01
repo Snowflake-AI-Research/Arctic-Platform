@@ -55,6 +55,7 @@ from arctic_platform.rl.processors.sequence_window import NEXT_TOKEN_LABELS
 from arctic_platform.rl.processors.sequence_window import SequenceWindow
 from arctic_platform.rl.processors.sequence_window import assemble_windows
 from arctic_platform.rl.processors.sequence_window import packed_rows
+from arctic_platform.rl.processors.sequence_window import refuse_action_masks
 from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
 from arctic_platform.rl.processors.sequence_window import unpack_rows
 from arctic_platform.testing_utils import run_token_budget_calls
@@ -326,6 +327,52 @@ def test_sp_refuses_prefix_sharing_calls(monkeypatch):
     assert any(call.has_sharing for call in plan)
     with pytest.raises(ValueError, match="prefix-sharing calls under sequence parallelism"):
         execute_calls(Engine(), batch, META, PROCESSING, plan, backward=True, device="cpu", sequence_group=group)
+
+
+class NoForwardEngine(Engine):
+    def __call__(self, *args, **kwargs):
+        raise AssertionError("the refusal must come before any forward")
+
+
+ROW_MASK = {
+    "seq_len": 3,
+    "vocab_size": 32,
+    "positions": [1],
+    "set_indices": [0],
+    "set_modes_allow": [True],
+    "set_offsets": [0, 1],
+    "token_ids": [5],
+}
+
+
+@pytest.mark.parametrize("on", ["batch", "meta"])
+def test_sp_refuses_action_masks_before_any_forward(monkeypatch, on):
+    group = object()
+    world_size = dist.get_world_size
+    monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2 if g is group else world_size(g))
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    masks = [ROW_MASK] + [None] * (int(batch["input_ids"].shape[0]) - 1)
+    batch, meta = (
+        ({**batch, "action_masks": masks}, META) if on == "batch" else (batch, {**META, "action_masks": masks})
+    )
+    with pytest.raises(ValueError, match="action_masks under sequence parallelism"):
+        execute_calls(
+            NoForwardEngine(),
+            batch,
+            meta,
+            PROCESSING,
+            _plan(batch, budget=24),
+            backward=True,
+            device="cpu",
+            sequence_group=group,
+        )
+
+
+def test_action_mask_refusal_passes_unconstrained_rows():
+    refuse_action_masks({}, {"action_masks": None}, {"action_masks": [None, None]})
+    for masks in (ROW_MASK, [None, ROW_MASK], (ROW_MASK,)):
+        with pytest.raises(ValueError, match="action_masks under sequence parallelism"):
+            refuse_action_masks({}, {"action_masks": masks})
 
 
 class ScalarLossLM(nn.Module):

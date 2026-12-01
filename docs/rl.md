@@ -641,7 +641,8 @@ cells at padding hold zero, and its positions restart at each row's first
 token where SP=1 counts left padding. The
 worker refuses at load other model types, providers and attention
 implementations, `prefix_sharing`, `zorro_train_enable` and expert
-parallelism, and it refuses SFT and microbatch-list requests.
+parallelism, and it refuses SFT and microbatch-list requests and vocabulary
+`action_masks`.
 
 A request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job.
