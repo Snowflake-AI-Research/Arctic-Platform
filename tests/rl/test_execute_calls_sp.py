@@ -314,6 +314,39 @@ def test_sp_refuses_prefix_sharing_calls(monkeypatch):
         execute_calls(Engine(), batch, META, PROCESSING, plan, backward=True, device="cpu", sequence_group=group)
 
 
+class ScalarLossLM(nn.Module):
+    """The tiny LM, also returning a scalar loss over its window, as Hugging Face models do when given labels."""
+
+    def __init__(self, lm):
+        super().__init__()
+        self.lm = lm
+
+    def forward(self, *args, **kwargs):
+        outputs = self.lm(*args, **kwargs)
+        return {**outputs, "loss": outputs["logits"].mean()}
+
+
+def test_sp_loss_refuses_window_local_logits_and_scalars(monkeypatch):
+    sp_group = object()
+    world_size, get_rank = dist.get_world_size, dist.get_rank
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2 if group is sp_group else world_size(group))
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0 if group is sp_group else get_rank(group))
+    engine = Engine()
+    engine.module = ScalarLossLM(engine.module)
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    with pytest.raises(ValueError, match="none but logits and scalars"):
+        execute_calls(
+            engine,
+            batch,
+            META,
+            {**PROCESSING, "post": []},
+            _plan(batch, budget=24),
+            backward=True,
+            device="cpu",
+            sequence_group=sp_group,
+        )
+
+
 @pytest.mark.parametrize("tokens, size", [(1, 2), (7, 2), (8, 2), (10, 3), (13, 4)])
 def test_windows_cover_the_call_once_in_rank_order(tokens, size):
     values = torch.arange(tokens * 3).view(tokens, 3)
