@@ -46,6 +46,7 @@ from test_grouped_distillation import _kd_config
 from torch import nn
 
 from arctic_platform.common.packing import layout as layout_module
+from arctic_platform.common.utils.batch import refuse_action_masks
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.rl.processors.compute_logprobs import compute_logprobs_post
 from arctic_platform.rl.processors.execute import execute_calls
@@ -55,7 +56,6 @@ from arctic_platform.rl.processors.sequence_window import NEXT_TOKEN_LABELS
 from arctic_platform.rl.processors.sequence_window import SequenceWindow
 from arctic_platform.rl.processors.sequence_window import assemble_windows
 from arctic_platform.rl.processors.sequence_window import packed_rows
-from arctic_platform.rl.processors.sequence_window import refuse_action_masks
 from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
 from arctic_platform.rl.processors.sequence_window import unpack_rows
 from arctic_platform.testing_utils import run_token_budget_calls

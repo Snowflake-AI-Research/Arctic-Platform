@@ -45,6 +45,7 @@ from arctic_platform.common.packing import select_rows
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.groups import batch_input_ids
 from arctic_platform.common.utils.batch import combine_metric_microbatches
+from arctic_platform.common.utils.batch import refuse_action_masks
 from arctic_platform.rl.utils.batch import detensorize
 
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
@@ -60,7 +61,6 @@ from .pipeline import _ENGINE_FWD_KEYS
 from .pipeline import run_pipeline
 from .pipeline import validate_packed_call
 from .sequence_window import SequenceWindow
-from .sequence_window import refuse_action_masks
 
 
 @dataclass(frozen=True)

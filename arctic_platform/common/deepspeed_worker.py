@@ -916,7 +916,7 @@ class DeepSpeedWorker:
         _, kwargs, meta, _ = unpack_batch(batch)
         kwargs = {k: v.to(self._device) if torch.is_tensor(v) else v for k, v in kwargs.items()}
         if self.sp_size > 1:
-            from arctic_platform.rl.processors.sequence_window import refuse_action_masks
+            from arctic_platform.common.utils.batch import refuse_action_masks
             from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
 
             refuse_action_masks(kwargs, meta)
