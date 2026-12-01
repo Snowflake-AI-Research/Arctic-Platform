@@ -20115,6 +20115,20 @@ def test_data_fast_storage_require_data_fast_path_rejects_missing_fast_storage_w
     assert not missing.exists()
 
 
+def test_cpu_host_scratch_root_override_uses_local_scratch(tmp_path):
+    script = (
+        "from arctic_platform.correctness.harness import storage; "
+        "w = storage.correctness_workdir('ap-correctness-compare-'); "
+        "print(w.parent); print(storage.require_data_fast_path(w) == w)"
+    )
+    env = {**os.environ, "AP_CORRECTNESS_DATA_FAST_ROOT": str(tmp_path)}
+    env.pop("AP_CORRECTNESS_TMPDIR", None)
+    done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    parent, accepted = done.stdout.strip().splitlines()[-2:]
+    assert Path(parent) == tmp_path / "tmp"
+    assert accepted == "True"
+
+
 @pytest.mark.parametrize("generic_tmpdir", ["/code/users/stas/tmp", "/tmp", "/home/other/tmp"])
 def test_data_fast_storage_correctness_workdir_ignores_generic_temp_environment(
     _data_fast_storage_fast_root, monkeypatch, generic_tmpdir
