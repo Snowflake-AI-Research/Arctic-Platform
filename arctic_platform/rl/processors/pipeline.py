@@ -618,17 +618,18 @@ def run_pipeline(
     prof_post_fwd.report()
 
     if sequence_window is not None:
-        post_process_outputs = {
+        # Full-vocabulary logits stay on the window: gathered, every rank would hold the whole call's.
+        model_outputs = {
             key: sequence_window.gather(value) if torch.is_tensor(value) and value.ndim else value
-            for key, value in post_process_outputs.items()
+            for key, value in model_outputs.items()
+            if key != "logits"
         }
-        if loss_fn_name is not None and not any(torch.is_tensor(value) for value in post_process_outputs.values()):
+        if loss_fn_name is not None and not any(torch.is_tensor(value) for value in model_outputs.values()):
             raise ValueError(
-                "under sequence parallelism the loss reads only the posts' gathered per-token outputs, and no post "
-                f"produced one; the model's own {sorted(model_outputs)} stay on this rank's window. Add a post such "
-                "as compute_logprobs"
+                "under sequence parallelism the loss reads the gathered per-token outputs, and the model and posts "
+                "produced none but logits, which stay on this rank's window. Add a post such as compute_logprobs"
             )
-        model_outputs = dict(post_process_outputs)
+        post_process_outputs = {key: model_outputs[key] for key in post_process_outputs}
         batch, post_meta = call_batch, {**call_meta, **post_process_outputs}
 
     pipeline_outputs = dict(

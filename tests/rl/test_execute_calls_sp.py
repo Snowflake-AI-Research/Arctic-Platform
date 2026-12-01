@@ -38,6 +38,11 @@ from test_execute_calls import _plan
 from test_execute_calls import _reference_flash_attn  # noqa: F401  # autouse fixture
 from test_execute_calls import _shard
 from test_execute_calls import _verl_request
+from test_grouped_distillation import _CONTEXT as GROUPED_CONTEXT
+from test_grouped_distillation import _Bigram
+from test_grouped_distillation import _frame
+from test_grouped_distillation import _grpo_config
+from test_grouped_distillation import _kd_config
 from torch import nn
 
 from arctic_platform.common.packing import layout as layout_module
@@ -52,6 +57,7 @@ from arctic_platform.rl.processors.sequence_window import assemble_windows
 from arctic_platform.rl.processors.sequence_window import packed_rows
 from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
 from arctic_platform.rl.processors.sequence_window import unpack_rows
+from arctic_platform.testing_utils import run_token_budget_calls
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
 
@@ -83,6 +89,30 @@ class SequenceParallelLM(nn.Module):
         start = dist.get_rank(self.group) * ids.numel()
         hidden = hidden + self.lm.attn(whole, whole_pos)[start : start + ids.numel()]
         return {"logits": self.lm.head(hidden).unsqueeze(0)}
+
+
+class WindowBigram(_Bigram):
+    """The grouped-head bigram on one rank's window, whose padding carries ignored (-100) labels."""
+
+    def __call__(self, input_ids=None, labels=None, **kwargs):
+        return super().__call__(input_ids=input_ids, labels=labels.clamp(min=0), **kwargs)
+
+
+def _run_grouped_kd(sequence_group=None):
+    """``grpo`` with its grouped KD term: the model's own ``group_log_probs`` reach the loss with no post."""
+    frame = _frame()
+    frame["attention_mask"][1, -1] = 0  # 11 tokens, so every SP size pads a call
+    engine = WindowBigram(frame["table"], grouped=True)
+    result = run_token_budget_calls(
+        engine,
+        {key: frame[key] for key in ("input_ids", "attention_mask", *GROUPED_CONTEXT)}
+        | {"dss_compute_logprobs": True},
+        {"pad_token_id": 0},
+        {"loss_fn": "grpo", "post": [], "config": _grpo_config(frame) | _kd_config(frame)},
+        max_tokens_per_mb=6,
+        sequence_group=sequence_group,
+    )
+    return {"grad": engine.table.grad, "avg_loss": result["avg_loss"], "metrics": result["metrics"]}
 
 
 def _request(loss):
@@ -146,7 +176,8 @@ def _rank_main(rank, size, rendezvous, out_dir):
         log_probs = sequence_parallel_log_probs(
             lambda **kwargs: SimpleNamespace(**model(**kwargs)), LOG_PROB_IDS, LOG_PROB_IDS != 0, dist.group.WORLD
         )
-        torch.save({"calls": calls, "log_probs": log_probs}, f"{out_dir}/rank{rank}.pt")
+        grouped_kd = _run_grouped_kd(dist.group.WORLD)
+        torch.save({"calls": calls, "log_probs": log_probs, "grouped_kd": grouped_kd}, f"{out_dir}/rank{rank}.pt")
     finally:
         dist.destroy_process_group()
 
@@ -230,6 +261,17 @@ def test_sp_calls_match_one_rank(sp_ranks, index):
     for rank in ranks[1:]:
         assert rank["avg_loss"] == ranks[0]["avg_loss"] and rank["metrics"] == ranks[0]["metrics"]
         torch_assert_equal(rank["logprobs"], ranks[0]["logprobs"])
+
+
+def test_sp_grouped_kd_reads_the_models_gathered_group_log_probs(sp_ranks):
+    want = _run_grouped_kd()
+    torch_assert_close(sum(outputs["grouped_kd"]["grad"] for outputs in sp_ranks), want["grad"], atol=1e-6, rtol=0)
+    for outputs in sp_ranks:
+        got = outputs["grouped_kd"]
+        assert got["avg_loss"] == pytest.approx(want["avg_loss"], rel=DERIVED_RTOL, abs=DERIVED_ATOL)
+        assert got["metrics"].keys() == want["metrics"].keys()
+        for key, value in want["metrics"].items():
+            assert got["metrics"][key] == pytest.approx(value, rel=DERIVED_RTOL, abs=DERIVED_ATOL), key
 
 
 def test_sp_log_probs_score_each_rows_next_tokens(sp_ranks):
