@@ -618,7 +618,8 @@ def test_turn_layout_reads_cached_pages_from_their_writer_and_resumes_its_state(
     assert turns.replay_index.tolist() == list(range(10)) + [12, 13]
 
 
-def test_plan_routes_replay_on_the_first_request_to_compute_a_position_only():
+def test_plan_routes_replay_on_the_first_request_to_compute_a_position_only(monkeypatch):
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import FORCED_ROUTES_ENV
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import plan_routes
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import replay_mask
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import turn_layout
@@ -630,12 +631,18 @@ def test_plan_routes_replay_on_the_first_request_to_compute_a_position_only():
                         block_size=4)  # fmt: skip
     turns = turn_layout(plan, torch.tensor([0, 12], dtype=torch.int32), block_size=4, device=torch.device("cpu"))
     routes = torch.stack([torch.arange(4) + 4 * (p % 3) for p in range(12)]).to(torch.uint8)[:, None, :]  # 1 layer
+    monkeypatch.setenv(FORCED_ROUTES_ENV, "0")  # a sampler that captures routes without forcing them
     out = plan_routes(routes, turns)
     assert out.dtype == torch.int32 and out.shape == (14, 1, 4)
     replayed = replay_mask(out[:, 0], 16)
     # span tokens 10 and 11 are the second request's recompute of positions 8 and 9
     assert replayed.tolist() == [True] * 10 + [False, False, True, True]
     assert torch.equal(out[replayed, 0], routes[turns.expand_index[replayed], 0].to(torch.int32))
+    # Image D forces the recompute to the captured routes: the second request replays them there too.
+    monkeypatch.setenv(FORCED_ROUTES_ENV, "1")
+    forced = plan_routes(routes, turns)
+    assert replay_mask(forced[:, 0], 16).all()
+    assert torch.equal(forced[:, 0], routes[turns.expand_index, 0].to(torch.int32))
 
 
 def test_plan_routes_leave_another_trajectorys_request_to_route_itself():

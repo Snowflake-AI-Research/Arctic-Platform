@@ -79,6 +79,8 @@ OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
 # "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
 # instead (same bits), rather than each computing all of them.
 KDA_HEAD_SPLIT_ENV = "ARCTIC_VLLM_ALIGNED_KDA_HEAD_SPLIT"
+# "1" (default): the sampler forced a continuation's re-prefilled positions to its parent's captured routes.
+FORCED_ROUTES_ENV = "ARCTIC_VLLM_ALIGNED_FORCED_ROUTES"
 # Sampler switches of glm5_batch_invariance the trainer must share (the pre-norm GEMM's split count changes the bits;
 # the fused router and the top-k kernels give the same bits, and the trainer runs the same functions).
 SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
@@ -2101,10 +2103,12 @@ def turn_layout(plan: torch.Tensor, cu_seqlens: torch.Tensor, *, block_size: int
         output_index[r + span.start : r + span.end] = torch.arange(starts[i], starts[i] + lengths[i])
     rows_with_outputs = {span.row for span in spans if span.outputs}
     replay_index = torch.full((bounds[-1],), -1, dtype=torch.long)
+    own_token = torch.zeros(starts[-1], dtype=torch.bool)
     for i in reversed(range(len(spans))):
         span, r = spans[i], row_starts[i]
         if span.outputs or span.row not in rows_with_outputs:
             replay_index[r + span.start : r + span.end] = torch.arange(starts[i], starts[i] + lengths[i])
+            own_token[starts[i] : starts[i] + lengths[i]] = True
     for i, (span, r) in enumerate(zip(spans, row_starts)):
         if span.outputs:
             outputs = torch.tensor(span.outputs)
@@ -2131,6 +2135,7 @@ def turn_layout(plan: torch.Tensor, cu_seqlens: torch.Tensor, *, block_size: int
         cu=torch.tensor(starts, dtype=torch.int32, device=device),
         output_index=output_index.to(device),
         replay_index=replay_index.to(device),
+        own_token=own_token.to(device),
         key_index=torch.cat(key_index).to(device),
         key_cu=torch.cat([torch.zeros(1, dtype=torch.long), torch.cumsum(key_lengths, 0)]).to(torch.int32).to(device),
         kda=_kda_steps_layout(kda, device),
@@ -2148,10 +2153,17 @@ def plan_routes(routes: torch.Tensor, turns: Any) -> torch.Tensor:
     it (Arctic-Platform #473). Only that request's span replays it. Every other span gets ``-1``, which
     :func:`replay_mask` rejects, so it routes itself as the sampler's did: a later request's recompute of the position
     (a re-prefilled page tail), and another trajectory's request whose cached pages the row read, for which the
-    capture holds the routes of whichever request first published those pages, not necessarily that one."""
-    span_tokens = torch.arange(turns.expand_index.numel(), device=turns.expand_index.device)
-    first = turns.replay_index[turns.expand_index] == span_tokens
-    return torch.where(first[:, None, None], routes[turns.expand_index].to(torch.int32), -1)
+    capture holds the routes of whichever request first published those pages, not necessarily that one.
+
+    With ``ARCTIC_VLLM_ALIGNED_FORCED_ROUTES=1`` (the default) the sampler forced a continuation's re-prefilled
+    positions to the routes its parent captured (Image D's router replay), so every own span replays the capture
+    at every position; other trajectories' spans still route themselves."""
+    if os.environ.get(FORCED_ROUTES_ENV, "1") == "1" and hasattr(turns, "own_token"):
+        replay = turns.own_token
+    else:
+        span_tokens = torch.arange(turns.expand_index.numel(), device=turns.expand_index.device)
+        replay = turns.replay_index[turns.expand_index] == span_tokens
+    return torch.where(replay[:, None, None], routes[turns.expand_index].to(torch.int32), -1)
 
 
 def plan_block_size(plan: torch.Tensor, cu_seqlens: torch.Tensor) -> int:
