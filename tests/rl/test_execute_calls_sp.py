@@ -44,6 +44,8 @@ from arctic_platform.common.packing import layout as layout_module
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.rl.processors.compute_logprobs import compute_logprobs_post
 from arctic_platform.rl.processors.execute import execute_calls
+from arctic_platform.rl.processors.functional import agg_loss
+from arctic_platform.rl.processors.functional import whole_sequence_loss
 from arctic_platform.rl.processors.sequence_window import NEXT_TOKEN_LABELS
 from arctic_platform.rl.processors.sequence_window import SequenceWindow
 from arctic_platform.rl.processors.sequence_window import assemble_windows
@@ -147,6 +149,47 @@ def _rank_main(rank, size, rendezvous, out_dir):
         torch.save({"calls": calls, "log_probs": log_probs}, f"{out_dir}/rank{rank}.pt")
     finally:
         dist.destroy_process_group()
+
+
+def _prompt_mean_rank_main(rank, rendezvous, out_dir):
+    """Two DP shards on SP groups ``{0, 1}`` and ``{2, 3}``: each rank holds its shard's whole call, one prompt."""
+    import deepspeed.comm
+    from deepspeed.utils import groups
+
+    deepspeed.comm.init_distributed(
+        "gloo",
+        auto_mpi_discovery=False,
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=120),
+    )
+    sequence_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+    groups.mpu = SimpleNamespace(
+        get_sequence_parallel_group=lambda: sequence_groups[rank // 2],
+        get_sequence_parallel_world_size=lambda: 2,
+        get_sequence_parallel_rank=lambda: rank % 2,
+    )
+    try:
+        with whole_sequence_loss():
+            loss = agg_loss(
+                torch.tensor([4.0, 8.0][rank // 2]).reshape(1),
+                torch.ones(1, dtype=torch.bool),
+                "prompt-mean",
+                dp_size=2,
+                prompt_group_ids=torch.tensor([rank // 2]),
+            )
+        torch.save(loss, f"{out_dir}/rank{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_prompt_mean_counts_each_prompt_once_over_dp_and_sp(tmp_path):
+    torch.multiprocessing.spawn(
+        _prompt_mean_rank_main, args=((tmp_path / "rendezvous").as_uri(), str(tmp_path)), nprocs=4
+    )
+    # Two prompts in the step; each shard's loss is its prompt's mean / 2, times dp_size.
+    assert [float(torch.load(tmp_path / f"rank{rank}.pt")) for rank in range(4)] == [4.0, 4.0, 8.0, 8.0]
 
 
 @pytest.fixture(scope="module", params=SIZES, ids=lambda size: f"sp{size}")
