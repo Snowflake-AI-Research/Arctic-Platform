@@ -168,7 +168,7 @@ Qwen3.5 linear-attention layers (`linear_attn`, GatedDeltaNet) reset their recur
 
 ### Tiled rematerialization of packed mixers
 
-The option `tiled_remat.token_budget` (default 4096, huggingface profile only) recomputes each packed attention or linear-attention mixer in whole-sample tiles of at most that many tokens during the backward pass, using DeepSpeed's `tiled_rematerialization`. The following are validation errors:
+The option `tiled_remat.token_budget` (default 8192, huggingface profile only) recomputes each packed attention or linear-attention mixer in whole-sample tiles of at most that many tokens during the backward pass, using DeepSpeed's `tiled_rematerialization`. The following are validation errors:
 
 - A flash attention implementation other than `flash_attention_2`, `flash_attention_3` or `flash_attention_4`.
 - A mixer call with neither `cu_seq_lens_q/k` nor `position_ids`. Packed batches are required.

@@ -199,7 +199,7 @@ class TiledRematPatch(BaseModel):
 
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
-    token_budget: PositiveInt = Field(4096, description="Maximum tokens per packed mixer tile.")
+    token_budget: PositiveInt = Field(8192, description="Maximum tokens per packed mixer tile.")
     tile_forward: bool = Field(
         False,
         description=(

@@ -55,8 +55,8 @@ def _restore_attn_forward():
     _Attn.forward = original
 
 
-def test_token_budget_default_is_4096():
-    assert TiledRematPatch().token_budget == 4096
+def test_token_budget_default_is_8192():
+    assert TiledRematPatch().token_budget == 8192
 
 
 def test_rejects_attention_that_is_not_flash():
