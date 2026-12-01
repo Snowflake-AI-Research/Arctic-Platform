@@ -28,6 +28,8 @@ import torch
 
 from arctic_platform.common.registry import register_post_processor
 
+from .sequence_window import NEXT_TOKEN_LABELS
+
 # Target fp32 slice size for the chunked log_softmax. Peak memory of the fp32
 # intermediate is chunk_tokens * V * 4 bytes; deriving the shard count from this
 # budget keeps the slice size constant as V varies across models.
@@ -80,7 +82,9 @@ def compute_logprobs_post(model_outputs: dict, batch: dict, meta: dict, device: 
         raise ValueError("compute_logprobs requires model outputs containing either 'logprobs' or 'logits'")
 
     context = {**meta, **batch}
-    labels = context.get("labels")
+    labels = context.get(NEXT_TOKEN_LABELS)
+    if labels is None:
+        labels = context.get("labels")
     if labels is None:
         input_ids = context.get("input_ids")
         if input_ids is None:

@@ -1,0 +1,256 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""``execute_calls`` under sequence parallelism on CPU: gloo ranks form one SP group around a tiny float64 LM.
+
+Each rank holds the whole DP shard and plan and runs its window of every call. The model gathers its window's
+hidden states to attend over the whole call and keeps its window, as Ulysses does. The ranks' summed parameter
+gradients (what ZeRO reduces over an SP group), the loss, the metrics and the per-token outputs must match one rank
+running the whole call.
+"""
+
+import copy
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+from test_execute_calls import META
+from test_execute_calls import PROCESSING
+from test_execute_calls import PROMPTS
+from test_execute_calls import RESPONSES
+from test_execute_calls import VERL_PROCESSING
+from test_execute_calls import Engine
+from test_execute_calls import _plan
+from test_execute_calls import _reference_flash_attn  # noqa: F401  # autouse fixture
+from test_execute_calls import _shard
+from test_execute_calls import _verl_request
+from torch import nn
+
+from arctic_platform.common.packing import layout as layout_module
+from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
+from arctic_platform.rl.processors.execute import execute_calls
+from arctic_platform.rl.processors.sequence_window import NEXT_TOKEN_LABELS
+from arctic_platform.rl.processors.sequence_window import SequenceWindow
+from arctic_platform.rl.processors.sequence_window import assemble_windows
+from arctic_platform.rl.processors.sequence_window import packed_rows
+from arctic_platform.rl.processors.sequence_window import unpack_rows
+from arctic_platform.testing_utils import torch_assert_close
+from arctic_platform.testing_utils import torch_assert_equal
+
+# The log-prob post works in float32, and a window's GEMMs may round a float64 logit apart from the whole call's, so
+# a log-prob can move by a float32 ulp; the values derived from it move with it (a sum over tokens, relatively).
+LOGPROB_ATOL = 1e-6
+DERIVED_ATOL = 1e-7
+DERIVED_RTOL = 1e-6
+GRAD_ATOL = 1e-8
+SIZES = (2, 3)
+# (objective, call budget, backward): several calls whose windows need padding, then the whole shard in one call.
+CASES = [(loss, budget, True) for loss in ("ap_grpo", "verl_grpo") for budget in (24, 4096)] + [("ap_grpo", 24, False)]
+
+
+class SequenceParallelLM(nn.Module):
+    """The tiny LM on one rank's window: attention runs over the whole gathered call and keeps the window."""
+
+    def __init__(self, lm, group):
+        super().__init__()
+        self.lm, self.group = lm, group
+
+    def forward(self, input_ids, position_ids, use_cache=False, **_kwargs):
+        ids, pos = input_ids.reshape(-1), position_ids.reshape(-1)
+        hidden = self.lm.embed(ids) + self.lm.pos(pos)
+        whole = gather_sequence(hidden.unsqueeze(0), self.group)[0]
+        whole_pos = gather_sequence(pos.unsqueeze(0), self.group)[0]
+        start = dist.get_rank(self.group) * ids.numel()
+        hidden = hidden + self.lm.attn(whole, whole_pos)[start : start + ids.numel()]
+        return {"logits": self.lm.head(hidden).unsqueeze(0)}
+
+
+def _request(loss):
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    if loss == "ap_grpo":
+        return batch, META, PROCESSING, batch["loss_mask"].bool()
+    verl, meta = _verl_request(batch)
+    return verl, meta, VERL_PROCESSING, verl["response_mask"].bool()
+
+
+def _run(case, engine, sequence_group=None):
+    loss, budget, backward = case
+    batch, meta, processing, _ = _request(loss)
+    plan = _plan(_shard(PROMPTS, RESPONSES)[0], budget=budget)
+    result = execute_calls(
+        engine,
+        batch,
+        meta,
+        processing,
+        plan,
+        backward=backward,
+        device="cpu",
+        return_tensors=True,
+        sequence_group=sequence_group,
+    )
+    return {
+        "grads": {name.removeprefix("lm."): grad for name, grad in engine.grads().items()},
+        "backwards": engine.backwards,
+        "avg_loss": result.get("avg_loss"),
+        "metrics": result.get("metrics", {}),
+        "logprobs": result["batch"]["logprobs"],
+    }
+
+
+def _rank_main(rank, size, rendezvous, out_dir):
+    import deepspeed.comm
+    from deepspeed.utils import groups
+
+    layout_module._installed_version = {"flash_attn": (2, 8)}.get
+    deepspeed.comm.init_distributed(
+        "gloo",
+        auto_mpi_discovery=False,
+        init_method=rendezvous,
+        rank=rank,
+        world_size=size,
+        timeout=timedelta(seconds=120),
+    )
+    # The loss's own SP reductions read DeepSpeed's group, as on the worker once Ulysses registers.
+    groups.mpu = SimpleNamespace(
+        get_sequence_parallel_group=lambda: dist.group.WORLD,
+        get_sequence_parallel_world_size=lambda: size,
+        get_sequence_parallel_rank=lambda: rank,
+    )
+    try:
+        outputs = []
+        for case in CASES:
+            engine = Engine()
+            engine.module = SequenceParallelLM(copy.deepcopy(engine.module), dist.group.WORLD)
+            outputs.append(_run(case, engine, dist.group.WORLD))
+        torch.save(outputs, f"{out_dir}/rank{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module", params=SIZES, ids=lambda size: f"sp{size}")
+def sp_ranks(request, tmp_path_factory):
+    size = request.param
+    out_dir = tmp_path_factory.mktemp(f"sp{size}")
+    rendezvous = (out_dir / "rendezvous").as_uri()
+    torch.multiprocessing.spawn(_rank_main, args=(size, rendezvous, str(out_dir)), nprocs=size, join=True)
+    return [torch.load(out_dir / f"rank{rank}.pt") for rank in range(size)]
+
+
+def test_every_sp_size_pads_some_call():
+    plans = [_plan(_shard(PROMPTS, RESPONSES)[0], budget=budget) for budget in {budget for _, budget, _ in CASES}]
+    for size in SIZES:
+        assert any(call.tokens % size for plan in plans for call in plan), size
+
+
+@pytest.mark.parametrize("index", range(len(CASES)), ids=lambda i: "-".join(map(str, CASES[i])))
+def test_sp_calls_match_one_rank(sp_ranks, index):
+    case = CASES[index]
+    want = _run(case, Engine())
+    weighted = _request(case[0])[3]
+    ranks = [outputs[index] for outputs in sp_ranks]
+    if case[2]:
+        summed = {name: sum(rank["grads"][name] for rank in ranks) for name in ranks[0]["grads"]}
+        assert summed.keys() == want["grads"].keys()
+        for name, grad in want["grads"].items():
+            torch_assert_close(summed[name], grad, atol=GRAD_ATOL, rtol=0, msg=name)
+    else:
+        assert all(rank["backwards"] == 0 and not rank["grads"] for rank in ranks)
+    for rank in ranks:
+        if case[2]:
+            assert rank["avg_loss"] == pytest.approx(want["avg_loss"], rel=DERIVED_RTOL, abs=DERIVED_ATOL)
+        assert rank["metrics"].keys() == want["metrics"].keys()
+        for key, value in want["metrics"].items():
+            assert rank["metrics"][key] == pytest.approx(value, rel=DERIVED_RTOL, abs=DERIVED_ATOL), key
+        torch_assert_close(rank["logprobs"][weighted], want["logprobs"][weighted], atol=LOGPROB_ATOL, rtol=0)
+    for rank in ranks[1:]:
+        assert rank["avg_loss"] == ranks[0]["avg_loss"] and rank["metrics"] == ranks[0]["metrics"]
+        torch_assert_equal(rank["logprobs"], ranks[0]["logprobs"])
+
+
+def test_sp_refuses_prefix_sharing_calls(monkeypatch):
+    group = object()
+    world_size = dist.get_world_size
+    monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2 if g is group else world_size(g))
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted, budget=24)
+    assert any(call.has_sharing for call in plan)
+    with pytest.raises(ValueError, match="prefix-sharing calls under sequence parallelism"):
+        execute_calls(Engine(), batch, META, PROCESSING, plan, backward=True, device="cpu", sequence_group=group)
+
+
+@pytest.mark.parametrize("tokens, size", [(1, 2), (7, 2), (8, 2), (10, 3), (13, 4)])
+def test_windows_cover_the_call_once_in_rank_order(tokens, size):
+    values = torch.arange(tokens * 3).view(tokens, 3)
+    windows = [SequenceWindow(None, size, rank, tokens) for rank in range(size)]
+    cuts = [window.cut(values, 0, -1) for window in windows]
+    assert {cut.shape[0] for cut in cuts} == {windows[0].window_tokens}
+    torch_assert_equal(assemble_windows(cuts, tokens), values)
+    padding = torch.cat(cuts)[tokens:]
+    assert padding.numel() == 3 * (windows[0].padded_tokens - tokens) and bool((padding == -1).all())
+
+
+def test_window_labels_are_the_whole_calls_next_tokens():
+    tokens = 7
+    input_ids = torch.arange(10, 10 + tokens).unsqueeze(0)
+    position_ids = torch.tensor([[0, 1, 2, 0, 1, 2, 3]])
+    batch = {"input_ids": input_ids, "position_ids": position_ids, "use_cache": False}
+    context = {
+        "input_ids": input_ids[0],
+        "advantages": torch.ones(tokens),
+        "cu_seqlens": torch.tensor([0, 3, tokens]),
+        "pad_token_id": 0,
+    }
+    labels, ids, positions = [], [], []
+    for rank in range(2):
+        window = SequenceWindow(None, 2, rank, tokens)
+        model_batch = window.model_batch(batch, 0, context["cu_seqlens"])
+        windowed = window.context(context, input_ids, pad_token_id=0)
+        assert model_batch["use_cache"] is False and windowed["pad_token_id"] == 0
+        torch_assert_equal(model_batch["cu_seq_lens_q"], torch.tensor([0, 3, 7, 8], dtype=torch.int32))
+        torch_assert_equal(model_batch["cu_seq_lens_k"], model_batch["cu_seq_lens_q"])
+        assert model_batch["max_length_q"] == model_batch["max_length_k"] == 4
+        torch_assert_equal(windowed["cu_seqlens"], context["cu_seqlens"])
+        torch_assert_equal(windowed["input_ids"], model_batch["input_ids"][0])
+        labels.append(windowed[NEXT_TOKEN_LABELS][0])
+        ids.append(model_batch["input_ids"][0])
+        positions.append(model_batch["position_ids"][0])
+    torch_assert_equal(assemble_windows(labels, tokens), torch.roll(input_ids[0], -1))
+    torch_assert_equal(torch.cat(ids), torch.tensor([10, 11, 12, 13, 14, 15, 16, 0]))
+    torch_assert_equal(torch.cat(positions), torch.tensor([0, 1, 2, 0, 1, 2, 3, 0]))
+
+
+def test_unpadded_window_keeps_the_calls_boundaries():
+    kwargs = SequenceWindow(None, 2, 1, 8).varlen_kwargs(torch.tensor([0, 8]))
+    torch_assert_equal(kwargs["cu_seq_lens_q"], torch.tensor([0, 8], dtype=torch.int32))
+    assert kwargs["max_length_q"] == 8
+    with pytest.raises(ValueError, match="not at the call's 8 tokens"):
+        SequenceWindow(None, 2, 1, 8).varlen_kwargs(torch.tensor([0, 7]))
+
+
+def test_window_gather_refuses_an_output_without_the_window_axis():
+    window = SequenceWindow(None, 2, 0, 7)
+    with pytest.raises(ValueError, match="must be per-token"):
+        window.gather(torch.zeros(3, 5))
+
+
+def test_packed_rows_round_trip_left_and_right_padding():
+    input_ids = torch.tensor([[0, 0, 5, 6, 7], [8, 9, 0, 0, 0], [1, 2, 3, 4, 5]])
+    attention_mask = (input_ids != 0).long()
+    tokens, positions = packed_rows(input_ids, attention_mask)
+    torch_assert_equal(tokens, torch.tensor([5, 6, 7, 8, 9, 1, 2, 3, 4, 5]))
+    torch_assert_equal(positions, torch.tensor([0, 1, 2, 0, 1, 0, 1, 2, 3, 4]))
+    torch_assert_equal(unpack_rows(tokens, attention_mask), input_ids)
