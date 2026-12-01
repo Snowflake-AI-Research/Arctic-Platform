@@ -643,7 +643,10 @@ def participation_coordinator_class(training):
 
     from arctic_platform.correctness.harness import lora as native_lora
 
-    sources = {"training": native_lora._source(training._DeepSpeedWorker.__init__)}
+    sources = {
+        "training": native_lora._source(training._DeepSpeedWorker.__init__),
+        "job": native_lora._source(training),
+    }
     coordinator_base = participation_step_class(training.GPUTrainingJob.__ray_metadata__.modified_class)
 
     class ParticipationCoordinator(coordinator_base):

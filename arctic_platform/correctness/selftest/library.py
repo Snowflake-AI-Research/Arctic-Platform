@@ -15137,6 +15137,7 @@ def native_original_adapter(tmp_path, monkeypatch):
     assert lora_init.identity_metadata(source) == metadata
     files = shared.original_adapter_files(source, identity, metadata)
     training = ModuleType("selected_native_training_control")
+    training.__file__ = __file__
     calls = []
     result = (object(), object(), object())
 
@@ -15223,6 +15224,7 @@ def gateway_optional_adapter_control(monkeypatch):
     from arctic_platform.correctness.harness import lora as native_lora
 
     training = ModuleType("dss.ray_dss.jobs.gpu.training")
+    training.__file__ = __file__
 
     def constructor(self, cfg):
         raise AssertionError("no worker execution in capability discovery")
@@ -17090,6 +17092,7 @@ def native_shared_pack_control(generated_adapter_config, tmp_path, monkeypatch):
 
     def namespace(mode="detached"):
         training = ModuleType("dss.ray_dss.jobs.gpu.training")
+        training.__file__ = __file__
         training.__dict__.update(
             _native_shared_pack_control=control, peft=peft, shared=shared, torch=torch, _bytes=_bytes
         )
@@ -17698,6 +17701,7 @@ def native_ray_tracing_controls(tmp_path, monkeypatch):
         from arctic_platform.correctness.harness import lora as native_adapter
 
         training = ModuleType("selected_native_tracing_control")
+        training.__file__ = __file__
         tensor_specs = [
             lora_init.LoraTensorSpec(f"tiny.lora_{factor}.weight", (1, 1), "float32") for factor in ("A", "B")
         ]
@@ -17775,6 +17779,7 @@ def native_ray_tracing_controls(tmp_path, monkeypatch):
             },
         }
         training = ModuleType("dss.ray_dss.jobs.gpu.training")
+        training.__file__ = __file__
         control = SimpleNamespace(
             native=native_lora,
             training=training,
