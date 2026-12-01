@@ -5,6 +5,8 @@ hybrid layout (sparse MLA with a compressed indexer and tail ring, Mamba-style
 linear attention, and a sliding-window draft model) packed block-outermost.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -13,6 +15,7 @@ pytest.importorskip("vllm")
 from vllm.config import VllmConfig  # noqa: E402
 from vllm.config.cache import _layout_from_name  # noqa: E402
 from vllm.config.speculative import SpeculativeConfig  # noqa: E402
+from vllm.model_executor.layers.mamba.abstract import MambaBase  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.utils.hashing import sha256  # noqa: E402
 from vllm.utils.math_utils import cdiv  # noqa: E402
@@ -80,6 +83,7 @@ class _Config:
     max_concurrent_batches = VllmConfig.max_concurrent_batches
     max_in_flight_tokens = VllmConfig.max_in_flight_tokens
     num_speculative_tokens = VllmConfig.num_speculative_tokens
+    num_lookahead_tokens = VllmConfig.num_lookahead_tokens
     num_prefill_lookahead_tokens = VllmConfig.num_prefill_lookahead_tokens
     num_hash_lookahead_tokens = VllmConfig.num_hash_lookahead_tokens
     use_v2_model_runner = True
@@ -87,7 +91,7 @@ class _Config:
     kv_transfer_config = None
 
     def __init__(self, dcp, draft, packed):
-        self.additional_config = {PACKED_KV_PAGES_KEY: True} if packed else {}
+        self.additional_config = {} if packed is None else {PACKED_KV_PAGES_KEY: packed}
         self.model_config = _Ns(
             max_model_len=MAX_MODEL_LEN, original_max_model_len=MAX_MODEL_LEN, supports_kv_cache_grouping=False
         )
@@ -179,19 +183,44 @@ CASES = [(dcp, draft) for dcp in (1, 8) for draft in (None, torch.bfloat16, torc
 
 
 @pytest.mark.parametrize("dcp,draft", CASES)
-def test_without_the_key_the_planner_is_unchanged(dcp, draft):
-    cfg, patched, stride = plan(dcp, draft, packed=False)
+@pytest.mark.parametrize("setting", [None, False])
+def test_disabled_matches_the_native_planner(dcp, draft, setting, monkeypatch):
+    _, patched, stride = plan(dcp, draft, packed=setting)
     original = planning._get_packed_kv_cache_groups
-    try:
-        planning._get_packed_kv_cache_groups = original._orig
-        _, vanilla, vanilla_stride = plan(dcp, draft, packed=False)
-    finally:
-        planning._get_packed_kv_cache_groups = original
+    monkeypatch.setattr(planning, "_get_packed_kv_cache_groups", original._orig)
+    _, vanilla, vanilla_stride = plan(dcp, draft, packed=setting)
     assert stride == vanilla_stride
-    assert [(g.layer_names, g.kv_cache_spec) for g in patched.kv_cache_groups] == [
-        (g.layer_names, g.kv_cache_spec) for g in vanilla.kv_cache_groups
-    ]
-    assert kv_cache_utils.get_kv_cache_capacity(cfg, patched) == kv_cache_utils.get_kv_cache_capacity(cfg, vanilla)
+    assert patched == vanilla
+
+
+@pytest.mark.parametrize("layout", ["BLHNC", "LBHNC"])
+def test_uniform_pages_keep_native_groups(layout):
+    specs = {k: v for k, v in layer_specs(1, None).items() if k.endswith((".attn", ".mamba"))}
+    cfg = _Config(1, None, packed=True)
+    cfg.cache_config.get_resolved_kv_cache_layout = lambda: _layout_from_name(layout)
+    enabled = planning.get_global_kv_cache_groups(cfg, [specs])
+    cfg.additional_config.clear()
+    assert enabled == planning.get_global_kv_cache_groups(cfg, [specs])
+
+
+def test_kv_transfer_keeps_native_groups():
+    cfg = _Config(1, None, packed=True)
+    cfg.kv_transfer_config = _Ns(kv_connector="NixlConnector")
+    specs = layer_specs(1, None)
+    enabled = planning.get_global_kv_cache_groups(cfg, [specs])
+    cfg.additional_config.clear()
+    assert enabled == planning.get_global_kv_cache_groups(cfg, [specs])
+
+
+def test_mixed_state_sizes_keep_the_sliding_window_group():
+    cfg = _Config(1, torch.bfloat16, packed=True)
+    layers = layer_specs(1, torch.bfloat16)
+    specs = {f"{role}{i}": layers[f"model.layers.3.{role}"] for i in range(2) for role in ("attn", "index")}
+    specs.update({f"sw{i}": layers["draft.layers.0.attn"] for i in range(3)})
+    for i, width in enumerate((4096, 4096, 8192, 8192, 8192, 8192)):
+        specs[f"state{i}"] = replace(layers["model.layers.0.mamba"], shapes=((width,),), dtypes=(torch.float32,))
+    groups = planning.get_global_kv_cache_groups(cfg, [specs])
+    assert [g.layer_names for g in groups if "sw0" in g.layer_names] == [["sw0", "sw1", "sw2"]]
 
 
 @pytest.mark.parametrize("dcp,draft", CASES)
@@ -257,20 +286,28 @@ def test_allocation_matches_the_charge(dcp, draft, packed):
             assert used <= spec.page_size_bytes
             if packed and isinstance(spec, MambaSpec):
                 assert used == spec.page_size_bytes
+                layer = _Ns(get_state_shape=lambda: spec.shapes, get_state_dtype=lambda: spec.dtypes)
+                MambaBase.bind_kv_cache(layer, view)
+                offset = 0
+                for state, shape, dtype in zip(layer.kv_cache, spec.shapes, spec.dtypes, strict=True):
+                    assert state.shape == (config.num_blocks, *shape) and state.dtype == dtype
+                    assert state[1].data_ptr() == view[0].data_ptr() + stride + offset
+                    offset += state[1].numel() * state.element_size()
+                assert offset == used
             spans.append((start, start + spec.page_size_bytes))
         spans.sort()
         assert all(end <= nxt for (_, end), (nxt, _) in zip(spans, spans[1:]))
         assert spans[-1][1] - spans[0][0] <= group.kv_cache_spec.page_size_bytes
 
 
-def _request(request_id, tokens):
-    params = SamplingParams(max_tokens=1)
+def _request(request_id, tokens, block_hasher):
+    params = SamplingParams(max_tokens=2_000)
     return Request(
         request_id=request_id,
         prompt_token_ids=tokens,
         sampling_params=params,
         pooling_params=None,
-        block_hasher=kv_cache_utils.get_request_block_hasher(BLOCK, sha256),
+        block_hasher=block_hasher,
     )
 
 
@@ -287,28 +324,36 @@ def _two_turns(dcp, draft, packed):
         hash_block_size=hash_block,
         max_in_flight_tokens=cfg.max_in_flight_tokens,
         enable_caching=True,
+        num_prefill_lookahead=cfg.num_prefill_lookahead_tokens,
         num_hash_lookahead_tokens=cfg.num_hash_lookahead_tokens,
         dcp_world_size=dcp,
     )
-    window_ids = [i for i, kind in enumerate(group_kinds(config)) if kind == "SlidingWindowSpec"]
-    peak = [0] * len(window_ids)
+    windows = [
+        mgr for mgr in manager.coordinator.single_type_managers if isinstance(mgr.kv_cache_spec, SlidingWindowSpec)
+    ]
+    peak = [0] * len(windows)
     prompt = [i % 50_000 + 1 for i in range(3 * 5_120 + 900)]
-    first = _request("turn1", prompt)
+    hasher = kv_cache_utils.get_request_block_hasher(hash_block, sha256, cfg.num_hash_lookahead_tokens)
+    first = _request("turn1", prompt, hasher)
     manager.get_computed_blocks(first)
+
+    def allocate(step, lookahead):
+        assert manager.allocate_slots(first, step, num_lookahead_tokens=lookahead) is not None
+        first.num_computed_tokens += step
+        for i, window in enumerate(windows):
+            live = {b.block_id for b in window.req_to_blocks[first.request_id] if not b.is_null}
+            live.update(b.block_id for b in window._held_boundary_blocks[first.request_id].values())
+            peak[i] = max(peak[i], len(live))
+
     while first.num_computed_tokens < first.num_tokens:
         step = min(5_120, first.num_tokens - first.num_computed_tokens)
-        assert manager.allocate_slots(first, step) is not None
-        first.num_computed_tokens += step
+        allocate(step, cfg.num_lookahead_tokens if first.num_computed_tokens else 0)
     for t in range(2_000):
         first.append_output_token_ids(50_001 + t)
-        assert manager.allocate_slots(first, 1, num_lookahead_tokens=NUM_SPEC + 1) is not None
-        first.num_computed_tokens += 1
-        for i, gid in enumerate(window_ids):
-            held = manager.coordinator.single_type_managers[gid].req_to_blocks[first.request_id]
-            peak[i] = max(peak[i], sum(not b.is_null for b in held))
-    cap = [manager.coordinator.single_type_managers[gid].max_admission_blocks_per_request for gid in window_ids]
+        allocate(1, cfg.num_lookahead_tokens)
+    cap = [window.max_admission_blocks_per_request for window in windows]
     manager.free(first)
-    second = _request("turn2", [*first.all_token_ids, *range(60_000, 60_100)])
+    second = _request("turn2", [*first.all_token_ids, *range(60_000, 60_100)], hasher)
     _, hit, *_ = manager.get_computed_blocks(second)
     return hit, peak, cap
 

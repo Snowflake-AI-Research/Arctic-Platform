@@ -15,13 +15,12 @@
 
 """Pack Mamba states at their real size in block-outermost KV layouts.
 
-The platform pads every Mamba state page to the attention page so that the
-uniform-page layout can give all layers one page size. A block-outermost
-layout (e.g. BLHNC) packs mixed page sizes side by side in one slab per block
-id instead, and caps each Mamba group at the states that fit the slab. There
-the padding only takes slab width: unpadded, more states share a slab, the
-Mamba layers need fewer groups, and a request holds fewer state blocks. Block
-sizes, the slab width and prefix-cache alignment are unchanged.
+The platform pads Mamba state pages to the attention page for the uniform-page
+layout. A local KV pool that already packs mixed pages does not need that
+padding, and without it vLLM fits more Mamba layers in each group. This applies to Mamba layers
+with one common padded and unpadded page size. The planner chooses group sizes
+and the slab width from the resulting pages. KV transfer keeps native grouping
+because some connectors use a Mamba page length as the block stride.
 
 Enable through vLLM's ``additional_config``:
 
@@ -34,7 +33,7 @@ For the Arctic inference server, put ``additional_config`` in
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Any
 
 PACKED_KV_PAGES_KEY = "arctic_packed_kv_pages"
 
@@ -49,35 +48,14 @@ def packed_kv_pages_enabled(vllm_config: Any) -> bool:
     return value
 
 
-def packed_kv_cache_groups(
-    vllm_config: Any,
-    kv_cache_spec: dict[str, Any],
-    original: Callable[[Any, dict[str, Any]], list[Any] | None],
-) -> list[Any] | None:
-    """Replacement body for vLLM's ``_get_packed_kv_cache_groups``."""
-    if not packed_kv_pages_enabled(vllm_config):
-        return original(vllm_config, kv_cache_spec)
-
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    # Returning None (not packed) sends the caller to the uniform-page path,
-    # which keeps its own padded specs.
-    return original(
-        vllm_config,
-        {
-            name: replace(spec, page_size_padded=None) if isinstance(spec, MambaSpec) else spec
-            for name, spec in kv_cache_spec.items()
-        },
-    )
-
-
 def ensure_packed_kv_pages_patch() -> None:
-    """Route vLLM's packed hybrid KV grouping through ``packed_kv_cache_groups``."""
+    """Use real Mamba page sizes in vLLM's packed grouping for local KV pools."""
     from arctic_platform.inference.utils import require_supported_vllm_version
 
     require_supported_vllm_version("packed Mamba KV pages")
 
     from vllm.v1.core import kv_cache_planning
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     if getattr(kv_cache_planning._get_packed_kv_cache_groups, "_arctic_packed_kv_pages", False):
         return
@@ -85,7 +63,20 @@ def ensure_packed_kv_pages_patch() -> None:
     original = kv_cache_planning._get_packed_kv_cache_groups
 
     def _get_packed_kv_cache_groups(vllm_config, kv_cache_spec):
-        return packed_kv_cache_groups(vllm_config, kv_cache_spec, original)
+        enabled = packed_kv_pages_enabled(vllm_config)
+        groups = original(vllm_config, kv_cache_spec)
+        if not enabled or groups is None or vllm_config.kv_transfer_config is not None:
+            return groups
+        states = {name: spec for name, spec in kv_cache_spec.items() if isinstance(spec, MambaSpec)}
+        # Splitting a mixed-size state bucket can change the repeat count of unrelated groups.
+        page_sizes = {(spec.page_size_bytes, spec.real_page_size_bytes) for spec in states.values()}
+        if len(page_sizes) != 1:
+            return groups
+        padded, real = page_sizes.pop()
+        if padded == real:
+            return groups
+        unpadded = {name: replace(spec, page_size_padded=None) for name, spec in states.items()}
+        return original(vllm_config, kv_cache_spec | unpadded) or groups
 
     _get_packed_kv_cache_groups._arctic_packed_kv_pages = True
     _get_packed_kv_cache_groups._orig = original
