@@ -144,19 +144,17 @@ def _patch_mamba2_use_triton_ssd():
         scan_output = self.norm(scan_output, gate)
         return self.out_proj(scan_output)
 
+    mixer_cls = _nemotron_h_mamba2_mixer_cls()
+    # Transformers 5.20's mixer has one forward that picks its own kernels; the torch_forward and
+    # cuda_kernels_forward it used to expose are gone, so every call without varlen boundaries goes back to it.
+    hf_forward = mixer_cls.forward
+
     def _patched_forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None):
         if cu_seqlens is not None and cache_params is None and "cuda" in self.in_proj.weight.device.type:
             return _varlen_mamba_forward(self, hidden_states, cu_seqlens)
-        if "cuda" in self.in_proj.weight.device.type:
-            # Disable fused training path (needs causal_conv1d CUDA extension)
-            orig = self.use_mem_eff_path
-            self.use_mem_eff_path = False
-            result = self.cuda_kernels_forward(hidden_states, cache_params, attention_mask)
-            self.use_mem_eff_path = orig
-            return result
-        return self.torch_forward(hidden_states, cache_params, attention_mask)
+        return hf_forward(self, hidden_states, cache_params=cache_params, attention_mask=attention_mask)
 
-    _nemotron_h_mamba2_mixer_cls().forward = _patched_forward
+    mixer_cls.forward = _patched_forward
     _patch_applied = True
     logger.info("Patched NemotronHMamba2Mixer: Triton SSD kernels + varlen (cu_seqlens) support")
 
