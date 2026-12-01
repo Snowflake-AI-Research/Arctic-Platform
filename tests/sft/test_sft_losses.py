@@ -27,9 +27,7 @@ import torch
 from arctic_platform.common.chunked_cross_entropy import chunked_causal_lm_loss
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.sft.processor import LOGIT_LOSS_FNS
-from arctic_platform.sft.processor import SFT_GLOBAL_TOKEN_LOSS_FNS
 from arctic_platform.sft.processor import SFT_LOSS_FNS
-from arctic_platform.sft.processor import count_valid_target_tokens
 from arctic_platform.sft.processor import run_sft_pipeline
 from arctic_platform.sft.processor import sft_ce_loss
 from arctic_platform.sft.processor import sft_loss
@@ -45,8 +43,13 @@ class TestSFTRegistry(TestCasePlus):
         self.assertIn("sft_ce", LOSS_FNS)
         self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
         self.assertEqual(LOGIT_LOSS_FNS, {"sft_ce"})
-        # sft_ce divides by the request's target count; sft's packed reduction weights calls by it.
-        self.assertEqual(SFT_GLOBAL_TOKEN_LOSS_FNS, {"sft", "sft_ce"})
+
+    def test_sft_losses_run_their_own_model_calls(self):
+        from arctic_platform.rl.processors import resolve_loss
+
+        for name in SFT_LOSS_FNS:
+            self.assertIsNotNone(resolve_loss(name).model_call_runner(), name)
+        self.assertIsNone(resolve_loss("grpo").model_call_runner())
 
 
 class TestSFTLoss(TestCasePlus):
@@ -146,42 +149,6 @@ class TestSFTCELoss(TestCasePlus):
         )
         self.assertEqual(metrics["loss.tokens"], 0.0)
         self.assertTrue(torch.isfinite(loss))
-
-
-class TestCountValidTargetTokens(TestCasePlus):
-    """Valid-target accounting the worker all-reduces into ``global_num_tokens``.
-
-    This is the ray-free core of ``_inject_sft_global_token_meta``: it must apply
-    HF's ``labels[:, 1:]`` shift, sum across a list-of-microbatch (gas) shard, and
-    signal "no labels" with ``None`` so the worker skips injection.
-    """
-
-    def test_dict_shard_counts_shifted_valid_targets(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid after [:, 1:] shift
-        self.assertEqual(count_valid_target_tokens({"labels": labels}), 2)
-
-    def test_list_shard_sums_across_microbatches(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid each
-        self.assertEqual(count_valid_target_tokens([{"labels": labels}, {"labels": labels}]), 4)
-
-    def test_missing_labels_returns_none(self):
-        self.assertIsNone(count_valid_target_tokens({"input_ids": torch.zeros(1, 3, dtype=torch.long)}))
-
-    def test_none_labels_value_returns_none(self):
-        # Key present but value None must not crash the shift — treat as no labels.
-        self.assertIsNone(count_valid_target_tokens({"labels": None}))
-
-    def test_list_skips_none_labels_value(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid
-        self.assertEqual(count_valid_target_tokens([{"labels": None}, {"labels": labels}]), 2)
-
-    def test_list_without_labels_returns_none(self):
-        self.assertIsNone(count_valid_target_tokens([{"input_ids": torch.zeros(1, 3, dtype=torch.long)}]))
-
-    def test_list_skips_microbatches_without_labels(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid
-        mixed = [{"input_ids": torch.zeros(1, 3, dtype=torch.long)}, {"labels": labels}]
-        self.assertEqual(count_valid_target_tokens(mixed), 2)
 
 
 class _StubEngine:

@@ -25,7 +25,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from arctic_platform.sft.processor import SFT_LOSS_FNS
 from arctic_platform.sft.processor import run_sft_pipeline
 from arctic_platform.sft.processor import sft_ce_loss
 from arctic_platform.sft.processor import sft_loss
@@ -108,26 +107,6 @@ class TestMissingLabels(TestCasePlus):
                 processing={"loss_fn": "sft"},
                 device="cpu",
             )
-
-
-class TestDispatchDrift(TestCasePlus):
-    def test_worker_dispatches_via_sft_loss_fns(self):
-        """SFT routing uses the canonical set after class-first loss resolution."""
-        from arctic_platform.rl.processors import resolve_loss
-        from arctic_platform.sft.processor import takes_sft_pipeline
-
-        worker_path = Path(__file__).resolve().parents[2] / "arctic_platform" / "common" / "deepspeed_worker.py"
-        src = worker_path.read_text()
-        self.assertIn("takes_sft_pipeline(loss_fn, loss_object)", src)
-        self.assertNotIn('loss_fn in ("sft", "sft_ce")', src)
-        processor_src = (worker_path.parents[1] / "sft" / "processor.py").read_text()
-        self.assertIn("loss_fn in SFT_LOSS_FNS", processor_src)
-        self.assertIn("loss_object.is_legacy_adapter_for(legacy_sft_loss)", processor_src)
-        self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
-        for name in SFT_LOSS_FNS:
-            self.assertTrue(takes_sft_pipeline(name, resolve_loss(name)))
-        self.assertFalse(takes_sft_pipeline("grpo", resolve_loss("grpo")))
-        self.assertFalse(takes_sft_pipeline("sft", None))
 
 
 class TestInitFailureShutdown(TestCasePlus):
@@ -298,7 +277,8 @@ class TestSamplePackingKwargs(TestCasePlus):
 
 
 class TestGasMicrobatchList(TestCasePlus):
-    """H3: list-of-microbatches wire format (no concat → server re-split)."""
+    """``_split_batch`` on the list-of-microbatches wire format. An SFT request reaches it already concatenated by
+    ``sft_batching_callback``; these cut a list directly, as for a loss still on the gradient-accumulation loop."""
 
     def test_split_batch_list_shards_each_microbatch(self):
         from arctic_platform.common.utils.batch import _split_batch
@@ -347,15 +327,6 @@ class TestGasMicrobatchList(TestCasePlus):
 
 
 class TestPerfFixesUnit(TestCasePlus):
-    def test_h7_sft_calls_run_in_the_executor_which_sets_the_boundary(self):
-        root = Path(__file__).resolve().parents[2] / "arctic_platform"
-        worker = (root / "common" / "deepspeed_worker.py").read_text()
-        execute = (root / "rl" / "processors" / "execute.py").read_text()
-        # The GAS loop no longer runs SFT; execute_calls marks only the last call as the boundary.
-        self.assertNotIn("run_sft_pipeline(", worker)
-        self.assertIn("run_sft_pipeline(", execute)
-        self.assertIn("set_gradient_accumulation_boundary(call.is_boundary)", execute)
-
     def test_h4_move_batch_uses_non_blocking(self):
         worker_path = Path(__file__).resolve().parents[2] / "arctic_platform" / "common" / "deepspeed_worker.py"
         src = worker_path.read_text()

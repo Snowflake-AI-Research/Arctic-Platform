@@ -897,10 +897,6 @@ class ArcticRLRayServer:
         settings = info["call_plan_settings"]
         return None if settings is None else CallPlanSettings(**settings)
 
-    async def _request_call_plan(self, job_id: int, workers: list[Any], batch: dict, loss_object):
-        """The settings to plan one request's calls with."""
-        return await self._call_plan_settings(job_id, workers)
-
     async def health(self):
         return {"status": "OK"}
 
@@ -950,7 +946,7 @@ class ArcticRLRayServer:
             batch,
             len(workers),
             sp_size=self.jobs[job_id].get("sp_size", 1),
-            call_plan=await self._request_call_plan(job_id, workers, batch, loss_object),
+            call_plan=await self._call_plan_settings(job_id, workers),
         )
         _attach_loss_object_to_shards(shards, loss_object)
         # The verl driver's ``update_actor`` only consumes ``metrics`` from the
@@ -1029,7 +1025,7 @@ class ArcticRLRayServer:
             batch,
             len(workers),
             sp_size=info.get("sp_size", 1),
-            call_plan=await self._request_call_plan(job_id, workers, batch, loss_object),
+            call_plan=await self._call_plan_settings(job_id, workers),
         )
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True

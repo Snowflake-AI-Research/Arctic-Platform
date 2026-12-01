@@ -31,6 +31,7 @@ from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
+from arctic_platform.common.registry import register_loss_fn
 from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.registry import RegistryMeta
 from arctic_platform.registry import RegistryValidationError
@@ -156,6 +157,22 @@ def test_loss_resolver_preserves_legacy_fallback_metadata(monkeypatch):
     assert loss_object.is_legacy_adapter_for(function_loss)
     loss_object.output_callback(outputs)
     assert set(outputs) == {"logprobs"}
+
+
+def test_a_registered_model_call_runner_reaches_the_loss_object_and_is_not_replaced():
+    def runner(*_args, **_kwargs):
+        return {}
+
+    def function_loss(model_outputs, batch, meta, config, device):
+        return torch.tensor(0.0), {}
+
+    register_loss_fn("_runner_test", model_call_runner=runner)(function_loss)
+    try:
+        assert resolve_loss("_runner_test").model_call_runner() is runner
+        with pytest.raises(ValueError, match="refusing to replace model_call_runner on registered '_runner_test'"):
+            register_loss_fn("_runner_test", model_call_runner=lambda *a, **k: {})(function_loss)
+    finally:
+        LOSS_FNS.pop("_runner_test", None)
 
 
 def test_legacy_adapter_canonicalizes_structurally_compatible_foreign_reduction(monkeypatch):
@@ -288,6 +305,7 @@ def test_base_loss_callbacks_are_safe_defaults():
     assert loss_object.model_forward_callback(kwargs, context, config, output_keys) is None
     assert loss_object.packed_reduction_callback([context], config, loss_object.name) is None
     assert loss_object.model_call_count_callback([1], config) is None
+    assert loss_object.model_call_runner() is None
     assert loss_object.metrics_callback([metrics], metrics) is None
     assert loss_object.reporting_callback([metrics], metrics, 6.0) == 6.0
     assert loss_object.output_callback(outputs) is None

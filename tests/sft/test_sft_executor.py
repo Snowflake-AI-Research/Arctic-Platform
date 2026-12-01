@@ -31,7 +31,6 @@ from arctic_platform.common.utils.batch import combine_metric_microbatches
 from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.common.utils.batch import split_dict
 from arctic_platform.rl.processors.execute import execute_calls
-from arctic_platform.sft.processor import count_valid_target_tokens
 from arctic_platform.sft.processor import run_sft_pipeline
 from arctic_platform.sft.processor import sft_batching_callback
 from arctic_platform.testing_utils import torch_assert_close
@@ -130,7 +129,8 @@ def _old_loop(chunks, loss_fn, config=None, backward=True):
     engine = Engine()
     meta = {"pad_token_id": PAD}
     if loss_fn == "sft_ce":
-        meta.update(global_num_tokens=count_valid_target_tokens(list(chunks)), dp_size=1)
+        targets = sum(int((chunk["labels"][:, 1:] != -100).sum()) for chunk in chunks)
+        meta.update(global_num_tokens=targets, dp_size=1)
     processing = {"loss_fn": loss_fn, "config": config or {}}
     metrics = [
         run_sft_pipeline(engine, dict(chunk), dict(meta), processing, "cpu", backward=backward)["metrics"]
@@ -191,14 +191,13 @@ def test_a_dict_request_matches_the_gas_loop(loss_fn, budget):
     assert loss == pytest.approx(want_loss, abs=ATOL)
 
 
-def test_sft_no_longer_depends_on_the_partition():
+@pytest.mark.parametrize("budget, gas", [(None, 1), (None, 3), (9, 3), (20, 2)])
+def test_sft_trains_the_request_token_mean_however_the_calls_are_cut(budget, gas):
     batch = _rows(LENGTHS, PROMPTS)
     one_call, _ = _old_loop([batch], "sft")
-    three_calls, _ = _old_loop(split_dict(batch, 3), "sft")
-    engines, _, _, _ = _planned(_request(batch, "sft"), budget=12)
+    engines, _, plans, _ = _planned(_request(batch, "sft"), budget=budget, gas=gas)
+    assert len(plans[0]) == gas or budget is not None
     _assert_dp_grads(engines, one_call)
-    grad = next(iter(one_call.grads()))
-    assert not torch.allclose(one_call.grads()[grad], three_calls.grads()[grad], atol=1e-3)
 
 
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
@@ -214,13 +213,12 @@ def test_a_microbatch_list_is_concatenated_and_replanned(loss_fn):
 
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
 def test_dp_shards_with_padding_calls_and_a_row_without_targets_match_one_rank(loss_fn):
-    batch = _rows((7, 3, 9, 5, 4, 4), (2, 1, 3, 1, 2, 4))
-    trained = {key: value[:5] for key, value in batch.items()}
-    reference, want_loss = _old_loop([trained], loss_fn)
-    # The last row has no targets and is dropped; arrival order then cuts rows (7, 3, 9) and (5, 4), and calls of at
-    # most 9 tokens give the second rank two real calls and one padding call.
+    batch = _rows((9, 9, 4, 5, 4), (3, 2, 4, 1, 2))
+    reference, want_loss = _old_loop([batch], loss_fn)
+    # Arrival order cuts rows (9, 9, 4) and (5, 4); the third row has no targets. Calls of at most 9 tokens give the
+    # first rank three calls and the second fewer real ones, padded to three.
     request = _request(batch, loss_fn, balance_batch=False)
-    engines, loss, plans, request = _planned(request, num_workers=2, budget=9)
+    engines, loss, plans, request = _planned(request, num_workers=2, budget=9, gas=1)
     assert int(request["batch"]["input_ids"].shape[0]) == 5
     assert len(plans[0]) == len(plans[1])
     assert any(call.is_padding for plan in plans for call in plan)
@@ -294,7 +292,7 @@ def test_an_unmasked_row_start_is_refused_before_any_backward():
     meta = {"pad_token_id": PAD, "global_num_tokens": 30, "dp_size": 1}
     (calls,) = plan_request_calls([batch], meta, CallPlanSettings(max_tokens_per_mb=12))
     engine = Engine()
-    with pytest.raises(ValueError, match="unmasked label at a row's first token"):
+    with pytest.raises(ValueError, match="unmasked label at the first token of 1 of"):
         execute_calls(engine, batch, meta, {"loss_fn": "sft"}, calls, backward=True, device="cpu", budgeted=True)
     assert engine.backwards == 0
 
@@ -337,5 +335,81 @@ def test_the_worker_refuses_sft_off_the_planned_path(batch_kind):
     else:
         meta["zorro_train_enable"] = True
     request = {"batch": batch, "meta": meta, "processing": {"loss_fn": "sft"}}
-    with pytest.raises(ValueError, match="an SFT request runs as planned calls"):
+    with pytest.raises(ValueError, match="'sft' runs its own model calls"):
         worker._forward_maybe_backward(request, backward=True)
+
+
+def test_a_request_with_as_many_rows_as_workers_keeps_its_rows_without_targets():
+    batch = _rows((7, 4, 5), (2, 4, 5))
+    reference, _ = _old_loop([batch], "sft")
+    engines, _, _, request = _planned(_request(batch, "sft", balance_batch=False), num_workers=3)
+    assert int(request["batch"]["input_ids"].shape[0]) == 3
+    assert request["meta"]["global_num_tokens"] == 5
+    _assert_dp_grads(engines, reference)
+
+
+@pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
+def test_a_request_without_targets_trains_nothing(loss_fn):
+    batch = _rows((5, 3), (5, 3))
+    engines, loss, _, request = _planned(_request(batch, loss_fn), budget=5)
+    assert request["meta"]["global_num_tokens"] == 0
+    grads = engines[0].grads()
+    assert grads and all(not grad.any() for grad in grads.values())
+    assert loss == 0.0
+
+
+@pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
+def test_unmasked_first_labels_train_as_the_gas_loop(loss_fn):
+    batch = _rows(LENGTHS, PROMPTS)
+    batch["labels"] = torch.where(batch["attention_mask"] != 0, batch["input_ids"], -100)
+    reference, want_loss = _old_loop([batch] if loss_fn == "sft" else split_dict(batch, 3), loss_fn)
+    engines, loss, _, request = _planned(_request(batch, loss_fn), budget=12)
+    assert bool((request["batch"]["labels"][:, 0] == -100).all())
+    _assert_dp_grads(engines, reference)
+    assert loss == pytest.approx(want_loss, abs=ATOL)
+
+
+def test_a_zero_target_sft_call_stays_on_the_graph():
+    engine = Engine()
+    batch = _rows((5, 3), (5, 3))
+    result = run_sft_pipeline(engine, batch, {"pad_token_id": PAD}, {"loss_fn": "sft"}, "cpu", backward="loss_only")
+    loss = result["loss_tensor"]
+    assert loss.grad_fn is not None and float(loss.detach()) == 0.0
+    loss.backward()
+    grads = engine.grads()
+    assert grads.keys() == {name for name, _ in engine.module.named_parameters()}
+    assert all(not grad.any() for grad in grads.values())
+
+
+def test_an_sft_call_without_the_request_target_count_is_refused():
+    batch = _rows(LENGTHS, PROMPTS)
+    meta = {"pad_token_id": PAD, "dp_size": 1}
+    (calls,) = plan_request_calls([batch], meta, CallPlanSettings(max_tokens_per_mb=12))
+    engine = Engine()
+    with pytest.raises(ValueError, match="needs meta\\['global_num_tokens'\\]"):
+        execute_calls(engine, batch, meta, {"loss_fn": "sft"}, calls, backward=True, device="cpu", budgeted=True)
+    assert engine.backwards == 0
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        (lambda b: b.update(labels=b["labels"][:, :-1]), "same shape, got input_ids \\(6, 9\\) and labels \\(6, 8\\)"),
+        (lambda b: b.update(attention_mask=b["attention_mask"][:, :-1]), "attention_mask must be \\[B, S\\]"),
+        (lambda b: b.update(weights=torch.ones(6, 3)), "neither \\[B, S, ...\\] nor \\[B\\]"),
+        (lambda b: b.update(tag="x"), "'tag' is a str, not a tensor"),
+        (lambda b: b.update(position_ids=torch.arange(9).expand(6, 9) + 1), "row 0's document at column 0 has"),
+    ],
+)
+def test_the_batching_callback_refuses_a_malformed_request(change, match):
+    batch = _rows(LENGTHS, PROMPTS)
+    change(batch)
+    with pytest.raises(ValueError, match=match):
+        sft_batching_callback(_request(batch, "sft"))
+
+
+def test_the_batching_callback_refuses_microbatches_with_different_tensors():
+    first, second = _rows((7, 3), (2, 1)), _rows((5,), (1,), seed=2)
+    second["weights"] = torch.ones(1)
+    with pytest.raises(ValueError, match="microbatch 1 has \\['input_ids', 'labels', 'weights'\\]"):
+        sft_batching_callback(_request([first, second], "sft", gas_microbatches=True))

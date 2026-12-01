@@ -603,8 +603,8 @@ Shell override: `remote_backend.train.zorro_train.enable=True`.
 
 ## Model calls and prefix sharing
 
-The on-prem server plans every RL `fwd_bwd` / `fwd_no_grad` request's model
-calls before it dispatches the DP shards (`arctic_platform/common/call_plan.py`).
+The on-prem server plans every `fwd_bwd` / `fwd_no_grad` request's model
+calls, RL and SFT, before it dispatches the DP shards (`arctic_platform/common/call_plan.py`).
 Each shard's rows are packed into calls of at most `max_tokens_per_mb` unique
 tokens (a row longer than the budget gets a call of its own, over it), and
 every shard gets the same number of calls, padded with zero-loss
@@ -613,8 +613,9 @@ repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
 `meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else
 none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
 The calls accumulate into the next `step()`. A request with
-`zorro_train_enable` and SFT's microbatch lists keep the worker's
-`gradient_accumulation_steps` loop.
+`zorro_train_enable`, or a microbatch list, keeps the worker's
+`gradient_accumulation_steps` loop; SFT's batching callback concatenates a
+list first, and the worker refuses an SFT request on that loop.
 
 `ds_worker_config.prefix_sharing: True` also stores each prompt group's shared prompt once per call. Rows share the
 tokens they agree on before the first position a loss reads, rounded down to

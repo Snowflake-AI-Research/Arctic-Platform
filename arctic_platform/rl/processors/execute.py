@@ -19,8 +19,9 @@ Every call, sharing or not, gets a :class:`PackedLayout`, and its forward, loss 
 :func:`using_layout`, so a backward (and an activation-checkpoint recompute) still sees the layout that its forward
 packed with. Accumulation is unmanaged: the last call is the gradient-accumulation boundary on every rank, and the
 caller steps once. A padding call repeats an earlier call with its loss scaled to zero, so it adds no gradient but
-enters every collective its peers do. An SFT loss's calls run through ``run_sft_pipeline``, the plain HF causal-LM
-surface, instead of ``run_pipeline``; everything else is shared.
+enters every collective its peers do. Each call runs through ``run_pipeline``, or through the loss's
+``model_call_runner`` when it registers one (the SFT losses run the plain HF causal-LM surface); everything else is
+shared.
 
 A loss that declares no packed reduction keeps the worker's rule from before planning: every call backpropagates its
 loss unscaled, the reported loss is the calls' mean, and metrics combine as microbatches do. That is right for a
@@ -46,8 +47,6 @@ from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.groups import batch_input_ids
 from arctic_platform.common.utils.batch import combine_metric_microbatches
 from arctic_platform.rl.utils.batch import detensorize
-from arctic_platform.sft.processor import run_sft_pipeline
-from arctic_platform.sft.processor import takes_sft_pipeline
 
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from .base_loss import BaseLoss
@@ -219,7 +218,7 @@ def execute_calls(
         for index in range(len(packed)):
             validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
 
-    sft = takes_sft_pipeline(loss_fn_name, loss_object)
+    run_call = (loss_object.model_call_runner() if loss_object is not None else None) or run_pipeline
     model = _model(engine)
     counters = _routing_counters(model)
     losses: list[float] = []
@@ -232,28 +231,18 @@ def execute_calls(
         # A padding call's forward counts routes a second time; its counts must not reach the expert-bias update.
         saved_counts = [counter.clone() for counter in counters] if call.is_padding else []
         with using_layout(model, call_batch.layout):
-            if sft:
-                result = run_sft_pipeline(
-                    engine,
-                    dict(call_batch.model_batch),
-                    dict(call_batch.context),
-                    processing,
-                    str(device),
-                    backward="loss_only" if backward else False,
-                )
-            else:
-                result = run_pipeline(
-                    engine,
-                    (),
-                    dict(call_batch.model_batch),
-                    dict(call_batch.context),
-                    processing,
-                    str(device),
-                    backward="loss_only" if backward else False,
-                    return_tensors=True,
-                    validate_loss_callback=False,
-                    loss_object=loss_object,
-                )
+            result = run_call(
+                engine,
+                (),
+                dict(call_batch.model_batch),
+                dict(call_batch.context),
+                processing,
+                str(device),
+                backward="loss_only" if backward else False,
+                return_tensors=True,
+                validate_loss_callback=False,
+                loss_object=loss_object,
+            )
             if backward:
                 if call.is_padding:
                     scale = 0.0

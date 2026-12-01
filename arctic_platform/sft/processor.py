@@ -15,8 +15,9 @@
 
 """SFT processors — separate from the GRPO pipeline.
 
-SFT requests run through the planned calls of ``execute_calls`` like RL requests; only the model call differs:
-``run_sft_pipeline`` runs one packed call on the plain HF causal-LM surface instead of ``run_pipeline``.
+SFT requests run through the planned calls of ``execute_calls`` like RL requests; only the model call differs: the
+SFT losses register ``run_sft_pipeline`` as their ``model_call_runner``, which runs one packed call on the plain HF
+causal-LM surface instead of ``run_pipeline``.
 
 ``sft`` hands ``labels`` to the HF causal-LM and reads ``outputs.loss`` (HF does the shift + CE with
 ``ignore_index=-100``); its packed reduction weights each call's token mean by the call's share of the request's
@@ -66,26 +67,6 @@ def _require_labels(batch: dict, who: str) -> torch.Tensor:
     return labels
 
 
-def count_valid_target_tokens(batch: Any) -> int | None:
-    """Valid next-token targets after HF's ``labels[:, 1:]`` / ``-100`` shift.
-
-    ``batch`` is one microbatch dict or a gas list of them. ``None`` means no
-    labels (skip global-token injection); ``0`` means all positions masked.
-    """
-    if isinstance(batch, list):
-        mbs = [mb for mb in batch if isinstance(mb, dict) and mb.get("labels") is not None]
-        if not mbs:
-            return None
-        return sum(count_valid_target_tokens(mb) for mb in mbs)
-    if not isinstance(batch, dict) or batch.get("labels") is None:
-        return None
-    targets = batch["labels"][:, 1:] != IGNORE_INDEX
-    mask = batch.get("attention_mask")
-    if torch.is_tensor(mask) and tuple(mask.shape) == tuple(batch["labels"].shape):
-        targets &= mask[:, 1:].to(targets.device) != 0
-    return int(targets.sum().item())
-
-
 def _document_starts(cells: torch.Tensor, positions: torch.Tensor | None, segments: torch.Tensor) -> list[int]:
     """Where one row's documents start, as offsets into its valid ``cells``: the first cell, every
     ``position_ids`` restart, and every change of a segment-id ``attention_mask``."""
@@ -99,42 +80,81 @@ def _document_starts(cells: torch.Tensor, positions: torch.Tensor | None, segmen
     return starts.nonzero().squeeze(-1).tolist()
 
 
-def _request_documents(microbatch: dict) -> list[dict]:
-    """One dict of 1-D tensors per document of ``microbatch``'s rows, in row order, each row's first label masked."""
+def _row_tensors(microbatch: dict) -> list[str]:
+    """The keys of ``microbatch``'s tensors that become each document's, sorted."""
+    keys = []
+    for key, value in microbatch.items():
+        if key in ("attention_mask", "position_ids") or value is None:
+            continue
+        if not torch.is_tensor(value):
+            raise ValueError(
+                f"an SFT request's batch value {key!r} is a {type(value).__name__}, not a tensor; "
+                "send per-request settings on meta"
+            )
+        keys.append(key)
+    return sorted(keys)
+
+
+def _request_documents(microbatch: dict) -> list[list[dict]]:
+    """Per row of ``microbatch``, one dict of 1-D tensors per document, each document's first label masked. A row
+    without valid tokens has one empty document."""
     input_ids = microbatch.get("input_ids")
     labels = _require_labels(microbatch, "an SFT request")
     if not torch.is_tensor(input_ids) or input_ids.ndim != 2 or tuple(labels.shape) != tuple(input_ids.shape):
-        raise ValueError("an SFT request needs [B, S] input_ids and labels of the same shape")
+        raise ValueError(
+            "an SFT request needs [B, S] input_ids and labels of the same shape, got input_ids "
+            f"{tuple(input_ids.shape) if torch.is_tensor(input_ids) else type(input_ids).__name__} and labels "
+            f"{tuple(labels.shape)}"
+        )
     n_rows, width = input_ids.shape
     mask = microbatch.get("attention_mask")
     if mask is None:
         mask = torch.ones_like(input_ids)
+    elif tuple(mask.shape) != (n_rows, width):
+        raise ValueError(
+            f"an SFT request's attention_mask must be [B, S] = {(n_rows, width)}, got {tuple(mask.shape)}"
+        )
     positions = microbatch.get("position_ids")
     if positions is not None and tuple(positions.shape) != (n_rows, width):
-        raise ValueError(f"an SFT request's position_ids must be [B, S], got {tuple(positions.shape)}")
+        raise ValueError(
+            f"an SFT request's position_ids must be [B, S] = {(n_rows, width)}, got {tuple(positions.shape)}"
+        )
     per_token, per_row = {}, {}
-    for key, value in microbatch.items():
-        if key in ("attention_mask", "position_ids") or not torch.is_tensor(value):
-            continue
+    for key in _row_tensors(microbatch):
+        value = microbatch[key]
         if value.ndim >= 2 and tuple(value.shape[:2]) == (n_rows, width):
             per_token[key] = value
         elif value.ndim == 1 and int(value.shape[0]) == n_rows:
             per_row[key] = value
         else:
-            raise ValueError(f"an SFT request's {key!r} is neither [B, S, ...] nor [B]: {tuple(value.shape)}")
-    documents = []
+            raise ValueError(
+                f"an SFT request's {key!r} is neither [B, S, ...] nor [B] with B, S = {n_rows}, {width}: "
+                f"{tuple(value.shape)}"
+            )
+    rows = []
     for row in range(n_rows):
+        documents = []
         cells = (mask[row] != 0).nonzero().squeeze(-1)
         row_positions = None if positions is None else positions[row, cells]
-        starts = _document_starts(cells, row_positions, mask[row, cells])
+        starts = _document_starts(cells, row_positions, mask[row, cells]) or [0]
         for begin, end in zip(starts, starts[1:] + [int(cells.numel())]):
             index = cells[begin:end]
+            if row_positions is not None and not torch.equal(
+                row_positions[begin:end],
+                torch.arange(end - begin, dtype=row_positions.dtype, device=row_positions.device),
+            ):
+                raise ValueError(
+                    f"an SFT document's position_ids must count 0, 1, ... from its first token; row {row}'s "
+                    f"document at column {int(index[0])} has {row_positions[begin:end][:4].tolist()}..."
+                )
             document = {key: value[row, index] for key, value in per_token.items()}
             document.update({key: value[row] for key, value in per_row.items()})
             document["labels"] = document["labels"].clone()
-            document["labels"][0] = IGNORE_INDEX
+            if document["labels"].numel():
+                document["labels"][0] = IGNORE_INDEX
             documents.append(document)
-    return documents
+        rows.append(documents)
+    return rows
 
 
 def _stack_documents(documents: list[dict], pad_token_id: int) -> dict:
@@ -163,8 +183,10 @@ def sft_batching_callback(request: dict) -> None:
     sample-packed row is cut where its ``position_ids`` restart (or its segment-id ``attention_mask`` changes), so
     packing keeps its documents apart; the target from one document's last token to the next document's first is
     dropped. Every row's first label is masked, which the unpacked model never predicts and a packed call would
-    predict from the previous row. A document without targets adds nothing to the loss and is dropped, unless no
-    document has targets. ``meta["global_num_tokens"]`` becomes the request's target count.
+    predict from the previous row. A document without targets adds nothing to the loss and is dropped, except that a
+    row without targets keeps its first document (empty if the row has no valid tokens), so the request keeps at least
+    as many rows as it arrived with, one per DP worker. ``meta["global_num_tokens"]`` becomes the request's target
+    count, which may be 0.
     """
     from arctic_platform.common.utils.batch import unpack_batch
 
@@ -172,13 +194,27 @@ def sft_batching_callback(request: dict) -> None:
     meta = dict(meta)
     microbatches = batch if isinstance(batch, list) else [batch]
     if not microbatches or not all(isinstance(microbatch, dict) for microbatch in microbatches):
-        raise ValueError("an SFT request's batch must be a dict of [B, S] tensors or a non-empty list of them")
-    documents = [document for microbatch in microbatches for document in _request_documents(microbatch)]
-    if not documents:
-        raise ValueError("an SFT request has no valid tokens")
-    trained = [document for document in documents if bool((document["labels"] != IGNORE_INDEX).any())]
+        raise ValueError(
+            "an SFT request's batch must be a dict of [B, S] tensors or a non-empty list of them, got "
+            f"{type(batch).__name__}"
+            + (f" of {sorted({type(microbatch).__name__ for microbatch in batch})}" if isinstance(batch, list) else "")
+        )
+    keys = [_row_tensors(microbatch) for microbatch in microbatches]
+    for index, microbatch_keys in enumerate(keys):
+        if microbatch_keys != keys[0]:
+            raise ValueError(
+                f"an SFT request's microbatches carry different tensors: microbatch 0 has {keys[0]}, microbatch "
+                f"{index} has {microbatch_keys}"
+            )
+    documents = []
+    for microbatch in microbatches:
+        for row in _request_documents(microbatch):
+            trained = [document for document in row if bool((document["labels"] != IGNORE_INDEX).any())]
+            documents.extend(trained or row[:1])
+    if not any(document["input_ids"].numel() for document in documents):
+        raise ValueError(f"an SFT request has no valid tokens in any of its {len(documents)} rows")
     pad_token_id = int(meta.get("pad_token_id", 0) or 0)
-    batch = _stack_documents(trained or documents, pad_token_id)
+    batch = _stack_documents(documents, pad_token_id)
     for key in ("sample_packing", "gas_microbatches", "drop_position_ids"):
         meta.pop(key, None)
     meta["global_num_tokens"] = int((batch["labels"] != IGNORE_INDEX).sum())
@@ -191,36 +227,54 @@ def _call_targets(context: dict) -> int:
     return int((labels != IGNORE_INDEX).sum())
 
 
-def _require_masked_row_starts(context: dict, config: dict) -> None:
-    """A packed SFT call's first label of each row must be masked, or the call trains across rows."""
+def _request_target_count(context: dict) -> int:
+    total = context.get("global_num_tokens")
+    if total is None:
+        raise ValueError(
+            "an SFT call needs meta['global_num_tokens'], the request's target count that sft_batching_callback"
+            " stamps before sharding; got meta keys"
+            f" {sorted(key for key in context if not torch.is_tensor(context[key]))}"
+        )
+    return int(total)
+
+
+def _validate_sft_call(context: dict, config: dict) -> None:
+    """An SFT call needs the request's target count, and a packed one each row's first label masked, or the call
+    trains across rows."""
+    _request_target_count(context)
     cu_seqlens = context.get("cu_seqlens")
     if cu_seqlens is None:
         return
     labels = _require_labels(context, "an SFT call").reshape(-1)
     starts = cu_seqlens[:-1].to(labels.device, torch.long)
     starts = starts[starts < labels.numel()]
-    if bool((labels[starts] != IGNORE_INDEX).any()):
+    unmasked = int((labels[starts] != IGNORE_INDEX).sum())
+    if unmasked:
         raise ValueError(
-            "a packed SFT call has an unmasked label at a row's first token, which would train one row on the "
-            "previous row's last token; send SFT requests through sft_batching_callback"
+            f"a packed SFT call has an unmasked label at the first token of {unmasked} of its {starts.numel()} rows, "
+            "which would train one row on the previous row's last token; send SFT requests through "
+            "sft_batching_callback"
         )
 
 
 def _sft_packed_reduction(microbatches, config: dict, loss_fn_name: str):
     """Scale each call's token mean by its share of the request's targets (``× dp_size``, which DP averaging
-    undoes), so the gradient is the request's token mean. Without the request's count, the shard's."""
+    undoes), so the gradient is the request's token mean. A request without targets scales every call to 0."""
     from arctic_platform.rl.processors.packed_reduction import PackedLossReduction
 
     targets = [_call_targets(microbatch) for microbatch in microbatches]
-    total = microbatches[0].get("global_num_tokens")
+    total = _request_target_count(microbatches[0])
     dp_size = int(microbatches[0].get("dp_size", 1) or 1)
-    if not total:
-        total, dp_size = sum(targets), 1
     return PackedLossReduction(
         loss_scales=tuple(n * dp_size / total if total else 0.0 for n in targets),
         reporting_weights=tuple(float(n) for n in targets) if sum(targets) else (1.0,) * len(targets),
         loss_is_additive=False,
     )
+
+
+def _run_sft_call(engine, args, batch, meta, processing, device, *, backward, **_) -> dict:
+    """The SFT losses' ``model_call_runner``: one planned call on the plain HF causal-LM surface."""
+    return run_sft_pipeline(engine, batch, meta, processing, device, backward=backward)
 
 
 def _paired_loss_metrics(loss_sum: float, tokens: float) -> dict:
@@ -231,8 +285,9 @@ def _paired_loss_metrics(loss_sum: float, tokens: float) -> dict:
 @register_loss_fn(
     "sft",
     batching_callback=sft_batching_callback,
-    validation_callback=_require_masked_row_starts,
+    validation_callback=_validate_sft_call,
     packed_loss_reduction=_sft_packed_reduction,
+    model_call_runner=_run_sft_call,
 )
 def sft_loss(
     model_outputs: dict,
@@ -258,8 +313,13 @@ def sft_loss(
     # HF CE targets are labels[:, 1:], ignore_index=-100.
     n_valid = int((labels[:, 1:] != -100).sum().item())
     if n_valid == 0:
-        # HF CE is NaN when every target is ignore_index.
-        loss = torch.zeros_like(loss, requires_grad=loss.requires_grad)
+        # HF CE is NaN when every target is ignore_index. The zero stays on the logits' graph so a backward still
+        # reaches every parameter and enters the same gradient collectives as its peers' calls.
+        logits = model_outputs.get("logits")
+        if logits is not None and logits.requires_grad:
+            loss = (logits[..., :1].float().sum() * 0.0).to(loss.dtype)
+        else:
+            loss = torch.zeros_like(loss, requires_grad=loss.requires_grad)
     # Reconstruct Σ CE from HF's token-mean so cross-rank aggregation stays exact.
     loss_sum = float(loss.detach().float().item()) * n_valid
     return loss, _paired_loss_metrics(loss_sum, n_valid)
@@ -268,27 +328,14 @@ def sft_loss(
 # Loss fns that need raw logits (rather than HF's scalar ``outputs.loss``).
 LOGIT_LOSS_FNS = {"sft_ce"}
 
-# Each planned call of these runs through ``run_sft_pipeline`` rather than ``run_pipeline``.
 SFT_LOSS_FNS = {"sft", "sft_ce"}
-
-# The worker injects ``global_num_tokens`` + ``dp_size`` when a request arrives without them.
-SFT_GLOBAL_TOKEN_LOSS_FNS = {"sft", "sft_ce"}
-
-
-def takes_sft_pipeline(loss_fn: Any, loss_object: Any) -> bool:
-    """Whether a request's planned calls run through ``run_sft_pipeline`` rather than ``run_pipeline``."""
-    from arctic_platform.common.registry import LOSS_FNS
-
-    legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
-    return (
-        legacy_sft_loss is not None and loss_object is not None and loss_object.is_legacy_adapter_for(legacy_sft_loss)
-    )
 
 
 @register_loss_fn(
     "sft_ce",
     batching_callback=sft_batching_callback,
-    validation_callback=_require_masked_row_starts,
+    validation_callback=_validate_sft_call,
+    model_call_runner=_run_sft_call,
 )
 @declare_loss_capabilities(NORMALIZES_BY_REQUEST_TOKENS)
 def sft_ce_loss(
@@ -475,8 +522,9 @@ def run_sft_pipeline(
 
     ``execute_calls`` passes a packed call (``cu_seqlens`` on ``meta``): ``input_ids``, ``labels`` and per-row
     ``position_ids`` as ``[1, T]``, no ``attention_mask``, so HF FA2 / SDPA keep each row apart. A dense ``[B, S]``
-    batch passes ``attention_mask`` instead. No GRPO packing/unpad pipeline — SFT stays on the plain HF causal-LM
-    surface. ``backward="loss_only"`` returns the loss tensor as ``"loss_tensor"`` for the caller's scaled backward.
+    batch passes ``attention_mask`` instead; only a direct caller sends one, since planned calls are always packed.
+    No GRPO packing/unpad pipeline — SFT stays on the plain HF causal-LM surface. ``backward="loss_only"`` returns
+    the loss tensor as ``"loss_tensor"`` for the caller's scaled backward.
     """
     from arctic_platform import sft_profile
 
@@ -543,7 +591,7 @@ def run_sft_pipeline(
         model_outputs: dict[str, Any] = {}
         if hasattr(outputs, "loss") and outputs.loss is not None:
             model_outputs["loss"] = outputs.loss
-        if need_logits:
+        if getattr(outputs, "logits", None) is not None:
             # Consumed locally by the loss_fn only; never placed on the wire response.
             model_outputs["logits"] = outputs.logits
 

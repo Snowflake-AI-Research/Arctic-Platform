@@ -125,7 +125,6 @@ the client must not touch CUDA.
     ],
     "meta": {
         "pad_token_id": int,
-        "gas_microbatches": True,
         "sample_packing": bool,             # optional
     },
     "processing": {"loss_fn": "sft"},       # or "sft_ce"
@@ -138,15 +137,26 @@ token budget), and the worker runs them with `execute_calls`. Before that, the
 server's SFT batching callback makes the request one `[B, S]` row per document:
 
 - A list of microbatches is concatenated; its split does not set the model
-  calls, so `len(batch)` need not equal `gradient_accumulation_steps`.
+  calls, so `len(batch)` need not equal `gradient_accumulation_steps`. Every
+  microbatch must carry the same tensors.
 - Every row's first label is masked. The model never predicts a row's first
   token; in a packed call it would be predicted from the previous row.
 - A document without targets (`labels == -100` everywhere) adds nothing to
-  the loss and is dropped, unless no document has targets.
-- `meta["global_num_tokens"]` becomes the request's target count.
+  the loss and is dropped, except that a row without targets keeps its first
+  document. The request so keeps at least as many rows as it arrived with,
+  one per DP worker.
+- `meta["global_num_tokens"]` becomes the request's target count. A request
+  without targets trains nothing: every call's loss is scaled to 0.
 
-Missing `labels` raises a clear `ValueError`. All-masked labels contribute
-`(loss.sum=0, loss.tokens=0)` so they cancel cleanly in the global token-mean.
+Missing `labels` raises a clear `ValueError`, and so does a batch value that
+is not a tensor, a tensor that is neither `[B, S, ...]` nor `[B]`, or a
+document whose `position_ids` do not count 0, 1, ... from its first token.
+All-masked labels contribute `(loss.sum=0, loss.tokens=0)` so they cancel
+cleanly in the global token-mean.
+
+The worker refuses an SFT request that bypasses the planned calls: a
+microbatch list that skipped the batching callback, or `zorro_train_enable`.
+A model call also needs the stamped `global_num_tokens`.
 
 ### Sample packing
 
@@ -156,9 +166,11 @@ boundary** (or a segment-id `attention_mask`). The Arctic trainer forwards
 those `position_ids` and sets `meta["sample_packing"]=True`.
 
 The batching callback cuts each such row into one row per document, and the
-server packs them into model calls itself, keeping documents apart. Client-side
-packing therefore buys nothing on this server. The target from one document's
-last token to the next document's first is dropped, as it is for any two rows.
+server packs them into model calls itself, keeping documents apart. A packed
+request therefore costs the same as sending its documents unpacked: the
+documents travel to the workers as rows padded to the longest one. The target
+from one document's last token to the next document's first is dropped, as it
+is for any two rows.
 
 ## Loss functions: `sft` vs `sft_ce`
 
@@ -177,19 +189,27 @@ is normalized**.
 4. Metrics reconstruct `loss.sum = loss × n_valid` for the reported
    token-mean.
 
+Before planned calls, the worker backpropagated each microbatch's token mean
+unscaled, so the `sft` gradient was the *sum* of the microbatches' means:
+about `gradient_accumulation_steps` × the token mean. It is now the token mean
+itself, so a run that tuned its learning rate for `sft` under
+`gradient_accumulation_steps > 1` needs it raised by about that factor to keep
+the same update. `sft_ce` already divided by the request's target count and is
+unchanged.
+
 ### `sft_ce` — recompute CE from logits
 
 1. Does **not** pass `labels` to the model (skips HF's CE).
-2. Takes raw `logits`, shifts them, runs
-   `F.cross_entropy(..., reduction="sum")` in fp32.
+2. Takes raw `logits`, shifts them, and sums the targets' negative
+   log-probabilities in fp32 (the shared logprob core, the same as the
+   `compute` / `memory` modes below).
 3. Divides the sum by `meta["global_num_tokens"]` (× `dp_size`), a true
    **global token-mean** across DP ranks and model calls, scaled so
    DeepSpeed's gradient all-reduce (which *averages*) still yields the right
    grads. Each call's loss is its share, so the calls' losses add up
    (`NORMALIZES_BY_REQUEST_TOKENS`).
 
-The server's batching callback stamps `global_num_tokens`; the worker
-all-reduces it for a request that arrives without one.
+The server's batching callback stamps `global_num_tokens`.
 
 ### Comparison
 

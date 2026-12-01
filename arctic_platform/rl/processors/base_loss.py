@@ -29,6 +29,7 @@ from arctic_platform.common.registry import LOSS_CAPABILITIES_ATTR
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
+from arctic_platform.common.registry import MODEL_CALL_RUNNER_ATTR
 from arctic_platform.common.registry import NORMALIZES_BY_REQUEST_TOKENS  # noqa: F401
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
@@ -129,6 +130,13 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
     def model_call_count_callback(self, model_call_counts: Sequence[int | None], config: dict) -> None:
         """Validate known model-call counts before execution."""
 
+    def model_call_runner(self) -> Callable | None:
+        """The loss's own runner for each planned model call, in place of ``run_pipeline``, or ``None``.
+
+        ``execute_calls`` calls it with ``run_pipeline``'s arguments. A loss with one runs only as planned calls.
+        """
+        return None
+
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         """Combine or amend metrics after worker results are available."""
 
@@ -190,6 +198,9 @@ class _LegacyLossAdapter(BaseLoss):
         callback = getattr(self._loss_fn, MODEL_CALL_COUNT_CALLBACK_ATTR, None)
         if callback is not None:
             callback(model_call_counts, config)
+
+    def model_call_runner(self) -> Callable | None:
+        return getattr(self._loss_fn, MODEL_CALL_RUNNER_ATTR, None)
 
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         callback = getattr(self._loss_fn, METRICS_CALLBACK_ATTR, None)

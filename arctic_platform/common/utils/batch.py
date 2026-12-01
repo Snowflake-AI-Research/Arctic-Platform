@@ -352,9 +352,11 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None
         planned for the whole request; without it the worker re-splits the
         shard by ``gradient_accumulation_steps``. A ``prefix_sharing`` plan
         keeps each prompt group on one shard where the cut allows.
-      * **list** of microbatch dicts (Arctic SFT trainer, H3): each entry is one
-        GAS microbatch already; DP-shard each microbatch independently so the
-        worker skips concat→``split_dict`` and avoids cross-GAS re-padding.
+      * **list** of microbatch dicts: each entry is one GAS microbatch already,
+        for a loss on the worker's gradient-accumulation loop; DP-shard each
+        microbatch independently so the worker skips concat→``split_dict`` and
+        avoids cross-GAS re-padding. An SFT request's list arrives here already
+        concatenated by its batching callback.
     """
     _, batch_data, meta_data, processing = unpack_batch(batch)
 
