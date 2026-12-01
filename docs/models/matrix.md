@@ -41,6 +41,7 @@ each loader's own validation. The reasons follow the table.
 | `numerics.optimization_dtype` | trainer | parity | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
 | `numerics.reduce_dtype` | trainer | parity | yes | yes | no | yes | yes | yes | no | yes | yes | yes |
 | `numerics.row_invariant_projections` | trainer | parity | yes | yes | no | yes | yes | no | no | no | yes | yes |
+| `numerics.vllm_aligned` | trainer | parity | no | no | no | no | yes | no | yes | no | no | no |
 | `peft` | trainer | mode | no | no | no | no | no | no | yes | yes | no | no |
 | `shard_dense` | trainer | memory | no | no | no | no | no | no | yes | no | no | no |
 | `tiled_mlp.token_chunk_size` | trainer | memory | yes | yes | no | yes | yes | yes | yes | yes | yes | yes |
@@ -79,6 +80,7 @@ each loader's own validation. The reasons follow the table.
 - `numerics.optimization_dtype`: The dtype the trainer keeps and optimizes the weights in: bfloat16 or float32. Today: `ModelSpec.dtype` on the custom MoE loaders.
 - `numerics.reduce_dtype`: The dtype gradients are reduced in. Today: `loader_options.reduce_dtype`.
 - `numerics.row_invariant_projections`: Pad short standard linear projections to a common row count to avoid row-dependent split-K rounding. Off by default because the extra projection work grows with workspace size and narrower outputs. Full determinism also enables the pad. Today: `loader_options.row_invariant_projections`.
+- `numerics.vllm_aligned`: Experimental. For the dense Qwen3 family, run a training forward whose operators call the kernels a batch-invariant vLLM sampler runs, so trainer and sampler logprobs are bitwise equal at the same weights. The sampler must run with VLLM_BATCH_INVARIANT=1, enforce_eager, tensor parallelism 1, the FLASH_ATTN backend, Model Runner V2 and KV-cache page size 16. Requires lm_head.token_chunk_size and rejects liger, compile, tiled_mlp, activation offload, PEFT, ZoRRo Train and sequence parallelism. Today: `loader_options.vllm_aligned`. Remove when: trainer-sampler bitwise parity is the default forward, or GPU runs show it brings no benefit.
 - `peft`: Train adapters (LoRA) instead of the full weights. Today: `patches.peft`.
 - `shard_dense`: Full fine-tuning of a Hugging Face model: the decoder layers' and the input embedding's trainable weights sharded over the GPUs of each node, gathered around each layer call and reduce-scattered in its backward; the LM head stays whole. Today: `patches.dense_shard`.
 - `tiled_mlp.token_chunk_size`: Recompute the MLP in token tiles of this size. Today: `patches.tiled_mlp.token_chunk_size`; `loader_options.tiled_mlp_token_chunk_size`.
@@ -88,7 +90,7 @@ each loader's own validation. The reasons follow the table.
 
 Extends `generic_moe`.
 
-10 of 35 options unsupported.
+11 of 36 options unsupported.
 
 - `attention.sparse_mla` (n/a): DeepSeek V4 runs its own fused sparse attention kernel, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -98,6 +100,7 @@ Extends `generic_moe`.
 - `numerics.fp32_parity` (no): no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
 - `numerics.fp32_routed_weighting` (no): no fp32_routed_weighting option; see glm5_next, qwen4_exp
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: expert adapter integration is not yet supported
 - `shard_dense` (no): the huggingface loader's option (patches.dense_shard)
 - `zorro_train` (no): the loader rejects `patches.zorro_train`
@@ -106,7 +109,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-10 of 35 options unsupported.
+11 of 36 options unsupported.
 
 - `attention.sparse_mla` (n/a): DeepSeek V4.1 runs its own fused sparse attention kernel, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -116,13 +119,14 @@ Extends `generic_moe`.
 - `numerics.fp32_parity` (no): no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
 - `numerics.fp32_routed_weighting` (no): no fp32_routed_weighting option; see glm5_next, qwen4_exp
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: expert adapter integration is not yet supported
 - `shard_dense` (no): the huggingface loader's option (patches.dense_shard)
 - `zorro_train` (no): the loader rejects `patches.zorro_train`
 
 ## `dflash2`
 
-20 of 35 options unsupported.
+21 of 36 options unsupported.
 
 - `attention.sparse_mla` (n/a): neither the DFlash2 draft nor the target it reads uses sparse MLA attention
 - `checkpointing.freq` (no): the loader rejects `patches.gradient_checkpointing`
@@ -153,6 +157,7 @@ Extends `generic_moe`.
 - `numerics.fp32_routed_weighting` (no): the draft has no routed experts
 - `numerics.reduce_dtype` (no): no equivalent option
 - `numerics.row_invariant_projections` (no): this loader does not install the projection pad
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: the draft is trained in full
 - `shard_dense` (no): the dflash2 loader trains only its draft; dense_shard is the huggingface loader's
 - `tiled_mlp.token_chunk_size` (no): the loader rejects `patches.tiled_mlp`
@@ -160,7 +165,7 @@ Extends `generic_moe`.
 
 ## `generic_moe`
 
-10 of 35 options unsupported.
+11 of 36 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -170,6 +175,7 @@ Extends `generic_moe`.
 - `numerics.fp32_parity` (no): no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
 - `numerics.fp32_routed_weighting` (no): no fp32_routed_weighting option; see glm5_next, qwen4_exp
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: expert adapter integration is not yet supported
 - `shard_dense` (no): the huggingface loader's option (patches.dense_shard)
 - `zorro_train` (no): the loader rejects `patches.zorro_train`
@@ -178,7 +184,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-7 of 35 options unsupported.
+7 of 36 options unsupported.
 
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
@@ -190,7 +196,7 @@ Extends `generic_moe`.
 
 ## `glm_moe_dsa`
 
-11 of 35 options unsupported.
+12 of 36 options unsupported.
 
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
@@ -200,13 +206,14 @@ Extends `generic_moe`.
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
 - `numerics.fp32_routed_weighting` (no): no fp32_routed_weighting option; see glm5_next, qwen4_exp
 - `numerics.row_invariant_projections` (no): this loader does not install the projection pad
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: expert adapter integration is not yet supported
 - `shard_dense` (no): the huggingface loader's option (patches.dense_shard)
 - `zorro_train` (no): the loader rejects `patches.zorro_train`
 
 ## `huggingface`
 
-9 of 35 options unsupported.
+9 of 36 options unsupported.
 
 - `attention.sparse_mla` (no): no equivalent option; sparse MLA is used only by the GLM loaders glm_moe_dsa and glm5_next
 - `checkpointing.mode` (no): no equivalent option; `patches.gradient_checkpointing` always recomputes whole layers
@@ -234,7 +241,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-13 of 35 options unsupported.
+14 of 36 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `checkpointing.targets` (no): only full activation checkpointing is supported
@@ -248,12 +255,13 @@ Extends `generic_moe`.
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
 - `numerics.fp32_routed_weighting` (no): no fp32_routed_weighting option; see glm5_next, qwen4_exp
 - `numerics.row_invariant_projections` (no): this loader does not install the projection pad
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `shard_dense` (no): the huggingface loader's option (patches.dense_shard)
 - `zorro_train` (no): the loader rejects `patches.zorro_train`
 
 ## `qwen3_5_moe`
 
-9 of 35 options unsupported.
+10 of 36 options unsupported.
 
 - `attention.sparse_mla` (n/a): Qwen3.5-MoE has no sparse MLA attention
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -262,6 +270,7 @@ Extends `generic_moe`.
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
 - `numerics.fp32_routed_weighting` (no): no fp32_routed_weighting option; see glm5_next, qwen4_exp
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: expert adapter integration is not yet supported
 - `shard_dense` (no): the huggingface loader's option (patches.dense_shard)
 - `zorro_train` (no): the loader rejects `patches.zorro_train`
@@ -270,7 +279,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-8 of 35 options unsupported.
+9 of 36 options unsupported.
 
 - `attention.sparse_mla` (n/a): Qwen3.8-Flash-Next uses QSA attention, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -278,6 +287,7 @@ Extends `generic_moe`.
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
+- `numerics.vllm_aligned` (no): this loader has no vllm_aligned option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: expert adapter integration is not yet supported
 - `shard_dense` (no): the huggingface loader's option (patches.dense_shard)
 - `zorro_train` (no): the loader rejects `patches.zorro_train`

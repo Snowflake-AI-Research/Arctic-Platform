@@ -63,6 +63,7 @@ EXPECTED_KEYS = {
     "numerics.reduce_dtype": ("trainer", "parity"),
     "numerics.fp32_parity": ("trainer", "parity"),
     "numerics.fp32_residual": ("trainer", "parity"),
+    "numerics.vllm_aligned": ("trainer", "parity"),
     "numerics.fp32_routed_weighting": ("trainer", "parity"),
     "numerics.fp32_kda": ("trainer", "parity"),
     "numerics.row_invariant_projections": ("trainer", "parity"),

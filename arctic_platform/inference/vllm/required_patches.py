@@ -38,15 +38,20 @@ def _package_identity() -> str:
 
 def apply_required_vllm_patches() -> None:
     global _ran_patch_helpers
+    from arctic_platform.inference.vllm.aligned_prefill_chunks import ensure_aligned_prefill_chunks
+    from arctic_platform.inference.vllm.prefill_chunk_report import ensure_prefill_chunk_report
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.flashmla_sparse_dcp import ensure_flashmla_sparse_bf16_dcp
+    from arctic_platform.inference.vllm.gdn_batch_invariance import ensure_gdn_batch_invariance
+    from arctic_platform.inference.vllm.glm5_batch_invariance import ensure_glm5_batch_invariance
     from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
+    from arctic_platform.inference.vllm.layer_digest import ensure_layer_digest
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
     from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch
@@ -84,6 +89,11 @@ def apply_required_vllm_patches() -> None:
         ensure_deepseek_v41_lora,
         ensure_sparse_mla_verify_rows_skip_dense_mha,
         ensure_kda_spec_single_state_patch,
+        ensure_glm5_batch_invariance,
+        ensure_gdn_batch_invariance,
+        ensure_aligned_prefill_chunks,
+        ensure_prefill_chunk_report,
+        ensure_layer_digest,
     )
     for patch in patches:
         patch()

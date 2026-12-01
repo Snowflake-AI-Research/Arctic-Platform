@@ -6,6 +6,7 @@ writers/updaters used by both sender and receiver code paths.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import struct
@@ -74,6 +75,10 @@ def stateless_init_nccl(master_addr, master_port, rank, world_size, device,
             data_expiration_seconds=3600,
         )
 
+    try:
+        from vllm.utils.nccl import unpinned_nccl_env
+    except ImportError:
+        unpinned_nccl_env = contextlib.nullcontext
     before = None
     if world_size > 1 and not envs.VLLM_DISABLE_PYNCCL:
         # The CUDA runtime can see a device after Ray clears an empty CUDA_VISIBLE_DEVICES even if NVML cannot.
@@ -88,7 +93,11 @@ def stateless_init_nccl(master_addr, master_port, rank, world_size, device,
         _current_stream_tls.value = before
     comm = None
     try:
-        comm = PyNcclCommunicator(pg, device=device)
+        # VLLM_BATCH_INVARIANT=1 pins NCCL channels, protocol and algorithms for the
+        # engine's own communicators. This one is shared with a trainer that runs
+        # NCCL's defaults, and NCCL hangs when the two ends disagree.
+        with unpinned_nccl_env():
+            comm = PyNcclCommunicator(pg, device=device)
         return comm
     finally:
         if seed and (comm is None or comm.disabled):
@@ -528,12 +537,17 @@ class _DirectParamWriter:
             else:
                 continue
 
+            bias = getattr(mod, "bias", None)
             for orig_name, shard_idx in originals:
                 sf_key = f"{prefix}.{orig_name}.weight" if prefix else f"{orig_name}.weight"
                 offset = sum(output_sizes[:shard_idx]) // tp_size
                 size = output_sizes[shard_idx] // tp_size
                 self._views[sf_key] = weight.data.narrow(output_dim, offset, size)
                 self._destinations[sf_key] = f"{mod_path}.weight"
+                if bias is not None:  # e.g. a vision tower's merged gate_up_proj
+                    bias_key = f"{prefix}.{orig_name}.bias" if prefix else f"{orig_name}.bias"
+                    self._views[bias_key] = bias.data.narrow(0, offset, size)
+                    self._destinations[bias_key] = f"{mod_path}.bias"
 
         for name, param in params.items():
             if name not in self._views:

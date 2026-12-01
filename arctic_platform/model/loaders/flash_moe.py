@@ -21,7 +21,11 @@ Hugging Face iterator.
 
 from __future__ import annotations
 
+import os
+from typing import Literal
+
 from pydantic import Field
+from pydantic import field_validator
 
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
@@ -33,6 +37,8 @@ from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import register_loader
 from arctic_platform.model.loaders.generic_moe import GenericMoeOptions
 from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
+
+VLLM_ALIGNED_ENV_PREFIX = "ARCTIC_VLLM_ALIGNED_"
 
 
 class FlashMoeOptions(GenericMoeOptions):
@@ -68,11 +74,68 @@ class Glm5NextOptions(FlashMoeOptions):
             "back to v's dtype. For BF16 inputs this doubles the storage for the saved q, k, v and chunk matrices."
         ),
     )
+    vllm_aligned: bool = Field(
+        False,
+        description=(
+            "Experimental, GLM-5.3-Flash only. Compute dss_compute_logprobs with the kernels the batch-invariant vLLM"
+            " sampler runs (VLLM_BATCH_INVARIANT=1, ARCTIC_GLM5_BATCH_INVARIANT=1, enforce_eager, tensor parallelism"
+            " 1), so trainer and sampler logprobs are bitwise equal at the same weights; the backward recomputes the"
+            " stock layers. Covers prompts prefilled whole, up to index_topk tokens, for now (see"
+            " arctic_platform.model.implementations.vllm_aligned.glm5_next)."
+        ),
+    )
+    vllm_aligned_tensor_parallel: int = Field(
+        1,
+        ge=1,
+        description=(
+            "Experimental, with vllm_aligned. The sampler's tensor-parallel size: the trainer runs each rank's share"
+            " of the split layers on its weight shard and sums the partials as vLLM's batch-invariant all-reduce does."
+        ),
+    )
+    vllm_aligned_backward: Literal["stock", "vllm", "vllm_op"] = Field(
+        "vllm",
+        description=(
+            "Experimental, with vllm_aligned. 'vllm' (default): each sublayer's gradient is taken at the aligned"
+            " forward's exact values, through stock sublayers made to compute vLLM's math (replayed choices, bf16 MLA"
+            " projections, FP8 activation quantization). 'stock': each layer's backward recomputes the stock layer on"
+            " the layer's input (faster; its gradient differs from the other two by 1-3% per layer). 'vllm_op':"
+            " each vLLM kernel's gradient is that of its reference math at the kernel's exact inputs (a reference,"
+            " about 3x the time)."
+        ),
+    )
+    vllm_aligned_prefill_chunk: int = Field(
+        0,
+        ge=0,
+        description=(
+            "Experimental, with vllm_aligned. The sampler's ARCTIC_PREFILL_CHUNK_ALIGN, its max_num_batched_tokens"
+            " set to the same size: prompts are then prefilled that many tokens at a time, as the sampler cuts them."
+        ),
+    )
+    vllm_aligned_env: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Experimental, with vllm_aligned. ARCTIC_VLLM_ALIGNED_* switches of the aligned forward, set in every"
+            " trainer process at load (to compare its variants on one image)."
+        ),
+    )
+
+    @field_validator("vllm_aligned_env")
+    @classmethod
+    def _aligned_switches_only(cls, env: dict[str, str]) -> dict[str, str]:
+        stray = sorted(k for k in env if not k.startswith(VLLM_ALIGNED_ENV_PREFIX))
+        if stray:
+            raise ValueError(f"vllm_aligned_env takes {VLLM_ALIGNED_ENV_PREFIX}* variables only, got {stray}")
+        return env
 
 
 class _FlashLoadOptions(Qwen3_5MoeOptions):
     fp32_routed_weighting: bool = False
     fp32_kda: bool = False
+    vllm_aligned: bool = False
+    vllm_aligned_tensor_parallel: int = 1
+    vllm_aligned_backward: str = "vllm"
+    vllm_aligned_prefill_chunk: int = 0
+    vllm_aligned_env: dict[str, str] = {}
 
 
 def _matches(family: str):
@@ -176,7 +239,24 @@ def _load(ctx: LoaderContext, load_model) -> LoadedModel:
 def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
     from arctic_platform.model.implementations.glm53.deepspeed_integration import load_glm5_next_model
 
-    return _load(ctx, load_glm5_next_model)
+    loaded = _load(ctx, load_glm5_next_model)
+    options = _FlashLoadOptions.model_validate(ctx.spec.loader_options)
+    if options.vllm_aligned:
+        from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next
+
+        os.environ.update(options.vllm_aligned_env)
+        chunk = options.fused_lm_head_token_chunk_size
+        apply_vllm_aligned_glm5_next(
+            loaded.model,
+            token_chunk_size=chunk if isinstance(chunk, int) else 1024,
+            lm_head_fp32=options.fp32_lm_head,
+            ep_group=(ctx.parallel_groups or {}).get("ep_group"),
+            tensor_parallel=options.vllm_aligned_tensor_parallel,
+            backward=options.vllm_aligned_backward,
+            prefill_chunk=options.vllm_aligned_prefill_chunk,
+            sp_group=(ctx.parallel_groups or {}).get("sp_group") if ctx.spec.parallelism.sequence_parallel > 1 else None,
+        )
+    return loaded
 
 
 @register_loader(
