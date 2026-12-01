@@ -667,7 +667,9 @@ def cmd_list(args: Namespace) -> int:
 def add_discovery_parsers(subparsers) -> None:
     listing = subparsers.add_parser("list", help="show onboardable tests")
     listing.add_argument(
-        "--json", action="store_true", help="machine-readable tests plus the catalog entries the stateless suite covers"
+        "--json",
+        action="store_true",
+        help="machine-readable tests plus the catalog entries the stateless suite covers",
     )
     listing.set_defaults(func=cmd_list)
     report = subparsers.add_parser(

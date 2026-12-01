@@ -33272,10 +33272,14 @@ def _stateless_fake_hosted(monkeypatch, scale_by_tag, *, config_report=None, sen
     from arctic_platform.correctness.harness.gateway import StepResult
 
     sent = sent if sent is not None else []
-    report = config_report if config_report is not None else {
-        "runtime_settings": {"data_types": {"grad_accum_dtype": "fp32"}},
-        "effective_config": {"text_config_overrides": {"num_hidden_layers": 4}},
-    }
+    report = (
+        config_report
+        if config_report is not None
+        else {
+            "runtime_settings": {"data_types": {"grad_accum_dtype": "fp32"}},
+            "effective_config": {"text_config_overrides": {"num_hidden_layers": 4}},
+        }
+    )
 
     @contextlib.contextmanager
     def running_job(session, payload):
@@ -33285,7 +33289,9 @@ def _stateless_fake_hosted(monkeypatch, scale_by_tag, *, config_report=None, sen
             job_id=f"job-{len(sent)}",
             _job=lambda: {"status": "running", "sub_jobs": [{"job_type": "training", "config_report": report}]},
         )
-        yield SimpleNamespace(client=SimpleNamespace(transport=transport), job_id=f"job-{len(sent)}:training:0", tag=tag)
+        yield SimpleNamespace(
+            client=SimpleNamespace(transport=transport), job_id=f"job-{len(sent)}:training:0", tag=tag
+        )
 
     def fwd_bwd_step(session, job, body, learning_rate=0.0):
         assert learning_rate == 0.0
@@ -33295,7 +33301,9 @@ def _stateless_fake_hosted(monkeypatch, scale_by_tag, *, config_report=None, sen
     monkeypatch.setattr(gateway_module, "running_job", running_job)
     monkeypatch.setattr(gateway_module, "fwd_bwd_step", fwd_bwd_step)
     monkeypatch.setattr(gateway_module, "pack", lambda batch, model_provider: batch)
-    monkeypatch.setattr(stateless, "hosted_payload", lambda cfg, overrides: {"training_config": {"text_config_overrides": overrides}})
+    monkeypatch.setattr(
+        stateless, "hosted_payload", lambda cfg, overrides: {"training_config": {"text_config_overrides": overrides}}
+    )
 
     @contextlib.contextmanager
     def session(args):
@@ -33388,7 +33396,9 @@ def test_stateless_compare_tells_new_regressions_from_known_failures(tmp_path, m
     verdicts = {row["arm"]: row["verdict"] for row in report["arms"]}
     assert verdicts == {"gas1": "pass", "gas4": "new_regression"} and report["verdict"] == "new_regression"
     assert [entry["tag"] for entry in sent] == ["candidate-tag", "candidate-tag", "prod-tag", "prod-tag"]
-    assert all(entry["payload"]["training_config"]["text_config_overrides"] == {"num_hidden_layers": 4} for entry in sent)
+    assert all(
+        entry["payload"]["training_config"]["text_config_overrides"] == {"num_hidden_layers": 4} for entry in sent
+    )
     gas4 = next(row for row in report["arms"] if row["arm"] == "gas4")
     assert "same factor" in gas4["candidate"]["result"]["reason"]
     assert gas4["candidate"]["settings"]["status"] == "match"

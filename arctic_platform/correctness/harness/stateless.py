@@ -320,7 +320,9 @@ def build_reference(args, *, run_hf=None) -> dict:
     gate = calibrated_gate(calibration)
     answers = {}
     for arm in prepared.arms:
-        record = runner(arm, model.cache_path, prepared.batch_paths[arm.name], workdir / f"ref-{arm.name}.json", True, 0)
+        record = runner(
+            arm, model.cache_path, prepared.batch_paths[arm.name], workdir / f"ref-{arm.name}.json", True, 0
+        )
         calibrated_names = set(calibration[arm.name][0]["grad_norms"])
         if set(record["grad_norms"]) != calibrated_names:
             raise ValueError(f"deterministic {arm.name} run reports different parameters than its calibration runs")
@@ -756,14 +758,20 @@ def render_markdown(report: dict) -> str:
         f"# Stateless correctness compare: {report['config_id']}",
         "",
         f"- Verdict: **{report['verdict']}**",
-        f"- Check: `{report['check']}`; gate {gate.get('absolute')} (worst calibration tensor "
-        f"{gate.get('worst_tensor')}, spread {gate.get('raw_max_same_tensor_range')})",
+        (
+            f"- Check: `{report['check']}`; gate {gate.get('absolute')} (worst calibration tensor "
+            f"{gate.get('worst_tensor')}, spread {gate.get('raw_max_same_tensor_range')})"
+        ),
         f"- Recipe: `{report['recipe']['entry']}` (sha256 `{report['recipe']['sha256'][:12]}`)",
         f"- Result file: source `{report['result_file'].get('source')}`",
-        f"- Reduced model: first {report['num_hidden_layers']} layers kept by the server "
-        f"(`text_config_overrides` {json.dumps(report['text_config_overrides'], sort_keys=True)})",
-        f"- Candidate image: `{report.get('image_tag') or 'deployment default'}`; prod image: "
-        f"`{report.get('prod_image_tag') or 'not run'}`",
+        (
+            f"- Reduced model: first {report['num_hidden_layers']} layers kept by the server "
+            f"(`text_config_overrides` {json.dumps(report['text_config_overrides'], sort_keys=True)})"
+        ),
+        (
+            f"- Candidate image: `{report.get('image_tag') or 'deployment default'}`; prod image: "
+            f"`{report.get('prod_image_tag') or 'not run'}`"
+        ),
         f"- Input fingerprint: {'checked' if report['input_fingerprint']['checked'] else 'NOT checked (stand-in)'}",
     ]
     for note in report.get("notes") or []:
@@ -775,7 +783,13 @@ def render_markdown(report: dict) -> str:
         lines += ["", "## Arms", "", "| Arm | Verdict | Candidate | Prod |", "|---|---|---|---|"]
         for row in report["arms"]:
             lines.append(f"| {row['arm']} | {row['verdict']} | {cell(row['candidate'])} | {cell(row['prod'])} |")
-        lines += ["", "## Settings the jobs report", "", "| Arm | Role | config_report | Detail |", "|---|---|---|---|"]
+        lines += [
+            "",
+            "## Settings the jobs report",
+            "",
+            "| Arm | Role | config_report | Detail |",
+            "|---|---|---|---|",
+        ]
         for row in report["arms"]:
             for role in ("candidate", "prod"):
                 entry = row.get(role)
@@ -838,9 +852,13 @@ def add_parsers(sub, add_connection_arguments) -> None:
         help="on a GPU machine: compute the HF answers and gate for one catalog recipe and write a result file",
     )
     reference.add_argument("--config", required=True, help="catalog recipe under cortex-training/model-catalog/models")
-    reference.add_argument("--test", required=True, choices=sorted({t for s in STATELESS_ENTRIES.values() for t in s["tests"]}))
+    reference.add_argument(
+        "--test", required=True, choices=sorted({t for s in STATELESS_ENTRIES.values() for t in s["tests"]})
+    )
     reference.add_argument("--out", required=True, help="result JSON path; never under specs/ or reference_data/")
-    reference.add_argument("--workdir", help="scratch for the reduced model and HF outputs; default under /data-fast/tmp")
+    reference.add_argument(
+        "--workdir", help="scratch for the reduced model and HF outputs; default under /data-fast/tmp"
+    )
     reference.add_argument(
         "--calibration-runs", type=int, help="nondeterministic HF runs per arm for the gate (default 8)"
     )
