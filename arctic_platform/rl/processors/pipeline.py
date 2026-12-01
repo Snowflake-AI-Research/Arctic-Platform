@@ -52,6 +52,7 @@ first use.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from numbers import Real
 from typing import Any
 
@@ -219,6 +220,64 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
     kwargs = {key: batch[key] for key in _ENGINE_FWD_KEYS if key in batch}
     kwargs.update({key: meta[key] for key in META_FWD_SCALAR_KEYS if key in meta})
     return kwargs
+
+
+def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
+    """Refuse vocabulary ``action_masks`` that the forward would drop or misplace.
+
+    Only the chunked LM head applies them, and only when ``dss_compute_logprobs`` asks it for log-probs; any other
+    forward ignores them and the loss trains on unconstrained denominators. A padded batch carries them as the
+    request's row-aligned list, which the unpadded path packs into its call (:func:`_pack_row_action_masks`); an
+    already packed call carries one mapping over its tokens.
+    """
+    masks = batch.get("action_masks")
+    already_packed = "cu_seqlens" in meta
+    if not already_packed and meta.get("action_masks") is not None:
+        raise ValueError(
+            "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they "
+            "are split with their rows"
+        )
+    if masks is None:
+        return
+    if not batch.get("dss_compute_logprobs"):
+        raise ValueError(
+            "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True and "
+            "load the model with patches.lm_head.token_chunk_size, or the masks would be ignored"
+        )
+    if meta.get("zorro_train_enable", False):
+        raise ValueError("vocabulary action_masks are not supported with zorro_train_enable")
+    if already_packed:
+        if not isinstance(masks, Mapping):
+            raise ValueError(
+                "an already packed call (cu_seqlens on meta) needs action_masks as one mapping over its tokens, "
+                f"not a {type(masks).__name__}"
+            )
+    elif pack:
+        raise ValueError("run_pipeline(pack=True) does not split action_masks by microbatch; use pack=False")
+    elif not isinstance(masks, list):
+        raise ValueError(f"action_masks must be a row-aligned list on a padded batch, got {type(masks).__name__}")
+
+
+def _pack_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tensor) -> dict | None:
+    """One mask over the unpadded ``[1, T]`` call, from the request's row-aligned list.
+
+    A row's positions index its own valid tokens, which unpadding lays out back to back in row order. A row's
+    position 0 has no source logit in that row and is dropped, as the head drops it on an unpacked row.
+    """
+    from arctic_platform.model.implementations.gpu.action_masks import normalize_action_masks
+    from arctic_platform.model.implementations.gpu.action_masks import pack_window_row_action_masks
+
+    lengths = [int(length) for length in attention_mask_2d_bool.sum(dim=-1).tolist()]
+    if len(row_masks) != len(lengths):
+        raise ValueError(f"action_masks has {len(row_masks)} entries for {len(lengths)} rows")
+    for row, (masks, length) in enumerate(zip(row_masks, lengths, strict=True)):
+        normalized = normalize_action_masks(masks, context=f"action_masks[{row}]")
+        if normalized is not None and normalized["positions"] and normalized["positions"][-1] >= length:
+            raise ValueError(
+                f"action_masks[{row}] constrains position {normalized['positions'][-1]}, past the row's {length} "
+                "valid tokens; positions index the row's unpadded sequence"
+            )
+    return pack_window_row_action_masks(row_masks, [torch.arange(length) for length in lengths])
 
 
 def _require_loss_fn(processing: dict, *, backward: bool | str) -> str | None:
@@ -464,6 +523,7 @@ def run_pipeline(
     # Normalize before packing. A 0-d temperature whose numel equals B*S is
     # otherwise treated as a token row and packed into a tensor.
     meta = _normalize_meta_fwd_scalars(batch, meta)
+    _check_action_masks(batch, meta, pack=pack)
 
     loss_fn_name = _require_loss_fn(processing, backward=backward)
     if loss_object is None and loss_fn_name is not None:
@@ -552,6 +612,8 @@ def run_pipeline(
             )
         pad_token = meta["pad_token_id"]
         attention_mask_2d_bool = batch["attention_mask"].bool()
+        if batch.get("action_masks") is not None:
+            batch["action_masks"] = _pack_row_action_masks(batch["action_masks"], attention_mask_2d_bool)
         batch = padded_tensor_2d_dict_to_unpadded_tensor_1d_dict(batch, attention_mask_2d_bool)
 
     log_dp_shard_tokens(
