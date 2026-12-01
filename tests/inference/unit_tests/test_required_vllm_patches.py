@@ -6,6 +6,7 @@ from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
+from arctic_platform.inference.vllm import nemotron_omni_config
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import spec_decode_grammar
@@ -72,6 +73,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_deepseek_v41_lora",
         lambda: calls.append("deepseek_v41_lora"),
     )
+    monkeypatch.setattr(
+        nemotron_omni_config,
+        "ensure_nemotron_omni_config",
+        lambda: calls.append("nemotron_omni_config"),
+    )
 
     required_patches.apply_required_vllm_patches()
 
@@ -88,4 +94,5 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "mrope_yarn",
         "mamba_completion_refresh",
         "deepseek_v41_lora",
+        "nemotron_omni_config",
     ]
