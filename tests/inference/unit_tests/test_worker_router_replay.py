@@ -161,7 +161,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     worker = InferenceWorker.__ray_metadata__.modified_class()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
-    worker._force_routes_enabled = True
+    worker._force_routes_enabled, worker._route_layers = True, 1
     engine_params = []
 
     def generate(prompt, tokens, routes, replay_id, *, during=None, **extra_args):
@@ -195,7 +195,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
     assert (turn1["prefix_len"], turn2["prefix_len"], turn2["capture_len"]) == (0, 4, 7)
     assert cached("rr1:turn-1") == [10, 11, 12, 13]
     assert engine_params[-1].extra_args == {
-        FORCED_ROUTES_KEY: {"dtype": "|u1", "rows": bytes([10, 10, 11, 11, 12, 12, 13, 13])}
+        FORCED_ROUTES_KEY: {"dtype": "|u1", "rows": bytes([10, 10, 11, 11, 12, 12, 13, 13]), "layers": 1}
     }
 
     # Another replica served the previous request: the capture stays as the engine computed it.
@@ -203,7 +203,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
         [1, 2, 3, 4, 5], [6], [10, 11, 32, 33, 34], "rr1:turn-3", dss_router_replay_prefix_id="rr1:other"
     )
     assert elsewhere["prefix_len"] == 0 and cached("rr1:turn-3") == [10, 11, 32, 33, 34]
-    assert engine_params[-1].extra_args == {FORCED_ROUTES_KEY: {}}
+    assert engine_params[-1].extra_args == {FORCED_ROUTES_KEY: {"layers": 1}}
 
     for change in ("replace", "discard", "insert"):
         if change != "insert":
@@ -238,13 +238,14 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
         asyncio.run(worker.generate([1], prefix_only))
 
 
+@pytest.mark.parametrize("width", [1, 2], ids=["routes", "routes+further"])  # rows per position; one routes
 @pytest.mark.parametrize("has_parent", [False, True], ids=["first-turn", "continuation"])
-def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent):
+def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent, width):
     ensure_router_replay_vllm_patches()
     worker = InferenceWorker.__ray_metadata__.modified_class()
-    worker.state, worker._force_routes_enabled = WorkerLifecycleState.READY, True
+    worker.state, worker._force_routes_enabled, worker._route_layers = WorkerLifecycleState.READY, True, 1
     cache = worker._router_replay_tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
-    parent = np.arange(4, dtype=np.uint16).reshape(2, 1, 2) + 260
+    parent = np.arange(2 * width * 2, dtype=np.uint16).reshape(2, width, 2) + 260
     if has_parent:
         cache.put("parent", parent)
 
@@ -256,7 +257,7 @@ def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_p
         first = NewRequestData.from_request(req, (), prompt)
         assert not (first.sampling_params.extra_args or {}).get(FORCED_ROUTES_KEY)
         # The auxiliary connector trims the rejected speculative row before the scheduler records it.
-        rows = np.arange(12, dtype=np.uint16).reshape(6, 1, 2)
+        rows = np.arange(6 * width * 2, dtype=np.uint16).reshape(6, width, 2)
         req.append_output_token_ids([4, 5])
         start = params.routed_experts_prompt_start
         assert start == (len(parent) if has_parent else 0)
@@ -275,11 +276,11 @@ def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_p
                 assert not forced
             else:
                 assert forced and forced["start"] == hit
-                assert forced["rows"] == expected[hit:].tobytes()
+                assert forced["rows"] == expected[hit:, :1].tobytes()  # the routing rows only
                 from arctic_platform.inference.vllm.forced_routes import ForcedRoutes, bind_router
                 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import GroupedTopKRouter
 
-                state = ForcedRoutes(1, (1, 2), torch.zeros(6, 1, 2, dtype=torch.int32))
+                state = ForcedRoutes(1, torch.zeros(6, 1, 2, dtype=torch.int32))
                 state.add(0, resumed)
                 count = req.num_tokens - hit
                 batch = dict(idx_mapping_np=np.array([0]), num_computed_tokens_np=np.array([hit]))
