@@ -645,6 +645,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def cmd_list(args: Namespace) -> int:
     """List only onboardable tests; do not inspect configurations or import executors."""
+    if getattr(args, "json", False):
+        from .harness.stateless import stateless_listing
+
+        tests = [
+            {"test_id": test.test_id, "title": test.title, "criterion": test.criterion}
+            for test in sorted(test_definitions().values(), key=lambda test: test.test_id)
+            if not test.requires_hosted_control_plane
+        ]
+        print(json.dumps({"schema": 1, "tests": tests, "stateless": stateless_listing()}, indent=2))
+        return 0
     print("Tests:")
     for test in sorted(test_definitions().values(), key=lambda test: test.test_id):
         if test.requires_hosted_control_plane:
@@ -656,6 +666,9 @@ def cmd_list(args: Namespace) -> int:
 
 def add_discovery_parsers(subparsers) -> None:
     listing = subparsers.add_parser("list", help="show onboardable tests")
+    listing.add_argument(
+        "--json", action="store_true", help="machine-readable tests plus the catalog entries the stateless suite covers"
+    )
     listing.set_defaults(func=cmd_list)
     report = subparsers.add_parser(
         "report-runnable", help="write a config-by-test Markdown report from local onboarding metadata"
