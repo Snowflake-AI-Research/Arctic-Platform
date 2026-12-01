@@ -190,7 +190,8 @@ def _log_phases(tokens: int) -> None:
         gib = float(1 << 30)
         for key, peak in _MEM_PEAKS.items():
             totals[f"mem.{key}"] = peak / gib
-        totals["mem.call_peak"] = max(_MEM_CALL[0], torch.cuda.max_memory_allocated()) / gib
+        # the trainer resets the device's peak counter around its steps too: take the phases' peaks as well
+        totals["mem.call_peak"] = max(_MEM_CALL[0], torch.cuda.max_memory_allocated(), *_MEM_PEAKS.values()) / gib
         totals["mem.reserved_now"] = torch.cuda.memory_reserved() / gib
         _MEM_PEAKS.clear()
         _MEM_CALL[0] = 0
@@ -1665,18 +1666,29 @@ def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: di
     return out
 
 
+def _gathered_shard(weight: torch.Tensor, scale: torch.Tensor | None, tp: int, rank: int, dim: int, total: int,
+                    ep_group: Any) -> tuple[torch.Tensor, torch.Tensor | None]:  # fmt: skip
+    """``rank``'s shard (along ``dim``) of all ``total`` experts of an expert-parallel weight: each expert-parallel rank's
+    local experts sharded, then gathered. The same bytes as sharding the gathered weight, at a tensor-parallel shard's
+    memory instead of every expert's."""
+    if callable(getattr(weight, "full_tensor", None)) or weight.shape[0] == total:
+        return _shard(_full(weight, total, ep_group), None if scale is None else _full(scale, total, ep_group), tp, rank, dim)
+    w, s = _shard(weight, scale, tp, rank, dim)
+    return _full(w, total, ep_group), None if s is None else _full(s, total, ep_group)
+
+
 def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group: Any, tp: int, top_k: int,
                           limit: float) -> tuple[torch.Tensor, ...]:  # fmt: skip
     """Each tensor-parallel rank's routed-expert output: vLLM's Triton experts on that rank's shard of every expert's
-    ``gate``/``up`` rows and ``down`` columns, the experts gathered from every expert-parallel rank."""
-    with _phase("moe.gather_experts"):
-        w1, w2, w3 = (_full(t, total, ep_group) for t in (experts.w1, experts.w2, experts.w3))
-        scales = [getattr(experts, f"{w}_scale_inv", None) for w in ("w1", "w2", "w3")]
-        s1, s2, s3 = (None, None, None) if scales[0] is None else (_full(t, total, ep_group) for t in scales)
+    ``gate``/``up`` rows and ``down`` columns, the experts gathered from every expert-parallel rank, one tensor-parallel
+    rank's shard at a time."""
+    scales = [getattr(experts, f"{w}_scale_inv", None) for w in ("w1", "w2", "w3")]
     out = []
     for rank in range(tp):
-        (w1_r, s1_r), (w3_r, s3_r) = _shard(w1, s1, tp, rank, 1), _shard(w3, s3, tp, rank, 1)
-        w2_r, s2_r = _shard(w2, s2, tp, rank, 2)
+        with _phase("moe.gather_experts"):
+            (w1_r, s1_r), (w3_r, s3_r) = (_gathered_shard(getattr(experts, w), s, tp, rank, 1, total, ep_group)
+                                          for w, s in (("w1", scales[0]), ("w3", scales[2])))  # fmt: skip
+            w2_r, s2_r = _gathered_shard(experts.w2, scales[1], tp, rank, 2, total, ep_group)
         w13 = torch.cat([w1_r, w3_r], dim=1)
         w13_scale = None if s1_r is None else torch.cat([s1_r, s3_r], dim=1)
         out.append(_routed_experts_kernel(x, weights, ids, w13, w13_scale, w2_r, s2_r, top_k=top_k, limit=limit))
