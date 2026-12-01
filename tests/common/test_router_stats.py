@@ -48,10 +48,11 @@ def _training_config(stride: int = 1, call_stride: int = 1) -> dict:
     return {"debug": {"router_stats_sample_stride": stride, "router_stats_call_stride": call_stride}}
 
 
-def _hooked(stride: int, call_stride: int = 1):
+def _hooked(stride: int, call_stride: int = 1, score_func: str = "softmax"):
     torch.manual_seed(0)
     model = torch.nn.Module()
-    model.add_module("router", TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, "softmax", route_norm=True, route_scale=1.0))
+    router = TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, score_func, route_norm=True, route_scale=1.0)
+    model.add_module("router", router)
     trainer = SimpleNamespace(model=model, rank=0)
     callback = RouterStatsCallback(_training_config(stride, call_stride))
     callback.post_init(trainer)
@@ -132,6 +133,17 @@ def test_the_strided_sample_covers_every_token_once_over_stride_calls(padding_ca
     assert sampled["entropy_sum"] == pytest.approx(every["entropy_sum"], rel=1e-5)
     assert sum(sampled["tokens_per_expert"]) == 4 * sum(every["tokens_per_expert"]), "counts come from observed calls"
     assert sampled["replayed_tokens"] == 0.0, "a router that chose its own experts replayed nothing"
+
+
+def test_a_non_finite_total_is_refused_rather_than_reported():
+    """A NaN gate row on an expert the replay never selects leaves the routed output finite but the entropy NaN."""
+    model, hooked, trainer = _hooked(stride=1, score_func="sigmoid")
+    with torch.no_grad():
+        model.router.gate.weight[-1].fill_(torch.nan)
+    weights, _, _ = model.router(torch.ones(1, DIM), routed_experts=torch.tensor([[0, 1]]))
+    assert weights.isfinite().all()
+    with pytest.raises(FloatingPointError, match="non-finite router statistics"):
+        hooked.post_fwd_only(trainer, {})
 
 
 def test_a_saturated_sigmoid_router_still_reports_its_entropy():
@@ -256,10 +268,10 @@ def test_padding_does_not_suppress_the_next_router_call():
 @pytest.mark.parametrize("request_kind", ["fwd_bwd", "fwd_only"])
 def test_a_request_starts_from_zero_whatever_a_failed_one_left(request_kind):
     """A request that raised on this rank never reached its post hook; the next request's report holds only its own."""
-    x = torch.randn(4, DIM)
+    x = torch.randn(5, DIM)
     clean_model, clean, _trainer = _hooked(stride=1)
     clean_model.router(x)
-    model, callback, trainer = _hooked(stride=1)
+    model, callback, trainer = _hooked(stride=2, call_stride=2)
     pre, microbatch = getattr(callback, f"pre_{request_kind}"), getattr(callback, f"pre_{request_kind}_microbatch")
     pre(trainer)
     microbatch(trainer, is_padding=False)
@@ -273,7 +285,8 @@ def test_a_request_starts_from_zero_whatever_a_failed_one_left(request_kind):
     getattr(callback, f"post_{request_kind}")(trainer, {})
 
     _reduce, report = callback.pending["router_stats"]
-    assert report["router"]["sampled_tokens"] == pytest.approx(float(len(x)))
+    # The failed request's two counted calls moved this one to the sample's second offset: positions 1 and 3.
+    assert report["router"]["sampled_tokens"] == 2
     assert (report["router"]["tokens_per_expert"] == _reported(clean)["tokens_per_expert"]).all()
 
 

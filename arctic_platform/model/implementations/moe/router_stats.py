@@ -16,7 +16,7 @@
 
 Hooks every ``TokenChoiceTopKRouter`` when ``router_stats_sample_stride`` > 0. The load-balancing buffer
 ``tokens_per_expert`` accumulates for the life of the model and counts router-replay pad rows, which replay
-zero-fills, as ``top_k`` tokens on expert 0. These statistics keep their own per-step accumulator instead:
+zero-fills, as ``top_k`` tokens on expert 0. These statistics keep their own per-request accumulator instead:
 
 - ``tokens_per_expert``: the router's own histogram, less the pad rows' ``top_k`` on expert 0. A real top-k never
   repeats an expert, so a row of zeros is a pad row.
@@ -28,12 +28,13 @@ zero-fills, as ``top_k`` tokens on expert 0. These statistics keep their own per
   1.0 by construction.
 
 Totals are taken on every ``call_stride``-th router call only. Scheduled padding calls and activation-checkpoint
-reruns are not counted. Forward-only calls, including reference logprobs, are included.
+reruns are not counted; sequence-parallel alignment padding the router does route is. Forward-only calls,
+including reference logprobs, are included. A request that fails still advances the call and token offsets.
 
 Each forward-backward or forward-only request starts from zero and, once it returns on this rank, logs this rank's
-totals with ``Reduce.SUM``. The caller sums a request's reports over the ranks only once it succeeded on all of them,
-and a step's over its requests, so a failed request adds nothing; no collective runs, so nothing here can fail or
-delay an optimizer step.
+totals with ``Reduce.SUM``; a non-finite total raises instead of reporting. The caller sums a request's reports over
+the ranks only once it succeeded on all of them, and a step's over its requests, so a failed request adds nothing; no
+collective runs, so nothing here can fail or delay an optimizer step.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from __future__ import annotations
 from typing import Any
 from typing import Mapping
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -121,6 +123,9 @@ class RouterStatsCallback(MetricsCallback):
 
     def _report(self) -> None:
         rows = torch.cat([totals for _, totals in self._layers]).cpu().numpy()
+        if not np.isfinite(rows).all():
+            # JSON carries a NaN as null, which a caller's sum or ratio cannot take.
+            raise FloatingPointError("non-finite router statistics")
         offset, width = 0, len(_TOTALS)
         report = {}
         for name, totals in self._layers:
