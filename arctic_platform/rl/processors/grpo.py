@@ -959,7 +959,7 @@ def _grpo_loss(
         mass; all require ``use_cispo_loss``, except that an explicit false of
         ``ratio_stats`` or ``ratio_mask_rebalance`` with no other ratio control
         is inert),
-        ``entropy_coeff`` (default 0.0; subtract entropy bonus from loss),
+        ``entropy_coeff`` (the registered losses accept only numeric zero or omission),
         ``use_kl_loss`` (default False; add KL penalty vs ``ref_log_probs_shifted`` in context),
         ``kl_loss_coef`` (default 0.001), ``kl_loss_type`` (default "low_var_kl"),
         ``sampler_kl_coef`` (default 0.0; finite non-negative β of ``β · agg(w · k(log p - old_log_probs_shifted))``
@@ -1509,6 +1509,13 @@ def _validate_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -
     return context, mask
 
 
+def _reject_entropy_coeff(config: dict, name: str) -> None:
+    """Sampled-token surprisal is detached from the policy in these losses."""
+    entropy_coeff = config.get("entropy_coeff", 0.0)
+    if isinstance(entropy_coeff, bool) or not isinstance(entropy_coeff, (int, float)) or entropy_coeff != 0.0:
+        raise ValueError(f"{name} does not support config entropy_coeff={entropy_coeff!r}; it must be 0.0 or omitted")
+
+
 def _validate_plain_config(config: dict, variant: _GrpoVariant) -> None:
     """Reject config keys the plain objective would otherwise train without."""
     echo_keys = _ECHO_CONFIG_KEYS & set(config)
@@ -1520,6 +1527,7 @@ def _validate_plain_config(config: dict, variant: _GrpoVariant) -> None:
     unknown_keys = set(config) - _GRPO_CONFIG_KEYS - RATIO_MASK_CONFIG_KEYS
     if unknown_keys:
         raise ValueError(f"Unknown config keys for loss_fn {variant.plain_name!r}: {sorted(unknown_keys)}")
+    _reject_entropy_coeff(config, variant.plain_name)
 
 
 def _validate_plain_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -> None:
@@ -1617,16 +1625,7 @@ def _validate_mixed_config(context: dict, config: dict, variant: _GrpoVariant) -
     importance_sampling_level = config.get("importance_sampling_level", "token")
     if importance_sampling_level != "token":
         raise ValueError(f"{name} requires importance_sampling_level='token', got {importance_sampling_level!r}")
-    entropy_coeff = config.get("entropy_coeff", 0.0)
-    invalid_entropy_coeff = (
-        entropy_coeff is None
-        or isinstance(entropy_coeff, bool)
-        or not isinstance(entropy_coeff, (int, float))
-        or not math.isfinite(entropy_coeff)
-        or entropy_coeff != 0.0
-    )
-    if invalid_entropy_coeff:
-        raise ValueError(f"{name} does not support config entropy_coeff={entropy_coeff!r}; it must be 0.0 or omitted")
+    _reject_entropy_coeff(config, name)
     prox_logp_method = config.get("prox_logp_method", PROX_LOGP_METHOD_RECOMPUTE)
     if prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE:
         raise ValueError(
@@ -1659,6 +1658,7 @@ def _validate_echo_config(config: dict, loss_fn_name: str) -> None:
     missing_keys = {key for key in _ECHO_REQUIRED_CONFIG_KEYS if config.get(key) is None}
     if missing_keys:
         raise ValueError(f"loss_fn {loss_fn_name!r} requires non-None config keys {sorted(missing_keys)}")
+    _reject_entropy_coeff(config, loss_fn_name)
     aux_ce_weight = config["aux_ce_weight"]
     if (
         isinstance(aux_ce_weight, bool)

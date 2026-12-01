@@ -61,6 +61,7 @@ from arctic_platform.rl.processors.grpo import PROX_APPROX_METHOD_ROLLOUT
 from arctic_platform.rl.processors.grpo import PROX_LOGP_METHOD_METRICS
 from arctic_platform.rl.processors.grpo import PROX_LOGP_METHOD_RECOMPUTE
 from arctic_platform.rl.processors.grpo import _apply_m2po_masking
+from arctic_platform.rl.processors.grpo import _grpo_loss
 from arctic_platform.rl.processors.grpo import _grpo_metrics_callback
 from arctic_platform.rl.processors.grpo import _grpo_packed_loss_reduction
 from arctic_platform.rl.processors.grpo import _resolve_proximal_logp
@@ -332,11 +333,53 @@ class TestGrpoLoss(TestCasePlus):
             loss, _ = grpo_loss(self._outputs(), self._context(), {}, {"loss_agg_mode": mode}, "cpu")
             self.assertTrue(torch.isfinite(loss), mode)
 
-    def test_entropy_bonus_changes_loss(self):
-        outputs, context = self._outputs(), self._context()
-        base, _ = grpo_loss(outputs, context, {}, {}, "cpu")
-        bonus, _ = grpo_loss(outputs, context, {}, {"entropy_coeff": 0.1}, "cpu")
-        self.assertNotAlmostEqual(base.item(), bonus.item(), places=6)
+    def test_entropy_coeff_shifts_the_loss_by_a_constant_and_trains_nothing(self):
+        """The GRPO entropy term is the detached sampled-token surprisal: the gradient is bitwise the same."""
+        gradients, losses = [], []
+        for config in ({}, {"entropy_coeff": 0.1}):
+            logprobs = self._outputs()["logprobs"].requires_grad_()
+            loss, _ = _grpo_loss({"logprobs": logprobs}, self._context(), config, "cpu")
+            loss.backward()
+            gradients.append(logprobs.grad)
+            losses.append(loss.item())
+        torch_assert_close(gradients[0], gradients[1], rtol=0, atol=0)
+        self.assertNotAlmostEqual(losses[0], losses[1], places=6)
+
+    def test_native_grpo_entropy_coeff_contract(self):
+        outputs = self._outputs()
+        context = {**self._context(), "input_ids": torch.zeros(2, 3, dtype=torch.long)}
+        echo = {"aux_ce_weight": 0.0, "echo_global_num_sequences": 2}
+        mixed = {"use_cispo_loss": True, "is_weight_clip_max": 2.0}
+        mixed_context = {**context, "nll_mask": context["loss_mask"]}
+        echo_context = {
+            **context,
+            "sft_mask": torch.zeros(2, 3, dtype=torch.bool),
+            "echo_observation_mask": torch.zeros(2, 3, dtype=torch.bool),
+        }
+        for name, extra, ctx in (
+            ("grpo", {}, context),
+            ("ap_grpo", {}, context),
+            ("grpo_echo_v1", echo, echo_context),
+            ("ap_grpo_echo_v1", echo, echo_context),
+            ("grpo_mixed_v1", mixed, mixed_context),
+            ("ap_grpo_mixed_v1", mixed, mixed_context),
+        ):
+            loss = resolve_loss(name)
+            error = f"^{name} does not support config entropy_coeff="
+            for value in (0.1, -0.01, None, False, True, "0", float("nan"), float("inf"), -float("inf")):
+                config = {**extra, "entropy_coeff": value}
+                request = {"kwargs": ctx, "processing": {"loss_fn": name, "config": config}}
+                with self.subTest(name=name, value=value):
+                    with self.assertRaisesRegex(ValueError, error):
+                        loss.batching_callback(request)
+                    with self.assertRaisesRegex(ValueError, error):
+                        loss.loss(outputs, ctx, {}, config, "cpu")
+            for supplied in ({}, {"entropy_coeff": 0}, {"entropy_coeff": 0.0}, {"entropy_coeff": -0.0}):
+                config = {**extra, **supplied}
+                request = {"kwargs": ctx, "processing": {"loss_fn": name, "config": config}}
+                with self.subTest(name=name, config=config):
+                    loss.batching_callback(request)
+                    loss.loss(outputs, ctx, {}, config, "cpu")
 
     def test_kl_loss_branch(self):
         context = self._context(ref_log_probs_shifted=torch.randn(2, 3, generator=torch.Generator().manual_seed(2)))
@@ -831,22 +874,6 @@ class TestMigratedGrpo(TestCasePlus):
                     {**context, "nll_mask": context["loss_mask"]},
                     {},
                     {"use_cispo_loss": True, "is_weight_clip_max": invalid_clip},
-                    "cpu",
-                )
-        for invalid_entropy in (None, False, "0", float("nan"), 0.1):
-            with (
-                self.subTest(invalid_entropy=invalid_entropy),
-                self.assertRaisesRegex(ValueError, "does not support config entropy_coeff="),
-            ):
-                LOSS_FNS["ap_grpo_mixed_v1"](
-                    outputs,
-                    {**context, "nll_mask": context["loss_mask"]},
-                    {},
-                    {
-                        "use_cispo_loss": True,
-                        "is_weight_clip_max": 2.0,
-                        "entropy_coeff": invalid_entropy,
-                    },
                     "cpu",
                 )
         with self.assertRaisesRegex(ValueError, "got use_cispo_loss='true' is_weight_clip_max=2.0"):
