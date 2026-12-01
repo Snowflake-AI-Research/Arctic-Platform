@@ -17,8 +17,35 @@ Global renames:
   - HF mtp.* keys (multi-token prediction) are dropped during conversion
 """
 
+import re
+
 import torch
 from torch import Tensor
+
+# A synced LoRA tensor's module in Arctic's tree: the text model's ``model.layers.N`` or Super VL's
+# ``model.language_model.layers.N``, then the layer's attention or Mamba namespace.
+_PRIME_LORA_MODULE = re.compile(r"(^|\.)model\.(language_model\.)?layers\.(\d+)\.(self_attn|mamba|mlp)\.")
+
+
+def vllm_lora_name(name: str) -> str:
+    """Rename a synced LoRA tensor from Arctic's module tree to the Hugging Face module it adapts.
+
+    vLLM names Nemotron-H's attention and Mamba modules ``mixer`` under ``backbone`` (``language_model.backbone``
+    for Super VL), and maps those checkpoint names onto its runtime modules when it loads an adapter. Arctic keeps
+    ``self_attn``/``mamba`` under ``model``, so an adapter shipped as is matches none of vLLM's modules.
+    LoRA on the MoE layers has no one-to-one vLLM module (Arctic's grouped experts against vLLM's fused experts),
+    so it is refused here rather than shipped under names the sampler cannot place.
+    """
+
+    def rename(match: re.Match) -> str:
+        lead, language_model, layer, namespace = match.groups()
+        if namespace == "mlp":
+            raise ValueError(
+                f"LoRA on Nemotron-H MoE layers cannot be synced to vLLM ({name}); target attention or Mamba modules"
+            )
+        return f"{lead}{language_model or ''}backbone.layers.{layer}.mixer."
+
+    return _PRIME_LORA_MODULE.sub(rename, name)
 
 
 def _rename_keys(state_dict: dict[str, Tensor], old_prefix: str, new_prefix: str):

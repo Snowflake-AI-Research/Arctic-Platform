@@ -47,6 +47,7 @@ from arctic_platform.model.implementations.moe.layers.lm_head import PrimeLmOutp
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 
 from .configuration_nemotron_h import NemotronHConfig
+from .converting_nemotron_h import vllm_lora_name
 from .converting_nemotron_h_omni import DROPPED_PREFIXES
 from .converting_nemotron_h_omni import convert_checkpoint_to_prime
 from .converting_nemotron_h_omni import convert_prime_to_checkpoint
@@ -195,6 +196,8 @@ class NemotronHOmniModelPrimeRL(DummyVisionForwardMixin, NemotronHOmniModel):
 
 class NemotronHOmniForConditionalGenerationPrimeRL(NemotronHPreTrainedModel, GenerationMixin):
     """Nemotron-H Omni with Arctic's LM head contract; ``model`` is ``NemotronHOmniModelPrimeRL``."""
+
+    vllm_lora_name = staticmethod(vllm_lora_name)
 
     config_class = NemotronH_Omni_Reasoning_V3_Config
     config: NemotronH_Omni_Reasoning_V3_Config

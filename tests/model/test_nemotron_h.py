@@ -183,3 +183,47 @@ def test_model_hands_each_moe_layer_its_replayed_routes(monkeypatch):
     for routes, layer_idx in zip(seen[: len(MOE_LAYERS)], MOE_LAYERS):
         torch_assert_equal(routes, routed[:, :, layer_idx, :])
     assert seen[len(MOE_LAYERS) :] == [None] * len(MOE_LAYERS)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        # Text-only Nemotron-H: model.layers.N.{self_attn,mamba} -> backbone.layers.N.mixer
+        (
+            "base_model.model.model.layers.7.self_attn.q_proj.lora_A.weight",
+            "base_model.model.backbone.layers.7.mixer.q_proj.lora_A.weight",
+        ),
+        (
+            "base_model.model.model.layers.0.mamba.in_proj.lora_B.weight",
+            "base_model.model.backbone.layers.0.mixer.in_proj.lora_B.weight",
+        ),
+        # Super VL: model.language_model.layers.N -> language_model.backbone.layers.N
+        (
+            "base_model.model.model.language_model.layers.16.self_attn.o_proj.lora_B.weight",
+            "base_model.model.language_model.backbone.layers.16.mixer.o_proj.lora_B.weight",
+        ),
+        (
+            "base_model.model.model.language_model.layers.2.mamba.out_proj.lora_A.weight",
+            "base_model.model.language_model.backbone.layers.2.mixer.out_proj.lora_A.weight",
+        ),
+        # Outside the decoder layers: unchanged.
+        ("base_model.model.lm_head.lora_A.weight", "base_model.model.lm_head.lora_A.weight"),
+    ],
+)
+def test_lora_sync_uses_hugging_face_mixer_names(name, expected):
+    from arctic_platform.model.implementations.nemotron_h.converting_nemotron_h import vllm_lora_name
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import (
+        NemotronHOmniForConditionalGenerationPrimeRL,
+    )
+
+    assert vllm_lora_name(name) == expected
+    assert NemotronHForCausalLM.vllm_lora_name(name) == expected
+    assert NemotronHOmniForConditionalGenerationPrimeRL.vllm_lora_name(name) == expected
+
+
+def test_lora_sync_refuses_moe_targets():
+    from arctic_platform.model.implementations.nemotron_h.converting_nemotron_h import vllm_lora_name
+
+    with pytest.raises(ValueError, match="MoE layers"):
+        vllm_lora_name("base_model.model.model.language_model.layers.1.mlp.shared_expert.up_proj.lora_A.weight")

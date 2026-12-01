@@ -28,6 +28,7 @@ from arctic_platform.model.implementations.nemotron_h.converting_nemotron_h impo
     convert_hf_to_prime,
     convert_prime_layer_to_hf,
     convert_prime_to_hf,
+    vllm_lora_name,
 )
 from arctic_platform.model.implementations.layers.sequence import get_cu_seqlens_from_position_ids
 
@@ -552,6 +553,7 @@ class NemotronHModel(NemotronHPreTrainedModel):
 
 @auto_docstring
 class NemotronHForCausalLM(NemotronHPreTrainedModel, GenerationMixin):
+    vllm_lora_name = staticmethod(vllm_lora_name)
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config: NemotronHConfig):
