@@ -429,6 +429,8 @@ def image_pin(tag: str | None):
 
 def hosted_payload(cfg, overrides: dict) -> dict:
     """The first-two training payload ``runner.execute`` sends, with the server keeping the reduced layers."""
+    # TODO(stateless-handoff): this mirrors the first-two branch of runner.execute's payload_for; make execute call
+    # this one builder so the two cannot drift.
     from .cortex import apply_server_reduction
     from .gateway import build_payload
     from .sft import SEED
@@ -941,6 +943,8 @@ def add_parsers(sub, add_connection_arguments) -> None:
     compare.add_argument("--image-tag", help="candidate dss-backend tag; default the deployment's image")
     compare.add_argument("--prod-image-tag", help="prod dss-backend tag, to tell new regressions from known failures")
     compare.add_argument("--out", required=True, help="report directory (report.json, report.md, jobs/)")
+    # TODO(stateless-handoff): only for stand-in result files built from older stored records; remove once every
+    # result comes from `reference`.
     compare.add_argument(
         "--skip-input-fingerprint",
         action="store_true",
