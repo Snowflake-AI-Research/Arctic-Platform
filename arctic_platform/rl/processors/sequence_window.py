@@ -208,7 +208,9 @@ def sequence_parallel_log_probs(engine, input_ids: torch.Tensor, attention_mask:
 
     Every rank of ``group`` holds the same ``[B, S]`` shard. Returns ``[B, S - 1]`` as at SP=1: cell ``j`` is the
     log-prob of ``input_ids[:, j + 1]`` given its row's tokens up to ``j``, a pad token included. A cell whose own
-    token is padding holds zero, where SP=1 runs the model on the pad token.
+    token is padding holds zero, where SP=1 runs the model on the pad token. Positions restart at each row's first
+    valid token; SP=1 counts them from the row's first cell, left padding included, which shifts every rotary angle
+    of the row equally and so changes only rounding.
     """
     valid = attention_mask.bool()
     tokens, positions = packed_rows(input_ids, attention_mask)
