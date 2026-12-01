@@ -959,7 +959,7 @@ def _grpo_loss(
         mass; all require ``use_cispo_loss``, except that an explicit false of
         ``ratio_stats`` or ``ratio_mask_rebalance`` with no other ratio control
         is inert),
-        ``entropy_coeff`` (default 0.0; subtract entropy bonus from loss),
+        ``entropy_coeff`` (the registered losses accept only numeric zero or omission),
         ``use_kl_loss`` (default False; add KL penalty vs ``ref_log_probs_shifted`` in context),
         ``kl_loss_coef`` (default 0.001), ``kl_loss_type`` (default "low_var_kl"),
         ``sampler_kl_coef`` (default 0.0; finite non-negative β of ``β · agg(w · k(log p - old_log_probs_shifted))``
@@ -1510,13 +1510,10 @@ def _validate_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -
 
 
 def _reject_entropy_coeff(config: dict, name: str) -> None:
-    """The GRPO entropy term is the detached sampled-token surprisal, so a non-zero coefficient trains nothing."""
+    """Sampled-token surprisal is detached from the policy in these losses."""
     entropy_coeff = config.get("entropy_coeff", 0.0)
     if isinstance(entropy_coeff, bool) or not isinstance(entropy_coeff, (int, float)) or entropy_coeff != 0.0:
-        raise ValueError(
-            f"{name} does not support config entropy_coeff={entropy_coeff!r}; it must be 0.0 or omitted: the GRPO"
-            " entropy term is the detached sampled-token surprisal, a constant in the loss that trains nothing"
-        )
+        raise ValueError(f"{name} does not support config entropy_coeff={entropy_coeff!r}; it must be 0.0 or omitted")
 
 
 def _validate_plain_config(config: dict, variant: _GrpoVariant) -> None:
