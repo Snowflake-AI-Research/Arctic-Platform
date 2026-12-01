@@ -215,13 +215,14 @@ class TestRunSFTPipeline(TestCasePlus):
         self.assertIn("loss.tokens", out["metrics"])
         self.assertAlmostEqual(out["avg_loss"], 1.5, places=5)
 
-    def test_sft_all_masked_hf_nan_avg_loss_is_zero(self):
+    def test_sft_all_masked_avg_loss_is_zero_when_the_model_honors_num_items(self):
         class NanOnAllMasked(_StubEngine):
             def __call__(self, **kwargs):
                 out = super().__call__(**kwargs)
                 labels = kwargs["labels"]
                 if (labels[:, 1:] != -100).sum() == 0:
-                    out.loss = torch.tensor(float("nan"), requires_grad=True)
+                    num_items = kwargs.get("num_items_in_batch")
+                    out.loss = torch.tensor(0.0 if num_items else float("nan"), requires_grad=True)
                 return out
 
         engine = NanOnAllMasked()
@@ -254,6 +255,23 @@ class TestRunSFTPipeline(TestCasePlus):
         self.assertEqual(out["metrics"]["loss.sum"], 0.0)
         self.assertTrue(torch.isfinite(engine.backward_calls[-1][0]))
         self.assertEqual(engine.backward_calls[-1][0].item(), 0.0)
+
+    def test_sft_all_masked_is_refused_when_the_model_ignores_num_items(self):
+        class NanOnAllMasked(_StubEngine):
+            def __call__(self, **kwargs):
+                out = super().__call__(**kwargs)
+                out.loss = torch.tensor(float("nan"), requires_grad=True)
+                return out
+
+        masked = {
+            "input_ids": torch.arange(8).view(2, 4),
+            "attention_mask": torch.ones(2, 4, dtype=torch.long),
+            "labels": torch.full((2, 4), -100, dtype=torch.long),
+        }
+        with self.assertRaisesRegex(ValueError, "must honor num_items_in_batch"):
+            run_sft_pipeline(
+                NanOnAllMasked(), masked, meta={}, processing={"loss_fn": "sft"}, device="cpu", backward=True
+            )
 
     def test_sft_ce_path_skips_labels_keeps_logits(self):
         engine = _StubEngine()

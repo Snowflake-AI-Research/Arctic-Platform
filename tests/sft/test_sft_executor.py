@@ -282,15 +282,22 @@ def test_forward_only_reports_the_gas_loop_loss_and_runs_no_backward(loss_fn):
     assert loss == pytest.approx(want_loss, abs=ATOL)
 
 
-def test_prefix_sharing_leaves_an_sft_request_with_prompt_groups_unshared():
+def test_the_loss_mask_that_would_share_an_sft_requests_prefixes_is_refused():
     batch = _rows((9, 9, 9, 8), (4, 4, 4, 4))
     batch["input_ids"][1, :6] = batch["input_ids"][0, :6]
     batch["labels"][1, 4:9] = batch["input_ids"][1, 4:9]
-    reference, _ = _old_loop([dict(batch)], "sft")
     batch["prompt_group_ids"] = torch.tensor([0, 0, 1, 2])
-    engines, _, plans, _ = _planned(_request(batch, "sft"), budget=40, prefix_sharing=True)
-    assert not any(call.has_sharing for call in plans[0])
-    _assert_dp_grads(engines, reference)
+    batch["loss_mask"] = (batch["labels"] != -100).long()
+    settings = CallPlanSettings(max_tokens_per_mb=40, prefix_sharing=True)
+    (calls,) = plan_request_calls([batch], {"pad_token_id": PAD}, settings)
+    assert any(call.has_sharing for call in calls)
+    with pytest.raises(ValueError, match="must not carry 'loss_mask'"):
+        sft_batching_callback(_request(batch, "sft"))
+
+
+def test_a_request_without_the_servers_envelope_is_refused():
+    with pytest.raises(ValueError, match="got keys \\['attention_mask', 'input_ids', 'labels', 'processing'\\]"):
+        sft_batching_callback({**_rows((3,), (1,)), "processing": {"loss_fn": "sft"}})
 
 
 def test_an_unmasked_row_start_is_refused_before_any_backward():
@@ -492,6 +499,12 @@ def test_an_sft_call_without_the_request_target_count_is_refused():
     assert engine.backwards == 0
 
 
+def _left_pad_with_arange_positions(batch):
+    for key in ("input_ids", "labels", "attention_mask"):
+        batch[key] = batch[key].flip(-1)
+    batch["position_ids"] = torch.arange(9).expand(6, 9)
+
+
 @pytest.mark.parametrize(
     "change, match",
     [
@@ -500,6 +513,11 @@ def test_an_sft_call_without_the_request_target_count_is_refused():
         (lambda b: b.update(weights=torch.ones(6, 3)), "neither \\[B, S, ...\\] nor \\[B\\]"),
         (lambda b: b.update(tag="x"), "'tag' is a str, not a tensor"),
         (lambda b: b.update(position_ids=torch.arange(9).expand(6, 9) + 1), "row 0's document at column 0 has"),
+        (_left_pad_with_arange_positions, "row 0's document at column 2 has \\[2, 3, 4, 5\\]"),
+        (
+            lambda b: b["labels"].copy_(b["input_ids"]),
+            "has 18 labels on cells .* padding, the first at row 0, column 7",
+        ),
         (lambda b: b.update(loss_mask=b["attention_mask"]), "must not carry 'loss_mask'"),
         (lambda b: b.update(prompts=b["input_ids"][:, :2]), "must not carry 'prompts'"),
     ],

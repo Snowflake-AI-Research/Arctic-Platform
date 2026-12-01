@@ -26,7 +26,7 @@ shared.
 A loss that declares no packed reduction keeps the worker's rule from before planning: every call backpropagates its
 loss unscaled, the reported loss is the calls' mean, and metrics combine as microbatches do. That is right for a
 fixed call count and for a loss that divides by the request's token count itself (``verl_grpo``, ``trl_grpo``,
-which declare ``NORMALIZES_BY_REQUEST_TOKENS``). Any other such loss is refused when a token budget cuts the calls,
+``sft_ce``, which declare ``NORMALIZES_BY_REQUEST_TOKENS``). Any other such loss is refused when a token budget cuts the calls,
 since its gradient would then grow with a call count that changes from step to step.
 """
 

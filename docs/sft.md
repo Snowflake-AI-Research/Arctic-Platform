@@ -134,7 +134,8 @@ the client must not touch CUDA.
 
 SFT requests run like RL requests: the server cuts the request into DP shards
 and plans each shard's packed model calls (token-balanced, or within the job's
-token budget), and the worker runs them with `execute_calls`. Before that, the
+token budget; see [Model calls and prefix sharing](rl.md#model-calls-and-prefix-sharing)),
+and the worker runs them with `execute_calls`. Before that, the
 server's SFT batching callback makes the request one `[B, S]` row per document:
 
 - A list of microbatches is concatenated; its split does not set the model
@@ -144,17 +145,20 @@ server's SFT batching callback makes the request one `[B, S]` row per document:
   token; in a packed call it would be predicted from the previous row.
 - A document without targets (`labels == -100` everywhere) adds nothing to
   the loss and is dropped, except that a row without targets keeps its first
-  document. Every row with tokens so keeps one row; an all-pad row is dropped.
-  The request needs at least one row with tokens per DP worker.
+  document. Every row with tokens so keeps at least one row; an all-pad row is
+  dropped. The request needs at least as many rows left as DP workers.
 - `meta["global_num_tokens"]` becomes the request's target count. A request
   without targets trains nothing: every call's loss is scaled to 0.
 
-Missing `labels` raises a clear `ValueError`, and so does a batch value that
-is not a tensor, a tensor that is neither `[B, S, ...]` nor `[B]`, a
-document whose `position_ids` do not count 0, 1, ... from its first token,
-and a loss-weight mask (`loss_mask`, `response_mask`, ...) or `prompts`,
-which would let the planner share prompt prefixes across rows. The old path
-ignored such keys. All-masked labels contribute
+Missing `labels` raises a clear `ValueError`, and so does a request without
+the `batch` or `kwargs` envelope, a batch value that is not a tensor, a tensor
+that is neither `[B, S, ...]` nor `[B]`, a label other than -100 on a padding
+cell, and a document whose `position_ids` do not count 0, 1, ... from its first
+token (so a left-padded row must start its `position_ids` at 0 on its first
+real token, not count the padding). So does a loss-weight mask (`loss_mask`,
+`response_mask`, ...) or `prompts`, which would let the planner share prompt
+prefixes across rows; before planned calls the server ignored such keys.
+All-masked labels contribute
 `(loss.sum=0, loss.tokens=0)` so they cancel cleanly in the global
 token-mean.
 
@@ -198,9 +202,11 @@ Before planned calls, each rank backpropagated each microbatch's token mean
 unscaled and DeepSpeed averaged the ranks, so the `sft` gradient was the ranks'
 mean of the sum of their microbatches' means: about
 `gradient_accumulation_steps` × the token mean, and weighted per rank rather
-than per token. It is now the request's token mean, so a run that tuned its
-learning rate for `sft` under `gradient_accumulation_steps > 1` needs it raised
-by about that factor to keep the same update. `sft_ce` already divided by the
+than per token. It is now the request's token mean. Adam and AdamW normalize
+the gradient's scale away, so their update barely changes, but `grad_norm` is
+about that factor smaller under `gradient_accumulation_steps > 1`: a gradient
+clipping threshold tuned for the old `sft` clips less, and SGD's update shrinks
+by that factor. `sft_ce` already divided by the
 request's target count; it changes only for sample-packed rows, which lose the
 target between documents.
 

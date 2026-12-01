@@ -15,9 +15,9 @@
 
 """SFT processors — separate from the GRPO pipeline.
 
-SFT requests run through the planned calls of ``execute_calls`` like RL requests; only the model call differs: the
-SFT losses register ``run_sft_pipeline`` as their ``model_call_runner``, which runs one packed call on the plain HF
-causal-LM surface instead of ``run_pipeline``.
+SFT requests run through the planned calls of ``execute_calls`` like RL requests. Besides their loss callbacks, only
+the model call differs: the SFT losses' ``model_call_runner`` runs each packed call through ``run_sft_pipeline``, on
+the plain HF causal-LM surface, instead of ``run_pipeline``.
 
 ``sft`` hands ``labels`` to the HF causal-LM and reads ``outputs.loss`` (HF does the shift + CE with
 ``ignore_index=-100``); its packed reduction weights each call's token mean by the call's share of the request's
@@ -45,6 +45,7 @@ from arctic_platform.common.registry import _resolve_fn
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
 from arctic_platform.common.utils.batch import detensorize
+from arctic_platform.common.utils.batch import unpack_batch
 from arctic_platform.common.utils.debug import pr0
 from arctic_platform.common.utils.debug import see_memory_usage
 from arctic_platform.common.utils.tiled_logits import TiledLogProbEntropy
@@ -54,6 +55,7 @@ from arctic_platform.common.utils.tiled_logits import logits_chunk_rows
 from arctic_platform.common.utils.tiled_logits import logprobs_entropy_from_flat_logits
 from arctic_platform.common.utils.tiled_logits import tiled_logprobs_entropy_from_hidden
 from arctic_platform.debug.training import maybe_begin_router_replay_call
+from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_complete_router_replay_call
 
 # Valid ``logits_optimization`` modes for sft_ce. ``none`` keeps the classic
@@ -127,6 +129,13 @@ def _request_documents(microbatch: dict) -> list[list[dict]]:
         raise ValueError(
             f"an SFT request's position_ids must be [B, S] = {(n_rows, width)}, got {tuple(positions.shape)}"
         )
+    padded_targets = (labels != IGNORE_INDEX) & (mask == 0)
+    if bool(padded_targets.any()):
+        row, column = (int(index) for index in padded_targets.nonzero()[0])
+        raise ValueError(
+            f"an SFT request has {int(padded_targets.sum())} labels on cells its attention_mask marks as padding, "
+            f"the first at row {row}, column {column}; set them to -100"
+        )
     per_token, per_row = {}, {}
     for key in _row_tensors(microbatch):
         value = microbatch[key]
@@ -195,8 +204,11 @@ def sft_batching_callback(request: dict) -> None:
     many rows as it arrived with, less its all-pad rows, which are dropped. ``meta["global_num_tokens"]`` becomes the
     request's target count, which may be 0.
     """
-    from arctic_platform.common.utils.batch import unpack_batch
-
+    if "batch" not in request and "kwargs" not in request:
+        raise ValueError(
+            "an SFT request runs on the Arctic Platform server, which plans its model calls, and needs its tensors "
+            f"under 'batch' (with 'meta') or 'kwargs' (with 'context'); got keys {sorted(request)}"
+        )
     _, batch, meta, _ = unpack_batch(request)
     meta = dict(meta)
     microbatches = batch if isinstance(batch, list) else [batch]
@@ -329,8 +341,14 @@ def sft_loss(
         # model's zero stays on the graph, so the call's backward enters the same collectives as its peers'.
         if bool(torch.isfinite(loss)):
             loss = loss * 0.0
+        elif loss.requires_grad:
+            raise ValueError(
+                f"the model returned a loss of {float(loss.detach())} for a call without targets; a model trained "
+                "with sft must honor num_items_in_batch, or a zero-target call's backward leaves its peers' "
+                "collectives"
+            )
         else:
-            loss = torch.zeros_like(loss, requires_grad=loss.requires_grad)
+            loss = torch.zeros_like(loss)
     # Reconstruct Σ CE from HF's token-mean so cross-rank aggregation stays exact.
     loss_sum = float(loss.detach().float().item()) * n_valid
     return loss, _paired_loss_metrics(loss_sum, n_valid)
@@ -523,6 +541,7 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
     return model_kwargs
 
 
+@maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_sft_pipeline(
     engine,
     batch: dict,
@@ -533,8 +552,11 @@ def run_sft_pipeline(
     backward: bool | str = True,
     loss_object: Any = None,
 ) -> dict:
-    """Forward (+ optional loss/backward) for one SFT model call, with ``loss_object``'s loss when given, else the
-    loss registered under ``processing["loss_fn"]``.
+    """Forward (+ optional loss/backward) for one SFT model call.
+
+    ``processing["loss_fn"]`` picks the forward: labels into the model (``sft``), full logits (``sft_ce``), or
+    hidden states (``sft_ce`` with ``logits_optimization`` ``compute`` / ``memory``, which computes its CE here).
+    The first two compute the loss with ``loss_object``'s loss when given, else the loss registered under the name.
 
     ``execute_calls`` passes a packed call (``cu_seqlens`` on ``meta``): ``input_ids``, ``labels`` and per-row
     ``position_ids`` as ``[1, T]``, no ``attention_mask``, so HF FA2 / SDPA keep each row apart. A dense ``[B, S]``
