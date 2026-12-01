@@ -95,6 +95,11 @@ PIN_FLA_ENV = "ARCTIC_VLLM_ALIGNED_PIN_FLA"
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
 _PHASES: list = []
 _MARKS: list = []
+# Peak allocated bytes: per phase (the max over its runs) and per call. Each open phase holds the peak seen before its
+# latest child reset the device counter; the call's level holds the same for top-level phases.
+_MEM_PEAKS: dict = {}
+_MEM_STACK: list = []
+_MEM_CALL = [0]
 # The current call: its index (the same on every rank), packed tokens and host start time.
 _CALL = {"index": -1, "tokens": 0, "start": 0.0}
 
@@ -126,11 +131,19 @@ def _phase(name: str):
         return
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
+    outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
+    outer[0] = max(outer[0], torch.cuda.max_memory_allocated())
+    torch.cuda.reset_peak_memory_stats()
+    _MEM_STACK.append([0])
     try:
         yield
     finally:
         end.record()
-        _PHASES.append((f"{_PHASE_PREFIX.get()}.{name}", start, end))
+        key = f"{_PHASE_PREFIX.get()}.{name}"
+        _PHASES.append((key, start, end))
+        # the device counter keeps this phase's peak for its parent's later reads
+        peak = max(_MEM_STACK.pop()[0], torch.cuda.max_memory_allocated())
+        _MEM_PEAKS[key] = max(_MEM_PEAKS.get(key, 0), peak)
 
 
 def _mark(t: torch.Tensor, name: str) -> torch.Tensor:
@@ -150,7 +163,8 @@ def _mark(t: torch.Tensor, name: str) -> torch.Tensor:
 
 def _log_phases(tokens: int) -> None:
     """Rank 0's phase totals (seconds, nested phases counted in their parents too) since the last call and the host
-    time from its start to this one's (``call_s``), then starts a call of ``tokens`` packed tokens."""
+    time from its start to this one's (``call_s``), then starts a call of ``tokens`` packed tokens. ``mem.<phase>`` is
+    the phase's peak allocated GiB (over its runs), ``mem.call_peak`` the call's."""
     import time
 
     now = time.perf_counter()
@@ -172,6 +186,14 @@ def _log_phases(tokens: int) -> None:
                 totals[f"bwd.grad.{base}"] += outs.pop(base).elapsed_time(event) / 1000
         _PHASES.clear()
         _MARKS.clear()
+        gib = float(1 << 30)
+        for key, peak in _MEM_PEAKS.items():
+            totals[f"mem.{key}"] = peak / gib
+        totals["mem.call_peak"] = max(_MEM_CALL[0], torch.cuda.max_memory_allocated()) / gib
+        totals["mem.reserved_now"] = torch.cuda.memory_reserved() / gib
+        _MEM_PEAKS.clear()
+        _MEM_CALL[0] = 0
+        torch.cuda.reset_peak_memory_stats()
         totals["call_s"] = now - _CALL["start"]
         totals["moe_dispatch"] = float(_moe_dispatch())
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
