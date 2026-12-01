@@ -279,6 +279,8 @@ def _kda_pieces(q, k, v, g, beta, pieces, h, a_amp, g_bias, lower_bound, scale, 
 
 
 FUSED_ENV = "ARCTIC_VLLM_ALIGNED_FUSED_REFERENCES"
+# Queries per FlashMLA call of the fused sparse MLA reference: it pads a rank's heads to 64.
+MLA_REF_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_MLA_REF_CHUNK"
 
 
 def _fused(*tensors: torch.Tensor) -> bool:
@@ -426,14 +428,23 @@ def ref_sparse_mla(q_rope, k_cache, v_cache, q_v, rows, valid, softmax_scale: fl
     ``k_cache [rows, 1, 1, R]``, ``v_cache [rows, 1, 1, L]``. Returns ``[T, N, L]``.
 
     On CUDA, when the rope term is zero (``mla_use_nope``: a zero query, or the zero keys of vLLM's zero-padded
-    ``kv_a`` rows), by FlashMLA and its fused backward (:func:`_fused_sparse_mla`). Otherwise a token whose rows are
+    ``kv_a`` rows), by FlashMLA and its fused backward (:func:`_fused_sparse_mla`), checkpointed per
+    ``ARCTIC_VLLM_ALIGNED_MLA_REF_CHUNK`` queries (16,384) past that many. Otherwise a token whose rows are
     every token from its own row ``t - valid[t] + 1`` through ``t`` in order (each token below ``index_topk``)
     attends causally within its sequence, so each sequence's run of such tokens is one dense causal attention; the
     other tokens gather their rows, checkpointed per ``chunk`` tokens."""
     from torch.utils.checkpoint import checkpoint
 
     if _fused(q_v) and (not torch.count_nonzero(q_rope) or not torch.count_nonzero(k_cache)):
-        fused = _fused_sparse_mla(q_v, v_cache, rows, softmax_scale)
+        import os
+
+        step = int(os.environ.get(MLA_REF_CHUNK_ENV, 16384))
+        if q_v.shape[0] <= step:
+            fused = _fused_sparse_mla(q_v, v_cache, rows, softmax_scale)
+        else:  # each query's output is its own; checkpointed, a chunk's padded heads live only while it runs
+            parts = [checkpoint(_fused_sparse_mla, q_v[i : i + step], v_cache, rows[i : i + step], softmax_scale,
+                                use_reentrant=False) for i in range(0, q_v.shape[0], step)]  # fmt: skip
+            fused = None if any(x is None for x in parts) else torch.cat(parts)
         if fused is not None:
             return fused
 

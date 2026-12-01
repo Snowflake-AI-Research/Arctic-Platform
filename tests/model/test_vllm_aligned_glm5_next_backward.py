@@ -133,6 +133,33 @@ def test_sparse_mla_reference_runs_causal_rows_dense_and_matches_the_gather_in_v
     assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(got, want))
 
 
+def test_fused_sparse_mla_reference_in_query_chunks_has_the_whole_calls_value_and_gradient(monkeypatch):
+    torch.manual_seed(6)
+    tokens, heads, latent, width = 7, 2, 4, 3
+
+    def fused(q_v, v_cache, rows, softmax_scale):  # one gather attention per query, as FlashMLA's
+        v = torch.cat([v_cache.reshape(v_cache.shape[0], -1), v_cache.new_zeros(1, latent)])
+        picked = v[rows.long().masked_fill(rows < 0, v.shape[0] - 1)]
+        scores = torch.einsum("tnl,twl->tnw", q_v, picked).masked_fill((rows < 0)[:, None, :], float("-inf"))
+        return torch.einsum("tnw,twl->tnl", torch.softmax(scores * softmax_scale, -1), picked)
+
+    monkeypatch.setattr(bw, "_fused", lambda *t: True)
+    monkeypatch.setattr(bw, "_fused_sparse_mla", fused)
+    rows = torch.tensor([[t, t - 1 if t else -1, -1] for t in range(tokens)], dtype=torch.int32)
+    valid = (rows >= 0).sum(-1).to(torch.int32)
+    q_v = torch.randn(tokens, heads, latent, requires_grad=True)
+    v_cache = torch.randn(tokens, 1, 1, latent, requires_grad=True)
+    zero = torch.zeros(tokens, heads, 1)
+    whole = bw.ref_sparse_mla(zero, torch.zeros(tokens, 1, 1, 1), v_cache, q_v, rows, valid, 0.5)
+    monkeypatch.setenv(bw.MLA_REF_CHUNK_ENV, "3")
+    chunked = bw.ref_sparse_mla(zero, torch.zeros(tokens, 1, 1, 1), v_cache, q_v, rows, valid, 0.5)
+    assert torch.equal(whole, chunked)
+    R = torch.randn(whole.shape)
+    got = torch.autograd.grad((chunked * R).sum(), (q_v, v_cache))
+    want = torch.autograd.grad((whole * R).sum(), (q_v, v_cache))
+    assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(got, want))
+
+
 def test_chunked_kda_reference_matches_the_token_by_token_one_in_value_and_gradient():
     torch.manual_seed(6)
     heads, dim = 2, 8
