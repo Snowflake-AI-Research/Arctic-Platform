@@ -33182,3 +33182,301 @@ def test_onboarding_target_creation_error_leads_final_banner_and_preserves_unsaf
     printed = capsys.readouterr().err
     assert f"!!!!! ONBOARDING FAILED : {str(caught.value).splitlines()[0]} !!!!!" in printed
     assert "8 != 1 * 1 * 2.0" in printed
+
+
+# Stateless hosted correctness (reference on a GPU lease, compare on CPU). CPU only; HF runs and the hosted
+# transport are replaced by fakes.
+
+
+def _stateless_prepared(tmp_path):
+    from arctic_platform.correctness.harness.config import ArmSpec
+
+    arms = [
+        ArmSpec("gas1", 1, 64, 64, 48, 1, 0.25),
+        ArmSpec("gas4", 4, 64, 256, 130, 4, 0.49),
+    ]
+    return SimpleNamespace(
+        cfg=SimpleNamespace(
+            config_id="unit-recipe",
+            model_name="org/model",
+            n_gpus=1,
+            training={"model_provider": "huggingface"},
+            sub_job={},
+        ),
+        entry="unit/standard/h200-training-full",
+        test="single-step-grads",
+        recipe_path=str(tmp_path / "recipe.json"),
+        recipe_sha256="r" * 64,
+        num_hidden_layers=4,
+        accumulation_dtype="fp32",
+        vocab_size=1000,
+        seed=0,
+        arms=arms,
+        batches={"gas1": "batch-1", "gas4": "batch-4"},
+        batch_paths={"gas1": tmp_path / "b1.pt", "gas4": tmp_path / "b4.pt"},
+        fingerprints={"gas1": "f1" * 32, "gas4": "f4" * 32},
+        workdir=tmp_path,
+    )
+
+
+_STATELESS_NORMS = {"model.embed_tokens.weight": 9.95, "model.layers.0.self_attn.q_proj.weight": 1.7106}
+
+
+def _stateless_result(prepared, **changes):
+    from arctic_platform.correctness.harness import stateless
+
+    result = {
+        "schema": stateless.RESULT_SCHEMA,
+        "check": "single-step-grads",
+        "source": "unit",
+        "recipe": {"path": prepared.recipe_path, "entry": prepared.entry, "sha256": prepared.recipe_sha256},
+        "model_name": "org/model",
+        "num_hidden_layers": 4,
+        "text_config_overrides": {"num_hidden_layers": 4},
+        "accumulation_dtype": "fp32",
+        "arms": [stateless.arm_record(prepared, arm) for arm in prepared.arms],
+        "gate": {"absolute": 0.029},
+        "answers": {
+            arm.name: {"grad_norms": dict(_STATELESS_NORMS), "loss": 2.0, "microbatches": arm.ap_microbatches}
+            for arm in prepared.arms
+        },
+    }
+    result.update(changes)
+    return result
+
+
+def _stateless_compare_args(tmp_path, result, **changes):
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(result))
+    values = {
+        "config": str(tmp_path / "recipe.json"),
+        "result": str(path),
+        "test": None,
+        "image_tag": "candidate-tag",
+        "prod_image_tag": "prod-tag",
+        "skip_input_fingerprint": False,
+        "out": str(tmp_path / "out"),
+        "host": "account.example.test",
+    }
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+def _stateless_fake_hosted(monkeypatch, scale_by_tag, *, config_report=None, sent=None):
+    """Replace the hosted transport: each job returns the file answers scaled per image tag and arm."""
+    import contextlib
+
+    from arctic_platform.correctness.harness import gateway as gateway_module
+    from arctic_platform.correctness.harness import stateless
+    from arctic_platform.correctness.harness.cortex import IMAGE_TAG_ENV
+    from arctic_platform.correctness.harness.gateway import StepResult
+
+    sent = sent if sent is not None else []
+    report = config_report if config_report is not None else {
+        "runtime_settings": {"data_types": {"grad_accum_dtype": "fp32"}},
+        "effective_config": {"text_config_overrides": {"num_hidden_layers": 4}},
+    }
+
+    @contextlib.contextmanager
+    def running_job(session, payload):
+        tag = os.environ.get(IMAGE_TAG_ENV)
+        sent.append({"tag": tag, "payload": payload})
+        transport = SimpleNamespace(
+            job_id=f"job-{len(sent)}",
+            _job=lambda: {"status": "running", "sub_jobs": [{"job_type": "training", "config_report": report}]},
+        )
+        yield SimpleNamespace(client=SimpleNamespace(transport=transport), job_id=f"job-{len(sent)}:training:0", tag=tag)
+
+    def fwd_bwd_step(session, job, body, learning_rate=0.0):
+        assert learning_rate == 0.0
+        scale = scale_by_tag.get((job.tag, body), 1.0)
+        return StepResult(avg_loss=2.0, grad_norms={k: v * scale for k, v in _STATELESS_NORMS.items()})
+
+    monkeypatch.setattr(gateway_module, "running_job", running_job)
+    monkeypatch.setattr(gateway_module, "fwd_bwd_step", fwd_bwd_step)
+    monkeypatch.setattr(gateway_module, "pack", lambda batch, model_provider: batch)
+    monkeypatch.setattr(stateless, "hosted_payload", lambda cfg, overrides: {"training_config": {"text_config_overrides": overrides}})
+
+    @contextlib.contextmanager
+    def session(args):
+        yield "session"
+
+    monkeypatch.setattr(stateless, "_hosted_session", lambda args: lambda workdir, prepared: session(args))
+    return sent
+
+
+def _stateless_patch_prepare(monkeypatch, tmp_path):
+    from arctic_platform.correctness.harness import stateless
+    from arctic_platform.correctness.harness import storage
+
+    prepared = _stateless_prepared(tmp_path)
+    monkeypatch.setattr(stateless, "prepare", lambda config, test, workdir: prepared)
+    monkeypatch.setattr(stateless, "reduction_overrides", lambda model, layers: {"num_hidden_layers": layers})
+    monkeypatch.setattr(storage, "correctness_workdir", lambda prefix: tmp_path / "work")
+    return prepared
+
+
+def test_stateless_gate_is_four_times_the_widest_spread_rounded_up():
+    from arctic_platform.correctness.harness.stateless import calibrated_gate
+
+    runs = {
+        "gas1": [{"grad_norms": {"a": 1.0, "b": 2.0}}, {"grad_norms": {"a": 1.0 + 0.0071926116943359375, "b": 2.0}}],
+        "gas4": [{"grad_norms": {"a": 1.0, "b": 2.0}}, {"grad_norms": {"a": 1.001, "b": 2.0}}],
+    }
+    gate = calibrated_gate(runs)
+    assert gate["absolute"] == 0.029
+    assert (gate["worst_arm"], gate["worst_tensor"]) == ("gas1", "a")
+    assert gate["calibration_runs"] == 2 and gate["multiplier"] == 4.0
+    tiny = calibrated_gate({"gas1": [{"grad_norms": {"a": 1.0}}, {"grad_norms": {"a": 1.0}}]})
+    assert tiny["absolute"] == 0.001
+    with pytest.raises(ValueError, match="parameter set"):
+        calibrated_gate({"gas1": [{"grad_norms": {"a": 1.0}}, {"grad_norms": {"b": 1.0}}]})
+
+
+def test_stateless_verdict_table():
+    from arctic_platform.correctness.harness.stateless import EXIT_CODES
+    from arctic_platform.correctness.harness.stateless import classify
+    from arctic_platform.correctness.harness.stateless import overall_verdict
+
+    assert classify("pass", None) == classify("pass", "fail") == "pass"
+    assert classify("fail", "pass") == "new_regression"
+    assert classify("fail", "fail") == "known_failure"
+    assert classify("fail", None) == classify("fail", "error") == "fail"
+    assert classify("error", "pass") == "error"
+    assert overall_verdict(["pass", "known_failure"]) == "known_failure"
+    assert overall_verdict(["new_regression", "error"]) == "error"
+    assert overall_verdict([]) == "error"
+    assert EXIT_CODES["pass"] == EXIT_CODES["known_failure"] == 0
+    assert EXIT_CODES["new_regression"] == EXIT_CODES["fail"] == 1 and EXIT_CODES["error"] == 2
+
+
+def test_stateless_requires_explicit_fp32_accumulation_and_a_catalog_path(tmp_path):
+    from arctic_platform.correctness.harness.stateless import catalog_entry
+    from arctic_platform.correctness.harness.stateless import require_explicit_accumulation
+
+    implicit = SimpleNamespace(config_id="unit", training={"ds_config": {"bf16": {"enabled": True}}})
+    with pytest.raises(ValueError, match="grad_accum_dtype"):
+        require_explicit_accumulation(implicit)
+    explicit = SimpleNamespace(config_id="unit", training={"ds_config": {"data_types": {"grad_accum_dtype": "fp32"}}})
+    assert require_explicit_accumulation(explicit) == "fp32"
+    recipe = tmp_path / "cortex-training" / "model-catalog" / "models" / "m" / "standard" / "h200-training-full.json"
+    assert catalog_entry(recipe) == "m/standard/h200-training-full"
+    with pytest.raises(ValueError, match="not a catalog recipe"):
+        catalog_entry(tmp_path / "client" / "model-catalog" / "models" / "m" / "standard" / "x.json")
+
+
+def test_stateless_list_json_names_covered_entries(capsys):
+    from arctic_platform.correctness.api import main
+
+    assert main(["list", "--json"]) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert listing["schema"] == 1 and any(test["test_id"] == "single-step-grads" for test in listing["tests"])
+    entry = next(row for row in listing["stateless"] if row["entry"] == "qwen3-0.6b/standard/h200-training-full")
+    assert entry["recipe"] == "model-catalog/models/qwen3-0.6b/standard/h200-training-full.json"
+    assert entry["tests"] == ["single-step-grads"] and entry["num_hidden_layers"] == 4
+
+
+def test_stateless_compare_tells_new_regressions_from_known_failures(tmp_path, monkeypatch):
+    from arctic_platform.correctness.harness import stateless
+
+    prepared = _stateless_patch_prepare(monkeypatch, tmp_path)
+    # gas4 drops to a quarter on the candidate only: the accumulation bug this check exists for.
+    sent = _stateless_fake_hosted(monkeypatch, {("candidate-tag", "batch-4"): 0.25})
+    args = _stateless_compare_args(tmp_path, _stateless_result(prepared))
+    assert stateless.cmd_compare(args) == 1
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    verdicts = {row["arm"]: row["verdict"] for row in report["arms"]}
+    assert verdicts == {"gas1": "pass", "gas4": "new_regression"} and report["verdict"] == "new_regression"
+    assert [entry["tag"] for entry in sent] == ["candidate-tag", "candidate-tag", "prod-tag", "prod-tag"]
+    assert all(entry["payload"]["training_config"]["text_config_overrides"] == {"num_hidden_layers": 4} for entry in sent)
+    gas4 = next(row for row in report["arms"] if row["arm"] == "gas4")
+    assert "same factor" in gas4["candidate"]["result"]["reason"]
+    assert gas4["candidate"]["settings"]["status"] == "match"
+    assert stateless.IMAGE_TAG_ENV not in os.environ if hasattr(stateless, "IMAGE_TAG_ENV") else True
+    markdown = (tmp_path / "out" / "report.md").read_text()
+    assert "new_regression" in markdown and "account.example.test" not in markdown
+    assert (tmp_path / "out" / "jobs" / "prod-gas4.json").is_file()
+
+    sent.clear()
+    _stateless_fake_hosted(monkeypatch, {("candidate-tag", "batch-4"): 0.25, ("prod-tag", "batch-4"): 0.25}, sent=sent)
+    assert stateless.cmd_compare(_stateless_compare_args(tmp_path, _stateless_result(prepared))) == 0
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert {row["arm"]: row["verdict"] for row in report["arms"]}["gas4"] == "known_failure"
+
+
+def test_stateless_compare_refuses_other_inputs_before_sending_jobs(tmp_path, monkeypatch):
+    from arctic_platform.correctness.harness import stateless
+
+    prepared = _stateless_patch_prepare(monkeypatch, tmp_path)
+    sent = _stateless_fake_hosted(monkeypatch, {})
+    result = _stateless_result(prepared)
+    result["arms"][1]["input_sha256"] = "0" * 64
+    assert stateless.cmd_compare(_stateless_compare_args(tmp_path, result)) == 2
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert report["verdict"] == "error" and not sent
+    assert any("fingerprint" in problem for problem in report["problems"])
+    # The stand-in escape hatch is explicit and reported.
+    assert stateless.cmd_compare(_stateless_compare_args(tmp_path, result, skip_input_fingerprint=True)) == 0
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert report["input_fingerprint"]["checked"] is False and report["notes"]
+    other_recipe = _stateless_result(prepared, recipe={"sha256": "x" * 64})
+    assert stateless.cmd_compare(_stateless_compare_args(tmp_path, other_recipe)) == 2
+
+
+def test_stateless_compare_settings_and_missing_reports(tmp_path, monkeypatch):
+    from arctic_platform.correctness.harness import stateless
+
+    prepared = _stateless_patch_prepare(monkeypatch, tmp_path)
+    bf16 = {"runtime_settings": {"data_types": {"grad_accum_dtype": "bf16"}}}
+    _stateless_fake_hosted(monkeypatch, {}, config_report=bf16)
+    assert stateless.cmd_compare(_stateless_compare_args(tmp_path, _stateless_result(prepared))) == 2
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert report["verdict"] == "error"
+    assert report["arms"][0]["candidate"]["settings"]["status"] == "mismatch"
+    assert stateless.settings_check(None, accumulation_dtype="fp32", num_hidden_layers=4)["status"] == "unavailable"
+    partial = stateless.settings_check(
+        {"runtime_settings": {"zero_stage": 2}}, accumulation_dtype="fp32", num_hidden_layers=4
+    )
+    assert partial["status"] == "partial"
+
+
+def test_stateless_reference_writes_one_result_file(tmp_path, monkeypatch):
+    from arctic_platform.correctness.harness import stateless
+    from arctic_platform.correctness.onboarding import synth_model
+
+    prepared = _stateless_patch_prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        synth_model, "materialize_pretrained", lambda source, dest, layers: SimpleNamespace(cache_path=dest)
+    )
+    monkeypatch.setattr(stateless, "checkpoint_revision", lambda model: "abc123")
+    calls = []
+
+    def run_hf(arm, model_path, batch_path, out_path, deterministic, device):
+        calls.append((arm.name, deterministic))
+        wobble = 0.0 if deterministic else 0.0025 * (len(calls) % 3)
+        return {
+            "grad_norms": {name: value + wobble for name, value in _STATELESS_NORMS.items()},
+            "loss": 2.0,
+            "microbatches": arm.ap_microbatches,
+            "participation": None,
+        }
+
+    args = SimpleNamespace(
+        config=prepared.recipe_path, test="single-step-grads", workdir=str(tmp_path / "w"), calibration_runs=8
+    )
+    result = stateless.build_reference(args, run_hf=run_hf)
+    assert [call for call in calls if call[1]] == [("gas1", True), ("gas4", True)]
+    assert sum(1 for call in calls if not call[1]) == 16
+    assert result["schema"] == stateless.RESULT_SCHEMA and result["check"] == "single-step-grads"
+    assert result["gate"]["calibration_runs"] == 8
+    # Spread 0.005 in floating point is a hair above it, and the gate rounds up, as onboarding's does.
+    assert result["gate"]["raw_max_same_tensor_range"] == pytest.approx(0.005)
+    assert 0.02 <= result["gate"]["absolute"] <= 0.021
+    assert result["answers"]["gas4"]["grad_norms"] == _STATELESS_NORMS
+    assert result["arms"][1]["input_sha256"] == prepared.fingerprints["gas4"]
+    assert result["num_hidden_layers"] == 4 and result["checkpoint_revision"] == "abc123"
+    assert {"packages", "image_tag", "hostname", "started_at", "ended_at"} <= set(result["provenance"])
+    # The result file is what compare reads: the two commands agree on the contract.
+    assert stateless.validate_result_file(result, prepared, check_fingerprints=True) == []
+    protected = stateless._protected_roots()[0] / "unit.json"
+    assert stateless.cmd_reference(SimpleNamespace(**vars(args), out=str(protected))) == 2
