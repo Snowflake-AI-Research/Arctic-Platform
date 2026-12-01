@@ -25,24 +25,28 @@ from copy import copy
 
 import torch
 
+from arctic_platform.common.glm5next_indexer_replay import pool_entries
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
 
 INDEXER_REPLAY_KEY = "arctic_router_replay_indexer"
 UINT16_MAX = 65535
+MAX_POOL_CODE = 2**17 - 1  # the bit-16 plane
 
 
 def _layout(vllm_config) -> tuple[int, int] | None:
     if not (vllm_config.additional_config or {}).get(INDEXER_REPLAY_KEY):
         return None
     config = vllm_config.model_config.hf_text_config
-    rows = pool_rows(config) if getattr(config, "index_kpool", None) else None
+    kpool = getattr(config, "index_kpool", None)
+    # The final token has no returned capture.
+    max_pool_code = (vllm_config.model_config.max_model_len - 1) // kpool if kpool else 0
+    if max_pool_code > MAX_POOL_CODE:
+        raise ValueError(f"{INDEXER_REPLAY_KEY} requires (max_model_len - 1) // index_kpool <= {MAX_POOL_CODE}")
+    # Codes past 16 bits add the bit-16 plane; shorter windows keep the narrow record.
+    rows = pool_rows(config, wide=max_pool_code > UINT16_MAX) if kpool else None
     if rows is None:
         raise ValueError(f"{INDEXER_REPLAY_KEY} requires a glm5next indexer whose pools fill whole routed-expert rows")
-    # The final token has no returned capture.
-    max_pool_code = (vllm_config.model_config.max_model_len - 1) // config.index_kpool
-    if max_pool_code > UINT16_MAX:
-        raise ValueError(f"{INDEXER_REPLAY_KEY} requires (max_model_len - 1) // index_kpool <= {UINT16_MAX}")
     return rows, max_pool_code
 
 
@@ -52,7 +56,10 @@ def ensure_glm5next_indexer_replay() -> None:
 
     if getattr(routed_experts_capturer.bind_routed_experts_capturer, "_arctic_indexer_replay", False):
         return
-    shape, bind = routed_experts_capturer._get_routed_experts_shape, routed_experts_capturer.bind_routed_experts_capturer
+    shape, bind = (
+        routed_experts_capturer._get_routed_experts_shape,
+        routed_experts_capturer.bind_routed_experts_capturer,
+    )
 
     def widened_shape(vllm_config):
         num_layers, num_experts, top_k = shape(vllm_config)
@@ -61,7 +68,7 @@ def ensure_glm5next_indexer_replay() -> None:
             return num_layers, num_experts, top_k
         sparse = len(sparse_layers(vllm_config.model_config.hf_text_config))
         rows, max_pool_code = layout
-        return num_layers + sparse * rows, max(num_experts, max_pool_code + 1), top_k
+        return num_layers + sparse * rows, max(num_experts, min(max_pool_code, UINT16_MAX) + 1), top_k
 
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
@@ -91,7 +98,8 @@ def ensure_glm5next_indexer_replay() -> None:
                 k = _module.index_kpool
                 # The last token distinguishes complete pools from a short prefill's partial tail.
                 last = topk_indices[: hidden_states.shape[0], k - 1 : _module.topk_tokens : k]
-                _capture.capture(0, torch.div(last, k, rounding_mode="floor") + 1)
+                codes = torch.div(last, k, rounding_mode="floor") + 1
+                _capture.capture(0, pool_entries(codes, _capture.shape_per_token[1]))
                 return topk_indices
 
             op._forward_method = forward  # CustomOp dispatches through the method it bound at construction
