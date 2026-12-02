@@ -549,7 +549,6 @@ TOY_SPEC = MediaSpec(
     kinds=(PICTURE, CLIP),
     placeholder_ids=lambda config: {"picture": 5, "clip": 6},
     spatial_merge_size=lambda config: MERGE,
-    positions="1d",
     position_ids=lambda media, types, cu_seqlens, merge: types,
     item_tokens=lambda grid, merge: grid.to(torch.long).prod(dim=1) // merge,
 )

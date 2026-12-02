@@ -67,7 +67,6 @@ Media leaves ride at the top level only; one inside `context` is refused.
 - `kinds` / `modalities` / `keys`: the media the model takes, each a `MediaKind` with its values, grid and row-id leaf names and its token type, and the set of all those leaf names;
 - `placeholder_ids(config)`: `{modality: token id}` read from the model config (Qwen-VL: `image_token_id`, `video_token_id`, top-level or under `text_config`);
 - `spatial_merge_size(config)`: the vision tower's merge factor (Qwen-VL: `vision_config.spatial_merge_size`);
-- `positions`: `"mrope"` (`[4, 1, T]`) or `"1d"`;
 - `position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)`: the packed call's position ids (Qwen-VL: `mrope_position_ids` over the call's image and video grids);
 - `item_tokens(grid_thw, spatial_merge_size)`: each item's token count, `[items]` from `[items, 3]` grids; a video's split evenly over its `t` frames. Defaults to `merged_item_tokens`, `t * h * w / merge**2`.
 

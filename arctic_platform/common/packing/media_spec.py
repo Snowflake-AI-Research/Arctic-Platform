@@ -49,8 +49,6 @@ from .mrope import IMAGE_TOKEN_TYPE
 from .mrope import VIDEO_TOKEN_TYPE
 from .mrope import mrope_position_ids
 
-POSITION_LAYOUTS = ("mrope", "1d")
-
 
 @dataclass(frozen=True)
 class MediaKind:
@@ -85,8 +83,6 @@ class MediaSpec:
     * ``placeholder_ids(config)`` -- ``{modality: token id}`` of the placeholder token each item's tokens use,
       read from the model's config (a ``PretrainedConfig`` or its ``config.json`` dict).
     * ``spatial_merge_size(config)`` -- the vision tower's spatial merge factor, read from the model's config.
-    * ``positions`` -- ``"mrope"`` for ``[4, 1, T]`` multimodal positions (``mrope_position_ids``), ``"1d"`` for
-      plain text positions.
     * ``position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)`` -- the position ids of a packed
       call carrying ``media`` (its media leaves, by this spec's keys).
     * ``item_tokens(grid_thw, spatial_merge_size)`` -- ``[items]`` token count of each ``[items, 3]`` grid; a
@@ -96,7 +92,6 @@ class MediaSpec:
     kinds: Tuple[MediaKind, ...]
     placeholder_ids: Callable[[Any], Dict[str, int]]
     spatial_merge_size: Callable[[Any], int]
-    positions: str
     position_ids: Callable[[Mapping[str, Any], torch.Tensor, torch.Tensor, int], torch.Tensor]
     item_tokens: Callable[[torch.Tensor, int], torch.Tensor] = merged_item_tokens
 
@@ -104,8 +99,6 @@ class MediaSpec:
         names = [kind.name for kind in self.kinds]
         if not names or len(set(names)) != len(names):
             raise ValueError(f"a media spec needs one or more distinct media kinds, got {names}")
-        if self.positions not in POSITION_LAYOUTS:
-            raise ValueError(f"positions must be one of {POSITION_LAYOUTS}, got {self.positions!r}")
 
     @property
     def modalities(self) -> Tuple[str, ...]:
@@ -173,7 +166,6 @@ QWEN_VL_MEDIA_SPEC = MediaSpec(
     kinds=(IMAGE_MEDIA, VIDEO_MEDIA),
     placeholder_ids=config_placeholder_ids,
     spatial_merge_size=_qwen_vl_spatial_merge_size,
-    positions="mrope",
     position_ids=_qwen_vl_position_ids,
 )
 

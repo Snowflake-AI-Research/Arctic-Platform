@@ -120,7 +120,6 @@ def test_qwen_vl_leaf_names_are_the_ones_media_uses():
     assert QWEN_VL_MEDIA_SPEC.kind("video") is VIDEO_MEDIA
     assert QWEN_VL_MEDIA_SPEC.kind("image").keys == ("pixel_values", "image_grid_thw", "image_row_ids")
     assert QWEN_VL_MEDIA_SPEC.kind("video").keys == ("pixel_values_videos", "video_grid_thw", "video_row_ids")
-    assert QWEN_VL_MEDIA_SPEC.positions == "mrope"
     with pytest.raises(KeyError, match="audio"):
         QWEN_VL_MEDIA_SPEC.kind("audio")
 
@@ -155,13 +154,20 @@ def test_qwen_vl_position_ids_are_mrope_over_its_grids():
     assert positions.shape == (4, 1, 12)
 
 
+def test_a_spec_states_its_positions_by_a_builder_not_a_layout_name():
+    assert "positions" not in {field.name for field in dataclasses.fields(MediaSpec)}
+    assert not hasattr(media_spec_module, "POSITION_LAYOUTS")
+    ids, merge = QWEN_VL_MEDIA_SPEC.placeholder_ids, QWEN_VL_MEDIA_SPEC.spatial_merge_size
+    with pytest.raises(TypeError, match="positions"):
+        MediaSpec((IMAGE_MEDIA,), ids, merge, positions="1d", position_ids=QWEN_VL_MEDIA_SPEC.position_ids)
+
+
 def test_register_a_second_spec(registry):
     image = MediaKind("image", "images", "image_sizes", "image_rows", 1)
     spec = MediaSpec(
         kinds=(image,),
         placeholder_ids=lambda config: {"image": int(config["image_token_index"])},
         spatial_merge_size=lambda config: int(config["merge"]),
-        positions="1d",
         position_ids=lambda media, types, cu_seqlens, merge: types,
         item_tokens=lambda grid, merge: grid.prod(dim=1),
     )
@@ -196,19 +202,19 @@ def test_registering_needs_a_model_type_and_a_spec(registry):
     with pytest.raises(ValueError, match="non-empty model_type"):
         register_media_spec("", QWEN_VL_MEDIA_SPEC)
     with pytest.raises(TypeError, match="MediaSpec"):
-        register_media_spec("example_vlm", {"positions": "1d"})
+        register_media_spec("example_vlm", {"kinds": (IMAGE_MEDIA,)})
     assert media_spec_for("example_vlm") is None
 
 
 def test_a_spec_is_frozen():
     with pytest.raises(dataclasses.FrozenInstanceError):
-        QWEN_VL_MEDIA_SPEC.positions = "1d"
+        QWEN_VL_MEDIA_SPEC.kinds = (IMAGE_MEDIA,)
 
 
 def test_a_malformed_spec_is_refused():
     ids, merge = QWEN_VL_MEDIA_SPEC.placeholder_ids, QWEN_VL_MEDIA_SPEC.spatial_merge_size
     position_ids = QWEN_VL_MEDIA_SPEC.position_ids
-    with pytest.raises(ValueError, match="positions"):
-        MediaSpec((IMAGE_MEDIA,), ids, merge, "rope3d", position_ids)
     with pytest.raises(ValueError, match="distinct"):
-        MediaSpec((IMAGE_MEDIA, IMAGE_MEDIA), ids, merge, "mrope", position_ids)
+        MediaSpec((IMAGE_MEDIA, IMAGE_MEDIA), ids, merge, position_ids)
+    with pytest.raises(ValueError, match="distinct"):
+        MediaSpec((), ids, merge, position_ids)
