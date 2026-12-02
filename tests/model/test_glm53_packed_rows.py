@@ -271,20 +271,14 @@ def _unfused_causal_conv1d_module(global_cu_seqlens):
 
 
 def _head_parallel_kda_worker(rank, world_size, rendezvous, fallback_convolution):
-    import runpy
     import sys
     from datetime import timedelta
-    from pathlib import Path
     from unittest.mock import patch
 
     import torch.distributed as dist
 
     from arctic_platform.model.implementations.glm53 import context_parallel as cp
-
-    # Spawned workers load the checkout's helper without relying on a tests.model package.
-    build_tiny_glm_sparse_model = runpy.run_path(str(Path(__file__).with_name("conftest.py")))[
-        "build_tiny_glm_sparse_model"
-    ]
+    from arctic_platform.testing_utils import build_tiny_glm_sparse_model
 
     torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -354,16 +348,34 @@ def _head_parallel_kda_worker(rank, world_size, rendezvous, fallback_convolution
         torch.testing.assert_close(gradient, local_gradients[name], rtol=3e-2, atol=3e-2, msg=name)
 
 
-def test_glm53_spawned_worker_loads_checkout_fixture_without_tests_package(monkeypatch):
+def _check_head_parallel_kda_worker_imports(rank):
     import sys
+    from unittest.mock import patch
 
-    def stop_before_gpu(rank):
-        raise RuntimeError("checkout fixture loaded before CUDA setup")
+    class ReachedCudaSetup(Exception):
+        pass
 
-    monkeypatch.setitem(sys.modules, "tests.model.conftest", None)
-    monkeypatch.setattr(torch.cuda, "set_device", stop_before_gpu)
-    with pytest.raises(RuntimeError, match="checkout fixture loaded before CUDA setup"):
-        _head_parallel_kda_worker(0, 1, "unused", False)
+    assert "tests.model.conftest" not in sys.modules, "spawn must start without pytest's model conftest"
+    with (
+        patch.object(torch.cuda, "set_device", side_effect=ReachedCudaSetup),
+        patch("torch.distributed.init_process_group") as init_process_group,
+    ):
+        with pytest.raises(ReachedCudaSetup):
+            _head_parallel_kda_worker(rank, 1, "unused", False)
+    init_process_group.assert_not_called()
+    assert "tests.model.conftest" not in sys.modules, "worker imported pytest's model conftest"
+
+
+def test_glm53_spawned_worker_uses_shared_helper():
+    import torch.multiprocessing as mp
+
+    mp.spawn(_check_head_parallel_kda_worker_imports, nprocs=1, join=True)
+
+
+def test_glm53_sparse_fixture_uses_shared_helper(tiny_glm_sparse_model):
+    from arctic_platform.testing_utils import build_tiny_glm_sparse_model
+
+    assert tiny_glm_sparse_model is build_tiny_glm_sparse_model
 
 
 def _spawn_head_parallel_kda(world_size, fallback_convolution):

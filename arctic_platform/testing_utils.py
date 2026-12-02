@@ -266,6 +266,61 @@ def make_tied_lm_head_model(hidden_size: int, vocab_size: int, device: str = "cu
     return SimpleNamespace(lm_head=lm_head, config=SimpleNamespace(vocab_size=vocab_size))
 
 
+def build_tiny_glm_sparse_model(*, kv_lora_rank=4, with_linear_attention=False):
+    """Build the sparse GLM model shared by packed-row and attention-backend tests."""
+    import pytest
+    from torch import nn
+
+    configuration = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
+    modeling = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    from arctic_platform.model.implementations.glm53.context_parallel import apply_context_parallelism
+
+    hidden_size = 256 if with_linear_attention else 16
+    layer_types = ["indexed_attention", "linear_attention"] if with_linear_attention else ["indexed_attention"]
+    config = configuration.Glm5NextTextConfig(
+        vocab_size=64,
+        pad_token_id=0,
+        hidden_size=hidden_size,
+        intermediate_size=128 if with_linear_attention else 32,
+        moe_intermediate_size=16,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
+        kv_lora_rank=kv_lora_rank,
+        q_lora_rank=8,
+        qk_rope_head_dim=0,
+        v_head_dim=4,
+        qk_nope_head_dim=4,
+        layer_types=layer_types,
+        indexer_types=["full"] * len(layer_types),
+        mlp_layer_types=["dense"] * len(layer_types),
+        index_topk=4,
+        index_head_dim=4,
+        index_n_heads=2,
+        index_kpool=2,
+        linear_head_dim=128,
+        linear_num_heads=2,
+        linear_conv_kernel_dim=4,
+        hc_mult=1,
+        max_position_embeddings=32,
+    )
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = modeling.Glm5NextTextModel(config)
+            self.config = type("TextConfig", (), {"model_type": "test"})()
+
+        def forward(self, **kwargs):
+            return self.model(**kwargs)
+
+    model = Model().to(torch.bfloat16).eval()
+    apply_context_parallelism(model, 1, None)
+    return model
+
+
 def torch_assert_equal(actual, expected, **kwargs):
     """
     Compare two tensors or non-tensor numbers for their equality.
