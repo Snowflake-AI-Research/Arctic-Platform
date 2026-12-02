@@ -339,11 +339,12 @@ def reconstruct_position_ids_(batch_data: dict) -> None:
 def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None) -> list[dict]:
     """Split a batch across workers and stamp the DP loss scale.
 
-    The cutter produces ``num_workers`` disjoint row shards and stamps
-    ``dp_size=num_workers``. Sequence-parallel replication (one logical DP
-    shard copied across an SP group, then token-sharded) is not implemented,
-    so ``sp_size > 1`` is rejected rather than silently mixing samples.
-    ``zip(workers, shards)`` stays 1:1.
+    The cutter produces ``num_workers // sp_size`` disjoint row shards, one per
+    data-parallel replica, and stamps that count as ``dp_size``. Each shard,
+    with its call plan, goes to every rank of its sequence-parallel group: the
+    ``sp_size`` consecutive workers DeepSpeed groups together, which window its
+    calls. ``zip(workers, shards)`` stays 1:1; :func:`one_per_replica` keeps one
+    result per replica.
 
     Supports two wire shapes for ``batch["batch"]``:
       * **dict** of tensors: one concatenated mini-batch. With ``call_plan``
@@ -362,12 +363,8 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None
     meta_data = dict(meta_data)
     sp_size = resolve_parallelism_degree(sp_size, "sp_size")
     if sp_size > 1:
-        raise ValueError(
-            "sequence-parallel data-plane is not implemented: _split_batch still "
-            "cuts one disjoint shard per worker. Refuse sp_size>1 until shards "
-            f"are replicated across an SP group. Got sp_size={sp_size}."
-        )
-    dp_sp_world_size(num_workers, sp_size)
+        shards, reorder_indices = _split_batch(batch, dp_sp_world_size(num_workers, sp_size), call_plan=call_plan)
+        return [shard for shard in shards for _ in range(sp_size)], reorder_indices
     meta_data.update(dp_size=num_workers)
     # The server and worker route on ``is True`` while run_pipeline branches on truthiness, so only a bool agrees.
     zorro_train_enable = meta_data.get("zorro_train_enable")
@@ -436,6 +433,13 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None
 
 
 ray_split_batch = _split_batch
+
+
+def one_per_replica(results: list, sp_size: int = 1) -> list:
+    """One worker result per data-parallel replica: every rank of an SP group returns the same shard's results."""
+    sp_size = resolve_parallelism_degree(sp_size, "sp_size")
+    dp_sp_world_size(len(results), sp_size)
+    return results[::sp_size]
 
 
 def dump_dict_payload(payload: dict, tag: str):

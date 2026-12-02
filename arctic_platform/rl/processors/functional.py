@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -37,7 +38,32 @@ from arctic_platform.common.packing.layout import active_layout_requires_token_m
 _GLOBAL_LOSS_SCALE_KEYS = ("dp_size", "batch_num_tokens", "global_batch_size")
 
 
-def _get_sequence_parallel_group():
+_whole_sequence_depth = 0
+
+
+@contextmanager
+def whole_sequence_loss(active: bool = True):
+    """Inside, a loss reads whole sequences, so it reduces nothing over the sequence-parallel group.
+
+    The planned-call executor gathers each SP rank's window back to the whole call before the loss, where the
+    reductions below would count every token once per rank.
+    """
+    global _whole_sequence_depth
+    _whole_sequence_depth += int(active)
+    try:
+        yield
+    finally:
+        _whole_sequence_depth -= int(active)
+
+
+def _get_sequence_parallel_group(*, replicated: bool = False):
+    """The SP group that splits this loss's tokens, or None.
+
+    Inside :func:`whole_sequence_loss` no group splits them, but a group's ranks still hold the same rows:
+    ``replicated=True`` returns the group there too, for counts reduced over the whole world.
+    """
+    if _whole_sequence_depth and not replicated:
+        return None
     if dist.is_initialized() and groups._get_sequence_parallel_world_size() > 1:
         return groups._get_sequence_parallel_group()
     return None
@@ -402,8 +428,9 @@ def agg_loss(
             t = torch.tensor(local_P, device=loss_mat.device, dtype=torch.long)
             dist.all_reduce(t, op=dist.ReduceOp.SUM)
             global_num_prompts = int(t.item())
-            if sp_group is not None:
-                global_num_prompts //= dist.get_world_size(sp_group)
+            replicas = _get_sequence_parallel_group(replicated=True)
+            if replicas is not None:
+                global_num_prompts //= dist.get_world_size(replicas)
         else:
             global_num_prompts = local_P
 

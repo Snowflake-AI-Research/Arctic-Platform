@@ -50,7 +50,7 @@ def test_training_margin_reaches_model_and_survives_engine_initialization(monkey
     monkeypatch.setattr(mod, "sp_size_from_job_config", lambda config: 1)
     monkeypatch.setattr(worker, "ds_training_config", lambda *args: {})
 
-    def build(spec):
+    def build(spec, parallel_groups=None):
         observed.append(spec.debug)
         return SimpleNamespace(model=model)
 

@@ -45,6 +45,7 @@ from arctic_platform.common.utils import log_dp_shard_tokens
 from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import ray_split_batch
 from arctic_platform.common.utils import unpack_batch
+from arctic_platform.common.utils.batch import one_per_replica
 from arctic_platform.common.utils.batch import restore_batch_order
 from arctic_platform.common.utils.checkpoint import resolve_checkpoint_save_paths
 from arctic_platform.common.utils.debug import ProfilerContext
@@ -952,10 +953,11 @@ class ArcticRLRayServer:
 
         loss_object = prepare_request_loss(batch)
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
+        sp_size = self.jobs[job_id].get("sp_size", 1)
         shards, reorder_indices = ray_split_batch(
             batch,
             len(workers),
-            sp_size=self.jobs[job_id].get("sp_size", 1),
+            sp_size=sp_size,
             call_plan=await self._request_call_plan(job_id, workers, batch, loss_object),
         )
         _attach_loss_object_to_shards(shards, loss_object)
@@ -984,6 +986,7 @@ class ArcticRLRayServer:
         timers.stop_and_print_elapsed(tname)
         prof.report()
         pr0(f"[DeepSpeedWorker] fwd_bwd: {len(results)=}")
+        results = one_per_replica(results, sp_size)
 
         tname = timers.start("xyz fwd_bwd: epilogue")
         metrics, avg_loss = finalize_fwd_bwd_metrics(results)
@@ -1049,6 +1052,7 @@ class ArcticRLRayServer:
             results = await asyncio.gather(*_submit_forward())
 
         pr0(f"[ArcticRLRayServer] fwd_no_grad: {len(results)=}")
+        results = one_per_replica(results, info.get("sp_size", 1))
 
         batch = merge_dict_shards([r["batch"] for r in results])
         if reorder_indices is not None:
@@ -1651,9 +1655,10 @@ class ArcticRLRayServer:
             # shape fwd_no_grad sends), split it across DP workers, and forward each dict shard.
             # balance_batch false keeps request order; torch.cat does not undo a reorder.
             wrapper = dict(batch=dict(encoded), meta={"balance_batch": False}, processing={})
-            shards, _ = ray_split_batch(wrapper, len(workers), sp_size=info.get("sp_size", 1))
+            sp_size = info.get("sp_size", 1)
+            shards, _ = ray_split_batch(wrapper, len(workers), sp_size=sp_size)
             raw = await asyncio.gather(*[w.compute_log_probs.remote(s) for w, s in zip(workers, shards)])
-            results = torch.cat([r.cpu() for r in raw], dim=0)
+            results = torch.cat([r.cpu() for r in one_per_replica(raw, sp_size)], dim=0)
         else:
             pool: ReplicaPool = self.log_prob_pool
             results = await pool.generate(

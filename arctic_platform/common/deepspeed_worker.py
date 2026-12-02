@@ -23,6 +23,7 @@ import numbers
 import os
 import socket
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import deepspeed
@@ -89,6 +90,10 @@ else:
 # ---------------------------------------------------------------------------
 
 
+_SP_MODEL_TYPES = frozenset({"qwen3"})
+_SP_ATTN_IMPLEMENTATIONS = frozenset({"flash_attention_2", "flash_attention_3"})
+
+
 def _prefix_sharing_flag(ds_worker_config: dict) -> bool:
     value = ds_worker_config.get("prefix_sharing", False)
     if not isinstance(value, bool):
@@ -142,6 +147,7 @@ class DeepSpeedWorker:
         self.engine = None
         self._gpu_mem_preallocation = None
         self.sp_size = 1
+        self.sp_group = None
         self._weight_sender = None
         self._on_gpu = True
 
@@ -209,12 +215,13 @@ class DeepSpeedWorker:
         debug_config = job_config.get("training_config")
         debug = gpu_memory_debug_config(debug_config if debug_config is not None else ds_worker_config)
         ep_size = int(ds_worker_config.get("ep_size", 1))
-        # The MoE loader owns expert- and sequence-parallel layout, so only dense loading is gated here.
         if ep_size > 1:
+            if self.sp_size != 1:
+                raise ValueError(
+                    "on-prem sequence parallelism with expert parallelism is not supported yet; sp_size=1"
+                )
             spec = ds_worker_moe_model_spec(model_name, {**ds_worker_config, "debug": debug})
         else:
-            if self.sp_size != 1:
-                raise ValueError("on-prem sequence-parallel data dispatch is not wired; sp_size must be 1")
             model_provider = ds_worker_config.get("model_provider", "huggingface")
             if model_provider not in {"huggingface", "liger"}:
                 raise ValueError(f"on-prem dense training does not support model_provider={model_provider!r}")
@@ -225,7 +232,11 @@ class DeepSpeedWorker:
                 sequence_parallel=self.sp_size,
                 debug=debug,
             )
-        loaded = build_model(spec)
+        sp_groups = None
+        if self.sp_size > 1:
+            sp_groups = self._register_sequence_parallel(spec, ds_worker_config, model_provider)
+            self.sp_group = sp_groups.sp_group
+        loaded = build_model(spec, parallel_groups=None if sp_groups is None else {"sp_group": sp_groups.sp_group})
         model = loaded.model
         self._gpu_mem_preallocation = getattr(model, "_arctic_gpu_mem_preallocation", None)
 
@@ -240,13 +251,14 @@ class DeepSpeedWorker:
             prefix_chunk, min_shared = prefix_sharing_alignment(model)
             self._call_plan.update(prefix_sharing=True, prefix_chunk=prefix_chunk, min_shared=min_shared)
 
+        mpu = None if sp_groups is None else sp_groups.mpu
         if self._has_optimizer:
-            # No mpu is passed, so DeepSpeed counts every rank as data-parallel.
+            # With an SP mpu, ZeRO sums gradients over each SP group and averages them over the DP replicas.
             engine_spec = TrainingEngineSpec.from_deepspeed_config(
                 ds_config,
                 dtype=str(job_config.get("dtype") or "bfloat16"),
                 world_size=self.world_size,
-                sequence_parallel=1,
+                sequence_parallel=self.sp_size,
                 seed=job_config.get("seed"),
             )
             ds_config = build_deepspeed_config(engine_spec)
@@ -255,7 +267,7 @@ class DeepSpeedWorker:
                 ds_config,
                 optimizer=engine_spec.optimizer,
                 ep_size=ep_size,
-                mpu=None,
+                mpu=mpu,
                 model_path=model_name,
                 rank=self.rank,
                 adam_w_mode=engine_spec.adam_w_mode,
@@ -264,7 +276,11 @@ class DeepSpeedWorker:
             # Forward-only/log-prob remains a separate no-optimizer contract.
             ds_config = maybe_configure_broadcast_training(ds_config)
             ds_config = maybe_configure_router_replay_trace(ds_config, model, self.rank)
-            self.engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config)
+            init_kwargs = {}
+            if mpu is not None:
+                ds_config["sequence_parallel_size"] = self.sp_size
+                init_kwargs["mpu"] = mpu
+            self.engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
         self._device = get_accelerator().device_name(self.engine.local_rank)
 
         gpu_id = torch.cuda.current_device()
@@ -278,6 +294,51 @@ class DeepSpeedWorker:
         )
 
         return True
+
+    def _register_sequence_parallel(self, spec, ds_worker_config: dict, model_provider: str):
+        """Register Ulysses attention and its SP groups before the model loads, and refuse what SP>1 cannot run.
+
+        Supported: a dense Qwen3 through the Hugging Face provider with flash attention, unshared calls, no ZoRRo.
+        """
+        import deepspeed.utils.groups as ds_groups
+        from transformers import AutoConfig
+
+        from arctic_platform.model.loader import model_parallelism_metadata_from_config
+        from arctic_platform.model.parallel.groups import register_hf_ulysses
+        from arctic_platform.model.parallel.validation import validate_sequence_parallel
+
+        refused = []
+        if model_provider != "huggingface":
+            refused.append(f"model_provider={model_provider!r} (only 'huggingface')")
+        elif spec.patches.liger:
+            refused.append("use_liger")
+        if spec.attn_implementation not in _SP_ATTN_IMPLEMENTATIONS:
+            refused.append(
+                f"attn_implementation={spec.attn_implementation!r} (only {sorted(_SP_ATTN_IMPLEMENTATIONS)})"
+            )
+        if ds_worker_config.get("zorro_train_enable", False):
+            refused.append("zorro_train_enable")
+        if _prefix_sharing_flag(ds_worker_config):
+            refused.append("prefix_sharing")
+        config = AutoConfig.from_pretrained(spec.model_path_or_name).get_text_config()
+        if config.model_type not in _SP_MODEL_TYPES:
+            refused.append(f"model_type={config.model_type!r} (only {sorted(_SP_MODEL_TYPES)})")
+        if refused:
+            raise ValueError(
+                f"on-prem sequence parallelism (sp_size={self.sp_size}) does not support " + ", ".join(refused)
+            )
+        validate_sequence_parallel(
+            self.sp_size, self.world_size, model_parallelism_metadata_from_config(config.to_dict())
+        )
+        sp_groups = register_hf_ulysses(
+            SimpleNamespace(config=config),
+            core_attn_implementation=spec.attn_implementation,
+            sp_size=self.sp_size,
+            micro_batch_size=1,
+        )
+        # The loss reductions and ZeRO read the SP group off DeepSpeed's global mpu.
+        ds_groups.mpu = sp_groups.mpu
+        return sp_groups
 
     def call_plan_settings(self) -> CallPlanSettings:
         """What the server needs to plan this job's model calls; the same on every rank."""
@@ -545,6 +606,7 @@ class DeepSpeedWorker:
                 return_tensors=return_tensors,
                 on_backward_start=on_backward_start,
                 budgeted=budgeted,
+                sequence_group=self.sp_group,
             )
         except BaseException as err:
             if backward and backward_started:
@@ -558,6 +620,11 @@ class DeepSpeedWorker:
         self, tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
     ) -> dict:
         """The SFT and ``zorro_train_enable`` loop: ``gradient_accumulation_steps`` row chunks, one call each."""
+        if self.sp_size > 1:
+            raise ValueError(
+                f"sequence parallelism (sp_size={self.sp_size}) runs planned RL calls only; SFT, ZoRRo and "
+                "microbatch-list requests are not supported there yet"
+            )
         grad_accum_steps = self.engine.gradient_accumulation_steps()
         # H3: list-of-microbatches from the client skips concat→split_dict.
         if isinstance(batch_data, list):
@@ -858,6 +925,12 @@ class DeepSpeedWorker:
             )
         kwargs.pop("action_masks", None)
         kwargs = {k: v.to(self._device) if torch.is_tensor(v) else v for k, v in kwargs.items()}
+        if self.sp_size > 1:
+            from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
+
+            return sequence_parallel_log_probs(
+                self.engine, kwargs["input_ids"], kwargs["attention_mask"], self.sp_group
+            ).cpu()
         with torch.no_grad():
             logits = self.engine(**kwargs).logits
         log_probs = torch.log_softmax(logits, dim=-1)

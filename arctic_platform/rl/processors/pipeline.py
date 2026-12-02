@@ -78,7 +78,10 @@ from arctic_platform.rl.utils.debug import see_memory_usage
 
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
+from .functional import whole_sequence_loss
 from .packed_reduction import metric_is_summed  # noqa: F401  # re-exported
+from .sequence_window import NEXT_TOKEN_LABELS
+from .sequence_window import SequenceWindow
 
 try:
     from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
@@ -410,6 +413,20 @@ def dump_dict_payload(payload: dict, tag: str):
 c = 0
 
 
+def _whole_call_outputs(model_outputs: dict, sequence_window: SequenceWindow) -> dict:
+    """This window's per-token outputs, gathered to the whole call.
+
+    Full-vocabulary logits stay on the window: gathered, every rank would hold the whole call's. A scalar, tensor
+    or not (the model's own loss over its labels), and any other non-tensor value is this window's alone, and
+    nothing gathers it into the call's.
+    """
+    return {
+        key: sequence_window.gather(value)
+        for key, value in model_outputs.items()
+        if key != "logits" and torch.is_tensor(value) and value.ndim > 0
+    }
+
+
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_pipeline(
     engine,
@@ -424,6 +441,7 @@ def run_pipeline(
     return_tensors: bool = False,
     validate_loss_callback: bool = True,
     loss_object: BaseLoss | None = None,
+    sequence_window: SequenceWindow | None = None,
 ) -> dict:
     global c
     """Execute forward, post-processors, and optionally loss + backward, as one model call.
@@ -464,6 +482,11 @@ def run_pipeline(
     loss_object
         Optional pre-resolved objective shared with packed reduction and every
         callback in this worker execution. The pipeline resolves it when omitted.
+    sequence_window
+        This rank's window of an already packed call under sequence parallelism (see
+        :mod:`~arctic_platform.rl.processors.sequence_window`). The forward and the posts run on the window, the
+        posts' outputs are gathered back to the whole call, and the loss reads the whole call with no reduction over
+        the SP group. Each rank's backward reaches the model through its window only.
 
     Returns
     -------
@@ -540,6 +563,14 @@ def run_pipeline(
         attention_mask_2d_bool = batch["attention_mask"].bool()
         batch = padded_tensor_2d_dict_to_unpadded_tensor_1d_dict(batch, attention_mask_2d_bool)
 
+    call_batch, call_meta = batch, meta
+    if sequence_window is not None:
+        if not already_packed or zorro_train_enable:
+            raise ValueError("a sequence window cuts an already packed call (cu_seqlens on meta, no zorro)")
+        pad_token_id = int(meta.get("pad_token_id", 0) or 0)
+        batch = sequence_window.model_batch(batch, pad_token_id, meta["cu_seqlens"])
+        meta = sequence_window.context(meta, call_batch["input_ids"], pad_token_id)
+
     log_dp_shard_tokens(
         rank,
         "run_pipeline after_unpad",
@@ -600,6 +631,19 @@ def run_pipeline(
     timers.stop_and_print_elapsed(tname)
     prof_post_fwd.report()
 
+    if sequence_window is not None:
+        if loss_object is not None:
+            loss_object.window_outputs_callback(model_outputs, {**post_meta, **batch}, config)
+        model_outputs = _whole_call_outputs(model_outputs, sequence_window)
+        if loss_fn_name is not None and not model_outputs:
+            raise ValueError(
+                "under sequence parallelism the loss reads the gathered per-token outputs, and the model and posts "
+                "produced none but logits and scalars, which stay on this rank's window. Add a post such as "
+                "compute_logprobs"
+            )
+        post_process_outputs = {key: model_outputs[key] for key in post_process_outputs if key in model_outputs}
+        batch, post_meta = call_batch, {**call_meta, **post_process_outputs}
+
     pipeline_outputs = dict(
         batch=post_process_outputs,
         metrics=dict(),
@@ -611,7 +655,7 @@ def run_pipeline(
         tname = timers.start(f"pipe loss {rank}")
 
         prof_loss = ProfilerContext(type=PROFILER_TYPE, name="LOSS")
-        with prof_loss():
+        with prof_loss(), whole_sequence_loss(sequence_window is not None):
             loss, metrics = loss_object.loss(model_outputs, batch, post_meta, config, device)
         timers.stop_and_print_elapsed(tname)
         prof_loss.report()
@@ -795,13 +839,15 @@ def compute_entropy_and_logprobs_post(model_outputs: dict, batch: dict, meta: di
         # timers.stop_and_print_elapsed(tname)
 
         logits = model_outputs["logits"]
-        input_ids = batch.get("input_ids")
-
-        input_ids = input_ids.to(logits.device)
-        # Align input_ids shape with logits if they differ (e.g. 1D packed meta)
-        if input_ids.ndim < logits.ndim:
-            input_ids = input_ids.view(logits.shape[:-1])
-        labels = torch.roll(input_ids, shifts=-1, dims=-1)
+        labels = meta.get(NEXT_TOKEN_LABELS)
+        if labels is None:
+            input_ids = batch.get("input_ids").to(logits.device)
+            # Align input_ids shape with logits if they differ (e.g. 1D packed meta)
+            if input_ids.ndim < logits.ndim:
+                input_ids = input_ids.view(logits.shape[:-1])
+            labels = torch.roll(input_ids, shifts=-1, dims=-1)
+        else:
+            labels = labels.to(logits.device).view(logits.shape[:-1])
 
         # arctic_rl.train.logits.compute_in_fp32: upcast the logits to fp32 before the logprob/entropy math runs on
         # them (improves numerical precision; no-op if the logits are already fp32).

@@ -53,6 +53,7 @@ from .functional import sapo_loss_fn
 from .packed_reduction import PackedLossReduction
 from .packed_reduction import additive_packed_loss_reduction
 from .packed_reduction import local_mean_packed_loss_reduction
+from .sequence_window import NEXT_TOKEN_LABELS
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -1014,8 +1015,7 @@ def _grpo_loss(
         input_ids = context["input_ids"].to(logits.device)
         if input_ids.ndim < logits.ndim:
             input_ids = input_ids.view(logits.shape[:-1])
-        labels = torch.roll(input_ids, shifts=-1, dims=-1)
-        logprobs = torch.log_softmax(logits.float(), dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+        logprobs = _next_token_logprobs(logits, torch.roll(input_ids, shifts=-1, dims=-1))
 
     cu_seqlens = context.get("cu_seqlens")
     if cu_seqlens is not None:
@@ -1551,6 +1551,19 @@ def _grpo_validation_callback(context: dict, config: dict, *, validator, variant
     _run_synchronized_grpo_validation(context, config, partial(validator, variant=variant))
 
 
+def _next_token_logprobs(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    labels = labels.to(logits.device).view(logits.shape[:-1])
+    return torch.log_softmax(logits.float(), dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
+
+def _grpo_window_outputs_callback(model_outputs: dict, context: dict, config: dict) -> None:
+    """Without a log-prob post, score the window's logits as the loss's own fallback does on the whole call."""
+    del config
+    logits = model_outputs.get("logits")
+    if logits is not None and model_outputs.get("logprobs") is None:
+        model_outputs["logprobs"] = _next_token_logprobs(logits, context[NEXT_TOKEN_LABELS])
+
+
 def _grpo_registration(variant: _GrpoVariant, validator, *, mixed: bool = False, echo: bool = False) -> dict:
     """``register_loss_fn`` callbacks for one GRPO loss, with its variant bound rather than read from its name."""
     return {
@@ -1559,6 +1572,7 @@ def _grpo_registration(variant: _GrpoVariant, validator, *, mixed: bool = False,
         "packed_loss_reduction": partial(_grpo_packed_loss_reduction, variant=variant, mixed=mixed, echo=echo),
         "model_call_count_callback": _grpo_model_call_count_callback,
         "metrics_callback": _grpo_metrics_callback,
+        "window_outputs_callback": _grpo_window_outputs_callback,
     }
 
 

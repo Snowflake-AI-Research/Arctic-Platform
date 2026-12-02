@@ -20,6 +20,7 @@ import torch
 
 from arctic_platform.common.utils.batch import _split_batch
 from arctic_platform.common.utils.batch import dp_sp_world_size
+from arctic_platform.common.utils.batch import one_per_replica
 from arctic_platform.common.utils.batch import split_dict
 from arctic_platform.common.utils.batch import unpack_batch
 from arctic_platform.common.utils.server_models import JobConfig
@@ -211,10 +212,37 @@ class TestDpSizeDividesBySp(TestCasePlus):
         with self.assertRaises(ValueError):
             dp_sp_world_size(8, 3)
 
-    def test_split_rejects_sp_greater_than_one(self):
-        with self.assertRaises(ValueError) as ctx:
-            _split_batch(self._envelope(), num_workers=8, sp_size=2)
-        self.assertIn("sequence-parallel data-plane is not implemented", str(ctx.exception))
+    def test_split_replicates_each_dp_shard_to_its_sp_group(self):
+        shards, reorder = _split_batch(self._envelope(), num_workers=8, sp_size=2)
+        dp_shards, dp_reorder = _split_batch(self._envelope(), num_workers=4)
+        self.assertEqual(len(shards), 8)
+        if dp_reorder is None:
+            self.assertIsNone(reorder)
+        else:
+            torch_assert_equal(torch.as_tensor(reorder), torch.as_tensor(dp_reorder))
+        for rank, shard in enumerate(shards):
+            self.assertIs(shard, shards[rank - rank % 2])
+            self.assertEqual(shard["meta"]["dp_size"], 4)
+            self.assertEqual(shard["batch"]["input_ids"].tolist(), dp_shards[rank // 2]["batch"]["input_ids"].tolist())
+        rows = torch.cat([shard["batch"]["input_ids"] for shard in one_per_replica(shards, 2)])
+        self.assertEqual(sorted(rows[:, 0].tolist()), list(range(0, 16, 2)))
+
+    def test_sp_split_sends_each_replica_its_rows_action_masks(self):
+        envelope = self._envelope()
+        first_tokens = envelope["batch"]["input_ids"][:, 0].tolist()
+        envelope["batch"] = {**envelope["batch"], "action_masks": [{"first_token": token} for token in first_tokens]}
+        shards, _ = _split_batch(envelope, num_workers=4, sp_size=2)
+        for shard in shards:
+            self.assertEqual(
+                [mask["first_token"] for mask in shard["batch"]["action_masks"]],
+                shard["batch"]["input_ids"][:, 0].tolist(),
+            )
+
+    def test_one_per_replica_keeps_each_sp_groups_first_rank(self):
+        self.assertEqual(one_per_replica(list("abcdef"), 2), ["a", "c", "e"])
+        self.assertEqual(one_per_replica(list("abc")), ["a", "b", "c"])
+        with self.assertRaises(ValueError):
+            one_per_replica(list("abc"), 2)
 
     def test_split_rejects_sp_that_does_not_divide_workers(self):
         with self.assertRaises(ValueError):

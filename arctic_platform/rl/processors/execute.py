@@ -36,6 +36,7 @@ from typing import Callable
 from typing import Sequence
 
 import torch
+import torch.distributed as dist
 
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import PlannedCall
@@ -49,6 +50,7 @@ from arctic_platform.rl.utils.batch import detensorize
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
+from .functional import whole_sequence_loss
 from .packed_reduction import PackedLossReduction
 from .packed_reduction import apply_packed_loss_reduction
 from .packed_reduction import combine_packed_losses
@@ -57,6 +59,7 @@ from .packed_reduction import resolve_packed_loss_reduction
 from .pipeline import _ENGINE_FWD_KEYS
 from .pipeline import run_pipeline
 from .pipeline import validate_packed_call
+from .sequence_window import SequenceWindow
 
 
 @dataclass(frozen=True)
@@ -252,6 +255,7 @@ def execute_calls(
     on_backward_start: Callable[[], None] | None = None,
     pad_value: float | None = None,
     budgeted: bool = False,
+    sequence_group=None,
 ) -> dict:
     """Run a shard's scheduled calls and return its outputs in shard row order.
 
@@ -259,6 +263,11 @@ def execute_calls(
     rank of a request passes the same number. ``on_backward_start`` runs just before each backward: a failure before
     it (validation, a forward out-of-memory) leaves the accumulation cycle intact, one after it does not.
     ``budgeted`` says a token budget cut the calls, so their count follows the batch rather than a fixed setting.
+
+    ``sequence_group`` is this rank's sequence-parallel group when it has more than one rank: every rank of it holds
+    the same shard and calls, runs its window of each call (:class:`SequenceWindow`), and returns the whole shard's
+    outputs, loss and metrics; each rank's backward reaches the model through its own window only, and ZeRO sums the
+    group's gradients. Calls that share prefixes are refused there.
 
     Returns ``{"batch", "metrics"}`` and, when a loss ran, ``"avg_loss"``. ``batch`` holds the per-token outputs the
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the
@@ -278,6 +287,9 @@ def execute_calls(
     if backward and loss_fn_name is None:
         raise ValueError("processing requires 'loss_fn' for a backward pass")
 
+    sequence_size = dist.get_world_size(sequence_group) if sequence_group is not None else 1
+    if sequence_size > 1 and any(call.has_sharing for call in calls):
+        raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
     batch = dict(batch)
     row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
     packed: dict[int, PackedCall] = {}
@@ -291,21 +303,22 @@ def execute_calls(
     reduction: PackedLossReduction | None = None
     if loss_object is not None:
         loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
-        reduction = resolve_packed_loss_reduction(
-            processing,
-            [packed[index].context for index in range(len(packed))],
-            require_declared=False,
-            loss_object=loss_object,
-        )
-        if reduction is None and budgeted and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities:
-            raise ValueError(
-                f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
-                f"{len(packed)} model calls a token budget cut this shard into; register it with "
-                "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide "
-                "token count, or drop the token budget"
+        with whole_sequence_loss(sequence_size > 1):
+            reduction = resolve_packed_loss_reduction(
+                processing,
+                [packed[index].context for index in range(len(packed))],
+                require_declared=False,
+                loss_object=loss_object,
             )
-        for index in range(len(packed)):
-            validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+            if reduction is None and budgeted and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities:
+                raise ValueError(
+                    f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
+                    f"{len(packed)} model calls a token budget cut this shard into; register it with "
+                    "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a "
+                    "request-wide token count, or drop the token budget"
+                )
+            for index in range(len(packed)):
+                validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
 
     model = _model(engine)
     counters = _routing_counters(model)
@@ -318,6 +331,9 @@ def execute_calls(
             engine.set_gradient_accumulation_boundary(call.is_boundary)
         # A padding call's forward counts routes a second time; its counts must not reach the expert-bias update.
         saved_counts = [counter.clone() for counter in counters] if call.is_padding else []
+        window = None
+        if sequence_size > 1:
+            window = SequenceWindow.of_group(sequence_group, call_batch.layout.num_tokens)
         with using_layout(model, call_batch.layout):
             result = run_pipeline(
                 engine,
@@ -330,6 +346,7 @@ def execute_calls(
                 return_tensors=True,
                 validate_loss_callback=False,
                 loss_object=loss_object,
+                sequence_window=window,
             )
             if backward:
                 if call.is_padding:

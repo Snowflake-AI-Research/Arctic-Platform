@@ -30,6 +30,7 @@ VALIDATION_CALLBACK_ATTR = "_arctic_validation_callback"
 PACKED_LOSS_REDUCTION_ATTR = "_arctic_packed_loss_reduction"
 MODEL_CALL_COUNT_CALLBACK_ATTR = "_arctic_model_call_count_callback"
 METRICS_CALLBACK_ATTR = "_arctic_metrics_callback"
+WINDOW_OUTPUTS_CALLBACK_ATTR = "_arctic_window_outputs_callback"
 SUMMED_METRICS_ATTR = "_arctic_summed_metrics"
 LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
 
@@ -108,6 +109,7 @@ def register_loss_fn(
     packed_loss_reduction: Callable | None = None,
     model_call_count_callback: Callable | None = None,
     metrics_callback: Callable | None = None,
+    window_outputs_callback: Callable | None = None,
     summed_metrics: Iterable[str] = (),
 ):
     """Register a loss function and its optional execution contracts.
@@ -121,6 +123,10 @@ def register_loss_fn(
 
     ``metrics_callback`` derives objective-owned response metrics after generic
     worker aggregation.
+
+    ``window_outputs_callback(model_outputs, context, config)`` amends a
+    sequence-parallel window's model outputs before they are gathered to the
+    whole call, while that window's logits are still there.
 
     ``summed_metrics`` names the metrics this loss fn emits that are additive
     across packed microbatches, gradient accumulation, and DP ranks, so the
@@ -153,6 +159,10 @@ def register_loss_fn(
             existing = getattr(fn, METRICS_CALLBACK_ATTR, None)
             if existing is not None and existing is not metrics_callback:
                 raise ValueError(f"refusing to replace metrics_callback on registered {name!r}")
+        if window_outputs_callback is not None:
+            existing = getattr(fn, WINDOW_OUTPUTS_CALLBACK_ATTR, None)
+            if existing is not None and existing is not window_outputs_callback:
+                raise ValueError(f"refusing to replace window_outputs_callback on registered {name!r}")
         # Bind first so a refused public-name overwrite cannot leak
         # ``summed_metrics`` into the process-global union.
         _bind_registry(LOSS_FNS, name, fn)
@@ -166,6 +176,8 @@ def register_loss_fn(
             setattr(fn, MODEL_CALL_COUNT_CALLBACK_ATTR, model_call_count_callback)
         if metrics_callback is not None:
             setattr(fn, METRICS_CALLBACK_ATTR, metrics_callback)
+        if window_outputs_callback is not None:
+            setattr(fn, WINDOW_OUTPUTS_CALLBACK_ATTR, window_outputs_callback)
         if declared:
             setattr(fn, SUMMED_METRICS_ATTR, declared | getattr(fn, SUMMED_METRICS_ATTR, frozenset()))
             DECLARED_SUMMED_METRICS.update(declared)
