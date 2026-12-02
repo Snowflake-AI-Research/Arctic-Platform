@@ -1,10 +1,9 @@
 """Media prompts: vLLM ``TokensPrompt`` keys with ``multi_modal_data``.
 
-A caller that embeds the server imports this module to learn whether a worker
-takes media prompts (``SUPPORTS_MEDIA``). Media arrives as raw encoded bytes, one
-placeholder token per item; ``decode_media`` turns them into what vLLM's engine takes, with
-vLLM's own loaders, keeping the original bytes (``MediaWithBytes``) so that
-vLLM's media hashes match.
+Media arrives as raw encoded bytes, one placeholder token per item;
+``decode_media`` turns them into what vLLM's engine takes, with vLLM's own
+loaders, keeping the original bytes (``MediaWithBytes``) so that vLLM's media
+hashes match.
 
 ``decodable_modalities`` says which modalities ``decode_media`` can decode here:
 images always (Pillow), video only when the library of the codec the engine's
@@ -32,14 +31,11 @@ from arctic_platform.common.media_formats import MEDIA_FORMATS
 from arctic_platform.common.media_formats import sniff_media_format
 from arctic_platform.inference.server.token_prompts import check_token_tensor, is_token_tensor
 
-SUPPORTS_MEDIA = True
-
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "MEDIA_FORMATS",
     "MEDIA_PROMPT_KEYS",
-    "SUPPORTS_MEDIA",
     "MediaDecodeError",
     "MediaDecoderError",
     "add_media_result",

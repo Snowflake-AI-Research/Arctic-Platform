@@ -29,7 +29,6 @@ from arctic_platform.inference.server.streaming import (
     stream_lifecycle_change,
 )
 from arctic_platform.inference.server.media_prompts import (
-    SUPPORTS_MEDIA,
     add_media_result,
     is_media_prompt,
     media_modalities,
@@ -895,8 +894,6 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
 class InferenceWorker(StreamingWorkerMixin):
     """Ray actor that hosts an in-process vLLM AsyncLLM engine."""
 
-    supports_media = SUPPORTS_MEDIA
-
     def __init__(self) -> None:
         # First, so that everything below is loggable.  Reported rather than
         # assumed: a StreamHandler here reaches Ray's worker log, which is not
@@ -1562,10 +1559,9 @@ class InferenceWorker(StreamingWorkerMixin):
         Computed here, in the process that decodes and that holds the loaded
         model (see ``media_prompts.media_modalities``): a caller on another
         host can tell neither the modalities nor the ids. ``{}`` before the
-        engine is up, when media prompts are unsupported, or when the model
-        takes no media.
+        engine is up or when the model takes no media.
         """
-        if not self.supports_media or self.llm is None:
+        if self.llm is None:
             return {}
         return media_modalities(self.llm.model_config)
 

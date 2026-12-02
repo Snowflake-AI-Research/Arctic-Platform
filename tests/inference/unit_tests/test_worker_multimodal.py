@@ -96,7 +96,7 @@ with _vllm_stand_in():
         arctic_platform.inference.server = server_package
 
     from arctic_platform.inference.server import media_prompts as media_prompts_module
-    from arctic_platform.inference.server import streaming, worker as worker_module
+    from arctic_platform.inference.server import streaming
     from arctic_platform.inference.server.media_prompts import MediaDecodeError
     from arctic_platform.inference.server.replica_pool import ReplicaPool
     from arctic_platform.inference.server.scheduler import Scheduler, _compute_prefix_hash
@@ -189,11 +189,6 @@ def test_stand_in_hides_and_restores_another_tests_vllm():
         for name in planted:
             sys.modules.pop(name, None)
         sys.modules.update(outer)
-
-
-def test_worker_declares_media_support():
-    assert worker_module.SUPPORTS_MEDIA is True
-    assert WorkerClass.supports_media is True
 
 
 def test_media_prompt_reaches_vllm_as_tokens_prompt():
@@ -598,12 +593,10 @@ def fake_loaders(monkeypatch):
     return built
 
 
-def test_media_prompts_module_declares_support():
+def test_streaming_takes_is_media_prompt_from_media_prompts():
     from arctic_platform.inference.server import media_prompts
 
-    assert media_prompts.SUPPORTS_MEDIA is True
     assert streaming.is_media_prompt is media_prompts.is_media_prompt
-    assert worker_module.SUPPORTS_MEDIA is media_prompts.SUPPORTS_MEDIA
 
 
 def test_image_bytes_are_decoded_and_keep_their_bytes(fake_loaders):
@@ -855,7 +848,6 @@ def test_decodable_modalities_is_exported():
     from arctic_platform.inference.server import media_prompts
 
     assert "decodable_modalities" in media_prompts.__all__
-    assert "SUPPORTS_MEDIA" in media_prompts.__all__ and media_prompts.SUPPORTS_MEDIA is True
     assert "decodable_modalities" in media_prompts.__doc__
 
 
@@ -1057,13 +1049,6 @@ def test_worker_media_modalities_empty_before_init(monkeypatch):
     worker = _media_worker()
     worker.llm = None
     worker.state = WorkerLifecycleState.UNINITIALIZED
-    assert worker.media_modalities() == {}
-
-
-def test_worker_media_modalities_empty_without_media_support(monkeypatch):
-    _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
-    worker = _media_worker()
-    monkeypatch.setattr(WorkerClass, "supports_media", False)
     assert worker.media_modalities() == {}
 
 
