@@ -529,8 +529,8 @@ class TestSftCeMemoryTileCountUnderZero3(TestCasePlus):
         reference.load_state_dict(model.state_dict())
         if zero3:
             model.lm_head.weight.ds_id = 0
-        inputs = torch.tensor([[0, 1, 2, 3]])
-        labels = torch.tensor([[-100, 1, 2, 3]])
+        inputs = torch.tensor([[0, 1, 2, 3, 4, 5]])
+        labels = torch.tensor([[-100, 1, 2, 3, 4, 5]])
         local_tiles = []
         tiles = []
         tiled = processor.TiledLogProbEntropy
@@ -540,9 +540,16 @@ class TestSftCeMemoryTileCountUnderZero3(TestCasePlus):
             local_tiles.append(int(tensor))
             tensor.fill_(max(int(tensor), peer_tiles))
 
-        def apply(*args):
-            tiles.append(args[6])
-            return tiled.apply(*args)
+        def apply(fn, *args):
+            ran = []
+
+            def counted(*fn_args):
+                ran.append(1)
+                return fn(*fn_args)
+
+            out = tiled.apply(counted, *args)
+            tiles.append(len(ran))
+            return out
 
         with (
             mock.patch.object(torch.distributed, "is_initialized", return_value=True),
@@ -564,13 +571,13 @@ class TestSftCeMemoryTileCountUnderZero3(TestCasePlus):
         return local_tiles, tiles
 
     def test_a_peer_with_more_tiles_raises_this_ranks_count_and_pads_its_rows(self):
-        # The call has 3 shifted rows: 2 tiles split them unevenly, 5 tiles exceed them.
-        for peer_tiles in (2, 5):
+        # The call has 5 shifted rows: torch.chunk cuts them into 3 pieces for 4 tiles, and 7 tiles exceed them.
+        for peer_tiles in (4, 7):
             with self.subTest(peer_tiles=peer_tiles):
                 self.assertEqual(self._run(zero3=True, peer_tiles=peer_tiles), ([1], [peer_tiles]))
 
     def test_tile_count_is_local_without_zero3(self):
-        self.assertEqual(self._run(zero3=False, peer_tiles=5), ([], [1]))
+        self.assertEqual(self._run(zero3=False, peer_tiles=7), ([], [1]))
 
 
 @require_torch_gpu

@@ -38,7 +38,7 @@ from typing import Any
 import torch
 
 from arctic_platform.common.packing import IGNORE_INDEX
-from arctic_platform.common.packing.layout import LOSS_WEIGHT_KEYS
+from arctic_platform.common.packing.layout import is_loss_weight_key
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import NORMALIZES_BY_REQUEST_TOKENS
 from arctic_platform.common.registry import _resolve_fn
@@ -91,7 +91,7 @@ def _row_tensors(microbatch: dict) -> list[str]:
     for key, value in microbatch.items():
         if key in ("attention_mask", "position_ids") or value is None:
             continue
-        if key in LOSS_WEIGHT_KEYS or key == "prompts":
+        if is_loss_weight_key(key) or key == "prompts":
             raise ValueError(
                 f"an SFT request trains on its labels and must not carry {key!r}, which lets the planner share "
                 "prompt prefixes across rows; SFT calls do not share"

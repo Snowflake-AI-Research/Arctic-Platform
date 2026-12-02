@@ -287,17 +287,28 @@ def test_forward_only_reports_the_dense_reference_loss_and_runs_no_backward(loss
     assert loss == pytest.approx(want_loss, abs=ATOL)
 
 
-def test_the_loss_mask_that_would_share_an_sft_requests_prefixes_is_refused():
+@pytest.mark.parametrize("mask_key", ["loss_mask", "assistant_mask"])
+def test_the_loss_mask_that_would_share_an_sft_requests_prefixes_is_refused(mask_key):
     batch = _rows((9, 9, 9, 8), (4, 4, 4, 4))
     batch["input_ids"][1, :6] = batch["input_ids"][0, :6]
     batch["labels"][1, 4:9] = batch["input_ids"][1, 4:9]
     batch["prompt_group_ids"] = torch.tensor([0, 0, 1, 2])
-    batch["loss_mask"] = (batch["labels"] != -100).long()
+    batch[mask_key] = (batch["labels"] != -100).long()
     settings = CallPlanSettings(max_tokens_per_mb=40, prefix_sharing=True)
     (calls,) = plan_request_calls([batch], {"pad_token_id": PAD}, settings)
     assert any(call.has_sharing for call in calls)
-    with pytest.raises(ValueError, match="must not carry 'loss_mask'"):
+    with pytest.raises(ValueError, match=f"must not carry '{mask_key}'"):
         sft_batching_callback(_request(batch, "sft"))
+
+
+def test_prompt_group_ids_without_a_loss_mask_never_share_an_sft_request():
+    batch = _rows((9, 9, 9, 8), (4, 4, 4, 4))
+    batch["input_ids"][1, :6] = batch["input_ids"][0, :6]
+    reference, _, _, _ = _planned(_request({key: value.clone() for key, value in batch.items()}, "sft"), budget=40)
+    batch["prompt_group_ids"] = torch.tensor([0, 0, 1, 2])
+    engines, _, plans, _ = _planned(_request(batch, "sft"), budget=40, prefix_sharing=True)
+    assert not any(call.has_sharing for shard in plans for call in shard)
+    _assert_dp_grads(engines, reference[0])
 
 
 def test_the_batching_callback_refuses_zorro_train_enable_before_dispatch():
