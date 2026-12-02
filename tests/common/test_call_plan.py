@@ -66,6 +66,9 @@ def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell
     loss_mask = torch.zeros_like(batch["attention_mask"])
     loss_mask[0, 1] = 1
     assert first_weighted_positions({**batch, "loss_mask": loss_mask}) == [1, 1]
+    # Any [B, S] *_mask is a loss mask, as pack_with_layout reads it.
+    assert first_weighted_positions({**batch, "completion_mask": loss_mask}) == [1, 1]
+    assert first_weighted_positions({**batch, "attention_mask_copy": loss_mask}) == [2, 1]
     del batch["prompts"]
     assert first_weighted_positions(batch) is None
 
