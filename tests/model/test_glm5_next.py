@@ -761,6 +761,140 @@ def _auxiliary_checkpoint(tmp_path):
     return {name: tensor for name, tensor in tensors.items() if name.startswith(prefix)}
 
 
+def _shipped_flash_mtp_checkpoint(tmp_path, indexed, missing=None):
+    pytest.importorskip("transformers.models.glm5_next")
+    from safetensors.torch import save_file
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+
+    model = torch.nn.Module()
+    text = model.config = Glm5NextTextConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        moe_intermediate_size=8,
+        num_hidden_layers=45,
+        num_nextn_predict_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        q_lora_rank=8,
+        kv_lora_rank=4,
+        qk_rope_head_dim=0,
+        qk_nope_head_dim=4,
+        v_head_dim=4,
+        index_n_heads=2,
+        index_head_dim=4,
+        index_topk=4,
+        index_kpool=2,
+        linear_num_heads=2,
+        linear_head_dim=4,
+        hc_mult=2,
+        layer_types=["linear_attention"] * 45,
+        mlp_layer_types=["sparse"] * 45,
+        indexer_types=["full"] * 45,
+    )
+    prefix = "model.language_model.layers.45."
+    # GLM-5.3-Flash revision 46a050be: MTP uses sparse MLA and no hyper-connections,
+    # even though the final active decoder uses linear attention.
+    suffixes = {
+        "eh_proj.weight",
+        "enorm.weight",
+        "hnorm.weight",
+        "input_layernorm.weight",
+        "post_attention_layernorm.weight",
+        "shared_head.norm.weight",
+        "mlp.gate.weight",
+        "mlp.gate.e_score_correction_bias",
+        "self_attn.indexer.index_kpool_compress_ape",
+        "self_attn.indexer.index_kpool_compress_gate",
+        "self_attn.indexer.k_norm.bias",
+        "self_attn.indexer.k_norm.weight",
+        "self_attn.indexer.weights_proj.weight",
+        "self_attn.indexer.wk.weight",
+        "self_attn.indexer.wq_b.weight",
+        "self_attn.kv_a_layernorm.weight",
+        "self_attn.kv_a_proj_with_mqa.weight",
+        "self_attn.kv_a_proj_with_mqa.weight_scale_inv",
+        "self_attn.kv_b_proj.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.o_proj.weight_scale_inv",
+        "self_attn.q_a_layernorm.weight",
+        "self_attn.q_a_proj.weight",
+        "self_attn.q_a_proj.weight_scale_inv",
+        "self_attn.q_b_proj.weight",
+        "self_attn.q_b_proj.weight_scale_inv",
+    }
+    suffixes.update(
+        f"{stem}.{projection}.{field}"
+        for stem in ["mlp.shared_experts", *(f"mlp.experts.{index}" for index in range(text.n_routed_experts))]
+        for projection in ("gate_proj", "up_proj", "down_proj")
+        for field in ("weight", "weight_scale_inv")
+    )
+    tensors = {
+        prefix
+        + suffix: torch.full(
+            (2,), index, dtype=torch.float32 if suffix.endswith("weight_scale_inv") else torch.bfloat16
+        )
+        for index, suffix in enumerate(sorted(suffixes))
+    }
+    if missing is not None:
+        tensors.pop(prefix + missing)
+    save_file(tensors, tmp_path / "model.safetensors")
+    if indexed:
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(tensors, "model.safetensors")})
+        )
+    return model, tensors
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_glm53_shipped_flash_mtp_layout_survives_full_hf_export(tmp_path, monkeypatch, indexed):
+    from arctic_platform.model.implementations.glm53 import auxiliary_weights
+    from arctic_platform.model.implementations.glm53 import deepspeed_integration as glm
+
+    model, tensors = _shipped_flash_mtp_checkpoint(tmp_path, indexed)
+    monkeypatch.setattr(auxiliary_weights.dist, "is_initialized", lambda: False)
+    auxiliary_weights.capture_auxiliary_weights(model, tmp_path)
+    live = {"model.language_model.layers.0.input_layernorm.weight": torch.ones(2)}
+
+    def ordinary(*, include_skipped=False):
+        return iter(live.items())
+
+    ordinary.weight_names = lambda **kwargs: frozenset(live)
+    monkeypatch.setattr(glm.qwen_ds, "_build_iter_full_hf_weights", lambda model: ordinary)
+    exported = dict(glm._build_iter_full_hf_weights_with_auxiliary(model)(include_skipped=True))
+
+    assert exported.keys() == live.keys() | tensors.keys()
+    for name, original in (live | tensors).items():
+        assert exported[name].dtype == original.dtype
+        torch_assert_equal(exported[name].view(torch.uint8), original.view(torch.uint8))
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "eh_proj.weight",
+        "shared_head.norm.weight",
+        "self_attn.q_a_proj.weight",
+        "self_attn.indexer.wk.weight",
+        "mlp.experts.3.down_proj.weight",
+        "mlp.shared_experts.gate_proj.weight",
+    ],
+)
+def test_glm53_shipped_flash_mtp_layout_rejects_missing_weight(tmp_path, monkeypatch, indexed, missing):
+    from arctic_platform.model.implementations.glm53 import auxiliary_weights
+
+    model, _ = _shipped_flash_mtp_checkpoint(tmp_path, indexed, missing=missing)
+    monkeypatch.setattr(auxiliary_weights.dist, "is_initialized", lambda: False)
+    auxiliary_weights.capture_auxiliary_weights(model, tmp_path)
+    with pytest.raises(RuntimeError, match="prediction layer is incomplete") as failure:
+        auxiliary_weights.validate_preserved_auxiliary_weights(model)
+    assert "model.language_model.layers.45." + missing in str(failure.value)
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 def test_glm53_capture_rejects_missing_non_auxiliary_prediction_tensor(tmp_path, monkeypatch, indexed):
     from safetensors.torch import save_file
