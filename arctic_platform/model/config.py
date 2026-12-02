@@ -245,7 +245,7 @@ class Patches(BaseModel):
         if self.activation_offload is not None:
             if self.gradient_checkpointing is False:
                 raise ValueError("activation_offload requires gradient_checkpointing")
-            if self.activation_offload.engine == "deepspeed" and self.gradient_checkpointing not in (True, 1):
+            if self.activation_offload.engine == "deepspeed" and self.gradient_checkpointing != 1:  # True == 1 in Python
                 raise ValueError(
                     "activation_offload.engine='deepspeed' requires gradient_checkpointing on every layer "
                     f"(true or 1), got {self.gradient_checkpointing!r}"

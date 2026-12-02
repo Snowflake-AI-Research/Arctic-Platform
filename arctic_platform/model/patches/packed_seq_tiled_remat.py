@@ -90,6 +90,23 @@ def _seq_idx_from_cu_seqlens(cu_seqlens, dtype, output_size=None):
 _GDN_KERNEL_PARAMS = {}
 
 
+def _transformers_wrapper_takes(fn, param) -> bool:
+    """Whether a Transformers ``use_kernel_func_from_hub_with_fallback`` wrapper keeps ``param`` for its kernel.
+
+    The wrapper does not expose what it keeps, so this reads its closure by name: ``applicable_params`` (the kwargs the
+    fla kernel's own signature lists) and ``is_new_implementation`` (whether that kernel is the new one). A Transformers
+    release that renames either makes this return False, so the host metadata is dropped and the run is slower, not
+    wrong; the "does not take" warning in ``_gdn_kernel_takes`` names it.
+    """
+    try:
+        nonlocals = inspect.getclosurevars(fn).nonlocals
+    except (TypeError, ValueError):
+        return False
+    if not nonlocals.get("is_new_implementation", True):
+        return False
+    return param in nonlocals.get("applicable_params", ())
+
+
 def _gdn_kernel_takes(mixer, param):
     """Whether this GatedDeltaNet mixer's chunk kernel accepts ``param`` (fla takes ``cu_seqlens_cpu`` and
     ``chunk_indices``; the PyTorch fallback neither).
@@ -112,12 +129,7 @@ def _gdn_kernel_takes(mixer, param):
             except (TypeError, ValueError):
                 pass
             if not takes:
-                try:
-                    nonlocals = inspect.getclosurevars(fn).nonlocals
-                except (TypeError, ValueError):
-                    nonlocals = {}
-                takes = bool(nonlocals.get("is_new_implementation", True)) and param in nonlocals.get(
-                    "applicable_params", ())
+                takes = _transformers_wrapper_takes(fn, param)
             fn = getattr(fn, "__wrapped__", None) or getattr(fn, "func", None)
         _GDN_KERNEL_PARAMS[key] = takes
         (logger.info if takes else logger.warning)(

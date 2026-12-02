@@ -98,10 +98,41 @@ def _restart_worker(holder: dict, model_name: str, arm: str) -> None:
             return
         except Exception as exc:
             # Only an out-of-memory error is the old actor's GPU memory not yet released; anything else is real.
-            if attempt == _REBUILD_ATTEMPTS or "OutOfMemoryError" not in repr(exc):
+            if attempt == _REBUILD_ATTEMPTS or not _is_oom(exc):
                 raise
             print(f"restart_worker build attempt {attempt} failed: {type(exc).__name__}; retrying in {_REBUILD_WAIT_S}s")
             time.sleep(_REBUILD_WAIT_S)
+
+
+def _is_oom(exc: BaseException) -> bool:
+    """Whether ``exc`` is a CUDA out-of-memory error, directly or inside a cause chain.
+
+    Ray wraps a worker's error in a RayTaskError that keeps the cause's class, so the class name is matched across the
+    MRO of each error in the chain, not the message text.
+    """
+    pending_errors = [exc]
+    seen = set()
+    while pending_errors:
+        error = pending_errors.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        if any(cls.__name__ == "OutOfMemoryError" for cls in type(error).__mro__):
+            return True
+        pending_errors.extend([error.__cause__, error.__context__, getattr(error, "cause", None)])
+    return False
+
+
+def _step_loss(out) -> float:
+    """The step's average loss from the worker's ``forward_backward`` result; a missing one breaks the worker contract."""
+    if not isinstance(out, dict) or out.get("avg_loss") is None:
+        raise RuntimeError(f"forward_backward returned no avg_loss (got {type(out).__name__})")
+    return out["avg_loss"]
+
+
+def _needs_worker_rebuild(failure: str | None) -> bool:
+    """Whether a failed probe leaves the worker unusable. Over-cap and non-finite-loss probes ran to completion."""
+    return failure is not None and failure not in ("over_cap", "non_finite_loss")
 
 
 def _all_finite(losses: list) -> bool:
@@ -188,7 +219,7 @@ def main() -> None:
         def one_step() -> None:
             out = ray.get(worker.forward_backward.remote(batch))
             ray.get(worker.step.remote())
-            losses.append(out.get("avg_loss") if isinstance(out, dict) else None)
+            losses.append(_step_loss(out))
 
         times, failure = timed_steps(one_step, warmup=WARMUP_STEPS, steps=PROBE_STEPS)
         stats = _worker_stats_or_none(worker)
@@ -209,7 +240,7 @@ def main() -> None:
             f"step_s={[round(t, 1) for t in times]} losses={losses} finite={finite}",
             flush=True,
         )
-        if failure not in (None, "over_cap", "non_finite_loss"):  # these leave the worker usable
+        if _needs_worker_rebuild(failure):
             _restart_worker(holder, args.model, args.arm)
         return result
 

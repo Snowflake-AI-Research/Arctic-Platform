@@ -91,6 +91,10 @@ def dense_model_spec(
     tiled_mlp = {"token_chunk_size": tiled_mlp_token_chunk_size} if tiled_mlp_token_chunk_size is not None else None
     tiled_remat_token_budget = training_options.get("tiled_remat_token_budget")
     tiled_remat_tile_forward = training_options.get("tiled_remat_tile_forward")
+    if tiled_remat_tile_forward is not None and tiled_remat_token_budget is None:
+        raise ValueError(
+            "tiled_remat_tile_forward needs tiled_remat_token_budget: alone it would enable tiled remat at the default budget"
+        )
     tiled_remat = {}
     if tiled_remat_token_budget is not None:
         tiled_remat["token_budget"] = tiled_remat_token_budget
