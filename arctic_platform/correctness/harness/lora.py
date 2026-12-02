@@ -889,7 +889,8 @@ def gateway_capability(backend, *, shared: bool = False) -> dict:
         or set(capability) != {"schema", "sources"}
         or capability["schema"] != (SHARED_SCHEMA if shared else SCHEMA)
         or not isinstance(capability["sources"], dict)
-        or set(capability["sources"]) != {"training", "engine", "adapter", "lora", "composition", "native_adapter"}
+        or set(capability["sources"])
+        != {"training", "job", "engine", "adapter", "lora", "composition", "native_adapter"}
         or any(
             not isinstance(value, dict)
             or set(value) != {"path", "sha256"}
@@ -1047,7 +1048,7 @@ def _constructor_engine_binding(training, constructor) -> tuple[dict, object]:
     expected = training._DeepSpeedWorker.__init__
     if (
         not isinstance(namespace, dict)
-        or namespace.get("__name__") != training.__name__
+        or namespace.get("__name__") != expected.__module__
         or getattr(constructor, "__module__", None) != expected.__module__
         or getattr(constructor, "__qualname__", None) != expected.__qualname__
         or _source(constructor) != _source(expected)
@@ -1293,6 +1294,7 @@ def _runtime_sources(training) -> dict:
 
     return {
         "training": _source(training._DeepSpeedWorker.__init__),
+        "job": _source(training),
         "engine": _source(training.initialize_training_engine),
         "adapter": _source(shared_lora_adapter.native_original_worker_adapter_scope),
         "lora": _source(lora.identity_metadata),
@@ -1362,7 +1364,7 @@ def _spawn_worker_binding(spawn, training, sources: dict) -> tuple[dict, type]:
         or namespace.get("__name__") != training.__name__
     ):
         raise ValueError("native original adapter spawn namespace differs")
-    _verify_source(native_spawn, sources["training"])
+    _verify_source(native_spawn, sources["job"])
     worker = namespace.get("_DeepSpeedWorker")
     expected = training._DeepSpeedWorker
     if (
