@@ -5,8 +5,11 @@ Central registry for VLM model families. On the DSS text-only path only
 registry and helpers are kept for parity with prime-rl.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
+import torch
 import torch.nn as nn
 from transformers.configuration_utils import PretrainedConfig
 
@@ -119,3 +122,59 @@ def _resolve_attr(obj, dotted_path: str):
         if obj is None:
             return None
     return obj
+
+
+class DummyVisionForwardMixin:
+    """Run the vision tower on a dummy input in a text-only training microbatch of a job that takes media.
+
+    A trainable vision tower must take part in every microbatch's backward, so that every rank produces (zero)
+    gradients for its parameters and ZeRO's bucketed gradient reduction stays in lockstep across ranks whose
+    microbatches differ in media. Mixed in ahead of the Hugging Face model that holds the vision tower (``visual``)
+    and the language model (``language_model``); the model supplies ``dummy_vision_input()``, the keyword arguments
+    of the smallest valid call of its vision tower.
+    """
+
+    # Whether this model trains in a job that takes media (``set_media_job``). Only then does a text-only microbatch
+    # run the dummy vision forward; a text-only job keeps the vision tower out of backward, as before media.
+    media_job: bool = False
+    # The forward inputs that carry media to the vision tower: a microbatch with any of them runs the real one.
+    media_values_keys: tuple[str, ...] = ("pixel_values", "pixel_values_videos")
+
+    def dummy_vision_input(self) -> dict[str, Any]:
+        raise NotImplementedError(f"{type(self).__name__} must supply dummy_vision_input()")
+
+    def forward(self, *args, **kwargs):
+        if not self._needs_dummy_vision_forward(kwargs):
+            return super().forward(*args, **kwargs)
+
+        zero = sum(tensor.sum() for tensor in _output_tensors(self.visual(**self.dummy_vision_input()))) * 0
+
+        def add_zero(_module, args, language_model_kwargs):
+            language_model_kwargs["inputs_embeds"] = language_model_kwargs["inputs_embeds"] + zero.to(
+                language_model_kwargs["inputs_embeds"].dtype
+            )
+            return args, language_model_kwargs
+
+        handle = self.language_model.register_forward_pre_hook(add_zero, with_kwargs=True)
+        try:
+            return super().forward(*args, **kwargs)
+        finally:
+            handle.remove()
+
+    def _needs_dummy_vision_forward(self, kwargs) -> bool:
+        if not (self.media_job and self.training and torch.is_grad_enabled()):
+            return False
+        if any(kwargs.get(key) is not None for key in self.media_values_keys):
+            return False
+        return any(parameter.requires_grad for parameter in self.visual.parameters())
+
+
+def _output_tensors(output: Any) -> list[torch.Tensor]:
+    """Every tensor in a module's output: a tensor, a ``ModelOutput``, or a nesting of tuples and lists of them."""
+    if torch.is_tensor(output):
+        return [output]
+    if isinstance(output, Mapping):
+        output = list(output.values())
+    if isinstance(output, (list, tuple)):
+        return [tensor for value in output for tensor in _output_tensors(value)]
+    return []
