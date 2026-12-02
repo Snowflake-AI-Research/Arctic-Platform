@@ -936,14 +936,19 @@ class DeepSpeedWorker:
         return total.item()
 
     def send_weights(self) -> dict:
-        if self._weight_sender is None:
-            return {"status": "not_initialized"}
+        """Send the full model to this rank's NCCL group.
+
+        ``sent_l2_sq`` is the sum of squares of the full tensors handed to the sender. Every sender rank gathers the
+        whole model, so each one's value is authoritative for the replicas in its own group.
+        """
         weights = self.get_weights()
-        sent_l2_sq = self._weights_l2_sq(weights)
-        with maybe_observe_weight_send(self, weights) as evidence:
-            result = self._weight_sender.send(weights)
-        result["sent_l2_sq"] = sent_l2_sq
-        return maybe_annotate_weight_sync_result(result, evidence)
+        if self._weight_sender is not None:
+            sent_l2_sq = self._weights_l2_sq(weights)
+            with maybe_observe_weight_send(self, weights) as evidence:
+                result = self._weight_sender.send(weights)
+            result["sent_l2_sq"] = sent_l2_sq
+            return maybe_annotate_weight_sync_result(result, evidence)
+        return {"status": "not_initialized"}
 
     def get_cuda_ipc_handles(self) -> dict:
         """Create CUDA IPC handles for all model parameters.

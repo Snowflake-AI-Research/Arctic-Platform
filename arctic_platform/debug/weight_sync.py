@@ -149,10 +149,10 @@ def verify_sources(pins: dict[str, str]) -> None:
 def maybe_observe_weight_send(worker, weights):
     """Observe a production-owned send without calling the transport."""
     evidence = {}
-    sender = worker._weight_sender
     if not enabled():
         yield evidence
         return
+    sender = worker._weight_sender
     parameters = list(worker.engine.module.named_parameters())
     if any(hasattr(value, "ds_id") for _, value in parameters):
         raise ValueError("weight-sync evidence does not admit post-gather ZeRO3 tensor views")
