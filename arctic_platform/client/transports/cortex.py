@@ -53,7 +53,9 @@ from arctic_platform.client.credentials import CredentialRefreshError
 from arctic_platform.client.credentials import is_auth_expired
 from arctic_platform.client.credentials import iter_error_dicts as _iter_error_dicts
 from arctic_platform.client.credentials import json_body
-from arctic_platform.client.credentials import provider_for
+from arctic_platform.client.credentials import provider_for_config
+from arctic_platform.client.credentials import provider_headers
+from arctic_platform.client.credentials import provider_refresh
 from arctic_platform.client.credentials import worth_checking_for_expiry
 from arctic_platform.client.requests import cancel_job_request
 from arctic_platform.client.requests import get_job_request
@@ -537,6 +539,8 @@ def job_create_payload(sub_job_configs: list[dict], config: CortexConfig) -> dic
 class CortexTransport(Transport):
     def __init__(self, config: CortexConfig) -> None:
         self.config = config
+        if config.connection:  # sign in now, on the caller's thread, not mid-request
+            self._credentials = provider_for_config(config)
         self.jobs = JobHandles()
         self.job_id: str | None = None
         self._roles: list[str] = []
@@ -569,6 +573,8 @@ class CortexTransport(Transport):
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        if self.config.connection:  # this process signs in itself, from the connection name
+            self._credentials = provider_for_config(self.config)
         self._start_loop()
 
     # ── lifecycle ──────────────────────────────────────────────────────────
@@ -611,6 +617,12 @@ class CortexTransport(Transport):
             self._owns_job = False
             self._awaiting_job_visibility = False
         self._on_loop(self._close_session()).result()
+        # A connection's provider holds a live Snowflake session; close it too, once.
+        # A PAT or no-auth provider holds nothing to close.
+        credentials = self.__dict__.pop("_credentials", None)
+        close = getattr(credentials, "close", None)
+        if close is not None:
+            close()
 
     # ── deliver one op ───────────────────────────────────────────────────────
     def call(self, request: Request) -> Any:
@@ -739,15 +751,21 @@ class CortexTransport(Transport):
     @property
     def _prefix(self) -> str:
         cx = self.config
-        base = (cx.base_url or f"https://{cx.host}").rstrip("/")
-        database, schema = quote(cx.database, safe="$"), quote(cx.schema_, safe="$")
+        if cx.connection:  # where the connection signs in, unless the config says otherwise
+            creds = self.credentials
+            base = (f"https://{cx.host}" if cx.host else creds.base_url).rstrip("/")
+            database, schema = cx.database or creds.database, cx.schema_ or creds.schema
+        else:
+            base = (cx.base_url or f"https://{cx.host}").rstrip("/")
+            database, schema = cx.database, cx.schema_
+        database, schema = quote(database, safe="$"), quote(schema, safe="$")
         return f"{base}/api/v2/databases/{database}/schemas/{schema}/{cx.endpoint}"
 
     @property
     def credentials(self) -> CredentialProvider:
         provider = self.__dict__.get("_credentials")
         if provider is None:  # built from config on first use, and again after unpickling
-            provider = self._credentials = provider_for(self.config.base_url, self.config.pat)
+            provider = self._credentials = provider_for_config(self.config)
         return provider
 
     def _auth_headers(self) -> dict[str, str]:
@@ -809,14 +827,14 @@ class CortexTransport(Transport):
 
         async def attempt() -> dict:
             nonlocal refreshed
-            sent = self._auth_headers()
+            sent = await provider_headers(self.credentials)
             expired, outcome = await exchange(sent)
             if not expired:
                 return settle(outcome)
             refreshed = True
             try:
                 # A real provider signs in again here, so keep it off the loop.
-                fresh = await asyncio.to_thread(self.credentials.refresh, sent)
+                fresh = await provider_refresh(self.credentials, sent)
             except CredentialRefreshError:
                 return settle(outcome)  # nothing else to try: the original answer stands
             return settle((await exchange(fresh))[1])

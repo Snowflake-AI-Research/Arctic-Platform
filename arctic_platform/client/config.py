@@ -61,8 +61,9 @@ class OnPremConfig(BaseModel):
 class CortexConfig(BaseSettings):
     """Cortex protocol settings for the remote backend.
 
-    Provide `base_url` for a direct/mock URL (no auth), or `host` + `pat` for
-    Snowflake programmatic-access auth.
+    Provide `connection` to sign in with a Snowflake connection profile through
+    cortex-training, `host` + `pat` for Snowflake programmatic-access auth, or
+    `base_url` for a direct/mock URL (no auth).
 
     Every field also reads from an ``ARCTIC_CORTEX_``-prefixed env var
     (``ARCTIC_CORTEX_HOST``, ``ARCTIC_CORTEX_PAT``, ``ARCTIC_CORTEX_DATABASE``,
@@ -88,6 +89,13 @@ class CortexConfig(BaseSettings):
     # so it can only ever be False.
     colocate: Literal[False] = Field(False, description="cortex: colocation not supported.")
     base_url: str | None = Field(None, description="cortex: direct/mock GS URL; bypasses PAT auth.")
+    # Sign-in through cortex-training (pip install 'arctic-platform[cortex-training]'):
+    # any authenticator a Snowflake connection profile supports, refreshed when the
+    # session expires. Wins over `pat`; host, database and schema come from the
+    # connection unless they are set here.
+    connection: str | None = Field(
+        None, description="cortex: Snowflake connection profile; also read from ARCTIC_CORTEX_CONNECTION."
+    )
     host: str | None = Field(None, description="cortex: Snowflake host for PAT auth.")
     # SecretStr so the token cannot ride along into a log line or a serialized
     # config: repr and model_dump render it as `**********`, and reading it
@@ -135,9 +143,15 @@ class CortexConfig(BaseSettings):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        if not (self.base_url or self.host):
-            raise ValueError("cortex: set base_url (direct URL) or host (PAT auth).")
-        if self.host and not self.base_url:
+        if self.connection is not None and not self.connection.strip():
+            self.connection = None
+        if self.connection and self.base_url:
+            raise ValueError("cortex: set connection (sign in) or base_url (direct URL), not both.")
+        if not (self.base_url or self.host or self.connection):
+            raise ValueError(
+                "cortex: set connection (a Snowflake profile), host (PAT auth), or base_url (direct URL)."
+            )
+        if self.host and not (self.base_url or self.connection):
             if not (self.database and self.schema_):
                 raise ValueError("cortex: database + schema required for host/PAT auth.")
             if not (self.pat and self.pat.get_secret_value()):

@@ -26,6 +26,7 @@ event loop, so it must return quickly from what the provider already holds.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -112,6 +113,100 @@ class StaticPatProvider:
     # Pickle only what the caller passes in, never more: the PAT, as a SecretStr.
     def __reduce__(self):
         return (StaticPatProvider, (self._pat,))
+
+
+class CortexTrainingProvider:
+    """Sign-in through cortex-training's provider for a Snowflake connection profile.
+
+    Signs in when built, so build it off any event loop. On the loop, the
+    transport uses `aheaders()` and `arefresh()`, which run in a worker thread.
+    It can't carry its session to another process: pickling it signs in again
+    there, from the connection name.
+    """
+
+    can_refresh = True
+
+    def __init__(self, connection: str, *, database: str | None = None, schema: str | None = None) -> None:
+        try:
+            from cortex_training.credentials import credential_provider
+        except ImportError as exc:
+            raise ImportError(
+                f"cortex: connection={connection!r} signs in through cortex-training, which isn't installed; "
+                "pip install 'arctic-platform[cortex-training]'"
+            ) from exc
+        self.connection = connection
+        self._database, self._schema = database, schema
+        self._provider = credential_provider(connection, database=database, schema=schema)
+
+    @property
+    def base_url(self) -> str:
+        return self._provider.base_url
+
+    @property
+    def database(self) -> str:
+        return self._provider.database
+
+    @property
+    def schema(self) -> str:
+        return self._provider.schema
+
+    def headers(self) -> dict[str, str]:
+        return self._provider.headers()
+
+    def refresh(self, sent_headers: Mapping[str, str]) -> dict[str, str]:
+        from cortex_training.credentials import PatRejectedError
+
+        try:
+            return self._provider.refresh(sent_headers)
+        except PatRejectedError as exc:  # the CI PAT fallback: nothing to refresh
+            raise CredentialRefreshError(str(exc)) from exc
+
+    async def aheaders(self) -> dict[str, str]:
+        return await self._provider.aheaders()
+
+    async def arefresh(self, sent_headers: Mapping[str, str]) -> dict[str, str]:
+        from cortex_training.credentials import PatRejectedError
+
+        try:
+            return await self._provider.arefresh(sent_headers)
+        except PatRejectedError as exc:
+            raise CredentialRefreshError(str(exc)) from exc
+
+    def close(self) -> None:
+        self._provider.close()
+
+    def __repr__(self) -> str:
+        return f"CortexTrainingProvider(connection={self.connection!r})"
+
+    def __reduce__(self):
+        return (_rebuild_cortex_training_provider, (self.connection, self._database, self._schema))
+
+
+def _rebuild_cortex_training_provider(connection: str, database: str | None, schema: str | None):
+    return CortexTrainingProvider(connection, database=database, schema=schema)
+
+
+async def provider_headers(provider: CredentialProvider) -> dict[str, str]:
+    """`headers()`, through `aheaders()` when the provider has one (it may sign in)."""
+    aheaders = getattr(provider, "aheaders", None)
+    return await aheaders() if aheaders is not None else provider.headers()
+
+
+async def provider_refresh(provider: CredentialProvider, sent_headers: Mapping[str, str]) -> dict[str, str]:
+    """`refresh()`, kept off the event loop: `arefresh()` when there is one, else a thread."""
+    arefresh = getattr(provider, "arefresh", None)
+    if arefresh is not None:
+        return await arefresh(sent_headers)
+    return await asyncio.to_thread(provider.refresh, sent_headers)
+
+
+def provider_for_config(config: Any) -> CredentialProvider:
+    """The provider a `CortexConfig` implies: its connection, else `provider_for`."""
+    if config.connection:
+        return CortexTrainingProvider(
+            config.connection, database=config.database or None, schema=config.schema_ or None
+        )
+    return provider_for(config.base_url, config.pat)
 
 
 def provider_for(base_url: str | None, pat: SecretStr | str | None) -> CredentialProvider:

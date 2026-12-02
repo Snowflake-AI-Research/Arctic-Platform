@@ -159,6 +159,13 @@ sonicmoe = [
 ]
 
 # The client, talking to Cortex over SnowAPI (DSSST1 tensor wire format).
+# Sign-in through a Snowflake connection profile (`CortexConfig.connection`).
+# TODO(#618): require the cortex-training release that ships cortex_training.credentials
+# (snowflakedb/cortex-training#303) as a minimum version once it is out.
+cortex-training = [
+    "arctic_platform[cortex]",
+    "cortex-training",
+]
 cortex = [
     "aiohttp",
     "numpy",

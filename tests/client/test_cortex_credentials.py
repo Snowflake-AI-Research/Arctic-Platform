@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import json
 import logging
 import pickle
@@ -35,6 +36,7 @@ from pydantic import BaseModel
 
 from arctic_platform.client.config import CortexConfig
 from arctic_platform.client.credentials import EXPIRY_CHECK_MAX_BYTES
+from arctic_platform.client.credentials import CortexTrainingProvider
 from arctic_platform.client.credentials import CredentialProvider
 from arctic_platform.client.credentials import CredentialRefreshError
 from arctic_platform.client.credentials import NoAuthProvider
@@ -588,3 +590,190 @@ def test_a_reply_quoting_the_code_is_returned_without_a_refresh(scripted):
     script.append((200, reply))
     assert _get(transport, url) == reply
     assert provider.refreshed_with == [] and len(seen) == 1
+
+
+# ─── a Snowflake connection through cortex-training (2c) ────────────────────
+
+
+class FakeCortexTrainingCredentials:
+    """Stands in for `cortex_training.credentials.CredentialProvider`; can't be pickled, like it."""
+
+    made: list["FakeCortexTrainingCredentials"] = []
+
+    def __init__(self, connection, database=None, schema=None) -> None:
+        self.connection = connection
+        self.base_url = "https://acme-profile.invalid"
+        self.database = database or "PROFILE_DB"
+        self.schema = schema or "PROFILE_SCHEMA"
+        self.token = 1
+        self.closed = False
+        FakeCortexTrainingCredentials.made.append(self)
+
+    def headers(self):
+        return {"Authorization": f'Snowflake Token="session-{self.token}"'}
+
+    def refresh(self, sent):
+        if dict(sent) == self.headers():
+            self.token += 1
+        return self.headers()
+
+    async def aheaders(self):
+        return await asyncio.to_thread(self.headers)
+
+    async def arefresh(self, sent):
+        return await asyncio.to_thread(self.refresh, sent)
+
+    def close(self):
+        self.closed = True
+
+    def __reduce__(self):
+        raise TypeError("holds a live session")
+
+    def __repr__(self):
+        return "<CredentialProvider kind='session'>"
+
+
+class FakePatRejectedError(Exception):
+    pass
+
+
+@pytest.fixture
+def cortex_training_module(monkeypatch):
+    """A fake `cortex_training.credentials`, whether or not cortex-training is installed."""
+    FakeCortexTrainingCredentials.made = []
+    package = types.ModuleType("cortex_training")
+    credentials = types.ModuleType("cortex_training.credentials")
+    credentials.credential_provider = lambda connection=None, *, database=None, schema=None: (
+        FakeCortexTrainingCredentials(connection, database, schema)
+    )
+    credentials.PatRejectedError = FakePatRejectedError
+    package.credentials = credentials
+    monkeypatch.setitem(sys.modules, "cortex_training", package)
+    monkeypatch.setitem(sys.modules, "cortex_training.credentials", credentials)
+    return credentials
+
+
+@pytest.fixture
+def no_cortex_training(monkeypatch):
+    monkeypatch.setitem(sys.modules, "cortex_training", None)
+    monkeypatch.setitem(sys.modules, "cortex_training.credentials", None)
+
+
+def test_a_connection_needs_no_pat_host_database_or_schema(monkeypatch):
+    for name in ("ARCTIC_CORTEX_PAT", "ARCTIC_CORTEX_HOST", "ARCTIC_CORTEX_DATABASE", "ARCTIC_CORTEX_SCHEMA"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ARCTIC_CORTEX_CONNECTION", "training")
+    assert CortexConfig().connection == "training"
+
+
+def test_a_connection_and_a_base_url_are_refused():
+    with pytest.raises(ValueError, match="connection .* or base_url .*, not both"):
+        CortexConfig(connection="training", base_url="http://gs.test")
+
+
+def test_a_blank_connection_is_unset():
+    assert CortexConfig(connection=" ", host="account.invalid", pat=PAT, database="db", schema="s").connection is None
+
+
+def test_a_connection_builds_the_cortex_training_provider(cortex_training_module):
+    transport = CortexTransport(CortexConfig(connection="training"))
+    assert isinstance(transport.credentials, CortexTrainingProvider)
+    assert transport.credentials.can_refresh is True
+    made = FakeCortexTrainingCredentials.made
+    assert [(m.connection, m.database, m.schema) for m in made] == [("training", "PROFILE_DB", "PROFILE_SCHEMA")]
+    assert (
+        transport._prefix
+        == "https://acme-profile.invalid/api/v2/databases/PROFILE_DB/schemas/PROFILE_SCHEMA/cortex-training"
+    )
+
+
+def test_a_connection_keeps_a_database_and_schema_set_in_the_config(cortex_training_module):
+    transport = CortexTransport(CortexConfig(connection="training", database="MY_DB", schema="MY_SCHEMA"))
+    made = FakeCortexTrainingCredentials.made[0]
+    assert (made.database, made.schema) == ("MY_DB", "MY_SCHEMA")
+    assert "/databases/MY_DB/schemas/MY_SCHEMA/" in transport._prefix
+
+
+def test_a_connection_wins_over_the_pat(cortex_training_module, monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_PAT", PAT)
+    transport = CortexTransport(CortexConfig(connection="training"))
+    assert transport._auth_headers() == {"Authorization": 'Snowflake Token="session-1"'}
+
+
+def test_the_pat_path_needs_no_cortex_training(no_cortex_training):
+    transport = CortexTransport(CortexConfig(host="account.invalid", pat=PAT, database="db", schema="schema"))
+    assert isinstance(transport.credentials, StaticPatProvider)
+    assert transport._auth_headers() == PAT_HEADERS
+
+
+def test_a_connection_without_cortex_training_fails_clearly(no_cortex_training):
+    with pytest.raises(ImportError, match=r"pip install 'arctic-platform\[cortex-training\]'"):
+        CortexTransport(CortexConfig(connection="training"))
+
+
+def test_after_a_pickle_the_provider_signs_in_again_from_the_name(cortex_training_module):
+    transport = CortexTransport(CortexConfig(connection="training"))
+    data = pickle.dumps(transport)
+    assert b"session-1" not in data
+    restored = pickle.loads(data)
+    made = FakeCortexTrainingCredentials.made
+    assert len(made) == 2 and made[1].connection == "training"
+    assert restored.credentials._provider is made[1]
+
+
+def test_the_adapter_pickles_by_name(cortex_training_module):
+    provider = CortexTrainingProvider("training", database="MY_DB")
+    restored = pickle.loads(pickle.dumps(provider))
+    assert (restored.connection, restored.database) == ("training", "MY_DB")
+    assert len(FakeCortexTrainingCredentials.made) == 2
+
+
+def test_no_token_in_the_adapter_or_config_repr(cortex_training_module):
+    config = CortexConfig(connection="training")
+    transport = CortexTransport(config)
+    assert "session-1" not in repr(transport.credentials) and "session-1" not in repr(config)
+
+
+def test_a_rejected_ci_pat_cannot_be_refreshed(cortex_training_module):
+    provider = CortexTrainingProvider("training")
+
+    def rejected(sent):
+        raise FakePatRejectedError("CI's PAT can't be refreshed")
+
+    provider._provider.refresh = rejected
+    with pytest.raises(CredentialRefreshError, match="can't be refreshed"):
+        provider.refresh({})
+
+
+def test_a_connection_refreshes_on_expiry_through_the_async_methods(scripted, cortex_training_module):
+    transport, url, script, seen = scripted
+    transport._credentials = CortexTrainingProvider("training")
+    script.append((401, EXPIRED_BODY))
+    assert _get(transport, url) == {"ok": True}
+    assert seen == ['Snowflake Token="session-1"', 'Snowflake Token="session-2"']
+
+
+def test_the_adapter_matches_cortex_trainings_api():
+    """What the adapter calls exists in the installed cortex-training (skipped without it)."""
+    credentials = pytest.importorskip("cortex_training.credentials")
+    assert issubclass(credentials.PatRejectedError, Exception)
+    assert {"connection", "database", "schema"} <= set(inspect.signature(credentials.credential_provider).parameters)
+    for method in ("headers", "refresh", "aheaders", "arefresh", "close"):
+        assert callable(getattr(credentials.CredentialProvider, method))
+    assert {"base_url", "database", "schema"} <= set(inspect.signature(credentials.CredentialProvider).parameters)
+
+
+def test_shutdown_closes_the_connections_session_once(cortex_training_module):
+    transport = CortexTransport(CortexConfig(connection="training"))
+    session = FakeCortexTrainingCredentials.made[0]
+    transport.shutdown()
+    assert session.closed is True
+    transport.shutdown()  # idempotent: nothing left to close, and no new sign-in
+    assert len(FakeCortexTrainingCredentials.made) == 1
+
+
+def test_shutdown_with_a_pat_has_nothing_to_close():
+    transport = CortexTransport(CortexConfig(host="account.invalid", pat=PAT, database="db", schema="schema"))
+    transport._auth_headers()
+    transport.shutdown()
+    transport.shutdown()
