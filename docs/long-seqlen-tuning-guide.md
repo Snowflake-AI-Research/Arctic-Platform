@@ -520,7 +520,7 @@ At the wall the two settings trade cleanly rather than one dominating: sp8·ep2 
 
 ## Refine a fitting target configuration
 
-**This guide is the source of truth for search heuristics.** The [sequence-length tuning skill](../skills/seqlen-conf-tuner/SKILL.md) applies this method and records experimental evidence; trial runners execute selected configurations rather than maintaining a separate grid or knob-order policy. Put improvements to candidate selection here.
+**This guide is the source of truth for search heuristics.** The [sequence-length tuning skill](../.agents/skills/seqlen-conf-tuner/SKILL.md) applies this method and records experimental evidence; trial runners execute selected configurations rather than maintaining a separate grid or knob-order policy. Put improvements to candidate selection here.
 
 **Start from the supplied configuration and the existing trial history.** A long-length target usually already has most relevant memory controls enabled. Collect passing configurations, warm forward/backward timings, exact OOM configurations and failed phases, device and aggregate host-memory margins, and actual SP/EP group placement before proposing another trial. Reuse passing measurements only when the effective configuration, model/checkpoint, workload, hardware, runtime and timing diagnostics are compatible. Different-runtime results remain qualified planning evidence, not current ranking samples. Do not repeat a known OOM merely to rebuild the history; require a specific change that addresses its binding resource before reconsidering that branch.
 

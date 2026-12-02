@@ -1,6 +1,6 @@
 # Fixed-Length Performance Tuning
 
-**Apply the guide's fixed-target refinement method.** The [long-seqlen tuning guide](../../../docs/long-seqlen-tuning-guide.md#refine-a-fitting-target-configuration) owns candidate-selection heuristics, history reuse, OOM pruning, coupled topology/memory moves and timing defaults. Do not maintain a second search algorithm here. Keep model weights, precision, loss, optimizer semantics and target workload fixed; rank warm forward/backward time without optimizer `/step` time and report complete-update tokens/sec separately. Maximum-capacity timings at another length are not a fixed-target baseline.
+**Apply the guide's fixed-target refinement method.** The [long-seqlen tuning guide](../../../../docs/long-seqlen-tuning-guide.md#refine-a-fitting-target-configuration) owns candidate-selection heuristics, history reuse, OOM pruning, coupled topology/memory moves and timing defaults. Do not maintain a second search algorithm here. Keep model weights, precision, loss, optimizer semantics and target workload fixed; rank warm forward/backward time without optimizer `/step` time and report complete-update tokens/sec separately. Maximum-capacity timings at another length are not a fixed-target baseline.
 
 ## TODO For The Next Performance Sweep
 
@@ -37,7 +37,7 @@
 
 **Unset presence-gated debug flags instead of setting them to `"0"`.** DSS's debug memory helpers check for a nonempty environment value; `"0"` therefore enables those helpers. Remove the variables from the clean timing environment and explicitly disable structured `training_memory_telemetry`. Verify the exact imported implementation because other controls may parse boolean strings differently.
 
-**Do not spend the safety buffer to improve timing.** Follow the guide's [GPU safety margin](../../../docs/long-seqlen-tuning-guide.md#leave-a-gpu-safety-margin): hold the current 20 GiB default fixed across baseline, candidates and verification, and reject no-buffer evidence as buffered qualification. Increasing GPU residency may remove offload copies within that constrained budget; qualify the move through complete updates and inspect warm allocator cache-flush warnings before selection. Report measured memory including the buffer, allocator cache/slack and host pressure separately.
+**Do not spend the safety buffer to improve timing.** Follow the guide's [GPU safety margin](../../../../docs/long-seqlen-tuning-guide.md#leave-a-gpu-safety-margin): hold the current 20 GiB default fixed across baseline, candidates and verification, and reject no-buffer evidence as buffered qualification. Increasing GPU residency may remove offload copies within that constrained budget; qualify the move through complete updates and inspect warm allocator cache-flush warnings before selection. Report measured memory including the buffer, allocator cache/slack and host pressure separately.
 
 **A completed forward/backward call is not a passing performance candidate.** The first optimizer update may allocate host state and cross Ray's node-memory threshold. Record the failed phase and any completed call duration, but leave complete-step timing unavailable when no optimizer update succeeds. An observed low GPU peak before a host OOM does not predict the GPU peak of an uncompleted backward or optimizer phase.
 
