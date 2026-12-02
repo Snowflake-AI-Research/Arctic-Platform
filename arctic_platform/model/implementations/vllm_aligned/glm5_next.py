@@ -1689,18 +1689,58 @@ def _gathered_shard(weight: torch.Tensor, scale: torch.Tensor | None, tp: int, r
     return _full(w, total, ep_group), None if s is None else _full(s, total, ep_group)
 
 
+def _exchanged_rows(parts: list[torch.Tensor], ep_group: Any) -> torch.Tensor:
+    """``parts[p]`` (equal shapes) sent to expert-parallel rank ``p``; what every rank sent this one, in rank order."""
+    send = torch.cat(parts)
+    wire = send.view(torch.uint8) if send.element_size() == 1 else send
+    out = torch.empty_like(wire)
+    torch.distributed.all_to_all_single(out, wire.contiguous(), group=ep_group)
+    return out.view(send.dtype)
+
+
+def _exchanged_shard(weight: torch.Tensor, scale: torch.Tensor | None, tp: int, wanted: list[int], dim: int,
+                     ep_group: Any) -> tuple[torch.Tensor, torch.Tensor | None]:  # fmt: skip
+    """:func:`_gathered_shard` where the expert-parallel ranks want different shards: each rank sends rank ``p`` its
+    local experts' shard ``wanted[p]`` and receives every rank's local experts' shard of its own (one all-to-all)."""
+    pieces = [_shard(weight, scale, tp, rank, dim) for rank in wanted]
+    w = _exchanged_rows([p[0] for p in pieces], ep_group)
+    return w, None if scale is None else _exchanged_rows([p[1] for p in pieces], ep_group)
+
+
+def _peer_ranks(ranks: list[int], experts: Any, total: int, ep_group: Any) -> list[list[int]] | None:
+    """The tensor-parallel ranks every expert-parallel rank computes (``ranks`` here), when they differ and the experts
+    are expert-parallel slices: the all-gather of :func:`_gathered_shard` would then pair different shards."""
+    w1 = experts.w1
+    if ep_group is None or callable(getattr(w1, "full_tensor", None)) or w1.shape[0] == total:
+        return None
+    mine = torch.tensor(ranks, dtype=torch.int64, device=w1.device)
+    table = mine.new_empty(torch.distributed.get_world_size(ep_group) * len(ranks))
+    torch.distributed.all_gather_into_tensor(table, mine, group=ep_group)
+    table = table.view(-1, len(ranks)).tolist()
+    return None if all(row == list(ranks) for row in table) else table
+
+
 def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group: Any, tp: int, top_k: int,
                           limit: float, ranks=None) -> tuple[torch.Tensor, ...]:  # fmt: skip
     """Each tensor-parallel rank's routed-expert output: vLLM's Triton experts on that rank's shard of every expert's
     ``gate``/``up`` rows and ``down`` columns, the experts gathered from every expert-parallel rank, one tensor-parallel
-    rank's shard at a time."""
+    rank's shard at a time. ``ranks``: only those, which may differ between the expert-parallel ranks (the same number
+    on each)."""
     scales = [getattr(experts, f"{w}_scale_inv", None) for w in ("w1", "w2", "w3")]
+    peers = None if ranks is None else _peer_ranks(ranks, experts, total, ep_group)
     out = []
-    for rank in range(tp) if ranks is None else ranks:
+    for i, rank in enumerate(range(tp) if ranks is None else ranks):
         with _phase("moe.gather_experts"):
-            (w1_r, s1_r), (w3_r, s3_r) = (_gathered_shard(getattr(experts, w), s, tp, rank, 1, total, ep_group)
-                                          for w, s in (("w1", scales[0]), ("w3", scales[2])))  # fmt: skip
-            w2_r, s2_r = _gathered_shard(experts.w2, scales[1], tp, rank, 2, total, ep_group)
+            if peers is not None:
+                wanted = [row[i] for row in peers]
+                (w1_r, s1_r), (w3_r, s3_r), (w2_r, s2_r) = (
+                    _exchanged_shard(getattr(experts, w), s, tp, wanted, d, ep_group)
+                    for w, s, d in (("w1", scales[0], 1), ("w3", scales[2], 1), ("w2", scales[1], 2))
+                )
+            else:
+                (w1_r, s1_r), (w3_r, s3_r) = (_gathered_shard(getattr(experts, w), s, tp, rank, 1, total, ep_group)
+                                              for w, s in (("w1", scales[0]), ("w3", scales[2])))  # fmt: skip
+                w2_r, s2_r = _gathered_shard(experts.w2, scales[1], tp, rank, 2, total, ep_group)
         w13 = torch.cat([w1_r, w3_r], dim=1)
         w13_scale = None if s1_r is None else torch.cat([s1_r, s3_r], dim=1)
         out.append(_routed_experts_kernel(x, weights, ids, w13, w13_scale, w2_r, s2_r, top_k=top_k, limit=limit))
