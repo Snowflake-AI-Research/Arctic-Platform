@@ -62,6 +62,12 @@ from arctic_platform.debug.training import maybe_complete_router_replay_call
 # full-logits path (``sft_ce_loss``); ``compute`` / ``memory`` compute the CE
 # from hidden states without materializing the full ``[B, S, V]`` logits.
 SFT_CE_LOGITS_OPTIMIZATIONS = {"none", "compute", "memory"}
+# The batching callback pads every document to the request's longest, so a sample-packed request grows by about its
+# documents per row on the server, through Ray and into each rank's host-to-device copy (the model calls pack only
+# real tokens). It is refused past both bounds: MAX_PADDED_GROWTH times the cells it arrived as, and
+# PADDED_CELLS_FLOOR cells (512 MiB per int64 tensor), so small requests may grow freely.
+MAX_PADDED_GROWTH = 8
+PADDED_CELLS_FLOOR = 1 << 26
 
 
 def _require_labels(batch: dict, who: str) -> torch.Tensor:
@@ -192,6 +198,20 @@ def _stack_documents(documents: list[dict], pad_token_id: int) -> dict:
     return batch
 
 
+def _require_bounded_padding(documents: list[dict], microbatches: list[dict]) -> None:
+    """Refuse a request whose documents, each padded to the longest, would outgrow it past both bounds."""
+    width = max(int(document["input_ids"].numel()) for document in documents)
+    padded = len(documents) * width
+    arrived = sum(int(microbatch["input_ids"].numel()) for microbatch in microbatches)
+    if padded > MAX_PADDED_GROWTH * arrived and padded > PADDED_CELLS_FLOOR:
+        raise ValueError(
+            f"an SFT request's {len(documents)} documents would travel as rows padded to its longest document, "
+            f"{len(documents)} x {width} = {padded} cells, {padded / arrived:.1f}x the {arrived} it arrived as "
+            f"(the limit is {MAX_PADDED_GROWTH}x past {PADDED_CELLS_FLOOR} cells); send fewer documents per request "
+            "or keep the long documents in their own requests"
+        )
+
+
 def sft_batching_callback(request: dict) -> None:
     """Make an SFT request one ``[B, S]`` row per document, before it is sharded and its calls planned.
 
@@ -243,6 +263,7 @@ def sft_batching_callback(request: dict) -> None:
     if not documents:
         rows = sum(int(microbatch["input_ids"].shape[0]) for microbatch in microbatches)
         raise ValueError(f"an SFT request has no valid tokens in any of its {rows} rows")
+    _require_bounded_padding(documents, microbatches)
     pad_token_id = int(meta.get("pad_token_id", 0) or 0)
     batch = _stack_documents(documents, pad_token_id)
     for key in ("sample_packing", "gas_microbatches"):

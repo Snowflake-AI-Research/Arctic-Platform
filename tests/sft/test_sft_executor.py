@@ -301,6 +301,27 @@ def test_the_loss_mask_that_would_share_an_sft_requests_prefixes_is_refused(mask
         sft_batching_callback(_request(batch, "sft"))
 
 
+@pytest.mark.parametrize(
+    "short_documents, floor, refused",
+    [(16, 0, True), (16, None, False), (8, 0, False)],
+    ids=["past-both-bounds", "under-the-cell-floor", "under-the-growth-bound"],
+)
+def test_a_packed_request_is_refused_only_past_both_padding_bounds(monkeypatch, short_documents, floor, refused):
+    from arctic_platform.sft import processor
+
+    if floor is not None:
+        monkeypatch.setattr(processor, "PADDED_CELLS_FLOOR", floor)
+    long_document = (torch.arange(1, 33), torch.arange(1, 33))
+    short = (torch.tensor([5, 6]), torch.tensor([5, 6]))
+    request = _request(_packed([[long_document], [short] * short_documents], 32, "positions"), "sft")
+    if not refused:
+        sft_batching_callback(request)
+        assert request["batch"]["input_ids"].shape == (1 + short_documents, 32)
+        return
+    with pytest.raises(ValueError, match="17 x 32 = 544 cells, 8.5x the 64 it arrived as"):
+        sft_batching_callback(request)
+
+
 def test_prompt_group_ids_without_a_loss_mask_never_share_an_sft_request():
     batch = _rows((9, 9, 9, 8), (4, 4, 4, 4))
     batch["input_ids"][1, :6] = batch["input_ids"][0, :6]

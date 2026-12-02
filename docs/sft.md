@@ -183,9 +183,14 @@ rows on the restarts (or segment-id changes) whether or not the flag is set. A
 row with neither trains as one document.
 
 The batching callback cuts each such row into one row per document, and the
-server packs them into model calls itself, keeping documents apart. A packed
-request therefore costs the same as sending its documents unpacked: the
-documents travel to the workers as rows padded to the longest one. The target
+server packs them into model calls itself, keeping documents apart. The model
+calls pack only real tokens, but the documents travel to the workers as rows
+padded to the request's longest document, so a packed request grows by about
+its documents per row on the server, through Ray and into each rank's
+host-to-device copy. The callback refuses a request that would grow past both
+`MAX_PADDED_GROWTH` (8) times the cells it arrived as and `PADDED_CELLS_FLOOR`
+(2^26) cells; send fewer documents per request, or keep long documents in their
+own requests. The target
 from one document's last token to the next document's first is dropped, as it
 is for any two rows.
 
