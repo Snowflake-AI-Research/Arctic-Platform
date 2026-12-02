@@ -6985,7 +6985,7 @@ def test_legacy_gateway_only_matching_orphan_recovered(
     process = root / "999003"
     (process / "fd").mkdir(parents=True)
     checkout = tmp_path / "checkout"
-    skill = checkout / "skills" / "correctness" / "SKILL.md"
+    skill = checkout / ".agents" / "skills" / "correctness" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("correctness")
     log_path = (
@@ -7331,7 +7331,7 @@ def test_demo_artifact_commands_stage_reusable_inputs_and_clean_only_owned_scrat
     )
     assert ignored.returncode == 1 and not ignored.stdout
     assert (
-        text.index("Use skills/correctness/SKILL.md to fix onboarding for\n")
+        text.index("Use .agents/skills/correctness/SKILL.md to fix onboarding for\n")
         < staging_header.start()
         < cleanup_header.start()
     )
