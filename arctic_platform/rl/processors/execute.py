@@ -174,6 +174,8 @@ def pack_call(
     device: torch.device | str,
     *,
     row_action_masks: list | None = None,
+    loss: bool = False,
+    label_shift: int = 0,
 ) -> PackedCall:
     """Select ``call``'s rows from the shard ``batch`` and pack them with their layout.
 
@@ -181,7 +183,8 @@ def pack_call(
     attention segments; under sharing those are not loss rows, which is why sharing is token-mean only until the
     loss PR. A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
     the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
-    batch and context get its rows' entries as one mask over the packed call.
+    batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
+    :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).
     """
     input_ids = batch_input_ids(batch)
     if input_ids is None or "attention_mask" not in batch:
@@ -200,7 +203,8 @@ def pack_call(
         routed_experts=routed if torch.is_tensor(routed) else None,
         router_replay=None if torch.is_tensor(routed) else False,
     )
-    packed = pack_with_layout(selected, layout)
+    packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss)
+    # The shard can stay on the host while the model runs on ``device``.
     packed["position_ids"] = packed["position_ids"].to(device)
     model_batch = {key: value for key, value in packed.items() if key not in _ENGINE_FWD_KEYS or key in batch}
     model_batch["position_ids"] = packed["position_ids"]
@@ -279,7 +283,9 @@ def execute_calls(
     packed: dict[int, PackedCall] = {}
     for call in calls:
         if call.source_index not in packed:
-            packed[call.source_index] = pack_call(batch, meta, call, device, row_action_masks=row_masks)
+            packed[call.source_index] = pack_call(
+                batch, meta, call, device, row_action_masks=row_masks, loss=loss_object is not None
+            )
     if sorted(packed) != list(range(len(packed))):
         raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
     reduction: PackedLossReduction | None = None

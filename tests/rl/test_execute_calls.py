@@ -64,6 +64,7 @@ class FlashAttention(nn.Module):
         self.q = nn.Linear(hidden, heads * self.head_dim, bias=False)
         self.kv = nn.Linear(hidden, 2 * kv_heads * self.head_dim, bias=False)
         self.o = nn.Linear(hidden, hidden, bias=False)
+        self._flash_attn_version = 2
 
     def forward(self, hidden, position_ids):
         cu = cu_seqlens_from_position_ids(position_ids, get_stashed_layout(self))
