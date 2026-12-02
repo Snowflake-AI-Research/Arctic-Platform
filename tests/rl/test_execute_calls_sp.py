@@ -52,6 +52,7 @@ from arctic_platform.rl.processors.compute_logprobs import compute_logprobs_post
 from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.rl.processors.functional import agg_loss
 from arctic_platform.rl.processors.functional import whole_sequence_loss
+from arctic_platform.rl.processors.pipeline import _whole_call_outputs
 from arctic_platform.rl.processors.sequence_window import NEXT_TOKEN_LABELS
 from arctic_platform.rl.processors.sequence_window import SequenceWindow
 from arctic_platform.rl.processors.sequence_window import assemble_windows
@@ -406,6 +407,19 @@ def test_sp_loss_refuses_window_local_logits_and_scalars(monkeypatch):
             device="cpu",
             sequence_group=sp_group,
         )
+
+
+def test_sp_gathers_only_per_token_tensors():
+    window = SimpleNamespace(gather=lambda value: torch.cat([value, value]))
+    outputs = {
+        "logits": torch.ones(2, 3),
+        "loss": torch.tensor(1.0),
+        "window_tokens": 2.0,
+        "logprobs": torch.ones(2),
+    }
+    gathered = _whole_call_outputs(outputs, window)
+    assert gathered.keys() == {"logprobs"}
+    torch_assert_equal(gathered["logprobs"], torch.ones(4))
 
 
 @pytest.mark.parametrize("tokens, size", [(1, 2), (7, 2), (8, 2), (10, 3), (13, 4)])

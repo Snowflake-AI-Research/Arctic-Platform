@@ -413,6 +413,20 @@ def dump_dict_payload(payload: dict, tag: str):
 c = 0
 
 
+def _whole_call_outputs(model_outputs: dict, sequence_window: SequenceWindow) -> dict:
+    """This window's per-token outputs, gathered to the whole call.
+
+    Full-vocabulary logits stay on the window: gathered, every rank would hold the whole call's. A scalar, tensor
+    or not (the model's own loss over its labels), and any other non-tensor value is this window's alone, and
+    nothing gathers it into the call's.
+    """
+    return {
+        key: sequence_window.gather(value)
+        for key, value in model_outputs.items()
+        if key != "logits" and torch.is_tensor(value) and value.ndim > 0
+    }
+
+
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_pipeline(
     engine,
@@ -620,14 +634,8 @@ def run_pipeline(
     if sequence_window is not None:
         if loss_object is not None:
             loss_object.window_outputs_callback(model_outputs, {**post_meta, **batch}, config)
-        # Full-vocabulary logits stay on the window: gathered, every rank would hold the whole call's. A scalar
-        # (the model's own loss over its labels) is this window's alone, and nothing gathers it into the call's.
-        model_outputs = {
-            key: sequence_window.gather(value) if torch.is_tensor(value) else value
-            for key, value in model_outputs.items()
-            if key != "logits" and not (torch.is_tensor(value) and value.ndim == 0)
-        }
-        if loss_fn_name is not None and not any(torch.is_tensor(value) for value in model_outputs.values()):
+        model_outputs = _whole_call_outputs(model_outputs, sequence_window)
+        if loss_fn_name is not None and not model_outputs:
             raise ValueError(
                 "under sequence parallelism the loss reads the gathered per-token outputs, and the model and posts "
                 "produced none but logits and scalars, which stay on this rank's window. Add a post such as "
