@@ -216,6 +216,11 @@ def sft_batching_callback(request: dict) -> None:
             "an SFT request runs only as planned calls, which zorro_train_enable turns off; got"
             " zorro_train_enable=True"
         )
+    if meta.get("labels_are_shifted"):
+        raise ValueError(
+            "an SFT request's labels must follow the HuggingFace convention (labels[s] is the token at s), which "
+            f"the server masks and shifts itself; got labels_are_shifted={meta['labels_are_shifted']!r}"
+        )
     microbatches = batch if isinstance(batch, list) else [batch]
     if not microbatches or not all(isinstance(microbatch, dict) for microbatch in microbatches):
         raise ValueError(
@@ -240,7 +245,7 @@ def sft_batching_callback(request: dict) -> None:
         raise ValueError(f"an SFT request has no valid tokens in any of its {rows} rows")
     pad_token_id = int(meta.get("pad_token_id", 0) or 0)
     batch = _stack_documents(documents, pad_token_id)
-    for key in ("sample_packing", "gas_microbatches", "drop_position_ids"):
+    for key in ("sample_packing", "gas_microbatches"):
         meta.pop(key, None)
     meta["global_num_tokens"] = int((batch["labels"] != IGNORE_INDEX).sum())
     batch_key, meta_key = ("kwargs", "context") if "kwargs" in request else ("batch", "meta")
@@ -266,7 +271,13 @@ def _request_target_count(context: dict) -> int:
 def _validate_sft_call(context: dict, config: dict) -> None:
     """An SFT call needs the request's target count and ``dp_size``, and a packed one each row's first label masked,
     or the call trains across rows."""
-    _sft_dp_size(context.get("dp_size"), _request_target_count(context))
+    total = _request_target_count(context)
+    _sft_dp_size(context.get("dp_size"), total)
+    if context.get("labels") is not None and _call_targets(context) > total:
+        raise ValueError(
+            f"an SFT call has {_call_targets(context)} targets but its request's global_num_tokens is {total}; the "
+            "request count must cover every call's targets"
+        )
     cu_seqlens = context.get("cu_seqlens")
     if cu_seqlens is None:
         return
@@ -435,6 +446,11 @@ def _scale_ce_sum(ce_sum: torch.Tensor, n_valid: int, meta: dict) -> torch.Tenso
     global_tokens = meta.get("global_num_tokens")
     if global_tokens is None:
         return ce_sum / float(max(n_valid, 1))
+    if n_valid > global_tokens:
+        raise ValueError(
+            f"an sft_ce call has {n_valid} targets but its request's global_num_tokens is {global_tokens}; the "
+            "request count must cover every call's targets"
+        )
     dp_size = _sft_dp_size(meta.get("dp_size"), global_tokens)
     return ce_sum / float(global_tokens) * dp_size if global_tokens else ce_sum * 0.0
 
@@ -580,10 +596,11 @@ def run_sft_pipeline(
 ) -> dict:
     """Forward (+ optional loss/backward) for one SFT model call.
 
-    ``forward`` is ``"labels"`` (labels into the model, as ``sft``) or ``"logits"`` (as ``sft_ce``: full logits,
-    or hidden states with ``logits_optimization`` ``compute`` / ``memory``, which computes its CE here); a direct
-    caller may omit it to pick by ``processing["loss_fn"]``. The first two compute the loss with ``loss_object``'s
-    loss when given, else the loss registered under ``processing["loss_fn"]``.
+    ``forward`` is ``"labels"`` (labels into the model, as ``sft``) or ``"logits"`` (as ``sft_ce``); a direct
+    caller may omit it to pick by ``processing["loss_fn"]``. With labels, or with full logits
+    (``logits_optimization`` ``none``), the loss is ``loss_object``'s when given, else the one registered under
+    ``processing["loss_fn"]``. With ``logits_optimization`` ``compute`` / ``memory``, this function computes the CE
+    from hidden states itself and calls no loss.
 
     ``execute_calls`` passes a packed call (``cu_seqlens`` on ``meta``): ``input_ids``, ``labels`` and per-row
     ``position_ids`` as ``[1, T]``, no ``attention_mask``, so HF FA2 / SDPA keep each row apart. A dense ``[B, S]``

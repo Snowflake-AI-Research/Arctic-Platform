@@ -305,6 +305,22 @@ def test_the_batching_callback_refuses_zorro_train_enable_before_dispatch():
         sft_batching_callback(_request(_rows(LENGTHS, PROMPTS), "sft", zorro_train_enable=True))
 
 
+def test_the_batching_callback_refuses_logit_aligned_labels():
+    with pytest.raises(ValueError, match="got labels_are_shifted=True"):
+        sft_batching_callback(_request(_rows(LENGTHS, PROMPTS), "sft", labels_are_shifted=True))
+
+
+@pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
+def test_a_request_count_below_a_calls_targets_is_refused_before_any_forward(loss_fn):
+    batch = _rows(LENGTHS, PROMPTS)
+    meta = {"pad_token_id": PAD, "global_num_tokens": 0, "dp_size": 1}
+    (calls,) = plan_request_calls([batch], meta, CallPlanSettings(max_tokens_per_mb=12))
+    engine = Engine()
+    with pytest.raises(ValueError, match="targets but its request's global_num_tokens is 0"):
+        execute_calls(engine, batch, meta, {"loss_fn": loss_fn}, calls, backward=True, device="cpu", budgeted=True)
+    assert engine.forwards == 0
+
+
 def test_a_request_without_the_servers_envelope_is_refused():
     with pytest.raises(ValueError, match="got keys \\['attention_mask', 'input_ids', 'labels', 'processing'\\]"):
         sft_batching_callback({**_rows((3,), (1,)), "processing": {"loss_fn": "sft"}})

@@ -152,7 +152,8 @@ server's SFT batching callback makes the request one `[B, S]` row per document:
   without targets trains nothing: every call's loss is scaled to 0.
 
 Missing `labels` raises a clear `ValueError`, and so does a request without
-the `batch` or `kwargs` envelope, a batch value that is neither a tensor nor
+the `batch` or `kwargs` envelope, `meta["labels_are_shifted"]` (labels must
+follow the HuggingFace convention, `labels[s]` the token at `s`), a batch value that is neither a tensor nor
 `None` (which is skipped), a tensor
 that is neither `[B, S, ...]` nor `[B]`, a label other than -100 on a padding
 cell, and a document whose `position_ids` do not count 0, 1, ... from its first
@@ -220,9 +221,10 @@ sent without `position_ids` also now takes positions 0, 1, ... from its first
 real token rather than from its first column; rotary embeddings ignore that
 shift, absolute position embeddings do not.
 
-A direct caller of `run_sft_pipeline` or `sft_ce_loss` that sets
-`meta["global_num_tokens"]` must also set `meta["dp_size"]`, and a count of 0
-scales the loss to 0 rather than to the per-shard mean.
+A direct caller of `sft_ce_loss`, or of `run_sft_pipeline` with `sft_ce`, that
+sets `meta["global_num_tokens"]` must also set `meta["dp_size"]`; a count below
+the call's own targets is refused, and a count of 0 scales the loss to 0 rather
+than to the per-shard mean.
 
 ### `sft_ce` — recompute CE from logits
 
