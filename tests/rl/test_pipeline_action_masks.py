@@ -68,9 +68,9 @@ class _LogitsOnlyEngine(_RecordingEngine):
         return {"logits": super().__call__(*args, **kwargs)["logits"]}
 
 
-def _mask(seq_len: int, positions: list[int], token_ids: tuple[int, ...] = (1, 2)) -> dict:
+def _mask(seq_len: int, positions: list[int], token_ids: tuple[int, ...] = (1, 2), vocab_size: int = VOCAB) -> dict:
     return action_masks_from_entries(
-        seq_len=seq_len, vocab_size=VOCAB, entries=[(position, True, token_ids) for position in positions]
+        seq_len=seq_len, vocab_size=vocab_size, entries=[(position, True, token_ids) for position in positions]
     )
 
 
@@ -90,6 +90,10 @@ def _batch(action_masks, **extra) -> dict:
 
 def _empty_mask(seq_len: int) -> dict:
     return action_masks_from_entries(seq_len=seq_len, vocab_size=VOCAB, entries=[])
+
+
+def _without(batch: dict, key: str) -> dict:
+    return {name: value for name, value in batch.items() if name != key}
 
 
 def _run(
@@ -232,17 +236,12 @@ def test_an_unconstrained_row_list_on_meta_is_not_refused():
     assert engine.calls
 
 
-def test_constrained_masks_ask_the_head_for_log_probs():
-    batch = _batch([_mask(3, [1]), None])
-    del batch["dss_compute_logprobs"]
-
-    (kwargs,) = _run(batch).calls
-    assert kwargs["dss_compute_logprobs"] is True
-
-
-def test_a_forward_that_returns_no_log_probs_is_refused():
+@pytest.mark.parametrize("masks", [[_mask(3, [1]), None], [None, None]], ids=["constrained", "unconstrained-slice"])
+def test_a_forward_that_returns_no_log_probs_is_refused(masks):
+    engine = _LogitsOnlyEngine()
     with pytest.raises(ValueError, match="no log-probs"):
-        _run(_batch([_mask(3, [1]), None]), engine=_LogitsOnlyEngine())
+        _run(_batch(masks), engine=engine)
+    assert len(engine.calls) == 1
 
 
 def test_posts_and_loss_context_see_the_packed_mapping():
@@ -263,7 +262,8 @@ def test_gas_split_keeps_masks_with_their_rows():
 @pytest.mark.parametrize(
     "batch, meta, pack, message",
     [
-        (_batch([_mask(3, [1]), None], dss_compute_logprobs=False), {}, False, "dss_compute_logprobs=False"),
+        (_batch([_mask(3, [1]), None], dss_compute_logprobs=False), {}, False, "send dss_compute_logprobs=True"),
+        (_without(_batch([_mask(3, [1]), None]), "labels"), {}, False, "need labels"),
         (_batch(None), {"action_masks": [_mask(3, [1]), None]}, False, "not on meta"),
         (_batch(None), {"action_masks": _mask(7, [1]), "cu_seqlens": torch.tensor([0, 7])}, False, "not on meta"),
         (_batch([_mask(3, [1]), None]), {"zorro_train_enable": True}, False, "zorro_train_enable"),
@@ -275,6 +275,7 @@ def test_gas_split_keeps_masks_with_their_rows():
     ],
     ids=[
         "flag-off",
+        "no-labels",
         "on-meta",
         "on-meta-packed",
         "zorro",
@@ -337,10 +338,6 @@ def test_already_packed_call_takes_one_mapping():
         _run({**batch, "action_masks": [packed]}, meta)
 
 
-def _without_masks(batch: dict) -> dict:
-    return {key: value for key, value in batch.items() if key != "action_masks"}
-
-
 def _request(batch: dict, meta: dict | None = None) -> dict:
     return {"batch": batch, "meta": {"pad_token_id": 0, **(meta or {})}, "processing": {"loss_fn": None}}
 
@@ -356,22 +353,26 @@ def test_the_request_is_checked_as_a_whole_before_the_split():
         check_request_action_masks(_request(rows), sft=False)
 
 
-def test_a_valid_request_passes_and_is_left_as_sent():
-    batch = _batch([_mask(3, [1]), None])
-    del batch["dss_compute_logprobs"]
-    request = _request(batch)
+def test_the_request_check_drops_masks_that_constrain_nothing():
+    constrained = _request(_batch([_mask(3, [1]), None]))
+    unconstrained = _request(_batch([_empty_mask(3), None]), {"action_masks": [None, None]})
+    del unconstrained["batch"]["dss_compute_logprobs"]
 
-    check_request_action_masks(request, sft=False)
-    assert "dss_compute_logprobs" not in request["batch"]
+    check_request_action_masks(constrained, sft=False)
+    check_request_action_masks(unconstrained, sft=False)
+    assert "action_masks" in constrained["batch"]
+    assert "action_masks" not in unconstrained["batch"] and "action_masks" not in unconstrained["meta"]
 
 
 @pytest.mark.parametrize(
     "batch, meta, message",
     [
-        (_without_masks(_batch(None)), {"action_masks": [_mask(3, [1]), None]}, "not on meta"),
+        (_without(_batch(None), "action_masks"), {"action_masks": [_mask(3, [1]), None]}, "not on meta"),
         (_batch([_mask(3, [1]), None]), {"zorro_train_enable": True}, "zorro_train_enable"),
+        (_batch([_mask(3, [1]), None], dss_compute_logprobs=False), {}, "send dss_compute_logprobs=True"),
+        (_batch([_mask(3, [1]), _mask(4, [1], vocab_size=VOCAB + 1)]), {}, "disagree on vocab_size"),
     ],
-    ids=["on-meta", "zorro"],
+    ids=["on-meta", "zorro", "flag-off", "vocab-size"],
 )
 def test_the_request_check_refuses_what_the_worker_refuses(batch, meta, message):
     with pytest.raises(ValueError, match=message):
@@ -384,8 +385,16 @@ def test_an_sft_request_refuses_constrained_masks():
     check_request_action_masks(_request(_batch([None, _empty_mask(4)])), sft=True)
 
 
-@pytest.mark.parametrize("op, method", [("forward_backward", "forward_backward"), ("forward", "forward_no_grad")])
-def test_the_server_refuses_masks_before_any_worker_runs(op, method):
+@pytest.mark.parametrize(
+    "op, method, loss_fn, masks, message",
+    [
+        ("forward_backward", "forward_backward", None, [_mask(3, [1]), _mask(4, [1]), None], "3 entries for 2 rows"),
+        ("forward", "forward_no_grad", None, [_mask(3, [1]), _mask(4, [1]), None], "3 entries for 2 rows"),
+        ("forward_backward", "forward_backward", "sft", [None, _mask(4, [1])], "run_sft_pipeline"),
+    ],
+    ids=["forward-backward", "forward", "sft"],
+)
+def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, masks, message):
     import asyncio
 
     ray_server = pytest.importorskip("arctic_platform.common.ray_server")
@@ -403,11 +412,11 @@ def test_the_server_refuses_masks_before_any_worker_runs(op, method):
     server.jobs = {1: {"job_type": "training", "sp_size": 1}}
     server.training_workers = [type("Worker", (), {method: _Remote()})() for _ in range(2)]
     request = {
-        "kwargs": _batch([_mask(3, [1]), _mask(4, [1]), None]),
+        "kwargs": _batch(masks),
         "context": {"pad_token_id": 0},
-        "processing": {"loss_fn": None, "config": {}},
+        "processing": {"loss_fn": loss_fn, "config": {}},
     }
 
-    with pytest.raises(ValueError, match="3 entries for 2 rows"):
+    with pytest.raises(ValueError, match=message):
         asyncio.run(getattr(server, op)(1, request))
     assert not calls and not server._training_failed

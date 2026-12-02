@@ -227,11 +227,18 @@ def check_request_action_masks(request: dict, *, sft: bool) -> None:
 
     The worker repeats these checks, but each call sees only its rank's microbatch: a refusal there can come after
     another rank or an earlier microbatch has run its forward and backward, and a list of the wrong length is cut
-    onto the wrong rows. ``sft`` says the request runs ``run_sft_pipeline``, which applies no masks.
+    onto the wrong rows. Masks that constrain no position are removed from ``request``, so no worker or loss sees
+    them. ``sft`` says the request runs ``run_sft_pipeline``, which applies no masks.
     """
     from arctic_platform.common.utils.batch import unpack_batch
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
     from arctic_platform.sft.processor import refuse_action_masks
 
+    for name in ("kwargs", "batch", "context", "meta"):
+        bags = request.get(name)
+        for bag in bags if isinstance(bags, list) else [bags]:
+            if isinstance(bag, dict) and "action_masks" in bag and not constrains_any_row(bag["action_masks"]):
+                del bag["action_masks"]
     _, batch, meta, _ = unpack_batch(request)
     for part in batch if isinstance(batch, list) else [batch]:
         part = dict(part)
@@ -245,13 +252,14 @@ def check_request_action_masks(request: dict, *, sft: bool) -> None:
 
 
 def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
-    """Refuse vocabulary ``action_masks`` that the forward would drop or misplace, and ask the head to apply them.
+    """Refuse vocabulary ``action_masks`` that the forward would drop or misplace.
 
-    Only the chunked LM head applies them, when ``dss_compute_logprobs`` asks it for log-probs, so constrained masks
-    set that flag; :func:`run_pipeline` refuses a forward that returns no log-probs. A padded batch carries them as
-    the request's row-aligned list, which the unpadded path packs into its call (:func:`_pack_row_action_masks`); an
-    already packed call carries one mapping over its tokens. Masks that constrain no position are dropped from
-    ``batch``. Masks on ``meta`` alone would reach the loss but not the model.
+    Only the chunked LM head applies them, when ``dss_compute_logprobs`` asks it for log-probs of the ``labels``;
+    :func:`run_pipeline` refuses a forward that returns none. The flag is the request's, so every call of a masked
+    request runs the same head. A padded batch carries the masks as the request's row-aligned list, which the
+    unpadded path packs into its call (:func:`_pack_row_action_masks`); an already packed call carries one mapping
+    over its tokens. Masks that constrain no position are dropped from ``batch``. Masks on ``meta`` alone would reach
+    the loss but not the model.
     """
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
 
@@ -264,12 +272,13 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
             )
         batch.pop("action_masks", None)
         return
-    if batch.get("dss_compute_logprobs") is False:
+    if not batch.get("dss_compute_logprobs"):
         raise ValueError(
-            "vocabulary action_masks are applied only by the chunked LM head's log-probs; "
-            "dss_compute_logprobs=False would ignore them"
+            "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True with "
+            "the request and load the model with the chunked LM head (model option lm_head.token_chunk_size)"
         )
-    batch["dss_compute_logprobs"] = True
+    if "labels" not in batch:
+        raise ValueError("vocabulary action_masks need labels: the chunked LM head scores each next-token label")
     if meta.get("zorro_train_enable", False):
         raise ValueError("vocabulary action_masks are not supported with zorro_train_enable")
     if "cu_seqlens" in meta:
@@ -294,13 +303,19 @@ def _check_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tenso
     lengths = [int(length) for length in attention_mask_2d_bool.sum(dim=-1).tolist()]
     if len(row_masks) != len(lengths):
         raise ValueError(f"action_masks has {len(row_masks)} entries for {len(lengths)} rows")
+    vocab_sizes = set()
     for row, (masks, length) in enumerate(zip(row_masks, lengths, strict=True)):
         normalized = normalize_action_masks(masks, context=f"action_masks[{row}]")
-        if normalized is not None and normalized["seq_len"] != length:
+        if normalized is None:
+            continue
+        if normalized["seq_len"] != length:
             raise ValueError(
                 f"action_masks[{row}] has seq_len {normalized['seq_len']} for a row of {length} valid tokens; "
                 "positions index the row's unpadded sequence"
             )
+        vocab_sizes.add(normalized["vocab_size"])
+    if len(vocab_sizes) > 1:
+        raise ValueError(f"action_masks rows disagree on vocab_size: {sorted(vocab_sizes)}")
     return lengths
 
 
@@ -559,6 +574,7 @@ def run_pipeline(
     # Normalize before packing. A 0-d temperature whose numel equals B*S is
     # otherwise treated as a token row and packed into a tensor.
     meta = _normalize_meta_fwd_scalars(batch, meta)
+    carries_action_masks = batch.get("action_masks") is not None
     _check_action_masks(batch, meta, pack=pack)
 
     loss_fn_name = _require_loss_fn(processing, backward=backward)
@@ -692,7 +708,8 @@ def run_pipeline(
         value = outputs.get(key) if isinstance(outputs, dict) else getattr(outputs, key, None)
         if value is not None:
             model_outputs[key] = value
-    if fwd_kwargs.get("action_masks") is not None and "logprobs" not in model_outputs:
+    # A call whose rows are all unconstrained still checks: another call of the request applies masks.
+    if carries_action_masks and fwd_kwargs.get("dss_compute_logprobs") and "logprobs" not in model_outputs:
         raise ValueError(
             "the forward returned no log-probs, so nothing applied the vocabulary action_masks; load the model with "
             "the chunked LM head (model option lm_head.token_chunk_size)"
