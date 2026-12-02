@@ -147,12 +147,14 @@ class DummyVisionForwardMixin:
         if not self._needs_dummy_vision_forward(kwargs):
             return super().forward(*args, **kwargs)
 
-        zero = sum(tensor.sum() for tensor in _output_tensors(self.visual(**self.dummy_vision_input()))) * 0
-
         def add_zero(_module, args, language_model_kwargs):
-            language_model_kwargs["inputs_embeds"] = language_model_kwargs["inputs_embeds"] + zero.to(
-                language_model_kwargs["inputs_embeds"].dtype
-            )
+            # Run after the token embedding, as the real vision path does: backward then reaches the vision tower
+            # before the embedding on every rank, so ZeRO's gradient buckets fill in the same order on ranks with
+            # and without media.
+            vision_output = self.visual(**self.dummy_vision_input())
+            zero = sum(tensor.sum() for tensor in _output_tensors(vision_output)) * 0
+            inputs_embeds = language_model_kwargs["inputs_embeds"]
+            language_model_kwargs["inputs_embeds"] = inputs_embeds + zero.to(inputs_embeds.dtype)
             return args, language_model_kwargs
 
         handle = self.language_model.register_forward_pre_hook(add_zero, with_kwargs=True)

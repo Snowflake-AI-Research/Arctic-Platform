@@ -379,6 +379,44 @@ def test_dummy_vision_forward_leaves_text_only_logits_and_language_grads_bitwise
             torch_assert_equal(language_grads[name].grad, parameter.grad, msg=name)
 
 
+def _gradient_order(model, inputs) -> list[str]:
+    """The parameters in the order backward finishes their gradients, which is the order ZeRO buckets them in."""
+    ready = []
+    handles = [
+        parameter.register_post_accumulate_grad_hook(lambda _parameter, name=name: ready.append(name))
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+    ]
+    try:
+        model(**inputs).logits.float().square().mean().backward()
+    finally:
+        for handle in handles:
+            handle.remove()
+    return ready
+
+
+def test_text_only_and_image_microbatches_finish_their_gradients_in_the_same_order():
+    """Ranks of a media job whose microbatches differ in media must fill ZeRO's gradient buckets alike."""
+    model = _model().train()
+    model.model.media_job = True
+    input_ids, mm_token_type_ids = _image_row()
+    image_inputs = dict(
+        input_ids=input_ids,
+        pixel_values=_pixel_values(model),
+        image_grid_thw=IMAGE_GRID_THW,
+        mm_token_type_ids=mm_token_type_ids,
+    )
+
+    image_order = _gradient_order(model, image_inputs)
+    model.zero_grad(set_to_none=True)
+    text_order = _gradient_order(model, dict(input_ids=TEXT_ONLY_INPUT_IDS))
+
+    assert image_order.index("model.language_model.embed_tokens.weight") > image_order.index(
+        "model.visual.patch_embed.proj.weight"
+    )
+    assert text_order == image_order
+
+
 def test_a_job_that_takes_no_media_skips_the_dummy_forward():
     """Not a media job (the default): text-only training is as before media, the vision tower out of backward."""
     model = _model().train()
