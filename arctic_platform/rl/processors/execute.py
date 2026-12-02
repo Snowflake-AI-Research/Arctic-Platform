@@ -117,6 +117,10 @@ def _take_row_action_masks(batch: dict, meta: dict, calls: Sequence[PlannedCall]
         raise ValueError(f"action_masks must be a row-aligned list, got {type(row_masks).__name__}")
     if len(row_masks) != n_rows:
         raise ValueError(f"action_masks has {len(row_masks)} entries for {n_rows} rows")
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+
+    if not constrains_any_row(row_masks):
+        return None
     if not batch.get("dss_compute_logprobs"):
         raise ValueError(
             "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True and "

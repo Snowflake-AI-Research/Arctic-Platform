@@ -25,6 +25,7 @@ from arctic_platform.common.packing import shared_lengths
 from arctic_platform.model.implementations.gpu.action_masks import action_mask_entries
 from arctic_platform.model.implementations.gpu.action_masks import action_masks_from_entries
 from arctic_platform.model.implementations.gpu.lm_head import enable_chunked_lm_head_logprobs
+from arctic_platform.rl.processors.execute import _take_row_action_masks
 from arctic_platform.rl.processors.execute import execute_calls
 
 VOCAB = 16
@@ -196,6 +197,18 @@ def test_unconstrained_shard_sends_no_masks():
     engine = _execute(_shard([None] * 4), _two_call_plan())
 
     assert all(kwargs.get("action_masks") is None for kwargs in engine.calls)
+
+
+@pytest.mark.parametrize("case", ["no-chunked-head", "sharing"])
+def test_an_unconstrained_row_list_is_not_refused(case):
+    batch, plan = _shard([None] * 4), _two_call_plan()
+    if case == "no-chunked-head":
+        batch["dss_compute_logprobs"] = False
+    else:
+        plan = _sharing_plan()
+
+    assert _take_row_action_masks(batch, META, plan, 4) is None
+    assert "action_masks" not in batch
 
 
 def _sharing_plan():
