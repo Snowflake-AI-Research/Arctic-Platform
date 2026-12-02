@@ -1726,11 +1726,12 @@ def _peer_ranks(ranks: list[int], experts: Any, total: int, ep_group: Any) -> li
 
 
 def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group: Any, tp: int, top_k: int,
-                          limit: float, ranks=None) -> tuple[torch.Tensor, ...]:  # fmt: skip
+                          limit: float, ranks=None, rows: int = 0) -> tuple[torch.Tensor, ...]:  # fmt: skip
     """Each tensor-parallel rank's routed-expert output: vLLM's Triton experts on that rank's shard of every expert's
     ``gate``/``up`` rows and ``down`` columns, the experts gathered from every expert-parallel rank, one tensor-parallel
     rank's shard at a time. ``ranks``: only those, which may differ between the expert-parallel ranks (the same number
-    on each)."""
+    on each). ``rows``: the kernel runs at most that many tokens a call (each token's row is computed on its own); vLLM's
+    workspace, which keeps its largest size, grows with the tokens of a call."""
     scales = [getattr(experts, f"{w}_scale_inv", None) for w in ("w1", "w2", "w3")]
     peers = None if ranks is None else _peer_ranks(ranks, experts, total, ep_group)
     out = []
@@ -1747,7 +1748,10 @@ def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group
                 w2_r, s2_r = _gathered_shard(experts.w2, scales[1], tp, rank, 2, total, ep_group)
         w13 = torch.cat([w1_r, w3_r], dim=1)
         w13_scale = None if s1_r is None else torch.cat([s1_r, s3_r], dim=1)
-        out.append(_routed_experts_kernel(x, weights, ids, w13, w13_scale, w2_r, s2_r, top_k=top_k, limit=limit))
+        step = rows if 0 < rows < x.shape[0] else max(x.shape[0], 1)
+        out.append(torch.cat([_routed_experts_kernel(x[a : a + step], weights[a : a + step], ids[a : a + step], w13,
+                                                     w13_scale, w2_r, s2_r, top_k=top_k, limit=limit)
+                              for a in range(0, max(x.shape[0], 1), step)]))  # fmt: skip
     return tuple(out)
 
 
@@ -1773,7 +1777,7 @@ def _sequence_parallel_moe(mlp: Any, x: torch.Tensor, weights: torch.Tensor, ids
     mine = owned(me)
     routed = _routed_experts_ranks(xs, ws, idss, experts=mlp.experts, total=config.n_routed_experts,
                                    ep_group=ep_group, tp=tp, top_k=config.num_experts_per_tok,
-                                   limit=config.swiglu_limit, ranks=mine)  # fmt: skip
+                                   limit=config.swiglu_limit, ranks=mine, rows=ctx.sp_chunk)  # fmt: skip
     shared = shared_expert_partials(mlp.shared_expert, xs, config.swiglu_limit, tp, ranks=mine)
     with _phase("moe.sp_route"):
         return _route_partials(group, {r: s + p for r, s, p in zip(mine, shared, routed)}, owned, spans_of, tp,
