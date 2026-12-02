@@ -80,6 +80,9 @@ OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
 # "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
 # instead (same bits), rather than each computing all of them.
 KDA_HEAD_SPLIT_ENV = "ARCTIC_VLLM_ALIGNED_KDA_HEAD_SPLIT"
+# "1": each sequence-parallel rank runs the MoE's TP ranks it owns for its share of the group's tokens, as the
+# mixers do, gathering an eighth of the experts (_sequence_parallel_moe); same bits.
+SP_MOE_ENV = "ARCTIC_VLLM_ALIGNED_SP_MOE"
 # "1" (default): the sampler forced a continuation's re-prefilled positions to its parent's captured routes.
 FORCED_ROUTES_ENV = "ARCTIC_VLLM_ALIGNED_FORCED_ROUTES"
 # Sampler switches of glm5_batch_invariance the trainer must share (the pre-norm GEMM's split count changes the bits;
@@ -1467,13 +1470,13 @@ def _merged_fp8(*linears: Any) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _mlp_partials(x: torch.Tensor, gate: tuple, up: tuple, down: tuple, swiglu_limit: float,
-                  tp: int) -> list[torch.Tensor]:  # fmt: skip
+                  tp: int, ranks=None) -> list[torch.Tensor]:  # fmt: skip
     """vLLM's ``Glm5NextMLP`` on each tensor-parallel rank, before the all-reduce: its rows of the merged ``gate_up``,
     the clamped SwiGLU, its input columns of ``down``. ``gate``/``up``/``down`` are ``(weight, scale)``: block FP8
     (``TritonFp8BlockScaledMMKernel``), or bf16 with ``scale`` None (the batch-invariant linear on the merged
-    weight, whose tile depends on its ``(N, K)``)."""
+    weight, whose tile depends on its ``(N, K)``). ``ranks``: only those tensor-parallel ranks' partials."""
     partials = []
-    for rank in range(tp):
+    for rank in range(tp) if ranks is None else ranks:
         (gate_w, gate_s), (up_w, up_s) = (_shard(*pair, tp, rank, 0) for pair in (gate, up))
         down_w, down_s = _shard(*down, tp, rank, 1)
         if gate_s is None:
@@ -1495,11 +1498,12 @@ def dense_mlp(mlp: Any, x: torch.Tensor, tp: int = 1) -> torch.Tensor:
     return tp_sum(_mlp_partials(x, *pieces, mlp.swiglu_limit, tp))
 
 
-def shared_expert_partials(ffn: Any, x: torch.Tensor, swiglu_limit: float, tp: int = 1) -> list[torch.Tensor]:
+def shared_expert_partials(ffn: Any, x: torch.Tensor, swiglu_limit: float, tp: int = 1,
+                           ranks=None) -> list[torch.Tensor]:  # fmt: skip
     """vLLM's shared-expert ``Glm5NextMLP`` (``reduce_results=False``) on the trainer's ``BCFeedForward`` (``w1`` gate,
-    ``w3`` up, ``w2`` down): each tensor-parallel rank's partial."""
+    ``w3`` up, ``w2`` down): each tensor-parallel rank's partial (``ranks``: only those)."""
     pieces = [(getattr(ffn, w), getattr(ffn, f"{w}_scale_inv", None)) for w in ("w1", "w3", "w2")]
-    return _mlp_partials(x, *pieces, swiglu_limit, tp)
+    return _mlp_partials(x, *pieces, swiglu_limit, tp, ranks)
 
 
 def shared_expert_mlp(ffn: Any, x: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
@@ -1601,7 +1605,7 @@ def replayed_weights(logits: torch.Tensor, ids: torch.Tensor, config: Any) -> to
 
 
 def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: dict | None = None,
-        tp: int = 1, keep_out: bool = False, routes: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
+        tp: int = 1, keep_out: bool = False, routes: torch.Tensor | None = None, sp: Any = None) -> torch.Tensor:  # fmt: skip
     """vLLM's ``Glm5NextMoE`` on the trainer's ``MoE``: fp32 router logits by the batch-invariant matmul, the
     batch-invariant grouped top-k (renormalized and scaled by ``routed_scaling_factor`` there, as vLLM's router does
     when the runner does not scale the output), the Triton routed experts, then ``shared + routed`` in bf16.
@@ -1611,7 +1615,10 @@ def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: di
 
     At ``tp`` > 1 (experts on every rank, split by intermediate size) each tensor-parallel rank runs the experts on its
     shard of every expert's ``gate``/``up`` rows and ``down`` columns, adds its shared-expert partial, and the ranks'
-    sums are all-reduced, as vLLM's MoE runner reduces ``shared + routed`` once (:func:`tp_sum`)."""
+    sums are all-reduced, as vLLM's MoE runner reduces ``shared + routed`` once (:func:`tp_sum`).
+
+    ``sp`` (the forward's sequence-parallel context, :data:`SP_MOE_ENV`): the routed and shared experts run as
+    :func:`_sequence_parallel_moe` does, each SP rank its TP ranks for its share of the group's tokens."""
     from vllm.v1.worker.workspace import init_workspace_manager
     from vllm.v1.worker.workspace import is_workspace_manager_initialized
 
@@ -1651,6 +1658,11 @@ def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: di
         shared = shared_expert_partials(mlp.shared_expert, x, config.swiglu_limit, tp)
         reference = tp_sum(shared) + stock_routed_experts(mlp, x, ids, weights).to(x.dtype)
         return substitute(reference, _unpark(record.pop("out")))
+    if sp is not None and not _DIFFERENTIABLE.get():
+        out = _sequence_parallel_moe(mlp, x, weights, ids, config, ep_group, tp, sp)
+        if keep_out and record is not None:
+            record["out"] = _park(out.detach())
+        return out
     experts = _routed_experts_ranks
     if (ep_group is not None and torch.distributed.get_world_size(ep_group) > 1
             and not callable(getattr(mlp.experts.w1, "full_tensor", None))
@@ -1678,13 +1690,13 @@ def _gathered_shard(weight: torch.Tensor, scale: torch.Tensor | None, tp: int, r
 
 
 def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group: Any, tp: int, top_k: int,
-                          limit: float) -> tuple[torch.Tensor, ...]:  # fmt: skip
+                          limit: float, ranks=None) -> tuple[torch.Tensor, ...]:  # fmt: skip
     """Each tensor-parallel rank's routed-expert output: vLLM's Triton experts on that rank's shard of every expert's
     ``gate``/``up`` rows and ``down`` columns, the experts gathered from every expert-parallel rank, one tensor-parallel
     rank's shard at a time."""
     scales = [getattr(experts, f"{w}_scale_inv", None) for w in ("w1", "w2", "w3")]
     out = []
-    for rank in range(tp):
+    for rank in range(tp) if ranks is None else ranks:
         with _phase("moe.gather_experts"):
             (w1_r, s1_r), (w3_r, s3_r) = (_gathered_shard(getattr(experts, w), s, tp, rank, 1, total, ep_group)
                                           for w, s in (("w1", scales[0]), ("w3", scales[2])))  # fmt: skip
@@ -1693,6 +1705,35 @@ def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group
         w13_scale = None if s1_r is None else torch.cat([s1_r, s3_r], dim=1)
         out.append(_routed_experts_kernel(x, weights, ids, w13, w13_scale, w2_r, s2_r, top_k=top_k, limit=limit))
     return tuple(out)
+
+
+def _sequence_parallel_moe(mlp: Any, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, config: Any,
+                           ep_group: Any, tp: int, ctx: Any) -> torch.Tensor:  # fmt: skip
+    """The routed and shared experts of a sequence-parallel rank's token shard, with the TP work split as the mixers'
+    (:func:`_sequence_parallel_mixer`): the shard's rows, gate weights and expert ids are gathered from the group; each
+    SP rank runs its TP ranks (:func:`_sp_tp_split`) on the tokens it hands them on for, gathering only those ranks'
+    shards of the experts; one all-to-all hands each owner every TP rank's partial rows, which it adds in rank order
+    (:func:`_route_partials`). Each token's partials are the same calls on the same rows as at the shard alone (the
+    experts and the FP8 linears compute every token's row on its own), so the output has the same bits, while a rank
+    gathers an eighth of every expert's weights instead of all of them."""
+    group = ctx.sp_group
+    size, me = torch.distributed.get_world_size(group), torch.distributed.get_rank(group)
+    owned, _ = _sp_tp_split(size, tp)
+    if getattr(ctx, "sp_cache", None) is None:
+        ctx.sp_cache = {}
+    spans_of, _ = _sp_spans(ctx, size, False)
+    with _phase("moe.sp_gather"):
+        x_all, w_all, ids_all = (_gather_rows(group, t, ctx.sp_chunk, ctx.sp_tokens) for t in (x, weights, ids))
+    index = torch.cat([torch.arange(a, b, device=x.device) for a, b in spans_of(me)])
+    xs, ws, idss = x_all[index], w_all[index], ids_all[index]
+    mine = owned(me)
+    routed = _routed_experts_ranks(xs, ws, idss, experts=mlp.experts, total=config.n_routed_experts,
+                                   ep_group=ep_group, tp=tp, top_k=config.num_experts_per_tok,
+                                   limit=config.swiglu_limit, ranks=mine)  # fmt: skip
+    shared = shared_expert_partials(mlp.shared_expert, xs, config.swiglu_limit, tp, ranks=mine)
+    with _phase("moe.sp_route"):
+        return _route_partials(group, {r: s + p for r, s, p in zip(mine, shared, routed)}, owned, spans_of, tp,
+                               ctx.sp_chunk, ctx.shard)  # fmt: skip
 
 
 def _routed_experts_dispatch(x, weights, ids, *, experts: Any, total: int, ep_group: Any, tp: int, top_k: int,
@@ -1788,9 +1829,11 @@ def _mlp(layer: Any, x: torch.Tensor, ctx: Any) -> torch.Tensor:
     if hasattr(layer.mlp, "gate_proj"):
         return dense_mlp(layer.mlp, x, tp)
     routes = getattr(ctx, "routes", None)
+    sp = ctx if (os.environ.get(SP_MOE_ENV) == "1" and getattr(ctx, "sp_group", None) is not None and tp > 1
+                 and getattr(ctx, "shard", None) is not None) else None  # fmt: skip
     return moe(layer.mlp, x, ctx.config, getattr(ctx, "ep_group", None), _record(ctx, layer), tp,
                keep_out=getattr(ctx, "keep_moe_out", False),
-               routes=None if routes is None else routes[:, layer._replay_layer_idx])  # fmt: skip
+               routes=None if routes is None else routes[:, layer._replay_layer_idx], sp=sp)  # fmt: skip
 
 
 def _record(ctx: Any, layer: Any) -> dict | None:
