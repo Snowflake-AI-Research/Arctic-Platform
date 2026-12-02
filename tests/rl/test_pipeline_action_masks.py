@@ -364,6 +364,16 @@ def test_the_request_check_drops_masks_that_constrain_nothing():
     assert "action_masks" not in unconstrained["batch"] and "action_masks" not in unconstrained["meta"]
 
 
+def test_a_microbatch_list_keeps_every_microbatchs_masks():
+    request = _request(split_dict(_batch([None, _mask(4, [1])]), 2))
+
+    check_request_action_masks(request, sft=False)
+    assert [microbatch["action_masks"] for microbatch in request["batch"]] == [[None], [_mask(4, [1])]]
+    del request["batch"][0]["dss_compute_logprobs"]
+    with pytest.raises(ValueError, match="every microbatch"):
+        check_request_action_masks(request, sft=False)
+
+
 @pytest.mark.parametrize(
     "batch, meta, message",
     [

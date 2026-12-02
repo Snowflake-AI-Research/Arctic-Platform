@@ -227,24 +227,35 @@ def check_request_action_masks(request: dict, *, sft: bool) -> None:
 
     The worker repeats these checks, but each call sees only its rank's microbatch: a refusal there can come after
     another rank or an earlier microbatch has run its forward and backward, and a list of the wrong length is cut
-    onto the wrong rows. Masks that constrain no position are removed from ``request``, so no worker or loss sees
-    them. ``sft`` says the request runs ``run_sft_pipeline``, which applies no masks.
+    onto the wrong rows. A request whose masks constrain no position has them removed, so no worker or loss sees
+    them; a masked request keeps every microbatch's list. ``sft`` says the request runs ``run_sft_pipeline``, which
+    applies no masks.
     """
     from arctic_platform.common.utils.batch import unpack_batch
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
     from arctic_platform.sft.processor import refuse_action_masks
 
+    bags = []
     for name in ("kwargs", "batch", "context", "meta"):
-        bags = request.get(name)
-        for bag in bags if isinstance(bags, list) else [bags]:
-            if isinstance(bag, dict) and "action_masks" in bag and not constrains_any_row(bag["action_masks"]):
-                del bag["action_masks"]
+        value = request.get(name)
+        bags += [bag for bag in (value if isinstance(value, list) else [value]) if isinstance(bag, dict)]
+    masked = any(constrains_any_row(bag.get("action_masks")) for bag in bags)
+    if not masked:
+        for bag in bags:
+            bag.pop("action_masks", None)
+        return
     _, batch, meta, _ = unpack_batch(request)
     for part in batch if isinstance(batch, list) else [batch]:
         part = dict(part)
         if sft:
             refuse_action_masks(part, meta)
             continue
+        if not part.get("dss_compute_logprobs"):
+            # Unconstrained microbatches too: each call of a masked request checks that the chunked head ran.
+            raise ValueError(
+                "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True on "
+                "every microbatch of the request"
+            )
         _check_action_masks(part, meta, pack=False)
         masks = part.get("action_masks")
         if isinstance(masks, list) and "attention_mask" in part:
