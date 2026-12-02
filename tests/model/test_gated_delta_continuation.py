@@ -433,6 +433,33 @@ def test_sp1_adapter_keeps_the_stock_forward_without_a_layout(verified_kernels):
     assert model.linear_attn.stock_calls == 1
 
 
+def test_a_copied_adapter_runs_the_copy(verified_kernels):
+    import copy
+
+    model = _hybrid()
+    clone = copy.deepcopy(model)
+    with torch.no_grad():
+        clone.linear_attn.out_proj.weight.mul_(2)
+    hidden = torch.randn(1, 9, HIDDEN, dtype=torch.float64)
+    cu = torch.tensor([0, 4, 9], dtype=torch.int32)
+
+    torch.testing.assert_close(clone(hidden, cu_seq_lens_q=cu), 2 * model(hidden, cu_seq_lens_q=cu))
+    assert (model.linear_attn.stock_calls, clone.linear_attn.stock_calls) == (1, 1)
+
+
+def test_sequence_parallelism_still_adapts_a_prefix_continuation_module(verified_kernels, monkeypatch):
+    model = _hybrid()
+    assert not getattr(model.linear_attn, "_dss_gated_delta_net_sequence_parallel", False)
+    assert gated_delta_net.apply_gated_delta_net_prefix_continuation(model) == 0
+
+    monkeypatch.setattr(gated_delta_net, "_group_size", lambda group: 1)
+    monkeypatch.setattr(gated_delta_net, "_install_global_boundary_wrapper", lambda *args: None)
+    model.base_model = model
+    assert gated_delta_net.apply_gated_delta_net_sequence_parallelism(model, object(), fp32_beta=False) == 1
+    assert model.linear_attn._dss_gated_delta_net_sequence_parallel
+    assert gated_delta_net.apply_gated_delta_net_prefix_continuation(model) == 0
+
+
 @pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
 def test_sp1_adapter_gives_an_unshared_layout_its_segments(verified_kernels, fused):
     from arctic_platform.common.packing.layout import using_layout
