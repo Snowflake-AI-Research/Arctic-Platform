@@ -68,22 +68,23 @@ from .groups import split_microbatches
 from .groups import token_budget_groups
 from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
-from .media import IMAGE_MEDIA
-from .media import MEDIA_KEYS
-from .media import MEDIA_KINDS
-from .media import VIDEO_MEDIA
 from .media import MediaBatchError
-from .media import MediaKind
 from .media import MediaStraddleError
 from .media import check_media
 from .media import media_token_spans
 from .media import select_media_rows
 from .media import split_media
 from .media import window_media
+from .media_spec import IMAGE_MEDIA
 from .media_spec import QWEN_VL_MEDIA_SPEC
+from .media_spec import VIDEO_MEDIA
+from .media_spec import MediaKind
 from .media_spec import MediaSpec
 from .media_spec import media_spec_for
+from .media_spec import merged_item_tokens
 from .media_spec import register_media_spec
+from .media_spec import registered_media_keys
+from .media_spec import registered_media_kinds
 from .mrope import IMAGE_TOKEN_TYPE
 from .mrope import MROPE_CHANNELS
 from .mrope import TEXT_TOKEN_TYPE
@@ -112,8 +113,6 @@ __all__ = [
     "IGNORE_INDEX",
     "IMAGE_MEDIA",
     "IMAGE_TOKEN_TYPE",
-    "MEDIA_KEYS",
-    "MEDIA_KINDS",
     "MediaBatchError",
     "MediaKind",
     "MediaStraddleError",
@@ -133,11 +132,14 @@ __all__ = [
     "map_batch_values",
     "media_spec_for",
     "media_token_spans",
+    "merged_item_tokens",
     "mrope_position_ids",
     "pack_microbatch",
     "packed_token_index",
     "pad_packed_microbatch",
     "register_media_spec",
+    "registered_media_keys",
+    "registered_media_kinds",
     "select_media_rows",
     "select_rows",
     "shard_valid_lengths",
