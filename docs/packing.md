@@ -44,7 +44,7 @@ Qwen vision-language models rotate each token by temporal, height and width posi
 - Channels 1-3 are temporal, height and width. Text advances all three together; a run of image tokens lays out its merged patch grid from the current position, and the text after it resumes at the current position plus the grid's largest side. A video is `t` frames of `[1, h, w]`, each placed like an image.
 - Each row restarts at 0, so a packed row gets the positions it would get alone. Tail padding is 0 on every channel. A media run may not cross a row boundary, and every grid row must be used.
 
-Token types are 0 text, 1 image, 2 video; grids are `[t, h, w]` in patches before the spatial merge, in packed order.
+Token types are 0 text, 1 image, 2 video; grids are `[t, h, w]` in patches before the spatial merge, in packed order. An image grid has `t == 1`; one with another `t` is refused.
 
 ## Media
 
@@ -52,13 +52,15 @@ A batch carries each media kind as three top-level leaves, named by the model's 
 
 These leaves are matched by the spec's keys, never by shape. Their leading dimension counts patches or images, so the row and token rules above would mis-slice them whenever a count happened to equal the row count or the token width. So every entry point that can meet media takes the model's spec as `spec=`, and a batch carrying a leaf of any registered spec without one is refused.
 
-- `select_rows(..., spec=...)` moves each row's media with it and renumbers the row ids to the new order.
-- `pack_microbatch(data, spec=...)` checks the media against the rows and passes it through: packing keeps rows in order, so a row id still names its row in the packed call.
+- `select_rows(..., spec=..., spatial_merge_size=...)` moves each row's media with it and renumbers the row ids to the new order.
+- `pack_microbatch(data, spec=..., spatial_merge_size=...)` checks the media against the rows and passes it through: packing keeps rows in order, so a row id still names its row in the packed call.
 - `pad_packed_microbatch(..., spec=...)` leaves media alone.
 - `token_shard(..., spec=..., spatial_merge_size=...)` gives each window every image or video whose tokens sit inside it, whole (a vision tower encodes complete items, and the window holds all of the item's placeholder tokens). An item whose tokens straddle a window boundary is refused, naming the item, its token span and the boundary, on every window of the call: each window would otherwise get all its pixels but only part of its tokens. A caller avoids a straddle by moving the boundary off the item: pad or reorder the text before it. Locating the tokens takes the packed `mm_token_type_ids` and the merge size, so a call carrying media must pass both; an image whose tokens are not in its own row, or grids that disagree with the token count, are refused.
 - Multimodal `[4, 1, T]` `position_ids` are padded with zeros and cut on their token axis like any token leaf, so gathering the windows' positions still rebuilds the call's boundaries.
 
 Media leaves ride at the top level only; one inside `context` is refused.
+
+`check_media` is the one check of a media batch, and `select_rows`, `pack_microbatch`, `media_token_spans` and `token_shard` (`window_media`) all run it first, so each takes the merge size along with the spec when the batch carries media. Grids and row ids have to be integer tensors; every grid size at least 1; `h` and `w` divisible by the merge size; an image grid one frame (`t == 1`, as processors emit it, so the M-RoPE layout matches Hugging Face's); and an item at most `2**31 - 1` patches (`MAX_ITEM_PATCHES`, checked in Python ints, so no product wraps). Row ids have to name rows of the batch or call, in order, and the values have to hold exactly the patches the grids describe, no fewer and no more. `mrope_position_ids` runs the same grid check (`check_grid_thw`) on its grids.
 
 ### Media spec per model
 

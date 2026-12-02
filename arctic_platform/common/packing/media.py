@@ -63,6 +63,8 @@ from .media_spec import MediaSpec
 from .media_spec import registered_media_keys
 from .mrope import TEXT_TOKEN_TYPE
 from .mrope import VIDEO_TOKEN_TYPE
+from .mrope import check_grid_thw
+from .mrope import is_integer_tensor
 
 
 def split_media(
@@ -120,12 +122,27 @@ def _patch_counts(grid_thw: torch.Tensor) -> torch.Tensor:
     return grid_thw.to(torch.long).prod(dim=1)
 
 
-def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec) -> None:
-    """Refuse media whose leaves disagree with each other or with the batch's ``n_rows`` rows."""
-    for kind in _present_kinds(media, spec):
+def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spatial_merge_size: Optional[int]) -> None:
+    """Refuse media whose leaves disagree with each other or with the batch's ``n_rows`` rows.
+
+    Grids have to pass ``check_grid_thw`` at ``spatial_merge_size`` (integer sizes of at least 1, ``h`` and ``w``
+    divisible by the merge, one frame per image, a bounded patch count), row ids have to be integers naming rows
+    in order, and the values have to hold exactly the patches the grids describe. Media needs the merge size.
+    """
+    kinds = _present_kinds(media, spec)
+    if kinds and spatial_merge_size is None:
+        raise ValueError("checking media needs the model's spatial_merge_size to check its grids")
+    for kind in kinds:
         values, grid, row_ids = (media[key] for key in kind.keys)
-        if grid.ndim != 2 or grid.shape[1] != 3:
-            raise MediaBatchError(f"{kind.grid_key} must be [{kind.name}s, 3], got {tuple(grid.shape)}")
+        check_grid_thw(
+            grid,
+            spatial_merge_size,
+            key=kind.grid_key,
+            item=kind.name,
+            single_frame=kind.token_type != VIDEO_TOKEN_TYPE,
+        )
+        if not is_integer_tensor(row_ids):
+            raise MediaBatchError(f"{kind.row_ids_key} must be an integer tensor, got {row_ids.dtype}")
         if row_ids.ndim != 1 or row_ids.shape[0] != grid.shape[0]:
             raise MediaBatchError(
                 f"{kind.row_ids_key} must hold one row id per {kind.name} ({grid.shape[0]}), "
@@ -147,10 +164,15 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec) -> No
 
 
 def select_media_rows(
-    media: Mapping[str, Any], index: torch.Tensor, n_rows: int, *, spec: MediaSpec
+    media: Mapping[str, Any],
+    index: torch.Tensor,
+    n_rows: int,
+    *,
+    spec: MediaSpec,
+    spatial_merge_size: Optional[int],
 ) -> Dict[str, Any]:
     """The media of the rows named by ``index``, in that order, with row ids renumbered to positions in ``index``."""
-    check_media(media, n_rows, spec=spec)
+    check_media(media, n_rows, spec=spec, spatial_merge_size=spatial_merge_size)
     selected: Dict[str, Any] = dict(media)
     rows = [int(row) for row in index.tolist()]
     for kind in _present_kinds(media, spec):
@@ -191,10 +213,22 @@ def media_token_spans(
     size with only text between them. Each item's span has to sit inside the row its row id names, and the
     call's ``kind`` token count has to equal what the grids expand to. Token types cannot tell one video from
     the next, so a video's frames are the next ``t`` frame runs in packed order, as ``mrope_position_ids`` reads
-    them too.
+    them too. The media is checked first (``check_media``) against the call's rows.
     """
     if kind not in spec.kinds:
         raise ValueError(f"{kind.name} media is not one of the spec's kinds {list(spec.modalities)}")
+    check_media(media, int(cu_seqlens.numel()) - 1, spec=spec, spatial_merge_size=spatial_merge_size)
+    return _token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec)
+
+
+def _token_spans(
+    media: Mapping[str, Any],
+    kind: MediaKind,
+    mm_token_type_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    spatial_merge_size: int,
+    spec: MediaSpec,
+) -> torch.Tensor:
     # On CPU once: the loop reads them per item (per frame for video), one device sync each on GPU.
     grid, row_ids = media[kind.grid_key].cpu(), media[kind.row_ids_key].cpu()
     token_counts = spec.item_tokens(grid, spatial_merge_size)
@@ -285,7 +319,7 @@ def window_media(
     reorder the text before the item so it lands wholly in one window.
 
     A kind with no item in the window keeps its keys, with zero items, so every window of a call carries the
-    same set of leaves.
+    same set of leaves. The media is checked first (``check_media``) against the call's rows.
     """
     kinds = _present_kinds(media, spec)
     if not kinds:
@@ -294,12 +328,13 @@ def window_media(
         raise ValueError("splitting a call that carries media needs spatial_merge_size to locate media tokens")
     if mm_token_type_ids is None:
         raise MediaBatchError("splitting a call that carries media needs its packed mm_token_type_ids")
+    check_media(media, int(cu_seqlens.numel()) - 1, spec=spec, spatial_merge_size=spatial_merge_size)
     window_start, window_end = window
     cuts = sorted({window_start, window_end} if boundaries is None else {int(cut) for cut in boundaries})
     result: Dict[str, Any] = dict(media)
     for kind in kinds:
         values, grid, row_ids = (media[key] for key in kind.keys)
-        spans = media_token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec=spec)
+        spans = _token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec)
         for item, (start, end) in enumerate(spans.tolist()):
             for cut in cuts:
                 if start < cut < end:

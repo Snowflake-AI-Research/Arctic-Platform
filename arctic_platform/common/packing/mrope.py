@@ -35,7 +35,9 @@ padding past the last row (``pad_packed_microbatch``) gets 0 on every channel, m
 
 Token types follow the Hugging Face ``mm_token_type_ids`` convention: 0 text, 1 image, 2 video. Grids are
 ``[t, h, w]`` in patches before the spatial merge, one row per image (or video) in packed order across rows.
-A video is laid out as ``t`` frames of ``[1, h, w]``, each placed like an image, which is the Qwen3-VL layout;
+An image grid has ``t == 1``, as the processors emit it, so the text after an image resumes past its longer
+merged side, as Hugging Face's ``get_rope_index`` places it; an image grid with another ``t`` is refused. A
+video is laid out as ``t`` frames of ``[1, h, w]``, each placed like an image, which is the Qwen3-VL layout;
 consecutive frames with no text between them advance the position frame by frame.
 """
 
@@ -55,6 +57,52 @@ IMAGE_TOKEN_TYPE = 1
 VIDEO_TOKEN_TYPE = 2
 
 MROPE_CHANNELS = 4
+
+# The most patches one item may hold: patch and token counts are then far from overflowing int64 sums.
+MAX_ITEM_PATCHES = 2**31 - 1
+
+
+def is_integer_tensor(value: torch.Tensor) -> bool:
+    return not (value.dtype.is_floating_point or value.dtype.is_complex or value.dtype == torch.bool)
+
+
+def check_grid_thw(
+    grid_thw: torch.Tensor,
+    spatial_merge_size: int,
+    *,
+    key: str,
+    item: str,
+    single_frame: bool,
+) -> None:
+    """Refuse ``[items, 3]`` ``[t, h, w]`` patch grids that no vision tower emits.
+
+    Every value has to be an integer of at least 1, ``h`` and ``w`` have to divide by ``spatial_merge_size``, a
+    ``single_frame`` kind (an image) has to have ``t == 1``, and an item may hold at most ``MAX_ITEM_PATCHES``
+    patches. The values are read as Python ints, so a product that would wrap in a tensor is refused instead.
+    """
+    if spatial_merge_size < 1:
+        raise ValueError(f"spatial_merge_size must be at least 1, got {spatial_merge_size}")
+    if not torch.is_tensor(grid_thw) or not is_integer_tensor(grid_thw):
+        raise MediaBatchError(f"{key} must be an integer tensor, got {getattr(grid_thw, 'dtype', type(grid_thw))}")
+    if grid_thw.ndim != 2 or grid_thw.shape[1] != 3:
+        raise MediaBatchError(f"{key} must be [{item}s, 3], got {tuple(grid_thw.shape)}")
+    for index, grid in enumerate(grid_thw.tolist()):
+        frames, height, width = grid
+        if min(grid) < 1:
+            raise MediaBatchError(f"{item} {index}'s grid {grid} in {key} must have every size at least 1")
+        if height % spatial_merge_size or width % spatial_merge_size:
+            raise MediaBatchError(
+                f"{item} {index}'s grid {grid} does not divide by spatial_merge_size {spatial_merge_size}"
+            )
+        if single_frame and frames != 1:
+            raise MediaBatchError(
+                f"{item} {index}'s grid {grid} has t={frames}, but each {item} is one frame (t == 1)"
+            )
+        if frames * height * width > MAX_ITEM_PATCHES:
+            raise MediaBatchError(
+                f"{item} {index}'s grid {grid} holds {frames * height * width} patches, more than the "
+                f"{MAX_ITEM_PATCHES} one item may hold"
+            )
 
 
 def vision_position_ids(
@@ -143,8 +191,14 @@ def mrope_position_ids(
 
     ``mm_token_type_ids`` is the packed call's ``[1, T]`` (or ``[T]``) token types and ``cu_seqlens`` its row
     boundaries, as ``PackMetadata.cu_seqlens`` records them. Tokens past ``cu_seqlens[-1]`` are tail padding and
-    must be text. A media run may not cross a row boundary, and every grid must be used exactly once.
+    must be text. A media run may not cross a row boundary, and every grid must be used exactly once. Grids are
+    checked with ``check_grid_thw`` first; an image grid has ``t == 1``.
     """
+    for grid_thw, what in ((image_grid_thw, "image"), (video_grid_thw, "video")):
+        if grid_thw is not None:
+            check_grid_thw(
+                grid_thw, spatial_merge_size, key=f"{what}_grid_thw", item=what, single_frame=what == "image"
+            )
     token_types = mm_token_type_ids.reshape(-1)
     device = token_types.device
     total_tokens = int(token_types.numel())

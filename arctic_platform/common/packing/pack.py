@@ -88,7 +88,9 @@ def packed_token_index(
     return row_ids * sequence_length + within_row
 
 
-def pack_microbatch(data: Dict[str, Any], *, spec: Optional[MediaSpec] = None) -> tuple[Dict[str, Any], PackMetadata]:
+def pack_microbatch(
+    data: Dict[str, Any], *, spec: Optional[MediaSpec] = None, spatial_merge_size: Optional[int] = None
+) -> tuple[Dict[str, Any], PackMetadata]:
     """Pack a row group's valid tokens into a single varlen ``[1, T, ...]`` model call.
 
     The returned dict holds model inputs only, so a caller can splat it into the engine. The packed varlen
@@ -98,7 +100,7 @@ def pack_microbatch(data: Dict[str, Any], *, spec: Optional[MediaSpec] = None) -
 
     Media leaves (see ``media.py``), found by the keys of the model's media ``spec``, are checked against the rows
     and passed through unchanged: packing keeps the rows in order, so each item's row id still names its row in
-    the packed call. A batch carrying media needs its ``spec``.
+    the packed call. A batch carrying media needs its ``spec`` and ``spatial_merge_size``.
     """
     data, media = split_media(data, spec=spec)
     attention_mask = batch_tensor(data, "attention_mask", min_dims=2)
@@ -118,7 +120,7 @@ def pack_microbatch(data: Dict[str, Any], *, spec: Optional[MediaSpec] = None) -
 
     batch_size, sequence_length = attention_mask.shape
     if media:
-        check_media(media, batch_size, spec=spec)
+        check_media(media, batch_size, spec=spec, spatial_merge_size=spatial_merge_size)
     valid_sequence_lengths = attention_mask.sum(dim=1, dtype=torch.int32)
     # Each row is billed its token count and then read from its first column, so validity has to sit at the
     # front. A left-padded row would pack pad tokens and drop as many real ones, and nothing downstream can
