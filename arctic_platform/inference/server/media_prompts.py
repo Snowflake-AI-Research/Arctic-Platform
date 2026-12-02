@@ -89,26 +89,24 @@ def _library_decode_errors() -> tuple[type[BaseException], ...]:
     return tuple(found)
 
 
-# vLLM names two things in the ``video`` entry of ``media_io_kwargs``: the video
-# loader (``video_backend``, else ``VLLM_VIDEO_LOADER_BACKEND``, else ``"opencv"``;
-# an entry of its loader registry, such as ``opencv`` or a model's own loader)
-# and the codec that loader decodes with (``backend``, else ``"opencv"``). The
-# ``pynvvideocodec`` loader always decodes with PyNvVideoCodec. This is the
-# library each codec imports; a codec not named here (``deepstream``, or any
-# other) counts as not decodable.
-_VIDEO_CODEC_MODULES = {"opencv": "cv2", "torchcodec": "torchcodec", "pynvvideocodec": "PyNvVideoCodec"}
+# The library each vLLM video codec (the ``video`` entry's ``backend``) imports; any
+# other codec (``deepstream``, or one vLLM does not know) counts as not decodable.
+_CODEC_LIBRARIES = {"opencv": "cv2", "torchcodec": "torchcodec", "pynvvideocodec": "PyNvVideoCodec"}
 
 
-def _video_codec(media_io_kwargs: dict[str, dict[str, Any]] | None) -> Any:
-    video = (media_io_kwargs or {}).get("video") or {}
-    loader = video.get("video_backend")
-    if loader is None:
-        loader = os.environ.get("VLLM_VIDEO_LOADER_BACKEND", "opencv")
-    if loader == "pynvvideocodec":
-        return "pynvvideocodec"
-    # Any other loader, a model's or one vLLM does not know, decodes with the codec.
-    codec = video.get("backend")
-    return "opencv" if codec is None else codec
+def _engine_media_io_kwargs(model_config: Any) -> dict[str, dict[str, Any]]:
+    """The engine's ``media_io_kwargs``; like ``MediaConnector.fetch_video``, a ``video`` entry without a
+    ``video_backend`` gets the loader vLLM registers for the model's HF video processor, if any."""
+    from vllm.multimodal.video import get_video_loader_backend_for_processor
+    from vllm.transformers_utils.processor import get_video_processor_cls_name
+
+    media_io_kwargs = dict(model_config.multimodal_config.media_io_kwargs or {})
+    video = media_io_kwargs.get("video") or {}
+    if "video_backend" not in video and (
+        loader := get_video_loader_backend_for_processor(get_video_processor_cls_name(model_config))
+    ):
+        media_io_kwargs["video"] = {**video, "video_backend": loader}
+    return media_io_kwargs
 
 
 def _importable(module: str) -> bool:
@@ -121,14 +119,16 @@ def _importable(module: str) -> bool:
 def decodable_modalities(media_io_kwargs: dict[str, dict[str, Any]] | None = None) -> frozenset[str]:
     """Return the modalities whose raw bytes ``decode_media`` can decode here.
 
-    Always ``"image"``; ``"video"`` when the library of the video codec is
-    importable. The codec is ``"pynvvideocodec"`` when the video loader (the
-    ``video`` entry's ``video_backend``, else ``VLLM_VIDEO_LOADER_BACKEND``,
-    else ``"opencv"``) is ``pynvvideocodec``; otherwise the ``video`` entry's
-    ``backend``, else ``"opencv"``. The library is looked up, not imported.
+    Always ``"image"``; ``"video"`` when the library of the codec vLLM's video
+    loader decodes with is importable (looked up, not imported). The loader is
+    the ``video`` entry's ``video_backend``, else ``VLLM_VIDEO_LOADER_BACKEND``,
+    as ``VideoMediaIO`` picks it. The ``pynvvideocodec`` loader decodes with
+    PyNvVideoCodec, any other with the entry's ``backend`` (``"opencv"`` by default).
     """
-    codec = _video_codec(media_io_kwargs)
-    module = _VIDEO_CODEC_MODULES.get(codec) if isinstance(codec, str) else None
+    video = (media_io_kwargs or {}).get("video") or {}
+    loader = video.get("video_backend") or os.environ.get("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    codec = "pynvvideocodec" if loader == "pynvvideocodec" else video.get("backend", "opencv")
+    module = _CODEC_LIBRARIES.get(codec) if isinstance(codec, str) else None
     if module is not None and _importable(module):
         return frozenset({"image", "video"})
     return frozenset({"image"})
@@ -276,16 +276,15 @@ def _make_loader(modality: str, media_io_kwargs: dict[str, dict[str, Any]], imag
 async def to_engine_prompt(prompt: dict, model_config: Any) -> Any:
     """The vLLM ``TokensPrompt`` for a validated media prompt.
 
-    Raw bytes are decoded with the engine's ``media_io_kwargs`` (``decode_media``).
-    Raises ``ValueError`` when the model takes no media.
+    Raw bytes are decoded with the engine's ``media_io_kwargs`` and the model's
+    video loader (``decode_media``). Raises ``ValueError`` when the model takes no media.
     """
     from vllm.inputs import TokensPrompt
 
-    mm_config = model_config.multimodal_config
-    if mm_config is None:
+    if model_config.multimodal_config is None:
         raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
     # Decoding is CPU work over every media byte: off the event loop.
-    decoded = await asyncio.to_thread(decode_media, prompt, mm_config.media_io_kwargs)
+    decoded = await asyncio.to_thread(lambda: decode_media(prompt, _engine_media_io_kwargs(model_config)))
     return TokensPrompt(**decoded)
 
 
@@ -301,17 +300,16 @@ def add_media_result(result: dict[str, Any], final_output: Any, request_id: str)
 def media_modalities(model_config: Any) -> dict[str, int]:
     """``{modality: placeholder token id}`` for each modality ``decode_media`` decodes for this engine.
 
-    The modalities from the engine's resolved ``media_io_kwargs`` and this
-    process's environment and libraries, the ids from the engine's HF config
-    through the model type's media spec (else the config's ``image_token_id`` /
-    ``video_token_id``). ``{}`` when the model takes no media. A modality whose
-    placeholder id the config lacks is left out.
+    The modalities from the engine's resolved ``media_io_kwargs``, the model's
+    video loader and this process's environment and libraries, the ids from the
+    engine's HF config through the model type's media spec (else the config's
+    ``image_token_id`` / ``video_token_id``). ``{}`` when the model takes no
+    media. A modality whose placeholder id the config lacks is left out.
     """
-    mm_config = model_config.multimodal_config
-    if mm_config is None:
+    if model_config.multimodal_config is None:
         return {}
     ids = _placeholder_ids(model_config.hf_config)
-    decodable = decodable_modalities(mm_config.media_io_kwargs)
+    decodable = decodable_modalities(_engine_media_io_kwargs(model_config))
     return {modality: ids[modality] for modality in sorted(decodable) if modality in ids}
 
 

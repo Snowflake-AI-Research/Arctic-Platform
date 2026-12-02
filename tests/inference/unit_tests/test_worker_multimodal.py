@@ -54,6 +54,14 @@ def _is_vllm(name):
     return name == "vllm" or name.startswith("vllm.")
 
 
+# The ``video_processor_type`` a test checkpoint's preprocessor config names, what vLLM's
+# ``get_video_processor_cls_name(model_config)`` reads for ``model_config.model``
+# (vllm/transformers_utils/processor.py v0.33.0, lines 166-205).
+_VIDEO_PROCESSOR_TYPES = {"qwen3-vl": "Qwen3VLVideoProcessor", "qwen2.5-vl": "Qwen2VLVideoProcessor"}
+# The loaders vLLM 0.33.0 registers for those processors (vllm/multimodal/video.py lines 362-365, 602-605).
+_VIDEO_LOADERS = {"Qwen3VLVideoProcessor": "qwen3_vl", "Qwen2VLVideoProcessor": "qwen2_vl"}
+
+
 @contextlib.contextmanager
 def _vllm_stand_in():
     """Swap every ``vllm`` / ``vllm.*`` module for the stand-in, then put back exactly what was there.
@@ -71,6 +79,9 @@ def _vllm_stand_in():
         # The real ones: TokensPrompt is a TypedDict, so a dict; SamplingParams keeps its kwargs.
         vllm.SamplingParams = lambda **kwargs: SimpleNamespace(all_stop_token_ids=set(), **kwargs)
         importlib.import_module("vllm.inputs").TokensPrompt = dict
+        processor = importlib.import_module("vllm.transformers_utils.processor")
+        processor.get_video_processor_cls_name = lambda model_config: _VIDEO_PROCESSOR_TYPES.get(model_config.model)
+        importlib.import_module("vllm.multimodal.video").get_video_loader_backend_for_processor = _VIDEO_LOADERS.get
         yield vllm
     finally:
         sys.meta_path.remove(finder)
@@ -110,10 +121,10 @@ IMAGE = object()
 EXPANDED = [1, 2, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, 3]
 
 
-def _model_config(media_io_kwargs=None):
-    """A ModelConfig with a MultiModalConfig."""
+def _model_config(media_io_kwargs=None, model="qwen-vl"):
+    """A ModelConfig with a MultiModalConfig; the default *model* names no video processor."""
     mm_config = SimpleNamespace(media_io_kwargs=media_io_kwargs or {})
-    return SimpleNamespace(model="qwen-vl", max_model_len=4096, multimodal_config=mm_config)
+    return SimpleNamespace(model=model, max_model_len=4096, multimodal_config=mm_config)
 
 
 def _new_worker(parser=None):
@@ -616,6 +627,30 @@ def test_decode_uses_engine_media_io_kwargs(fake_loaders):
     assert ("video", {"num_frames": 8}) in fake_loaders
 
 
+@pytest.mark.parametrize(
+    "model, loader", [("qwen3-vl", "qwen3_vl"), ("qwen2.5-vl", "qwen2_vl")], ids=["qwen3-vl", "qwen2.5-vl"]
+)
+@pytest.mark.parametrize("engine_video", [{}, {"num_frames": 8, "backend": "pynvvideocodec"}])
+def test_video_is_decoded_with_the_loader_vllm_registers_for_the_models_video_processor(
+    fake_loaders, monkeypatch, model, loader, engine_video
+):
+    # vllm/multimodal/media/connector.py (v0.33.0) lines 581-585: with no video_backend set, the
+    # loader registered for the checkpoint's video processor, not VLLM_VIDEO_LOADER_BACKEND's opencv.
+    _video_libraries(monkeypatch, "cv2", "PyNvVideoCodec", backend="opencv")
+    config = _model_config(media_io_kwargs={"video": engine_video}, model=model)
+    _generate(_new_worker(), _media_prompt(multi_modal_data={"video": [MP4]}), model_config=config)
+    assert fake_loaders[1:] == [("video", {"num_frames": 32, **engine_video, "video_backend": loader})]
+    assert config.multimodal_config.media_io_kwargs == {"video": engine_video}
+
+
+@pytest.mark.parametrize("set_loader", ["opencv", "pynvvideocodec", "qwen2_vl"])
+def test_a_set_video_backend_wins_over_the_models_loader(fake_loaders, monkeypatch, set_loader):
+    _video_libraries(monkeypatch, "cv2", "PyNvVideoCodec")
+    config = _model_config(media_io_kwargs={"video": {"video_backend": set_loader}}, model="qwen3-vl")
+    _generate(_new_worker(), _media_prompt(multi_modal_data={"video": [MP4]}), model_config=config)
+    assert fake_loaders[1:] == [("video", {"num_frames": 32, "video_backend": set_loader})]
+
+
 def test_already_decoded_items_pass_through(fake_loaders):
     _result, calls = _generate(_new_worker(), _media_prompt())
     assert calls[0][0]["multi_modal_data"]["image"] is IMAGE
@@ -1019,9 +1054,9 @@ _ENGINE_HF_CONFIG = SimpleNamespace(model_type="qwen4_exp", image_token_id=901, 
 _ENGINE_IDS = {"image": 901, "video": 902}
 
 
-def _media_worker(media_io_kwargs=_ENGINE_VIDEO_KWARGS, hf_config=_ENGINE_HF_CONFIG):
+def _media_worker(media_io_kwargs=_ENGINE_VIDEO_KWARGS, hf_config=_ENGINE_HF_CONFIG, model="qwen-vl"):
     worker = _new_worker()
-    worker.llm.model_config = _model_config(media_io_kwargs=media_io_kwargs)
+    worker.llm.model_config = _model_config(media_io_kwargs=media_io_kwargs, model=model)
     worker.llm.model_config.hf_config = hf_config
     return worker
 
@@ -1041,6 +1076,24 @@ def test_worker_media_modalities_follow_its_env(monkeypatch):
     _video_libraries(monkeypatch, "PyNvVideoCodec", backend="pynvvideocodec")
     assert worker.media_modalities() == _ENGINE_IDS
     _video_libraries(monkeypatch, "PyNvVideoCodec")
+    assert worker.media_modalities() == {"image": 901}
+
+
+def test_worker_media_modalities_answer_for_the_models_loader_over_the_env(monkeypatch):
+    # The model's qwen3_vl loader, not the env var's pynvvideocodec one, decodes: with the opencv codec.
+    worker = _media_worker({}, model="qwen3-vl")
+    _video_libraries(monkeypatch, "cv2", backend="pynvvideocodec")
+    assert worker.media_modalities() == _ENGINE_IDS
+    _video_libraries(monkeypatch, "PyNvVideoCodec", backend="pynvvideocodec")
+    assert worker.media_modalities() == {"image": 901}
+
+
+@pytest.mark.parametrize("codec, library", _CODECS)
+def test_worker_media_modalities_follow_the_codec_under_the_models_loader(monkeypatch, codec, library):
+    worker = _media_worker({"video": {"backend": codec}}, model="qwen3-vl")
+    _video_libraries(monkeypatch, library)
+    assert worker.media_modalities() == _ENGINE_IDS
+    _video_libraries(monkeypatch, *(name for name in _VIDEO_LIBRARIES if name != library))
     assert worker.media_modalities() == {"image": 901}
 
 
