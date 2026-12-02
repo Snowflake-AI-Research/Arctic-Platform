@@ -228,7 +228,8 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
     Only the chunked LM head applies them, and only when ``dss_compute_logprobs`` asks it for log-probs; any other
     forward ignores them and the loss trains on unconstrained denominators. A padded batch carries them as the
     request's row-aligned list, which the unpadded path packs into its call (:func:`_pack_row_action_masks`); an
-    already packed call carries one mapping over its tokens.
+    already packed call carries one mapping over its tokens. A list with no constrained row constrains nothing and
+    is dropped from ``batch``.
     """
     masks = batch.get("action_masks")
     already_packed = "cu_seqlens" in meta
@@ -237,7 +238,10 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
             "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they "
             "are split with their rows"
         )
-    if masks is None:
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+
+    if not constrains_any_row(masks):
+        batch.pop("action_masks", None)
         return
     if not batch.get("dss_compute_logprobs"):
         raise ValueError(

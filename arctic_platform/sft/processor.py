@@ -332,6 +332,10 @@ def run_sft_pipeline(
     need_logits = loss_fn_name in LOGIT_LOSS_FNS and not hidden_ce
     omit_labels = need_logits or hidden_ce
 
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+
+    if constrains_any_row(batch.get("action_masks")) or constrains_any_row(meta.get("action_masks")):
+        raise ValueError("run_sft_pipeline does not apply vocabulary action_masks, so the loss would ignore them")
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
     model_kwargs = _build_sft_model_kwargs(batch, meta, labels, omit_labels)
     if hidden_ce:

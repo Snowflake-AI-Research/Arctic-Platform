@@ -189,6 +189,17 @@ def test_all_rows_unconstrained_send_no_masks():
     assert engine.calls[0].get("action_masks") is None
 
 
+@pytest.mark.parametrize(
+    "extra, pack",
+    [({"dss_compute_logprobs": False}, False), ({}, True)],
+    ids=["no-chunked-head", "pack-true"],
+)
+def test_an_unconstrained_row_list_is_not_refused(extra, pack):
+    engine = _run(_batch([None, None], **extra), pack=pack)
+
+    assert engine.calls and all("action_masks" not in call for call in engine.calls)
+
+
 def test_posts_and_loss_context_see_the_packed_mapping():
     _SEEN_POST_BATCHES.clear()
     _run(_batch([_mask(3, [2]), None]), post=["_action_masks_record_batch"])
@@ -233,16 +244,53 @@ def test_masks_the_forward_would_drop_or_misplace_are_refused_before_it(batch, m
     assert not engine.calls
 
 
-def test_full_sequence_log_probs_refuse_masks_before_the_forward():
+class _LogitsEngine(_RecordingEngine):
+    def __call__(self, *args, **kwargs):
+        return SimpleNamespace(**super().__call__(*args, **kwargs))
+
+
+def _log_probs_worker():
     worker_module = pytest.importorskip("arctic_platform.common.deepspeed_worker")
     worker = object.__new__(worker_module.DeepSpeedWorker.__ray_metadata__.modified_class)
     worker._device = torch.device("cpu")
-    worker.engine = _RecordingEngine()
+    worker.engine = _LogitsEngine()
+    return worker
+
+
+def test_full_sequence_log_probs_refuse_masks_before_the_forward():
+    worker = _log_probs_worker()
     batch = _batch([_mask(3, [1]), None])
 
     with pytest.raises(ValueError, match="compute_log_probs"):
         worker.compute_log_probs({"batch": batch, "meta": {}, "processing": {}})
     assert not worker.engine.calls
+
+
+def test_full_sequence_log_probs_run_with_unconstrained_rows():
+    worker = _log_probs_worker()
+
+    log_probs = worker.compute_log_probs({"batch": _batch([None, None]), "meta": {}, "processing": {}})
+    assert tuple(log_probs.shape) == (2, 3)
+
+
+@pytest.mark.parametrize("on", ["batch", "meta"])
+def test_sft_refuses_masks_it_would_drop(on):
+    from arctic_platform.sft.processor import run_sft_pipeline
+
+    engine = _RecordingEngine()
+    batch = _batch(None)
+    del batch["action_masks"]
+    masks = {"action_masks": [_mask(3, [1]), None]}
+    with pytest.raises(ValueError, match="run_sft_pipeline"):
+        run_sft_pipeline(
+            engine,
+            {**batch, **masks} if on == "batch" else batch,
+            masks if on == "meta" else {},
+            {"loss_fn": "sft", "config": {}},
+            "cpu",
+            backward=False,
+        )
+    assert not engine.calls
 
 
 def test_already_packed_call_takes_one_mapping():
