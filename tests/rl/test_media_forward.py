@@ -686,26 +686,41 @@ def test_prepacked_window_with_no_image_drops_the_empty_image_leaves(model):
     assert "pixel_values" not in call and "image_grid_thw" not in call
 
 
-@pytest.mark.parametrize("media_job", [True, False])
-def test_run_pipeline_sets_media_job_from_meta(model, media_job):
-    """The job's media flag reaches the model on every call: on in a media job, off (main's behaviour) otherwise."""
-    trainable = _model().train()
-    trainable.model.media_job = not media_job  # a stale value from an earlier call is overwritten
+def _run_text_row(model, meta, *, pack: bool):
     batch = _padded_batch([dict(tokens=list(range(10, 20)))])
-    meta = {"pad_token_id": PAD_TOKEN_ID, **({"media_job": True} if media_job else {})}
-    run_pipeline(
-        trainable,
+    return run_pipeline(
+        model,
         (),
         batch,
-        meta,
+        {"pad_token_id": PAD_TOKEN_ID, **meta},
         {"post": [], "loss_fn": None},
         "cpu",
         backward=False,
-        pack=False,
+        pack=pack,
         max_tokens_per_mb=10240,
         return_tensors=True,
     )
+
+
+@pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
+@pytest.mark.parametrize("media_job", [True, False])
+def test_run_pipeline_leaves_the_jobs_media_flag_as_set(pack, media_job):
+    """The flag is the job's, set when the engine is built; a call does not change it."""
+    trainable = _model().train()
+    trainable.model.media_job = media_job
+    _run_text_row(trainable, {}, pack=pack)
     assert trainable.model.media_job is media_job
+
+
+@pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
+def test_media_job_on_meta_is_refused(model, pack):
+    calls, handle = _record_model_calls(model)
+    try:
+        with pytest.raises(ValueError, match=r"media_job is the job's.*initialize_training_engine\(media_job=True\)"):
+            _run_text_row(model, {"media_job": True}, pack=pack)
+    finally:
+        handle.remove()
+    assert calls == []
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])

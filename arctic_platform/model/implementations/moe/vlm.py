@@ -5,6 +5,7 @@ Central registry for VLM model families. On the DSS text-only path only
 registry and helpers are kept for parity with prime-rl.
 """
 
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -134,8 +135,8 @@ class DummyVisionForwardMixin:
     of the smallest valid call of its vision tower.
     """
 
-    # Whether this model trains in a job that takes media (``set_media_job``). Only then does a text-only microbatch
-    # run the dummy vision forward; a text-only job keeps the vision tower out of backward, as before media.
+    # Whether this model trains in a job that takes media (``set_media_job``, once per job). Only then does a text-only
+    # microbatch run the dummy vision forward; a text-only job keeps the vision tower out of backward, as before media.
     media_job: bool = False
     # The forward inputs that carry media to the vision tower: a microbatch with any of them runs the real one.
     media_values_keys: tuple[str, ...] = ("pixel_values", "pixel_values_videos")
@@ -169,6 +170,31 @@ class DummyVisionForwardMixin:
         if any(kwargs.get(key) is not None for key in self.media_values_keys):
             return False
         return any(parameter.requires_grad for parameter in self.visual.parameters())
+
+
+# Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.
+_MEDIA_MODULES: "weakref.WeakKeyDictionary[nn.Module, tuple[DummyVisionForwardMixin, ...]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def set_media_job(engine, media_job: bool) -> None:
+    """Tell an engine's (or a model's) ``DummyVisionForwardMixin`` modules whether they train in a job that takes media.
+
+    The flag is the job's, not a call's: ``initialize_training_engine(media_job=...)`` sets it when it builds the
+    engine, alike on every rank of the job, and a caller that builds its engine otherwise calls this once itself. In
+    such a job a text-only microbatch runs the dummy vision forward, which keeps ZeRO's gradient buckets in step
+    across ranks whose microbatches differ in media.
+    """
+    model = getattr(engine, "module", engine)
+    if not isinstance(model, nn.Module):
+        return  # an engine stand-in with no modules holds no flag
+    modules = _MEDIA_MODULES.get(model)
+    if modules is None:
+        modules = tuple(module for module in model.modules() if isinstance(module, DummyVisionForwardMixin))
+        _MEDIA_MODULES[model] = modules
+    for module in modules:
+        module.media_job = media_job
 
 
 def _output_tensors(output: Any) -> list[torch.Tensor]:

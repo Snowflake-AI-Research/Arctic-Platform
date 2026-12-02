@@ -20,6 +20,9 @@ functions are registered in the global registries (POST_PROCESSORS,
 LOSS_FNS).
 """
 
+# The job's media flag, for a caller that builds its engine itself
+from arctic_platform.model.implementations.moe.vlm import set_media_job
+
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
 from .base_loss import REQUIRES_TOKEN_LOGPROBS
 from .base_loss import BaseLoss
@@ -71,9 +74,6 @@ from .grpo import compute_prox_logp_approximations
 from .grpo import grpo_echo_v1_loss
 from .grpo import grpo_loss
 from .grpo import grpo_mixed_v1_loss
-
-# Media through run_pipeline
-from .media import set_media_job
 
 # Micro-batch splitting
 from .microbatch import DEFAULT_MAX_TOKENS_PER_MB

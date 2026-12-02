@@ -81,7 +81,6 @@ from .base_loss import resolve_loss
 from .media import check_prepacked_media
 from .media import has_media
 from .media import microbatch_media_kwargs
-from .media import set_media_job
 from .media import split_engine_media
 from .media import split_packing_input
 from .media import unpadded_media_kwargs
@@ -469,6 +468,11 @@ def run_pipeline(
     """
     if "cu_seqlens" in batch:
         raise ValueError("cu_seqlens is meta-only; do not put it on batch")
+    if "media_job" in meta:
+        raise ValueError(
+            "media_job is the job's, not a call's: set it once when the engine is built"
+            " (initialize_training_engine(media_job=True), or set_media_job(engine, True)), not on meta"
+        )
 
     batch = dict(batch)
     # Normalize before packing. A 0-d temperature whose numel equals B*S is
@@ -525,7 +529,6 @@ def run_pipeline(
                 meta = {**meta, "calculate_entropy": False}
 
     # --- forward ---
-    set_media_job(engine, bool(meta.get("media_job")))
     pack_with_unpad = True  # XXX: make configurable?
     unpadded_media_rows = False
     already_packed = "cu_seqlens" in meta

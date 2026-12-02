@@ -82,7 +82,7 @@ A caller that places media for a model takes its spec from the model's `model_ty
 
 ### Media under context parallelism
 
-In a job that takes media, a caller sends `meta["media_job"]` on every `run_pipeline` call of every rank (or calls `set_media_job(engine, True)` itself when it drives the engine directly): only then does qwen4_exp run its dummy vision forward on a text-only microbatch, which keeps ZeRO's gradient buckets in step across ranks whose microbatches differ in media. A job that sends nothing trains text-only as before.
+A job that takes media says so once, when it builds its engine, alike on every rank: `initialize_training_engine(media_job=True)` (the on-prem worker reads `ds_worker_config["media_job"]`), or `set_media_job(engine, True)` for an engine built otherwise. Only then does a model with `DummyVisionForwardMixin` (qwen4_exp) run its dummy vision forward on a text-only microbatch, after the token embedding as the real vision path does, which keeps ZeRO's gradient buckets in step across ranks whose microbatches differ in media. A job that sets nothing trains text-only as before. `run_pipeline` refuses `media_job` on `meta`: the flag is the job's, not a call's.
 
 A media call is sharded for CP by window: `token_shard` gives each rank its window with the whole media items in it, and refuses an item that straddles windows. A caller's data plane does the windowing; `run_pipeline` forwards a windowed call as it comes, and the Qwen3.8 CP wrapper (`qwen38/context_parallel.py`) runs it as it does a text-only call.
 

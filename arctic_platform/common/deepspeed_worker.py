@@ -221,6 +221,7 @@ class DeepSpeedWorker:
                 model_path=model_name,
                 rank=self.rank,
                 adam_w_mode=engine_spec.adam_w_mode,
+                media_job=bool(ds_worker_config.get("media_job", False)),
             )
         else:
             # Forward-only/log-prob remains a separate no-optimizer contract.
