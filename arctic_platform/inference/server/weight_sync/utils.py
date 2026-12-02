@@ -38,8 +38,10 @@ def stateless_init_nccl(master_addr, master_port, rank, world_size, device,
     TCP listener role from the NCCL rank — needed when the network only
     allows one direction of connectivity (e.g. training → inference).
     """
+    from vllm import envs
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
     from vllm.distributed.utils import StatelessProcessGroup, create_tcp_store
+    from vllm.utils.torch_utils import _current_stream_tls
 
     if is_server is None:
         pg = StatelessProcessGroup.create(
@@ -72,7 +74,28 @@ def stateless_init_nccl(master_addr, master_port, rank, world_size, device,
             data_expiration_seconds=3600,
         )
 
-    return PyNcclCommunicator(pg, device=device)
+    before = None
+    if world_size > 1 and not envs.VLLM_DISABLE_PYNCCL:
+        # The CUDA runtime can see a device after Ray clears an empty CUDA_VISIBLE_DEVICES even if NVML cannot.
+        count = getattr(torch._C, "_cuda_getDeviceCount", lambda: 0)()
+        if count:
+            target = torch.device(device)
+            if target.type == "cuda" and (target.index is None or target.index < count):
+                before = torch.cuda.current_stream(target)
+    seed = before is not None and getattr(_current_stream_tls, "value", None) is None
+    if seed:
+        # A cold vLLM lookup would select a new stream during warm-up.
+        _current_stream_tls.value = before
+    comm = None
+    try:
+        comm = PyNcclCommunicator(pg, device=device)
+        return comm
+    finally:
+        if seed and (comm is None or comm.disabled):
+            del _current_stream_tls.value
+        if before is not None:
+            logger.info("PyNccl rank=%d device=%s CUDA stream before=%#x after=%#x",
+                        rank, device, before.cuda_stream, torch.cuda.current_stream(target).cuda_stream)
 
 
 # ---------------------------------------------------------------------------
@@ -729,8 +752,16 @@ class _ShardAwareFusedWriter:
         handler = self._handler_for(name)
         return handler["destination"] if handler is not None else None
 
-    def feed(self, name: str, tensor: torch.Tensor) -> bool:
+    def loads_row_blocks(self, name: str) -> bool:
+        """Whether :meth:`feed` can take *name* in blocks of whole experts (see ``first_row``)."""
+        handler = self._handler_for(name)
+        return handler is not None and handler["family"] in ("moe_w13", "moe_w2")
+
+    def feed(self, name: str, tensor: torch.Tensor, first_row: int = 0) -> bool:
         """Load one received *full* (un-sharded) fused tensor into its param.
+
+        A fused MoE tensor may instead come in blocks of whole experts, *tensor*
+        holding experts ``first_row`` onward.
 
         Returns ``True`` if this writer handled *name* (a fused family), or
         ``False`` if the caller should fall back to ``model.load_weights``.
@@ -780,28 +811,28 @@ class _ShardAwareFusedWriter:
             gated = True if moe_config is None else bool(
                 getattr(moe_config, "is_act_and_mul", True)
             )
-            for expert_id in range(tensor.shape[0]):
+            for expert_id, expert in enumerate(tensor, start=first_row):
                 if gated:
-                    inter = tensor.shape[1] // 2
+                    inter = expert.shape[0] // 2
                     module.weight_loader(
-                        param, tensor[expert_id, :inter, :],
+                        param, expert[:inter, :],
                         "w13_weight", "w1", expert_id, return_success=True,
                     )
                     module.weight_loader(
-                        param, tensor[expert_id, inter:, :],
+                        param, expert[inter:, :],
                         "w13_weight", "w3", expert_id, return_success=True,
                     )
                 else:
                     module.weight_loader(
-                        param, tensor[expert_id],
+                        param, expert,
                         "w13_weight", "w1", expert_id, return_success=True,
                     )
             return True
 
         if family == "moe_w2":
-            for expert_id in range(tensor.shape[0]):
+            for expert_id, expert in enumerate(tensor, start=first_row):
                 module.weight_loader(
-                    param, tensor[expert_id],
+                    param, expert,
                     "w2_weight", "w2", expert_id, return_success=True,
                 )
             return True

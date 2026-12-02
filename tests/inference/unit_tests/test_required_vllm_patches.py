@@ -1,6 +1,8 @@
 from arctic_platform.inference.vllm import config
+from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import dense_prompt_logprobs
+from arctic_platform.inference.vllm import flashmla_sparse_dcp
 from arctic_platform.inference.vllm import glm5next_lora
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kv_group_size
@@ -31,6 +33,9 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         pp_kv_cache_groups,
         "ensure_pp_kv_cache_groups_fix",
         lambda: calls.append("pp_kv_cache_groups"),
+        decoded_tail_prefix_hit,
+        "ensure_decoded_tail_prefix_hit",
+        lambda: calls.append("decoded_tail_prefix_hit"),
     )
     monkeypatch.setattr(
         xgrammar_stop_mask,
@@ -41,6 +46,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         dense_prompt_logprobs,
         "ensure_dense_prompt_logprobs_patch",
         lambda: calls.append("dense_prompt_logprobs"),
+    )
+    monkeypatch.setattr(
+        flashmla_sparse_dcp,
+        "ensure_flashmla_sparse_bf16_dcp",
+        lambda: calls.append("flashmla_sparse_bf16_dcp"),
     )
     monkeypatch.setattr(
         spec_decode_grammar,
@@ -91,8 +101,10 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "router",
         "pp_routed_experts",
         "pp_kv_cache_groups",
+        "decoded_tail_prefix_hit",
         "xgrammar",
         "dense_prompt_logprobs",
+        "flashmla_sparse_bf16_dcp",
         "spec_decode_grammar",
         "hybrid_state",
         "tp_spec_decode_sync",
