@@ -125,15 +125,30 @@ from .walk import DROP
 from .walk import map_batch_values
 
 LAYOUT_ATTR = "_arctic_packed_layout"
-# Per-token loss masks the providers in this stack send; nonzero marks a cell the loss reads. ECHO's
-# ``sft_mask`` / ``echo_observation_mask`` sit outside ``loss_mask`` but still weight a loss term.
-LOSS_WEIGHT_KEYS = frozenset({"loss_mask", "response_mask", "sft_mask", "echo_observation_mask"})
+# Per-token loss masks in the predict-next frame; nonzero marks a logit position the loss reads. ECHO's
+# ``sft_mask`` / ``echo_observation_mask`` sit outside ``loss_mask`` but still weight a loss term. Any other
+# ``[B, S]`` key ending in ``_mask`` (except ``attention_mask``) counts too (:func:`is_loss_weight_key`).
+LOSS_WEIGHT_KEYS = frozenset(
+    {
+        "loss_mask",
+        "response_mask",
+        "sft_mask",
+        "echo_observation_mask",
+        "nll_mask",
+        "kd_mask",
+        "logprob_weights_shifted",
+    }
+)
 _HF_PREFIX_MARK = "_arctic_prefix_attention"
 # Instance attribute: ``check(layout) -> reason | None``. A mixer that continues prefixes itself (the GatedDeltaNet
 # adapter) sets it on each module it installs on; a class attribute does not count.
 PREFIX_CONTINUATION_ATTR = "_arctic_prefix_continuation"
 _MISSING = object()
 _ModuleType = TypeVar("_ModuleType", bound=type)
+
+
+def is_loss_weight_key(key: str) -> bool:
+    return key in LOSS_WEIGHT_KEYS or (key.endswith("_mask") and key != "attention_mask")
 
 
 def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
@@ -147,17 +162,13 @@ def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
     return (first_weighted // chunk) * chunk
 
 
-def require_token_mean_if_sharing(sharing: bool, loss_agg_mode: str) -> None:
-    if sharing and loss_agg_mode != "token-mean":
+def active_layout_requires_token_mean(loss_agg_mode: str) -> None:
+    """Refuse any ``loss_agg_mode`` but token-mean while a sharing layout is active."""
+    if prefix_sharing_active() and loss_agg_mode != "token-mean":
         raise ValueError(
             "prefix sharing only supports loss_agg_mode='token-mean' until the loss-alignment PR; "
             f"got {loss_agg_mode!r}"
         )
-
-
-def active_layout_requires_token_mean(loss_agg_mode: str, prefix_sharing: bool = False) -> None:
-    """Enforce token-mean from the active layouts so callers cannot forget ``prefix_sharing=True``."""
-    require_token_mean_if_sharing(prefix_sharing or prefix_sharing_active(), loss_agg_mode)
 
 
 def require_no_prefix_sharing(what: str) -> None:
@@ -257,8 +268,6 @@ class PackedLayout:
             caller declared there is no replay in this job, ``None`` if neither was stated.
             :func:`using_layout` refuses a sharing layout with ``None`` on an MoE model, and
             :func:`pack_with_layout` checks it against the batch's ``routed_experts``.
-        conv_kernel_size: Optional GatedDeltaNet conv width for a later ``conv_carry`` guard.
-            Unused by full attention.
         origin: Identity shared by a layout and its :meth:`to` copies, so backward can tell
             whether this layout's context is still active.
     """
@@ -273,7 +282,6 @@ class PackedLayout:
     logical_row: Tensor
     packed_loss_scale_factor: int
     router_replay: bool | None = None
-    conv_kernel_size: int | None = None
     origin: object = field(default_factory=object, repr=False)
 
     @classmethod
@@ -283,7 +291,6 @@ class PackedLayout:
         groups: Sequence[Sequence[int]],
         shared: Sequence[int],
         position_ids: Tensor | None = None,
-        conv_kernel_size: int | None = None,
         input_ids: Tensor | None = None,
         routed_experts: Tensor | None = None,
         router_replay: bool | None = None,
@@ -306,7 +313,6 @@ class PackedLayout:
                 sharing group the first ``shared[i]`` valid positions must be equal in every
                 row (e.g. ``cumsum(mask) - 1``, not column indices under uneven left padding),
                 because the root's positions come from one row.
-            conv_kernel_size: Optional conv width stored on the layout for GDN. Ignored here.
             input_ids: ``[B, S]`` token ids. Required when any group shares (``shared > 0``
                 and at least two rows). The first ``shared[i]`` valid tokens must match.
             routed_experts: Optional ``[B, S, ...]`` router-replay ids. Groups whose valid
@@ -410,7 +416,6 @@ class PackedLayout:
             logical_row=src_row.clone(),
             packed_loss_scale_factor=sequence_length,
             router_replay=router_replay,
-            conv_kernel_size=conv_kernel_size,
         )
 
     @property
@@ -529,20 +534,30 @@ def unshared_groups(batch_size: int) -> tuple[list[list[int]], list[int]]:
     return [[row] for row in range(batch_size)], [0] * batch_size
 
 
-def pack_with_layout(data: Dict[str, Any], layout: PackedLayout) -> Dict[str, Any]:
+def pack_with_layout(
+    data: Dict[str, Any], layout: PackedLayout, *, label_shift: int | None = None, loss: bool = False
+) -> Dict[str, Any]:
     """Pack ``[B, S, ...]`` leaves with ``layout``; drop ``attention_mask`` like ``pack_microbatch``.
 
     ``ROW_BROADCAST_KEYS`` leaves sent as ``[B]`` become ``[1, T]`` by each packed token's
     ``logical_row``, as ``pack_microbatch`` does; a shared root token takes its source row's
     value, which reaches no loss as long as shared positions carry no loss weight. A loss
-    computed on packed tokens would count a weighted root once instead of once per row, so
-    ``[B, S]`` ``LOSS_WEIGHT_KEYS`` leaves (or ``labels != IGNORE_INDEX`` when none is sent)
-    must be zero on shared cells (:meth:`PackedLayout.require_unweighted_shared`). A batch's
-    ``routed_experts`` must agree with ``layout.router_replay`` and, when replayed, with the
-    layout's shared cells. A ``[B, S]`` ``attention_mask``, ``position_ids`` or ``input_ids``
+    computed on packed tokens would count a weighted root once instead of once per row, so under
+    sharing every ``[B, S]`` loss weight (:func:`is_loss_weight_key`) and every scored ``labels``
+    cell must sit on an unshared logit position (:meth:`PackedLayout.require_unweighted_shared`).
+    Loss weights are in the predict-next frame. ``labels[t]`` is scored by the logit at valid
+    token ``t - label_shift``: ``1`` for Hugging Face labels (SFT, ``logits[:, :-1]`` against
+    ``labels[:, 1:]``), ``0`` for labels already aligned to their logit (RL ``compute_logprobs``).
+    A sharing call that scores any label must pass ``label_shift``. With ``loss=True`` a sharing
+    call must carry a weight or ``labels``, since nothing else bounds what the loss reads.
+
+    A batch's ``routed_experts`` must agree with ``layout.router_replay`` and, when replayed, with
+    the layout's shared cells. A ``[B, S]`` ``attention_mask``, ``position_ids`` or ``input_ids``
     must be the batch the layout was built from: the same valid cells, the layout's positions
-    (which replace the batch's), and tokens that agree on every shared cell.
+    (which replace the batch's, on ``input_ids``' device), and tokens that agree on every shared cell.
     """
+    if label_shift not in (None, 0, 1):
+        raise ValueError(f"label_shift must be 0 or 1, got {label_shift}")
     batch_size, sequence_length = layout.row_index.shape
     routed: list[Tensor] = []
     weights: list[Tensor] = []
@@ -558,7 +573,7 @@ def pack_with_layout(data: Dict[str, Any], layout: PackedLayout) -> Dict[str, An
         if key == "routed_experts" and torch.is_tensor(value):
             routed.append(value)
         if torch.is_tensor(value) and tuple(value.shape) == (batch_size, sequence_length):
-            if key in LOSS_WEIGHT_KEYS:
+            if is_loss_weight_key(key):
                 weights.append(value)
             elif key == "labels":
                 labels.append(value != IGNORE_INDEX)
@@ -573,10 +588,40 @@ def pack_with_layout(data: Dict[str, Any], layout: PackedLayout) -> Dict[str, An
     _require_batch_matches_layout(layout, identity)
     _require_routed_experts_match(layout, routed)
     if layout.has_sharing:
-        for value in weights or labels:
+        if loss and not (weights or labels):
+            raise ValueError(
+                "a loss call under prefix sharing needs a [B, S] loss mask or labels to keep shared positions "
+                "out of the loss"
+            )
+        for value in weights:
             layout.require_unweighted_shared(value)
-    packed["position_ids"] = layout.position_ids.unsqueeze(0)
+        for value in labels:
+            if label_shift is None:
+                if value.any():
+                    raise ValueError(
+                        "labels under prefix sharing need label_shift: 1 if logit t - 1 scores labels[t] "
+                        "(Hugging Face, SFT), 0 if logit t does"
+                    )
+                continue
+            layout.require_unweighted_shared(_scoring_positions(value, layout.row_index >= 0, label_shift))
+    device = identity["input_ids"].device if "input_ids" in identity else layout.position_ids.device
+    packed["position_ids"] = layout.position_ids.to(device).unsqueeze(0)
     return packed
+
+
+def _scoring_positions(scored: Tensor, valid: Tensor, label_shift: int) -> Tensor:
+    """Move a ``[B, S]`` scored-label mask onto the valid cells of the logits that score it.
+
+    A row's first ``label_shift`` valid labels have no logit before them and are never scored.
+    """
+    if label_shift == 0:
+        return scored
+    out = torch.zeros_like(scored, dtype=torch.bool)
+    valid = valid.to(scored.device)
+    for row in range(scored.shape[0]):
+        cols = valid[row].nonzero(as_tuple=False).flatten()
+        out[row, cols[:-label_shift]] = scored[row, cols[label_shift:]]
+    return out
 
 
 def _require_batch_matches_layout(layout: PackedLayout, identity: Dict[str, Tensor]) -> None:
@@ -921,7 +966,7 @@ _HF_FLASH_KERNELS = {"flash_attention_2": 2, "flash_attention_3": 3, "flash_atte
 
 def _flash_kernel(module: torch.nn.Module) -> int:
     if type(module) in _NATIVE_PREFIX_ATTENTION:
-        return getattr(module, "_flash_attn_version", 2)
+        return module._flash_attn_version
     return _HF_FLASH_KERNELS[module.config._attn_implementation]
 
 
@@ -1188,7 +1233,9 @@ def _prefix_continuation_blocker(module: torch.nn.Module, layout: PackedLayout |
         reason = check(layout)
         return None if reason is None else f"{name} ({reason})"
     if type(module) in _NATIVE_PREFIX_ATTENTION:
-        version = getattr(module, "_flash_attn_version", 2)
+        version = getattr(module, "_flash_attn_version", None)
+        if version is None:
+            return f"{name} (no _flash_attn_version; a registered attention must say which kernel it calls)"
         if version not in _FLASH_KERNELS:
             return f"{name} (flash-attn {version}; only flash-attn 2, 3 and 4 are verified for prefix continuation)"
         return None
@@ -1202,10 +1249,6 @@ def _prefix_continuation_blocker(module: torch.nn.Module, layout: PackedLayout |
     if getattr(module, "sliding_window", None) is not None:
         return f"{name} (Hugging Face sliding window)"
     return None
-
-
-def supports_prefix_continuation(module: torch.nn.Module) -> bool:
-    return _prefix_continuation_blocker(module) is None
 
 
 def require_prefix_continuation(model: torch.nn.Module, layout: PackedLayout | None = None) -> None:
