@@ -70,12 +70,12 @@ from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
 from .layout import PackedLayout
 from .layout import active_layout_requires_token_mean
+from .layout import is_loss_weight_key
 from .layout import pack_with_layout
 from .layout import require_identical_prefixes
 from .layout import require_no_prefix_sharing
 from .layout import require_prefix_continuation
 from .layout import require_router_replay_decision
-from .layout import require_token_mean_if_sharing
 from .layout import shared_prefix_length
 from .layout import skip_share_if_router_disagree
 from .layout import using_layout
@@ -110,6 +110,7 @@ __all__ = [
     "batch_tensor",
     "costliest_first",
     "cu_seqlens_from_position_ids",
+    "is_loss_weight_key",
     "map_batch_values",
     "pack_microbatch",
     "pack_with_layout",
@@ -119,7 +120,6 @@ __all__ = [
     "require_no_prefix_sharing",
     "require_prefix_continuation",
     "require_router_replay_decision",
-    "require_token_mean_if_sharing",
     "select_rows",
     "sequence_pad_value",
     "shard_valid_lengths",

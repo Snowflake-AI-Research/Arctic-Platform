@@ -57,7 +57,8 @@ A model call runs inside `using_layout(model, layout)`, which stashes the layout
 
 Sharing is fail-closed:
 
-- `build` and `pack_with_layout` refuse a group whose rows disagree on the prefix's `input_ids` or `position_ids`, loss weight on a shared cell, and a batch that is not the one the layout was built from. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
+- `build` and `pack_with_layout` refuse a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and a batch that is not the one the layout was built from. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
+- `pack_with_layout` refuses a loss that would read a shared logit, which one packed position computes for every row of its group. Loss masks (`LOSS_WEIGHT_KEYS` and any other `[B, S]` key ending in `_mask`) are in the predict-next frame and must be zero there. Scored `labels` are checked at the logit that scores them, so a sharing call with labels passes `label_shift`: `1` for Hugging Face labels, where logit `t - 1` scores `labels[t]` (SFT), and `0` for labels already aligned to their logit. A call with `loss=True` must carry a mask or labels.
 - `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward) and an MoE model has an explicit router-replay decision. The loss must be token-mean.
 - Code with no stash that reads boundaries while a sharing context is active (another model's attention, `position_ids == 0` helpers) raises instead of reading another call's segments.
 

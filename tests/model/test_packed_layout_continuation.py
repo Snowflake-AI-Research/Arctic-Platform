@@ -346,7 +346,7 @@ def test_sdpa_refuses_to_run_on_a_packed_layout():
                 module._attention_core(q, k, k)
 
 
-def _reference_flash_fn(q, k, v, causal=True, softmax_scale=None, window_size=(-1, -1), **unused):
+def _reference_flash_fn(q, k, v, causal=False, softmax_scale=None, window_size=(-1, -1), **unused):
     """Dense ``[B, S, H, D]`` flash call: each batch row is one segment of the varlen reference."""
     batch_size, len_q, len_k = q.shape[0], q.shape[1], k.shape[1]
     cu_q = torch.arange(0, (batch_size + 1) * len_q, len_q, dtype=torch.int32)
@@ -595,7 +595,7 @@ def test_position_id_boundary_helpers_fail_closed_under_sharing():
             _seq_lens_from_position_ids as v41_seq_lens,
         )
         from arctic_platform.model.implementations.dflash2.online import row_spans
-    except Exception as exc:
+    except ImportError as exc:
         pytest.skip(f"DeepSeek/DFlash2 helpers unavailable: {exc}")
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
@@ -619,7 +619,7 @@ def test_qwen3_5_moe_segment_boundaries_fail_closed_under_sharing():
         from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import (
             Qwen3_5MoeModel,
         )
-    except Exception as exc:
+    except ImportError as exc:
         pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
 
     def stop(*args, **kwargs):
