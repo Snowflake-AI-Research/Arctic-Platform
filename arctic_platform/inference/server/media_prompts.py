@@ -54,11 +54,12 @@ MEDIA_PROMPT_KEYS = frozenset(
 )
 
 class MediaDecodeError(ValueError):
-    """A media item's bytes could not be decoded.
+    """A media item's bytes could not be decoded, or the prompt has more items than the engine takes.
 
     The message names only the modality, the item's index and either the
     decoder's exception type or "unsupported format", never the bytes: the
-    decoder's own message may echo the input.
+    decoder's own message may echo the input. Too many items get vLLM's
+    ``validate_num_items`` message, which names the modality and the limit.
     """
 
 
@@ -195,7 +196,9 @@ def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None
     bytes (already decoded) pass through. Before anything is decoded, image and
     video bytes not in a ``MEDIA_FORMATS`` format raise ``MediaDecodeError``
     (``unsupported format``). An item whose ``load_bytes`` fails raises
-    ``MediaDecodeError``, unchained, and no later item is decoded. Video bytes when
+    ``MediaDecodeError``, unchained, and no later item is decoded; that includes
+    the item that takes the call's decoded bytes past vLLM's per-request budget
+    (``VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES``), all loaders sharing one. Video bytes when
     ``"video"`` is not in ``decodable_modalities`` raise ``MediaDecodeError``
     (``video decoding is not available``) before any loader is built. Video when
     vLLM's video loader cannot be imported, and bytes of any other modality, raise
@@ -220,7 +223,7 @@ def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None
 
     def loader(modality: str):
         if modality not in loaders:
-            loaders[modality] = _make_loader(modality, media_io_kwargs, loaders.get("image"))
+            loaders[modality] = _make_loader(modality, media_io_kwargs, loaders)
         return loaders[modality]
 
     decoded: dict[str, Any] = {}
@@ -256,33 +259,56 @@ def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None
     return {**prompt, "multi_modal_data": decoded}
 
 
-def _make_loader(modality: str, media_io_kwargs: dict[str, dict[str, Any]], image_io: Any) -> Any:
-    if modality == "image":
-        from vllm.multimodal.media.image import ImageMediaIO
+def _image_io(media_io_kwargs: dict[str, dict[str, Any]]) -> Any:
+    from vllm.multimodal.media.base import MediaDecodedBudget
+    from vllm.multimodal.media.image import ImageMediaIO
 
-        return ImageMediaIO(**ImageMediaIO.merge_kwargs(media_io_kwargs.get("image"), None))
+    # One decode_media call is one request: vLLM gives each request one budget
+    # (VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES), and VideoMediaIO charges its image_io's.
+    return ImageMediaIO(
+        **ImageMediaIO.merge_kwargs(media_io_kwargs.get("image"), None), decoded_budget=MediaDecodedBudget()
+    )
+
+
+def _make_loader(modality: str, media_io_kwargs: dict[str, dict[str, Any]], loaders: dict[str, Any]) -> Any:
+    """A vLLM loader for *modality*; video shares the image loader in *loaders* (made if missing)."""
+    if modality == "image":
+        return _image_io(media_io_kwargs)
     if modality == "video":
         try:
-            from vllm.multimodal.media.image import ImageMediaIO
             from vllm.multimodal.media.video import VideoMediaIO
 
-            image_io = image_io or ImageMediaIO(**ImageMediaIO.merge_kwargs(media_io_kwargs.get("image"), None))
-            return VideoMediaIO(image_io, **VideoMediaIO.merge_kwargs(media_io_kwargs.get("video"), None))
+            if "image" not in loaders:
+                loaders["image"] = _image_io(media_io_kwargs)
+            return VideoMediaIO(loaders["image"], **VideoMediaIO.merge_kwargs(media_io_kwargs.get("video"), None))
         except ImportError as error:
             raise ValueError(f"Cannot decode video: this worker has no vLLM video decoder ({error})") from error
     raise ValueError(f"Cannot decode raw {modality} bytes; send {modality} items already decoded")
 
 
-async def to_engine_prompt(prompt: dict, model_config: Any) -> Any:
+async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> Any:
     """The vLLM ``TokensPrompt`` for a validated media prompt.
 
     Raw bytes are decoded with the engine's ``media_io_kwargs`` and the model's
     video loader (``decode_media``). Raises ``ValueError`` when the model takes no media.
+    An image or video list with raw bytes is first counted against the engine's
+    ``limit_mm_per_prompt`` with the processor's ``validate_num_items``, as vLLM's
+    chat path counts items before fetching them; too many raise ``MediaDecodeError``
+    with vLLM's message, before anything is decoded.
     """
+    from vllm.exceptions import VLLMValidationError
     from vllm.inputs import TokensPrompt
 
     if model_config.multimodal_config is None:
         raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
+    info = renderer.get_mm_processor().info
+    for modality, items in prompt["multi_modal_data"].items():
+        items = items if isinstance(items, list) else [items]
+        if modality in MEDIA_FORMATS and any(_is_bytes(item) for item in items):
+            try:
+                info.validate_num_items(modality, len(items))
+            except VLLMValidationError as error:
+                raise MediaDecodeError(str(error)) from None
     # Decoding is CPU work over every media byte: off the event loop.
     decoded = await asyncio.to_thread(lambda: decode_media(prompt, _engine_media_io_kwargs(model_config)))
     return TokensPrompt(**decoded)

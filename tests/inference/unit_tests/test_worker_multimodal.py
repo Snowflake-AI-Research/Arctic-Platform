@@ -79,6 +79,7 @@ def _vllm_stand_in():
         # The real ones: TokensPrompt is a TypedDict, so a dict; SamplingParams keeps its kwargs.
         vllm.SamplingParams = lambda **kwargs: SimpleNamespace(all_stop_token_ids=set(), **kwargs)
         importlib.import_module("vllm.inputs").TokensPrompt = dict
+        importlib.import_module("vllm.exceptions").VLLMValidationError = type("VLLMValidationError", (Exception,), {})
         processor = importlib.import_module("vllm.transformers_utils.processor")
         processor.get_video_processor_cls_name = lambda model_config: _VIDEO_PROCESSOR_TYPES.get(model_config.model)
         importlib.import_module("vllm.multimodal.video").get_video_loader_backend_for_processor = _VIDEO_LOADERS.get
@@ -141,7 +142,9 @@ def _new_worker(parser=None):
     worker._reasoning_parser = parser
     worker._return_reasoning_content = False
     worker._chat_only_reasoner = False
-    worker.llm = SimpleNamespace(get_tokenizer=lambda: object(), model_config=_model_config())
+    worker.llm = SimpleNamespace(
+        get_tokenizer=lambda: object(), model_config=_model_config(), renderer=_FakeRenderer()
+    )
     return worker
 
 
@@ -149,11 +152,31 @@ def _think_parser():
     return SimpleNamespace(start_token_id=START, end_token_id=END, is_reasoning_end=lambda ids: END in ids)
 
 
+class _FakeRenderer:
+    """vLLM's renderer as far as its processor's ``info.validate_num_items``: at most ``limits[modality]`` items."""
+
+    def __init__(self):
+        self.limits = {}
+        self.checked = []
+
+    def get_mm_processor(self):
+        return SimpleNamespace(info=SimpleNamespace(validate_num_items=self._validate_num_items))
+
+    def _validate_num_items(self, modality, num_items):
+        self.checked.append((modality, num_items))
+        limit = self.limits.get(modality, num_items)
+        if num_items > limit:
+            # vllm/multimodal/processing/context.py (v0.33.0) lines 620-626.
+            error = importlib.import_module("vllm.exceptions").VLLMValidationError
+            raise error(f"At most {limit} {modality}(s) may be provided in one prompt.")
+
+
 class _FakeEngine:
     """Records what vLLM gets and expands the one image placeholder to four tokens."""
 
     def __init__(self):
         self.calls = []
+        self.renderer = _FakeRenderer()
 
     def get_tokenizer(self):
         return object()
@@ -192,7 +215,7 @@ def test_stand_in_hides_and_restores_another_tests_vllm():
     try:
         with _vllm_stand_in() as vllm:
             assert sys.modules["vllm"] is vllm and vllm is not planted["vllm"]
-            assert "vllm.exceptions" not in sys.modules
+            assert sys.modules["vllm.exceptions"] is not planted["vllm.exceptions"]
             assert importlib.import_module("vllm.inputs").TokensPrompt is dict
         assert {name: module for name, module in sys.modules.items() if _is_vllm(name)} == planted
         assert sys.meta_path == meta_path
@@ -531,11 +554,16 @@ def _failing_bytes(modality, cls):
 
 
 class _Built(list):
-    """The loaders built, in order; ``loaded`` is each ``load_bytes`` call's (modality, bytes)."""
+    """The loaders built, in order; ``loaded`` is each ``load_bytes`` call's (modality, bytes).
+
+    ``budgets`` are the decoded-byte budgets made, in order; each refuses past ``decode_limit`` bytes.
+    """
 
     def __init__(self):
         super().__init__()
         self.loaded = []
+        self.budgets = []
+        self.decode_limit = 715827880  # VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES's default
 
 
 _VIDEO_LIBRARIES = ("cv2", "torchcodec", "PyNvVideoCodec")
@@ -568,15 +596,29 @@ def fake_loaders(monkeypatch):
     failures = {_failing_bytes(modality, cls): cls for modality, cls in _DECODE_FAILURES}
     loaded = built.loaded
 
-    def load(kind, data):
+    def load(kind, data, budget):
         loaded.append((kind, data))
         if data in failures:
             raise failures[data](f"cannot decode {data!r}")
+        # vLLM's loaders charge the decoded size; here the decoded size is the encoded one.
+        if budget is not None:
+            budget.charge(len(data))
         return _Decoded(kind, f"pil:{data!r}" if kind == "image" else "frames", data)
 
+    class MediaDecodedBudget:
+        def __init__(self):
+            self.used = 0
+            built.budgets.append(self)
+
+        def charge(self, decoded_bytes):
+            self.used += decoded_bytes
+            if self.used > built.decode_limit:
+                raise ValueError("Request decoded media exceeds VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES")
+
     class ImageMediaIO:
-        def __init__(self, image_mode="RGB", **kwargs):
+        def __init__(self, image_mode="RGB", *, decoded_budget=None, **kwargs):
             self.kwargs = {"image_mode": image_mode, **kwargs}
+            self.decoded_budget = decoded_budget
             built.append(("image", self.kwargs))
 
         @classmethod
@@ -584,10 +626,11 @@ def fake_loaders(monkeypatch):
             return {**(default or {}), **(runtime or {})}
 
         def load_bytes(self, data):
-            return load("image", data)
+            return load("image", data, self.decoded_budget)
 
     class VideoMediaIO:
         def __init__(self, image_io, num_frames=32, **kwargs):
+            self.image_io = image_io
             built.append(("video", {"num_frames": num_frames, **kwargs}))
 
         @classmethod
@@ -595,11 +638,15 @@ def fake_loaders(monkeypatch):
             return {**(default or {}), **(runtime or {})}
 
         def load_bytes(self, data):
-            return load("video", data)
+            return load("video", data, getattr(self.image_io, "decoded_budget", None))
 
-    for name, cls in (("image", ImageMediaIO), ("video", VideoMediaIO)):
+    for name, attr, cls in (
+        ("image", "ImageMediaIO", ImageMediaIO),
+        ("video", "VideoMediaIO", VideoMediaIO),
+        ("base", "MediaDecodedBudget", MediaDecodedBudget),
+    ):
         module = types.ModuleType(f"vllm.multimodal.media.{name}")
-        setattr(module, f"{name.capitalize()}MediaIO", cls)
+        setattr(module, attr, cls)
         monkeypatch.setitem(sys.modules, module.__name__, module)
     return built
 
@@ -1303,3 +1350,64 @@ def test_media_is_decoded_off_the_event_loop(fake_loaders, monkeypatch):
     result = asyncio.run(run())
     assert result["token_ids"] == [7]
     assert threads["decode"] != loop_thread[0]
+
+
+def test_each_generate_decodes_against_one_fresh_budget_shared_by_its_loaders(fake_loaders):
+    prompt = _media_prompt(multi_modal_data={"video": [_video(b"clip")], "image": [_image(b"one")]})
+    _generate(_new_worker(), prompt)
+    _generate(_new_worker(), prompt)
+    used = len(_video(b"clip")) + len(_image(b"one"))
+    assert [budget.used for budget in fake_loaders.budgets] == [used, used]
+
+
+@pytest.mark.parametrize(
+    "media, refused",
+    [
+        ({"image": [_image(b"one"), _image(b"two")]}, "image 1"),
+        ({"image": [_image(b"one")], "video": _video(b"clip")}, "video 0"),
+        ({"video": [_video(b"clip")], "image": [IMAGE, _image(b"one")]}, "image 1"),
+    ],
+    ids=["images", "image-then-video", "video-then-image"],
+)
+def test_media_past_the_decode_budget_is_refused(fake_loaders, media, refused):
+    fake_loaders.decode_limit = len(_video(b"clip")) + 1
+    worker = _new_worker()
+    worker.llm = _FakeEngine()
+    with pytest.raises(MediaDecodeError) as caught:
+        asyncio.run(worker.generate(_media_prompt(multi_modal_data=media), {"max_tokens": 1}))
+    assert str(caught.value) == f"could not decode {refused} (ValueError)"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert worker.llm.calls == []
+
+
+@pytest.mark.parametrize(
+    "media, limits, message",
+    [
+        ({"image": [PNG, JPEG]}, {"image": 1}, "At most 1 image(s) may be provided in one prompt."),
+        ({"image": [IMAGE, PNG]}, {"image": 1}, "At most 1 image(s) may be provided in one prompt."),
+        ({"image": PNG}, {"image": 0}, "At most 0 image(s) may be provided in one prompt."),
+        ({"image": [PNG], "video": [MP4, MP4]}, {"video": 1}, "At most 1 video(s) may be provided in one prompt."),
+    ],
+    ids=["images", "decoded-items-count", "single-item", "videos"],
+)
+def test_too_many_items_are_refused_before_any_loader(fake_loaders, media, limits, message):
+    worker = _new_worker()
+    worker.llm = _FakeEngine()
+    worker.llm.renderer.limits = limits
+    with pytest.raises(MediaDecodeError) as caught:
+        asyncio.run(worker.generate(_media_prompt(multi_modal_data=media), {"max_tokens": 1}))
+    assert type(caught.value) is MediaDecodeError and str(caught.value) == message
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert fake_loaders == [] and fake_loaders.loaded == []
+    assert worker.llm.calls == []
+
+
+def test_item_counts_are_checked_for_image_and_video_with_raw_bytes(fake_loaders):
+    worker = _new_worker()
+    worker.llm = _FakeEngine()
+    media = {"image": [IMAGE, IMAGE], "video": MP4, "audio": [b"wav", b"wav"]}
+    worker.llm.renderer.limits = {"image": 1, "audio": 1}
+    with pytest.raises(ValueError, match="Cannot decode raw audio bytes"):
+        asyncio.run(worker.generate(_media_prompt(multi_modal_data=media), {"max_tokens": 1}))
+    # Already-decoded images are vLLM's to count, and other modalities are not decoded here.
+    assert worker.llm.renderer.checked == [("video", 1)]
