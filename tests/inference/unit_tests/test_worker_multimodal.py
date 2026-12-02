@@ -124,6 +124,7 @@ with _vllm_stand_in():
         sys.modules["arctic_platform.inference.server"] = server_package
         arctic_platform.inference.server = server_package
 
+    from arctic_platform.inference.server import media_prompts as media_prompts_module
     from arctic_platform.inference.server import streaming, worker as worker_module
     from arctic_platform.inference.server.media_prompts import MediaDecodeError
     from arctic_platform.inference.server.replica_pool import ReplicaPool
@@ -543,7 +544,7 @@ def test_media_hashes_match_vllms_own_get_mm_hashes(modality, mm_uuids, mm_proce
             parse_mm_uuids(uuids),
             hf_processor_mm_kwargs=mm_processor_kwargs or {},
         ).get_mm_hashes("qwen-vl", "sha256")
-        assert worker_module._media_hashes(prompt, model_config, renderer, "req-1") == expected
+        assert media_prompts_module._media_hashes(prompt, model_config, renderer, "req-1") == expected
 
 
 @pytest.mark.parametrize("cache_gb, prefix_caching", [(4, True), (0, False)])
@@ -1604,7 +1605,7 @@ def test_media_is_decoded_and_hashed_off_the_event_loop(fake_loaders, monkeypatc
     import threading
 
     threads = {}
-    decode, hashes = worker_module.decode_media, worker_module._media_hashes
+    decode, hashes = media_prompts_module.decode_media, media_prompts_module._media_hashes
 
     def recording_decode(*args, **kwargs):
         threads["decode"] = threading.get_ident()
@@ -1614,8 +1615,8 @@ def test_media_is_decoded_and_hashed_off_the_event_loop(fake_loaders, monkeypatc
         threads["hash"] = threading.get_ident()
         return hashes(*args, **kwargs)
 
-    monkeypatch.setattr(worker_module, "decode_media", recording_decode)
-    monkeypatch.setattr(worker_module, "_media_hashes", recording_hashes)
+    monkeypatch.setattr(media_prompts_module, "decode_media", recording_decode)
+    monkeypatch.setattr(media_prompts_module, "_media_hashes", recording_hashes)
     loop_thread = []
 
     async def run():
