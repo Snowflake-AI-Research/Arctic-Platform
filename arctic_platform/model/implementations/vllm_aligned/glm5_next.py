@@ -1689,22 +1689,27 @@ def _gathered_shard(weight: torch.Tensor, scale: torch.Tensor | None, tp: int, r
     return _full(w, total, ep_group), None if s is None else _full(s, total, ep_group)
 
 
-def _exchanged_rows(parts: list[torch.Tensor], ep_group: Any) -> torch.Tensor:
-    """``parts[p]`` (equal shapes) sent to expert-parallel rank ``p``; what every rank sent this one, in rank order."""
-    send = torch.cat(parts)
-    wire = send.view(torch.uint8) if send.element_size() == 1 else send
-    out = torch.empty_like(wire)
-    torch.distributed.all_to_all_single(out, wire.contiguous(), group=ep_group)
-    return out.view(send.dtype)
-
-
-def _exchanged_shard(weight: torch.Tensor, scale: torch.Tensor | None, tp: int, wanted: list[int], dim: int,
-                     ep_group: Any) -> tuple[torch.Tensor, torch.Tensor | None]:  # fmt: skip
-    """:func:`_gathered_shard` where the expert-parallel ranks want different shards: each rank sends rank ``p`` its
-    local experts' shard ``wanted[p]`` and receives every rank's local experts' shard of its own (one all-to-all)."""
-    pieces = [_shard(weight, scale, tp, rank, dim) for rank in wanted]
-    w = _exchanged_rows([p[0] for p in pieces], ep_group)
-    return w, None if scale is None else _exchanged_rows([p[1] for p in pieces], ep_group)
+def _exchanged_shards(weights: list[tuple[torch.Tensor, torch.Tensor | None, int]], tp: int, wanted: list[int],
+                      ep_group: Any) -> list[tuple[torch.Tensor, torch.Tensor | None]]:  # fmt: skip
+    """:func:`_gathered_shard` of each ``(weight, scale, dim)`` where the expert-parallel ranks want different shards:
+    each rank sends rank ``p`` its local experts' shard ``wanted[p]`` and receives every rank's local experts' shard of
+    its own, all the weights and scales in one all-to-all of their bytes."""
+    sent = [[t for w, s, d in weights for t in _shard(w, s, tp, rank, d) if t is not None] for rank in wanted]
+    layout = sent[0]
+    send = torch.cat([t.contiguous().view(-1).view(torch.uint8) for parts in sent for t in parts])
+    out = torch.empty_like(send)
+    torch.distributed.all_to_all_single(out, send, group=ep_group)
+    out = out.view(len(wanted), -1)
+    tensors, offset = [], 0
+    for t in layout:
+        n = t.numel() * t.element_size()
+        rows = out[:, offset : offset + n].contiguous().view(t.dtype)
+        tensors.append(rows.view(len(wanted) * t.shape[0], *t.shape[1:]))
+        offset += n
+    result, it = [], iter(tensors)
+    for _, s, _ in weights:
+        result.append((next(it), None if s is None else next(it)))
+    return result
 
 
 def _peer_ranks(ranks: list[int], experts: Any, total: int, ep_group: Any) -> list[list[int]] | None:
@@ -1733,10 +1738,9 @@ def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group
         with _phase("moe.gather_experts"):
             if peers is not None:
                 wanted = [row[i] for row in peers]
-                (w1_r, s1_r), (w3_r, s3_r), (w2_r, s2_r) = (
-                    _exchanged_shard(getattr(experts, w), s, tp, wanted, d, ep_group)
-                    for w, s, d in (("w1", scales[0], 1), ("w3", scales[2], 1), ("w2", scales[1], 2))
-                )
+                (w1_r, s1_r), (w3_r, s3_r), (w2_r, s2_r) = _exchanged_shards(
+                    [(experts.w1, scales[0], 1), (experts.w3, scales[2], 1), (experts.w2, scales[1], 2)],
+                    tp, wanted, ep_group)  # fmt: skip
             else:
                 (w1_r, s1_r), (w3_r, s3_r) = (_gathered_shard(getattr(experts, w), s, tp, rank, 1, total, ep_group)
                                               for w, s in (("w1", scales[0]), ("w3", scales[2])))  # fmt: skip

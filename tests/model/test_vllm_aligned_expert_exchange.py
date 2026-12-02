@@ -39,13 +39,14 @@ def _worker(rank, init_file):
     try:
         generator = torch.Generator().manual_seed(0)
         full = {
-            w: torch.randn(TOTAL, *shape, generator=generator).bfloat16()
-            for w, shape in (
-                ("w1", (INTERMEDIATE, HIDDEN)),
-                ("w3", (INTERMEDIATE, HIDDEN)),
-                ("w2", (HIDDEN, INTERMEDIATE)),
+            w: torch.randn(TOTAL, *shape, generator=generator).to(dtype)
+            for w, shape, dtype in (
+                ("w1", (INTERMEDIATE, HIDDEN), torch.bfloat16),
+                ("w3", (INTERMEDIATE, HIDDEN), torch.bfloat16),
+                ("w2", (HIDDEN, INTERMEDIATE), torch.float32),
             )
         }
+        dims = {"w1": 1, "w3": 1, "w2": 2}
         local = TOTAL // 2
         experts = types.SimpleNamespace(**{w: v[rank * local : (rank + 1) * local].clone() for w, v in full.items()})
         ranks = [2 * rank, 2 * rank + 1]
@@ -53,8 +54,11 @@ def _worker(rank, init_file):
         assert peers == [[0, 1], [2, 3]], peers
         for i, tp_rank in enumerate(ranks):
             wanted = [row[i] for row in peers]
-            for w, dim in (("w1", 1), ("w3", 1), ("w2", 2)):
-                shard, _ = glm5_next._exchanged_shard(getattr(experts, w), None, TP, wanted, dim, dist.group.WORLD)
+            shards = glm5_next._exchanged_shards(
+                [(getattr(experts, w), None, dim) for w, dim in dims.items()], TP, wanted, dist.group.WORLD
+            )
+            for (w, dim), (shard, scale) in zip(dims.items(), shards):
+                assert scale is None
                 assert torch.equal(shard, glm5_next.tp_shard(full[w], TP, tp_rank, dim)), (rank, tp_rank, w)
         assert glm5_next._peer_ranks([1], experts, TOTAL, dist.group.WORLD) is None
     finally:
