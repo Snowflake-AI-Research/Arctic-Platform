@@ -15,17 +15,15 @@
 
 """How a model lays out its media, looked up by ``model_type``.
 
-The rest of this package is written for the Qwen-VL layout: placeholder token ids read from the config's
-``image_token_id`` / ``video_token_id``, batch leaves named as in ``media.py``, ``t * h * w / merge**2`` tokens
-per item, and ``[4, 1, T]`` M-RoPE positions. A ``MediaSpec`` states the placeholder ids, the leaf names, the
-merge factor and the position layout for one model family, so a caller asks ``media_spec_for(model_type)``
-instead of assuming them, and a family with another layout registers its own entry with ``register_media_spec``.
-The token count per item is not in the spec: ``media_token_spans``, ``mrope_position_ids`` and ``window_media``
-count ``t * h * w / merge**2``, so a family that counts otherwise brings its count with those.
+A ``MediaSpec`` states, for one model family, everything packing needs to place its media: the media kinds and
+their batch leaf names, the placeholder token ids, the spatial merge factor, how many tokens each item expands to,
+and how to build a packed call's position ids. The helpers in ``media.py`` take a spec and read the layout from it,
+so a caller asks ``media_spec_for(model_type)`` instead of assuming one, and a family with another layout
+registers its own entry with ``register_media_spec``. ``media_spec_for`` gives None for a model type with no spec.
 
-The Qwen-VL entry reproduces the constants the existing code uses. A caller that places media for a model takes
-its media kinds, spatial merge factor and position layout from the spec of the model's ``model_type``;
-``media_spec_for`` gives None for a model type with no spec.
+The Qwen-VL entry: placeholder ids from the config's ``image_token_id`` / ``video_token_id``, the leaves of
+``IMAGE_MEDIA`` and ``VIDEO_MEDIA``, ``t * h * w / merge**2`` tokens per item, and ``[4, 1, T]`` M-RoPE positions
+(``mrope_position_ids``).
 
 Only ``qwen4_exp`` is registered: its Arctic modeling takes ``[4, 1, T]`` M-RoPE ``position_ids`` and both
 ``pixel_values`` and ``pixel_values_videos``. Other Qwen vision-language model types are left out until their Arctic
@@ -40,14 +38,42 @@ from dataclasses import dataclass
 from typing import Any
 from typing import Callable
 from typing import Dict
+from typing import FrozenSet
+from typing import Mapping
 from typing import Optional
 from typing import Tuple
 
-from .media import IMAGE_MEDIA
-from .media import VIDEO_MEDIA
-from .media import MediaKind
+import torch
+
+from .mrope import IMAGE_TOKEN_TYPE
+from .mrope import VIDEO_TOKEN_TYPE
+from .mrope import mrope_position_ids
 
 POSITION_LAYOUTS = ("mrope", "1d")
+
+
+@dataclass(frozen=True)
+class MediaKind:
+    """One media kind's batch leaves (values, grid, row ids) and its ``mm_token_type_ids`` value."""
+
+    name: str
+    values_key: str
+    grid_key: str
+    row_ids_key: str
+    token_type: int
+
+    @property
+    def keys(self) -> Tuple[str, str, str]:
+        return (self.values_key, self.grid_key, self.row_ids_key)
+
+
+IMAGE_MEDIA = MediaKind("image", "pixel_values", "image_grid_thw", "image_row_ids", IMAGE_TOKEN_TYPE)
+VIDEO_MEDIA = MediaKind("video", "pixel_values_videos", "video_grid_thw", "video_row_ids", VIDEO_TOKEN_TYPE)
+
+
+def merged_item_tokens(grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:
+    """``[items]`` token count of each ``[t, h, w]`` grid: its patches over ``spatial_merge_size**2``."""
+    return grid_thw.to(torch.long).prod(dim=1) // (spatial_merge_size**2)
 
 
 @dataclass(frozen=True)
@@ -55,18 +81,24 @@ class MediaSpec:
     """One model family's media layout.
 
     * ``kinds`` -- the media kinds the model takes, each with its batch leaf names (values, grid, row ids) and
-      its ``mm_token_type_ids`` value; ``modalities`` are their names, in order.
+      its ``mm_token_type_ids`` value; ``modalities`` are their names, in order, and ``keys`` all their leaves.
     * ``placeholder_ids(config)`` -- ``{modality: token id}`` of the placeholder token each item's tokens use,
       read from the model's config (a ``PretrainedConfig`` or its ``config.json`` dict).
     * ``spatial_merge_size(config)`` -- the vision tower's spatial merge factor, read from the model's config.
     * ``positions`` -- ``"mrope"`` for ``[4, 1, T]`` multimodal positions (``mrope_position_ids``), ``"1d"`` for
       plain text positions.
+    * ``position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)`` -- the position ids of a packed
+      call carrying ``media`` (its media leaves, by this spec's keys).
+    * ``item_tokens(grid_thw, spatial_merge_size)`` -- ``[items]`` token count of each ``[items, 3]`` grid; a
+      video's tokens split evenly over its ``t`` frames. Defaults to ``t * h * w / merge**2``.
     """
 
     kinds: Tuple[MediaKind, ...]
     placeholder_ids: Callable[[Any], Dict[str, int]]
     spatial_merge_size: Callable[[Any], int]
     positions: str
+    position_ids: Callable[[Mapping[str, Any], torch.Tensor, torch.Tensor, int], torch.Tensor]
+    item_tokens: Callable[[torch.Tensor, int], torch.Tensor] = merged_item_tokens
 
     def __post_init__(self) -> None:
         names = [kind.name for kind in self.kinds]
@@ -78,6 +110,10 @@ class MediaSpec:
     @property
     def modalities(self) -> Tuple[str, ...]:
         return tuple(kind.name for kind in self.kinds)
+
+    @property
+    def keys(self) -> FrozenSet[str]:
+        return frozenset(key for kind in self.kinds for key in kind.keys)
 
     def kind(self, modality: str) -> MediaKind:
         """The ``MediaKind`` (leaf names, token type) of ``modality``."""
@@ -118,14 +154,30 @@ def _qwen_vl_spatial_merge_size(config: Any) -> int:
     return int(merge)
 
 
+def _qwen_vl_position_ids(
+    media: Mapping[str, Any],
+    mm_token_type_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    spatial_merge_size: int,
+) -> torch.Tensor:
+    return mrope_position_ids(
+        mm_token_type_ids,
+        cu_seqlens,
+        spatial_merge_size=spatial_merge_size,
+        image_grid_thw=media.get(IMAGE_MEDIA.grid_key),
+        video_grid_thw=media.get(VIDEO_MEDIA.grid_key),
+    )
+
+
 QWEN_VL_MEDIA_SPEC = MediaSpec(
     kinds=(IMAGE_MEDIA, VIDEO_MEDIA),
     placeholder_ids=config_placeholder_ids,
     spatial_merge_size=_qwen_vl_spatial_merge_size,
     positions="mrope",
+    position_ids=_qwen_vl_position_ids,
 )
 
-# Model types whose Arctic modeling takes media.py's layout and [4, 1, T] positions; see the module docstring.
+# Model types whose Arctic modeling takes the Qwen-VL layout and [4, 1, T] positions; see the module docstring.
 QWEN_VL_MODEL_TYPES = ("qwen4_exp",)
 
 _MEDIA_SPECS: Dict[str, MediaSpec] = {}
@@ -145,6 +197,20 @@ def register_media_spec(model_type: str, spec: MediaSpec) -> None:
 def media_spec_for(model_type: str) -> Optional[MediaSpec]:
     """The media layout registered for ``model_type``, or None for a model with no registered media."""
     return _MEDIA_SPECS.get(model_type)
+
+
+def registered_media_keys() -> FrozenSet[str]:
+    """Every leaf name some registered spec reads as media.
+
+    For telling whether a key is a media leaf at all without a model's spec in hand, e.g. to refuse one nested in a
+    sub-dict, or one handed to code that would slice it by shape.
+    """
+    return frozenset(key for spec in _MEDIA_SPECS.values() for key in spec.keys)
+
+
+def registered_media_kinds() -> Tuple[MediaKind, ...]:
+    """Every distinct ``MediaKind`` of the registered specs, in registration order."""
+    return tuple(dict.fromkeys(kind for spec in _MEDIA_SPECS.values() for kind in spec.kinds))
 
 
 for _model_type in QWEN_VL_MODEL_TYPES:

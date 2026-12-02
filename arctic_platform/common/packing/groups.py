@@ -28,6 +28,7 @@ import torch
 
 from .media import select_media_rows
 from .media import split_media
+from .media_spec import MediaSpec
 from .walk import map_batch_values
 
 
@@ -102,15 +103,18 @@ def token_validity_mask(batch: Dict[str, Any]) -> torch.Tensor:
     raise ValueError("token-budget grouping requires a 2D attention_mask or 2D position_ids to find real tokens")
 
 
-def select_rows(batch: Dict[str, Any], index: torch.Tensor, n_rows: int) -> Dict[str, Any]:
+def select_rows(
+    batch: Dict[str, Any], index: torch.Tensor, n_rows: int, *, spec: Optional[MediaSpec] = None
+) -> Dict[str, Any]:
     """Take the rows named by ``index``, in that order, from every row-aligned leaf of ``batch``.
 
     A leaf counts as row-aligned when its first dimension is ``n_rows``; anything else -- a scalar, a config
     value, a tensor of another shape -- is carried through untouched. Media leaves (``pixel_values`` and the
-    rest, see ``media.py``) are matched by key instead, since their first dimension counts patches or images:
-    each row's media follows it, and the row ids are renumbered to the new order.
+    rest, see ``media.py``) are matched by the keys of the model's media ``spec`` instead, since their first
+    dimension counts patches or images: each row's media follows it, and the row ids are renumbered to the new
+    order. A batch carrying media needs its ``spec``.
     """
-    rest, media = split_media(batch)
+    rest, media = split_media(batch, spec=spec)
 
     def selected(_key: str, value: Any) -> Any:
         if torch.is_tensor(value) and value.ndim >= 1 and int(value.shape[0]) == n_rows:
@@ -119,7 +123,7 @@ def select_rows(batch: Dict[str, Any], index: torch.Tensor, n_rows: int) -> Dict
 
     result = map_batch_values(rest, selected)
     if media:
-        result.update(select_media_rows(media, index, n_rows))
+        result.update(select_media_rows(media, index, n_rows, spec=spec))
     return result
 
 
@@ -252,8 +256,10 @@ def split_microbatches(
     tensor_dict: Dict,
     groups: Sequence[Sequence[int]],
     n_rows: int,
+    *,
+    spec: Optional[MediaSpec] = None,
 ) -> MicrobatchSplit:
-    """Apply a shared row plan and return the inverse row order."""
+    """Apply a shared row plan and return the inverse row order; ``spec`` as in ``select_rows``."""
     forward_order = [int(row) for group in groups for row in group]
     if sorted(forward_order) != list(range(n_rows)):
         raise ValueError(f"microbatch groups must partition rows [0, {n_rows}), got {groups}")
@@ -261,7 +267,7 @@ def split_microbatches(
     mbs: List[Dict] = []
     for group in groups:
         index = torch.as_tensor([int(row) for row in group], dtype=torch.long)
-        mbs.append(select_rows(tensor_dict, index, n_rows))
+        mbs.append(select_rows(tensor_dict, index, n_rows, spec=spec))
 
     restore_order = None
     if forward_order != list(range(n_rows)):

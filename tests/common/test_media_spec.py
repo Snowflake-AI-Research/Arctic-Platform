@@ -18,6 +18,7 @@
 import dataclasses
 
 import pytest
+import torch
 
 from arctic_platform.common.packing import IMAGE_MEDIA
 from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
@@ -26,7 +27,11 @@ from arctic_platform.common.packing import MediaKind
 from arctic_platform.common.packing import MediaSpec
 from arctic_platform.common.packing import media_spec as media_spec_module
 from arctic_platform.common.packing import media_spec_for
+from arctic_platform.common.packing import merged_item_tokens
+from arctic_platform.common.packing import mrope_position_ids
 from arctic_platform.common.packing import register_media_spec
+from arctic_platform.common.packing import registered_media_keys
+from arctic_platform.common.packing import registered_media_kinds
 
 
 @pytest.fixture
@@ -120,6 +125,36 @@ def test_qwen_vl_leaf_names_are_the_ones_media_uses():
         QWEN_VL_MEDIA_SPEC.kind("audio")
 
 
+def test_qwen_vl_keys_are_its_kinds_leaves():
+    assert QWEN_VL_MEDIA_SPEC.keys == frozenset(IMAGE_MEDIA.keys + VIDEO_MEDIA.keys)
+
+
+def test_qwen_vl_counts_merged_patches_per_item():
+    assert QWEN_VL_MEDIA_SPEC.item_tokens is merged_item_tokens
+    grids = torch.tensor([[1, 4, 4], [2, 2, 4], [3, 6, 2]], dtype=torch.int32)
+    assert merged_item_tokens(grids, 2).tolist() == [4, 4, 9]
+    assert merged_item_tokens(grids, 2).dtype == torch.long
+
+
+def test_qwen_vl_position_ids_are_mrope_over_its_grids():
+    # Row 0: text, a [1, 4, 4] image (4 tokens), text. Row 1: text, a [2, 2, 4] video (2 frames of 2), text.
+    types = torch.tensor([[0, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 0]])
+    cu_seqlens = torch.tensor([0, 6, 12])
+    media = {"image_grid_thw": torch.tensor([[1, 4, 4]]), "video_grid_thw": torch.tensor([[2, 2, 4]])}
+
+    positions = QWEN_VL_MEDIA_SPEC.position_ids(media, types, cu_seqlens, 2)
+
+    expected = mrope_position_ids(
+        types,
+        cu_seqlens,
+        spatial_merge_size=2,
+        image_grid_thw=media["image_grid_thw"],
+        video_grid_thw=media["video_grid_thw"],
+    )
+    torch.testing.assert_close(positions, expected)
+    assert positions.shape == (4, 1, 12)
+
+
 def test_register_a_second_spec(registry):
     image = MediaKind("image", "images", "image_sizes", "image_rows", 1)
     spec = MediaSpec(
@@ -127,13 +162,28 @@ def test_register_a_second_spec(registry):
         placeholder_ids=lambda config: {"image": int(config["image_token_index"])},
         spatial_merge_size=lambda config: int(config["merge"]),
         positions="1d",
+        position_ids=lambda media, types, cu_seqlens, merge: types,
+        item_tokens=lambda grid, merge: grid.prod(dim=1),
     )
     register_media_spec("example_vlm", spec)
     assert media_spec_for("example_vlm") is spec
     assert media_spec_for("qwen4_exp") is QWEN_VL_MEDIA_SPEC
     assert spec.modalities == ("image",)
+    assert spec.keys == frozenset({"images", "image_sizes", "image_rows"})
     assert spec.placeholder_ids({"image_token_index": 7}) == {"image": 7}
     assert spec.spatial_merge_size({"merge": 2}) == 2
+
+
+def test_registered_media_keys_and_kinds_follow_the_registry(registry):
+    assert registered_media_keys() == QWEN_VL_MEDIA_SPEC.keys
+    assert registered_media_kinds() == (IMAGE_MEDIA, VIDEO_MEDIA)
+
+    picture = MediaKind("picture", "pictures", "picture_sizes", "picture_rows", 1)
+    register_media_spec("example_vlm", dataclasses.replace(QWEN_VL_MEDIA_SPEC, kinds=(IMAGE_MEDIA, picture)))
+    register_media_spec("example_vlm_2", QWEN_VL_MEDIA_SPEC)
+
+    assert registered_media_keys() == QWEN_VL_MEDIA_SPEC.keys | {"pictures", "picture_sizes", "picture_rows"}
+    assert registered_media_kinds() == (IMAGE_MEDIA, VIDEO_MEDIA, picture)
 
 
 def test_a_duplicate_model_type_is_refused(registry):
@@ -157,7 +207,8 @@ def test_a_spec_is_frozen():
 
 def test_a_malformed_spec_is_refused():
     ids, merge = QWEN_VL_MEDIA_SPEC.placeholder_ids, QWEN_VL_MEDIA_SPEC.spatial_merge_size
+    position_ids = QWEN_VL_MEDIA_SPEC.position_ids
     with pytest.raises(ValueError, match="positions"):
-        MediaSpec((IMAGE_MEDIA,), ids, merge, "rope3d")
+        MediaSpec((IMAGE_MEDIA,), ids, merge, "rope3d", position_ids)
     with pytest.raises(ValueError, match="distinct"):
-        MediaSpec((IMAGE_MEDIA, IMAGE_MEDIA), ids, merge, "mrope")
+        MediaSpec((IMAGE_MEDIA, IMAGE_MEDIA), ids, merge, "mrope", position_ids)
