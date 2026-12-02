@@ -32557,9 +32557,6 @@ def _local_cortex_checkpoint_load_response(payload):
 
 @pytest.fixture
 def _local_cortex_checkpoint_load_gateway(monkeypatch):
-    from arctic_platform.correctness.harness import weight_cache
-
-    monkeypatch.setattr(weight_cache, "maybe_prepare_allocation_weights", lambda config: [])
     monkeypatch.delenv(LOCAL_NATIVE_FORWARD_ENV, raising=False)
     monkeypatch.delenv(local_transport_cortex_transport.LOCAL_CHECKPOINT_BRIDGE_ENV, raising=False)
     state = SimpleNamespace(
@@ -33100,10 +33097,7 @@ def _local_cortex_forward_openapi(*paths):
 
 @pytest.fixture
 def _local_cortex_forward_gateway(monkeypatch):
-    from arctic_platform.correctness.harness import weight_cache
-
     monkeypatch.setenv(LOCAL_NATIVE_FORWARD_ENV, "1")
-    monkeypatch.setattr(weight_cache, "maybe_prepare_allocation_weights", lambda config: [])
     calls = []
     schema = _local_cortex_forward_openapi("/forward", "/log-probs")
     state = {"roles": [], "cancelled": False}
@@ -33161,6 +33155,21 @@ def _local_cortex_forward_created(calls):
     return next(
         (kwargs["json"] for method, url, kwargs in calls if method == "POST" and url.endswith("/cortex-training"))
     )
+
+
+def test_local_cortex_training_creation_needs_no_standalone_weight_preparation(
+    _local_cortex_forward_gateway, monkeypatch
+):
+    calls, _ = _local_cortex_forward_gateway
+    monkeypatch.setitem(sys.modules, "arctic_platform.correctness.harness.weight_cache", None)
+    config = _local_cortex_forward_client_config()
+    transport = CorrectnessCortexTransport(config.backend)
+    try:
+        jobs = initialize_or_cleanup(transport, config)
+        assert jobs.training == "owned-parent:training:0"
+        assert _local_cortex_forward_created(calls)["sub_job_configs"][0]["job_type"] == "training"
+    finally:
+        transport.shutdown()
 
 
 @pytest.mark.parametrize(
