@@ -130,6 +130,15 @@ def _weight_norms_agree(training: float, sampling: float) -> bool:
     return abs(training - sampling) / max(training, sampling) <= _WEIGHT_NORM_RTOL
 
 
+def _check_request_action_masks(request: dict, loss_object: object | None) -> None:
+    """Refuse the whole request's ``action_masks`` once, before it is split across the workers."""
+    from arctic_platform.rl.processors.pipeline import check_request_action_masks
+    from arctic_platform.sft.processor import uses_sft_pipeline
+
+    loss_fn = (request.get("processing") or {}).get("loss_fn")
+    check_request_action_masks(request, sft=uses_sft_pipeline(loss_fn, loss_object))
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -928,6 +937,7 @@ class ArcticRLRayServer:
         # timers.stop_and_print_elapsed(tname)
 
         loss_object = prepare_request_loss(batch)
+        _check_request_action_masks(batch, loss_object)
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
         shards, reorder_indices = ray_split_batch(batch, len(workers), sp_size=self.jobs[job_id].get("sp_size", 1))
         _attach_loss_object_to_shards(shards, loss_object)
@@ -1003,6 +1013,7 @@ class ArcticRLRayServer:
             raise ValueError(f"Job {job_id} ({job_type}) has no DeepSpeed workers")
 
         loss_object = prepare_request_loss(batch)
+        _check_request_action_masks(batch, loss_object)
         shards, reorder_indices = ray_split_batch(batch, len(workers), sp_size=info.get("sp_size", 1))
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True

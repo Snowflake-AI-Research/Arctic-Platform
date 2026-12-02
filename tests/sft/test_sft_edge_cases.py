@@ -113,11 +113,13 @@ class TestMissingLabels(TestCasePlus):
 class TestDispatchDrift(TestCasePlus):
     def test_worker_dispatches_via_sft_loss_fns(self):
         """SFT routing uses the canonical set after class-first loss resolution."""
-        worker_path = Path(__file__).resolve().parents[2] / "arctic_platform" / "common" / "deepspeed_worker.py"
-        src = worker_path.read_text()
-        self.assertIn("loss_fn in SFT_LOSS_FNS", src)
-        self.assertIn("loss_object.is_legacy_adapter_for(legacy_sft_loss)", src)
-        self.assertNotIn('loss_fn in ("sft", "sft_ce")', src)
+        root = Path(__file__).resolve().parents[2] / "arctic_platform"
+        worker_src = (root / "common" / "deepspeed_worker.py").read_text()
+        sft_src = (root / "sft" / "processor.py").read_text()
+        self.assertIn("use_sft_pipeline = uses_sft_pipeline(loss_fn, loss_object)", worker_src)
+        self.assertIn("loss_fn in SFT_LOSS_FNS", sft_src)
+        self.assertIn("loss_object.is_legacy_adapter_for(legacy_sft_loss)", sft_src)
+        self.assertNotIn('loss_fn in ("sft", "sft_ce")', worker_src + sft_src)
         self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
 
 

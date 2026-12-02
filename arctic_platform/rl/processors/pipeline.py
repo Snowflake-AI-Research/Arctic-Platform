@@ -222,35 +222,57 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
     return kwargs
 
 
-def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
-    """Refuse vocabulary ``action_masks`` that the forward would drop or misplace.
+def check_request_action_masks(request: dict, *, sft: bool) -> None:
+    """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
 
-    Only the chunked LM head applies them, and only when ``dss_compute_logprobs`` asks it for log-probs; any other
-    forward ignores them and the loss trains on unconstrained denominators. A padded batch carries them as the
-    request's row-aligned list, which the unpadded path packs into its call (:func:`_pack_row_action_masks`); an
-    already packed call carries one mapping over its tokens. A list with no constrained row constrains nothing and
-    is dropped from ``batch``.
+    The worker repeats these checks, but each call sees only its rank's microbatch: a refusal there can come after
+    another rank or an earlier microbatch has run its forward and backward, and a list of the wrong length is cut
+    onto the wrong rows. ``sft`` says the request runs ``run_sft_pipeline``, which applies no masks.
     """
-    masks = batch.get("action_masks")
-    already_packed = "cu_seqlens" in meta
-    if not already_packed and meta.get("action_masks") is not None:
-        raise ValueError(
-            "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they "
-            "are split with their rows"
-        )
+    from arctic_platform.common.utils.batch import unpack_batch
+    from arctic_platform.sft.processor import refuse_action_masks
+
+    _, batch, meta, _ = unpack_batch(request)
+    for part in batch if isinstance(batch, list) else [batch]:
+        part = dict(part)
+        if sft:
+            refuse_action_masks(part, meta)
+            continue
+        _check_action_masks(part, meta, pack=False)
+        masks = part.get("action_masks")
+        if isinstance(masks, list) and "attention_mask" in part:
+            _check_row_action_masks(masks, torch.as_tensor(part["attention_mask"]).bool())
+
+
+def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
+    """Refuse vocabulary ``action_masks`` that the forward would drop or misplace, and ask the head to apply them.
+
+    Only the chunked LM head applies them, when ``dss_compute_logprobs`` asks it for log-probs, so constrained masks
+    set that flag; :func:`run_pipeline` refuses a forward that returns no log-probs. A padded batch carries them as
+    the request's row-aligned list, which the unpadded path packs into its call (:func:`_pack_row_action_masks`); an
+    already packed call carries one mapping over its tokens. Masks that constrain no position are dropped from
+    ``batch``. Masks on ``meta`` alone would reach the loss but not the model.
+    """
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
 
+    masks = batch.get("action_masks")
     if not constrains_any_row(masks):
+        if constrains_any_row(meta.get("action_masks")):
+            raise ValueError(
+                "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so "
+                "they reach the model and are split with their rows"
+            )
         batch.pop("action_masks", None)
         return
-    if not batch.get("dss_compute_logprobs"):
+    if batch.get("dss_compute_logprobs") is False:
         raise ValueError(
-            "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True and "
-            "load the model with patches.lm_head.token_chunk_size, or the masks would be ignored"
+            "vocabulary action_masks are applied only by the chunked LM head's log-probs; "
+            "dss_compute_logprobs=False would ignore them"
         )
+    batch["dss_compute_logprobs"] = True
     if meta.get("zorro_train_enable", False):
         raise ValueError("vocabulary action_masks are not supported with zorro_train_enable")
-    if already_packed:
+    if "cu_seqlens" in meta:
         if not isinstance(masks, Mapping):
             raise ValueError(
                 "an already packed call (cu_seqlens on meta) needs action_masks as one mapping over its tokens, "
@@ -262,25 +284,35 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
         raise ValueError(f"action_masks must be a row-aligned list on a padded batch, got {type(masks).__name__}")
 
 
-def _pack_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tensor) -> dict | None:
-    """One mask over the unpadded ``[1, T]`` call, from the request's row-aligned list.
+def _check_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tensor) -> list[int]:
+    """Refuse a row-aligned ``action_masks`` list that does not match the batch's rows; return their valid lengths.
 
-    A row's positions index its own valid tokens, which unpadding lays out back to back in row order. A row's
-    position 0 has no source logit in that row and is dropped, as the head drops it on an unpacked row.
+    A row's mask indexes the row's unpadded sequence, so its ``seq_len`` is the row's valid-token count.
     """
     from arctic_platform.model.implementations.gpu.action_masks import normalize_action_masks
-    from arctic_platform.model.implementations.gpu.action_masks import pack_window_row_action_masks
 
     lengths = [int(length) for length in attention_mask_2d_bool.sum(dim=-1).tolist()]
     if len(row_masks) != len(lengths):
         raise ValueError(f"action_masks has {len(row_masks)} entries for {len(lengths)} rows")
     for row, (masks, length) in enumerate(zip(row_masks, lengths, strict=True)):
         normalized = normalize_action_masks(masks, context=f"action_masks[{row}]")
-        if normalized is not None and normalized["positions"] and normalized["positions"][-1] >= length:
+        if normalized is not None and normalized["seq_len"] != length:
             raise ValueError(
-                f"action_masks[{row}] constrains position {normalized['positions'][-1]}, past the row's {length} "
-                "valid tokens; positions index the row's unpadded sequence"
+                f"action_masks[{row}] has seq_len {normalized['seq_len']} for a row of {length} valid tokens; "
+                "positions index the row's unpadded sequence"
             )
+    return lengths
+
+
+def _pack_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tensor) -> dict | None:
+    """One mask over the unpadded ``[1, T]`` call, from the request's row-aligned list.
+
+    A row's positions index its own valid tokens, which unpadding lays out back to back in row order. A row's
+    position 0 has no source logit in that row and is dropped, as the head drops it on an unpacked row.
+    """
+    from arctic_platform.model.implementations.gpu.action_masks import pack_window_row_action_masks
+
+    lengths = _check_row_action_masks(row_masks, attention_mask_2d_bool)
     return pack_window_row_action_masks(row_masks, [torch.arange(length) for length in lengths])
 
 
@@ -660,6 +692,11 @@ def run_pipeline(
         value = outputs.get(key) if isinstance(outputs, dict) else getattr(outputs, key, None)
         if value is not None:
             model_outputs[key] = value
+    if fwd_kwargs.get("action_masks") is not None and "logprobs" not in model_outputs:
+        raise ValueError(
+            "the forward returned no log-probs, so nothing applied the vocabulary action_masks; load the model with "
+            "the chunked LM head (model option lm_head.token_chunk_size)"
+        )
 
     # --- post-forward ---
     prof_post_fwd = ProfilerContext(type=PROFILER_TYPE, name="POST-FWD")

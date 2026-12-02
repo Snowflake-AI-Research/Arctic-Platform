@@ -121,6 +121,22 @@ SFT_LOSS_FNS = {"sft", "sft_ce"}
 SFT_GLOBAL_TOKEN_LOSS_FNS = {"sft_ce"}
 
 
+def uses_sft_pipeline(loss_fn: str | None, loss_object: object | None) -> bool:
+    """Whether the worker runs a request with this loss through :func:`run_sft_pipeline`."""
+    legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
+    return (
+        legacy_sft_loss is not None and loss_object is not None and loss_object.is_legacy_adapter_for(legacy_sft_loss)
+    )
+
+
+def refuse_action_masks(batch: dict, meta: dict) -> None:
+    """Refuse vocabulary ``action_masks`` that constrain a position: :func:`run_sft_pipeline` does not apply them."""
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+
+    if constrains_any_row(batch.get("action_masks")) or constrains_any_row(meta.get("action_masks")):
+        raise ValueError("run_sft_pipeline does not apply vocabulary action_masks, so the loss would ignore them")
+
+
 @register_loss_fn("sft_ce")
 def sft_ce_loss(
     model_outputs: dict,
@@ -332,10 +348,7 @@ def run_sft_pipeline(
     need_logits = loss_fn_name in LOGIT_LOSS_FNS and not hidden_ce
     omit_labels = need_logits or hidden_ce
 
-    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
-
-    if constrains_any_row(batch.get("action_masks")) or constrains_any_row(meta.get("action_masks")):
-        raise ValueError("run_sft_pipeline does not apply vocabulary action_masks, so the loss would ignore them")
+    refuse_action_masks(batch, meta)
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
     model_kwargs = _build_sft_model_kwargs(batch, meta, labels, omit_labels)
     if hidden_ce:

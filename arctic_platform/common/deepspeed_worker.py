@@ -461,9 +461,8 @@ class DeepSpeedWorker:
         # precedence applies equally to SFT and RL names. Do not fill a missing
         # loss_fn: a backward pass requires the name in processing.
         loss_fn = processing.get("loss_fn")
-        from arctic_platform.common.registry import LOSS_FNS
         from arctic_platform.rl.processors import resolve_loss
-        from arctic_platform.sft.processor import SFT_LOSS_FNS
+        from arctic_platform.sft.processor import uses_sft_pipeline
 
         if loss_object is None and loss_fn is not None:
             loss_object = resolve_loss(loss_fn)
@@ -472,12 +471,7 @@ class DeepSpeedWorker:
                 [num_micro_batches],
                 processing.get("config") or {},
             )
-        legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
-        use_sft_pipeline = (
-            legacy_sft_loss is not None
-            and loss_object is not None
-            and loss_object.is_legacy_adapter_for(legacy_sft_loss)
-        )
+        use_sft_pipeline = uses_sft_pipeline(loss_fn, loss_object)
 
         if use_sft_pipeline:
             self._inject_sft_global_token_meta(loss_fn, batch_data, meta_data)
@@ -743,14 +737,6 @@ class DeepSpeedWorker:
         per-token log-probs ``[shard_B, S-1]`` on CPU. The DeepSpeed engine ignores ``top_k`` (unlike the vLLM path).
         """
         _, kwargs, _, _ = unpack_batch(batch)
-        from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
-
-        if constrains_any_row(kwargs.get("action_masks")):
-            raise ValueError(
-                "compute_log_probs scores full logits, which vocabulary action_masks do not reach; send masked "
-                "requests through forward_no_grad with dss_compute_logprobs=True"
-            )
-        kwargs.pop("action_masks", None)
         kwargs = {k: v.to(self._device) if torch.is_tensor(v) else v for k, v in kwargs.items()}
         with torch.no_grad():
             logits = self.engine(**kwargs).logits

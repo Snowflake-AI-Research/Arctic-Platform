@@ -78,10 +78,15 @@ def _require_1d_array(value: object | None, *, name: str) -> list[object]:
 
 
 def constrains_any_row(action_masks: object | None) -> bool:
-    """Whether a request's ``action_masks`` constrain anything; a row-aligned list of only ``None`` does not."""
-    if isinstance(action_masks, list):
-        return any(mask is not None for mask in action_masks)
-    return action_masks is not None
+    """Whether ``action_masks`` constrain any position; ``None`` and a mask with no positions constrain none.
+
+    Takes a request's row-aligned list or one mask. A malformed mask raises, as in :func:`normalize_action_masks`.
+    """
+    for masks in action_masks if isinstance(action_masks, list) else [action_masks]:
+        normalized = normalize_action_masks(masks)
+        if normalized is not None and normalized["positions"]:
+            return True
+    return False
 
 
 def normalize_action_masks(raw: object | None, *, context: str = "action_masks") -> ActionMasks | None:

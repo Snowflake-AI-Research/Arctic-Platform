@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Vocabulary ``action_masks`` on the worker's unpadded pipeline: packed into the call, or refused before the forward."""
+"""Vocabulary ``action_masks`` on the worker's unpadded pipeline: packed into the call, or refused."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from arctic_platform.common.utils.batch import split_dict
 from arctic_platform.model.implementations.gpu.action_masks import action_mask_entries
 from arctic_platform.model.implementations.gpu.action_masks import action_masks_from_entries
 from arctic_platform.model.implementations.gpu.lm_head import enable_chunked_lm_head_logprobs
+from arctic_platform.rl.processors.pipeline import check_request_action_masks
 from arctic_platform.rl.processors.pipeline import register_post_processor
 from arctic_platform.rl.processors.pipeline import run_pipeline
 
@@ -54,7 +55,17 @@ class _RecordingEngine:
     def __call__(self, *args, **kwargs):
         self.calls.append(dict(kwargs))
         ids = kwargs["input_ids"]
-        return {"logits": torch.zeros(*ids.shape[:2], VOCAB)}
+        outputs = {"logits": torch.zeros(*ids.shape[:2], VOCAB)}
+        if kwargs.get("dss_compute_logprobs"):
+            outputs["logprobs"] = torch.zeros(*ids.shape[:2])
+        return outputs
+
+
+class _LogitsOnlyEngine(_RecordingEngine):
+    """A forward without the chunked LM head: it takes the masks and the flag as extra kwargs and ignores them."""
+
+    def __call__(self, *args, **kwargs):
+        return {"logits": super().__call__(*args, **kwargs)["logits"]}
 
 
 def _mask(seq_len: int, positions: list[int], token_ids: tuple[int, ...] = (1, 2)) -> dict:
@@ -77,8 +88,19 @@ def _batch(action_masks, **extra) -> dict:
     }
 
 
-def _run(batch: dict, meta: dict | None = None, *, pack: bool = False, post: list[str] | None = None):
-    engine = _RecordingEngine()
+def _empty_mask(seq_len: int) -> dict:
+    return action_masks_from_entries(seq_len=seq_len, vocab_size=VOCAB, entries=[])
+
+
+def _run(
+    batch: dict,
+    meta: dict | None = None,
+    *,
+    pack: bool = False,
+    post: list[str] | None = None,
+    engine: _RecordingEngine | None = None,
+):
+    engine = engine or _RecordingEngine()
     run_pipeline(
         engine,
         (),
@@ -190,14 +212,37 @@ def test_all_rows_unconstrained_send_no_masks():
 
 
 @pytest.mark.parametrize(
-    "extra, pack",
-    [({"dss_compute_logprobs": False}, False), ({}, True)],
-    ids=["no-chunked-head", "pack-true"],
+    "masks, extra, pack",
+    [
+        ([None, None], {"dss_compute_logprobs": False}, False),
+        ([None, None], {}, True),
+        ([_empty_mask(3), None], {"dss_compute_logprobs": False}, False),
+    ],
+    ids=["flag-off", "pack-true", "empty-mask"],
 )
-def test_an_unconstrained_row_list_is_not_refused(extra, pack):
-    engine = _run(_batch([None, None], **extra), pack=pack)
+def test_an_unconstrained_row_list_is_not_refused(masks, extra, pack):
+    engine = _run(_batch(masks, **extra), pack=pack)
 
     assert engine.calls and all("action_masks" not in call for call in engine.calls)
+
+
+def test_an_unconstrained_row_list_on_meta_is_not_refused():
+    engine = _run(_batch(None), {"action_masks": [None, None]})
+
+    assert engine.calls
+
+
+def test_constrained_masks_ask_the_head_for_log_probs():
+    batch = _batch([_mask(3, [1]), None])
+    del batch["dss_compute_logprobs"]
+
+    (kwargs,) = _run(batch).calls
+    assert kwargs["dss_compute_logprobs"] is True
+
+
+def test_a_forward_that_returns_no_log_probs_is_refused():
+    with pytest.raises(ValueError, match="no log-probs"):
+        _run(_batch([_mask(3, [1]), None]), engine=_LogitsOnlyEngine())
 
 
 def test_posts_and_loss_context_see_the_packed_mapping():
@@ -218,15 +263,27 @@ def test_gas_split_keeps_masks_with_their_rows():
 @pytest.mark.parametrize(
     "batch, meta, pack, message",
     [
-        (_batch([_mask(3, [1]), None], dss_compute_logprobs=False), {}, False, "chunked LM head"),
+        (_batch([_mask(3, [1]), None], dss_compute_logprobs=False), {}, False, "dss_compute_logprobs=False"),
         (_batch(None), {"action_masks": [_mask(3, [1]), None]}, False, "not on meta"),
+        (_batch(None), {"action_masks": _mask(7, [1]), "cu_seqlens": torch.tensor([0, 7])}, False, "not on meta"),
         (_batch([_mask(3, [1]), None]), {"zorro_train_enable": True}, False, "zorro_train_enable"),
         (_batch([_mask(3, [1]), None]), {}, True, "pack=True"),
         (_batch(_mask(3, [1])), {}, False, "row-aligned list"),
         (_batch([_mask(3, [1])]), {}, False, "1 entries for 2 rows"),
-        (_batch([_mask(4, [3]), None]), {}, False, "past the row's 3 valid tokens"),
+        (_batch([_mask(4, [3]), None]), {}, False, "seq_len 4 for a row of 3 valid tokens"),
+        (_batch([_mask(9, [1]), None]), {}, False, "seq_len 9 for a row of 3 valid tokens"),
     ],
-    ids=["no-chunked-head", "on-meta", "zorro", "pack-true", "not-a-list", "row-count", "past-row-end"],
+    ids=[
+        "flag-off",
+        "on-meta",
+        "on-meta-packed",
+        "zorro",
+        "pack-true",
+        "not-a-list",
+        "row-count",
+        "past-row-end",
+        "seq-len",
+    ],
 )
 def test_masks_the_forward_would_drop_or_misplace_are_refused_before_it(batch, meta, pack, message):
     engine = _RecordingEngine()
@@ -242,36 +299,6 @@ def test_masks_the_forward_would_drop_or_misplace_are_refused_before_it(batch, m
             pack=pack,
         )
     assert not engine.calls
-
-
-class _LogitsEngine(_RecordingEngine):
-    def __call__(self, *args, **kwargs):
-        return SimpleNamespace(**super().__call__(*args, **kwargs))
-
-
-def _log_probs_worker():
-    worker_module = pytest.importorskip("arctic_platform.common.deepspeed_worker")
-    worker = object.__new__(worker_module.DeepSpeedWorker.__ray_metadata__.modified_class)
-    worker._device = torch.device("cpu")
-    worker.engine = _LogitsEngine()
-    return worker
-
-
-def test_full_sequence_log_probs_refuse_masks_before_the_forward():
-    worker = _log_probs_worker()
-    batch = _batch([_mask(3, [1]), None])
-
-    with pytest.raises(ValueError, match="compute_log_probs"):
-        worker.compute_log_probs({"batch": batch, "meta": {}, "processing": {}})
-    assert not worker.engine.calls
-
-
-def test_full_sequence_log_probs_run_with_unconstrained_rows():
-    worker = _log_probs_worker()
-
-    log_probs = worker.compute_log_probs({"batch": _batch([None, None]), "meta": {}, "processing": {}})
-    assert tuple(log_probs.shape) == (2, 3)
-    assert "action_masks" not in worker.engine.calls[-1]
 
 
 @pytest.mark.parametrize("on", ["batch", "meta"])
@@ -308,3 +335,79 @@ def test_already_packed_call_takes_one_mapping():
     assert _run(dict(batch), meta).calls[0]["action_masks"] == packed
     with pytest.raises(ValueError, match="one mapping"):
         _run({**batch, "action_masks": [packed]}, meta)
+
+
+def _without_masks(batch: dict) -> dict:
+    return {key: value for key, value in batch.items() if key != "action_masks"}
+
+
+def _request(batch: dict, meta: dict | None = None) -> dict:
+    return {"batch": batch, "meta": {"pad_token_id": 0, **(meta or {})}, "processing": {"loss_fn": None}}
+
+
+def test_the_request_is_checked_as_a_whole_before_the_split():
+    rows = _batch([_mask(3, [1]), _mask(4, [1])])
+    rows = {key: torch.cat([value, value]) if torch.is_tensor(value) else value for key, value in rows.items()}
+
+    with pytest.raises(ValueError, match="2 entries for 4 rows"):
+        check_request_action_masks(_request(rows), sft=False)
+    rows["action_masks"] = [_mask(3, [1]), _mask(4, [1]), None, _mask(5, [1])]
+    with pytest.raises(ValueError, match=r"action_masks\[3\] has seq_len 5 for a row of 4"):
+        check_request_action_masks(_request(rows), sft=False)
+
+
+def test_a_valid_request_passes_and_is_left_as_sent():
+    batch = _batch([_mask(3, [1]), None])
+    del batch["dss_compute_logprobs"]
+    request = _request(batch)
+
+    check_request_action_masks(request, sft=False)
+    assert "dss_compute_logprobs" not in request["batch"]
+
+
+@pytest.mark.parametrize(
+    "batch, meta, message",
+    [
+        (_without_masks(_batch(None)), {"action_masks": [_mask(3, [1]), None]}, "not on meta"),
+        (_batch([_mask(3, [1]), None]), {"zorro_train_enable": True}, "zorro_train_enable"),
+    ],
+    ids=["on-meta", "zorro"],
+)
+def test_the_request_check_refuses_what_the_worker_refuses(batch, meta, message):
+    with pytest.raises(ValueError, match=message):
+        check_request_action_masks(_request(batch, meta), sft=False)
+
+
+def test_an_sft_request_refuses_constrained_masks():
+    with pytest.raises(ValueError, match="run_sft_pipeline"):
+        check_request_action_masks(_request(_batch([None, _mask(4, [1])])), sft=True)
+    check_request_action_masks(_request(_batch([None, _empty_mask(4)])), sft=True)
+
+
+@pytest.mark.parametrize("op, method", [("forward_backward", "forward_backward"), ("forward", "forward_no_grad")])
+def test_the_server_refuses_masks_before_any_worker_runs(op, method):
+    import asyncio
+
+    ray_server = pytest.importorskip("arctic_platform.common.ray_server")
+    calls = []
+
+    class _Remote:
+        def remote(self, shard):
+            calls.append(shard)
+            raise AssertionError("a worker ran")
+
+    server = object.__new__(ray_server.ArcticRLRayServer)
+    server._training_op_lock = asyncio.Lock()
+    server._training_failed = False
+    server._training_failure = None
+    server.jobs = {1: {"job_type": "training", "sp_size": 1}}
+    server.training_workers = [type("Worker", (), {method: _Remote()})() for _ in range(2)]
+    request = {
+        "kwargs": _batch([_mask(3, [1]), _mask(4, [1]), None]),
+        "context": {"pad_token_id": 0},
+        "processing": {"loss_fn": None, "config": {}},
+    }
+
+    with pytest.raises(ValueError, match="3 entries for 2 rows"):
+        asyncio.run(getattr(server, op)(1, request))
+    assert not calls and not server._training_failed
