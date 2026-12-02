@@ -36,7 +36,7 @@ import torch
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import shared_lengths
-from arctic_platform.common.packing.layout import LOSS_WEIGHT_KEYS
+from arctic_platform.common.packing.layout import is_loss_weight_key
 
 CALL_PLAN_KEY = "_arctic_platform_model_calls"
 
@@ -73,16 +73,16 @@ def _valid_mask(batch: dict) -> torch.Tensor:
 def first_weighted_positions(batch: dict) -> Optional[list[int]]:
     """Each row's first position, in valid-token order, whose output a loss or caller reads; ``None`` if unknown.
 
-    That is the first nonzero cell of any ``LOSS_WEIGHT_KEYS`` mask, which is in the predict-next frame, and, with
-    verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). A row with
-    neither reads nothing before its end.
+    That is the first nonzero cell of any loss mask (:func:`is_loss_weight_key`), which is in the predict-next frame,
+    and, with verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). A
+    row with neither reads nothing before its end.
     """
     valid = _valid_mask(batch)
     order = valid.long().cumsum(-1) - 1
     lengths = valid.sum(-1)
     first = None
-    for key in sorted(LOSS_WEIGHT_KEYS):
-        weights = batch.get(key)
+    for key in sorted(key for key in batch if is_loss_weight_key(key)):
+        weights = batch[key]
         if torch.is_tensor(weights) and tuple(weights.shape) == tuple(valid.shape):
             weighted = weights.bool() & valid
             at = torch.where(weighted, order, lengths[:, None]).min(-1).values
