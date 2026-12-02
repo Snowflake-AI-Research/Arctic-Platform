@@ -77,6 +77,13 @@ def _require_1d_array(value: object | None, *, name: str) -> list[object]:
     return values
 
 
+def constrains_any_row(action_masks: object | None) -> bool:
+    """Whether a request's ``action_masks`` constrain anything; a row-aligned list of only ``None`` does not."""
+    if isinstance(action_masks, list):
+        return any(mask is not None for mask in action_masks)
+    return action_masks is not None
+
+
 def normalize_action_masks(raw: object | None, *, context: str = "action_masks") -> ActionMasks | None:
     if raw is None:
         return None
