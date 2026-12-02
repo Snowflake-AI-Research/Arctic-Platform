@@ -2,7 +2,7 @@
 name: test-writing
 description: >-
   Write and review tests: harness style, skips, seeds, tensor asserts, numeric
-  parity (tight atol, rtol=0, loss+grad_norm), CPU-client vs GPU-server topology,
+  parity (tight atol, rtol=0, loss+grad_norm), CPU/GPU test topology,
   pytest-xdist ports and gpu_serial. Use when adding or adapting tests, reviewing
   atol/rtol, or comparing a new implementation against a baseline.
 ---
@@ -19,12 +19,38 @@ Follow the existing harness so CPU, GPU, and pytest-xdist runs stay consistent.
 | --- | --- |
 | Shared helpers / skips / asserts | `arctic_platform/testing_utils.py` |
 | Root xdist GPU partition + `MASTER_PORT` | `tests/conftest.py` |
+| Shared client requests / Cortex transport tests | `tests/client/` |
 | RL client/session harness + fake batches | `tests/rl/rl_harness.py` |
 | `gpu_serial` lock wiring (RL) | `tests/rl/conftest.py` |
 | `gpu_serial` lock wiring (SFT) | `tests/sft/conftest.py` |
 | Pytest markers / timeouts | `pyproject.toml` `[tool.pytest.ini_options]` |
 
 Prefer importing helpers from `arctic_platform.testing_utils`. Do not reinvent skips, port picking, or tensor asserts in the test file.
+
+## Current client API
+
+**The shared frontend does not imply identical backend payloads.** Public clients are exported from [arctic_platform.client](../../../arctic_platform/client/__init__.py); shared sync/async operations live in [client/base.py](../../../arctic_platform/client/base.py), request builders in [client/requests.py](../../../arctic_platform/client/requests.py), and `Request` / `JobHandles` / operation registries in [client/transport.py](../../../arctic_platform/client/transport.py). Extend the shared frontend tests in `tests/client/test_client_ops.py` when changing a shared operation.
+
+- Configuration uses nested `training` and `sampling` blocks in [client/config.py](../../../arctic_platform/client/config.py). `OnPremConfig(type="onprem")` launches in-process Ray; `CortexConfig(type="remote", protocol="cortex")` talks to a remote HTTP endpoint. There is no on-prem HTTP transport.
+- Test the routing target, body, omitted options, and sync/async behavior separately from transport-specific serialization. Canonical `JobId` is `int | str`; preserve either type rather than coercing job handles.
+- `fwd_bwd` accepts backend-specific batch contents: Cortex RPC `args` / `kwargs`, versus on-prem pretokenized `batch` / `meta` / `processing`. Assert each backend's documented request and response contract, not byte-identical bodies or metrics across backends.
+- On-prem server behavior lives in [common/ray_server.py](../../../arctic_platform/common/ray_server.py), with request models in [common/utils/server_models.py](../../../arctic_platform/common/utils/server_models.py). Use those implementation anchors rather than removed transport modules.
+
+## In-tree inference tests
+
+`tests/inference` covers `arctic_platform.inference`. It is not part of the platform harness above. Default `pytest` skips this tree unless explicitly targeted; the `[sft,testing]` CI job runs the isolated CPU streaming tests separately. `[cortex]` and `[sft]` do not install the `[inference]` extra. `[rl]` selects `arctic_platform[sft,inference]`; use the vLLM pin in [pyproject.toml](../../../pyproject.toml), not a copied version here.
+
+```text
+pip install -e ".[inference]"
+ARCTIC_INFERENCE_PRECOMPILED_OPS=1 pip install --no-build-isolation -e ".[inference]"
+pytest -sv tests/inference
+```
+
+The second install is what compiles `csrc/`. Without `ARCTIC_INFERENCE_PRECOMPILED_OPS`, hatchling does not run `setup.py`.
+
+The wheel excludes `arctic_platform/inference/docs/`, `benchmark/`, `projects/`, and `README.md`; see the Hatch exclude list in `pyproject.toml`. `csrc/`, `setup.py`, and `semi_persistence/scripts` remain in the wheel.
+
+Do not pull the whole inference tree into the default suite; its GPU tests import vLLM. Sampling and NCCL tests need a GPU.
 
 ## Base style
 
@@ -41,7 +67,7 @@ Prefer importing helpers from `arctic_platform.testing_utils`. Do not reinvent s
 
 ## Numeric parity (do not cheat)
 
-When a new path claims to implement the **same math** as a baseline (e.g. `logits_optimization=compute|memory` vs `none`, tiled CE vs full logits, HTTP vs Ray, AP/SFT vs native Axolotl under identical DeepSpeed config):
+When a new path claims to implement the **same math** as a baseline (e.g. `logits_optimization=compute|memory` vs `none`, tiled CE vs full logits, AP/SFT vs native Axolotl under identical DeepSpeed config):
 
 1. **Prefer exact match.** Use `self.assertEqual` on scalars / lists, or `torch_assert_equal` / `torch_assert_close(..., rtol=0, atol=<fp noise>)`.
 2. **Default: `rtol=0`.** Absolute `atol` only for documented dtype / kernel noise (fp32 ≈ `1e-5`…`1e-6`; bf16 logprobs often `atol=1e-3` with `rtol=0`). Never start from `atol=1e-2, rtol=1e-2` “just in case.”
@@ -51,13 +77,12 @@ When a new path claims to implement the **same math** as a baseline (e.g. `logit
 
 Anti-patterns: widening `atol`/`rtol` until green; comparing only shapes; asserting `grad_norm > 0` when the claim is “same as baseline.”
 
-## CPU client vs GPU server
-
-Production SFT/RL often runs the **client with `CUDA_VISIBLE_DEVICES=` empty** and the **server with real GPUs**. Mirror that in tests:
+## CPU tests vs GPU tests
 
 - **Client / routing / wire-format tests** (CPU): stub kernels or use FakeTransport; never require CUDA. Example: `TestSftCeLogitsOptimizationRouting` in `tests/sft/test_sft_losses.py`.
-- **Kernel / numeric / HTTP e2e on CUDA**: mark with `@require_torch_gpu` and run via autorun on the GPU box. Do **not** “prove” GPU CE by forcing the torch fallback on a CPU client — that is not the production path.
-- HTTP e2e that blank the client: set `env["CUDA_VISIBLE_DEVICES"] = ""` for the client subprocess and pass server GPUs via the demo/server flag (e.g. `--server-cuda-visible-devices`).
+- **Kernel / numeric / on-prem e2e on CUDA**: mark with `@require_torch_gpu` and run via autorun on the GPU box. Do **not** “prove” GPU CE by forcing the torch fallback on a CPU client — that is not the production path.
+- On-prem CUDA e2e runs the Ray server in the client process, so the client subprocess must retain its assigned `CUDA_VISIBLE_DEVICES` slice. Do not hide its GPUs or overwrite the harness's xdist partition with a fixed device id.
+- Remote Cortex e2e can run from a CPU client against a live GPU-backed endpoint. A mocked HTTP endpoint validates transport contracts, not the server's CUDA kernels.
 
 ## pytest-xdist: ports and GPUs
 
@@ -71,13 +96,13 @@ base = get_unique_port_number()  # DEFAULT_MASTER_PORT + 8 * worker_id
 ```
 
 - Root `tests/conftest.py` claims **`base`** for torch.distributed `MASTER_PORT`.
-- Extra listen ports (HTTP, secondary rendezvous, …) must come from **`base+1` … `base+7`**, probed with:
+- Extra listen ports (secondary rendezvous, …) must come from **`base+1` … `base+7`**, probed with:
 
 ```python
 from arctic_platform.testing_utils import get_unique_port_number, reserve_free_port
 
 _PORT_BASE = get_unique_port_number()
-http_port = reserve_free_port(_PORT_BASE + 1, span=7)
+extra_port = reserve_free_port(_PORT_BASE + 1, span=7)
 ```
 
 **Do not** use `socket.bind(('', 0))` / `getsockname` for suite servers under xdist: OS-ephemeral ports can collide across workers and with other jobs on the host. `reserve_free_port` re-probes inside the worker’s block so a squatted port from a prior crashed session is stepped over.
@@ -101,10 +126,12 @@ Lightweight in-process CUDA unit tests (tiny tensors, no DeepSpeed/vLLM cluster)
 | Kind of test | Typical location | Notes |
 | --- | --- | --- |
 | Pure helpers / shared math | `tests/common/` | No network |
+| Shared sync/async client ops / Cortex transport | `tests/client/` | FakeTransport or mocked HTTP; CPU by default |
 | SFT losses, batch wire, client ops | `tests/sft/` | CPU by default |
-| SFT CUDA kernels / local HTTP demo | `tests/sft/` | `@require_torch_gpu`; e2e → `gpu_serial` |
+| SFT CUDA kernels / local demo | `tests/sft/` | `@require_torch_gpu`; e2e → `gpu_serial` |
 | RL engine / generate / e2e | `tests/rl/` | Use `rl_harness` session helpers |
 | ZoRRO / model patchers | `tests/zorro_train/` | GPU when kernels matter |
+| Arctic Inference package | `tests/inference/` | Skipped by default `pytest`. Not the platform harness |
 
 ## Checklist for a new test
 
@@ -115,5 +142,5 @@ Lightweight in-process CUDA unit tests (tiny tensors, no DeepSpeed/vLLM cluster)
 - [ ] Temp dirs / subprocess env from `TestCasePlus` helpers
 - [ ] Any listen port from `get_unique_port_number` + `reserve_free_port`
 - [ ] Heavyweight multi-GPU / server spin-up marked `gpu_serial` under `tests/rl` or `tests/sft`
-- [ ] Client-blank vs server-GPU topology documented in the module docstring when it matters
+- [ ] GPU visibility matches the tested transport and is documented in the module docstring when it matters
 - [ ] GPU kernel tests left for the GPU box (autorun); CPU machines only run routing/wire tests
