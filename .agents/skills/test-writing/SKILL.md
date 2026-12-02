@@ -11,7 +11,7 @@ description: >-
 
 Follow the existing harness so CPU, GPU, and pytest-xdist runs stay consistent.
 
-**Paths:** this clone can live anywhere. Resolve the checkout at runtime (`git rev-parse --show-toplevel`, or walk up from this `SKILL.md` to the directory that contains `arctic_platform/` and `skills/`). Use that absolute root for `PYTHONPATH`, pytest cwd, and autorun `cd`. Do not hardcode a machine path, clone folder name, or GPU hostname. Autorun root = `$AUTORUN_DIR` or the tree that contains `enqueue.sh` (ask if missing); host from `status.<host>.txt`.
+**Paths:** this clone can live anywhere. Resolve the checkout at runtime (`git rev-parse --show-toplevel`, or walk up from this `SKILL.md` to the directory that contains `arctic_platform/` and `.agents/skills/`). Use that absolute root for `PYTHONPATH`, pytest cwd, and autorun `cd`. Do not hardcode a machine path, clone folder name, or GPU hostname. Autorun root = `$AUTORUN_DIR` or the tree that contains `enqueue.sh` (ask if missing); host from `status.<host>.txt`.
 
 ## Sources of truth
 

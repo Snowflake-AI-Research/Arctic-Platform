@@ -13,6 +13,6 @@ This file lives in the **repo** (`.cursor/rules/`) so every clone loads it. Do n
 
 **If that command fails:** re-read the **same section's fallback**. Do not invent `PRE_COMMIT_HOME`, autorun, "you run it", a different clone, or a format excuse in `PR_DESCRIPTION.md`.
 
-`make format` is the command in `skills/adversarial-hardening/fix.md`: `GIT_CONFIG_GLOBAL` temp file (name/email only) + `GIT_CONFIG_SYSTEM=/dev/null`. That is the first attempt, every group.
+`make format` is the command in `.agents/skills/adversarial-hardening/fix.md`: `GIT_CONFIG_GLOBAL` temp file (name/email only) + `GIT_CONFIG_SYSTEM=/dev/null`. That is the first attempt, every group.
 
 Do not write "I ignored the skill." Stop and follow it.

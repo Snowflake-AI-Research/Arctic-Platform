@@ -67,7 +67,7 @@ Scope (operator): <whole tree | branch diff | named set>
 Timeline (operator): <or no time bound>
 Wave stamp (UTC): <YYYYMMDDTHHMMSSZ>
 You are one of N independent probes. Do not read or edit other PROBE_FINDINGS*.md files.
-Read <checkout>/skills/adversarial-hardening/SKILL.md and probe.md. Follow them. Resolve further paths from that checkout; do not hardcode machine or clone-folder paths.
+Read <checkout>/.agents/skills/adversarial-hardening/SKILL.md and probe.md. Follow them. Resolve further paths from that checkout; do not hardcode machine or clone-folder paths.
 Probe only. Do not write tests or change product code. Do not start Repro or Fix. Do not commit.
 Write your full findings to <checkout>/PROBE_FINDINGS.<stamp>.<slug>.md only. First line after the title: Recorded: <ISO-8601 UTC matching the stamp>. Do not write PROBE_FINDINGS.md or a merge file. Do not overwrite any existing PROBE_FINDINGS*.md.
 Return: path to that file, new-landing count, live-contract yes/no, self-gate pass/incomplete.
