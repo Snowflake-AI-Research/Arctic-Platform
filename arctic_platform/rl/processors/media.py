@@ -22,7 +22,6 @@ and hands each model call the media its rows own, with the spec's position ids. 
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 
 from arctic_platform.common.packing import MROPE_CHANNELS
 from arctic_platform.common.packing import MediaSpec
@@ -171,14 +170,13 @@ def packed_media_kwargs(
 
 
 def unpadded_media_kwargs(
-    media: dict, media_spec: tuple[MediaSpec, int], attention_mask_2d_bool: torch.Tensor, mm_token_type_ids
+    media: dict, media_spec: tuple[MediaSpec, int], cu_seqlens: torch.Tensor, mm_token_type_ids
 ) -> dict:
-    """Model inputs for the media of a ``[B, S]`` batch unpadded to one ``[1, N]`` call, its rows packed in order."""
+    """Model inputs for the media of a ``[B, S]`` batch unpadded to one ``[1, N]`` call, its rows (``cu_seqlens``)
+    packed in order."""
     spec, spatial_merge_size = media_spec
-    media = media_with_row_ids(media, attention_mask_2d_bool.shape[0], spec, spatial_merge_size)
-    lens = attention_mask_2d_bool.sum(dim=1, dtype=torch.int32)
-    cu_seqlens = F.pad(torch.cumsum(lens, dim=0, dtype=torch.int32), (1, 0)).cpu()
-    return packed_media_kwargs(media, mm_token_type_ids, cu_seqlens, spec, spatial_merge_size)
+    media = media_with_row_ids(media, int(cu_seqlens.numel()) - 1, spec, spatial_merge_size)
+    return packed_media_kwargs(media, mm_token_type_ids, cu_seqlens.cpu(), spec, spatial_merge_size)
 
 
 def split_packing_input(

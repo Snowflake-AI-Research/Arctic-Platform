@@ -78,7 +78,7 @@ The Qwen-VL entry is registered for `qwen4_exp` only: its Arctic modeling takes 
 
 A caller that places media for a model takes its spec from the model's `model_type` (`media_spec_for`), passes it to the helpers above, and checks each item's tokens with `media_token_spans`; `media_spec_for` gives None for a model type with no spec.
 
-`run_pipeline` takes its media kinds, merge factor and position ids from the spec of the engine's `model_type`. A model type with no spec gets `pixel_values` and `image_grid_thw` as sent, with no M-RoPE positions or row ids, and any other media key is refused for it. `mm_token_type_ids` is read to build the positions and is not forwarded to the model.
+`run_pipeline` takes its media kinds, merge factor and position ids from the spec of the engine's `model_type`. A model type with no spec gets `pixel_values` and `image_grid_thw` as sent, with no M-RoPE positions or row ids, and any other media key is refused for it. `mm_token_type_ids` is read to build the positions and is not forwarded to the model. When `run_pipeline` puts several rows in one call itself, a model that reads packed row boundaries (qwen4_exp, whose GatedDeltaNet otherwise carries state from one row into the next) also gets `cu_seq_lens_q` / `cu_seq_lens_k`, `max_length_q` / `max_length_k` and `seq_idx`; its vision tower does not.
 
 ### Media under context parallelism
 

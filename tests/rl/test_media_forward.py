@@ -24,9 +24,9 @@ positions from ``mm_token_type_ids``. The pipeline must reproduce its per-token 
 CPU only, on the tiny random-weight config of ``tests/model/test_qwen4_exp.py`` with the MoE swapped for a dense
 projection, as ``tests/model/test_qwen4_exp_multimodal.py`` builds it. This tests what the pipeline hands the model,
 not GPU kernels. Hugging Face's CPU reference GatedDeltaNet functions (``causal_conv1d_fn``,
-``torch_chunk_gated_delta_rule``) ignore row boundaries, where the fla / causal-conv1d varlen kernels take them; the
-``varlen_linear_attention`` fixture runs them one packed row at a time, with the rows read off ``position_ids``
-channel 0 as ``cu_seqlens_from_position_ids`` does. Tests that put several rows in one call use it.
+``torch_chunk_gated_delta_rule``) refuse row boundaries, where the fla / causal-conv1d varlen kernels take them; the
+``varlen_linear_attention`` fixture, used by every test here, runs them one packed row at a time, with the rows the
+kernels are given (``seq_idx``, ``cu_seq_lens_q``).
 """
 
 from __future__ import annotations
@@ -41,7 +41,6 @@ import transformers.models.qwen4_exp.modeling_qwen4_exp as hf_qwen4_exp
 from arctic_platform.common.packing import IMAGE_MEDIA
 from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
 from arctic_platform.common.packing import MediaBatchError
-from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.common.packing import media_spec as media_spec_module
 from arctic_platform.common.packing import mrope_position_ids
 from arctic_platform.rl.processors.pipeline import run_pipeline
@@ -65,44 +64,36 @@ def model():
     return _model().eval()
 
 
-@pytest.fixture
-def varlen_linear_attention(model, monkeypatch):
-    """Run the CPU GatedDeltaNet reference functions per packed row, as the varlen GPU kernels do."""
-    boundaries = {}
+@pytest.fixture(autouse=True)
+def varlen_linear_attention(monkeypatch):
+    """Run the CPU GatedDeltaNet reference functions per packed row, as the varlen GPU kernels do.
 
-    def read_rows(_module, _args, kwargs):
-        position_ids = kwargs.get("position_ids")
-        boundaries["cu"] = None if position_ids is None else cu_seqlens_from_position_ids(position_ids).tolist()
-
-    def rows(length):
-        cu = boundaries.get("cu") or [0, length]
-        return list(zip(cu[:-1], cu[1:])) + ([(cu[-1], length)] if cu[-1] < length else [])
-
+    The rows are the ones the kernels are given: ``seq_idx`` for the convolution and ``cu_seqlens`` (the call's
+    ``cu_seq_lens_q``) for the chunked rule. A call given neither is one row, so rows packed without their
+    boundaries carry state into each other, as on GPU.
+    """
     conv, chunk_rule = hf_qwen4_exp.causal_conv1d_fn, hf_qwen4_exp.torch_chunk_gated_delta_rule
 
-    def varlen_conv(hidden_states, weight, bias=None, activation=None, **kwargs):
-        spans = rows(hidden_states.shape[-1])
-        if len(spans) == 1:
+    def varlen_conv(hidden_states, weight, bias=None, activation=None, seq_idx=None, **kwargs):
+        if seq_idx is None:
             return conv(hidden_states, weight, bias, activation=activation, **kwargs)
-        return torch.cat([conv(hidden_states[..., s:e], weight, bias, activation=activation) for s, e in spans], -1)
+        lengths = torch.unique_consecutive(seq_idx.reshape(-1), return_counts=True)[1].tolist()
+        pieces = torch.split(hidden_states, lengths, dim=-1)
+        return torch.cat([conv(piece, weight, bias, activation=activation) for piece in pieces], -1)
 
-    def varlen_chunk_rule(query, key, value, g, beta, **kwargs):
-        spans = rows(query.shape[1])
-        if len(spans) == 1:
+    def varlen_chunk_rule(query, key, value, g, beta, cu_seqlens=None, seq_idx=None, **kwargs):
+        if cu_seqlens is None:
             return chunk_rule(query, key, value, g=g, beta=beta, **kwargs)
-        kwargs.pop("cu_seqlens", None)
         assert not kwargs.get("output_final_state"), "a packed forward keeps no cache"
+        cu = cu_seqlens.tolist()
         pieces = [
             chunk_rule(query[:, s:e], key[:, s:e], value[:, s:e], g=g[:, s:e], beta=beta[:, s:e], **kwargs)[0]
-            for s, e in spans
+            for s, e in zip(cu[:-1], cu[1:])
         ]
         return torch.cat(pieces, dim=1), None
 
     monkeypatch.setattr(hf_qwen4_exp, "causal_conv1d_fn", varlen_conv)
     monkeypatch.setattr(hf_qwen4_exp, "torch_chunk_gated_delta_rule", varlen_chunk_rule)
-    handle = model.register_forward_pre_hook(read_rows, with_kwargs=True)
-    yield
-    handle.remove()
 
 
 def _patches(model, grids: torch.Tensor) -> torch.Tensor:
@@ -308,6 +299,37 @@ def test_packed_call_gets_its_rows_media_and_packed_mrope_positions(model):
         torch_assert_equal(call["position_ids"][..., start:end], row_alone)
 
 
+@pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
+def test_rows_sharing_a_call_get_their_boundaries_and_the_vision_tower_does_not(model, pack):
+    """GatedDeltaNet keeps packed rows apart only by the call's varlen boundaries; positions do not reach it."""
+    rows = _with_pixels(model, _rows())
+    calls, handle = _record_model_calls(model)
+    vision_calls, vision_handle = [], model.model.visual.register_forward_pre_hook(
+        lambda _module, _args, kwargs: vision_calls.append(dict(kwargs)), with_kwargs=True
+    )
+    try:
+        _run(model, _padded_batch(rows), pack=pack, max_tokens_per_mb=10240)
+    finally:
+        handle.remove()
+        vision_handle.remove()
+
+    (call,) = calls
+    lengths = torch.tensor([len(row["tokens"]) for row in rows])
+    if pack:
+        # The splitter reorders rows; every row's length differs, so the call's boundaries give its order.
+        lengths = torch.diff(call["cu_seq_lens_q"]).to(lengths.dtype)
+        assert sorted(lengths.tolist()) == sorted(len(row["tokens"]) for row in rows)
+    cu_seqlens = torch.nn.functional.pad(lengths.cumsum(0), (1, 0)).to(torch.int32)
+    torch_assert_equal(call["cu_seq_lens_q"], cu_seqlens)
+    torch_assert_equal(call["cu_seq_lens_k"], cu_seqlens)
+    assert call["max_length_q"] == call["max_length_k"] == int(lengths.max())
+    expected_seq_idx = torch.repeat_interleave(torch.arange(len(rows), dtype=torch.int32), lengths)[None]
+    torch_assert_equal(call["seq_idx"], expected_seq_idx)
+    assert vision_calls
+    for vision_call in vision_calls:
+        assert not {"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx"} & set(vision_call)
+
+
 def test_text_only_batch_forwards_as_before(model):
     set_seed(2)
     rows = [dict(tokens=[2, 3, 4, 5, 6, 7]), dict(tokens=[8, 9, 10, 11])]
@@ -444,7 +466,7 @@ def test_image_tokens_in_another_row_are_refused(model):
         _run(model, batch, pack=False)
 
 
-def test_packed_rows_sharing_a_call_match_a_direct_forward(model, varlen_linear_attention):
+def test_packed_rows_sharing_a_call_match_a_direct_forward(model):
     rows = _with_pixels(model, _rows())
     batch = _padded_batch(rows)
     calls, handle = _record_model_calls(model)
@@ -460,7 +482,7 @@ def test_packed_rows_sharing_a_call_match_a_direct_forward(model, varlen_linear_
         )
 
 
-def test_unpacked_media_batch_rows_match_a_direct_forward(model, varlen_linear_attention):
+def test_unpacked_media_batch_rows_match_a_direct_forward(model):
     rows = _with_pixels(model, _rows())
     batch = _padded_batch(rows)
     logprobs = _run(model, batch, pack=False)

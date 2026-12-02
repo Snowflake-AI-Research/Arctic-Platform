@@ -56,6 +56,7 @@ from numbers import Real
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 # Shared registries live in arctic_platform.common.registry (used by RL + SFT).
 from arctic_platform.common.registry import LOSS_FNS  # noqa: F401  # re-exported
@@ -90,6 +91,7 @@ from .packed_reduction import combine_packed_losses
 from .packed_reduction import combine_packed_metrics
 from .packed_reduction import metric_is_summed  # noqa: F401  # re-exported
 from .packed_reduction import resolve_packed_loss_reduction
+from .packing import packed_row_boundaries
 
 try:
     from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
@@ -244,6 +246,19 @@ def _require_loss_fn(processing: dict, *, backward: bool | str) -> str | None:
 
 def _engine_rank(engine) -> Any:
     return getattr(engine, "global_rank", 0)
+
+
+def _row_boundary_kwargs(engine, cu_seqlens: torch.Tensor, device) -> dict:
+    """``packed_row_boundaries`` of a call of more than one row, for a model that reads them; else nothing.
+
+    A model whose layers carry state along the sequence (qwen4_exp's GatedDeltaNet) needs them to keep its packed
+    rows apart, and says so with ``_takes_packed_row_boundaries``; another model may not take them.
+    """
+    if int(cu_seqlens.numel()) <= 2:
+        return {}
+    if not getattr(getattr(engine, "module", engine), "_takes_packed_row_boundaries", False):
+        return {}
+    return packed_row_boundaries(cu_seqlens, device)
 
 
 # PROFILER_TYPE = "c"
@@ -573,9 +588,10 @@ def run_pipeline(
         batch, media, media_spec = split_engine_media(engine, batch)
         batch = padded_tensor_2d_dict_to_unpadded_tensor_1d_dict(batch, attention_mask_2d_bool)
         if has_media(media):
-            batch.update(
-                unpadded_media_kwargs(media, media_spec, attention_mask_2d_bool, batch.get("mm_token_type_ids"))
-            )
+            lens = attention_mask_2d_bool.sum(dim=1, dtype=torch.int32)
+            cu_seqlens = F.pad(torch.cumsum(lens, dim=0, dtype=torch.int32), (1, 0))
+            batch.update(unpadded_media_kwargs(media, media_spec, cu_seqlens, batch.get("mm_token_type_ids")))
+            batch.update(_row_boundary_kwargs(engine, cu_seqlens, batch["input_ids"].device))
             # As on the packed path: with a cache, qwen4_exp's PLE ignores the row restarts in position_ids.
             batch.setdefault("use_cache", False)
             unpadded_media_rows = True
@@ -796,6 +812,7 @@ def _run_pipeline_with_packing(
                 mb_kwargs[key] = packed[key]
         if "position_ids" in packed:
             mb_kwargs["position_ids"] = packed["position_ids"]
+        mb_kwargs.update(_row_boundary_kwargs(engine, packed["cu_seqlens"], packed["input_ids"].device))
         if with_media:
             # Rows of this microbatch, in packed order, as indices into the original batch.
             rows = torch.as_tensor(mb_list.forward_indices[mb_row_starts[i] : mb_row_starts[i + 1]], dtype=torch.long)

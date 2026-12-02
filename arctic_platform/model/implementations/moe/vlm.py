@@ -172,6 +172,22 @@ class DummyVisionForwardMixin:
         return any(parameter.requires_grad for parameter in self.visual.parameters())
 
 
+# A packed text call's row boundaries, as varlen model inputs. A VLM forwards its keyword inputs to the vision tower
+# too, which builds its own boundaries per image and is given them by keyword under flash attention.
+TEXT_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx"})
+
+
+def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
+    """Drop the text call's row boundaries (``TEXT_VARLEN_KWARGS``) from every call of ``vision_encoder``."""
+
+    def drop_text_boundaries(_module, args, kwargs):
+        if TEXT_VARLEN_KWARGS.isdisjoint(kwargs):
+            return None
+        return args, {key: value for key, value in kwargs.items() if key not in TEXT_VARLEN_KWARGS}
+
+    vision_encoder.register_forward_pre_hook(drop_text_boundaries, with_kwargs=True)
+
+
 # Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.
 _MEDIA_MODULES: "weakref.WeakKeyDictionary[nn.Module, tuple[DummyVisionForwardMixin, ...]]" = (
     weakref.WeakKeyDictionary()
