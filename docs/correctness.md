@@ -10,4 +10,4 @@
 | [Running correctness tests](../arctic_platform/correctness/docs/running-tests.md) | Operator instructions for prepared compute nodes, imported config locations, running tests, and reading saved results. |
 | [HF reference onboarding](../arctic_platform/correctness/docs/hf-reference-onboarding.md) | Config/reference hierarchy, frozen ID preservation, reference preparation, and review of measurement identities and tolerances. |
 | [Maintained correctness code](../arctic_platform/correctness/docs/code-inventory.md) | Library layout, stable commands, and retired code. |
-| [Correctness skill](../skills/correctness/SKILL.md) | Agent workflow for harness changes, reference integrity, validation and evidence boundaries. |
+| [Correctness skill](../.agents/skills/correctness/SKILL.md) | Agent workflow for harness changes, reference integrity, validation and evidence boundaries. |

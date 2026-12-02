@@ -106,7 +106,7 @@ All subsequent commands run from the checkout root.
 
 ### A. Use An Agent With The Correctness Skill
 
-**Give the agent the config path to onboard all applicable checks.** The [correctness skill](../../../skills/correctness/SKILL.md) discovers prerequisites and retained attempts, updates the progress report and preserves compatible records. Optional check IDs narrow an intentional request.
+**Give the agent the config path to onboard all applicable checks.** The [correctness skill](../../../.agents/skills/correctness/SKILL.md) discovers prerequisites and retained attempts, updates the progress report and preserves compatible records. Optional check IDs narrow an intentional request.
 
 ```text
 Use the correctness skill to onboard
@@ -197,7 +197,7 @@ It shouldn't be needed for model archs that have already been onboarded in the p
 **Give the coding agent only the config path and the operation you intended.** If any manual step fails, ask:
 
 ```text
-Use skills/correctness/SKILL.md to fix onboarding for
+Use .agents/skills/correctness/SKILL.md to fix onboarding for
 arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full.json,
 then run its applicable tests.
 Discover the environment, reports, logs and prepared artifacts yourself.
@@ -221,7 +221,7 @@ git add -f -- \
 git diff --cached --stat
 ```
 
-**Do not stage unselected `reference_data/` records, `work/`, logs, model weights, adapter tensors, optimizer snapshots or fast-storage scratch.** Compact HF records remain local unless explicitly selected for a later commit; the [finished-work template](../../../skills/correctness/references/group-report-format.md#finished-work-selection) lists only successful selected tests' exact reference directories. Retain compatible records alongside the Hugging Face source cache and reduced fixtures for later regression; deleting the records requires explicit reference preparation before regression can run again. These examples do not authorize Git actions.
+**Do not stage unselected `reference_data/` records, `work/`, logs, model weights, adapter tensors, optimizer snapshots or fast-storage scratch.** Compact HF records remain local unless explicitly selected for a later commit; the [finished-work template](../../../.agents/skills/correctness/references/group-report-format.md#finished-work-selection) lists only successful selected tests' exact reference directories. Retain compatible records alongside the Hugging Face source cache and reduced fixtures for later regression; deleting the records requires explicit reference preparation before regression can run again. These examples do not authorize Git actions.
 
 ## Step 6. Optional Cleanup
 
