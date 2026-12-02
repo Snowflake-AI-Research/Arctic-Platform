@@ -24,7 +24,6 @@ import importlib.util
 import logging
 import os
 import traceback
-from collections.abc import Mapping
 from typing import Any
 
 # The encoded formats ``decode_media`` hands to vLLM's loaders live in ``common.media_formats``, which imports
@@ -279,41 +278,29 @@ def _make_loader(modality: str, media_io_kwargs: dict[str, dict[str, Any]], imag
     raise ValueError(f"Cannot decode raw {modality} bytes; send {modality} items already decoded")
 
 
-async def to_engine_prompt(
-    prompt: dict, model_config: Any, renderer: Any, request_id: str
-) -> tuple[Any, dict[str, list[str]]]:
-    """The vLLM ``TokensPrompt`` for a validated media prompt, and its media hashes.
+async def to_engine_prompt(prompt: dict, model_config: Any) -> Any:
+    """The vLLM ``TokensPrompt`` for a validated media prompt.
 
-    Raw bytes are decoded with the engine's ``media_io_kwargs`` (``decode_media``)
-    and the decoded items hashed (``_media_hashes``). Raises ``ValueError`` when
-    the model takes no media.
+    Raw bytes are decoded with the engine's ``media_io_kwargs`` (``decode_media``).
+    Raises ``ValueError`` when the model takes no media.
     """
     from vllm.inputs import TokensPrompt
 
     mm_config = model_config.multimodal_config
     if mm_config is None:
         raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
-
-    def decode_and_hash(raw: dict) -> tuple[dict, dict[str, list[str]]]:
-        decoded = decode_media(raw, mm_config.media_io_kwargs)
-        return decoded, _media_hashes(decoded, model_config, renderer, request_id)
-
-    # Decoding and hashing are CPU work over every media byte: one thread hop, off the event loop.
-    decoded, media_hashes = await asyncio.to_thread(decode_and_hash, prompt)
-    return TokensPrompt(**decoded), media_hashes
+    # Decoding is CPU work over every media byte: off the event loop.
+    decoded = await asyncio.to_thread(decode_media, prompt, mm_config.media_io_kwargs)
+    return TokensPrompt(**decoded)
 
 
-def add_media_result(
-    result: dict[str, Any], final_output: Any, media_hashes: dict[str, list[str]], request_id: str
-) -> None:
-    """Add a media request's expanded ``prompt_token_ids`` and its ``mm_hashes`` to *result*."""
-    # RL trains on the expanded ids and keys router replay and prefix caching
-    # on them and the media hashes.
+def add_media_result(result: dict[str, Any], final_output: Any, request_id: str) -> None:
+    """Add a media request's expanded ``prompt_token_ids`` to *result*."""
+    # RL trains on the expanded ids and keys router replay and prefix caching on them.
     expanded_ids = getattr(final_output, "prompt_token_ids", None)
     if not expanded_ids:
         raise RuntimeError(f"vLLM returned no prompt_token_ids for media request {request_id}")
     result["prompt_token_ids"] = list(expanded_ids)
-    result["mm_hashes"] = media_hashes
 
 
 def media_modalities(model_config: Any) -> dict[str, int]:
@@ -331,106 +318,6 @@ def media_modalities(model_config: Any) -> dict[str, int]:
     ids = _placeholder_ids(model_config.hf_config)
     decodable = decodable_modalities(mm_config.media_io_kwargs)
     return {modality: ids[modality] for modality in sorted(decodable) if modality in ids}
-
-
-# vllm/multimodal/processing/inputs.py (v0.33.0) lines 13-17.
-_HF_MODALITY_PROCESSOR_KWARGS = {
-    "image": "images_kwargs",
-    "video": "videos_kwargs",
-    "audio": "audio_kwargs",
-}
-
-
-def _media_hashes(
-    prompt: Mapping[str, Any], model_config: Any, renderer: Any, request_id: str
-) -> dict[str, list[str]]:
-    """The per-item media hashes vLLM uses for its processor and prefix caches.
-
-    vLLM 0.33 does not hand them back: ``RequestOutput`` (vllm/outputs.py,
-    v0.33.0, lines 137-200) has no hash field. They exist only inside the engine,
-    on the ``MultiModalInput`` the renderer's ``_process_multimodal`` builds
-    (vllm/renderers/base.py, v0.33.0, lines 944-985) and on each item's
-    ``MultiModalFeatureSpec.mm_hash`` (vllm/multimodal/inputs.py, v0.33.0, lines
-    344-373), and ``AsyncLLM.generate`` returns neither. Running the renderer a
-    second time to get them would run the HF processor again, touch the processor
-    cache and draw a new request id from its counter. So this repeats
-    ``ProcessorInputs.get_mm_hashes`` (vllm/multimodal/processing/inputs.py,
-    v0.33.0, lines 34-109) with vLLM's own ``MultiModalHasher`` and the engine's
-    ``mm_hasher_algorithm`` (vllm/config/multimodal.py, v0.33.0, line 372). The
-    items are the ones vLLM hashes: the renderer's own processor parses the data
-    (vllm/renderers/base.py, v0.33.0, line 959; a ``None`` modality is dropped,
-    vllm/multimodal/parse.py, v0.33.0, lines 861-873) and each item is taken from
-    ``get_all_items_for_hash`` (vllm/multimodal/processing/inputs.py, v0.33.0, line
-    85). That item is not always the prompt's: a decoded video
-    ``MediaWithBytes((frames, metadata), bytes)`` is hashed as
-    ``(MediaWithBytes(frames, bytes), metadata)`` (parse.py lines 412-417 and
-    650-654), and a PIL image is hashed after its RGB conversion (lines 772-777).
-    ``model_id`` is the processor info's ``model_id``, which vLLM passes
-    (vllm/multimodal/processing/processor.py, v0.33.0, lines 1396-1401). Each
-    item is hashed with ``model_id``, the item (or the caller's uuid in its place)
-    and the non-empty ``mm_processor_kwargs``, scoped to the item's modality; a
-    caller's uuid is the hash only when those are empty (inputs.py lines 70-105). vLLM's
-    other factor, ``media_io_kwargs``, is always empty here: a media prompt cannot
-    carry it (``MEDIA_PROMPT_KEYS``).
-
-    The kwargs are the prompt's own, as vLLM's renderer hands them over
-    (vllm/renderers/base.py, v0.33.0, lines 1066-1074 and 966-971): the engine's
-    ``mm_processor_kwargs`` are not on ``ProcessorInputs`` and its
-    ``media_io_kwargs`` only decode, so neither is a hash factor. With
-    ``mm_processor_cache_gb == 0`` and prefix caching off, vLLM gives every item
-    without a uuid a per-request one instead of hashing its content (lines
-    923-938); its ids come from a renderer counter this worker cannot see (line
-    957), so this does the same with ``request_id``: the hashes are per request,
-    as vLLM's are, and never shared across requests.
-    """
-    from vllm.multimodal.hasher import MultiModalHasher
-
-    mm_config = model_config.multimodal_config
-    if mm_config is None:
-        raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
-    algorithm = mm_config.mm_hasher_algorithm
-    processor_kwargs = prompt.get("mm_processor_kwargs") or {}
-    synthetic_uuids = mm_config.mm_processor_cache_gb == 0 and not renderer.config.cache_config.enable_prefix_caching
-    uuids = prompt.get("multi_modal_uuids") or {}
-    info = renderer.get_mm_processor().info
-    hashes: dict[str, list[str]] = {}
-    for modality, data_items in info.parse_mm_data(prompt["multi_modal_data"]).items():
-        items = data_items.get_all_items_for_hash()
-        item_uuids = uuids.get(modality)
-        if item_uuids is None:
-            item_uuids = [None] * len(items)
-        elif not isinstance(item_uuids, list):
-            # vllm/multimodal/parse.py (v0.33.0) lines 883-890: a single uuid is a list of one.
-            item_uuids = [item_uuids]
-        if len(item_uuids) != len(items):
-            raise ValueError(f"Got {len(item_uuids)} multi_modal_uuids for {len(items)} {modality} items")
-        if synthetic_uuids:
-            item_uuids = [
-                uuid if uuid is not None else f"{request_id}-{modality}-{i}"
-                for i, uuid in enumerate(item_uuids)
-            ]
-        if modality in _HF_MODALITY_PROCESSOR_KWARGS:
-            scoped_key = _HF_MODALITY_PROCESSOR_KWARGS[modality]
-            mm_processor_kwargs = {
-                key: value
-                for key, value in processor_kwargs.items()
-                if key not in _HF_MODALITY_PROCESSOR_KWARGS.values() or key == scoped_key
-            }
-        else:
-            mm_processor_kwargs = dict(processor_kwargs)
-        hash_factors = {"mm_processor_kwargs": mm_processor_kwargs} if mm_processor_kwargs else {}
-        hashes[modality] = [
-            MultiModalHasher.hash_kwargs(
-                algorithm,
-                model_id=info.model_id,
-                **{modality: uuid if uuid is not None else item},
-                **hash_factors,
-            )
-            if uuid is None or hash_factors
-            else uuid
-            for item, uuid in zip(items, item_uuids)
-        ]
-    return hashes
 
 
 def _placeholder_ids(hf_config: Any) -> dict[str, int]:

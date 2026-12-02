@@ -1415,7 +1415,7 @@ class InferenceWorker(StreamingWorkerMixin):
 
         A media prompt is a dict of vLLM ``TokensPrompt`` keys (``prompt_token_ids``,
         ``multi_modal_data``, optional ``mm_processor_kwargs`` and ``multi_modal_uuids``).
-        Its result adds the expanded ``prompt_token_ids`` and ``mm_hashes``.
+        Its result adds the expanded ``prompt_token_ids``.
         """
         if self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"Worker not ready: state={self.state.value}")
@@ -1485,11 +1485,9 @@ class InferenceWorker(StreamingWorkerMixin):
             enable_thinking=enable_thinking,
         )
 
-        media_hashes = None
-        if isinstance(effective_prompt, dict):
-            prompt_input, media_hashes = await to_engine_prompt(
-                effective_prompt, self.llm.model_config, self.llm.renderer, request_id
-            )
+        media = isinstance(effective_prompt, dict)
+        if media:
+            prompt_input: Any = await to_engine_prompt(effective_prompt, self.llm.model_config)
         elif isinstance(effective_prompt, list):
             prompt_input = {"prompt_token_ids": effective_prompt}
         else:
@@ -1513,8 +1511,8 @@ class InferenceWorker(StreamingWorkerMixin):
             replica_label=self._replica_label,
             return_back_router_info=return_back_router_info,
         )
-        if media_hashes is not None:
-            add_media_result(result, final_output, media_hashes, request_id)
+        if media:
+            add_media_result(result, final_output, request_id)
         if self._return_reasoning_content:
             self._apply_reasoning_parser(result, reasoning_ended=reasoning_ended)
         if return_action_masks:
