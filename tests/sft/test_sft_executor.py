@@ -68,8 +68,10 @@ class Engine:
         self.module = _model()
         self.boundaries: list[bool] = []
         self.backwards = 0
+        self.forwards = 0
 
     def __call__(self, **kwargs):
+        self.forwards += 1
         return self.module(**kwargs)
 
     def train(self):
@@ -252,14 +254,15 @@ def _packed(documents, width, marks):
     return batch
 
 
+@pytest.mark.parametrize("flag", [{"sample_packing": True}, {"sample_packing": False}, {}])
 @pytest.mark.parametrize("marks", ["positions", "segments", "both"])
 @pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
-def test_sample_packed_rows_train_as_their_documents(loss_fn, marks):
+def test_sample_packed_rows_train_as_their_documents_whatever_the_flag(loss_fn, marks, flag):
     docs = _rows((5, 3, 4, 6), (1, 1, 2, 1))
     split = [(docs["input_ids"][r, :n], docs["labels"][r, :n]) for r, n in enumerate((5, 3, 4, 6))]
     packed = _packed([split[:2], split[2:]], width=12, marks=marks)
     reference, want_loss = _dense_reference([docs] if loss_fn == "sft" else split_dict(docs, 2), loss_fn)
-    engines, loss, _, request = _planned(_request(packed, loss_fn, sample_packing=True), budget=12)
+    engines, loss, _, request = _planned(_request(packed, loss_fn, **flag), budget=12)
     assert int(request["batch"]["input_ids"].shape[0]) == 4
     _assert_dp_grads(engines, reference)
     assert loss == pytest.approx(want_loss, abs=ATOL)
@@ -295,6 +298,11 @@ def test_the_loss_mask_that_would_share_an_sft_requests_prefixes_is_refused():
     assert any(call.has_sharing for call in calls)
     with pytest.raises(ValueError, match="must not carry 'loss_mask'"):
         sft_batching_callback(_request(batch, "sft"))
+
+
+def test_the_batching_callback_refuses_zorro_train_enable_before_dispatch():
+    with pytest.raises(ValueError, match="got zorro_train_enable=True"):
+        sft_batching_callback(_request(_rows(LENGTHS, PROMPTS), "sft", zorro_train_enable=True))
 
 
 def test_a_request_without_the_servers_envelope_is_refused():
@@ -421,12 +429,15 @@ def test_all_pad_rows_are_dropped():
     _assert_dp_grads(engines, reference)
 
 
-def test_an_sft_call_without_dp_size_is_refused():
+@pytest.mark.parametrize("loss_fn", ["sft", "sft_ce"])
+def test_an_sft_call_without_dp_size_is_refused_before_any_forward(loss_fn):
     batch = _rows(LENGTHS, PROMPTS)
     meta = {"pad_token_id": PAD, "global_num_tokens": 30}
     (calls,) = plan_request_calls([batch], meta, CallPlanSettings(max_tokens_per_mb=12))
+    engine = Engine()
     with pytest.raises(ValueError, match="an SFT call with global_num_tokens=.* needs the request's dp_size"):
-        execute_calls(Engine(), batch, meta, {"loss_fn": "sft"}, calls, backward=True, device="cpu", budgeted=True)
+        execute_calls(engine, batch, meta, {"loss_fn": loss_fn}, calls, backward=True, device="cpu", budgeted=True)
+    assert engine.forwards == 0
 
 
 def test_every_sft_call_opens_the_router_replay_call_its_backward_closes(monkeypatch):

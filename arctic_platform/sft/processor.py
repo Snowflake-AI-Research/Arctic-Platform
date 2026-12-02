@@ -211,6 +211,11 @@ def sft_batching_callback(request: dict) -> None:
         )
     _, batch, meta, _ = unpack_batch(request)
     meta = dict(meta)
+    if meta.get("zorro_train_enable") is True:
+        raise ValueError(
+            "an SFT request runs only as planned calls, which zorro_train_enable turns off; got"
+            " zorro_train_enable=True"
+        )
     microbatches = batch if isinstance(batch, list) else [batch]
     if not microbatches or not all(isinstance(microbatch, dict) for microbatch in microbatches):
         raise ValueError(
@@ -259,9 +264,9 @@ def _request_target_count(context: dict) -> int:
 
 
 def _validate_sft_call(context: dict, config: dict) -> None:
-    """An SFT call needs the request's target count, and a packed one each row's first label masked, or the call
-    trains across rows."""
-    _request_target_count(context)
+    """An SFT call needs the request's target count and ``dp_size``, and a packed one each row's first label masked,
+    or the call trains across rows."""
+    _sft_dp_size(context.get("dp_size"), _request_target_count(context))
     cu_seqlens = context.get("cu_seqlens")
     if cu_seqlens is None:
         return
@@ -529,8 +534,9 @@ def _batch_is_packed(batch: dict, meta: dict) -> bool:
 def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_logits: bool) -> dict[str, Any]:
     """Build HF causal-LM kwargs, honoring packed vs dense batches.
 
-    Packed (FA2 varlen):
-      * Pass ``position_ids`` (required for HF to derive ``cu_seqlens``).
+    Packed (a planned call, with ``cu_seqlens`` from its layout, or a direct
+    caller's sample-packed batch, whose ``position_ids`` mark its documents):
+      * Pass ``position_ids``.
       * Omit a synthetic/all-ones ``attention_mask`` — HF casts segment-id
         masks to bool anyway and uses ``position_ids`` for boundaries.
 

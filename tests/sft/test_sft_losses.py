@@ -134,12 +134,10 @@ class TestSFTCELoss(TestCasePlus):
                 "cpu",
             )
 
-    def test_zero_global_tokens_falls_back_without_div_by_zero(self):
-        # All targets masked ⇒ global_num_tokens == 0 across ranks. Scaling must
-        # not divide by zero; it falls back to the per-shard token-mean (result
-        # is a finite 0 here since ce_sum is 0).
+    def test_zero_global_tokens_scales_to_a_zero_on_the_graph(self):
+        # A request without targets trains nothing, but its calls' backward still enters the DP collectives.
         labels = torch.tensor([[-100, -100, -100, -100]])
-        logits = torch.zeros(1, 4, 8)
+        logits = torch.randn(1, 4, 8, requires_grad=True)
         loss, metrics = sft_ce_loss(
             {"logits": logits},
             {"labels": labels},
@@ -148,7 +146,8 @@ class TestSFTCELoss(TestCasePlus):
             "cpu",
         )
         self.assertEqual(metrics["loss.tokens"], 0.0)
-        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(loss.item(), 0.0)
+        self.assertIsNotNone(loss.grad_fn)
 
 
 class _StubEngine:

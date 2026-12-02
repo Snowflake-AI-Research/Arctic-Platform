@@ -167,8 +167,9 @@ keep the model's zero loss on the graph, and a non-finite loss there is
 refused.
 
 The worker refuses an SFT request that bypasses the planned calls: a
-microbatch list that skipped the batching callback, or `zorro_train_enable`.
-A model call also needs the stamped `global_num_tokens`.
+microbatch list that skipped the batching callback, or `zorro_train_enable`,
+which the batching callback already refuses before dispatch.
+A model call also needs the stamped `global_num_tokens` and `dp_size`.
 
 ### Sample packing
 
@@ -203,18 +204,25 @@ is normalized**.
 4. Metrics reconstruct `loss.sum = loss × n_valid` for the reported
    token-mean.
 
-**Behaviour change.** Before planned calls, each rank backpropagated each microbatch's token mean
-unscaled and DeepSpeed averaged the ranks, so the `sft` gradient was the ranks'
-mean of the sum of their microbatches' means: about
-`gradient_accumulation_steps` × the token mean, and weighted per rank rather
-than per token. It is now the request's token mean. Adam and AdamW normalize
-the gradient's scale away, so their update barely changes, but `grad_norm` is
-about that factor smaller under `gradient_accumulation_steps > 1`: a gradient
-clipping threshold tuned for the old `sft` clips less, and SGD's update shrinks
-by that factor. `sft_ce` already divided by the
-request's target count; it changes only where the callback masks a document's
-first label: the target between sample-packed documents, and a left-padded
-row's first real token, which the dense loop predicted from a pad cell.
+**Behaviour change.** The worker's earlier per-microbatch loop backpropagated
+each microbatch's token mean unscaled and DeepSpeed averaged the ranks, so the
+`sft` gradient was the ranks' mean of the sum of their microbatches' means:
+about `gradient_accumulation_steps` × the token mean, and weighted per rank
+rather than per token. It is now the request's token mean. Adam and AdamW
+normalize the gradient's scale away, so their update barely changes, but
+`grad_norm` is about that factor smaller under `gradient_accumulation_steps > 1`:
+a gradient clipping threshold tuned for the earlier `sft` clips less, and SGD's
+update shrinks by that factor. `sft_ce` already divided by the request's
+target count; it changes only where the callback masks a document's first
+label: the target between sample-packed documents, and a left-padded row's
+first real token, which that loop predicted from a pad cell. A left-padded row
+sent without `position_ids` also now takes positions 0, 1, ... from its first
+real token rather than from its first column; rotary embeddings ignore that
+shift, absolute position embeddings do not.
+
+A direct caller of `run_sft_pipeline` or `sft_ce_loss` that sets
+`meta["global_num_tokens"]` must also set `meta["dp_size"]`, and a count of 0
+scales the loss to 0 rather than to the per-shard mean.
 
 ### `sft_ce` — recompute CE from logits
 
