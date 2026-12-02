@@ -11,6 +11,7 @@ from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import spec_decode_grammar
 from arctic_platform.inference.vllm import tp_spec_decode_sync
+from arctic_platform.inference.vllm import window_prefix_hits
 from arctic_platform.inference.vllm import xgrammar_stop_mask
 
 
@@ -63,6 +64,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("packed_kv_pages"),
     )
     monkeypatch.setattr(
+        window_prefix_hits,
+        "ensure_window_prefix_hits_patch",
+        lambda: calls.append("window_prefix_hits"),
+    )
+    monkeypatch.setattr(
         mrope_yarn,
         "ensure_mrope_yarn_fix",
         lambda: calls.append("mrope_yarn"),
@@ -91,6 +97,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "glm5next_lora",
         "kv_group_size",
         "packed_kv_pages",
+        "window_prefix_hits",
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",
