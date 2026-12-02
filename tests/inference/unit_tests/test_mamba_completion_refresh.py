@@ -125,9 +125,11 @@ def manager_methods(monkeypatch):
         ("hybrid_state_fixes", "apply_hybrid_state_fixes"),
         ("tp_spec_decode_sync", "ensure_tp_spec_decode_sync"),
         ("kv_group_size", "ensure_kv_group_size_patch"),
+        ("packed_kv_pages", "ensure_packed_kv_pages_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
         ("glm5next_lora", "ensure_glm5next_lora"),
         ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
+        ("kda_spec_single_state", "ensure_kda_spec_single_state_patch"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")
         setattr(stub, entry, lambda: None)

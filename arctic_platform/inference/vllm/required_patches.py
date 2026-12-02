@@ -22,9 +22,11 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
+    from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
+    from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch
     from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
     from arctic_platform.inference.vllm.spec_decode_grammar import ensure_spec_decode_grammar_fix
     from arctic_platform.inference.vllm.tp_spec_decode_sync import ensure_tp_spec_decode_sync
@@ -38,7 +40,9 @@ def apply_required_vllm_patches() -> None:
     ensure_tp_spec_decode_sync()
     ensure_glm5next_lora()
     ensure_kv_group_size_patch()
+    ensure_packed_kv_pages_patch()
     ensure_dflash_max_position_patch()
     ensure_mrope_yarn_fix()
     ensure_mamba_completion_refresh()
     ensure_deepseek_v41_lora()
+    ensure_kda_spec_single_state_patch()
