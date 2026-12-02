@@ -158,9 +158,10 @@ follow the HuggingFace convention, `labels[s]` the token at `s`), a batch value 
 that is neither `[B, S, ...]` nor `[B]`, a label other than -100 on a padding
 cell, and a document whose `position_ids` do not count 0, 1, ... from its first
 token (so a left-padded row must start its `position_ids` at 0 on its first
-real token, not count the padding). So does a loss-weight mask (any `[B, S]`
-`*_mask` key other than `attention_mask`, such as `loss_mask`) or `prompts`,
-which would let the planner share prompt prefixes across rows. All-masked labels contribute
+real token, not count the padding). So does a loss-weight key (any key
+ending in `_mask` other than `attention_mask`, or one of `LOSS_WEIGHT_KEYS`
+such as `logprob_weights_shifted`) or `prompts`, with which the planner shares
+prompt prefixes across rows. All-masked labels contribute
 `(loss.sum=0, loss.tokens=0)` so they cancel cleanly in the global
 token-mean. Training with `sft` needs a model whose loss honors
 `num_items_in_batch`: a call without targets passes `num_items_in_batch=1` to

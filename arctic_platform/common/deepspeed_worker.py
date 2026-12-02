@@ -534,7 +534,7 @@ class DeepSpeedWorker:
         """The ``zorro_train_enable`` and microbatch-list loop: ``gradient_accumulation_steps`` row chunks, one
         call each."""
         grad_accum_steps = self.engine.gradient_accumulation_steps()
-        # H3: list-of-microbatches from the client skips concat→split_dict.
+        # A list of microbatches from the client skips concat→split_dict.
         if isinstance(batch_data, list):
             micro_batch_data = batch_data
             if len(micro_batch_data) != grad_accum_steps:

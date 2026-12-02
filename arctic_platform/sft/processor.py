@@ -93,8 +93,8 @@ def _row_tensors(microbatch: dict) -> list[str]:
             continue
         if is_loss_weight_key(key) or key == "prompts":
             raise ValueError(
-                f"an SFT request trains on its labels and must not carry {key!r}, which lets the planner share "
-                "prompt prefixes across rows; SFT calls do not share"
+                f"an SFT request trains on its labels and must not carry {key!r}, a loss-weight key; a [B, S] one "
+                "lets the planner share prompt prefixes across rows, and SFT calls do not share"
             )
         if not torch.is_tensor(value):
             raise ValueError(

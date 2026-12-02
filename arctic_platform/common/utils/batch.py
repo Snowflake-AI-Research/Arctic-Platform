@@ -393,7 +393,7 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None
         shards = [dict(batch=per_worker[i], meta=meta_data, processing=processing) for i in range(num_workers)]
         return shards, reorder_indices
 
-    # --- legacy concatenated-tensor path ---
+    # --- one [B, S] dict ---
     # position_ids may have been dropped on the wire (client-side optimization);
     # reconstruct them from attention_mask before anything consumes them.
     if meta_data.get("drop_position_ids", False) and "position_ids" not in batch_data:
