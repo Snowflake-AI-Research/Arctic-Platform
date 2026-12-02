@@ -9,7 +9,6 @@ from typing import Any
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import ray
 import torch
 
 from arctic_platform.inference.server.worker import WorkerLifecycleState
@@ -23,7 +22,6 @@ from arctic_platform.inference.vllm.dense_prompt_logprobs import (
 )
 
 
-@ray.remote
 class DummyWorker:
     """Mimics InferenceWorker without vLLM. Generates deterministic dummy outputs."""
 

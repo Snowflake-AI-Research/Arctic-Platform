@@ -148,11 +148,12 @@ class ReplicaPool:
     requests to them.
 
     Args:
-        worker_cls: Ray actor class for inference workers.
+        worker_cls: Inference worker class, run as a Ray actor. A plain class
+            is wrapped with ``ray.remote``; anything else is used as is.
     """
 
     def __init__(self, worker_cls=InferenceWorker) -> None:
-        self._worker_cls = worker_cls
+        self._worker_cls = ray.remote(worker_cls) if inspect.isclass(worker_cls) else worker_cls
         self._prefix_routing = os.environ.get(
             "ARCTIC_PREFIX_ROUTING_DISABLED", ""
         ).lower() not in ("1", "true", "yes")

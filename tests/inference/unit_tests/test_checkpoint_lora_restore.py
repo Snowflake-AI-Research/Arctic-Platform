@@ -100,7 +100,7 @@ def _pack(tmp_path):
 
 
 def _worker(engine):
-    cls = worker_module.InferenceWorker.__ray_metadata__.modified_class
+    cls = worker_module.InferenceWorker
     worker = object.__new__(cls)
     worker.llm = engine
     worker._served_checkpoint_lora_dir = None
