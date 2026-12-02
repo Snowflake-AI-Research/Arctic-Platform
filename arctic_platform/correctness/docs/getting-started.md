@@ -109,7 +109,7 @@ All subsequent commands run from the checkout root.
 
 ### A. Use An Agent With The Correctness Skill
 
-**Give the agent the config path to onboard all applicable checks.** The [correctness skill](../../../skills/correctness/SKILL.md) discovers prerequisites and retained attempts, updates the progress report and preserves compatible records. Optional check IDs narrow an intentional request.
+**Give the agent the config path to onboard all applicable checks.** The [correctness skill](../../../.agents/skills/correctness/SKILL.md) discovers prerequisites and retained attempts, updates the progress report and preserves compatible records. Optional check IDs narrow an intentional request.
 
 ```text
 Use the correctness skill to onboard
@@ -204,7 +204,7 @@ It shouldn't be needed for model archs that have already been onboarded in the p
 **Give the coding agent only the config path and the operation you intended.** If any manual step fails, ask:
 
 ```text
-Use skills/correctness/SKILL.md to fix onboarding for
+Use .agents/skills/correctness/SKILL.md to fix onboarding for
 arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full--fp32.json,
 then run both single-step-grads and single-step-optimizer.
 Discover the environment, reports, logs and prepared artifacts yourself.
