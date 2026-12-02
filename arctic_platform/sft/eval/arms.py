@@ -54,6 +54,7 @@ def ds_config(*, world_size: int = 1) -> dict[str, Any]:
         "train_batch_size": world_size * MICRO_BATCH,
         "gradient_accumulation_steps": 1,
         "bf16": {"enabled": True},
+        "data_types": {"grad_accum_dtype": "bf16"},
         "zero_optimization": {
             "stage": 2,
             "offload_optimizer": {"device": "cpu"},

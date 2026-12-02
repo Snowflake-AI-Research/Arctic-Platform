@@ -27,8 +27,10 @@ Example::
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import socket
+import time
 from pathlib import Path
 
 import ray
@@ -77,21 +79,39 @@ def _worker_stats_or_none(worker: "ray.actor.ActorHandle") -> dict | None:
         return None
 
 
+_REBUILD_ATTEMPTS = 20
+_REBUILD_WAIT_S = 15
+
+
 def _restart_worker(holder: dict, model_name: str, arm: str) -> None:
     # An OOM or assertion inside forward_backward leaves the actor unusable for later probes.
     try:
         ray.get(holder["worker"].destroy.remote())
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"restart_worker destroy failed: {type(exc).__name__}: {exc}")
     ray.kill(holder["worker"])
-    holder["worker"] = _build_worker(model_name, arm)
+    # ray.kill returns before the old actor's process has exited and released its GPU memory, so the replacement's
+    # initialize can fail with a CUDA out-of-memory error until it has.
+    for attempt in range(1, _REBUILD_ATTEMPTS + 1):
+        try:
+            holder["worker"] = _build_worker(model_name, arm)
+            return
+        except Exception as exc:
+            if attempt == _REBUILD_ATTEMPTS:
+                raise
+            print(f"restart_worker build attempt {attempt} failed: {type(exc).__name__}; retrying in {_REBUILD_WAIT_S}s")
+            time.sleep(_REBUILD_WAIT_S)
 
 
 def _build_worker(model_name: str, arm: str) -> "ray.actor.ActorHandle":
     # DeepSpeedWorker is a Ray actor. The Ray server creates it with num_gpus=1 per rank.
     ray.init(ignore_reinit_error=True, log_to_driver=True)
     worker = DeepSpeedWorker.options(num_gpus=1).remote(rank=0, world_size=1, master_port=_free_port())
-    ray.get(worker.initialize.remote(socket.gethostname(), job_config(model_name, arm, world_size=1)))
+    try:
+        ray.get(worker.initialize.remote(socket.gethostname(), job_config(model_name, arm, world_size=1)))
+    except Exception:
+        ray.kill(worker)  # a failed actor still holds the GPU resource the next build needs
+        raise
     return worker
 
 
@@ -101,6 +121,13 @@ def main() -> None:
     parser.add_argument("--arm", required=True, choices=["gc", "tiling", "offload", "tiling_offload"])
     parser.add_argument("--start-length", type=int, default=None, help="defaults to the AT wall for this arm")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--max-probes", type=int, default=40, help="probe budget for the climb and the bisection")
+    parser.add_argument(
+        "--max-peak-gib",
+        type=float,
+        default=None,
+        help="count a probe whose peak allocated GPU memory exceeds this many GiB as failed (over_cap)",
+    )
     parser.add_argument(
         "--offload-engine",
         choices=["arctic", "deepspeed"],
@@ -140,12 +167,23 @@ def main() -> None:
         ray.get(worker.__ray_call__.remote(_reset_stats))
         batch = pack_exact_length(tokenizer, texts, length, pad_token_id=int(tokenizer.pad_token_id))
 
+        losses: list[float | None] = []
+
         def one_step() -> None:
-            ray.get(worker.forward_backward.remote(batch))
+            out = ray.get(worker.forward_backward.remote(batch))
             ray.get(worker.step.remote())
+            losses.append(out.get("avg_loss") if isinstance(out, dict) else None)
 
         times, failure = timed_steps(one_step, warmup=WARMUP_STEPS, steps=PROBE_STEPS)
         stats = _worker_stats_or_none(worker)
+        over_cap = (
+            failure is None
+            and args.max_peak_gib is not None
+            and stats is not None
+            and stats["peak_gpu_mib"] > args.max_peak_gib * 1024
+        )
+        if over_cap:
+            failure = "over_cap"
         result = ProbeResult(
             length=length,
             passed=failure is None,
@@ -154,15 +192,19 @@ def main() -> None:
             peak_gpu_mib=stats["peak_gpu_mib"] if stats else None,
             host_rss_gib=stats["host_rss_gib"] if stats else None,
         )
-        if failure is not None:
-            _restart_worker(holder, args.model, args.arm)
+        finite = bool(losses) and all(x is not None and math.isfinite(x) for x in losses)
+        # Printed before any restart so a failure is logged even if the restart fails.
         print(
             f"probe_end length={length} passed={result.passed} failure={result.failure} "
-            f"peak_gpu_mib={result.peak_gpu_mib} host_rss_gib={result.host_rss_gib}"
+            f"peak_gpu_mib={result.peak_gpu_mib} host_rss_gib={result.host_rss_gib} "
+            f"step_s={[round(t, 1) for t in times]} losses={losses} finite={finite}",
+            flush=True,
         )
+        if failure is not None and not over_cap:
+            _restart_worker(holder, args.model, args.arm)
         return result
 
-    wall, history = climb_then_bisect(start, probe)
+    wall, history = climb_then_bisect(start, probe, max_probes=args.max_probes)
     write_history(args.out, args.model, args.arm, wall, history)
     print(f"eval_done wall={wall} probes={len(history)} out={args.out}")
     ray.get(holder["worker"].destroy.remote())

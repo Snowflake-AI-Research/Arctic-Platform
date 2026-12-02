@@ -38,6 +38,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig, Pre
 
 from arctic_platform.model.config import ActivationCheckpointConfig
 from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
+from arctic_platform.model.implementations.gpu.causal_conv1d_split import install_causal_conv1d_index_split
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
@@ -463,6 +464,7 @@ def get_model(
     assert model.lm_head.weight.dtype == dtype, (
         f"LM head dtype wasnt loaded correctly {model.lm_head.weight.dtype} != {dtype}"
     )
+    install_causal_conv1d_index_split(model)
     return model
 
 

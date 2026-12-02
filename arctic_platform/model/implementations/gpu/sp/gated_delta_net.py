@@ -28,6 +28,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from ..causal_conv1d_split import causal_conv1d_offset_limit
+from ..causal_conv1d_split import split_causal_conv1d_on_index_overflow
 from ..packing import cu_seqlens_from_position_ids
 from .collectives import sequence_head_all_to_all
 
@@ -638,7 +640,12 @@ def _resolve_gated_delta_net_kernel(module: nn.Module, attribute: str):
         package = importlib.import_module(package_name)
     except ImportError:
         return dispatch
-    return getattr(package, package_attribute, dispatch)
+    kernel = getattr(package, package_attribute, dispatch)
+    offset_limit = causal_conv1d_offset_limit(dispatch)
+    if offset_limit is not None and kernel is not dispatch:
+        # An index-split dispatch resolves to the package function under the same split.
+        kernel = split_causal_conv1d_on_index_overflow(kernel, offset_limit=offset_limit)
+    return kernel
 
 
 def _has_gated_delta_net_kernel_slot(module: nn.Module, attribute: str) -> bool:

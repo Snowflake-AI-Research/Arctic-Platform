@@ -140,6 +140,9 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         dtype=ctx.spec.dtype,
         **kwargs,
     )
+    from arctic_platform.model.implementations.gpu.causal_conv1d_split import install_causal_conv1d_index_split
+
+    install_causal_conv1d_index_split(model)
     if model.config.model_type == "qwen3":
         from transformers.loss.loss_utils import ForCausalLMLoss
 
