@@ -636,7 +636,9 @@ the per-token outputs gathered back to the whole call, so loss, metrics and
 log-probs are SP=1's up to kernel rounding. Full logits stay on each window,
 so grouped KD builds its candidate buckets from them before the gather, and
 GRPO with no log-prob post scores them there (the response then also carries
-those `logprobs`). Each call passes its segment
+those `logprobs`). A call's vocabulary `action_masks` reach the chunked head
+as each window's share: a constraint goes to the window holding the token
+whose logit it masks. Each call passes its segment
 boundaries to flash attention, so a one-row call runs the varlen kernel where
 SP=1 runs the dense one. The `log_prob` job splits and merges the same way; its
 cells at padding hold zero, and its positions restart at each row's first
@@ -644,8 +646,7 @@ token where SP=1 counts left padding. The
 worker refuses at load other model types, providers and attention
 implementations, Liger (`model_provider="liger"` or `use_liger`),
 `prefix_sharing`, `zorro_train_enable` and expert
-parallelism, and it refuses SFT and microbatch-list requests. The server
-refuses a request with vocabulary `action_masks` before it dispatches any shard.
+parallelism, and it refuses SFT and microbatch-list requests.
 
 A request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job.

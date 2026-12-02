@@ -26,6 +26,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+import test_execute_calls_action_masks as masked
 import torch
 import torch.distributed as dist
 from test_execute_calls import META
@@ -46,7 +47,8 @@ from test_grouped_distillation import _kd_config
 from torch import nn
 
 from arctic_platform.common.packing import layout as layout_module
-from arctic_platform.common.utils.batch import refuse_action_masks
+from arctic_platform.model.implementations.gpu.action_masks import action_mask_entries
+from arctic_platform.model.implementations.gpu.action_masks import action_masks_from_entries
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.rl.processors.compute_logprobs import compute_logprobs_post
 from arctic_platform.rl.processors.execute import execute_calls
@@ -166,6 +168,23 @@ def _run(case, engine, sequence_group=None):
     }
 
 
+def _run_action_masked(sequence_group=None) -> dict:
+    """The action-mask shard's calls through the chunked head: each call's masks and log-probs as the head saw them."""
+    engine = masked._Engine()
+    shard, plan = masked._masked_shard(), masked._two_call_plan()
+    execute_calls(
+        engine,
+        shard,
+        masked.META,
+        masked.PROCESSING,
+        plan,
+        backward=False,
+        device="cpu",
+        sequence_group=sequence_group,
+    )
+    return {"masks": [kwargs.get("action_masks") for kwargs in engine.calls], "logprobs": engine.logprobs}
+
+
 def _rank_main(rank, size, rendezvous, out_dir):
     import deepspeed.comm
     from deepspeed.utils import groups
@@ -196,7 +215,15 @@ def _rank_main(rank, size, rendezvous, out_dir):
             lambda **kwargs: SimpleNamespace(**model(**kwargs)), LOG_PROB_IDS, LOG_PROB_IDS != 0, dist.group.WORLD
         )
         grouped_kd = {grouped: _run_grouped_kd(dist.group.WORLD, grouped=grouped) for grouped in (True, False)}
-        torch.save({"calls": calls, "log_probs": log_probs, "grouped_kd": grouped_kd}, f"{out_dir}/rank{rank}.pt")
+        torch.save(
+            {
+                "calls": calls,
+                "log_probs": log_probs,
+                "grouped_kd": grouped_kd,
+                "action_masked": _run_action_masked(dist.group.WORLD),
+            },
+            f"{out_dir}/rank{rank}.pt",
+        )
     finally:
         dist.destroy_process_group()
 
@@ -330,50 +357,46 @@ def test_sp_refuses_prefix_sharing_calls(monkeypatch):
         execute_calls(Engine(), batch, META, PROCESSING, plan, backward=True, device="cpu", sequence_group=group)
 
 
-class NoForwardEngine(Engine):
-    def __call__(self, *args, **kwargs):
-        raise AssertionError("the refusal must come before any forward")
+def test_sp_windows_get_their_projection_of_each_calls_action_masks(sp_ranks):
+    whole = _run_action_masked()
+    for call, (call_masks, call_logprobs) in enumerate(zip(whole["masks"], whole["logprobs"])):
+        tokens = int(call_logprobs.shape[1])
+        reassembled = []
+        for rank, out in enumerate(sp_ranks):
+            start = rank * SequenceWindow(None, len(sp_ranks), rank, tokens).window_tokens
+            local = action_mask_entries(out["action_masked"]["masks"][call])
+            reassembled += [(position + start, mode, ids) for position, mode, ids in local]
+        assert reassembled == action_mask_entries(call_masks)
+        windows = torch.cat([out["action_masked"]["logprobs"][call] for out in sp_ranks], dim=1)
+        torch_assert_close(windows[:, :tokens], call_logprobs)
 
 
-ROW_MASK = {
-    "seq_len": 3,
-    "vocab_size": 32,
-    "positions": [1],
-    "set_indices": [0],
-    "set_modes_allow": [True],
-    "set_offsets": [0, 1],
-    "token_ids": [5],
-}
-
-
-@pytest.mark.parametrize("on", ["batch", "meta"])
-def test_sp_refuses_action_masks_before_any_forward(monkeypatch, on):
-    group = object()
-    world_size = dist.get_world_size
-    monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2 if g is group else world_size(g))
-    batch, _, _ = _shard(PROMPTS, RESPONSES)
-    masks = [ROW_MASK] + [None] * (int(batch["input_ids"].shape[0]) - 1)
-    batch, meta = (
-        ({**batch, "action_masks": masks}, META) if on == "batch" else (batch, {**META, "action_masks": masks})
-    )
-    with pytest.raises(ValueError, match="action_masks under sequence parallelism"):
-        execute_calls(
-            NoForwardEngine(),
-            batch,
-            meta,
-            PROCESSING,
-            _plan(batch, budget=24),
-            backward=True,
-            device="cpu",
-            sequence_group=group,
+@pytest.mark.parametrize("size", [2, 3])
+def test_window_action_masks_go_to_the_window_holding_each_source(size):
+    tokens = 7
+    entries = [(position, position % 2 == 0, (position, position + 1)) for position in range(1, tokens + 1)]
+    call = action_masks_from_entries(seq_len=tokens + 1, vocab_size=masked.VOCAB, entries=entries)
+    windows = [SequenceWindow(None, size, rank, tokens) for rank in range(size)]
+    projected = [window.action_masks(call) for window in windows]
+    reassembled = []
+    for window, masks in zip(windows, projected):
+        start = window.rank * window.window_tokens
+        assert masks["seq_len"] == window.window_tokens + 1
+        local = action_mask_entries(masks)
+        # Every source is this window's and a real token, never the pad tail.
+        assert all(
+            0 <= position - 1 < window.window_tokens and start + position - 1 < tokens for position, *_ in local
         )
-
-
-def test_action_mask_refusal_passes_unconstrained_rows():
-    refuse_action_masks({}, {"action_masks": None}, {"action_masks": [None, None]})
-    for masks in (ROW_MASK, [None, ROW_MASK], (ROW_MASK,)):
-        with pytest.raises(ValueError, match="action_masks under sequence parallelism"):
-            refuse_action_masks({}, {"action_masks": masks})
+        reassembled += [(position + start, mode, ids) for position, mode, ids in local]
+    assert reassembled == action_mask_entries(call)
+    # Window 0's last token predicts window 1's first, and its constraint stays on rank 0.
+    assert action_mask_entries(projected[0])[-1][0] == windows[0].window_tokens
+    first_only = action_masks_from_entries(seq_len=tokens + 1, vocab_size=masked.VOCAB, entries=entries[:1])
+    assert windows[1].action_masks(first_only) is None
+    with pytest.raises(ValueError, match="span 7 targets"):
+        windows[0].action_masks(
+            action_masks_from_entries(seq_len=tokens, vocab_size=masked.VOCAB, entries=entries[:-1])
+        )
 
 
 class ScalarLossLM(nn.Module):

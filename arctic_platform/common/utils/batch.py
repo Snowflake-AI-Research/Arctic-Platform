@@ -34,18 +34,6 @@ def dp_sp_world_size(world_size: int, sp_size: int = 1) -> int:
     return world_size // sp_size
 
 
-def refuse_action_masks(*sources: dict) -> None:
-    """Raise when a request carries vocabulary ``action_masks``: no SP window packs or projects them yet.
-
-    A row-aligned list whose rows are all ``None`` constrains nothing and passes.
-    """
-    for source in sources:
-        masks = source.get("action_masks")
-        rows = masks if isinstance(masks, (list, tuple)) else [masks]
-        if any(mask is not None for mask in rows):
-            raise ValueError("vocabulary action_masks under sequence parallelism are not supported yet; set sp_size=1")
-
-
 def shard_token_stats(batch_data: dict, meta_data: dict | None = None) -> dict[str, int]:
     """Summarize valid token counts for DP straggler diagnosis."""
     stats: dict[str, int] = {}
@@ -375,8 +363,6 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1, call_plan=None
     meta_data = dict(meta_data)
     sp_size = resolve_parallelism_degree(sp_size, "sp_size")
     if sp_size > 1:
-        # Before the DP cut: a mask on one shard's rows would otherwise stop only that SP group.
-        refuse_action_masks(meta_data, *(batch_data if isinstance(batch_data, list) else [batch_data]))
         shards, reorder_indices = _split_batch(batch, dp_sp_world_size(num_workers, sp_size), call_plan=call_plan)
         return [shard for shard in shards for _ in range(sp_size)], reorder_indices
     meta_data.update(dp_size=num_workers)

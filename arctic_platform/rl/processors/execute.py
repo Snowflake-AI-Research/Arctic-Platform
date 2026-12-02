@@ -45,7 +45,6 @@ from arctic_platform.common.packing import select_rows
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.groups import batch_input_ids
 from arctic_platform.common.utils.batch import combine_metric_microbatches
-from arctic_platform.common.utils.batch import refuse_action_masks
 from arctic_platform.rl.utils.batch import detensorize
 
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
@@ -291,8 +290,6 @@ def execute_calls(
     sequence_size = dist.get_world_size(sequence_group) if sequence_group is not None else 1
     if sequence_size > 1 and any(call.has_sharing for call in calls):
         raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
-    if sequence_size > 1:
-        refuse_action_masks(batch, meta)
     batch = dict(batch)
     row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
     packed: dict[int, PackedCall] = {}

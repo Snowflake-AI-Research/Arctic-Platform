@@ -227,17 +227,16 @@ class TestDpSizeDividesBySp(TestCasePlus):
         rows = torch.cat([shard["batch"]["input_ids"] for shard in one_per_replica(shards, 2)])
         self.assertEqual(sorted(rows[:, 0].tolist()), list(range(0, 16, 2)))
 
-    def test_split_refuses_action_masks_on_any_row_before_the_dp_cut(self):
-        for on in ("batch", "meta"):
-            envelope = self._envelope()
-            rows = int(envelope["batch"]["input_ids"].shape[0])
-            envelope[on] = {**envelope[on], "action_masks": [None] * (rows - 1) + [{"seq_len": 1, "vocab_size": 8}]}
-            with self.subTest(on=on), self.assertRaisesRegex(ValueError, "action_masks under sequence parallelism"):
-                _split_batch(envelope, num_workers=4, sp_size=2)
+    def test_sp_split_sends_each_replica_its_rows_action_masks(self):
         envelope = self._envelope()
-        rows = int(envelope["batch"]["input_ids"].shape[0])
-        envelope["batch"] = {**envelope["batch"], "action_masks": [None] * rows}
-        self.assertEqual(len(_split_batch(envelope, num_workers=4, sp_size=2)[0]), 4)
+        first_tokens = envelope["batch"]["input_ids"][:, 0].tolist()
+        envelope["batch"] = {**envelope["batch"], "action_masks": [{"first_token": token} for token in first_tokens]}
+        shards, _ = _split_batch(envelope, num_workers=4, sp_size=2)
+        for shard in shards:
+            self.assertEqual(
+                [mask["first_token"] for mask in shard["batch"]["action_masks"]],
+                shard["batch"]["input_ids"][:, 0].tolist(),
+            )
 
     def test_one_per_replica_keeps_each_sp_groups_first_rank(self):
         self.assertEqual(one_per_replica(list("abcdef"), 2), ["a", "c", "e"])

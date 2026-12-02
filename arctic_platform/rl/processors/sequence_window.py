@@ -123,8 +123,35 @@ class SequenceWindow:
             key: self.cut(value, 1, _pad_value(key, pad_token_id)) if self._is_call(value, axis=1) else value
             for key, value in batch.items()
         }
+        if windowed.get("action_masks") is not None:
+            windowed["action_masks"] = self.action_masks(windowed["action_masks"])
         windowed.update(self.varlen_kwargs(cu_seqlens))
         return windowed
+
+    def action_masks(self, masks: dict) -> dict | None:
+        """The call's vocabulary ``action_masks`` projected onto this window, or ``None`` if none falls in it.
+
+        The call's mask is in target coordinates over its packed tokens: constraint ``p`` applies to the logit at
+        source ``p - 1``, which can be the previous window's last token. So it goes to the window holding that
+        source, as ``p - start``; the ranks' projections reassemble into the call's mask.
+        """
+        from arctic_platform.model.implementations.gpu.action_masks import action_mask_entries
+        from arctic_platform.model.implementations.gpu.action_masks import action_masks_from_entries
+        from arctic_platform.model.implementations.gpu.action_masks import normalize_action_masks
+
+        masks = normalize_action_masks(masks)
+        if masks["seq_len"] != self.tokens + 1:
+            raise ValueError(f"action_masks span {masks['seq_len']} targets, not the call's {self.tokens + 1}")
+        start, end = token_window(self.padded_tokens, self.size, self.rank)
+        return action_masks_from_entries(
+            seq_len=self.window_tokens + 1,
+            vocab_size=masks["vocab_size"],
+            entries=[
+                (position - start, mode, ids)
+                for position, mode, ids in action_mask_entries(masks)
+                if start <= position - 1 < end
+            ],
+        )
 
     def varlen_kwargs(self, cu_seqlens: torch.Tensor) -> dict:
         """Flash varlen boundaries of the padded call, for the core attention that sees it whole after the all-to-all.
@@ -159,6 +186,8 @@ class SequenceWindow:
             )
             for key, value in context.items()
         }
+        if windowed.get("action_masks") is not None:
+            windowed["action_masks"] = self.action_masks(windowed["action_masks"])
         labels = torch.roll(input_ids.reshape(-1), shifts=-1, dims=0)
         windowed[NEXT_TOKEN_LABELS] = self.cut(labels, 0, pad_token_id).unsqueeze(0)
         return windowed
