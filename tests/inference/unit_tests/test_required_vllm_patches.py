@@ -13,6 +13,7 @@ from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import flashmla_sparse_dcp
 from arctic_platform.inference.vllm import glm5next_lora
 from arctic_platform.inference.vllm import hybrid_state_fixes
+from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
@@ -111,6 +112,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_deepseek_v41_lora",
         lambda: calls.append("deepseek_v41_lora"),
     )
+    monkeypatch.setattr(
+        kda_spec_single_state,
+        "ensure_kda_spec_single_state_patch",
+        lambda: calls.append("kda_spec_single_state"),
+    )
 
     monkeypatch.setattr(
         sparse_mla_verify_rows,
@@ -139,6 +145,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "mamba_completion_refresh",
         "deepseek_v41_lora",
         "sparse_mla_verify_rows",
+        "kda_spec_single_state",
     ]
 
 
