@@ -102,12 +102,93 @@ def _response_windows(selected: dict, layout: PackedLayout) -> dict:
     }
 
 
-def pack_call(batch: dict, meta: dict, call: PlannedCall, device: torch.device | str) -> PackedCall:
+def _take_row_action_masks(batch: dict, meta: dict, calls: Sequence[PlannedCall], n_rows: int) -> list | None:
+    """Pop the request's row-aligned ``action_masks`` off ``batch``, refusing masks no call would apply.
+
+    The list is the shard's, one entry per row (``None`` for an unconstrained row); each call packs its own rows'
+    entries (:func:`_call_action_masks`). Only the chunked LM head applies them, when ``dss_compute_logprobs`` asks
+    it for log-probs; any other forward drops them and the loss trains on unconstrained denominators.
+    """
+    if meta.get("action_masks") is not None:
+        raise ValueError(
+            "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they "
+            "are split with their rows"
+        )
+    row_masks = batch.pop("action_masks", None)
+    if row_masks is None:
+        return None
+    if not isinstance(row_masks, list):
+        raise ValueError(f"action_masks must be a row-aligned list, got {type(row_masks).__name__}")
+    if len(row_masks) != n_rows:
+        raise ValueError(f"action_masks has {len(row_masks)} entries for {n_rows} rows")
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+
+    if not constrains_any_row(row_masks):
+        return None
+    if not batch.get("dss_compute_logprobs"):
+        raise ValueError(
+            "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True and "
+            "load the model with patches.lm_head.token_chunk_size, or the masks would be ignored"
+        )
+    if any(call.has_sharing for call in calls):
+        raise ValueError("vocabulary action_masks under prefix sharing are not supported yet; turn prefix sharing off")
+    return row_masks
+
+
+def _call_action_masks(row_masks: list, call: PlannedCall, attention_mask: torch.Tensor, layout: PackedLayout):
+    """One mask over the call's packed tokens, from its rows' entries of the request's row-aligned list.
+
+    A row's position ``p`` constrains the logit at its ``p - 1``-th valid token, which predicts its ``p``-th; packed,
+    that is target ``row_index`` of the ``p - 1``-th token plus one. Position 0 has no source in its row and is
+    dropped, as the head drops it on an unpacked row.
+    """
+    from arctic_platform.model.implementations.gpu.action_masks import action_mask_entries
+    from arctic_platform.model.implementations.gpu.action_masks import action_masks_from_entries
+    from arctic_platform.model.implementations.gpu.action_masks import normalize_action_masks
+
+    valid = attention_mask.bool().cpu()
+    row_index = layout.row_index.cpu()
+    vocab_size = None
+    entries = []
+    for local, row in enumerate(call.rows):
+        masks = normalize_action_masks(row_masks[row], context=f"action_masks[{row}]")
+        if masks is None:
+            continue
+        if vocab_size is not None and masks["vocab_size"] != vocab_size:
+            raise ValueError("action_masks rows disagree on vocab_size")
+        vocab_size = masks["vocab_size"]
+        tokens = row_index[local][valid[local]].tolist()
+        if masks["positions"] and masks["positions"][-1] >= len(tokens):
+            raise ValueError(
+                f"action_masks[{row}] constrains position {masks['positions'][-1]}, past the row's {len(tokens)} "
+                "valid tokens; positions index the row's unpadded sequence"
+            )
+        entries.extend(
+            (tokens[position - 1] + 1, mode, ids) for position, mode, ids in action_mask_entries(masks) if position
+        )
+    if vocab_size is None:
+        return None
+    return action_masks_from_entries(seq_len=layout.num_tokens + 1, vocab_size=vocab_size, entries=entries)
+
+
+def pack_call(
+    batch: dict,
+    meta: dict,
+    call: PlannedCall,
+    device: torch.device | str,
+    *,
+    row_action_masks: list | None = None,
+    loss: bool = False,
+    label_shift: int = 0,
+) -> PackedCall:
     """Select ``call``'s rows from the shard ``batch`` and pack them with their layout.
 
     The layout shares the call's planned groups. Its positions replace the batch's, and ``cu_seqlens`` are its
     attention segments; under sharing those are not loss rows, which is why sharing is token-mean only until the
-    loss PR. A batch without ``routed_experts`` declares that this call replays no routes.
+    loss PR. A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
+    the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
+    batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
+    :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).
     """
     input_ids = batch_input_ids(batch)
     if input_ids is None or "attention_mask" not in batch:
@@ -126,7 +207,8 @@ def pack_call(batch: dict, meta: dict, call: PlannedCall, device: torch.device |
         routed_experts=routed if torch.is_tensor(routed) else None,
         router_replay=None if torch.is_tensor(routed) else False,
     )
-    packed = pack_with_layout(selected, layout)
+    packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss)
+    # The shard can stay on the host while the model runs on ``device``.
     packed["position_ids"] = packed["position_ids"].to(device)
     model_batch = {key: value for key, value in packed.items() if key not in _ENGINE_FWD_KEYS or key in batch}
     model_batch["position_ids"] = packed["position_ids"]
@@ -138,6 +220,11 @@ def pack_call(batch: dict, meta: dict, call: PlannedCall, device: torch.device |
         context.update(windows)
     context["cu_seqlens"] = layout.cu_seqlens.to(device)
     context["packed_loss_scale_factor"] = layout.packed_loss_scale_factor
+    if row_action_masks is not None:
+        masks = _call_action_masks(row_action_masks, call, selected["attention_mask"], layout)
+        if masks is not None:
+            model_batch["action_masks"] = masks
+            context["action_masks"] = masks
     return PackedCall(layout=layout.to(device), model_batch=model_batch, context=context)
 
 
@@ -206,10 +293,14 @@ def execute_calls(
         raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
     if sequence_size > 1:
         refuse_action_masks(batch, meta)
+    batch = dict(batch)
+    row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
     packed: dict[int, PackedCall] = {}
     for call in calls:
         if call.source_index not in packed:
-            packed[call.source_index] = pack_call(batch, meta, call, device)
+            packed[call.source_index] = pack_call(
+                batch, meta, call, device, row_action_masks=row_masks, loss=loss_object is not None
+            )
     if sorted(packed) != list(range(len(packed))):
         raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
     reduction: PackedLossReduction | None = None

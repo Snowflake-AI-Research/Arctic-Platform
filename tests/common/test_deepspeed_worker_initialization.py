@@ -130,8 +130,11 @@ def test_sp_refuses_liger_in_either_spelling(tmp_path, liger):
         worker._register_sequence_parallel(spec, config, config["model_provider"])
 
 
-@pytest.mark.parametrize("on", ["kwargs", "context"])
-def test_sp_log_probs_refuse_action_masks_before_any_forward(on):
+@pytest.mark.parametrize(
+    "on, refusal",
+    [("kwargs", "full logits, which vocabulary action_masks"), ("context", "under sequence parallelism")],
+)
+def test_sp_log_probs_refuse_action_masks_before_any_forward(on, refusal):
     pytest.importorskip("ray")
     pytest.importorskip("deepspeed")
     from arctic_platform.common import deepspeed_worker as mod
@@ -142,5 +145,5 @@ def test_sp_log_probs_refuse_action_masks_before_any_forward(on):
     input_ids = torch.tensor([[1, 2, 3]])
     request = {"kwargs": {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}, "context": {}}
     request[on]["action_masks"] = [{"seq_len": 3, "vocab_size": 8, "positions": [1]}]
-    with pytest.raises(ValueError, match="action_masks under sequence parallelism"):
+    with pytest.raises(ValueError, match=refusal):
         worker.compute_log_probs(request)

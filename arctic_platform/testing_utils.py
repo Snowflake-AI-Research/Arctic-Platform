@@ -274,7 +274,7 @@ def flash_attn_varlen_reference(
     cu_seqlens_k,
     max_seqlen_q=None,
     max_seqlen_k=None,
-    causal=True,
+    causal=False,
     window_size=(-1, -1),
     softmax_scale=None,
     **unused,
@@ -284,10 +284,16 @@ def flash_attn_varlen_reference(
     Follows flash-attn >= 2.1 semantics: the causal mask is aligned bottom-right when a segment has more
     keys than queries, ``window_size=(left, right)`` bounds keys to ``[i - left, i + right]`` around query
     ``i``'s aligned position (``right`` is ignored when causal), and fewer K/V heads than Q heads is GQA.
+    Like flash-attn, ``causal`` defaults to ``False``, and a ``max_seqlen_q`` / ``max_seqlen_k`` shorter than a
+    segment is an error rather than silently ignored.
     """
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     cu_q = [int(x) for x in cu_seqlens_q.tolist()]
     cu_k = [int(x) for x in cu_seqlens_k.tolist()]
+    for name, bound, cu in (("max_seqlen_q", max_seqlen_q, cu_q), ("max_seqlen_k", max_seqlen_k, cu_k)):
+        longest = max((b - a for a, b in zip(cu, cu[1:])), default=0)
+        if bound is not None and int(bound) < longest:
+            raise ValueError(f"{name}={int(bound)} is shorter than the longest segment ({longest})")
     left, right = window_size if window_size is not None else (-1, -1)
     out = []
     for s in range(len(cu_q) - 1):

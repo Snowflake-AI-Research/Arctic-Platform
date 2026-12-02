@@ -916,12 +916,19 @@ class DeepSpeedWorker:
         per-token log-probs ``[shard_B, S-1]`` on CPU. The DeepSpeed engine ignores ``top_k`` (unlike the vLLM path).
         """
         _, kwargs, meta, _ = unpack_batch(batch)
+        from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+
+        if constrains_any_row(kwargs.get("action_masks")):
+            raise ValueError(
+                "compute_log_probs scores full logits, which vocabulary action_masks do not reach; send masked "
+                "requests through forward_no_grad with dss_compute_logprobs=True"
+            )
         kwargs = {k: v.to(self._device) if torch.is_tensor(v) else v for k, v in kwargs.items()}
         if self.sp_size > 1:
             from arctic_platform.common.utils.batch import refuse_action_masks
             from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
 
-            refuse_action_masks(kwargs, meta)
+            refuse_action_masks(meta)
             return sequence_parallel_log_probs(
                 self.engine, kwargs["input_ids"], kwargs["attention_mask"], self.sp_group
             ).cpu()
