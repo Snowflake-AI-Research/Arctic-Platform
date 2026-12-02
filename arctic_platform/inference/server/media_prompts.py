@@ -183,9 +183,8 @@ def _is_bytes(item: Any) -> bool:
     return isinstance(item, (bytes, bytearray, memoryview))
 
 
-def _is_allowed_format(modality: str, item: Any) -> bool:
-    head = bytes(item[:16])
-    return any(head[offset : offset + len(magic)] == magic for offset, magic in MEDIA_FORMATS[modality])
+# The ``sniff_media_format`` names of each modality's ``MEDIA_FORMATS``.
+_MODALITY_FORMATS = {"image": ("png", "jpeg"), "video": ("mp4",)}
 
 
 def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None = None) -> dict:
@@ -214,7 +213,7 @@ def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None
         if modality not in MEDIA_FORMATS:
             continue
         for index, item in enumerate(items if isinstance(items, list) else [items]):
-            if _is_bytes(item) and not _is_allowed_format(modality, item):
+            if _is_bytes(item) and sniff_media_format(item) not in _MODALITY_FORMATS[modality]:
                 raise MediaDecodeError(f"could not decode {modality} {index} (unsupported format)")
     media_io_kwargs = media_io_kwargs or {}
     loaders: dict[str, Any] = {}

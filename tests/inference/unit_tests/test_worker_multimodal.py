@@ -1180,13 +1180,19 @@ def test_driver_media_modalities_pass_the_pools_answer_through(monkeypatch):
         asyncio.run(driver.media_modalities())
 
 
-
 @pytest.mark.parametrize("brand", [b"isom", b"avc1", b"hvc1", b"av01"])
-def test_decode_media_refuses_exactly_what_sniff_media_format_does(brand):
+def test_decode_media_refuses_exactly_what_sniff_media_format_does(fake_loaders, brand):
     from arctic_platform.inference.server import media_prompts
 
     data = b"\0\0\0\x18ftyp" + brand + b"\0" * 8
-    assert media_prompts._is_allowed_format("video", data) == (media_prompts.sniff_media_format(data) == "mp4")
+    prompt = _media_prompt(multi_modal_data={"video": [data]})
+    if media_prompts.sniff_media_format(data) == "mp4":
+        media_prompts.decode_media(prompt)
+        assert fake_loaders.loaded == [("video", data)]
+    else:
+        with pytest.raises(MediaDecodeError, match=r"^could not decode video 0 \(unsupported format\)$"):
+            media_prompts.decode_media(prompt)
+        assert fake_loaders.loaded == []
 
 
 @pytest.mark.parametrize("cls", [TypeError, AttributeError, MemoryError, RuntimeError])
