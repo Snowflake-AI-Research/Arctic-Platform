@@ -152,6 +152,31 @@ def test_engine_hook_order_and_trace_config_reach_native_initialize(monkeypatch)
     assert events == ["broadcast", "router", "trace-enter", "initialize", "trace-exit"]
 
 
+def test_trace_context_encloses_native_initialize(monkeypatch):
+    events = []
+    config, native = {"train_batch_size": 1}, {"train_batch_size": 1}
+    monkeypatch.setattr(engine_module, "preserve_fp8_params_through_ds_cast", lambda model: (0, 0))
+
+    @contextmanager
+    def trace(value, rank):
+        assert value is config and rank == 3
+        events.append("trace-enter")
+        yield native
+        events.append("trace-exit")
+
+    def initialize(**kwargs):
+        assert kwargs["config"] is native
+        events.append("initialize")
+        return object(), None, None, None
+
+    monkeypatch.setattr(engine_module, "maybe_trace_zero_initialization", trace)
+    monkeypatch.setattr(worker_module.deepspeed, "initialize", initialize)
+    engine_module.initialize_training_engine(
+        torch.nn.Linear(2, 1), config, optimizer=None, ep_size=1, mpu=None, model_path="dense", rank=3
+    )
+    assert events == ["trace-enter", "initialize", "trace-exit"]
+
+
 def test_engine_consumes_disabled_broadcast_option_without_mutating_recipe(monkeypatch):
     config = {"train_batch_size": 1, weight_sync.TRAINING_OPTION: False}
     seen = []

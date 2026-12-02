@@ -101,6 +101,21 @@ def test_disabled_worker_send_observer_does_not_require_an_engine():
         assert evidence == {}
 
 
+def test_disabled_send_observer_neither_inspects_worker_nor_consumes_weights(monkeypatch):
+    monkeypatch.delenv(weight_sync.VERIFY_ENV, raising=False)
+
+    def stream():
+        raise AssertionError("a disabled observer consumed the stream")
+        yield
+
+    weights = stream()
+    with weight_sync.maybe_observe_weight_send(object(), weights) as evidence:
+        assert evidence == {}
+    result = {"sent": 1}
+    assert weight_sync.maybe_annotate_weight_sync_result(result, evidence) is result
+    weights.close()
+
+
 def test_disabled_lora_hooks_do_not_require_worker_or_sampler_attributes():
     sentinel = object()
     assert lora.maybe_admit_model_construction(sentinel, sentinel) is None
