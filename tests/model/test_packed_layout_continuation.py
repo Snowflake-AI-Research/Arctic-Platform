@@ -825,7 +825,7 @@ def _custom_qwen3_5_moe(monkeypatch):
     try:
         from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import configuration_qwen3_5_moe
         from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
-    except Exception as exc:
+    except ImportError as exc:
         pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
     return configuration_qwen3_5_moe, modeling_qwen3_5_moe
 

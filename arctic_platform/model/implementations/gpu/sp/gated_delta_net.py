@@ -1098,7 +1098,6 @@ def _adapt_gated_delta_net_module(
         raise RuntimeError(
             f"GatedDeltaNet value heads ({num_value_heads}) must be divisible by key heads ({num_key_heads})"
         )
-    stock_forward = module.forward
 
     def forward(self, *args, **kwargs):
         hidden_states = _hidden_states_from_call(args, kwargs)
@@ -1117,7 +1116,7 @@ def _adapt_gated_delta_net_module(
                     or cache_params is not None
                     or tuple(hidden_states.shape[:2]) != (1, stash.num_tokens)
                 ):
-                    return stock_forward(*args, **kwargs)
+                    return type(self).forward(self, *args, **kwargs)
                 layout = stash
         if cache_params is not None:
             raise RuntimeError(
@@ -1174,9 +1173,13 @@ def _adapt_gated_delta_net_module(
         return self.out_proj(core_attn_out)
 
     module.forward = types.MethodType(forward, module)
-    module._dss_gated_delta_net_sequence_parallel = True
-    module._dss_gated_delta_net_head_parallel = True
-    module._dss_gated_delta_net_full_temporal_core = True
+    if process_group is None:
+        # Not the SP flag: the SP installer must still adapt this module when a job adds sequence parallelism.
+        module._dss_gated_delta_net_prefix_continuation = True
+    else:
+        module._dss_gated_delta_net_sequence_parallel = True
+        module._dss_gated_delta_net_head_parallel = True
+        module._dss_gated_delta_net_full_temporal_core = True
     setattr(
         module,
         PREFIX_CONTINUATION_ATTR,
@@ -1269,7 +1272,11 @@ def apply_gated_delta_net_prefix_continuation(model: nn.Module) -> int:
     """
     adapted = 0
     for name, module in model.named_modules():
-        if not _is_gated_delta_net_module(module) or getattr(module, "_dss_gated_delta_net_sequence_parallel", False):
+        if not _is_gated_delta_net_module(module):
+            continue
+        if getattr(module, "_dss_gated_delta_net_sequence_parallel", False) or getattr(
+            module, "_dss_gated_delta_net_prefix_continuation", False
+        ):
             continue
         try:
             _adapt_gated_delta_net_module(module, None, fp32_beta=False, stock_numerics=True)

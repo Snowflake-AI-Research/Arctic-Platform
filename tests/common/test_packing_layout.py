@@ -729,19 +729,28 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
             super().__init__(config)
             self.model = TinyModel(config)
 
+    class Wrapper(nn.Module):
+        """Stands in for ``PeftModel`` and engines: a plain module around the model."""
+
+        def __init__(self, model):
+            super().__init__()
+            self.base_model = model
+
     model = TinyForCausalLM(PretrainedConfig())
-    with pytest.raises(ValueError, match="TinyForCausalLM .model not yet verified end to end"):
-        require_prefix_continuation(model)
+    for wrapped in (model, Wrapper(model), Wrapper(Wrapper(model))):
+        with pytest.raises(ValueError, match="TinyForCausalLM .model not yet verified end to end"):
+            require_prefix_continuation(wrapped)
     # Harnesses that wrap the layer in a plain module are not models and keep the layer's own check.
     require_prefix_continuation(nn.Sequential(FlashAttention()))
     monkeypatch.setattr(layout_module, "_PREFIX_SHARING_MODELS", {TinyModel})
-    require_prefix_continuation(model)
+    for wrapped in (model, Wrapper(model)):
+        require_prefix_continuation(wrapped)
 
 
 def test_custom_qwen3_5_moe_is_a_verified_prefix_sharing_model():
     try:
         from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
-    except Exception as exc:
+    except ImportError as exc:
         pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
     assert modeling_qwen3_5_moe.Qwen3_5MoeModel in layout_module._PREFIX_SHARING_MODELS
 

@@ -1200,11 +1200,13 @@ def register_prefix_sharing_model(cls: _ModuleType) -> _ModuleType:
 def _unverified_native_model(model: torch.nn.Module, mixers: list[torch.nn.Module]) -> str | None:
     from transformers import PreTrainedModel
 
-    if not isinstance(model, PreTrainedModel) or not any(type(m) in _NATIVE_PREFIX_ATTENTION for m in mixers):
+    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``; the outermost one inside it decides.
+    pretrained = next((m for m in model.modules() if isinstance(m, PreTrainedModel)), None)
+    if pretrained is None or not any(type(m) in _NATIVE_PREFIX_ATTENTION for m in mixers):
         return None
-    if any(type(module) in _PREFIX_SHARING_MODELS for module in model.modules()):
+    if any(type(module) in _PREFIX_SHARING_MODELS for module in pretrained.modules()):
         return None
-    return f"{type(model).__name__} (model not yet verified end to end with prefix sharing)"
+    return f"{type(pretrained).__name__} (model not yet verified end to end with prefix sharing)"
 
 
 def _is_sequence_mixer(module: torch.nn.Module) -> bool:
