@@ -58,6 +58,10 @@ when only `vllm_config` is set. Engine choice is also controlled by the client
 Client create order is `sampling` → `log_prob` → `training` so the training
 NCCL rendezvous is last.
 
+**Sequence parallelism is currently supported only by training engines using ZeRO stage 2.** The sequence-parallel degree (`sp_size`) may exceed one for the training job, but a separate `log_prob` or reference job must use `sp_size=1`. Do not reuse the actor's parallelism configuration for the reference engine. `JobConfig` rejects an unsupported reference configuration before creating workers.
+
+**An execution failure in a sequence-parallel model request terminates all training workers.** Cancelling a Ray request does not interrupt a worker blocked inside a distributed collective. The server kills the training actors without restart, retains the original request error, and rejects further training operations. Collective preflight rejections and checkpoint or weight-transfer errors do not kill the actors. Partial gradients from a failed model request cannot be reused: destroy the failed job, create a replacement job from the last completed checkpoint, and obtain a new server proxy for its worker handles. Destroying the old training job clears its cached handles and failure flags; it does not attach the old proxy to the replacement workers.
+
 `checkpoint_path` is **required** for new training jobs (asserted at init and
 at save).
 
@@ -203,6 +207,8 @@ With `colocate=True`:
 | `RAY_PORT` / `RAY_DASHBOARD_PORT` | Ray head |
 | `ARL_LOG_DP_SHARD_TOKENS` | Debug per-DP token stats |
 | `ARCTIC_INFERENCE_ENABLED` | Set when `arctic_inference_config` is present |
+| `ARCTIC_EXPERT_CHECKPOINT_SYNC_BYTES` | Bytes written between sync/page-cache eviction operations for AP rank-local expert shards; default `16777216` (16 MiB), `0` syncs only at completion. DeepSpeed owns dense/optimizer-file durability. |
+| `ARCTIC_EXPERT_CHECKPOINT_VERIFY` | `1` (default) reads every AP expert tensor back and checks its SHA-256 digest, adding a full shard read per saving rank. `0` skips full digest verification but retains ZIP-offset, tensor metadata, and first/last-byte checks. Only `0` and `1` are accepted. |
 | `NCCL_TOPO_FILE` | Stale inherited `/proc/self/fd/*` values are dropped in the worker (avoids OFI topology deadlock) |
 
 ## Gotchas
