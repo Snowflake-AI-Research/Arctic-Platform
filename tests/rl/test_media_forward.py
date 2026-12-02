@@ -688,6 +688,42 @@ def test_prepacked_video_is_refused_for_a_model_type_with_no_media_spec(model):
         _run_prepacked(other, batch, meta)
 
 
+@pytest.mark.parametrize(
+    "leaves",
+    [
+        dict(pixel_values=None),
+        dict(image_grid_thw=None),
+        dict(image_grid_thw=IMAGE_GRIDS[:0]),
+        dict(pixel_values=lambda values: values[:-1]),
+    ],
+    ids=["grid-without-pixels", "pixels-without-a-grid", "pixels-with-an-empty-grid", "pixels-short-of-the-grid"],
+)
+def test_prepacked_media_whose_leaves_do_not_go_together_is_refused(model, leaves):
+    """A kind's pixels and grid arrive together, the pixels holding what the grid describes, on this path too."""
+    rows = _with_pixels(model, _rows())
+    batch, meta = _prepacked(model, [rows[0], rows[2]], "mrope")
+    for key, change in leaves.items():
+        if change is None:
+            del batch[key]
+        else:
+            batch[key] = change(batch[key]) if callable(change) else change
+    calls, handle = _record_model_calls(model)
+    try:
+        with pytest.raises(MediaBatchError):
+            _run_prepacked(model, batch, meta)
+    finally:
+        handle.remove()
+    assert calls == []
+
+
+def test_prepacked_media_row_ids_are_checked_against_the_calls_rows(model):
+    rows = _with_pixels(model, _rows())
+    batch, meta = _prepacked(model, [rows[0], rows[2]], "mrope")
+    batch["image_row_ids"] = torch.tensor([2])
+    with pytest.raises(MediaBatchError, match=r"image_row_ids must be in \[0, 2\)"):
+        _run_prepacked(model, batch, meta)
+
+
 def test_prepacked_window_with_no_image_drops_the_empty_image_leaves(model):
     """``token_shard`` keeps an empty kind in a window that holds none of its items; it must not reach the model."""
     rows = _with_pixels(model, _rows())

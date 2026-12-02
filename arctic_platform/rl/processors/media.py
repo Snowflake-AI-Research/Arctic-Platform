@@ -39,20 +39,24 @@ def has_media(media: dict) -> bool:
     return any(value is not None for value in media.values())
 
 
-def check_prepacked_media(engine, batch: dict) -> dict:
+def check_prepacked_media(engine, batch: dict, n_rows: int) -> dict:
     """*batch* for an already-packed call (``cu_seqlens`` on meta), refusing media run_pipeline cannot vouch for.
 
     The caller packed the call, so this path builds no M-RoPE positions and moves no media: it forwards the batch
     as sent. A model type with no media spec gets the same refusals as on the unpacked path (``split_engine_media``).
-    With a spec, media needs the caller's own ``[4, 1, T]`` M-RoPE ``position_ids`` over the call's ``T`` tokens (as
-    ``mrope_position_ids`` builds them): text positions would silently mis-place every image and video token. A
-    media kind with no item in the call (``token_shard`` keeps empty kinds in a window with none) is left out, as on
-    the unpacked path, so a window with no image or video runs the text-only path and its dummy vision forward.
+    With a spec, each kind's leaves are checked as on the other paths (``check_media``, against the call's
+    ``n_rows`` rows): a grid without its pixels, or pixels that are not what the grid describes, are refused. Row
+    ids may be left out, the caller having placed the media. Media also needs the caller's own ``[4, 1, T]`` M-RoPE
+    ``position_ids`` over the call's ``T`` tokens (as ``mrope_position_ids`` builds them): text positions would
+    silently mis-place every image and video token. A media kind with no item in the call (``token_shard`` keeps
+    empty kinds in a window with none) is left out, as on the unpacked path, so a window with no image or video runs
+    the text-only path and its dummy vision forward.
     """
     _, media, media_spec = split_engine_media(engine, batch)
     if media_spec is None:
         return batch
-    spec, _ = media_spec
+    spec, spatial_merge_size = media_spec
+    check_media(_with_placed_row_ids(media, spec), n_rows, spec=spec, spatial_merge_size=spatial_merge_size)
     empty = [
         kind for kind in spec.kinds if torch.is_tensor(media.get(kind.grid_key)) and media[kind.grid_key].shape[0] == 0
     ]
@@ -76,6 +80,16 @@ def check_prepacked_media(engine, batch: dict) -> dict:
             f" position_ids (build them with mrope_position_ids), got {shape}"
         )
     return batch
+
+
+def _with_placed_row_ids(media: dict, spec: MediaSpec) -> dict:
+    """``media`` with row 0 for every item of a kind sent without row ids, for ``check_media`` to check the rest."""
+    media = dict(media)
+    for kind in spec.kinds:
+        grid = media.get(kind.grid_key)
+        if media.get(kind.row_ids_key) is None and torch.is_tensor(grid) and grid.ndim >= 1:
+            media[kind.row_ids_key] = torch.zeros(grid.shape[0], dtype=torch.long)
+    return media
 
 
 def media_with_row_ids(media: dict, n_rows: int, spec: MediaSpec, spatial_merge_size: int) -> dict:

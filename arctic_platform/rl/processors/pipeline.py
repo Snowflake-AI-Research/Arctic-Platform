@@ -551,7 +551,7 @@ def run_pipeline(
         # Inner packing call and pack_for_dss already flattened sequences.
         # Unpad expects attention_mask / prompts that packed mb_kwargs omit.
         pack_with_unpad = False
-        batch = check_prepacked_media(engine, batch)
+        batch = check_prepacked_media(engine, batch, len(meta["cu_seqlens"]) - 1)
 
     # XXX: could the zorro parts be folded back into the model? this will also change when we start packing on the client side
     zorro_train_enable = meta.get("zorro_train_enable", False)
