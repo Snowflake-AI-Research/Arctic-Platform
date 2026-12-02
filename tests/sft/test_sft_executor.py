@@ -334,7 +334,7 @@ def test_an_unmasked_row_start_is_refused_before_any_backward():
     engine = Engine()
     with pytest.raises(ValueError, match="unmasked label at the first token of 1 of"):
         execute_calls(engine, batch, meta, {"loss_fn": "sft"}, calls, backward=True, device="cpu", budgeted=True)
-    assert engine.backwards == 0
+    assert engine.forwards == 0
 
 
 def test_the_batching_callback_makes_one_masked_row_per_document():
@@ -463,6 +463,7 @@ def test_every_sft_call_opens_the_router_replay_call_its_backward_closes(monkeyp
     events = []
     monkeypatch.setattr(processor, "maybe_begin_router_replay_call", lambda *a, **k: events.append("begin"))
     monkeypatch.setattr(packed_reduction, "maybe_complete_router_replay_call", lambda *a: events.append("complete"))
+    monkeypatch.setattr(processor, "maybe_complete_router_replay_call", lambda *a: events.append("complete"))
     _, _, plans, _ = _planned(_request(_rows(LENGTHS, PROMPTS), "sft"), budget=12)
     assert events == ["begin", "complete"] * len(plans[0])
 
@@ -531,7 +532,7 @@ def test_an_sft_call_without_the_request_target_count_is_refused():
     engine = Engine()
     with pytest.raises(ValueError, match="needs meta\\['global_num_tokens'\\]"):
         execute_calls(engine, batch, meta, {"loss_fn": "sft"}, calls, backward=True, device="cpu", budgeted=True)
-    assert engine.backwards == 0
+    assert engine.forwards == 0
 
 
 def _left_pad_with_arange_positions(batch):

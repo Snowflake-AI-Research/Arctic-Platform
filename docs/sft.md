@@ -221,6 +221,12 @@ sent without `position_ids` also now takes positions 0, 1, ... from its first
 real token rather than from its first column; rotary embeddings ignore that
 shift, absolute position embeddings do not.
 
+Both losses also now keep sample-packed documents apart under any setup. The
+earlier loop kept them apart only with `flash_attention_2` and one row per
+DeepSpeed microbatch; a run outside that (more rows per microbatch, another
+attention implementation, or a forwarded mask) let a packed document attend to
+the documents before it, and its gradient changes accordingly.
+
 A direct caller of `sft_ce_loss`, or of `run_sft_pipeline` with `sft_ce`, that
 sets `meta["global_num_tokens"]` must also set `meta["dp_size"]`; a count below
 the call's own targets is refused, and a count of 0 scales the loss to 0 rather

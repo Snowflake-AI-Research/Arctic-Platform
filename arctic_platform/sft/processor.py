@@ -269,13 +269,14 @@ def _request_target_count(context: dict) -> int:
 
 
 def _validate_sft_call(context: dict, config: dict) -> None:
-    """An SFT call needs the request's target count and ``dp_size``, and a packed one each row's first label masked,
-    or the call trains across rows."""
+    """An SFT call needs ``dp_size`` and the request's target count, at least the call's own targets, and a packed
+    one each row's first label masked, or the call trains across rows."""
     total = _request_target_count(context)
     _sft_dp_size(context.get("dp_size"), total)
-    if context.get("labels") is not None and _call_targets(context) > total:
+    targets = _call_targets(context) if context.get("labels") is not None else 0
+    if targets > total:
         raise ValueError(
-            f"an SFT call has {_call_targets(context)} targets but its request's global_num_tokens is {total}; the "
+            f"an SFT call has {targets} targets but its request's global_num_tokens is {total}; the "
             "request count must cover every call's targets"
         )
     cu_seqlens = context.get("cu_seqlens")
@@ -504,8 +505,22 @@ def sft_ce_sum_from_hidden(
     else:  # memory
         flat_hidden = shift_hidden.reshape(-1, shift_hidden.shape[-1])
         flat_labels = safe_labels.reshape(-1)
+        num_rows = flat_hidden.shape[0]
         chunk_rows = logits_chunk_rows(model.config.vocab_size, peak_mem_gib)
-        num_shards = max(1, -(flat_hidden.shape[0] // -chunk_rows))  # ceil division
+        num_shards = max(1, -(num_rows // -chunk_rows))  # ceil division
+        head_weight = getattr(getattr(model, "lm_head", None), "weight", None)
+        if hasattr(head_weight, "ds_id") and torch.distributed.is_available() and torch.distributed.is_initialized():
+            # ZeRO-3 gathers the lm_head once per tile, and planned calls differ in length across ranks.
+            shard_count = torch.tensor(num_shards, dtype=torch.int64, device=flat_hidden.device)
+            torch.distributed.all_reduce(shard_count, op=torch.distributed.ReduceOp.MAX)
+            num_shards = int(shard_count.item())
+        # TiledLogProbEntropy runs exactly num_shards tiles; torch.chunk returns fewer for an uneven split.
+        padded_rows = max(num_shards, -(num_rows // -num_shards) * num_shards)
+        if padded_rows != num_rows:
+            flat_hidden = torch.cat(
+                (flat_hidden, flat_hidden.new_zeros(padded_rows - num_rows, flat_hidden.shape[-1]))
+            )
+            flat_labels = torch.cat((flat_labels, flat_labels.new_zeros(padded_rows - num_rows)))
         # Bind fp32 CE so it flows through the (replayed) tiled forward, matching the compute/none paths.
         # DeepSpeed must see exactly one lm_head.weight reduction after every tiled shard has accumulated.
         tiled_fn = partial(tiled_logprobs_entropy_from_hidden, logits_compute_in_fp32=True)
@@ -521,7 +536,7 @@ def sft_ce_sum_from_hidden(
             compute_params,
             defer_compute_params_to_outer_graph,
         )
-        logprobs = logprobs.view(*safe_labels.shape)
+        logprobs = logprobs[:num_rows].view(*safe_labels.shape)
 
     ce_sum = -(logprobs * valid.to(logprobs.dtype)).sum()
     n_valid = int(valid.sum().item())
@@ -600,7 +615,7 @@ def run_sft_pipeline(
     caller may omit it to pick by ``processing["loss_fn"]``. With labels, or with full logits
     (``logits_optimization`` ``none``), the loss is ``loss_object``'s when given, else the one registered under
     ``processing["loss_fn"]``. With ``logits_optimization`` ``compute`` / ``memory``, this function computes the CE
-    from hidden states itself and calls no loss.
+    from hidden states itself and calls no loss, so it refuses a ``loss_object`` other than ``sft_ce``'s own.
 
     ``execute_calls`` passes a packed call (``cu_seqlens`` on ``meta``): ``input_ids``, ``labels`` and per-row
     ``position_ids`` as ``[1, T]``, no ``attention_mask``, so HF FA2 / SDPA keep each row apart. A dense ``[B, S]``
@@ -628,6 +643,11 @@ def run_sft_pipeline(
         )
     peak_mem_gib = float(config.get("logits_optimization_peak_mem_size_in_gib", 4) or 4)
     hidden_ce = forward == "logits" and logits_opt in ("compute", "memory")
+    if hidden_ce and loss_object is not None and not loss_object.is_legacy_adapter_for(sft_ce_loss):
+        raise ValueError(
+            f"logits_optimization={logits_opt!r} computes sft_ce's CE from hidden states and would skip "
+            f"{type(loss_object).__name__}.loss; use logits_optimization 'none' with this loss"
+        )
 
     # ``need_logits`` = keep the full logits tensor for the loss (only the classic
     # sft_ce path). ``omit_labels`` also drops HF's own CE when we compute it.

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -148,6 +149,26 @@ class TestSFTCELoss(TestCasePlus):
         self.assertEqual(metrics["loss.tokens"], 0.0)
         self.assertEqual(loss.item(), 0.0)
         self.assertIsNotNone(loss.grad_fn)
+
+    def test_a_count_below_the_calls_targets_is_refused(self):
+        labels = torch.tensor([[-100, 1, 2, 3]])
+        with self.assertRaisesRegex(
+            ValueError, "an sft_ce call has 3 targets but its request's global_num_tokens is 2"
+        ):
+            sft_ce_loss(
+                {"logits": self._perfect_logits(labels)},
+                {"labels": labels},
+                {"global_num_tokens": 2, "dp_size": 1},
+                {},
+                "cpu",
+            )
+
+    def test_a_count_without_dp_size_is_refused(self):
+        labels = torch.tensor([[-100, 1, 2, 3]])
+        with self.assertRaisesRegex(ValueError, "needs the request's dp_size"):
+            sft_ce_loss(
+                {"logits": self._perfect_logits(labels)}, {"labels": labels}, {"global_num_tokens": 3}, {}, "cpu"
+            )
 
 
 class _StubEngine:
@@ -301,7 +322,7 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
             "labels": torch.tensor([[-100, 1, 2, 3], [-100, 4, 5, -100]]),
         }
 
-    def _run_with_stub(self, mode):
+    def _run_with_stub(self, mode, loss_object=None):
         import arctic_platform.sft.processor as proc
 
         calls = {}
@@ -327,6 +348,7 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
                 },
                 device="cpu",
                 backward=True,
+                loss_object=loss_object,
             )
             return engine, out, calls
         finally:
@@ -348,6 +370,31 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
         self.assertEqual(calls["mode"], "memory")
         self.assertTrue(engine.last_kwargs.get("output_hidden_states"))
         self.assertEqual(engine.last_kwargs.get("logits_to_keep"), 1)
+
+    def test_hidden_ce_runs_with_sft_ces_own_loss_object(self):
+        from arctic_platform.rl.processors.base_loss import resolve_loss
+
+        _engine, _out, calls = self._run_with_stub("memory", loss_object=resolve_loss("sft_ce"))
+        self.assertEqual(calls["mode"], "memory")
+
+    def test_hidden_ce_refuses_a_loss_object_it_would_skip(self):
+        from arctic_platform.registry import RegistryMeta
+        from arctic_platform.rl.processors import BaseLoss
+
+        original = RegistryMeta._registry
+        RegistryMeta._registry = {family: dict(entries) for family, entries in original.items()}
+        self.addCleanup(setattr, RegistryMeta, "_registry", original)
+
+        class OtherLoss(BaseLoss):
+            name = "_other_sft_ce_probe"
+
+            def loss(self, model_outputs, batch, meta, config, device):
+                raise AssertionError("unreachable")
+
+        for mode in ("compute", "memory"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "would skip OtherLoss.loss"):
+                    self._run_with_stub(mode, loss_object=OtherLoss())
 
     def test_none_keeps_full_logits_path(self):
         engine = _StubEngine()
@@ -468,6 +515,62 @@ class TestSftCeMemoryGradientReduction(TestCasePlus):
         for peak_mem_gib, tiles in ((1.0, 1), (1e-12, 3)):
             with self.subTest(tiles=tiles):
                 self._check_gas4_reduction(tied=True, peak_mem_gib=peak_mem_gib, tiles=tiles)
+
+
+class TestSftCeMemoryTileCountUnderZero3(TestCasePlus):
+    """Under ZeRO-3 every tile gathers the lm_head, so ranks must agree on the tile count."""
+
+    def _run(self, *, zero3, peer_tiles):
+        from arctic_platform.sft import processor
+
+        set_seed(0)
+        model = TestSftCeMemoryGradientReduction._TinyLm(tied=False)
+        reference = TestSftCeMemoryGradientReduction._TinyLm(tied=False)
+        reference.load_state_dict(model.state_dict())
+        if zero3:
+            model.lm_head.weight.ds_id = 0
+        inputs = torch.tensor([[0, 1, 2, 3]])
+        labels = torch.tensor([[-100, 1, 2, 3]])
+        local_tiles = []
+        tiles = []
+        tiled = processor.TiledLogProbEntropy
+
+        def all_reduce(tensor, op):
+            self.assertEqual(op, torch.distributed.ReduceOp.MAX)
+            local_tiles.append(int(tensor))
+            tensor.fill_(max(int(tensor), peer_tiles))
+
+        def apply(*args):
+            tiles.append(args[6])
+            return tiled.apply(*args)
+
+        with (
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+            mock.patch.object(torch.distributed, "all_reduce", side_effect=all_reduce),
+            mock.patch.object(processor, "TiledLogProbEntropy", SimpleNamespace(apply=apply)),
+        ):
+            ce_sum, n_valid = processor.sft_ce_sum_from_hidden(
+                model, model.embed_tokens(inputs), labels, mode="memory", peak_mem_gib=1.0
+            )
+        reference_sum, reference_valid = processor.sft_ce_sum_from_hidden(
+            reference, reference.embed_tokens(inputs), labels, mode="compute"
+        )
+        ce_sum.backward()
+        reference_sum.backward()
+        self.assertEqual(n_valid, reference_valid)
+        torch_assert_close(ce_sum, reference_sum, rtol=0, atol=1e-6)
+        for name, param in model.named_parameters():
+            torch_assert_close(param.grad, dict(reference.named_parameters())[name].grad, rtol=0, atol=1e-6, msg=name)
+        return local_tiles, tiles
+
+    def test_a_peer_with_more_tiles_raises_this_ranks_count_and_pads_its_rows(self):
+        # The call has 3 shifted rows: 2 tiles split them unevenly, 5 tiles exceed them.
+        for peer_tiles in (2, 5):
+            with self.subTest(peer_tiles=peer_tiles):
+                self.assertEqual(self._run(zero3=True, peer_tiles=peer_tiles), ([1], [peer_tiles]))
+
+    def test_tile_count_is_local_without_zero3(self):
+        self.assertEqual(self._run(zero3=False, peer_tiles=5), ([], [1]))
 
 
 @require_torch_gpu
