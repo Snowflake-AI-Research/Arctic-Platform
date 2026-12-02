@@ -832,6 +832,8 @@ class CorrectnessCortexTransport(CortexTransport):
 
         session = await self._local_session()
         # Auth headers go on each request, as in `_send`: the two share one session.
+        # No refresh-and-retry here: this path runs only against the local gateway
+        # (require_local_cortex_gateway), which sends no credentials that can expire.
         headers = {**(kwargs.pop("headers", None) or {}), **self._auth_headers()}
         async with session.request(
             method,
