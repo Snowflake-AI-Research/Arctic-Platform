@@ -489,24 +489,46 @@ def _with_spec(monkeypatch, model_type, spec):
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
-def test_media_of_a_kind_the_spec_does_not_take_is_refused(model, monkeypatch, pack):
+@pytest.mark.parametrize("row_indices", [[0, 1, 2, 3], [1]], ids=["images-and-video", "video-only"])
+def test_media_of_a_kind_the_spec_does_not_take_is_refused(model, monkeypatch, pack, row_indices):
     _with_spec(monkeypatch, "qwen4_exp", dataclasses.replace(QWEN_VL_MEDIA_SPEC, kinds=(IMAGE_MEDIA,)))
+    # Another model type's spec still reads the video leaves as media.
+    _with_spec(monkeypatch, "video_model", QWEN_VL_MEDIA_SPEC)
     rows = _with_pixels(model, _rows())
     calls, handle = _record_model_calls(model)
     try:
         with pytest.raises(ValueError, match=r"model_type 'qwen4_exp' takes \['pixel_values'\] media, not"):
-            _run(model, _padded_batch(rows), pack=pack)
+            _run(model, _padded_batch([rows[index] for index in row_indices]), pack=pack)
     finally:
         handle.remove()
     assert calls == []
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
-def test_media_for_a_spec_without_mrope_positions_is_refused(model, monkeypatch, pack):
-    _with_spec(monkeypatch, "qwen4_exp", dataclasses.replace(QWEN_VL_MEDIA_SPEC, positions="1d"))
+def test_media_positions_are_the_ones_the_spec_builds(model, monkeypatch, pack):
+    built = []
+
+    def position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size):
+        positions = QWEN_VL_MEDIA_SPEC.position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)
+        built.append((sorted(media), cu_seqlens.tolist(), spatial_merge_size, positions + 1))
+        return built[-1][-1]
+
+    _with_spec(monkeypatch, "qwen4_exp", dataclasses.replace(QWEN_VL_MEDIA_SPEC, position_ids=position_ids))
     rows = _with_pixels(model, _rows())
-    with pytest.raises(ValueError, match="model_type 'qwen4_exp' has '1d' positions"):
-        _run(model, _padded_batch([rows[0]]), pack=pack)
+    calls, handle = _record_model_calls(model)
+    try:
+        _run(model, _padded_batch([rows[0], rows[2]]), pack=pack)
+    finally:
+        handle.remove()
+
+    (call,) = calls
+    ((media_keys, cu_seqlens, merge, positions),) = built
+    assert media_keys == ["image_grid_thw", "pixel_values"]
+    # The packed path may reorder the rows.
+    lengths = sorted(end - start for start, end in zip(cu_seqlens, cu_seqlens[1:]))
+    assert lengths == sorted([len(rows[0]["tokens"]), len(rows[2]["tokens"])])
+    assert merge == model.config.vision_config.spatial_merge_size
+    assert call["position_ids"] is positions
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])

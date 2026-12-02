@@ -344,11 +344,12 @@ def _refuse_media_split(batch_data) -> None:
     pixels and grids of other rows. A caller that splits a media batch by its rows first (``select_rows`` and
     ``select_media_rows`` in ``common.packing``, as a service's dispatch does) sends each worker its own batch.
     """
-    from arctic_platform.common.packing import MEDIA_KEYS
     from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import registered_media_keys
 
+    media_keys = registered_media_keys()
     microbatches = batch_data if isinstance(batch_data, list) else [batch_data]
-    keys = sorted({key for mb in microbatches if isinstance(mb, dict) for key in mb if key in MEDIA_KEYS})
+    keys = sorted({key for mb in microbatches if isinstance(mb, dict) for key in mb if key in media_keys})
     if keys:
         raise MediaBatchError(
             f"this server splits a batch across DP workers by its first dimension, which media leaves {keys} do not"

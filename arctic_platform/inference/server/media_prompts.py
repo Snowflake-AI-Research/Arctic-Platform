@@ -1,20 +1,24 @@
 """Media prompts: vLLM ``TokensPrompt`` keys with ``multi_modal_data``.
 
-A caller that embeds the server imports this module to learn whether a worker
-takes media prompts (``SUPPORTS_MEDIA``). Media arrives as raw encoded bytes, one
-placeholder token per item; ``decode_media`` turns them into what vLLM's engine takes, with
-vLLM's own loaders, keeping the original bytes (``MediaWithBytes``) so that
-vLLM's media hashes match.
+Media arrives as raw encoded bytes, one placeholder token per item;
+``decode_media`` turns them into what vLLM's engine takes, with vLLM's own
+loaders, keeping the original bytes (``MediaWithBytes``) so that vLLM's media
+hashes match.
 
 ``decodable_modalities`` says which modalities ``decode_media`` can decode here:
 images always (Pillow), video only when the library of the codec the engine's
 video loader decodes with is importable. ``decode_media`` refuses video bytes otherwise.
+
+The worker hands a media prompt to vLLM through ``to_engine_prompt``, adds what
+vLLM returns for it with ``add_media_result``, and answers ``media_modalities``
+from here.
 
 Importing this module does not import vLLM or any video library.
 """
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import os
@@ -27,20 +31,20 @@ from arctic_platform.common.media_formats import MEDIA_FORMATS
 from arctic_platform.common.media_formats import sniff_media_format
 from arctic_platform.inference.server.token_prompts import check_token_tensor, is_token_tensor
 
-SUPPORTS_MEDIA = True
-
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "MEDIA_FORMATS",
     "MEDIA_PROMPT_KEYS",
-    "SUPPORTS_MEDIA",
     "MediaDecodeError",
     "MediaDecoderError",
+    "add_media_result",
     "decodable_modalities",
     "decode_media",
     "is_media_prompt",
+    "media_modalities",
     "sniff_media_format",
+    "to_engine_prompt",
     "valid_token_ids",
     "validate_media_prompt",
 ]
@@ -50,11 +54,12 @@ MEDIA_PROMPT_KEYS = frozenset(
 )
 
 class MediaDecodeError(ValueError):
-    """A media item's bytes could not be decoded.
+    """A media item's bytes could not be decoded, or the prompt has more items than the engine takes.
 
     The message names only the modality, the item's index and either the
     decoder's exception type or "unsupported format", never the bytes: the
-    decoder's own message may echo the input.
+    decoder's own message may echo the input. Too many items get vLLM's
+    ``validate_num_items`` message, which names the modality and the limit.
     """
 
 
@@ -85,26 +90,24 @@ def _library_decode_errors() -> tuple[type[BaseException], ...]:
     return tuple(found)
 
 
-# vLLM names two things in the ``video`` entry of ``media_io_kwargs``: the video
-# loader (``video_backend``, else ``VLLM_VIDEO_LOADER_BACKEND``, else ``"opencv"``;
-# an entry of its loader registry, such as ``opencv`` or a model's own loader)
-# and the codec that loader decodes with (``backend``, else ``"opencv"``). The
-# ``pynvvideocodec`` loader always decodes with PyNvVideoCodec. This is the
-# library each codec imports; a codec not named here (``deepstream``, or any
-# other) counts as not decodable.
-_VIDEO_CODEC_MODULES = {"opencv": "cv2", "torchcodec": "torchcodec", "pynvvideocodec": "PyNvVideoCodec"}
+# The library each vLLM video codec (the ``video`` entry's ``backend``) imports; any
+# other codec (``deepstream``, or one vLLM does not know) counts as not decodable.
+_CODEC_LIBRARIES = {"opencv": "cv2", "torchcodec": "torchcodec", "pynvvideocodec": "PyNvVideoCodec"}
 
 
-def _video_codec(media_io_kwargs: dict[str, dict[str, Any]] | None) -> Any:
-    video = (media_io_kwargs or {}).get("video") or {}
-    loader = video.get("video_backend")
-    if loader is None:
-        loader = os.environ.get("VLLM_VIDEO_LOADER_BACKEND", "opencv")
-    if loader == "pynvvideocodec":
-        return "pynvvideocodec"
-    # Any other loader, a model's or one vLLM does not know, decodes with the codec.
-    codec = video.get("backend")
-    return "opencv" if codec is None else codec
+def _engine_media_io_kwargs(model_config: Any) -> dict[str, dict[str, Any]]:
+    """The engine's ``media_io_kwargs``; like ``MediaConnector.fetch_video``, a ``video`` entry without a
+    ``video_backend`` gets the loader vLLM registers for the model's HF video processor, if any."""
+    from vllm.multimodal.video import get_video_loader_backend_for_processor
+    from vllm.transformers_utils.processor import get_video_processor_cls_name
+
+    media_io_kwargs = dict(model_config.multimodal_config.media_io_kwargs or {})
+    video = media_io_kwargs.get("video") or {}
+    if "video_backend" not in video and (
+        loader := get_video_loader_backend_for_processor(get_video_processor_cls_name(model_config))
+    ):
+        media_io_kwargs["video"] = {**video, "video_backend": loader}
+    return media_io_kwargs
 
 
 def _importable(module: str) -> bool:
@@ -117,14 +120,16 @@ def _importable(module: str) -> bool:
 def decodable_modalities(media_io_kwargs: dict[str, dict[str, Any]] | None = None) -> frozenset[str]:
     """Return the modalities whose raw bytes ``decode_media`` can decode here.
 
-    Always ``"image"``; ``"video"`` when the library of the video codec is
-    importable. The codec is ``"pynvvideocodec"`` when the video loader (the
-    ``video`` entry's ``video_backend``, else ``VLLM_VIDEO_LOADER_BACKEND``,
-    else ``"opencv"``) is ``pynvvideocodec``; otherwise the ``video`` entry's
-    ``backend``, else ``"opencv"``. The library is looked up, not imported.
+    Always ``"image"``; ``"video"`` when the library of the codec vLLM's video
+    loader decodes with is importable (looked up, not imported). The loader is
+    the ``video`` entry's ``video_backend``, else ``VLLM_VIDEO_LOADER_BACKEND``,
+    as ``VideoMediaIO`` picks it. The ``pynvvideocodec`` loader decodes with
+    PyNvVideoCodec, any other with the entry's ``backend`` (``"opencv"`` by default).
     """
-    codec = _video_codec(media_io_kwargs)
-    module = _VIDEO_CODEC_MODULES.get(codec) if isinstance(codec, str) else None
+    video = (media_io_kwargs or {}).get("video") or {}
+    loader = video.get("video_backend") or os.environ.get("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    codec = "pynvvideocodec" if loader == "pynvvideocodec" else video.get("backend", "opencv")
+    module = _CODEC_LIBRARIES.get(codec) if isinstance(codec, str) else None
     if module is not None and _importable(module):
         return frozenset({"image", "video"})
     return frozenset({"image"})
@@ -179,9 +184,8 @@ def _is_bytes(item: Any) -> bool:
     return isinstance(item, (bytes, bytearray, memoryview))
 
 
-def _is_allowed_format(modality: str, item: Any) -> bool:
-    head = bytes(item[:16])
-    return any(head[offset : offset + len(magic)] == magic for offset, magic in MEDIA_FORMATS[modality])
+# The ``sniff_media_format`` names of each modality's ``MEDIA_FORMATS``.
+_MODALITY_FORMATS = {"image": ("png", "jpeg"), "video": ("mp4",)}
 
 
 def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None = None) -> dict:
@@ -192,7 +196,9 @@ def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None
     bytes (already decoded) pass through. Before anything is decoded, image and
     video bytes not in a ``MEDIA_FORMATS`` format raise ``MediaDecodeError``
     (``unsupported format``). An item whose ``load_bytes`` fails raises
-    ``MediaDecodeError``, unchained, and no later item is decoded. Video bytes when
+    ``MediaDecodeError``, unchained, and no later item is decoded; that includes
+    the item that takes the call's decoded bytes past vLLM's per-request budget
+    (``VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES``), all loaders sharing one. Video bytes when
     ``"video"`` is not in ``decodable_modalities`` raise ``MediaDecodeError``
     (``video decoding is not available``) before any loader is built. Video when
     vLLM's video loader cannot be imported, and bytes of any other modality, raise
@@ -210,14 +216,14 @@ def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None
         if modality not in MEDIA_FORMATS:
             continue
         for index, item in enumerate(items if isinstance(items, list) else [items]):
-            if _is_bytes(item) and not _is_allowed_format(modality, item):
+            if _is_bytes(item) and sniff_media_format(item) not in _MODALITY_FORMATS[modality]:
                 raise MediaDecodeError(f"could not decode {modality} {index} (unsupported format)")
     media_io_kwargs = media_io_kwargs or {}
     loaders: dict[str, Any] = {}
 
     def loader(modality: str):
         if modality not in loaders:
-            loaders[modality] = _make_loader(modality, media_io_kwargs, loaders.get("image"))
+            loaders[modality] = _make_loader(modality, media_io_kwargs, loaders)
         return loaders[modality]
 
     decoded: dict[str, Any] = {}
@@ -253,18 +259,100 @@ def decode_media(prompt: dict, media_io_kwargs: dict[str, dict[str, Any]] | None
     return {**prompt, "multi_modal_data": decoded}
 
 
-def _make_loader(modality: str, media_io_kwargs: dict[str, dict[str, Any]], image_io: Any) -> Any:
-    if modality == "image":
-        from vllm.multimodal.media.image import ImageMediaIO
+def _image_io(media_io_kwargs: dict[str, dict[str, Any]]) -> Any:
+    from vllm.multimodal.media.base import MediaDecodedBudget
+    from vllm.multimodal.media.image import ImageMediaIO
 
-        return ImageMediaIO(**ImageMediaIO.merge_kwargs(media_io_kwargs.get("image"), None))
+    # One decode_media call is one request: vLLM gives each request one budget
+    # (VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES), and VideoMediaIO charges its image_io's.
+    return ImageMediaIO(
+        **ImageMediaIO.merge_kwargs(media_io_kwargs.get("image"), None), decoded_budget=MediaDecodedBudget()
+    )
+
+
+def _make_loader(modality: str, media_io_kwargs: dict[str, dict[str, Any]], loaders: dict[str, Any]) -> Any:
+    """A vLLM loader for *modality*; video shares the image loader in *loaders* (made if missing)."""
+    if modality == "image":
+        return _image_io(media_io_kwargs)
     if modality == "video":
         try:
-            from vllm.multimodal.media.image import ImageMediaIO
             from vllm.multimodal.media.video import VideoMediaIO
 
-            image_io = image_io or ImageMediaIO(**ImageMediaIO.merge_kwargs(media_io_kwargs.get("image"), None))
-            return VideoMediaIO(image_io, **VideoMediaIO.merge_kwargs(media_io_kwargs.get("video"), None))
+            if "image" not in loaders:
+                loaders["image"] = _image_io(media_io_kwargs)
+            return VideoMediaIO(loaders["image"], **VideoMediaIO.merge_kwargs(media_io_kwargs.get("video"), None))
         except ImportError as error:
             raise ValueError(f"Cannot decode video: this worker has no vLLM video decoder ({error})") from error
     raise ValueError(f"Cannot decode raw {modality} bytes; send {modality} items already decoded")
+
+
+async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> Any:
+    """The vLLM ``TokensPrompt`` for a validated media prompt.
+
+    Raw bytes are decoded with the engine's ``media_io_kwargs`` and the model's
+    video loader (``decode_media``). Raises ``ValueError`` when the model takes no media.
+    An image or video list with raw bytes is first counted against the engine's
+    ``limit_mm_per_prompt`` with the processor's ``validate_num_items``, as vLLM's
+    chat path counts items before fetching them; too many raise ``MediaDecodeError``
+    with vLLM's message, before anything is decoded.
+    """
+    from vllm.exceptions import VLLMValidationError
+    from vllm.inputs import TokensPrompt
+
+    if model_config.multimodal_config is None:
+        raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
+    info = renderer.get_mm_processor().info
+    for modality, items in prompt["multi_modal_data"].items():
+        items = items if isinstance(items, list) else [items]
+        if modality in MEDIA_FORMATS and any(_is_bytes(item) for item in items):
+            try:
+                info.validate_num_items(modality, len(items))
+            except VLLMValidationError as error:
+                raise MediaDecodeError(str(error)) from None
+    # Decoding is CPU work over every media byte: off the event loop.
+    decoded = await asyncio.to_thread(lambda: decode_media(prompt, _engine_media_io_kwargs(model_config)))
+    return TokensPrompt(**decoded)
+
+
+def add_media_result(result: dict[str, Any], final_output: Any, request_id: str) -> None:
+    """Add a media request's expanded ``prompt_token_ids`` to *result*."""
+    # RL trains on the expanded ids and keys router replay and prefix caching on them.
+    expanded_ids = getattr(final_output, "prompt_token_ids", None)
+    if not expanded_ids:
+        raise RuntimeError(f"vLLM returned no prompt_token_ids for media request {request_id}")
+    result["prompt_token_ids"] = list(expanded_ids)
+
+
+def media_modalities(model_config: Any) -> dict[str, int]:
+    """``{modality: placeholder token id}`` for each modality ``decode_media`` decodes for this engine.
+
+    The modalities from the engine's resolved ``media_io_kwargs``, the model's
+    video loader and this process's environment and libraries, the ids from the
+    engine's HF config through the model type's media spec (else the config's
+    ``image_token_id`` / ``video_token_id``). ``{}`` when the model takes no
+    media. A modality whose placeholder id the config lacks is left out.
+    """
+    if model_config.multimodal_config is None:
+        return {}
+    ids = _placeholder_ids(model_config.hf_config)
+    decodable = decodable_modalities(_engine_media_io_kwargs(model_config))
+    return {modality: ids[modality] for modality in sorted(decodable) if modality in ids}
+
+
+def _placeholder_ids(hf_config: Any) -> dict[str, int]:
+    """``{modality: placeholder token id}`` from a loaded HF config.
+
+    The media spec of the config's ``model_type`` gives them; a model type
+    without one falls back to the config's ``image_token_id`` /
+    ``video_token_id``, read as the Qwen-VL spec reads them.
+    """
+    # Imported here, not at module level: this keeps ``common.packing`` (and
+    # the ``torch.nn.functional`` it imports) off the import path of this
+    # module and of worker.py.
+    from arctic_platform.common.packing.media_spec import config_placeholder_ids
+    from arctic_platform.common.packing.media_spec import media_spec_for
+
+    spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
+    if spec is not None:
+        return spec.placeholder_ids(hf_config)
+    return config_placeholder_ids(hf_config)

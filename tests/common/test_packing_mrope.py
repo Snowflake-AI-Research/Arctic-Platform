@@ -243,6 +243,30 @@ def test_inconsistent_inputs_are_rejected(types, cu_seqlens, grids, match):
         mrope_position_ids(types, cu_seqlens, spatial_merge_size=2, image_grid_thw=grids)
 
 
+@pytest.mark.parametrize(
+    "image_grid_thw, video_grid_thw, match",
+    [
+        (torch.tensor([[1, -2, 4]]), None, r"image 0's grid \[1, -2, 4\] in image_grid_thw must have every size"),
+        (torch.tensor([[1, 0, 4]]), None, r"image 0's grid \[1, 0, 4\] in image_grid_thw must have every size"),
+        (None, torch.tensor([[0, 4, 4]]), r"video 0's grid \[0, 4, 4\] in video_grid_thw must have every size"),
+        (torch.tensor([[1, 2**32, 2**32]]), None, "more than the 2147483647 one item may hold"),
+        (torch.tensor([[2, 4, 4]]), None, r"image 0's grid \[2, 4, 4\] has t=2, but each image is one frame"),
+        (torch.tensor([[1.0, 4.0, 4.0]]), None, "image_grid_thw must be an integer tensor"),
+        (None, torch.tensor([[2, 4, 3]]), r"video 0's grid \[2, 4, 3\] does not divide by spatial_merge_size 2"),
+    ],
+    ids=["negative", "zero", "zero-frames", "overflow", "image-with-frames", "float", "video-not-mergeable"],
+)
+def test_grid_values_are_checked_before_any_token_is_placed(image_grid_thw, video_grid_thw, match):
+    with pytest.raises(MediaBatchError, match=match):
+        mrope_position_ids(
+            _types(0, 1, 1, 1, 1, 0),
+            _cu(6),
+            spatial_merge_size=2,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+        )
+
+
 def test_partly_used_video_is_rejected():
     with pytest.raises(MediaBatchError, match="rows no video tokens use"):
         mrope_position_ids(

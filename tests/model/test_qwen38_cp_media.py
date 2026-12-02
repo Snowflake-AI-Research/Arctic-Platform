@@ -31,6 +31,7 @@ import pytest
 import torch
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
+from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
 from arctic_platform.common.packing import mrope_position_ids
 from arctic_platform.common.packing import pack_microbatch
 from arctic_platform.common.packing import pad_packed_microbatch
@@ -202,13 +203,14 @@ def _two_row_windows(model, shard_count=2):
         image_row_ids=torch.tensor([0]),
     )
     merge = model.config.vision_config.spatial_merge_size
-    packed, metadata = pack_microbatch(batch)
-    packed, metadata = pad_packed_microbatch(packed, metadata, shard_count)
+    packed, metadata = pack_microbatch(batch, spec=QWEN_VL_MEDIA_SPEC, spatial_merge_size=merge)
+    packed, metadata = pad_packed_microbatch(packed, metadata, shard_count, spec=QWEN_VL_MEDIA_SPEC)
     packed["position_ids"] = mrope_position_ids(
         packed["mm_token_type_ids"], metadata.cu_seqlens, spatial_merge_size=merge, image_grid_thw=IMAGE_GRID_THW[:1]
     )
     windows = [
-        token_shard(packed, metadata, shard_count, rank, spatial_merge_size=merge) for rank in range(shard_count)
+        token_shard(packed, metadata, shard_count, rank, spec=QWEN_VL_MEDIA_SPEC, spatial_merge_size=merge)
+        for rank in range(shard_count)
     ]
     return packed, metadata, windows
 

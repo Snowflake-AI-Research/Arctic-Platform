@@ -27,6 +27,7 @@ import torch
 from .groups import batch_tensor
 from .media import split_media
 from .media import window_media
+from .media_spec import MediaSpec
 from .pack import PackMetadata
 from .pack import is_mrope_position_ids
 from .walk import map_batch_values
@@ -54,6 +55,7 @@ def token_shard(
     shard_count: int,
     shard_index: int,
     *,
+    spec: Optional[MediaSpec] = None,
     spatial_merge_size: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Slice a packed ``[1, T, ...]`` call down to one shard's contiguous token window.
@@ -66,11 +68,12 @@ def token_shard(
     An item whose tokens straddle any of the call's window boundaries is refused on every shard alike, with a
     ValueError naming the item, its token span and the boundary; a caller avoids it by moving the boundary off
     the item, padding or reordering the text before it. Finding those tokens takes the call's packed
-    ``mm_token_type_ids`` and the model's ``spatial_merge_size``, which a call carrying media must pass.
+    ``mm_token_type_ids``, the model's media ``spec`` and its ``spatial_merge_size``, which a call carrying media
+    must pass.
     """
     start, end = token_window(metadata.padded_tokens, shard_count, shard_index)
     unpadded_tokens = int(metadata.cu_seqlens[-1])
-    packed, media = split_media(packed)
+    packed, media = split_media(packed, spec=spec)
 
     def sliced(key: str, value):
         if is_mrope_position_ids(key, value, metadata.padded_tokens):
@@ -95,6 +98,7 @@ def token_shard(
                 batch_tensor(packed, "mm_token_type_ids", min_dims=2),
                 metadata.cu_seqlens,
                 (start, end),
+                spec=spec,
                 spatial_merge_size=spatial_merge_size,
                 boundaries=range(0, metadata.padded_tokens + 1, max(end - start, 1)),
             )

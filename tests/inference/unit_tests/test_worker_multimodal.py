@@ -1,4 +1,4 @@
-"""Media prompts: the worker hands vLLM a ``TokensPrompt`` and returns the expanded ids and media hashes."""
+"""Media prompts: the worker hands vLLM a ``TokensPrompt`` and returns the expanded ids."""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +8,6 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
-import inspect
 import random
 import struct
 import sys
@@ -51,34 +50,16 @@ def _stub_attr(module_name, name):
     return value
 
 
-class _FakeHasher:
-    """``MultiModalHasher`` with vLLM 0.33.0's signatures (vllm/multimodal/hasher.py lines 85-237).
-
-    All four are classmethods; ``hash_kwargs``'s algorithm is positional-only and required.
-    """
-
-    calls = []
-
-    @classmethod
-    def serialize_item(cls, obj: object):
-        raise NotImplementedError
-
-    @classmethod
-    def iter_item_to_bytes(cls, key: str, obj: object):
-        raise NotImplementedError
-
-    @classmethod
-    def iter_value_to_bytes(cls, obj: object):
-        raise NotImplementedError
-
-    @classmethod
-    def hash_kwargs(cls, algorithm, /, **kwargs: object) -> str:
-        cls.calls.append((algorithm, kwargs))
-        return f"{algorithm}:" + repr(sorted(kwargs.items()))
-
-
 def _is_vllm(name):
     return name == "vllm" or name.startswith("vllm.")
+
+
+# The ``video_processor_type`` a test checkpoint's preprocessor config names, what vLLM's
+# ``get_video_processor_cls_name(model_config)`` reads for ``model_config.model``
+# (vllm/transformers_utils/processor.py v0.33.0, lines 166-205).
+_VIDEO_PROCESSOR_TYPES = {"qwen3-vl": "Qwen3VLVideoProcessor", "qwen2.5-vl": "Qwen2VLVideoProcessor"}
+# The loaders vLLM 0.33.0 registers for those processors (vllm/multimodal/video.py lines 362-365, 602-605).
+_VIDEO_LOADERS = {"Qwen3VLVideoProcessor": "qwen3_vl", "Qwen2VLVideoProcessor": "qwen2_vl"}
 
 
 @contextlib.contextmanager
@@ -98,7 +79,10 @@ def _vllm_stand_in():
         # The real ones: TokensPrompt is a TypedDict, so a dict; SamplingParams keeps its kwargs.
         vllm.SamplingParams = lambda **kwargs: SimpleNamespace(all_stop_token_ids=set(), **kwargs)
         importlib.import_module("vllm.inputs").TokensPrompt = dict
-        importlib.import_module("vllm.multimodal.hasher").MultiModalHasher = _FakeHasher
+        importlib.import_module("vllm.exceptions").VLLMValidationError = type("VLLMValidationError", (Exception,), {})
+        processor = importlib.import_module("vllm.transformers_utils.processor")
+        processor.get_video_processor_cls_name = lambda model_config: _VIDEO_PROCESSOR_TYPES.get(model_config.model)
+        importlib.import_module("vllm.multimodal.video").get_video_loader_backend_for_processor = _VIDEO_LOADERS.get
         yield vllm
     finally:
         sys.meta_path.remove(finder)
@@ -109,7 +93,6 @@ def _vllm_stand_in():
 
 @pytest.fixture(autouse=True)
 def _stand_in_vllm():
-    _FakeHasher.calls.clear()
     with _vllm_stand_in():
         yield
 
@@ -124,7 +107,8 @@ with _vllm_stand_in():
         sys.modules["arctic_platform.inference.server"] = server_package
         arctic_platform.inference.server = server_package
 
-    from arctic_platform.inference.server import streaming, worker as worker_module
+    from arctic_platform.inference.server import media_prompts as media_prompts_module
+    from arctic_platform.inference.server import streaming
     from arctic_platform.inference.server.media_prompts import MediaDecodeError
     from arctic_platform.inference.server.replica_pool import ReplicaPool
     from arctic_platform.inference.server.scheduler import Scheduler, _compute_prefix_hash
@@ -138,62 +122,10 @@ IMAGE = object()
 EXPANDED = [1, 2, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, 3]
 
 
-def _model_config(
-    algorithm="blake3", media_io_kwargs=None, merge=dict, mm_processor_kwargs=None, mm_processor_cache_gb=4
-):
-    """A ModelConfig with a MultiModalConfig; ``merge`` stands in for ``merge_mm_processor_kwargs``."""
-    mm_config = SimpleNamespace(
-        mm_hasher_algorithm=algorithm,
-        media_io_kwargs=media_io_kwargs or {},
-        mm_processor_kwargs=mm_processor_kwargs,
-        merge_mm_processor_kwargs=merge,
-        mm_processor_cache_gb=mm_processor_cache_gb,
-    )
-    return SimpleNamespace(model="qwen-vl", max_model_len=4096, multimodal_config=mm_config)
-
-
-class _FakeDataItems:
-    """One modality's parsed items; ``get_all_items_for_hash`` is vllm/multimodal/parse.py (v0.33.0) line 101."""
-
-    def __init__(self, items, for_hash):
-        self._items = items
-        self._for_hash = for_hash
-
-    def __len__(self):
-        return len(self._items)
-
-    def get_all_items_for_hash(self):
-        return [self._for_hash(item) for item in self._items]
-
-
-class _FakeProcessingInfo:
-    """The processor's ``info``: ``parse_mm_data`` as the renderer calls it (vllm/renderers/base.py v0.33.0,
-    line 959) and ``model_id`` (vllm/multimodal/processing/processor.py v0.33.0, line 1399), with
-    ``BaseProcessingInfo``'s signatures (vllm/multimodal/processing/context.py v0.33.0: ``model_id`` 459-460,
-    ``parse_mm_data(mm_data, *, validate=True)`` 628).
-
-    Like ``MultiModalDataParser.parse_mm_data`` (parse.py lines 861-873) a ``None`` modality is dropped and a
-    single item becomes a list of one; ``for_hash`` stands in for the item's ``get_item_for_hash``.
-    """
-
-    def __init__(self, model_id="qwen-vl", for_hash=lambda item: item):
-        self.model_id = model_id
-        self._for_hash = for_hash
-
-    def parse_mm_data(self, mm_data, *, validate=True):
-        return {
-            modality: _FakeDataItems(items if isinstance(items, list) else [items], self._for_hash)
-            for modality, items in mm_data.items()
-            if items is not None
-        }
-
-
-def _renderer(enable_prefix_caching=True, info=None):
-    """vLLM's renderer keeps the engine's ``VllmConfig`` as ``config`` (vllm/renderers/base.py v0.33.0, 106-110)
-    and its processor behind ``get_mm_processor()`` (lines 231-235)."""
-    cache_config = SimpleNamespace(enable_prefix_caching=enable_prefix_caching)
-    processor = SimpleNamespace(info=info or _FakeProcessingInfo())
-    return SimpleNamespace(config=SimpleNamespace(cache_config=cache_config), get_mm_processor=lambda: processor)
+def _model_config(media_io_kwargs=None, model="qwen-vl"):
+    """A ModelConfig with a MultiModalConfig; the default *model* names no video processor."""
+    mm_config = SimpleNamespace(media_io_kwargs=media_io_kwargs or {})
+    return SimpleNamespace(model=model, max_model_len=4096, multimodal_config=mm_config)
 
 
 def _new_worker(parser=None):
@@ -211,9 +143,7 @@ def _new_worker(parser=None):
     worker._return_reasoning_content = False
     worker._chat_only_reasoner = False
     worker.llm = SimpleNamespace(
-        get_tokenizer=lambda: object(),
-        model_config=_model_config(),
-        renderer=_renderer(),
+        get_tokenizer=lambda: object(), model_config=_model_config(), renderer=_FakeRenderer()
     )
     return worker
 
@@ -222,17 +152,36 @@ def _think_parser():
     return SimpleNamespace(start_token_id=START, end_token_id=END, is_reasoning_end=lambda ids: END in ids)
 
 
+class _FakeRenderer:
+    """vLLM's renderer as far as its processor's ``info.validate_num_items``: at most ``limits[modality]`` items."""
+
+    def __init__(self):
+        self.limits = {}
+        self.checked = []
+
+    def get_mm_processor(self):
+        return SimpleNamespace(info=SimpleNamespace(validate_num_items=self._validate_num_items))
+
+    def _validate_num_items(self, modality, num_items):
+        self.checked.append((modality, num_items))
+        limit = self.limits.get(modality, num_items)
+        if num_items > limit:
+            # vllm/multimodal/processing/context.py (v0.33.0) lines 620-626.
+            error = importlib.import_module("vllm.exceptions").VLLMValidationError
+            raise error(f"At most {limit} {modality}(s) may be provided in one prompt.")
+
+
 class _FakeEngine:
     """Records what vLLM gets and expands the one image placeholder to four tokens."""
 
     def __init__(self):
         self.calls = []
+        self.renderer = _FakeRenderer()
 
     def get_tokenizer(self):
         return object()
 
     model_config = _model_config()
-    renderer = _renderer()
 
     async def generate(self, prompt, params, **kwargs):
         self.calls.append((prompt, params, kwargs))
@@ -243,11 +192,10 @@ class _FakeEngine:
         yield SimpleNamespace(outputs=[choice], prompt_token_ids=ids, num_cached_tokens=0, prompt_logprobs=None)
 
 
-def _generate(worker, prompt, params=None, model_config=None, enable_prefix_caching=True, info=None):
+def _generate(worker, prompt, params=None, model_config=None):
     worker.llm = _FakeEngine()
     if model_config is not None:
         worker.llm.model_config = model_config
-    worker.llm.renderer = _renderer(enable_prefix_caching, info)
     result = asyncio.run(worker.generate(prompt, dict(params or {"max_tokens": 1})))
     return result, worker.llm.calls
 
@@ -267,19 +215,14 @@ def test_stand_in_hides_and_restores_another_tests_vllm():
     try:
         with _vllm_stand_in() as vllm:
             assert sys.modules["vllm"] is vllm and vllm is not planted["vllm"]
-            assert "vllm.exceptions" not in sys.modules
-            assert importlib.import_module("vllm.multimodal.hasher").MultiModalHasher is _FakeHasher
+            assert sys.modules["vllm.exceptions"] is not planted["vllm.exceptions"]
+            assert importlib.import_module("vllm.inputs").TokensPrompt is dict
         assert {name: module for name, module in sys.modules.items() if _is_vllm(name)} == planted
         assert sys.meta_path == meta_path
     finally:
         for name in planted:
             sys.modules.pop(name, None)
         sys.modules.update(outer)
-
-
-def test_worker_declares_media_support():
-    assert worker_module.SUPPORTS_MEDIA is True
-    assert WorkerClass.supports_media is True
 
 
 def test_media_prompt_reaches_vllm_as_tokens_prompt():
@@ -292,273 +235,15 @@ def test_media_prompt_reaches_vllm_as_tokens_prompt():
     assert sent["mm_processor_kwargs"] is kwargs
     assert result["prompt_token_ids"] == EXPANDED
     assert result["prompt_len"] == len(EXPANDED)
-    hasher = _FakeHasher
-    assert result["mm_hashes"] == {
-        "image": [hasher.hash_kwargs("blake3", model_id="qwen-vl", image="img-0", mm_processor_kwargs=kwargs)]
-    }
     assert result["token_ids"] == [7]
+    # The expanded ids are all a media result adds to a token-id prompt's.
+    text_result, _calls = _generate(_new_worker(), [1, 2, IMAGE_PAD, 3])
+    assert result.keys() == text_result.keys() | {"prompt_token_ids"}
 
 
 def test_media_prompt_drops_none_keys():
     _result, calls = _generate(_new_worker(), _media_prompt(mm_processor_kwargs=None, multi_modal_uuids=None))
     assert set(calls[0][0]) == {"prompt_token_ids", "multi_modal_data"}
-
-
-def _hash_calls(prompt, model_config, enable_prefix_caching=True, info=None):
-    calls = _FakeHasher.calls
-    calls.clear()
-    result, _calls = _generate(
-        _new_worker(), prompt, model_config=model_config, enable_prefix_caching=enable_prefix_caching, info=info
-    )
-    return result["mm_hashes"], list(calls)
-
-
-def test_media_hashes_hash_the_parsed_item_with_the_processors_model_id():
-    # vllm/multimodal/processing/inputs.py (v0.33.0) line 85 hashes get_all_items_for_hash(), not the prompt's
-    # item: a decoded video MediaWithBytes((frames, metadata), bytes) is hashed as
-    # (MediaWithBytes(frames, bytes), metadata) (vllm/multimodal/parse.py lines 412-417 and 650-654).
-    # processor.py lines 1396-1401 pass the processor info's model_id.
-    video = object()
-    info = _FakeProcessingInfo(model_id="Qwen/Qwen2.5-VL", for_hash=lambda item: ("for-hash", item))
-    prompt = _media_prompt(multi_modal_data={"video": video})
-    _hashes, calls = _hash_calls(prompt, _model_config(), info=info)
-    assert calls == [("blake3", {"model_id": "Qwen/Qwen2.5-VL", "video": ("for-hash", video)})]
-
-
-def test_a_single_media_uuid_is_a_list_of_one():
-    # vllm/multimodal/parse.py (v0.33.0) lines 883-890: a str uuid stands for one item only.
-    prompt = _media_prompt(multi_modal_data={"image": [object(), object()]}, multi_modal_uuids={"image": "a"})
-    with pytest.raises(ValueError, match="multi_modal_uuids"):
-        _hash_calls(prompt, _model_config())
-
-
-def test_media_hashes_use_engine_algorithm_positionally():
-    images = [object(), object()]
-    prompt = _media_prompt(multi_modal_data={"image": images}, multi_modal_uuids={"image": ["a", None]})
-    hashes, calls = _hash_calls(prompt, _model_config(algorithm="sha512"))
-    # No hash factors: the caller's uuid is the hash as is, the other item is hashed.
-    assert calls == [("sha512", {"model_id": "qwen-vl", "image": images[1]})]
-    assert hashes == {"image": ["a", "sha512:" + repr([("image", images[1]), ("model_id", "qwen-vl")])]}
-
-
-def test_media_uuid_is_hashed_in_place_of_item_with_factors():
-    image = object()
-    kwargs = {"do_normalize": False}
-    prompt = _media_prompt(
-        multi_modal_data={"image": [image]}, multi_modal_uuids={"image": ["img-0"]}, mm_processor_kwargs=kwargs
-    )
-    hashes, calls = _hash_calls(prompt, _model_config())
-    assert calls == [("blake3", {"model_id": "qwen-vl", "image": "img-0", "mm_processor_kwargs": kwargs})]
-    assert hashes["image"] != ["img-0"]
-
-
-# A deployment that sets both kwargs at engine level. vLLM 0.33's default mm_device_do_normalize
-# (vllm/config/multimodal.py line 352) makes
-# its merged processor kwargs carry do_normalize / do_rescale even when the prompt has none.
-def _engine_kwargs_config(**kwargs):
-    engine_kwargs = {"max_pixels": 256}
-    merge = lambda request: {**engine_kwargs, **request, "do_normalize": False, "do_rescale": False}  # noqa: E731
-    return _model_config(
-        mm_processor_kwargs=engine_kwargs,
-        merge=merge,
-        media_io_kwargs={"image": {"image_mode": "L"}, "video": {"num_frames": 8}},
-        **kwargs,
-    )
-
-
-def _vllm_mm_hashes(model_id, mm_data, mm_uuids, mm_processor_kwargs, media_io_kwargs):
-    """``ProcessorInputs.get_mm_hashes`` (vllm/multimodal/processing/inputs.py, v0.33.0), step by step."""
-    hasher, scoped = _FakeHasher, {"image": "images_kwargs", "video": "videos_kwargs", "audio": "audio_kwargs"}
-    mm_hashes = {}
-    for modality, items in mm_data.items():  # line 45
-        # Lines 49-62: this modality's media_io_kwargs, and the processor kwargs minus other modalities' scopes.
-        modality_media_io = media_io_kwargs.get(modality, {})
-        modality_media_io = {modality: modality_media_io} if modality_media_io else {}
-        processor = {k: v for k, v in mm_processor_kwargs.items() if k not in scoped.values() or k == scoped[modality]}
-        # Lines 70-75: only the non-empty factors.
-        factors = {k: v for k, v in (("media_io_kwargs", modality_media_io), ("mm_processor_kwargs", processor)) if v}
-        uuids = mm_uuids.get(modality, [None] * len(items))  # lines 77-81
-        mm_hashes[modality] = [
-            # Lines 91-102: hash the uuid in the item's place, or the item; lines 103-105: else the uuid as is.
-            hasher.hash_kwargs("blake3", model_id=model_id, **{modality: item if uuid is None else uuid}, **factors)
-            if uuid is None or factors
-            else uuid
-            for item, uuid in zip(items, uuids)
-        ]
-    return mm_hashes
-
-
-def test_engine_kwargs_are_not_hash_factors():
-    image, clip = object(), object()
-    prompt = _media_prompt(multi_modal_data={"image": [image], "video": [clip]}, multi_modal_uuids={"image": ["img-0"]})
-    hashes, _calls = _hash_calls(prompt, _engine_kwargs_config())
-    # vllm/renderers/base.py (v0.33.0) lines 1066-1074 take both kwargs from the prompt, which has none, and
-    # lines 966-971 put them on ProcessorInputs as {}: the engine's are not merged in.
-    expected = _vllm_mm_hashes("qwen-vl", {"image": [image], "video": [clip]}, {"image": ["img-0"]}, {}, {})
-    assert hashes == expected
-    assert hashes["image"] == ["img-0"]
-
-
-def test_engine_kwargs_are_not_merged_into_request_kwargs():
-    image, clip = object(), object()
-    request_kwargs = {"fps": 2, "images_kwargs": {"max_pixels": 64}}
-    prompt = _media_prompt(
-        multi_modal_data={"image": [image], "video": [clip]},
-        multi_modal_uuids={"image": ["img-0"]},
-        mm_processor_kwargs=request_kwargs,
-    )
-    hashes, calls = _hash_calls(prompt, _engine_kwargs_config())
-    # Lines 1066-1074 and 966-971 again: ProcessorInputs gets the prompt's kwargs exactly.
-    expected = _vllm_mm_hashes(
-        "qwen-vl", {"image": [image], "video": [clip]}, {"image": ["img-0"]}, request_kwargs, {}
-    )
-    assert hashes == expected
-    assert calls == [
-        ("blake3", {"model_id": "qwen-vl", "image": "img-0", "mm_processor_kwargs": request_kwargs}),
-        ("blake3", {"model_id": "qwen-vl", "video": clip, "mm_processor_kwargs": {"fps": 2}}),
-    ]
-
-
-def test_generate_hashes_request_kwargs_without_engine_kwargs():
-    image = object()
-    request_kwargs = {"images_kwargs": {"max_pixels": 64}}
-    prompt = _media_prompt(
-        multi_modal_data={"image": [image]}, multi_modal_uuids={"image": ["img-0"]}, mm_processor_kwargs=request_kwargs
-    )
-    hashes, _calls = _hash_calls(prompt, _engine_kwargs_config())
-    # Through generate: lines 1066-1074 and 966-971 hand ProcessorInputs the prompt's kwargs, not the engine merge.
-    assert hashes == _vllm_mm_hashes("qwen-vl", {"image": [image]}, {"image": ["img-0"]}, request_kwargs, {})
-
-
-@pytest.mark.parametrize("request_kwargs", [None, {"fps": 2}])
-def test_media_hashes_take_per_request_uuids_when_both_caches_are_off(monkeypatch, request_kwargs):
-    monkeypatch.setattr(worker_module, "uuid4", lambda: "req-1")
-    images = [object(), object()]
-    prompt = _media_prompt(
-        multi_modal_data={"image": images},
-        multi_modal_uuids={"image": [None, "img-1"]},
-        mm_processor_kwargs=request_kwargs,
-    )
-    hashes, _calls = _hash_calls(prompt, _engine_kwargs_config(mm_processor_cache_gb=0), enable_prefix_caching=False)
-    # vllm/renderers/base.py (v0.33.0) lines 923-938: with mm_processor_cache_gb == 0 and prefix caching off, an
-    # item without a uuid gets f"{mm_req_id}-{modality}-{i}"; a given uuid is kept. vLLM's mm_req_id is a renderer
-    # counter (line 957) the worker cannot see, so the worker's request id stands in for it.
-    uuids = {"image": ["req-1-image-0", "img-1"]}
-    assert hashes == _vllm_mm_hashes("qwen-vl", {"image": images}, uuids, request_kwargs or {}, {})
-    if request_kwargs is None:
-        assert hashes["image"] == ["req-1-image-0", "img-1"]
-
-
-@pytest.mark.parametrize("cache_gb, prefix_caching", [(0, True), (4, False)])
-def test_media_hashes_hash_content_when_either_cache_is_on(monkeypatch, cache_gb, prefix_caching):
-    monkeypatch.setattr(worker_module, "uuid4", lambda: "req-1")
-    image = object()
-    prompt = _media_prompt(multi_modal_data={"image": [image]})
-    hashes, _calls = _hash_calls(
-        prompt, _engine_kwargs_config(mm_processor_cache_gb=cache_gb), enable_prefix_caching=prefix_caching
-    )
-    assert hashes == _vllm_mm_hashes("qwen-vl", {"image": [image]}, {}, {}, {})
-
-
-_REAL_VLLM = {}
-
-
-@contextlib.contextmanager
-def _real_vllm():
-    """Take the stand-in out for vLLM itself, if installed, then put the stand-in back.
-
-    The real modules are kept after the first import and reused, so vLLM is imported once per process.
-    """
-    stand_ins = {name: module for name, module in sys.modules.items() if _is_vllm(name)}
-    finders = [finder for finder in sys.meta_path if isinstance(finder, _StubVllm)]
-    for name in stand_ins:
-        del sys.modules[name]
-    for finder in finders:
-        sys.meta_path.remove(finder)
-    sys.modules.update(_REAL_VLLM)
-    try:
-        yield
-    finally:
-        _REAL_VLLM.update({name: module for name, module in sys.modules.items() if _is_vllm(name)})
-        for name in [name for name in sys.modules if _is_vllm(name)]:
-            del sys.modules[name]
-        sys.modules.update(stand_ins)
-        sys.meta_path[:0] = finders
-
-
-@pytest.mark.parametrize("modality", ["image", "video"])
-@pytest.mark.parametrize(
-    "mm_uuids, mm_processor_kwargs",
-    [
-        (None, None),
-        ({"image": ["img-0", None], "video": ["clip-0", None]}, None),
-        (None, {"fps": 2, "images_kwargs": {"max_pixels": 64}, "videos_kwargs": {"max_pixels": 128}}),
-        ({"image": ["img-0", None], "video": ["clip-0", None]}, {"fps": 2, "videos_kwargs": {"max_pixels": 128}}),
-    ],
-)
-def test_media_hashes_match_vllms_own_get_mm_hashes(modality, mm_uuids, mm_processor_kwargs):
-    """Where vLLM is installed, ``_media_hashes`` equals ``ProcessorInputs.get_mm_hashes`` on the same items."""
-    with _real_vllm():
-        pytest.importorskip("vllm")
-        import numpy as np
-        from PIL import Image
-        from vllm.multimodal.hasher import MultiModalHasher
-        from vllm.multimodal.media import MediaWithBytes
-        from vllm.multimodal.parse import MultiModalDataParser, parse_mm_uuids
-        from vllm.multimodal.processing import ProcessorInputs
-
-        for name in ("serialize_item", "iter_item_to_bytes", "iter_value_to_bytes", "hash_kwargs"):
-            assert inspect.signature(getattr(_FakeHasher, name)) == inspect.signature(getattr(MultiModalHasher, name))
-
-        rng = np.random.default_rng(0)
-        # The second item of each is what decode_media hands over: the decoded media with its original bytes,
-        # a video as (frames, metadata) (vllm/multimodal/parse.py v0.33.0, lines 650-654, take it apart).
-        items = {
-            "image": [
-                Image.fromarray(rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)),
-                MediaWithBytes(Image.fromarray(rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)), b"png"),
-            ],
-            "video": [
-                rng.integers(0, 256, (2, 8, 8, 3), dtype=np.uint8),
-                MediaWithBytes((rng.integers(0, 256, (2, 8, 8, 3), dtype=np.uint8), {"fps": 2.0}), b"mp4"),
-            ],
-        }[modality]
-        mm_data = {modality: items}
-        uuids = {modality: mm_uuids[modality]} if mm_uuids else None
-        prompt = {"prompt_token_ids": [1, 2, 3], "multi_modal_data": mm_data}
-        if uuids:
-            prompt["multi_modal_uuids"] = uuids
-        if mm_processor_kwargs:
-            prompt["mm_processor_kwargs"] = mm_processor_kwargs
-        model_config = SimpleNamespace(
-            model="qwen-vl",
-            multimodal_config=SimpleNamespace(mm_hasher_algorithm="sha256", mm_processor_cache_gb=4),
-        )
-        info = SimpleNamespace(model_id="qwen-vl", parse_mm_data=MultiModalDataParser().parse_mm_data)
-        renderer = _renderer(info=info)
-
-        expected = ProcessorInputs(
-            [1, 2, 3],
-            MultiModalDataParser().parse_mm_data(mm_data),
-            parse_mm_uuids(uuids),
-            hf_processor_mm_kwargs=mm_processor_kwargs or {},
-        ).get_mm_hashes("qwen-vl", "sha256")
-        assert worker_module._media_hashes(prompt, model_config, renderer, "req-1") == expected
-
-
-@pytest.mark.parametrize("cache_gb, prefix_caching", [(4, True), (0, False)])
-def test_media_hashes_skip_a_none_modality(monkeypatch, cache_gb, prefix_caching):
-    monkeypatch.setattr(worker_module, "uuid4", lambda: "req-1")
-    image = object()
-    prompt = _media_prompt(
-        multi_modal_data={"image": [image], "video": None}, multi_modal_uuids={"video": ["clip-0"]}
-    )
-    hashes, _calls = _hash_calls(
-        prompt, _engine_kwargs_config(mm_processor_cache_gb=cache_gb), enable_prefix_caching=prefix_caching
-    )
-    # vllm/renderers/base.py (v0.33.0) lines 881-882: a None modality is not in mm_data_items, so
-    # get_mm_hashes (lines 45-107) and the synthetic uuids (line 931) never see it.
-    assert set(hashes) == {"image"}
 
 
 class _NoPromptIdsEngine(_FakeEngine):
@@ -592,17 +277,6 @@ def test_media_prompt_needs_multimodal_model():
     worker.llm.model_config.multimodal_config = None
     with pytest.raises(ValueError, match="multi_modal_data"):
         asyncio.run(worker.generate(_media_prompt(), {"max_tokens": 1}))
-
-
-def test_media_uuid_count_must_match_items():
-    async def fail_generate_once(*_args, **_kwargs):
-        raise AssertionError("must not reach vLLM")
-
-    worker = _new_worker()
-    worker._generate_once = fail_generate_once
-    prompt = _media_prompt(multi_modal_uuids={"image": ["a", "b"]})
-    with pytest.raises(ValueError, match="multi_modal_uuids"):
-        asyncio.run(worker.generate(prompt, {"max_tokens": 1}))
 
 
 @pytest.mark.parametrize(
@@ -655,7 +329,7 @@ def test_media_prompt_with_thinking_gets_think_token_not_text():
 @pytest.mark.parametrize("prompt", ["hello", [1, 2, 3]])
 def test_text_only_results_are_unchanged(prompt):
     result, calls = _generate(_new_worker(), prompt)
-    assert "prompt_token_ids" not in result and "mm_hashes" not in result
+    assert "prompt_token_ids" not in result
     assert calls[0][0] == ({"prompt_token_ids": prompt} if isinstance(prompt, list) else prompt)
 
 
@@ -880,11 +554,16 @@ def _failing_bytes(modality, cls):
 
 
 class _Built(list):
-    """The loaders built, in order; ``loaded`` is each ``load_bytes`` call's (modality, bytes)."""
+    """The loaders built, in order; ``loaded`` is each ``load_bytes`` call's (modality, bytes).
+
+    ``budgets`` are the decoded-byte budgets made, in order; each refuses past ``decode_limit`` bytes.
+    """
 
     def __init__(self):
         super().__init__()
         self.loaded = []
+        self.budgets = []
+        self.decode_limit = 715827880  # VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES's default
 
 
 _VIDEO_LIBRARIES = ("cv2", "torchcodec", "PyNvVideoCodec")
@@ -917,15 +596,29 @@ def fake_loaders(monkeypatch):
     failures = {_failing_bytes(modality, cls): cls for modality, cls in _DECODE_FAILURES}
     loaded = built.loaded
 
-    def load(kind, data):
+    def load(kind, data, budget):
         loaded.append((kind, data))
         if data in failures:
             raise failures[data](f"cannot decode {data!r}")
+        # vLLM's loaders charge the decoded size; here the decoded size is the encoded one.
+        if budget is not None:
+            budget.charge(len(data))
         return _Decoded(kind, f"pil:{data!r}" if kind == "image" else "frames", data)
 
+    class MediaDecodedBudget:
+        def __init__(self):
+            self.used = 0
+            built.budgets.append(self)
+
+        def charge(self, decoded_bytes):
+            self.used += decoded_bytes
+            if self.used > built.decode_limit:
+                raise ValueError("Request decoded media exceeds VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES")
+
     class ImageMediaIO:
-        def __init__(self, image_mode="RGB", **kwargs):
+        def __init__(self, image_mode="RGB", *, decoded_budget=None, **kwargs):
             self.kwargs = {"image_mode": image_mode, **kwargs}
+            self.decoded_budget = decoded_budget
             built.append(("image", self.kwargs))
 
         @classmethod
@@ -933,10 +626,11 @@ def fake_loaders(monkeypatch):
             return {**(default or {}), **(runtime or {})}
 
         def load_bytes(self, data):
-            return load("image", data)
+            return load("image", data, self.decoded_budget)
 
     class VideoMediaIO:
         def __init__(self, image_io, num_frames=32, **kwargs):
+            self.image_io = image_io
             built.append(("video", {"num_frames": num_frames, **kwargs}))
 
         @classmethod
@@ -944,39 +638,33 @@ def fake_loaders(monkeypatch):
             return {**(default or {}), **(runtime or {})}
 
         def load_bytes(self, data):
-            return load("video", data)
+            return load("video", data, getattr(self.image_io, "decoded_budget", None))
 
-    for name, cls in (("image", ImageMediaIO), ("video", VideoMediaIO)):
+    for name, attr, cls in (
+        ("image", "ImageMediaIO", ImageMediaIO),
+        ("video", "VideoMediaIO", VideoMediaIO),
+        ("base", "MediaDecodedBudget", MediaDecodedBudget),
+    ):
         module = types.ModuleType(f"vllm.multimodal.media.{name}")
-        setattr(module, f"{name.capitalize()}MediaIO", cls)
+        setattr(module, attr, cls)
         monkeypatch.setitem(sys.modules, module.__name__, module)
     return built
 
 
-def test_media_prompts_module_declares_support():
+def test_streaming_takes_is_media_prompt_from_media_prompts():
     from arctic_platform.inference.server import media_prompts
 
-    assert media_prompts.SUPPORTS_MEDIA is True
     assert streaming.is_media_prompt is media_prompts.is_media_prompt
-    assert worker_module.SUPPORTS_MEDIA is media_prompts.SUPPORTS_MEDIA
 
 
 def test_image_bytes_are_decoded_and_keep_their_bytes(fake_loaders):
     prompt = _media_prompt(multi_modal_data={"image": [_image(b"one"), JPEG], "video": [_video(b"vid")]})
-    result, calls = _generate(_new_worker(), prompt)
+    _result, calls = _generate(_new_worker(), prompt)
     (sent, _params, _kwargs), = calls
     images = sent["multi_modal_data"]["image"]
     assert [(i.kind, i.original_bytes) for i in images] == [("image", _image(b"one")), ("image", JPEG)]
     assert sent["multi_modal_data"]["video"][0].original_bytes == _video(b"vid")
-    # The hasher saw the decoded items, not the bytes.
-    hashed = _FakeHasher_calls()
-    assert all(isinstance(kwargs.get("image", kwargs.get("video")), _Decoded) for _alg, kwargs in hashed)
     assert prompt["multi_modal_data"]["image"] == [_image(b"one"), JPEG]
-    assert result["mm_hashes"].keys() == {"image", "video"}
-
-
-def _FakeHasher_calls():
-    return _FakeHasher.calls[-3:]
 
 
 def test_decode_uses_engine_media_io_kwargs(fake_loaders):
@@ -984,6 +672,30 @@ def test_decode_uses_engine_media_io_kwargs(fake_loaders):
     _generate(_new_worker(), _media_prompt(multi_modal_data={"image": [PNG], "video": [MP4]}), model_config=config)
     assert ("image", {"image_mode": "L"}) in fake_loaders
     assert ("video", {"num_frames": 8}) in fake_loaders
+
+
+@pytest.mark.parametrize(
+    "model, loader", [("qwen3-vl", "qwen3_vl"), ("qwen2.5-vl", "qwen2_vl")], ids=["qwen3-vl", "qwen2.5-vl"]
+)
+@pytest.mark.parametrize("engine_video", [{}, {"num_frames": 8, "backend": "pynvvideocodec"}])
+def test_video_is_decoded_with_the_loader_vllm_registers_for_the_models_video_processor(
+    fake_loaders, monkeypatch, model, loader, engine_video
+):
+    # vllm/multimodal/media/connector.py (v0.33.0) lines 581-585: with no video_backend set, the
+    # loader registered for the checkpoint's video processor, not VLLM_VIDEO_LOADER_BACKEND's opencv.
+    _video_libraries(monkeypatch, "cv2", "PyNvVideoCodec", backend="opencv")
+    config = _model_config(media_io_kwargs={"video": engine_video}, model=model)
+    _generate(_new_worker(), _media_prompt(multi_modal_data={"video": [MP4]}), model_config=config)
+    assert fake_loaders[1:] == [("video", {"num_frames": 32, **engine_video, "video_backend": loader})]
+    assert config.multimodal_config.media_io_kwargs == {"video": engine_video}
+
+
+@pytest.mark.parametrize("set_loader", ["opencv", "pynvvideocodec", "qwen2_vl"])
+def test_a_set_video_backend_wins_over_the_models_loader(fake_loaders, monkeypatch, set_loader):
+    _video_libraries(monkeypatch, "cv2", "PyNvVideoCodec")
+    config = _model_config(media_io_kwargs={"video": {"video_backend": set_loader}}, model="qwen3-vl")
+    _generate(_new_worker(), _media_prompt(multi_modal_data={"video": [MP4]}), model_config=config)
+    assert fake_loaders[1:] == [("video", {"num_frames": 32, "video_backend": set_loader})]
 
 
 def test_already_decoded_items_pass_through(fake_loaders):
@@ -1218,7 +930,6 @@ def test_decodable_modalities_is_exported():
     from arctic_platform.inference.server import media_prompts
 
     assert "decodable_modalities" in media_prompts.__all__
-    assert "SUPPORTS_MEDIA" in media_prompts.__all__ and media_prompts.SUPPORTS_MEDIA is True
     assert "decodable_modalities" in media_prompts.__doc__
 
 
@@ -1390,9 +1101,9 @@ _ENGINE_HF_CONFIG = SimpleNamespace(model_type="qwen4_exp", image_token_id=901, 
 _ENGINE_IDS = {"image": 901, "video": 902}
 
 
-def _media_worker(media_io_kwargs=_ENGINE_VIDEO_KWARGS, hf_config=_ENGINE_HF_CONFIG):
+def _media_worker(media_io_kwargs=_ENGINE_VIDEO_KWARGS, hf_config=_ENGINE_HF_CONFIG, model="qwen-vl"):
     worker = _new_worker()
-    worker.llm.model_config = _model_config(media_io_kwargs=media_io_kwargs)
+    worker.llm.model_config = _model_config(media_io_kwargs=media_io_kwargs, model=model)
     worker.llm.model_config.hf_config = hf_config
     return worker
 
@@ -1415,18 +1126,29 @@ def test_worker_media_modalities_follow_its_env(monkeypatch):
     assert worker.media_modalities() == {"image": 901}
 
 
+def test_worker_media_modalities_answer_for_the_models_loader_over_the_env(monkeypatch):
+    # The model's qwen3_vl loader, not the env var's pynvvideocodec one, decodes: with the opencv codec.
+    worker = _media_worker({}, model="qwen3-vl")
+    _video_libraries(monkeypatch, "cv2", backend="pynvvideocodec")
+    assert worker.media_modalities() == _ENGINE_IDS
+    _video_libraries(monkeypatch, "PyNvVideoCodec", backend="pynvvideocodec")
+    assert worker.media_modalities() == {"image": 901}
+
+
+@pytest.mark.parametrize("codec, library", _CODECS)
+def test_worker_media_modalities_follow_the_codec_under_the_models_loader(monkeypatch, codec, library):
+    worker = _media_worker({"video": {"backend": codec}}, model="qwen3-vl")
+    _video_libraries(monkeypatch, library)
+    assert worker.media_modalities() == _ENGINE_IDS
+    _video_libraries(monkeypatch, *(name for name in _VIDEO_LIBRARIES if name != library))
+    assert worker.media_modalities() == {"image": 901}
+
+
 def test_worker_media_modalities_empty_before_init(monkeypatch):
     _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
     worker = _media_worker()
     worker.llm = None
     worker.state = WorkerLifecycleState.UNINITIALIZED
-    assert worker.media_modalities() == {}
-
-
-def test_worker_media_modalities_empty_without_media_support(monkeypatch):
-    _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
-    worker = _media_worker()
-    monkeypatch.setattr(WorkerClass, "supports_media", False)
     assert worker.media_modalities() == {}
 
 
@@ -1558,13 +1280,19 @@ def test_driver_media_modalities_pass_the_pools_answer_through(monkeypatch):
         asyncio.run(driver.media_modalities())
 
 
-
 @pytest.mark.parametrize("brand", [b"isom", b"avc1", b"hvc1", b"av01"])
-def test_decode_media_refuses_exactly_what_sniff_media_format_does(brand):
+def test_decode_media_refuses_exactly_what_sniff_media_format_does(fake_loaders, brand):
     from arctic_platform.inference.server import media_prompts
 
     data = b"\0\0\0\x18ftyp" + brand + b"\0" * 8
-    assert media_prompts._is_allowed_format("video", data) == (media_prompts.sniff_media_format(data) == "mp4")
+    prompt = _media_prompt(multi_modal_data={"video": [data]})
+    if media_prompts.sniff_media_format(data) == "mp4":
+        media_prompts.decode_media(prompt)
+        assert fake_loaders.loaded == [("video", data)]
+    else:
+        with pytest.raises(MediaDecodeError, match=r"^could not decode video 0 \(unsupported format\)$"):
+            media_prompts.decode_media(prompt)
+        assert fake_loaders.loaded == []
 
 
 @pytest.mark.parametrize("cls", [TypeError, AttributeError, MemoryError, RuntimeError])
@@ -1600,22 +1328,17 @@ def test_a_decoder_failure_logs_where_it_failed_but_not_its_message(fake_loaders
     assert PNG.hex() not in record.getMessage()
 
 
-def test_media_is_decoded_and_hashed_off_the_event_loop(fake_loaders, monkeypatch):
+def test_media_is_decoded_off_the_event_loop(fake_loaders, monkeypatch):
     import threading
 
     threads = {}
-    decode, hashes = worker_module.decode_media, worker_module._media_hashes
+    decode = media_prompts_module.decode_media
 
     def recording_decode(*args, **kwargs):
         threads["decode"] = threading.get_ident()
         return decode(*args, **kwargs)
 
-    def recording_hashes(*args, **kwargs):
-        threads["hash"] = threading.get_ident()
-        return hashes(*args, **kwargs)
-
-    monkeypatch.setattr(worker_module, "decode_media", recording_decode)
-    monkeypatch.setattr(worker_module, "_media_hashes", recording_hashes)
+    monkeypatch.setattr(media_prompts_module, "decode_media", recording_decode)
     loop_thread = []
 
     async def run():
@@ -1625,5 +1348,66 @@ def test_media_is_decoded_and_hashed_off_the_event_loop(fake_loaders, monkeypatc
         return await worker.generate(_media_prompt(multi_modal_data={"image": [PNG]}), {"max_tokens": 1})
 
     result = asyncio.run(run())
-    assert result["mm_hashes"].keys() == {"image"}
-    assert threads["decode"] == threads["hash"] != loop_thread[0]
+    assert result["token_ids"] == [7]
+    assert threads["decode"] != loop_thread[0]
+
+
+def test_each_generate_decodes_against_one_fresh_budget_shared_by_its_loaders(fake_loaders):
+    prompt = _media_prompt(multi_modal_data={"video": [_video(b"clip")], "image": [_image(b"one")]})
+    _generate(_new_worker(), prompt)
+    _generate(_new_worker(), prompt)
+    used = len(_video(b"clip")) + len(_image(b"one"))
+    assert [budget.used for budget in fake_loaders.budgets] == [used, used]
+
+
+@pytest.mark.parametrize(
+    "media, refused",
+    [
+        ({"image": [_image(b"one"), _image(b"two")]}, "image 1"),
+        ({"image": [_image(b"one")], "video": _video(b"clip")}, "video 0"),
+        ({"video": [_video(b"clip")], "image": [IMAGE, _image(b"one")]}, "image 1"),
+    ],
+    ids=["images", "image-then-video", "video-then-image"],
+)
+def test_media_past_the_decode_budget_is_refused(fake_loaders, media, refused):
+    fake_loaders.decode_limit = len(_video(b"clip")) + 1
+    worker = _new_worker()
+    worker.llm = _FakeEngine()
+    with pytest.raises(MediaDecodeError) as caught:
+        asyncio.run(worker.generate(_media_prompt(multi_modal_data=media), {"max_tokens": 1}))
+    assert str(caught.value) == f"could not decode {refused} (ValueError)"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert worker.llm.calls == []
+
+
+@pytest.mark.parametrize(
+    "media, limits, message",
+    [
+        ({"image": [PNG, JPEG]}, {"image": 1}, "At most 1 image(s) may be provided in one prompt."),
+        ({"image": [IMAGE, PNG]}, {"image": 1}, "At most 1 image(s) may be provided in one prompt."),
+        ({"image": PNG}, {"image": 0}, "At most 0 image(s) may be provided in one prompt."),
+        ({"image": [PNG], "video": [MP4, MP4]}, {"video": 1}, "At most 1 video(s) may be provided in one prompt."),
+    ],
+    ids=["images", "decoded-items-count", "single-item", "videos"],
+)
+def test_too_many_items_are_refused_before_any_loader(fake_loaders, media, limits, message):
+    worker = _new_worker()
+    worker.llm = _FakeEngine()
+    worker.llm.renderer.limits = limits
+    with pytest.raises(MediaDecodeError) as caught:
+        asyncio.run(worker.generate(_media_prompt(multi_modal_data=media), {"max_tokens": 1}))
+    assert type(caught.value) is MediaDecodeError and str(caught.value) == message
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert fake_loaders == [] and fake_loaders.loaded == []
+    assert worker.llm.calls == []
+
+
+def test_item_counts_are_checked_for_image_and_video_with_raw_bytes(fake_loaders):
+    worker = _new_worker()
+    worker.llm = _FakeEngine()
+    media = {"image": [IMAGE, IMAGE], "video": MP4, "audio": [b"wav", b"wav"]}
+    worker.llm.renderer.limits = {"image": 1, "audio": 1}
+    with pytest.raises(ValueError, match="Cannot decode raw audio bytes"):
+        asyncio.run(worker.generate(_media_prompt(multi_modal_data=media), {"max_tokens": 1}))
+    # Already-decoded images are vLLM's to count, and other modalities are not decoded here.
+    assert worker.llm.renderer.checked == [("video", 1)]

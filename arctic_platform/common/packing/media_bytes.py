@@ -42,9 +42,9 @@ from typing import Sequence
 import torch
 
 from .errors import MediaBatchError
-from .media import IMAGE_MEDIA
-from .media import VIDEO_MEDIA
-from .media import MediaKind
+from .media_spec import IMAGE_MEDIA
+from .media_spec import VIDEO_MEDIA
+from .media_spec import MediaKind
 from .media_spec import MediaSpec
 
 # The batch leaf holding each kind's encoded items.
