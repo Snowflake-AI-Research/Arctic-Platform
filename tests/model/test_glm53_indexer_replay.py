@@ -24,7 +24,7 @@ import torch
 
 from arctic_platform.model.implementations.glm53 import context_parallel as cp
 from arctic_platform.testing_utils import set_seed
-from tests.model.test_glm5_next import _tiny_config
+from arctic_platform.testing_utils import tiny_glm5_next_config
 
 ROWS = (23, 6, 19)
 LAYERS = 2
@@ -34,7 +34,7 @@ def _model():
     from arctic_platform.model.implementations.glm53.context_parallel import apply_context_parallelism
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
 
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     text = config.text_config
     sparse = next(kind for kind in text.layer_types if kind != "linear_attention")
     text.num_hidden_layers = LAYERS
@@ -120,7 +120,17 @@ def test_trainer_replays_packed_selections():
                 )
 
     window = torch.cat([routes, different], dim=2)
-    replayed = _attended(model, tokens, positions, boundaries, window)
+    hooks = []
+    handles = [
+        layer.self_attn.indexer.register_forward_hook(lambda module, args, output: hooks.append(module))
+        for layer in model.model.language_model.layers
+    ]
+    try:
+        replayed = _attended(model, tokens, positions, boundaries, window)
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert hooks == [layer.self_attn.indexer for layer in model.model.language_model.layers]
     for layer in range(LAYERS):
         assert sum(a != b for a, b in zip(own[layer], expected[layer])) > length // 3
         assert replayed[layer] == expected[layer]
@@ -154,6 +164,7 @@ def test_replay_on_a_rank_starting_inside_a_packed_row(monkeypatch):
     backbone._cp_world_size = 2
     for layer in backbone.layers:
         layer.self_attn._cp_rank = 1
+        layer.self_attn.indexer._cp_rank = 1
         layer.self_attn._cp_world_size = 2
 
     # Supply both shards of each gathered tensor. Pool choice below is independent of the prefix's weights.
@@ -176,7 +187,7 @@ def _glm53_layout_model():
     from arctic_platform.model.implementations.glm53.context_parallel import apply_context_parallelism
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
 
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     text = config.text_config
     text.num_hidden_layers = 45
     text.layer_types = ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in range(45)]

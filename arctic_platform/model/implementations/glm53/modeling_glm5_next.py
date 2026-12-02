@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import torch
 from torch import Tensor
 from torch import nn
@@ -31,7 +33,9 @@ from arctic_platform.model.implementations.fp8 import fp8_weight_block_size
 from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeRL
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
+from arctic_platform.model.implementations.moe.weights import convert_safetensor_checkpoint
 
+from .converting_glm5_next import checkpoint_conversion_groups
 from .converting_glm5_next import convert_hf_layer_to_prime
 from .converting_glm5_next import convert_hf_to_prime
 from .converting_glm5_next import convert_prime_layer_to_hf
@@ -94,9 +98,12 @@ def _remix(fused: bool, fp32: bool, post, comb, sublayer_out, streams) -> torch.
     if fused or (fp32 and streams.is_cuda and streams.shape[-2] == 4):
         return mix_streams(post, comb, sublayer_out, streams)
     if fp32:
-        # Under autocast ``post`` can arrive in bf16; the buffer must still accumulate in fp32.
-        mixed = post.float().unsqueeze(-1) * sublayer_out.unsqueeze(-2)
-        for weights, stream in zip(comb.float().unbind(-2), streams.unbind(-2)):
+        terms = zip(comb.float().unbind(-2), streams.unbind(-2))
+        weights, stream = next(terms)
+        # The sampler rounds stream zero's product before fusing the weighted sublayer output into it.
+        mixed = weights.unsqueeze(-1) * stream.unsqueeze(-2)
+        mixed.addcmul_(post.float().unsqueeze(-1), sublayer_out.unsqueeze(-2))
+        for weights, stream in terms:
             mixed.addcmul_(weights.unsqueeze(-1), stream.unsqueeze(-2))
         return mixed.to(streams.dtype)
     dtype = streams.dtype
@@ -255,6 +262,14 @@ class Glm5NextForConditionalGenerationPrimeRL(
     @classmethod
     def convert_to_prime(cls, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
         return convert_hf_to_prime(state_dict)
+
+    @classmethod
+    def convert_to_hf_checkpoint(cls, source_dir: Path, save_dir: Path) -> None:
+        convert_safetensor_checkpoint(source_dir, save_dir, cls.convert_to_hf, checkpoint_conversion_groups)
+
+    @classmethod
+    def convert_to_prime_checkpoint(cls, source_dir: Path, save_dir: Path) -> None:
+        convert_safetensor_checkpoint(source_dir, save_dir, cls.convert_to_prime, checkpoint_conversion_groups)
 
     @classmethod
     def convert_layer_to_hf(

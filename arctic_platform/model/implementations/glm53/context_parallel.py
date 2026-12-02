@@ -579,6 +579,27 @@ def _pad_sparse_indices(indices: torch.Tensor, multiple: int = 128) -> torch.Ten
     return F.pad(indices, (0, padded_width - width), value=-1)
 
 
+def _sparse_indexer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    q_resid: torch.Tensor,
+    attention_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    replay: torch.Tensor | None = None,
+):
+    return _select_sparse_indices(
+        self,
+        hidden_states,
+        q_resid,
+        attention_mask,
+        cu_seqlens,
+        cp_group=self._cp_group,
+        cp_rank=self._cp_rank,
+        replay=replay,
+    )
+
+
 def _sparse_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -628,14 +649,11 @@ def _sparse_attention_forward(
         replay = None
         if indexer_pools is not None:  # one-based pool IDs; zero marks an empty slot
             replay = indexer_pools[0].to(device=hidden_states.device, dtype=torch.int32) - 1
-        topk_indices = _select_sparse_indices(
-            self.indexer,
+        topk_indices = self.indexer(
             hidden_states,
             q_resid,
             attention_mask,
             global_cu_seqlens,
-            cp_group=self._cp_group,
-            cp_rank=self._cp_rank,
             replay=replay,
         )
     elif prev_topk_indices is None:
@@ -743,6 +761,25 @@ def _kda_beta(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(logits.float() if getattr(self, "_fp32_parity", True) else logits)
 
 
+def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
+    from fla.ops.kda import chunk_kda
+
+    fp32 = self._fp32_kda
+    if fp32:
+        # Share each fp32 cast so autograd sums both normalization terms before rounding the gradient.
+        query, key = (x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6) for x in (query.float(), key.float()))
+    output, _ = chunk_kda(
+        query,
+        key,
+        value.float() if fp32 else value,
+        g=decay,
+        beta=beta,
+        use_qk_l2norm_in_kernel=not fp32,
+        cu_seqlens=cu_seqlens,
+    )
+    return output.to(value.dtype)
+
+
 def _linear_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -837,21 +874,7 @@ def _linear_attention_forward(
     key = key.view(batch_size, global_length, local_heads, self.head_dim)
     value = value.view(batch_size, global_length, local_heads, self.head_dim)
 
-    from fla.ops.kda import chunk_kda
-
-    output, final_state = chunk_kda(
-        query,
-        key,
-        value,
-        g=exchanged["decay"],
-        beta=exchanged["beta"],
-        initial_state=None,
-        output_final_state=False,
-        use_qk_l2norm_in_kernel=True,
-        cu_seqlens=global_cu_seqlens,
-    )
-    if final_state is not None:
-        raise RuntimeError("GLM-5.3 KDA unexpectedly returned recurrent state")
+    output = _chunk_kda(self, query, key, value, exchanged["decay"], exchanged["beta"], global_cu_seqlens)
     output = sequence_head_all_to_all(
         self._cp_group,
         output,
@@ -911,21 +934,7 @@ def _local_linear_attention_forward(
     decay = self.forget_gate(hidden_states)
     beta = _kda_beta(self, hidden_states)
 
-    from fla.ops.kda import chunk_kda
-
-    output, final_state = chunk_kda(
-        query,
-        key,
-        value,
-        g=decay,
-        beta=beta,
-        initial_state=None,
-        output_final_state=False,
-        use_qk_l2norm_in_kernel=True,
-        cu_seqlens=global_cu_seqlens,
-    )
-    if final_state is not None:
-        raise RuntimeError("GLM-5.3 KDA unexpectedly returned recurrent state")
+    output = _chunk_kda(self, query, key, value, decay, beta, global_cu_seqlens)
     gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(shape)
     output = self.o_norm(output, gate).reshape(batch_size, sequence_length, -1)
     return self.o_proj(output)
@@ -1005,6 +1014,10 @@ def apply_context_parallelism(
         attention._cp_world_size = cp_world_size
         if layer.block_type == "indexed_attention":
             attention._ap_sparse_mla_backend = attn_implementation
+            if attention.indexer is not None:
+                attention.indexer._cp_group = cp_group
+                attention.indexer._cp_rank = cp_rank
+                attention.indexer.forward = types.MethodType(_sparse_indexer_forward, attention.indexer)
             attention.forward = types.MethodType(
                 _sparse_attention_forward,
                 attention,
@@ -1013,6 +1026,7 @@ def apply_context_parallelism(
             sparse_layers += 1
         elif layer.block_type == "linear_attention":
             attention._fp32_parity = getattr(model.config, "fp32_parity", True)
+            attention._fp32_kda = getattr(model.config, "fp32_kda", False)
             if attention.num_heads % cp_world_size:
                 raise ValueError(
                     f"GLM-5.3 KDA heads ({attention.num_heads}) must be divisible by CP size ({cp_world_size})"
