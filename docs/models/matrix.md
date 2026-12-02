@@ -65,7 +65,7 @@ each loader's own validation. The reasons follow the table.
 - `peft`: Train adapters (LoRA) instead of the full weights. Today: `patches.peft`.
 - `tiled_mlp.token_chunk_size`: Recompute the MLP in token tiles of this size. Today: `patches.tiled_mlp.token_chunk_size`; `loader_options.tiled_mlp_token_chunk_size`.
 - `tiled_remat.tile_forward`: Tile the first, no-grad mixer forward too, so the layer recompute does not hold full-row mixer buffers. Today: `patches.tiled_remat.tile_forward`.
-- `tiled_remat.token_budget`: Recompute packed attention and linear-attention mixers in whole-sample tiles of this many tokens. Today: `patches.tiled_remat.token_budget`.
+- `tiled_remat.token_budget`: Recompute packed attention and linear-attention mixers in whole-sample tiles of this many tokens; also the row-chunk size of the fp32-parity fused norms. Today: `patches.tiled_remat.token_budget`.
 - `zorro_train`: Replace the forward with the ZoRRo Train log-prob and entropy path. Today: `patches.zorro_train`.
 
 ## `deepseek_v4`

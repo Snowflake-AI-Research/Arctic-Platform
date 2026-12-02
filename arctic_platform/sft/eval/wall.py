@@ -99,7 +99,15 @@ def at_wall(model_name: str, arm: str) -> int:
         raise KeyError(f"no AT wall for model={model_name!r} arm={arm!r}") from exc
 
 
-def write_history(path: Path, model_name: str, arm: str, wall: int | None, history: list[ProbeResult]) -> None:
+def write_history(
+    path: Path,
+    model_name: str,
+    arm: str,
+    wall: int | None,
+    history: list[ProbeResult],
+    settings: dict | None = None,
+) -> None:
+    """Write the probe history. ``settings`` records what shaped the wall, such as a peak cap that makes it a cap."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "model": model_name,
@@ -109,6 +117,8 @@ def write_history(path: Path, model_name: str, arm: str, wall: int | None, histo
         "probe_steps": PROBE_STEPS,
         "history": [asdict(item) for item in history],
     }
+    if settings is not None:
+        payload["settings"] = settings
     path.write_text(json.dumps(payload, indent=2) + "\n")
 
 

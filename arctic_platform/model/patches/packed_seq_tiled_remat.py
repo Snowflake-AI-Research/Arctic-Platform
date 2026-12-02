@@ -293,7 +293,7 @@ def _resolve_seq_idx(mixer_name, call_kw, cu_seqlens, position_ids, needs_seq_id
         )
     if seq_idx is None:
         return None
-    expected_seq_idx = _seq_idx_from_cu_seqlens(cu_seqlens, seq_idx.dtype, output_size=seq_idx.numel())
+    expected_seq_idx = _seq_idx_from_cu_seqlens(cu_seqlens, seq_idx.dtype)
     if not torch.equal(seq_idx.reshape(-1), expected_seq_idx):
         raise RuntimeError("tiled_remat: seq_idx disagrees with cu_seq_lens_q")
     return seq_idx
@@ -402,20 +402,24 @@ def _run_one_tile(orig, mixer, hidden, kw, had_batch_dim, squeezed_names, seq_id
     return result.squeeze(0) if had_batch_dim else result
 
 
-def _compute_takes(compute, param):
-    # DeepSpeed's packed_seq_tiled_rematerialize_compute gained pass_cu_seqlens_cpu and tile_kwargs_fn; older
-    # versions lack them.
-    try:
-        return param in inspect.signature(compute).parameters
-    except (TypeError, ValueError):
-        return False
+# Parameters of DeepSpeed's packed_seq_tiled_rematerialize_compute that this module passes. Released DeepSpeed does not
+# have them yet, so install checks for them instead of letting the first forward fail or run without host metadata.
+_REQUIRED_COMPUTE_PARAMS = ("pass_cu_seqlens_cpu", "tile_kwargs_fn")
 
 
-def _host_metadata_kwargs(compute, mixer):
-    kw = {}
-    if _compute_takes(compute, "pass_cu_seqlens_cpu"):
-        kw["pass_cu_seqlens_cpu"] = True
-    if _compute_takes(compute, "tile_kwargs_fn") and _gdn_kernel_takes(mixer, "chunk_indices"):
+def _require_compute_params(compute) -> None:
+    parameters = inspect.signature(compute).parameters
+    missing = [name for name in _REQUIRED_COMPUTE_PARAMS if name not in parameters]
+    if missing:
+        raise RuntimeError(
+            "tiled_remat needs a DeepSpeed whose packed_seq_tiled_rematerialize_compute takes "
+            f"{', '.join(missing)} (the sfc-gh-truwase/tiled-remat branch); the installed one does not"
+        )
+
+
+def _host_metadata_kwargs(mixer):
+    kw = {"pass_cu_seqlens_cpu": True}
+    if _gdn_kernel_takes(mixer, "chunk_indices"):
         kw["tile_kwargs_fn"] = _fla_chunk_indices
     return kw
 
@@ -449,7 +453,7 @@ def _make_tiled_forward(
             kwargs_to_token_shard=to_shard,
             kwargs_to_pass=to_pass,
             tile_forward=tile_forward,
-            **_host_metadata_kwargs(compute, self),
+            **_host_metadata_kwargs(self),
         )
         out = out2d.unsqueeze(0) if had_batch_dim else out2d
         if not orig_tuple_len:
@@ -516,6 +520,7 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int, tile_for
     classify_packed_kwarg, packed_seq_tiled_rematerialize_compute, z3_leaf_parameter = _require_tiled_remat_runtime()
     from transformers.modeling_flash_attention_utils import prepare_fa_kwargs_from_position_ids
 
+    _require_compute_params(packed_seq_tiled_rematerialize_compute)
     _zero_dropout(model)
     _install_top_level_position_ids_capture(model)
     mixers, linear_attn_classes = _text_mixers(model)
@@ -595,11 +600,6 @@ def _chunk_parity_norms(model: nn.Module, token_budget: int) -> int:
     from arctic_platform.model.implementations.gpu import qwen3_5_dense_parity
 
     if not any(hasattr(m, qwen3_5_dense_parity._NORM_EPSILON_ATTRIBUTE) for m in model.modules()):
-        return 0
-    try:
-        from deepspeed.runtime.activation_checkpointing import tiled_rowwise  # noqa: F401
-    except ImportError:
-        logger.warning("tiled_remat: DeepSpeed has no tiled_rowwise; fp32-parity norms run over the whole row")
         return 0
     n_norms = qwen3_5_dense_parity.chunk_fused_norms(model, token_budget)
     logger.info("tiled_remat: fp32-parity fused norms chunked at %s tokens: %s", token_budget, n_norms)

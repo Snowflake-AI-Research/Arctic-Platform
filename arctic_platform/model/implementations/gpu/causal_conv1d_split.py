@@ -36,6 +36,7 @@ and a ``causal_conv1d_fn`` / ``_causal_conv1d_fn`` attribute of the module itsel
 from __future__ import annotations
 
 import functools
+import logging
 import sys
 from dataclasses import dataclass
 from typing import Any
@@ -46,6 +47,8 @@ from torch import nn
 
 # causal-conv1d's index type is uint32_t, so every element offset it computes must stay below 2**32.
 CAUSAL_CONV1D_INDEX_LIMIT = 2**32
+
+logger = logging.getLogger(__name__)
 
 _OFFSET_LIMIT_ATTRIBUTE = "_ap_causal_conv1d_offset_limit"
 # Positional parameter order of causal_conv1d.causal_conv1d_fn.
@@ -348,11 +351,13 @@ def install_causal_conv1d_index_split(model: nn.Module, *, offset_limit: int = C
     they are, so installing twice wraps nothing the second time.
     """
     installed = 0
+    delta_net_modules = 0
     implementations: set[str] = set()
     for module in model.modules():
         implementation = sys.modules.get(type(module).__module__)
         if not _is_gated_delta_net(module, implementation):
             continue
+        delta_net_modules += 1
         for attribute in _KERNEL_ATTRIBUTES:
             kernel = module.__dict__.get(attribute)
             if callable(kernel) and causal_conv1d_offset_limit(kernel) != offset_limit:
@@ -365,4 +370,9 @@ def install_causal_conv1d_index_split(model: nn.Module, *, offset_limit: int = C
         if callable(kernel) and causal_conv1d_offset_limit(kernel) != offset_limit:
             implementation.causal_conv1d_fn = split_causal_conv1d_on_index_overflow(kernel, offset_limit=offset_limit)
             installed += 1
+    # A call that overflows the kernel's index is silently wrong, so say what was covered. Zero wrapped entry points is
+    # expected when the split is already installed, or when causal-conv1d is not installed and the PyTorch path runs.
+    logger.info(
+        "causal-conv1d index split: wrapped %d entry points across %d GatedDeltaNet modules", installed, delta_net_modules
+    )
     return installed

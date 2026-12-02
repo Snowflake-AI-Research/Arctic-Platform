@@ -97,10 +97,26 @@ def _restart_worker(holder: dict, model_name: str, arm: str) -> None:
             holder["worker"] = _build_worker(model_name, arm)
             return
         except Exception as exc:
-            if attempt == _REBUILD_ATTEMPTS:
+            # Only an out-of-memory error is the old actor's GPU memory not yet released; anything else is real.
+            if attempt == _REBUILD_ATTEMPTS or "OutOfMemoryError" not in repr(exc):
                 raise
             print(f"restart_worker build attempt {attempt} failed: {type(exc).__name__}; retrying in {_REBUILD_WAIT_S}s")
             time.sleep(_REBUILD_WAIT_S)
+
+
+def _all_finite(losses: list) -> bool:
+    return bool(losses) and all(x is not None and math.isfinite(x) for x in losses)
+
+
+def _probe_failure(failure: str | None, losses: list, stats: dict | None, max_peak_gib: float | None) -> str | None:
+    """The probe's failure class: the step failure if any, else a non-finite loss, else a peak over the cap."""
+    if failure is not None:
+        return failure
+    if not _all_finite(losses):
+        return "non_finite_loss"
+    if max_peak_gib is not None and stats is not None and stats["peak_gpu_mib"] > max_peak_gib * 1024:
+        return "over_cap"
+    return None
 
 
 def _build_worker(model_name: str, arm: str) -> "ray.actor.ActorHandle":
@@ -176,14 +192,7 @@ def main() -> None:
 
         times, failure = timed_steps(one_step, warmup=WARMUP_STEPS, steps=PROBE_STEPS)
         stats = _worker_stats_or_none(worker)
-        over_cap = (
-            failure is None
-            and args.max_peak_gib is not None
-            and stats is not None
-            and stats["peak_gpu_mib"] > args.max_peak_gib * 1024
-        )
-        if over_cap:
-            failure = "over_cap"
+        failure = _probe_failure(failure, losses, stats, args.max_peak_gib)
         result = ProbeResult(
             length=length,
             passed=failure is None,
@@ -192,7 +201,7 @@ def main() -> None:
             peak_gpu_mib=stats["peak_gpu_mib"] if stats else None,
             host_rss_gib=stats["host_rss_gib"] if stats else None,
         )
-        finite = bool(losses) and all(x is not None and math.isfinite(x) for x in losses)
+        finite = _all_finite(losses)
         # Printed before any restart so a failure is logged even if the restart fails.
         print(
             f"probe_end length={length} passed={result.passed} failure={result.failure} "
@@ -200,12 +209,19 @@ def main() -> None:
             f"step_s={[round(t, 1) for t in times]} losses={losses} finite={finite}",
             flush=True,
         )
-        if failure is not None and not over_cap:
+        if failure not in (None, "over_cap", "non_finite_loss"):  # these leave the worker usable
             _restart_worker(holder, args.model, args.arm)
         return result
 
     wall, history = climb_then_bisect(start, probe, max_probes=args.max_probes)
-    write_history(args.out, args.model, args.arm, wall, history)
+    settings = {
+        "max_peak_gib": args.max_peak_gib,
+        "max_probes": args.max_probes,
+        "tile_forward": eval_arms.TILED_REMAT_TILE_FORWARD,
+        "offload_engine": eval_arms.OFFLOAD_ENGINE,
+        "tiled_remat_token_budget": eval_arms.TILED_REMAT_TOKEN_BUDGET,
+    }
+    write_history(args.out, args.model, args.arm, wall, history, settings=settings)
     print(f"eval_done wall={wall} probes={len(history)} out={args.out}")
     ray.get(holder["worker"].destroy.remote())
 

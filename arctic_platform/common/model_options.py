@@ -74,7 +74,10 @@ def register(registry: Registry) -> None:
         "tiled_remat.token_budget",
         runs_in="trainer",
         goal="memory",
-        why="Recompute packed attention and linear-attention mixers in whole-sample tiles of this many tokens.",
+        why=(
+            "Recompute packed attention and linear-attention mixers in whole-sample tiles of this many tokens; also the "
+            "row-chunk size of the fp32-parity fused norms."
+        ),
         source="`patches.tiled_remat.token_budget`",
         registry=registry,
     )

@@ -199,7 +199,13 @@ class TiledRematPatch(BaseModel):
 
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
-    token_budget: PositiveInt = Field(8192, description="Maximum tokens per packed mixer tile.")
+    token_budget: PositiveInt = Field(
+        8192,
+        description=(
+            "Maximum tokens per packed mixer tile. Also the row-chunk size of the fp32-parity fused norms, "
+            "so their fp32 backward spans at most this many tokens."
+        ),
+    )
     tile_forward: bool = Field(
         False,
         description=(

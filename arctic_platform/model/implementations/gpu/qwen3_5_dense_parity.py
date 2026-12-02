@@ -257,8 +257,11 @@ def _fused_add_rms_norm(
 def chunk_fused_norms(model: nn.Module, token_budget: int) -> int:
     """Run every fp32-parity fused add+RMSNorm in ``model`` in row chunks of ``token_budget`` tokens; return the count.
 
-    Needs DeepSpeed's ``tiled_rowwise_compute``. Norms of a model without fp32 parity are left alone.
+    Needs DeepSpeed's ``tiled_rowwise_compute`` and raises ``ImportError`` here, at install, when it is missing, not in
+    the first forward. Norms of a model without fp32 parity are left alone.
     """
+    from deepspeed.runtime.activation_checkpointing.tiled_rowwise import tiled_rowwise_compute  # noqa: F401
+
     norms = [module for module in model.modules() if hasattr(module, _NORM_EPSILON_ATTRIBUTE)]
     for norm in norms:
         setattr(norm, _ROW_CHUNK_ATTRIBUTE, int(token_budget))

@@ -178,11 +178,17 @@ The option `tiled_remat.token_budget` (default 8192, huggingface profile only) r
 
 Model profiles other than huggingface reject the option.
 
+The same budget is the row-chunk size of the fp32-parity fused norms (`numerics.fp32_parity`), so their fp32 backward spans at most that many tokens; the norms are chunked when the tiled remat patch is installed.
+
+The patch needs a DeepSpeed that provides `tiled_rowwise_compute` and whose `packed_seq_tiled_rematerialize_compute` takes `pass_cu_seqlens_cpu` and `tile_kwargs_fn` (the `sfc-gh-truwase/tiled-remat` branch). Installing it raises when they are missing.
+
+The causal-conv1d kernel indexes with 32 bits, so a Qwen3.5 packed row whose short-convolution offsets reach 2**32 (524,288 tokens on Qwen3.5-4B) is silently wrong. The huggingface loader installs `install_causal_conv1d_index_split` (`arctic_platform/model/implementations/gpu/causal_conv1d_split.py`), which splits such calls into pieces and logs how many entry points it wrapped.
+
 By default only the backward recompute runs tile by tile; the first, no-grad mixer forward runs over the whole packed row, and per-layer gradient checkpointing repeats that forward when it recomputes the layer in backward. `tiled_remat.tile_forward` (default false) runs that forward tile by tile as well, so the recompute no longer holds full-row mixer buffers.
 
 Activation offload (`patches.activation_offload`, worker option `ac_config.offload_config`) streams checkpointed layer boundaries to CPU. Its `engine` field picks the implementation: `"arctic"` (default), Arctic Platform's saved-tensor hooks tuned by the other fields, or `"deepspeed"`, DeepSpeed's native non-reentrant CPU-offload checkpoint (`enable_native_activation_checkpoint_offload`), which needs gradient checkpointing on every layer and ignores the Arctic tuning fields. The eval harness selects it with `--offload-engine`.
 
-Wall probes and arm configs for the packed integration plan live in `arctic_platform.sft.eval` (`python -m arctic_platform.sft.eval`). The matched settings are ZeRO-2 with optimizer offload to CPU, bf16, FlashAttention 3, liger on, tiled MLP chunk 4096, and UltraChat packed to the exact target length.
+Wall probes and arm configs for the packed integration plan live in `arctic_platform.sft.eval` (`python -m arctic_platform.sft.eval`). The matched settings are ZeRO-2 with optimizer offload to CPU, bf16 with bf16 gradient accumulation (`data_types.grad_accum_dtype`), FlashAttention 3, liger on, tiled MLP chunk 4096, and UltraChat packed to the exact target length.
 
 ## Loss functions: `sft` vs `sft_ce`
 

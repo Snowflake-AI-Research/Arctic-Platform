@@ -122,7 +122,17 @@ def test_forward_passes_the_configured_token_budget():
     real_compute = runtime.packed_seq_tiled_rematerialize_compute
     real_classify = runtime.classify_packed_kwarg
 
-    def _compute(fn, hidden, cu_seqlens, shards=None, token_budget=None, compute_params=None, **kwargs):
+    def _compute(
+        fn,
+        hidden,
+        cu_seqlens,
+        shards=None,
+        token_budget=None,
+        compute_params=None,
+        pass_cu_seqlens_cpu=False,
+        tile_kwargs_fn=None,
+        **kwargs,
+    ):
         seen["token_budget"] = token_budget
         seen["cu_seqlens"] = cu_seqlens
         return hidden
@@ -158,7 +168,17 @@ def test_tiles_an_instance_level_forward(monkeypatch):
     runtime = pytest.importorskip(_RUNTIME)
     calls = []
 
-    def _compute(fn, hidden, cu_seqlens, shards=None, token_budget=None, compute_params=None, **kwargs):
+    def _compute(
+        fn,
+        hidden,
+        cu_seqlens,
+        shards=None,
+        token_budget=None,
+        compute_params=None,
+        pass_cu_seqlens_cpu=False,
+        tile_kwargs_fn=None,
+        **kwargs,
+    ):
         calls.append("compute")
         return fn(hidden, cu_seqlens=cu_seqlens)
 
@@ -233,7 +253,17 @@ def test_forward_passes_tile_forward(monkeypatch, tile_forward):
     runtime = pytest.importorskip(_RUNTIME)
     seen = {}
 
-    def _compute(fn, hidden, cu_seqlens, shards=None, token_budget=None, compute_params=None, **kwargs):
+    def _compute(
+        fn,
+        hidden,
+        cu_seqlens,
+        shards=None,
+        token_budget=None,
+        compute_params=None,
+        pass_cu_seqlens_cpu=False,
+        tile_kwargs_fn=None,
+        **kwargs,
+    ):
         seen["tile_forward"] = kwargs.get("tile_forward")
         return hidden
 
