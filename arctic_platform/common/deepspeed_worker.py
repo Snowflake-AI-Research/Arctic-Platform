@@ -750,6 +750,7 @@ class DeepSpeedWorker:
                 "compute_log_probs scores full logits, which vocabulary action_masks do not reach; send masked "
                 "requests through forward_no_grad with dss_compute_logprobs=True"
             )
+        kwargs.pop("action_masks", None)
         kwargs = {k: v.to(self._device) if torch.is_tensor(v) else v for k, v in kwargs.items()}
         with torch.no_grad():
             logits = self.engine(**kwargs).logits

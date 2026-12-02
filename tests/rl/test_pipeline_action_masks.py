@@ -271,6 +271,7 @@ def test_full_sequence_log_probs_run_with_unconstrained_rows():
 
     log_probs = worker.compute_log_probs({"batch": _batch([None, None]), "meta": {}, "processing": {}})
     assert tuple(log_probs.shape) == (2, 3)
+    assert "action_masks" not in worker.engine.calls[-1]
 
 
 @pytest.mark.parametrize("on", ["batch", "meta"])
