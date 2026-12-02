@@ -56,16 +56,6 @@ from numbers import Real
 from typing import Any
 
 import torch
-import torch.nn.functional as F
-
-from arctic_platform.common.packing import MROPE_CHANNELS
-from arctic_platform.common.packing import MediaSpec
-from arctic_platform.common.packing import check_media
-from arctic_platform.common.packing import media_spec_for
-from arctic_platform.common.packing import media_token_spans
-from arctic_platform.common.packing import registered_media_keys
-from arctic_platform.common.packing import select_media_rows
-from arctic_platform.common.packing import split_media
 
 # Shared registries live in arctic_platform.common.registry (used by RL + SFT).
 from arctic_platform.common.registry import LOSS_FNS  # noqa: F401  # re-exported
@@ -88,6 +78,13 @@ from arctic_platform.rl.utils.debug import see_memory_usage
 
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
+from .media import check_prepacked_media
+from .media import has_media
+from .media import microbatch_media_kwargs
+from .media import set_media_job
+from .media import split_engine_media
+from .media import split_packing_input
+from .media import unpadded_media_kwargs
 from .microbatch import DEFAULT_MAX_TOKENS_PER_MB
 from .packed_reduction import apply_packed_loss_reduction
 from .packed_reduction import combine_packed_losses
@@ -231,160 +228,6 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
         )
     kwargs = {key: batch[key] for key in _ENGINE_FWD_KEYS if key in batch}
     kwargs.update({key: meta[key] for key in META_FWD_SCALAR_KEYS if key in meta})
-    return kwargs
-
-
-def _has_media(media: dict) -> bool:
-    # Any media leaf, not just pixel values: a grid or row ids sent without their pixels must reach check_media, which
-    # refuses a kind whose leaves do not travel together.
-    return any(value is not None for value in media.values())
-
-
-def set_media_job(engine, media_job: bool) -> None:
-    """Tell the engine's modules whether they train in a job that takes media.
-
-    ``run_pipeline`` calls it on every call from ``meta["media_job"]``; a caller that drives the engine directly (an
-    SFT step, say) calls it itself, with the same value on every rank.
-
-    A model with a ``media_job`` attribute (qwen4_exp) runs its dummy vision forward on text-only microbatches only
-    in such a job, which keeps ZeRO's gradient buckets in step across ranks whose microbatches differ in media. The
-    flag is the job's, not the call's, so the caller sends the same value on every rank.
-    """
-    model = getattr(engine, "module", engine)
-    if not isinstance(model, torch.nn.Module):
-        return  # an engine stand-in with no modules holds no flag
-    for module in model.modules():
-        if hasattr(module, "media_job"):
-            module.media_job = media_job
-
-
-def _check_prepacked_media(engine, batch: dict) -> dict:
-    """*batch* for an already-packed call (``cu_seqlens`` on meta), refusing media run_pipeline cannot vouch for.
-
-    The caller packed the call, so this path builds no M-RoPE positions and moves no media: it forwards the batch
-    as sent. A model type with no media spec gets the same refusals as on the unpacked path (``_split_engine_media``).
-    With a spec, media needs the caller's own ``[4, 1, T]`` M-RoPE ``position_ids`` over the call's ``T`` tokens (as
-    ``mrope_position_ids`` builds them): text positions would silently mis-place every image and video token. A
-    media kind with no item in the call (``token_shard`` keeps empty kinds in a window with none) is left out, as on
-    the unpacked path, so a window with no image or video runs the text-only path and its dummy vision forward.
-    """
-    _, media, media_spec = _split_engine_media(engine, batch)
-    if media_spec is None:
-        return batch
-    spec, _ = media_spec
-    empty = [
-        kind for kind in spec.kinds if torch.is_tensor(media.get(kind.grid_key)) and media[kind.grid_key].shape[0] == 0
-    ]
-    if empty:
-        batch = {key: value for key, value in batch.items() if not any(key in kind.keys for kind in empty)}
-        media = {key: value for key, value in media.items() if not any(key in kind.keys for kind in empty)}
-    if not _has_media(media):
-        return batch
-    positions = batch.get("position_ids")
-    input_ids = batch.get("input_ids")
-    tokens = input_ids.shape[-1] if torch.is_tensor(input_ids) else None
-    if not (
-        torch.is_tensor(positions)
-        and positions.dim() == 3
-        and tuple(positions.shape[:2]) == (MROPE_CHANNELS, 1)
-        and positions.shape[-1] == tokens
-    ):
-        shape = tuple(positions.shape) if torch.is_tensor(positions) else None
-        raise ValueError(
-            f"an already-packed call (cu_seqlens on meta) with media needs [{MROPE_CHANNELS}, 1, {tokens}] M-RoPE"
-            f" position_ids (build them with mrope_position_ids), got {shape}"
-        )
-    return batch
-
-
-def _media_with_row_ids(media: dict, n_rows: int, spec: MediaSpec, spatial_merge_size: int) -> dict:
-    """``media`` with each kind's row ids.
-
-    A one-row batch may omit them, as callers did before row ids existed (``pixel_values`` + ``image_grid_thw``
-    alone): every item is that row's. A batch of more rows without them is refused with a ValueError, since which
-    row owns which item cannot be known. A kind with no grid is left as sent, for ``check_media`` to refuse.
-    """
-    media = dict(media)
-    for kind in spec.kinds:
-        values = media.get(kind.values_key)
-        if values is None or media.get(kind.row_ids_key) is not None:
-            continue
-        if n_rows != 1:
-            raise ValueError(
-                f"{kind.values_key} on a {n_rows}-row batch needs {kind.row_ids_key} to say which row owns each "
-                "item; only a one-row batch may leave them out"
-            )
-        if media.get(kind.grid_key) is None:
-            continue
-        media[kind.row_ids_key] = torch.zeros(media[kind.grid_key].shape[0], dtype=torch.long)
-    check_media(media, n_rows, spec=spec, spatial_merge_size=spatial_merge_size)
-    return media
-
-
-# The media keys run_pipeline forwarded before media specs existed; a model type with no spec still gets them as sent.
-_UNSPECCED_MEDIA_KEYS = frozenset({"pixel_values", "image_grid_thw"})
-
-
-def _split_engine_media(engine, batch: dict) -> tuple[dict, dict, tuple[MediaSpec, int] | None]:
-    """``batch`` without the media run_pipeline places, that media, and the spec and merge factor that place it.
-
-    The media is read by the spec of the engine's ``model_type``. With no media sent, or for a model type with no
-    spec, the media is empty, the spec None, and ``batch`` comes back whole: for such a model, as before media specs,
-    its ``pixel_values`` and ``image_grid_thw`` reach the engine with the rest of the batch, with no position ids
-    built and no row id checks (the model builds its own positions, as an HF Qwen-VL does). Media keys run_pipeline
-    did not forward then (video, row ids, window ranges) are refused for such a model with a ValueError naming its
-    model type.
-
-    With a spec, media takes the spec path: refused with a ValueError is a leaf another registered spec reads as media
-    but this one does not take.
-    """
-    config = getattr(getattr(engine, "module", engine), "config", None)
-    model_type = getattr(config, "model_type", None)
-    spec = media_spec_for(model_type or "")
-    media_keys = registered_media_keys()
-    if spec is None:
-        # Leaves at the top level ride with the batch; split_media still refuses one nested in a sub-dict.
-        split_media({key: value for key, value in batch.items() if key not in media_keys})
-        sent = {key for key in media_keys if batch.get(key) is not None}
-        if not sent <= _UNSPECCED_MEDIA_KEYS:
-            raise ValueError(
-                f"model_type {model_type!r} has no media spec, so it takes only {sorted(_UNSPECCED_MEDIA_KEYS)} as"
-                f" sent, not {sorted(sent - _UNSPECCED_MEDIA_KEYS)}"
-            )
-        return dict(batch), {}, None
-    rest, media = split_media(batch, spec=spec)
-    untaken = sorted(key for key in media_keys - spec.keys if rest.get(key) is not None)
-    if untaken:
-        taken = sorted(kind.values_key for kind in spec.kinds)
-        raise ValueError(f"model_type {model_type!r} takes {taken} media, not {untaken}")
-    if not _has_media(media):
-        return dict(batch), {}, None
-    return rest, media, (spec, spec.spatial_merge_size(config))
-
-
-def _packed_media_kwargs(
-    media: dict, mm_token_type_ids, cu_seqlens: torch.Tensor, spec: MediaSpec, spatial_merge_size: int
-) -> dict:
-    """Model inputs for row-owned ``media`` in one packed call: its pixels, grids and the spec's ``position_ids``.
-
-    Each item's tokens must be where ``media_token_spans`` places them: in packed order, contiguous, inside the
-    row its row id names, and as many as its grid expands to. A kind with no item in the call is
-    left out, so a text-only microbatch of a media batch runs no vision forward. The spec builds ``position_ids``
-    from the call's pixels and grids (Qwen-VL: ``[4, 1, T]`` M-RoPE), and every row restarts at 0, which is what
-    the row gets alone.
-    """
-    if mm_token_type_ids is None:
-        raise ValueError("a batch with media needs mm_token_type_ids to place image and video tokens")
-    kwargs = {}
-    for kind in spec.kinds:
-        grid = media.get(kind.grid_key)
-        if media.get(kind.values_key) is None:
-            continue
-        media_token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec=spec)
-        if grid.shape[0]:
-            kwargs[kind.values_key] = media[kind.values_key]
-            kwargs[kind.grid_key] = grid
-    kwargs["position_ids"] = spec.position_ids(kwargs, mm_token_type_ids, cu_seqlens, spatial_merge_size)
     return kwargs
 
 
@@ -690,7 +533,7 @@ def run_pipeline(
         # Inner packing call and pack_for_dss already flattened sequences.
         # Unpad expects attention_mask / prompts that packed mb_kwargs omit.
         pack_with_unpad = False
-        batch = _check_prepacked_media(engine, batch)
+        batch = check_prepacked_media(engine, batch)
 
     # XXX: could the zorro parts be folded back into the model? this will also change when we start packing on the client side
     zorro_train_enable = meta.get("zorro_train_enable", False)
@@ -724,15 +567,11 @@ def run_pipeline(
         attention_mask_2d_bool = batch["attention_mask"].bool()
         # Media leaves count patches and items, not tokens: keep them out of the shape-based flatten. With no media,
         # or a model with no media spec, media rides with the batch as before media specs.
-        batch, media, media_spec = _split_engine_media(engine, batch)
+        batch, media, media_spec = split_engine_media(engine, batch)
         batch = padded_tensor_2d_dict_to_unpadded_tensor_1d_dict(batch, attention_mask_2d_bool)
-        if _has_media(media):
-            spec, spatial_merge_size = media_spec
-            media = _media_with_row_ids(media, attention_mask_2d_bool.shape[0], spec, spatial_merge_size)
-            lens = attention_mask_2d_bool.sum(dim=1, dtype=torch.int32)
-            cu_seqlens = F.pad(torch.cumsum(lens, dim=0, dtype=torch.int32), (1, 0)).cpu()
+        if has_media(media):
             batch.update(
-                _packed_media_kwargs(media, batch.get("mm_token_type_ids"), cu_seqlens, spec, spatial_merge_size)
+                unpadded_media_kwargs(media, media_spec, attention_mask_2d_bool, batch.get("mm_token_type_ids"))
             )
             # As on the packed path: with a cache, qwen4_exp's PLE ignores the row restarts in position_ids.
             batch.setdefault("use_cache", False)
@@ -906,21 +745,11 @@ def _run_pipeline_with_packing(
     from .packing import pack_sequences
     from .packing import unpack_sequences
 
-    # Combine for splitting — meta tensors are split the same way as batch.
-    # Media leaves count patches and items, not tokens, so the shape-based
-    # splitter would hand every microbatch all of them (or mis-slice them):
-    # each microbatch takes the media its rows own instead. Like every model
-    # input, media reaches the engine only from batch. With no media, or a
-    # model with no media spec, media is split and packed with the rest, as
-    # before media specs.
-    batch_rest, media, media_spec = _split_engine_media(engine, batch)
+    # Combine for splitting — meta tensors are split the same way as batch;
+    # media leaves are kept out, and each microbatch takes the media its rows own.
     n_rows = int(batch["attention_mask"].shape[0]) if "attention_mask" in batch else 0
-    all_input = {**meta, **batch}  # batch takes priority on key collision
-    has_media = _has_media(media)
-    if has_media:
-        spec, spatial_merge_size = media_spec
-        all_input = {**split_media(meta, spec=spec)[0], **batch_rest}
-        media = _media_with_row_ids(media, n_rows, spec, spatial_merge_size)
+    all_input, media, media_spec = split_packing_input(engine, batch, meta, n_rows)
+    with_media = has_media(media)
     mb_spec = MicroBatchSpec(max_tokens_per_mb=max_tokens_per_mb)
     mb_list = split_padded_tensor_dict_into_mb_list(all_input, mb_spec)
     n_mbs = len(mb_list.mbs)
@@ -964,16 +793,12 @@ def _run_pipeline_with_packing(
                 mb_kwargs[key] = packed[key]
         if "position_ids" in packed:
             mb_kwargs["position_ids"] = packed["position_ids"]
-        if has_media:
+        if with_media:
             # Rows of this microbatch, in packed order, as indices into the original batch.
             rows = torch.as_tensor(mb_list.forward_indices[mb_row_starts[i] : mb_row_starts[i + 1]], dtype=torch.long)
             mb_kwargs.update(
-                _packed_media_kwargs(
-                    select_media_rows(media, rows, n_rows, spec=spec, spatial_merge_size=spatial_merge_size),
-                    packed.get("mm_token_type_ids"),
-                    packed["cu_seqlens"],
-                    spec,
-                    spatial_merge_size,
+                microbatch_media_kwargs(
+                    media, media_spec, rows, n_rows, packed.get("mm_token_type_ids"), packed["cu_seqlens"]
                 )
             )
 

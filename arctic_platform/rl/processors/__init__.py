@@ -72,6 +72,9 @@ from .grpo import grpo_echo_v1_loss
 from .grpo import grpo_loss
 from .grpo import grpo_mixed_v1_loss
 
+# Media through run_pipeline
+from .media import set_media_job
+
 # Micro-batch splitting
 from .microbatch import DEFAULT_MAX_TOKENS_PER_MB
 from .microbatch import MicroBatchList
@@ -109,7 +112,6 @@ from .pipeline import metric_is_summed
 from .pipeline import register_loss_fn
 from .pipeline import register_post_processor
 from .pipeline import run_pipeline
-from .pipeline import set_media_job
 
 # SFT loss + pipeline (importing registers "sft" / "sft_ce" into LOSS_FNS)
 from .sft import LOGIT_LOSS_FNS
