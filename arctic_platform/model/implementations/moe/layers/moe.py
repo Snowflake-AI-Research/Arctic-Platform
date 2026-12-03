@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from typing import Literal
 from typing import cast
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +24,7 @@ from ...kernels.sonic_experts import sonic_routed_experts
 from ...kernels.sonic_experts import sonic_routed_experts_applicable
 from ..routing_weights import apply_routing_weights
 from ..routing_weights import weighted_down_projection
+from ...gpu.router_replay_recompute import _checkpoint_contexts
 from ...gpu.router_replay_recompute import _in_recompute as in_recompute
 from ...gpu.router_replay_recompute import _install_recompute_detector as install_recompute_detector
 
@@ -654,12 +656,14 @@ class GroupedExperts(nn.Module):
 
 
 class _RowScoreSums(torch.autograd.Function):
-    """``out[r] = Σ_{t: rows[t] = r} scores[t] / Σ_j scores[t, j]``. Backward keeps ``scores``, which the score
-    function already holds, the row index and the token sums, rather than a second [tokens, experts] tensor."""
+    """``out[r] = Σ_{t: rows[t] = r} scores[t] / Σ_j scores[t, j]``; the last row collects excluded tokens and is
+    discarded. Backward keeps ``scores``, which the score function already holds, the row index and the token sums,
+    rather than a second [tokens, experts] tensor."""
 
     @staticmethod
     def forward(ctx, scores: torch.Tensor, rows: torch.Tensor, num_rows: int) -> torch.Tensor:
-        totals = scores.sum(dim=-1, keepdim=True)
+        # Excluded tokens divide by 1: a pad row's scores can all underflow to 0.
+        totals = scores.sum(dim=-1, keepdim=True).masked_fill((rows == num_rows - 1)[:, None], 1.0)
         ctx.save_for_backward(scores, rows, totals)
         return scores.new_zeros(num_rows, scores.shape[1]).index_add_(0, rows, scores / totals)
 
@@ -704,9 +708,9 @@ class TokenChoiceTopKRouter(nn.Module):
         self.route_scale = route_scale
         # Off unless the caller opts in via enable_fresh_replay_routing(); otherwise replay stays gather-only.
         self.fresh_replay_routing = False
-        # Set by arm_balance_stats() for the calls of a loss that asks for them; None records nothing.
-        self.balance_cu_seqlens: torch.Tensor | None = None
+        self.balance_rows: tuple[torch.Tensor, int] | None = None
         self.balance_stats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._balance_checkpoint_rows: WeakKeyDictionary | None = None
 
     def enable_fresh_replay_routing(self) -> None:
         """Route ``ROUTER_REPLAY_FRESH`` tokens in ``routed_experts`` with this router's own gate."""
@@ -757,8 +761,17 @@ class TokenChoiceTopKRouter(nn.Module):
         else:
             top_scores, selected_experts_indices = torch.topk(scores, k=self.top_k, dim=1)
 
-        if self.balance_cu_seqlens is not None:
-            self._record_balance_stats(scores, selected_experts_indices)
+        if self._balance_checkpoint_rows is not None:
+            # Self replay first probes topk, then runs the actual router with its picks.
+            if routed_experts is not None or not getattr(self, "_self_replay_wrapped", False):
+                balance_rows = self.balance_rows
+                for frame, recomputing, _ in _checkpoint_contexts():
+                    if recomputing:
+                        balance_rows = self._balance_checkpoint_rows.get(frame)
+                    elif balance_rows is not None:
+                        self._balance_checkpoint_rows[frame] = balance_rows
+                if balance_rows is not None:
+                    self._record_balance_stats(scores, selected_experts_indices, *balance_rows)
 
         if self.route_norm:
             denominator = top_scores.sum(dim=-1, keepdim=True) + 1e-20
@@ -775,21 +788,15 @@ class TokenChoiceTopKRouter(nn.Module):
 
         return top_scores, selected_experts_indices, num_tokens_per_expert
 
-    def _record_balance_stats(self, scores: torch.Tensor, selected: torch.Tensor) -> None:
-        """Per packed row of ``balance_cu_seqlens``: its routed tokens' normalized scores summed per expert (fp32,
-        with gradient), their picks per expert, and their count.
-
-        A replay pad row repeats one expert, so only tokens whose first two picks differ are routed tokens. The
-        activation-checkpoint recompute runs the same ops, so both passes save the same tensors, and records nothing.
-        """
-        cu_seqlens = self.balance_cu_seqlens
-        num_rows = cu_seqlens.numel() - 1
-        rows = torch.repeat_interleave(
-            torch.arange(num_rows, device=scores.device),
-            (cu_seqlens[1:] - cu_seqlens[:-1]).long(),
-            output_size=scores.shape[0],
-        )
-        rows = torch.where(selected[:, 0] != selected[:, 1], rows, num_rows)
+    def _record_balance_stats(
+        self, scores: torch.Tensor, selected: torch.Tensor, rows: torch.Tensor, num_rows: int
+    ) -> None:
+        """Per packed row: its routed tokens' normalized scores summed per expert (fp32, with gradient), their picks
+        per expert, and their count. A replay pad row repeats one expert in every slot, so it is not a routed token.
+        The activation-checkpoint recompute runs the same ops, so both passes save the same tensors, and records
+        nothing."""
+        if self.top_k > 1:
+            rows = torch.where((selected[:, 1:] != selected[:, :1]).any(dim=1), rows, num_rows)
         score_sums = _RowScoreSums.apply(scores, rows, num_rows + 1)
         with torch.no_grad():
             picks = scores.new_zeros((num_rows + 1) * self.num_experts).index_add_(
@@ -807,29 +814,25 @@ class TokenChoiceTopKRouter(nn.Module):
         nn.init.trunc_normal_(self.gate.weight, mean=0.0, std=init_std)
 
 
-def arm_balance_stats(model: nn.Module, cu_seqlens: torch.Tensor | None) -> list[TokenChoiceTopKRouter]:
-    """Have every router of ``model`` record balance statistics over the packed rows of ``cu_seqlens``; ``None``
-    stops them. The arming outlives the model call, so the activation-checkpoint recompute in its backward runs
-    the same ops; the next call re-arms or stops it."""
+def arm_balance_stats(model: nn.Module, rows: tuple[torch.Tensor, int], replay: bool) -> list[TokenChoiceTopKRouter]:
+    """Record one model call's statistics. Each checkpoint frame keeps its own row boundaries for backward."""
     routers = [module for module in model.modules() if isinstance(module, TokenChoiceTopKRouter)]
-    if cu_seqlens is not None:
-        if not routers:
-            raise ValueError("MoE balance statistics need routers of type TokenChoiceTopKRouter")
-        if any(router.top_k < 2 for router in routers):
-            raise NotImplementedError("MoE balance statistics need top_k >= 2 to tell a replay pad row from a route")
-        install_recompute_detector()
+    if not routers:
+        raise ValueError("MoE balance statistics need routers of type TokenChoiceTopKRouter")
+    if replay and any(router.top_k < 2 for router in routers):
+        raise NotImplementedError("MoE balance statistics need top_k >= 2 to tell a replay pad row from a route")
+    install_recompute_detector()
     for router in routers:
-        router.balance_cu_seqlens = cu_seqlens
-        router.balance_stats = []
-    return routers if cu_seqlens is not None else []
+        if router._balance_checkpoint_rows is None:
+            router._balance_checkpoint_rows = WeakKeyDictionary()
+        router.balance_rows = rows
+    return routers
 
 
 def collect_balance_stats(routers: list[TokenChoiceTopKRouter]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The armed routers' statistics of one model call, stacked over router calls: ``[L, B, E]``, ``[L, B, E]``,
     ``[L, B]``."""
     records = [record for router in routers for record in router.balance_stats]
-    for router in routers:
-        router.balance_stats = []
     score_sums, picks, tokens = (torch.stack(values) for values in zip(*records))
     return score_sums, picks, tokens
 

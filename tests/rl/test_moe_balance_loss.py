@@ -102,7 +102,7 @@ class _Backbone(nn.Module):
         return SimpleNamespace(last_hidden_state=hidden_states)
 
 
-def _model(ac: bool = False) -> nn.Module:
+def _model(ac: bool = False, self_replay: bool = False) -> nn.Module:
     torch.manual_seed(0)
     model = nn.Module()
     model.config = SimpleNamespace()
@@ -112,7 +112,8 @@ def _model(ac: bool = False) -> nn.Module:
         layer.mlp.init_weights(0.5, buffer_device=torch.device("cpu"))
     inject_prime_lm_head(model)
     if ac:
-        qwen35_builder.apply_ac(model, ActivationCheckpointConfig(mode="full", freq=1, router_replay_recompute=False))
+        config = ActivationCheckpointConfig(mode="full", freq=1, router_replay_recompute=self_replay)
+        qwen35_builder.apply_ac(model, config)
     return model
 
 
@@ -210,9 +211,9 @@ def _reference_balance(model, rows=ROWS, routes=ROUTES):
 def test_absent_and_zero_coefficient_train_bit_identically_and_build_nothing():
     model = _model()
     absent, absent_grads = _run(model, _config())
-    assert all(router.balance_cu_seqlens is None and router.balance_stats == [] for router in _routers(model))
+    assert all(router.balance_rows is None and router.balance_stats == [] for router in _routers(model))
     zero, zero_grads = _run(model, _config(0.0))
-    assert all(router.balance_cu_seqlens is None for router in _routers(model))
+    assert all(router.balance_rows is None for router in _routers(model))
     assert zero["avg_loss"] == absent["avg_loss"]
     assert absent_grads.keys() == zero_grads.keys()
     for name in absent_grads:
@@ -269,11 +270,15 @@ def test_term_reaches_the_gate_rows_of_experts_no_token_picked():
         assert with_term[name][EXPERTS - 1].abs().max() > 1e-4
 
 
-def test_activation_checkpointing_matches_and_records_each_router_call_once():
+@pytest.mark.parametrize("self_replay", [False, True])
+def test_activation_checkpointing_matches_and_records_each_router_call_once(self_replay):
     from arctic_platform.model.implementations.moe.layers.moe import collect_balance_stats
 
-    plain, checkpointed = _model(), _model(ac=True)
-    reference, reference_grads = _run(plain, _config(0.5))
+    plain, checkpointed = _model(), _model(ac=True, self_replay=self_replay)
+    batch, meta = _call(advantages=torch.zeros(sum(ROWS)))
+    if self_replay:
+        del batch["routed_experts"]
+    reference, reference_grads = _run(plain, _config(0.5), (batch, meta))
     collected = []
 
     def collect(routers):
@@ -281,7 +286,7 @@ def test_activation_checkpointing_matches_and_records_each_router_call_once():
         return collected[-1]
 
     with patch("arctic_platform.model.implementations.moe.layers.lm_head.collect_balance_stats", collect):
-        result, grads = _run(checkpointed, _config(0.5))
+        result, grads = _run(checkpointed, _config(0.5), (batch, meta))
     assert [stats[0].shape[0] for stats in collected] == [LAYERS]
     # The recompute ran the same ops and recorded nothing: no statistics are left over after the backward.
     assert all(router.balance_stats == [] for router in _routers(checkpointed))
@@ -296,15 +301,69 @@ def test_activation_checkpointing_matches_and_records_each_router_call_once():
         torch_assert_close(grads[checkpointed_name], grad, rtol=0, atol=1e-6, msg=name)
 
 
-def test_forward_only_calls_build_nothing_and_a_later_call_disarms_the_routers():
+def test_checkpointed_balance_backward_after_another_forward():
+    plain, checkpointed = _model(), _model(ac=True)
+    _, reference = _run(plain, _config(0.5))
+    result, _ = _run(checkpointed, _config(0.5), backward="loss_only")
+    _run(checkpointed, _config(), _call(rows=ROWS[:1]), backward="loss_only")
+    result["loss_tensor"].backward()
+    for name, parameter in checkpointed.named_parameters():
+        name = name.replace("_checkpoint_wrapped_module.", "")
+        assert (parameter.grad is not None) == (name in reference)
+        if name in reference:
+            torch_assert_close(parameter.grad, reference[name], rtol=0, atol=1e-6, msg=name)
+
+
+def test_forward_only_calls_build_nothing_and_the_loss_call_disarms_the_routers():
     model = _model()
     batch, meta = _call()
     before = run_pipeline(_Engine(model), (), batch, meta, dict(post=["compute_logprobs"]), "cpu", backward=False)
     _run(model, _config(0.5))
-    assert all(router.balance_cu_seqlens is not None for router in _routers(model))
+    assert all(router.balance_rows is None for router in _routers(model))
     after = run_pipeline(_Engine(model), (), batch, meta, dict(post=["compute_logprobs"]), "cpu", backward=False)
-    assert all(router.balance_cu_seqlens is None and router.balance_stats == [] for router in _routers(model))
+    assert all(router.balance_rows is None and router.balance_stats == [] for router in _routers(model))
     torch_assert_equal(after["batch"]["logprobs"], before["batch"]["logprobs"])
+
+
+def test_top_one_native_routes_support_training_and_no_grad_loss_with_self_replay():
+    model = _model(ac=True, self_replay=True)
+    for module in model.modules():
+        if isinstance(module, MoE):
+            module.router.top_k = module.reorderer.top_k = 1
+    batch, meta = _call(advantages=torch.zeros(sum(ROWS)))
+    replay = batch.pop("routed_experts")[..., :1]
+    result, grads = _run(model, _config(0.5), (batch, meta))
+    assert result["metrics"]["moe_balance_sequence_count"] == len(ROWS)
+    assert any(grad.abs().max() > 0 for name, grad in grads.items() if name.endswith("router.gate.weight"))
+    evaluated, grads = _run(model, _config(0.5), (batch, meta), backward=False)
+    assert evaluated["avg_loss"] == pytest.approx(result["avg_loss"], abs=1e-7)
+    assert not grads
+    with pytest.raises(NotImplementedError, match="replay pad"):
+        _run(model, _config(0.5), ({**batch, "routed_experts": replay}, meta))
+
+
+def test_zero_score_replay_pad_has_zero_balance_gradient():
+    model = _model()
+    pad_id = IDS[4]
+    with torch.no_grad():
+        model.model.embed.weight[pad_id].fill_(-100)
+        _routers(model)[0].gate.weight.fill_(1)
+    result, grads = _run(model, _config(0.5), _call(advantages=torch.zeros(sum(ROWS))))
+    assert math.isfinite(result["avg_loss"])
+    assert all(grad.isfinite().all() for grad in grads.values())
+    assert grads["model.embed.weight"][pad_id].count_nonzero() == 0
+
+
+def test_replay_only_discards_a_pick_repeated_in_every_slot():
+    model = _model()
+    for module in model.modules():
+        if isinstance(module, MoE):
+            module.router.top_k = module.reorderer.top_k = 3
+    batch, meta = _call(rows=(1,))
+    batch["routed_experts"] = torch.tensor([1, 1, 2]).expand(1, 1, LAYERS, 3)
+    result, _ = _run(model, _config(0.5, global_batch_size=1), (batch, meta))
+    assert result["metrics"]["moe_balance_sequence_count"] == 1
+    assert result["avg_loss"] > 0
 
 
 def test_two_data_parallel_ranks_average_to_the_single_rank_gradient():
@@ -312,12 +371,15 @@ def test_two_data_parallel_ranks_average_to_the_single_rank_gradient():
     # with grpo_loss itself.
     model = _model()
     zero = torch.zeros(sum(ROWS))
-    _, reference = _run(model, _config(0.5), _call(advantages=zero))
+    full, reference = _run(model, _config(0.5), _call(advantages=zero))
     total = {}
+    reported = 0.0
     for first, rows in ((0, ROWS[:2]), (9, ROWS[2:])):
-        _, grads = _run(model, _config(0.5, dp_size=2), _call(first, rows, advantages=zero))
+        shard, grads = _run(model, _config(0.5, dp_size=2), _call(first, rows, advantages=zero))
+        reported += shard["metrics"]["loss_term_moe_balance"]
         for name, grad in grads.items():
             total[name] = total.get(name, 0) + grad / 2
+    assert reported == pytest.approx(full["avg_loss"], abs=1e-6)
     for name, grad in reference.items():
         torch_assert_close(total[name], grad, rtol=0, atol=1e-6, msg=name)
 
@@ -391,6 +453,14 @@ def test_a_model_without_balance_statistics_is_refused():
         grpo_loss(dict(logprobs=logprobs), {**batch, **meta}, {}, _config(0.1), "cpu")
 
 
+def test_disabled_balance_preserves_post_processor_outputs():
+    batch, meta = _call()
+    probe = torch.ones(1, sum(ROWS))
+    outputs = dict(logprobs=torch.zeros_like(probe), moe_balance_stats=probe)
+    grpo_loss(outputs, {**batch, **meta}, {}, _config(0.0), "cpu")
+    assert outputs["moe_balance_stats"] is probe
+
+
 def test_function_losses_pass_their_model_forward_callback_and_others_are_unchanged():
     seen = []
 
@@ -419,4 +489,40 @@ def test_function_losses_pass_their_model_forward_callback_and_others_are_unchan
             kwargs, keys = dict(batch), []
             resolve_loss(name).model_forward_callback(kwargs, {**meta, **batch}, _config(coef), keys)
             assert keys == expected, (name, coef)
-            assert ("moe_balance_cu_seqlens" in kwargs) == bool(expected)
+            assert ("moe_balance_rows" in kwargs) == bool(expected)
+
+
+@pytest.mark.parametrize("name", ["grpo", "ap_grpo"])
+def test_balance_accepts_the_global_sequence_count_in_context(name):
+    model = _model()
+    config = _config(0.25)
+    reference, reference_grads = _run(model, config, loss_fn=name)
+    batch, meta = _call()
+    meta["global_batch_size"] = config.pop("global_batch_size")
+    result, grads = _run(model, config, (batch, meta), loss_fn=name)
+    assert result["avg_loss"] == reference["avg_loss"]
+    for param in reference_grads:
+        torch_assert_equal(grads[param], reference_grads[param], msg=param)
+
+
+@pytest.mark.parametrize(
+    "config, missing",
+    [
+        ({"loss_agg_mode": "token-mean", "batch_num_tokens": None}, "batch_num_tokens"),
+        ({"loss_agg_mode": "seq-mean-token-sum-norm"}, "packed_loss_scale_factor"),
+    ],
+)
+def test_distributed_balance_requires_a_global_policy_divisor(config, missing):
+    model = _model()
+    with pytest.raises(ValueError, match=missing):
+        _run(model, _config(0.25, dp_size=2, **config))
+
+
+def test_empty_policy_shard_skips_proximal_math_and_trains_balance():
+    model = _model()
+    batch, meta = _call()
+    meta["loss_mask"].zero_()
+    meta["prox_logp_shifted"] = torch.full_like(meta["advantages"], float("nan"))
+    result, grads = _run(model, _config(0.25), (batch, meta))
+    assert result["avg_loss"] == pytest.approx(0.25 * _reference_balance(model) / len(ROWS), abs=1e-6)
+    assert grads["model.layers.1.mlp.router.gate.weight"].abs().max() > 0

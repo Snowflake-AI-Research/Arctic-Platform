@@ -560,7 +560,6 @@ def inject_prime_lm_head(
 
 
 def _patch_model_forward(model: nn.Module) -> None:
-    model._moe_balance_routers = []
     inner_forward_parameters = inspect.signature(model.model.forward).parameters
     inner_model_accepts_kwargs = any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in inner_forward_parameters.values()
@@ -589,7 +588,7 @@ def _patch_model_forward(model: nn.Module) -> None:
         dss_force_zero_loss: bool = False,
         use_cache: bool | None = None,
         group_token_ids: torch.Tensor | None = None,
-        moe_balance_cu_seqlens: torch.Tensor | None = None,
+        moe_balance_rows: tuple[torch.Tensor, int] | None = None,
         **kwargs: object,
     ) -> PrimeLmOutput:
         if use_cache not in (None, False):
@@ -606,14 +605,24 @@ def _patch_model_forward(model: nn.Module) -> None:
             if inner_model_accepts_kwargs
             else {key: value for key, value in kwargs.items() if key in inner_model_kwarg_names}
         )
-        if moe_balance_cu_seqlens is not None or self._moe_balance_routers:
-            self._moe_balance_routers = arm_balance_stats(self, moe_balance_cu_seqlens)
-        outputs = self.model(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            **inner_kwargs,
+        routers = (
+            arm_balance_stats(self, moe_balance_rows, inner_kwargs.get("routed_experts") is not None)
+            if moe_balance_rows is not None
+            else ()
         )
+        try:
+            outputs = self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                **inner_kwargs,
+            )
+            if routers:
+                balance_stats = collect_balance_stats(routers)
+        finally:
+            for router in routers:
+                router.balance_rows = None
+                router.balance_stats.clear()
         hidden_states = outputs.last_hidden_state
 
         # Slice hidden states for logits_to_keep, which is either a count of trailing columns or a 1D integer
@@ -655,8 +664,8 @@ def _patch_model_forward(model: nn.Module) -> None:
             dss_force_zero_loss=dss_force_zero_loss,
             **lm_head_kwargs,
         )
-        if moe_balance_cu_seqlens is not None:
-            output["moe_balance_stats"] = collect_balance_stats(self._moe_balance_routers)
+        if routers:
+            output["moe_balance_stats"] = balance_stats
         return output
 
     # Bind the new forward to the model

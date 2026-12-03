@@ -221,16 +221,21 @@ experts the routes actually used (the replayed ones under router replay) and
 row adds `Σ_i f_i P_i` (1 at uniform load). The loss adds
 `α · dp_size · Σ_q mean_l Σ_i f_i P_i / global_batch_size`, so its ratio to
 the policy term does not depend on microbatching or data or sequence
-parallelism: a request with `moe_balance_loss_coef > 0` must send
-`global_batch_size`, the step's sequence count, and a packed call
-(`cu_seqlens`); `prompt-mean`, where `global_batch_size` counts prompts, is
-refused. A replay pad row (one expert repeated) is not a routed token. The
-loss asks the model for the statistics through its `model_forward_callback`
-(a function loss registers one with `register_loss_fn`); models whose routers
-are `TokenChoiceTopKRouter` under the Arctic Platform LM head return them.
+parallelism. A request with `moe_balance_loss_coef > 0` must send
+`global_batch_size`, the step's sequence count (config or request context), and
+a packed call (`cu_seqlens`); distributed `token-mean` needs the step's
+`batch_num_tokens`, data-parallel `seq-mean-token-sum-norm` the step's
+`packed_loss_scale_factor`, and `prompt-mean`, where `global_batch_size` counts
+prompts, is refused. A replayed token whose picks repeat one expert in every
+slot is a pad row, not a routed token, so replay needs `top_k >= 2`. The loss
+asks the model for the statistics through its `model_forward_callback` (a
+function loss registers one with `register_loss_fn`); models whose routers are
+`TokenChoiceTopKRouter` under the Arctic Platform LM head return them.
 Metrics: `moe_balance_loss_coef`, `moe_balance_loss_sum`,
 `moe_balance_sequence_count`, their ratio `moe_balance_loss`, and
-`loss_term_moe_balance`, the term's contribution to the loss.
+`loss_term_moe_balance` (`= α · moe_balance_loss_sum / global_batch_size`),
+the term's contribution to the step's loss before the `dp_size` factor, so that
+summed over data-parallel workers it is the contribution to the global loss.
 `ap_grpo` accepts only the baseline
 GRPO config keys (`_GRPO_CONFIG_DEFAULTS` in `grpo.py`) and the ratio-control
 keys below; the
