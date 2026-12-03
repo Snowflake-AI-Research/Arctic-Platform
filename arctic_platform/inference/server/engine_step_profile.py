@@ -41,7 +41,8 @@ def profiler_config(directory: str) -> Any:
 
 def start(worker: Any, start_step: int, num_steps: int) -> bool:
     """On rank 0, start vLLM's profiler for steps ``start_step .. start_step + num_steps - 1``; other ranks do nothing."""
-    if worker.rank != 0:
+    # With data parallelism every engine core has its own rank 0.
+    if worker.rank != 0 or worker.parallel_config.data_parallel_index != 0:
         return False
     worker.profile(True, "engine_steps", delay_iterations=start_step, max_iterations=num_steps)
     return True
@@ -52,10 +53,19 @@ def take(worker: Any) -> dict[str, bytes] | None:
 
     ``None`` on other ranks and while the session waits for its first step or is still recording.
     """
-    profiler = worker.profiler
-    # vLLM clears _active when the session stops and _running only after the files are written.
-    if worker.rank != 0 or profiler._active or profiler.is_running:
+    if worker.rank != 0 or worker.parallel_config.data_parallel_index != 0:
         return None
+    profiler = worker.profiler
+    if profiler._active:
+        # take runs between engine steps. vLLM stops only at the step after the window, so end a window whose last
+        # step has run (an idle engine takes no further step) and a session whose start failed at step K.
+        if profiler.is_running and profiler._profiling_for_iters == profiler._max_iters:
+            profiler.stop()
+        elif not profiler.is_running and profiler._active_iteration_count >= profiler._delay_iters:
+            profiler.stop()
+        else:
+            return None
+    worker.profiler = None  # frees the recorded events; later steps run unprofiled
     directory = worker.profiler_config.torch_profiler_dir
     if not os.path.isdir(directory):
         return {}

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -92,6 +93,7 @@ class _Rank(Worker, WeightSyncExtension):
 
     def __init__(self, rank: int, profiler_config: ProfilerConfig):
         self.rank = self.local_rank = rank
+        self.parallel_config = SimpleNamespace(data_parallel_index=0)
         self.profiler = None
         self.profiler_config = profiler_config
         self.vllm_config = SimpleNamespace(profiler_config=profiler_config)
@@ -204,15 +206,18 @@ def test_replica_zero_records_steps_k_to_k_plus_n_minus_1_on_rank_zero_and_ships
     loop = asyncio.new_event_loop()
     worker = _new_worker(loop, kwargs)
     (llm,) = engine.instances
-    assert llm.vllm_config.profiler_config.torch_profiler_activities == ["CPU", "CUDA"]
-    assert llm.vllm_config.profiler_config.torch_profiler_use_gzip is False
+    rank = llm.ranks[0]
+    config = rank.profiler_config
+    assert config.torch_profiler_activities == ["CPU", "CUDA"]
+    assert config.torch_profiler_use_gzip is False
 
     payloads = []
     # Step i schedules 1000 + i prompt tokens, so each recorded step names itself in its annotation.
     _run(loop, worker, llm, [1000 + i for i in range(1, 6)], payloads)
-    assert "engine_step_profile" not in payloads[0]  # step 7 has not run, so the session is still recording
-    _run(loop, worker, llm, [1000 + i for i in range(6, 12)], payloads)
-    _run(loop, worker, llm, [1000 + i for i in range(12, 20)], payloads)
+    assert "engine_step_profile" not in payloads[0]
+    _run(loop, worker, llm, [1006], payloads)  # The engine goes idle just after the final requested step.
+    assert rank.profiler is None
+    _run(loop, worker, llm, [1007], payloads)
     loop.close()
 
     files = payloads[1]["engine_step_profile"]
@@ -227,7 +232,7 @@ def test_replica_zero_records_steps_k_to_k_plus_n_minus_1_on_rank_zero_and_ships
     # Only rank 0 profiled, one session, and its directory is gone once the files left.
     assert llm.ranks[1].profiler is None
     assert llm.rpcs.count("start_engine_step_profile") == 1
-    assert not engine_step_profile.os.path.exists(llm.vllm_config.profiler_config.torch_profiler_dir)
+    assert not Path(config.torch_profiler_dir).exists()
     assert len(json.dumps(events)) < 1_000_000
 
 
@@ -261,6 +266,33 @@ def test_a_profiler_that_fails_and_a_take_that_fails_leave_steps_and_drains_work
     assert "engine_step_profile" not in payloads[-1]
 
 
+@pytest.mark.parametrize("method", ["__init__", "_start"])
+def test_profiler_setup_failures_leave_the_replica_serving_and_end_polling(engine, monkeypatch, method):
+    def fail(*args, **kwargs):
+        raise RuntimeError("profiler unavailable")
+
+    monkeypatch.setattr(vllm_profiler_wrapper.TorchProfilerWrapper, method, fail)
+    kwargs = _started({"start_step": 2, "num_steps": 1})[0][0]
+    loop = asyncio.new_event_loop()
+    worker = _new_worker(loop, kwargs)
+    (llm,) = engine.instances
+    payloads = []
+    _run(loop, worker, llm, [100] * 3, payloads)
+    takes = llm.rpcs.count("take_engine_step_profile")
+    _run(loop, worker, llm, [100], payloads)
+    loop.close()
+    assert worker.state == worker_mod.WorkerLifecycleState.READY
+    assert llm.ranks[0].profiler is None and llm.rpcs.count("take_engine_step_profile") == takes
+    assert all("engine_step_profile" not in payload for payload in payloads)
+
+
+def test_data_parallel_peer_skips_both_rpcs():
+    rank = _Rank(0, ProfilerConfig())
+    rank.parallel_config.data_parallel_index = 1
+    assert not rank.start_engine_step_profile(1, 2)
+    assert rank.take_engine_step_profile() is None and rank.profiler is None
+
+
 @pytest.mark.parametrize("profile", [{"start_step": 0, "num_steps": 1}, {"start_step": 1, "num_steps": 0},
                                      {"start_step": 1, "num_steps": engine_step_profile.MAX_STEPS + 1},
                                      {"start_step": 1, "num_steps": 1, "every": 2}])
@@ -272,3 +304,8 @@ def test_out_of_range_or_unknown_settings_are_refused_at_load(profile):
 def test_a_restored_engine_is_refused_at_load():
     with pytest.raises(ValueError, match="semi_p"):
         ModelConfig(model="test-model", semi_p=True, engine_step_profile={"start_step": 1, "num_steps": 1})
+
+
+def test_extra_engine_kwargs_cannot_arm_unbounded_sessions_on_every_replica():
+    with pytest.raises(ValueError, match="outside extra_engine_kwargs"):
+        ModelConfig(model="test-model", extra_engine_kwargs={"engine_step_profile": {"start_step": 1, "num_steps": 0}})

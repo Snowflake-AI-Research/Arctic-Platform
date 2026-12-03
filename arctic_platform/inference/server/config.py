@@ -130,6 +130,9 @@ class ModelConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_engine_step_profile(self) -> ModelConfig:
+        # The worker takes the key from its engine kwargs, which extra_engine_kwargs reach unvalidated on every replica.
+        if "engine_step_profile" in self.extra_engine_kwargs:
+            raise ValueError("set engine_step_profile on ModelConfig, outside extra_engine_kwargs")
         # A restored engine keeps the profiler settings it was dumped with.
         if self.engine_step_profile is not None and self.semi_p:
             raise ValueError("engine_step_profile cannot be combined with semi_p")

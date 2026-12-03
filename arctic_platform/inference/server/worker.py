@@ -1144,9 +1144,10 @@ class InferenceWorker(StreamingWorkerMixin):
         if lora_adapter_path:
             await self._load_checkpoint_lora_adapter(lora_adapter_path)
         if profile is not None:
-            await self.llm.collective_rpc(
+            started = await self.llm.collective_rpc(
                 "start_engine_step_profile", args=(profile["start_step"], profile["num_steps"]))
-            self._engine_step_profile_task = asyncio.create_task(self._take_engine_step_profile())
+            if started[0]:
+                self._engine_step_profile_task = asyncio.create_task(self._take_engine_step_profile())
         self.state = WorkerLifecycleState.READY
         logger.info("Worker %d initialized: model=%s", os.getpid(), engine_kwargs.get("model"))
 

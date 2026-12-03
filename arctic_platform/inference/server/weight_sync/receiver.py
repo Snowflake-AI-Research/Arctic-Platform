@@ -462,11 +462,20 @@ class WeightSyncExtension:
         torch.cuda.synchronize(self.device)
         return {"status": "ok"}
 
+    # Both never raise: one rank's exception would leave the other ranks' replies unread by collective_rpc.
     def start_engine_step_profile(self, start_step: int, num_steps: int) -> bool:
-        return engine_step_profile.start(self, start_step, num_steps)
+        try:
+            return engine_step_profile.start(self, start_step, num_steps)
+        except Exception:
+            logger.warning("engine step profile: could not start the trace on rank %d", self.rank, exc_info=True)
+            return False
 
     def take_engine_step_profile(self) -> dict[str, bytes] | None:
-        return engine_step_profile.take(self)
+        try:
+            return engine_step_profile.take(self)
+        except Exception:
+            logger.warning("engine step profile: could not collect trace files on rank %d", self.rank, exc_info=True)
+            return {}
 
     def cleanup_router_replay_shm(self) -> dict:
         return {
