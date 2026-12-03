@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
+from arctic_platform.inference.server import engine_step_profile
 
 _QUANT_SUFFIXES = re.compile(r"-(FP8|NVFP4|FP4)$", re.IGNORECASE)
 
@@ -19,6 +20,18 @@ def normalize_model_name(name: str) -> str:
 class GPUType(str, Enum):
     H200 = "H200"
     B200 = "B200"
+
+
+class EngineStepProfile(BaseModel):
+    """Record engine steps ``start_step`` to ``start_step + num_steps - 1`` of replica 0 with vLLM's torch profiler.
+
+    Steps count the rank-0 GPU worker's ``execute_model`` calls from the moment the engine is ready.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_step: int = Field(ge=1)
+    num_steps: int = Field(ge=1, le=engine_step_profile.MAX_STEPS)
 
 
 class ModelConfig(BaseModel):
@@ -111,6 +124,19 @@ class ModelConfig(BaseModel):
     # reset), and drain/skip/hotswap/engine_only syncs issue no pause, so
     # this has no effect on them either. Not an AsyncEngineArgs field.
     clear_cache_on_weight_sync: bool = Field(default=True, exclude=True)
+    # Profiles replica 0 for a window of engine steps (engine_step_profile.py); the trace leaves through
+    # drain_metrics. Not an AsyncEngineArgs field: ReplicaPool hands it to replica 0's worker on first start only.
+    engine_step_profile: EngineStepProfile | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def validate_engine_step_profile(self) -> ModelConfig:
+        # The worker takes the key from its engine kwargs, which extra_engine_kwargs reach unvalidated on every replica.
+        if "engine_step_profile" in self.extra_engine_kwargs:
+            raise ValueError("set engine_step_profile on ModelConfig, outside extra_engine_kwargs")
+        # A restored engine keeps the profiler settings it was dumped with.
+        if self.engine_step_profile is not None and self.semi_p:
+            raise ValueError("engine_step_profile cannot be combined with semi_p")
+        return self
 
     @model_validator(mode="after")
     def validate_sequence_parallelism(self) -> ModelConfig:

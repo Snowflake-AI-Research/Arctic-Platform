@@ -656,14 +656,17 @@ class Scheduler:
             snaps = res.get("snapshots", [])
             for s in snaps:
                 s["replica_id"] = idx
-            replicas_payload.append({
+            replica = {
                 "replica_id": idx,
                 "snapshots": snaps,
                 "engine_totals": res.get("engine_totals", {}),
                 "spec_decoding": res.get("spec_decoding", {}),
                 "action_mask_replay_cache": res.get("action_mask_replay_cache", {}),
                 "host_memory": res.get("host_memory", {}),
-            })
+            }
+            if "engine_step_profile" in res:
+                replica["engine_step_profile"] = res["engine_step_profile"]
+            replicas_payload.append(replica)
 
         requests_payload = [r.to_dict() for r in self._request_records.drain()]
         return {
