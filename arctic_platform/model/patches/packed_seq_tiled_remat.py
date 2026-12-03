@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import sys
 import types
 
@@ -606,10 +607,12 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int, tile_for
         raise RuntimeError(f"tiled_remat: {len(mixers) - n_modules} of {len(mixers)} mixers would run untiled")
     _chunk_parity_norms(model, token_budget)
     # Batches are prepared before forward (prepare_packed_batch), so mixer calls read the plans instead of agreeing.
-    from deepspeed.runtime.activation_checkpointing import tiled_rematerialization as runtime
+    # ARCTIC_TILED_REMAT_PRECOMPUTE_PLANS=0 keeps the per-call agreement, with no prepared batches (a control).
+    if os.environ.get("ARCTIC_TILED_REMAT_PRECOMPUTE_PLANS", "1") != "0":
+        from deepspeed.runtime.activation_checkpointing import tiled_rematerialization as runtime
 
-    model._tiled_remat_plan_options = _plan_options(mixers, token_budget, tile_forward)
-    runtime.enable_precomputed_packed_plans(True)
+        model._tiled_remat_plan_options = _plan_options(mixers, token_budget, tile_forward)
+        runtime.enable_precomputed_packed_plans(True)
     return patched
 
 
