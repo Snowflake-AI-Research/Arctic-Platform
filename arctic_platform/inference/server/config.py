@@ -7,9 +7,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
-from arctic_platform.inference.server import engine_step_profile
 
 _QUANT_SUFFIXES = re.compile(r"-(FP8|NVFP4|FP4)$", re.IGNORECASE)
+# Bounds one engine-step profile trace: each recorded step adds every kernel and CPU op of its forward to the file.
+ENGINE_STEP_PROFILE_MAX_STEPS = 100
 
 
 def normalize_model_name(name: str) -> str:
@@ -31,7 +32,7 @@ class EngineStepProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     start_step: int = Field(ge=1)
-    num_steps: int = Field(ge=1, le=engine_step_profile.MAX_STEPS)
+    num_steps: int = Field(ge=1, le=ENGINE_STEP_PROFILE_MAX_STEPS)
 
 
 class ModelConfig(BaseModel):

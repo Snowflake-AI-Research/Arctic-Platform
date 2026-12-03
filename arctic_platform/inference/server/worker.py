@@ -25,7 +25,6 @@ from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verificati
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 from arctic_platform.inference.server.chat import ChatModel, resolve_chat_model
-from arctic_platform.inference.server import engine_step_profile
 from arctic_platform.inference.server.metrics import RingStatLogger, get_collector
 from arctic_platform.inference.server.streaming import StreamingWorkerMixin, stream_lifecycle_change
 from arctic_platform.inference.server.token_prompts import check_token_tensor, is_token_tensor
@@ -1139,6 +1138,7 @@ class InferenceWorker(StreamingWorkerMixin):
                     self.llm = await restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
                 else:
                     if profile is not None:
+                        from arctic_platform.inference.server import engine_step_profile
                         vllm_config.profiler_config = engine_step_profile.profiler_config(
                             tempfile.mkdtemp(prefix="arctic-engine-step-profile-"))
                     self.llm = AsyncLLM.from_vllm_config(
@@ -1633,6 +1633,7 @@ class InferenceWorker(StreamingWorkerMixin):
 
     async def _take_engine_step_profile(self) -> None:
         """Wait for rank 0's profiling session to end, then hold its files for the next drain_metrics."""
+        from arctic_platform.inference.server import engine_step_profile
         try:
             while (files := (await self.llm.collective_rpc("take_engine_step_profile"))[0]) is None:
                 await asyncio.sleep(engine_step_profile.POLL_S)

@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu_worker import Worker
 
 from arctic_platform.inference.server import engine_step_profile
 from arctic_platform.inference.server import worker as worker_mod
+from arctic_platform.inference.server.config import ENGINE_STEP_PROFILE_MAX_STEPS
 from arctic_platform.inference.server.config import ModelConfig
 from arctic_platform.inference.server.replica_pool import ReplicaPool
 from arctic_platform.inference.server.scheduler import Scheduler
@@ -294,7 +295,7 @@ def test_data_parallel_peer_skips_both_rpcs():
 
 
 @pytest.mark.parametrize("profile", [{"start_step": 0, "num_steps": 1}, {"start_step": 1, "num_steps": 0},
-                                     {"start_step": 1, "num_steps": engine_step_profile.MAX_STEPS + 1},
+                                     {"start_step": 1, "num_steps": ENGINE_STEP_PROFILE_MAX_STEPS + 1},
                                      {"start_step": 1, "num_steps": 1, "every": 2}])
 def test_out_of_range_or_unknown_settings_are_refused_at_load(profile):
     with pytest.raises(ValueError):
