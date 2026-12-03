@@ -463,8 +463,9 @@ class DeepSpeedWorker:
         # precedence applies equally to SFT and RL names. Do not fill a missing
         # loss_fn: a backward pass requires the name in processing.
         loss_fn = processing.get("loss_fn")
+        from arctic_platform.common.registry import LOSS_FNS
         from arctic_platform.rl.processors import resolve_loss
-        from arctic_platform.sft.processor import uses_sft_pipeline
+        from arctic_platform.sft.processor import SFT_LOSS_FNS
 
         if loss_object is None and loss_fn is not None:
             loss_object = resolve_loss(loss_fn)
@@ -473,7 +474,12 @@ class DeepSpeedWorker:
                 [num_micro_batches],
                 processing.get("config") or {},
             )
-        use_sft_pipeline = uses_sft_pipeline(loss_fn, loss_object)
+        legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
+        use_sft_pipeline = (
+            legacy_sft_loss is not None
+            and loss_object is not None
+            and loss_object.is_legacy_adapter_for(legacy_sft_loss)
+        )
 
         if use_sft_pipeline:
             self._inject_sft_global_token_meta(loss_fn, batch_data, meta_data)

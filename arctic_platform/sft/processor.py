@@ -124,14 +124,6 @@ SFT_LOSS_FNS = {"sft", "sft_ce"}
 SFT_GLOBAL_TOKEN_LOSS_FNS = {"sft_ce"}
 
 
-def uses_sft_pipeline(loss_fn: str | None, loss_object: object | None) -> bool:
-    """Whether the worker runs a request with this loss through :func:`run_sft_pipeline`."""
-    legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
-    return (
-        legacy_sft_loss is not None and loss_object is not None and loss_object.is_legacy_adapter_for(legacy_sft_loss)
-    )
-
-
 def refuse_action_masks(batch: dict, meta: dict) -> None:
     """Refuse vocabulary ``action_masks`` that constrain a position: :func:`run_sft_pipeline` does not apply them."""
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
