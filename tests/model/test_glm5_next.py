@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 import json
 import types
 from unittest.mock import Mock
@@ -26,6 +27,7 @@ from arctic_platform.model.implementations.glm53.converting_glm5_next import con
 from arctic_platform.model.implementations.glm53.vllm_weights import convert_glm5_next_layer_to_vllm
 from arctic_platform.testing_utils import require_torch_gpu
 from arctic_platform.testing_utils import set_seed
+from arctic_platform.testing_utils import tiny_glm5_next_config
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
 
@@ -35,67 +37,6 @@ def _checkpoint(tmp_path, model_type: str) -> str:
     path.mkdir()
     (path / "config.json").write_text(json.dumps({"model_type": model_type}))
     return str(path)
-
-
-def _tiny_config():
-    pytest.importorskip("transformers.models.glm5_next")
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
-
-    text = Glm5NextTextConfig(
-        vocab_size=32,
-        pad_token_id=0,
-        eos_token_id=1,
-        hidden_size=16,
-        intermediate_size=32,
-        moe_intermediate_size=8,
-        num_hidden_layers=4,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        n_shared_experts=1,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        q_lora_rank=8,
-        kv_lora_rank=4,
-        qk_rope_head_dim=0,
-        qk_nope_head_dim=4,
-        v_head_dim=4,
-        index_n_heads=2,
-        index_head_dim=4,
-        index_topk=4,
-        index_kpool=2,
-        linear_num_heads=2,
-        linear_head_dim=4,
-        hc_mult=2,
-        layer_types=[
-            "linear_attention",
-            "linear_attention",
-            "linear_attention",
-            "indexed_attention",
-        ],
-        mlp_layer_types=["dense", "dense", "dense", "sparse"],
-    )
-    vision = Glm5NextVisionConfig(
-        depth=1,
-        hidden_size=8,
-        intermediate_size=16,
-        num_heads=2,
-        out_hidden_size=16,
-        projection_intermediate_size=16,
-        image_size=14,
-        patch_size=14,
-    )
-    return Glm5NextConfig(
-        text_config=text.to_dict(),
-        vision_config=vision.to_dict(),
-        image_token_id=2,
-        video_token_id=3,
-        image_start_token_id=4,
-        image_end_token_id=5,
-        video_start_token_id=6,
-        video_end_token_id=7,
-    )
 
 
 def test_glm53_flash_family_dispatch_uses_model_type(tmp_path):
@@ -116,7 +57,7 @@ def test_glm53_custom_model_replaces_only_sparse_moe():
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
     from arctic_platform.model.implementations.moe.layers.moe import MoE
 
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     config.use_grouped_mm = False
     with torch.device("meta"):
         model = Glm5NextForConditionalGenerationPrimeRL(config)
@@ -140,7 +81,7 @@ def test_glm53_decoder_forwards_its_physical_layer_routes():
         self.routed_experts = routed_experts
         return torch.zeros_like(hidden_states)
 
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     config.use_grouped_mm = False
     model = Glm5NextForConditionalGenerationPrimeRL(config)
     layer = model.model.language_model.layers[3]
@@ -179,7 +120,7 @@ def test_glm53_vlm_registry_selects_custom_model_and_language_stack():
     from arctic_platform.model.implementations.moe.vlm import get_language_model
     from arctic_platform.model.implementations.moe.vlm import is_vlm_architecture
 
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     assert is_vlm_architecture(config)
 
     with torch.device("meta"):
@@ -191,7 +132,7 @@ def test_glm53_reinitializes_vision_rotary_buffer_after_meta_load():
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
 
     with torch.device("meta"):
-        model = Glm5NextForConditionalGenerationPrimeRL(_tiny_config())
+        model = Glm5NextForConditionalGenerationPrimeRL(tiny_glm5_next_config())
     model.to_empty(device="cpu")
     model.init_buffers_post_meta()
 
@@ -212,7 +153,7 @@ def test_glm53_weight_sync_includes_router_bias_buffer():
     from arctic_platform.model.implementations.moe.vllm_weights import named_weight_sync_tensors
 
     with torch.device("meta"):
-        model = Glm5NextForConditionalGenerationPrimeRL(_tiny_config())
+        model = Glm5NextForConditionalGenerationPrimeRL(tiny_glm5_next_config())
 
     names = {name for name, _ in named_weight_sync_tensors(model)}
     prefix = "model.language_model.layers.3.mlp"
@@ -376,7 +317,7 @@ def test_glm53_native_fp8_training_builds_quantized_modules():
     from arctic_platform.model.implementations.fp8 import BlockFp8Linear
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
 
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     config.quantization_config = {
         "quant_method": "fp8",
         "weight_block_size": [128, 128],
@@ -586,10 +527,12 @@ def test_glm53_sparse_indices_are_padded_for_flashmla():
 
 
 def test_glm53_sparse_mla_full_forward_backward_without_sdpa():
+    from arctic_platform.model.implementations.glm53.context_parallel import _select_sparse_indices
     from arctic_platform.model.implementations.glm53.context_parallel import apply_context_parallelism
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
 
-    config = _tiny_config()
+    set_seed(0)
+    config = tiny_glm5_next_config()
     config.use_cache = False
     config.text_config.use_cache = False
     model = Glm5NextForConditionalGenerationPrimeRL(config)
@@ -597,15 +540,71 @@ def test_glm53_sparse_mla_full_forward_backward_without_sdpa():
     apply_context_parallelism(model, cp_size=1, cp_group=None)
     sparse_attention = language_model.layers[-1].self_attn
     hidden_states = torch.randn(1, 4, config.text_config.hidden_size)
-    output, _, _ = sparse_attention(
+    attention_mask = torch.ones(1, 4, dtype=torch.bool)
+    q_resid = sparse_attention.q_a_layernorm(sparse_attention.q_a_proj(hidden_states))
+    cu_seqlens = torch.tensor([0, 4], dtype=torch.int32)
+    expected_indices = _select_sparse_indices(
+        sparse_attention.indexer,
         hidden_states,
-        attention_mask=torch.ones(1, 4, dtype=torch.bool),
+        q_resid,
+        attention_mask,
+        cu_seqlens,
+        cp_group=None,
+        cp_rank=0,
     )
-    output.square().sum().backward()
+    torch_assert_equal(sparse_attention.indexer(hidden_states, q_resid, attention_mask, cu_seqlens), expected_indices)
 
+    calls = []
+    handle = sparse_attention.indexer.register_forward_hook(
+        lambda module, args, indices: calls.append((args, indices))
+    )
+    try:
+        output, _, _ = sparse_attention(hidden_states, attention_mask=attention_mask)
+        output.square().sum().backward()
+    finally:
+        handle.remove()
+
+    assert len(calls) == 1
+    assert calls[0][0][0] is hidden_states
+    torch_assert_equal(calls[0][1], expected_indices)
+    assert not calls[0][1].is_floating_point() and not calls[0][1].requires_grad
     assert sparse_attention.q_a_proj.weight.grad is not None
     assert sparse_attention.kv_a_proj_with_mqa.weight.grad is not None
-    assert sparse_attention.indexer.wq_b.weight.grad is None
+    assert all(parameter.grad is None for parameter in sparse_attention.indexer.parameters())
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_glm53_indexer_module_forward_keeps_context_parallel_identity(monkeypatch, rank):
+    from arctic_platform.model.implementations.glm53 import context_parallel as cp
+    from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
+
+    model = Glm5NextForConditionalGenerationPrimeRL(tiny_glm5_next_config())
+    group = object()
+    monkeypatch.setattr(
+        cp.dist, "get_world_size", lambda selected: 2 if selected is group else pytest.fail("wrong group")
+    )
+    monkeypatch.setattr(
+        cp.dist, "get_rank", lambda selected: rank if selected is group else pytest.fail("wrong group")
+    )
+    cp.apply_context_parallelism(model, cp_size=2, cp_group=group)
+    indexer = model.model.language_model.layers[-1].self_attn.indexer
+    expected = torch.tensor([[[0, 1]]], dtype=torch.int32)
+    observed = []
+
+    def select(module, *args, cp_group, cp_rank, replay=None):
+        observed.append((module, args, cp_group, cp_rank))
+        return expected
+
+    monkeypatch.setattr(cp, "_select_sparse_indices", select)
+    inputs = (torch.zeros(1, 2, 16), torch.zeros(1, 2, 8), torch.ones(1, 2), torch.tensor([0, 4]))
+    hooks = []
+    handle = indexer.register_forward_hook(lambda module, args, output: hooks.append((module, args, output)))
+    try:
+        assert indexer(*inputs) is expected
+    finally:
+        handle.remove()
+    assert observed == [(indexer, inputs, group, rank)]
+    assert hooks == [(indexer, inputs, expected)]
 
 
 def test_glm53_sparse_mla_applies_kv_b_proj_lora():
@@ -617,7 +616,7 @@ def test_glm53_sparse_mla_applies_kv_b_proj_lora():
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
 
     set_seed(0)
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     config.use_cache = False
     config.text_config.use_cache = False
     model = Glm5NextForConditionalGenerationPrimeRL(config)
@@ -648,7 +647,7 @@ def test_glm53_fused_indexer_selects_the_general_paths_keys():
 
     from arctic_platform.model.implementations.glm53.context_parallel import _select_sparse_indices
 
-    config = _tiny_config().text_config
+    config = tiny_glm5_next_config().text_config
     config.hidden_size, config.q_lora_rank = 64, 32
     config.index_n_heads, config.index_head_dim, config.index_topk, config.index_kpool = 4, 128, 64, 4
     config.index_kpool_always_select_tail = True
@@ -724,6 +723,362 @@ def test_glm53_nope_sparse_mla_matches_reference_through_the_kernels():
     assert rel(kv.grad[:, :keys], kv_ref.grad[:, :keys]) < 1e-2
 
 
+@pytest.mark.parametrize("target_format", ["prime", "hf"])
+def test_glm53_streaming_checkpoint_matches_whole_state_conversion(tmp_path, monkeypatch, target_format):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.glm53 import modeling_glm5_next
+    from arctic_platform.model.implementations.moe.weights import load_state_dict
+
+    set_seed(0)
+    model_class = modeling_glm5_next.Glm5NextForConditionalGenerationPrimeRL
+    original = dict(model_class(tiny_glm5_next_config()).state_dict())
+    # Native expert tensors are allocated empty; conversion needs finite, distinct fixture values.
+    original = {
+        name: torch.arange(weight.numel(), dtype=weight.dtype).reshape(weight.shape) + index
+        for index, (name, weight) in enumerate(original.items())
+    }
+    if target_format == "prime":
+        original = model_class.convert_to_hf(original)
+    expected = getattr(model_class, f"convert_to_{target_format}")(
+        {name: tensor.clone() for name, tensor in original.items()}
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    names = tuple(original)
+    for shard_index in range(2):
+        save_file(
+            {name: original[name].clone().contiguous() for name in names[shard_index::2]},
+            source / f"model-{shard_index}.safetensors",
+        )
+
+    observed_groups = []
+    convert = getattr(model_class, f"convert_to_{target_format}")
+
+    def observe_group(cls, state):
+        observed_groups.append(tuple(state))
+        return convert(state)
+
+    monkeypatch.setattr(model_class, f"convert_to_{target_format}", classmethod(observe_group))
+    destination = tmp_path / "converted"
+    getattr(model_class, f"convert_to_{target_format}_checkpoint")(source, destination)
+
+    converted = load_state_dict(destination)
+    assert converted.keys() == expected.keys()
+    for name, weight in expected.items():
+        torch_assert_equal(converted[name], weight)
+    assert len(observed_groups) > 4
+    for group in observed_groups:
+        layer_prefixes = {name.split(".", 4)[3] for name in group if name.startswith("model.language_model.layers.")}
+        assert len(layer_prefixes) <= 1
+        if not layer_prefixes:
+            assert len(group) == 1
+    index = json.loads((destination / "model.safetensors.index.json").read_text())
+    assert index["weight_map"].keys() == expected.keys()
+
+
+@pytest.mark.parametrize("groups", [[["a"]], [["a", "b"], ["b"]], [["a", "b"], []], [["a", "b", "c"]]])
+def test_checkpoint_conversion_rejects_invalid_dependency_groups(tmp_path, groups):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.moe.weights import convert_safetensor_checkpoint
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"a": torch.tensor([1.0]), "b": torch.tensor([2.0])}, source / "model.safetensors")
+    destination = tmp_path / "converted"
+    calls = []
+
+    with pytest.raises(ValueError, match="cover every source tensor exactly once"):
+        convert_safetensor_checkpoint(source, destination, calls.append, lambda names: groups)
+
+    assert not destination.exists()
+    assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["empty", "overlapping"])
+def test_checkpoint_conversion_rejects_invalid_converted_groups(tmp_path, failure):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.moe.weights import convert_safetensor_checkpoint
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"a": torch.tensor([1.0]), "b": torch.tensor([2.0])}, source / "model.safetensors")
+    destination = tmp_path / "converted"
+
+    def convert(state):
+        tensor = next(iter(state.values()))
+        state.clear()
+        if failure == "overlapping":
+            state["output"] = tensor
+
+    with pytest.raises(ValueError, match="empty or overlapping groups"):
+        convert_safetensor_checkpoint(source, destination, convert, lambda names: [(name,) for name in names])
+
+    assert not (destination / "model.safetensors.index.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["empty-source", "duplicate-source"])
+def test_checkpoint_conversion_rejects_invalid_source(tmp_path, failure):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.moe.weights import convert_safetensor_checkpoint
+
+    source = tmp_path / "source"
+    source.mkdir()
+    if failure == "duplicate-source":
+        for index in range(2):
+            save_file({"a": torch.tensor([1.0])}, source / f"model-{index}.safetensors")
+    destination = tmp_path / "converted"
+    message = "No safetensors weights" if failure == "empty-source" else "Duplicate checkpoint tensor"
+
+    with pytest.raises(ValueError, match=message):
+        convert_safetensor_checkpoint(source, destination, lambda state: None, lambda names: [names])
+
+    assert not destination.exists()
+
+
+def test_checkpoint_conversion_shard_failure_never_publishes_index(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.moe import weights
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"a": torch.tensor([1.0]), "b": torch.tensor([2.0])}, source / "model.safetensors")
+    destination = tmp_path / "converted"
+    calls = []
+
+    def save(state, path, **kwargs):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError("storage full")
+        save_file(state, path, **kwargs)
+
+    monkeypatch.setattr(weights, "save_file", save)
+    with pytest.raises(OSError, match="storage full"):
+        weights.convert_safetensor_checkpoint(
+            source, destination, lambda state: None, lambda names: [(name,) for name in names]
+        )
+
+    assert len(calls) == 2
+    assert calls[0].is_file()
+    assert not (destination / "model.safetensors.index.json").exists()
+
+
+def test_checkpoint_conversion_uses_source_index_and_converter_return(tmp_path):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.moe.weights import convert_safetensor_checkpoint
+    from arctic_platform.model.implementations.moe.weights import load_state_dict
+    from arctic_platform.model.implementations.moe.weights import load_state_dict_keys
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"a": torch.tensor([1.0]), "unindexed": torch.tensor([3.0])}, source / "indexed.safetensors")
+    save_file({"a": torch.tensor([99.0])}, source / "stray.safetensors")
+    (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "indexed.safetensors"}}))
+    assert load_state_dict_keys(source) == ["a"]
+    original = load_state_dict(source)
+    assert set(original) == {"a"}
+    torch_assert_equal(original["a"], torch.tensor([1.0]))
+    destination = tmp_path / "converted"
+    convert_safetensor_checkpoint(source, destination, lambda state: {"b": state["a"] + 1}, lambda names: [names])
+    converted = load_state_dict(destination)
+    assert set(converted) == {"b"}
+    torch_assert_equal(converted["b"], torch.tensor([2.0]))
+
+
+def test_unindexed_checkpoint_readers_keep_last_file_wins_on_duplicate_names(tmp_path):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.moe import weights
+
+    save_file({"a": torch.tensor([1.0]), "first-only": torch.zeros(1)}, tmp_path / "consolidated.safetensors")
+    save_file({"a": torch.tensor([2.0]), "last-only": torch.ones(1)}, tmp_path / "model.safetensors")
+    assert set(weights.load_state_dict_keys(tmp_path)) == {"a", "first-only", "last-only"}
+    loaded = weights.load_state_dict(tmp_path)
+    assert set(loaded) == {"a", "first-only", "last-only"}
+    torch_assert_equal(loaded["a"], torch.tensor([2.0]))
+    with pytest.raises(ValueError, match="Duplicate checkpoint tensor: a"):
+        weights.convert_safetensor_checkpoint(
+            tmp_path, tmp_path / "converted", lambda state: state, lambda names: [names]
+        )
+
+
+@pytest.mark.parametrize("index", [{}, {"weight_map": []}, {"weight_map": {"a": "../outside.safetensors"}}])
+def test_checkpoint_readers_reject_invalid_source_index(tmp_path, index):
+    from arctic_platform.model.implementations.moe import weights
+
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    readers = [
+        weights.load_state_dict_keys,
+        weights.load_state_dict,
+        lambda source: weights.convert_safetensor_checkpoint(
+            source, source / "converted", lambda state: state, lambda names: [names]
+        ),
+    ]
+    for reader in readers:
+        with pytest.raises(ValueError, match="Checkpoint"):
+            reader(tmp_path)
+
+
+def test_checkpoint_readers_accept_hub_symlinks_outside_snapshot(tmp_path):
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.moe import weights
+
+    blob = tmp_path / "blobs" / "hash"
+    blob.parent.mkdir()
+    save_file({"a": torch.tensor([1.0])}, blob)
+    source = tmp_path / "snapshots" / "revision"
+    source.mkdir(parents=True)
+    (source / "shard.safetensors").symlink_to(blob)
+    (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "shard.safetensors"}}))
+    assert weights.load_state_dict_keys(source) == ["a"]
+    torch_assert_equal(weights.load_state_dict(source)["a"], torch.tensor([1.0]))
+    converted = tmp_path / "converted"
+    weights.convert_safetensor_checkpoint(source, converted, lambda state: state, lambda names: [names])
+    torch_assert_equal(weights.load_state_dict(converted)["a"], torch.tensor([1.0]))
+
+
+@pytest.mark.parametrize("builder_family", ["qwen35", "glm52"])
+@pytest.mark.parametrize("scope", ["node-local", "shared"])
+@pytest.mark.parametrize("converter_api", ["checkpoint", "stream"])
+def test_glm53_load_selects_streaming_checkpoint_converter(
+    tmp_path, monkeypatch, builder_family, scope, converter_api
+):
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
+    from arctic_platform.model.implementations.moe.weights import load_state_dict
+
+    builder = importlib.import_module(f"arctic_platform.model.implementations.{builder_family}.model_builder")
+    model = Glm5NextForConditionalGenerationPrimeRL(tiny_glm5_next_config())
+    state = {
+        name: torch.arange(weight.numel(), dtype=weight.dtype).reshape(weight.shape)
+        for name, weight in model.state_dict().items()
+    }
+    source = tmp_path / "source"
+    source.mkdir()
+    hf = model.convert_to_hf({name: weight.clone() for name, weight in state.items()})
+    save_file({name: weight.clone().contiguous() for name, weight in hf.items()}, source / "model.safetensors")
+    (source / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(hf, "model.safetensors")})
+    )
+    save_file({"stray.weight": torch.ones(1)}, source / "stray.safetensors")
+    cache = tmp_path / "prime"
+    monkeypatch.setattr(builder, "resolve_conversion_cache_path", lambda *args: cache)
+    # This test selects the streamed fallback; supported direct loading is covered separately.
+    monkeypatch.setattr(builder, "supports_direct_hf_loading", lambda model: False)
+    monkeypatch.setenv("DSS_WEIGHT_CONVERSION_CACHE_SCOPE", scope)
+    monkeypatch.setenv("DSS_WEIGHT_CONVERSION_ATTEMPT_ID", "streamed-load-test")
+    monkeypatch.setattr(builder, "get_world", lambda: SimpleNamespace(rank=0, local_rank=0, is_master=True))
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(builder, "dcp_load", lambda *args, **kwargs: None)
+    monkeypatch.setattr(builder, "_move_buffers_to_cuda", lambda *args: None)
+    if builder_family == "glm52":
+        monkeypatch.setattr(builder, "_init_buffers_post_meta", lambda *args: None)
+    monkeypatch.setattr(builder, "HuggingFaceStorageReader", lambda **kwargs: None)
+
+    def refuse_bulk_load(*args):
+        raise AssertionError("GLM5-next conversion must not bulk-load the checkpoint")
+
+    monkeypatch.setattr(builder, "load_state_dict", refuse_bulk_load)
+    if converter_api == "stream":
+        convert_checkpoint = model.convert_to_prime_checkpoint
+        monkeypatch.setattr(model, "stream_convert_to_prime", convert_checkpoint, raising=False)
+        monkeypatch.setattr(model, "convert_to_prime_checkpoint", refuse_bulk_load)
+    config = SimpleNamespace(
+        name=str(source), debug=SimpleNamespace(random_init=False), dequantize_checkpoint=False, fsdp_cpu_offload=True
+    )
+    builder.load_dcp_from_hf(model, config, SimpleNamespace())
+    converted = load_state_dict(cache)
+    assert set(converted) == set(state)
+    for name, weight in state.items():
+        torch_assert_equal(converted[name], weight)
+
+
+@pytest.mark.parametrize("builder_family", ["qwen35", "glm52"])
+def test_shared_conversion_cache_failure_stops_both_loaders_before_barrier(tmp_path, monkeypatch, builder_family):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
+    from arctic_platform.model.implementations.moe import conversion_cache
+
+    builder = importlib.import_module(f"arctic_platform.model.implementations.{builder_family}.model_builder")
+    models = [Glm5NextForConditionalGenerationPrimeRL(tiny_glm5_next_config()) for _ in range(2)]
+    source = tmp_path / "source"
+    source.mkdir()
+    hf_name = "model.language_model.layers.3.mlp.experts.0.gate_proj.weight"
+    save_file({hf_name: torch.ones(8, 16)}, source / "model.safetensors")
+    (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {hf_name: "model.safetensors"}}))
+    cache = tmp_path / "prime"
+    local = threading.local()
+    converting, reader_observed_lock = threading.Event(), threading.Event()
+    barriers = {0: 0, 1: 0}
+    original_marker = conversion_cache._read_cache_marker
+    original_wait = conversion_cache.wait_for_conversion_cache
+
+    def read_marker(path):
+        marker = original_marker(path)
+        if path.name.endswith(".in-progress") and marker.get("attempt_id") is not None:
+            reader_observed_lock.set()
+        return marker
+
+    def fail_conversion(source, destination):
+        converting.set()
+        assert reader_observed_lock.wait(3), "reader must observe the active writer's attempt marker"
+        raise OSError("injected shared conversion failure")
+
+    def barrier():
+        barriers[local.rank] += 1
+
+    monkeypatch.setenv("DSS_WEIGHT_CONVERSION_CACHE_SCOPE", "shared")
+    monkeypatch.setenv("DSS_WEIGHT_CONVERSION_ATTEMPT_ID", "shared-failure-test")
+    monkeypatch.setattr(builder, "resolve_conversion_cache_path", lambda *args: cache)
+    monkeypatch.setattr(builder, "supports_direct_hf_loading", lambda model: False)
+    monkeypatch.setattr(
+        builder, "get_world", lambda: SimpleNamespace(rank=local.rank, local_rank=0, is_master=local.rank == 0)
+    )
+    monkeypatch.setattr(torch.distributed, "barrier", barrier)
+    monkeypatch.setattr(conversion_cache, "_read_cache_marker", read_marker)
+    monkeypatch.setattr(
+        builder,
+        "wait_for_conversion_cache",
+        lambda path, **kwargs: original_wait(path, timeout=3, poll_interval=0.01, **kwargs),
+    )
+    monkeypatch.setattr(models[0], "convert_to_prime_checkpoint", fail_conversion)
+    monkeypatch.setattr(
+        builder, "dcp_load", lambda *args, **kwargs: pytest.fail("failed conversion must not reach DCP")
+    )
+    config = SimpleNamespace(
+        name=str(source), debug=SimpleNamespace(random_init=False), dequantize_checkpoint=False, fsdp_cpu_offload=True
+    )
+
+    def load(rank):
+        local.rank = rank
+        builder.load_dcp_from_hf(models[rank], config, SimpleNamespace())
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        writer = executor.submit(load, 0)
+        assert converting.wait(3)
+        reader = executor.submit(load, 1)
+        with pytest.raises(OSError, match="injected shared conversion failure"):
+            writer.result(timeout=5)
+        with pytest.raises(RuntimeError, match="writer failed"):
+            reader.result(timeout=5)
+    assert barriers == {0: 1, 1: 1}, "both ranks passed only the pre-conversion barrier"
+    assert not cache.exists()
+
+
 @pytest.mark.parametrize("suffix", ["", ".weight"])
 def test_glm53_packed_hf_experts_convert_without_losing_weights(suffix):
     prefix = "model.language_model.layers.3.mlp"
@@ -776,7 +1131,7 @@ def test_glm53_packed_hf_state_loads_strictly_into_native_model():
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
 
     set_seed(0)
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     source = Glm5NextForConditionalGeneration(config)
     native = Glm5NextForConditionalGenerationPrimeRL(config)
     state = convert_hf_to_prime(source.state_dict())
