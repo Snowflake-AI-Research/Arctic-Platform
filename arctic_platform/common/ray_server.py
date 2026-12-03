@@ -138,7 +138,10 @@ def _check_request_action_masks(request: dict, loss_object: object | None, job_i
     from arctic_platform.rl.processors.pipeline import check_request_action_masks
 
     check_request_action_masks(
-        request, loss_object=loss_object, applies_action_masks=job_info.get("applies_action_masks", False)
+        request,
+        loss_object=loss_object,
+        applies_action_masks=job_info.get("applies_action_masks", False),
+        sequence_parallel=resolve_parallelism_degree(job_info.get("sp_size"), "sp_size") > 1,
     )
 
 

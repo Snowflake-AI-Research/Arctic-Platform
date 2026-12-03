@@ -563,16 +563,18 @@ def test_a_mask_on_position_0_only_constrains_nothing():
 
 
 @pytest.mark.parametrize(
-    "op, method, loss_fn, masks, applies, message",
+    "op, method, loss_fn, masks, applies, message, sp_size",
     [
-        ("forward_backward", "forward_backward", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries"),
-        ("forward", "forward_no_grad", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries"),
-        ("forward_backward", "forward_backward", "sft", [None, _mask(4, [1])], True, "sft does not support"),
-        ("forward_backward", "forward_backward", None, [None, _mask(4, [1])], False, "no chunked LM head"),
+        ("forward_backward", "forward_backward", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries", 1),
+        ("forward", "forward_no_grad", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries", 1),
+        ("forward_backward", "forward_backward", "sft", [None, _mask(4, [1])], True, "sft does not support", 1),
+        ("forward_backward", "forward_backward", None, [None, _mask(4, [1])], False, "no chunked LM head", 1),
+        ("forward_backward", "forward_backward", None, [None, _mask(4, [1])], True, "sequence parallelism", 2),
+        ("forward", "forward_no_grad", None, [None, _mask(4, [1])], True, "sequence parallelism", 2),
     ],
-    ids=["forward-backward", "forward", "sft", "no-chunked-head"],
+    ids=["forward-backward", "forward", "sft", "no-chunked-head", "sp-forward-backward", "sp-forward"],
 )
-def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, masks, applies, message):
+def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, masks, applies, message, sp_size):
     import asyncio
 
     ray_server = pytest.importorskip("arctic_platform.common.ray_server")
@@ -587,7 +589,7 @@ def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, ma
     server._training_op_lock = asyncio.Lock()
     server._training_failed = False
     server._training_failure = None
-    server.jobs = {1: {"job_type": "training", "sp_size": 1, "applies_action_masks": applies}}
+    server.jobs = {1: {"job_type": "training", "sp_size": sp_size, "applies_action_masks": applies}}
     server.training_workers = [type("Worker", (), {method: _Remote()})() for _ in range(2)]
     request = {
         "kwargs": _batch(masks),

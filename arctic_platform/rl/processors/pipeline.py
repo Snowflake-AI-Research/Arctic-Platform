@@ -233,7 +233,9 @@ _MASKS_ON_META = (
 )
 
 
-def check_request_action_masks(request: dict, *, loss_object: object | None, applies_action_masks: bool) -> None:
+def check_request_action_masks(
+    request: dict, *, loss_object: object | None, applies_action_masks: bool, sequence_parallel: bool = False
+) -> None:
     """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
 
     Each worker call sees only its rank's microbatch, so a refusal there can come after another rank or an earlier
@@ -245,7 +247,8 @@ def check_request_action_masks(request: dict, *, loss_object: object | None, app
     A request whose masks constrain no position has them removed, so no worker or loss sees them; a masked request
     keeps every microbatch's list. A ``loss_object`` with the ``REFUSES_ACTION_MASKS`` capability refuses them, as
     the SFT losses do; ``applies_action_masks`` says the job's model has a chunked LM head, the only head that
-    applies them.
+    applies them. ``sequence_parallel`` says the job runs sequence-parallel (``sp_size > 1``), whose token-partitioned
+    route does not take them.
     """
     from arctic_platform.common.utils.batch import unpack_batch
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
@@ -267,6 +270,11 @@ def check_request_action_masks(request: dict, *, loss_object: object | None, app
         raise ValueError(_MASKS_ON_META)
     if loss_object is not None and loss_object.has_capability(REFUSES_ACTION_MASKS):
         raise ValueError(f"{loss_object.name} does not support vocabulary action_masks")
+    if sequence_parallel:
+        raise ValueError(
+            "vocabulary action_masks are not supported with sequence parallelism (sp_size > 1): its token-partitioned "
+            "route does not apply them"
+        )
     if not applies_action_masks:
         raise ValueError(
             "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; "
