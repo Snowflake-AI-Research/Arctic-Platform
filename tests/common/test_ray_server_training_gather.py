@@ -53,9 +53,8 @@ class _Worker:
         self.step = _Remote(self._step)
         self.offload_to_cpu = _Remote(self._offload)
 
-    async def _step(self, learning_rate=None):
+    async def _step(self):
         self._calls += 1
-        self.learning_rate = learning_rate
         self._log.append(f"step-{self._calls}")
         if self._fail_once and self._calls == 1:
             raise RuntimeError("worker failed")
@@ -442,17 +441,6 @@ class TestGatherTrainingRefs(TestCasePlus):
         out = asyncio.run(_run())
         self.assertEqual(out["job_id"], 1)
 
-    def test_step_forwards_the_client_learning_rate_to_every_worker(self):
-        hold = asyncio.Event()
-        hold.set()
-        workers = [_Worker([], hold), _Worker([], hold)]
-        server = _server(workers)
-
-        asyncio.run(server.step(1, {"learning_rate": 3e-6}))
-        self.assertEqual([w.learning_rate for w in workers], [3e-6, 3e-6])
-        asyncio.run(server.step(1))
-        self.assertEqual([w.learning_rate for w in workers], [None, None])
-
     def test_lock_keeps_training_ops_single_flight(self):
         hold = asyncio.Event()
         log: list[str] = []
@@ -549,7 +537,7 @@ class TestGatherTrainingRefs(TestCasePlus):
             def __init__(self):
                 self.step = _Remote(self._step)
 
-            async def _step(self, learning_rate=None):
+            async def _step(self):
                 log.append("fail")
                 raise RuntimeError("boom")
 
@@ -557,7 +545,7 @@ class TestGatherTrainingRefs(TestCasePlus):
             def __init__(self):
                 self.step = _Remote(self._step)
 
-            async def _step(self, learning_rate=None):
+            async def _step(self):
                 log.append("hang")
                 await asyncio.Event().wait()
 
@@ -582,14 +570,14 @@ class TestGatherTrainingRefs(TestCasePlus):
             def __init__(self):
                 self.step = _Remote(self._step)
 
-            async def _step(self, learning_rate=None):
+            async def _step(self):
                 raise RuntimeError("boom")
 
         class _Stubborn:
             def __init__(self):
                 self.step = _Remote(self._step)
 
-            async def _step(self, learning_rate=None):
+            async def _step(self):
                 log.append("stubborn")
                 try:
                     await asyncio.Event().wait()
@@ -627,7 +615,7 @@ class TestGatherTrainingRefs(TestCasePlus):
             def __init__(self, ref):
                 self._ref = ref
 
-            def remote(self, *args):
+            def remote(self):
                 return self._ref
 
         refs = [_Ref(), _Ref()]
@@ -664,7 +652,7 @@ class TestGatherTrainingRefs(TestCasePlus):
         started = []
 
         class _Slow:
-            def remote(self, *args):
+            def remote(self):
                 async def _run():
                     started.append("ran")
                     return {"metrics": {}, "batch": {}}
@@ -1152,7 +1140,7 @@ class TestGatherTrainingRefs(TestCasePlus):
             def __init__(self):
                 self.step = _Remote(self._step)
 
-            async def _step(self, learning_rate=None):
+            async def _step(self):
                 log.append("fail")
                 raise RuntimeError("boom")
 
@@ -1160,7 +1148,7 @@ class TestGatherTrainingRefs(TestCasePlus):
             def __init__(self):
                 self.step = _Remote(self._step)
 
-            async def _step(self, learning_rate=None):
+            async def _step(self):
                 log.append("hang")
                 await asyncio.Event().wait()
 
@@ -1200,7 +1188,7 @@ class TestGatherTrainingRefs(TestCasePlus):
             hold, started = asyncio.Event(), asyncio.Event()
             log = []
 
-            async def step(learning_rate=None):
+            async def step():
                 started.set()
                 await hold.wait()
                 log.append("step-finished")

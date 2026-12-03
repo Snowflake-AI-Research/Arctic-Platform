@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The on-prem worker builds its DeepSpeed engine from typed training settings."""
+"""The on-prem worker hands DeepSpeed a TrainingEngineSpec."""
 
 import json
 from types import SimpleNamespace
@@ -21,55 +21,69 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from arctic_platform.common.optimizer import OptimizerSettings
-from arctic_platform.common.training_settings import MicroBatchSpec
-from arctic_platform.common.training_settings import WorkerTrainingSettings
+from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
+from arctic_platform.common.deepspeed_engine import build_deepspeed_config
 
 
-def test_onprem_config_builds_one_microbatch_per_boundary_and_keeps_overrides():
-    from arctic_platform.common.deepspeed_worker import onprem_deepspeed_config
+@pytest.mark.parametrize("micro_batch, expected_gas", [(1, 8), (2, 4), (4, 2)])
+def test_existing_onprem_client_batch_settings_reach_engine(micro_batch, expected_gas):
+    from arctic_platform.client import ArcticClientConfig
+    from arctic_platform.common.utils.server_models import JobConfig
 
-    training = WorkerTrainingSettings(
-        optimizer=OptimizerSettings(lr=3e-4),
-        gradient_clipping=0.5,
-        mb_spec=MicroBatchSpec(num_micro_batches=3),
-        ds_config={
-            "zero_optimization": {"stage": 1, "offload_optimizer": {"device": "cpu"}},
-            "scheduler": {"type": "WarmupLR", "params": {"warmup_num_steps": 10}},
+    client = ArcticClientConfig(
+        model_name="model",
+        training_gpus=4,
+        training={
+            "ds_config": {"train_batch_size": 32, "train_micro_batch_size_per_gpu": micro_batch},
+            "ds_worker_config": {"attn_implementation": "eager"},
         },
     )
+    job = JobConfig.model_validate(client.to_onprem("training"))
+    spec = TrainingEngineSpec.from_deepspeed_config(job.ds_config, dtype="float32", world_size=4)
+    config = build_deepspeed_config(spec)
+    assert config["train_micro_batch_size_per_gpu"] == micro_batch
+    assert config["gradient_accumulation_steps"] == expected_gas
+    assert config["train_batch_size"] == 32
 
-    resolved = onprem_deepspeed_config(training, dtype="bfloat16", world_size=4, seed=7)
 
-    assert resolved["train_micro_batch_size_per_gpu"] == 1
-    assert resolved["gradient_accumulation_steps"] == 1
-    assert resolved["managed_gradient_accumulation"] is False
-    assert resolved["train_batch_size"] == 4
-    assert resolved["gradient_clipping"] == 0.5
-    assert resolved["zero_optimization"] == training.ds_config["zero_optimization"]
+def test_onprem_engine_adapter_translates_optimizer_and_preserves_scheduler_and_gas():
+    ds_config = {
+        "train_micro_batch_size_per_gpu": 2,
+        "gradient_accumulation_steps": 3,
+        "gradient_clipping": 0.5,
+        "bf16": {"enabled": True},
+        "communication_data_type": "fp32",
+        "zero_optimization": {"stage": 1, "offload_optimizer": {"device": "cpu"}},
+        "optimizer": {"type": "AdamW", "params": {"lr": 3e-4, "torch_adam": True}},
+        "scheduler": {"type": "WarmupLR", "params": {"warmup_num_steps": 10}},
+    }
+
+    spec = TrainingEngineSpec.from_deepspeed_config(ds_config, dtype="bfloat16", world_size=4, seed=7)
+    resolved = build_deepspeed_config(spec)
+
+    assert spec.optimizer.name == "torch_adamw"
+    assert spec.optimizer.lr == 3e-4
+    assert spec.optimizer.fused is False
+    assert resolved["train_batch_size"] == 24
+    assert resolved["zero_optimization"] == ds_config["zero_optimization"]
     assert "optimizer" not in resolved
-    assert resolved["scheduler"] == training.ds_config["scheduler"]
+    assert resolved["scheduler"] == ds_config["scheduler"]
     assert resolved["seed"] == 7
-    assert resolved["torch_autocast"] == {"enabled": True, "dtype": "bfloat16"}
+
+
+def test_onprem_engine_adapter_keeps_the_worker_accumulation_dtype():
+    ds_config = {
+        "bf16": {"enabled": True},
+        "communication_data_type": "fp32",
+        "data_types": {"grad_accum_dtype": "fp32"},
+        "optimizer": {"type": "AdamW", "params": {"lr": 1e-5}},
+    }
+
+    resolved = build_deepspeed_config(
+        TrainingEngineSpec.from_deepspeed_config(ds_config, dtype="bfloat16", world_size=2)
+    )
+
     assert resolved["data_types"] == {"grad_accum_dtype": "fp32"}
-
-
-def test_onprem_config_sizes_the_batch_for_a_ds_config_sequence_parallel_degree():
-    from arctic_platform.common.deepspeed_worker import onprem_deepspeed_config
-
-    training = WorkerTrainingSettings(ds_config={"sequence_parallel_size": 2})
-    resolved = onprem_deepspeed_config(training, dtype="bfloat16", world_size=8)
-
-    assert resolved["sequence_parallel_size"] == 2
-    assert resolved["train_batch_size"] == 4
-
-
-@pytest.mark.parametrize("dtype, autocast", [("float32", None), ("float16", "float16"), ("bfloat16", "bfloat16")])
-def test_onprem_autocast_follows_dtype(dtype, autocast):
-    from arctic_platform.common.deepspeed_worker import onprem_deepspeed_config
-
-    config = onprem_deepspeed_config(WorkerTrainingSettings(), dtype=dtype, world_size=1)
-    assert config.get("torch_autocast") == ({"enabled": True, "dtype": autocast} if autocast else None)
 
 
 def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(monkeypatch, tmp_path):
@@ -100,6 +114,7 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     observed = {}
     monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
     monkeypatch.setattr(mod, "pr0", lambda *args: None)
+    monkeypatch.setattr(worker, "ds_training_config", lambda *args: {"train_micro_batch_size_per_gpu": 1})
 
     def build(spec, *, parallel_groups):
         # Spec validation imports kernels that query the real device, so fake it only afterwards.
@@ -123,44 +138,26 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
         {
             "model_name": str(model_path),
             "job_type": "train",
-            "max_seq_len": 16384,
-            "training_config": {"model_provider": "arctic", "attn_implementation": "sparse_mla", "ep_size": 8},
-            "ds_worker_config": {"sp_size": 1},
+            "ds_worker_config": {
+                "model_provider": "prime_rl",
+                "attn_implementation": "sparse_mla",
+                "ep_size": 8,
+                "sp_size": 1,
+            },
         },
     )
 
     assert observed["spec"].loader == "glm5_next"
     assert observed["spec"].parallelism.expert_parallel == 8
     assert observed["spec"].parallelism.sequence_parallel == 1
-    assert observed["spec"].loader_options["seq_len"] == 16384
     assert observed["engine"]["ep_size"] == 8
     assert observed["engine"]["mpu"] is None
     assert observed["ds_config"]["train_batch_size"] == 8
 
 
-@pytest.mark.parametrize(
-    "training_config, message",
-    [
-        ({"optimizer": None}, "a frozen model runs on Cortex only"),
-        ({"mb_spec": {"max_tokens_per_mb": 1024}}, "max_tokens_per_mb is supported on Cortex only"),
-        ({"ds_config": {"gradient_accumulation_steps": 2}}, "set training.mb_spec.num_micro_batches"),
-    ],
-)
-def test_onprem_training_rejects_what_it_cannot_run(monkeypatch, training_config, message):
+def test_forward_only_worker_skips_training_engine_initialization(monkeypatch):
     pytest.importorskip("ray")
     pytest.importorskip("deepspeed")
-    from arctic_platform.common import deepspeed_worker as mod
-
-    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
-    worker.rank, worker.world_size, worker.master_port = 0, 1, 12345
-    monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
-    monkeypatch.setattr(mod, "pr0", lambda *args: None)
-
-    with pytest.raises(ValueError, match=message):
-        worker.initialize("localhost", {"model_name": "m", "job_type": "training", "training_config": training_config})
-
-
-def test_forward_only_worker_skips_training_engine_initialization(monkeypatch):
     from arctic_platform.common import deepspeed_worker as mod
 
     worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
@@ -170,24 +167,24 @@ def test_forward_only_worker_skips_training_engine_initialization(monkeypatch):
     calls = []
     monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
     monkeypatch.setattr(mod, "pr0", lambda *args: None)
-    monkeypatch.setattr(mod, "check_model_options_profile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mod, "settings_dense_model_spec", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(mod, "ds_worker_dense_model_spec", lambda *args, **kwargs: spec)
     monkeypatch.setattr(mod, "build_model", lambda selected: SimpleNamespace(model=model))
     monkeypatch.setattr(
         mod, "initialize_training_engine", lambda *args, **kwargs: pytest.fail("unexpected training engine")
     )
-    monkeypatch.setattr(mod, "get_accelerator", lambda: SimpleNamespace(device_name=lambda rank: "cpu"))
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda gpu: SimpleNamespace(uuid="test"))
 
     def initialize(**kwargs):
         calls.append(kwargs)
         return SimpleNamespace(local_rank=0, global_steps=0), None, None, None
 
     monkeypatch.setattr(mod.deepspeed, "initialize", initialize)
+    monkeypatch.setattr(mod, "get_accelerator", lambda: SimpleNamespace(device_name=lambda rank: "cpu"))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda gpu: SimpleNamespace(uuid="test"))
+
     assert worker.initialize(
         "localhost",
-        {"model_name": "unused", "job_type": "log_prob", "training_config": {"attn_implementation": "sdpa"}},
+        {"model_name": "unused", "job_type": "log_prob", "ds_worker_config": {"attn_implementation": "sdpa"}},
     )
     assert len(calls) == 1
     assert calls[0]["model"] is model

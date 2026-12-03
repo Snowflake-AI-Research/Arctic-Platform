@@ -154,8 +154,8 @@ def test_worker_initialize_passes_native_groups_and_mpu_without_changing_request
     spec = _spec()
     monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: events.append("distributed"))
     monkeypatch.setattr(mod, "pr0", lambda *args: None)
-    monkeypatch.setattr(mod, "settings_dense_model_spec", lambda *args, **kwargs: spec)
-    monkeypatch.setattr(mod, "check_model_options_profile", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "ds_worker_dense_model_spec", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(worker, "ds_training_config", lambda job, config, worker_config: config)
 
     def setup(*args):
         events.append("groups")
@@ -174,11 +174,7 @@ def test_worker_initialize_passes_native_groups_and_mpu_without_changing_request
         assert kwargs["ep_size"] == 1
         assert config["sequence_parallel_size"] == 8
         assert config["train_batch_size"] == 2
-        assert config["bf16"] == {
-            "enabled": True,
-            "bf16_master_weights_and_grads": True,
-            "bf16_optimizer_states": True,
-        }
+        assert config["bf16"] == {"enabled": True, "bf16_optimizer_states": True}
         return SimpleNamespace(local_rank=0, global_steps=0), None, None
 
     monkeypatch.setattr(worker, "_setup_model_parallel_groups", setup)
@@ -191,13 +187,11 @@ def test_worker_initialize_passes_native_groups_and_mpu_without_changing_request
         "model_name": "synthetic",
         "job_type": "training",
         "ds_worker_config": {
-            **aliases,
-        },
-        "training_config": {
             "attn_implementation": "sparse_mla",
             "ep_size": 1,
-            "ds_config": {"zero_optimization": {"stage": 2}},
+            **aliases,
         },
+        "ds_config": {"zero_optimization": {"stage": 2}, "bf16": {"enabled": True, "bf16_optimizer_states": True}},
     }
     original = deepcopy(request)
     assert worker.initialize("localhost", request)
@@ -220,7 +214,7 @@ def test_worker_sp_alias_conflicts_fail_before_model(runtime, monkeypatch, worke
     request = {
         "model_name": "synthetic",
         "ds_worker_config": worker_config,
-        "training_config": {"ds_config": ds_config},
+        "ds_config": ds_config,
     }
     with pytest.raises(ValueError):
         runtime.worker.initialize("localhost", request)
@@ -247,8 +241,7 @@ def test_forward_only_moe_keeps_dtype_guard_and_groups_without_optimizer(runtime
     monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
     monkeypatch.setattr(mod, "pr0", lambda *args: None)
     monkeypatch.setattr(worker, "ds_inference_config", lambda *args: {})
-    monkeypatch.setattr(mod, "settings_moe_model_spec", lambda *args, **kwargs: _spec(ep=8, sp=1))
-    monkeypatch.setattr(mod, "check_model_options_profile", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "ds_worker_moe_model_spec", lambda *args: _spec(ep=8, sp=1))
 
     def build(spec, *, parallel_groups):
         assert parallel_groups == {"ep_group": runtime.ep, "sp_group": None}
@@ -275,8 +268,7 @@ def test_forward_only_moe_keeps_dtype_guard_and_groups_without_optimizer(runtime
     request = {
         "model_name": "synthetic",
         "job_type": "log_prob",
-        "ds_worker_config": {"sp_size": 1},
-        "training_config": {"model_provider": "arctic", "attn_implementation": "sparse_mla", "ep_size": 8},
+        "ds_worker_config": {"attn_implementation": "sparse_mla", "ep_size": 8, "sp_size": 1},
     }
     original = deepcopy(request)
     assert worker.initialize("localhost", request)
@@ -380,6 +372,7 @@ def _native_worker_parallel_groups():
     import deepspeed
     import torch.distributed as dist
     from deepspeed.runtime.config import DeepSpeedConfig
+    from deepspeed.utils import safe_get_full_grad
 
     from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
     from arctic_platform.common.deepspeed_engine import build_deepspeed_config
@@ -412,6 +405,8 @@ def _native_worker_parallel_groups():
                 dtype="float32",
                 world_size=world,
                 sequence_parallel=sp_size,
+                train_micro_batch_size_per_gpu=2,
+                gradient_accumulation_steps=gas,
                 gradient_clipping=0,
                 optimizer=OptimizerSettings(name="torch_adamw", lr=0.001, fused=False),
                 ds_overrides={
@@ -421,7 +416,7 @@ def _native_worker_parallel_groups():
             )
             config = build_deepspeed_config(spec)
             expected_batch = dp_size * 2 * gas
-            assert config["train_batch_size"] == dp_size
+            assert config["train_batch_size"] == expected_batch
             assert DeepSpeedConfig(config, mpu=worker.mpu).world_size == dp_size
             engine, _, _ = initialize_training_engine(
                 model,
@@ -435,10 +430,9 @@ def _native_worker_parallel_groups():
             assert engine.seq_dp_world_size // engine.sequence_parallel_size == dp_size
             if sp_size == 1:
                 assert engine.dp_world_size == world
-            assert engine.train_batch_size() == dp_size
-            assert engine.gradient_accumulation_steps() == 1
-            assert engine.managed_gradient_accumulation() is False
-            assert engine.train_micro_batch_size_per_gpu() == 1
+            assert engine.train_batch_size() == expected_batch
+            assert engine.gradient_accumulation_steps() == gas
+            assert engine.train_micro_batch_size_per_gpu() == 2
             # Distinct logical-DP rows; SP ranks hold disjoint tokens of the same rows.
             inputs = torch.arange(expected_batch * 4, dtype=torch.float32).reshape(dp_size, gas, 2, 4, 1) / 32
             expected_loss = reference(inputs).square().mean()
@@ -450,17 +444,17 @@ def _native_worker_parallel_groups():
                 tokens = inputs[replica, micro, :, local_rank * (4 // sp_size) : (local_rank + 1) * (4 // sp_size)]
                 loss = engine(tokens).square().sum() / (2 * 4)
                 observed_loss += loss.detach() / (gas * dp_size)
-                engine.backward(loss / gas, scale_wrt_gas=False)
+                engine.backward(loss)
+                if micro + 1 < gas:
+                    engine.step()
             dist.all_reduce(observed_loss)
             # FP32 collective ordering can differ from the full-batch reference.
             torch_assert_close(observed_loss, expected_loss.detach(), rtol=0, atol=1e-6)
+            for parameter, expected in zip(model.parameters(), reference.parameters()):
+                torch_assert_close(safe_get_full_grad(parameter), expected.grad, rtol=0, atol=1e-6)
             expected_norm = torch.linalg.vector_norm(torch.cat([p.grad.flatten() for p in reference.parameters()]))
-            reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.001, weight_decay=0.0)
-            reference_optimizer.step()
             engine.step()
             torch_assert_close(torch.as_tensor(engine.get_global_grad_norm()), expected_norm, rtol=0, atol=1e-6)
-            for parameter, expected in zip(model.parameters(), reference.parameters()):
-                torch_assert_close(parameter, expected, rtol=0, atol=1e-6)
             if rank == 0:
                 print(
                     f"NATIVE_WORKER_GROUPS_PASS ep={ep_size} sp={sp_size} dp={dp_size} "

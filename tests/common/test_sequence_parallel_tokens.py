@@ -708,6 +708,7 @@ class TestNativeSequenceParallelReduction(TestCasePlus):
 
 def _native_sequence_parallel_parity():
     import deepspeed
+    from deepspeed.utils import safe_get_full_grad
 
     from arctic_platform.model.parallel.groups import setup_parallel_groups
     from arctic_platform.rl.processors import run_pipeline
@@ -745,13 +746,13 @@ def _native_sequence_parallel_parity():
         config=dict(
             train_micro_batch_size_per_gpu=1,
             gradient_accumulation_steps=1,
-            managed_gradient_accumulation=False,
             gradient_clipping=0,
             zero_allow_untested_optimizer=True,
             zero_optimization=dict(stage=2, reduce_scatter=True),
         ),
     )
     sp.verify_sequence_parallel_reduction(engine, sp_info=info, sp_group=group)
+    engine.set_gradient_accumulation_boundary(True)
     full = dict(
         input_ids=torch.tensor([[1, 2, 3, 4], [5, 6, 7, 1], [2, 4, 6, 7], [3, 5, 1, 2]], device="cuda"),
         attention_mask=torch.ones(4, 4, dtype=torch.long, device="cuda"),
@@ -796,15 +797,15 @@ def _native_sequence_parallel_parity():
     sp.dist.all_reduce(averaged_loss)
     # FP32 GEMM/reduction ordering differs between complete rows and token slices.
     torch_assert_close(averaged_loss, torch.tensor(baseline["avg_loss"], device="cuda"), rtol=0, atol=1e-6)
+    for (name, parameter), (_, expected) in zip(model.named_parameters(), reference.named_parameters()):
+        torch_assert_close(
+            safe_get_full_grad(parameter), expected.grad, rtol=0, atol=1e-6, msg=lambda msg: f"{name}: {msg}"
+        )
     expected_norm = torch.linalg.vector_norm(torch.cat([p.grad.flatten() for p in reference.parameters()]))
-    reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.001)
-    reference_optimizer.step()
     engine.step()
     torch_assert_close(
         torch.as_tensor(engine.optimizer._global_grad_norm, device="cuda"), expected_norm, rtol=0, atol=1e-6
     )
-    for (name, parameter), (_, expected) in zip(model.named_parameters(), reference.named_parameters()):
-        torch_assert_close(parameter, expected, rtol=0, atol=1e-6, msg=lambda msg: f"{name}: {msg}")
     if rank == 0:
         print(
             f"NATIVE_SP_PARITY_PASS sp={size} dp={dp_size} odd={odd} "

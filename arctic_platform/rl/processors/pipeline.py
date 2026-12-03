@@ -761,6 +761,9 @@ def _run_pipeline_with_packing(
         if "position_ids" in packed:
             mb_kwargs["position_ids"] = packed["position_ids"]
 
+        if backward is True and hasattr(engine, "set_gradient_accumulation_boundary"):
+            engine.set_gradient_accumulation_boundary(i == n_mbs - 1)
+
         inner_backward = "loss_only" if backward is True else backward
         result = run_pipeline(
             engine,

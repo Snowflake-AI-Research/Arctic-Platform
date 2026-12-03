@@ -27,7 +27,6 @@ from typing import Any
 import ray
 from ray.util.placement_group import remove_placement_group
 
-from arctic_platform.common.config import log_prob_worker_config
 from arctic_platform.rl.config import ArcticRLClientConfig
 from arctic_platform.rl.ray_server import ArcticRLRayServer
 from arctic_platform.rl.ray_server import ArcticRLRayServerState
@@ -159,16 +158,22 @@ class ArcticRLRayClient:
         )
 
         if use_deepspeed:
-            if job_type == "training":
-                job_config["training_config"] = self.config.training_settings().model_dump(exclude_unset=True)
+            if self.config.ds_config:
+                job_config["ds_config"] = self.config.ds_config
+            if job_type == "training" and self.config.training_config is not None:
+                job_config["training_config"] = self.config.training_config
+                job_config["ds_config"] = self.config.ds_config
+            elif job_type == "log_prob":
+                # Treat log_prob like training: send the base ds_config plus a
+                # dedicated log_prob_config. The worker builds a forward-only
+                # (no-optimizer) engine from log_prob_config.
+                job_config["ds_config"] = self.config.ds_config
+                if self.config.log_prob_ds_config is not None:
+                    job_config["log_prob_config"] = self.config.log_prob_ds_config
             else:
-                job_config["training_config"] = {
-                    key: value for key, value in self.config.model_settings().items() if key != "peft_config"
-                }
-                job_config["log_prob_config"] = dict(self.config.log_prob_ds_config or {})
+                job_config["ds_config"] = self.config.ds_config
             # this config is usually the same for any DeepspeedWorker job type - e.g. activating zorro - but it could be made job-type-specific as well, similar to do `ds_config`
-            worker = self.config.worker_runtime_config()
-            job_config["ds_worker_config"] = log_prob_worker_config(worker) if job_type == "log_prob" else worker
+            job_config["ds_worker_config"] = self.config.ds_worker_config
             if job_type == "training":
                 job_config["checkpoint_path"] = self.config.checkpoint_path
                 job_config["cuda_ipc"] = self.config.cuda_ipc

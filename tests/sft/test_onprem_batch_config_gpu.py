@@ -27,15 +27,15 @@ from arctic_platform.testing_utils import reserve_free_port
 
 @require_torch_gpu
 @pytest.mark.gpu_serial
-class TestOnpremAccumulationGPU(TestCasePlus):
-    def test_microbatch_split_matches_full_batch(self):
+class TestOnpremBatchConfigGPU(TestCasePlus):
+    def test_derived_accumulation_matches_explicit_accumulation(self):
         env = self.get_env()
         env["CUDA_VISIBLE_DEVICES"] = "0"
         env["WANDB_MODE"] = "disabled"
         env["MASTER_PORT"] = str(reserve_free_port(get_unique_port_number() + 1, span=7))
         root = self.get_auto_remove_tmp_dir()
         result = execute_subprocess_async([sys.executable, __file__, "--parity", str(root)], env=env, timeout=600)
-        self.assertIn("ONPREM_MICROBATCH_PARITY_PASS", "\n".join(result.stdout))
+        self.assertIn("ONPREM_BATCH_CONFIG_PARITY_PASS", "\n".join(result.stdout))
 
 
 def _parity(root):
@@ -47,8 +47,6 @@ def _parity(root):
     from arctic_platform.client import ArcticSFTClient
     from arctic_platform.client import ArcticSFTClientConfig
     from arctic_platform.client import TrainingConfig
-    from arctic_platform.common.optimizer import OptimizerSettings
-    from arctic_platform.common.training_settings import MicroBatchSpec
     from arctic_platform.testing_utils import set_seed
     from arctic_platform.testing_utils import torch_assert_close
 
@@ -69,9 +67,9 @@ def _parity(root):
         )
     ).save_pretrained(model_dir)
     ray.init(num_gpus=1, num_cpus=8, include_dashboard=False, _temp_dir=str(root / "ray"), log_to_driver=True)
-    inputs = torch.tensor([[1, 4, 7, 8, 2, 0], [1, 3, 9, 5, 6, 2]])
+    inputs = torch.tensor([[1, 4, 7, 8, 2, 0], [1, 3, 9, 5, 6, 2], [1, 4, 2, 0, 0, 0], [1, 7, 3, 6, 2, 0]])
     labels = inputs.clone()
-    labels[0, -1] = -100
+    labels[inputs == 0] = -100
     batch = {
         "batch": {"input_ids": inputs, "attention_mask": (inputs != 0).long(), "labels": labels},
         "meta": {"pad_token_id": 0},
@@ -79,39 +77,45 @@ def _parity(root):
     }
     observations = []
     try:
-        for count in (1, 2):
+        for explicit in (True, False):
+            ds_config = {
+                "train_micro_batch_size_per_gpu": 2,
+                "train_batch_size": 4,
+                "zero_optimization": {"stage": 2},
+                "zero_allow_untested_optimizer": True,
+                "gradient_clipping": 0.0,
+                "optimizer": {"type": "AdamW", "params": {"lr": 0.001, "torch_adam": True}},
+            }
+            if explicit:
+                ds_config["gradient_accumulation_steps"] = 2
             config = ArcticSFTClientConfig(
                 model_name=str(model_dir),
-                dtype="float32",
                 seed=7,
                 training_gpus=1,
-                max_seq_len=32,
                 training=TrainingConfig(
-                    checkpoint_path=str(root / f"ckpt-{count}"),
-                    optimizer=OptimizerSettings(name="torch_adamw", fused=False, lr=0.001),
-                    gradient_clipping=0.0,
-                    fp32_masters=True,
-                    mb_spec=MicroBatchSpec(num_micro_batches=count),
-                    ds_config={"zero_allow_untested_optimizer": True, "zero_optimization": {"stage": 2}},
-                    attn_implementation="sdpa",
-                    activation_checkpointing=False,
+                    checkpoint_path=str(root / f"ckpt-{explicit}"),
+                    ds_config=ds_config,
+                    ds_worker_config={"attn_implementation": "sdpa", "enable_gradient_checkpointing": False},
                 ),
             )
             client = ArcticSFTClient(config)
             try:
-                observations.append([client.train_step(batch)["metrics"] for _ in range(2)])
+                metrics = [client.train_step(batch)["metrics"] for _ in range(2)]
+                worker = client.transport._server.training_workers[0]
+                weights = {name: tensor.cpu() for name, tensor in ray.get(worker.get_weights.remote())}
+                observations.append((metrics, weights))
             finally:
                 client.shutdown()
     finally:
         ray.shutdown()
 
-    for index in range(2):
+    for explicit, inferred in zip(observations[0][0], observations[1][0]):
         for key in ("loss", "grad_norm"):
-            actual = torch.as_tensor(observations[1][index][key])
-            expected = torch.as_tensor(observations[0][index][key])
-            # The GEMMs use different batch shapes after splitting.
-            torch_assert_close(actual, expected, rtol=0, atol=1e-5)
-    print("ONPREM_MICROBATCH_PARITY_PASS", flush=True)
+            torch_assert_close(torch.as_tensor(inferred[key]), torch.as_tensor(explicit[key]), rtol=0, atol=0)
+    assert observations[0][1].keys() == observations[1][1].keys()
+    for name, expected in observations[0][1].items():
+        torch_assert_close(observations[1][1][name], expected, rtol=0, atol=0, msg=name)
+    print("ONPREM_BATCH_CONFIG_PARITY_PASS", flush=True)
 
 
 if __name__ == "__main__" and "--parity" in sys.argv:

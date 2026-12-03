@@ -29,6 +29,7 @@ from arctic_platform.model.config import Patches
 from arctic_platform.model.config import TiledMlpPatch
 from arctic_platform.model.config import ZorroTrainPatch
 from arctic_platform.model.dense_spec import dense_model_spec
+from arctic_platform.model.dense_spec import ds_worker_dense_model_spec
 from arctic_platform.model.dense_spec import ds_worker_zorro_train
 from arctic_platform.model.dense_spec import settings_dense_model_spec
 from arctic_platform.model.factory import build_model
@@ -56,6 +57,7 @@ from arctic_platform.model.loader import model_parallelism_metadata_from_config
 from arctic_platform.model.loader import register_loader
 from arctic_platform.model.loader import select_loader
 from arctic_platform.model.moe_spec import build_moe_model
+from arctic_platform.model.moe_spec import ds_worker_moe_model_spec
 from arctic_platform.model.moe_spec import hf_text_model_type
 from arctic_platform.model.moe_spec import is_glm_moe_model
 from arctic_platform.model.moe_spec import moe_model_spec
@@ -102,6 +104,8 @@ __all__ = [
     "conversion_cache_is_node_local",
     "conversion_cache_ready",
     "dense_model_spec",
+    "ds_worker_dense_model_spec",
+    "ds_worker_moe_model_spec",
     "ds_worker_zorro_train",
     "effective_fused_cross_entropy",
     "freeze_fp8_weights_and_scales",

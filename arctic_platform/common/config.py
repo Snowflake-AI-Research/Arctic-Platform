@@ -28,9 +28,10 @@ _DS_WORKER_SP_PATHS: tuple[tuple[str, ...], ...] = (
 )
 _TRAINING_SP_PATHS: tuple[tuple[str, ...], ...] = (
     ("training_config", "sp_size"),
-    ("training_config", "ds_config", "sequence_parallel_size"),
+    ("ds_config", "sequence_parallel_size"),
 )
 _LOG_PROB_SP_PATH: tuple[str, ...] = ("log_prob_config", "sequence_parallel_size")
+_DS_CONFIG_SP_PATH: tuple[str, ...] = ("ds_config", "sequence_parallel_size")
 
 SP_SIZE_PATHS: tuple[tuple[str, ...], ...] = _TRAINING_SP_PATHS + (_LOG_PROB_SP_PATH,) + _DS_WORKER_SP_PATHS
 
@@ -48,7 +49,9 @@ def _sp_size_paths_for_job(job_config: Mapping[str, Any]) -> tuple[tuple[str, ..
     """Log-prob jobs use their explicit SP degree instead of the training degree."""
     job_type = job_config.get("job_type") or "training"
     if job_type == "log_prob":
-        return (_LOG_PROB_SP_PATH,) + _DS_WORKER_SP_PATHS
+        if _nested(job_config, _LOG_PROB_SP_PATH) is not None:
+            return (_LOG_PROB_SP_PATH,) + _DS_WORKER_SP_PATHS
+        return (_DS_CONFIG_SP_PATH, _LOG_PROB_SP_PATH) + _DS_WORKER_SP_PATHS
     if job_type == "sampling":
         return _DS_WORKER_SP_PATHS
     return _TRAINING_SP_PATHS + _DS_WORKER_SP_PATHS
@@ -77,22 +80,6 @@ def resolve_sp_size(job_config: Mapping[str, Any]) -> int:
     if len(values) > 1:
         raise ValueError(f"conflicting sequence-parallel degrees: {candidates}")
     return values.pop() if values else 1
-
-
-def log_prob_worker_config(worker_config: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Keep worker options while giving the reference job an independent SP degree."""
-    worker = dict(worker_config or {})
-    for key in ("sp_size", "sequence_parallel", "sequence_parallel_size"):
-        worker.pop(key, None)
-    parallelism = worker.get("parallelism")
-    if isinstance(parallelism, Mapping):
-        parallelism = dict(parallelism)
-        parallelism.pop("sequence_parallel", None)
-        if parallelism:
-            worker["parallelism"] = parallelism
-        else:
-            worker.pop("parallelism")
-    return worker
 
 
 def validate_peft_config(peft_config: dict[str, Any] | None) -> dict[str, Any] | None:

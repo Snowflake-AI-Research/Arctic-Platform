@@ -12,16 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""One typed model schema for both servers: model_options rewrite, worker-config rejection, legacy conversion."""
+"""Typed model settings and their option aliases."""
 
 import pytest
 
 from arctic_platform.common import model_option_aliases as aliases
 from arctic_platform.common.model_settings import ModelSettings
 from arctic_platform.common.model_settings import worker_config_model_keys
-from arctic_platform.common.training_settings import WorkerTrainingSettings
 from arctic_platform.common.utils.server_models import JobConfig
-from arctic_platform.rl.config import ArcticRLClientConfig
 
 
 def test_alias_table_covers_the_registry():
@@ -29,14 +27,14 @@ def test_alias_table_covers_the_registry():
 
 
 def test_model_options_are_rewritten_onto_the_fields_and_revalidate_unchanged():
-    settings = WorkerTrainingSettings.model_validate(
+    settings = ModelSettings.model_validate(
         {"model_options": {"liger": True, "lm_head": {"fp32": True}}, "gradient_checkpointing": False}
     )
 
     assert settings.use_liger is True
     assert settings.fp32_lm_head is True
     assert settings.activation_checkpointing is False
-    assert WorkerTrainingSettings.model_validate(settings.model_dump()).model_dump() == settings.model_dump()
+    assert ModelSettings.model_validate(settings.model_dump()).model_dump() == settings.model_dump()
 
 
 def test_a_field_and_its_model_option_must_agree():
@@ -79,36 +77,9 @@ def test_worker_config_model_keys_name_the_replacing_field():
     ) == {"enable_gradient_checkpointing": "activation_checkpointing", "attn_implementation": "attn_implementation"}
 
 
-def test_server_rejects_model_settings_in_ds_worker_config():
-    with pytest.raises(ValueError, match="training_config.activation_checkpointing instead of enable_gradient"):
-        JobConfig(model_name="m", ds_worker_config={"enable_gradient_checkpointing": False})
-    assert JobConfig(model_name="m", ds_worker_config={"zorro_train_enable": True}).ds_worker_config
-
-
-def test_legacy_client_moves_model_settings_into_training_config():
-    legacy = ArcticRLClientConfig(
-        model_name="m",
-        training_gpus=1,
-        ds_worker_config={
-            "model_provider": "liger",
-            "enable_gradient_checkpointing": False,
-            "attn_implementation": "sdpa",
-            "zorro_train_enable": True,
-        },
-    )
-
-    settings = legacy.training_settings()
-    assert settings.use_liger is True
-    assert settings.model_provider == "huggingface"
-    assert settings.activation_checkpointing is False
-    assert settings.attn_implementation == "sdpa"
-    assert legacy.worker_runtime_config() == {"zorro_train_enable": True}
-    job = JobConfig(
-        model_name="m",
-        training_config=settings.model_dump(exclude_unset=True),
-        ds_worker_config=legacy.worker_runtime_config(),
-    )
-    assert WorkerTrainingSettings.model_validate(job.training_config).use_liger is True
+def test_server_keeps_existing_worker_settings():
+    worker = {"enable_gradient_checkpointing": False, "attn_implementation": "sdpa"}
+    assert JobConfig(model_name="m", ds_worker_config=worker).ds_worker_config == worker
 
 
 def test_dense_loader_rejects_an_unsupported_model_option_before_loading():

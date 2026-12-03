@@ -54,16 +54,10 @@ def test_bfloat16_job_reduces_gradients_in_float32_with_bf16_masters():
     assert ds_config["communication_data_type"] == "fp32"
     assert ds_config["train_micro_batch_size_per_gpu"] == 1
     assert ds_config["gradient_accumulation_steps"] == 1
-    assert ds_config["managed_gradient_accumulation"] is False
     assert ds_config["train_batch_size"] == 4
     assert ds_config["zero_optimization"] == {"stage": 2}
     assert "seed" not in ds_config
     assert "sequence_parallel_size" not in ds_config
-
-
-def test_worker_owned_step_cannot_enable_deepspeed_managed_accumulation():
-    with pytest.raises(ValueError, match="managed_gradient_accumulation must be false"):
-        build_deepspeed_config(_spec(ds_overrides={"managed_gradient_accumulation": True}))
 
 
 def test_float32_job_disables_reduced_precision_and_leaves_the_reduction_unset():
@@ -90,32 +84,137 @@ def test_sequence_parallel_shrinks_the_data_parallel_batch():
     assert ds_config["sequence_parallel_size"] == 2
 
 
+def test_batch_shape_and_zero_stage_are_typed_engine_inputs():
+    ds_config = build_deepspeed_config(
+        _spec(
+            world_size=8,
+            sequence_parallel=2,
+            train_micro_batch_size_per_gpu=2,
+            gradient_accumulation_steps=3,
+            zero_stage=1,
+        )
+    )
+
+    assert ds_config["train_micro_batch_size_per_gpu"] == 2
+    assert ds_config["gradient_accumulation_steps"] == 3
+    assert ds_config["train_batch_size"] == 24
+    assert ds_config["zero_optimization"] == {"stage": 1}
+
+
+@pytest.mark.parametrize("micro_batch, expected_gas", [(1, 8), (2, 4), (4, 2)])
+def test_existing_batch_config_derives_accumulation_from_data_parallel_size(micro_batch, expected_gas):
+    source = {"train_batch_size": 32, "train_micro_batch_size_per_gpu": micro_batch}
+    spec = TrainingEngineSpec.from_deepspeed_config(source, dtype="float32", world_size=8, sequence_parallel=2)
+    config = build_deepspeed_config(spec)
+    assert config["train_micro_batch_size_per_gpu"] == micro_batch
+    assert config["gradient_accumulation_steps"] == expected_gas
+    assert config["train_batch_size"] == 32
+    assert source == {"train_batch_size": 32, "train_micro_batch_size_per_gpu": micro_batch}
+
+
+def test_existing_batch_config_rejects_zero_micro_batch():
+    source = {"train_batch_size": 32, "train_micro_batch_size_per_gpu": 0}
+    with pytest.raises(ValueError, match="train_micro_batch_size_per_gpu"):
+        TrainingEngineSpec.from_deepspeed_config(source, dtype="float32", world_size=4)
+
+
+def test_existing_deepspeed_config_translates_optimizer_and_preserves_scheduler():
+    source = {
+        "train_micro_batch_size_per_gpu": 2,
+        "gradient_accumulation_steps": 4,
+        "gradient_clipping": 0.5,
+        "bf16": {"enabled": True},
+        "communication_data_type": "fp32",
+        "optimizer": {"type": "AdamW", "params": {"lr": 3e-4}},
+        "scheduler": {"type": "WarmupLR", "params": {"warmup_num_steps": 10}},
+    }
+
+    spec = TrainingEngineSpec.from_deepspeed_config(
+        source,
+        dtype="bfloat16",
+        world_size=2,
+        seed=7,
+    )
+    ds_config = build_deepspeed_config(spec)
+
+    assert spec.optimizer == OptimizerSettings(lr=3e-4)
+    assert spec.zero_stage is None
+    assert ds_config["train_batch_size"] == 16
+    assert "optimizer" not in ds_config
+    assert ds_config["scheduler"] == source["scheduler"]
+    assert "zero_optimization" not in ds_config
+    assert ds_config["seed"] == 7
+
+
+def test_existing_torch_adam_config_selects_torch_optimizer():
+    spec = TrainingEngineSpec.from_deepspeed_config(
+        {
+            "communication_data_type": "fp32",
+            "optimizer": {
+                "type": "AdamW",
+                "params": {
+                    "lr": 2e-4,
+                    "betas": [0.8, 0.95],
+                    "eps": 1e-6,
+                    "weight_decay": 0.1,
+                    "torch_adam": True,
+                    "adam_w_mode": False,
+                },
+            },
+        },
+        dtype="bfloat16",
+        world_size=1,
+    )
+
+    assert spec.optimizer == OptimizerSettings(
+        name="torch_adamw",
+        lr=2e-4,
+        betas=[0.8, 0.95],
+        eps=1e-6,
+        weight_decay=0.1,
+        fused=False,
+    )
+    assert spec.adam_w_mode is True
+
+
+@pytest.mark.parametrize(
+    "optimizer_type, adam_w_mode, expected",
+    [("AdamW", False, True), ("Adam", False, False), ("Adam", True, True), ("AdamW", True, True)],
+)
+def test_deepspeed_adam_w_mode_matches_deepspeed(optimizer_type, adam_w_mode, expected):
+    spec = TrainingEngineSpec.from_deepspeed_config(
+        {"optimizer": {"type": optimizer_type, "params": {"lr": 1e-4, "adam_w_mode": adam_w_mode}}},
+        dtype="bfloat16",
+        world_size=1,
+    )
+
+    assert spec.adam_w_mode is expected
+
+
+def test_deepspeed_optimizer_requires_lr():
+    with pytest.raises(ValueError, match="must set lr"):
+        TrainingEngineSpec.from_deepspeed_config(
+            {"optimizer": {"type": "AdamW", "params": {"weight_decay": 0.1}}}, dtype="bfloat16", world_size=1
+        )
+
+
 def test_sequence_parallel_must_divide_the_world():
     with pytest.raises(ValueError, match="must be divisible by sp_size"):
         build_deepspeed_config(_spec(world_size=4, sequence_parallel=3))
 
 
-def test_client_zero_block_merges_into_the_built_one():
+def test_seed_and_zero_bucket_are_written_before_client_overrides():
     ds_config = build_deepspeed_config(
         _spec(
             seed=7,
             zero_bucket_size=50_000_000,
-            ds_overrides={"zero_optimization": {"stage": 1, "reduce_bucket_size": 10}, "gradient_clipping": 2.0},
+            ds_overrides={"zero_optimization": {"stage": 1}, "gradient_clipping": 2.0},
         )
     )
 
     assert ds_config["seed"] == 7
     assert ds_config["gradient_clipping"] == 2.0
-    assert ds_config["zero_optimization"] == {
-        "stage": 1,
-        "reduce_bucket_size": 10,
-        "allgather_bucket_size": 50_000_000,
-    }
-    offload = {"offload_optimizer": {"device": "cpu"}}
-    assert build_deepspeed_config(_spec(ds_overrides={"zero_optimization": offload}))["zero_optimization"] == {
-        "stage": 2,
-        **offload,
-    }
+    assert ds_config["zero_optimization"] == {"stage": 1}
 
 
 @pytest.mark.parametrize("lowered", ["bf16", "bfloat16", "BF16", "fp16"])
@@ -142,12 +241,6 @@ def test_default_adamw_is_fused_without_offload_and_cpu_adam_with_offload():
     assert resolve_optimizer_name("AdamW", _ZERO2) == "fused_adam"
     assert resolve_optimizer_name("", _ZERO2) == "fused_adam"
     assert resolve_optimizer_name("AdamW", _OFFLOAD) == "deepspeed_cpu_adam"
-
-
-def test_offload_to_device_none_is_no_offload():
-    no_offload = {"zero_optimization": {"stage": 2, "offload_optimizer": {"device": "none"}}}
-    assert resolve_optimizer_name("AdamW", no_offload) == "fused_adam"
-    assert resolve_optimizer_name("AdamW", {"zero_optimization": {"offload_optimizer": {}}}) == "fused_adam"
 
 
 def test_explicit_optimizer_names_are_honored_under_offload():
@@ -282,6 +375,16 @@ def test_optimizer_choice_matches_the_class_built(optimizer, ds_config, fused, e
     choice = optimizer_choice(optimizer, ds_config, fused=fused)
 
     assert (choice["implementation"], choice["reason"]) == expected
+
+
+def test_adam_w_mode_off_selects_adam():
+    choice = optimizer_choice(OptimizerSettings(fused=False), _ZERO2, fused=False, adam_w_mode=False)
+    optimizer = build_training_optimizer(
+        torch.nn.Linear(2, 2), OptimizerSettings(fused=False), _ZERO2, fused=False, adam_w_mode=False
+    )
+
+    assert choice == {"implementation": "torch_adam", "reason": "you disabled AdamW mode, so standard Adam ran"}
+    assert type(optimizer) is torch.optim.Adam
 
 
 def test_optimizer_implementation_rejects_unknown_names():
@@ -474,8 +577,9 @@ def test_initialize_forwards_the_built_optimizer_and_skips_expert_split(monkeypa
     sentinel = object()
     calls = {}
 
-    def _build(model, optimizer, ds_config, *, fused):
+    def _build(model, optimizer, ds_config, *, fused, adam_w_mode):
         calls["fused"] = fused
+        calls["adam_w_mode"] = adam_w_mode
         return sentinel
 
     def _initialize(*, model, config, **kwargs):
@@ -505,6 +609,7 @@ def test_initialize_forwards_the_built_optimizer_and_skips_expert_split(monkeypa
     assert optimizer is sentinel
     assert choice["implementation"] == "fused_adam"
     assert calls["fused"] is True
+    assert calls["adam_w_mode"] is True
     assert calls["kwargs"] == {"optimizer": sentinel, "mpu": mpu}
 
 
@@ -530,6 +635,32 @@ def test_initialize_without_an_optimizer_omits_it_and_the_mpu(monkeypatch):
 
     assert (engine, optimizer, choice) == ("engine", None, None)
     assert calls["kwargs"] == {}
+
+
+def test_initialize_native_deepspeed_optimizer_forwards_model_parameters(monkeypatch):
+    calls = {}
+
+    def _initialize(*, model, config, **kwargs):
+        calls["model"] = model
+        calls["kwargs"] = kwargs
+        return "engine", "optimizer", None, None
+
+    monkeypatch.setattr(deepspeed_engine, "preserve_fp8_params_through_ds_cast", lambda model: (0, 0))
+    monkeypatch.setattr("deepspeed.initialize", _initialize)
+    model = torch.nn.Linear(1, 1)
+
+    engine, optimizer, choice = initialize_training_engine(
+        model,
+        {"optimizer": {"type": "AdamW"}},
+        optimizer=None,
+        ep_size=1,
+        mpu=None,
+        model_path="unused",
+        rank=0,
+    )
+
+    assert (engine, optimizer, choice) == ("engine", "optimizer", None)
+    assert list(calls["kwargs"]["model_parameters"]) == list(model.parameters())
 
 
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])
