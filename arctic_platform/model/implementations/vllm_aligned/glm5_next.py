@@ -49,6 +49,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import math
 import os
 from typing import Any
 from typing import Callable
@@ -82,6 +83,11 @@ OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
 # from step to step. A number: only when the cached (held, not in use) blocks exceed that many GiB, as pinning memory
 # again costs about a second a GB.
 HOST_EMPTY_CACHE_ENV = "ARCTIC_VLLM_ALIGNED_HOST_EMPTY_CACHE"
+# GiB (default 0, off): under OFFLOAD_ENV, one pinned host region of this size, pinned once, holds each
+# forward-backward's parked tensors (handed out in order, reused from the start by the next call); what does not fit
+# takes the caching host allocator. Pinning costs about a second a GB, and the caching allocator's power-of-two blocks
+# grow with each new row length.
+HOST_ARENA_ENV = "ARCTIC_VLLM_ALIGNED_HOST_ARENA_GB"
 # "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
 # instead (same bits), rather than each computing all of them.
 KDA_HEAD_SPLIT_ENV = "ARCTIC_VLLM_ALIGNED_KDA_HEAD_SPLIT"
@@ -205,6 +211,8 @@ def _log_phases(tokens: int) -> None:
         alloc_s = host.pop("alloc_s", 0.0)
         totals.update({f"mem.{k}": v / gib for k, v in host.items()})
         totals["host_alloc_s"] = alloc_s - _CALL.get("host_alloc_s", 0.0)
+        totals["mem.host_arena_used"] = _ARENA["offset"] / gib
+        totals["mem.host_arena_spilled"] = _ARENA["spilled"] / gib
         _CALL["host_alloc_s"] = alloc_s
         _MEM_PEAKS.clear()
         _MEM_CALL[0] = 0
@@ -218,6 +226,7 @@ def _log_phases(tokens: int) -> None:
         if os.environ.get(PROFILE_ENV) == "all":
             logging.getLogger(__name__).warning("vllm_aligned rank profile: rank=%d tokens=%d %s", rank, _CALL["tokens"],
                                                 line)  # fmt: skip
+    _ARENA["offset"], _ARENA["spilled"] = 0, 0
     release = os.environ.get(HOST_EMPTY_CACHE_ENV, "0")
     if release not in ("", "0"):
         held = _host_memory()
@@ -384,6 +393,26 @@ def hc_post(x: torch.Tensor, streams: torch.Tensor, post: torch.Tensor, comb: to
     return _op(torch.ops.vllm.mhc_post_tilelang, "ref_mhc_post", x, streams, post, comb)
 
 
+_ARENA: dict = {"buffer": None, "offset": 0, "spilled": 0}
+
+
+def _pinned_empty(shape: torch.Size, dtype: torch.dtype) -> torch.Tensor:
+    """Pinned host memory for a parked tensor: the next free bytes of the call's region (:data:`HOST_ARENA_ENV`), or the
+    caching host allocator's. The region is reused only from the next call on, and its copies are queued on the current
+    stream as the previous call's were, so a copy never overwrites bytes another copy has yet to read."""
+    gib = float(os.environ.get(HOST_ARENA_ENV, "0") or 0)
+    nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+    if gib > 0:
+        if _ARENA["buffer"] is None:
+            _ARENA["buffer"] = torch.empty(int(gib * (1 << 30)), dtype=torch.uint8, device="cpu", pin_memory=True)
+        start = -(-_ARENA["offset"] // 512) * 512
+        if start + nbytes <= _ARENA["buffer"].numel():
+            _ARENA["offset"] = start + nbytes
+            return _ARENA["buffer"][start : start + nbytes].view(dtype).view(shape)
+        _ARENA["spilled"] += nbytes
+    return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+
+
 class _Parked:
     """A tensor the backward reads, kept in pinned host memory (:data:`OFFLOAD_ENV`) until then."""
 
@@ -391,7 +420,7 @@ class _Parked:
 
     def __init__(self, t: torch.Tensor):
         # On the current stream, so the caching allocator cannot hand out `t`'s memory before the copy ends.
-        self.host = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+        self.host = _pinned_empty(t.shape, t.dtype)
         self.host.copy_(t, non_blocking=True)
         self.device = t.device
 
@@ -413,7 +442,7 @@ class _AlignedLayer(torch.autograd.Function):
         ctx.offloaded = None
         if os.environ.get(OFFLOAD_ENV) == "1" and streams.is_cuda:
             # A copy on the current stream, so the caching allocator cannot hand out `streams`' memory before it ends.
-            host = torch.empty(streams.shape, dtype=streams.dtype, device="cpu", pin_memory=True)
+            host = _pinned_empty(streams.shape, streams.dtype)
             host.copy_(streams, non_blocking=True)
             ctx.offloaded = (host, streams.device, streams.requires_grad)
         else:
