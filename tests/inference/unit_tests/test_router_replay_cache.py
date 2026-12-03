@@ -14,6 +14,7 @@ from arctic_platform.inference.server.router_replay.all2all import (
     _compute_plan,
     _PerRankManifest,
 )
+from arctic_platform.inference.server.router_replay.cache import RouterReplayCacheFull
 
 
 def _tensor(seq_len: int = 4, n_layers: int = 2, top_k: int = 2, base: int = 1) -> torch.Tensor:
@@ -54,6 +55,18 @@ def test_tx_cache_evicts_lru_when_full(monkeypatch):
     assert "sid-2" in cache
     assert cache.stats()["bytes_in_use"] == bytes_one
     assert cache.stats()["n_evicted_lru"] == 1
+
+
+def test_tx_rejects_an_oversized_capture_without_evicting_an_existing_capture():
+    one = _tensor(seq_len=4).to(torch.uint8)
+    cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=one.numel())
+    cache.put_new("rr1:kept", one)
+
+    with pytest.raises(RouterReplayCacheFull):
+        cache.put_new("rr1:oversized", _tensor(seq_len=5))
+
+    assert cache.held_sample_ids() == ["rr1:kept"]
+    assert torch.equal(cache.get("rr1:kept"), one)
 
 
 def test_tx_cache_logs_lru_eviction(monkeypatch, caplog):

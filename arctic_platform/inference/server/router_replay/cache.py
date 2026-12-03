@@ -505,6 +505,8 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
         now: float,
     ) -> tuple[int, list[_EvictionSummary]]:
         events: list[_EvictionSummary] = []
+        if new_bytes > self.max_bytes:
+            return projected, events  # No eviction can make this capture fit.
         if self.ttl_s > 0:
             ttl_event = _EvictionSummary(
                 reason="ttl",
