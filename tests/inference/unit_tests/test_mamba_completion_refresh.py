@@ -135,6 +135,7 @@ def manager_methods(monkeypatch):
         ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
         ("kda_spec_single_state", "ensure_kda_spec_single_state_patch"),
+        ("resume_prefill_checkpoint", "ensure_resume_prefill_checkpoint"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")
         setattr(stub, entry, lambda: None)
