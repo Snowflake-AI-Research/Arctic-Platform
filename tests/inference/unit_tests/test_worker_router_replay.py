@@ -87,6 +87,24 @@ def test_result_from_output_caches_routed_experts():
     assert result["router_replay"]["routed_experts"] == routed.tolist()
 
 
+@pytest.mark.parametrize("admitted", [True, False], ids=["prefix admitted", "prefix read at completion"])
+def test_the_returned_routing_of_a_continuation_is_its_whole_capture(admitted):
+    rows = torch.from_numpy(np.random.default_rng(0).integers(0, 1 << 16, (9, 2, 2), dtype=np.uint16))
+    cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
+    cache.put_new("rr1:a", rows[:3])
+    cache.put_new("rr1:b", rows[3:5], prefix=cache.get("rr1:a"))  # a two-chunk prefix
+    result = dict(prompt_len=7, generation_len=3)
+    worker_module._maybe_cache_routed_experts(
+        result, final_output=SimpleNamespace(routed_experts=(rows[5:] if admitted else rows).numpy()), cache_tx=cache,
+        sample_id="t", replay_id="rr1:c", prefix_replay_id="rr1:b", request_id="r", replica_label="replica-a",
+        return_back_router_info=True, admitted_prefix=cache.get("rr1:b") if admitted else None,
+    )
+    info = result["router_replay"]
+    assert (info["routed_experts"], info["routed_experts_shape"], info["routed_experts_dtype"]) == (
+        rows.tolist(), [9, 2, 2], "uint16"
+    )
+
+
 def test_result_from_late_exact_output_honors_discard_tombstone():
     routed = torch.tensor(
         [[[1, 2], [3, 4]], [[5, 6], [7, 8]]],
