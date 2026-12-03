@@ -415,13 +415,25 @@ def test_labels_that_do_not_cover_the_batch_are_refused():
         check_request_action_masks(_request(batch), loss_object=None, applies_action_masks=True)
 
 
+def test_labels_set_to_none_are_refused():
+    with pytest.raises(ValueError, match="labels on every microbatch"):
+        check_request_action_masks(
+            _request(_batch([_mask(3, [1], token_ids=(6,)), None], labels=None)),
+            loss_object=None,
+            applies_action_masks=True,
+        )
+
+
 def test_a_negative_position_is_refused():
     mask = {**_mask(3, [1], token_ids=(6,)), "positions": [-1, 1], "set_indices": [0, 0]}
     with pytest.raises(ValueError, match="positions must not be negative"):
         check_request_action_masks(_request(_batch([mask, None])), loss_object=None, applies_action_masks=True)
 
 
-def test_the_no_chunked_head_refusal_names_keys_the_dense_worker_reads():
+def test_the_no_chunked_head_refusal_names_keys_the_workers_read(tmp_path):
+    import json
+
+    from arctic_platform.model import ds_worker_moe_model_spec
     from arctic_platform.model.dense_spec import ds_worker_dense_model_spec
 
     with pytest.raises(ValueError, match="no chunked LM head") as refusal:
@@ -433,6 +445,12 @@ def test_the_no_chunked_head_refusal_names_keys_the_dense_worker_reads():
     config = {"attn_implementation": "sdpa", **dict.fromkeys(keys, 64)}
     spec = ds_worker_dense_model_spec("unused", config, dtype="bfloat16", sequence_parallel=1)
     assert spec.patches.lm_head.token_chunk_size == 64
+    lm_head = {"token_chunk_size": 64, "cross_entropy": False}
+    assert all(f"model_options.lm_head.{key}" in str(refusal.value) for key in lm_head)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
+    config = {"attn_implementation": "eager", "ep_size": 2, "model_options": {"lm_head": lm_head}}
+    spec = ds_worker_moe_model_spec(str(tmp_path), config)
+    assert spec.loader_options["fused_lm_head_token_chunk_size"] == 64
 
 
 @pytest.mark.parametrize("set_index", [1, -1])

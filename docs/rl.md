@@ -493,7 +493,9 @@ masked request carries:
 
 and the job's model must load the chunked LM head: in a dense job's `ds_worker_config`,
 `fused_lm_head_token_chunk_size` with `fused_lm_head_vocab_chunk_size`; in an
-expert-parallel MoE job, `model_options.lm_head.token_chunk_size`. Each job records at
+expert-parallel MoE job, `model_options.lm_head.token_chunk_size` with
+`model_options.lm_head.cross_entropy: false`, since the MoE head defaults to fused
+cross-entropy. Each job records at
 `initialize` whether its model has one.
 
 The server refuses a masked request before splitting it across workers when the job has no

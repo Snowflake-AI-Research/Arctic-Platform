@@ -223,8 +223,9 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
 
 
 _LOAD_CHUNKED_HEAD = (
-    "load the model with the chunked LM head: fused_lm_head_token_chunk_size with fused_lm_head_vocab_chunk_size in "
-    "a dense job's ds_worker_config, or model_options.lm_head.token_chunk_size for an expert-parallel MoE job"
+    "load the model with the chunked LM head, set in the job's ds_worker_config: fused_lm_head_token_chunk_size with "
+    "fused_lm_head_vocab_chunk_size for a dense model, or model_options.lm_head.token_chunk_size with "
+    "model_options.lm_head.cross_entropy=False for an expert-parallel MoE model"
 )
 _MASKS_ON_META = (
     "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they reach the "
@@ -280,7 +281,7 @@ def check_request_action_masks(request: dict, *, loss_object: object | None, app
                 "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True on "
                 "every microbatch of the request"
             )
-        if "labels" not in part:
+        if part.get("labels") is None:
             raise ValueError(
                 "vocabulary action_masks need labels on every microbatch of the request: the chunked LM head scores "
                 "each next-token label"
@@ -314,7 +315,7 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
             "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True with "
             f"the request and {_LOAD_CHUNKED_HEAD}"
         )
-    if "labels" not in batch:
+    if batch.get("labels") is None:
         raise ValueError("vocabulary action_masks need labels: the chunked LM head scores each next-token label")
     if meta.get("zorro_train_enable", False):
         raise ValueError("vocabulary action_masks are not supported with zorro_train_enable")
