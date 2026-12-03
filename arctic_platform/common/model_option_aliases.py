@@ -344,6 +344,8 @@ ALIASES: dict[str, Alias] = {
     # Only the glm5_next and qwen4_exp loaders have it, from prime_rl; the other loaders' profiles reject the key
     # when the sub-job starts.
     "numerics.fp32_routed_weighting": Alias(_boolean, training=_moe_only("fp32_routed_weighting")),
+    "numerics.fp32_kda": Alias(_boolean, training=_moe_only("fp32_kda")),
+    "numerics.row_invariant_projections": Alias(_boolean, training=_moe_only("row_invariant_projections")),
     # The MoE loaders take it from prime_rl; on the dense route the job-level dtype decides instead.
     "numerics.optimization_dtype": Alias(_optimization_dtype, training=_moe_only("optimization_dtype")),
 }
@@ -367,6 +369,8 @@ PRIME_RL_BLOCK_KEYS: dict[str, tuple[str, ...]] = {
     "fp32_lm_head": ("lm_head.fp32",),
     "fp32_parity": ("numerics.fp32_parity",),
     "fp32_routed_weighting": ("numerics.fp32_routed_weighting",),
+    "fp32_kda": ("numerics.fp32_kda",),
+    "row_invariant_projections": ("numerics.row_invariant_projections",),
     "sparse_mla_backend": ("attention.sparse_mla",),
     "attn": ("attention.backend",),
     "optimization_dtype": ("numerics.optimization_dtype",),
