@@ -28,6 +28,7 @@ from arctic_platform.common.callbacks import merge_metrics
 from arctic_platform.model.implementations.debug.config import router_stats_strides
 from arctic_platform.model.implementations.moe.layers.moe import ROUTER_REPLAY_FRESH
 from arctic_platform.model.implementations.moe.layers.moe import TokenChoiceTopKRouter
+from arctic_platform.model.implementations.moe.router_stats import MARGIN_EDGES
 from arctic_platform.model.loaders.glm_moe_dsa import GlmMoeDsaDebugOptions
 from arctic_platform.model.loaders.qwen3_5_moe import DebugModelOptions
 from arctic_platform.model.router_stats import RouterStatsCallback
@@ -48,12 +49,12 @@ def _training_config(stride: int = 1, call_stride: int = 1) -> dict:
     return {"debug": {"router_stats_sample_stride": stride, "router_stats_call_stride": call_stride}}
 
 
-def _hooked(stride: int, call_stride: int = 1, score_func: str = "softmax"):
+def _hooked(stride: int, call_stride: int = 1, score_func: str = "softmax", rank: int = 0):
     torch.manual_seed(0)
     model = torch.nn.Module()
     router = TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, score_func, route_norm=True, route_scale=1.0)
     model.add_module("router", router)
-    trainer = SimpleNamespace(model=model, rank=0)
+    trainer = SimpleNamespace(model=model, rank=rank)
     callback = RouterStatsCallback(_training_config(stride, call_stride))
     callback.post_init(trainer)
     return model, callback, trainer
@@ -131,6 +132,7 @@ def test_the_strided_sample_covers_every_token_once_over_stride_calls(padding_ca
 
     assert sampled["sampled_tokens"] == every["sampled_tokens"] == pytest.approx(float(tokens))
     assert sampled["entropy_sum"] == pytest.approx(every["entropy_sum"], rel=1e-5)
+    assert (sampled["margin_histogram"] == every["margin_histogram"]).all()
     assert sum(sampled["tokens_per_expert"]) == 4 * sum(every["tokens_per_expert"]), "counts come from observed calls"
     assert sampled["replayed_tokens"] == 0.0, "a router that chose its own experts replayed nothing"
 
@@ -150,7 +152,7 @@ def test_a_saturated_sigmoid_router_still_reports_its_entropy():
     model = torch.nn.Module()
     model.add_module("router", TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, "sigmoid", route_norm=True, route_scale=1.0))
     torch.nn.init.constant_(model.router.gate.weight, -1000.0)
-    trainer = SimpleNamespace(model=model)
+    trainer = SimpleNamespace(model=model, rank=0)
     hooked = RouterStatsCallback(_training_config(stride=1))
     hooked.post_init(trainer)
     model.router(torch.ones(3, DIM))
@@ -168,7 +170,7 @@ def test_replaying_the_routers_own_near_tied_choices_agrees_fully(score_func, bi
     x = torch.randn(32, EXPERTS, generator=torch.Generator().manual_seed(49)) * 1e-7
     bias = torch.tensor([0.0, 0.0, 0.0, -0.1]) if biased else None
     selected = model.router(x, bias)[1]
-    trainer = SimpleNamespace(model=model)
+    trainer = SimpleNamespace(model=model, rank=0)
     hooked = RouterStatsCallback(_training_config(stride=1))
     hooked.post_init(trainer)
     model.router(x, bias, routed_experts=selected)
@@ -185,11 +187,118 @@ def test_a_router_with_fp32_logits_agrees_with_its_own_routing():
     x, bias = torch.randn(256, 64, dtype=torch.bfloat16), torch.zeros(64)
     selected = model.router(x, bias)[1]
     hooked = RouterStatsCallback(_training_config(stride=1))
-    hooked.post_init(SimpleNamespace(model=model))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
     model.router(x, bias, routed_experts=selected)
 
     stats = _reported(hooked)
     assert stats["replay_agreement_sum"] == stats["replayed_tokens"] == len(x)
+
+
+def _identity_router(score_func: str) -> torch.nn.Module:
+    """A router whose gate logits are its input, so a test chooses every score."""
+    model = torch.nn.Module()
+    model.add_module("router", TokenChoiceTopKRouter(EXPERTS, EXPERTS, TOP_K, score_func, True, 1.0))
+    with torch.no_grad():
+        model.router.gate.weight.copy_(torch.eye(EXPERTS))
+    return model
+
+
+def test_a_biased_sqrtsoftplus_router_replaying_its_own_choice_agrees_fully():
+    """The statistics rank experts by the router's own score function; a softmax would pick experts 0 and 2 here."""
+    model = _identity_router("sqrtsoftplus")
+    x, bias = torch.tensor([[3.0, 1.0, 0.0, 0.0]]), torch.tensor([0.0, 0.0, 0.15, 0.0])
+    selected = model.router(x, bias)[1]
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(x, bias, routed_experts=selected)
+
+    assert sorted(selected[0].tolist()) == [0, 1]
+    assert _reported(hooked)["replay_agreement_sum"] == 1.0
+
+
+def test_the_margin_histogram_counts_each_sampled_tokens_biased_top_k_margin():
+    """The margin is the top_k-th minus the next score as routing ranks them, bias included; pad rows are left out."""
+    model = _identity_router("sigmoid")
+    bias = torch.tensor([0.0, 0.0, 0.0, 0.3])
+    margins = [0.231, 5e-5, 5e-4, 5e-3, 3e-7]
+    scores = torch.tensor(
+        [[0.9, 0.731, 0.5, 0.0], [0.95, 0.5, 0.5 - 5e-5, 0.0], [0.95, 0.5, 0.5 - 5e-4, 0.0]]
+        + [[0.95, 0.5, 0.5 - 5e-3, 0.0], [0.95, 0.5, 0.0, 0.2 - 3e-7], [0.9, 0.8, 0.1, 0.0]],
+        dtype=torch.float64,
+    ).clamp(1e-6, 1 - 1e-6)
+    x = torch.logit(scores).float()
+    replayed = torch.tensor([[0, 1], [0, 1], [0, 1], [0, 1], [0, 1], [0, 0]])  # the last row is a pad row
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(x, bias, routed_experts=replayed)
+
+    stats = _reported(hooked)
+    histogram = stats["margin_histogram"]
+    assert histogram.shape == (len(MARGIN_EDGES) + 1,) and histogram.sum() == stats["sampled_tokens"] == len(margins)
+    for threshold in (1e-4, 1e-3, 1e-2):
+        below = histogram[: MARGIN_EDGES.index(threshold) + 1].sum()
+        assert below == sum(margin < threshold for margin in margins), threshold
+    assert histogram[0] == 1, "expert 3's bias makes the fifth token's margin 3e-7, not 0.3"
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_rank_zero_reports_each_gates_drift_from_its_post_init_copy_after_every_step(rank):
+    model, hooked, trainer = _hooked(stride=1, score_func="sigmoid", rank=rank)
+    loaded = model.router.gate.weight.detach().clone()
+    hooked.post_step(trainer)
+    still = hooked.pending.pop("router_gate_drift", None)
+    with torch.no_grad():
+        model.router.gate.weight[1].neg_()
+    hooked.post_step(trainer)
+
+    if rank:
+        assert still is None and not hooked.pending, "only rank 0 keeps a copy and reports"
+        return
+    reduce, still = still
+    assert reduce is Reduce.RANK0 and still["steps_since_reference"] == 1 and list(still["routers"]) == ["router"]
+    assert still["routers"]["router"]["relative_distance"] == 0.0, "an unmoved gate has drifted exactly 0"
+    assert still["routers"]["router"] == pytest.approx(dict(relative_distance=0.0, row_cosine_min=1, row_cosine_p05=1))
+    reduce, moved = hooked.pending["router_gate_drift"]
+    assert reduce is Reduce.RANK0 and moved["steps_since_reference"] == 2
+    # Row cosines sorted are [-1, 1, 1, 1]; the 5th percentile interpolates 15% of the way from -1 to 1.
+    distance = 2 * loaded[1].norm().item() / loaded.norm().item()
+    want = dict(relative_distance=distance, row_cosine_min=-1.0, row_cosine_p05=-0.7)
+    assert moved["routers"]["router"] == pytest.approx(want, rel=1e-5)
+
+
+class _Adapted(torch.nn.Module):
+    """A gate wrapped the way an adapter wraps it: the base weight stays reachable, the module is not nn.Linear."""
+
+    def __init__(self, base: torch.nn.Linear) -> None:
+        super().__init__()
+        self.base_layer, self.in_features = base, base.in_features
+        self.weight = base.weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base_layer(x)
+
+
+@pytest.mark.parametrize("gate", ["zero-3 partition", "adapter"])
+def test_a_gate_that_is_not_a_whole_linear_is_refused_at_construction(gate):
+    model, _hooked_callback, trainer = _hooked(stride=1)
+    if gate == "adapter":
+        model.router.gate = _Adapted(model.router.gate)
+    else:
+        model.router.gate.weight.data = torch.empty(0)
+    with pytest.raises(NotImplementedError, match="whole nn.Linear"):
+        RouterStatsCallback(_training_config(stride=1)).post_init(trainer)
+
+
+def test_a_margin_just_below_a_decimal_edge_counts_below_it():
+    """float32(0.01) is just below 0.01: the bins compare against the edges as published, not their float32 copies."""
+    model = _identity_router("sigmoid")
+    torch.nn.init.constant_(model.router.gate.weight, -1000.0)  # every score saturates to exactly 0
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(torch.ones(1, EXPERTS), torch.tensor([1.0, 0.01, 0.0, 0.0]))
+
+    histogram = _reported(hooked)["margin_histogram"]
+    assert histogram[: MARGIN_EDGES.index(1e-2) + 1].sum() == 1
 
 
 def test_fresh_replay_rows_do_not_inflate_replay_agreement():

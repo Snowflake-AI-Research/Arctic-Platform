@@ -697,6 +697,16 @@ class TokenChoiceTopKRouter(nn.Module):
                 return F.linear(x.float(), self.gate.weight.float())
         return self.gate(x)
 
+    def route_scores(self, logits: torch.Tensor) -> torch.Tensor:
+        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
+        if self.score_func == "sigmoid":
+            return torch.sigmoid(logits.to(torch.float32))
+        if self.score_func == "softmax":
+            return F.softmax(logits.to(torch.float32), dim=1)
+        if self.score_func == "sqrtsoftplus":
+            return F.softplus(logits.to(torch.float32)).sqrt()
+        raise NotImplementedError(f"Unknown score function {self.score_func}")
+
     def forward(
         self, x: torch.Tensor, expert_bias: torch.Tensor | None = None, routed_experts: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -704,17 +714,7 @@ class TokenChoiceTopKRouter(nn.Module):
         assert (
             routed_experts is None or routed_experts.shape[-1] == self.top_k
         ), f"routed_experts shape: {routed_experts.shape}, top_k: {self.top_k}"
-        scores = self.gate_logits(x)
-
-        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
-        if self.score_func == "sigmoid":
-            scores = torch.sigmoid(scores.to(torch.float32))
-        elif self.score_func == "softmax":
-            scores = F.softmax(scores.to(torch.float32), dim=1)
-        elif self.score_func == "sqrtsoftplus":
-            scores = F.softplus(scores.to(torch.float32)).sqrt()
-        else:
-            raise NotImplementedError(f"Unknown score function {self.score_func}")
+        scores = self.route_scores(self.gate_logits(x))
 
         # top scores shape (bs*slen, top_k)
         # NOTE: The expert_bias is only used for routing. The gating value
