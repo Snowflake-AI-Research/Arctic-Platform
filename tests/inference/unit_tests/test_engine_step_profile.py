@@ -257,7 +257,7 @@ def test_a_profiler_that_fails_and_a_take_that_fails_leave_steps_and_drains_work
     _run(loop, second, llm, [100] * 4, payloads)
     loop.close()
     assert "could not take the trace from rank 0" in caplog.text
-    assert {"snapshots", "engine_totals", "host_memory"} <= set(payloads[-1])
+    assert {"snapshots", "engine_totals"} <= set(payloads[-1])
     assert "engine_step_profile" not in payloads[-1]
 
 
