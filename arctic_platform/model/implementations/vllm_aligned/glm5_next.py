@@ -77,6 +77,10 @@ INDEXER_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_INDEXER_CHUNK_BYTES"
 # pinned host memory instead of on the GPU (same values), as the stock trainer's activation offload keeps its
 # checkpoints: about 0.65 GB a layer of streams at 13k tokens a rank.
 OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
+# "1": each forward-backward starts by returning the pinned host blocks the last one freed to the system. The caching
+# host allocator keeps them for reuse, and rows of new lengths ask for new sizes, so under OFFLOAD_ENV its cache grows
+# from step to step.
+HOST_EMPTY_CACHE_ENV = "ARCTIC_VLLM_ALIGNED_HOST_EMPTY_CACHE"
 # "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
 # instead (same bits), rather than each computing all of them.
 KDA_HEAD_SPLIT_ENV = "ARCTIC_VLLM_ALIGNED_KDA_HEAD_SPLIT"
@@ -196,6 +200,11 @@ def _log_phases(tokens: int) -> None:
         # the trainer resets the device's peak counter around its steps too: take the phases' peaks as well
         totals["mem.call_peak"] = max(_MEM_CALL[0], torch.cuda.max_memory_allocated(), *_MEM_PEAKS.values()) / gib
         totals["mem.reserved_now"] = torch.cuda.memory_reserved() / gib
+        host = _host_memory()
+        alloc_s = host.pop("alloc_s", 0.0)
+        totals.update({f"mem.{k}": v / gib for k, v in host.items()})
+        totals["host_alloc_s"] = alloc_s - _CALL.get("host_alloc_s", 0.0)
+        _CALL["host_alloc_s"] = alloc_s
         _MEM_PEAKS.clear()
         _MEM_CALL[0] = 0
         torch.cuda.reset_peak_memory_stats()
@@ -208,8 +217,35 @@ def _log_phases(tokens: int) -> None:
         if os.environ.get(PROFILE_ENV) == "all":
             logging.getLogger(__name__).warning("vllm_aligned rank profile: rank=%d tokens=%d %s", rank, _CALL["tokens"],
                                                 line)  # fmt: skip
+    if os.environ.get(HOST_EMPTY_CACHE_ENV) == "1":
+        empty = getattr(torch._C, "_accelerator_emptyHostCache", None) or getattr(torch._C, "_host_emptyCache", None)
+        if empty is not None:
+            empty()
     _torch_profile_step(_CALL["index"] + 1)
     _CALL.update(index=_CALL["index"] + 1, tokens=tokens, start=now)
+
+
+def _host_memory() -> dict[str, float]:
+    """The process's resident host memory and the pinned host allocator's bytes (held, of which in use), and its total
+    time growing the pool (``alloc_s``, seconds)."""
+    out: dict[str, float] = {}
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    out["host_rss"] = float(line.split()[1]) * 1024
+    except OSError:
+        pass
+    stats = getattr(torch.cuda, "host_memory_stats", None)
+    if stats is not None:
+        try:
+            s = stats()
+            out["host_pinned"] = float(s.get("allocated_bytes.current", 0))
+            out["host_pinned_active"] = float(s.get("active_bytes.current", 0))
+            out["alloc_s"] = float(s.get("host_alloc_time.total", 0)) / 1e6
+        except RuntimeError:
+            pass
+    return out
 
 
 # Comma-separated call indices: rank 0 runs torch.profiler from each such call's start to the next call's (its
