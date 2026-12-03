@@ -491,8 +491,10 @@ masked request carries:
 }
 ```
 
-and the job's model must load the chunked LM head (model option
-`lm_head.token_chunk_size`); each job records at `initialize` whether it has one.
+and the job's model must load the chunked LM head: in a dense job's `ds_worker_config`,
+`fused_lm_head_token_chunk_size` with `fused_lm_head_vocab_chunk_size`; in an
+expert-parallel MoE job, `model_options.lm_head.token_chunk_size`. Each job records at
+`initialize` whether its model has one.
 
 The server refuses a masked request before splitting it across workers when the job has no
 chunked LM head; when the flag or `labels` is missing on any microbatch; when the masks are on `meta` or

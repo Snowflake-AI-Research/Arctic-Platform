@@ -147,6 +147,8 @@ def normalize_action_masks(raw: object | None, *, context: str = "action_masks")
         raise ValueError(f"{context}.set_indices must be in [0, len(set_modes_allow))")
     if positions != sorted(set(positions)):
         raise ValueError(f"{context}.positions must be sorted and unique")
+    if positions and positions[0] < 0:
+        raise ValueError(f"{context}.positions must not be negative")
     if positions and positions[-1] >= seq_len:
         raise ValueError(f"{context}.positions exceed seq_len")
     if token_ids and (min(token_ids) < 0 or max(token_ids) >= vocab_size):

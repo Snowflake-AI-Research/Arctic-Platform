@@ -222,6 +222,10 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
     return kwargs
 
 
+_LOAD_CHUNKED_HEAD = (
+    "load the model with the chunked LM head: fused_lm_head_token_chunk_size with fused_lm_head_vocab_chunk_size in "
+    "a dense job's ds_worker_config, or model_options.lm_head.token_chunk_size for an expert-parallel MoE job"
+)
 _MASKS_ON_META = (
     "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they reach the "
     "model and are split with their rows"
@@ -231,13 +235,16 @@ _MASKS_ON_META = (
 def check_request_action_masks(request: dict, *, loss_object: object | None, applies_action_masks: bool) -> None:
     """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
 
-    The worker repeats the placement, flag, labels, row-count, ``seq_len`` and ``vocab_size`` checks for direct
-    ``run_pipeline`` callers, and the head refuses a rejected label; but each call sees only its rank's microbatch:
-    a refusal there can come after another rank or an earlier microbatch has run its forward and backward, and a
-    list of the wrong length is cut onto the wrong rows. A loss that refuses masks refuses them only in its loss. A request whose masks constrain no position has them removed, so no worker or loss sees
-    them; a masked request keeps every microbatch's list. A ``loss_object`` with the ``REFUSES_ACTION_MASKS``
-    capability refuses them, as the SFT losses do; ``applies_action_masks`` says the job's model has a chunked LM
-    head, the only head that applies them.
+    Each worker call sees only its rank's microbatch, so a refusal there can come after another rank or an earlier
+    microbatch has run its forward and backward, and a list of the wrong length is cut onto the wrong rows. For
+    direct ``run_pipeline`` callers the worker repeats the placement, flag, labels, row-count, ``seq_len`` and
+    ``vocab_size`` checks, and the head refuses a rejected label; a loss that refuses masks does so only when it
+    runs, after the forward, so this check asks the loss up front.
+
+    A request whose masks constrain no position has them removed, so no worker or loss sees them; a masked request
+    keeps every microbatch's list. A ``loss_object`` with the ``REFUSES_ACTION_MASKS`` capability refuses them, as
+    the SFT losses do; ``applies_action_masks`` says the job's model has a chunked LM head, the only head that
+    applies them.
     """
     from arctic_platform.common.utils.batch import unpack_batch
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
@@ -261,8 +268,8 @@ def check_request_action_masks(request: dict, *, loss_object: object | None, app
         raise ValueError(f"{loss_object.name} does not support vocabulary action_masks")
     if not applies_action_masks:
         raise ValueError(
-            "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; load it "
-            "with the chunked LM head (model option lm_head.token_chunk_size)"
+            "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; "
+            f"{_LOAD_CHUNKED_HEAD}"
         )
     _, batch, meta, _ = unpack_batch(request)
     for part in batch if isinstance(batch, list) else [batch]:
@@ -305,7 +312,7 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
     if not batch.get("dss_compute_logprobs"):
         raise ValueError(
             "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True with "
-            "the request and load the model with the chunked LM head (model option lm_head.token_chunk_size)"
+            f"the request and {_LOAD_CHUNKED_HEAD}"
         )
     if "labels" not in batch:
         raise ValueError("vocabulary action_masks need labels: the chunked LM head scores each next-token label")
@@ -337,9 +344,12 @@ def _check_row_action_masks(
     if labels is not None:
         labels = torch.as_tensor(labels)
         # The head flattens labels to the hidden states' [B, S], so a [B, S, 1] label tensor is scored as [B, S].
-        labels = (
-            labels.reshape(attention_mask_2d_bool.shape) if labels.numel() == attention_mask_2d_bool.numel() else None
-        )
+        if labels.numel() != attention_mask_2d_bool.numel():
+            raise ValueError(
+                f"labels of shape {tuple(labels.shape)} do not cover the batch's "
+                f"{tuple(attention_mask_2d_bool.shape)} positions, so the chunked LM head cannot score them"
+            )
+        labels = labels.reshape(attention_mask_2d_bool.shape)
     if len(row_masks) != len(lengths):
         raise ValueError(f"action_masks has {len(row_masks)} entries for {len(lengths)} rows")
     vocab_sizes = set()
@@ -768,8 +778,7 @@ def run_pipeline(
     # A call whose rows are all unconstrained still checks: another call of the request applies masks.
     if carries_action_masks and fwd_kwargs.get("dss_compute_logprobs") and "logprobs" not in model_outputs:
         raise ValueError(
-            "the forward returned no log-probs, so nothing applied the vocabulary action_masks; load the model with "
-            "the chunked LM head (model option lm_head.token_chunk_size)"
+            f"the forward returned no log-probs, so nothing applied the vocabulary action_masks; {_LOAD_CHUNKED_HEAD}"
         )
 
     # --- post-forward ---

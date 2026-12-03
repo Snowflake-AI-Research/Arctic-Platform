@@ -408,6 +408,33 @@ def test_the_label_check_reads_labels_shaped_b_s_1():
         check_request_action_masks(_request(batch), loss_object=None, applies_action_masks=True)
 
 
+def test_labels_that_do_not_cover_the_batch_are_refused():
+    batch = _batch([_mask(3, [1], token_ids=(6,)), None])
+    batch["labels"] = batch["labels"][:, :-1]
+    with pytest.raises(ValueError, match=r"labels of shape \(2, 3\) do not cover"):
+        check_request_action_masks(_request(batch), loss_object=None, applies_action_masks=True)
+
+
+def test_a_negative_position_is_refused():
+    mask = {**_mask(3, [1], token_ids=(6,)), "positions": [-1, 1], "set_indices": [0, 0]}
+    with pytest.raises(ValueError, match="positions must not be negative"):
+        check_request_action_masks(_request(_batch([mask, None])), loss_object=None, applies_action_masks=True)
+
+
+def test_the_no_chunked_head_refusal_names_keys_the_dense_worker_reads():
+    from arctic_platform.model.dense_spec import ds_worker_dense_model_spec
+
+    with pytest.raises(ValueError, match="no chunked LM head") as refusal:
+        check_request_action_masks(
+            _request(_batch([_mask(3, [1], token_ids=(6,)), None])), loss_object=None, applies_action_masks=False
+        )
+    keys = ("fused_lm_head_token_chunk_size", "fused_lm_head_vocab_chunk_size")
+    assert all(key in str(refusal.value) for key in keys)
+    config = {"attn_implementation": "sdpa", **dict.fromkeys(keys, 64)}
+    spec = ds_worker_dense_model_spec("unused", config, dtype="bfloat16", sequence_parallel=1)
+    assert spec.patches.lm_head.token_chunk_size == 64
+
+
 @pytest.mark.parametrize("set_index", [1, -1])
 def test_a_set_index_outside_the_sets_is_refused(set_index):
     mask = {**_mask(3, [1], token_ids=(6,)), "set_indices": [set_index]}
