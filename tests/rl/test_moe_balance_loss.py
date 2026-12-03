@@ -14,9 +14,9 @@
 # limitations under the License.
 """``moe_balance_loss_coef``: the sequence-level expert-balance term of the GRPO losses.
 
-Every test enters at ``run_pipeline`` with a packed call, as DSS makes it, on a small real MoE language model: two
-``MoE`` layers (sigmoid gate, top-2 of 8 experts, normalized and scaled weights) behind the Arctic Platform LM head,
-replaying recorded routes. Its tokens do not mix, so a token window of the call is an exact sequence-parallel shard.
+Every test enters at ``run_pipeline`` with a packed call, as packed dispatch makes it, on a small MoE language
+model: two ``MoE`` layers (sigmoid gate, top-2 of 8 experts, normalized and scaled weights) behind the Arctic Platform
+LM head, replaying recorded routes. Its tokens do not mix, so a token window of the call is an exact sequence-parallel shard.
 """
 
 from __future__ import annotations
@@ -141,8 +141,8 @@ def _routers(model: nn.Module):
 
 
 def _call(first=0, rows=ROWS, pad=0, window=slice(None), advantages=ADVANTAGES):
-    """One packed call of ``rows`` from request token ``first``, as DSS makes it: right-padded by ``pad`` tokens
-    (position 0, zero routes, no loss) folded into the last row, then cut to ``window``; one boundary per row."""
+    """One packed call of ``rows`` from request token ``first``, as packed dispatch makes it: right-padded by ``pad``
+    tokens (position 0, zero routes, no loss) folded into the last row, then cut to ``window``; one boundary per row."""
     tokens = slice(first, first + sum(rows))
     input_ids = torch.cat([IDS[tokens], torch.zeros(pad, dtype=IDS.dtype)])[window]
     positions = torch.cat([*(torch.arange(length) for length in rows), torch.zeros(pad, dtype=torch.long)])[window]
@@ -396,7 +396,7 @@ def _sequence_parallel_worker(rank, init_file):
     try:
         groups = [dist.new_group(ranks) for ranks in ([0, 1], [2, 3])]
         # DP rank 0 holds rows 0 and 1 (9 tokens, padded to 10), DP rank 1 holds row 2 (3 tokens, padded to 4); each
-        # SP rank gets a contiguous window, with the tail padding folded into the last row as DSS folds it.
+        # SP rank gets a contiguous window, with the tail padding folded into the last row (window_cu_seqlens).
         dp_rank, sp_rank = divmod(rank, 2)
         first, rows = ((0, ROWS[:2]), (9, ROWS[2:]))[dp_rank]
         pad = (-sum(rows)) % 2
