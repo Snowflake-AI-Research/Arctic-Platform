@@ -13,11 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Immutable, lazily read source tensors shared by inactive prediction-layer exporters."""
+"""Immutable, lazily read source tensors shared by inactive prediction-layer exporters.
+
+Requires Linux procfs at /proc/self/fd: safetensors opens the held descriptor's inode, not a replaceable pathname.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 from contextlib import ExitStack
@@ -26,6 +30,32 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from safetensors import safe_open
+
+
+def capture_prediction_weights(model, source_path: Path) -> None:
+    """Only the matching family inspects prediction-layer config or coordinates its capture."""
+    config = getattr(model, "config", None)
+    text = getattr(config, "text_config", config)
+    family = getattr(text, "model_type", None)
+    if family in ("qwen3_5_moe_text", "qwen4_exp_text"):
+        from arctic_platform.model.implementations.qwen35.mtp_weights import capture_mtp_weights
+
+        capture_mtp_weights(model, source_path)
+    elif family == "glm5_next_text":
+        from arctic_platform.model.implementations.glm53.auxiliary_weights import capture_auxiliary_weights
+
+        capture_auxiliary_weights(model, source_path)
+
+
+def warn_unavailable_prediction_weights(source_path: Path, description: str, failure: str) -> None:
+    """Warn at load time while preserving the strict full-export failure and ordinary training compatibility."""
+    logging.getLogger(__name__).warning(
+        "Full HF checkpoint export is unavailable: cannot preserve %s from %s (%s). "
+        "Load the original complete checkpoint with its declared prediction tensors to enable full export; "
+        "a prior incomplete export cannot reconstruct those tensors. "
+        "Ordinary training and weight synchronization remain available.",
+        description, source_path, failure,
+    )
 
 
 @dataclass(frozen=True)

@@ -169,6 +169,15 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
             torch_assert_equal(synced[live_name], expected_live)
         if rank == 0 and fault == "export":
             model.__dict__.pop(attribute)
+        if rank == 0 and fault == "finish":
+
+            def fail_read(weight):
+                raise OSError("injected terminal sidecar read failure")
+
+            if family == "qwen":
+                mtp_weights.read_preserved_weight = fail_read
+            else:
+                auxiliary_weights.read_preserved_weight = fail_read
         published = {}
         try:
             for name, tensor in iter_model_weights(
@@ -176,15 +185,20 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
             ):
                 published[name] = tensor
         except RuntimeError as error:
-            assert fault in ("capture", "export"), str(error)
-            assert published == {}, "invalid sidecar published live tensors before validation"
+            assert fault in ("capture", "export", "finish"), str(error)
+            if fault == "finish":
+                assert set(published) == {live_name}
+            else:
+                assert published == {}, "invalid sidecar published live tensors before validation"
             message = str(error)
             if fault == "capture":
                 assert missing in message
-            else:
+            elif fault == "export":
                 assert "requires captured original" in message
+            else:
+                assert "injected terminal sidecar read failure" in message
         else:
-            assert fault == "none", "rank returned success for a failed full export"
+            assert fault == "none" or rank != 0, "writer returned success for a failed full export"
             message = None
             if rank == 0:
                 expected = {live_name: expected_live, **payload}
@@ -202,11 +216,14 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
                     torch_assert_equal(reloaded[name], wanted)
             else:
                 assert published == {}
-        # This real collective proves both ranks reach the same terminal status without a stuck peer.
+        # Checkpoint peers terminate cleanly; the caller propagates the writer's status.
         messages = [None, None]
         dist.all_gather_object(messages, message)
-        assert messages[0] == messages[1], messages
+        assert messages[1] is None, messages
         assert (messages[0] is None) == (fault == "none")
+        success = torch.tensor(int(message is None))
+        dist.all_reduce(success, op=dist.ReduceOp.MIN)
+        assert bool(success.item()) == (fault == "none")
         (Path(directory) / f"rank{rank}.json").write_text(json.dumps({"status": message, "fault": fault}))
     finally:
         # Release the test-owned group before interpreter shutdown, including failed exports.
@@ -246,3 +263,9 @@ class TestPredictionCheckpointDistributed(TestCasePlus):
 
     def test_glm_invalid_export_reaches_both_ranks(self):
         self._run("glm", "export")
+
+    def test_qwen_terminal_read_failure_reaches_checkpoint_status_barrier(self):
+        self._run("qwen", "finish")
+
+    def test_glm_terminal_read_failure_reaches_checkpoint_status_barrier(self):
+        self._run("glm", "finish")

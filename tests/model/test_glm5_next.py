@@ -591,7 +591,7 @@ def test_glm53_indexer_module_forward_keeps_context_parallel_identity(monkeypatc
     expected = torch.tensor([[[0, 1]]], dtype=torch.int32)
     observed = []
 
-    def select(module, *args, cp_group, cp_rank):
+    def select(module, *args, cp_group, cp_rank, replay=None):
         observed.append((module, args, cp_group, cp_rank))
         return expected
 
@@ -745,6 +745,42 @@ def _auxiliary_payload():
     tensors[prefix + "mlp.experts.0.down_proj.weight"] = torch.ones(4, 4).to(torch.float8_e4m3fn)
     tensors[prefix + "mlp.experts.0.down_proj.weight_scale_inv"] = torch.ones(1, 1, dtype=torch.float32)
     return tensors
+
+
+def test_glm53_debug_layers_preserves_original_prediction_index(tmp_path, monkeypatch):
+    from arctic_platform.model.implementations.glm53 import auxiliary_weights
+    from arctic_platform.model.implementations.qwen35.config import DebugModelConfig
+    from arctic_platform.model.implementations.qwen35.config import ModelConfig
+    from arctic_platform.model.implementations.qwen35.model_builder import get_model
+
+    original = _auxiliary_checkpoint(tmp_path)
+    config = _auxiliary_model().config
+    config.save_pretrained(tmp_path)
+    model = get_model(
+        ModelConfig(name=str(tmp_path), impl="custom", attn="eager", debug=DebugModelConfig(num_layers=1)),
+        device=torch.device("meta"),
+        dtype=torch.float32,
+    )
+    assert model.config.text_config.num_hidden_layers == 1
+    assert auxiliary_weights._layer_prefixes(model.config) == ("model.language_model.layers.2.",)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    auxiliary_weights.capture_auxiliary_weights(model, tmp_path)
+    exported = dict(auxiliary_weights.iter_preserved_auxiliary_weights(model))
+    assert exported.keys() == original.keys()
+    for name, tensor in exported.items():
+        torch_assert_equal(tensor.view(torch.uint8), original[name].view(torch.uint8))
+
+
+def test_disabled_layer_truncation_leaves_source_config_unchanged():
+    from arctic_platform.model.implementations.debug.config import maybe_truncate_hidden_layers
+    from arctic_platform.model.implementations.qwen35.config import DebugModelConfig
+
+    config = _auxiliary_model().config
+    original = config.to_dict()
+    logger = Mock()
+    maybe_truncate_hidden_layers(config, DebugModelConfig(), logger)
+    assert config.to_dict() == original
+    logger.warning.assert_not_called()
 
 
 def _auxiliary_checkpoint(tmp_path):
