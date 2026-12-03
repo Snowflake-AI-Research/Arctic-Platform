@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import torch
 
-from arctic_platform.common.packing import MROPE_CHANNELS
 from arctic_platform.common.packing import MediaSpec
 from arctic_platform.common.packing import check_media
 from arctic_platform.common.packing import media_spec_for
@@ -46,11 +45,12 @@ def check_prepacked_media(engine, batch: dict, n_rows: int) -> dict:
     as sent. A model type with no media spec gets the same refusals as on the unpacked path (``split_engine_media``).
     With a spec, each kind's leaves are checked as on the other paths (``check_media``, against the call's
     ``n_rows`` rows): a grid without its pixels, or pixels that are not what the grid describes, are refused. Row
-    ids may be left out, the caller having placed the media. Media also needs the caller's own ``[4, 1, T]`` M-RoPE
-    ``position_ids`` over the call's ``T`` tokens (as ``mrope_position_ids`` builds them): text positions would
-    silently mis-place every image and video token. A media kind with no item in the call (``token_shard`` keeps
-    empty kinds in a window with none) is left out, as on the unpacked path, so a window with no image or video runs
-    the text-only path and its dummy vision forward.
+    ids may be left out, the caller having placed the media. Media also needs the caller's own ``position_ids`` over
+    the call's ``T`` tokens in the layout the spec's ``position_ids`` builds (Qwen-VL: ``[4, 1, T]`` M-RoPE, from
+    ``mrope_position_ids``): text positions would silently mis-place every image and video token of a model that
+    places them by position. A media kind with no item in the call (``token_shard`` keeps empty kinds in a window with
+    none) is left out, as on the unpacked path, so a window with no image or video runs the text-only path and its
+    dummy vision forward.
     """
     _, media, media_spec = split_engine_media(engine, batch)
     if media_spec is None:
@@ -68,18 +68,21 @@ def check_prepacked_media(engine, batch: dict, n_rows: int) -> dict:
     positions = batch.get("position_ids")
     input_ids = batch.get("input_ids")
     tokens = input_ids.shape[-1] if torch.is_tensor(input_ids) else None
-    if not (
-        torch.is_tensor(positions)
-        and positions.dim() == 3
-        and tuple(positions.shape[:2]) == (MROPE_CHANNELS, 1)
-        and positions.shape[-1] == tokens
-    ):
+    expected = (*_position_ids_layout(spec, spatial_merge_size), tokens)
+    if not (torch.is_tensor(positions) and tuple(positions.shape) == expected):
         shape = tuple(positions.shape) if torch.is_tensor(positions) else None
         raise ValueError(
-            f"an already-packed call (cu_seqlens on meta) with media needs [{MROPE_CHANNELS}, 1, {tokens}] M-RoPE"
-            f" position_ids (build them with mrope_position_ids), got {shape}"
+            f"an already-packed call (cu_seqlens on meta) with media needs {list(expected)} position_ids, as its media"
+            f" spec's position_ids builds them, got {shape}"
         )
     return batch
+
+
+def _position_ids_layout(spec: MediaSpec, spatial_merge_size: int) -> tuple[int, ...]:
+    """The leading dimensions of the spec's ``position_ids``, ahead of the token axis: what it builds for one text
+    token (Qwen-VL: ``(4, 1)``)."""
+    one_token = spec.position_ids({}, torch.zeros(1, 1, dtype=torch.long), torch.tensor([0, 1]), spatial_merge_size)
+    return tuple(one_token.shape[:-1])
 
 
 def _with_placed_row_ids(media: dict, spec: MediaSpec) -> dict:

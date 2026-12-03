@@ -531,9 +531,11 @@ def test_media_positions_are_the_ones_the_spec_builds(model, monkeypatch, pack):
     built = []
 
     def position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size):
-        positions = QWEN_VL_MEDIA_SPEC.position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)
-        built.append((sorted(media), cu_seqlens.tolist(), spatial_merge_size, positions + 1))
-        return built[-1][-1]
+        positions = QWEN_VL_MEDIA_SPEC.position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size) + 1
+        # The packed path's inner call also reads the layout off a build for one text token, with no media.
+        if media:
+            built.append((sorted(media), cu_seqlens.tolist(), spatial_merge_size, positions))
+        return positions
 
     _with_spec(monkeypatch, "qwen4_exp", dataclasses.replace(QWEN_VL_MEDIA_SPEC, position_ids=position_ids))
     rows = _with_pixels(model, _rows())
@@ -659,7 +661,7 @@ def test_prepacked_media_without_mrope_positions_is_refused(model, positions):
     batch, meta = _prepacked(model, [rows[0], rows[2]], positions)
     calls, handle = _record_model_calls(model)
     try:
-        with pytest.raises(ValueError, match=r"already-packed call .* needs \[4, 1, \d+\] M-RoPE position_ids"):
+        with pytest.raises(ValueError, match=r"already-packed call .* needs \[4, 1, \d+\] position_ids"):
             _run_prepacked(model, batch, meta)
     finally:
         handle.remove()
@@ -672,6 +674,40 @@ def test_prepacked_media_with_mrope_positions_reaches_the_model_as_sent(model):
     calls, handle = _record_model_calls(model)
     try:
         _run_prepacked(model, batch, meta)
+    finally:
+        handle.remove()
+    (call,) = calls
+    for key in ("input_ids", "pixel_values", "image_grid_thw", "position_ids"):
+        torch_assert_equal(call[key], batch[key])
+
+
+def _text_positions(media, mm_token_type_ids, cu_seqlens, spatial_merge_size):
+    positions = torch.zeros(1, mm_token_type_ids.numel(), dtype=torch.long)
+    boundaries = cu_seqlens.tolist()
+    for start, end in zip(boundaries, boundaries[1:]):
+        positions[0, start:end] = torch.arange(end - start)
+    return positions
+
+
+@pytest.mark.parametrize("positions", ["text", "mrope"])
+def test_prepacked_media_takes_the_position_layout_its_spec_builds(model, monkeypatch, positions):
+    _with_spec(monkeypatch, "qwen4_exp", dataclasses.replace(QWEN_VL_MEDIA_SPEC, position_ids=_text_positions))
+    rows = _with_pixels(model, _rows())
+    batch, meta = _prepacked(model, [rows[0], rows[2]], positions)
+    if positions == "mrope":
+        with pytest.raises(ValueError, match=r"already-packed call .* needs \[1, \d+\] position_ids"):
+            _run_prepacked(model, batch, meta)
+        return
+    calls = []
+
+    def hook(_module, _args, kwargs):
+        calls.append(dict(kwargs))
+        raise _Stop
+
+    handle = model.register_forward_pre_hook(hook, with_kwargs=True)
+    try:
+        with pytest.raises(_Stop):
+            _run_prepacked(model, batch, meta)
     finally:
         handle.remove()
     (call,) = calls
