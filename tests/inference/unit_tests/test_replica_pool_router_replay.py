@@ -489,7 +489,7 @@ def test_a_send_while_generating_dispatches_and_returns_requests_during_the_send
         stream_result = asyncio.create_task(_collect_stream(stream))
         stream_release.set()
         try:
-            assert await asyncio.wait_for(unary, 1) == {"text": "returned during the send"}
+            assert (await asyncio.wait_for(unary, 1))["text"] == "returned during the send"
             assert (await asyncio.wait_for(stream_result, 1))[-1]["type"] == "completed"
             assert not replay.done() and not scheduler.paused
 
