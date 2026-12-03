@@ -19,13 +19,15 @@ Every call, sharing or not, gets a :class:`PackedLayout`, and its forward, loss 
 :func:`using_layout`, so a backward (and an activation-checkpoint recompute) still sees the layout that its forward
 packed with. Accumulation is unmanaged: the last call is the gradient-accumulation boundary on every rank, and the
 caller steps once. A padding call repeats an earlier call with its loss scaled to zero, so it adds no gradient but
-enters every collective its peers do.
+enters every collective its peers do. Each call runs through ``run_pipeline``, or through the loss's
+``model_call_runner`` when it registers one (the SFT losses run the plain HF causal-LM surface); everything else is
+shared.
 
 A loss that declares no packed reduction keeps the worker's rule from before planning: every call backpropagates its
 loss unscaled, the reported loss is the calls' mean, and metrics combine as microbatches do. That is right for a
 fixed call count and for a loss that divides by the request's token count itself (``verl_grpo``, ``trl_grpo``,
-which declare ``NORMALIZES_BY_REQUEST_TOKENS``). Any other such loss is refused when a token budget cuts the calls,
-since its gradient would then grow with a call count that changes from step to step.
+``sft_ce``, which declare ``NORMALIZES_BY_REQUEST_TOKENS``). Any other such loss is refused when a token budget cuts
+the calls, since its gradient would then grow with a call count that changes from step to step.
 """
 
 from __future__ import annotations
@@ -307,6 +309,7 @@ def execute_calls(
         for index in range(len(packed)):
             validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
 
+    run_call = (loss_object.model_call_runner() if loss_object is not None else None) or run_pipeline
     model = _model(engine)
     counters = _routing_counters(model)
     losses: list[float] = []
@@ -319,7 +322,7 @@ def execute_calls(
         # A padding call's forward counts routes a second time; its counts must not reach the expert-bias update.
         saved_counts = [counter.clone() for counter in counters] if call.is_padding else []
         with using_layout(model, call_batch.layout):
-            result = run_pipeline(
+            result = run_call(
                 engine,
                 (),
                 dict(call_batch.model_batch),

@@ -25,7 +25,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from arctic_platform.sft.processor import SFT_LOSS_FNS
 from arctic_platform.sft.processor import run_sft_pipeline
 from arctic_platform.sft.processor import sft_ce_loss
 from arctic_platform.sft.processor import sft_loss
@@ -47,20 +46,19 @@ class TestAllMaskedLabels(TestCasePlus):
         # Fixed: no bogus loss*1 injected when there are no valid targets.
         self.assertEqual(metrics["loss.sum"], 0.0)
 
-    def test_sft_loss_all_neg100_hf_nan_is_finite_zero(self):
-        # HF CE is NaN when every shifted target is ignore_index; return 0, not that NaN.
+    def test_sft_loss_all_neg100_hf_nan_is_finite_zero_without_grad(self):
+        # HF CE is NaN when every shifted target is ignore_index; a forward-only call reports 0, not that NaN.
         labels = torch.full((1, 5), -100, dtype=torch.long)
-        loss, metrics = sft_loss(
-            {"loss": torch.tensor(float("nan"), requires_grad=True)},
-            {"labels": labels},
-            {},
-            {},
-            "cpu",
-        )
-        self.assertTrue(torch.isfinite(loss))
+        loss, metrics = sft_loss({"loss": torch.tensor(float("nan"))}, {"labels": labels}, {}, {}, "cpu")
         self.assertEqual(loss.item(), 0.0)
         self.assertEqual(metrics["loss.tokens"], 0.0)
         self.assertEqual(metrics["loss.sum"], 0.0)
+
+    def test_sft_loss_all_neg100_hf_nan_is_refused_with_grad(self):
+        # A zero cut off the graph would skip the backward collectives its peers enter.
+        labels = torch.full((1, 5), -100, dtype=torch.long)
+        with pytest.raises(ValueError, match="must honor num_items_in_batch"):
+            sft_loss({"loss": torch.tensor(float("nan"), requires_grad=True)}, {"labels": labels}, {}, {}, "cpu")
 
     def test_sft_ce_all_neg100_divides_by_one(self):
         labels = torch.full((1, 4), -100, dtype=torch.long)
@@ -108,26 +106,6 @@ class TestMissingLabels(TestCasePlus):
                 processing={"loss_fn": "sft"},
                 device="cpu",
             )
-
-
-class TestDispatchDrift(TestCasePlus):
-    def test_worker_dispatches_via_sft_loss_fns(self):
-        """SFT routing uses the canonical set after class-first loss resolution."""
-        from arctic_platform.rl.processors import resolve_loss
-        from arctic_platform.sft.processor import takes_sft_pipeline
-
-        worker_path = Path(__file__).resolve().parents[2] / "arctic_platform" / "common" / "deepspeed_worker.py"
-        src = worker_path.read_text()
-        self.assertIn("takes_sft_pipeline(loss_fn, loss_object)", src)
-        self.assertNotIn('loss_fn in ("sft", "sft_ce")', src)
-        processor_src = (worker_path.parents[1] / "sft" / "processor.py").read_text()
-        self.assertIn("loss_fn in SFT_LOSS_FNS", processor_src)
-        self.assertIn("loss_object.is_legacy_adapter_for(legacy_sft_loss)", processor_src)
-        self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
-        for name in SFT_LOSS_FNS:
-            self.assertTrue(takes_sft_pipeline(name, resolve_loss(name)))
-        self.assertFalse(takes_sft_pipeline("grpo", resolve_loss("grpo")))
-        self.assertFalse(takes_sft_pipeline("sft", None))
 
 
 class TestInitFailureShutdown(TestCasePlus):
@@ -298,7 +276,8 @@ class TestSamplePackingKwargs(TestCasePlus):
 
 
 class TestGasMicrobatchList(TestCasePlus):
-    """H3: list-of-microbatches wire format (no concat → server re-split)."""
+    """``_split_batch`` on the list-of-microbatches wire format, for a loss on the gradient-accumulation loop. An SFT
+    request reaches it already concatenated by ``sft_batching_callback``."""
 
     def test_split_batch_list_shards_each_microbatch(self):
         from arctic_platform.common.utils.batch import _split_batch
@@ -316,7 +295,7 @@ class TestGasMicrobatchList(TestCasePlus):
         envelope = {
             "batch": [mb0, mb1],
             "meta": {"pad_token_id": 0, "gas_microbatches": True},
-            "processing": {"loss_fn": "sft"},
+            "processing": {"loss_fn": "ap_grpo"},
         }
         shards, reorder = _split_batch(envelope, num_workers=2)
         self.assertIsNone(reorder)
@@ -347,17 +326,6 @@ class TestGasMicrobatchList(TestCasePlus):
 
 
 class TestPerfFixesUnit(TestCasePlus):
-    def test_h7_worker_sets_gas_accumulation_boundary(self):
-        worker_path = Path(__file__).resolve().parents[2] / "arctic_platform" / "common" / "deepspeed_worker.py"
-        src = worker_path.read_text()
-        self.assertIn("set_gradient_accumulation_boundary", src)
-        # Bound immediately before run_sft_pipeline in the SFT microbatch loop.
-        idx_boundary = src.index("set_gradient_accumulation_boundary")
-        idx_sft_run = src.index("run_sft_pipeline(", idx_boundary)
-        self.assertLess(idx_sft_run - idx_boundary, 250)
-        window = src[max(0, idx_boundary - 500) : idx_boundary]
-        self.assertIn("if use_sft_pipeline:", window)
-
     def test_h4_move_batch_uses_non_blocking(self):
         worker_path = Path(__file__).resolve().parents[2] / "arctic_platform" / "common" / "deepspeed_worker.py"
         src = worker_path.read_text()

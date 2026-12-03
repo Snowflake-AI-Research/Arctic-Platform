@@ -29,6 +29,8 @@ from arctic_platform.common.registry import LOSS_CAPABILITIES_ATTR
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
+from arctic_platform.common.registry import MODEL_CALL_RUNNER_ATTR
+from arctic_platform.common.registry import NORMALIZES_BY_REQUEST_TOKENS  # noqa: F401
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
 from arctic_platform.common.registry import resolve_fn
@@ -39,9 +41,6 @@ from arctic_platform.registry import get_registered_class
 REQUIRES_ALIGNED_TOKEN_LOGPROBS = "requires_aligned_token_logprobs"
 REQUIRES_TOKEN_LOGPROBS = "requires_token_logprobs"
 PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG = "preserves_explicit_loss_scale_config"
-# The loss divides by a request-wide token count from meta, so each model call's loss is already its share of the
-# request's and the calls' losses add up without a packed reduction, however many calls a token budget cuts.
-NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
 _LOSS_OBJECT_KEY = "_arctic_platform_loss_object"
 
 
@@ -131,6 +130,18 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
     def model_call_count_callback(self, model_call_counts: Sequence[int | None], config: dict) -> None:
         """Validate known model-call counts before execution."""
 
+    def model_call_runner(self) -> Callable | None:
+        """The loss's own runner for each planned model call, in place of ``run_pipeline``, or ``None``.
+
+        ``execute_calls`` calls it with ``run_pipeline``'s arguments, ``loss_object`` included, and it returns what
+        ``run_pipeline`` does: ``{"avg_loss", "metrics", "batch"}``, plus the unscaled ``"loss_tensor"`` when
+        ``backward="loss_only"``. It replaces all of ``run_pipeline``, so ``model_forward_callback`` and
+        ``output_callback`` run only if it calls them, and it owns ``run_pipeline``'s duties: setting
+        ``engine.train()`` / ``engine.eval()``, and ``maybe_begin_router_replay_call`` before the forward, whose call
+        the executor's backward closes. A loss with one runs only as planned calls.
+        """
+        return None
+
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         """Combine or amend metrics after worker results are available."""
 
@@ -192,6 +203,9 @@ class _LegacyLossAdapter(BaseLoss):
         callback = getattr(self._loss_fn, MODEL_CALL_COUNT_CALLBACK_ATTR, None)
         if callback is not None:
             callback(model_call_counts, config)
+
+    def model_call_runner(self) -> Callable | None:
+        return getattr(self._loss_fn, MODEL_CALL_RUNNER_ATTR, None)
 
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         callback = getattr(self._loss_fn, METRICS_CALLBACK_ATTR, None)

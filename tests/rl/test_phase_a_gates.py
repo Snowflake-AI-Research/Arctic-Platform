@@ -426,6 +426,17 @@ class TestA4Metrics(TestCasePlus):
         )
         self.assertAlmostEqual(metrics["entropy"], 10.0)
 
+    def test_combine_packed_sums_sum_token_pairs_and_only_pairs(self):
+        metrics = combine_packed_metrics(
+            [
+                {"loss.sum": 6.0, "loss.tokens": 3.0, "lone.sum": 1.0},
+                {"loss.sum": 2.0, "loss.tokens": 1.0, "lone.sum": 5.0},
+            ],
+            (3.0, 1.0),
+        )
+        self.assertEqual((metrics["loss.sum"], metrics["loss.tokens"]), (8.0, 4.0))
+        self.assertAlmostEqual(metrics["lone.sum"], (1.0 * 3.0 + 5.0 * 1.0) / 4.0)
+
     def test_combine_rejects_name_and_name_sum(self):
         with self.assertRaises(ValueError):
             combine_packed_metrics([{"loss": 1.0, "loss.sum": 2.0}], (1.0,))

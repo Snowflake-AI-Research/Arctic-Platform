@@ -199,7 +199,7 @@ def test_ray_forward_runs_loss_callbacks_around_real_split(monkeypatch):
 
 
 @pytest.mark.parametrize("loss_fn", ["sft", "grpo"])
-def test_ray_forward_backward_plans_calls_only_for_requests_the_worker_runs_planned(monkeypatch, loss_fn):
+def test_ray_forward_backward_plans_every_requests_calls(monkeypatch, loss_fn):
     import dataclasses
 
     import arctic_platform.common.ray_server as ray_server
@@ -219,7 +219,7 @@ def test_ray_forward_backward_plans_calls_only_for_requests_the_worker_runs_plan
     server.training_workers = [type("Worker", (), {"forward_backward": Remote()})() for _ in range(2)]
     monkeypatch.setattr(ray_server.ray, "get", lambda refs: refs)
     if loss_fn == "sft":
-        # A packed SFT batch carries no attention_mask, which planning needs; the worker never reads a plan for it.
+        # Without an attention_mask: SFT's batching callback gives each document row the mask planning needs.
         kwargs = {"input_ids": torch.arange(8).reshape(2, 4), "position_ids": torch.arange(4).repeat(2, 1)}
         kwargs["labels"] = kwargs["input_ids"].clone()
         request = {"kwargs": kwargs, "processing": {"loss_fn": "sft"}}
@@ -229,7 +229,9 @@ def test_ray_forward_backward_plans_calls_only_for_requests_the_worker_runs_plan
     asyncio.run(server.forward_backward(1, request))
 
     assert len(shards) == 2
-    assert all((CALL_PLAN_KEY in shard) == (loss_fn != "sft") for shard in shards)
+    assert all(CALL_PLAN_KEY in shard for shard in shards)
+    if loss_fn == "sft":
+        assert all(shard["meta"]["global_num_tokens"] == 6 for shard in shards)
 
 
 class _GroupedPolicyEngine(torch.nn.Module):

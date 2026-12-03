@@ -45,7 +45,6 @@ from arctic_platform.common.packing import require_bottom_right_causal_flash
 from arctic_platform.common.packing import require_prefix_continuation
 from arctic_platform.common.ray_cluster import primary_ip
 from arctic_platform.common.utils import combine_metric_microbatches
-from arctic_platform.common.utils import dp_sp_world_size
 from arctic_platform.common.utils import log_dp_shard_tokens
 from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import sp_size_from_job_config
@@ -424,32 +423,6 @@ class DeepSpeedWorker:
             return batch.to(dev)
         return batch
 
-    def _inject_sft_global_token_meta(self, loss_fn: str, batch_data, meta_data: dict) -> None:
-        """All-reduce valid-target count into ``meta["global_num_tokens"]`` + ``dp_size``.
-
-        ``dp_size`` is ``world_size`` while shards stay disjoint. ``sp_size`` is
-        still validated against ``world_size``.
-        Opt-in via ``SFT_GLOBAL_TOKEN_LOSS_FNS``. No-op when labels are absent.
-        """
-        from arctic_platform.sft.processor import SFT_GLOBAL_TOKEN_LOSS_FNS
-        from arctic_platform.sft.processor import count_valid_target_tokens
-
-        if loss_fn not in SFT_GLOBAL_TOKEN_LOSS_FNS:
-            return
-
-        local_tokens = count_valid_target_tokens(batch_data)
-        if local_tokens is None:
-            return
-
-        global_tokens = local_tokens
-        if torch.distributed.is_available() and torch.distributed.is_initialized() and self.world_size > 1:
-            tok = torch.tensor([local_tokens], device=self._device, dtype=torch.long)
-            torch.distributed.all_reduce(tok, op=torch.distributed.ReduceOp.SUM)
-            global_tokens = int(tok.item())
-        meta_data["global_num_tokens"] = global_tokens
-        dp_sp_world_size(self.world_size, self.sp_size)
-        meta_data["dp_size"] = self.world_size
-
     def _forward_maybe_backward(self, batch: dict, backward: bool) -> dict:
         # torch.autograd.set_detect_anomaly(True)
 
@@ -491,24 +464,27 @@ class DeepSpeedWorker:
 
         return_tensors = meta_data.get("worker_return_tensors", False)
 
-        # Resolve before selecting a specialized pipeline so class registry
-        # precedence applies equally to SFT and RL names. Do not fill a missing
-        # loss_fn: a backward pass requires the name in processing.
+        # Resolve before choosing a path so class registry precedence applies to every
+        # loss name. Do not fill a missing loss_fn: a backward pass requires the name in processing.
         loss_fn = processing.get("loss_fn")
         from arctic_platform.rl.processors import resolve_loss
-        from arctic_platform.sft.processor import takes_sft_pipeline
 
         if loss_object is None and loss_fn is not None:
             loss_object = resolve_loss(loss_fn)
-        use_sft_pipeline = takes_sft_pipeline(loss_fn, loss_object)
 
-        if not use_sft_pipeline and isinstance(batch_data, dict) and meta_data.get("zorro_train_enable") is not True:
+        if isinstance(batch_data, dict) and meta_data.get("zorro_train_enable") is not True:
             pipeline_outputs = self._execute_planned_calls(
                 batch_data, meta_data, processing, calls, backward, loss_object, return_tensors
             )
+        elif loss_object is not None and loss_object.model_call_runner() is not None:
+            raise ValueError(
+                f"loss_fn {loss_fn!r} runs its own model calls, so it runs only as planned calls: one [B, S] batch "
+                f"without zorro_train_enable; got a {type(batch_data).__name__} batch with "
+                f"zorro_train_enable={meta_data.get('zorro_train_enable')!r}"
+            )
         else:
             pipeline_outputs = self._run_gas_microbatches(
-                tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
+                tag, args, batch_data, meta_data, processing, backward, loss_object
             )
         return self._finish_forward(tag, pipeline_outputs, PROFILE)
 
@@ -554,12 +530,11 @@ class DeepSpeedWorker:
                 )
             raise
 
-    def _run_gas_microbatches(
-        self, tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
-    ) -> dict:
-        """The SFT and ``zorro_train_enable`` loop: ``gradient_accumulation_steps`` row chunks, one call each."""
+    def _run_gas_microbatches(self, tag, args, batch_data, meta_data, processing, backward, loss_object) -> dict:
+        """The ``zorro_train_enable`` and microbatch-list loop: ``gradient_accumulation_steps`` row chunks, one
+        call each."""
         grad_accum_steps = self.engine.gradient_accumulation_steps()
-        # H3: list-of-microbatches from the client skips concat→split_dict.
+        # A list of microbatches from the client skips concat→split_dict.
         if isinstance(batch_data, list):
             micro_batch_data = batch_data
             if len(micro_batch_data) != grad_accum_steps:
@@ -578,19 +553,14 @@ class DeepSpeedWorker:
                 processing.get("config") or {},
             )
 
-        if use_sft_pipeline:
-            self._inject_sft_global_token_meta(loss_fn, batch_data, meta_data)
+        from arctic_platform.rl.processors import resolve_packed_loss_reduction
 
-        loss_reduction = None
-        if not use_sft_pipeline:
-            from arctic_platform.rl.processors import resolve_packed_loss_reduction
-
-            loss_reduction = resolve_packed_loss_reduction(
-                processing,
-                [{**meta_data, **micro_batch} for micro_batch in micro_batch_data],
-                require_declared=False,
-                loss_object=loss_object,
-            )
+        loss_reduction = resolve_packed_loss_reduction(
+            processing,
+            [{**meta_data, **micro_batch} for micro_batch in micro_batch_data],
+            require_declared=False,
+            loss_object=loss_object,
+        )
 
         pr0(f"mbs {len(micro_batch_data)=} {grad_accum_steps=}")
 
@@ -620,50 +590,32 @@ class DeepSpeedWorker:
             if i == 0:
                 pr0(f"[DeepSpeedWorker] {tag}: {i=}/{num_micro_batches=} {meta_data.keys()=} {processing.keys()=}")
 
-            if use_sft_pipeline:
-                from arctic_platform.sft.processor import run_sft_pipeline
+            from arctic_platform.rl.processors import apply_packed_loss_reduction
+            from arctic_platform.rl.processors import run_pipeline
 
-                # Match the GRPO packed path: only the last microbatch is an
-                # accumulation boundary so DeepSpeed does not all-reduce grads
-                # (or run optimizer bookkeeping) on every microbatch when gas>1.
-                if backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
-                    self.engine.set_gradient_accumulation_boundary(i == num_micro_batches - 1)
+            # A planned request leaves the engine's boundary flag set, so this loop sets it too.
+            if backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
+                self.engine.set_gradient_accumulation_boundary(i == num_micro_batches - 1)
 
-                micro_batch_output = run_sft_pipeline(
+            pipeline_backward = "loss_only" if backward and loss_reduction is not None else backward
+            micro_batch_output = run_pipeline(
+                self.engine,
+                args,
+                micro_batch,
+                meta_data,
+                processing,
+                device=self._device,
+                backward=pipeline_backward,
+                return_tensors=return_tensors,
+                loss_object=loss_object,
+            )
+            if backward and loss_reduction is not None:
+                apply_packed_loss_reduction(
                     self.engine,
-                    micro_batch,
-                    meta_data,
-                    processing,
-                    device=self._device,
-                    backward=backward,
+                    micro_batch_output.pop("loss_tensor"),
+                    loss_reduction.loss_scales[i],
+                    backward=True,
                 )
-            else:
-                from arctic_platform.rl.processors import apply_packed_loss_reduction
-                from arctic_platform.rl.processors import run_pipeline
-
-                # A planned request leaves the engine's boundary flag set, so this loop sets it too.
-                if backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
-                    self.engine.set_gradient_accumulation_boundary(i == num_micro_batches - 1)
-
-                pipeline_backward = "loss_only" if backward and loss_reduction is not None else backward
-                micro_batch_output = run_pipeline(
-                    self.engine,
-                    args,
-                    micro_batch,
-                    meta_data,
-                    processing,
-                    device=self._device,
-                    backward=pipeline_backward,
-                    return_tensors=return_tensors,
-                    loss_object=loss_object,
-                )
-                if backward and loss_reduction is not None:
-                    apply_packed_loss_reduction(
-                        self.engine,
-                        micro_batch_output.pop("loss_tensor"),
-                        loss_reduction.loss_scales[i],
-                        backward=True,
-                    )
 
             if i == 0:
                 pr0(f"[DeepSpeedWorker] {tag}: {i=}/{num_micro_batches=} {micro_batch_output.keys()=}")
