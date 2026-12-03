@@ -266,11 +266,39 @@ def test_rank_zero_reports_each_gates_drift_from_its_post_init_copy_after_every_
     assert moved["routers"]["router"] == pytest.approx(want, rel=1e-5)
 
 
-def test_a_gate_weight_zero_3_partitioned_is_refused_at_construction():
+class _Adapted(torch.nn.Module):
+    """A gate wrapped the way an adapter wraps it: the base weight stays reachable, the module is not nn.Linear."""
+
+    def __init__(self, base: torch.nn.Linear) -> None:
+        super().__init__()
+        self.base_layer, self.in_features = base, base.in_features
+        self.weight = base.weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base_layer(x)
+
+
+@pytest.mark.parametrize("gate", ["zero-3 partition", "adapter"])
+def test_a_gate_that_is_not_a_whole_linear_is_refused_at_construction(gate):
     model, _hooked_callback, trainer = _hooked(stride=1)
-    model.router.gate.weight.data = torch.empty(0)
-    with pytest.raises(NotImplementedError, match="whole gate weight"):
+    if gate == "adapter":
+        model.router.gate = _Adapted(model.router.gate)
+    else:
+        model.router.gate.weight.data = torch.empty(0)
+    with pytest.raises(NotImplementedError, match="whole nn.Linear"):
         RouterStatsCallback(_training_config(stride=1)).post_init(trainer)
+
+
+def test_a_margin_just_below_a_decimal_edge_counts_below_it():
+    """float32(0.01) is just below 0.01: the bins compare against the edges as published, not their float32 copies."""
+    model = _identity_router("sigmoid")
+    torch.nn.init.constant_(model.router.gate.weight, -1000.0)  # every score saturates to exactly 0
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(torch.ones(1, EXPERTS), torch.tensor([1.0, 0.01, 0.0, 0.0]))
+
+    histogram = _reported(hooked)["margin_histogram"]
+    assert histogram[: MARGIN_EDGES.index(1e-2) + 1].sum() == 1
 
 
 def test_fresh_replay_rows_do_not_inflate_replay_agreement():

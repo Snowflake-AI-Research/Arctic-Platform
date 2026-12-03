@@ -26,7 +26,8 @@ zero-fills, as ``top_k`` tokens on expert 0. These statistics keep their own per
   true replays (not ``ROUTER_REPLAY_FRESH``), the fraction of those experts the router's own top-k also picks.
   Fresh-replay rows are excluded: the router already replaced them with its own choice, so agreement would be
   1.0 by construction.
-- ``margin_histogram``: on the same sample, how many tokens have each top-k margin, the router's ``top_k``-th
+- ``margin_histogram``: on the same sample (alignment padding included, as below), how many tokens have each top-k
+  margin, the router's ``top_k``-th
   minus its next score as routing ranks them (with the expert bias). Bin 0 counts margins below
   ``MARGIN_EDGES[0]``, bin ``i`` margins in ``[MARGIN_EDGES[i - 1], MARGIN_EDGES[i])`` and the last bin margins of
   ``MARGIN_EDGES[-1]`` or more; the bins sum to ``sampled_tokens``.
@@ -95,13 +96,17 @@ class RouterStatsCallback(MetricsCallback):
                 raise ValueError(f"router_stats cannot read {name}: a top-1 replay pad row looks like expert 0")
             if router.top_k >= router.num_experts:
                 raise ValueError(f"router_stats cannot read {name}: it routes to every expert, so it has no margin")
+            # An adapter's update would be missing from the drift, and ZeRO-3 leaves each rank a partition.
+            if not isinstance(router.gate, torch.nn.Linear) or router.gate.weight.shape != (
+                router.num_experts,
+                router.gate.in_features,
+            ):
+                raise NotImplementedError(f"router_stats needs {name}'s gate as a whole nn.Linear on each rank")
             weight = router.gate.weight
-            if weight.shape != (router.num_experts, router.gate.in_features):
-                raise NotImplementedError(f"router_stats needs {name}'s whole gate weight on each rank, not ZeRO-3's")
             totals = torch.zeros(
                 router.num_experts + len(_TOTALS) + len(MARGIN_EDGES) + 1, dtype=torch.float32, device=weight.device
             )
-            edges = torch.tensor(MARGIN_EDGES, dtype=torch.float32, device=weight.device)
+            edges = torch.tensor(MARGIN_EDGES, dtype=torch.float64, device=weight.device)
             router.register_forward_hook(self._hook(len(self._layers), totals, edges), with_kwargs=True)
             self._layers.append((name, totals))
             self._calls.append(0)
@@ -205,7 +210,7 @@ class RouterStatsCallback(MetricsCallback):
                 scores = router.route_scores(logits)
                 ranked = scores if expert_bias is None else scores + expert_bias
                 kept, dropped = torch.topk(ranked, top_k + 1, dim=-1).values[:, -2:].unbind(-1)
-                bins = torch.bucketize(kept - dropped, edges, right=True)
+                bins = torch.bucketize((kept - dropped).double(), edges, right=True)
                 totals[experts + len(_TOTALS) :].index_add_(0, bins, sampled)
                 sampled_tokens = sampled.sum()
                 sums = [sampled_tokens, sampled @ entropy]
