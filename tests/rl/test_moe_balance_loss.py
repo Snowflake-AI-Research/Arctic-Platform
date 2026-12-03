@@ -16,7 +16,8 @@
 
 Every test enters at ``run_pipeline`` with a packed call, as packed dispatch makes it, on a small MoE language
 model: two ``MoE`` layers (sigmoid gate, top-2 of 8 experts, normalized and scaled weights) behind the Arctic Platform
-LM head, replaying recorded routes. Its tokens do not mix, so a token window of the call is an exact sequence-parallel shard.
+LM head, replaying recorded routes. Its tokens do not mix, so a token window of the call is an exact sequence-parallel
+shard.
 """
 
 from __future__ import annotations
@@ -142,7 +143,8 @@ def _routers(model: nn.Module):
 
 def _call(first=0, rows=ROWS, pad=0, window=slice(None), advantages=ADVANTAGES):
     """One packed call of ``rows`` from request token ``first``, as packed dispatch makes it: right-padded by ``pad``
-    tokens (position 0, zero routes, no loss) folded into the last row, then cut to ``window``; one boundary per row."""
+    tokens (position 0, zero routes, no loss) folded into the last row, then cut to ``window``; one boundary per
+    row."""
     tokens = slice(first, first + sum(rows))
     input_ids = torch.cat([IDS[tokens], torch.zeros(pad, dtype=IDS.dtype)])[window]
     positions = torch.cat([*(torch.arange(length) for length in rows), torch.zeros(pad, dtype=torch.long)])[window]

@@ -1448,7 +1448,8 @@ def _local_grpo_packed_loss_reduction(
             f"loss_fn {loss_fn_name!r} requires a globally normalized additive "
             "policy objective when split into multiple packed microbatches"
         )
-    if _resolve_moe_balance(config, microbatches[0]) > 0.0 and len(microbatches) > 1 and not reduction.loss_is_additive:
+    balance = _resolve_moe_balance(config, microbatches[0]) > 0.0
+    if balance and len(microbatches) > 1 and not reduction.loss_is_additive:
         raise ValueError(
             "moe_balance_loss_coef > 0 requires a globally normalized additive policy objective when split into "
             "multiple packed microbatches"

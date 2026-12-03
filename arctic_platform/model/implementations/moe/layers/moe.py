@@ -20,13 +20,13 @@ from ..config import EPCommBackend
 from ..distributed.combine_replay import CombineReplay
 from ..distributed.ep_backend import get_ep_comm_module
 from ..distributed.ep_backend import uses_dispatch_ep
+from ...gpu.router_replay_recompute import _checkpoint_contexts
+from ...gpu.router_replay_recompute import _in_recompute as in_recompute
+from ...gpu.router_replay_recompute import _install_recompute_detector as install_recompute_detector
 from ...kernels.sonic_experts import sonic_routed_experts
 from ...kernels.sonic_experts import sonic_routed_experts_applicable
 from ..routing_weights import apply_routing_weights
 from ..routing_weights import weighted_down_projection
-from ...gpu.router_replay_recompute import _checkpoint_contexts
-from ...gpu.router_replay_recompute import _in_recompute as in_recompute
-from ...gpu.router_replay_recompute import _install_recompute_detector as install_recompute_detector
 
 # ``routed_experts`` value marking a token with no captured routing: a caller that tolerates missing captures
 # (such as a trainer replaying sampler routing) sets it, and an opted-in router selects that token's experts with
