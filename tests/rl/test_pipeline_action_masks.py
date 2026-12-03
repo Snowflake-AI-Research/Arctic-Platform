@@ -169,7 +169,28 @@ def test_only_a_chunked_lm_head_applies_action_masks():
     assert model_applies_action_masks(moe)
 
 
-def test_chunked_head_scores_packed_rows_as_it_scores_each_row_alone():
+@pytest.mark.parametrize(
+    "row_masks",
+    [
+        # Each constraint allows the token its row holds at that position: 7 in row 0, and 2 and 4 in row 1.
+        [_mask(3, [2], token_ids=(7, 0)), _mask(4, [1, 3], token_ids=(2, 4))],
+        # A deny set with no tokens still masks the tokens at or past the mask's vocab_size.
+        [
+            None,
+            {
+                "seq_len": 4,
+                "vocab_size": 6,
+                "positions": [2],
+                "set_indices": [0],
+                "set_modes_allow": [False],
+                "set_offsets": [0, 0],
+                "token_ids": [],
+            },
+        ],
+    ],
+    ids=["allow-sets", "empty-deny-set"],
+)
+def test_chunked_head_scores_packed_rows_as_it_scores_each_row_alone(row_masks):
     torch.manual_seed(3)
     model = _TokenwiseCausalLM()
     enable_chunked_lm_head_logprobs(model, token_chunk_size=2, vocab_chunk_size=3, fp32_lm_head=True)
@@ -183,8 +204,6 @@ def test_chunked_head_scores_packed_rows_as_it_scores_each_row_alone():
             outputs.append(out["logprobs"])
             return out
 
-    # Each constraint allows the token its row holds at that position: 7 in row 0, and 2 and 4 in row 1.
-    row_masks = [_mask(3, [2], token_ids=(7, 0)), _mask(4, [1, 3], token_ids=(2, 4))]
     run_pipeline(
         _ModelEngine(),
         (),
@@ -211,7 +230,7 @@ def test_chunked_head_scores_packed_rows_as_it_scores_each_row_alone():
             labels=batch["labels"][row][valid].unsqueeze(0),
             dss_compute_logprobs=True,
         )["logprobs"]
-        assert not torch.allclose(alone, unmasked)
+        assert torch.allclose(alone, unmasked) == (masks is None)
         expected.append(alone)
     torch.testing.assert_close(outputs[0], torch.cat(expected, dim=1))
 

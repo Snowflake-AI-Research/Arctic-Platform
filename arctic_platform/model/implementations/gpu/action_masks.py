@@ -200,9 +200,8 @@ def action_masks_from_entries(
             positions.append(int(position))
             set_indices.append(set_index)
             continue
+        # A set with no tokens still constrains: the head masks every token at or past the mask's vocab_size.
         ids = tuple(sorted(int(token_id) for token_id in raw_ids))
-        if not ids:
-            continue
         key = (bool(mode_allow), ids)
         set_index = set_keys.get(key)
         if set_index is None:
