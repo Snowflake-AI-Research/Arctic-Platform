@@ -53,19 +53,16 @@ def fast_storage(tmp_path, monkeypatch):
 @pytest.fixture(params=["native", "cortex"])
 def recipe(tmp_path, request):
     def create(dtype="bfloat16", *, training_dtype=MISSING, accumulation="fp32"):
-        worker = {"sp_size": 1, "attn_implementation": "sdpa"}
+        worker = {"sp_size": 1}
         if training_dtype is not MISSING:
             worker["dtype"] = training_dtype
-        ds = {
-            "bf16": {"enabled": True},
-            "data_types": {"grad_accum_dtype": accumulation},
-        }
+        ds = {"data_types": {"grad_accum_dtype": accumulation}}
         if request.param == "native":
             raw = {
                 "model_name": "Qwen/Qwen3-0.6B",
                 "training_gpus": 1,
                 "max_seq_len": 128,
-                "training": {"ds_config": ds, "ds_worker_config": worker},
+                "training": {"attn_implementation": "sdpa", "ds_config": ds, "ds_worker_config": worker},
             }
             if dtype is not MISSING:
                 raw["dtype"] = dtype
@@ -73,7 +70,13 @@ def recipe(tmp_path, request):
             sub_job = {
                 "job_type": "training",
                 "model_name": "Qwen/Qwen3-0.6B",
-                "training_config": {"n_gpus": 1, "max_seq_len": 128, "ds_config": ds, **worker},
+                "training_config": {
+                    "n_gpus": 1,
+                    "max_seq_len": 128,
+                    "attn_implementation": "sdpa",
+                    "ds_config": ds,
+                    **worker,
+                },
             }
             if dtype is not MISSING:
                 sub_job["dtype"] = dtype
@@ -96,6 +99,75 @@ def untouched(config):
 
 def forbidden(*args, **kwargs):
     pytest.fail("dtype admission reached model preparation, placement or target execution")
+
+
+def test_native_training_settings_survive_legacy_view_and_width(tmp_path, fast_storage):
+    raw = {
+        "model_name": "example/model",
+        "training_gpus": 2,
+        "training": {
+            "optimizer": {"lr": 0.0002},
+            "fp32_masters": True,
+            "attn_implementation": "sdpa",
+            "mb_spec": {"max_tokens_per_mb": 128},
+            "debug": {"full_determinism": True},
+            "ds_worker_config": {"sp_size": 1},
+        },
+    }
+    source = tmp_path / "native.json"
+    source.write_text(json.dumps(raw))
+    config = config_module.load_config(source)
+    placed = config.at_gpu_width(4)
+    assert config.training["optimizer"]["lr"] == 0.0002
+    assert config.optimizer_dtype == "float32"
+    assert placed.native.training_gpus == 4
+    assert placed.native.training.model_dump() == config.native.training.model_dump() | {"ds_config": {}}
+    client = gateway.training_client_config(placed, CortexConfig(base_url="http://127.0.0.1:1"))
+    submitted = client.to_cortex()[0]["training_config"]
+    assert submitted["optimizer"]["lr"] == 0.0002
+    assert submitted["fp32_masters"] is True
+    assert submitted["attn_implementation"] == "sdpa"
+    assert submitted["mb_spec"]["max_tokens_per_mb"] == 128
+    assert submitted["debug"]["full_determinism"] is True
+    assert submitted["sp_size"] == 1
+    payload = gateway.build_payload(placed.training, "model", 1234)
+    local = gateway._training_client_config(gateway.GatewaySession(fast_storage / "work", 4, OnPremConfig()), payload)
+    local_training = local.to_onprem("training")["training_config"]
+    assert local_training["optimizer"]["lr"] == 0.0002
+    assert local_training["attn_implementation"] == "sdpa"
+    assert local_training["mb_spec"] is None
+    payload["training_config"]["mb_spec"]["num_micro_batches"] = 2
+    local = gateway._training_client_config(gateway.GatewaySession(fast_storage / "work", 4, OnPremConfig()), payload)
+    assert local.to_onprem("training")["training_config"]["mb_spec"]["num_micro_batches"] == 2
+
+
+def test_service_deepspeed_overrides_survive_cortex_translation(tmp_path, fast_storage):
+    ds = {
+        "bf16": {"enabled": True, "bf16_master_weights_and_grads": True, "bf16_optimizer_states": True},
+        "gradient_accumulation_steps": 1,
+        "data_types": {"grad_accum_dtype": "fp32"},
+    }
+    settings = {
+        "n_gpus": 1,
+        "max_seq_len": 128,
+        "attn_implementation": "sdpa",
+        "optimizer": {"lr": 0.0002},
+        "ds_config": ds,
+    }
+    source = tmp_path / "service.json"
+    source.write_text(
+        json.dumps({"sub_job_configs": [{"job_type": "training", "model_name": "model", "training_config": settings}]})
+    )
+    config = config_module.load_config(source)
+    client = gateway.training_client_config(config, CortexConfig(base_url="http://127.0.0.1:1"))
+    submitted = client.to_cortex()[0]["training_config"]
+    assert submitted["ds_config"] == ds
+    assert submitted["optimizer"]["lr"] == 0.0002
+    assert submitted["attn_implementation"] == "sdpa"
+    assert config.training == settings
+    payload = gateway.build_payload(settings, "model", 1234)
+    with pytest.raises(ValueError, match="on-prem training cannot represent service DeepSpeed settings"):
+        gateway._training_client_config(gateway.GatewaySession(fast_storage, 1, OnPremConfig()), payload)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "fp32", "float16", "fp16", "float64", "not-a-dtype"])

@@ -1200,7 +1200,7 @@ class TestGatherTrainingRefs(TestCasePlus):
             hold, started = asyncio.Event(), asyncio.Event()
             log = []
 
-            async def step():
+            async def step(learning_rate=None):
                 started.set()
                 await hold.wait()
                 log.append("step-finished")

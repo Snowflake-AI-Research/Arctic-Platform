@@ -365,6 +365,8 @@ class LoadedConfig:
 
         dtype = str(self.sub_job.get("dtype") or self.training.get("dtype") or "bfloat16").lower()
         default_bf16 = dtype in ("bfloat16", "bf16") and not os.environ.get("DSS_FP32_MASTERS")
+        if self.native is not None:
+            return "bfloat16" if default_bf16 and not self.native.training.fp32_masters else "float32"
         ds_config = self.training.get("ds_config") or {}
         bf16 = ds_config.get("bf16") if "bf16" in ds_config else None
         master_bf16 = default_bf16 if bf16 is None else bool(bf16.get("bf16_master_weights_and_grads", False))
@@ -423,15 +425,7 @@ class LoadedConfig:
         native = self.native
         if native is not None:
             native_training = native.training.model_copy(
-                update={
-                    "ds_config": deepcopy(training.get("ds_config") or {}),
-                    "ds_worker_config": {
-                        key: deepcopy(value)
-                        for key, value in training.items()
-                        if key
-                        not in {"n_gpus", "max_seq_len", "ds_config", "train_batch_size", "optimizer", "peft_config"}
-                    },
-                },
+                update={"ds_config": deepcopy(training.get("ds_config") or {})},
                 deep=True,
             )
             native = native.model_copy(
@@ -605,7 +599,13 @@ def _optimizer_from_ds(value: Any) -> Dict[str, Any] | None:
 def _legacy_views(native: ArcticClientConfig) -> tuple[Dict[str, Any], List[Dict[str, Any]]]:
     ds = deepcopy(native.training.ds_config or {})
     worker = deepcopy(native.training.ds_worker_config or {})
-    training = {**worker, "n_gpus": native.training_gpus, "max_seq_len": native.max_seq_len, "ds_config": ds}
+    training = {
+        **worker,
+        **{key: value for key, value in native.training.engine_settings().items() if value is not None},
+        "n_gpus": native.training_gpus,
+        "max_seq_len": native.max_seq_len,
+        "ds_config": ds,
+    }
     for key in ("train_batch_size", "gradient_clipping"):
         if key in ds:
             training[key] = ds[key]
@@ -682,13 +682,9 @@ def _load_cortex_recipe(path: Path, raw: dict) -> LoadedConfig:
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{path}: {role}.{name} must be a positive integer")
         if role == "training":
-            ReviewedTrainingConfig.model_validate(
-                {
-                    "ds_config": settings.get("ds_config"),
-                    "ds_worker_config": settings,
-                    "weight_format": sub.get("weight_format"),
-                }
-            )
+            if settings.get("ds_config") is not None and not isinstance(settings["ds_config"], dict):
+                raise ValueError(f"{path}: training.ds_config must be an object")
+            ReviewedTrainingConfig.model_validate({"weight_format": sub.get("weight_format")})
         else:
             ReviewedSamplingConfig.model_validate({"weight_format": sub.get("weight_format")})
     selected = next((sub for sub in sub_jobs if sub["job_type"] == "training"), sub_jobs[0])

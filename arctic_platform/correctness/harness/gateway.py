@@ -58,6 +58,8 @@ from arctic_platform.client import ArcticClientConfig
 from arctic_platform.client import CortexConfig
 from arctic_platform.client import OnPremConfig
 from arctic_platform.client.requests import log_probs_request
+from arctic_platform.common.model_option_aliases import ACTIVATION_CHECKPOINTING_NAMES
+from arctic_platform.common.training_settings import _ENGINE_OWNED_DS_KEYS
 from arctic_platform.correctness.harness.config import LoadedConfig
 from arctic_platform.correctness.harness.config import ReviewedClientConfig
 from arctic_platform.correctness.harness.config import ReviewedSamplingConfig
@@ -1202,40 +1204,42 @@ def gateway(
     )
 
 
-def _ds_optimizer(value: Any) -> dict | None:
-    if not isinstance(value, dict):
-        return None
-    value = deepcopy(value)
-    name = value.pop("name", value.pop("type", "AdamW"))
-    return {"type": name, "params": value}
-
-
 def _training_client_config(session: GatewaySession, payload: dict) -> ArcticClientConfig:
     if "local_model_dir" in payload and not isinstance(getattr(session, "backend", None), CortexConfig):
         raise ValueError("initial training model directory requires local Cortex")
     tc = deepcopy(payload["training_config"])
     n_gpus = int(tc.pop("n_gpus"))
     max_seq_len = int(tc.pop("max_seq_len", 8192))
-    ds = deepcopy(tc.pop("ds_config", {}))
-    train_batch_size = tc.pop("train_batch_size", None)
-    gradient_clipping = tc.pop("gradient_clipping", None)
-    optimizer = tc.pop("optimizer", None)
+    ds = deepcopy(tc.pop("ds_config", None) or {})
     peft = tc.pop("peft_config", None)
-    if train_batch_size is not None:
-        ds.setdefault("train_batch_size", train_batch_size)
-    if gradient_clipping is not None:
-        ds.setdefault("gradient_clipping", gradient_clipping)
-    if optimizer is not None:
-        ds.setdefault("optimizer", _ds_optimizer(optimizer))
-    activation_checkpointing = tc.pop("activation_checkpointing", None)
-    if activation_checkpointing is not None:
-        tc.setdefault("enable_gradient_checkpointing", bool(activation_checkpointing))
-    debug = tc.get("debug") if isinstance(tc.get("debug"), dict) else {}
     backend = getattr(session, "backend", OnPremConfig())
+    service_ds_config = None
+    owned = set(ds) & _ENGINE_OWNED_DS_KEYS.keys()
+    if owned:
+        if not isinstance(backend, CortexConfig):
+            raise ValueError(f"on-prem training cannot represent service DeepSpeed settings: {sorted(owned)}")
+        service_ds_config = ds
+        ds = {key: value for key, value in ds.items() if key not in owned}
+    typed_names = set(ReviewedTrainingConfig.model_fields) | set(ACTIVATION_CHECKPOINTING_NAMES)
+    typed = {key: tc.pop(key) for key in list(tc) if key in typed_names}
+    if not isinstance(backend, CortexConfig) and typed.get("mb_spec"):
+        mb_spec = dict(typed["mb_spec"])
+        mb_spec.pop("max_tokens_per_mb", None)
+        typed["mb_spec"] = {key: value for key, value in mb_spec.items() if value is not None} or None
+    debug = typed.get("debug") if isinstance(typed.get("debug"), dict) else {}
+    typed.setdefault("optimizer", None)
     checkpoint_path = None
     if not isinstance(backend, CortexConfig):
         workdir = require_data_fast_path(session.workdir, label="training workdir")
         checkpoint_path = str(require_data_fast_path(workdir / "checkpoints", label="training checkpoint output"))
+    typed.update(
+        weight_format=payload.get("weight_format"),
+        full_determinism=bool(debug.get("full_determinism", False)),
+        checkpoint_path=checkpoint_path,
+        ds_config=ds,
+        ds_worker_config=tc,
+        peft=peft,
+    )
     config_type = CortexTrainingConfig if isinstance(backend, CortexConfig) else ReviewedClientConfig
     return config_type(
         model_name=payload["model_name"],
@@ -1243,16 +1247,13 @@ def _training_client_config(session: GatewaySession, payload: dict) -> ArcticCli
         dtype=payload.get("dtype"),
         max_seq_len=max_seq_len,
         training_gpus=n_gpus,
-        training=ReviewedTrainingConfig(
-            weight_format=payload.get("weight_format"),
-            full_determinism=bool(debug.get("full_determinism", False)),
-            checkpoint_path=checkpoint_path,
-            ds_config=ds,
-            ds_worker_config=tc,
-            peft=peft,
-        ),
+        training=ReviewedTrainingConfig(**typed),
         backend=backend,
-        **({"hardware": payload.get("hardware")} if isinstance(backend, CortexConfig) else {}),
+        **(
+            {"hardware": payload.get("hardware"), "service_ds_config": service_ds_config}
+            if isinstance(backend, CortexConfig)
+            else {}
+        ),
         **(
             {"initial_training_model_dir": payload["local_model_dir"]}
             if "local_model_dir" in payload and isinstance(backend, CortexConfig)
@@ -1784,6 +1785,7 @@ def training_client_config(
             training=client_config.training,
             backend=client_config.backend,
             hardware=client_config.hardware,
+            service_ds_config=client_config.service_ds_config,
         )
     if source_checkpoint_info is not None:
         client_config = type(client_config).model_validate(

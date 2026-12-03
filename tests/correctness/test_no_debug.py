@@ -154,9 +154,9 @@ class TestNoDebugCorrectness(TestCasePlus):
                     "training": {
                         "ds_worker_config": {
                             "sp_size": 1,
-                            "attn_implementation": "sdpa",
-                            "max_tokens_per_mb": 32,
                         },
+                        "attn_implementation": "sdpa",
+                        "mb_spec": {"max_tokens_per_mb": 32},
                         "ds_config": {"data_types": {"grad_accum_dtype": "fp32"}},
                     },
                     "sampling": {},

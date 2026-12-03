@@ -162,6 +162,7 @@ class CortexTrainingConfig(ReviewedClientConfig):
     source_checkpoint_info: dict[str, str] | None = None
     inference_tensor_parallel_size: StrictInt | None = None
     initial_training_model_dir: str | None = None
+    service_ds_config: dict | None = None
 
     @classmethod
     def from_reviewed(cls, native: ArcticClientConfig, **updates) -> Self:
@@ -176,6 +177,8 @@ class CortexTrainingConfig(ReviewedClientConfig):
 
     @model_validator(mode="after")
     def _check_source(self) -> Self:
+        if self.service_ds_config is not None and not isinstance(self.backend, CortexConfig):
+            raise ValueError("service DeepSpeed config requires CortexConfig")
         if self.initial_training_model_dir is not None:
             from arctic_platform.correctness.harness.gateway import require_local_cortex_gateway
             from arctic_platform.correctness.harness.inference import validate_initial_training_model_dir
@@ -260,6 +263,8 @@ class CortexTrainingConfig(ReviewedClientConfig):
         debug.setdefault("full_determinism", self.training.full_determinism)
         extra["debug"] = debug
         sub["training_config"] = {**extra, **sub["training_config"]}
+        if self.service_ds_config is not None:
+            sub["training_config"]["ds_config"] = deepcopy(self.service_ds_config)
         if self.source_checkpoint_info is not None:
             sub["source_checkpoint_info"] = dict(self.source_checkpoint_info)
         if self.initial_training_model_dir is not None:
