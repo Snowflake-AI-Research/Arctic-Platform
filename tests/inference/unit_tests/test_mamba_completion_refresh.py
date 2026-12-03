@@ -112,7 +112,7 @@ def manager_methods(monkeypatch):
     monkeypatch.setitem(sys.modules, interface.__name__, interface)
     ns["original_window_cap"] = ns["WindowSpec"].max_admission_blocks_per_request
     vllm = ModuleType("vllm")
-    vllm.__version__ = "0.33.0rc1.dev1045+gf905e7007"
+    vllm.__version__ = "0.34.0"
     monkeypatch.setitem(sys.modules, "vllm", vllm)
     # Loading the patch through the required entry point also covers vanilla vLLM.
     from arctic_platform.inference import vllm as patches
@@ -123,14 +123,11 @@ def manager_methods(monkeypatch):
         ("router_replay", "ensure_router_replay_vllm_patches"),
         ("xgrammar_stop_mask", "ensure_xgrammar_stop_mask_fix"),
         ("dense_prompt_logprobs", "ensure_dense_prompt_logprobs_patch"),
-        ("flashmla_sparse_dcp", "ensure_flashmla_sparse_bf16_dcp"),
-        ("spec_decode_grammar", "ensure_spec_decode_grammar_fix"),
         ("hybrid_state_fixes", "apply_hybrid_state_fixes"),
         ("tp_spec_decode_sync", "ensure_tp_spec_decode_sync"),
         ("kv_group_size", "ensure_kv_group_size_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
         ("glm5next_lora", "ensure_glm5next_lora"),
-        ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")

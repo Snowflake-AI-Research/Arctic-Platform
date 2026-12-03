@@ -15,8 +15,8 @@
 
 from importlib.metadata import requires
 
-VLLM_VERSION_V2 = "0.33.0rc1.dev1045+gf905e7007"
-SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_V2,)
+VLLM_VERSION_034 = "0.34.0"
+SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_034,)
 
 
 def get_compatible_vllm_version():
@@ -25,8 +25,6 @@ def get_compatible_vllm_version():
     for raw in requires("arctic-platform") or ():
         req = Requirement(raw)
         if req.name == "vllm" and req.marker.evaluate({"extra": "inference"}):
-            if req.url:
-                return VLLM_VERSION_V2
             return next(iter(req.specifier)).version
 
 
