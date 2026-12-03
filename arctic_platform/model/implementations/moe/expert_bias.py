@@ -59,8 +59,12 @@ def expert_bias_update_rate(training_config: Mapping[str, Any]) -> float:
     return rate
 
 
-def biased_moe_layers(model: nn.Module) -> list[tuple[str, MoE]]:
-    return [(name, m) for name, m in model.named_modules() if isinstance(m, MoE) and m.expert_bias is not None]
+def biased_moe_layers(model: nn.Module) -> list[tuple[str, MoE, torch.Tensor]]:
+    return [
+        (name, m, m.expert_bias)
+        for name, m in model.named_modules()
+        if isinstance(m, MoE) and m.expert_bias is not None
+    ]
 
 
 class ExpertLoadCallback(MetricsCallback):
@@ -76,12 +80,12 @@ class ExpertLoadCallback(MetricsCallback):
         return expert_bias_update_rate(training_config) > 0.0
 
     def post_init(self, trainer: Trainer) -> None:
-        for name, moe in biased_moe_layers(trainer.model):
+        for name, moe, bias in biased_moe_layers(trainer.model):
             if moe.router.top_k < 2:
                 raise ValueError(f"{RATE_KEY} cannot count {name}: a top-1 replay pad row looks like expert 0")
-            if moe.expert_bias.dtype != torch.float32:
-                raise NotImplementedError(f"{RATE_KEY} needs an fp32 expert_bias, {name} has {moe.expert_bias.dtype}")
-            counts = torch.zeros(moe.router.num_experts, dtype=torch.int64, device=moe.expert_bias.device)
+            if bias.dtype != torch.float32:
+                raise NotImplementedError(f"{RATE_KEY} needs an fp32 expert_bias, {name} has {bias.dtype}")
+            counts = torch.zeros(moe.router.num_experts, dtype=torch.int64, device=bias.device)
             moe.router.register_forward_hook(self._hook(counts))
             self._layers.append((name, counts))
         if not self._layers:
@@ -138,10 +142,10 @@ def update_expert_bias(model: nn.Module, load: Mapping[str, Any], rate: float) -
     Returns each layer's new bias. Computed in float64 on the host, so every rank adds the same fp32 step.
     """
     updated = {}
-    for name, moe in biased_moe_layers(model):
+    for name, _, bias in biased_moe_layers(model):
         counts = torch.as_tensor(np.asarray(load[name]), dtype=torch.float64)
         step = rate * torch.sign(counts.mean() - counts)
         step -= step.mean()
-        moe.expert_bias.add_(step.to(device=moe.expert_bias.device, dtype=moe.expert_bias.dtype))
-        updated[name] = moe.expert_bias.to("cpu", copy=True).numpy()
+        bias.add_(step.to(device=bias.device, dtype=bias.dtype))
+        updated[name] = bias.to("cpu", copy=True).numpy()
     return updated
