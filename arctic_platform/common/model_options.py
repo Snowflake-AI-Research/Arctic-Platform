@@ -71,6 +71,25 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "tiled_remat.token_budget",
+        runs_in="trainer",
+        goal="memory",
+        why=(
+            "Recompute packed attention and linear-attention mixers in whole-sample tiles of this many tokens; also"
+            " the row-chunk size of the fp32-parity fused norms."
+        ),
+        source="`patches.tiled_remat.token_budget`",
+        registry=registry,
+    )
+    register_option(
+        "tiled_remat.tile_forward",
+        runs_in="trainer",
+        goal="memory",
+        why="Tile the first, no-grad mixer forward too, so the layer recompute does not hold full-row mixer buffers.",
+        source="`patches.tiled_remat.tile_forward`",
+        registry=registry,
+    )
+    register_option(
         "lm_head.fp32",
         runs_in="both",
         goal="parity",

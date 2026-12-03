@@ -48,6 +48,8 @@ EXPECTED_KEYS = {
     "checkpointing.targets": ("trainer", "memory"),
     "checkpointing.offload": ("trainer", "memory"),
     "tiled_mlp.token_chunk_size": ("trainer", "memory"),
+    "tiled_remat.token_budget": ("trainer", "memory"),
+    "tiled_remat.tile_forward": ("trainer", "memory"),
     "lm_head.fp32": ("both", "parity"),
     "lm_head.token_chunk_size": ("trainer", "memory"),
     "lm_head.vocab_chunk_size": ("trainer", "memory"),

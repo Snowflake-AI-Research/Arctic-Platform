@@ -41,6 +41,15 @@ class ActivationOffloadConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
     enabled: bool = Field(False, description="Stream checkpointed block boundaries to CPU.")
+    engine: Literal["arctic", "deepspeed"] = Field(
+        "arctic",
+        description=(
+            'Offload implementation. "arctic": Arctic Platform\'s saved-tensor hooks, tuned by the fields below. '
+            '"deepspeed": DeepSpeed\'s native non-reentrant CPU-offload checkpoint '
+            "(enable_native_activation_checkpoint_offload), which needs gradient checkpointing on every layer and "
+            "ignores the tuning fields below."
+        ),
+    )
     keep_last_n: int = Field(1, ge=0, description="Boundaries to leave resident on GPU.")
     use_streams: bool = Field(True, description="Overlap offload copies on side streams.")
     tensor_size_threshold: int = Field(1 << 20, ge=0, description="Minimum saved-tensor size in bytes to offload.")
@@ -185,6 +194,28 @@ class TiledMlpPatch(BaseModel):
     token_chunk_size: PositiveInt = Field(..., description="Maximum tokens per recomputed dense-MLP tile.")
 
 
+class TiledRematPatch(BaseModel):
+    """Recompute packed attention and linear-attention mixers in token tiles of whole samples."""
+
+    model_config = ConfigDict(extra="forbid", validate_default=True)
+
+    token_budget: PositiveInt = Field(
+        8192,
+        description=(
+            "Maximum tokens per packed mixer tile. Also the row-chunk size of the fp32-parity fused norms, "
+            "so their fp32 backward spans at most this many tokens."
+        ),
+    )
+    tile_forward: bool = Field(
+        False,
+        description=(
+            "Also run the first, no-grad mixer forward tile by tile instead of over the whole packed row, so that "
+            "per-layer gradient checkpointing does not rebuild the full-sequence mixer workspace when it recomputes "
+            "the layer in backward."
+        ),
+    )
+
+
 class Patches(BaseModel):
     """Optional features applied to the model after it is loaded."""
 
@@ -200,6 +231,9 @@ class Patches(BaseModel):
     )
     compile: CompilePatch | None = Field(None, description="Per-transformer-layer torch.compile settings.")
     tiled_mlp: TiledMlpPatch | None = Field(None, description="Recompute dense MLPs in token tiles.")
+    tiled_remat: TiledRematPatch | None = Field(
+        None, description="Recompute packed mixers in whole-sample tiles. None disables."
+    )
     lm_head: LmHeadPatch | None = Field(None, description="LM-head precision and chunking.")
     zorro_train: ZorroTrainPatch | None = Field(None, description="ZoRRo Train patch (None disables).")
     peft: dict | None = Field(None, description="PEFT config; wrap after other patches, before the optimizer.")
@@ -211,6 +245,11 @@ class Patches(BaseModel):
         if self.activation_offload is not None:
             if self.gradient_checkpointing is False:
                 raise ValueError("activation_offload requires gradient_checkpointing")
+            if self.activation_offload.engine == "deepspeed" and self.gradient_checkpointing not in (True, 1):
+                raise ValueError(
+                    "activation_offload.engine='deepspeed' requires gradient_checkpointing on every layer "
+                    f"(true or 1), got {self.gradient_checkpointing!r}"
+                )
         if self.tiled_mlp is not None and self.compile is not None and self.compile.fullgraph:
             raise ValueError("compile.fullgraph cannot be combined with tiled_mlp")
         return self
