@@ -43,6 +43,7 @@ from arctic_platform.debug.weight_sync import maybe_observe_fused_expert_loras
 from arctic_platform.debug.weight_sync import maybe_observe_lora_build
 from arctic_platform.debug.weight_sync import maybe_record_built_lora_factors
 from arctic_platform.debug.weight_sync import maybe_record_lora_remapping
+from arctic_platform.inference.server import engine_step_profile
 from arctic_platform.inference.utils import require_supported_vllm_version
 
 logger = logging.getLogger(__name__)
@@ -460,6 +461,12 @@ class WeightSyncExtension:
     def _arl_cuda_sync(self) -> dict:
         torch.cuda.synchronize(self.device)
         return {"status": "ok"}
+
+    def start_engine_step_profile(self, start_step: int, num_steps: int) -> bool:
+        return engine_step_profile.start(self, start_step, num_steps)
+
+    def take_engine_step_profile(self) -> dict[str, bytes] | None:
+        return engine_step_profile.take(self)
 
     def cleanup_router_replay_shm(self) -> dict:
         return {
