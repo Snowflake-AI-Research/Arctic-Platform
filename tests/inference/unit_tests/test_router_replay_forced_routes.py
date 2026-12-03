@@ -342,7 +342,7 @@ def _two_turns(engine, between=None, skip_reads=False):
         return await asyncio.gather(request("a2", 3, "a1"), request("b2", 3, "b1"), request("c", 3), engine.run(5))
 
     a2, b2, c, _ = asyncio.run(turns())
-    returned = {name: cache.get(f"rr1:{name}").numpy() for name in prompts if f"rr1:{name}" in cache}
+    returned = {name: cache.get(f"rr1:{name}").tensor().numpy() for name in prompts if f"rr1:{name}" in cache}
     markers = {name: result["router_replay"] for name, result in [("a2", a2), ("b2", b2), ("c", c)]}
     return returned, {name: engine.finished[tuple(prompt)] for name, prompt in prompts.items()}, markers
 

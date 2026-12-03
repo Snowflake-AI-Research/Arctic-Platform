@@ -181,7 +181,7 @@ def test_pool_codes_past_16_bits_reach_the_trainer_decoder(monkeypatch, max_mode
     rows = (record.shape[1] - GLM53_LAYERS) // len(GLM53_SPARSE)
     cache = RouterReplayCacheTX(device="cpu", max_bytes=1 << 20)
     cache.put("sample", record.numpy())
-    cached = cache.get("sample")
+    cached = cache.get("sample").tensor()
     assert cached.dtype == torch.uint16
     received = cached.long()
     decoded = [

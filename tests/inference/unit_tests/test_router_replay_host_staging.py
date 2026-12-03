@@ -180,7 +180,7 @@ def _reference_send(rounds, snapshot, rank, nccl):
     for ops in [[op for op in ops if op.sender_rank == rank] for ops in rounds]:
         staged = []
         for op in ops:
-            t = snapshot[op.sample_id]
+            t = snapshot[op.sample_id].tensor()
             if op.token_range is not None:
                 t = t[op.token_range[0] : op.token_range[1]]
             staged.append((op, t.to("cpu").contiguous().view(torch.uint8)))
@@ -280,8 +280,44 @@ def test_captures_stored_during_a_send_stay_and_the_wire_carries_the_snapshot(si
     assert _same_fuses(group.nccl.fuses, expected) and len(group.nccl.fuses) == 3
     # Every send consumes only its snapshot, so a capture replaced during the send stays in both modes.
     assert sorted(tx.held_sample_ids()) == ["a", "rr1:late"]
-    assert torch.equal(tx.get("rr1:late"), late)
-    assert torch.equal(tx.get("a"), newer)
+    assert torch.equal(tx.get("rr1:late").tensor(), late)
+    assert torch.equal(tx.get("a").tensor(), newer)
+
+
+@pytest.mark.parametrize("rows", [2, 5], ids=["routing rows only", "wider capture"])
+@pytest.mark.parametrize("nccl_device", ["cuda:0", "cpu"], ids=["staged from host", "sent in place"])
+def test_a_continuation_sends_the_manifest_and_bytes_of_the_flat_capture_it_replaces(sim, rows, nccl_device):
+    # Three calls of one trajectory, each continuing the previous call's capture; widths as uint16 bytes.
+    gen = torch.Generator().manual_seed(0)
+    own = [torch.randint(0, 65536, (n, rows, 2), generator=gen).to(torch.uint16) for n in (5, 3, 4)]
+    ids = ["rr1:0", "rr1:1", "rr1:2"]
+    # Windows that cross chunk edges, lie inside one chunk, and are empty.
+    receivers = [
+        _receiver_manifest(0, ids, {"rr1:1": (4, 8), "rr1:2": (2, 11)}),
+        _receiver_manifest(1, ids[1:], {"rr1:1": (5, 7), "rr1:2": (12, 12)}),
+    ]
+    sent = []
+    for chained in (True, False):
+        tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
+        for k, sid in enumerate(ids):
+            if chained:
+                tx.put_new(sid, own[k], prefix=tx.get(ids[k - 1]) if k else None)
+            else:
+                tx.put_new(sid, torch.cat(own[: k + 1]))
+        assert len(tx.get("rr1:2").chunks) == (3 if chained else 1)
+        peers = [*receivers, _sender_manifest(2, []), _sender_manifest(3, [])]
+        group = RouterReplayGroup(
+            role="sender", rank=2, world_size=len(peers), pg=_PG(peers), nccl=_NCCL(),
+            device=torch.device(nccl_device), staging_bytes=24,
+        )
+        manifest = group._build_send_manifest(tx.snapshot(), cache_device=tx.device)
+        group.send(tx)
+        sent.append(((manifest.held, manifest.shapes, manifest.dtypes, manifest.staging_bytes), group.nccl.fuses))
+        assert len(tx) == 0
+
+    (chain_manifest, chain_fuses), (flat_manifest, flat_fuses) = sent
+    assert chain_manifest == flat_manifest
+    assert _same_fuses(chain_fuses, flat_fuses) and sum(len(f) for f in flat_fuses) == 4
 
 
 def test_a_sender_holding_nothing_needed_still_joins_every_fuse(sim):

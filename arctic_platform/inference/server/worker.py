@@ -813,19 +813,14 @@ def _maybe_cache_routed_experts(
             f"capture_len={capture_len} expected_capture_len={expected_capture_len} "
             f"capture_shape={list(routed.shape)}"
         )
-    if admitted_prefix is not None:
-        import numpy as np
-
-        routed = np.concatenate([admitted_prefix, routed])
-    elif prefix is not None:
-        import torch
-
-        routed = torch.cat([prefix, torch.as_tensor(routed[prefix_len:]).to(prefix.device, prefix.dtype)])
+    if admitted_prefix is None and prefix is not None:
+        routed = routed[prefix_len:]  # the engine captured the whole prompt; the stored prefix replaces its start
     cache_key = replay_id or sample_id
+    # The entry holds the prefix's chunks by reference and copies only this request's own rows.
     if replay_id is not None and replay_id.startswith("rr1:"):
-        cache_tx.put_new(cache_key, routed)
+        cache_tx.put_new(cache_key, routed, prefix=prefix)
     else:
-        cache_tx.put(cache_key, routed)
+        cache_tx.put(cache_key, routed, prefix=prefix)
     marker = {
         "sample_id": cache_key,
         "replay_id": cache_key,
@@ -838,7 +833,11 @@ def _maybe_cache_routed_experts(
         "prefix_len": prefix_len,
     }
     if return_back_router_info:
-        tensor = routed.detach().cpu() if hasattr(routed, "detach") else routed
+        import torch
+
+        tensor = torch.as_tensor(routed).cpu()
+        if prefix is not None:
+            tensor = torch.cat([*(chunk.cpu() for chunk in prefix.chunks), tensor.to(prefix.dtype)])
         marker.update(
             {
                 "routed_experts": tensor.tolist(),
@@ -1483,18 +1482,14 @@ class InferenceWorker(StreamingWorkerMixin):
         history, prefix = {"layers": self._route_layers}, None
         if prefix_id is not None:
             try:
-                cached = self._router_replay_tx.get(prefix_id)
+                prefix = self._router_replay_tx.get(prefix_id)
             except KeyError:  # another replica served the earlier request, or the cache evicted it
                 pass
             else:
-                routing_only = cached.shape[1] == self._route_layers
-                # The splice keeps every row and no reference to the cached tensor: a copy of a wider capture, else a
-                # view of the sent bytes.
-                prefix = cached.to("cpu", copy=not routing_only).numpy()
-                history.update(rows=prefix[:, : self._route_layers].tobytes(), dtype=prefix.dtype.str)
-                if routing_only:
-                    prefix = np.frombuffer(history["rows"], prefix.dtype).reshape(prefix.shape)
-                params.routed_experts_prompt_start = len(prefix)
+                # The engine gets the routing rows only; the splice keeps the capture itself (immutable chunks).
+                rows = [chunk[:, : self._route_layers].cpu().numpy() for chunk in prefix.chunks]
+                history.update(rows=b"".join(np.ascontiguousarray(r) for r in rows), dtype=rows[0].dtype.str)
+                params.routed_experts_prompt_start = prefix.shape[0]
         params.extra_args = {**(params.extra_args or {}), FORCED_ROUTES_KEY: history}
         return prefix
 

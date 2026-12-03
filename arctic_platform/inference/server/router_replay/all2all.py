@@ -51,6 +51,7 @@ import torch
 
 from arctic_platform.inference.server.router_replay.cache import (
     ROUTER_REPLAY_CACHE_DTYPE,
+    ChunkedCapture,
     RouterReplayCacheRX,
     RouterReplayCacheTX,
     RouterReplayDuplicateError,
@@ -146,6 +147,11 @@ class _TransferOp:
         for dim in self.transfer_shape:
             n *= int(dim)
         return n
+
+    @property
+    def wire_shape(self) -> tuple[int, ...]:
+        """``transfer_shape`` viewed as bytes, as it goes over NCCL."""
+        return (*self.transfer_shape[:-1], self.transfer_shape[-1] * self.dtype.itemsize)
 
 
 def _compute_plan(
@@ -560,7 +566,7 @@ class RouterReplayGroup:
 
     def _build_send_manifest(
         self,
-        snapshot: dict[str, torch.Tensor],
+        snapshot: dict[str, ChunkedCapture],
         *,
         cache_device: torch.device | None = None,
     ) -> _PerRankManifest:
@@ -798,7 +804,7 @@ class RouterReplayGroup:
     def _run_data_exchange_send(
         self,
         rounds: list[list[_TransferOp]],
-        snapshot: dict[str, torch.Tensor],
+        snapshot: dict[str, ChunkedCapture],
         budget: int | None = None,
     ) -> int:
         my_rounds = [[op for op in ops if op.sender_rank == self.rank] for ops in rounds]
@@ -819,9 +825,7 @@ class RouterReplayGroup:
             # cache takes _send_staged); each round must stay alive until its sync.
             staged = []
             for op in ops:
-                t = snapshot[op.sample_id]
-                if op.token_range is not None:
-                    t = t[op.token_range[0] : op.token_range[1]]
+                t = snapshot[op.sample_id].tensor(*(op.token_range or ()))
                 staged.append((op, t.to(self.device).contiguous().view(torch.uint8)))
             # vLLM disables a communicator only after its abort finishes: post no round once an abort began.
             if self._abort_reason is not None:
@@ -848,7 +852,7 @@ class RouterReplayGroup:
     def _send_staged(
         self,
         my_rounds: list[list[_TransferOp]],
-        snapshot: dict[str, torch.Tensor],
+        snapshot: dict[str, ChunkedCapture],
         budget: int,
     ) -> int:
         """Send from a host cache: round k+1 is copied in through pinned chunks while round k is on the wire."""
@@ -870,25 +874,26 @@ class RouterReplayGroup:
     def _send_pipelined(
         self,
         my_rounds: list[list[_TransferOp]],
-        snapshot: dict[str, torch.Tensor],
+        snapshot: dict[str, ChunkedCapture],
         budget: int,
     ) -> int:
         send_stream = torch.cuda.current_stream(self.device)
         sizes = [sum(op.nbytes for op in ops) for ops in my_rounds]
         previous_sent = None
         for k, ops in enumerate(my_rounds):
-            sources = [self._wire_source(snapshot, op) for op in ops]
-            buf, ready = self._stager.stage([src.reshape(-1) for src in sources], send_stream)
+            # Each op's chunks are staged back to back, so the op leaves as one contiguous run of bytes.
+            sources = [piece.reshape(-1) for op in ops for piece in self._wire_pieces(snapshot, op)]
+            buf, ready = self._stager.stage(sources, send_stream)
             send_stream.wait_event(ready)
             # vLLM disables a communicator only after its abort finishes: post no round once an abort began.
             if self._abort_reason is not None:
                 raise RouterReplayExchangeError(self._abort_reason)
             self.nccl.group_start()
             at = 0
-            for op, src in zip(ops, sources, strict=True):
-                end = at + src.numel()
+            for op in ops:
+                end = at + op.nbytes
                 if op.token_range is None or end > at:
-                    self.nccl.send(buf[at:end].view(src.shape), dst=op.recv_rank, stream=send_stream)
+                    self.nccl.send(buf[at:end].view(op.wire_shape), dst=op.recv_rank, stream=send_stream)
                 at = end
             self.nccl.group_end()
             del buf  # Queue the allocator's record_stream event before marking this round complete.
@@ -903,11 +908,10 @@ class RouterReplayGroup:
         return sum(sizes)
 
     @staticmethod
-    def _wire_source(snapshot: dict[str, torch.Tensor], op: _TransferOp) -> torch.Tensor:
-        t = snapshot[op.sample_id]
-        if op.token_range is not None:
-            t = t[op.token_range[0] : op.token_range[1]]
-        return t.contiguous().view(torch.uint8)
+    def _wire_pieces(snapshot: dict[str, ChunkedCapture], op: _TransferOp) -> list[torch.Tensor]:
+        capture = snapshot[op.sample_id]
+        start, end = op.token_range or (0, capture.shape[0])
+        return [piece.view(torch.uint8) for piece in capture.rows(start, end)]
 
     def _run_data_exchange_recv(
         self,

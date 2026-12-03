@@ -3,8 +3,10 @@
 TX (sampling side, overwrite-on-put) and RX (training side, pop-on-read)
 share a common base. Tensors are ``torch.uint8`` on the cache's device
 (``torch.uint16`` for models with more than 256 experts, as vLLM captures
-them), shape ``[seq_len, num_layers, topk]``. Byte counts back ``max_bytes``
-backpressure (raises ``RouterReplayCacheFull``). RX lives on the training
+them), shape ``[seq_len, num_layers, topk]``. An entry is a ``ChunkedCapture``: a
+capture that continues an earlier one holds that capture's chunks by reference
+and adds its own. Byte counts (each chunk once, however many entries hold it)
+back ``max_bytes`` backpressure (raises ``RouterReplayCacheFull``). RX lives on the training
 GPU; TX lives on the sampling GPU or, to hold larger batches, in host memory,
 in which case the exchange stages it onto the GPU in bounded rounds.
 """
@@ -76,6 +78,39 @@ class RouterReplayDuplicateError(RuntimeError):
         )
 
 
+@dataclass(frozen=True, eq=False)
+class ChunkedCapture:
+    """One capture as chunks along the token axis, all of one dtype and row shape; entries share chunks, so every
+    view of them is read-only."""
+
+    chunks: tuple[torch.Tensor, ...]
+
+    @property
+    def shape(self) -> torch.Size:
+        return torch.Size((sum(len(chunk) for chunk in self.chunks), *self.chunks[0].shape[1:]))
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.chunks[0].dtype
+
+    def rows(self, start: int, end: int) -> list[torch.Tensor]:
+        """Views of the chunks covering positions ``[start, end)``, in order."""
+        pieces, at = [], 0
+        for chunk in self.chunks:
+            lo, hi = max(start - at, 0), min(end - at, len(chunk))
+            if lo < hi:
+                pieces.append(chunk[lo:hi])
+            at += len(chunk)
+        return pieces
+
+    def tensor(self, start: int = 0, end: int | None = None) -> torch.Tensor:
+        """Positions ``[start, end)`` as one tensor: a view when one chunk holds them all, else a copy."""
+        pieces = self.rows(start, self.shape[0] if end is None else end)
+        if len(pieces) == 1:
+            return pieces[0]
+        return torch.cat(pieces) if pieces else self.chunks[0][:0]
+
+
 @dataclass
 class _EvictionSummary:
     reason: str
@@ -102,7 +137,8 @@ class _EvictionSummary:
 class _RouterReplayCacheBase:
     """Shared put / get / pop / discard / stats backbone.
 
-    A side dict tracks per-entry byte counts for O(1) ``max_bytes`` accounting.
+    A side dict counts the entries holding each chunk, so ``max_bytes``
+    accounting counts a shared chunk once.
     A single ``threading.Lock`` guards the dicts (vLLM async loop + per-step
     NCCL task; contention is low). Tensor copy runs outside the lock.
     """
@@ -111,8 +147,8 @@ class _RouterReplayCacheBase:
         self.device = torch.device(device)
         self.max_bytes = int(max_bytes)
         self._lock = threading.Lock()
-        self._data: dict[str, torch.Tensor] = {}
-        self._sizes: dict[str, int] = {}
+        self._data: dict[str, ChunkedCapture] = {}
+        self._refs: dict[int, int] = {}  # id(chunk) -> entries holding it; an entry keeps its chunks alive
         self._created_at: dict[str, float] = {}
         self._last_touched: dict[str, float] = {}
         self._bytes_in_use: int = 0
@@ -130,22 +166,29 @@ class _RouterReplayCacheBase:
     # Mutators
     # ------------------------------------------------------------------
 
-    def put(self, sample_id: str, value: torch.Tensor | np.ndarray) -> None:
+    def put(
+        self, sample_id: str, value: torch.Tensor | np.ndarray, *, prefix: ChunkedCapture | None = None
+    ) -> None:
         """Insert or replace the entry; coerces to uint8 (uint16 kept) on self.device.
+
+        With ``prefix``, the entry is that capture followed by ``value`` (in the prefix's dtype); the prefix's chunks
+        are held by reference, not copied.
 
         Overwrite drops the prior tensor BEFORE the max_bytes check so a
         multi-turn rollout replacing its own prior turn does not double-count.
         """
-        self._put(sample_id, value, replace=True)
+        self._put(sample_id, value, replace=True, prefix=prefix)
 
-    def put_new(self, sample_id: str, value: torch.Tensor | np.ndarray) -> None:
+    def put_new(
+        self, sample_id: str, value: torch.Tensor | np.ndarray, *, prefix: ChunkedCapture | None = None
+    ) -> None:
         """Insert an entry exactly once.
 
         Exact replay ids identify one backend attempt. Seeing the same id
         twice means a stale or duplicated request could overwrite accepted
         routing, so reject it atomically instead.
         """
-        self._put(sample_id, value, replace=False)
+        self._put(sample_id, value, replace=False, prefix=prefix)
 
     def _put(
         self,
@@ -153,10 +196,15 @@ class _RouterReplayCacheBase:
         value: torch.Tensor | np.ndarray,
         *,
         replace: bool,
+        prefix: ChunkedCapture | None = None,
     ) -> None:
+        if prefix is not None:
+            value = torch.as_tensor(value).to(prefix.dtype)
         tensor = self._coerce(value)
-        new_bytes = tensor.element_size() * tensor.numel()
-        new_shape = list(tensor.shape)
+        # A prefix read from a cache since replaced on another device (NCCL init moves a GPU cache) is copied over.
+        capture = ChunkedCapture((tensor,) if prefix is None else (*(c.to(self.device) for c in prefix.chunks), tensor))
+        new_bytes = capture.shape.numel() * capture.dtype.itemsize
+        new_shape = list(capture.shape)
         now = time.monotonic()
         with self._lock:
             if not replace and self._suppress_put_new_locked(sample_id, now):
@@ -164,10 +212,13 @@ class _RouterReplayCacheBase:
             if not replace and sample_id in self._data:
                 self._n_duplicate_rejected += 1
                 raise RouterReplayDuplicateError([sample_id])
-            old_bytes = self._sizes.get(sample_id, 0)
+            old = self._data.get(sample_id)
             bytes_before = self._bytes_in_use
-            projected = self._bytes_in_use - old_bytes + new_bytes
-            projected_before_eviction = projected
+            # Counted as held from here; a failed put releases it and holds the replaced entry again.
+            self._bytes_in_use += self._hold_locked(capture)
+            if old is not None:
+                self._bytes_in_use -= self._release_locked(old)
+            projected = projected_before_eviction = self._bytes_in_use
             projected, evictions = self._evict_for_put_locked(
                 sample_id=sample_id,
                 projected=projected,
@@ -175,19 +226,20 @@ class _RouterReplayCacheBase:
                 now=now,
             )
             if projected > self.max_bytes:
+                self._bytes_in_use -= self._release_locked(capture)
+                if old is not None:
+                    self._bytes_in_use += self._hold_locked(old)
                 raise RouterReplayCacheFull(
                     f"router-replay cache would exceed max_bytes "
                     f"({projected} > {self.max_bytes}) on put({sample_id!r}, "
-                    f"shape={list(tensor.shape)}, dtype={tensor.dtype})"
+                    f"shape={new_shape}, dtype={capture.dtype})"
                 )
-            if sample_id in self._data:
+            if old is not None:
                 self._n_overwrite += 1
             else:
                 self._created_at[sample_id] = now
-            self._data[sample_id] = tensor
-            self._sizes[sample_id] = new_bytes
+            self._data[sample_id] = capture
             self._last_touched[sample_id] = now
-            self._bytes_in_use = projected
             self._peak_bytes_in_use = max(self._peak_bytes_in_use, projected)
             self._n_put += 1
             if evictions:
@@ -200,20 +252,20 @@ class _RouterReplayCacheBase:
                     projected_before_eviction=projected_before_eviction,
                 )
 
-    def pop(self, sample_id: str) -> torch.Tensor:
+    def pop(self, sample_id: str) -> ChunkedCapture:
         """Remove and return the entry; raises KeyError if absent."""
         with self._lock:
-            tensor = self._data.pop(sample_id)
-            self._remove_metadata_locked(sample_id)
+            capture = self._data[sample_id]
+            self._remove_locked(sample_id)
             self._n_pop += 1
-            return tensor
+            return capture
 
-    def get(self, sample_id: str) -> torch.Tensor:
+    def get(self, sample_id: str) -> ChunkedCapture:
         """Return the entry without removing it; raises KeyError if absent."""
         with self._lock:
-            tensor = self._data[sample_id]
+            capture = self._data[sample_id]
             self._last_touched[sample_id] = time.monotonic()
-            return tensor
+            return capture
 
     def discard(self, sample_ids: Iterable[str]) -> int:
         """Remove listed sample_ids (missing ids ignored); return count removed.
@@ -224,8 +276,7 @@ class _RouterReplayCacheBase:
         with self._lock:
             for sid in sample_ids:
                 if sid in self._data:
-                    self._data.pop(sid)
-                    self._remove_metadata_locked(sid)
+                    self._remove_locked(sid)
                     removed += 1
             self._n_discard += removed
         return removed
@@ -239,7 +290,7 @@ class _RouterReplayCacheBase:
         with self._lock:
             removed = len(self._data)
             self._data.clear()
-            self._sizes.clear()
+            self._refs.clear()
             self._created_at.clear()
             self._last_touched.clear()
             self._bytes_in_use = 0
@@ -273,7 +324,7 @@ class _RouterReplayCacheBase:
             return {
                 "shape": list(t.shape),
                 "dtype": str(t.dtype),
-                "bytes": self._sizes[sample_id],
+                "bytes": t.shape.numel() * t.dtype.itemsize,
             }
 
     def stats(self) -> dict:
@@ -375,12 +426,32 @@ class _RouterReplayCacheBase:
                 stats_after,
             )
 
-    def _remove_metadata_locked(self, sample_id: str) -> int:
-        removed_bytes = self._sizes.pop(sample_id, 0)
+    def _hold_locked(self, capture: ChunkedCapture) -> int:
+        """One more entry holds each chunk; returns the bytes of chunks no entry held before."""
+        added = 0
+        for chunk in capture.chunks:
+            held = self._refs.get(id(chunk), 0)
+            self._refs[id(chunk)] = held + 1
+            added += 0 if held else chunk.nbytes
+        return added
+
+    def _release_locked(self, capture: ChunkedCapture) -> int:
+        """One fewer entry holds each chunk; returns the bytes of chunks no entry holds now."""
+        freed = 0
+        for chunk in capture.chunks:
+            held = self._refs.pop(id(chunk)) - 1
+            if held:
+                self._refs[id(chunk)] = held
+            else:
+                freed += chunk.nbytes
+        return freed
+
+    def _remove_locked(self, sample_id: str) -> int:
+        freed = self._release_locked(self._data.pop(sample_id))
         self._created_at.pop(sample_id, None)
         self._last_touched.pop(sample_id, None)
-        self._bytes_in_use -= removed_bytes
-        return removed_bytes
+        self._bytes_in_use -= freed
+        return freed
 
 
 class RouterReplayCacheTX(_RouterReplayCacheBase):
@@ -412,18 +483,20 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
     def _coerce(self, value: torch.Tensor | np.ndarray, *, non_blocking: bool = True) -> torch.Tensor:
         return super()._coerce(value, non_blocking=non_blocking and not self.send_while_generating)
 
-    def put_new(self, sample_id: str, value: torch.Tensor | np.ndarray) -> None:
+    def put_new(
+        self, sample_id: str, value: torch.Tensor | np.ndarray, *, prefix: ChunkedCapture | None = None
+    ) -> None:
         if not is_exact_replay_id(sample_id):
-            super().put_new(sample_id, value)
+            super().put_new(sample_id, value, prefix=prefix)
             return
         with self._tombstone_order_lock(sample_id):
             now = time.monotonic()
             with self._lock:
                 if self._suppress_put_new_locked(sample_id, now):
                     return
-            super().put_new(sample_id, value)
+            super().put_new(sample_id, value, prefix=prefix)
 
-    def snapshot(self) -> dict[str, torch.Tensor]:
+    def snapshot(self) -> dict[str, ChunkedCapture]:
         """Return strong tensor refs for a race-safe router-replay send.
 
         The cache may evict/discard entries while the NCCL send is preparing.
@@ -436,7 +509,7 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 self._last_touched[sid] = now
             return dict(self._data)
 
-    def discard(self, sample_ids: Iterable[str], *, snapshot: Mapping[str, torch.Tensor] | None = None) -> int:
+    def discard(self, sample_ids: Iterable[str], *, snapshot: Mapping[str, ChunkedCapture] | None = None) -> int:
         """Remove entries and suppress late inserts for absent exact ids.
 
         With ``snapshot`` (from :meth:`snapshot`), an entry stored under a listed id since then stays.
@@ -461,8 +534,7 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                     if sid in self._data:
                         if snapshot is not None and self._data[sid] is not snapshot.get(sid):
                             continue
-                        self._data.pop(sid)
-                        self._remove_metadata_locked(sid)
+                        self._remove_locked(sid)
                         removed += 1
                     elif is_exact_replay_id(sid):
                         self._tombstones.pop(sid, None)
@@ -485,7 +557,7 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
         with self._lock:
             removed = len(self._data)
             self._data.clear()
-            self._sizes.clear()
+            self._refs.clear()
             self._created_at.clear()
             self._last_touched.clear()
             self._tombstones.clear()
@@ -528,8 +600,7 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
             ]
             for sid in expired:
                 if sid in self._data:
-                    self._data.pop(sid)
-                    removed_bytes = self._remove_metadata_locked(sid)
+                    removed_bytes = self._remove_locked(sid)
                     projected -= removed_bytes
                     ttl_event.record(sid, removed_bytes, projected)
                     self._n_evicted_ttl += 1
@@ -591,8 +662,7 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 break
             if respect_min_age and now - self._created_at.get(sid, touched_at) < self.evict_min_age_s:
                 continue
-            self._data.pop(sid, None)
-            removed_bytes = self._remove_metadata_locked(sid)
+            removed_bytes = self._remove_locked(sid)
             projected -= removed_bytes
             event.record(sid, removed_bytes, projected)
             self._n_evicted_lru += 1
@@ -607,6 +677,6 @@ class RouterReplayCacheRX(_RouterReplayCacheBase):
     """
 
     def pop(self, sample_id: str) -> torch.Tensor:
-        tensor = super().pop(sample_id)
+        tensor = super().pop(sample_id).tensor()  # one chunk, as received
         maybe_record_router_replay_received(sample_id, tensor)
         return tensor

@@ -302,7 +302,9 @@ def test_a_rank_posts_no_round_once_an_abort_began():
     sender = _groups(["receiver", "sender"], _Net(), store_timeout_s=5)[1]
     # A peer's failure was seen between two rounds; vLLM disables the communicator only after its abort finishes.
     sender._abort_reason = "rank 0 failed: RuntimeError: x"
-    snapshot = {"rr1:a": torch.zeros(16, dtype=torch.uint8)}
+    cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
+    cache.put("rr1:a", torch.zeros(16, dtype=torch.uint8))
+    snapshot = cache.snapshot()
 
     outcomes, _ = _run_all(
         {1: lambda: sender._run_data_exchange_send(all2all._plan_rounds(manifests, plan), snapshot)}, timeout_s=2,
@@ -479,7 +481,7 @@ def test_worker_answers_discards_and_health_checks_during_a_send_and_keeps_its_c
     net = _Net()
     groups = _groups(["receiver", "sender"], net, store_timeout_s=5)
     cache = _tx(a=1, b=2, c=3, d=4)
-    sent_a = cache.get("rr1:a")
+    sent_a = cache.get("rr1:a").tensor()
     cache.put("turn", torch.full_like(sent_a, 5))
     worker = _worker(groups[1], cache)
     rx = _rx()
@@ -512,7 +514,7 @@ def test_worker_answers_discards_and_health_checks_during_a_send_and_keeps_its_c
     assert result["tensors_sent"] == 3
     assert torch.equal(rx.pop("rr1:a"), sent_a)
     assert torch.equal(rx.pop("turn"), torch.full_like(sent_a, 5))
-    assert torch.equal(cache.get("turn"), torch.full_like(sent_a, 6))
+    assert torch.equal(cache.get("turn").tensor(), torch.full_like(sent_a, 6))
     assert cache.held_sample_ids() == ["rr1:d", "turn"]
     assert cache.stats()["bytes_in_use"] == 32
     assert cache.stats()["n_discard"] == 3
