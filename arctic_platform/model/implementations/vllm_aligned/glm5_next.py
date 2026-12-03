@@ -88,6 +88,9 @@ HOST_EMPTY_CACHE_ENV = "ARCTIC_VLLM_ALIGNED_HOST_EMPTY_CACHE"
 # takes the caching host allocator. Pinning costs about a second a GB, and the caching allocator's power-of-two blocks
 # grow with each new row length.
 HOST_ARENA_ENV = "ARCTIC_VLLM_ALIGNED_HOST_ARENA_GB"
+# "1": each forward-backward starts by returning glibc's free heap pages to the system (malloc_trim), whose arenas
+# otherwise keep what the last call freed.
+MALLOC_TRIM_ENV = "ARCTIC_VLLM_ALIGNED_MALLOC_TRIM"
 # "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
 # instead (same bits), rather than each computing all of them.
 KDA_HEAD_SPLIT_ENV = "ARCTIC_VLLM_ALIGNED_KDA_HEAD_SPLIT"
@@ -227,6 +230,10 @@ def _log_phases(tokens: int) -> None:
             logging.getLogger(__name__).warning("vllm_aligned rank profile: rank=%d tokens=%d %s", rank, _CALL["tokens"],
                                                 line)  # fmt: skip
     _ARENA["offset"], _ARENA["spilled"] = 0, 0
+    if os.environ.get(MALLOC_TRIM_ENV) == "1":
+        libc = _libc()
+        if libc is not None and hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
     release = os.environ.get(HOST_EMPTY_CACHE_ENV, "0")
     if release not in ("", "0"):
         held = _host_memory()
@@ -245,8 +252,9 @@ def _host_memory() -> dict[str, float]:
     try:
         with open("/proc/self/status") as f:
             for line in f:
-                if line.startswith("VmRSS:"):
-                    out["host_rss"] = float(line.split()[1]) * 1024
+                for key in ("VmRSS", "RssAnon", "RssFile", "RssShmem"):
+                    if line.startswith(key + ":"):
+                        out["host_" + key[2:].lower() if key != "VmRSS" else "host_rss"] = float(line.split()[1]) * 1024
     except OSError:
         pass
     stats = getattr(torch.cuda, "host_memory_stats", None)
@@ -258,7 +266,39 @@ def _host_memory() -> dict[str, float]:
             out["alloc_s"] = float(s.get("host_alloc_time.total", 0)) / 1e6
         except RuntimeError:
             pass
+    libc = _libc()
+    if libc is not None and hasattr(libc, "mallinfo2"):
+        libc.mallinfo2.restype = _MallInfo2
+        info = libc.mallinfo2()
+        out["host_heap_arena"] = float(info.arena)  # bytes the arenas hold from sbrk
+        out["host_heap_mmap"] = float(info.hblkhd)  # bytes in mmapped blocks
+        out["host_heap_used"] = float(info.uordblks)
+        out["host_heap_free"] = float(info.fordblks)
     return out
+
+
+def _libc():
+    import ctypes
+    import ctypes.util
+
+    name = ctypes.util.find_library("c")
+    try:
+        return ctypes.CDLL(name) if name else None
+    except OSError:
+        return None
+
+
+def _malloc_info_type():
+    import ctypes
+
+    class MallInfo2(ctypes.Structure):
+        names = ("arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks", "fsmblks", "uordblks", "fordblks", "keepcost")
+        _fields_ = [(f, ctypes.c_size_t) for f in names]
+
+    return MallInfo2
+
+
+_MallInfo2 = _malloc_info_type()
 
 
 # Comma-separated call indices: rank 0 runs torch.profiler from each such call's start to the next call's (its
