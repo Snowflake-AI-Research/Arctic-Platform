@@ -10,7 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from arctic_platform.debug.training import ReducedFixtureMTP
 from arctic_platform.model.config import ActivationCheckpointConfig
 from arctic_platform.model.implementations.moe.config import DISPATCH_EP_BACKENDS, EPCommBackend
 
@@ -21,7 +20,6 @@ class DebugModelConfig:
     num_layers: int | None = None
     gradient_sample_max_numel: int = 0
     full_determinism: bool = False
-    reduced_fixture_mtp: ReducedFixtureMTP | dict | None = None
 
 
 @dataclass
@@ -64,5 +62,7 @@ class ModelConfig:
     fp32_parity: bool = True
     # BF16 experts weight the down projection's fp32 accumulator and round once (GLM-5.3-Flash, Qwen3.8-Flash-Next).
     fp32_routed_weighting: bool = False
+    # GLM-5.3-Flash KDA keeps the L2-normalized q and k in fp32 through the recurrence.
+    fp32_kda: bool = False
 
     debug: DebugModelConfig = field(default_factory=DebugModelConfig)

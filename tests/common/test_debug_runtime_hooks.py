@@ -16,7 +16,6 @@
 """CPU routing controls for opt-in runtime hooks, not GPU or collective parity."""
 
 import asyncio
-import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -27,7 +26,6 @@ from arctic_platform.common import deepspeed_engine as engine_module
 from arctic_platform.common import deepspeed_worker as worker_module
 from arctic_platform.common import ray_server as server_module
 from arctic_platform.common.optimizer import OptimizerSettings
-from arctic_platform.debug import lora
 from arctic_platform.debug import weight_sync
 
 Worker = worker_module.DeepSpeedWorker.__ray_metadata__.modified_class
@@ -35,18 +33,7 @@ Worker = worker_module.DeepSpeedWorker.__ray_metadata__.modified_class
 
 @pytest.fixture(autouse=True)
 def debug_disabled(monkeypatch):
-    for name in (
-        lora.REQUEST_ENV,
-        lora.DIGEST_ENV,
-        lora.PATH_ENV,
-        lora.SHA_ENV,
-        lora.INITIALIZATION_ENV,
-        lora.INITIALIZATION_SHA_ENV,
-        lora.MODEL_CONSTRUCTION_ENV,
-        lora.MODEL_CONSTRUCTION_SHA_ENV,
-        weight_sync.VERIFY_ENV,
-    ):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(weight_sync.VERIFY_ENV, raising=False)
 
 
 def worker():
@@ -195,11 +182,6 @@ def test_engine_consumes_disabled_broadcast_option_without_mutating_recipe(monke
     assert not weight_sync.enabled()
 
 
-def test_disabled_lora_decorator_keeps_original_worker_class():
-    assert lora.maybe_lora_training_worker(Worker) is Worker
-    assert not hasattr(Worker, "prepare_lora_weights")
-
-
 def test_uninitialized_sender_still_gets_weights(monkeypatch):
     selected = worker()
     calls = []
@@ -257,134 +239,6 @@ def test_enabled_send_detects_changed_tensors_without_retry(monkeypatch):
     with pytest.raises(RuntimeError, match="actually sent tensors changed"):
         selected.send_weights()
     assert len(calls) == 1
-
-
-@pytest.mark.parametrize("job_type", ["train", "log_prob"])
-@pytest.mark.parametrize("ep_size", [1, 8])
-def test_worker_admission_precedes_model_and_verification_follows_engine(monkeypatch, job_type, ep_size):
-    selected, events = worker(), []
-    model = selected.engine.module
-    spec = SimpleNamespace(parallelism=SimpleNamespace(expert_parallel=ep_size, sequence_parallel=1))
-    groups = None
-    if hasattr(selected, "_setup_model_parallel_groups"):
-        groups = {"ep_group": object(), "sp_group": None}
-        monkeypatch.setattr(selected, "_setup_model_parallel_groups", lambda *args: groups)
-    monkeypatch.setattr(worker_module.deepspeed, "init_distributed", lambda: None)
-    monkeypatch.setattr(worker_module, "pr0", lambda *args: None)
-    monkeypatch.setattr(worker_module, "ds_worker_dense_model_spec", lambda *args, **kwargs: spec)
-    monkeypatch.setattr(worker_module, "ds_worker_moe_model_spec", lambda *args, **kwargs: spec)
-    monkeypatch.setattr(worker_module, "preserve_fp8_params_through_ds_cast", lambda model: (0, 0), raising=False)
-    selected.mpu = None
-
-    def admit(owner, selected_spec, config, selected_groups, build, initialize):
-        assert owner is selected and selected_spec is spec and selected_groups is groups
-        assert build is worker_module.build_model and initialize is worker_module.deepspeed.initialize
-        events.append("admit")
-
-    def build(selected_spec, *, parallel_groups=None):
-        assert selected_spec is spec and parallel_groups is groups
-        events.append("model")
-        return SimpleNamespace(model=model)
-
-    def initialize(*args, **kwargs):
-        events.append("engine")
-        native = SimpleNamespace(local_rank=0, global_steps=0)
-        return (native, None, None) if args else (native, None, None, None)
-
-    def verify(owner):
-        assert owner is selected and owner.engine.global_steps == 0
-        events.append("verify")
-
-    monkeypatch.setattr(worker_module, "maybe_admit_worker_construction", admit)
-    monkeypatch.setattr(worker_module, "build_model", build)
-    monkeypatch.setattr(worker_module, "initialize_training_engine", initialize)
-    monkeypatch.setattr(worker_module.deepspeed, "initialize", initialize)
-    monkeypatch.setattr(worker_module, "maybe_verify_worker_engine", verify)
-    monkeypatch.setattr(worker_module, "get_accelerator", lambda: SimpleNamespace(device_name=lambda rank: "cpu"))
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda rank: SimpleNamespace(uuid="test"))
-    assert selected.initialize(
-        "localhost",
-        {
-            "model_name": "dense",
-            "job_type": job_type,
-            "ds_worker_config": {"attn_implementation": "sdpa", "ep_size": ep_size},
-        },
-    )
-    assert events == ["admit", "model", "engine", "verify"]
-
-
-def test_sender_hook_observes_initialized_native_sender(monkeypatch):
-    selected, events = worker(), []
-    group, schedule = object(), object()
-    sender_module = SimpleNamespace(WeightSender=lambda **kwargs: SimpleNamespace(**kwargs))
-    monkeypatch.setitem(sys.modules, "arctic_platform.inference.server.weight_sync.sender", sender_module)
-
-    def record(owner, selected_group, selected_schedule, base_port):
-        assert owner is selected and owner._weight_sender.group is group
-        assert selected_group is group and selected_schedule is schedule and base_port == 23456
-        events.append("record")
-
-    monkeypatch.setattr(worker_module, "maybe_record_lora_sender", record)
-    assert selected.init_weight_sender(group, schedule, "localhost", 23456, 4096)
-    assert events == ["record"]
-
-
-def test_worker_release_precedes_native_cleanup(monkeypatch):
-    selected, events = worker(), []
-    selected._weight_sender = SimpleNamespace(destroy=lambda: events.append("sender"))
-    monkeypatch.setattr(worker_module, "maybe_release_lora_worker", lambda owner: events.append("release"))
-    monkeypatch.setattr(worker_module.dist, "is_initialized", lambda: False)
-    assert selected.destroy()
-    assert events == ["release", "sender"]
-    assert selected.engine is selected._weight_sender is selected._gpu_mem_preallocation is None
-
-
-def test_enabled_initialization_requires_native_topology_and_keeps_owned_cleanup(monkeypatch):
-    selected, events = worker(), []
-    selected.sp_size, selected.sp_rank, selected.sp_group = 1, 0, None
-    recipe = {"train_batch_size": 1}
-
-    def verify_engine(engine, *, sp_info, sp_group):
-        assert engine is selected.engine and sp_group is None
-        assert sp_info == {"rank": 0, "world_size": 1, "sp_size": 1, "sp_rank": 0, "sp_ranks": [0]}
-        events.append("runtime")
-        return {"verified": True}
-
-    slot = {
-        "subject": {"worker": selected, "ds_config": recipe},
-        "status": "armed",
-        "worker_initialize": selected.initialize.__func__,
-        "ds_config": dict(recipe),
-        "runtime": SimpleNamespace(verify_engine=verify_engine),
-        "destroy": lambda: events.append("owned-cleanup"),
-    }
-    selected._ap_initialization_admission = slot
-    monkeypatch.setattr(lora, "_guard_initialization", lambda slot: None)
-    monkeypatch.setattr(lora, "_worker_cleanup_matches", lambda slot, owner: owner is selected)
-    monkeypatch.setattr(lora, "_verify_initialization_capacity", lambda *args: {"capacity": True})
-    monkeypatch.setattr(worker_module.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(worker_module.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(worker_module.dist, "get_world_size", lambda: 1)
-
-    if hasattr(selected, "get_sequence_parallel_info"):
-        assert lora.maybe_verify_worker_engine(selected) == {"capacity": True}
-        assert slot["status"] == "verified" and events == ["runtime"]
-    else:
-        # Main has no native topology RPC; debug admission must not fabricate one.
-        with pytest.raises(AttributeError, match="get_sequence_parallel_info"):
-            lora.maybe_verify_worker_engine(selected)
-        assert slot["status"] == "failed" and events == ["owned-cleanup"]
-
-
-def test_replica_pool_hook_wraps_the_actual_lazy_import(monkeypatch):
-    original, decorated = type("Pool", (), {}), type("DecoratedPool", (), {})
-    monkeypatch.setattr(server_module, "require_any_dep_group", lambda *args: None)
-    monkeypatch.setitem(
-        sys.modules, "arctic_platform.inference.server.replica_pool", SimpleNamespace(ReplicaPool=original)
-    )
-    monkeypatch.setattr(server_module, "maybe_lora_replica_pool", lambda cls: decorated if cls is original else None)
-    assert server_module._replica_pool_cls() is decorated
 
 
 def sync_runtime(monkeypatch):
@@ -457,22 +311,3 @@ def test_inline_awaiter_preserves_peer_cancellation_and_latch(monkeypatch, failu
         assert {"send", "receive"} - {failure} <= cancelled
 
     asyncio.run(asyncio.wait_for(run(), timeout=2))
-
-
-def test_server_hooks_receive_original_response_and_ordered_sender_objects(monkeypatch):
-    selected, sender, pool, _ = sync_runtime(monkeypatch)
-    received, sent = {"workers": [{"recv_l2_sq": 4.0}]}, {"sent_l2_sq": 4.0}
-    sender.send_weights = Remote(sent)
-
-    async def receive(**kwargs):
-        return received
-
-    def annotate(owner, result, response, send_results):
-        assert owner is selected and response is received
-        assert len(send_results) == 1 and send_results[0] is sent
-        return result
-
-    pool.sync_weights = receive
-    monkeypatch.setattr(server_module, "maybe_lora_sync_result", annotate)
-    assert asyncio.run(selected._sync_weights_nccl([sender], pool))["checksum_match"]
-    assert selected._training_failed is False

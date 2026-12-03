@@ -24,7 +24,6 @@ import pytest
 import torch
 
 from arctic_platform.debug import training as evidence
-from arctic_platform.debug.lora import maybe_release_lora_worker
 
 
 class TokenChoiceTopKRouter(torch.nn.Module):
@@ -279,7 +278,6 @@ def test_router_observer_close_failure_cannot_prevent_native_worker_destroy(_con
     method = next(node for node in worker_class.body if isinstance(node, ast.FunctionDef) and node.name == "destroy")
     namespace = {
         "maybe_finish_router_replay_after_destroy": evidence.maybe_finish_router_replay_after_destroy,
-        "maybe_release_lora_worker": maybe_release_lora_worker,
         "dist": SimpleNamespace(is_initialized=lambda: True, destroy_process_group=lambda: events.append("group")),
     }
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
@@ -291,11 +289,11 @@ def test_router_observer_close_failure_cannot_prevent_native_worker_destroy(_con
     if native_failure:
         with pytest.raises(ValueError, match="native sender destroy failed"):
             namespace["destroy"](worker)
-        assert events == ["sender", "close"]
+        assert events == ["sender", "group", "close"]
     else:
         with pytest.raises(RuntimeError, match="observer close failed"):
             namespace["destroy"](worker)
         assert events == ["sender", "group", "close"]
-        assert worker._weight_sender is None
-        assert worker.engine is None and worker._gpu_mem_preallocation is None
+    assert worker._weight_sender is None
+    assert worker.engine is None and worker._gpu_mem_preallocation is None
     assert evidence.active() is None and evidence._publication is None

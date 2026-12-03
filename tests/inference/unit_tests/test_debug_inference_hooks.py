@@ -27,7 +27,6 @@ import torch
 from test_weight_sync_direct_writer import _FakeEngine
 from torch import nn
 
-from arctic_platform.debug import inference
 from arctic_platform.debug import weight_sync
 from arctic_platform.inference.server.weight_sync.receiver import WeightSyncExtension
 
@@ -55,8 +54,6 @@ def _install_linear_stubs(monkeypatch):
 @pytest.fixture(autouse=True)
 def disabled_by_default(monkeypatch):
     monkeypatch.delenv(weight_sync.VERIFY_ENV, raising=False)
-    monkeypatch.delenv(inference.STARTUP_REQUEST_ENV, raising=False)
-    monkeypatch.delenv(inference.ATTEMPT_ENV, raising=False)
     assert weight_sync._LORA_BUILD_EVIDENCE.get() is None
     yield
     assert weight_sync._LORA_BUILD_EVIDENCE.get() is None
@@ -74,7 +71,7 @@ class NoCorrectness(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoCorrectness())
 import arctic_platform.debug.weight_sync
-import arctic_platform.debug.inference
+import arctic_platform.debug.initialization_memory
 import arctic_platform.debug.training
 """
     result = subprocess.run([sys.executable, "-c", code], env=os.environ.copy(), capture_output=True, text=True)
@@ -92,21 +89,18 @@ def test_disabled_lora_builder_preserves_identity_and_does_not_hash(monkeypatch)
         weight_sync.maybe_record_lora_remapping(tensors, "prefix", lambda *_: pytest.fail("disabled remap"))
         return sentinel
 
-    model, evidence = weight_sync.maybe_build_lora_model(builder, tensors=tensors, other=sentinel)
+    with weight_sync.maybe_observe_lora_build(tensors) as evidence:
+        model = builder(tensors=tensors, other=sentinel)
 
     assert model is sentinel
     assert evidence is None
     assert calls == [{"tensors": tensors, "other": sentinel}]
 
 
-def test_disabled_native_result_and_exception_objects_are_unchanged():
+def test_disabled_native_result_objects_are_unchanged():
     result = {"native": object()}
     assert weight_sync.maybe_broadcast_receiver_result(result, None, rank=3) is result
     assert weight_sync.maybe_lora_built_receiver_result(result, None) is result
-    error = RuntimeError("native loading failed")
-    with pytest.raises(RuntimeError) as raised:
-        weight_sync.maybe_retain_weight_sync_failure(None, error)
-    assert raised.value is error
 
 
 def test_disabled_broadcast_calls_native_send_once_with_original_stream():
@@ -172,32 +166,7 @@ def test_receiver_enabled_shadow_has_exact_destination_evidence(monkeypatch, bat
     torch.testing.assert_close(model.weight, torch.tensor([7.0]), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("observed", [False, True])
-@pytest.mark.parametrize("raises", [False, True])
-def test_broadcast_dispatch_preserves_native_arguments_results_and_errors(observed, raises):
-    model, engine, verifier, result = object(), object(), object(), object()
-    error = ValueError("native load error")
-    calls = []
-
-    def loader(*args, **kwargs):
-        calls.append((args, kwargs))
-        if raises:
-            raise error
-        return result
-
-    def run():
-        return weight_sync.maybe_run_broadcast_load(loader, model, engine, verifier if observed else None)
-
-    if raises:
-        with pytest.raises(ValueError) as raised:
-            run()
-        assert raised.value is error
-    else:
-        assert run() is result
-    assert calls == [((model, engine), {"verifier": verifier} if observed else {})]
-
-
-def test_disabled_fp8_receiver_preserves_main_updater_arguments_and_pending_warning(monkeypatch, caplog):
+def test_disabled_fp8_receiver_preserves_main_updater_arguments_and_pending_error(monkeypatch):
     from arctic_platform.inference.server.weight_sync import utils
 
     model = object()
@@ -206,9 +175,10 @@ def test_disabled_fp8_receiver_preserves_main_updater_arguments_and_pending_warn
 
     class Updater:
         pending = 1
+        unplaced = ()
 
-        def __init__(self, selected_model, dtype, device):
-            calls.append((selected_model, dtype, device))
+        def __init__(self, selected_model, dtype, device, *, source_config):
+            calls.append((selected_model, dtype, device, source_config))
 
         def feed(self, name, value):
             calls.append((name, value))
@@ -216,11 +186,11 @@ def test_disabled_fp8_receiver_preserves_main_updater_arguments_and_pending_warn
     monkeypatch.setattr(utils, "_FP8InplaceUpdater", Updater)
     receiver = SimpleNamespace(
         device=torch.device("cpu"),
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=object()),
     )
-    assert WeightSyncExtension._load_fp8(receiver, model, _FakeEngine([("weight", tensor)])) == (1, 1.0)
-    assert calls == [(model, torch.bfloat16, receiver.device), ("weight", tensor)]
-    assert "FP8 updater has 1 incomplete modules" in caplog.text
+    with pytest.raises(RuntimeError, match="FP8 updater has 1 incomplete modules"):
+        WeightSyncExtension._load_fp8(receiver, model, _FakeEngine([("weight", tensor)]))
+    assert calls == [(model, torch.bfloat16, receiver.device, receiver.model_config.hf_config), ("weight", tensor)]
 
 
 @pytest.mark.parametrize("dequantization", [False, True])
@@ -266,7 +236,8 @@ def test_enabled_lora_remap_overwrite_and_packed_slots(monkeypatch):
             model.loras = {"layer.experts": SimpleNamespace(lora_a=[factor, None, None])}
         return model
 
-    model, evidence = weight_sync.maybe_build_lora_model(builder, tensors=tensors)
+    with weight_sync.maybe_observe_lora_build(tensors) as evidence:
+        model = builder(tensors=tensors)
     assert evidence.factors == {"first": None, "last": ("layer.experts", "lora_a", 0), "skip": None, "embed": None}
     assert evidence.received["last"] == weight_sync.tensor_manifest(tensors["last"])
     manager = SimpleNamespace(
@@ -292,34 +263,10 @@ def test_enabled_lora_builder_failure_resets_context(monkeypatch):
         raise error
 
     with pytest.raises(ValueError) as raised:
-        weight_sync.maybe_build_lora_model(builder, tensors={"one": torch.ones(1)})
+        with weight_sync.maybe_observe_lora_build({"one": torch.ones(1)}):
+            builder()
     assert raised.value is error
     assert weight_sync._LORA_BUILD_EVIDENCE.get() is None
-
-
-@pytest.mark.parametrize("outcome", ["ready", "retry", "error"])
-def test_startup_state_helpers_preserve_attempt_outcome_and_error(monkeypatch, outcome):
-    attempt = object()
-    error = ValueError("startup")
-    calls = []
-    monkeypatch.setattr(inference, "maybe_begin_inference_startup_attempt", lambda ordinal: attempt)
-    monkeypatch.setattr(inference, "maybe_finish_inference_startup_attempt", lambda *args: calls.append(args))
-    state = inference.maybe_begin_inference_startup_attempt_state(3)
-    if outcome == "retry":
-        inference.maybe_record_inference_startup_retry(state, error)
-    elif outcome == "error":
-        inference.maybe_record_inference_startup_failure(state, error)
-    inference.maybe_complete_inference_startup_attempt(state)
-    assert calls == [(attempt, outcome, None if outcome == "ready" else error)]
-
-
-def test_disabled_startup_state_helpers_are_noops(monkeypatch):
-    monkeypatch.setattr(inference, "maybe_finish_inference_startup_attempt", lambda *_: pytest.fail("disabled finish"))
-    state = inference.maybe_begin_inference_startup_attempt_state(0)
-    assert state is None
-    inference.maybe_record_inference_startup_failure(state, ValueError("unused"))
-    inference.maybe_record_inference_startup_retry(state, ValueError("unused"))
-    inference.maybe_complete_inference_startup_attempt(state)
 
 
 def test_cache_hook_observes_exact_consumed_tensor(monkeypatch):
@@ -371,8 +318,10 @@ def test_single_call_load_helpers_preserve_native_result_exception_and_observati
 
     def run():
         if fp8:
-            return weight_sync.maybe_feed_fp8_tensor(verifier, updater, replay, "weight", tensor)
-        return weight_sync.maybe_load_broadcast_tensor(verifier, load, "weight", tensor)
+            with weight_sync.maybe_observe_fp8_tensor(verifier, updater, replay, "weight", tensor):
+                return updater.feed("weight", tensor)
+        with weight_sync.maybe_observe_broadcast_tensor(verifier, load, "weight", tensor):
+            return load("weight", tensor)
 
     if raises:
         with pytest.raises(RuntimeError) as raised:

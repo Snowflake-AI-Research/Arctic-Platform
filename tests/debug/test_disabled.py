@@ -25,8 +25,6 @@ from types import SimpleNamespace
 import pytest
 
 from arctic_platform.debug import deepspeed_zero_initialization
-from arctic_platform.debug import inference
-from arctic_platform.debug import lora
 from arctic_platform.debug import training
 from arctic_platform.debug import weight_sync
 
@@ -55,7 +53,7 @@ class RejectTrainingImports(importlib.abc.MetaPathFinder):
             raise AssertionError(f"eager optional import: {fullname}")
 
 sys.meta_path.insert(0, RejectTrainingImports())
-for name in ("inference", "lora", "training", "weight_sync", "deepspeed_zero_initialization"):
+for name in ("initialization_memory", "training", "weight_sync", "deepspeed_zero_initialization"):
     importlib.import_module(f"arctic_platform.debug.{name}")
 assert not forbidden.intersection(sys.modules)
 """
@@ -114,25 +112,6 @@ def test_disabled_send_observer_neither_inspects_worker_nor_consumes_weights(mon
     result = {"sent": 1}
     assert weight_sync.maybe_annotate_weight_sync_result(result, evidence) is result
     weights.close()
-
-
-def test_disabled_lora_hooks_do_not_require_worker_or_sampler_attributes():
-    sentinel = object()
-    assert lora.maybe_admit_model_construction(sentinel, sentinel) is None
-    assert lora.maybe_lora_training_worker(sentinel) is sentinel
-    assert lora.maybe_lora_replica_pool(sentinel) is sentinel
-    assert lora.maybe_project_lora_transfer_schedule(sentinel) is sentinel
-    assert lora.maybe_lora_max_param_bytes(sentinel, 128) == 128
-    lora.maybe_release_lora_worker(sentinel)
-
-
-def test_disabled_startup_diagnostics_do_not_create_a_directory(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert inference.maybe_begin_inference_startup_attempt(1) is None
-    inference.maybe_finish_inference_startup_attempt(None, "error", RuntimeError("native"))
-    inference.maybe_install_inference_startup_error_producer()
-    inference.maybe_install_inference_warmup_observer()
-    assert list(tmp_path.iterdir()) == []
 
 
 def test_debug_config_consumption_does_not_mutate_the_callers_dictionary(monkeypatch):
