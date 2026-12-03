@@ -16,8 +16,6 @@ from typing import Any
 
 logger = logging.getLogger("arctic_platform.inference.server")
 
-# Bounds one trace: each recorded step adds every kernel and CPU op of its forward to the file.
-MAX_STEPS = 100
 # A larger file stays in the rank-0 process's directory (path logged) instead of travelling through drain_metrics.
 MAX_SHIPPED_BYTES = 512 * 1024**2
 # How often the profiled replica asks rank 0 whether its session has ended.
