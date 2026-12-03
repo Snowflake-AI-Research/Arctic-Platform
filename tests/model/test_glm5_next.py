@@ -591,7 +591,7 @@ def test_glm53_indexer_module_forward_keeps_context_parallel_identity(monkeypatc
     expected = torch.tensor([[[0, 1]]], dtype=torch.int32)
     observed = []
 
-    def select(module, *args, cp_group, cp_rank):
+    def select(module, *args, cp_group, cp_rank, replay=None):
         observed.append((module, args, cp_group, cp_rank))
         return expected
 
