@@ -79,7 +79,8 @@ INDEXER_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_INDEXER_CHUNK_BYTES"
 OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
 # "1": each forward-backward starts by returning the pinned host blocks the last one freed to the system. The caching
 # host allocator keeps them for reuse, and rows of new lengths ask for new sizes, so under OFFLOAD_ENV its cache grows
-# from step to step.
+# from step to step. A number: only when the cached (held, not in use) blocks exceed that many GiB, as pinning memory
+# again costs about a second a GB.
 HOST_EMPTY_CACHE_ENV = "ARCTIC_VLLM_ALIGNED_HOST_EMPTY_CACHE"
 # "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
 # instead (same bits), rather than each computing all of them.
@@ -217,9 +218,12 @@ def _log_phases(tokens: int) -> None:
         if os.environ.get(PROFILE_ENV) == "all":
             logging.getLogger(__name__).warning("vllm_aligned rank profile: rank=%d tokens=%d %s", rank, _CALL["tokens"],
                                                 line)  # fmt: skip
-    if os.environ.get(HOST_EMPTY_CACHE_ENV) == "1":
+    release = os.environ.get(HOST_EMPTY_CACHE_ENV, "0")
+    if release not in ("", "0"):
+        held = _host_memory()
+        cached = (held.get("host_pinned", 0.0) - held.get("host_pinned_active", 0.0)) / float(1 << 30)
         empty = getattr(torch._C, "_accelerator_emptyHostCache", None) or getattr(torch._C, "_host_emptyCache", None)
-        if empty is not None:
+        if empty is not None and (release == "1" or cached > float(release)):
             empty()
     _torch_profile_step(_CALL["index"] + 1)
     _CALL.update(index=_CALL["index"] + 1, tokens=tokens, start=now)
