@@ -105,10 +105,11 @@ def _restart_worker(holder: dict, model_name: str, arm: str) -> None:
 
 
 def _is_oom(exc: BaseException) -> bool:
-    """Whether ``exc`` is a CUDA out-of-memory error, directly or inside a cause chain.
+    """Whether ``exc`` is a CUDA out-of-memory error, directly or as an explicit cause.
 
     Ray wraps a worker's error in a RayTaskError that keeps the cause's class, so the class name is matched across the
-    MRO of each error in the chain, not the message text.
+    MRO of each error in the chain, not the message text. Only explicit causes are followed (``raise ... from`` and
+    Ray's ``cause``), not ``__context__``: an unrelated error raised while handling an out-of-memory error is not one.
     """
     pending_errors = [exc]
     seen = set()
@@ -119,7 +120,7 @@ def _is_oom(exc: BaseException) -> bool:
         seen.add(id(error))
         if any(cls.__name__ == "OutOfMemoryError" for cls in type(error).__mro__):
             return True
-        pending_errors.extend([error.__cause__, error.__context__, getattr(error, "cause", None)])
+        pending_errors.extend([error.__cause__, getattr(error, "cause", None)])
     return False
 
 
