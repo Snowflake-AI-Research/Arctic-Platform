@@ -49,9 +49,7 @@ from arctic_platform.testing_utils import torch_assert_equal
 EXPERTS, TOP_K, DIM, VOCAB, LAYERS = 8, 2, 16, 32, 2
 ROWS = (5, 4, 3)
 # Expert 7 is never picked; the last token of row 0 is a replay pad row (all zeros) in every layer.
-ROUTES = torch.tensor(
-    [[0, 1], [1, 2], [2, 3], [3, 4], [0, 0], [4, 5], [5, 6], [6, 0], [0, 2], [1, 3], [2, 4], [3, 5]]
-)
+ROUTES = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 4], [0, 0], [4, 5], [5, 6], [6, 0], [0, 2], [1, 3], [2, 4], [3, 5]])
 IDS = torch.arange(sum(ROWS)) * 7 % VOCAB
 ADVANTAGES = torch.linspace(-1.0, 1.0, sum(ROWS))
 _HISTC = torch.histc
