@@ -298,8 +298,10 @@ def _resolve_moe_balance(config: dict, context: dict) -> float:
         # Dispatch stamps the policy scales after request validation and before the packed model call.
         if context.get("cu_seqlens") is not None:
             dp = _resolve_dp_size(config.get("dp_size"), config.get("batch_num_tokens"))
-            if mode == "token-mean" and config.get("batch_num_tokens") is None and (
-                dp > 1 or _get_sequence_parallel_group() is not None
+            if (
+                mode == "token-mean"
+                and config.get("batch_num_tokens") is None
+                and (dp > 1 or _get_sequence_parallel_group() is not None)
             ):
                 raise ValueError("moe_balance_loss_coef > 0 with distributed token-mean requires batch_num_tokens")
             if mode == "seq-mean-token-sum-norm" and dp > 1 and context.get("packed_loss_scale_factor") is None:
