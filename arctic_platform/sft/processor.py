@@ -32,7 +32,9 @@ from typing import Any
 import torch
 
 from arctic_platform.common.registry import LOSS_FNS
+from arctic_platform.common.registry import REFUSES_ACTION_MASKS
 from arctic_platform.common.registry import _resolve_fn
+from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
 from arctic_platform.common.utils.batch import detensorize
 from arctic_platform.common.utils.debug import pr0
@@ -80,6 +82,7 @@ def _paired_loss_metrics(loss_sum: float, tokens: float) -> dict:
 
 
 @register_loss_fn("sft")
+@declare_loss_capabilities(REFUSES_ACTION_MASKS)
 def sft_loss(
     model_outputs: dict,
     batch: dict,
@@ -138,6 +141,7 @@ def refuse_action_masks(batch: dict, meta: dict) -> None:
 
 
 @register_loss_fn("sft_ce")
+@declare_loss_capabilities(REFUSES_ACTION_MASKS)
 def sft_ce_loss(
     model_outputs: dict,
     batch: dict,

@@ -499,9 +499,9 @@ chunked LM head; when the flag or `labels` is missing; when the masks are on `me
 `context`; when a list's length is not the row count, a mask's `seq_len` is not its row's
 valid-token count, or rows disagree on `vocab_size`; when a label is one its mask rejects
 (including any label at or past the mask's `vocab_size`); with `zorro_train_enable`; and
-when the request runs the SFT pipeline or its loss refuses masks (`causal_cross_entropy`).
-Masks that constrain nothing (`None` entries and masks with no positions) are dropped from
-a request in which nothing constrains.
+when its loss refuses masks (`causal_cross_entropy`, `sft`, `sft_ce`). Masks that constrain
+nothing (`None` entries, and masks with no position past 0) are dropped from a request in
+which nothing constrains.
 
 ## Prompt-deduplicated packets
 

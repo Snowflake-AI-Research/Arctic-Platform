@@ -90,13 +90,15 @@ def model_applies_action_masks(model: torch.nn.Module) -> bool:
 
 
 def constrains_any_row(action_masks: object | None) -> bool:
-    """Whether ``action_masks`` constrain any position; ``None`` and a mask with no positions constrain none.
+    """Whether ``action_masks`` constrain any position past 0; ``None`` and a mask with none constrain none.
+
+    Position 0 has no source logit, so the head drops it.
 
     Takes a request's row-aligned list or one mask. A malformed mask raises, as in :func:`normalize_action_masks`.
     """
     for masks in action_masks if isinstance(action_masks, list) else [action_masks]:
         normalized = normalize_action_masks(masks)
-        if normalized is not None and normalized["positions"]:
+        if normalized is not None and any(position > 0 for position in normalized["positions"]):
             return True
     return False
 

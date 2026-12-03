@@ -228,22 +228,19 @@ _MASKS_ON_META = (
 )
 
 
-def check_request_action_masks(
-    request: dict, *, sft: bool, loss_object: object | None, applies_action_masks: bool
-) -> None:
+def check_request_action_masks(request: dict, *, loss_object: object | None, applies_action_masks: bool) -> None:
     """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
 
     The worker repeats these checks, but each call sees only its rank's microbatch: a refusal there can come after
     another rank or an earlier microbatch has run its forward and backward, and a list of the wrong length is cut
     onto the wrong rows. A request whose masks constrain no position has them removed, so no worker or loss sees
-    them; a masked request keeps every microbatch's list. ``sft`` says the request runs ``run_sft_pipeline``, which
-    applies no masks; a ``loss_object`` with the ``REFUSES_ACTION_MASKS`` capability refuses them;
-    ``applies_action_masks`` says the job's model has a chunked LM head, which does.
+    them; a masked request keeps every microbatch's list. A ``loss_object`` with the ``REFUSES_ACTION_MASKS``
+    capability refuses them, as the SFT losses do; ``applies_action_masks`` says the job's model has a chunked LM
+    head, the only head that applies them.
     """
     from arctic_platform.common.utils.batch import unpack_batch
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
     from arctic_platform.rl.processors.base_loss import REFUSES_ACTION_MASKS
-    from arctic_platform.sft.processor import refuse_action_masks
 
     bags = []
     for name in ("kwargs", "batch", "context", "meta"):
@@ -259,19 +256,16 @@ def check_request_action_masks(
         return
     if not any(constrains for name, _, constrains in bags if name in ("kwargs", "batch")):
         raise ValueError(_MASKS_ON_META)
+    if loss_object is not None and loss_object.has_capability(REFUSES_ACTION_MASKS):
+        raise ValueError(f"{loss_object.name} does not support vocabulary action_masks")
+    if not applies_action_masks:
+        raise ValueError(
+            "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; load it "
+            "with the chunked LM head (model option lm_head.token_chunk_size)"
+        )
     _, batch, meta, _ = unpack_batch(request)
     for part in batch if isinstance(batch, list) else [batch]:
         part = dict(part)
-        if sft:
-            refuse_action_masks(part, meta)
-            continue
-        if loss_object is not None and loss_object.has_capability(REFUSES_ACTION_MASKS):
-            raise ValueError(f"{loss_object.name} does not support vocabulary action_masks")
-        if not applies_action_masks:
-            raise ValueError(
-                "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; load "
-                "it with the chunked LM head (model option lm_head.token_chunk_size)"
-            )
         if not part.get("dss_compute_logprobs"):
             # Unconstrained microbatches too: each call of a masked request checks that the chunked head ran.
             raise ValueError(
