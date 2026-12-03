@@ -37,9 +37,9 @@ import pytest
 import torch
 
 from arctic_platform.testing_utils import set_seed
+from arctic_platform.testing_utils import tiny_qwen4_exp_config
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
-from tests.model.test_qwen4_exp import _tiny_config
 
 IMAGE_TOKEN_ID = 29
 VISION_START_TOKEN_ID = 27
@@ -66,7 +66,7 @@ class _StopForward(Exception):
 def _model(*, dense_mlp: bool = True):
     from arctic_platform.model.implementations.qwen38.modeling_qwen4_exp import Qwen4ExpForConditionalGenerationPrimeRL
 
-    config = _tiny_config()
+    config = tiny_qwen4_exp_config()
     for sub_config in (config, config.text_config, config.vision_config):
         sub_config._attn_implementation = "sdpa"
     set_seed(0)
@@ -290,7 +290,7 @@ def test_meta_init_restores_the_vision_rotary_frequencies():
 
     expected = _model(dense_mlp=False).model.visual.rotary_pos_emb.inv_freq
     with torch.device("meta"):
-        model = Qwen4ExpForConditionalGenerationPrimeRL(_tiny_config())
+        model = Qwen4ExpForConditionalGenerationPrimeRL(tiny_qwen4_exp_config())
     model.to_empty(device="cpu")
     model.init_buffers_post_meta()
 
