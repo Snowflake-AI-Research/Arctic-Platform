@@ -279,13 +279,8 @@ def test_native_model_inventory_dtensor_preserves_global_local_and_actual_mesh_w
     assert row["shape"] == [4, 3] and row["stride"] == [3, 1] and row["logical_bytes"] == 48
     assert row["storage"] is None
     actual = row["dtensor"]
-    # Newer Torch exposes mesh membership through a fresh view on every access.
-    members = next(value for value in retained if f"tensor:{id(value):x}" == actual["mesh"]["members_object_id"])
-    assert type(members) is torch.Tensor
-    assert members.untyped_storage()._cdata == tensor.device_mesh.mesh.untyped_storage()._cdata
     assert actual["mesh"] == {
         "object_id": f"mesh:{id(tensor.device_mesh):x}",
-        "members_object_id": f"tensor:{id(members):x}",
         "device_type": "cpu",
         "shape": [2],
         "members": [4, 9],
@@ -313,6 +308,36 @@ def test_native_model_inventory_rejects_dtensor_placement_subclasses(memory):
     model.register_buffer("distributed", _native_inventory_dtensor(torch, UnsupportedShard(0)))
     with pytest.raises(ValueError, match="unsupported native DTensor placement"):
         memory.observe_native_model_inventory(model)
+
+
+def test_native_model_inventory_dtensor_fresh_membership_views_keep_snapshots_and_retention_stable(
+    memory, monkeypatch
+):
+    import torch
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import Shard
+
+    tensor = _native_inventory_dtensor(torch, Shard(0))
+    mesh = tensor.device_mesh
+    members = mesh.mesh
+    reads = 0
+
+    def fresh_membership(actual_mesh):
+        nonlocal reads
+        assert actual_mesh is mesh
+        reads += 1
+        return members.view(members.shape)
+
+    monkeypatch.setattr(DeviceMesh, "mesh", property(fresh_membership), raising=False)
+    model = torch.nn.Module()
+    model.register_buffer("distributed", tensor)
+    retained = []
+    first = memory.observe_native_model_inventory(model, retained_objects=retained)
+    count = len(retained)
+    second = memory.observe_native_model_inventory(model, retained_objects=retained)
+    assert (second, len(retained)) == (first, count)
+    assert reads == 2
+    assert first["buffers"][0]["tensor"]["dtensor"]["mesh"]["members"] == [4, 9]
 
 
 def test_native_model_inventory_stable_snapshots_retain_real_module_tensor_and_storage_identities(memory):
@@ -499,9 +524,7 @@ def test_native_inventory_checkpoint_destinations_dtensor_detached_local_joins_a
     assert registered["object_id"] != destination["object_id"]
     assert registered["shape"] == destination["shape"] == [4, 3]
     assert registered["dtensor"]["local"]["storage"] == destination["dtensor"]["local"]["storage"]
-    # Membership views can differ; the shared mesh identity and contents cannot.
-    for field in ("object_id", "device_type", "shape", "members", "dim_names"):
-        assert registered["dtensor"]["mesh"][field] == destination["dtensor"]["mesh"][field]
+    assert registered["dtensor"]["mesh"] == destination["dtensor"]["mesh"]
     assert len(observed["storages"]) == 1 and observed["storages"][0]["nbytes"] == 24
 
 

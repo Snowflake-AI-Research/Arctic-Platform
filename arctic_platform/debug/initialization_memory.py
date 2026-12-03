@@ -108,12 +108,14 @@ def observe_native_model_inventory(
         }
         if type(tensor) is DTensor:
             mesh = tensor.device_mesh
+            if type(mesh) is not DeviceMesh:
+                raise ValueError("actual CPU device-mesh membership metadata required")
+            members = mesh.mesh
             if (
-                type(mesh) is not DeviceMesh
-                or type(mesh.mesh) is not torch.Tensor
-                or mesh.mesh.device.type != "cpu"
-                or mesh.mesh.dtype not in (torch.int32, torch.int64)
-                or mesh.mesh.layout != torch.strided
+                type(members) is not torch.Tensor
+                or members.device.type != "cpu"
+                or members.dtype not in (torch.int32, torch.int64)
+                or members.layout != torch.strided
                 or type(mesh.device_type) is not str
                 or (
                     mesh.mesh_dim_names is not None
@@ -137,7 +139,7 @@ def observe_native_model_inventory(
                     placements.append({"object_id": placement_id, "kind": "Partial", "reduce_op": placement.reduce_op})
                 else:
                     raise ValueError("unsupported native DTensor placement")
-            if len(placements) != mesh.mesh.ndim:
+            if len(placements) != members.ndim:
                 raise ValueError("native mesh and placements differ")
             local = tensor._local_tensor
             if type(local) not in (torch.Tensor, torch.nn.Parameter):
@@ -146,10 +148,9 @@ def observe_native_model_inventory(
                 "spec_id": object_identity(tensor._spec, "spec"),
                 "mesh": {
                     "object_id": object_identity(mesh, "mesh"),
-                    "members_object_id": object_identity(mesh.mesh, "tensor"),
                     "device_type": mesh.device_type,
-                    "shape": list(mesh.mesh.shape),
-                    "members": mesh.mesh.tolist(),
+                    "shape": list(members.shape),
+                    "members": members.tolist(),
                     "dim_names": None if mesh.mesh_dim_names is None else list(mesh.mesh_dim_names),
                 },
                 "placements": placements,
