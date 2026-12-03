@@ -467,6 +467,42 @@ On both, the summed metric `weighted_cross_entropy_objective_sum` is
 `L_surrogate`, and `weighted_cross_entropy_weighted_token_count` counts the
 nonzero weights.
 
+## Vocabulary action masks
+
+`action_masks` constrain which tokens the policy may emit at chosen positions; the format
+is the DSS spec's (section 10.5). Send them next to `input_ids`, as a list with one entry
+per batch row, each a mask mapping or `None`. A row's `positions` index its unpadded
+sequence, so its `seq_len` is the row's valid-token count; position `p` constrains the
+label scored at `p - 1`, and position 0 is dropped.
+
+Only the chunked LM head applies them, to the log-probabilities of the `labels`. Unlike
+DSS, which sets both for its clients, the on-prem server takes them from the request, so a
+masked request carries:
+
+```python
+{
+    "kwargs": {
+        "input_ids": ..., "attention_mask": ...,
+        "labels": ...,                 # next-token targets, -100 where ignored
+        "dss_compute_logprobs": True,  # on every microbatch of the request
+        "action_masks": [mask_or_None, ...],
+    },
+    "processing": {"loss_fn": "grpo", "post": ["compute_logprobs"]},
+}
+```
+
+and the job's model must load the chunked LM head (model option
+`lm_head.token_chunk_size`); each job records at `initialize` whether it has one.
+
+The server refuses a masked request before splitting it across workers when the job has no
+chunked LM head; when the flag or `labels` is missing; when the masks are on `meta` or
+`context`; when a list's length is not the row count, a mask's `seq_len` is not its row's
+valid-token count, or rows disagree on `vocab_size`; when a label is one its mask rejects
+(including any label at or past the mask's `vocab_size`); with `zorro_train_enable`; and
+when the request runs the SFT pipeline or its loss refuses masks (`causal_cross_entropy`).
+Masks that constrain nothing (`None` entries and masks with no positions) are dropped from
+a request in which nothing constrains.
+
 ## Prompt-deduplicated packets
 
 A prompt-deduplicated packet is a dense GRPO batch in which every row of a
