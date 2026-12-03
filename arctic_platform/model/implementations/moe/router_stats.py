@@ -167,7 +167,7 @@ class RouterStatsCallback(MetricsCallback):
                 if routed_experts is not None:
                     # Compare against the caller's routed_experts, not output[1]: with fresh_replay_routing,
                     # FRESH rows are already replaced by the router's own top-k in ``selected``.
-                    scores = torch.sigmoid(logits) if router.score_func == "sigmoid" else F.softmax(logits, dim=-1)
+                    scores = router.route_scores(logits)
                     own = torch.topk(scores if expert_bias is None else scores + expert_bias, top_k, dim=-1).indices
                     routed = routed_experts.index_select(0, picks)
                     replayed = sampled * (routed[:, 0] != ROUTER_REPLAY_FRESH).to(totals.dtype)

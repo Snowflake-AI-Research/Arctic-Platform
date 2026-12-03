@@ -192,6 +192,28 @@ def test_a_router_with_fp32_logits_agrees_with_its_own_routing():
     assert stats["replay_agreement_sum"] == stats["replayed_tokens"] == len(x)
 
 
+def _identity_router(score_func: str) -> torch.nn.Module:
+    """A router whose gate logits are its input, so a test chooses every score."""
+    model = torch.nn.Module()
+    model.add_module("router", TokenChoiceTopKRouter(EXPERTS, EXPERTS, TOP_K, score_func, True, 1.0))
+    with torch.no_grad():
+        model.router.gate.weight.copy_(torch.eye(EXPERTS))
+    return model
+
+
+def test_a_biased_sqrtsoftplus_router_replaying_its_own_choice_agrees_fully():
+    """The statistics rank experts by the router's own score function; a softmax would pick experts 0 and 2 here."""
+    model = _identity_router("sqrtsoftplus")
+    x, bias = torch.tensor([[3.0, 1.0, 0.0, 0.0]]), torch.tensor([0.0, 0.0, 0.15, 0.0])
+    selected = model.router(x, bias)[1]
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(x, bias, routed_experts=selected)
+
+    assert sorted(selected[0].tolist()) == [0, 1]
+    assert _reported(hooked)["replay_agreement_sum"] == 1.0
+
+
 def test_fresh_replay_rows_do_not_inflate_replay_agreement():
     """ROUTER_REPLAY_FRESH rows become the router's own top-k in output[1]; agreement must ignore them."""
     model, hooked, trainer = _hooked(stride=1)
