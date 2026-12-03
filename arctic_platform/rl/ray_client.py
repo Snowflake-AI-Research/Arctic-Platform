@@ -164,14 +164,7 @@ class ArcticRLRayClient:
                 job_config["training_config"] = {
                     key: value for key, value in self.config.model_settings().items() if key != "peft_config"
                 }
-                # The worker builds a forward-only (no-optimizer) engine from log_prob_config,
-                # which inherits the training SP degree unless it sets its own.
-                log_prob_config = dict(self.config.log_prob_ds_config or {})
-                if "sequence_parallel_size" in self.config.ds_config:
-                    log_prob_config.setdefault(
-                        "sequence_parallel_size", self.config.ds_config["sequence_parallel_size"]
-                    )
-                job_config["log_prob_config"] = log_prob_config
+                job_config["log_prob_config"] = dict(self.config.log_prob_ds_config or {})
             # this config is usually the same for any DeepspeedWorker job type - e.g. activating zorro - but it could be made job-type-specific as well, similar to do `ds_config`
             job_config["ds_worker_config"] = self.config.worker_runtime_config()
             if job_type == "training":

@@ -54,10 +54,16 @@ def test_bfloat16_job_reduces_gradients_in_float32_with_bf16_masters():
     assert ds_config["communication_data_type"] == "fp32"
     assert ds_config["train_micro_batch_size_per_gpu"] == 1
     assert ds_config["gradient_accumulation_steps"] == 1
+    assert ds_config["managed_gradient_accumulation"] is False
     assert ds_config["train_batch_size"] == 4
     assert ds_config["zero_optimization"] == {"stage": 2}
     assert "seed" not in ds_config
     assert "sequence_parallel_size" not in ds_config
+
+
+def test_worker_owned_step_cannot_enable_deepspeed_managed_accumulation():
+    with pytest.raises(ValueError, match="managed_gradient_accumulation must be false"):
+        build_deepspeed_config(_spec(ds_overrides={"managed_gradient_accumulation": True}))
 
 
 def test_float32_job_disables_reduced_precision_and_leaves_the_reduction_unset():

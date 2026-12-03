@@ -39,6 +39,7 @@ _ENGINE_OWNED_DS_KEYS = {
     "optimizer": "set training.optimizer",
     "gradient_clipping": "set training.gradient_clipping",
     "gradient_accumulation_steps": "set training.mb_spec.num_micro_batches",
+    "managed_gradient_accumulation": "the worker owns the step boundary",
     "train_micro_batch_size_per_gpu": "set training.mb_spec.num_micro_batches",
     "train_batch_size": "the engine derives it from the data-parallel size",
     "bf16": "set dtype, and training.fp32_masters for fp32 master weights",

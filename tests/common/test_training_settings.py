@@ -116,7 +116,7 @@ def test_onprem_payload_sends_typed_training_settings():
     assert JobConfig.model_validate(payload).model_dump()["max_seq_len"] == 16384
 
 
-def test_onprem_log_prob_inherits_the_training_sp_degree_unless_it_sets_one():
+def test_onprem_log_prob_has_independent_sp_degree():
     def payload(log_prob_ds_config):
         cfg = ArcticClientConfig(
             model_name="m",
@@ -127,7 +127,7 @@ def test_onprem_log_prob_inherits_the_training_sp_degree_unless_it_sets_one():
         )
         return cfg.to_onprem("log_prob")
 
-    assert payload(None)["log_prob_config"] == {"sequence_parallel_size": 2}
+    assert payload(None)["log_prob_config"] == {}
     assert payload({"sequence_parallel_size": 1})["log_prob_config"] == {"sequence_parallel_size": 1}
     assert "ds_config" not in payload(None)
 
@@ -288,9 +288,9 @@ def test_legacy_onprem_client_sends_typed_settings(monkeypatch):
 
     assert "ds_config" not in training and "ds_config" not in log_prob
     assert WorkerTrainingSettings.model_validate(training["training_config"]) == client.config.training_settings()
-    assert log_prob["log_prob_config"] == {"sequence_parallel_size": 2}
+    assert log_prob["log_prob_config"] == {}
     assert JobConfig.model_validate(training).sp_size == 2
-    assert JobConfig.model_validate(log_prob).sp_size == 2
+    assert JobConfig.model_validate(log_prob).sp_size == 1
 
 
 def test_legacy_cortex_dispatch_sends_typed_settings_and_the_token_budget(monkeypatch):

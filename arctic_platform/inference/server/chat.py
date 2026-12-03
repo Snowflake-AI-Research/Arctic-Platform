@@ -138,6 +138,7 @@ CHAT_MODELS = MappingProxyType(
         "NemotronHForCausalLM": ChatModel("nemotron_v3", "qwen3_coder", thinking_optional=True),
         "InklingForCausalLM": ChatModel("inkling", "inkling", thinking_optional=True),
         "InklingForConditionalGeneration": ChatModel("inkling", "inkling", thinking_optional=True),
+        "Inkling2ForConditionalGeneration": ChatModel("inkling", "inkling", thinking_optional=True),
     }
 )
 
@@ -622,10 +623,9 @@ class ChatEngine:
         wraps it in its final channel) and combines it with any tool grammar.
         """
         from jinja2 import TemplateError
-        from vllm.renderers.chat_utils import ChatTemplateResolutionError
         from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
         from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-        from vllm.exceptions import VLLMClientError
+        from vllm.exceptions import ChatTemplateResolutionError, VLLMClientError
         from vllm.renderers.inputs.preprocess import extract_prompt_len
 
         check_chat_input(prompt, structured_outputs)

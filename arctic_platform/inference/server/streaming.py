@@ -769,11 +769,16 @@ class EngineStream:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            # Imported here: clients load this module without vLLM.
+            from vllm.v1.engine.exceptions import EngineDeadError
+
             param = None
             if isinstance(exc, StreamError):
                 code = exc.code
                 context_limit_source = exc.context_limit_source
                 param = exc.param
+            elif isinstance(exc, EngineDeadError):
+                code, context_limit_source = "engine_dead", None
             else:
                 code, context_limit_source = classify_engine_error(exc)
             self.buffer.fail(
@@ -1233,30 +1238,21 @@ class ClientStream(AsyncIterator):
                     raise StreamError(self.error)
                 if self.scheduler._stopped:
                     raise StreamError("scheduler_stopped")
-                if not self.scheduler._paused and self.scheduler._workers:
-                    index = self.scheduler._select_stream_worker(self.request)
-                    candidate = self.scheduler._workers[index]
-                    if (
-                        candidate.schedulable
-                        and candidate.active_requests < candidate.concurrency_limit
-                        and candidate.streaming_requests < MAX_WORKER_STREAMS
-                    ):
-                        self.worker = candidate
-                        self.submitted_at = time.time()
-                        self.request.worker_idx = index
-                        candidate.active_requests += 1
-                        candidate.streaming_requests += 1
-                        self.registration = asyncio.ensure_future(
-                            candidate.handle.start_stream.remote(
-                                self.attempt_id,
-                                self.request.prompt,
-                                self.params,
-                                self.expires_at - time.monotonic(),
-                                asdict(self.limits),
-                            )
-                        )
-                        break
-                await asyncio.sleep(0.005)
+                self.worker = self.scheduler._take(self.request, stream=True)
+                if self.worker is None:
+                    if (death := self.scheduler._pool_error()) is not None:
+                        raise death()
+                    await self.scheduler._wake.wait()
+            self.submitted_at = time.time()
+            self.registration = asyncio.ensure_future(
+                self.worker.handle.start_stream.remote(
+                    self.attempt_id,
+                    self.request.prompt,
+                    self.params,
+                    self.expires_at - time.monotonic(),
+                    asdict(self.limits),
+                )
+            )
             result = await asyncio.shield(self.registration)
             if result.get("status") == "rejected":
                 self.registration_rejected = True
@@ -1308,6 +1304,11 @@ class ClientStream(AsyncIterator):
                 or not isinstance(event["param"], str)
             ):
                 raise StreamError("invalid_terminal_error")
+            if event["code"] == "engine_dead":
+                from vllm.v1.engine.exceptions import EngineDeadError
+
+                self.worker.quarantine(EngineDeadError)
+                event = {**event, "code": "engine_error"}
             result = await self.abort(event["code"])
             self.error_delivered = True
             if result["status"] == "cleanup_unconfirmed":
@@ -1406,7 +1407,8 @@ class ClientStream(AsyncIterator):
                     status = result["status"]
                     if status == "not_found":
                         status = "already_terminal"
-            except Exception:
+            except Exception as exc:
+                self.worker.record_death(exc)
                 status = "cleanup_unconfirmed"
         if self.remote_stream is not None:
             import ray
@@ -1428,6 +1430,7 @@ class ClientStream(AsyncIterator):
         self.closed = True
         if self.worker is not None:
             self.worker.active_requests = max(0, self.worker.active_requests - 1)
+            self.worker.release_key(self.request)
             self.worker.streaming_requests = max(0, self.worker.streaming_requests - 1)
         if self.usage is not None and self.error is None:
             from arctic_platform.inference.server.metrics import RequestRecord
@@ -1450,6 +1453,8 @@ class ClientStream(AsyncIterator):
         self.scheduler._retire_stream(
             self.request_id, cleanup_unconfirmed=self.cleanup_unconfirmed
         )
+        # Frees a stream slot, and wakes this stream if it is still waiting for one.
+        self.scheduler._notify()
         if asyncio.current_task() is not self.watchdog:
             self.watchdog.cancel()
 

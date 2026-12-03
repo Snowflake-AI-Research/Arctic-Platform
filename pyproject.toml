@@ -52,7 +52,7 @@ Issues = "https://github.com/Snowflake-AI-Research/Arctic-Platform/issues"
 
 [project]
 name = "arctic_platform"
-version = "0.2.1.dev0"
+version = "0.2.2.dev0"
 description = "Snowflake LLM training library w/ RL"
 authors = [
     {name = "Tunji Ruwase", email = "tunji.ruwase@snowflake.com"},
@@ -92,6 +92,7 @@ arctic_inference = "arctic_platform.inference.vllm.plugin:arctic_inference_plugi
 all = [
     "arctic_platform[dev]",
     "arctic_platform[testing]",
+    "arctic_platform[correctness]",
     "arctic_platform[cortex]",
     "arctic_platform[onprem]",
     "arctic_platform[tinker]",
@@ -134,6 +135,16 @@ formatting = [
     "autoflake",
 ]
 
+# Correctness onboarding, HF references and CPU selftests; GPU kernels remain separately installed.
+correctness = [
+    "arctic_platform[cortex]",
+    "arctic_platform[sft]",
+    "huggingface-hub",
+    "pytest",
+    "pytest-instafail",
+    "tqdm",
+]
+
 # qwen3.5 and other models that use GDN attention layers need this for much better perf
 gdn = [
     "flash-linear-attention",
@@ -154,7 +165,7 @@ cortex = [
     "requests",
     "safetensors",
     "tenacity",
-    "torch",
+    "torch>=2.7",
     "urllib3",
 ]
 
@@ -172,7 +183,7 @@ tinker = [
 sft = [
     # [rl], [onprem] and [verl] include [sft], so a training install gets SonicMoE with the rest of the stack.
     "arctic_platform[sonicmoe]",
-    "deepspeed>=0.19.9",  # preserve grads #8949
+    "deepspeed>=0.20.2",  # ZeRO-3 SP gradient scaling; native CPU-offload gradient release and restore
     "huggingface-hub>=2.0,<3",
     "liger-kernel>=0.8.5", # more patches than earlier
     "numpy",

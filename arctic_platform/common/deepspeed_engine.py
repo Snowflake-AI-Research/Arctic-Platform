@@ -30,6 +30,10 @@ from pydantic import ConfigDict
 
 from arctic_platform.common.optimizer import OptimizerSettings
 from arctic_platform.common.training_settings import TrainingEngineSettings
+from arctic_platform.debug.deepspeed_zero_initialization import maybe_trace_zero_initialization
+from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
+from arctic_platform.debug.training import maybe_configure_router_replay_trace
+from arctic_platform.debug.weight_sync import maybe_configure_broadcast_training
 from arctic_platform.model.implementations.fp8 import keeps_fp32
 from arctic_platform.model.implementations.fp8 import preserve_fp8_params_through_ds_cast
 
@@ -105,9 +109,8 @@ def training_engine_spec(
 def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
     """Build the config dict consumed by ``deepspeed.initialize``.
 
-    Workers mark the accumulation boundary on the last model call of each
-    ``fwd-bwd``, so the microbatch size and the DeepSpeed accumulation count
-    are both 1. Sequence parallelism reduces the
+    Workers accumulate gradients until the explicit optimizer step. The
+    microbatch size and DeepSpeed accumulation count are both 1. Sequence parallelism reduces the
     data-parallel degree, and therefore ``train_batch_size``, to
     ``world_size // sequence_parallel``.
     Unspecified BF16 gradient accumulation uses FP32 where DeepSpeed supports
@@ -124,6 +127,7 @@ def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
         "train_micro_batch_size_per_gpu": 1,
         "train_batch_size": _data_parallel_size(spec.world_size, spec.sequence_parallel),
         "gradient_accumulation_steps": 1,
+        "managed_gradient_accumulation": False,
         "gradient_clipping": spec.gradient_clipping,
         "bf16": {
             "enabled": is_bf16,
@@ -147,6 +151,8 @@ def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
         zero_config["allgather_bucket_size"] = spec.zero_bucket_size
     if spec.ds_overrides:
         overrides = dict(spec.ds_overrides)
+        if overrides.get("managed_gradient_accumulation", False) is not False:
+            raise ValueError("managed_gradient_accumulation must be false; the worker owns the step boundary")
         zero_overrides = overrides.pop("zero_optimization", None)
         ds_config.update(overrides)
         if isinstance(zero_overrides, dict):
@@ -222,6 +228,7 @@ def split_expert_param_groups(param_groups: list) -> list:
     return configure_moe_param_groups(named)
 
 
+@maybe_cleanup_router_replay_on_failure(runtime=True)
 def initialize_training_engine(
     model,
     ds_config: dict[str, Any],
@@ -239,6 +246,8 @@ def initialize_training_engine(
     ``mpu`` is forwarded only when it is set, so ZeRO reduces sequence-parallel
     gradients over the sequence-data-parallel group.
     """
+    ds_config = maybe_configure_broadcast_training(ds_config)
+    ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
     built = None
     choice = None
     # Marks first: the optimizer groups split on them.
@@ -263,11 +272,13 @@ def initialize_training_engine(
     import deepspeed
 
     init_kwargs = {"mpu": mpu} if mpu is not None else {}
-    if built is not None:
-        engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=ds_config, **init_kwargs)
-    else:
-        engine, *_ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
-        built = None
+    with maybe_trace_zero_initialization(ds_config, rank) as init_config:
+        if built is not None:
+            engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=init_config, **init_kwargs)
+        else:
+            if init_config.get("optimizer") is not None:
+                init_kwargs["model_parameters"] = model.parameters()
+            engine, built, _, _ = deepspeed.initialize(model=model, config=init_config, **init_kwargs)
     return engine, built, choice
 
 

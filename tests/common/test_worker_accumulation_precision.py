@@ -376,6 +376,7 @@ def test_worker_default_matches_explicit_fp32_loss_and_gradient_norm():
             # DeepSpeed's own accumulation loop, so its accumulation buffer is what gets measured.
             config.update(
                 gradient_accumulation_steps=4,
+                managed_gradient_accumulation=True,
                 train_batch_size=4,
                 optimizer={"type": "AdamW", "params": {"lr": 0.01, "torch_adam": True}},
             )

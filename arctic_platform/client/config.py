@@ -343,11 +343,7 @@ class ArcticClientConfig(BaseModel):
                 model_settings.pop("peft_config", None)
                 if model_settings:
                     payload["training_config"] = model_settings
-                # Inherits the training SP degree unless it sets its own.
-                log_prob_config = dict(sc.log_prob_ds_config or {})
-                if "sequence_parallel_size" in (tc.ds_config or {}):
-                    log_prob_config.setdefault("sequence_parallel_size", tc.ds_config["sequence_parallel_size"])
-                payload["log_prob_config"] = log_prob_config
+                payload["log_prob_config"] = dict(sc.log_prob_ds_config or {})
         else:
             if sc.arctic_inference_config:
                 payload["arctic_inference_config"] = sc.arctic_inference_config
