@@ -20,9 +20,9 @@ see ``media.py``) or as the encoded items themselves: ``image_bytes`` / ``video_
 item (a 1-D ``uint8`` tensor or ``bytes``), with the kind's ``*_row_ids`` as usual. A kind comes one way or the
 other in a batch, not both.
 
-``MediaPreprocessor`` decodes each item with the media loaders the sampling worker uses (``decode_media``) and
-runs vLLM's multimodal processor for the model, configured with the sampler's media settings
-(``MediaProcessing``). A trained item therefore gets the pixels the sampler encoded for the same bytes, and the
+``MediaPreprocessor`` decodes each item with the media loaders the sampling worker uses (``decode_media``, with
+the video loader vLLM registers for the model's video processor, as the sampler picks it) and runs vLLM's
+multimodal processor for the model, configured with the sampler's media settings (``MediaProcessing``). A trained item therefore gets the pixels the sampler encoded for the same bytes, and the
 rows' placeholder tokens, which the sampler expanded, match its grid. The spec's ``processor_layout`` turns the
 processor's output for one item into the batch layout; the result replaces the bytes leaf with the kind's values
 and grid leaves. Token counts are checked where they always are, against the grids (``media_token_spans``).
@@ -122,6 +122,7 @@ class MediaPreprocessor:
         self.processing = processing or MediaProcessing()
         self.dtype = dtype
         self._processor = None
+        self._model_config = None
 
     def __call__(self, batch: Mapping[str, Any]) -> Dict[str, Any]:
         out = dict(batch)
@@ -156,14 +157,17 @@ class MediaPreprocessor:
         """vLLM's processor output for one encoded item: its tensors, by the processor's field names."""
         from arctic_platform.inference.server.media_prompts import MediaDecodeError
         from arctic_platform.inference.server.media_prompts import decode_media
+        from arctic_platform.inference.server.media_prompts import engine_media_io_kwargs
 
+        processor = self._built_processor()
         try:
-            decoded = decode_media({"multi_modal_data": {modality: [data]}}, self.processing.media_io_kwargs)
+            decoded = decode_media(
+                {"multi_modal_data": {modality: [data]}}, engine_media_io_kwargs(self._model_config)
+            )
         except MediaDecodeError as error:
             # Its message names the item as item 0 of a one-item prompt; this is the batch's item index.
             reason = str(error).rsplit("(", 1)[-1].rstrip(")")
             raise MediaBatchError(f"could not decode {modality} {index} ({reason})") from None
-        processor = self._built_processor()
         from vllm.multimodal.processing.context import TimingContext
         from vllm.multimodal.processing.inputs import ProcessorInputs
 
@@ -208,4 +212,5 @@ class MediaPreprocessor:
                 **kwargs,
             )
             self._processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+            self._model_config = model_config
         return self._processor
