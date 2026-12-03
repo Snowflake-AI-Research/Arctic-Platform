@@ -212,6 +212,30 @@ and k3 continue linearly. The optional batch tensor `sampler_kl_weights`
 (finite, non-negative) is `w`, per token or, on a padded request, as one value
 per sequence (`[B]`, like `sequence_loss_weights`) that each of its tokens
 takes; under token-mean it is required to carry `sequence_loss_weights`.
+Every GRPO name also accepts `moe_balance_loss_coef` (α, finite non-negative,
+default `0.0`, which builds no term), the sequence-level expert-balance loss of
+DeepSeek-V3 (arXiv 2412.19437, §2.1.2). For each packed row `q` and router
+call `l`, over the row's routed tokens: `f_i = E · picks_i / (K · T)` from the
+experts the routes actually used (the replayed ones under router replay) and
+`P_i` the mean of the router's own normalized scores `s_ti / Σ_j s_tj`; the
+row adds `Σ_i f_i P_i` (1 at uniform load). The loss adds
+`α · dp_size · Σ_q mean_l Σ_i f_i P_i / global_batch_size`, so its ratio to
+the policy term does not depend on microbatching or data or sequence
+parallelism. A request with `moe_balance_loss_coef > 0` must send
+`global_batch_size`, the step's sequence count (config or request context), and
+a packed call (`cu_seqlens`); distributed `token-mean` needs the step's
+`batch_num_tokens`, data-parallel `seq-mean-token-sum-norm` the step's
+`packed_loss_scale_factor`, and `prompt-mean`, where `global_batch_size` counts
+prompts, is refused. A replayed token whose picks repeat one expert in every
+slot is a pad row, not a routed token, so replay needs `top_k >= 2`. The loss
+asks the model for the statistics through its `model_forward_callback` (a
+function loss registers one with `register_loss_fn`); models whose routers are
+`TokenChoiceTopKRouter` under the Arctic Platform LM head return them.
+Metrics: `moe_balance_loss_coef`, `moe_balance_loss_sum`,
+`moe_balance_sequence_count`, their ratio `moe_balance_loss`, and
+`loss_term_moe_balance` (`= α · moe_balance_loss_sum / global_batch_size`),
+the term's contribution to the step's loss before the `dp_size` factor, so that
+summed over data-parallel workers it is the contribution to the global loss.
 `ap_grpo` accepts only the baseline
 GRPO config keys (`_GRPO_CONFIG_DEFAULTS` in `grpo.py`) and the ratio-control
 keys below; the
