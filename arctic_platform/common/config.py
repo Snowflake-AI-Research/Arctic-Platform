@@ -79,6 +79,22 @@ def resolve_sp_size(job_config: Mapping[str, Any]) -> int:
     return values.pop() if values else 1
 
 
+def log_prob_worker_config(worker_config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Keep worker options while giving the reference job an independent SP degree."""
+    worker = dict(worker_config or {})
+    for key in ("sp_size", "sequence_parallel", "sequence_parallel_size"):
+        worker.pop(key, None)
+    parallelism = worker.get("parallelism")
+    if isinstance(parallelism, Mapping):
+        parallelism = dict(parallelism)
+        parallelism.pop("sequence_parallel", None)
+        if parallelism:
+            worker["parallelism"] = parallelism
+        else:
+            worker.pop("parallelism")
+    return worker
+
+
 def validate_peft_config(peft_config: dict[str, Any] | None) -> dict[str, Any] | None:
     """None disables PEFT; a supplied config must name its adapter type."""
     if peft_config is not None:

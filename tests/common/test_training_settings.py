@@ -132,6 +132,32 @@ def test_onprem_log_prob_has_independent_sp_degree():
     assert "ds_config" not in payload(None)
 
 
+@pytest.mark.parametrize(
+    "sp_options",
+    [
+        {"sp_size": 2},
+        {"sequence_parallel": 2},
+        {"sequence_parallel_size": 2},
+        {"parallelism": {"sequence_parallel": 2, "other": 3}},
+    ],
+)
+def test_log_prob_does_not_inherit_training_worker_sp(sp_options):
+    worker = {**sp_options, "zorro_train_enable": False}
+    cfg = ArcticClientConfig(
+        model_name="m",
+        training_gpus=2,
+        log_prob_gpus=1,
+        training=TrainingConfig(ds_worker_config=worker),
+        sampling={"log_prob_engine": "deepspeed"},
+    )
+    training = cfg.to_onprem("training")
+    log_prob = cfg.to_onprem("log_prob")
+    assert JobConfig.model_validate(training).sp_size == 2
+    assert JobConfig.model_validate(log_prob).sp_size == 1
+    assert log_prob["ds_worker_config"]["zorro_train_enable"] is False
+    assert worker == {**sp_options, "zorro_train_enable": False}
+
+
 def test_worker_config_mb_spec_moved_to_training():
     with pytest.raises(ValueError, match="moved to training.mb_spec"):
         TrainingConfig(ds_worker_config={"mb_spec": {"max_tokens_per_mb": 1024}})
@@ -291,6 +317,20 @@ def test_legacy_onprem_client_sends_typed_settings(monkeypatch):
     assert log_prob["log_prob_config"] == {}
     assert JobConfig.model_validate(training).sp_size == 2
     assert JobConfig.model_validate(log_prob).sp_size == 1
+
+
+def test_legacy_log_prob_does_not_inherit_training_worker_sp(monkeypatch):
+    from arctic_platform.rl import ray_client
+
+    client = object.__new__(ray_client.ArcticRLRayClient)
+    client.config = _skyrl_legacy(ds_worker_config={"attn_implementation": "sdpa", "sp_size": 2})
+    client._arctic_rl_ray_server_state = SimpleNamespace(
+        initialize=SimpleNamespace(remote=lambda job_config: job_config)
+    )
+    monkeypatch.setattr(ray_client.ray, "get", lambda value: value)
+
+    assert JobConfig.model_validate(client._post_initialize("training")).sp_size == 2
+    assert JobConfig.model_validate(client._post_initialize("log_prob")).sp_size == 1
 
 
 def test_legacy_cortex_dispatch_sends_typed_settings_and_the_token_budget(monkeypatch):

@@ -44,6 +44,7 @@ from pydantic_settings import BaseSettings
 from pydantic_settings import SettingsConfigDict
 from typing_extensions import Self
 
+from arctic_platform.common.config import log_prob_worker_config
 from arctic_platform.common.config import validate_peft_config
 from arctic_platform.common.model_settings import ModelSettings
 from arctic_platform.common.model_settings import worker_config_model_keys
@@ -329,8 +330,11 @@ class ArcticClientConfig(BaseModel):
         if use_deepspeed:
             payload["max_seq_len"] = self.max_seq_len
             payload["full_determinism"] = tc.full_determinism
-            if tc.ds_worker_config:
-                payload["ds_worker_config"] = dict(tc.ds_worker_config)
+            worker = dict(tc.ds_worker_config or {})
+            if job_type == "log_prob":
+                worker = log_prob_worker_config(worker)
+            if worker:
+                payload["ds_worker_config"] = worker
             if job_type == "training":
                 payload["training_config"] = tc.engine_settings()
                 if tc.checkpoint_path:
