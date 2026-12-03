@@ -483,7 +483,7 @@ masked request carries:
 {
     "kwargs": {
         "input_ids": ..., "attention_mask": ...,
-        "labels": ...,                 # next-token targets, -100 where ignored
+        "labels": ...,                 # next-token targets, -100 where ignored; on every microbatch
         "dss_compute_logprobs": True,  # on every microbatch of the request
         "action_masks": [mask_or_None, ...],
     },
@@ -495,7 +495,7 @@ and the job's model must load the chunked LM head (model option
 `lm_head.token_chunk_size`); each job records at `initialize` whether it has one.
 
 The server refuses a masked request before splitting it across workers when the job has no
-chunked LM head; when the flag or `labels` is missing; when the masks are on `meta` or
+chunked LM head; when the flag or `labels` is missing on any microbatch; when the masks are on `meta` or
 `context`; when a list's length is not the row count, a mask's `seq_len` is not its row's
 valid-token count, or rows disagree on `vocab_size`; when a label is one its mask rejects
 (including any label at or past the mask's `vocab_size`); with `zorro_train_enable`; and

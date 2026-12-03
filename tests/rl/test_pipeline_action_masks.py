@@ -401,6 +401,20 @@ def test_the_request_check_refuses_a_label_its_mask_rejects():
             check_request_action_masks(_request(_batch([deny, None])), loss_object=None, applies_action_masks=True)
 
 
+def test_the_label_check_reads_labels_shaped_b_s_1():
+    batch = _batch([_mask(3, [1], token_ids=(5,)), None])
+    batch["labels"] = batch["labels"].unsqueeze(-1)
+    with pytest.raises(ValueError, match="rejects label 6"):
+        check_request_action_masks(_request(batch), loss_object=None, applies_action_masks=True)
+
+
+@pytest.mark.parametrize("set_index", [1, -1])
+def test_a_set_index_outside_the_sets_is_refused(set_index):
+    mask = {**_mask(3, [1], token_ids=(6,)), "set_indices": [set_index]}
+    with pytest.raises(ValueError, match="set_indices must be in"):
+        check_request_action_masks(_request(_batch([mask, None])), loss_object=None, applies_action_masks=True)
+
+
 def test_a_loss_that_refuses_masks_is_asked_before_the_split():
     from arctic_platform.rl.processors.base_loss import resolve_loss
 
@@ -429,6 +443,10 @@ def test_a_microbatch_list_keeps_every_microbatchs_masks():
     assert [microbatch["action_masks"] for microbatch in request["batch"]] == [[None], [_mask(4, [1])]]
     del request["batch"][0]["dss_compute_logprobs"]
     with pytest.raises(ValueError, match="every microbatch"):
+        check_request_action_masks(request, loss_object=None, applies_action_masks=True)
+    request = _request(split_dict(_batch([None, _mask(4, [1])]), 2))
+    del request["batch"][0]["labels"]
+    with pytest.raises(ValueError, match="labels on every microbatch"):
         check_request_action_masks(request, loss_object=None, applies_action_masks=True)
 
 

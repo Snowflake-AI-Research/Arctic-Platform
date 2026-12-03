@@ -141,6 +141,10 @@ def normalize_action_masks(raw: object | None, *, context: str = "action_masks")
         raise ValueError(f"{context}.set_offsets must start at 0")
     if set_offsets and set_offsets[-1] != len(token_ids):
         raise ValueError(f"{context}.set_offsets last value must equal len(token_ids)")
+    if any(start > end for start, end in zip(set_offsets, set_offsets[1:])):
+        raise ValueError(f"{context}.set_offsets must not decrease")
+    if set_indices and (min(set_indices) < 0 or max(set_indices) >= len(set_modes_allow)):
+        raise ValueError(f"{context}.set_indices must be in [0, len(set_modes_allow))")
     if positions != sorted(set(positions)):
         raise ValueError(f"{context}.positions must be sorted and unique")
     if positions and positions[-1] >= seq_len:

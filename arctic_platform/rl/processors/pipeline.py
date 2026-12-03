@@ -231,9 +231,10 @@ _MASKS_ON_META = (
 def check_request_action_masks(request: dict, *, loss_object: object | None, applies_action_masks: bool) -> None:
     """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
 
-    The worker repeats these checks, but each call sees only its rank's microbatch: a refusal there can come after
-    another rank or an earlier microbatch has run its forward and backward, and a list of the wrong length is cut
-    onto the wrong rows. A request whose masks constrain no position has them removed, so no worker or loss sees
+    The worker repeats the placement, flag, labels, row-count, ``seq_len`` and ``vocab_size`` checks for direct
+    ``run_pipeline`` callers, and the head refuses a rejected label; but each call sees only its rank's microbatch:
+    a refusal there can come after another rank or an earlier microbatch has run its forward and backward, and a
+    list of the wrong length is cut onto the wrong rows. A loss that refuses masks refuses them only in its loss. A request whose masks constrain no position has them removed, so no worker or loss sees
     them; a masked request keeps every microbatch's list. A ``loss_object`` with the ``REFUSES_ACTION_MASKS``
     capability refuses them, as the SFT losses do; ``applies_action_masks`` says the job's model has a chunked LM
     head, the only head that applies them.
@@ -266,11 +267,16 @@ def check_request_action_masks(request: dict, *, loss_object: object | None, app
     _, batch, meta, _ = unpack_batch(request)
     for part in batch if isinstance(batch, list) else [batch]:
         part = dict(part)
+        # Unconstrained microbatches too: each call of a masked request runs the chunked head, which needs both.
         if not part.get("dss_compute_logprobs"):
-            # Unconstrained microbatches too: each call of a masked request checks that the chunked head ran.
             raise ValueError(
                 "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True on "
                 "every microbatch of the request"
+            )
+        if "labels" not in part:
+            raise ValueError(
+                "vocabulary action_masks need labels on every microbatch of the request: the chunked LM head scores "
+                "each next-token label"
             )
         _check_action_masks(part, meta, pack=False)
         masks = part.get("action_masks")
@@ -330,8 +336,10 @@ def _check_row_action_masks(
     lengths = [int(length) for length in attention_mask_2d_bool.sum(dim=-1).tolist()]
     if labels is not None:
         labels = torch.as_tensor(labels)
-        if labels.shape != attention_mask_2d_bool.shape:
-            labels = None
+        # The head flattens labels to the hidden states' [B, S], so a [B, S, 1] label tensor is scored as [B, S].
+        labels = (
+            labels.reshape(attention_mask_2d_bool.shape) if labels.numel() == attention_mask_2d_bool.numel() else None
+        )
     if len(row_masks) != len(lengths):
         raise ValueError(f"action_masks has {len(row_masks)} entries for {len(lengths)} rows")
     vocab_sizes = set()
