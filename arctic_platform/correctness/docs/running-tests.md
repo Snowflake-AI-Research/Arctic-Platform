@@ -394,7 +394,7 @@ python -m arctic_platform.correctness selftest
 **Give the coding agent only the config path and the operation you intended.** If any manual step fails, ask:
 
 ```text
-Use skills/correctness/SKILL.md to fix onboarding for
+Use .agents/skills/correctness/SKILL.md to fix onboarding for
 arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full--fp32.json,
 then run both single-step-grads and single-step-optimizer.
 Discover the environment, reports, logs and prepared artifacts yourself.
