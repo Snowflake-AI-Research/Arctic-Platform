@@ -368,11 +368,17 @@ def install_causal_conv1d_index_split(model: nn.Module, *, offset_limit: int = C
         implementations.add(implementation.__name__)
         kernel = getattr(implementation, "causal_conv1d_fn", None)
         if callable(kernel) and causal_conv1d_offset_limit(kernel) != offset_limit:
-            implementation.causal_conv1d_fn = split_causal_conv1d_on_index_overflow(kernel, offset_limit=offset_limit)
+            setattr(
+                implementation,
+                "causal_conv1d_fn",
+                split_causal_conv1d_on_index_overflow(kernel, offset_limit=offset_limit),
+            )
             installed += 1
     # A call that overflows the kernel's index is silently wrong, so say what was covered. Zero wrapped entry points is
     # expected when the split is already installed, or when causal-conv1d is not installed and the PyTorch path runs.
     logger.info(
-        "causal-conv1d index split: wrapped %d entry points across %d GatedDeltaNet modules", installed, delta_net_modules
+        "causal-conv1d index split: wrapped %d entry points across %d GatedDeltaNet modules",
+        installed,
+        delta_net_modules,
     )
     return installed

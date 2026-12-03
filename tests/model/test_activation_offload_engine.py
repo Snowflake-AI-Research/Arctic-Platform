@@ -5,7 +5,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#   http://www.apache.org/licenses/LICENSE-2.0
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -55,7 +55,9 @@ def test_patch_dispatches_on_engine(monkeypatch):
     monkeypatch.setattr(arctic_impl, "install_activation_offload", lambda *a, **k: calls.append("arctic"))
     model = types.SimpleNamespace(base_model=None)
     for engine in ("deepspeed", "arctic"):
-        spec = types.SimpleNamespace(patches=types.SimpleNamespace(activation_offload=ActivationOffloadPatch(engine=engine)))
+        spec = types.SimpleNamespace(
+            patches=types.SimpleNamespace(activation_offload=ActivationOffloadPatch(engine=engine))
+        )
         offload_patch.apply_activation_offload(model, types.SimpleNamespace(spec=spec))
     assert calls == ["deepspeed", "arctic"]
 
@@ -86,5 +88,7 @@ def test_deepspeed_engine_replaces_every_layer_checkpoint_function(monkeypatch):
     offload_patch._enable_deepspeed_offload(model)
     layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
     assert len(layers) == 2
-    assert all(m.gradient_checkpointing and m._gradient_checkpointing_func is ds_ckpt.non_reentrant_checkpoint for m in layers)
+    assert all(
+        m.gradient_checkpointing and m._gradient_checkpointing_func is ds_ckpt.non_reentrant_checkpoint for m in layers
+    )
     assert configured and configured[0].get("checkpoint_in_cpu") is True

@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright 2025 Snowflake Inc.
-# SPDX-License-Identifier: Apache-2.0
 """Run a packed SFT wall probe for one model and arm.
 
 Example::
@@ -38,9 +36,9 @@ import torch
 from transformers import AutoTokenizer
 
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+from arctic_platform.sft.eval import arms as eval_arms
 from arctic_platform.sft.eval.arms import PROBE_STEPS
 from arctic_platform.sft.eval.arms import WARMUP_STEPS
-from arctic_platform.sft.eval import arms as eval_arms
 from arctic_platform.sft.eval.arms import job_config
 from arctic_platform.sft.eval.packing import load_ultrachat_texts
 from arctic_platform.sft.eval.packing import pack_exact_length
@@ -100,7 +98,9 @@ def _restart_worker(holder: dict, model_name: str, arm: str) -> None:
             # Only an out-of-memory error is the old actor's GPU memory not yet released; anything else is real.
             if attempt == _REBUILD_ATTEMPTS or "OutOfMemoryError" not in repr(exc):
                 raise
-            print(f"restart_worker build attempt {attempt} failed: {type(exc).__name__}; retrying in {_REBUILD_WAIT_S}s")
+            print(
+                f"restart_worker build attempt {attempt} failed: {type(exc).__name__}; retrying in {_REBUILD_WAIT_S}s"
+            )
             time.sleep(_REBUILD_WAIT_S)
 
 

@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright 2025 Snowflake Inc.
-# SPDX-License-Identifier: Apache-2.0
 """Step-0 gradient parity across arms (plan section 4 layer 3).
 
 Acceptance (plan): per-tensor norm difference at most 1%, cosine at least 0.999

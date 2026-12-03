@@ -55,7 +55,7 @@ from arctic_platform.common import model_options  # noqa: F401
 from arctic_platform.common import option_registry
 from arctic_platform.common import profiles  # noqa: F401
 
-assert len(option_registry.options()) == 27
+assert len(option_registry.options()) == 29
 assert "tiled_remat.token_budget" in {option.key for option in option_registry.options()}
 assert "tiled_remat.tile_forward" in {option.key for option in option_registry.options()}
 assert len(option_registry.profiles()) == 10

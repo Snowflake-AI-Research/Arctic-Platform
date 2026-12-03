@@ -75,8 +75,8 @@ def register(registry: Registry) -> None:
         runs_in="trainer",
         goal="memory",
         why=(
-            "Recompute packed attention and linear-attention mixers in whole-sample tiles of this many tokens; also the "
-            "row-chunk size of the fp32-parity fused norms."
+            "Recompute packed attention and linear-attention mixers in whole-sample tiles of this many tokens; also"
+            " the row-chunk size of the fp32-parity fused norms."
         ),
         source="`patches.tiled_remat.token_budget`",
         registry=registry,
@@ -243,6 +243,31 @@ def register(registry: Registry) -> None:
         ),
         remove_when="a grouped GEMM with a weighted fp32 epilogue makes it cheap enough to fold into fp32_parity",
         source="`loader_options.fp32_routed_weighting`",
+        registry=registry,
+    )
+    register_option(
+        "numerics.fp32_kda",
+        runs_in="trainer",
+        goal="parity",
+        why=(
+            "GLM-5.3-Flash normalizes q and k in fp32 as in vLLM's KDA decode, passes fp32 q, k and v to FLA, and"
+            " casts the chunk output back to v's dtype. For BF16 inputs, the saved q, k, v and chunk matrices each"
+            " take twice the bytes per element. Eligible fp32 matrix products can use TF32 on NVIDIA GPUs."
+        ),
+        remove_when="GPU runs show it does not bring training closer to vLLM, or it is cheap enough for fp32_parity",
+        source="`loader_options.fp32_kda`",
+        registry=registry,
+    )
+    register_option(
+        "numerics.row_invariant_projections",
+        runs_in="trainer",
+        goal="parity",
+        why=(
+            "Pad short standard linear projections to a common row count to avoid row-dependent split-K rounding."
+            " Off by default because the extra projection work grows with workspace size and narrower outputs."
+            " Full determinism also enables the pad."
+        ),
+        source="`loader_options.row_invariant_projections`",
         registry=registry,
     )
     register_option(

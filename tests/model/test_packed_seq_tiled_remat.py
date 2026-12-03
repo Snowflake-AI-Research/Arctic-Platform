@@ -343,4 +343,3 @@ def test_fla_chunk_indices_match_fla():
         cu_seqlens = torch.nn.functional.pad(lens.cumsum(0), (1, 0)).to(torch.int32)
         ours = _fla_chunk_indices(cu_seqlens, torch.device("cpu"))["chunk_indices"]
         assert torch.equal(ours, index.prepare_chunk_indices(cu_seqlens, 64))
-

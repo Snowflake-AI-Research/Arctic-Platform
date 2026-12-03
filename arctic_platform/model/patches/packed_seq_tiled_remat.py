@@ -117,7 +117,8 @@ def _gdn_kernel_takes(mixer, param):
                 except (TypeError, ValueError):
                     nonlocals = {}
                 takes = bool(nonlocals.get("is_new_implementation", True)) and param in nonlocals.get(
-                    "applicable_params", ())
+                    "applicable_params", ()
+                )
             fn = getattr(fn, "__wrapped__", None) or getattr(fn, "func", None)
         _GDN_KERNEL_PARAMS[key] = takes
         (logger.info if takes else logger.warning)(
@@ -285,7 +286,8 @@ def _resolve_seq_idx(mixer_name, call_kw, cu_seqlens, position_ids, needs_seq_id
     seq_idx = call_kw.pop("seq_idx", None)
     if seq_idx is None and needs_seq_idx and position_ids is not None:
         seq_idx = _seq_idx_from_cu_seqlens(cu_seqlens, torch.int32, output_size=position_ids.numel()).reshape(
-            position_ids.shape)
+            position_ids.shape
+        )
     if seq_idx is None and needs_seq_idx:
         raise RuntimeError(
             f"tiled_remat: {mixer_name}.forward needs seq_idx, or position_ids so it can be "
