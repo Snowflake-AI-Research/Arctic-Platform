@@ -150,6 +150,10 @@ def _source_statistics(stat: dict, mask: torch.Tensor) -> dict[str, float]:
 def _grpo_metrics_callback(_worker_metrics: Sequence[dict], metrics: dict) -> None:
     if {"sampler_kl_sum", "sampler_kl_token_count"}.issubset(metrics):
         metrics["sampler_kl"] = float(metrics["sampler_kl_sum"]) / max(float(metrics["sampler_kl_token_count"]), 1.0)
+    if {"moe_balance_loss_sum", "moe_balance_sequence_count"}.issubset(metrics):
+        metrics["moe_balance_loss"] = float(metrics["moe_balance_loss_sum"]) / max(
+            float(metrics["moe_balance_sequence_count"]), 1.0
+        )
     totals = {
         "grpo_stats_token_count",
         "grpo_importance_weight_sum",
@@ -267,6 +271,65 @@ def _sampler_kl(log_ratio: torch.Tensor, kind: str, ratio_cap: float) -> torch.T
     else:
         value, slope = clamped.exp() - 1.0 - clamped, clamped.exp() - 1.0
     return value + slope.detach() * (log_ratio - clamped)
+
+
+# The model output the balance term reads: per router call and packed row, the routed tokens' normalized gate
+# scores summed per expert (with gradient), their expert picks per expert, and their count (moe/layers/moe.py).
+MOE_BALANCE_OUTPUT_KEY = "moe_balance_stats"
+
+
+def _resolve_moe_balance(config: dict) -> float:
+    """Validated ``moe_balance_loss_coef``."""
+    coef = _config_nonnegative(config, "moe_balance_loss_coef") or 0.0
+    if coef > 0.0:
+        count = config.get("global_batch_size")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError(
+                "moe_balance_loss_coef > 0 requires config 'global_batch_size', the step-global count of sequences "
+                f"the term is averaged over, as a positive integer; got {count!r}"
+            )
+        if config.get("loss_agg_mode", "token-mean") == "prompt-mean":
+            raise ValueError(
+                "moe_balance_loss_coef > 0 does not support loss_agg_mode='prompt-mean', where global_batch_size "
+                "counts prompts rather than sequences"
+            )
+    return coef
+
+
+def _grpo_model_forward_callback(model_kwargs: dict, context: dict, config: dict, output_keys: list[str]) -> None:
+    """Ask the model for its routers' per-row balance statistics when the balance term is on."""
+    if not _resolve_moe_balance(config) > 0.0:
+        return
+    cu_seqlens = context.get("cu_seqlens")
+    if not torch.is_tensor(cu_seqlens):
+        raise ValueError("moe_balance_loss_coef > 0 requires a packed model call (context 'cu_seqlens')")
+    model_kwargs["moe_balance_cu_seqlens"] = cu_seqlens.to(model_kwargs["input_ids"].device)
+    output_keys.append(MOE_BALANCE_OUTPUT_KEY)
+
+
+def _moe_balance_term(
+    stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor], global_batch_size: int, dp_size: int
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """The sequence-level balance loss of this call's rows, averaged over router calls, over ``global_batch_size``.
+
+    For router call ``l`` and row ``q`` with ``T`` routed tokens: ``f_i = E · picks_i / (K · T)`` and
+    ``P_i = Σ_t s_ti / (T · Σ_j s_tj)``; the row adds ``Σ_i f_i P_i`` (1 at uniform load). Picks and token
+    counts are summed over the sequence-parallel group first; the scores stay local, since ``P`` is linear in them.
+    """
+    score_sums, picks, tokens = stats
+    group = _get_sequence_parallel_group()
+    if group is not None:
+        totals = torch.cat((picks.reshape(-1), tokens.reshape(-1)))
+        torch.distributed.all_reduce(totals, group=group)
+        picks, tokens = totals[: picks.numel()].view_as(picks), totals[picks.numel() :].view_as(tokens)
+    load = picks * picks.shape[-1] / picks.sum(dim=-1, keepdim=True).clamp(min=1.0)
+    per_row = (load * score_sums).sum(dim=-1) / tokens.clamp(min=1.0)
+    raw = per_row.sum() / per_row.shape[0]
+    sequences = (tokens > 0).any(dim=0).sum()
+    if group is not None and torch.distributed.get_rank(group=group) != 0:
+        sequences = sequences * 0
+    term = raw / global_batch_size * dp_size
+    return term, {"moe_balance_sequence_count": float(sequences), "moe_balance_loss_sum": float(raw.detach())}
 
 
 def compute_prox_logp_approximations(
@@ -400,6 +463,7 @@ def _internal_grpo_loss_fn(
     sampler_kl_coef: float = 0.0,
     sampler_kl_type: str = "k1",
     sampler_kl_ratio_cap: float = 5.0,
+    moe_balance_loss_coef: float = 0.0,
     prompt_group_ids: torch.Tensor | None = None,
     prompt_token_counts: torch.Tensor | None = None,
     sequence_loss_weights: torch.Tensor | None = None,
@@ -468,6 +532,7 @@ def _internal_grpo_loss_fn(
     if (
         empty_policy_shard
         and aux_ce_weight is None
+        and moe_balance_loss_coef == 0.0
         and ratio_masks is None
         and not reduces_across_sequence_parallel
         and not validates_zero_denominator
@@ -823,6 +888,14 @@ def _internal_grpo_loss_fn(
         if aux_ce_weight > 0.0:
             loss = loss + aux_loss
 
+    if moe_balance_loss_coef > 0.0:
+        term, balance_metrics = _moe_balance_term(input_data["moe_balance_stats"], global_batch_size, dp_size)
+        loss = loss + moe_balance_loss_coef * term
+        metrics.update(
+            moe_balance_loss_coef=moe_balance_loss_coef,
+            loss_term_moe_balance=float(moe_balance_loss_coef * term.detach()),
+            **balance_metrics,
+        )
     return loss, metrics
 
 
@@ -869,6 +942,7 @@ _GRPO_CONFIG_DEFAULTS: dict[str, Any] = {
     "sampler_kl_coef": 0.0,
     "sampler_kl_type": "k1",
     "sampler_kl_ratio_cap": 5.0,
+    "moe_balance_loss_coef": 0.0,
 }
 _ECHO_CONFIG_DEFAULTS: dict[str, Any] = {
     "aux_ce_weight": None,
@@ -970,6 +1044,13 @@ def _grpo_loss(
         ``|log r| = log(cap)``); optional context ``sampler_kl_weights`` gives ``w`` per token, or on a padded request
         as one value per sequence that each of its tokens takes (finite, non-negative, default 1; required to carry
         ``sequence_loss_weights`` under token-mean),
+        ``moe_balance_loss_coef`` (default 0.0, which builds no term; finite non-negative α of the sequence-level
+        expert-balance loss ``α · dp_size · Σ_q mean_l Σ_i f_qli P_qli / global_batch_size`` over the packed rows
+        ``q`` of a call and its router calls ``l``: ``f`` from the experts the routes actually used (the replayed
+        ones under router replay), ``P`` the mean normalized gate score of the trainer's own gate, both over the
+        row's routed tokens, a replay pad row of one repeated expert excluded. Needs a packed call, a model whose
+        routers are ``TokenChoiceTopKRouter`` and ``global_batch_size``, the step's sequence count; prompt-mean is
+        refused),
         ``aux_ce_weight`` (λ of the ECHO Environment-Prediction auxiliary
         loss, arXiv 2605.24517, IN PAPER UNITS: set it exactly as the paper's
         λ — the implementation compensates for the aggregation mode's
@@ -1007,6 +1088,12 @@ def _grpo_loss(
     )
     values["ratio_masks"] = RatioMasks.from_config(config)
     values["dp_size"] = _resolve_dp_size(values["dp_size"], values["batch_num_tokens"])
+    values["moe_balance_loss_coef"] = _resolve_moe_balance(config)
+    if values["moe_balance_loss_coef"] > 0.0 and MOE_BALANCE_OUTPUT_KEY not in model_outputs:
+        raise ValueError(
+            f"moe_balance_loss_coef > 0 but the model returned no {MOE_BALANCE_OUTPUT_KEY!r}: it needs MoE layers "
+            "that route with TokenChoiceTopKRouter under the Arctic Platform LM head"
+        )
 
     logprobs = model_outputs.get("logprobs")
     if logprobs is None:
@@ -1072,6 +1159,8 @@ def _grpo_loss(
         "echo_observation_mask": context.get("echo_observation_mask"),
         "echo_observation_token_counts": context.get("echo_observation_token_counts"),
         "labels": context.get("labels"),
+        # The objective consumes the model output it asked for, so it never reaches the response batch.
+        "moe_balance_stats": model_outputs.pop(MOE_BALANCE_OUTPUT_KEY, None),
     }
     if input_data["sft_mask"] is not None:
         input_data["sft_mask"] = input_data["sft_mask"].to(logprobs.device)
@@ -1346,6 +1435,11 @@ def _local_grpo_packed_loss_reduction(
             f"loss_fn {loss_fn_name!r} requires a globally normalized additive "
             "policy objective when split into multiple packed microbatches"
         )
+    if _resolve_moe_balance(config) > 0.0 and len(microbatches) > 1 and not reduction.loss_is_additive:
+        raise ValueError(
+            "moe_balance_loss_coef > 0 requires a globally normalized additive policy objective when split into "
+            "multiple packed microbatches"
+        )
     return reduction
 
 
@@ -1490,6 +1584,7 @@ def _validate_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -
     mask = _grpo_preflight_mask(context)
     teacher_tau = _resolve_teacher_tau(config, context)
     _resolve_sampler_kl(config, context)
+    _resolve_moe_balance(config)
     weights = _per_token_sampler_kl_weights(context.get("sampler_kl_weights"), mask)
     if weights is not None and weights.shape != mask.shape:
         raise ValueError(
@@ -1559,6 +1654,7 @@ def _grpo_registration(variant: _GrpoVariant, validator, *, mixed: bool = False,
         "validation_callback": partial(_grpo_validation_callback, validator=validator, variant=variant),
         "packed_loss_reduction": partial(_grpo_packed_loss_reduction, variant=variant, mixed=mixed, echo=echo),
         "model_call_count_callback": _grpo_model_call_count_callback,
+        "model_forward_callback": _grpo_model_forward_callback,
         "metrics_callback": _grpo_metrics_callback,
     }
 
