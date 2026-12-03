@@ -46,23 +46,18 @@ def _layer_prefixes(config) -> tuple[str, ...]:
 
 
 def _required_layer_names(config, prefix: str, inventory: set[str]) -> set[str]:
-    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextDecoderLayer
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextMoE
 
     text = copy(getattr(config, "text_config", config))
     index = int(prefix.rstrip(".").split(".")[-1])
-    # Prediction layers extend the final decoder layout when the HF config lists only active layers.
-    for attribute in ("layer_types", "mlp_layer_types", "indexer_types"):
-        values = list(getattr(text, attribute))
-        setattr(text, attribute, values + [values[-1]] * max(0, index + 1 - len(values)))
+    # MTP has its own sparse MLA/indexer and MoE, not the final decoder's linear attention or hyper-connections.
+    text.indexer_types = ["full"] * (index + 1)
     with torch.device("meta"):
-        layer = Glm5NextTextDecoderLayer(text, index)
+        layer = nn.Module()
+        layer.self_attn = Glm5NextTextAttention(text, index)
+        layer.mlp = Glm5NextTextMoE(text)
     suffixes = set(layer.state_dict())
-    for stem, target in (("attn_hc", "hc_attn"), ("ffn_hc", "hc_ffn")):
-        for field in ("fn", "base", "scale"):
-            name = f"{stem}.{field}"
-            if name in suffixes:
-                suffixes.remove(name)
-                suffixes.add(f"{target}_{field}")
     # Shipped checkpoints may store fused experts or one projection per expert.
     packed = "mlp.experts.gate_up_proj"
     if packed in suffixes and prefix + packed not in inventory:
@@ -72,7 +67,17 @@ def _required_layer_names(config, prefix: str, inventory: set[str]) -> set[str]:
             for expert in range(text.n_routed_experts)
             for projection in ("gate_proj", "up_proj", "down_proj")
         )
-    return {prefix + suffix for suffix in suffixes | {"eh_proj.weight", "enorm.weight", "hnorm.weight"}}
+    suffixes.update(
+        {
+            "eh_proj.weight",
+            "enorm.weight",
+            "hnorm.weight",
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "shared_head.norm.weight",
+        }
+    )
+    return {prefix + suffix for suffix in suffixes}
 
 
 def _capture(source_path: Path, prefixes: tuple[str, ...], config):
