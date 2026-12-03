@@ -5,7 +5,7 @@ import inspect
 import logging
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 import ray
@@ -15,7 +15,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from arctic_platform.inference.server.config import ModelConfig
 from arctic_platform.inference.server.scheduler import Scheduler, WORKER_MAX_CONCURRENCY
 from arctic_platform.inference.server.token_prompts import compact_token_tensor, is_token_tensor
-from arctic_platform.inference.server.worker import InferenceWorker
+from arctic_platform.inference.server.worker import InferenceWorker, ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY
 
 logger = logging.getLogger("arctic_platform.inference.server")
 
@@ -183,6 +183,7 @@ class ReplicaPool:
         # pool stays asleep, so ``sleep`` still has engine memory to free.
         self._weights_staged = False
         self._synced_lora_name: str | None = None
+        self._router_replay_send_while_generating = False
         # Cross-node placement group for a pod-spanning engine, built and
         # owned by the caller (dss-platform) and threaded in via initialize().
         # When set, this pool runs the multi-node path: a single 0-GPU
@@ -580,6 +581,8 @@ class ReplicaPool:
             async with semaphore:
                 started.add(idx)
                 try:
+                    if self._router_replay_send_while_generating:
+                        await _await_maybe(worker.close_router_replay.remote())
                     return await _await_maybe(worker.shutdown.remote())
                 except Exception as exc:
                     logger.warning("Worker %d shutdown failed: %r", idx, exc)
@@ -824,6 +827,9 @@ class ReplicaPool:
         )
 
         self._config = config
+        self._router_replay_send_while_generating = engine_kwargs.get(
+            ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
+        )
         self._model_id = model_id
         self._engine_pg = placement_group
         self._colocate_pgs = placement_groups
@@ -1510,19 +1516,20 @@ class ReplicaPool:
     ) -> dict[str, Any]:
         if self._workers is None:
             raise RuntimeError("ReplicaPool not initialized")
-        results = await asyncio.gather(
-            *[
-                worker.init_router_replay.remote(
-                    master_addr=master_addr,
-                    master_port=master_port,
-                    rank=rank_offset + idx,
-                    world_size=world_size,
-                    is_server=is_server and idx == 0,
-                )
-                for idx, worker in enumerate(self._workers)
-            ],
-            return_exceptions=True,
-        )
+        async with self._lock if self._router_replay_send_while_generating else nullcontext():
+            results = await asyncio.gather(
+                *[
+                    worker.init_router_replay.remote(
+                        master_addr=master_addr,
+                        master_port=master_port,
+                        rank=rank_offset + idx,
+                        world_size=world_size,
+                        is_server=is_server and idx == 0,
+                    )
+                    for idx, worker in enumerate(self._workers)
+                ],
+                return_exceptions=True,
+            )
         return {
             "n_replicas": len(self._workers),
             "workers": [
@@ -1575,6 +1582,12 @@ class ReplicaPool:
             raise RuntimeError(f"Failed to send router replay: inference workers {dead} died")
         # A scheduler or engine that was already paused stays paused: it
         # belongs to a sleeping pool or a failed weight sync, resume or sleep.
+        if self._router_replay_send_while_generating:
+            # Each engine sends, off its event loop, a snapshot of host-memory captures never written in place.
+            return await asyncio.gather(
+                *[worker.send_router_replay.remote() for worker in self._workers],
+                return_exceptions=True,
+            )
         owns_pause = not scheduler.paused
         scheduler.pause()
         try:
@@ -1632,10 +1645,11 @@ class ReplicaPool:
     async def close_router_replay(self) -> dict[str, Any]:
         if self._workers is None:
             return {"status": "no_workers"}
-        results = await asyncio.gather(
-            *[worker.close_router_replay.remote() for worker in self._workers],
-            return_exceptions=True,
-        )
+        async with self._lock if self._router_replay_send_while_generating else nullcontext():
+            results = await asyncio.gather(
+                *[worker.close_router_replay.remote() for worker in self._workers],
+                return_exceptions=True,
+            )
         return {
             "n_replicas": len(self._workers),
             "workers": [

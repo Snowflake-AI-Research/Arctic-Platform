@@ -257,6 +257,30 @@ def test_staged_send_puts_the_same_bytes_in_the_same_fuses_as_the_in_place_send(
     assert ("empty_cache",) in sim.log
 
 
+@pytest.mark.parametrize("send_while_generating", [False, True])
+def test_captures_stored_during_a_send_stay_and_the_wire_carries_the_snapshot(sim, send_while_generating):
+    captures = dict(zip(["a", "b", "rr1:c"], _captures([3, 5, 2]).values()))
+    tx, group, peers = _host_sender(captures, [_receiver_manifest(0, list(captures))], 16)
+    tx.send_while_generating = send_while_generating
+    expected = _reference_fuses(tx, group, peers)
+    newer, late = torch.full((4, 2, 2), 7, dtype=torch.uint8), torch.ones(2, 2, 2, dtype=torch.uint8)
+    gather = group.pg.all_gather_obj
+
+    def gather_while_captures_are_stored(mine):
+        tx.put("a", newer)  # a legacy id is replaced on put, here before its bytes are staged
+        tx.put_new("rr1:late", late)
+        return gather(mine)
+
+    group.pg.all_gather_obj = gather_while_captures_are_stored
+    group.send(tx)
+
+    assert _same_fuses(group.nccl.fuses, expected) and len(group.nccl.fuses) == 3
+    assert sorted(tx.held_sample_ids()) == (["a", "rr1:late"] if send_while_generating else ["rr1:late"])
+    assert torch.equal(tx.get("rr1:late"), late)
+    if send_while_generating:
+        assert torch.equal(tx.get("a"), newer)
+
+
 def test_a_sender_holding_nothing_needed_still_joins_every_fuse(sim):
     captures = _captures([3, 5, 2, 7])
     receivers = [_receiver_manifest(0, list(captures))]

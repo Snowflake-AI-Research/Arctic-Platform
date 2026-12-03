@@ -16,7 +16,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -296,7 +296,7 @@ class _RouterReplayCacheBase:
     # Helpers
     # ------------------------------------------------------------------
 
-    def _coerce(self, value: torch.Tensor | np.ndarray) -> torch.Tensor:
+    def _coerce(self, value: torch.Tensor | np.ndarray, *, non_blocking: bool = True) -> torch.Tensor:
         if isinstance(value, np.ndarray):
             t = torch.from_numpy(value)
         elif isinstance(value, torch.Tensor):
@@ -310,7 +310,7 @@ class _RouterReplayCacheBase:
         if t.dtype not in ROUTER_REPLAY_CACHE_DTYPES:
             t = t.to(ROUTER_REPLAY_CACHE_DTYPE)
         if t.device != self.device:
-            t = t.to(self.device, non_blocking=True)
+            t = t.to(self.device, non_blocking=non_blocking)
         t = t.contiguous()
         if t.device.type == "cpu" and t.data_ptr() == source_ptr:
             # A host cache must own its entry: the caller (vLLM's output) may reuse the buffer it passed in.
@@ -392,8 +392,9 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
     is benign because the new replica re-prefills its own complete capture.
     """
 
-    def __init__(self, device: torch.device, max_bytes: int) -> None:
+    def __init__(self, device: torch.device, max_bytes: int, *, send_while_generating: bool = False) -> None:
         super().__init__(device=device, max_bytes=max_bytes)
+        self.send_while_generating = send_while_generating
         self._tombstones: OrderedDict[str, float] = OrderedDict()
         self._tombstone_order_locks = [
             threading.Lock() for _ in range(_TOMBSTONE_ORDER_LOCK_STRIPES)
@@ -407,6 +408,9 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
             1.0,
             max(0.1, float(os.environ.get("ARCTIC_ROUTER_REPLAY_TX_LOW_WATERMARK_RATIO", "0.85"))),
         )
+
+    def _coerce(self, value: torch.Tensor | np.ndarray, *, non_blocking: bool = True) -> torch.Tensor:
+        return super()._coerce(value, non_blocking=non_blocking and not self.send_while_generating)
 
     def put_new(self, sample_id: str, value: torch.Tensor | np.ndarray) -> None:
         if not is_exact_replay_id(sample_id):
@@ -432,8 +436,11 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 self._last_touched[sid] = now
             return dict(self._data)
 
-    def discard(self, sample_ids: Iterable[str]) -> int:
-        """Remove entries and suppress late inserts for absent exact ids."""
+    def discard(self, sample_ids: Iterable[str], *, snapshot: Mapping[str, torch.Tensor] | None = None) -> int:
+        """Remove entries and suppress late inserts for absent exact ids.
+
+        With ``snapshot`` (from :meth:`snapshot`), an entry stored under a listed id since then stays.
+        """
         sample_ids = list(sample_ids)
         lock_indexes = sorted(
             {
@@ -452,6 +459,8 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 self._expire_tombstones_locked(now)
                 for sid in sample_ids:
                     if sid in self._data:
+                        if snapshot is not None and self._data[sid] is not snapshot.get(sid):
+                            continue
                         self._data.pop(sid)
                         self._remove_metadata_locked(sid)
                         removed += 1
