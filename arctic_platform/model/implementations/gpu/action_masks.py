@@ -77,6 +77,18 @@ def _require_1d_array(value: object | None, *, name: str) -> list[object]:
     return values
 
 
+def model_applies_action_masks(model: torch.nn.Module) -> bool:
+    """Whether ``model``'s forward applies vocabulary action masks, which only the chunked LM heads do.
+
+    The dense and Inkling heads mark the model; the MoE head is a ``FusedOutputLinear`` module.
+    """
+    from arctic_platform.model.implementations.moe.layers.lm_head import FusedOutputLinear
+
+    if getattr(model, "_dss_chunked_lm_head_logprobs", False) is True:
+        return True
+    return any(isinstance(module, FusedOutputLinear) for module in model.modules())
+
+
 def constrains_any_row(action_masks: object | None) -> bool:
     """Whether ``action_masks`` constrain any position; ``None`` and a mask with no positions constrain none.
 

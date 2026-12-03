@@ -130,13 +130,17 @@ def _weight_norms_agree(training: float, sampling: float) -> bool:
     return abs(training - sampling) / max(training, sampling) <= _WEIGHT_NORM_RTOL
 
 
-def _check_request_action_masks(request: dict, loss_object: object | None) -> None:
+def _check_request_action_masks(request: dict, loss_object: object | None, job_info: dict) -> None:
     """Refuse the whole request's ``action_masks`` once, before it is split across the workers."""
     from arctic_platform.rl.processors.pipeline import check_request_action_masks
     from arctic_platform.sft.processor import uses_sft_pipeline
 
     loss_fn = (request.get("processing") or {}).get("loss_fn")
-    check_request_action_masks(request, sft=uses_sft_pipeline(loss_fn, loss_object))
+    check_request_action_masks(
+        request,
+        sft=uses_sft_pipeline(loss_fn, loss_object),
+        applies_action_masks=job_info.get("applies_action_masks", False),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +389,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
         # GPU hosts a training rank, a sampling worker, and a log_prob rank.
         # n_bundles = max(training_gpus, sampling_gpus, log_prob_gpus).
 
+        applies_action_masks = False
         if job_type == "training":
             gpus = self.training_gpus
             if gpus == 0:
@@ -407,6 +412,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
             self.training_workers = await spawn_and_initialize_workers(
                 gpus, master_port, job_config.model_dump(), actor_options
             )
+            applies_action_masks = await self.training_workers[0].applies_action_masks.remote()
 
         elif job_type == "sampling":
             gpus = self.sampling_gpus
@@ -485,6 +491,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
                 master_addr = await workers[0].get_ip.remote()
                 await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
                 self.log_prob_workers = workers
+                applies_action_masks = await workers[0].applies_action_masks.remote()
                 self.log_prob_tokenizer = AutoTokenizer.from_pretrained(job_config.model_name)
                 engine = "deepspeed"
                 # The reference engine starts resident on GPU. Whether it is
@@ -554,6 +561,8 @@ class ArcticRLRayServerState(ArcticRLServerState):
             "checkpoint_path": None,
             "sync_path": None,
             "sp_size": job_config.sp_size,
+            # Every rank loads the same model, so rank 0 answers for the job.
+            "applies_action_masks": applies_action_masks,
         }
 
         if job_type == "log_prob":
@@ -937,7 +946,7 @@ class ArcticRLRayServer:
         # timers.stop_and_print_elapsed(tname)
 
         loss_object = prepare_request_loss(batch)
-        _check_request_action_masks(batch, loss_object)
+        _check_request_action_masks(batch, loss_object, self.jobs[job_id])
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
         shards, reorder_indices = ray_split_batch(batch, len(workers), sp_size=self.jobs[job_id].get("sp_size", 1))
         _attach_loss_object_to_shards(shards, loss_object)
@@ -1013,7 +1022,7 @@ class ArcticRLRayServer:
             raise ValueError(f"Job {job_id} ({job_type}) has no DeepSpeed workers")
 
         loss_object = prepare_request_loss(batch)
-        _check_request_action_masks(batch, loss_object)
+        _check_request_action_masks(batch, loss_object, info)
         shards, reorder_indices = ray_split_batch(batch, len(workers), sp_size=info.get("sp_size", 1))
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True

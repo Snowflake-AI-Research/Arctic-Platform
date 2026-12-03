@@ -37,6 +37,7 @@ class FakeWorker:
         self.get_ip = _Remote(self._get_ip)
         self.initialize = _Remote(self._initialize)
         self.destroy = _Remote(self._destroy)
+        self.applies_action_masks = _Remote(self._applies_action_masks)
 
     async def _get_ip(self):
         return "127.0.0.1"
@@ -47,6 +48,9 @@ class FakeWorker:
 
     async def _destroy(self):
         self.destroy_calls += 1
+
+    async def _applies_action_masks(self):
+        return True
 
 
 class _WorkerFactory:
@@ -100,6 +104,7 @@ class TestFailedTrainingInitializeCleanup(TestCasePlus):
         self.assertTrue(out["running"])
         self.assertEqual(len(server.training_workers), 1)
         self.assertEqual(len(server.jobs), 1)
+        self.assertTrue(server.jobs[out["job_id"]]["applies_action_masks"])
 
     def test_ray_worker_init_failure_destroys_actors(self):
         server = _ray_stub()

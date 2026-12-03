@@ -745,6 +745,11 @@ class DeepSpeedWorker:
         token_log_probs = log_probs[:, :-1].gather(-1, shifted_ids.unsqueeze(-1)).squeeze(-1)
         return token_log_probs.cpu()
 
+    def applies_action_masks(self) -> bool:
+        from arctic_platform.model.implementations.gpu.action_masks import model_applies_action_masks
+
+        return model_applies_action_masks(self.engine.module)
+
     def max_param_bytes(self) -> int:
         max_bytes = 0
         for p in self.engine.module.parameters():

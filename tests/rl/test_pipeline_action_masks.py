@@ -26,6 +26,7 @@ import arctic_platform.rl.processors  # noqa: F401  # populate registries
 from arctic_platform.common.utils.batch import split_dict
 from arctic_platform.model.implementations.gpu.action_masks import action_mask_entries
 from arctic_platform.model.implementations.gpu.action_masks import action_masks_from_entries
+from arctic_platform.model.implementations.gpu.action_masks import model_applies_action_masks
 from arctic_platform.model.implementations.gpu.lm_head import enable_chunked_lm_head_logprobs
 from arctic_platform.rl.processors.pipeline import check_request_action_masks
 from arctic_platform.rl.processors.pipeline import register_post_processor
@@ -154,6 +155,18 @@ class _TokenwiseCausalLM(torch.nn.Module):
 
     def forward(self, input_ids=None, **_kwargs):
         return SimpleNamespace(logits=self.lm_head(self.model(input_ids=input_ids).last_hidden_state))
+
+
+def test_only_a_chunked_lm_head_applies_action_masks():
+    from arctic_platform.model.implementations.moe.layers.lm_head import FusedOutputLinear
+
+    dense = _TokenwiseCausalLM()
+    assert not model_applies_action_masks(dense)
+    enable_chunked_lm_head_logprobs(dense, token_chunk_size=2, vocab_chunk_size=3, fp32_lm_head=True)
+    assert model_applies_action_masks(dense)
+    moe = _TokenwiseCausalLM()
+    moe.lm_head = FusedOutputLinear(4, VOCAB, chunk_size=2)
+    assert model_applies_action_masks(moe)
 
 
 def test_chunked_head_scores_packed_rows_as_it_scores_each_row_alone():
@@ -347,10 +360,10 @@ def test_the_request_is_checked_as_a_whole_before_the_split():
     rows = {key: torch.cat([value, value]) if torch.is_tensor(value) else value for key, value in rows.items()}
 
     with pytest.raises(ValueError, match="2 entries for 4 rows"):
-        check_request_action_masks(_request(rows), sft=False)
+        check_request_action_masks(_request(rows), sft=False, applies_action_masks=True)
     rows["action_masks"] = [_mask(3, [1]), _mask(4, [1]), None, _mask(5, [1])]
     with pytest.raises(ValueError, match=r"action_masks\[3\] has seq_len 5 for a row of 4"):
-        check_request_action_masks(_request(rows), sft=False)
+        check_request_action_masks(_request(rows), sft=False, applies_action_masks=True)
 
 
 def test_the_request_check_drops_masks_that_constrain_nothing():
@@ -358,8 +371,8 @@ def test_the_request_check_drops_masks_that_constrain_nothing():
     unconstrained = _request(_batch([_empty_mask(3), None]), {"action_masks": [None, None]})
     del unconstrained["batch"]["dss_compute_logprobs"]
 
-    check_request_action_masks(constrained, sft=False)
-    check_request_action_masks(unconstrained, sft=False)
+    check_request_action_masks(constrained, sft=False, applies_action_masks=True)
+    check_request_action_masks(unconstrained, sft=False, applies_action_masks=True)
     assert "action_masks" in constrained["batch"]
     assert "action_masks" not in unconstrained["batch"] and "action_masks" not in unconstrained["meta"]
 
@@ -367,11 +380,11 @@ def test_the_request_check_drops_masks_that_constrain_nothing():
 def test_a_microbatch_list_keeps_every_microbatchs_masks():
     request = _request(split_dict(_batch([None, _mask(4, [1])]), 2))
 
-    check_request_action_masks(request, sft=False)
+    check_request_action_masks(request, sft=False, applies_action_masks=True)
     assert [microbatch["action_masks"] for microbatch in request["batch"]] == [[None], [_mask(4, [1])]]
     del request["batch"][0]["dss_compute_logprobs"]
     with pytest.raises(ValueError, match="every microbatch"):
-        check_request_action_masks(request, sft=False)
+        check_request_action_masks(request, sft=False, applies_action_masks=True)
 
 
 @pytest.mark.parametrize(
@@ -386,25 +399,29 @@ def test_a_microbatch_list_keeps_every_microbatchs_masks():
 )
 def test_the_request_check_refuses_what_the_worker_refuses(batch, meta, message):
     with pytest.raises(ValueError, match=message):
-        check_request_action_masks(_request(batch, meta), sft=False)
+        check_request_action_masks(_request(batch, meta), sft=False, applies_action_masks=True)
 
 
 def test_an_sft_request_refuses_constrained_masks():
     with pytest.raises(ValueError, match="run_sft_pipeline"):
-        check_request_action_masks(_request(_batch([None, _mask(4, [1])])), sft=True)
-    check_request_action_masks(_request(_batch([None, _empty_mask(4)])), sft=True)
+        check_request_action_masks(_request(_batch([None, _mask(4, [1])])), sft=True, applies_action_masks=True)
+    with pytest.raises(ValueError, match="no chunked LM head"):
+        check_request_action_masks(_request(_batch([None, _mask(4, [1])])), sft=False, applies_action_masks=False)
+    check_request_action_masks(_request(_batch([None, _empty_mask(4)])), sft=False, applies_action_masks=False)
+    check_request_action_masks(_request(_batch([None, _empty_mask(4)])), sft=True, applies_action_masks=True)
 
 
 @pytest.mark.parametrize(
-    "op, method, loss_fn, masks, message",
+    "op, method, loss_fn, masks, applies, message",
     [
-        ("forward_backward", "forward_backward", None, [_mask(3, [1]), _mask(4, [1]), None], "3 entries for 2 rows"),
-        ("forward", "forward_no_grad", None, [_mask(3, [1]), _mask(4, [1]), None], "3 entries for 2 rows"),
-        ("forward_backward", "forward_backward", "sft", [None, _mask(4, [1])], "run_sft_pipeline"),
+        ("forward_backward", "forward_backward", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries"),
+        ("forward", "forward_no_grad", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries"),
+        ("forward_backward", "forward_backward", "sft", [None, _mask(4, [1])], True, "run_sft_pipeline"),
+        ("forward_backward", "forward_backward", None, [None, _mask(4, [1])], False, "no chunked LM head"),
     ],
-    ids=["forward-backward", "forward", "sft"],
+    ids=["forward-backward", "forward", "sft", "no-chunked-head"],
 )
-def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, masks, message):
+def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, masks, applies, message):
     import asyncio
 
     ray_server = pytest.importorskip("arctic_platform.common.ray_server")
@@ -419,7 +436,7 @@ def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, ma
     server._training_op_lock = asyncio.Lock()
     server._training_failed = False
     server._training_failure = None
-    server.jobs = {1: {"job_type": "training", "sp_size": 1}}
+    server.jobs = {1: {"job_type": "training", "sp_size": 1, "applies_action_masks": applies}}
     server.training_workers = [type("Worker", (), {method: _Remote()})() for _ in range(2)]
     request = {
         "kwargs": _batch(masks),

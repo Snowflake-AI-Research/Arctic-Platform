@@ -222,14 +222,14 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
     return kwargs
 
 
-def check_request_action_masks(request: dict, *, sft: bool) -> None:
+def check_request_action_masks(request: dict, *, sft: bool, applies_action_masks: bool) -> None:
     """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
 
     The worker repeats these checks, but each call sees only its rank's microbatch: a refusal there can come after
     another rank or an earlier microbatch has run its forward and backward, and a list of the wrong length is cut
     onto the wrong rows. A request whose masks constrain no position has them removed, so no worker or loss sees
     them; a masked request keeps every microbatch's list. ``sft`` says the request runs ``run_sft_pipeline``, which
-    applies no masks.
+    applies no masks; ``applies_action_masks`` says the job's model has a chunked LM head, which does.
     """
     from arctic_platform.common.utils.batch import unpack_batch
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
@@ -250,6 +250,11 @@ def check_request_action_masks(request: dict, *, sft: bool) -> None:
         if sft:
             refuse_action_masks(part, meta)
             continue
+        if not applies_action_masks:
+            raise ValueError(
+                "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; load "
+                "it with the chunked LM head (model option lm_head.token_chunk_size)"
+            )
         if not part.get("dss_compute_logprobs"):
             # Unconstrained microbatches too: each call of a masked request checks that the chunked head ran.
             raise ValueError(
