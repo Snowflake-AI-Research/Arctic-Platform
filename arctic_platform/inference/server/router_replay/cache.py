@@ -80,7 +80,8 @@ class RouterReplayDuplicateError(RuntimeError):
 
 @dataclass(frozen=True, eq=False)
 class ChunkedCapture:
-    """One capture as immutable chunks along the token axis, all of one dtype and row shape."""
+    """One capture as chunks along the token axis, all of one dtype and row shape; entries share chunks, so every
+    view of them is read-only."""
 
     chunks: tuple[torch.Tensor, ...]
 

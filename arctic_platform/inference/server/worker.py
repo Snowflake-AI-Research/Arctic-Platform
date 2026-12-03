@@ -808,7 +808,7 @@ def _maybe_cache_routed_experts(
 
         tensor = torch.as_tensor(routed).cpu()
         if prefix is not None:
-            tensor = torch.cat([prefix.tensor().cpu(), tensor.to(prefix.dtype)])
+            tensor = torch.cat([*(chunk.cpu() for chunk in prefix.chunks), tensor.to(prefix.dtype)])
         marker.update(
             {
                 "routed_experts": tensor.tolist(),

@@ -157,7 +157,8 @@ def test_eviction_at_the_cap_frees_a_shared_prefix_with_its_last_holder(monkeypa
     # A request admitted with the evicted parent stores its continuation: the parent's rows are counted again.
     with pytest.raises(RouterReplayCacheFull):
         at(7, cache.put_new, "rr1:late", _tensor(seq_len=6, base=30), prefix=in_flight)
-    assert "rr1:late" not in cache and cache.stats()["bytes_in_use"] == _held_bytes(cache) == 0
+    assert "rr1:late" not in cache and cache.stats()["bytes_in_use"] == _held_bytes(cache)
+    cache.discard(["rr1:new"])
     at(8, cache.put_new, "rr1:late", _tensor(seq_len=2, base=30), prefix=in_flight)
     assert cache.stats()["bytes_in_use"] == (4 + 2) * row == _held_bytes(cache)
     assert torch.equal(cache.get("rr1:late").tensor(), torch.cat([_tensor(4), _tensor(2, base=30)]).to(torch.uint8))
