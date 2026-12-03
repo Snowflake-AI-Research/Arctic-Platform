@@ -200,7 +200,8 @@ class _RouterReplayCacheBase:
         if prefix is not None:
             value = torch.as_tensor(value).to(prefix.dtype)
         tensor = self._coerce(value)
-        capture = ChunkedCapture((tensor,) if prefix is None else (*prefix.chunks, tensor))
+        # A prefix read from a cache since replaced on another device (NCCL init moves a GPU cache) is copied over.
+        capture = ChunkedCapture((tensor,) if prefix is None else (*(c.to(self.device) for c in prefix.chunks), tensor))
         new_bytes = capture.shape.numel() * capture.dtype.itemsize
         new_shape = list(capture.shape)
         now = time.monotonic()
