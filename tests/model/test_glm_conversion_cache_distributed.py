@@ -32,11 +32,11 @@ def _write_fixture(root):
     from safetensors.torch import save_file
 
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
-    from tests.model.test_glm5_next import _tiny_config
+    from arctic_platform.testing_utils import tiny_glm5_next_config
 
     source = root / "source"
     source.mkdir(parents=True)
-    config = _tiny_config()
+    config = tiny_glm5_next_config()
     config.text_config.mlp_layer_types = ["dense", "sparse", "sparse", "sparse"]
     with torch.device("meta"):
         model = Glm5NextForConditionalGenerationPrimeRL(config)
