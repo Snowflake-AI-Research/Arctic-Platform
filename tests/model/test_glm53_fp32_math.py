@@ -198,7 +198,7 @@ def _check_kda_operands(tiny_glm_sparse_model, single_rank_group, fp32_kda):
     """Check the operands and normalization flag FLA actually receives, the result at o_norm, and the gradient
     through the post-convolution q/k/v cast on both GLM forwards."""
     from arctic_platform.model.implementations.glm53 import context_parallel as cp
-    from tests.model.test_glm53_packed_rows import _unfused_causal_conv1d_module
+    from arctic_platform.testing_utils import unfused_causal_conv1d_module as _unfused_causal_conv1d_module
 
     set_seed(0)
     attention = tiny_glm_sparse_model(with_linear_attention=True).model.layers[1].self_attn
