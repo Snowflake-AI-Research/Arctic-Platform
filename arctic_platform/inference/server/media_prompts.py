@@ -41,6 +41,7 @@ __all__ = [
     "add_media_result",
     "decodable_modalities",
     "decode_media",
+    "engine_media_io_kwargs",
     "is_media_prompt",
     "media_modalities",
     "sniff_media_format",
@@ -95,7 +96,7 @@ def _library_decode_errors() -> tuple[type[BaseException], ...]:
 _CODEC_LIBRARIES = {"opencv": "cv2", "torchcodec": "torchcodec", "pynvvideocodec": "PyNvVideoCodec"}
 
 
-def _engine_media_io_kwargs(model_config: Any) -> dict[str, dict[str, Any]]:
+def engine_media_io_kwargs(model_config: Any) -> dict[str, dict[str, Any]]:
     """The engine's ``media_io_kwargs``; like ``MediaConnector.fetch_video``, a ``video`` entry without a
     ``video_backend`` gets the loader vLLM registers for the model's HF video processor, if any."""
     from vllm.multimodal.video import get_video_loader_backend_for_processor
@@ -310,7 +311,7 @@ async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> An
             except VLLMValidationError as error:
                 raise MediaDecodeError(str(error)) from None
     # Decoding is CPU work over every media byte: off the event loop.
-    decoded = await asyncio.to_thread(lambda: decode_media(prompt, _engine_media_io_kwargs(model_config)))
+    decoded = await asyncio.to_thread(lambda: decode_media(prompt, engine_media_io_kwargs(model_config)))
     return TokensPrompt(**decoded)
 
 
@@ -335,7 +336,7 @@ def media_modalities(model_config: Any) -> dict[str, int]:
     if model_config.multimodal_config is None:
         return {}
     ids = _placeholder_ids(model_config.hf_config)
-    decodable = decodable_modalities(_engine_media_io_kwargs(model_config))
+    decodable = decodable_modalities(engine_media_io_kwargs(model_config))
     return {modality: ids[modality] for modality in sorted(decodable) if modality in ids}
 
 

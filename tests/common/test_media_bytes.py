@@ -200,3 +200,32 @@ def test_the_processor_is_built_once_with_the_sampler_settings_and_normalizes_on
             "video_pruning_rate": 0.0,
         }
     ]
+
+
+def test_items_decode_with_the_video_loader_the_sampler_picks_for_the_model(monkeypatch):
+    decoded_with = []
+
+    class MediaDecodeError(ValueError):
+        pass
+
+    def decode_media(prompt, media_io_kwargs):
+        decoded_with.append(media_io_kwargs)
+        raise MediaDecodeError("could not decode video 0 (stop here)")
+
+    model_config = object()
+    media_prompts = types.SimpleNamespace(
+        MediaDecodeError=MediaDecodeError,
+        decode_media=decode_media,
+        engine_media_io_kwargs=lambda config: {
+            "video": {"video_backend": "qwen3_vl" if config is model_config else "opencv"}
+        },
+    )
+    monkeypatch.setitem(sys.modules, "arctic_platform.inference.server", types.ModuleType("server"))
+    monkeypatch.setitem(sys.modules, "arctic_platform.inference.server.media_prompts", media_prompts)
+    preprocess = MediaPreprocessor("model-dir", QWEN_VL_MEDIA_SPEC)
+    monkeypatch.setattr(preprocess, "_built_processor", lambda: setattr(preprocess, "_model_config", model_config))
+
+    with pytest.raises(MediaBatchError, match="could not decode video 3"):
+        preprocess.process_item("video", MP4 % 0, 3)
+
+    assert decoded_with == [{"video": {"video_backend": "qwen3_vl"}}]
