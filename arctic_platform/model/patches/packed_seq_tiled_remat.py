@@ -605,6 +605,11 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int, tile_for
     if n_modules != len(mixers):
         raise RuntimeError(f"tiled_remat: {len(mixers) - n_modules} of {len(mixers)} mixers would run untiled")
     _chunk_parity_norms(model, token_budget)
+    # Batches are prepared before forward (prepare_packed_batch), so mixer calls read the plans instead of agreeing.
+    from deepspeed.runtime.activation_checkpointing import tiled_rematerialization as runtime
+
+    model._tiled_remat_plan_options = _plan_options(mixers, token_budget, tile_forward)
+    runtime.enable_precomputed_packed_plans(True)
     return patched
 
 
@@ -617,6 +622,52 @@ def _chunk_parity_norms(model: nn.Module, token_budget: int) -> int:
     n_norms = qwen3_5_dense_parity.chunk_fused_norms(model, token_budget)
     logger.info("tiled_remat: fp32-parity fused norms chunked at %s tokens: %s", token_budget, n_norms)
     return n_norms
+
+
+def _plan_options(mixers, token_budget, tile_forward):
+    """The plan options the mixers' tiled forwards use, one per distinct (budget, tile_forward, tile_kwargs_fn)."""
+    options = []
+    for mixer in mixers:
+        option = dict(
+            token_budget=token_budget,
+            tile_forward=bool(tile_forward),
+            tile_kwargs_fn=_host_metadata_kwargs(mixer).get("tile_kwargs_fn"),
+        )
+        if option not in options:
+            options.append(option)
+    return options
+
+
+def prepare_packed_batch(model, model_kwargs):
+    """Prepare a packed micro-batch's tile plans on the calling thread and return the kwargs that carry them.
+
+    Adds the boundary kwargs the packed-GDN pre-hook would add, so the model forward is unchanged, and builds the plans
+    for those boundaries. The tile count is agreed here, once per batch, instead of by every mixer call. A model that did
+    not install tiled remat is returned unchanged.
+    """
+    options = getattr(model, "_tiled_remat_plan_options", None)
+    if not options:
+        return model_kwargs
+    if "cu_seq_lens_q" in model_kwargs:
+        raise RuntimeError("prepare_packed_batch owns the boundary kwargs; the batch already carries cu_seq_lens_q")
+    position_ids = model_kwargs.get("position_ids")
+    if position_ids is None or position_ids.dim() != 2 or position_ids.shape[0] != 1:
+        raise RuntimeError("tiled_remat needs packed position_ids of shape [1, seqlen] to prepare a batch")
+    from deepspeed.runtime.activation_checkpointing import tiled_rematerialization as runtime
+    from transformers.modeling_flash_attention_utils import prepare_fa_kwargs_from_position_ids
+
+    (cu_q, cu_k), (max_q, max_k) = prepare_fa_kwargs_from_position_ids(position_ids)
+    lengths = cu_q.diff().long()
+    seq_idx = torch.repeat_interleave(torch.arange(lengths.numel(), device=cu_q.device, dtype=torch.int32), lengths)
+    runtime.prepare_packed_tile_plans(cu_q, cu_q.device, options)
+    return {
+        **model_kwargs,
+        "cu_seq_lens_q": cu_q,
+        "cu_seq_lens_k": cu_k,
+        "max_length_q": max_q,
+        "max_length_k": max_k,
+        "seq_idx": seq_idx.unsqueeze(0),
+    }
 
 
 @register_patch("tiled_remat")

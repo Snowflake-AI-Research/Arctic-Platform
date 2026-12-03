@@ -352,6 +352,9 @@ def run_sft_pipeline(
             from arctic_platform.common.utils.packed_gdn import install_packed_gdn_boundaries
 
             install_packed_gdn_boundaries(hf_model)
+        from arctic_platform.model.patches.packed_seq_tiled_remat import prepare_packed_batch
+
+        model_kwargs = prepare_packed_batch(hf_model, model_kwargs)
     pr0(
         f"run_sft_pipeline: {model_kwargs['input_ids'].shape=} {backward=} "
         f"{loss_fn_name=} {packed=} {logits_opt=} keys={sorted(model_kwargs)}"
