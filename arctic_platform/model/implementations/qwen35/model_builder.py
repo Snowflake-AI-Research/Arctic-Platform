@@ -4,7 +4,7 @@ Derived from prime-rl's ``trainer/model.py`` but reduced to exactly what the
 DSS (DeepSpeed + EP + DeepEP) load path needs:
 
 - ``get_model`` (text-only / custom impl selection)
-- ``load_dcp_from_hf`` (HF -> Prime weight conversion cache + DCP load)
+- ``load_dcp_from_hf`` (direct HF loading or native-layout DCP loading)
 - ``apply_ac`` (activation checkpointing)
 - ``configure_moe_ep_backend`` (set the DeepEP backend on MoE layers)
 - ``_reset_runtime_moe_buffers``
@@ -48,12 +48,20 @@ from .config import ModelConfig
 from arctic_platform.model.implementations.moe.distributed.ep_backend import get_ep_comm_module, uses_dispatch_ep
 from arctic_platform.model.implementations.moe.conversion_cache import (
     WEIGHT_CONVERSION_CACHE_SCOPE_ENV,
+    begin_conversion_preparation,
+    conversion_cache_attempt_id,
     conversion_cache_is_node_local,
     conversion_cache_ready,
+    conversion_preparation_root,
     ensure_node_local_conversion_cache,
+    get_checkpoint_converter,
+    record_conversion_preparation_failure,
     resolve_conversion_cache_path,
+    wait_for_conversion_cache,
+    resolve_ready_conversion_cache_path,
     _write_conversion_cache,
 )
+from arctic_platform.model.implementations.moe.hf_loader import load_hf_weights, supports_direct_hf_loading
 from arctic_platform.model.implementations.moe.logging_utils import get_logger
 from .models import (
     AutoModelForCausalLMPrimeRL,
@@ -378,6 +386,7 @@ def get_model(
     # Read by the custom Qwen3.5-MoE decoder, which a composite model builds from its text config.
     model_config.fp32_parity = config.fp32_parity
     model_config.fp32_routed_weighting = config.fp32_routed_weighting
+    model_config.fp32_kda = config.fp32_kda
     if getattr(model_config, "text_config", None) is not None:
         model_config.text_config.fp32_parity = config.fp32_parity
         model_config.text_config.fp32_routed_weighting = config.fp32_routed_weighting
@@ -505,7 +514,13 @@ def _move_buffers_to_cuda(model: nn.Module, config: ModelConfig) -> None:
             buffer.data = buffer.data.to("cuda")
 
 
+@record_conversion_preparation_failure(distributed=True, heartbeat=False)
 def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
+    """Collectively load weights; every rank in the default process group must call.
+
+    Native checkpoints and random initialization still use the existing barriers, and DCP loading
+    is collective. This entry point is not a rank-subset loading API.
+    """
     device = "cpu" if config.fsdp_cpu_offload else "cuda"
     model.to_empty(device=device)
     torch.distributed.barrier()
@@ -528,7 +543,13 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
         return
 
     if not Path(config.name).exists():
-        snapshot_path = Path(snapshot_download(repo_id=config.name, repo_type="model"))
+        snapshot_path = Path(
+            snapshot_download(
+                repo_id=config.name,
+                repo_type="model",
+                allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+            )
+        )
     else:
         logger.info(
             f"Loading model weights from path {config.name}, skipping snapshot download. If this is not expected, "
@@ -538,13 +559,21 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
 
     # Dynamically convert between different weight formats if needed.
     conversion = None
+    direct_hf_load = False
     if isinstance(model, PreTrainedModelPrimeRL):
         snapshot_keys = dict.fromkeys(load_state_dict_keys(snapshot_path))
         model_keys = dict.fromkeys(model.state_dict().keys())
 
         source_path = snapshot_path
         if model.is_hf_state_dict(snapshot_keys) and model.is_prime_state_dict(model_keys):
-            conversion = ("prime", model.convert_to_prime, "HF", "PrimeRL")
+            if supports_direct_hf_loading(model):
+                cache_path = resolve_ready_conversion_cache_path(config, source_path, "prime")
+                if cache_path is None:
+                    direct_hf_load = True
+                else:
+                    snapshot_path = cache_path
+            else:
+                conversion = ("prime", model.convert_to_prime, "HF", "PrimeRL")
         elif model.is_prime_state_dict(snapshot_keys) and model.is_hf_state_dict(model_keys):
             conversion = ("hf", model.convert_to_hf, "PrimeRL", "HF")
 
@@ -560,8 +589,12 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
             snapshot_path = resolve_conversion_cache_path(config, source_path, fmt)
             node_local_cache = conversion_cache_is_node_local(snapshot_path)
             world = get_world()
+            attempt_id, fresh_attempt = conversion_cache_attempt_id(shared=not node_local_cache)
+            if not conversion_cache_ready(snapshot_path):
+                begin_conversion_preparation()
             # Models whose snapshot cannot sit in host memory convert shard by shard.
-            stream_convert_fn = getattr(model, "stream_convert_to_prime", None) if dst_fmt == "PrimeRL" else None
+            target_format = "prime" if dst_fmt == "PrimeRL" else "hf"
+            stream_convert_fn = get_checkpoint_converter(model, target_format)
             if node_local_cache:
                 ensure_node_local_conversion_cache(
                     source_path,
@@ -574,9 +607,13 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
                     rank=world.rank,
                     local_rank=world.local_rank,
                     stream_convert_fn=stream_convert_fn,
+                    attempt_id=attempt_id,
+                    node_local=True,
+                    fresh_attempt=fresh_attempt,
+                    preparation_root=conversion_preparation_root(config, source_path),
                 )
             elif not conversion_cache_ready(snapshot_path) and world.is_master:
-                _write_conversion_cache(
+                ensure_node_local_conversion_cache(
                     source_path,
                     snapshot_path,
                     convert_fn,
@@ -587,6 +624,18 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
                     rank=world.rank,
                     local_rank=world.local_rank,
                     stream_convert_fn=stream_convert_fn,
+                    attempt_id=attempt_id,
+                    node_local=False,
+                    fresh_attempt=fresh_attempt,
+                    preparation_root=conversion_preparation_root(config, source_path),
+                )
+
+            elif not conversion_cache_ready(snapshot_path):
+                wait_for_conversion_cache(
+                    snapshot_path,
+                    attempt_id=attempt_id,
+                    fresh_attempt=fresh_attempt,
+                    preparation_root=conversion_preparation_root(config, source_path),
                 )
 
     # All ranks wait for master rank to finish conversion
@@ -599,23 +648,26 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
             f"scope={os.environ.get(WEIGHT_CONVERSION_CACHE_SCOPE_ENV, 'auto')}"
         )
 
-    logger.info(f"Loading weights using HF DCP from {snapshot_path}")
+    logger.info(f"Loading weights using {'direct HF loading' if direct_hf_load else 'HF DCP'} from {snapshot_path}")
     load_dcp_start_time = time.perf_counter()
     state_dict = model.state_dict()
     state_dict = strip_lora_from_state_dict(state_dict)
     if model.config.tie_word_embeddings:
         del state_dict["lm_head.weight"]
-    dcp_load(
-        state_dict,
-        storage_reader=HuggingFaceStorageReader(path=snapshot_path.as_posix()),
-    )
+    if direct_hf_load:
+        load_hf_weights(state_dict, snapshot_path, model.convert_layer_to_prime)
+    else:
+        dcp_load(
+            state_dict,
+            storage_reader=HuggingFaceStorageReader(path=snapshot_path.as_posix()),
+        )
     # Restore weight tying broken by to_empty() for HF models
     if not isinstance(model, PreTrainedModelPrimeRL) and model.config.tie_word_embeddings:
         model.tie_weights()
     _init_buffers_post_meta()
 
     _move_buffers_to_cuda(model, config)
-    logger.debug(f"Loaded weights using HF DCP in {time.perf_counter() - load_dcp_start_time:.2f} seconds")
+    logger.debug(f"Loaded weights in {time.perf_counter() - load_dcp_start_time:.2f} seconds")
 
 
 _RANDOM_INIT_BASE_SEED = 1234567
