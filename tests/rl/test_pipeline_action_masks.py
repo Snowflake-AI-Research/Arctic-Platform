@@ -394,11 +394,15 @@ def test_the_request_check_refuses_a_label_its_mask_rejects():
     for masks in ([_mask(3, [1], token_ids=(5,)), None], [None, _mask(4, [2], token_ids=(4,))]):
         with pytest.raises(ValueError, match="rejects label"):
             check_request_action_masks(_request(_batch(masks)), sft=False, loss_object=None, applies_action_masks=True)
-    deny = action_masks_from_entries(seq_len=3, vocab_size=VOCAB, entries=[(1, False, (6,))])
-    with pytest.raises(ValueError, match=r"action_masks\[0\] rejects label 6 at position 1"):
-        check_request_action_masks(
-            _request(_batch([deny, None])), sft=False, loss_object=None, applies_action_masks=True
-        )
+    # The second deny mask's vocab_size is below the model's; the head rejects the labels past it too.
+    for deny in (
+        action_masks_from_entries(seq_len=3, vocab_size=VOCAB, entries=[(1, False, (6,))]),
+        action_masks_from_entries(seq_len=3, vocab_size=6, entries=[(1, False, (1,))]),
+    ):
+        with pytest.raises(ValueError, match=r"action_masks\[0\] rejects label 6 at position 1"):
+            check_request_action_masks(
+                _request(_batch([deny, None])), sft=False, loss_object=None, applies_action_masks=True
+            )
 
 
 def test_a_loss_that_refuses_masks_is_asked_before_the_split():
@@ -410,6 +414,16 @@ def test_a_loss_that_refuses_masks_is_asked_before_the_split():
             request, sft=False, loss_object=resolve_loss("causal_cross_entropy"), applies_action_masks=True
         )
     check_request_action_masks(request, sft=False, loss_object=resolve_loss("ap_grpo"), applies_action_masks=True)
+
+
+def test_masks_on_context_are_refused_for_their_place_first():
+    request = {
+        "kwargs": _without(_without(_batch(None), "action_masks"), "dss_compute_logprobs"),
+        "context": {"pad_token_id": 0, "action_masks": [_mask(3, [1], token_ids=(6,)), None]},
+        "processing": {"loss_fn": None},
+    }
+    with pytest.raises(ValueError, match="not on meta/context"):
+        check_request_action_masks(request, sft=False, loss_object=None, applies_action_masks=False)
 
 
 def test_a_microbatch_list_keeps_every_microbatchs_masks():

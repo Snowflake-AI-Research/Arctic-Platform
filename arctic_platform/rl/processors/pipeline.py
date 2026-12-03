@@ -222,6 +222,12 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
     return kwargs
 
 
+_MASKS_ON_META = (
+    "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they reach the "
+    "model and are split with their rows"
+)
+
+
 def check_request_action_masks(
     request: dict, *, sft: bool, loss_object: object | None, applies_action_masks: bool
 ) -> None:
@@ -242,12 +248,17 @@ def check_request_action_masks(
     bags = []
     for name in ("kwargs", "batch", "context", "meta"):
         value = request.get(name)
-        bags += [bag for bag in (value if isinstance(value, list) else [value]) if isinstance(bag, dict)]
-    masked = any(constrains_any_row(bag.get("action_masks")) for bag in bags)
-    if not masked:
-        for bag in bags:
+        bags += [
+            (name, bag, constrains_any_row(bag.get("action_masks")))
+            for bag in (value if isinstance(value, list) else [value])
+            if isinstance(bag, dict)
+        ]
+    if not any(constrains for _, _, constrains in bags):
+        for _, bag, _ in bags:
             bag.pop("action_masks", None)
         return
+    if not any(constrains for name, _, constrains in bags if name in ("kwargs", "batch")):
+        raise ValueError(_MASKS_ON_META)
     _, batch, meta, _ = unpack_batch(request)
     for part in batch if isinstance(batch, list) else [batch]:
         part = dict(part)
@@ -288,10 +299,7 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
     masks = batch.get("action_masks")
     if not constrains_any_row(masks):
         if constrains_any_row(meta.get("action_masks")):
-            raise ValueError(
-                "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so "
-                "they reach the model and are split with their rows"
-            )
+            raise ValueError(_MASKS_ON_META)
         batch.pop("action_masks", None)
         return
     if not batch.get("dss_compute_logprobs"):
@@ -361,7 +369,8 @@ def _check_row_action_mask_labels(row: int, masks: dict, row_labels: torch.Tenso
         if set_index not in token_sets:
             token_sets[set_index] = set(masks["token_ids"][offsets[set_index] : offsets[set_index + 1]])
         label = labels[position - 1]
-        if (label in token_sets[set_index]) != masks["set_modes_allow"][set_index]:
+        # The head also rejects, at a constrained position, every token at or past the mask's vocab_size.
+        if label >= masks["vocab_size"] or (label in token_sets[set_index]) != masks["set_modes_allow"][set_index]:
             raise ValueError(f"action_masks[{row}] rejects label {label} at position {position}")
 
 
