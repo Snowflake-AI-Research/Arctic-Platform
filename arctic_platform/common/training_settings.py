@@ -33,8 +33,7 @@ from typing_extensions import Self
 from arctic_platform.common.model_settings import ModelSettings
 from arctic_platform.common.optimizer import OptimizerSettings
 
-# The engine steps once per ``step`` call with one microbatch per accumulation boundary, so these
-# DeepSpeed keys are owned by typed fields or fixed by the engine.
+# The worker owns accumulation and batch sizing, so these keys are typed or fixed by the engine.
 _ENGINE_OWNED_DS_KEYS = {
     "optimizer": "set training.optimizer",
     "gradient_clipping": "set training.gradient_clipping",
