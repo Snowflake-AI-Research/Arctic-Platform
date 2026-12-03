@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import weakref
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import arctic_platform.inference.server.worker as worker_module
 from arctic_platform.inference.server import router_replay
 from arctic_platform.inference.server.router_replay import RouterReplayCacheTX
 from arctic_platform.inference.server.worker import (
+    ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     InferenceWorker,
     WorkerLifecycleState,
     _has_string_stop,
@@ -340,6 +342,32 @@ def test_tx_cache_is_placed_on_the_configured_device(monkeypatch, cache_device, 
     assert worker._router_replay_tx.max_bytes == 1 << 20
     assert worker._router_replay_tx_on_host is (cache_device == "cpu")
     assert worker._router_replay_staging_bytes == (None if cache_device is None else 1 << 23)
+
+
+@pytest.mark.parametrize("send_while_generating", [True, False])
+def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generating):
+    loop_ran = threading.Event()
+
+    class _Group:
+        def send(self, tx):
+            return {"tensors_sent": 0, "loop_ran_during_send": loop_ran.wait(timeout=0.5)}
+
+    async def run():
+        worker = InferenceWorker.__ray_metadata__.modified_class()
+        engine_kwargs = {"router_replay_cache_device": "cpu"}
+        engine_kwargs[ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY] = send_while_generating
+        router_kwargs = _pop_router_replay_engine_kwargs(engine_kwargs)
+        worker._maybe_init_router_replay_tx({"enable_return_routed_experts": True}, router_kwargs)
+        worker._router_replay_group = _Group()
+        other_work = asyncio.create_task(asyncio.sleep(0))
+        other_work.add_done_callback(lambda _: loop_ran.set())
+        result = await worker.send_router_replay()
+        await other_work
+        return result["loop_ran_during_send"]
+
+    assert asyncio.run(run()) is send_while_generating
+    with pytest.raises(ValueError, match="true only with router_replay_cache_device='cpu'"):
+        _pop_router_replay_engine_kwargs({ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY: True})
 
 
 def test_nccl_init_keeps_a_host_tx_cache_and_its_entries(monkeypatch):

@@ -58,6 +58,7 @@ _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY = "router_replay_max_cache_bytes"
 _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY = "router_replay_cache_device"
 _ROUTER_REPLAY_CACHE_DEVICES = ("cuda", "cpu")
 _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY = "router_replay_staging_bytes"
+ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY = "router_replay_send_while_generating"
 _ENABLE_THINKING_PARAM_KEY = "enable_thinking"
 _RETURN_ACTION_MASKS_PARAM_KEY = "return_action_masks"
 _ADDRESS_IN_USE_MARKERS = (
@@ -501,6 +502,7 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
         _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
         _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
+        ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     ):
         if key in engine_kwargs:
             out[key] = engine_kwargs.pop(key)
@@ -509,6 +511,13 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         raise ValueError(
             f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY} must be one of "
             f"{list(_ROUTER_REPLAY_CACHE_DEVICES)}, got {device!r}"
+        )
+    # Only a host-memory cache sends without freezing the engines; a cache on the GPU keeps the freeze.
+    send_while_generating = out.get(ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False)
+    if not isinstance(send_while_generating, bool) or (send_while_generating and device != "cpu"):
+        raise ValueError(
+            f"{ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY} must be a bool, and true only with "
+            f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY}='cpu'; got {send_while_generating!r} with {device!r}"
         )
     staging_bytes = out.get(_ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY)
     if staging_bytes is not None:
@@ -910,6 +919,7 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx: Any = None
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
+        self._router_replay_send_while_generating = False
         self._router_replay_group: Any = None
         self._replica_label: str | None = None
         self._router_replay_shm_entry: dict[str, Any] | None = None
@@ -1317,6 +1327,9 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_staging_bytes = router_replay_engine_kwargs.get(
             _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY
         )
+        self._router_replay_send_while_generating = router_replay_engine_kwargs.get(
+            ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
+        )
         if self._router_replay_tx_on_host:
             tx_device = torch.device("cpu")
         elif _ray_blanked_cuda_visible_devices():
@@ -1671,7 +1684,11 @@ class InferenceWorker(StreamingWorkerMixin):
             raise RuntimeError("router-replay sender group is not initialized")
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
-        result = self._router_replay_group.send(self._router_replay_tx)
+        if self._router_replay_send_while_generating:
+            # Off the event loop, so this replica keeps admitting and returning requests during its send.
+            result = await asyncio.to_thread(self._router_replay_group.send, self._router_replay_tx)
+        else:
+            result = self._router_replay_group.send(self._router_replay_tx)
         result["tx_stats"] = self._router_replay_tx.stats()
         return result
 
