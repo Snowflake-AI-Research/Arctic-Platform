@@ -5,7 +5,7 @@ import inspect
 import logging
 import os
 import time
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from typing import Any
 
 import ray
@@ -1516,7 +1516,8 @@ class ReplicaPool:
     ) -> dict[str, Any]:
         if self._workers is None:
             raise RuntimeError("ReplicaPool not initialized")
-        async with self._lock if self._router_replay_send_while_generating else nullcontext():
+        # Reinitializing closes the communicator a send may still be using.
+        async with self._lock:
             results = await asyncio.gather(
                 *[
                     worker.init_router_replay.remote(
@@ -1645,7 +1646,7 @@ class ReplicaPool:
     async def close_router_replay(self) -> dict[str, Any]:
         if self._workers is None:
             return {"status": "no_workers"}
-        async with self._lock if self._router_replay_send_while_generating else nullcontext():
+        async with self._lock:
             results = await asyncio.gather(
                 *[worker.close_router_replay.remote() for worker in self._workers],
                 return_exceptions=True,

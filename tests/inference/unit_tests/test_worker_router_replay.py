@@ -358,6 +358,8 @@ def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generatin
     loop_ran = threading.Event()
 
     class _Group:
+        device = torch.device("cpu")  # the default send reads it to pick its stream
+
         def send(self, tx):
             return {"tensors_sent": 0, "loop_ran_during_send": loop_ran.wait(timeout=0.5)}
 
@@ -374,7 +376,7 @@ def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generatin
         await other_work
         return result["loop_ran_during_send"]
 
-    assert asyncio.run(run()) is send_while_generating
+    assert asyncio.run(run()) is True  # every send runs off the event loop
 
 
 @pytest.mark.asyncio

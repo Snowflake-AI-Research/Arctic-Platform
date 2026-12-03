@@ -7,6 +7,8 @@ its copy out finished, delivers wrong bytes here as it would on a GPU.
 
 import contextlib
 import itertools
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -128,6 +130,7 @@ def sim(monkeypatch):
 class _PG:
     def __init__(self, peers):
         self.peers = list(peers)
+        self.store = SimpleNamespace(timeout=timedelta(seconds=300), check=lambda keys: False)
 
     def all_gather_obj(self, mine):
         return [mine if m.rank == mine.rank else m for m in self.peers]
@@ -275,10 +278,10 @@ def test_captures_stored_during_a_send_stay_and_the_wire_carries_the_snapshot(si
     group.send(tx)
 
     assert _same_fuses(group.nccl.fuses, expected) and len(group.nccl.fuses) == 3
-    assert sorted(tx.held_sample_ids()) == (["a", "rr1:late"] if send_while_generating else ["rr1:late"])
+    # Every send consumes only its snapshot, so a capture replaced during the send stays in both modes.
+    assert sorted(tx.held_sample_ids()) == ["a", "rr1:late"]
     assert torch.equal(tx.get("rr1:late"), late)
-    if send_while_generating:
-        assert torch.equal(tx.get("a"), newer)
+    assert torch.equal(tx.get("a"), newer)
 
 
 def test_a_sender_holding_nothing_needed_still_joins_every_fuse(sim):
@@ -385,13 +388,28 @@ def test_a_failure_mid_send_keeps_the_cache_and_the_next_send_is_exact(sim):
     assert len(tx) == 0
 
 
+def test_staged_send_posts_no_round_once_an_abort_began(sim):
+    captures = _captures([3, 5])
+    tx, group, peers = _host_sender(captures, _receivers(captures, [(0, None)]), 1 << 20)
+    snapshot = tx.snapshot()
+    mine = group._build_send_manifest(snapshot, cache_device=tx.device)
+    manifests = [mine if m.rank == mine.rank else m for m in peers]
+    plan, _ = _compute_plan(manifests)
+    # A peer's failure was seen; vLLM disables the communicator only after its abort finishes.
+    group._abort_reason = "rank 0 failed: RuntimeError: x"
+
+    with pytest.raises(all2all.RouterReplayExchangeError, match="rank 0 failed"):
+        group._run_data_exchange_send(_plan_rounds(manifests, plan), snapshot, budget=mine.staging_bytes)
+    assert group.nccl.fuses == []
+
+
 def test_budget_comes_from_free_device_memory_unless_set(sim, monkeypatch):
     monkeypatch.delenv("ARCTIC_ROUTER_REPLAY_STAGING_BYTES", raising=False)
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     tx.put("rr1:a", torch.zeros((1, 2, 2), dtype=torch.uint8))
-    auto = RouterReplayGroup(role="sender", rank=1, world_size=2, pg=None, nccl=None, device=torch.device("cuda:0"))
+    auto = RouterReplayGroup(role="sender", rank=1, world_size=2, pg=_PG([]), nccl=None, device=torch.device("cuda:0"))
     explicit = RouterReplayGroup(
-        role="sender", rank=1, world_size=2, pg=None, nccl=None, device=torch.device("cuda:0"), staging_bytes=1234,
+        role="sender", rank=1, world_size=2, pg=_PG([]), nccl=None, device=torch.device("cuda:0"), staging_bytes=1234,
     )
 
     assert auto._build_send_manifest(tx.snapshot(), cache_device=tx.device).staging_bytes == 4096 // 4

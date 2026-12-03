@@ -514,13 +514,13 @@ def test_a_send_while_generating_dispatches_and_returns_requests_during_the_send
     asyncio.run(run())
 
 
-def test_router_replay_cancellation_waits_for_unsettled_collective():
+@pytest.mark.parametrize("lifecycle_method", ["init_router_replay", "close_router_replay"])
+def test_router_replay_cancellation_waits_for_unsettled_collective(lifecycle_method):
     async def run():
         replay_started = asyncio.Event()
         replay_release = asyncio.Event()
         stream_release = asyncio.Event()
         send_cancelled = asyncio.Event()
-        lifecycle_entered = asyncio.Event()
 
         async def generate(*_):
             return {"text": "done"}
@@ -552,20 +552,20 @@ def test_router_replay_cancellation_waits_for_unsettled_collective():
             assert not replay.done()
             assert not send_cancelled.is_set()
 
-            async def lifecycle_operation():
-                async with pool._lock:
-                    lifecycle_entered.set()
-
-            lifecycle = asyncio.create_task(lifecycle_operation())
-            await asyncio.sleep(0.02)
-            assert not lifecycle_entered.is_set()
+            lifecycle_remote = AsyncMock(return_value={"status": "ok"})
+            getattr(worker, lifecycle_method).remote = lifecycle_remote
+            args = ("127.0.0.1", 1234, 1, 2) if lifecycle_method == "init_router_replay" else ()
+            lifecycle = asyncio.create_task(getattr(pool, lifecycle_method)(*args))
+            worker.discard_router_replay.remote = AsyncMock(return_value={"removed": 1})
+            discarded = await asyncio.wait_for(pool.discard_router_replay(["rr1:a"]), 1)
+            assert discarded["removed"] == 1
+            lifecycle_remote.assert_not_awaited()
 
             replay_release.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(replay, 1)
-            await asyncio.wait_for(lifecycle, 1)
-
-            assert lifecycle_entered.is_set()
+            assert (await asyncio.wait_for(lifecycle, 1))["workers"] == [{"status": "ok"}]
+            lifecycle_remote.assert_awaited_once()
             assert not scheduler.paused
             assert not pool._lock.locked()
             assert not send_cancelled.is_set()

@@ -1,5 +1,7 @@
 import logging
 import pickle
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +11,7 @@ from arctic_platform.inference.server.router_replay import (
     RouterReplayCacheTX,
     RouterReplayMissingError,
 )
+from arctic_platform.inference.server.router_replay import all2all
 from arctic_platform.inference.server.router_replay.all2all import (
     RouterReplayGroup,
     _compute_plan,
@@ -57,6 +60,7 @@ class _FakePG:
 
     def __init__(self, peers):
         self._peers = list(peers)
+        self.store = SimpleNamespace(timeout=timedelta(seconds=300), check=lambda keys: False)
 
     def all_gather_obj(self, mine):
         return [mine if m.rank == mine.rank else m for m in self._peers]
@@ -313,7 +317,8 @@ def test_plan_is_one_round_without_a_budget_or_with_a_peer_that_predates_rounds(
     assert _plan_rounds(manifests, plan) == [plan]
 
 
-def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device():
+def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device(monkeypatch):
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 5678)
     group = _group("sender", 1, [], device="cuda:0", staging_bytes=1234)
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
 
@@ -321,6 +326,7 @@ def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device():
     on_device = group._build_send_manifest(tx.snapshot(), cache_device=torch.device("cuda:0"))
 
     assert (host.staging_bytes, on_device.staging_bytes) == (1234, None)
+    assert (host.free_bytes, on_device.free_bytes) == (5678, None)
     assert host.supports_staged_rounds and on_device.supports_staged_rounds
 
 
