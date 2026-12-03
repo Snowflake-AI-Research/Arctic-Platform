@@ -39,6 +39,7 @@ from arctic_platform.registry import get_registered_class
 REQUIRES_ALIGNED_TOKEN_LOGPROBS = "requires_aligned_token_logprobs"
 REQUIRES_TOKEN_LOGPROBS = "requires_token_logprobs"
 PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG = "preserves_explicit_loss_scale_config"
+REFUSES_ACTION_MASKS = "refuses_action_masks"
 _LOSS_OBJECT_KEY = "_arctic_platform_loss_object"
 
 

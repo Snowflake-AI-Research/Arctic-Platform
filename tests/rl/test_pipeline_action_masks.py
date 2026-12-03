@@ -356,59 +356,110 @@ def _request(batch: dict, meta: dict | None = None) -> dict:
 
 
 def test_the_request_is_checked_as_a_whole_before_the_split():
-    rows = _batch([_mask(3, [1]), _mask(4, [1])])
+    rows = _batch([_mask(3, [1], token_ids=(6,)), _mask(4, [1])])
     rows = {key: torch.cat([value, value]) if torch.is_tensor(value) else value for key, value in rows.items()}
 
     with pytest.raises(ValueError, match="2 entries for 4 rows"):
-        check_request_action_masks(_request(rows), sft=False, applies_action_masks=True)
-    rows["action_masks"] = [_mask(3, [1]), _mask(4, [1]), None, _mask(5, [1])]
+        check_request_action_masks(_request(rows), sft=False, loss_object=None, applies_action_masks=True)
+    rows["action_masks"] = [_mask(3, [1], token_ids=(6,)), _mask(4, [1]), None, _mask(5, [1])]
     with pytest.raises(ValueError, match=r"action_masks\[3\] has seq_len 5 for a row of 4"):
-        check_request_action_masks(_request(rows), sft=False, applies_action_masks=True)
+        check_request_action_masks(_request(rows), sft=False, loss_object=None, applies_action_masks=True)
 
 
 def test_the_request_check_drops_masks_that_constrain_nothing():
-    constrained = _request(_batch([_mask(3, [1]), None]))
+    constrained = _request(_batch([_mask(3, [1], token_ids=(6,)), None]))
     unconstrained = _request(_batch([_empty_mask(3), None]), {"action_masks": [None, None]})
     del unconstrained["batch"]["dss_compute_logprobs"]
 
-    check_request_action_masks(constrained, sft=False, applies_action_masks=True)
-    check_request_action_masks(unconstrained, sft=False, applies_action_masks=True)
+    check_request_action_masks(constrained, sft=False, loss_object=None, applies_action_masks=True)
+    check_request_action_masks(unconstrained, sft=False, loss_object=None, applies_action_masks=True)
     assert "action_masks" in constrained["batch"]
     assert "action_masks" not in unconstrained["batch"] and "action_masks" not in unconstrained["meta"]
+
+
+def test_the_request_check_refuses_a_label_its_mask_rejects():
+    # Row 0's unpadded labels are [6, 7, -100]: position p constrains label p - 1. Unpadded, its label 0 is -100.
+    check_request_action_masks(
+        _request(_batch([_mask(3, [1, 2], token_ids=(6, 7)), None])),
+        sft=False,
+        loss_object=None,
+        applies_action_masks=True,
+    )
+    check_request_action_masks(
+        _request(_batch([_mask(4, [1], token_ids=(1,)), None], attention_mask=torch.ones(2, 4, dtype=torch.long))),
+        sft=False,
+        loss_object=None,
+        applies_action_masks=True,
+    )
+    for masks in ([_mask(3, [1], token_ids=(5,)), None], [None, _mask(4, [2], token_ids=(4,))]):
+        with pytest.raises(ValueError, match="rejects label"):
+            check_request_action_masks(_request(_batch(masks)), sft=False, loss_object=None, applies_action_masks=True)
+    deny = action_masks_from_entries(seq_len=3, vocab_size=VOCAB, entries=[(1, False, (6,))])
+    with pytest.raises(ValueError, match=r"action_masks\[0\] rejects label 6 at position 1"):
+        check_request_action_masks(
+            _request(_batch([deny, None])), sft=False, loss_object=None, applies_action_masks=True
+        )
+
+
+def test_a_loss_that_refuses_masks_is_asked_before_the_split():
+    from arctic_platform.rl.processors.base_loss import resolve_loss
+
+    request = _request(_batch([_mask(3, [1], token_ids=(6,)), None]))
+    with pytest.raises(ValueError, match="causal_cross_entropy does not support vocabulary action_masks"):
+        check_request_action_masks(
+            request, sft=False, loss_object=resolve_loss("causal_cross_entropy"), applies_action_masks=True
+        )
+    check_request_action_masks(request, sft=False, loss_object=resolve_loss("ap_grpo"), applies_action_masks=True)
 
 
 def test_a_microbatch_list_keeps_every_microbatchs_masks():
     request = _request(split_dict(_batch([None, _mask(4, [1])]), 2))
 
-    check_request_action_masks(request, sft=False, applies_action_masks=True)
+    check_request_action_masks(request, sft=False, loss_object=None, applies_action_masks=True)
     assert [microbatch["action_masks"] for microbatch in request["batch"]] == [[None], [_mask(4, [1])]]
     del request["batch"][0]["dss_compute_logprobs"]
     with pytest.raises(ValueError, match="every microbatch"):
-        check_request_action_masks(request, sft=False, applies_action_masks=True)
+        check_request_action_masks(request, sft=False, loss_object=None, applies_action_masks=True)
 
 
 @pytest.mark.parametrize(
     "batch, meta, message",
     [
-        (_without(_batch(None), "action_masks"), {"action_masks": [_mask(3, [1]), None]}, "not on meta"),
-        (_batch([_mask(3, [1]), None]), {"zorro_train_enable": True}, "zorro_train_enable"),
-        (_batch([_mask(3, [1]), None], dss_compute_logprobs=False), {}, "send dss_compute_logprobs=True"),
-        (_batch([_mask(3, [1]), _mask(4, [1], vocab_size=VOCAB + 1)]), {}, "disagree on vocab_size"),
+        (
+            _without(_batch(None), "action_masks"),
+            {"action_masks": [_mask(3, [1], token_ids=(6,)), None]},
+            "not on meta",
+        ),
+        (_batch([_mask(3, [1], token_ids=(6,)), None]), {"zorro_train_enable": True}, "zorro_train_enable"),
+        (
+            _batch([_mask(3, [1], token_ids=(6,)), None], dss_compute_logprobs=False),
+            {},
+            "send dss_compute_logprobs=True",
+        ),
+        (_batch([_mask(3, [1], token_ids=(6,)), _mask(4, [1], vocab_size=VOCAB + 1)]), {}, "disagree on vocab_size"),
     ],
     ids=["on-meta", "zorro", "flag-off", "vocab-size"],
 )
 def test_the_request_check_refuses_what_the_worker_refuses(batch, meta, message):
     with pytest.raises(ValueError, match=message):
-        check_request_action_masks(_request(batch, meta), sft=False, applies_action_masks=True)
+        check_request_action_masks(_request(batch, meta), sft=False, loss_object=None, applies_action_masks=True)
 
 
 def test_an_sft_request_refuses_constrained_masks():
     with pytest.raises(ValueError, match="run_sft_pipeline"):
-        check_request_action_masks(_request(_batch([None, _mask(4, [1])])), sft=True, applies_action_masks=True)
+        check_request_action_masks(
+            _request(_batch([None, _mask(4, [1])])), sft=True, loss_object=None, applies_action_masks=True
+        )
     with pytest.raises(ValueError, match="no chunked LM head"):
-        check_request_action_masks(_request(_batch([None, _mask(4, [1])])), sft=False, applies_action_masks=False)
-    check_request_action_masks(_request(_batch([None, _empty_mask(4)])), sft=False, applies_action_masks=False)
-    check_request_action_masks(_request(_batch([None, _empty_mask(4)])), sft=True, applies_action_masks=True)
+        check_request_action_masks(
+            _request(_batch([None, _mask(4, [1])])), sft=False, loss_object=None, applies_action_masks=False
+        )
+    check_request_action_masks(
+        _request(_batch([None, _empty_mask(4)])), sft=False, loss_object=None, applies_action_masks=False
+    )
+    check_request_action_masks(
+        _request(_batch([None, _empty_mask(4)])), sft=True, loss_object=None, applies_action_masks=True
+    )
 
 
 @pytest.mark.parametrize(

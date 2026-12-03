@@ -222,17 +222,21 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
     return kwargs
 
 
-def check_request_action_masks(request: dict, *, sft: bool, applies_action_masks: bool) -> None:
+def check_request_action_masks(
+    request: dict, *, sft: bool, loss_object: object | None, applies_action_masks: bool
+) -> None:
     """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
 
     The worker repeats these checks, but each call sees only its rank's microbatch: a refusal there can come after
     another rank or an earlier microbatch has run its forward and backward, and a list of the wrong length is cut
     onto the wrong rows. A request whose masks constrain no position has them removed, so no worker or loss sees
     them; a masked request keeps every microbatch's list. ``sft`` says the request runs ``run_sft_pipeline``, which
-    applies no masks; ``applies_action_masks`` says the job's model has a chunked LM head, which does.
+    applies no masks; a ``loss_object`` with the ``REFUSES_ACTION_MASKS`` capability refuses them;
+    ``applies_action_masks`` says the job's model has a chunked LM head, which does.
     """
     from arctic_platform.common.utils.batch import unpack_batch
     from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+    from arctic_platform.rl.processors.base_loss import REFUSES_ACTION_MASKS
     from arctic_platform.sft.processor import refuse_action_masks
 
     bags = []
@@ -250,6 +254,8 @@ def check_request_action_masks(request: dict, *, sft: bool, applies_action_masks
         if sft:
             refuse_action_masks(part, meta)
             continue
+        if loss_object is not None and loss_object.has_capability(REFUSES_ACTION_MASKS):
+            raise ValueError(f"{loss_object.name} does not support vocabulary action_masks")
         if not applies_action_masks:
             raise ValueError(
                 "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; load "
@@ -264,7 +270,7 @@ def check_request_action_masks(request: dict, *, sft: bool, applies_action_masks
         _check_action_masks(part, meta, pack=False)
         masks = part.get("action_masks")
         if isinstance(masks, list) and "attention_mask" in part:
-            _check_row_action_masks(masks, torch.as_tensor(part["attention_mask"]).bool())
+            _check_row_action_masks(masks, torch.as_tensor(part["attention_mask"]).bool(), labels=part.get("labels"))
 
 
 def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
@@ -309,14 +315,21 @@ def _check_action_masks(batch: dict, meta: dict, *, pack: bool) -> None:
         raise ValueError(f"action_masks must be a row-aligned list on a padded batch, got {type(masks).__name__}")
 
 
-def _check_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tensor) -> list[int]:
+def _check_row_action_masks(
+    row_masks: list, attention_mask_2d_bool: torch.Tensor, *, labels: object | None = None
+) -> list[int]:
     """Refuse a row-aligned ``action_masks`` list that does not match the batch's rows; return their valid lengths.
 
-    A row's mask indexes the row's unpadded sequence, so its ``seq_len`` is the row's valid-token count.
+    A row's mask indexes the row's unpadded sequence, so its ``seq_len`` is the row's valid-token count. Given the
+    batch's ``labels``, also refuse a label its mask rejects, which the chunked LM head refuses mid-forward.
     """
     from arctic_platform.model.implementations.gpu.action_masks import normalize_action_masks
 
     lengths = [int(length) for length in attention_mask_2d_bool.sum(dim=-1).tolist()]
+    if labels is not None:
+        labels = torch.as_tensor(labels)
+        if labels.shape != attention_mask_2d_bool.shape:
+            labels = None
     if len(row_masks) != len(lengths):
         raise ValueError(f"action_masks has {len(row_masks)} entries for {len(lengths)} rows")
     vocab_sizes = set()
@@ -330,9 +343,26 @@ def _check_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tenso
                 "positions index the row's unpadded sequence"
             )
         vocab_sizes.add(normalized["vocab_size"])
+        if labels is not None:
+            _check_row_action_mask_labels(row, normalized, labels[row][attention_mask_2d_bool[row]])
     if len(vocab_sizes) > 1:
         raise ValueError(f"action_masks rows disagree on vocab_size: {sorted(vocab_sizes)}")
     return lengths
+
+
+def _check_row_action_mask_labels(row: int, masks: dict, row_labels: torch.Tensor) -> None:
+    """Refuse a label that row ``row``'s mask rejects; position ``p`` constrains the label scored at ``p - 1``."""
+    labels = row_labels.tolist()
+    offsets = masks["set_offsets"]
+    token_sets: dict[int, set[int]] = {}
+    for position, set_index in zip(masks["positions"], masks["set_indices"], strict=True):
+        if position == 0 or labels[position - 1] == -100:
+            continue
+        if set_index not in token_sets:
+            token_sets[set_index] = set(masks["token_ids"][offsets[set_index] : offsets[set_index + 1]])
+        label = labels[position - 1]
+        if (label in token_sets[set_index]) != masks["set_modes_allow"][set_index]:
+            raise ValueError(f"action_masks[{row}] rejects label {label} at position {position}")
 
 
 def _pack_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tensor) -> dict | None:

@@ -139,6 +139,7 @@ def _check_request_action_masks(request: dict, loss_object: object | None, job_i
     check_request_action_masks(
         request,
         sft=uses_sft_pipeline(loss_fn, loss_object),
+        loss_object=loss_object,
         applies_action_masks=job_info.get("applies_action_masks", False),
     )
 
@@ -409,10 +410,9 @@ class ArcticRLRayServerState(ArcticRLServerState):
                     return _pg_options(bundle_index=rank, fraction_key="training")
                 return dict(num_gpus=1)
 
-            self.training_workers = await spawn_and_initialize_workers(
+            self.training_workers, applies_action_masks = await spawn_and_initialize_workers(
                 gpus, master_port, job_config.model_dump(), actor_options
             )
-            applies_action_masks = await self.training_workers[0].applies_action_masks.remote()
 
         elif job_type == "sampling":
             gpus = self.sampling_gpus
@@ -490,8 +490,8 @@ class ArcticRLRayServerState(ArcticRLServerState):
                     workers.append(w)
                 master_addr = await workers[0].get_ip.remote()
                 await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
-                self.log_prob_workers = workers
                 applies_action_masks = await workers[0].applies_action_masks.remote()
+                self.log_prob_workers = workers
                 self.log_prob_tokenizer = AutoTokenizer.from_pretrained(job_config.model_name)
                 engine = "deepspeed"
                 # The reference engine starts resident on GPU. Whether it is
@@ -561,7 +561,6 @@ class ArcticRLRayServerState(ArcticRLServerState):
             "checkpoint_path": None,
             "sync_path": None,
             "sp_size": job_config.sp_size,
-            # Every rank loads the same model, so rank 0 answers for the job.
             "applies_action_masks": applies_action_masks,
         }
 
