@@ -375,8 +375,10 @@ class RouterReplayGroup:
             if op.sender_rank == self.rank and op.discard
         ]
         if discard_sample_ids:
-            # Only what was sent: a capture stored under a sent id during the send stays.
-            cache_tx.discard(discard_sample_ids, snapshot=snapshot)
+            if cache_tx.send_while_generating:
+                cache_tx.discard(discard_sample_ids, snapshot=snapshot)
+            else:
+                cache_tx.discard(discard_sample_ids)
         self._n_exchanges += 1
         self._n_tensors_sent += n_sent
         return {"tensors_sent": n_sent}

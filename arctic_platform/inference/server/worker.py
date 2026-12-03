@@ -919,7 +919,7 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx: Any = None
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
-        self._router_replay_send_while_generating = False
+        self._router_replay_send_task: asyncio.Task | None = None
         self._router_replay_group: Any = None
         self._replica_label: str | None = None
         self._router_replay_shm_entry: dict[str, Any] | None = None
@@ -1327,9 +1327,6 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_staging_bytes = router_replay_engine_kwargs.get(
             _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY
         )
-        self._router_replay_send_while_generating = router_replay_engine_kwargs.get(
-            ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
-        )
         if self._router_replay_tx_on_host:
             tx_device = torch.device("cpu")
         elif _ray_blanked_cuda_visible_devices():
@@ -1350,6 +1347,9 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx = RouterReplayCacheTX(
             device=tx_device,
             max_bytes=max_bytes,
+            send_while_generating=router_replay_engine_kwargs.get(
+                ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
+            ),
         )
         self._replica_label = f"pid={os.getpid()}"
         logger.info(
@@ -1634,6 +1634,7 @@ class InferenceWorker(StreamingWorkerMixin):
         world_size: int,
         is_server: bool = False,
     ) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
         from arctic_platform.inference.server.router_replay import (
@@ -1679,14 +1680,25 @@ class InferenceWorker(StreamingWorkerMixin):
         )
         return {"status": "ok", "rank": rank, "world_size": world_size}
 
+    async def _wait_for_router_replay_send(self) -> None:
+        while self._router_replay_send_task is not None:
+            await asyncio.wait((self._router_replay_send_task,))
+
+    async def _send_host_router_replay(self) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(self._router_replay_group.send, self._router_replay_tx)
+        finally:
+            self._router_replay_send_task = None
+
     async def send_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is None:
             raise RuntimeError("router-replay sender group is not initialized")
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
-        if self._router_replay_send_while_generating:
-            # Off the event loop, so this replica keeps admitting and returning requests during its send.
-            result = await asyncio.to_thread(self._router_replay_group.send, self._router_replay_tx)
+        if self._router_replay_tx.send_while_generating:
+            self._router_replay_send_task = asyncio.create_task(self._send_host_router_replay())
+            result = await asyncio.shield(self._router_replay_send_task)
         else:
             result = self._router_replay_group.send(self._router_replay_tx)
         result["tx_stats"] = self._router_replay_tx.stats()
@@ -1699,6 +1711,7 @@ class InferenceWorker(StreamingWorkerMixin):
         return {"status": "ok", "removed": removed, "tx_stats": self._router_replay_tx.stats()}
 
     async def close_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is not None:
             self._router_replay_group.close()
             self._router_replay_group = None

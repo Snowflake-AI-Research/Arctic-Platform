@@ -11,7 +11,6 @@ import arctic_platform.inference.server.worker as worker_module
 from arctic_platform.inference.server import router_replay
 from arctic_platform.inference.server.router_replay import RouterReplayCacheTX
 from arctic_platform.inference.server.worker import (
-    ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     InferenceWorker,
     WorkerLifecycleState,
     _has_string_stop,
@@ -313,6 +312,16 @@ def test_router_replay_cache_device_is_popped_and_validated_before_engine_start(
     assert kwargs == {"model": "m"}
     with pytest.raises(ValueError, match="router_replay_cache_device must be one of"):
         _pop_router_replay_engine_kwargs({"router_replay_cache_device": "gpu"})
+    key = "router_replay_send_while_generating"
+    for invalid in ("false", 1, None):
+        with pytest.raises(ValueError, match="must be a bool"):
+            _pop_router_replay_engine_kwargs({key: invalid, "router_replay_cache_device": "cpu"})
+    for gpu_cache in ({}, {"router_replay_cache_device": "cuda"}):
+        with pytest.raises(ValueError, match="true only with router_replay_cache_device='cpu'"):
+            _pop_router_replay_engine_kwargs({key: True, **gpu_cache})
+    kwargs = {key: False, "router_replay_cache_device": "cuda", "model": "m"}
+    assert _pop_router_replay_engine_kwargs(kwargs)[key] is False
+    assert kwargs == {"model": "m"}
 
 
 @pytest.mark.parametrize("staging_bytes", [0, -1, True, "8MiB", 1.5])
@@ -355,7 +364,7 @@ def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generatin
     async def run():
         worker = InferenceWorker.__ray_metadata__.modified_class()
         engine_kwargs = {"router_replay_cache_device": "cpu"}
-        engine_kwargs[ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY] = send_while_generating
+        engine_kwargs["router_replay_send_while_generating"] = send_while_generating
         router_kwargs = _pop_router_replay_engine_kwargs(engine_kwargs)
         worker._maybe_init_router_replay_tx({"enable_return_routed_experts": True}, router_kwargs)
         worker._router_replay_group = _Group()
@@ -366,8 +375,38 @@ def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generatin
         return result["loop_ran_during_send"]
 
     assert asyncio.run(run()) is send_while_generating
-    with pytest.raises(ValueError, match="true only with router_replay_cache_device='cpu'"):
-        _pop_router_replay_engine_kwargs({ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY: True})
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_a_send_even_if_its_caller_is_cancelled():
+    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker._maybe_init_router_replay_tx(
+        {"enable_return_routed_experts": True},
+        {"router_replay_cache_device": "cpu", "router_replay_send_while_generating": True},
+    )
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    closed = []
+
+    def send(tx):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        assert not closed
+        return {"tensors_sent": 0}
+
+    worker._router_replay_group = SimpleNamespace(send=send, close=lambda: closed.append(True))
+    replay = asyncio.create_task(worker.send_router_replay())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        replay.cancel()
+        close = asyncio.create_task(worker.close_router_replay())
+        await asyncio.sleep(0)
+        assert not close.done()
+    finally:
+        release.set()
+        await asyncio.gather(replay, return_exceptions=True)
+    assert (await asyncio.wait_for(close, 2))["status"] == "ok"
+    assert closed == [True]
 
 
 def test_nccl_init_keeps_a_host_tx_cache_and_its_entries(monkeypatch):
