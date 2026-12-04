@@ -32,6 +32,7 @@ vLLM is imported only when the first item is processed, so a process that never 
 
 from __future__ import annotations
 
+import importlib
 from dataclasses import dataclass
 from typing import Any
 from typing import Dict
@@ -46,6 +47,16 @@ from .media_spec import IMAGE_MEDIA
 from .media_spec import VIDEO_MEDIA
 from .media_spec import MediaKind
 from .media_spec import MediaSpec
+
+
+def _inference_module(name: str) -> Any:
+    """``arctic_platform.inference.<name>``, imported on first use.
+
+    By name, so type checkers of this package (pre-commit's mypy) do not follow it into the inference stack,
+    which they do not check.
+    """
+    return importlib.import_module(f"arctic_platform.inference.{name}")
+
 
 # The batch leaf holding each kind's encoded items.
 MEDIA_BYTES_KEYS: Dict[str, str] = {IMAGE_MEDIA.name: "image_bytes", VIDEO_MEDIA.name: "video_bytes"}
@@ -155,16 +166,13 @@ class MediaPreprocessor:
 
     def process_item(self, modality: str, data: bytes, index: int) -> Dict[str, Any]:
         """vLLM's processor output for one encoded item: its tensors, by the processor's field names."""
-        from arctic_platform.inference.server.media_prompts import MediaDecodeError
-        from arctic_platform.inference.server.media_prompts import decode_media
-        from arctic_platform.inference.server.media_prompts import engine_media_io_kwargs
-
+        media_prompts = _inference_module("server.media_prompts")
         processor = self._built_processor()
         try:
-            decoded = decode_media(
-                {"multi_modal_data": {modality: [data]}}, engine_media_io_kwargs(self._model_config)
+            decoded = media_prompts.decode_media(
+                {"multi_modal_data": {modality: [data]}}, media_prompts.engine_media_io_kwargs(self._model_config)
             )
-        except MediaDecodeError as error:
+        except media_prompts.MediaDecodeError as error:
             # Its message names the item as item 0 of a one-item prompt; this is the batch's item index.
             reason = str(error).rsplit("(", 1)[-1].rstrip(")")
             raise MediaBatchError(f"could not decode {modality} {index} ({reason})") from None
@@ -187,10 +195,8 @@ class MediaPreprocessor:
 
     def _built_processor(self):
         if self._processor is None:
-            from arctic_platform.inference.vllm.required_patches import apply_required_vllm_patches
-
             # The same per-model config hooks the sampler's engine gets (e.g. Nemotron Omni's video sizing).
-            apply_required_vllm_patches()
+            _inference_module("vllm.required_patches").apply_required_vllm_patches()
             from vllm.config import ModelConfig
             from vllm.multimodal import MULTIMODAL_REGISTRY
 
