@@ -17,8 +17,12 @@
 
 Two rows share a 5-token prefix. Each attention module runs once on the packed layout (a root plus two continuations)
 and once row by row; continuation outputs, parameter gradients and the shared root's hidden gradient (the sum of
-both rows' prefix gradients) must agree within bf16 noise. A kernel that is not installed skips its cases.
+both rows' prefix gradients) must agree within bf16 noise. A kernel whose package is not installed skips its
+cases; one that is installed but broken fails them.
 """
+
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as installed_version
 
 import pytest
 import torch
@@ -31,12 +35,20 @@ from arctic_platform.model.implementations.afmoe.modeling_afmoe import AfmoeFlas
 from arctic_platform.model.implementations.layers.attn import AttentionConfig
 from arctic_platform.model.implementations.layers.attn import FlashAttention
 from arctic_platform.testing_utils import require_torch_gpu
+from arctic_platform.testing_utils import set_seed
+from arctic_platform.testing_utils import torch_assert_close
 
 WIDTH, PROMPT_LEN, HEAD_DIM = 8, 5, 64
-# bf16: the root's K/V gradient is summed inside the flash backward instead of once per row in the projection GEMM,
-# which only reorders bf16 reductions. A dropped prefix gather moves outputs and gradients by O(1).
-OUTPUT_ATOL = 0.05
-GRAD_REL = 5e-2
+# On an H200 the outputs and the continuation hidden gradients match bit for bit and the weight and root gradients are
+# within 6e-3 relative. The root's K/V gradient is summed inside the flash backward instead of once per row in the
+# projection GEMM, which only reorders bf16 reductions (bf16 epsilon is 3.9e-3). The outputs are about 0.1 to 0.2 in
+# size, so OUTPUT_ATOL resolves a 1% error; a dropped prefix gather, or a causal mask aligned top-left, moves the
+# continuation outputs and every gradient by far more.
+OUTPUT_ATOL = 1e-3
+CONTINUATION_GRAD_REL = 1e-3
+SUMMED_GRAD_REL = 2e-2
+# The distribution that provides each flash kernel generation.
+DISTRIBUTIONS = {2: "flash_attn", 3: "flash_attn_3", 4: "flash_attn_4"}
 
 
 def _module(kind, version, sliding_window):
@@ -76,6 +88,14 @@ def _rope(positions, device):
     return emb.cos().to(torch.bfloat16), emb.sin().to(torch.bfloat16)
 
 
+def _installed(distribution):
+    try:
+        installed_version(distribution)
+    except PackageNotFoundError:
+        return False
+    return True
+
+
 def _relative_error(got, want):
     return float((got - want).norm() / (want.norm() + 1e-12))
 
@@ -86,13 +106,18 @@ def _relative_error(got, want):
 @pytest.mark.parametrize("version", [2, 3, 4])
 def test_real_flash_prefix_continuation_matches_per_row(kind, version, sliding_window):
     device = "cuda"
-    torch.manual_seed(0)
+    distribution = DISTRIBUTIONS[version]
+    if not _installed(distribution):
+        pytest.skip(f"{distribution} is not installed")
+    set_seed(0)
     module = _module(kind, version, sliding_window).to(device=device, dtype=torch.bfloat16)
-    if module.func is None:
-        pytest.skip(f"flash-attn {version} is not importable")
-    if version == 4 and not layout_module._fa4_varlen_backward_available():
-        pytest.skip("the importable flash_attn.cute has no varlen backward (not flash-attn-4)")
-    torch.manual_seed(1)
+    # Installed but failing to import (an ABI mismatch, say) is the environment this test exists to catch.
+    assert module.func is not None, f"{distribution} is installed but its kernel does not import"
+    if version == 4:
+        assert (
+            layout_module._fa4_varlen_backward_available()
+        ), "flash-attn-4 is installed but flash_attn.cute is not it"
+    set_seed(1)
     mask = torch.ones(2, WIDTH, dtype=torch.long)
     positions = torch.arange(WIDTH).expand(2, -1)
     layout = PackedLayout.build(
@@ -131,12 +156,13 @@ def test_real_flash_prefix_continuation_matches_per_row(kind, version, sliding_w
     (reference.float() * weights).sum().backward()
     ref_grads, ref_hidden_grad = grads(), hidden_ref.grad.detach().float()
 
-    assert (unpacked[:, PROMPT_LEN:].float() - reference[:, PROMPT_LEN:].float()).abs().max() < OUTPUT_ATOL
+    # Continuations and the shared root's own output (read back on both rows), which feeds the next layer's root K/V.
+    torch_assert_close(unpacked.float(), reference.float(), rtol=0, atol=OUTPUT_ATOL)
     assert packed_grads.keys() == ref_grads.keys()
     for name, want in ref_grads.items():
         assert torch.isfinite(packed_grads[name]).all()
-        assert _relative_error(packed_grads[name], want) < GRAD_REL, name
+        assert _relative_error(packed_grads[name], want) < SUMMED_GRAD_REL, name
     root_want = ref_hidden_grad[0, :PROMPT_LEN] + ref_hidden_grad[1, :PROMPT_LEN]
-    assert _relative_error(packed_hidden_grad[0, :PROMPT_LEN], root_want) < GRAD_REL
+    assert _relative_error(packed_hidden_grad[0, :PROMPT_LEN], root_want) < SUMMED_GRAD_REL
     assert packed_hidden_grad[1, :PROMPT_LEN].abs().max() == 0  # the root's gradient lands on the group's first row
-    assert _relative_error(packed_hidden_grad[:, PROMPT_LEN:], ref_hidden_grad[:, PROMPT_LEN:]) < GRAD_REL
+    assert _relative_error(packed_hidden_grad[:, PROMPT_LEN:], ref_hidden_grad[:, PROMPT_LEN:]) < CONTINUATION_GRAD_REL
