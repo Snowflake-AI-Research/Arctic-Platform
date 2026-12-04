@@ -120,6 +120,25 @@ LOGIT_LOSS_FNS = {"sft_ce"}
 # Dispatched by ``run_sft_pipeline`` in the DeepSpeed worker.
 SFT_LOSS_FNS = {"sft", "sft_ce"}
 
+# Losses computed by ``run_sft_pipeline`` from the last hidden states:
+# ``fn(model, hidden, batch, model_kwargs, config, dp_size) -> (loss, metrics)``.
+HIDDEN_STATE_LOSS_FNS: dict[str, Any] = {}
+
+
+def register_hidden_state_loss(name: str):
+    """Register a loss that ``run_sft_pipeline`` computes from hidden states (so it can use the tiled LM head)."""
+
+    def decorator(fn):
+        def not_a_logits_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
+            raise ValueError(f"{name} is computed from hidden states inside run_sft_pipeline")
+
+        register_loss_fn(name)(not_a_logits_loss)
+        HIDDEN_STATE_LOSS_FNS[name] = fn
+        SFT_LOSS_FNS.add(name)
+        return fn
+
+    return decorator
+
 
 # Opt-in: worker injects ``global_num_tokens`` + ``dp_size`` before the loss runs.
 SFT_GLOBAL_TOKEN_LOSS_FNS = {"sft_ce"}
@@ -399,17 +418,18 @@ def run_sft_pipeline(
         )
     peak_mem_gib = float(config.get("logits_optimization_peak_mem_size_in_gib", 4) or 4)
     hidden_ce = loss_fn_name == "sft_ce" and logits_opt in ("compute", "memory")
+    hidden_state_loss = HIDDEN_STATE_LOSS_FNS.get(loss_fn_name)
 
     # ``need_logits`` = keep the full logits tensor for the loss (only the classic
     # sft_ce path). ``omit_labels`` also drops HF's own CE when we compute it.
     need_logits = loss_fn_name in LOGIT_LOSS_FNS and not hidden_ce
-    omit_labels = need_logits or hidden_ce
+    omit_labels = need_logits or hidden_ce or hidden_state_loss is not None
 
     if not _batch_is_packed(batch, meta):
         batch = trim_right_padding(batch)
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
     model_kwargs = _build_sft_model_kwargs(batch, meta, labels, omit_labels)
-    if hidden_ce:
+    if hidden_ce or hidden_state_loss is not None:
         # Request last-layer hidden states (post-final-norm) and keep only the
         # last token's logits so HF doesn't project the whole sequence to vocab.
         model_kwargs["output_hidden_states"] = True
@@ -435,7 +455,13 @@ def run_sft_pipeline(
             outputs = engine(**model_kwargs)
         _cuda_sync()
 
-    if hidden_ce:
+    if hidden_state_loss is not None:
+        dp_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        with sft_profile.timed("loss"):
+            loss, metrics = hidden_state_loss(
+                getattr(engine, "module", engine), outputs.hidden_states[-1], batch, model_kwargs, config, dp_size
+            )
+    elif hidden_ce:
         # Tiled / chunked CE straight from hidden states — the full logits are
         # never materialized (memory) or never fully softmaxed at once (compute).
         hf_model = getattr(engine, "module", engine)
