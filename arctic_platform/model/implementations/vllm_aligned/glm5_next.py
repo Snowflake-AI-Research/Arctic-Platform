@@ -275,11 +275,16 @@ def _log_live_tensors(log: Any) -> None:
     grads = {id(obj.grad) for obj in gc.get_objects() if isinstance(obj, torch.nn.Parameter) and obj.grad is not None}
     sizes: collections.Counter = collections.Counter()
     counts: collections.Counter = collections.Counter()
+    seen: set = set()  # a storage counts once, under the first view found (flat buffers have many)
     for obj in gc.get_objects():
         try:
             if isinstance(obj, torch.Tensor) and obj.is_cuda and not isinstance(obj, torch.nn.Parameter):
+                storage = obj.untyped_storage()
+                if storage.data_ptr() in seen:
+                    continue
+                seen.add(storage.data_ptr())
                 key = ("grad" if id(obj) in grads else "other", obj.dtype, tuple(obj.shape))
-                sizes[key] += obj.untyped_storage().nbytes()
+                sizes[key] += storage.nbytes()
                 counts[key] += 1
         except (RuntimeError, ReferenceError):
             continue
