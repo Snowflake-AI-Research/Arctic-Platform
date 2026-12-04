@@ -37,6 +37,7 @@ import torch.multiprocessing as mp
 
 from arctic_platform.common.packing import pack_microbatch
 from arctic_platform.common.packing import pad_packed_microbatch
+from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import select_rows
 from arctic_platform.common.packing import token_shard
 from arctic_platform.common.packing import window_cu_seqlens
@@ -45,6 +46,7 @@ from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.common.utils.batch import promote_batch_dim_to_batch
 from arctic_platform.rl.processors import resolve_loss
+from arctic_platform.rl.processors.execute import pack_call
 from arctic_platform.rl.processors.functional import RATIO_MASK_CONFIG_KEYS
 from arctic_platform.rl.processors.functional import _compute_sequence_level_ratio_and_advantages
 from arctic_platform.rl.processors.functional import _resolve_dp_size
@@ -67,7 +69,6 @@ from arctic_platform.rl.processors.grpo import _resolve_proximal_logp
 from arctic_platform.rl.processors.grpo import _sampler_kl
 from arctic_platform.rl.processors.grpo import compute_prox_logp_approximations
 from arctic_platform.rl.processors.grpo import grpo_loss
-from arctic_platform.rl.processors.packing import pack_sequences
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
@@ -1360,9 +1361,8 @@ class TestMigratedGrpo(TestCasePlus):
                 }
             )
             yield "padded", batch
-            packed = pack_sequences({**batch, "attention_mask": valid})
-            packed.pop("_pack_meta")
-            yield "pack_sequences", squeezed(packed)
+            ((call,),) = plan_calls([valid.sum(-1).tolist()], 64)
+            yield "on-prem call", pack_call({**batch, "attention_mask": valid}, {}, call, "cpu").context
             # Dispatch: one DP shard / microbatch holding rows 2 and 0, packed, then cut into SP windows; at sp=8 a
             # window holds 2 tokens, as many as the shard has rows.
             index = torch.tensor([2, 0])
@@ -1592,8 +1592,8 @@ class TestWeightedLogprobSum(TestCasePlus):
     def test_two_microbatches_sum_to_the_single_window(self):
         from types import SimpleNamespace
 
-        from arctic_platform.rl.processors.pipeline import run_pipeline
         from arctic_platform.rl.processors.weighted_logprob import weighted_logprob_sum
+        from arctic_platform.testing_utils import run_token_budget_calls
 
         self.assertIsNotNone(getattr(weighted_logprob_sum, PACKED_LOSS_REDUCTION_ATTR))
 
@@ -1624,13 +1624,9 @@ class TestWeightedLogprobSum(TestCasePlus):
             def backward(self, loss, scale_wrt_gas=True):
                 self.backward_losses.append((float(loss.detach()), scale_wrt_gas))
 
-        one = run_pipeline(
-            Engine(), (), batch, meta, processing, "cpu", backward=True, pack=True, max_tokens_per_mb=16
-        )
+        one = run_token_budget_calls(Engine(), batch, meta, processing, max_tokens_per_mb=16)
         split_engine = Engine()
-        two = run_pipeline(
-            split_engine, (), batch, meta, processing, "cpu", backward=True, pack=True, max_tokens_per_mb=4
-        )
+        two = run_token_budget_calls(split_engine, batch, meta, processing, max_tokens_per_mb=4)
         self.assertGreater(len(split_engine.backward_losses), 1)
         self.assertAlmostEqual(one["avg_loss"], two["avg_loss"], places=5)
         self.assertAlmostEqual(sum(loss for loss, _ in split_engine.backward_losses), one["avg_loss"], places=5)

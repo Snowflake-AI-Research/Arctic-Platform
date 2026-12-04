@@ -34,6 +34,7 @@ from arctic_platform.rl.processors.pipeline import _engine_forward_kwargs
 from arctic_platform.rl.processors.pipeline import register_post_processor
 from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import TestCasePlus
+from arctic_platform.testing_utils import run_token_budget_calls
 
 
 def _positional_count(fn) -> int:
@@ -202,7 +203,6 @@ class TestIsolation(TestCasePlus):
             {"loss_fn": None, "post": ["identity"], "config": {}},
             "cpu",
             backward=False,
-            pack=False,
         )
         self.assertIsNotNone(engine.last_kwargs)
         self.assertNotIn("advantages", engine.last_kwargs)
@@ -210,6 +210,21 @@ class TestIsolation(TestCasePlus):
         self.assertNotIn("actor_config", engine.last_kwargs)
         self.assertIn("input_ids", engine.last_kwargs)
         self.assertIn("calculate_entropy", engine.last_kwargs)
+
+    def test_explicit_pack_false_is_accepted_and_pack_true_raises(self):
+        batch = {
+            "input_ids": torch.arange(4).view(1, 4),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+            "position_ids": torch.arange(4).view(1, 4),
+        }
+        meta = {"cu_seqlens": torch.tensor([0, 4], dtype=torch.int32)}
+        processing = {"loss_fn": None, "post": [], "config": {}}
+        engine = _StubEngine()
+        run_pipeline(engine, (), dict(batch), dict(meta), processing, "cpu", backward=False, pack=False)
+        self.assertIsNotNone(engine.last_kwargs)
+        with self.assertRaises(ValueError) as ctx:
+            run_pipeline(_StubEngine(), (), dict(batch), dict(meta), processing, "cpu", backward=False, pack=True)
+        self.assertIn("pack=True", str(ctx.exception))
 
     def test_cu_seqlens_on_batch_raises(self):
         engine = _StubEngine()
@@ -227,7 +242,6 @@ class TestIsolation(TestCasePlus):
                 {"loss_fn": None, "post": [], "config": {}},
                 "cpu",
                 backward=False,
-                pack=False,
             )
         self.assertIn("meta-only", str(ctx.exception))
 
@@ -246,7 +260,6 @@ class TestIsolation(TestCasePlus):
                 {"loss_fn": None, "post": [], "config": {}},
                 "cpu",
                 backward=False,
-                pack=False,
             )
         self.assertIn("attention_mask", str(ctx.exception))
 
@@ -267,7 +280,6 @@ class TestIsolation(TestCasePlus):
                 {"post": [], "config": {}},
                 "cpu",
                 backward=True,
-                pack=False,
             )
 
     def test_none_loss_fn_raises_when_backward(self):
@@ -302,7 +314,6 @@ class TestIsolation(TestCasePlus):
             {"loss_fn": None, "post": ["compute_logprobs"], "config": {}},
             "cpu",
             backward=False,
-            pack=False,
             return_tensors=True,
         )
         self.assertIn("logprobs", out["batch"])
@@ -329,7 +340,6 @@ class TestIsolation(TestCasePlus):
             {"loss_fn": "ap_grpo", "post": [], "config": {}},
             "cpu",
             backward=True,
-            pack=False,
         )
         self.assertEqual(engine.backward_scale, [False])
 
@@ -359,7 +369,6 @@ class TestIsolation(TestCasePlus):
                 {"loss_fn": None, "post": ["identity"], "config": {}},
                 "cpu",
                 backward=False,
-                pack=False,
             )
             return engine.conv_out[0, -probe.numel() :]
 
@@ -392,16 +401,8 @@ class TestPackedInnerCall(TestCasePlus):
             "old_log_probs_shifted": torch.zeros(2, 4),
         }
         meta = {"pad_token_id": 0, "calculate_entropy": False}
-        out = run_pipeline(
-            engine,
-            (),
-            batch,
-            meta,
-            {"loss_fn": "ap_grpo", "post": [], "config": {}},
-            "cpu",
-            backward=True,
-            pack=True,
-            max_tokens_per_mb=3,
+        out = run_token_budget_calls(
+            engine, batch, meta, {"loss_fn": "ap_grpo", "post": [], "config": {}}, max_tokens_per_mb=3
         )
         self.assertIn("avg_loss", out)
         self.assertNotIn("advantages", engine.last_kwargs)
@@ -426,16 +427,8 @@ class TestPackedInnerCall(TestCasePlus):
             "calculate_entropy": True,
             "pixel_values": torch.ones(2, 4, 3),
         }
-        run_pipeline(
-            engine,
-            (),
-            batch,
-            meta,
-            {"loss_fn": "ap_grpo", "post": [], "config": {}},
-            "cpu",
-            backward=True,
-            pack=True,
-            max_tokens_per_mb=3,
+        run_token_budget_calls(
+            engine, batch, meta, {"loss_fn": "ap_grpo", "post": [], "config": {}}, max_tokens_per_mb=3
         )
         self.assertEqual(engine.last_kwargs["temperature"], 0.5)
         self.assertTrue(engine.last_kwargs["calculate_entropy"])
@@ -515,7 +508,6 @@ class TestPostChainWithinCall(TestCasePlus):
                 {"loss_fn": None, "post": ["_step0_write_flag", "_step0_read_flag"], "config": {}},
                 "cpu",
                 backward=False,
-                pack=False,
             )
             self.assertEqual(seen["chain_flag"], 7)
             self.assertEqual(seen["from_model"], 7)
@@ -537,7 +529,6 @@ class TestMetaForwardScalars(TestCasePlus):
                 {"loss_fn": None, "post": [], "config": {}},
                 "cpu",
                 backward=False,
-                pack=False,
             )
 
     def test_one_element_temperature_becomes_a_float_and_bool_is_rejected(self):
@@ -554,7 +545,6 @@ class TestMetaForwardScalars(TestCasePlus):
             {"loss_fn": None, "post": [], "config": {}},
             "cpu",
             backward=False,
-            pack=False,
         )
         self.assertAlmostEqual(engine.last_kwargs["temperature"], 0.7)
         self.assertIs(engine.last_kwargs["calculate_entropy"], True)
@@ -567,7 +557,6 @@ class TestMetaForwardScalars(TestCasePlus):
                 {"loss_fn": None, "post": [], "config": {}},
                 "cpu",
                 backward=False,
-                pack=False,
             )
 
     def test_inv_temperature_broadcasts_a_scalar_and_slices_a_row(self):

@@ -302,8 +302,9 @@ class PackedLayout:
 
         Args:
             attention_mask: ``[B, S]`` 1 on valid tokens, 0 on pad. ``shared`` counts valid
-                tokens, not raw columns. Every row needs at least one valid token: an all-pad
-                row would be an empty segment, which flash-attn rejects.
+                tokens, not raw columns. An all-pad row gets no segment (flash-attn rejects an
+                empty one): it packs no tokens and unpacks as pad, and leaves its group's sharing
+                to the rows that have tokens.
             groups: Partition of batch rows. Each inner sequence is one prompt group and gets at
                 most one root. A singleton is packed as its own root (no sharing).
             shared: One integer per group: how many **valid** tokens to store once as the
@@ -327,8 +328,8 @@ class PackedLayout:
             A layout whose packed width is the sum of root tokens plus continuation tokens.
 
         Raises:
-            ValueError: on a malformed partition, an all-pad row, or a sharing group whose
-                valid prefix differs across rows in ``input_ids`` or ``position_ids``.
+            ValueError: on a malformed partition, or a sharing group whose valid prefix differs
+                across rows in ``input_ids`` or ``position_ids``.
         """
         if attention_mask.ndim != 2:
             raise ValueError(f"attention_mask must be [B, S], got {tuple(attention_mask.shape)}")
@@ -350,15 +351,12 @@ class PackedLayout:
             raise ValueError(f"groups must partition the batch rows 0..{batch_size - 1}, got rows {sorted(covered)}")
         bool_mask = attention_mask.bool()
         cols = [bool_mask[row].nonzero(as_tuple=False).flatten() for row in range(batch_size)]
-        empty = [row for row, col in enumerate(cols) if col.numel() == 0]
-        if empty:
-            raise ValueError(
-                f"rows {empty} have no valid tokens; flash-attn rejects empty sequences, so drop them before packing"
-            )
+        groups = [[row for row in rows if cols[row].numel()] for rows in groups]
         if position_ids is not None:
             if tuple(position_ids.shape) != (batch_size, sequence_length):
                 raise ValueError(
-                    f"position_ids must be [B, S]={batch_size, sequence_length}, got {tuple(position_ids.shape)}"
+                    f"position_ids must be [B, S]={batch_size, sequence_length}, got {tuple(position_ids.shape)}; "
+                    "multi-plane (mrope) positions are not packed by any packer yet"
                 )
             position_ids = position_ids.cpu()
         if routed_experts is not None:
@@ -382,14 +380,15 @@ class PackedLayout:
             if n < 0:
                 raise ValueError(f"shared length must be >= 0, got {n} for group {rows}")
             lengths = [int(cols[row].numel()) for row in rows]
-            if n > 0 and n > min(lengths):
+            # A group whose rows were all empty has nothing to share and is checked no further.
+            if n > 0 and lengths and n > min(lengths):
                 raise ValueError(f"shared length {n} exceeds the valid tokens of group {rows} (lengths {lengths})")
             if n > 0 and len(rows) > 1 and n >= min(lengths):
                 raise ValueError(
                     f"shared length {n} must leave at least one continuation token in every row of group {rows} "
                     f"(lengths {lengths})"
                 )
-            if n == 0 or len(rows) == 1:
+            if n == 0 or len(rows) <= 1:
                 for row in rows:
                     roots.append((row, 0, int(cols[row].numel()), -1))
                 continue

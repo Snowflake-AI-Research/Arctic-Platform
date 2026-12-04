@@ -37,6 +37,7 @@ import torch
 
 from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 from arctic_platform.common.registry import declare_loss_capabilities
+from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
 from arctic_platform.rl.processors.pipeline import register_loss_fn
 
@@ -417,7 +418,7 @@ class VerlPolicyConfig:
 
 
 @register_loss_fn("verl_grpo")
-@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS)
+@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS, NORMALIZES_BY_REQUEST_TOKENS)
 def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
     actor_config = meta.get("actor_config", {})
     policy_loss_config = meta.get("policy_loss_config", {})
@@ -444,6 +445,10 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
     rollout_is_weights = batch.get("rollout_is_weights")
 
     loss_agg_mode = verl_policy_config.loss_agg_mode
+    # NORMALIZES_BY_REQUEST_TOKENS holds only with the request's totals; agg_loss would fall back to this call's.
+    request_total = "batch_num_tokens" if loss_agg_mode == "token-mean" else "global_batch_size"
+    if global_batch_info[request_total] is None:
+        raise ValueError(f"verl_grpo with loss_agg_mode={loss_agg_mode!r} needs the request's {request_total} on meta")
 
     if meta.get("zorro_train_enable", False):
         log_probs = shift_log_probs_left(log_probs.squeeze(0), batch)
