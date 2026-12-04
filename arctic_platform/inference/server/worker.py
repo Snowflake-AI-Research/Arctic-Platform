@@ -1569,10 +1569,14 @@ class InferenceWorker(StreamingWorkerMixin):
             prompt_input = effective_prompt
         from arctic_platform.inference import envs
 
-        if envs.ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS:
+        salt_mode = envs.ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS
+        if salt_mode not in ("", "0"):
             if isinstance(prompt_input, str):
                 prompt_input = {"prompt": prompt_input}
-            prompt_input = {**prompt_input, "cache_salt": f"weights-{self._weight_loads}"}
+            salt = f"weights-{self._weight_loads}"
+            if salt_mode == "trajectory" and sample_id is not None:
+                salt = f"{salt}:{sample_id}"
+            prompt_input = {**prompt_input, "cache_salt": salt}
 
         final_output = await self._generate_once(
             prompt_input,

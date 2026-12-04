@@ -66,9 +66,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     lambda: os.getenv("ARCTIC_INFERENCE_DUMP_PARAM_L2", "0") == "1",
     # "1": every request's prefix-cache key is salted with the worker's count of base-weight syncs, so no request reads
     # KV computed under other weights. The pause's cache clear cannot drop blocks a request still holds, and once that
-    # request ends they are cached again under the old weights' KV.
+    # request ends they are cached again under the old weights' KV. "trajectory": also with the request's router-replay
+    # sample id, so trajectories share no blocks either: under router replay a re-prefilled position takes its own
+    # trajectory's captured routes, which differ between trajectories once they were captured at different weights.
+    # "0" or unset: off.
     "ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS":
-    lambda: os.getenv("ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS", "0") == "1",
+    lambda: os.getenv("ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS", "0"),
 }
 
 # temporary workaround for gpt-oss model
