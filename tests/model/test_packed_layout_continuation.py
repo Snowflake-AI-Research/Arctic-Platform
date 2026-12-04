@@ -648,3 +648,36 @@ def test_qwen3_5_moe_segment_boundaries_fail_closed_under_sharing():
         with using_layout(_ap_attention(), layout):
             with pytest.raises(expected, match=match):
                 Qwen3_5MoeModel.forward(fake, input_ids=packed["input_ids"], position_ids=packed["position_ids"])
+
+
+def test_qwen35_moe_survives_a_flash_attn_cute_that_raises_attribute_error(monkeypatch):
+    """flash_attn 2.8's bundled ``flash_attn.cute`` raises AttributeError against a newer cutlass DSL."""
+    import importlib.abc
+    import importlib.util
+    import sys
+    import types
+
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe as stock
+
+    class BrokenCute(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            raise AttributeError("module 'cutlass.cute.core' has no attribute 'ThrMma'")
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name == "flash_attn.cute":
+                return importlib.util.spec_from_loader(name, BrokenCute())
+            return None
+
+    parent = types.ModuleType("flash_attn")
+    parent.__path__ = []
+    monkeypatch.setitem(sys.modules, "flash_attn", parent)
+    monkeypatch.delitem(sys.modules, "flash_attn.cute", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    spec = importlib.util.spec_from_file_location(stock.__name__, stock.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh.flash_attn_4_varlen_func is None
