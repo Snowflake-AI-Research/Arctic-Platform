@@ -19,15 +19,13 @@ templating, image preprocessing, assistant-only labels, prefix-pack `supervise_t
 | Change | Why |
 |---|---|
 | Loader options `modality="vision_language"`, `freeze_vision` | The default loader builds `AutoModelForCausalLM`, which drops Qwen3.5's vision tower. These load `AutoModelForImageTextToText` and freeze the tower. |
-| `arctic_platform.sft.vision`: `pack_vision_inputs` / `unpad_vision_inputs` | Image tensors on the wire keep one leading row per sample (`pixel_values [B, P, D]`, `image_grid_thw [B, N, 3]`), because the server splits every tensor on dim 0 over ranks. The client packs, the server restores the flat Qwen-VL layout. `pixel_values`, `image_grid_thw` and `mm_token_type_ids` are forwarded to the model. |
+| `arctic_platform.common.utils.vision`: `pack_vision_inputs` / `unpad_vision_inputs` | Image tensors on the wire keep one leading row per sample (`pixel_values [B, P, D]`, `image_grid_thw [B, N, 3]`), because the server splits every tensor on dim 0 over ranks. The client packs, the server restores the flat Qwen-VL layout. `pixel_values`, `image_grid_thw` and `mm_token_type_ids` are forwarded to the model. |
 | `meta["loss_token_normalizer"]` (`sft_ce`) | Divides by a constant `C` instead of the step's own token count (CaPtain `--loss-tokens-per-step`). |
 | `batch["loss_weights"]` `[B, S]` (`sft_ce`) | Per-token loss weights (CaPtain's weighted visual-QA rows). |
 | Rank-uniform LM-head tiles (`uniform_tile_shards`) | Under ZeRO-3 every tile gathers the `lm_head` weight collectively. Ranks that needed a different tile count deadlocked; the count is now the max over ranks and rows are zero-padded to it. |
 | Right-padding trim | After the DP split a rank drops the pad columns beyond its own longest row. |
-| `loss_fn="sao_pg"` (`arctic_platform/sft/sao_loss.py`) | CaPtain's RL policy-gradient loss (ratio band, score-centred top-k correction, k3 KL to a frozen in-worker reference). The client sends the per-token coefficients. |
-| `meta["pre_scale_grads"]`, `save(checkpoint_type="weights-only")` | Rescale held gradients before a backward (round-wise accumulation across calls); write bf16 HF safetensors without optimizer state (weight refit to vLLM). |
 
-Tests: `tests/sft/test_sft_vision.py`, `tests/sft/test_sao_loss.py`.
+Tests: `tests/sft/test_sft_vision.py`, `tests/sft/test_sft_wire_support.py`.
 
 ## Mapping to the original trainer
 

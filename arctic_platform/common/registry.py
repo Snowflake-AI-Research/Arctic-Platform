@@ -54,7 +54,6 @@ PUBLIC_LOSS_FNS = frozenset(
         "grpo_mixed_v1",
         "sft",
         "sft_ce",
-        "sao_pg",
         "verl_grpo",
         "trl_grpo",
         "weighted_logprob_sum",
