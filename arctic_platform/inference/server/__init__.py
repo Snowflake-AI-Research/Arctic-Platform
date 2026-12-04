@@ -44,28 +44,33 @@ def _import_submodule(submodule):
 
 
 def _is_submodule(name):
+    if "." in name:
+        # find_spec would import the parent of "weight_sync.utils" just to answer.
+        return False
     full_name = f"{__name__}.{name}"
     if full_name in sys.modules:
         # Includes spec-less stand-ins that tests put in sys.modules, which find_spec rejects.
         return True
     try:
         return importlib.util.find_spec(full_name) is not None
-    except (ImportError, ValueError):
-        # A dotted name such as "a.b", or a broken parent: not a submodule of this package.
+    except ValueError:
+        # A name find_spec can't look up, such as "".
         return False
 
 
-def __getattr__(name):
-    if name in _EXPORTS:
-        value = getattr(_import_submodule(_EXPORTS[name]), name)
-    elif _is_submodule(name):
-        # A submodule, such as server.replica_pool: the eager imports used to make these attributes too.
-        value = _import_submodule(name)
-    else:
+# Not visible to type checkers, which take the names from the TYPE_CHECKING imports and keep flagging unknown ones.
+if not TYPE_CHECKING:
+
+    def __getattr__(name):
+        if name in _EXPORTS:
+            value = getattr(_import_submodule(_EXPORTS[name]), name)
+            globals()[name] = value
+            return value
+        if _is_submodule(name):
+            # Submodules are attributes of the package, as after an explicit import. Not cached: the import
+            # system already sets the attribute, and a stand-in swapped into sys.modules must stay current.
+            return _import_submodule(name)
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    globals()[name] = value
-    return value
 
-
-def __dir__():
-    return sorted(set(globals()) | set(__all__))
+    def __dir__():
+        return sorted(set(globals()) | set(__all__))

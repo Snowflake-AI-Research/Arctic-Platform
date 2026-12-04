@@ -55,6 +55,8 @@ sys.meta_path.insert(0, RefuseHeavy())
 import arctic_platform.inference.server as server
 
 config_module = server.config  # a submodule, reached as an attribute without importing it first
+assert not hasattr(server, "weight_sync.utils")  # answered without importing weight_sync
+assert "arctic_platform.inference.server.weight_sync" not in sys.modules
 from arctic_platform.inference.server import ModelConfig
 
 assert ModelConfig is config_module.ModelConfig
@@ -106,20 +108,19 @@ def test_unknown_name_raises_attribute_error():
         server.NoSuchExport  # noqa: B018
 
 
-def test_stand_in_submodule_in_sys_modules_is_returned(monkeypatch):
+def test_stand_in_submodule_in_sys_modules_is_returned_and_not_pinned(monkeypatch):
     # Tests stub server submodules with a bare ModuleType, which find_spec rejects for having no __spec__.
-    name = "stand_in_for_test"
-    stand_in = types.ModuleType(f"{server.__name__}.{name}")
-    monkeypatch.setitem(sys.modules, stand_in.__name__, stand_in)
-    try:
-        assert getattr(server, name) is stand_in
-    finally:
-        if name in dir(server):
-            delattr(server, name)  # __getattr__ caches what it resolves
+    name = f"{server.__name__}.stand_in_for_test"
+    first, second = types.ModuleType(name), types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, first)
+    assert server.stand_in_for_test is first
+    monkeypatch.setitem(sys.modules, name, second)
+    assert server.stand_in_for_test is second
 
 
 def test_name_that_cannot_be_a_submodule_is_absent():
     assert not hasattr(server, "a.b")
+    assert not hasattr(server, "")
 
 
 def test_attribute_error_while_importing_a_submodule_keeps_its_cause(monkeypatch):
