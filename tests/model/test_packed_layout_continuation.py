@@ -568,6 +568,12 @@ def test_hf_sliding_window_fails_closed(hf_flash_reference):
         # One dropout mask on a shared root would stand in for every row's own.
         with pytest.raises(ValueError, match="dropout"):
             wrapper(attention, q, k, k, None, dropout=0.1)
+        with pytest.raises(ValueError, match="keyword arguments after attention_mask"):
+            wrapper(attention, q, k, k, None, 0.0)
+        with pytest.raises(ValueError, match="attention_mask=None"):
+            wrapper(attention, q, k, k, torch.ones(1, shared.num_tokens))
+        with pytest.raises(ValueError, match=r"packed \[1, H, T, D\] queries, got \(4,"):
+            wrapper(attention, q[0], k, k, None)
         with pytest.raises(ValueError, match="needs a flash attention implementation, got 'sdpa'"):
             _hf_prefix_attention_fn(hf_flash_reference.forward, "sdpa")(attention, q, k, k, None)
 
