@@ -68,6 +68,19 @@ from .groups import split_microbatches
 from .groups import token_budget_groups
 from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
+from .layout import LOSS_WEIGHT_KEYS
+from .layout import PackedLayout
+from .layout import active_layout_requires_token_mean
+from .layout import is_loss_weight_key
+from .layout import pack_with_layout
+from .layout import require_identical_prefixes
+from .layout import require_no_prefix_sharing
+from .layout import require_prefix_continuation
+from .layout import require_router_replay_decision
+from .layout import shared_prefix_length
+from .layout import skip_share_if_router_disagree
+from .layout import unshared_groups
+from .layout import using_layout
 from .pack import IGNORE_INDEX
 from .pack import ROW_BROADCAST_KEYS
 from .pack import PackMetadata
@@ -86,26 +99,37 @@ from .windows import window_row_pieces
 
 __all__ = [
     "DROP",
-    "cu_seqlens_from_position_ids",
     "IGNORE_INDEX",
+    "LOSS_WEIGHT_KEYS",
     "MicrobatchSplit",
     "PackMetadata",
+    "PackedLayout",
     "ROW_BROADCAST_KEYS",
+    "active_layout_requires_token_mean",
     "batch_input_ids",
     "batch_num_rows",
     "batch_position_ids",
     "batch_seqlen",
     "batch_tensor",
     "costliest_first",
+    "cu_seqlens_from_position_ids",
+    "is_loss_weight_key",
     "map_batch_values",
     "pack_microbatch",
+    "pack_with_layout",
     "packed_token_index",
     "pad_packed_microbatch",
+    "require_identical_prefixes",
+    "require_no_prefix_sharing",
+    "require_prefix_continuation",
+    "require_router_replay_decision",
     "select_rows",
-    "shard_valid_lengths",
-    "split_groups_to_count",
     "sequence_pad_value",
+    "shard_valid_lengths",
+    "shared_prefix_length",
     "singleton_microbatch_groups",
+    "skip_share_if_router_disagree",
+    "split_groups_to_count",
     "split_microbatches",
     "token_budget_groups",
     "token_budget_microbatch_groups",
@@ -113,6 +137,8 @@ __all__ = [
     "token_validity_mask",
     "token_window",
     "unpack_output",
+    "unshared_groups",
+    "using_layout",
     "window_cu_seqlens",
     "window_row_pieces",
 ]
