@@ -1247,12 +1247,49 @@ def test_worker_splits_token_ids_at_the_first_reasoning_end(
     assert replay_span == (len(reasoning_token_ids), len(token_ids))
 
 
-def test_parser_content_span_keeps_all_ids_as_content_when_parser_starts_in_content():
+def test_worker_keeps_marker_only_text_and_its_ids_as_content():
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    result = {"text": "</think>", "token_ids": [11]}
+    InferenceWorker.__ray_metadata__.modified_class._apply_reasoning_parser(
+        SimpleNamespace(_reasoning_parser=parser), result
+    )
+
+    assert (result["reasoning"], result["content"]) == (None, "</think>")
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (None, [11])
+
+
+def test_worker_preserves_multitoken_reasoning_end():
+    from vllm.parser.plamo3 import END_THINK
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    tokenizer = _VocabTokenizer()
+    tokenizer.encode = lambda text, **kwargs: list(text.encode())
+    parser = ReasoningParserManager.get_reasoning_parser("plamo3")(tokenizer)
+    ids = [12, *tokenizer.encode(END_THINK), 7]
+    result = {"text": f"r{END_THINK}ok", "token_ids": ids}
+    InferenceWorker.__ray_metadata__.modified_class._apply_reasoning_parser(
+        SimpleNamespace(_reasoning_parser=parser), result
+    )
+
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (ids[:-1], [7])
+
+
+def test_parser_content_span_keeps_the_parser_split_when_parser_starts_in_content():
     from vllm.parser.engine.parser_engine import ReasoningEnd
 
     from arctic_platform.inference.server.action_mask_replay import parser_content_span
 
-    parser = SimpleNamespace(find_reasoning_end=lambda _ids: ReasoningEnd(1, False), is_reasoning_end=lambda _ids: True)
+    parser = SimpleNamespace(
+        find_reasoning_end=lambda _ids: ReasoningEnd(1, False),
+        is_reasoning_end=lambda _ids: True,
+        extract_content_ids=lambda ids: ids,
+    )
 
     assert parser_content_span(parser, [7, 11, 7]) == (0, 3)
 

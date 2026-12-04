@@ -1551,7 +1551,8 @@ class InferenceWorker(StreamingWorkerMixin):
         reasoning_token_ids, content_token_ids = _split_reasoning_content_token_ids(
             self._reasoning_parser,
             result.get("token_ids") or [],
-            reasoning_ended=reasoning_ended,
+            # Text the parser kept whole as content (e.g. a lone </think>) keeps all its ids as content.
+            reasoning_ended=reasoning_ended or (reasoning is None and content == result["text"]),
         )
         result["reasoning"] = reasoning
         result["content"] = content

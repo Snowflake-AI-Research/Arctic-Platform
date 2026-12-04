@@ -362,15 +362,13 @@ def _find_last_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> in
 def parser_content_span(reasoning_parser: Any, token_ids: Sequence[int]) -> tuple[int, int] | None:
     """Content span of a completion, cut at the FIRST reasoning end, where the text parser also cuts.
 
-    An explicit end token stays in reasoning; an implicit one (a tool-call start) is content. With no
-    end the span is empty: reasoning is still open. None when the parser yields no content ids.
+    An explicit end token stays in reasoning; an implicit one (a tool-call start) is content. With no end the
+    span is empty: reasoning is still open. A parser with no single-id end, or that starts in content, keeps
+    its own `extract_content_ids` split. None when that yields no content ids.
     """
     find_reasoning_end = getattr(reasoning_parser, "find_reasoning_end", None)
-    if callable(find_reasoning_end):
-        end = find_reasoning_end(list(token_ids))
-        # No end token ids, or a parser that starts in content: every id is content.
-        if end is None or reasoning_parser.is_reasoning_end([]):
-            return 0, len(token_ids)
+    end = find_reasoning_end(list(token_ids)) if callable(find_reasoning_end) else None
+    if end is not None and not reasoning_parser.is_reasoning_end([]):
         start = end.offset if end.implicit or end.offset == len(token_ids) else end.offset + 1
         return start, len(token_ids)
     extract_content_ids = getattr(reasoning_parser, "extract_content_ids", None)
