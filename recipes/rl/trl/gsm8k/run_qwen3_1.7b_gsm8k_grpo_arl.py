@@ -119,7 +119,8 @@ def build_client(
         # packed rows attend across sequence boundaries and corrupt per-token log probs (old AND new), which blows
         # up the importance ratio. (flash-attn is built against this env's torch in setup; keep it installed.)
         attn_implementation=os.environ.get("ARCTIC_ATTN_IMPL", "flash_attention_2"),
-        zorro_train_enable=zorro_train_enable,
+        # --zorro runs as server prefix sharing, not the ZoRRo patcher.
+        prefix_sharing=zorro_train_enable,
         response_len=response_len,
         max_token_len=MAX_TOKEN_LEN_PER_GPU,
         rollout_n=rollout_n,
@@ -217,22 +218,13 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("ARCTIC_COLOCATE", "1") not in ("0", "false", "False"),
     )
-    # ZoRRo Train: dedup shared prompt prefixes across the rollout group in the training forward
-    # (Arctic activation/logits optimization). Off by default; enables the model patch (server) and
-    # the per-request meta flag (client) so run_pipeline takes the zorro path.
+    # Server prefix sharing: each rollout group's shared prompt is stored once per packed model call
+    # (ds_worker_config.prefix_sharing). Off by default; needs --loss-placement server and ARCTIC_LOGITS_OPT
+    # none or compute.
     ap.add_argument(
         "--zorro",
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("ARCTIC_ZORRO", "0") not in ("0", "false", "False"),
-    )
-    # Zorro-group load balancer (server reorgs same-prompt rollouts across DP workers for better dedup;
-    # undone by restore_batch_order before the response). EXPERIMENTAL, off by default: reorg's bin-packer
-    # assumes a verl-style global batch (world_size-divisible with fittable prompt groups) that TRL's
-    # per-forward_backward microbatch does not guarantee. Only used when --zorro.
-    ap.add_argument(
-        "--zorro-load-balancer",
-        action=argparse.BooleanOptionalAction,
-        default=os.environ.get("ARCTIC_ZORRO_LOAD_BALANCER", "0") not in ("0", "false", "False"),
     )
     ap.add_argument("--tensor-parallel", type=int, default=int(os.environ.get("TENSOR_PARALLEL", "1")))
     ap.add_argument("--server-startup-timeout", type=float, default=1200.0)
@@ -409,12 +401,9 @@ def main() -> None:
         )
 
         if args.zorro and args.old_logprobs_source != "sampler":
-            # 5a launch invariant: the zorro model patch is a process-lifetime monkeypatch, so the
-            # trainer-source old-logprobs recompute (a non-zorro engine forward_no_grad) crashes under it.
-            # Zorro must use sampler logprobs; it then only affects the training fwd/bwd.
             raise SystemExit(
-                "--zorro requires --old-logprobs-source sampler (the trainer-source recompute is not "
-                "zorro-shaped and crashes under the global zorro model patch)."
+                "--zorro requires --old-logprobs-source sampler (the trainer-source recompute sends plain "
+                "padded rows, not the structured batch prefix sharing groups by)."
             )
 
         training_client = ArcticTrainingClient(
@@ -426,7 +415,6 @@ def main() -> None:
             server_side_loss=(args.loss_placement == "server"),
             zorro_train_enable=args.zorro,
             response_len=args.max_completion_length,
-            zorro_load_balancer=args.zorro_load_balancer,
             logits_optimization=os.environ.get("ARCTIC_LOGITS_OPT", "none"),
             logits_optimization_peak_mem_size_in_gib=int(os.environ.get("ARCTIC_LOGITS_OPT_PEAK_GIB", "4")),
             logits_compute_in_fp32=os.environ.get("ARCTIC_LOGITS_COMPUTE_FP32", "0") not in ("0", "false", "False"),
@@ -438,8 +426,7 @@ def main() -> None:
             raw_group_batch if raw_group_batch >= 1 else max(1, max_seqs // max(1, args.num_generations))
         )
         print(
-            f"[e2e] loss_placement={args.loss_placement} zorro={args.zorro} "
-            f"zorro_load_balancer={args.zorro_load_balancer} "
+            f"[e2e] loss_placement={args.loss_placement} zorro={args.zorro} (prefix sharing) "
             f"prefix_cache={prefix_cache} generate_group_batch={generate_group_batch} "
             f"enforce_eager={os.environ.get('VLLM_ENFORCE_EAGER', '0')} "
             f"max_token_len_per_gpu={MAX_TOKEN_LEN_PER_GPU}",
