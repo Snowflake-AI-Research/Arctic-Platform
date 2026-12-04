@@ -16,13 +16,11 @@ Or directly:
 
     python tests/test_image_cache_key.py
 
-``semip_engine`` lives under ``arctic_platform/inference/server``, whose package
-``__init__`` pulls in ray and torch via ``replica_pool`` and ``weight_sync``.
-Importing it the ordinary way would make these tests neither fast nor
-hermetic, and the key derivation itself needs none of that -- so the module is
-loaded straight from its file with a stub standing in for the one name it
-imports at module scope. If ``semip_engine`` ever grows a second module-scope
-import, this bootstrap is what will notice.
+``semip_engine`` imports ``semi_persistence.Instance`` at module scope, which
+the key derivation does not need -- so, to keep these tests hermetic, the
+module is loaded straight from its file with a stub standing in for that one
+name. If ``semip_engine`` ever grows a second module-scope import, this
+bootstrap is what will notice.
 """
 from __future__ import annotations
 
