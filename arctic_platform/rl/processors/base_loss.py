@@ -29,6 +29,7 @@ from arctic_platform.common.registry import LOSS_CAPABILITIES_ATTR
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
+from arctic_platform.common.registry import MODEL_FORWARD_CALLBACK_ATTR
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
 from arctic_platform.common.registry import resolve_fn
@@ -189,6 +190,17 @@ class _LegacyLossAdapter(BaseLoss):
         callback = getattr(self._loss_fn, MODEL_CALL_COUNT_CALLBACK_ATTR, None)
         if callback is not None:
             callback(model_call_counts, config)
+
+    def model_forward_callback(
+        self,
+        model_kwargs: dict,
+        context: dict,
+        config: dict,
+        output_keys: list[str],
+    ) -> None:
+        callback = getattr(self._loss_fn, MODEL_FORWARD_CALLBACK_ATTR, None)
+        if callback is not None:
+            callback(model_kwargs, context, config, output_keys)
 
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         callback = getattr(self._loss_fn, METRICS_CALLBACK_ATTR, None)
