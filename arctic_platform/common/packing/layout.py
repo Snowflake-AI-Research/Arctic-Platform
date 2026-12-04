@@ -986,7 +986,6 @@ def _hf_prefix_attention_fn(orig: Callable, impl: str = "flash_attention_2") -> 
         if attention_mask is not None:
             raise ValueError(f"{name}: prefix sharing requires a packed flash call with attention_mask=None")
         if kwargs.get("sliding_window") is not None:
-            # The window path through transformers' flash kwargs is unverified for prefix continuation.
             raise ValueError(f"{name}: Hugging Face sliding-window attention is not supported under prefix sharing")
         if query.ndim != 4 or query.shape[0] != 1:
             raise ValueError(f"{name}: prefix sharing expects packed [1, H, T, D] queries, got {tuple(query.shape)}")
@@ -1079,8 +1078,7 @@ def register_hf_prefix_attention(*class_names: str) -> None:
     """Accept Hugging Face attention classes, by class name, whose flash call takes the prefix wrapper.
 
     A class qualifies when it calls ``transformers.ALL_ATTENTION_FUNCTIONS[config._attn_implementation]``
-    with packed ``[1, H, T, D]`` tensors and ``attention_mask=None``. Check a class against an
-    unshared run on the kernel it will use before registering it.
+    with packed ``[1, H, T, D]`` tensors and ``attention_mask=None``.
     """
     _HF_PREFIX_ATTENTION.update(class_names)
 
@@ -1109,7 +1107,7 @@ def _prefix_continuation_blocker(module: torch.nn.Module) -> str | None:
         if version is None:
             return f"{name} (no _flash_attn_version; a registered attention must say which kernel it calls)"
         if version not in _FLASH_KERNELS:
-            return f"{name} (flash-attn {version}; only flash-attn 2, 3 and 4 are verified for prefix continuation)"
+            return f"{name} (flash-attn {version}; only flash-attn 2, 3 and 4 support prefix continuation)"
         return None
     if name not in _HF_PREFIX_ATTENTION:
         return f"{name} (no prefix-continuation path)"

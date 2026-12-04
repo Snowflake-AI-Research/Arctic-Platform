@@ -61,8 +61,9 @@ from arctic_platform.testing_utils import torch_assert_equal
 PROMPT_LEN = 5
 VOCAB = 48
 HEAD_DIM = 8
-# float64 end to end: segment lengths differ between the three runs, which only reorders reductions (~1e-15
-# relative). 1e-10 is far below any real wiring error, which moves log-probs by >1e-3 (see the negative control).
+# float64 throughout except inside the RMSNorms (below): segment lengths differ between the three runs, which only
+# reorders reductions (~1e-15 relative). 1e-10 is far below any real wiring error, which moves log-probs by >1e-3
+# (see the negative control).
 F64_ATOL = 1e-10
 # Share-on gradients only. Both RMSNorm implementations normalize in float32 and cast back, so the root's K
 # gradient, which sums every row's contribution before that cast, is rounded to float32 once instead of once per

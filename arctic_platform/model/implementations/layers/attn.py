@@ -53,7 +53,7 @@ def flash_varlen_call(
         # so cu_seqlens must be passed as keyword args to avoid misalignment.
         kwargs["cu_seqlens_q"] = cu_seqlens_q
         kwargs["cu_seqlens_k"] = cu_seqlens_k
-        # max_seqlen is GPU-checked only under prefix sharing, which using_layout allows only on a flash-attn-4
+        # max_seqlen is passed only under prefix sharing, which using_layout allows only on a flash-attn-4
         # that takes it; other FA4 calls keep sizing to the packed width.
         if sharing:
             kwargs["max_seqlen_q"] = max_seqlen_q
