@@ -449,7 +449,7 @@ def test_pack_with_layout_checks_labels_in_their_scoring_frame():
     labels = batch["labels"]
     assert (labels[:, :3] == IGNORE_INDEX).all() and (labels[:, 3] != IGNORE_INDEX).all()
     pack_with_layout(batch, layout, label_shift=0)
-    with pytest.raises(ValueError, match="shared prefix"):
+    with pytest.raises(ValueError, match="the logit scoring labels is nonzero on a shared prefix position"):
         pack_with_layout(batch, layout, label_shift=1)
     with pytest.raises(ValueError, match="label_shift"):
         pack_with_layout(batch, layout)
@@ -496,6 +496,12 @@ def test_pack_with_layout_puts_position_ids_on_the_batch_device(monkeypatch):
     no_ids = {key: value for key, value in batch.items() if key != "input_ids"}
     packed = pack_with_layout({**no_ids, "position_ids": batch["position_ids"].to("meta")}, layout, label_shift=0)
     assert packed["position_ids"].device.type == "meta"
+    # The attention mask is dropped from the packed batch, so it does not decide the device.
+    only_mask = {key: value for key, value in no_ids.items() if key != "position_ids"}
+    packed = pack_with_layout(
+        {**only_mask, "attention_mask": batch["attention_mask"].to("meta")}, layout, label_shift=0
+    )
+    assert packed["position_ids"].device.type == "cpu"
     assert pack_with_layout(batch, layout, label_shift=0)["position_ids"].device.type == "cpu"
 
 

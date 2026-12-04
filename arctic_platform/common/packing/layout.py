@@ -41,12 +41,11 @@ autograd runs backward, and checkpoint recompute, on its own device threads. So 
 thread may run a model forward while a context is active: code with no module to read
 (``cu_seqlens_from_position_ids``) would hand it the active call's segments.
 
-A model with no layout (none stashed, or ``None``) only runs while no other layout is active.
-Arctic-Platform attention (flash or SDPA) with no layout raises while any layout is active,
-because ``cu_seqlens_from_position_ids`` would hand it another call's segments, and SDPA also
-raises on a layout with several segments. Hugging Face attention that dispatches through
-``transformers``' registry (every implementation but eager) raises with no layout while a
-sharing context is active. A Hugging Face model can run inside another call's context under
+Arctic-Platform attention (flash or SDPA) with no layout (none stashed, or ``None``) raises
+while any layout is active, because ``cu_seqlens_from_position_ids`` would hand it another
+call's segments, and SDPA also raises on a layout with several segments. Hugging Face attention
+that dispatches through ``transformers``' registry (every implementation but eager) raises with
+no layout only while a sharing context is active. A Hugging Face model can run inside another call's context under
 its own layout (an unshared one is fine). An Arctic-Platform model cannot: it reads its
 segments through ``cu_seqlens_from_position_ids``, which raises when the stack holds two
 different layouts, since it cannot tell which call it is serving. Run such calls one after
@@ -539,8 +538,8 @@ def pack_with_layout(
     A batch's ``routed_experts`` must agree with ``layout.router_replay`` and, when replayed, with
     the layout's shared cells. A ``[B, S]`` ``attention_mask``, ``position_ids`` or ``input_ids``
     must be the batch the layout was built from: the same valid cells, the layout's positions
-    (which replace the batch's, on the device of ``input_ids``, else of ``position_ids`` or
-    ``attention_mask``), and tokens that agree on every shared cell. ``position_ids`` of any other
+    (which replace the batch's, on the device of ``input_ids``, else of ``position_ids``, else of
+    the layout; the mask is dropped from the packed batch, so it does not say where the call runs), and tokens that agree on every shared cell. ``position_ids`` of any other
     shape (such as multi-axis RoPE positions) are refused.
     """
     if label_shift not in (None, 0, 1):
@@ -599,7 +598,7 @@ def pack_with_layout(
             layout.require_unweighted_shared(
                 _scoring_positions(value, layout.row_index >= 0, label_shift), "the logit scoring labels"
             )
-    source = next((identity[key] for key in ("input_ids", "position_ids", "attention_mask") if key in identity), None)
+    source = next((identity[key] for key in ("input_ids", "position_ids") if key in identity), None)
     device = layout.position_ids.device if source is None else source.device
     packed["position_ids"] = layout.position_ids.to(device).unsqueeze(0)
     return packed

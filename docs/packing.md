@@ -51,7 +51,7 @@ Rows that share a prompt can share one packed copy of it. `PackedLayout.build(at
 
 A model call runs inside `using_layout(model, layout)`, which stashes the layout on every submodule. Mixers read their boundaries from the stash rather than from `position_ids == 0`, since a continuation's positions do not restart at 0. A call holds one of three kinds of layout:
 
-- `None`: every mixer keeps its stock path. Like a model with no layout, it runs only while no other layout is active.
+- `None`: every mixer keeps its stock path. Like a model with no layout, Arctic-Platform attention under it runs only while no other layout is active, and Hugging Face attention only while no sharing context is active.
 - Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does, with the layout's segments.
 - Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call, so a sharing job still gets unshared layouts for calls whose groups are all singletons.
 
