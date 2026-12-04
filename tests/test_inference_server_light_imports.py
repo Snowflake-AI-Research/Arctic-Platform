@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,6 +104,22 @@ def test_package_level_name_is_the_submodule_object():
 def test_unknown_name_raises_attribute_error():
     with pytest.raises(AttributeError):
         server.NoSuchExport  # noqa: B018
+
+
+def test_stand_in_submodule_in_sys_modules_is_returned(monkeypatch):
+    # Tests stub server submodules with a bare ModuleType, which find_spec rejects for having no __spec__.
+    name = "stand_in_for_test"
+    stand_in = types.ModuleType(f"{server.__name__}.{name}")
+    monkeypatch.setitem(sys.modules, stand_in.__name__, stand_in)
+    try:
+        assert getattr(server, name) is stand_in
+    finally:
+        if name in dir(server):
+            delattr(server, name)  # __getattr__ caches what it resolves
+
+
+def test_name_that_cannot_be_a_submodule_is_absent():
+    assert not hasattr(server, "a.b")
 
 
 def test_attribute_error_while_importing_a_submodule_keeps_its_cause(monkeypatch):

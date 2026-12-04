@@ -1,18 +1,19 @@
 import importlib
 import importlib.util
+import sys
 from typing import TYPE_CHECKING
 
 # Loaded on first access, so importing a light submodule such as ``server.config``
 # does not pull in vLLM, torch and Ray through the engine modules.
-_EXPORTS = {
-    "ModelConfig": "config",
-    "Pipeline": "pipeline",
-    "ReplicaPool": "replica_pool",
-    "ensure_ray": "replica_pool",
-    "NCCLEngine": "weight_sync",
-    "WeightInfo": "weight_sync",
-    "build_weights_info": "weight_sync",
-}
+_EXPORTS = dict(
+    ModelConfig="config",
+    Pipeline="pipeline",
+    ReplicaPool="replica_pool",
+    ensure_ray="replica_pool",
+    NCCLEngine="weight_sync",
+    WeightInfo="weight_sync",
+    build_weights_info="weight_sync",
+)
 
 __all__ = [
     "ModelConfig",
@@ -42,10 +43,22 @@ def _import_submodule(submodule):
         raise ImportError(f"importing {__name__}.{submodule} failed: {e}") from e
 
 
+def _is_submodule(name):
+    full_name = f"{__name__}.{name}"
+    if full_name in sys.modules:
+        # Includes spec-less stand-ins that tests put in sys.modules, which find_spec rejects.
+        return True
+    try:
+        return importlib.util.find_spec(full_name) is not None
+    except (ImportError, ValueError):
+        # A dotted name such as "a.b", or a broken parent: not a submodule of this package.
+        return False
+
+
 def __getattr__(name):
     if name in _EXPORTS:
         value = getattr(_import_submodule(_EXPORTS[name]), name)
-    elif importlib.util.find_spec(f"{__name__}.{name}") is not None:
+    elif _is_submodule(name):
         # A submodule, such as server.replica_pool: the eager imports used to make these attributes too.
         value = _import_submodule(name)
     else:
