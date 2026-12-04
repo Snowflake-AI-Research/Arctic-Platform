@@ -87,8 +87,9 @@ class SuffixProposer(BaseSpeculator):
             return packed.cpu(), None, spans, packed
         host = torch.empty_like(packed, device="cpu", pin_memory=True)
         event = torch.cuda.Event()
+        producer = torch.cuda.current_stream(self.device)
         with torch.cuda.stream(self.copy_stream):
-            self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+            self.copy_stream.wait_stream(producer)
             host.copy_(packed, non_blocking=True)
             event.record()
         return host, event, spans, packed

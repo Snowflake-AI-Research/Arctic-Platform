@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from arctic_platform.testing_utils import require_torch_gpu
 from arctic_platform.inference.suffix_decoding import SuffixDecodingCache
 from arctic_platform.inference.vllm.spec_dec.arctic_proposer import ArcticProposer, SuffixProposer
 
@@ -177,3 +178,38 @@ def test_suffix_recovers_when_token_history_jumps_or_rewinds():
     states.total_len.gpu[0] = 4
     _propose(proposer, batch, None, torch.tensor([1]), None, None)
     assert proposer._history['a'] == [1, 2, 3, 4]
+
+
+@require_torch_gpu
+def test_suffix_history_copy_waits_for_producer_stream(monkeypatch):
+    device = torch.device('cuda')
+    config = _config(num_speculative_tokens=2)
+    states = SimpleNamespace(
+        req_id_to_index={'a': 0}, total_len=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32, device=device)),
+        prompt_len=SimpleNamespace(np=np.array([4])),
+        all_token_ids=SimpleNamespace(gpu=torch.zeros(1, 32, dtype=torch.int32, device=device)),
+    )
+    proposer = SuffixProposer(SimpleNamespace(speculative_config=config,
+                                              model_config=SimpleNamespace(max_model_len=32)), device, states)
+    batch = SimpleNamespace(num_reqs=1, req_ids=['a'], idx_mapping=torch.tensor([0], device=device))
+    sampled = torch.tensor([1], device=device)
+    tokens = torch.tensor([1, 2, 3, 4], device=device)
+    torch.cuda.synchronize()
+    producer = torch.cuda.Stream(device=device)
+    waits = []
+    original_wait = torch.cuda.Stream.wait_stream
+
+    def record_wait(stream, other):
+        waits.append((stream.cuda_stream, other.cuda_stream))
+        return original_wait(stream, other)
+
+    monkeypatch.setattr(torch.cuda.Stream, 'wait_stream', record_wait)
+    with torch.cuda.stream(producer):
+        torch.cuda._sleep(10_000_000)
+        states.total_len.gpu[0] = 4
+        states.all_token_ids.gpu[0, :4].copy_(tokens)
+        host, event, _, packed = proposer.start_history_copy(batch, sampled)
+    event.synchronize()
+    assert waits == [(proposer.copy_stream.cuda_stream, producer.cuda_stream)]
+    assert host[:6].tolist() == [4, 1, 1, 2, 3, 4]
+    del packed
