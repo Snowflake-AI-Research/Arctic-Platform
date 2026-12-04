@@ -399,6 +399,9 @@ def _input_ids() -> torch.Tensor:
 def test_loader_rounds_every_output_norm_once(monkeypatch, loader_options):
     from arctic_platform.model.loaders.huggingface import load_huggingface
 
+    monkeypatch.setattr(
+        modeling_qwen3_5, "torch_chunk_gated_delta_rule", modeling_qwen3_5.torch_chunk_gated_delta_rule.__wrapped__
+    )
     model = _tiny_model()
     monkeypatch.setattr("transformers.AutoModelForCausalLM.from_pretrained", lambda *args, **kwargs: model)
     spec = ModelSpec(model_path_or_name="tiny", loader="huggingface", loader_options=loader_options)
