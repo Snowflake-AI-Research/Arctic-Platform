@@ -267,6 +267,8 @@ def test_build_rejects_all_pad_row():
         ([[0, 1]], [-1], r"must be >= 0, got -1 for group \[0, 1\]"),
         ([[0], [1]], [5, 0], r"shared length 5 exceeds the valid tokens of group \[0\] \(lengths \[4\]\)"),
         ([[0, 1]], [3], r"at least one continuation token in every row of group \[0, 1\] \(lengths \[4, 3\]\)"),
+        # With several rows the prefix check reads the rows first, so it reports the row.
+        ([[0, 1]], [9], r"shared length 9 exceeds row 0's 4 valid tokens"),
     ],
 )
 def test_build_refuses_a_malformed_plan(groups, shared, match):
@@ -276,6 +278,14 @@ def test_build_refuses_a_malformed_plan(groups, shared, match):
         PackedLayout.build(
             batch["attention_mask"], groups, shared, batch["position_ids"], input_ids=batch["input_ids"]
         )
+
+
+def test_build_refuses_a_missing_input_ids_and_misshapen_position_ids():
+    batch = _rows([4, 4])
+    with pytest.raises(ValueError, match="input_ids are required when sharing a prefix"):
+        PackedLayout.build(batch["attention_mask"], [[0, 1]], [3], batch["position_ids"])
+    with pytest.raises(ValueError, match=r"position_ids must be \[B, S\]=\(2, 4\), got \(2, 3\)"):
+        PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"][:, :3])
 
 
 def test_layout_compares_by_identity():
@@ -548,6 +558,11 @@ def test_router_replay_must_be_explicit_for_moe():
     assert opted_out.router_replay is False
     _, replayed = _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long))
     assert replayed.router_replay is True and replayed.has_sharing
+    # Replayed routes that differ on the shared prefix turn the group's sharing off inside build.
+    disagreeing = torch.zeros(2, 4, 2, dtype=torch.long)
+    disagreeing[1, 1, 0] = 5
+    _, skipped = _shared_layout(routed_experts=disagreeing)
+    assert skipped.router_replay is True and not skipped.has_sharing
     with pytest.raises(ValueError, match="routed_experts were passed with router_replay=False"):
         _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long), router_replay=False)
     with pytest.raises(ValueError, match="needs routed_experts"):
@@ -800,6 +815,10 @@ def test_require_prefix_continuation_rejects_unsupported_mixers(monkeypatch):
         module = FlashAttention()
         module._flash_attn_version = version
         require_prefix_continuation(module)
+    undeclared = FlashAttention()
+    undeclared._flash_attn_version = None
+    with pytest.raises(ValueError, match="no _flash_attn_version"):
+        require_prefix_continuation(undeclared)
     unknown = FlashAttention()
     unknown._flash_attn_version = 5
     with pytest.raises(ValueError, match="flash-attn 5"):

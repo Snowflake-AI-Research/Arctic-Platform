@@ -23,7 +23,7 @@ Lifetime: :func:`using_layout` is the only way to activate a layout. It must wra
 loss, and backward of one model call. Entering with a sharing layout validates every
 sequence mixer (:func:`require_prefix_continuation`) and the router-replay decision for
 MoE models, and raises before anything runs. Calling it per model call is the caller's
-job. Nothing in training enters a layout yet.
+job. Nothing in training enters a layout.
 
 Hold the context through backward. Activation checkpointing re-runs forward inside
 backward and that recompute reads the same stash. If the context has exited by then,
@@ -220,7 +220,7 @@ class PackedLayout:
 
     Construct with :meth:`build`; activate with :func:`using_layout`. Do not infer these
     boundaries from ``position_ids == 0``. All index tensors are built on CPU; move them
-    with :meth:`to`. Sequence-parallel shards and padded calls cannot use a layout yet (see
+    with :meth:`to`. Sequence-parallel shards and padded calls cannot use a layout (see
     the module docstring).
 
     Attributes:
@@ -778,7 +778,8 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
     Nested contexts must cover disjoint modules unless they hold the same layout (or its :meth:`PackedLayout.to`
     copy): a module stashed by an active context with another layout (the same model, or a submodule two models
     share) raises, since the outer call's backward or activation-checkpoint recompute inside the inner context
-    would read the inner layout. Contexts must exit innermost first; one exiting out of order raises.
+    would read the inner layout. Contexts must exit innermost first; one exiting out of order raises, and the
+    stashes it leaves are not restored reliably, so treat that error as fatal for the models involved.
 
     Keep the context open through backward. With activation checkpointing, recompute after
     exit raises ``CheckpointError`` for ``use_reentrant=False`` and silently drops the prefix

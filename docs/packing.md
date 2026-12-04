@@ -57,7 +57,7 @@ A model call runs inside `using_layout(model, layout)`, which stashes the layout
 
 Sharing is fail-closed:
 
-- `build` and `pack_with_layout` refuse a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and a batch that is not the one the layout was built from. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
+- `build` refuses a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and `pack_with_layout` refuses a batch that is not the one the layout was built from. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
 - `pack_with_layout` refuses a loss that would read a shared logit, which one packed position computes for every row of its group. Loss masks (`LOSS_WEIGHT_KEYS` and any other `[B, S]` key ending in `_mask`) are in the predict-next frame and must be zero there. Scored `labels` are checked at the logit that scores them, so a sharing call with labels passes `label_shift`: `1` for Hugging Face labels, where logit `t - 1` scores `labels[t]` (SFT), and `0` for labels already aligned to their logit. A call with `loss=True` must carry a mask or labels.
 - `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward) and an MoE model has an explicit router-replay decision. Supported mixers are Arctic-Platform attentions registered with `register_native_prefix_attention` and Hugging Face attentions registered by class name with `register_hf_prefix_attention`.
 - `agg_loss` refuses any `loss_agg_mode` but token-mean while a sharing layout is active.
@@ -70,7 +70,7 @@ Context rules:
 - One thread holds contexts at a time, and no other thread may run a model forward while one is active: code with no module to read, such as `cu_seqlens_from_position_ids`, would hand it the active call's segments.
 - Contexts nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
 - Only a Hugging Face model can run inside another call's context, under its own layout (an unshared one is fine). An Arctic-Platform model reads its segments through `cu_seqlens_from_position_ids`, which raises when the stack holds two calls' layouts, since it cannot tell which call it serves; run such calls one after the other.
-- Sequence-parallel shards and padded calls cannot run inside a context yet.
+- Sequence-parallel shards and padded calls cannot run inside a context.
 
 ## What a worker receives
 

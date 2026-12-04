@@ -307,6 +307,30 @@ def test_fa4_gets_max_seqlen_only_under_sharing():
     assert calls[1] == {**calls[0], "max_seqlen_q": 3, "max_seqlen_k": 3}
 
 
+@pytest.mark.parametrize("kind", ["ap", "afmoe"])
+def test_fa4_modules_pass_max_seqlen_only_under_sharing(kind):
+    """The module wires ``sharing`` from the stashed layout into the FA4 call, not just the helper."""
+    set_seed(2)
+    batch, groups, _ = _batch()
+    shared, unshared = _layouts(batch, groups)
+    module = _ap_attention(None, kind).double()
+    module._flash_attn_version = 4
+    calls = []
+
+    def fa4(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    module._flash_attn_call = fa4
+    for layout in (unshared, shared):
+        packed = pack_with_layout(batch, layout)
+        hidden = torch.randn(1, layout.num_tokens, 32, dtype=torch.float64)
+        with using_layout(module, layout):
+            module(hidden, _rope(packed["position_ids"]), cu_seqlens=layout.cu_seqlens, max_seqlen=layout.max_len_q)
+    assert "max_seqlen_q" not in calls[0] and "max_seqlen_k" not in calls[0]
+    assert calls[1]["max_seqlen_q"] == shared.max_len_q and calls[1]["max_seqlen_k"] == shared.max_len_k
+
+
 def test_ap_sdpa_is_rejected_under_sharing():
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
@@ -555,6 +579,35 @@ def test_hf_sliding_window_fails_closed(hf_flash_reference):
             wrapper(attention, q[0], k, k, None)
         with pytest.raises(ValueError, match="needs a flash attention implementation, got 'sdpa'"):
             _hf_prefix_attention_fn(hf_flash_reference.forward, "sdpa")(attention, q, k, k, None)
+
+
+def test_hf_registry_scoping_refuses_what_it_cannot_scope(monkeypatch):
+    import sys
+
+    import transformers.modeling_utils as modeling_utils
+
+    batch, groups, _ = _batch()
+    shared, _ = _layouts(batch, groups)
+    model = _hf_model(Qwen3ForCausalLM, _hf_config(Qwen3Config))
+
+    def refuses(match):
+        with pytest.raises(ValueError, match=match):
+            with using_layout(model, shared):
+                pass
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "transformers.modeling_utils", None)
+        refuses("needs transformers' AttentionInterface")
+    with monkeypatch.context() as patch:
+        patch.setattr(modeling_utils, "ALL_ATTENTION_FUNCTIONS", SimpleNamespace())
+        refuses("has no per-instance mapping")
+    with monkeypatch.context() as patch:
+        # A registry the model's own module does not dispatch through cannot scope its attention.
+        patch.setattr(modeling_utils, "ALL_ATTENTION_FUNCTIONS", SimpleNamespace(_local_mapping={}))
+        refuses("Qwen3Attention does not dispatch through transformers.ALL_ATTENTION_FUNCTIONS")
+    with monkeypatch.context() as patch:
+        patch.setattr(type(ALL_ATTENTION_FUNCTIONS), "__contains__", lambda self, key: False)
+        refuses("attention implementation 'flash_attention_2' is not registered with transformers")
 
 
 @pytest.mark.parametrize("impl", ["flash_attention_2", "sdpa"])
