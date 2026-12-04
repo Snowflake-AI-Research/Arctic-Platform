@@ -39,6 +39,7 @@ LOADER_ARCHITECTURES = {
         "MiniMaxM2ForCausalLM",
         "AfmoeForCausalLM",
         "NemotronHForCausalLM",
+        "NemotronH_Omni_Reasoning_V3",
     },
     "glm5_next": {"Glm5NextForConditionalGeneration"},
     "qwen4_exp": {"Qwen4ExpForConditionalGeneration"},
@@ -124,6 +125,7 @@ def test_every_trainable_architecture_has_a_chat_decision():
         ("InklingForCausalLM", "inkling", "inkling", True),
         ("InklingForConditionalGeneration", "inkling", "inkling", True),
         ("Inkling2ForConditionalGeneration", "inkling", "inkling", True),
+        ("NemotronH_Omni_Reasoning_V3", "nemotron_v3", "qwen3_coder", True),
     ],
 )
 def test_catalog_architectures_get_their_parsers(
@@ -267,6 +269,7 @@ TEMPLATE_EFFORTS = {
     "MiniMaxM2ForCausalLM": ANY,
     "AfmoeForCausalLM": ANY,
     "NemotronHForCausalLM": ANY,
+    "NemotronH_Omni_Reasoning_V3": ANY,
 }
 
 

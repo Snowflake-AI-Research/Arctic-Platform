@@ -1614,8 +1614,12 @@ class InferenceWorker(StreamingWorkerMixin):
     def get_state(self) -> str:
         return self.state.value
 
-    def media_modalities(self) -> dict[str, int]:
+    def media_modalities(self) -> dict[str, int | list[int]]:
         """``{modality: placeholder token id}`` for each modality this worker's ``generate`` decodes.
+
+        A modality whose prompt marker is several tokens (a spec's
+        ``placeholder_texts``) maps to that token list instead of one id; a
+        caller puts all of them where the item goes.
 
         Computed here, in the process that decodes and that holds the loaded
         model (see ``media_prompts.media_modalities``): a caller on another

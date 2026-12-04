@@ -43,6 +43,7 @@ from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
 from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import media_spec as media_spec_module
 from arctic_platform.common.packing import mrope_position_ids
+from arctic_platform.common.packing import text_position_ids
 from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
@@ -531,9 +532,11 @@ def test_media_positions_are_the_ones_the_spec_builds(model, monkeypatch, pack):
     built = []
 
     def position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size):
-        positions = QWEN_VL_MEDIA_SPEC.position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)
-        built.append((sorted(media), cu_seqlens.tolist(), spatial_merge_size, positions + 1))
-        return built[-1][-1]
+        positions = QWEN_VL_MEDIA_SPEC.position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size) + 1
+        # The packed path's inner call also reads the layout off a build for one text token, with no media.
+        if media:
+            built.append((sorted(media), cu_seqlens.tolist(), spatial_merge_size, positions))
+        return positions
 
     _with_spec(monkeypatch, "qwen4_exp", dataclasses.replace(QWEN_VL_MEDIA_SPEC, position_ids=position_ids))
     rows = _with_pixels(model, _rows())
@@ -551,6 +554,33 @@ def test_media_positions_are_the_ones_the_spec_builds(model, monkeypatch, pack):
     assert lengths == sorted([len(rows[0]["tokens"]), len(rows[2]["tokens"])])
     assert merge == model.config.vision_config.spatial_merge_size
     assert call["position_ids"] is positions
+
+
+@pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
+def test_media_for_a_text_position_spec_gets_positions_that_restart_every_row(model, monkeypatch, pack):
+    spec = dataclasses.replace(QWEN_VL_MEDIA_SPEC, kinds=(IMAGE_MEDIA,), position_ids=text_position_ids)
+    _with_spec(monkeypatch, "qwen4_exp", spec)
+    rows = _with_pixels(model, _rows())
+    rows = [rows[0], rows[2], rows[3]]
+    batch = _padded_batch(rows)
+
+    call = _first_model_call(model, batch, pack=pack)
+
+    # Read the call's row order back off its tokens (the packed splitter reorders rows; every row's tokens differ).
+    packed_ids = call["input_ids"][0].tolist()
+    order = []
+    while sum(len(rows[index]["tokens"]) for index in order) < len(packed_ids):
+        offset = sum(len(rows[index]["tokens"]) for index in order)
+        (index,) = [i for i, row in enumerate(rows) if packed_ids[offset:][: len(row["tokens"])] == row["tokens"]]
+        order.append(index)
+    assert sorted(order) == [0, 1, 2]
+    expected = torch.cat([torch.arange(len(rows[index]["tokens"])) for index in order])[None]
+    torch_assert_equal(call["position_ids"], expected)
+    image_owners = [index for index in order if "image_grid" in rows[index]]
+    torch_assert_equal(call["pixel_values"], torch.cat([rows[index]["pixel_values"] for index in image_owners]))
+    torch_assert_equal(call["image_grid_thw"], torch.cat([rows[index]["image_grid"] for index in image_owners]))
+    assert "attention_mask" not in call
+    assert "mm_token_type_ids" not in call and "image_row_ids" not in call
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
@@ -659,7 +689,7 @@ def test_prepacked_media_without_mrope_positions_is_refused(model, positions):
     batch, meta = _prepacked(model, [rows[0], rows[2]], positions)
     calls, handle = _record_model_calls(model)
     try:
-        with pytest.raises(ValueError, match=r"already-packed call .* needs \[4, 1, \d+\] M-RoPE position_ids"):
+        with pytest.raises(ValueError, match=r"already-packed call .* needs \[4, 1, \d+\] position_ids"):
             _run_prepacked(model, batch, meta)
     finally:
         handle.remove()
@@ -672,6 +702,40 @@ def test_prepacked_media_with_mrope_positions_reaches_the_model_as_sent(model):
     calls, handle = _record_model_calls(model)
     try:
         _run_prepacked(model, batch, meta)
+    finally:
+        handle.remove()
+    (call,) = calls
+    for key in ("input_ids", "pixel_values", "image_grid_thw", "position_ids"):
+        torch_assert_equal(call[key], batch[key])
+
+
+def _text_positions(media, mm_token_type_ids, cu_seqlens, spatial_merge_size):
+    positions = torch.zeros(1, mm_token_type_ids.numel(), dtype=torch.long)
+    boundaries = cu_seqlens.tolist()
+    for start, end in zip(boundaries, boundaries[1:]):
+        positions[0, start:end] = torch.arange(end - start)
+    return positions
+
+
+@pytest.mark.parametrize("positions", ["text", "mrope"])
+def test_prepacked_media_takes_the_position_layout_its_spec_builds(model, monkeypatch, positions):
+    _with_spec(monkeypatch, "qwen4_exp", dataclasses.replace(QWEN_VL_MEDIA_SPEC, position_ids=_text_positions))
+    rows = _with_pixels(model, _rows())
+    batch, meta = _prepacked(model, [rows[0], rows[2]], positions)
+    if positions == "mrope":
+        with pytest.raises(ValueError, match=r"already-packed call .* needs \[1, \d+\] position_ids"):
+            _run_prepacked(model, batch, meta)
+        return
+    calls = []
+
+    def hook(_module, _args, kwargs):
+        calls.append(dict(kwargs))
+        raise _Stop
+
+    handle = model.register_forward_pre_hook(hook, with_kwargs=True)
+    try:
+        with pytest.raises(_Stop):
+            _run_prepacked(model, batch, meta)
     finally:
         handle.remove()
     (call,) = calls

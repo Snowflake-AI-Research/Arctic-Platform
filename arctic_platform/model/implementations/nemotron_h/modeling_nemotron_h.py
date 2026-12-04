@@ -28,6 +28,7 @@ from arctic_platform.model.implementations.nemotron_h.converting_nemotron_h impo
     convert_hf_to_prime,
     convert_prime_layer_to_hf,
     convert_prime_to_hf,
+    vllm_lora_name,
 )
 from arctic_platform.model.implementations.layers.sequence import get_cu_seqlens_from_position_ids
 
@@ -143,19 +144,17 @@ def _patch_mamba2_use_triton_ssd():
         scan_output = self.norm(scan_output, gate)
         return self.out_proj(scan_output)
 
+    mixer_cls = _nemotron_h_mamba2_mixer_cls()
+    # Transformers 5.20's mixer has one forward that picks its own kernels; the torch_forward and
+    # cuda_kernels_forward it used to expose are gone, so every call without varlen boundaries goes back to it.
+    hf_forward = mixer_cls.forward
+
     def _patched_forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None):
         if cu_seqlens is not None and cache_params is None and "cuda" in self.in_proj.weight.device.type:
             return _varlen_mamba_forward(self, hidden_states, cu_seqlens)
-        if "cuda" in self.in_proj.weight.device.type:
-            # Disable fused training path (needs causal_conv1d CUDA extension)
-            orig = self.use_mem_eff_path
-            self.use_mem_eff_path = False
-            result = self.cuda_kernels_forward(hidden_states, cache_params, attention_mask)
-            self.use_mem_eff_path = orig
-            return result
-        return self.torch_forward(hidden_states, cache_params, attention_mask)
+        return hf_forward(self, hidden_states, cache_params=cache_params, attention_mask=attention_mask)
 
-    _nemotron_h_mamba2_mixer_cls().forward = _patched_forward
+    mixer_cls.forward = _patched_forward
     _patch_applied = True
     logger.info("Patched NemotronHMamba2Mixer: Triton SSD kernels + varlen (cu_seqlens) support")
 
@@ -277,10 +276,11 @@ class NemotronHMoELayer(GradientCheckpointingLayer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
+        routed_experts: torch.LongTensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.norm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states, routed_experts=routed_experts)
         return residual + hidden_states
 
 
@@ -509,7 +509,13 @@ class NemotronHModel(NemotronHPreTrainedModel):
         input_ids: Optional[torch.LongTensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
+        routed_experts: Optional[torch.LongTensor] = None,
     ) -> BaseModelOutputWithPast:
+        """
+        routed_experts (`torch.LongTensor` of shape `(batch_size, sequence_length, num_hidden_layers, num_experts_per_tok)`, *optional*):
+            Routed experts for each token in the sequence, indexed by decoder layer. Only MoE layers read their
+            slice. Only used for router replay.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -527,12 +533,16 @@ class NemotronHModel(NemotronHPreTrainedModel):
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids) if self.rotary_emb is not None else None
 
-        for decoder_layer in self.layers:
+        for layer_idx, decoder_layer in enumerate(self.layers):
+            layer_kwargs = {}
+            if routed_experts is not None and self.config.layers_block_type[layer_idx] == "moe":
+                layer_kwargs["routed_experts"] = routed_experts[:, :, layer_idx, :]
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
+                **layer_kwargs,
             )
 
         hidden_states = self.norm(hidden_states)
@@ -541,6 +551,7 @@ class NemotronHModel(NemotronHPreTrainedModel):
 
 @auto_docstring
 class NemotronHForCausalLM(NemotronHPreTrainedModel, GenerationMixin):
+    vllm_lora_name = staticmethod(vllm_lora_name)
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config: NemotronHConfig):
@@ -561,6 +572,7 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel, GenerationMixin):
         labels: Optional[torch.LongTensor] = None,
         logits_to_keep: int = 0,
         temperature: Optional[torch.Tensor] = None,
+        routed_experts: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> PrimeLmOutput:
         if position_ids is None:
@@ -574,6 +586,7 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
+            routed_experts=routed_experts,
         )
 
         hidden_states = outputs.last_hidden_state

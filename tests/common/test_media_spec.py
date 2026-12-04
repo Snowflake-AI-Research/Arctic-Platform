@@ -23,6 +23,7 @@ import torch
 from arctic_platform.common.packing import IMAGE_MEDIA
 from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
 from arctic_platform.common.packing import VIDEO_MEDIA
+from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import MediaKind
 from arctic_platform.common.packing import MediaSpec
 from arctic_platform.common.packing import media_spec as media_spec_module
@@ -32,6 +33,7 @@ from arctic_platform.common.packing import mrope_position_ids
 from arctic_platform.common.packing import register_media_spec
 from arctic_platform.common.packing import registered_media_keys
 from arctic_platform.common.packing import registered_media_kinds
+from arctic_platform.common.packing import text_position_ids
 
 
 @pytest.fixture
@@ -160,6 +162,79 @@ def test_a_spec_states_its_positions_by_a_builder_not_a_layout_name():
     ids, merge = QWEN_VL_MEDIA_SPEC.placeholder_ids, QWEN_VL_MEDIA_SPEC.spatial_merge_size
     with pytest.raises(TypeError, match="positions"):
         MediaSpec((IMAGE_MEDIA,), ids, merge, positions="1d", position_ids=QWEN_VL_MEDIA_SPEC.position_ids)
+
+
+def test_nemotron_h_omni_gets_an_image_and_video_spec_with_text_positions():
+    spec = media_spec_for("nemotron_h_omni")
+    assert spec is media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    assert spec.modalities == ("image", "video")
+    assert spec.kind("image") is IMAGE_MEDIA
+    assert spec.kind("video") is VIDEO_MEDIA
+    assert spec.position_ids is text_position_ids
+
+
+def test_nemotron_h_omni_placeholder_id_under_either_name():
+    spec = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    # transformers' config, and the checkpoint's own config.json.
+    assert spec.placeholder_ids({"image_token_id": 18}) == {"image": 18}
+    assert spec.placeholder_ids({"img_context_token_id": 18, "llm_config": {}}) == {"image": 18}
+    assert spec.placeholder_ids({"vocab_size": 64}) == {}
+
+
+def test_nemotron_h_omni_marks_video_with_the_video_string():
+    # vLLM's processor finds a Super VL video by the tokens of "<video>", which is not one special token.
+    spec = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    assert spec.placeholder_texts == {"video": "<video>"}
+    assert QWEN_VL_MEDIA_SPEC.placeholder_texts == {}
+
+
+def test_placeholder_texts_must_name_the_spec_kinds():
+    with pytest.raises(ValueError, match=r"placeholder_texts names \['video'\]"):
+        media_spec_module.MediaSpec(
+            kinds=(IMAGE_MEDIA,),
+            placeholder_ids=lambda config: {"image": 1},
+            spatial_merge_size=lambda config: 1,
+            position_ids=text_position_ids,
+            placeholder_texts={"video": "<video>"},
+        )
+
+
+def test_nemotron_h_omni_lays_out_vllms_image_as_row_major_patches():
+    layout = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC.processor_layout
+    pixels = torch.arange(3 * 32 * 48, dtype=torch.float32).reshape(3, 32, 48)
+
+    for data in ({"pixel_values_flat": pixels}, {"pixel_values_flat": pixels[None]}):
+        rows, grid = layout(IMAGE_MEDIA, data)
+        assert grid.tolist() == [[1, 2, 3]]
+        assert rows.shape == (6, 3 * 16 * 16)
+        for h in range(2):
+            for w in range(3):
+                patch = pixels[:, 16 * h : 16 * h + 16, 16 * w : 16 * w + 16].reshape(-1)
+                assert torch.equal(rows[h * 3 + w], patch)
+    with pytest.raises(MediaBatchError, match="one dynamic-resolution tile, got 2"):
+        layout(IMAGE_MEDIA, {"pixel_values_flat": pixels.expand(2, -1, -1, -1)})
+
+
+def test_nemotron_h_omni_lays_out_vllms_video_frames_as_the_model_pairs_them():
+    from arctic_platform.model.implementations.nemotron_h.modeling_nemotron_h_omni import video_patches_from_frames
+
+    frames = torch.randn(5, 3, 32, 32)
+    rows, grid = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC.processor_layout(
+        VIDEO_MEDIA, {"pixel_values_flat_video": frames}
+    )
+    expected_rows, expected_grid = video_patches_from_frames(frames, patch_size=16)
+    assert torch.equal(rows, expected_rows)
+    assert grid.tolist() == [expected_grid.tolist()] == [[3, 2, 2]]
+
+
+def test_nemotron_h_omni_merge_factor_from_the_downsample_ratio():
+    spec = media_spec_module.NEMOTRON_H_OMNI_MEDIA_SPEC
+    assert spec.spatial_merge_size({"downsample_ratio": 0.5}) == 2
+    assert spec.spatial_merge_size({"downsample_ratio": 0.25}) == 4
+    with pytest.raises(ValueError, match="needs downsample_ratio"):
+        spec.spatial_merge_size({})
+    with pytest.raises(ValueError, match="not 1 / an integer"):
+        spec.spatial_merge_size({"downsample_ratio": 0.4})
 
 
 def test_register_a_second_spec(registry):
