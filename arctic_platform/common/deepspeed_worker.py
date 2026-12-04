@@ -497,8 +497,7 @@ class DeepSpeedWorker:
             tok = torch.tensor([local_tokens], device=self._device, dtype=torch.long)
             torch.distributed.all_reduce(tok, op=torch.distributed.ReduceOp.SUM)
             global_tokens = int(tok.item())
-        # ``meta["loss_token_normalizer"]``: a client-chosen constant denominator (every supervised token of every
-        # step weighs 1 / C) instead of this step's own token count. Only applies to sft_ce.
+        # meta["loss_token_normalizer"]: constant denominator instead of this step's token count (sft_ce only).
         fixed = meta_data.get("loss_token_normalizer")
         meta_data["global_num_tokens"] = float(fixed) if fixed else global_tokens
         dp_sp_world_size(self.world_size, self.sp_size)
@@ -789,10 +788,8 @@ class DeepSpeedWorker:
         return pipeline_outputs
 
     def _scale_held_grads(self, factor: float) -> None:
-        """Multiply the gradients accumulated since the last step (``meta["pre_scale_grads"]``).
-
-        Lets a client renormalise earlier ``fwd_bwd`` calls of one optimizer step once its final normaliser is known.
-        """
+        """Scale the gradients accumulated since the last step (``meta["pre_scale_grads"]``), so a client can
+        renormalise earlier ``fwd_bwd`` calls once the step's final normaliser is known."""
         from deepspeed.utils import safe_get_local_grad
         from deepspeed.utils import safe_set_local_grad
 
@@ -913,11 +910,10 @@ class DeepSpeedWorker:
         return hf_dir if self.rank == 0 else None
 
     def export_hf_weights(self, hf_dir: str, dtype: str = "bfloat16", shard_bytes: int = 5 * 2**30) -> str | None:
-        """Write the live weights to ``hf_dir`` as sharded safetensors + index (no DeepSpeed checkpoint first).
+        """Write the live weights to ``hf_dir`` as sharded safetensors plus index, without optimizer state.
 
-        Tensor names are the module's parameter names, as in the ``zero_to_fp32`` export of a full save. Collective:
-        every rank joins the ZeRO-3 gathers; rank 0 writes. For frequent weight publication (e.g. a sampler reloading
-        from disk) where the resumable optimizer state is not needed; config/tokenizer files are the caller's.
+        Collective (all ranks join the ZeRO-3 gathers, rank 0 writes). Tensor names are the module's parameter names;
+        config and tokenizer files are the caller's.
         """
         import json
         import os

@@ -46,17 +46,11 @@ from arctic_platform.client import ArcticSFTClientConfig
 from arctic_platform.client import OnPremConfig
 from arctic_platform.client import TrainingConfig
 from arctic_platform.sft import ArcticSFTClient
+from arctic_platform.sft.vision import pack_vision_inputs
 
 IGNORE_INDEX = -100
-# Files copied next to the exported weights so the checkpoint loads with AutoProcessor / vLLM.
-NON_WEIGHT_GLOBS = (
-    "*.json",
-    "*.jinja",
-    "*.txt",
-    "merges.txt",
-    "vocab.json",
-    "tokenizer*",
-)
+# Copied next to the exported weights so the checkpoint loads with AutoProcessor / vLLM.
+NON_WEIGHT_GLOBS = ("*.json", "*.jinja", "*.txt", "tokenizer*")
 
 
 def parse_args() -> argparse.Namespace:
@@ -108,7 +102,7 @@ def import_captain(repo: Path):
     sys.path.insert(0, str(repo / "sft" / "train"))
     sys.argv, argv = sys.argv[:1], sys.argv
     try:
-        import train_sft  # noqa: PLC0415
+        import train_sft
     finally:
         sys.argv = argv
     return train_sft
@@ -121,11 +115,7 @@ def _pad_rows(rows: list[torch.Tensor], pad_value, length: int) -> torch.Tensor:
 
 
 def make_microbatch(items: list[dict], pad_id: int) -> dict:
-    """One wire microbatch: one leading row per sample, so the server can split rows over DP ranks.
-
-    Vision tensors are row-aligned (``pixel_values`` ``[B, P, D]`` zero-padded, ``image_grid_thw`` ``[B, N, 3]``
-    zero-padded); the server flattens them back (``arctic_platform.sft.processor.unpad_vision_inputs``).
-    """
+    """One wire microbatch with a leading row per sample, so the server can split it over DP ranks."""
     length = max(it["input_ids"].shape[0] for it in items)
     mb = {
         "input_ids": _pad_rows([it["input_ids"] for it in items], pad_id, length),
@@ -139,16 +129,9 @@ def make_microbatch(items: list[dict], pad_id: int) -> dict:
     if all("mm_token_type_ids" in it for it in items):
         mb["mm_token_type_ids"] = _pad_rows([it["mm_token_type_ids"] for it in items], 0, length)
     if any("pixel_values" in it for it in items):
-        d = next(it["pixel_values"].shape[1] for it in items if "pixel_values" in it)
-        max_p = max(it["pixel_values"].shape[0] for it in items if "pixel_values" in it)
-        max_n = max(it["image_grid_thw"].shape[0] for it in items if "image_grid_thw" in it)
-        pv = torch.zeros(len(items), max_p, d, dtype=torch.bfloat16)
-        thw = torch.zeros(len(items), max_n, 3, dtype=torch.long)
-        for i, it in enumerate(items):
-            if "pixel_values" in it:
-                pv[i, : it["pixel_values"].shape[0]] = it["pixel_values"].to(torch.bfloat16)
-                thw[i, : it["image_grid_thw"].shape[0]] = it["image_grid_thw"]
-        mb["pixel_values"], mb["image_grid_thw"] = pv, thw
+        mb["pixel_values"], mb["image_grid_thw"] = pack_vision_inputs(
+            [it.get("pixel_values") for it in items], [it.get("image_grid_thw") for it in items]
+        )
     return mb
 
 
@@ -242,16 +225,13 @@ def client_config(args: argparse.Namespace, total_steps: int) -> ArcticSFTClient
 
 
 def finalize_hf_checkpoint(model_dir: Path, hf_dir: Path) -> None:
-    """Make the server's HF export loadable by AutoProcessor / vLLM exactly like the base model dir.
+    """Make the server's HF export load like the base model dir: bf16 weights plus the base config and processor files.
 
-    * The export writes fp32 master weights; cast to bf16 (the dtype CaPtain evaluates and ships).
-    * Its config.json drops ``tie_word_embeddings: false`` (this model has an untied lm_head), which would make
-      vLLM tie the head to the embeddings and silently ignore the trained ``lm_head.weight``; use the base config
-      (the exported tensor names are identical to the base checkpoint's).
-    * Copy tokenizer / processor / chat-template files.
+    The export's ``config.json`` drops ``tie_word_embeddings: false``, so vLLM would tie the head to the embeddings
+    and ignore the trained ``lm_head.weight``; the base config (same tensor names) is copied over it.
     """
-    from safetensors.torch import load_file  # noqa: PLC0415
-    from safetensors.torch import save_file  # noqa: PLC0415
+    from safetensors.torch import load_file
+    from safetensors.torch import save_file
 
     weights = hf_dir / "model.safetensors"
     state = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in load_file(str(weights)).items()}
@@ -265,7 +245,7 @@ def finalize_hf_checkpoint(model_dir: Path, hf_dir: Path) -> None:
 def main() -> None:
     args = parse_args()
     captain = import_captain(args.captain_repo)
-    from transformers import AutoProcessor  # noqa: PLC0415
+    from transformers import AutoProcessor
 
     processor = AutoProcessor.from_pretrained(str(args.model), trust_remote_code=True)
     rows = captain.load_rows(list(args.data))
@@ -321,14 +301,12 @@ def main() -> None:
             t0 = time.time()
             out = client.train_step(batch)
             m = out.get("metrics") or {}
-            if step == 0:
-                print("[robo-sft] metric keys:", sorted(m), "| out keys:", sorted(out), flush=True)
-            # the server reports the step's global token-mean NLL as `loss`; the supervised-token count is known here
+            # the server reports the step's token-mean NLL as `loss`
             tokens = float(sum(int((mb["labels"][:, 1:] != IGNORE_INDEX).sum()) for mb in batch["batch"]))
             ce_sum = float(_first(m["loss"])) * tokens
             rec = {
                 "step": step + 1,
-                # CaPtain logs sum(NLL)/C; the mean over this step's supervised tokens is ce_sum / tokens
+                # CaPtain logs sum(NLL) / C
                 "loss": ce_sum / args.loss_tokens_per_step,
                 "token_mean_nll": ce_sum / max(tokens, 1.0),
                 "supervised_tokens": tokens,
