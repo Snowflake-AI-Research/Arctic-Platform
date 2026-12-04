@@ -22,7 +22,8 @@ import torch
 from arctic_platform.common.utils.batch import split_dict
 from arctic_platform.model.loaders.huggingface import HuggingfaceOptions
 from arctic_platform.sft.processor import _build_sft_model_kwargs
-from arctic_platform.sft.processor import unpad_vision_inputs
+from arctic_platform.sft.vision import pack_vision_inputs
+from arctic_platform.sft.vision import unpad_vision_inputs
 
 
 def _two_rows():
@@ -41,6 +42,41 @@ def test_unpad_vision_inputs_flattens_in_sample_order():
     assert flat_pv.shape == (4 + 2 + 6, 3)
     assert torch.equal(flat_pv[:6], pv[0])
     assert torch.equal(flat_pv[6:], pv[1])
+
+
+def _samples():
+    # sample 0: two images (4 + 2 patches); sample 1: no images; sample 2: one image (6 patches)
+    pv = [torch.arange(18.0).reshape(6, 3), None, 100 + torch.arange(18.0).reshape(6, 3)]
+    thw = [torch.tensor([[1, 2, 2], [1, 1, 2]]), None, torch.tensor([[1, 2, 3]])]
+    return pv, thw
+
+
+def test_pack_then_unpad_round_trips_and_pads_imageless_samples():
+    pv, thw = _samples()
+    packed_pv, packed_thw = pack_vision_inputs(pv, thw)
+    assert packed_pv.shape == (3, 6, 3) and packed_pv.dtype == torch.bfloat16
+    assert packed_thw.shape == (3, 2, 3)
+    assert not packed_thw[1].any() and not packed_pv[1].any()
+    flat_pv, flat_thw = unpad_vision_inputs(packed_pv, packed_thw)
+    assert flat_thw.tolist() == [[1, 2, 2], [1, 1, 2], [1, 2, 3]]
+    assert torch.equal(flat_pv, torch.cat([pv[0], pv[2]]).to(torch.bfloat16))
+
+
+def test_pack_vision_inputs_dtype_and_split():
+    pv, thw = _samples()
+    packed_pv, packed_thw = pack_vision_inputs(pv, thw, dtype=torch.float32)
+    assert packed_pv.dtype == torch.float32
+    shards = split_dict({"pixel_values": packed_pv, "image_grid_thw": packed_thw}, 3)
+    assert [unpad_vision_inputs(s["pixel_values"], s["image_grid_thw"])[0].shape[0] for s in shards] == [6, 0, 6]
+
+
+def test_pack_vision_inputs_rejects_inconsistent_input():
+    with pytest.raises(ValueError, match="at least one"):
+        pack_vision_inputs([None], [None])
+    with pytest.raises(ValueError, match="no image_grid_thw"):
+        pack_vision_inputs([torch.zeros(4, 3)], [None])
+    with pytest.raises(ValueError, match="does not match"):
+        pack_vision_inputs([torch.zeros(5, 3)], [torch.tensor([[1, 2, 2]])])
 
 
 def test_unpad_vision_inputs_survives_the_dp_split():
