@@ -770,10 +770,10 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
     """Stash ``layout`` on every submodule of ``model`` for one forward + loss + backward.
 
     With a sharing layout this first raises unless every sequence mixer supports prefix
-    continuation, the router-replay decision is explicit for MoE models, and any installed
-    flash-attn 2 aligns causal masks bottom-right. On exit (including on an exception) each
-    module's previous stash, the active-layout stack, and any Hugging Face attention registry
-    entry are restored, so contexts nest on one thread; another thread entering while a
+    continuation, the router-replay decision is explicit for MoE models, and every flash kernel the
+    mixers call is installed and aligns causal masks bottom-right (FA4 also needs a varlen backward).
+    On exit (including on an exception) each module's previous stash, the active-layout stack, and any
+    Hugging Face attention registry entry are restored, so contexts nest on one thread; another thread entering while a
     context is active raises.
 
     Nested contexts must cover disjoint modules unless they hold the same layout (or its :meth:`PackedLayout.to`

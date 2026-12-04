@@ -62,6 +62,7 @@ from arctic_platform.testing_utils import torch_assert_equal
 F64_ATOL = 1e-12
 # The autouse fixture below replaces it; this is the real one.
 _INSTALLED_VERSION = layout_module._installed_version
+_FA4_VARLEN_BACKWARD_AVAILABLE = layout_module._fa4_varlen_backward_available
 
 
 @pytest.fixture(autouse=True)
@@ -641,6 +642,44 @@ def test_installed_version_parses_major_minor(monkeypatch):
     monkeypatch.setattr(importlib.metadata, "version", lambda _: "dev")
     with pytest.raises(ValueError, match="cannot parse the installed flash_attn version 'dev'"):
         _INSTALLED_VERSION("flash_attn")
+
+
+def test_fa4_varlen_backward_is_told_from_the_importable_flash_attn_cute(monkeypatch):
+    """flash-attn-4's varlen function takes ``max_seqlen_k``; flash_attn 2.8's bundled copy, a broken or no import does not."""
+    import importlib.abc
+    import importlib.util
+    import types
+
+    parent = types.ModuleType("flash_attn")
+    parent.__path__ = []
+    monkeypatch.setitem(sys.modules, "flash_attn", parent)
+
+    def serve(varlen):
+        cute = types.ModuleType("flash_attn.cute")
+        cute.flash_attn_varlen_func = varlen
+        monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is True
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+
+    class Broken(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            raise AttributeError("module 'cutlass.cute.core' has no attribute 'ThrMma'")
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            return importlib.util.spec_from_loader(name, Broken()) if name == "flash_attn.cute" else None
+
+    monkeypatch.delitem(sys.modules, "flash_attn.cute")
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
 
 
 def test_reference_kernel_refuses_arguments_it_does_not_model():

@@ -109,8 +109,8 @@ def cu_seqlens_from_position_ids(position_ids: torch.Tensor) -> torch.Tensor:
     Padding appended by ``pad_packed_microbatch`` carries position 0, so each pad token reads as its own
     single-token segment rather than extending the row it follows.
 
-    Inside ``using_layout`` the positions are not read for boundaries: the active ``PackedLayout`` segments are
-    returned, and ``position_ids`` must cover exactly that layout's packed tokens. Nested contexts with different
+    Inside a ``using_layout`` that holds a layout the positions are not read for boundaries: the active
+    ``PackedLayout`` segments are returned, and ``position_ids`` must cover exactly that layout's packed tokens. Nested contexts with different
     layouts raise, since this function cannot tell which call it serves.
     """
     if not torch.is_tensor(position_ids) or position_ids.ndim < 1:
