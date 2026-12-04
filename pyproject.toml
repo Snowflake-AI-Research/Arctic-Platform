@@ -195,8 +195,8 @@ sft = [
     "safetensors",
     "tensordict",
     "torch>=2.9",  # checkpoint(early_stop=...) and CPU grouped matrix multiplication
-    # Keep training and sampling on the verified release allowed by vLLM 0.33.
-    "transformers==5.20.2",
+    # 5.23 and 5.24 change the Qwen3.5 forwards; vLLM constrains sampling further.
+    "transformers>=5.20.2,!=5.23.*,!=5.24.*,<5.26.0",
 ]
 
 # Sampling stack that lives in arctic_platform.inference. Not referenced by
