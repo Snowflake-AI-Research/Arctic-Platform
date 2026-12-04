@@ -138,4 +138,16 @@ def load_qwen4_exp_model(
         device_mesh_type=DeviceMesh,
     )
     qwen_ds.maybe_apply_row_invariant_projections(model, options.model_dump())
+    if getattr(options, "fp32_vision", False):
+        _enable_fp32_vision(model)
     return model
+
+
+def _enable_fp32_vision(model: nn.Module) -> None:
+    from .modeling_qwen4_exp import Qwen4ExpModelPrimeRL
+
+    bodies = [module for module in model.modules() if isinstance(module, Qwen4ExpModelPrimeRL)]
+    if not bodies:
+        raise ValueError("fp32_vision needs Qwen3.8-Flash-Next's vision-language model; this one has no vision tower")
+    for body in bodies:
+        body.fp32_vision = True

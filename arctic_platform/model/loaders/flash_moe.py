@@ -58,6 +58,19 @@ class FlashMoeOptions(GenericMoeOptions):
     )
 
 
+class Qwen4ExpOptions(FlashMoeOptions):
+    """Validated ``loader_options`` for Qwen3.8-Flash-Next."""
+
+    fp32_vision: bool = Field(
+        False,
+        description=(
+            "Run the frozen vision tower in fp32 and return its embeddings in the training dtype, to match a "
+            "sampler started with ARCTIC_FP32_VISION=1. The tower is cast in place at the first media forward "
+            "(about 1.7 GB of fp32 weights); a tower that trains, or one ZeRO-3 partitions, is refused."
+        ),
+    )
+
+
 class Glm5NextOptions(FlashMoeOptions):
     """Validated ``loader_options`` for GLM-5.3-Flash."""
 
@@ -73,6 +86,7 @@ class Glm5NextOptions(FlashMoeOptions):
 class _FlashLoadOptions(Qwen3_5MoeOptions):
     fp32_routed_weighting: bool = False
     fp32_kda: bool = False
+    fp32_vision: bool = False
 
 
 def _matches(family: str):
@@ -182,7 +196,7 @@ def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
 @register_loader(
     "qwen4_exp",
     matches=_matches("qwen4_exp"),
-    options=FlashMoeOptions,
+    options=Qwen4ExpOptions,
     validate_spec=_validate_qwen4_exp,
 )
 def load_qwen4_exp(ctx: LoaderContext) -> LoadedModel:
