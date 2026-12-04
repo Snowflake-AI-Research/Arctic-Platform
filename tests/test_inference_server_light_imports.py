@@ -103,6 +103,15 @@ def test_type_checking_imports_match_exports():
     assert imported == server._EXPORTS
 
 
+def test_lazy_hooks_are_hidden_from_type_checkers():
+    # A visible module __getattr__ makes type checkers accept any attribute of the package.
+    tree = ast.parse(Path(server.__file__).read_text())
+    hidden = next(n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not TYPE_CHECKING")
+    top_level = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert {n.name for n in hidden.body if isinstance(n, ast.FunctionDef)} == {"__getattr__", "__dir__"}
+    assert not top_level & {"__getattr__", "__dir__"}
+
+
 def test_dir_lists_exports_and_submodules_before_they_load():
     assert set(server.__all__) | set(server._SUBMODULES) <= set(dir(server))
 
@@ -159,7 +168,7 @@ def test_attribute_error_while_importing_a_submodule_keeps_its_cause(monkeypatch
         raise AttributeError("module 'torch' has no attribute 'float8_e4m3fn'")
 
     # Replace only the server module's binding: importlib itself stays intact for everything else.
-    monkeypatch.setattr(server, "importlib", SimpleNamespace(import_module=failing_import, util=importlib.util))
+    monkeypatch.setattr(server, "importlib", SimpleNamespace(import_module=failing_import))
     with pytest.raises(ImportError) as excinfo:
         server.__getattr__("NCCLEngine")
     assert isinstance(excinfo.value.__cause__, AttributeError)
