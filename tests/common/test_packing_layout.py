@@ -44,6 +44,7 @@ from arctic_platform.common.packing import shared_prefix_length
 from arctic_platform.common.packing import skip_share_if_router_disagree
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import LAYOUT_ATTR
+from arctic_platform.common.packing.layout import _scoring_positions
 from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 from arctic_platform.common.packing.layout import get_active_packed_layout
 from arctic_platform.common.packing.layout import get_stashed_layout
@@ -529,6 +530,51 @@ def test_pack_with_layout_puts_position_ids_on_the_batch_device(monkeypatch):
     assert pack_with_layout(batch, layout, label_shift=0)["position_ids"].device.type == "cpu"
 
 
+@pytest.mark.parametrize("label_shift", [0, 1])
+def test_scoring_positions_moves_labels_onto_the_logits_that_score_them(label_shift):
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(20):
+        valid = torch.rand(5, 9, generator=generator) > 0.4  # any pattern: left, right or scattered padding
+        scored = torch.rand(5, 9, generator=generator) > 0.5
+        want = torch.zeros_like(scored)
+        for row in range(5):
+            cols = valid[row].nonzero().flatten()
+            if label_shift == 0:
+                want[row] = scored[row]
+            else:
+                want[row, cols[:-label_shift]] = scored[row, cols[label_shift:]]
+        assert torch.equal(_scoring_positions(scored, valid, label_shift), want)
+
+
+def test_pack_with_layout_writes_positions_where_the_batch_keeps_them():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    nested = {key: value for key, value in batch.items() if key != "position_ids"}
+    nested["context"] = {"position_ids": batch["position_ids"]}
+    packed = pack_with_layout(nested, layout, label_shift=0)
+    assert "position_ids" not in packed
+    torch_assert_equal(packed["context"]["position_ids"], layout.position_ids.unsqueeze(0))
+
+
+def test_pack_with_layout_checks_every_copy_of_an_identity_key():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    ids = batch["input_ids"].clone()
+    ids[1, 0] += 1
+    # The copy the walk meets first is the wrong one; a correct copy after it must not hide it.
+    with pytest.raises(ValueError, match=r"input_ids .*\(row 1, column 0, and 0 more\)"):
+        pack_with_layout(
+            {**batch, "input_ids": ids, "context": {"input_ids": batch["input_ids"]}}, layout, label_shift=0
+        )
+    with pytest.raises(ValueError, match=r"position_ids .*\(row 0, column 0, and 8 more\)"):
+        pack_with_layout(
+            {**batch, "position_ids": batch["position_ids"] + 1, "context": {"position_ids": batch["position_ids"]}},
+            layout,
+            label_shift=0,
+        )
+    wrong = {"context": {"input_ids": ids}}
+    with pytest.raises(ValueError, match=r"input_ids .*\(row 1, column 0, and 0 more\)"):
+        pack_with_layout({**batch, **wrong}, layout, label_shift=0)
+
+
 def test_pack_with_layout_requires_the_batch_it_was_built_from():
     batch, layout = _shared_layout(lengths=(5, 4))
     pack_with_layout(batch, layout, label_shift=0)
@@ -680,6 +726,32 @@ def test_fa4_varlen_backward_is_told_from_the_importable_flash_attn_cute(monkeyp
     monkeypatch.delitem(sys.modules, "flash_attn.cute")
     monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
     assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+
+
+def test_installed_version_is_none_for_a_missing_package(monkeypatch):
+    import importlib.metadata
+
+    def missing(_):
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    assert _INSTALLED_VERSION("flash_attn_3") is None
+
+
+def test_unpack_backward_hook_accepts_a_copy_of_the_active_layout():
+    x, _, layout, _ = _attention_batch()
+    copy = layout.to("cpu")
+    assert copy is not layout
+    module = FlashAttention().double()
+    for entered, unpacked in ((layout, copy), (copy, layout)):
+        h = x.clone().requires_grad_(True)
+        with using_layout(module, entered):
+            out = module(entered.pack(h), entered.cu_seqlens, entered.max_len_q)
+            unpacked.unpack(out).sum().backward()
+        assert h.grad is not None
+    out = module(layout.pack(x.clone().requires_grad_(True)), layout.cu_seqlens, layout.max_len_q)
+    with pytest.raises(RuntimeError, match="after its using_layout exited"):
+        copy.unpack(out).sum().backward()
 
 
 def test_reference_kernel_refuses_arguments_it_does_not_model():

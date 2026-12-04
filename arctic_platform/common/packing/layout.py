@@ -60,7 +60,7 @@ already-gathered K/V and attention dropout, which would draw one mask for a shar
 
 Only flash-attn 2 (>= 2.1, the ``flash_attn`` package), FA3 (the ``flash_attn_3`` package)
 and FA4 (the ``flash-attn-4`` package, not the copy flash_attn 2.8 bundles, which has no
-varlen backward) have been checked on GPU against an unshared run. A sharing layout refuses
+varlen backward) are accepted. A sharing layout refuses
 other ``FlashAttention`` versions and Hugging Face implementations other than
 ``flash_attention_2`` / ``_3`` / ``_4``, and needs the kernel each mixer calls installed.
 
@@ -71,7 +71,8 @@ layout, because it would restart its state at each continuation instead of carry
 Not supported inside :func:`using_layout`: sequence parallelism (SP >= 2, a shard's
 ``position_ids`` do not cover the layout) and padded calls (``pad_packed_microbatch``). Both
 fail the packed-token-count checks in ``cu_seqlens_from_position_ids`` and
-:func:`prefix_varlen_args`.
+:func:`prefix_varlen_args`, which the Arctic-Platform models call; Hugging Face attention under an
+unshared layout reads its own ``position_ids`` and is not checked.
 
 MoE policy (documentation only; nothing here adjusts token counts): a shared root token goes
 through the router and experts once per call, so ``tokens_per_expert``, expert-bias updates,
@@ -237,13 +238,9 @@ class PackedLayout:
             row per token; the first row of a shared group for the root).
         src_col: Int64 ``[T]``. Client column gathered for each packed token (valid-token
             columns, so left padding is skipped).
-        logical_row: Int64 ``[T]``. Client row that owns this packed token for later loss
-            reduction. Not ``layout.cu_seqlens``. :meth:`build` sets it equal to ``src_row``
-            because every root is gathered from, and attributed to, its group's first row; it
-            is a separate field because a root copied for a split group would still be
-            gathered from one row but owned by the rows of its fragment.
-        packed_loss_scale_factor: Pre-pack width ``S`` (including padding). Seq-mean-token-sum-norm
-            uses this, not packed ``T``.
+        logical_row: Int64 ``[T]``. Client row that owns this packed token; a per-row ``[B]`` value
+            (``ROW_BROADCAST_KEYS``) is written on its tokens through it. :meth:`build` sets it equal to
+            ``src_row``: every root is gathered from, and attributed to, its group's first row.
         router_replay: ``True`` if :meth:`build` checked router-replay ids, ``False`` if the
             caller declared there is no replay in this job, ``None`` if neither was stated.
             :func:`using_layout` refuses a sharing layout with ``None`` on an MoE model, and
@@ -260,7 +257,6 @@ class PackedLayout:
     src_row: Tensor
     src_col: Tensor
     logical_row: Tensor
-    packed_loss_scale_factor: int
     router_replay: bool | None = None
     origin: object = field(default_factory=object, repr=False)
 
@@ -286,8 +282,9 @@ class PackedLayout:
             groups: Partition of batch rows. Each inner sequence is one prompt group and gets at
                 most one root. A singleton is packed as its own root (no sharing).
             shared: One integer per group: how many **valid** tokens to store once as the
-                root. ``0`` means no sharing. Must be ``<`` each row's valid length so a
-                continuation remains. Typical full-attn value is ``prompt_len - 1``.
+                root. ``0`` means no sharing. In a group of several rows it must be ``<`` each
+                row's valid length so a continuation remains; a singleton is never shared, and its
+                value may not exceed its length. Typical full-attn value is ``prompt_len - 1``.
             position_ids: Optional ``[B, S]`` client positions. Packed positions are gathered
                 from these. If omitted, valid tokens in each row get ``0 .. length-1``. In a
                 sharing group the first ``shared[i]`` valid positions must be equal in every
@@ -401,7 +398,6 @@ class PackedLayout:
             src_row=src_row,
             src_col=src_col,
             logical_row=src_row.clone(),
-            packed_loss_scale_factor=sequence_length,
             router_replay=router_replay,
         )
 
@@ -549,7 +545,7 @@ def pack_with_layout(
     routed: list[Tensor] = []
     weights: list[tuple[str, Tensor]] = []
     labels: list[Tensor] = []
-    identity: dict[str, Tensor] = {}
+    identity: dict[str, list[Tensor]] = {}
 
     def packed_value(key: str, value: Any) -> Any:
         if key == "position_ids" and torch.is_tensor(value) and tuple(value.shape) != (batch_size, sequence_length):
@@ -560,7 +556,7 @@ def pack_with_layout(
             )
         if key in ("attention_mask", "position_ids", "input_ids") and torch.is_tensor(value):
             if tuple(value.shape) == (batch_size, sequence_length):
-                identity[key] = value
+                identity.setdefault(key, []).append(value)
         if key == "attention_mask":
             return DROP
         if key == "routed_experts" and torch.is_tensor(value):
@@ -600,10 +596,24 @@ def pack_with_layout(
             layout.require_unweighted_shared(
                 _scoring_positions(value, layout.row_index >= 0, label_shift), "the logit scoring labels"
             )
-    source = next((identity[key] for key in ("input_ids", "position_ids") if key in identity), None)
+    source = next((identity[key][0] for key in ("input_ids", "position_ids") if key in identity), None)
     device = layout.position_ids.device if source is None else source.device
-    packed["position_ids"] = layout.position_ids.to(device).unsqueeze(0)
+    positions = layout.position_ids.to(device).unsqueeze(0)
+    # The layout's positions go wherever the batch keeps them (a ``context`` sub-dict, say), else at the top level.
+    if not _replace_position_ids(packed, positions):
+        packed["position_ids"] = positions
     return packed
+
+
+def _replace_position_ids(batch: dict[str, Any], positions: Tensor) -> bool:
+    found = False
+    for key, value in batch.items():
+        if isinstance(value, dict):
+            found = _replace_position_ids(value, positions) or found
+        elif key == "position_ids":
+            batch[key] = positions
+            found = True
+    return found
 
 
 def _scoring_positions(scored: Tensor, valid: Tensor, label_shift: int) -> Tensor:
@@ -613,12 +623,14 @@ def _scoring_positions(scored: Tensor, valid: Tensor, label_shift: int) -> Tenso
     """
     if label_shift == 0:
         return scored
-    out = torch.zeros_like(scored, dtype=torch.bool)
     valid = valid.to(scored.device)
-    for row in range(scored.shape[0]):
-        cols = valid[row].nonzero(as_tuple=False).flatten()
-        out[row, cols[:-label_shift]] = scored[row, cols[label_shift:]]
-    return out
+    # Valid cells first, in column order, so each row's labels line up with the logits one step earlier.
+    order = torch.argsort(~valid, dim=1, stable=True)
+    compact = scored.gather(1, order)
+    shifted = torch.zeros_like(compact)
+    shifted[:, :-label_shift] = compact[:, label_shift:]
+    shifted &= torch.arange(order.shape[1], device=order.device) < valid.sum(1, keepdim=True) - label_shift
+    return torch.zeros_like(scored, dtype=torch.bool).scatter(1, order, shifted)
 
 
 def _first_cell(mismatch: Tensor) -> str:
@@ -626,18 +638,16 @@ def _first_cell(mismatch: Tensor) -> str:
     return f"row {row}, column {col}, and {int(mismatch.sum()) - 1} more"
 
 
-def _require_batch_matches_layout(layout: PackedLayout, identity: Dict[str, Tensor]) -> None:
+def _require_batch_matches_layout(layout: PackedLayout, identity: Dict[str, list[Tensor]]) -> None:
     row_index = layout.row_index
     valid = row_index >= 0
-    mask = identity.get("attention_mask")
-    if mask is not None:
+    for mask in identity.get("attention_mask", []):
         mismatch = mask.bool().cpu() != valid.cpu()
         if mismatch.any():
             raise ValueError(
                 f"the batch's attention_mask has different valid cells from the layout's ({_first_cell(mismatch)})"
             )
-    positions = identity.get("position_ids")
-    if positions is not None:
+    for positions in identity.get("position_ids", []):
         valid_here = valid.to(positions.device)
         mismatch = torch.zeros_like(valid_here)
         expected = layout.position_ids.to(positions.device, torch.long)[row_index[valid].to(positions.device)]
@@ -647,8 +657,7 @@ def _require_batch_matches_layout(layout: PackedLayout, identity: Dict[str, Tens
                 "the batch's position_ids differ from the positions the layout was built with "
                 f"({_first_cell(mismatch)})"
             )
-    ids = identity.get("input_ids")
-    if ids is not None and layout.has_sharing:
+    for ids in identity.get("input_ids", []) if layout.has_sharing else []:
         valid_here = valid.to(ids.device)
         mismatch = torch.zeros_like(valid_here)
         mismatch[valid_here] = layout.pack(ids)[row_index[valid].to(ids.device)] != ids[valid_here]
@@ -1070,8 +1079,8 @@ def register_hf_prefix_attention(*class_names: str) -> None:
     """Accept Hugging Face attention classes, by class name, whose flash call takes the prefix wrapper.
 
     A class qualifies when it calls ``transformers.ALL_ATTENTION_FUNCTIONS[config._attn_implementation]``
-    with packed ``[1, H, T, D]`` tensors and ``attention_mask=None``, and has been checked on GPU
-    against an unshared run.
+    with packed ``[1, H, T, D]`` tensors and ``attention_mask=None``. Check a class against an
+    unshared run on the kernel it will use before registering it.
     """
     _HF_PREFIX_ATTENTION.update(class_names)
 

@@ -17,7 +17,7 @@
 
 The flash kernels are replaced by ``flash_attn_varlen_reference`` (pure torch, bottom-right causal), so these
 tests check the wiring -- which K/V each continuation sees, which segments the model uses, what the layout
-stash does across checkpoint recompute -- not the CUDA kernels. Kernel numerics are the on-prem gate's job.
+stash does across checkpoint recompute -- not the CUDA kernels. Kernel numerics need a GPU and are not covered here.
 Hugging Face models run transformers' own ``flash_attention_forward``; only the kernels it imports are swapped.
 
 Each model call runs three ways on one batch: prefix sharing on, a sharing-off layout, and every row on its own.
@@ -630,6 +630,18 @@ def test_hf_registry_scoping_refuses_what_it_cannot_scope(monkeypatch):
     assert not errors
 
 
+def test_hf_kernel_generation_comes_from_the_attention_implementation(monkeypatch):
+    """A Hugging Face model on FA3 needs the FA3 package, whatever flash-attn 2 is installed."""
+    batch, groups, _ = _batch()
+    shared, _ = _layouts(batch, groups)
+    model = _hf_model(Qwen3ForCausalLM, _hf_config(Qwen3Config))
+    model.config._attn_implementation = "flash_attention_3"
+    monkeypatch.setattr(layout_module, "_installed_version", {"flash_attn": (2, 8)}.get)
+    with pytest.raises(ValueError, match="needs the flash_attn_3 package"):
+        with using_layout(model, shared):
+            pass
+
+
 def test_hf_registry_scoping_restores_an_entry_the_user_registered(monkeypatch):
     """A user's own override of an attention implementation survives the context, wrapper and all."""
     batch, groups, _ = _batch()
@@ -675,31 +687,27 @@ def test_hf_qwen3_moe_needs_router_replay_decision(hf_flash_reference):
     _assert_runs_match(_run(model, _hf_logits, batch, scored, shared), rows, SHARED_GRAD_ATOL)
 
 
-def test_position_id_boundary_helpers_fail_closed_under_sharing():
-    try:
-        from arctic_platform.model.implementations.deepseek_v4.modeling_deepseek_v4 import (
-            _seq_lens_from_position_ids as v4_seq_lens,
-        )
-        from arctic_platform.model.implementations.deepseek_v4.sequence import (
-            get_cu_seqlens_from_position_ids as v4_cu,
-        )
-        from arctic_platform.model.implementations.deepseek_v41.modeling_deepseek_v41 import (
-            _seq_lens_from_position_ids as v41_seq_lens,
-        )
-        from arctic_platform.model.implementations.dflash2.online import row_spans
-    except ImportError as exc:
-        pytest.skip(f"DeepSeek/DFlash2 helpers unavailable: {exc}")
+_IMPLEMENTATIONS = "arctic_platform.model.implementations"
+
+
+@pytest.mark.parametrize(
+    ("module_path", "name"),
+    [
+        (f"{_IMPLEMENTATIONS}.deepseek_v4.modeling_deepseek_v4", "_seq_lens_from_position_ids"),
+        (f"{_IMPLEMENTATIONS}.deepseek_v4.sequence", "get_cu_seqlens_from_position_ids"),
+        (f"{_IMPLEMENTATIONS}.deepseek_v41.modeling_deepseek_v41", "_seq_lens_from_position_ids"),
+        (f"{_IMPLEMENTATIONS}.dflash2.online", "row_spans"),
+    ],
+)
+def test_position_id_boundary_helper_fails_closed_under_sharing(module_path, name):
+    helper = getattr(pytest.importorskip(module_path), name)
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
-    positions = pack_with_layout(batch, shared)["position_ids"]
-    helpers = (v4_cu, v4_seq_lens, v41_seq_lens, row_spans)
     with using_layout(_ap_attention(), shared):
-        for helper in helpers:
-            with pytest.raises(ValueError, match="position_ids == 0"):
-                helper(positions)
+        with pytest.raises(ValueError, match="position_ids == 0"):
+            helper(pack_with_layout(batch, shared)["position_ids"])
     with using_layout(_ap_attention(), unshared):
-        for helper in helpers:
-            helper(pack_with_layout(batch, unshared)["position_ids"])
+        helper(pack_with_layout(batch, unshared)["position_ids"])
 
 
 class _PastSegmentGuard(Exception):
@@ -751,7 +759,7 @@ def test_flash_modules_survive_a_flash_attn_cute_that_raises_attribute_error(mon
     import sys
     import types
 
-    stock = importlib.import_module(module_path)
+    stock = pytest.importorskip(module_path)
     # Executing the module again registers its attention classes; keep that out of the real registry.
     monkeypatch.setattr(layout_module, "_NATIVE_PREFIX_ATTENTION", set(layout_module._NATIVE_PREFIX_ATTENTION))
 

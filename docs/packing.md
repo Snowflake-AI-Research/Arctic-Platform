@@ -52,7 +52,7 @@ Rows that share a prompt can share one packed copy of it. `PackedLayout.build(at
 A model call runs inside `using_layout(model, layout)`, which stashes the layout on every submodule. Mixers read their boundaries from the stash rather than from `position_ids == 0`, since a continuation's positions do not restart at 0. A call holds one of three kinds of layout:
 
 - `None`: every mixer keeps its stock path. Like a model with no layout, Arctic-Platform attention under it runs only while no other layout is active, and Hugging Face attention only while no sharing context is active.
-- Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does, with the layout's segments.
+- Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does. Arctic-Platform attention reads the layout's segments; Hugging Face attention still reads boundaries from positions that restart at 0, as it does for any packed batch.
 - Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call: a call whose groups are all singletons is unshared.
 
 Sharing is fail-closed:
@@ -70,7 +70,7 @@ Context rules:
 - One thread holds contexts at a time, and no other thread may run a model forward while one is active: code with no module to read, such as `cu_seqlens_from_position_ids`, would hand it the active call's segments.
 - Contexts nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
 - Only a Hugging Face model can run inside another call's context, under its own layout (an unshared one is fine). An Arctic-Platform model reads its segments through `cu_seqlens_from_position_ids`, which raises when the stack holds two calls' layouts, since it cannot tell which call it serves; run such calls one after the other.
-- Sequence-parallel shards and padded calls cannot run inside a context.
+- Sequence-parallel shards and padded calls cannot run inside a context: the Arctic-Platform models refuse them on the packed-token count, while Hugging Face attention under an unshared layout reads its own `position_ids` and is not checked.
 
 ## What a worker receives
 
