@@ -20,10 +20,10 @@ import torch
 import torch.nn.functional as F
 
 from arctic_platform.common.packing import select_rows
-from arctic_platform.common.sp_runtime.data_plane import PACKED_MICROBATCHES_KEY
-from arctic_platform.common.sp_runtime.data_plane import dispatch_batch
-from arctic_platform.common.sp_runtime.sft import build_sft_microbatch_steps
-from arctic_platform.common.sp_runtime.sft import pop_sft_request_config
+from arctic_platform.common.sp.data_plane import PACKED_MICROBATCHES_KEY
+from arctic_platform.common.sp.data_plane import dispatch_batch
+from arctic_platform.common.sp.sft import build_sft_microbatch_steps
+from arctic_platform.common.sp.sft import pop_sft_request_config
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
@@ -108,7 +108,7 @@ def test_packed_sp_sft_matches_unsharded_loss_gradient_and_update():
 
 
 def test_sft_loss_mask_canonicalizes_weights_and_excludes_ignored_labels():
-    from arctic_platform.common.sp_runtime.loss import canonicalize_sft_loss_mask
+    from arctic_platform.common.sp.loss import canonicalize_sft_loss_mask
 
     batch = {
         "labels": torch.tensor([[1, 2, -100, 4]]),
@@ -123,7 +123,7 @@ def test_sft_loss_mask_canonicalizes_weights_and_excludes_ignored_labels():
 
 
 def test_sft_loss_mask_defaults_to_valid_label_mask():
-    from arctic_platform.common.sp_runtime.loss import canonicalize_sft_loss_mask
+    from arctic_platform.common.sp.loss import canonicalize_sft_loss_mask
 
     batch = {"labels": torch.tensor([[1, -100, 3]])}
 
@@ -131,7 +131,7 @@ def test_sft_loss_mask_defaults_to_valid_label_mask():
 
 
 def test_unshifted_sft_labels_align_weights_to_predicting_logits():
-    from arctic_platform.common.sp_runtime.loss import canonicalize_sft_loss_mask
+    from arctic_platform.common.sp.loss import canonicalize_sft_loss_mask
 
     batch = {
         "labels": torch.tensor([[1, 2, 3]]),
@@ -144,7 +144,7 @@ def test_unshifted_sft_labels_align_weights_to_predicting_logits():
 
 
 def test_unshifted_sft_labels_apply_target_ignore_mask_at_logit_positions():
-    from arctic_platform.common.sp_runtime.loss import canonicalize_sft_loss_mask
+    from arctic_platform.common.sp.loss import canonicalize_sft_loss_mask
 
     batch = {
         "labels": torch.tensor([[1, 2, -100, 4]]),
@@ -166,7 +166,7 @@ def test_unshifted_sft_labels_apply_target_ignore_mask_at_logit_positions():
     ],
 )
 def test_sft_loss_mask_rejects_invalid_values(loss_mask, error):
-    from arctic_platform.common.sp_runtime.loss import canonicalize_sft_loss_mask
+    from arctic_platform.common.sp.loss import canonicalize_sft_loss_mask
 
     with pytest.raises(ValueError, match=error):
         canonicalize_sft_loss_mask(
@@ -178,7 +178,7 @@ def test_sft_loss_mask_rejects_invalid_values(loss_mask, error):
 
 
 def test_shift_sft_labels_for_logits_preserves_cross_shard_targets():
-    from arctic_platform.common.sp_runtime.loss import shift_sft_labels_for_logits
+    from arctic_platform.common.sp.loss import shift_sft_labels_for_logits
 
     batch = {"labels": torch.tensor([[10, 11, -100, 13]])}
 
