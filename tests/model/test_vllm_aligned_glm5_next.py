@@ -1054,3 +1054,40 @@ def test_the_moe_alternates_between_dispatch_and_gather_call_by_call(monkeypatch
     assert seen == [True, False, True, False]
     monkeypatch.setenv(glm5_next.MOE_DISPATCH_ENV, "0")
     assert not glm5_next._moe_dispatch()
+
+
+def test_a_planned_call_with_the_stock_plan_gradient_returns_exact_values_with_the_stock_gradient(monkeypatch):
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    torch.manual_seed(0)
+    scale = torch.nn.Parameter(torch.tensor(2.0))
+    input_ids, labels = torch.randint(0, 50, (1, 6)), torch.randint(0, 50, (1, 6))
+    exact = torch.randn(6)
+    grad_inside = []
+
+    def aligned_logprobs(*args, plan=None, **kw):
+        grad_inside.append(torch.is_grad_enabled())
+        assert plan is not None
+        return exact.clone()
+
+    def stock_forward(input_ids, labels, dss_compute_logprobs, **kw):
+        assert dss_compute_logprobs
+        return {"logprobs": scale * labels.float()}
+
+    monkeypatch.setattr(glm5_next, "aligned_logprobs", aligned_logprobs)
+    monkeypatch.setenv(glm5_next.PLAN_GRAD_ENV, "stock")
+    model = types.SimpleNamespace(_vllm_aligned_stock_forward=stock_forward)
+    out = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                       vllm_aligned_plan=torch.zeros(1, 6, 1, 3, dtype=torch.int32))["logprobs"]  # fmt: skip
+    assert grad_inside == [False]
+    assert torch.equal(out.detach(), exact.view(1, 6))
+    weights = torch.randn(1, 6)
+    (out * weights).sum().backward()
+    assert torch.allclose(scale.grad, (weights * labels.float()).sum())
+
+    monkeypatch.setenv(glm5_next.PLAN_GRAD_ENV, "")
+    plain = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                         vllm_aligned_plan=torch.zeros(1, 6, 1, 3, dtype=torch.int32))["logprobs"]  # fmt: skip
+    assert grad_inside == [False, True] and torch.equal(plain, exact.view(1, 6))

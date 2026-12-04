@@ -107,6 +107,12 @@ FORCED_ROUTES_ENV = "ARCTIC_VLLM_ALIGNED_FORCED_ROUTES"
 SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
                "ARCTIC_VLLM_ALIGNED_FUSED_ROUTER": "ARCTIC_GLM5_FUSED_ROUTER",
                "ARCTIC_VLLM_ALIGNED_TRITON_TOPK": "ARCTIC_GLM5_TRITON_TOPK"}  # fmt: skip
+# The gradient of a call with a turn plan. "" (default): the per-op backward through the plan. "stock": the logprobs are
+# the plan's exact ones, computed without autograd, and the gradient is a stock forward's over the plain rows (exact
+# value, stock gradient). "compare": as "stock", and on the first PLAN_COMPARE_CALLS such calls rank 0 first logs how
+# the two gradients of the trained tokens' summed logprobs differ on a sample of parameters (_compare_plan_gradients).
+PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
+PLAN_COMPARE_CALLS = 2
 # "1": time the forward's and backward's phases with CUDA events; rank 0 logs the totals at the next call ("all":
 # every rank also logs its own, to find the slowest data-parallel rank).
 PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
@@ -522,6 +528,10 @@ def _unpark(v: Any) -> Any:
     return v.host.to(v.device, non_blocking=True) if isinstance(v, _Parked) else v
 
 
+# Set by _compare_plan_gradients: parameter -> its gradient so far; the layers' backward adds to it instead of .grad.
+_CAPTURE: dict | None = None
+
+
 class _AlignedLayer(torch.autograd.Function):
     """One decoder layer: the aligned (vLLM-kernel) forward, the stock layer's backward."""
 
@@ -571,7 +581,17 @@ class _AlignedLayer(torch.autograd.Function):
                 recompute_peak, held = torch.cuda.max_memory_allocated(), torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
             with _phase("autograd"):
-                torch.autograd.backward(out, grad_out)
+                if _CAPTURE is None:
+                    torch.autograd.backward(out, grad_out)
+                else:  # _compare_plan_gradients: the sampled parameters' gradients only, no accumulation hooks
+                    wanted = list(_CAPTURE)
+                    inputs = ([replay] if streams.requires_grad else []) + wanted
+                    grads = torch.autograd.grad(out, inputs, grad_out, allow_unused=True)
+                    if streams.requires_grad:
+                        replay.grad, grads = grads[0], grads[1:]
+                    for p, g in zip(wanted, grads):
+                        if g is not None:
+                            _CAPTURE[p] = _CAPTURE[p] + g.float()
             if trace:
                 import logging
 
@@ -2089,6 +2109,9 @@ def aligned_hidden(backbone: Any, input_ids: torch.Tensor, config: Any, ctx: Any
     embeds = ops.tensor_parallel_embedding(backbone.embed_tokens(input_ids.reshape(-1)), getattr(ctx, "tp", 1))
     streams = embeds.unsqueeze(1).expand(-1, config.hc_mult, -1).contiguous()
     for layer in backbone.layers:
+        if not torch.is_grad_enabled():  # nothing to park for a backward
+            streams = aligned_layer(layer, streams, config, ctx)
+            continue
         streams = _AlignedLayer.apply(
             streams,
             lambda s, layer=layer: aligned_layer(layer, s, config, ctx),
@@ -2674,19 +2697,85 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
     if position_ids is None:
         position_ids = torch.arange(input_ids.shape[-1], device=input_ids.device).expand_as(input_ids)
     labels = labels.to(input_ids.device)
-    trained = loss_mask if loss_mask is not None else labels != -100
-    logprobs = aligned_logprobs(
-        self,
-        input_ids,
-        position_ids,
-        labels,
-        trained.to(input_ids.device),
-        kwargs.get("cu_seq_lens_q"),
-        _scalar_temperature(temperature),
-        kwargs,
-        plan=None if plan is None else plan.to(input_ids.device),
-    )
-    return {"logprobs": logprobs.view(input_ids.shape)}
+    trained = (loss_mask if loss_mask is not None else labels != -100).to(input_ids.device)
+
+    def exact():
+        return aligned_logprobs(self, input_ids, position_ids, labels, trained, kwargs.get("cu_seq_lens_q"),
+                                _scalar_temperature(temperature), kwargs,
+                                plan=None if plan is None else plan.to(input_ids.device)).view(input_ids.shape)  # fmt: skip
+
+    mode = os.environ.get(PLAN_GRAD_ENV, "")
+    if plan is None or not torch.is_grad_enabled() or mode not in ("stock", "compare"):
+        return {"logprobs": exact()}
+
+    def stock():
+        out = self._vllm_aligned_stock_forward(input_ids=input_ids, attention_mask=attention_mask,
+                                               position_ids=position_ids, labels=labels, temperature=temperature,
+                                               dss_compute_logprobs=True, **kwargs)  # fmt: skip
+        return out["logprobs"].view(input_ids.shape).float()
+
+    if mode == "compare" and _PLAN_CALLS[0] < PLAN_COMPARE_CALLS:
+        value, reference = _compare_plan_gradients(self, exact, stock, trained.view(input_ids.shape))
+    else:
+        with torch.no_grad():
+            value = exact()
+        reference = stock()
+    _PLAN_CALLS[0] += 1
+    return {"logprobs": value.detach() + (reference - reference.detach())}
+
+
+_PLAN_CALLS = [0]
+
+
+def _compare_plan_gradients(model: Any, exact: Callable, stock: Callable,
+                            trained: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
+    """For ``L`` the trained tokens' summed logprobs: ``dL`` through the plan's per-op backward (``exact()``) and
+    through a stock forward over the plain rows (``stock()``), on the embedding, final norm, LM head and every
+    non-expert parameter of the first KDA, the first MLA and the last layer, summed over all ranks; rank 0 logs each
+    tensor's cosine and norm ratio (stock / exact). Returns the exact logprobs (no graph) and the stock ones (graph
+    kept, for the training step)."""
+    import json
+    import logging
+
+    global _CAPTURE
+    backbone = model.model.language_model
+    layers = list(backbone.layers)
+    kda = [i for i, layer in enumerate(layers) if layer.block_type == "linear_attention"]
+    mla = [i for i in range(len(layers)) if i not in kda]
+    picks = sorted({*kda[:1], *mla[:1], len(layers) - 1})
+    named = [(f"layers.{i}.{n}", p) for i in picks for n, p in layers[i].named_parameters()
+             if p.requires_grad and "experts" not in n]  # fmt: skip
+    outer = [("embed_tokens.weight", backbone.embed_tokens.weight), ("norm.weight", backbone.norm.weight),
+             ("lm_head.weight", model.lm_head.weight)]  # fmt: skip
+    mask = trained.float()
+
+    _CAPTURE = {p: torch.zeros(p.shape, dtype=torch.float32, device=p.device) for _, p in named}
+    try:
+        value = exact()
+        grads = torch.autograd.grad((value * mask).sum(), [p for _, p in outer], allow_unused=True)
+        g_exact = [g for g in grads] + [_CAPTURE[p] for _, p in named]
+    finally:
+        _CAPTURE = None
+    value = value.detach()
+    reference = stock()
+    params = [p for _, p in outer + named]
+    g_stock = torch.autograd.grad((reference * mask).sum(), params, retain_graph=True, allow_unused=True)
+
+    stats = {}
+    for (name, p), a, b in zip(outer + named, g_exact, g_stock):
+        a = torch.zeros(p.shape, dtype=torch.float32, device=p.device) if a is None else a.float()
+        b = torch.zeros(p.shape, dtype=torch.float32, device=p.device) if b is None else b.float()
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(a)
+            torch.distributed.all_reduce(b)
+        na, nb = a.norm().item(), b.norm().item()
+        stats[name] = {"cos": round((a * b).sum().item() / max(na * nb, 1e-30), 6),
+                       "ratio": round(nb / max(na, 1e-30), 4), "rel": round((a - b).norm().item() / max(na, 1e-30), 4),
+                       "norm_exact": float(f"{na:.4g}")}  # fmt: skip
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        logging.getLogger(__name__).warning("vllm_aligned plan gradient compare: call=%d %s", _PLAN_CALLS[0],
+                                            json.dumps(stats))  # fmt: skip
+    return value, reference
 
 
 def check_tensor_parallel(config: Any, tp: int, fp8: bool = True) -> None:
