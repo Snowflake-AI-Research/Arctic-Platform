@@ -140,6 +140,9 @@ class DummyVisionForwardMixin:
     media_job: bool = False
     # The forward inputs that carry media to the vision tower: a microbatch with any of them runs the real one.
     media_values_keys: tuple[str, ...] = ("pixel_values", "pixel_values_videos")
+    # Supplied by the torch.nn.Module this is mixed in ahead of.
+    training: bool
+    visual: torch.nn.Module
 
     def dummy_vision_input(self) -> dict[str, Any]:
         raise NotImplementedError(f"{type(self).__name__} must supply dummy_vision_input()")
