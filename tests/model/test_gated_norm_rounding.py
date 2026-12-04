@@ -24,6 +24,7 @@ kernel is checked against the fp32 formula, forward and backward, and the compil
 from __future__ import annotations
 
 import copy
+import inspect
 
 import pytest
 import torch
@@ -399,9 +400,11 @@ def _input_ids() -> torch.Tensor:
 def test_loader_rounds_every_output_norm_once(monkeypatch, loader_options):
     from arctic_platform.model.loaders.huggingface import load_huggingface
 
-    monkeypatch.setattr(
-        modeling_qwen3_5, "torch_chunk_gated_delta_rule", modeling_qwen3_5.torch_chunk_gated_delta_rule.__wrapped__
-    )
+    for name in ("torch_chunk_gated_delta_rule", "causal_conv1d_fn"):
+        function = getattr(modeling_qwen3_5, name)
+        if isinstance(function, nn.Module):
+            function = inspect.getclosurevars(type(function).forward).nonlocals["func"]
+        monkeypatch.setattr(modeling_qwen3_5, name, inspect.unwrap(function))
     model = _tiny_model()
     monkeypatch.setattr("transformers.AutoModelForCausalLM.from_pretrained", lambda *args, **kwargs: model)
     spec = ModelSpec(model_path_or_name="tiny", loader="huggingface", loader_options=loader_options)

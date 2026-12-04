@@ -54,6 +54,8 @@ from typing import Any
 from typing import Callable
 
 import torch
+import transformers
+from packaging.version import Version
 from torch import nn
 from transformers.models.qwen3_5 import modeling_qwen3_5 as modeling
 from transformers.utils.output_capturing import _active_collector
@@ -62,7 +64,11 @@ from arctic_platform.model.implementations.gpu.vllm_rounding import FusedAddRMSN
 from arctic_platform.model.implementations.gpu.vllm_rounding import FusedAddRMSNormFp32Residual
 from arctic_platform.model.implementations.gpu.vllm_rounding import rope_rotary_slice_fp32
 
-VERIFIED_TRANSFORMERS_VERSION = "5.20.2"
+_TRANSFORMERS_VERSION = Version(transformers.__version__)
+_NEW_CACHE_API = _TRANSFORMERS_VERSION >= Version("5.25.0")
+VERIFIED_TRANSFORMERS_VERSION = (
+    "5.25.1" if _NEW_CACHE_API else "5.22.2" if _TRANSFORMERS_VERSION >= Version("5.21.0") else "5.20.2"
+)
 
 # The Hugging Face model types of the dense Qwen3.5 family, for a loader that checks before loading weights.
 QWEN3_5_DENSE_MODEL_TYPES = ("qwen3_5", "qwen3_5_text")
@@ -79,6 +85,19 @@ _STOCK_SOURCE_SHA256: dict[str, str] = {
     "Qwen3_5GatedDeltaNet.forward": "bd25761e1031fff0f6b24115dff8175ee9c8fb585287a4026b73a12bb0b5d816",
     "Qwen3_5RMSNorm.forward": "350041feaa40063352594579e212741fdff004594990c36162458d778dae1a9e",
 }
+if _NEW_CACHE_API:
+    _STOCK_SOURCE_SHA256.update(
+        {
+            "Qwen3_5TextModel.forward": "20ac3657b06d94b764ae723ddeaa2b054ab256d62144a14b612cc579be80cb32",
+            "Qwen3_5DecoderLayer.forward": "bd67ed7f636b82cb17eb001fba8e39fd3cbbbb2be7d87803717053e008e01489",
+            "Qwen3_5Attention.forward": "97f8a0908727422d70edba0a67340ec6896aaeba15aaf0ab83d0232e6ec82336",
+            "Qwen3_5GatedDeltaNet.forward": "a43ffe9ab7f49c754f21c6964ab6241adc5594a087f81211ea152d554b1f3c55",
+        }
+    )
+elif _TRANSFORMERS_VERSION >= Version("5.21.0"):
+    _STOCK_SOURCE_SHA256["Qwen3_5GatedDeltaNet.forward"] = (
+        "43718d6c3e7255e63fc7a79d60c242912b48dbe00f351b9d80814ca0fb603037"
+    )
 
 _PATCHED_ATTRIBUTE = "_arctic_fp32_parity"
 _FP32_RESIDUAL_ATTRIBUTE = "_arctic_fp32_residual"
@@ -140,6 +159,12 @@ def _check_functions(functions: dict[str, Callable[..., Any]]) -> None:
         _fail(f"the installed transformers {transformers.__version__} has different source for {', '.join(changed)}")
     replaced = []
     for name, function in sorted(functions.items()):
+        # The patched attention always binds its own fp32 rotation, even after Liger rebinding.
+        if name == "apply_rotary_pos_emb" and function.__module__ == "liger_kernel.transformers.rope":
+            from liger_kernel.transformers.rope import liger_rotary_pos_emb
+
+            if function is liger_rotary_pos_emb:
+                continue
         if _digest(inspect.getsource(function)) != _STOCK_SOURCE_SHA256[name]:
             original = inspect.unwrap(function)
             replaced.append(f"{name} by {original.__module__}.{original.__qualname__}")
@@ -155,7 +180,7 @@ def _class_functions(
         "Qwen3_5DecoderLayer.forward": decoder_layer_class.forward,
         "Qwen3_5Attention.forward": attention_class.forward,
         # The rotary function the attention forward resolves at call time, which the patch rebinds.
-        "apply_rotary_pos_emb": attention_class.forward.__globals__["apply_rotary_pos_emb"],
+        "apply_rotary_pos_emb": inspect.unwrap(attention_class.forward).__globals__["apply_rotary_pos_emb"],
         "Qwen3_5GatedDeltaNet.forward": gated_delta_net_class.forward,
     }
 
@@ -263,6 +288,8 @@ def _fp32_rope_forward(stock: types.FunctionType) -> types.FunctionType:
     another dict holds, which fails with a NameError. So the copy gets its own code object, the same bytecode under
     a distinct qualified name, and all layers share its globals.
     """
+    if "apply_rotary_pos_emb" not in stock.__globals__:
+        stock = inspect.unwrap(stock)
     module_globals = dict(stock.__globals__)
     module_globals["apply_rotary_pos_emb"] = _apply_rotary_pos_emb_fp32
     code = stock.__code__.replace(co_qualname=f"{stock.__qualname__}_with_fp32_rope")
@@ -415,9 +442,169 @@ def _text_model_forward_body(
     )
 
 
+def _decoder_layer_forward_525(
+    self,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None = None,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(branch_output, residual)``.
+
+    Each residual add is deferred into the next norm, which performs it in fp32. ``hidden_states`` is the previous
+    layer's MLP output, or the embeddings for the first layer, which receives ``residual=None``. The returned
+    ``branch_output`` is this layer's MLP output, not yet added to the returned ``residual``; the next layer's input
+    norm, or the model's final norm, adds them. The token mixer is the stock one. With the layer's fp32 residual
+    setting, the residual is carried in fp32 from the first layer on.
+    """
+    fp32_residual = getattr(self, _FP32_RESIDUAL_ATTRIBUTE, False)
+    if residual is None:
+        residual = _fp32_residual_seed(hidden_states) if fp32_residual else hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+    else:
+        hidden_states, residual = _fused_add_rms_norm(self.input_layernorm, hidden_states, residual, fp32_residual)
+
+    # Token Mixer
+    if self.block_type == "linear_attention":
+        hidden_states = self.linear_attn(
+            hidden_states=hidden_states,
+            cache=cache,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+    else:
+        # Self Attention
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+
+    # Fully Connected
+    hidden_states, residual = _fused_add_rms_norm(
+        self.post_attention_layernorm, hidden_states, residual, fp32_residual
+    )
+    hidden_states = self.mlp(hidden_states)
+    return hidden_states, residual
+
+
+def _text_model_forward_body_525(
+    self,
+    input_ids=None,
+    attention_mask=None,
+    position_ids=None,
+    cache=None,
+    inputs_embeds=None,
+    use_cache=None,
+    **kwargs,
+):
+    """The stock ``Qwen3_5TextModel.forward`` with a layer loop that carries ``(hidden_states, residual)``."""
+    collected = _active_collector.get()
+    if collected is not None and "hidden_states" in collected:
+        raise NotImplementedError(
+            "output_hidden_states is not available with fp32_parity: the decoder layers pass the branch output and "
+            "the residual separately, not their sum. Set the huggingface loader option fp32_parity to false to get "
+            "the per-layer hidden states."
+        )
+
+    if (input_ids is None) ^ (inputs_embeds is not None):
+        raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+    if inputs_embeds is None:
+        inputs_embeds = self.embed_tokens(input_ids)
+
+    if use_cache and cache is None:
+        cache = modeling.DynamicCache(config=self.config)
+
+    # the hard coded `4` is for text, temporal, height and width.
+    if position_ids is None:
+        past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+        position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+        position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
+    elif position_ids.ndim == 2:
+        position_ids = position_ids[None, ...].expand(4, position_ids.shape[0], -1)
+
+    if position_ids.ndim == 3 and position_ids.shape[0] == 4:
+        text_position_ids = position_ids[0]
+        position_ids = position_ids[1:]
+    else:
+        text_position_ids = None
+
+    if not isinstance(causal_mask_mapping := attention_mask, dict):
+        # Prepare mask arguments
+        mask_kwargs = {
+            "config": self.config,
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": cache,
+            "position_ids": text_position_ids,
+        }
+        # Create the masks
+        causal_mask_mapping = {
+            "full_attention": modeling.create_causal_mask(**mask_kwargs),
+            "linear_attention": modeling.create_recurrent_attention_mask(**mask_kwargs),
+        }
+
+    hidden_states = inputs_embeds
+    position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+    residual = None
+    for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+        hidden_states, residual = decoder_layer(
+            hidden_states,
+            residual,
+            position_embeddings=position_embeddings,
+            attention_mask=causal_mask_mapping[self.config.layer_types[i]],
+            position_ids=text_position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    if residual is None:
+        hidden_states = self.norm(hidden_states)
+    else:
+        hidden_states, _ = _fused_add_rms_norm(self.norm, hidden_states, residual)
+
+    return modeling.BaseModelOutputWithPast(
+        last_hidden_state=hidden_states,
+        cache=cache,
+    )
+
+
+def _checkpointed_decoder_layer_forward_525(self, *args, **kwargs):
+    # Transformers 5.25 checkpoints forward, which the instance patch replaces.
+    if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+        disabled = []
+        if kwargs.get("use_cache"):
+            kwargs["use_cache"] = False
+            disabled.append("use_cache=False")
+        if not self._can_checkpoint_with_cache:
+            for name in ("cache", "layer_past"):
+                if kwargs.get(name) is not None:
+                    kwargs[name] = None
+                    disabled.append(f"{name}=None")
+        if disabled:
+            modeling.logger.warning_once(
+                f"Caching is incompatible with gradient checkpointing in {self.__class__.__name__}. "
+                f"Setting {', '.join(disabled)}."
+            )
+        return self._gradient_checkpointing_func(functools.partial(_decoder_layer_forward_525, self, **kwargs), *args)
+    return _decoder_layer_forward_525(self, *args, **kwargs)
+
+
 def _text_model_forward():
     """``_text_model_forward_body`` under the stock forward's decorators."""
-    return modeling.merge_with_config_defaults(modeling.capture_outputs(_text_model_forward_body))
+    body = _text_model_forward_body_525 if _NEW_CACHE_API else _text_model_forward_body
+    if _NEW_CACHE_API:
+        body = modeling.deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")(body)
+    return modeling.merge_with_config_defaults(modeling.capture_outputs(body))
 
 
 def _text_models(model: nn.Module) -> list[nn.Module]:
@@ -436,11 +623,16 @@ def apply_fp32_parity(model: nn.Module, *, sequence_parallel: bool, fp32_residua
     for text_model in text_models:
         _check_text_model(text_model)
     text_model_forward = _text_model_forward()
+    decoder = _decoder_layer_forward
+    if _NEW_CACHE_API:
+        decoder = modeling.deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")(
+            _checkpointed_decoder_layer_forward_525
+        )
     for text_model in text_models:
         for norm in _norms(text_model):
             setattr(norm, _NORM_EPSILON_ATTRIBUTE, _norm_epsilon(norm))
         for layer in text_model.layers:
-            layer.forward = types.MethodType(_decoder_layer_forward, layer)
+            layer.forward = types.MethodType(decoder, layer)
             setattr(layer, _FP32_RESIDUAL_ATTRIBUTE, fp32_residual)
             if layer.block_type == "full_attention":
                 attention_forward = _fp32_rope_forward(type(layer.self_attn).forward)

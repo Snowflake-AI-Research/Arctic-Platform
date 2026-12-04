@@ -214,6 +214,22 @@ def test_shared_loader_numerics_matches_previous_composition_and_real_load(tmp_p
         _assert_same_run(output, grads, expected_output, expected_grads)
 
 
+def test_loaded_gated_norm_rounding_survives_train_eval_transitions(tmp_path):
+    from arctic_platform.model.implementations.gpu.vllm_rounding import _rms_norm_gated_once_forward
+    from arctic_platform.model.loaders.huggingface import load_huggingface
+
+    _tiny_model().save_pretrained(tmp_path)
+    model = load_huggingface(
+        LoaderContext(spec=ModelSpec(model_path_or_name=str(tmp_path), loader="huggingface", dtype="bfloat16"))
+    ).model
+    norm = model.model.layers[0].linear_attn.norm
+    forward = norm.forward.__func__
+    assert forward is _rms_norm_gated_once_forward
+    for training in (True, False, True):
+        model.train(training)
+        assert norm.forward.__func__ is forward
+
+
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 def test_shared_loader_numerics_passes_sequence_parallel_policy(monkeypatch, sequence_parallel):
     from arctic_platform.model.loaders.huggingface import HuggingfaceOptions
@@ -253,7 +269,12 @@ def test_copied_text_model_forward_differs_from_stock_only_in_the_layer_loop():
     stock = _body_lines(modeling_qwen3_5.Qwen3_5TextModel.forward)
     stock_body = stock[stock.index(first) :]
     # The copy reaches the stock module's names through ``modeling.``.
-    copied = [line.replace("modeling.", "") for line in _body_lines(hf_dense_parity._text_model_forward_body)]
+    body = (
+        hf_dense_parity._text_model_forward_body_525
+        if hf_dense_parity._NEW_CACHE_API
+        else hf_dense_parity._text_model_forward_body
+    )
+    copied = [line.replace("modeling.", "") for line in _body_lines(body)]
     copied_body = copied[copied.index(first) :]
     changes = [
         (tag, stock_body[i1:i2], copied_body[j1:j2])
@@ -271,7 +292,12 @@ def test_copied_text_model_forward_differs_from_stock_only_in_the_layer_loop():
 
 def test_replaced_decoder_layer_forward_keeps_the_stock_token_mixer():
     stock = _body_lines(modeling_qwen3_5.Qwen3_5DecoderLayer.forward)
-    copied = _body_lines(hf_dense_parity._decoder_layer_forward)
+    decoder = (
+        hf_dense_parity._decoder_layer_forward_525
+        if hf_dense_parity._NEW_CACHE_API
+        else hf_dense_parity._decoder_layer_forward
+    )
+    copied = _body_lines(decoder)
     start = 'if self.block_type == "linear_attention":'
     stock_mixer = stock[stock.index(start) : stock.index("hidden_states = residual + hidden_states")]
     copied_mixer = copied[copied.index(start) : copied.index(start) + len(stock_mixer)]
@@ -434,6 +460,19 @@ def test_patched_backward_matches_the_reference_loop():
             torch_assert_close(parameter.grad, expected.grad, msg=name)
 
 
+def test_cache_matches_full_forward():
+    model = _patched(_tiny_model(dtype=torch.float32)).eval()
+    ids = _input_ids()
+    with torch.no_grad():
+        expected = model.model(input_ids=ids, use_cache=False).last_hidden_state[:, -1:]
+        prefix = model.model(input_ids=ids[:, :-1], use_cache=True)
+        cache_key = "cache" if hf_dense_parity._NEW_CACHE_API else "past_key_values"
+        actual = model.model(
+            input_ids=ids[:, -1:], use_cache=True, **{cache_key: getattr(prefix, cache_key)}
+        ).last_hidden_state
+    torch_assert_close(actual, expected, rtol=0, atol=1e-5)
+
+
 def test_rotary_embedding_is_evaluated_in_fp32():
     set_seed(0)
     q = torch.randn(1, 2, _SEQ, 16).to(torch.bfloat16)
@@ -550,6 +589,45 @@ def test_tensors_each_checkpointed_layer_receives(mode):
         "stock": [[torch.bfloat16]] * 4,
     }
     assert received == expected[mode]
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_checkpointed_layer_hooks_run_once(mode):
+    if not hf_dense_parity._NEW_CACHE_API:
+        return
+    model = _model_in_mode(mode)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    calls = [0] * len(model.model.layers)
+    for index, layer in enumerate(model.model.layers):
+
+        def count_hook(_module, _args, index=index):
+            calls[index] += 1
+
+        layer.register_forward_pre_hook(count_hook)
+    _forward_backward(model)
+    assert calls == [1] * len(calls)
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_checkpointed_layers_do_not_write_to_cache(mode):
+    if not hf_dense_parity._NEW_CACHE_API:
+        return
+    model = _model_in_mode(mode)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    caches = []
+    for layer in model.model.layers:
+        mixer = layer.linear_attn if layer.block_type == "linear_attention" else layer.self_attn
+        mixer.register_forward_pre_hook(
+            lambda _module, _args, kwargs: caches.append(kwargs.get("cache")), with_kwargs=True
+        )
+    output = model.model(input_ids=_input_ids(), use_cache=True)
+    output.last_hidden_state.float().pow(2).mean().backward()
+    assert caches and all(cache is None for cache in caches)
+    caches.clear()
+    with torch.no_grad():
+        output = model.model(input_ids=_input_ids(), use_cache=True)
+    assert all(cache is output.cache for cache in caches)
+    assert output.cache.get_seq_length() == _SEQ
 
 
 def _eligible_on_any_device(self: ActivationOffloadManager, tensor: torch.Tensor) -> bool:
@@ -960,6 +1038,14 @@ def test_a_class_level_replacement_is_named_with_its_source(monkeypatch):
     assert _instance_forwards(model) == []
 
 
+def test_unrecognized_rotary_replacement_is_rejected(monkeypatch):
+    monkeypatch.setattr(modeling_qwen3_5, "apply_rotary_pos_emb", _replacement_forward)
+    model = _tiny_model()
+    with pytest.raises(RuntimeError, match="apply_rotary_pos_emb"):
+        hf_dense_parity.apply_fp32_parity(model, sequence_parallel=False)
+    assert _instance_forwards(model) == []
+
+
 def test_the_custom_moe_builders_class_patch_is_named():
     # Building a custom Qwen3.5-MoE model patches the stock dense classes for packed sequences, process-wide.
     from arctic_platform.model.implementations.qwen35 import model_builder
@@ -996,7 +1082,7 @@ def _cpu_liger(monkeypatch) -> list[nn.Module]:
     monkeypatch.setattr(liger_rms_norm.LigerRMSNorm, "forward", rms_norm_forward)
     monkeypatch.setattr(liger_swiglu, "_swiglu_dispatch", lambda gate, up: F.silu(gate) * up)
     # The liger patch rebinds these process-wide; monkeypatch restores them after the test.
-    for name in ("Qwen3_5RMSNorm", "Qwen3_5MLP"):
+    for name in ("Qwen3_5RMSNorm", "Qwen3_5MLP", "apply_rotary_pos_emb_vision"):
         monkeypatch.setattr(modeling_qwen3_5, name, getattr(modeling_qwen3_5, name))
     for cls in (modeling_qwen3_5.Qwen3_5ForCausalLM, modeling_qwen3_5.Qwen3_5ForConditionalGeneration):
         monkeypatch.setattr(cls, "forward", cls.forward)
