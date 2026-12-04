@@ -1671,8 +1671,24 @@ class InferenceWorker(StreamingWorkerMixin):
             raise RuntimeError("router-replay sender group is not initialized")
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
-        result = self._router_replay_group.send(self._router_replay_tx)
-        result["tx_stats"] = self._router_replay_tx.stats()
+        import torch
+
+        group, cache_tx = self._router_replay_group, self._router_replay_tx
+        stream = None
+        if group.device.type == "cuda":
+            from vllm.utils.torch_utils import current_stream
+
+            stream = current_stream()
+
+        def send() -> dict[str, Any]:
+            if stream is not None:
+                # vLLM's setter: PyNccl and the exchange's sync stay on the stream the cache's copies are queued on.
+                torch.cuda.set_stream(stream)
+            return group.send(cache_tx)
+
+        # Off the event loop: discards, health checks and metrics are answered while the exchange blocks.
+        result = await asyncio.to_thread(send)
+        result["tx_stats"] = cache_tx.stats()
         return result
 
     async def discard_router_replay(self, sample_ids: list[str]) -> dict[str, Any]:
