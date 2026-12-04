@@ -90,6 +90,19 @@ def test_exports_match_all():
     assert sorted(server._EXPORTS) == sorted(server.__all__)
 
 
+def test_type_checking_imports_match_exports():
+    # Type checkers see the exports only through these imports, since __getattr__ is hidden from them.
+    tree = ast.parse(Path(server.__file__).read_text())
+    block = next(n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING")
+    imported = {
+        alias.asname or alias.name: node.module.removeprefix(f"{server.__name__}.")
+        for node in block.body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert imported == server._EXPORTS
+
+
 def test_dir_lists_exports_before_they_load():
     assert set(server.__all__) <= set(dir(server))
 
@@ -122,9 +135,13 @@ def test_stand_in_submodule_in_sys_modules_is_returned_and_not_pinned(monkeypatc
     assert server.stand_in_for_test is second
 
 
-def test_name_that_cannot_be_a_submodule_is_absent():
+def test_name_that_cannot_be_a_submodule_is_absent(monkeypatch):
     assert not hasattr(server, "a.b")
     assert not hasattr(server, "")
+    assert not hasattr(server, "__pycache__")
+    assert f"{server.__name__}.__pycache__" not in sys.modules
+    monkeypatch.setitem(sys.modules, f"{server.__name__}.blocked_for_test", None)
+    assert not hasattr(server, "blocked_for_test")
 
 
 def test_attribute_error_while_importing_a_submodule_keeps_its_cause(monkeypatch):

@@ -44,13 +44,15 @@ def _import_submodule(submodule):
 
 
 def _is_submodule(name):
-    if "." in name:
-        # find_spec would import the parent of "weight_sync.utils" just to answer.
+    if "." in name or name.startswith("_"):
+        # find_spec would import the parent of "weight_sync.utils" just to answer, and would find
+        # directories such as __pycache__; no submodule here is named with a leading underscore.
         return False
     full_name = f"{__name__}.{name}"
     if full_name in sys.modules:
-        # Includes spec-less stand-ins that tests put in sys.modules, which find_spec rejects.
-        return True
+        # Includes spec-less stand-ins that tests put in sys.modules, which find_spec rejects;
+        # a None entry blocks the import.
+        return sys.modules[full_name] is not None
     return importlib.util.find_spec(full_name) is not None
 
 
