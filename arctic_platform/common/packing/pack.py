@@ -120,6 +120,7 @@ def pack_microbatch(
 
     batch_size, sequence_length = attention_mask.shape
     if media:
+        assert spec is not None, "split_media refuses media leaves without a spec"
         check_media(media, batch_size, spec=spec, spatial_merge_size=spatial_merge_size)
     valid_sequence_lengths = attention_mask.sum(dim=1, dtype=torch.int32)
     # Each row is billed its token count and then read from its first column, so validity has to sit at the
