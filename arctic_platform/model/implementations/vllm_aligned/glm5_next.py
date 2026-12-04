@@ -229,6 +229,14 @@ def _log_phases(tokens: int) -> None:
         if os.environ.get(PROFILE_ENV) == "all":
             logging.getLogger(__name__).warning("vllm_aligned rank profile: rank=%d tokens=%d %s", rank, _CALL["tokens"],
                                                 line)  # fmt: skip
+    if torch.cuda.is_available() and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+        import logging
+
+        # Before the forward: what the parameters, gradients and optimizer buffers hold; logged now, as a call that
+        # runs out of memory never reaches the next profile line.
+        logging.getLogger(__name__).warning("vllm_aligned call start: tokens=%d allocated=%.2f GiB reserved=%.2f GiB",
+                                            tokens, torch.cuda.memory_allocated() / 2**30,
+                                            torch.cuda.memory_reserved() / 2**30)  # fmt: skip
     _ARENA["offset"], _ARENA["spilled"] = 0, 0
     if os.environ.get(MALLOC_TRIM_ENV) == "1":
         libc = _libc()
