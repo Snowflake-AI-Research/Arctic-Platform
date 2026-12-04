@@ -216,7 +216,8 @@ def sft_ce_sum_from_hidden(
     else:  # memory
         flat_hidden = shift_hidden.reshape(-1, shift_hidden.shape[-1])
         flat_labels = safe_labels.reshape(-1)
-        chunk_rows = logits_chunk_rows(model.config.vocab_size, peak_mem_gib)
+        vocab_size = getattr(model.config, "vocab_size", None) or model.config.get_text_config().vocab_size
+        chunk_rows = logits_chunk_rows(vocab_size, peak_mem_gib)
         num_shards = max(1, -(flat_hidden.shape[0] // -chunk_rows))  # ceil division
         # Bind fp32 CE so it flows through the (replayed) tiled forward, matching the compute/none paths.
         # DeepSpeed must see exactly one lm_head.weight reduction after every tiled shard has accumulated.
@@ -258,6 +259,39 @@ def _batch_is_packed(batch: dict, meta: dict) -> bool:
     return bool(((flat[1:] == 0) & (flat[:-1] != 0)).any().item())
 
 
+def unpad_vision_inputs(pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row-aligned vision wire layout -> the flat layout Qwen-VL style models take.
+
+    The wire batch is split along dim 0 across DP ranks and GAS microbatches, so
+    vision tensors must keep one leading row per sample:
+
+    * ``pixel_values`` ``[B, P, D]``: the sample's patches, zero-padded to ``P``.
+    * ``image_grid_thw`` ``[B, N, 3]``: one ``(t, h, w)`` per image, all-zero rows for padding.
+
+    Returns ``pixel_values`` ``[sum(t*h*w), D]`` and ``image_grid_thw`` ``[n_images, 3]``,
+    in sample order (the order the processor emitted the image placeholders).
+    """
+    if pixel_values.ndim != 3 or image_grid_thw.ndim != 3 or image_grid_thw.shape[-1] != 3:
+        raise ValueError(
+            "SFT vision inputs must be row-aligned: pixel_values [B, P, D] and image_grid_thw [B, N, 3]; "
+            f"got {tuple(pixel_values.shape)} and {tuple(image_grid_thw.shape)}"
+        )
+    if pixel_values.shape[0] != image_grid_thw.shape[0]:
+        raise ValueError("pixel_values and image_grid_thw must have the same batch dimension")
+    patches, grids = [], []
+    for row in range(pixel_values.shape[0]):
+        grid = image_grid_thw[row]
+        grid = grid[grid.prod(dim=-1) > 0]
+        n_patches = int(grid.prod(dim=-1).sum().item())
+        if n_patches > pixel_values.shape[1]:
+            raise ValueError(
+                f"row {row}: image_grid_thw needs {n_patches} patches but only {pixel_values.shape[1]} sent"
+            )
+        patches.append(pixel_values[row, :n_patches])
+        grids.append(grid)
+    return torch.cat(patches, dim=0), torch.cat(grids, dim=0)
+
+
 def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_logits: bool) -> dict[str, Any]:
     """Build HF causal-LM kwargs, honoring packed vs dense batches.
 
@@ -288,6 +322,15 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
         attn = batch["attention_mask"]
         if not bool(torch.all(attn != 0).item()):
             model_kwargs["attention_mask"] = attn
+    # Vision-language models (loader option modality="vision_language"): row-aligned, see unpad_vision_inputs.
+    if batch.get("pixel_values") is not None:
+        if batch.get("image_grid_thw") is None:
+            raise ValueError("pixel_values requires image_grid_thw")
+        model_kwargs["pixel_values"], model_kwargs["image_grid_thw"] = unpad_vision_inputs(
+            batch["pixel_values"], batch["image_grid_thw"]
+        )
+    if batch.get("mm_token_type_ids") is not None:
+        model_kwargs["mm_token_type_ids"] = batch["mm_token_type_ids"]
     if not need_logits:
         model_kwargs["labels"] = labels
     return model_kwargs
