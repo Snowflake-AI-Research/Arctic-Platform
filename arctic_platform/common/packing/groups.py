@@ -161,22 +161,25 @@ def split_groups_to_count(
     valid_lengths: Sequence[int],
     target_count: int,
 ) -> List[List[int]]:
-    """Split row groups until there are ``target_count`` of them, or until no group holds more than one row.
+    """Split row groups until there are ``target_count`` of them, or until no group holds more than one valid row.
 
     Every rank of a request runs the same number of model calls, so a shard whose rows fit in fewer needs more
     calls than its own budget asked for. Splitting is the cheap way to get them: the tokens are unchanged, so
     each call still does real work, where repeating a call would spend a forward and a backward on a result
     that is discarded. The group holding the most tokens gives up its longest row, which keeps the widest call
     from being the one that stays widest. Splitting can only lower a group's token count, so the budget still
-    holds. A shard with fewer rows than ``target_count`` comes back short, having nothing left to split, and
-    its caller pads the remainder.
+    holds. An all-pad row is never split off, since a call of only pad rows has no tokens to run. A shard with
+    fewer valid rows than ``target_count`` comes back short, having nothing left to split, and its caller pads
+    the remainder.
     """
     if target_count < len(groups):
         raise ValueError(f"cannot reduce {len(groups)} group(s) to {target_count}")
 
     result = [list(group) for group in groups]
     while len(result) < target_count:
-        splittable = [index for index, group in enumerate(result) if len(group) > 1]
+        splittable = [
+            index for index, group in enumerate(result) if sum(1 for row in group if valid_lengths[row] > 0) > 1
+        ]
         if not splittable:
             break
         source = max(splittable, key=lambda index: sum(valid_lengths[row] for row in result[index]))
