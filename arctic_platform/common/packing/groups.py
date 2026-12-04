@@ -128,6 +128,7 @@ def select_rows(
 
     result = map_batch_values(rest, selected)
     if media:
+        assert spec is not None, "split_media refuses media leaves without a spec"
         result.update(select_media_rows(media, index, n_rows, spec=spec, spatial_merge_size=spatial_merge_size))
     return result
 

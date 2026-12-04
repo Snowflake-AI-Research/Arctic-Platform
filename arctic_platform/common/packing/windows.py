@@ -92,6 +92,7 @@ def token_shard(
 
     window = map_batch_values(packed, sliced)
     if media:
+        assert spec is not None, "split_media refuses media leaves without a spec"
         window.update(
             window_media(
                 media,
