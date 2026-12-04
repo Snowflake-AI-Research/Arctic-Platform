@@ -80,6 +80,30 @@ def test_neural_skip_drafting_does_not_execute_the_model():
     assert not hasattr(proposer.model, 'calls')
 
 
+def test_hybrid_uses_suffix_score_even_when_width_equals_neural_heads():
+    proposer = _neural()
+    proposer.num_speculative_steps = 3
+    proposer.speculative_config.num_speculative_tokens = 3
+
+    class Suffix:
+        def start_history_copy(self, *args):
+            return None
+
+        def propose(self, *args):
+            self.last_draft_lengths = {'a': 2, 'b': 3}
+            self.last_draft_scores = {'a': 3.1, 'b': 2.9}
+            assert args[-2] is True
+            return torch.tensor([[7, 8, -1], [9, 9, 9]])
+
+    proposer.suffix = Suffix()
+    batch = SimpleNamespace(num_reqs=2, req_ids=['a', 'b'],
+                            query_start_loc=torch.tensor([0, 1, 2]), idx_mapping=torch.tensor([0, 1]))
+    drafts = _propose(proposer, batch, torch.arange(4).reshape(2, 2),
+                      torch.tensor([1, 1]), torch.tensor([0, 0]), torch.tensor([[101], [102], [103]]))
+    assert drafts.tolist() == [[7, 8, -1], [102, 102, 102]]
+    assert proposer.last_draft_lengths == {'a': 2, 'b': 3}
+
+
 def test_suffix_preserves_cache_algorithm_and_does_not_duplicate_resumed_history():
     config = _config(num_speculative_tokens=3)
     prompt = [1, 2, 3, 1, 2, 3]
@@ -109,3 +133,47 @@ def test_suffix_preserves_cache_algorithm_and_does_not_duplicate_resumed_history
     assert not proposer._lengths
     proposer.reset_state()
     assert not proposer.cache.cached_requests
+
+
+def test_hybrid_scores_full_suffix_before_truncating(monkeypatch):
+    config = _config(num_speculative_tokens=3)
+    states = SimpleNamespace(
+        req_id_to_index={'a': 0}, total_len=SimpleNamespace(gpu=torch.tensor([4])),
+        prompt_len=SimpleNamespace(np=np.array([4])),
+        all_token_ids=SimpleNamespace(gpu=torch.tensor([[1, 2, 3, 4] + [0] * 28])),
+    )
+    proposer = SuffixProposer(SimpleNamespace(speculative_config=config,
+                                              model_config=SimpleNamespace(max_model_len=32)),
+                              torch.device('cpu'), states)
+    calls = []
+
+    def speculate(*args, **kwargs):
+        calls.append(kwargs['max_spec_tokens'])
+        return SimpleNamespace(token_ids=[5, 6, 7, 8], score=3.5)
+
+    monkeypatch.setattr(proposer.cache, 'speculate', speculate)
+    batch = SimpleNamespace(num_reqs=1, req_ids=['a'], idx_mapping=torch.tensor([0]))
+    drafts = _propose(proposer, batch, None, torch.tensor([1]), None, None, score_beyond_width=True)
+    assert calls == [16]
+    assert drafts.tolist() == [[5, 6, 7]]
+    assert proposer.last_draft_scores == {'a': 3.5}
+
+
+def test_suffix_recovers_when_token_history_jumps_or_rewinds():
+    config = _config(num_speculative_tokens=2)
+    states = SimpleNamespace(
+        req_id_to_index={'a': 0}, total_len=SimpleNamespace(gpu=torch.tensor([3])),
+        prompt_len=SimpleNamespace(np=np.array([3])),
+        all_token_ids=SimpleNamespace(gpu=torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9] + [0] * 23])),
+    )
+    proposer = SuffixProposer(SimpleNamespace(speculative_config=config,
+                                              model_config=SimpleNamespace(max_model_len=32)),
+                              torch.device('cpu'), states)
+    batch = SimpleNamespace(num_reqs=1, req_ids=['a'], idx_mapping=torch.tensor([0]))
+    _propose(proposer, batch, None, torch.tensor([1]), None, None)
+    states.total_len.gpu[0] = 9
+    _propose(proposer, batch, None, torch.tensor([1]), None, None)
+    assert proposer._history['a'] == list(range(1, 10))
+    states.total_len.gpu[0] = 4
+    _propose(proposer, batch, None, torch.tensor([1]), None, None)
+    assert proposer._history['a'] == [1, 2, 3, 4]

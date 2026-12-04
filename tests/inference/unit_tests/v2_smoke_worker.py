@@ -35,6 +35,11 @@ class SmokeWorkerExtension:
 
     def inspect_smoke(self):
         runner = self.model_runner
+        if runner.shift_model is not None:
+            base = runner.compilation_config.static_forward_context
+            for name, layer in runner.shift_forward_context.items():
+                if name in base and hasattr(base[name], "kv_cache"):
+                    assert layer.kv_cache is base[name].kv_cache
         draft = runner.get_draft_model()
         if draft is not None:
             expected = {name: param.detach().clone() for name, param in draft.named_parameters()
@@ -141,7 +146,7 @@ def main():
     def compare(reference, actual, check_logprobs=True):
         from arctic_platform.testing_utils import torch_assert_close
         for expected, output in zip(reference, actual):
-            assert expected["tokens"] == output["tokens"]
+            assert expected["tokens"] == output["tokens"], (expected["tokens"], output["tokens"])
             if not check_logprobs:
                 continue
             for key in ("logprobs", "prompt_logprobs"):
@@ -167,7 +172,7 @@ def main():
         assert not forest or all(s["forest_steps"] > 0 for s in stats)
         compare(result["with_prompt_logprobs"], generate(True), check_logprobs=False)
     Path(output_path).write_text(json.dumps(result))
-    llm.llm_engine.engine_core.shutdown()
+    llm.llm_engine.engine_core.shutdown(timeout=options.pop("shutdown_grace", None))
     print("offline v2 generation and sleep/wake passed")
 
 

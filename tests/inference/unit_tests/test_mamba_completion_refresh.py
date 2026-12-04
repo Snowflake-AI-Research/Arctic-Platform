@@ -6,6 +6,8 @@ Otherwise read the installed vLLM package without importing its GPU runtime.
 
 import ast
 from collections import defaultdict, deque, namedtuple
+import ctypes
+import gc
 import importlib.util
 import itertools
 import os
@@ -14,7 +16,6 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from vllm.utils.gc_utils import untracked_list
 
 
 def methods(root, file, cls, names, keep_classmethod=False):
@@ -101,7 +102,15 @@ def manager_methods(monkeypatch):
         type_ignores=[],
     )
     global ns
-    ns = {"untracked_list": untracked_list, "defaultdict": defaultdict, "MambaSpec": SimpleNamespace, "cdiv": lambda a, b: (a + b - 1) // b}
+    gc_funcs = [node for node in ast.parse((root.parent.parent / "utils/gc_utils.py").read_text()).body
+                if isinstance(node, ast.FunctionDef) and node.name in {"gc_untrack", "untracked_list"}]
+    untrack = ctypes.pythonapi.PyObject_GC_UnTrack
+    untrack.argtypes = [ctypes.py_object]
+    untrack.restype = None
+    ns = {"gc": gc, "_PyObject_GC_UnTrack": untrack, "defaultdict": defaultdict,
+          "MambaSpec": SimpleNamespace, "cdiv": lambda a, b: (a + b - 1) // b}
+    gc_module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *gc_funcs], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(gc_module), str(root), "exec"), ns)  # noqa: S102
     exec(compile(ast.fix_missing_locations(module), str(root), "exec"), ns)  # noqa: S102
     target = ModuleType("vllm.v1.core.single_type_kv_cache_manager")
     target.MambaManager = ns["Manager"]
@@ -122,6 +131,8 @@ def manager_methods(monkeypatch):
         ("config", "ensure_dflash_max_position_patch"),
         ("router_replay", "ensure_router_replay_vllm_patches"),
         ("xgrammar_stop_mask", "ensure_xgrammar_stop_mask_fix"),
+        ("spec_decode_grammar", "ensure_spec_decode_grammar_fix"),
+        ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
         ("dense_prompt_logprobs", "ensure_dense_prompt_logprobs_patch"),
         ("hybrid_state_fixes", "apply_hybrid_state_fixes"),
         ("tp_spec_decode_sync", "ensure_tp_spec_decode_sync"),

@@ -144,7 +144,7 @@ class InferenceServicer(inference_pb2_grpc.InferenceServiceServicer):
 
         # Ensure we have a request ID
         request_id = request.request_id or str(uuid.uuid4())
-        pooling_params = PoolingParams()
+        pooling_params = PoolingParams(task="embed")
 
         # Validate the request contains the required number of prompts
         n_prompts = request.n_prompts
@@ -224,6 +224,12 @@ class InferenceServicer(inference_pb2_grpc.InferenceServiceServicer):
                 error="No encoding result",
             )
 
+        if any(tensor.ndim != 1 or tensor.shape != embedding_tensors[0].shape for tensor in embedding_tensors):
+            return inference_pb2.EncodeResponse(
+                request_id=request_id,
+                error="Expected one embedding vector of the same size per prompt",
+            )
+
         # Get embedding dimension from the first result
         embedding_dim = embedding_tensors[0].shape[0]
 
@@ -289,7 +295,6 @@ class InferenceServicer(inference_pb2_grpc.InferenceServiceServicer):
                 dtype=str(model_config.dtype),
                 ready=self.ready,
                 parallel_config=str(config.parallel_config),
-                decoding_config=str(config.decoding_config),
                 scheduler_config=str(config.scheduler_config),
                 lora_config=str(config.lora_config),
             )

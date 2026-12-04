@@ -86,6 +86,53 @@ def install_ulysses_dispatch():
     runner_module.dispatch_cg_and_sync_dp = dispatch
 
 
+def install_shift_profiling_cleanup():
+    from vllm.v1.worker.gpu import cudagraph_utils
+
+    original = cudagraph_utils._teardown_profiling_state
+    if getattr(original, "_arctic_shift", False):
+        return
+
+    def teardown(runner):
+        if getattr(runner, "shift_model", None) is not None:
+            layers = list(runner.shift_forward_context.values()) + list(runner.shift_model.modules())
+            cudagraph_utils.clear_layer_kv_caches(layers)
+            runner.shift_cudagraph_manager = None
+        return original(runner)
+
+    teardown._arctic_shift = True
+    cudagraph_utils._teardown_profiling_state = teardown
+
+
+def scale_ulysses_graph_sizes(config, size, max_tokens):
+    compilation = config.compilation_config
+    prefill = compilation.prefill_cudagraph_capture_token_sizes or []
+    scaled = sorted({n * size for n in prefill if n * size <= max_tokens})
+    if not scaled:
+        return
+    compilation.prefill_cudagraph_capture_token_sizes = scaled
+    compilation.max_prefill_cudagraph_capture_tokens = scaled[-1]
+    compilation.cudagraph_capture_sizes = None
+    compilation.max_cudagraph_capture_size = None
+    query_lens = config.get_decode_cudagraph_query_lens(config.uniform_decode_query_len)
+    config._split_cudagraph_capture_sizes(False, query_lens)
+
+
+def trim_shift_graphs(manager, threshold):
+    needed = set()
+    for (tokens, _), candidates in manager._candidates.items():
+        if tokens <= threshold:
+            needed.update(candidates)
+    for (query_len, _, _), descriptors in manager._decode_descs.items():
+        for num_reqs, desc in enumerate(descriptors):
+            if num_reqs * query_len <= threshold:
+                needed.add(desc)
+    manager._capture_descs = {
+        mode: kept for mode, descs in manager._capture_descs.items()
+        if (kept := [desc for desc in descs if desc in needed])
+    }
+
+
 class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
     _orig_init = GPUModelRunner.__init__
     _orig_load_model = GPUModelRunner.load_model
@@ -101,6 +148,7 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
 
     def __init__(self, vllm_config, device):
         install_ulysses_dispatch()
+        install_shift_profiling_cleanup()
         self._orig_init(vllm_config, device)
         self.use_ulysses = getattr(self.parallel_config, "ulysses_sequence_parallel_size", 1) > 1
         self.shift_model = None
@@ -110,6 +158,9 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
     def load_model(self, load_dummy_weights=False, *, model=None, **kwargs):
         shift_config = (copy.deepcopy(self.vllm_config)
                         if self.parallel_config.enable_shift_parallel else None)
+        if self.use_ulysses:
+            scale_ulysses_graph_sizes(self.vllm_config, self.parallel_config.ulysses_sequence_parallel_size,
+                                      self.max_num_tokens)
         self._orig_load_model(load_dummy_weights, model=model, **kwargs)
         if self.use_ulysses:
             self.monkeypatch_forward()
@@ -201,22 +252,28 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
                 return desc
 
             self.cudagraph_manager.dispatch = aligned_dispatch
-            for mode, descriptors in self.cudagraph_manager._capture_descs.items():
-                self.cudagraph_manager._capture_descs[mode] = [
-                    desc for desc in descriptors if desc.num_tokens % self.parallel_config.ulysses_sequence_parallel_size == 0
-                ]
+            threshold = self.parallel_config.shift_parallel_threshold if self.shift_model is not None else 0
+            self.cudagraph_manager._capture_descs = {
+                mode: kept for mode, descriptors in self.cudagraph_manager._capture_descs.items()
+                if (kept := [desc for desc in descriptors
+                             if desc.num_tokens % size == 0 and desc.num_tokens > threshold])
+            }
         if self.shift_model is None:
             return
-        base_context = self.compilation_config.static_forward_context
-        for name, layer in self.shift_forward_context.items():
-            base_layer = base_context.get(name)
-            if base_layer is not None and hasattr(base_layer, "kv_cache"):
-                layer.kv_cache = base_layer.kv_cache
+        self._bind_shift_kv_cache()
         self.shift_cudagraph_manager = ModelCudaGraphManager(
             self.shift_vllm_config, self.device, self.cudagraph_manager.cudagraph_mode,
             decode_query_lens=self.vllm_config.get_decode_cudagraph_query_lens(self.decode_query_len),
             lora_capture_cases=self.lora_capture_cases,
         )
+        trim_shift_graphs(self.shift_cudagraph_manager, self.parallel_config.shift_parallel_threshold)
+
+    def _bind_shift_kv_cache(self):
+        base_context = self.compilation_config.static_forward_context
+        for name, layer in self.shift_forward_context.items():
+            base_layer = base_context.get(name)
+            if base_layer is not None and hasattr(base_layer, "kv_cache"):
+                layer.kv_cache = base_layer.kv_cache
 
     @contextlib.contextmanager
     def _use_shift_model(self, enabled):
@@ -291,8 +348,17 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
     def capture_model(self, **kwargs):
         memory = self._orig_capture_model(**kwargs)
         if self.shift_cudagraph_manager is not None:
+            manager = self.shift_cudagraph_manager
+            if kwargs.get("profile_only", False):
+                from vllm.v1.worker.gpu.cudagraph_utils import _extrapolate_full_graph_memory
+                manager._max_full_descs_to_capture = self.cudagraph_manager._max_full_descs_to_capture
+                manager._capture_mem_samples = []
             with self._use_shift_model(True), self._shift_graph_capture_context():
                 memory += self._orig_capture_model(**kwargs)
+            if kwargs.get("profile_only", False):
+                samples = manager._capture_mem_samples
+                count = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
+                memory += _extrapolate_full_graph_memory(samples, count) - sum(samples)
         return memory
 
     def _compute_shift_logits_perm(self):

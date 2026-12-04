@@ -69,11 +69,12 @@ class PrefixCacheableElasticBlockPool:
         hash_block_size: int = 0,
         enable_kv_cache_events: bool = False,
         pressure_threshold_pct: float = 0.10,
+        num_hash_lookahead_tokens: int = 0,
     ) -> None:
         from kvcached.integration.vllm.interfaces import get_kv_cache_manager
 
         self.num_gpu_blocks = num_gpu_blocks
-        self.num_hash_lookahead_tokens = 0
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self._weak_self = weakref.ref(self)
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size or block_size

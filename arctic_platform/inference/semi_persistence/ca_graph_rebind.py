@@ -964,7 +964,9 @@ def _graph_manager_holders(worker):
     speculator = getattr(mr, "speculator", None)
     holders = [getattr(mr, "cudagraph_manager", None),
                getattr(mr, "shift_cudagraph_manager", None),
-               getattr(speculator, "cudagraph_manager", None)]
+               getattr(speculator, "cudagraph_manager", None),
+               getattr(speculator, "prefill_cudagraph_manager", None),
+               getattr(speculator, "decode_cudagraph_manager", None)]
     draft = mr.get_draft_model() if hasattr(mr, "get_draft_model") else None
     if isinstance(getattr(draft, "cuda_graphs", None), dict):
         # Proposal models capture lazily and retain the live dictionary.

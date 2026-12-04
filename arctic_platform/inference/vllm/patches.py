@@ -45,6 +45,29 @@ logger = init_logger(__name__)
 require_supported_vllm_version("ArcticInference vLLM patches")
 
 
+class SchedulerPatch(ArcticPatch[Scheduler]):
+    _orig_sync_update_from_output = Scheduler.update_from_output
+    _orig_sync_update_draft_token_ids = Scheduler.update_draft_token_ids
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        output = self._orig_sync_update_from_output(scheduler_output, model_runner_output)
+        for req_id, length in getattr(model_runner_output, "_arctic_draft_lengths", {}).items():
+            request = self.requests.get(req_id)
+            if request is not None:
+                request._arctic_draft_length = length
+        return output
+
+    def update_draft_token_ids(self, draft_token_ids):
+        from vllm.v1.outputs import DraftTokenIds
+
+        draft_token_ids = DraftTokenIds(
+            draft_token_ids.req_ids,
+            [tokens[:getattr(self.requests.get(req_id), "_arctic_draft_length", len(tokens))]
+             for req_id, tokens in zip(draft_token_ids.req_ids, draft_token_ids.draft_token_ids)],
+        )
+        return self._orig_sync_update_draft_token_ids(draft_token_ids)
+
+
 class AsyncSchedulerPatch(ArcticPatch[AsyncScheduler]):
 
     _orig_update_after_schedule = AsyncScheduler._update_after_schedule
@@ -92,6 +115,8 @@ class WorkerBasePatch(ArcticPatch[WorkerBase]):
         for patch in (GPUModelRunnerPatch, WorkerPatch):
             if patch not in getattr(patch._arctic_patch_target, "_arctic_patches", {}).values():
                 patch.apply_patch()
+        from arctic_platform.inference.vllm.spec_decode_grammar import ensure_spec_decode_grammar_fix
+        ensure_spec_decode_grammar_fix()
 
         return self._orig_init(*args, **kwargs)
 
@@ -107,6 +132,20 @@ class WorkerPatch(ArcticPatch[Worker]):
 
     _orig_sleep = Worker.sleep
     _orig_wake_up = Worker.wake_up
+    _orig_extend_kv_cache = Worker.extend_kv_cache
+    _orig_worker_shutdown = Worker.shutdown
+
+    def shutdown(self):
+        try:
+            self._orig_worker_shutdown()
+        finally:
+            from arctic_platform.inference.vllm.ulysses import UlyssesWorkerProc
+            UlyssesWorkerProc._destroy_ulysses_parallel()
+
+    def extend_kv_cache(self, num_blocks):
+        self._orig_extend_kv_cache(num_blocks)
+        if self.model_runner.shift_model is not None:
+            self.model_runner._bind_shift_kv_cache()
 
     @staticmethod
     def _save_module_state(module, skip_params: bool = False) -> dict[str, torch.Tensor]:
@@ -212,8 +251,8 @@ def apply_arctic_patches():
 
     WorkerBasePatch.apply_patch()
 
-    # Async scheduler patches for spec decode (disable_by_batch_size
-    # interaction + dynamic draft width allocation).
+    # Scheduler patches for dynamic draft width allocation.
+    SchedulerPatch.apply_patch()
     AsyncSchedulerPatch.apply_patch()
 
     # Patches to vLLM arguments and configuration objects.
