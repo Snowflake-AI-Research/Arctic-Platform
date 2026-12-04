@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Per-step router health statistics, read off merged callback metrics the way a caller sees them."""
+"""Per-request router health statistics, read off merged callback metrics the way a caller sees them."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from arctic_platform.common.callbacks import merge_metrics
 from arctic_platform.model.implementations.debug.config import router_stats_strides
 from arctic_platform.model.implementations.moe.layers.moe import ROUTER_REPLAY_FRESH
 from arctic_platform.model.implementations.moe.layers.moe import TokenChoiceTopKRouter
+from arctic_platform.model.implementations.moe.router_stats import MARGIN_EDGES
 from arctic_platform.model.loaders.glm_moe_dsa import GlmMoeDsaDebugOptions
 from arctic_platform.model.loaders.qwen3_5_moe import DebugModelOptions
 from arctic_platform.model.router_stats import RouterStatsCallback
@@ -41,25 +42,28 @@ def cpu_histc(monkeypatch):
     """The router histograms integer expert ids, which ``torch.histc`` supports only on CUDA."""
     histc = torch.histc
     monkeypatch.setattr(torch, "histc", lambda ids, **kwargs: histc(ids.float(), **kwargs))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: pytest.fail("ran a collective"))
 
 
 def _training_config(stride: int = 1, call_stride: int = 1) -> dict:
     return {"debug": {"router_stats_sample_stride": stride, "router_stats_call_stride": call_stride}}
 
 
-def _hooked(stride: int, call_stride: int = 1):
+def _hooked(stride: int, call_stride: int = 1, score_func: str = "softmax", rank: int = 0):
     torch.manual_seed(0)
     model = torch.nn.Module()
-    model.add_module("router", TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, "softmax", route_norm=True, route_scale=1.0))
-    trainer = SimpleNamespace(model=model)
+    router = TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, score_func, route_norm=True, route_scale=1.0)
+    model.add_module("router", router)
+    trainer = SimpleNamespace(model=model, rank=rank)
     callback = RouterStatsCallback(_training_config(stride, call_stride))
     callback.post_init(trainer)
     return model, callback, trainer
 
 
 def _reported(callback: RouterStatsCallback) -> dict:
-    """Driver-merged shape after one rank logs local totals with ``Reduce.SUM``."""
-    merged = merge_metrics([{"router_stats": (Reduce.SUM, callback._report())}])
+    callback.post_fwd_bwd(SimpleNamespace(rank=0), {})
+    merged = merge_metrics([callback.pending])
+    callback.pending.clear()
     return merged["router_stats"]["router"]
 
 
@@ -76,22 +80,36 @@ def test_a_step_counts_each_routed_token_once_and_skips_replay_pad_rows():
     assert stats["tokens_per_expert"] == pytest.approx([1.0, 2.0, 2.0, 1.0])
     assert stats["sampled_tokens"] == stats["replayed_tokens"] == pytest.approx(3.0)
     own = torch.topk(torch.softmax(model.router.gate(x[:3]), -1), TOP_K).indices
-    agreement = sum(len(set(o.tolist()) & set(r.tolist())) / TOP_K for o, r in zip(own, replayed[:3]))
+    agreement = sum(len(set(o.tolist()) & set(r.tolist())) / TOP_K for o, r in zip(own, replayed[:3], strict=True))
     assert stats["replay_agreement_sum"] == pytest.approx(agreement)
-    assert _reported(hooked)["tokens_per_expert"] == [0.0] * EXPERTS, "a report must reset the per-step totals"
+    hooked.pre_fwd_bwd(trainer)
+    assert not _reported(hooked)["tokens_per_expert"].any(), "the next request must start from zero"
 
 
-def test_driver_sums_local_totals_across_ranks():
-    model, hooked, _trainer = _hooked(stride=1)
-    model.router(torch.randn(4, DIM))
-    local = hooked._report()
-    merged = merge_metrics(
-        [
-            {"router_stats": (Reduce.SUM, local)},
-            {"router_stats": (Reduce.SUM, local)},
-        ]
+@pytest.mark.parametrize("rank", [0, 1])
+def test_every_rank_reports_its_own_request_totals_as_arrays_and_ranks_sum(rank):
+    model = torch.nn.ModuleDict(
+        {
+            name: TokenChoiceTopKRouter(DIM, experts, TOP_K, "softmax", True, 1.0)
+            for name, experts in (("router", 4), ("other", 6))
+        }
     )
-    assert merged["router_stats"]["router"]["sampled_tokens"] == pytest.approx(2.0 * local["router"]["sampled_tokens"])
+    trainer = SimpleNamespace(model=model, rank=rank)
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(trainer)
+    hooked.pre_fwd_only(trainer)
+    for router in model.values():
+        router(torch.randn(4, DIM))
+    hooked.post_fwd_only(trainer, {})
+
+    reduce, local = hooked.pending["router_stats"]
+    assert reduce is Reduce.SUM
+    reports = merge_metrics([hooked.pending, hooked.pending])["router_stats"]
+    for name, router in model.items():
+        assert local[name]["sampled_tokens"] == 4.0 and reports[name]["sampled_tokens"] == 8.0
+        assert reports[name]["tokens_per_expert"].shape == (router.num_experts,)
+        assert reports[name]["tokens_per_expert"].dtype.name == "float32"
+        assert (reports[name]["tokens_per_expert"] == 2 * local[name]["tokens_per_expert"]).all()
 
 
 @pytest.mark.parametrize("padding_calls", [0, 1])
@@ -114,15 +132,27 @@ def test_the_strided_sample_covers_every_token_once_over_stride_calls(padding_ca
 
     assert sampled["sampled_tokens"] == every["sampled_tokens"] == pytest.approx(float(tokens))
     assert sampled["entropy_sum"] == pytest.approx(every["entropy_sum"], rel=1e-5)
+    assert (sampled["margin_histogram"] == every["margin_histogram"]).all()
     assert sum(sampled["tokens_per_expert"]) == 4 * sum(every["tokens_per_expert"]), "counts come from observed calls"
     assert sampled["replayed_tokens"] == 0.0, "a router that chose its own experts replayed nothing"
+
+
+def test_a_non_finite_total_is_refused_rather_than_reported():
+    """A NaN gate row on an expert the replay never selects leaves the routed output finite but the entropy NaN."""
+    model, hooked, trainer = _hooked(stride=1, score_func="sigmoid")
+    with torch.no_grad():
+        model.router.gate.weight[-1].fill_(torch.nan)
+    weights, _, _ = model.router(torch.ones(1, DIM), routed_experts=torch.tensor([[0, 1]]))
+    assert weights.isfinite().all()
+    with pytest.raises(FloatingPointError, match="non-finite router statistics"):
+        hooked.post_fwd_only(trainer, {})
 
 
 def test_a_saturated_sigmoid_router_still_reports_its_entropy():
     model = torch.nn.Module()
     model.add_module("router", TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, "sigmoid", route_norm=True, route_scale=1.0))
     torch.nn.init.constant_(model.router.gate.weight, -1000.0)
-    trainer = SimpleNamespace(model=model)
+    trainer = SimpleNamespace(model=model, rank=0)
     hooked = RouterStatsCallback(_training_config(stride=1))
     hooked.post_init(trainer)
     model.router(torch.ones(3, DIM))
@@ -140,13 +170,135 @@ def test_replaying_the_routers_own_near_tied_choices_agrees_fully(score_func, bi
     x = torch.randn(32, EXPERTS, generator=torch.Generator().manual_seed(49)) * 1e-7
     bias = torch.tensor([0.0, 0.0, 0.0, -0.1]) if biased else None
     selected = model.router(x, bias)[1]
-    trainer = SimpleNamespace(model=model)
+    trainer = SimpleNamespace(model=model, rank=0)
     hooked = RouterStatsCallback(_training_config(stride=1))
     hooked.post_init(trainer)
     model.router(x, bias, routed_experts=selected)
 
     stats = _reported(hooked)
     assert stats["replay_agreement_sum"] == stats["replayed_tokens"] == len(x)
+
+
+def test_a_router_with_fp32_logits_agrees_with_its_own_routing():
+    """The statistics read the gate as routing does: fp32 logits from bf16 operands when ``fp32_logits`` is set."""
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.add_module("router", TokenChoiceTopKRouter(64, 64, 8, "sigmoid", True, 1.0, fp32_logits=True).bfloat16())
+    x, bias = torch.randn(256, 64, dtype=torch.bfloat16), torch.zeros(64)
+    selected = model.router(x, bias)[1]
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(x, bias, routed_experts=selected)
+
+    stats = _reported(hooked)
+    assert stats["replay_agreement_sum"] == stats["replayed_tokens"] == len(x)
+
+
+def _identity_router(score_func: str) -> torch.nn.Module:
+    """A router whose gate logits are its input, so a test chooses every score."""
+    model = torch.nn.Module()
+    model.add_module("router", TokenChoiceTopKRouter(EXPERTS, EXPERTS, TOP_K, score_func, True, 1.0))
+    with torch.no_grad():
+        model.router.gate.weight.copy_(torch.eye(EXPERTS))
+    return model
+
+
+def test_a_biased_sqrtsoftplus_router_replaying_its_own_choice_agrees_fully():
+    """The statistics rank experts by the router's own score function; a softmax would pick experts 0 and 2 here."""
+    model = _identity_router("sqrtsoftplus")
+    x, bias = torch.tensor([[3.0, 1.0, 0.0, 0.0]]), torch.tensor([0.0, 0.0, 0.15, 0.0])
+    selected = model.router(x, bias)[1]
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(x, bias, routed_experts=selected)
+
+    assert sorted(selected[0].tolist()) == [0, 1]
+    assert _reported(hooked)["replay_agreement_sum"] == 1.0
+
+
+def test_the_margin_histogram_counts_each_sampled_tokens_biased_top_k_margin():
+    """The margin is the top_k-th minus the next score as routing ranks them, bias included; pad rows are left out."""
+    model = _identity_router("sigmoid")
+    bias = torch.tensor([0.0, 0.0, 0.0, 0.3])
+    margins = [0.231, 5e-5, 5e-4, 5e-3, 3e-7]
+    scores = torch.tensor(
+        [[0.9, 0.731, 0.5, 0.0], [0.95, 0.5, 0.5 - 5e-5, 0.0], [0.95, 0.5, 0.5 - 5e-4, 0.0]]
+        + [[0.95, 0.5, 0.5 - 5e-3, 0.0], [0.95, 0.5, 0.0, 0.2 - 3e-7], [0.9, 0.8, 0.1, 0.0]],
+        dtype=torch.float64,
+    ).clamp(1e-6, 1 - 1e-6)
+    x = torch.logit(scores).float()
+    replayed = torch.tensor([[0, 1], [0, 1], [0, 1], [0, 1], [0, 1], [0, 0]])  # the last row is a pad row
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(x, bias, routed_experts=replayed)
+
+    stats = _reported(hooked)
+    histogram = stats["margin_histogram"]
+    assert histogram.shape == (len(MARGIN_EDGES) + 1,) and histogram.sum() == stats["sampled_tokens"] == len(margins)
+    for threshold in (1e-4, 1e-3, 1e-2):
+        below = histogram[: MARGIN_EDGES.index(threshold) + 1].sum()
+        assert below == sum(margin < threshold for margin in margins), threshold
+    assert histogram[0] == 1, "expert 3's bias makes the fifth token's margin 3e-7, not 0.3"
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_rank_zero_reports_each_gates_drift_from_its_post_init_copy_after_every_step(rank):
+    model, hooked, trainer = _hooked(stride=1, score_func="sigmoid", rank=rank)
+    loaded = model.router.gate.weight.detach().clone()
+    hooked.post_step(trainer)
+    still = hooked.pending.pop("router_gate_drift", None)
+    with torch.no_grad():
+        model.router.gate.weight[1].neg_()
+    hooked.post_step(trainer)
+
+    if rank:
+        assert still is None and not hooked.pending, "only rank 0 keeps a copy and reports"
+        return
+    reduce, still = still
+    assert reduce is Reduce.RANK0 and still["steps_since_reference"] == 1 and list(still["routers"]) == ["router"]
+    assert still["routers"]["router"]["relative_distance"] == 0.0, "an unmoved gate has drifted exactly 0"
+    assert still["routers"]["router"] == pytest.approx(dict(relative_distance=0.0, row_cosine_min=1, row_cosine_p05=1))
+    reduce, moved = hooked.pending["router_gate_drift"]
+    assert reduce is Reduce.RANK0 and moved["steps_since_reference"] == 2
+    # Row cosines sorted are [-1, 1, 1, 1]; the 5th percentile interpolates 15% of the way from -1 to 1.
+    distance = 2 * loaded[1].norm().item() / loaded.norm().item()
+    want = dict(relative_distance=distance, row_cosine_min=-1.0, row_cosine_p05=-0.7)
+    assert moved["routers"]["router"] == pytest.approx(want, rel=1e-5)
+
+
+class _Adapted(torch.nn.Module):
+    """A gate wrapped the way an adapter wraps it: the base weight stays reachable, the module is not nn.Linear."""
+
+    def __init__(self, base: torch.nn.Linear) -> None:
+        super().__init__()
+        self.base_layer, self.in_features = base, base.in_features
+        self.weight = base.weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base_layer(x)
+
+
+@pytest.mark.parametrize("gate", ["zero-3 partition", "adapter"])
+def test_a_gate_that_is_not_a_whole_linear_is_refused_at_construction(gate):
+    model, _hooked_callback, trainer = _hooked(stride=1)
+    if gate == "adapter":
+        model.router.gate = _Adapted(model.router.gate)
+    else:
+        model.router.gate.weight.data = torch.empty(0)
+    with pytest.raises(NotImplementedError, match="whole nn.Linear"):
+        RouterStatsCallback(_training_config(stride=1)).post_init(trainer)
+
+
+def test_a_margin_just_below_a_decimal_edge_counts_below_it():
+    """float32(0.01) is just below 0.01: the bins compare against the edges as published, not their float32 copies."""
+    model = _identity_router("sigmoid")
+    torch.nn.init.constant_(model.router.gate.weight, -1000.0)  # every score saturates to exactly 0
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(SimpleNamespace(model=model, rank=0))
+    model.router(torch.ones(1, EXPERTS), torch.tensor([1.0, 0.01, 0.0, 0.0]))
+
+    histogram = _reported(hooked)["margin_histogram"]
+    assert histogram[: MARGIN_EDGES.index(1e-2) + 1].sum() == 1
 
 
 def test_fresh_replay_rows_do_not_inflate_replay_agreement():
@@ -164,7 +316,7 @@ def test_fresh_replay_rows_do_not_inflate_replay_agreement():
     assert stats["sampled_tokens"] == pytest.approx(4.0)
     assert stats["replayed_tokens"] == pytest.approx(2.0), "only the non-FRESH rows count as replayed"
     own = torch.topk(torch.softmax(model.router.gate(x[:2]), -1), TOP_K).indices
-    agreement = sum(len(set(o.tolist()) & set(r.tolist())) / TOP_K for o, r in zip(own, wrong[:2]))
+    agreement = sum(len(set(o.tolist()) & set(r.tolist())) / TOP_K for o, r in zip(own, wrong[:2], strict=True))
     assert stats["replay_agreement_sum"] == pytest.approx(agreement)
     assert stats["replay_agreement_sum"] < stats["replayed_tokens"], "wrong replay must not look perfect"
 
@@ -200,7 +352,7 @@ def test_microbatch_hooks_forward_to_counting(hook):
     getattr(callback, hook)(trainer, is_padding=True)
     model.router(x)
 
-    callback.post_step(trainer)
+    callback.post_fwd_only(trainer, {})
 
     reduce, report = callback.pending["router_stats"]
     assert reduce is Reduce.SUM
@@ -217,37 +369,34 @@ def test_padding_does_not_suppress_the_next_router_call():
     callback.post_fwd_only_microbatch(trainer, is_padding=True)
     model.router(x)
 
-    callback.post_step(trainer)
+    callback.post_fwd_only(trainer, {})
     _reduce, report = callback.pending["router_stats"]
     assert report["router"]["sampled_tokens"] == pytest.approx(float(len(x)))
 
 
-def test_on_error_drops_partial_totals():
-    model, callback, trainer = _hooked(stride=1)
-    x = torch.randn(4, DIM)
-    callback.pre_fwd_bwd_microbatch(trainer, is_padding=False)
+@pytest.mark.parametrize("request_kind", ["fwd_bwd", "fwd_only"])
+def test_a_request_starts_from_zero_whatever_a_failed_one_left(request_kind):
+    """A request that raised on this rank never reached its post hook; the next request's report holds only its own."""
+    x = torch.randn(5, DIM)
+    clean_model, clean, _trainer = _hooked(stride=1)
+    clean_model.router(x)
+    model, callback, trainer = _hooked(stride=2, call_stride=2)
+    pre, microbatch = getattr(callback, f"pre_{request_kind}"), getattr(callback, f"pre_{request_kind}_microbatch")
+    pre(trainer)
+    microbatch(trainer, is_padding=False)
     model.router(x)
+    model.router(x)
+    microbatch(trainer, is_padding=True)
+    model.router(x)  # the failed request stopped inside a padding call
 
-    callback.on_error(trainer, "fwd_bwd", RuntimeError("mid-fwd"))
-    callback.post_step(trainer)
+    pre(trainer)
+    model.router(x)
+    getattr(callback, f"post_{request_kind}")(trainer, {})
 
     _reduce, report = callback.pending["router_stats"]
-    assert report["router"]["sampled_tokens"] == 0.0
-    assert report["router"]["tokens_per_expert"] == [0.0] * EXPERTS
-
-
-def test_on_error_during_step_keeps_completed_fwd_bwd_totals():
-    model, callback, trainer = _hooked(stride=1)
-    x = torch.randn(4, DIM)
-    callback.pre_fwd_bwd_microbatch(trainer, is_padding=False)
-    model.router(x)
-    callback.post_fwd_bwd_microbatch(trainer, is_padding=False)
-
-    callback.on_error(trainer, "step", RuntimeError("optimizer blew up"))
-    callback.post_step(trainer)
-
-    _reduce, report = callback.pending["router_stats"]
-    assert report["router"]["sampled_tokens"] == pytest.approx(float(len(x)))
+    # The failed request's two counted calls moved this one to the sample's second offset: positions 1 and 3.
+    assert report["router"]["sampled_tokens"] == 2
+    assert (report["router"]["tokens_per_expert"] == _reported(clean)["tokens_per_expert"]).all()
 
 
 @pytest.mark.parametrize(
@@ -264,10 +413,11 @@ def test_strides_reject_invalid_values_with_validation_error(config):
         router_stats_strides(config)
 
 
-def test_post_step_logs_even_an_all_zero_report():
+def test_a_request_logs_even_an_all_zero_report():
     _model, callback, trainer = _hooked(stride=1)
-    callback.post_step(trainer)
-    assert "router_stats" in callback.pending, "report() returns per-router zeros, which is still truthy"
+    callback.pre_fwd_only(trainer)
+    callback.post_fwd_only(trainer, {})
+    assert "router_stats" in callback.pending, "per-router zeros are still a report"
 
 
 def test_public_facade_exports_the_callback_and_stride_schema():
