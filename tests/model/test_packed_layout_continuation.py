@@ -650,14 +650,24 @@ def test_qwen3_5_moe_segment_boundaries_fail_closed_under_sharing():
                 Qwen3_5MoeModel.forward(fake, input_ids=packed["input_ids"], position_ids=packed["position_ids"])
 
 
-def test_qwen35_moe_survives_a_flash_attn_cute_that_raises_attribute_error(monkeypatch):
+@pytest.mark.parametrize(
+    "module_path",
+    [
+        "arctic_platform.model.implementations.layers.attn",
+        "arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe",
+    ],
+)
+def test_flash_modules_survive_a_flash_attn_cute_that_raises_attribute_error(monkeypatch, module_path):
     """flash_attn 2.8's bundled ``flash_attn.cute`` raises AttributeError against a newer cutlass DSL."""
+    import importlib
     import importlib.abc
     import importlib.util
     import sys
     import types
 
-    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe as stock
+    stock = importlib.import_module(module_path)
+    # Executing the module again registers its attention classes; keep that out of the real registry.
+    monkeypatch.setattr(layout_module, "_NATIVE_PREFIX_ATTENTION", set(layout_module._NATIVE_PREFIX_ATTENTION))
 
     class BrokenCute(importlib.abc.Loader):
         def create_module(self, spec):

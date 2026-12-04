@@ -501,9 +501,9 @@ class PackedLayout:
         return out
 
     def require_unweighted_shared(self, weights: Tensor, name: str = "loss weight") -> None:
-        """Raise if any ``[B, S]`` loss weight sits on a cell that more than one row reads."""
+        """Raise if a ``[B, S, ...]`` loss weight is nonzero on a cell that more than one row reads."""
         if tuple(weights.shape[:2]) != tuple(self.row_index.shape):
-            raise ValueError(f"{name} must be [B, S]={tuple(self.row_index.shape)}, got {tuple(weights.shape)}")
+            raise ValueError(f"{name} must be [B, S, ...]={tuple(self.row_index.shape)}, got {tuple(weights.shape)}")
         row_index = self.row_index.to(weights.device)
         valid = row_index >= 0
         shared_token = torch.bincount(row_index[valid], minlength=self.num_tokens) > 1
@@ -564,10 +564,11 @@ def pack_with_layout(
             return DROP
         if key == "routed_experts" and torch.is_tensor(value):
             routed.append(value)
-        if torch.is_tensor(value) and tuple(value.shape) == (batch_size, sequence_length):
+        if torch.is_tensor(value) and tuple(value.shape[:2]) == (batch_size, sequence_length):
+            # A weight with trailing dimensions is packed below too, so it must pass the shared-cell check.
             if is_loss_weight_key(key):
                 weights.append((key, value))
-            elif key == "labels":
+            elif key == "labels" and value.ndim == 2:
                 labels.append(value != IGNORE_INDEX)
         if key in ROW_BROADCAST_KEYS and torch.is_tensor(value) and tuple(value.shape) == (batch_size,):
             return value[layout.logical_row.to(value.device)].unsqueeze(0)

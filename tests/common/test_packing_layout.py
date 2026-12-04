@@ -23,6 +23,7 @@ Arctic-Platform and Hugging Face attention modules.
 import sys
 import threading
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -441,6 +442,18 @@ def test_pack_with_layout_refuses_loss_weight_on_shared_cells():
     pack_with_layout({**batch, "loss_mask": torch.ones(2, 5, dtype=torch.long)}, unshared)
 
 
+def test_pack_with_layout_checks_loss_weights_with_trailing_dimensions():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    del batch["labels"]
+    loss_mask = torch.zeros(2, 5, 1, dtype=torch.long)
+    loss_mask[:, 3:, 0] = batch["attention_mask"][:, 3:]
+    pack_with_layout({**batch, "loss_mask": loss_mask}, layout)
+    loss_mask[1, 0, 0] = 1
+    # The mask is packed with the batch, so a nonzero weight on a shared cell must not pass unchecked.
+    with pytest.raises(ValueError, match=r"loss_mask is nonzero on a shared prefix position \(row 1, column 0"):
+        pack_with_layout({**batch, "loss_mask": loss_mask}, layout)
+
+
 def test_pack_with_layout_checks_labels_in_their_scoring_frame():
     batch, layout = _shared_layout(lengths=(5, 4))
     loss_mask = torch.zeros(2, 5, dtype=torch.long)
@@ -535,10 +548,12 @@ def test_router_replay_must_be_explicit_for_moe():
     assert opted_out.router_replay is False
     _, replayed = _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long))
     assert replayed.router_replay is True and replayed.has_sharing
-    with pytest.raises(ValueError, match="router_replay=False"):
+    with pytest.raises(ValueError, match="routed_experts were passed with router_replay=False"):
         _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long), router_replay=False)
     with pytest.raises(ValueError, match="needs routed_experts"):
         _shared_layout(router_replay=True)
+    with pytest.raises(ValueError, match=r"routed_experts must be \[B, S, \.\.\.\], got \(2, 3, 2\)"):
+        _shared_layout(routed_experts=torch.zeros(2, 3, 2, dtype=torch.long))
 
     with pytest.raises(ValueError, match="MoE model"):
         with using_layout(MoeModel(), unstated):
@@ -789,6 +804,38 @@ def test_require_prefix_continuation_rejects_unsupported_mixers(monkeypatch):
     unknown._flash_attn_version = 5
     with pytest.raises(ValueError, match="flash-attn 5"):
         require_prefix_continuation(unknown)
+
+
+def test_pack_with_layout_refuses_routed_experts_that_do_not_match_the_layout():
+    batch, replayed = _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long))
+    routed = torch.zeros(2, 4, 2, dtype=torch.long)
+    pack_with_layout({**batch, "routed_experts": routed}, replayed, label_shift=0)
+    with pytest.raises(ValueError, match="layout was built with routed_experts but the batch carries none"):
+        pack_with_layout(batch, replayed, label_shift=0)
+    with pytest.raises(ValueError, match=r"routed_experts must be \[B, S, \.\.\.\]=\(2, 4\), got \(2, 3, 2\)"):
+        pack_with_layout({**batch, "routed_experts": routed[:, :3]}, replayed, label_shift=0)
+    _, opted_out = _shared_layout(router_replay=False)
+    with pytest.raises(
+        ValueError, match="batch carries routed_experts but the layout was built with router_replay=False"
+    ):
+        pack_with_layout({**batch, "routed_experts": routed}, opted_out, label_shift=0)
+    _, unstated = _shared_layout()
+    with pytest.raises(ValueError, match="PackedLayout.build was not given them"):
+        pack_with_layout({**batch, "routed_experts": routed}, unstated, label_shift=0)
+
+
+def test_moe_models_are_detected_by_class_name_or_config():
+    class Block(nn.Module):
+        def __init__(self, **config):
+            super().__init__()
+            self.config = SimpleNamespace(**config)
+
+    assert layout_module.is_moe_model(MoeModel())
+    assert layout_module.is_moe_model(Block(num_experts=8))
+    assert layout_module.is_moe_model(Block(n_routed_experts=4))
+    # Zero experts, a bool and a non-integer do not make a model MoE.
+    for config in ({"num_experts": 0}, {"num_experts": True}, {"num_experts": None}, {}):
+        assert not layout_module.is_moe_model(Block(**config))
 
 
 def test_sharing_refuses_state_space_and_conv_mixers():
