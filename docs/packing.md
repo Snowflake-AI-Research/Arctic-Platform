@@ -51,7 +51,7 @@ Rows that share a prompt can share one packed copy of it. `PackedLayout.build(at
 
 A model call runs inside `using_layout(model, layout)`, which stashes the layout on every submodule. Mixers read their boundaries from the stash rather than from `position_ids == 0`, since a continuation's positions do not restart at 0. A call holds one of three kinds of layout:
 
-- `None`: every mixer keeps its stock path. This marks a model as wrapped, so it can run inside another model's sharing context.
+- `None`: every mixer keeps its stock path. Like a model with no layout, it runs only while no other layout is active.
 - Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does, with the layout's segments.
 - Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call, so a sharing job still gets unshared layouts for calls whose groups are all singletons.
 
@@ -59,14 +59,15 @@ Sharing is fail-closed:
 
 - `build` and `pack_with_layout` refuse a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and a batch that is not the one the layout was built from. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
 - `pack_with_layout` refuses a loss that would read a shared logit, which one packed position computes for every row of its group. Loss masks (`LOSS_WEIGHT_KEYS` and any other `[B, S]` key ending in `_mask`) are in the predict-next frame and must be zero there. Scored `labels` are checked at the logit that scores them, so a sharing call with labels passes `label_shift`: `1` for Hugging Face labels, where logit `t - 1` scores `labels[t]` (SFT), and `0` for labels already aligned to their logit. A call with `loss=True` must carry a mask or labels.
-- `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward, or GatedDeltaNet below) and an MoE model has an explicit router-replay decision. Arctic-Platform attention shares only inside models registered as verified end to end (`register_prefix_sharing_model`; today the custom Qwen3.5-MoE). The loss must be token-mean.
+- `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward, or GatedDeltaNet below) and an MoE model has an explicit router-replay decision. Hugging Face attentions are registered by class name with `register_hf_prefix_attention`. Arctic-Platform attention shares only inside models registered as verified end to end (`register_prefix_sharing_model`; today the custom Qwen3.5-MoE).
+- `agg_loss` refuses any `loss_agg_mode` but token-mean while a sharing layout is active.
 - GatedDeltaNet continues a root in two parts. The causal conv gets the root's last `kernel_size - 1` prefix inputs prepended to each continuation, and the gated delta rule runs the roots with `output_final_state=True`, then each continuation from its root's fp32 state. It needs causal-conv1d's `causal_conv1d_fn` with `seq_idx` and FLA's chunked rule with `initial_state` (the `[gdn]` extra pins the verified releases), and every shared root to hold a multiple of 64 tokens (the rule's chunk size), and at least `kernel_size - 1`. Hugging Face models get the adapter at load (`apply_gated_delta_net_prefix_continuation`); without a stash it runs the stock forward.
 - Code with no stash that reads boundaries while a sharing context is active (another model's attention, `position_ids == 0` helpers) raises instead of reading another call's segments.
 
 Context rules:
 
 - Keep the context open through backward. The prefix gather runs again in activation-checkpoint recompute, and `unpack`'s backward hook raises if the context has exited.
-- One thread holds contexts at a time. They nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
+- One thread holds contexts at a time, and no other thread may run a model forward while one is active: code with no module to read, such as `cu_seqlens_from_position_ids`, would hand it the active call's segments. Contexts nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
 - Under sequence parallelism the layout describes the whole call, not a rank's window. The prefix gather runs where a mixer sees the whole packed sequence for its local heads: after the all-to-all in DeepSpeed's Hugging Face Ulysses attention (registered through `register_hf_ulysses`), in the custom Qwen3.5-MoE's Ulysses attention, and in the head-parallel GatedDeltaNet. Each rank's token count is checked against the layout after the exchange.
 - Padded calls cannot run inside a sharing context yet.
 
