@@ -646,7 +646,16 @@ class WeightSyncExtension:
             source_config=getattr(self.model_config, "hf_config", None),
         )
         verifier = maybe_current_broadcast_verifier()
-        replay = maybe_bind_fp8_updater(verifier, updater, lambda: _FP8InplaceUpdater(model, self.model_config.dtype, self.device))
+        replay = maybe_bind_fp8_updater(
+            verifier,
+            updater,
+            lambda: _FP8InplaceUpdater(
+                model,
+                self.model_config.dtype,
+                self.device,
+                source_config=getattr(self.model_config, "hf_config", None),
+            ),
+        )
         loaded = 0
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         for name, tensor in engine.receive_weights():
