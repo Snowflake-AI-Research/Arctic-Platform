@@ -195,21 +195,63 @@ def _kda_schedule(spans: list) -> tuple[list[list[int]], list[list[tuple[int, in
     return cuts, batches
 
 
-def _run_kda_schedule(spans: list, zero: torch.Tensor, run: Callable) -> list[torch.Tensor]:
+# Tokens (default 0, no cap): the fused KDA reference runs at most this many a call, longer spans as chained pieces
+# (each from the state the one before reached). FLA's backward keeps scratch for every token of a call; the gradient is
+# the same math, the values the forward's kernel's.
+KDA_BATCH_TOKENS_ENV = "ARCTIC_VLLM_ALIGNED_KDA_BATCH_TOKENS"
+
+
+def _kda_batch_tokens() -> int:
+    import os
+
+    return int(os.environ.get(KDA_BATCH_TOKENS_ENV, "0") or 0)
+
+
+def _split_long_spans(spans: list, cap: int) -> list:
+    """``spans`` (``(start, length, resume)``, resume ``(span, offset)`` or None) with each span longer than ``cap`` cut
+    into consecutive pieces of at most ``cap`` tokens, each resuming from the one before; resumes point at the piece
+    holding their offset. The pieces' outputs concatenate to the span's."""
+    pieces: list = []
+    first: list[int] = []
+    for start, length, _ in spans:
+        first.append(len(pieces))
+        for lo in range(0, max(length, 1), cap):
+            pieces.append([start + lo, min(cap, length - lo), None])
+    for i, (_, length, resume) in enumerate(spans):
+        if resume is not None:
+            provider, offset = resume
+            k = max(min((offset - 1) // cap, -(-spans[provider][1] // cap) - 1), 0)
+            pieces[first[i]][2] = (first[provider] + k, offset - k * cap)
+        for k in range(1, -(-length // cap)):
+            pieces[first[i] + k][2] = (first[i] + k - 1, pieces[first[i] + k - 1][1])
+    return [tuple(p) for p in pieces]
+
+
+def _run_kda_schedule(spans: list, zero: torch.Tensor, run: Callable, cap: int = 0) -> list[torch.Tensor]:
     """Each span's outputs, its pieces run by :func:`_kda_schedule`'s batches: ``run(pieces, states)`` takes the batch's
-    ``[lo, hi)`` token ranges and initial states and returns their outputs and final states."""
+    ``[lo, hi)`` token ranges and initial states and returns their outputs and final states. ``cap``: a batch runs in
+    calls of at most that many tokens (its pieces are independent)."""
     cuts, batches = _kda_schedule(spans)
     saved, state, done, outputs = {}, {}, [0] * len(spans), [[] for _ in spans]
     for batch in batches:
         for i, j in batch:
             if j == 0:
                 state[i] = zero if spans[i][2] is None else saved[spans[i][2]]
-        pieces = [(spans[i][0] + done[i], spans[i][0] + cuts[i][j]) for i, j in batch]
-        out, h = run(pieces, torch.stack([state[i] for i, _ in batch]))
-        for (i, j), o, h_i in zip(batch, out.split([hi - lo for lo, hi in pieces]), h):
-            outputs[i].append(o)
-            state[i], done[i] = h_i, cuts[i][j]
-            saved[(i, cuts[i][j])] = h_i
+        calls, tokens = [[]], 0
+        for i, j in batch:
+            n = cuts[i][j] - done[i]
+            if cap and calls[-1] and tokens + n > cap:
+                calls.append([])
+                tokens = 0
+            calls[-1].append((i, j))
+            tokens += n
+        for call in calls:
+            pieces = [(spans[i][0] + done[i], spans[i][0] + cuts[i][j]) for i, j in call]
+            out, h = run(pieces, torch.stack([state[i] for i, _ in call]))
+            for (i, j), o, h_i in zip(call, out.split([hi - lo for lo, hi in pieces]), h):
+                outputs[i].append(o)
+                state[i], done[i] = h_i, cuts[i][j]
+                saved[(i, cuts[i][j])] = h_i
     return [o for span_out in outputs for o in span_out]
 
 
@@ -352,9 +394,14 @@ def _fla_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: flo
                             output_final_state=h0 is not None, use_qk_l2norm_in_kernel=True, cu_seqlens=cu)  # fmt: skip
         return out[0], ht
 
-    spans = _resumed_spans(layout)
+    spans, cap = _resumed_spans(layout), _kda_batch_tokens()
+    if cap and spans is None and q.shape[0] > cap:
+        bounds = cu_seqlens.tolist()
+        spans = [(lo, hi - lo, None) for lo, hi in zip(bounds[:-1], bounds[1:])]
     if spans is None:
         return call(None, cu_seqlens.to(torch.long), None)[0].to(dtype)
+    if cap:
+        spans = _split_long_spans(spans, cap)
 
     def run(pieces, h0):
         index = torch.cat([torch.arange(lo, hi, device=q.device) for lo, hi in pieces])
@@ -362,7 +409,7 @@ def _fla_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: flo
         return call(index, torch.cumsum(lengths, 0).to(q.device), h0)
 
     zero = q.new_zeros((heads, dim, v.shape[-1]), dtype=torch.float32)
-    return torch.cat(_run_kda_schedule(spans, zero, run)).to(dtype)
+    return torch.cat(_run_kda_schedule(spans, zero, run, cap)).to(dtype)
 
 
 def ref_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: float, chunk: int = 64,

@@ -280,3 +280,38 @@ def test_kda_and_conv_references_resume_a_span_from_its_providers_prefix():
     (conv2[offset:] * torch.linspace(-1, 1, own_len * 6).reshape(own_len, 6)).sum().backward()
     assert torch.allclose(conv[provider_len:], conv2[offset:], atol=1e-6)
     assert torch.allclose(x.grad, x2.grad, atol=1e-6)
+
+
+def test_kda_schedule_capped_at_a_token_budget_runs_long_spans_as_chained_pieces():
+    """``_split_long_spans`` + ``_run_kda_schedule(cap=...)`` give every span the outputs of the uncapped schedule, for
+    random turn plans whose spans resume from inside their providers, with a recurrence standing in for KDA."""
+    import random
+
+    def run_for(x):
+        def run(pieces, h0):
+            outs, finals = [], []
+            for (lo, hi), h in zip(pieces, h0):
+                running = torch.cumsum(x[lo:hi], 0) + h
+                outs.append(running)
+                finals.append(running[-1] if hi > lo else h)
+            return torch.cat(outs), torch.stack(finals)
+
+        return run
+
+    rng = random.Random(0)
+    for _ in range(200):
+        spans, start = [], 0
+        for i in range(rng.randint(1, 6)):
+            length = rng.randint(1, 60)
+            resume = None
+            if i and rng.random() > 0.2:
+                provider = rng.randrange(i)
+                resume = (provider, rng.randint(1, spans[provider][1]))
+            spans.append((start, length, resume))
+            start += length
+        x = torch.randn(start, dtype=torch.float64)
+        zero = torch.zeros((), dtype=torch.float64)
+        expected = torch.cat(bw._run_kda_schedule(spans, zero, run_for(x)))
+        cap = rng.randint(1, 40)
+        got = torch.cat(bw._run_kda_schedule(bw._split_long_spans(spans, cap), zero, run_for(x), cap))
+        assert torch.allclose(expected, got)
