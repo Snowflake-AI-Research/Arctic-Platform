@@ -210,7 +210,7 @@ inference = [
     "tqdm",
     "uvicorn",
     "vllm==0.33.0",
-    "xgrammar==0.2.8",
+    "xgrammar>=0.2.8,<=0.2.9",
 ]
 
 # [sft] plus the in-tree Arctic Inference sampler. That extra pins vLLM.
