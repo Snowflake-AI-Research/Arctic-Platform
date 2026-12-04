@@ -55,6 +55,7 @@ def test_shift_profiling_teardown_clears_cache_and_manager(monkeypatch):
     from vllm.v1.worker.gpu import cudagraph_utils
 
     called = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(cudagraph_utils, "_teardown_profiling_state", lambda runner: called.append(runner))
     layer = SimpleNamespace(kv_cache=torch.ones(3))
     runner = SimpleNamespace(shift_model=torch.nn.Linear(1, 1), shift_forward_context={"layer": layer},

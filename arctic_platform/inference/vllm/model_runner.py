@@ -95,6 +95,7 @@ def install_shift_profiling_cleanup():
 
     def teardown(runner):
         if getattr(runner, "shift_model", None) is not None:
+            torch.accelerator.synchronize()
             layers = list(runner.shift_forward_context.values()) + list(runner.shift_model.modules())
             cudagraph_utils.clear_layer_kv_caches(layers)
             runner.shift_cudagraph_manager = None
