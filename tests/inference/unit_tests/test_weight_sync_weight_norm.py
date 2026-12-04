@@ -137,8 +137,7 @@ def _aggregate(rank_results: list[dict]) -> dict:
         assert method == "compute_weight_norm"
         return rank_results
 
-    # `InferenceWorker` is a Ray actor class; this is the plain class behind it.
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state = WorkerLifecycleState.READY
     worker.llm = SimpleNamespace(collective_rpc=_collective_rpc)
     return asyncio.run(worker.compute_weight_norm())
@@ -175,7 +174,7 @@ def test_sleeping_sampler_does_not_read_weights():
         called["n"] += 1
         return []
 
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state = WorkerLifecycleState.SLEEPING
     worker.llm = SimpleNamespace(collective_rpc=_collective_rpc)
 
@@ -426,7 +425,7 @@ def _worker_load(method: str, rank_results: list[dict], *args) -> dict:
         assert name == method
         return rank_results
 
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.llm = SimpleNamespace(collective_rpc=_collective_rpc)
     return asyncio.run(getattr(worker, method)(*args))
 
