@@ -141,7 +141,7 @@ def cu_seqlens_from_position_ids(
             raise ValueError(
                 f"active PackedLayout has {layout.num_tokens} packed tokens but position_ids has {flat.numel()}; "
                 "sequence-parallel shards (SP >= 2) must be gathered to the whole call first, and padded calls "
-                "(pad_packed_microbatch) are not supported under prefix sharing until the executor PR"
+                "(pad_packed_microbatch) are not supported under prefix sharing"
             )
         own = layout.position_ids.to(device=flat.device, dtype=flat.dtype)
         if not torch.equal(own, flat):

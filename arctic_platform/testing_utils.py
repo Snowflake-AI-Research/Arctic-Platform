@@ -277,7 +277,8 @@ def flash_attn_varlen_reference(
     causal=False,
     window_size=(-1, -1),
     softmax_scale=None,
-    **unused,
+    dropout_p=0.0,
+    deterministic=False,
 ):
     """Pure-torch stand-in for ``flash_attn_varlen_func`` on CPU: ``[T, H, D]`` in, ``[Tq, H, D]`` out.
 
@@ -285,8 +286,12 @@ def flash_attn_varlen_reference(
     keys than queries, ``window_size=(left, right)`` bounds keys to ``[i - left, i + right]`` around query
     ``i``'s aligned position (``right`` is ignored when causal), and fewer K/V heads than Q heads is GQA.
     Like flash-attn, ``causal`` defaults to ``False``, and a ``max_seqlen_q`` / ``max_seqlen_k`` shorter than a
-    segment is an error rather than silently ignored.
+    segment is an error rather than silently ignored. Any other kernel argument is a ``TypeError``, and a
+    nonzero ``dropout_p`` raises, so a test cannot pass on a call the reference does not model.
+    ``deterministic`` has no effect: the reference is deterministic.
     """
+    if dropout_p:
+        raise ValueError(f"flash_attn_varlen_reference does not model dropout, got dropout_p={dropout_p}")
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     cu_q = [int(x) for x in cu_seqlens_q.tolist()]
     cu_k = [int(x) for x in cu_seqlens_k.tolist()]
