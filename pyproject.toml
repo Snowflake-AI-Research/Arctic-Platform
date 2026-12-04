@@ -147,7 +147,7 @@ correctness = [
 
 # qwen3.5 and other models that use GDN attention layers need this for much better perf
 gdn = [
-    "flash-linear-attention",
+    "flash-linear-attention==0.6.1",
     "causal-conv1d",
 ]
 
