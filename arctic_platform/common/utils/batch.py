@@ -273,7 +273,9 @@ def _split_value(val, num_chunks: int):
                 f"{num_chunks}. The client must send at least one sample per "
                 "DP worker."
             )
-        return list(torch.tensor_split(val, num_chunks, dim=0))
+        # Clone: a tensor_split view pickles its whole parent storage, so every shard sent to a Ray worker would
+        # otherwise carry the full batch (num_chunks x the bytes on the wire).
+        return [chunk.clone() for chunk in torch.tensor_split(val, num_chunks, dim=0)]
     if isinstance(val, list):
         if len(val) < num_chunks:
             raise ValueError(

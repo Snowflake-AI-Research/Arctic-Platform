@@ -42,7 +42,11 @@ from arctic_platform.common.utils.tiled_logits import chunked_logprobs_entropy_f
 from arctic_platform.common.utils.tiled_logits import deepspeed_lm_head_compute_params
 from arctic_platform.common.utils.tiled_logits import logits_chunk_rows
 from arctic_platform.common.utils.tiled_logits import logprobs_entropy_from_flat_logits
+from arctic_platform.common.utils.tiled_logits import pad_rows_for_shards
 from arctic_platform.common.utils.tiled_logits import tiled_logprobs_entropy_from_hidden
+from arctic_platform.common.utils.tiled_logits import uniform_tile_shards
+from arctic_platform.sft.sao_loss import SAO_LOSS_FN
+from arctic_platform.sft.sao_loss import sao_pg_from_hidden
 
 # Valid ``logits_optimization`` modes for sft_ce. ``none`` keeps the classic
 # full-logits path (``sft_ce_loss``); ``compute`` / ``memory`` compute the CE
@@ -115,7 +119,14 @@ def sft_loss(
 LOGIT_LOSS_FNS = {"sft_ce"}
 
 # Dispatched by ``run_sft_pipeline`` in the DeepSpeed worker.
-SFT_LOSS_FNS = {"sft", "sft_ce"}
+SFT_LOSS_FNS = {"sft", "sft_ce", SAO_LOSS_FN}
+
+
+@register_loss_fn(SAO_LOSS_FN)
+def sao_pg_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
+    """Registered so the worker routes ``sao_pg`` to ``run_sft_pipeline``, which computes it from hidden states."""
+    raise ValueError(f"{SAO_LOSS_FN} is computed from hidden states inside run_sft_pipeline")
+
 
 # Opt-in: worker injects ``global_num_tokens`` + ``dp_size`` before the loss runs.
 SFT_GLOBAL_TOKEN_LOSS_FNS = {"sft_ce"}
@@ -150,11 +161,27 @@ def sft_ce_loss(
     safe_labels = shift_labels.clamp_min(0)
     flat_logits = shift_logits.reshape(-1, vocab).float()
     logprobs, _ = logprobs_entropy_from_flat_logits(flat_logits, safe_labels.reshape(-1), False)
-    ce_sum = -(logprobs * valid.reshape(-1).to(logprobs.dtype)).sum()
+    token_weights = valid.reshape(-1).to(logprobs.dtype)
+    loss_weights = _shifted_loss_weights(batch)
+    if loss_weights is not None:
+        token_weights = token_weights * loss_weights.to(logprobs.device, logprobs.dtype).reshape(-1)
+    ce_sum = -(logprobs * token_weights).sum()
     n_valid = int(valid.sum().item())
 
     loss = _scale_ce_sum(ce_sum, n_valid, meta)
     return loss, _paired_loss_metrics(float(ce_sum.detach().float().item()), n_valid)
+
+
+def _shifted_loss_weights(batch: dict) -> torch.Tensor | None:
+    """Optional per-token loss weights ``batch["loss_weights"]`` ``[B, S]`` (weight of the target ``labels[:, t]``),
+    shifted like the labels. Ignored positions are masked separately, so their weight is irrelevant."""
+    weights = batch.get("loss_weights")
+    if weights is None:
+        return None
+    labels = batch.get("labels")
+    if labels is not None and tuple(weights.shape) != tuple(labels.shape):
+        raise ValueError(f"loss_weights {tuple(weights.shape)} must match labels {tuple(labels.shape)}")
+    return weights[:, 1:]
 
 
 def _scale_ce_sum(ce_sum: torch.Tensor, n_valid: int, meta: dict) -> torch.Tensor:
@@ -174,6 +201,7 @@ def sft_ce_sum_from_hidden(
     *,
     mode: str,
     peak_mem_gib: float = 4.0,
+    loss_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Summed causal-LM CE over valid targets, computed from the last hidden
     states without ever materializing the full ``[B, S, V]`` logits.
@@ -193,6 +221,9 @@ def sft_ce_sum_from_hidden(
 
     CE math runs in fp32 (``logits_compute_in_fp32``) for parity with the
     full-logits ``sft_ce_loss`` path. Returns ``(ce_sum, num_valid_tokens)``.
+
+    ``memory`` projects only the valid (supervised) positions, so its LM-head cost scales with the supervised tokens,
+    not the sequence length. ``loss_weights`` (already shifted, ``[B, S-1]``) scales each target's CE.
     """
     if mode not in ("compute", "memory"):
         raise ValueError(f"sft_ce_sum_from_hidden: mode must be 'compute' or 'memory', got {mode!r}")
@@ -214,11 +245,17 @@ def sft_ce_sum_from_hidden(
             logits_compute_in_fp32=True,
         )
     else:  # memory
-        flat_hidden = shift_hidden.reshape(-1, shift_hidden.shape[-1])
-        flat_labels = safe_labels.reshape(-1)
+        flat_valid = valid.reshape(-1)
+        keep = torch.nonzero(flat_valid, as_tuple=False).squeeze(-1)
+        if keep.numel() == 0:
+            # every rank must still run the LM head (ZeRO-3 gathers its weight collectively); this row weighs 0
+            keep = torch.zeros(1, dtype=torch.long, device=flat_valid.device)
+        flat_hidden = shift_hidden.reshape(-1, shift_hidden.shape[-1]).index_select(0, keep)
+        flat_labels = safe_labels.reshape(-1).index_select(0, keep)
         vocab_size = getattr(model.config, "vocab_size", None) or model.config.get_text_config().vocab_size
         chunk_rows = logits_chunk_rows(vocab_size, peak_mem_gib)
-        num_shards = max(1, -(flat_hidden.shape[0] // -chunk_rows))  # ceil division
+        n_rows = flat_hidden.shape[0]
+        num_shards = uniform_tile_shards(n_rows, chunk_rows, flat_hidden.device)
         # Bind fp32 CE so it flows through the (replayed) tiled forward, matching the compute/none paths.
         # DeepSpeed must see exactly one lm_head.weight reduction after every tiled shard has accumulated.
         tiled_fn = partial(tiled_logprobs_entropy_from_hidden, logits_compute_in_fp32=True)
@@ -226,17 +263,27 @@ def sft_ce_sum_from_hidden(
         logprobs, _ = TiledLogProbEntropy.apply(
             tiled_fn,
             model,
-            flat_hidden,
-            flat_labels,
+            pad_rows_for_shards(flat_hidden, num_shards),
+            pad_rows_for_shards(flat_labels, num_shards),
             1.0,  # temperature
             False,  # calculate_entropy
             num_shards,
             compute_params,
             defer_compute_params_to_outer_graph,
         )
-        logprobs = logprobs.view(*safe_labels.shape)
+        logprobs = logprobs[:n_rows]
+        token_weights = flat_valid.index_select(0, keep).to(logprobs.dtype)
+        if loss_weights is not None:
+            token_weights = token_weights * loss_weights.reshape(-1).index_select(0, keep).to(
+                logprobs.device, logprobs.dtype
+            )
+        ce_sum = -(logprobs * token_weights).sum()
+        return ce_sum, int(flat_valid.sum().item())
 
-    ce_sum = -(logprobs * valid.to(logprobs.dtype)).sum()
+    token_weights = valid.to(logprobs.dtype)
+    if loss_weights is not None:
+        token_weights = token_weights * loss_weights.to(logprobs.device, logprobs.dtype)
+    ce_sum = -(logprobs * token_weights).sum()
     n_valid = int(valid.sum().item())
     return ce_sum, n_valid
 
@@ -257,6 +304,31 @@ def _batch_is_packed(batch: dict, meta: dict) -> bool:
     # A reset to 0 after the first token marks a pack boundary.
     flat = pos.reshape(-1)
     return bool(((flat[1:] == 0) & (flat[:-1] != 0)).any().item())
+
+
+_SEQ_KEYS = ("input_ids", "attention_mask", "labels", "loss_weights", "mm_token_type_ids", "position_ids")
+
+
+def trim_right_padding(batch: dict) -> dict:
+    """Drop the trailing all-pad columns of a dense right-padded ``[B, S]`` batch.
+
+    The wire batch is padded to the longest row across all DP ranks; after the split a rank only needs its own
+    longest row. Without this every rank runs the full padded rectangle through a masked attention kernel.
+    """
+    attn = batch.get("attention_mask")
+    if not torch.is_tensor(attn) or attn.ndim != 2 or attn.shape[1] == 0:
+        return batch
+    seq_len = attn.shape[1]
+    nonzero_cols = torch.nonzero(attn.any(dim=0), as_tuple=False)
+    keep = int(nonzero_cols[-1].item()) + 1 if nonzero_cols.numel() else 1
+    if keep == seq_len:
+        return batch
+    out = dict(batch)
+    for key in _SEQ_KEYS:
+        val = out.get(key)
+        if torch.is_tensor(val) and val.ndim >= 2 and val.shape[-1] == seq_len:
+            out[key] = val[..., :keep]
+    return out
 
 
 def unpad_vision_inputs(pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -369,15 +441,18 @@ def run_sft_pipeline(
         )
     peak_mem_gib = float(config.get("logits_optimization_peak_mem_size_in_gib", 4) or 4)
     hidden_ce = loss_fn_name == "sft_ce" and logits_opt in ("compute", "memory")
+    sao = loss_fn_name == SAO_LOSS_FN
 
     # ``need_logits`` = keep the full logits tensor for the loss (only the classic
     # sft_ce path). ``omit_labels`` also drops HF's own CE when we compute it.
     need_logits = loss_fn_name in LOGIT_LOSS_FNS and not hidden_ce
-    omit_labels = need_logits or hidden_ce
+    omit_labels = need_logits or hidden_ce or sao
 
+    if not _batch_is_packed(batch, meta):
+        batch = trim_right_padding(batch)
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
     model_kwargs = _build_sft_model_kwargs(batch, meta, labels, omit_labels)
-    if hidden_ce:
+    if hidden_ce or sao:
         # Request last-layer hidden states (post-final-norm) and keep only the
         # last token's logits so HF doesn't project the whole sequence to vocab.
         model_kwargs["output_hidden_states"] = True
@@ -403,14 +478,26 @@ def run_sft_pipeline(
             outputs = engine(**model_kwargs)
         _cuda_sync()
 
-    if hidden_ce:
+    if sao:
+        dp_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        with sft_profile.timed("loss"):
+            loss, metrics = sao_pg_from_hidden(
+                getattr(engine, "module", engine), outputs.hidden_states[-1], batch, model_kwargs, config, dp_size
+            )
+    elif hidden_ce:
         # Tiled / chunked CE straight from hidden states — the full logits are
         # never materialized (memory) or never fully softmaxed at once (compute).
         hf_model = getattr(engine, "module", engine)
         hidden = outputs.hidden_states[-1]
         with sft_profile.timed("loss"):
+            loss_weights = _shifted_loss_weights(batch)
             ce_sum, n_valid = sft_ce_sum_from_hidden(
-                hf_model, hidden, labels.to(hidden.device), mode=logits_opt, peak_mem_gib=peak_mem_gib
+                hf_model,
+                hidden,
+                labels.to(hidden.device),
+                mode=logits_opt,
+                peak_mem_gib=peak_mem_gib,
+                loss_weights=None if loss_weights is None else loss_weights.to(hidden.device),
             )
             loss = _scale_ce_sum(ce_sum, n_valid, meta)
         metrics = _paired_loss_metrics(float(ce_sum.detach().float().item()), n_valid)

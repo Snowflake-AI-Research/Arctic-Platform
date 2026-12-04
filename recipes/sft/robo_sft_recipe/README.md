@@ -28,8 +28,12 @@ text-hint mask (`--mask-text-hints`) are therefore the original code, not a port
 | Row-aligned vision wire layout (`unpad_vision_inputs`) | The server `tensor_split`s every tensor on dim 0 over DP ranks and GAS. Qwen-VL's flat `[n_patches, D]` layout cannot be split by rows, so the client sends `pixel_values [B, P, D]` and `image_grid_thw [B, N, 3]`, zero-padded, and each rank flattens its own rows. |
 | `meta["loss_token_normalizer"]` (`sft_ce` only) | Replaces the per-step token count by a constant `C`, i.e. loss `= sum(token NLL) / C` on every step (CaPtain `--loss-tokens-per-step`). Without it `sft_ce` divides by that step's own token count. |
 | `vocab_size` fallback to `text_config` | The multimodal config nests it. |
+| Optional `batch["loss_weights"]` `[B, S]` (`sft_ce`) | Per-row `loss_weight` of the full CaPtain mix (packed visual-QA rows); scales each target's NLL. |
+| Rank-uniform LM-head tiles (`uniform_tile_shards`) | Under ZeRO-3 every tile gathers the `lm_head` weight collectively. Ranks whose rows needed a different number of tiles deadlocked; the tile count is now the max over ranks and rows are zero-padded to it. |
+| `loss_fn="sao_pg"` (`arctic_platform/sft/sao_loss.py`) | CaPtain's RL policy-gradient loss (score-centred top-k correction, ratio band, k3 KL to a frozen in-worker reference), with all per-token coefficients computed by the client. |
+| `meta["pre_scale_grads"]`, `save(checkpoint_type="weights-only")` | Rescale the held gradients before a backward (round-wise gradient accumulation across calls); export bf16 HF safetensors without optimizer state (weight refit to vLLM). |
 
-Tests: `tests/sft/test_sft_vision.py`.
+Tests: `tests/sft/test_sft_vision.py`, `tests/sft/test_sao_loss.py`.
 
 ## Mapping to the original trainer
 
@@ -45,10 +49,25 @@ The on-prem backend runs on **one node**, so this uses 8 GPUs where the original
 used 16. Rows within a step are sorted by length before being cut into
 microbatches (less padding); which rows form a step is unchanged. Row sampling
 uses Python's RNG, not torch's, so the epoch order differs from the original run
-even though both sample without replacement.
+even though both sample without replacement. `--sequential` keeps file order
+instead (CaPtain `SFT_SAMPLING=sequential` over a pre-ordered mix).
 
-Rows that carry a per-row `loss_weight` (the packed visual-QA rows of the full
-CaPtain mix) are rejected: the recipe is agent-only for now.
+## Paper-scale run (16 GPUs, two nodes)
+
+With a Ray cluster spanning two 8-GPU nodes (`RAY_ADDRESS` set), the full
+CaPtain mix (24,440 rows, agent trajectories plus loss-weighted visual QA)
+runs as in the paper: 16 ranks x 1 row, 1.5 epochs = 2292 steps, 30 warmup
+steps, file order:
+
+```bash
+python recipes/sft/robo_sft_recipe/sft_loop.py --captain-repo <captain> --model <qwen35-4b-untied> \
+  --data sft_mix16.jsonl --image-root <captain-sft-data> --checkpoint-dir runs/sft-paper \
+  --training-gpus 16 --rows-per-step 16 --epochs 1.5 --warmup-steps 30 --sequential \
+  --save-every 200 --loss-tokens-per-step 13205.9
+```
+
+The per-step loss tracks the original HF Trainer run to within about 1%
+(steps 1-30), at about 8 s per step.
 
 ## Run
 
