@@ -1,4 +1,5 @@
 import importlib
+import importlib.util
 from typing import TYPE_CHECKING
 
 # Loaded on first access, so importing a light submodule such as ``server.config``
@@ -33,10 +34,22 @@ if TYPE_CHECKING:
     from arctic_platform.inference.server.weight_sync import build_weights_info
 
 
+def _import_submodule(submodule):
+    try:
+        return importlib.import_module(f"{__name__}.{submodule}")
+    except AttributeError as e:
+        # Escaping __getattr__, an AttributeError would read as "no such name" and hide this cause.
+        raise ImportError(f"importing {__name__}.{submodule} failed: {e}") from e
+
+
 def __getattr__(name):
-    if name not in _EXPORTS:
+    if name in _EXPORTS:
+        value = getattr(_import_submodule(_EXPORTS[name]), name)
+    elif importlib.util.find_spec(f"{__name__}.{name}") is not None:
+        # A submodule, such as server.replica_pool: the eager imports used to make these attributes too.
+        value = _import_submodule(name)
+    else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(importlib.import_module(f"{__name__}.{_EXPORTS[name]}"), name)
     globals()[name] = value
     return value
 

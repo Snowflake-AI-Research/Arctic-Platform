@@ -26,6 +26,7 @@ import ast
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,10 +51,12 @@ class RefuseHeavy(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RefuseHeavy())
 
-from arctic_platform.inference.server import ModelConfig
-from arctic_platform.inference.server.config import ModelConfig as ConfigModuleModelConfig
+import arctic_platform.inference.server as server
 
-assert ModelConfig is ConfigModuleModelConfig
+config_module = server.config  # a submodule, reached as an attribute without importing it first
+from arctic_platform.inference.server import ModelConfig
+
+assert ModelConfig is config_module.ModelConfig
 ModelConfig(model="m", tensor_parallel_size=2)
 loaded = sorted(name for name in sys.modules if name.split(".")[0] in HEAVY)
 assert loaded == [], loaded
@@ -61,15 +64,16 @@ print("inference server light imports passed")
 """
 
 
-def _top_level_names(path: Path) -> set[str]:
+def _defined_names(path: Path, *, is_package: bool) -> set[str]:
     names = set()
     for node in ast.parse(path.read_text()).body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.Assign):
             names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif is_package and isinstance(node, ast.ImportFrom):
+            # A package __init__ re-exports from its own modules; any other module merely uses the name.
+            names.update(alias.asname or alias.name for alias in node.names)
     return names
 
 
@@ -88,7 +92,8 @@ def test_each_export_is_defined_in_its_submodule():
     for name, submodule in server._EXPORTS.items():
         spec = importlib.util.find_spec(f"{server.__name__}.{submodule}")
         assert spec is not None and spec.origin is not None, submodule
-        assert name in _top_level_names(Path(spec.origin)), f"{submodule} does not define {name}"
+        defined = _defined_names(Path(spec.origin), is_package=spec.submodule_search_locations is not None)
+        assert name in defined, f"{submodule} does not define {name}"
 
 
 def test_package_level_name_is_the_submodule_object():
@@ -98,3 +103,16 @@ def test_package_level_name_is_the_submodule_object():
 def test_unknown_name_raises_attribute_error():
     with pytest.raises(AttributeError):
         server.NoSuchExport  # noqa: B018
+
+
+def test_attribute_error_while_importing_a_submodule_keeps_its_cause(monkeypatch):
+    # Escaping __getattr__ as an AttributeError, it would turn into a bare "cannot import name".
+    def failing_import(name):
+        raise AttributeError("module 'torch' has no attribute 'float8_e4m3fn'")
+
+    # Replace only the server module's binding: importlib itself stays intact for everything else.
+    monkeypatch.setattr(server, "importlib", SimpleNamespace(import_module=failing_import, util=importlib.util))
+    with pytest.raises(ImportError) as excinfo:
+        server.__getattr__("NCCLEngine")
+    assert isinstance(excinfo.value.__cause__, AttributeError)
+    assert "float8_e4m3fn" in str(excinfo.value)
