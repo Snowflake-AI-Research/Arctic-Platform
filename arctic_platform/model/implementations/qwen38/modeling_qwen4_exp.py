@@ -365,10 +365,38 @@ class Qwen4ExpTextDecoderLayerPrimeRL(Qwen4ExpTextDecoderLayer):
 
 
 class Qwen4ExpModelPrimeRL(DummyVisionForwardMixin, Qwen4ExpModel):
+    # The loader's fp32_vision: run the frozen vision tower in fp32, as the sampler's ARCTIC_FP32_VISION does.
+    fp32_vision: bool = False
+
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, *args, **kwargs):
         if position_ids is not None:
             kwargs["ple_position_ids"] = position_ids if position_ids.ndim == 2 else position_ids[0]
         return super().forward(input_ids, attention_mask, position_ids, *args, **kwargs)
+
+    def get_image_features(self, pixel_values, image_grid_thw=None, **kwargs):
+        # Videos come here too: transformers' get_video_features calls get_image_features.
+        if not self.fp32_vision:
+            return super().get_image_features(pixel_values, image_grid_thw, **kwargs)
+        self._visual_in_fp32()
+        # Autocast would run the tower's matmuls in bf16 again; the embeddings go back to the language model's
+        # dtype where the caller scatters them into inputs_embeds.
+        with torch.autocast(device_type=pixel_values.device.type, enabled=False):
+            return super().get_image_features(pixel_values, image_grid_thw, **kwargs)
+
+    def _visual_in_fp32(self) -> None:
+        """Cast the vision tower to fp32 in place, once: at the first media forward, after DeepSpeed's own cast."""
+        parameters = list(self.visual.parameters())
+        if all(parameter.dtype == torch.float32 for parameter in parameters):
+            return
+        trainable = [name for name, parameter in self.visual.named_parameters() if parameter.requires_grad]
+        if trainable:
+            raise ValueError(
+                f"fp32_vision runs a frozen vision tower in fp32, but {len(trainable)} of its parameters train "
+                f"(e.g. {trainable[0]!r}); the optimizer holds them in the training dtype"
+            )
+        if any(hasattr(parameter, "ds_id") for parameter in parameters):
+            raise ValueError("fp32_vision cannot cast a vision tower whose parameters ZeRO-3 partitions")
+        self.visual.float()
 
     def dummy_vision_input(self) -> dict[str, Any]:
         """The vision tower's smallest valid input: one frame of one spatial-merge window of patches."""

@@ -33,6 +33,8 @@ projection; the vision tower, PLE, hyper-connections, GatedDeltaNet and QSA run 
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
 
@@ -263,6 +265,67 @@ def test_frozen_vision_trains_the_language_model_only():
     assert language_model.layers[1].self_attn.q_proj.weight.grad is not None
 
 
+def _bf16_frozen_vision_model():
+    model = _model().to(torch.bfloat16).train()
+    model.model.visual.requires_grad_(False)
+    model.model.fp32_vision = True
+    return model
+
+
+def test_fp32_vision_runs_a_frozen_tower_in_fp32_and_hands_back_bf16_embeddings():
+    """With fp32_vision the tower is cast once, at the first media forward; its embeddings are the fp32 tower's,
+    rounded to the language model's dtype where they fill the placeholders."""
+    model = _bf16_frozen_vision_model()
+    input_ids, mm_token_type_ids = _image_row()
+    pixel_values = _pixel_values(model)
+    captured, _ = _capture_language_model_inputs(model)
+    reference = copy.deepcopy(model.model.visual).float()
+
+    model(
+        input_ids=input_ids,
+        pixel_values=pixel_values.to(torch.bfloat16),
+        image_grid_thw=IMAGE_GRID_THW,
+        mm_token_type_ids=mm_token_type_ids,
+    ).logits.float().square().mean().backward()
+
+    assert {parameter.dtype for parameter in model.model.visual.parameters()} == {torch.float32}
+    inputs_embeds = captured["inputs_embeds"]
+    assert inputs_embeds.dtype == torch.bfloat16
+    with torch.no_grad():
+        expected = reference(
+            pixel_values.to(torch.bfloat16).float(),
+            grid_thw=IMAGE_GRID_THW,
+            return_dict=True,
+        )
+    image_positions = input_ids[0] == IMAGE_TOKEN_ID
+    torch_assert_equal(inputs_embeds[0, image_positions], expected.pooler_output.to(torch.bfloat16))
+    assert model.model.language_model.embed_tokens.weight.grad is not None
+
+
+def test_fp32_vision_covers_videos_through_get_image_features():
+    model = _bf16_frozen_vision_model().eval()
+    with torch.no_grad():
+        output = model.model.get_video_features(_pixel_values(model).to(torch.bfloat16), IMAGE_GRID_THW)
+    assert {parameter.dtype for parameter in model.model.visual.parameters()} == {torch.float32}
+    assert all(feature.dtype == torch.float32 for feature in output.pooler_output)
+
+
+def test_fp32_vision_refuses_a_trainable_tower():
+    model = _model().to(torch.bfloat16).train()
+    model.model.fp32_vision = True
+    with pytest.raises(ValueError, match="fp32_vision runs a frozen vision tower in fp32, but"):
+        model.model.get_image_features(_pixel_values(model).to(torch.bfloat16), IMAGE_GRID_THW)
+    assert {parameter.dtype for parameter in model.model.visual.parameters()} == {torch.bfloat16}
+
+
+def test_without_fp32_vision_the_tower_keeps_its_dtype():
+    model = _model().to(torch.bfloat16).eval()
+    model.model.visual.requires_grad_(False)
+    with torch.no_grad():
+        model.model.get_image_features(_pixel_values(model).to(torch.bfloat16), IMAGE_GRID_THW)
+    assert {parameter.dtype for parameter in model.model.visual.parameters()} == {torch.bfloat16}
+
+
 def test_vision_weights_survive_checkpoint_conversion():
     from arctic_platform.model.implementations.qwen38.converting_qwen4_exp import convert_hf_to_prime
     from arctic_platform.model.implementations.qwen38.converting_qwen4_exp import convert_prime_to_hf
@@ -311,7 +374,15 @@ def _lora(model, target_modules):
     pytest.importorskip("peft")
     from arctic_platform.model.patches.peft import apply_peft
 
-    return apply_peft(model, {"peft_type": "LORA", "r": 2, "lora_alpha": 4, "target_modules": target_modules})
+    return apply_peft(
+        model,
+        {
+            "peft_type": "LORA",
+            "r": 2,
+            "lora_alpha": 4,
+            "target_modules": target_modules,
+        },
+    )
 
 
 def _vision_adapters(model):
