@@ -90,6 +90,10 @@ def test_exports_match_all():
     assert sorted(server._EXPORTS) == sorted(server.__all__)
 
 
+def test_dir_lists_exports_before_they_load():
+    assert set(server.__all__) <= set(dir(server))
+
+
 def test_each_export_is_defined_in_its_submodule():
     # Checked without importing: the engine submodules import vLLM, which this suite doesn't install.
     for name, submodule in server._EXPORTS.items():

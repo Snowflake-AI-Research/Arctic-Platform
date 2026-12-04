@@ -51,11 +51,7 @@ def _is_submodule(name):
     if full_name in sys.modules:
         # Includes spec-less stand-ins that tests put in sys.modules, which find_spec rejects.
         return True
-    try:
-        return importlib.util.find_spec(full_name) is not None
-    except ValueError:
-        # A name find_spec can't look up, such as "".
-        return False
+    return importlib.util.find_spec(full_name) is not None
 
 
 # Not visible to type checkers, which take the names from the TYPE_CHECKING imports and keep flagging unknown ones.
