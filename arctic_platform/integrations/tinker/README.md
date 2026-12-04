@@ -62,7 +62,15 @@ The recipe process is CPU-only. Cortex runs the training and sampling workers.
 
 ## Configure Cortex
 
-Set the connection with environment variables:
+Sign in once with [cortex-training](https://github.com/snowflakedb/cortex-training/blob/main/docs/getting-started/setup.md), with it installed next to the client (`pip install 'arctic-platform[cortex-training]'`):
+
+```bash
+cortex-training login
+```
+
+With no `ARCTIC_CORTEX_*` variable set, the client then uses the profile cortex-training picks (the one `login` saved, else the Snowflake default) and signs in with it, whatever way the profile signs in (SSO, a key pair, a password or a PAT). To pick another profile, set `ARCTIC_CORTEX_CONNECTION=<profile>`.
+
+Or set the connection with environment variables, which win over the profile:
 
 ```bash
 export ARCTIC_CORTEX_HOST=<account>.<region>.snowflakecomputing.com
@@ -71,29 +79,12 @@ export ARCTIC_CORTEX_SCHEMA=<schema>
 export ARCTIC_CORTEX_PAT=<your PAT>
 ```
 
-When those variables are unset, the client reads the Snowflake connection profile that [cortex-training](https://github.com/snowflakedb/cortex-training/blob/main/docs/getting-started/setup.md) uses. Put it in `~/.snowflake/connections.toml` (or `$SNOWFLAKE_HOME/connections.toml`) and keep the file readable only by its owner:
-
-```bash
-chmod 600 ~/.snowflake/connections.toml
-```
-
-```toml
-[default]
-account = "ORG-ACCOUNT"
-host = "ACCOUNT.snowflakecomputing.com"
-user = "USER"
-authenticator = "programmatic_access_token"
-token = "YOUR_PROGRAMMATIC_ACCESS_TOKEN"
-database = "CORTEX_TRAINING_DB"
-schema = "PUBLIC"
-```
-
-The profile is `SNOWFLAKE_DEFAULT_CONNECTION_NAME`, or `default_connection_name` in `config.toml` beside the connections file, or `[default]`. The profile `token` is sent as a programmatic access token. An explicit JSON connection file passed to the job config takes precedence over both.
+An explicit JSON connection file passed to the job config takes precedence over both.
 
 The account needs:
 
 - an existing database and schema
-- a Snowflake PAT
+- a Snowflake connection profile, or a PAT
 - quota for both the training and sampling sub-jobs
 
 A job can remain in `PLACING` while it waits for GPU capacity.

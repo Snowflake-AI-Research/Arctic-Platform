@@ -13,17 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""The Tinker client signs in with the profile cortex-training picks (#618 2e)."""
+
 from __future__ import annotations
 
-import stat
+import json
+import sys
+import types
+from types import SimpleNamespace
 
 import pytest
 
 from arctic_platform.integrations.tinker.job import TinkerJobConfig
 from arctic_platform.integrations.tinker.job import client_config
-from arctic_platform.integrations.tinker.snowflake_profile import cortex_fields
 
 _CORTEX_ENV = (
+    "ARCTIC_CORTEX_CONNECTION",
     "ARCTIC_CORTEX_HOST",
     "ARCTIC_CORTEX_BASE_URL",
     "ARCTIC_CORTEX_PAT",
@@ -31,139 +36,85 @@ _CORTEX_ENV = (
     "ARCTIC_CORTEX_SCHEMA",
 )
 
-_PROFILE = """\
-[training]
-account = "ORG-ACCOUNT"
-host = "acct.snowflakecomputing.com"
-user = "USER"
-authenticator = "programmatic_access_token"
-token = "pat-from-profile"
-database = "CORTEX_TRAINING_DB"
-schema = "PUBLIC"
 
-[default]
-host = "default.snowflakecomputing.com"
-token = "pat-default"
-database = "DEFAULT_DB"
-schema = "PUBLIC"
-"""
+class FakePickerError(ValueError):
+    pass
 
 
-def _clear_cortex_env(monkeypatch) -> None:
+@pytest.fixture
+def picker(monkeypatch):
+    """A fake `cortex_training._picker`; set `.profiles` / `.picked` / `.error`, read `.resolved`."""
     for key in _CORTEX_ENV:
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.delenv("SNOWFLAKE_DEFAULT_CONNECTION_NAME", raising=False)
+    state = SimpleNamespace(profiles={"training": {}}, picked="training", error=None, resolved=0)
+
+    def resolve(**kwargs):
+        state.resolved += 1
+        if state.error:
+            raise FakePickerError(state.error)
+        return SimpleNamespace(profile=state.picked)
+
+    module = types.ModuleType("cortex_training._picker")
+    module.snowflake_profiles = lambda: ("default", "no default is set", state.profiles)
+    module.resolve = resolve
+    module.PickerError = FakePickerError
+    package = types.ModuleType("cortex_training")
+    package._picker = module
+    monkeypatch.setitem(sys.modules, "cortex_training", package)
+    monkeypatch.setitem(sys.modules, "cortex_training._picker", module)
+    return state
 
 
-def _write_private(directory, name: str, text: str) -> None:
-    path = directory / name
-    path.write_text(text, encoding="utf-8")
-    path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-
-
-def test_profile_supplies_cortex_when_env_is_unset(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-    monkeypatch.setenv("SNOWFLAKE_DEFAULT_CONNECTION_NAME", "training")
-    _write_private(tmp_path, "connections.toml", _PROFILE)
-
+def test_the_picked_profile_becomes_a_connection(picker):
     backend = client_config(TinkerJobConfig()).backend
-
-    assert backend.host == "acct.snowflakecomputing.com"
-    assert backend.database == "CORTEX_TRAINING_DB"
-    assert backend.schema_ == "PUBLIC"
-    assert backend.pat.get_secret_value() == "pat-from-profile"
-    assert backend.base_url is None
+    assert backend.connection == "training"
+    assert backend.pat is None and backend.host is None and backend.base_url is None
 
 
-def test_env_wins_over_a_connection_profile(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
+def test_any_profile_kind_is_named_not_read(picker, tmp_path, monkeypatch):
+    # A connections.toml with a token is never read here: cortex-training signs in with it.
     monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
+    (tmp_path / "connections.toml").write_text('[training]\ntoken = "pat-in-a-file"\n', encoding="utf-8")
+    backend = client_config(TinkerJobConfig()).backend
+    assert backend.connection == "training" and backend.pat is None
+
+
+def test_env_wins_over_the_profile(picker, monkeypatch):
     monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://cortex.test")
-    _write_private(tmp_path, "connections.toml", _PROFILE)
-
     backend = client_config(TinkerJobConfig()).backend
-
-    assert backend.base_url == "http://cortex.test"
-    assert backend.host is None
-    assert backend.pat is None
+    assert (backend.base_url, backend.connection, picker.resolved) == ("http://cortex.test", None, 0)
 
 
-def test_config_toml_names_the_profile(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-    _write_private(tmp_path, "connections.toml", _PROFILE)
-    _write_private(tmp_path, "config.toml", 'default_connection_name = "training"\n')
-
-    fields = cortex_fields()
-
-    assert fields["host"] == "acct.snowflakecomputing.com"
-    assert fields["database"] == "CORTEX_TRAINING_DB"
+def test_arctic_cortex_connection_names_the_profile_itself(picker, monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_CONNECTION", "other")
+    backend = client_config(TinkerJobConfig()).backend
+    assert (backend.connection, picker.resolved) == ("other", 0)
 
 
-def test_default_profile_when_nothing_names_one(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-    _write_private(tmp_path, "connections.toml", _PROFILE)
-
-    fields = cortex_fields()
-
-    assert fields["host"] == "default.snowflakecomputing.com"
+def test_no_profile_leaves_cortex_config_to_its_own_check(picker):
+    picker.profiles = {}
+    with pytest.raises(ValueError, match="(?s)cortex: set connection .*run `cortex-training login`"):
+        client_config(TinkerJobConfig())
+    assert picker.resolved == 0
 
 
-def test_missing_schema_defaults_to_public(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-    _write_private(
-        tmp_path,
-        "connections.toml",
-        '[default]\nhost = "acct.snowflakecomputing.com"\ntoken = "pat"\ndatabase = "DB"\n',
-    )
-
-    assert cortex_fields()["schema"] == "PUBLIC"
-
-
-def test_world_readable_profile_is_refused(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-    path = tmp_path / "connections.toml"
-    path.write_text(_PROFILE, encoding="utf-8")
-    path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IROTH)
-
-    with pytest.raises(ValueError, match="chmod 600"):
-        cortex_fields()
-
-
-def test_other_authenticators_are_refused(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-    _write_private(
-        tmp_path,
-        "connections.toml",
-        '[default]\nhost = "acct.snowflakecomputing.com"\ntoken = "pat"\ndatabase = "DB"\nauthenticator ='
-        ' "snowflake"\n',
-    )
-
-    with pytest.raises(ValueError, match="programmatic access token"):
-        cortex_fields()
-
-
-def test_absent_profile_leaves_cortex_config_to_its_own_check(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-
-    assert cortex_fields() is None
-    with pytest.raises(ValueError, match="base_url"):
+def test_without_cortex_training_the_error_says_how_to_use_a_profile(monkeypatch):
+    for key in _CORTEX_ENV:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setitem(sys.modules, "cortex_training", None)
+    monkeypatch.setitem(sys.modules, "cortex_training._picker", None)
+    with pytest.raises(ValueError, match=r"pip install 'arctic-platform\[cortex-training\]'"):
         client_config(TinkerJobConfig())
 
 
-def test_unknown_profile_does_not_echo_the_token(tmp_path, monkeypatch):
-    _clear_cortex_env(monkeypatch)
-    monkeypatch.setenv("SNOWFLAKE_HOME", str(tmp_path))
-    monkeypatch.setenv("SNOWFLAKE_DEFAULT_CONNECTION_NAME", "missing")
-    _write_private(tmp_path, "connections.toml", _PROFILE)
+def test_a_profile_set_up_wrong_says_so(picker):
+    picker.error = "Snowflake default profile 'gone' does not exist; known profiles: training."
+    with pytest.raises(FakePickerError, match="'gone' does not exist"):
+        client_config(TinkerJobConfig())
 
-    with pytest.raises(ValueError, match="missing") as raised:
-        cortex_fields()
 
-    assert "pat-from-profile" not in str(raised.value)
+def test_a_json_config_file_skips_the_picker(picker, tmp_path):
+    path = tmp_path / "conn.json"
+    path.write_text(json.dumps({"base_url": "http://cortex.test"}), encoding="utf-8")
+    backend = client_config(TinkerJobConfig(config=str(path))).backend
+    assert (backend.base_url, picker.resolved) == ("http://cortex.test", 0)

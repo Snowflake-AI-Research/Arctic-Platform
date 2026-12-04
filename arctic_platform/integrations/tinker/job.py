@@ -151,16 +151,22 @@ def isolation(cfg: TinkerJobConfig, model_config: Any) -> tuple[TinkerJobConfig,
 
 
 def _backend_from_env_or_profile(cortex_config: Any) -> Any:
-    """``ARCTIC_CORTEX_*`` when set, otherwise a Snowflake connection profile."""
-    from arctic_platform.integrations.tinker.snowflake_profile import cortex_fields
+    """``ARCTIC_CORTEX_*`` when set, otherwise the Snowflake connection profile cortex-training picks."""
     from arctic_platform.integrations.tinker.snowflake_profile import env_configured
+    from arctic_platform.integrations.tinker.snowflake_profile import profile_name
 
     if env_configured():
         return cortex_config()
-    fields = cortex_fields()
-    if fields is None:
+    name = profile_name()
+    if name is not None:
+        return cortex_config(connection=name)
+    try:
         return cortex_config()
-    return cortex_config(**fields)
+    except ValueError as exc:
+        raise ValueError(
+            f"{exc} To use a Snowflake connection profile instead, run `cortex-training login` "
+            "with cortex-training installed (pip install 'arctic-platform[cortex-training]')."
+        ) from exc
 
 
 def client_config(cfg: TinkerJobConfig) -> Any:
