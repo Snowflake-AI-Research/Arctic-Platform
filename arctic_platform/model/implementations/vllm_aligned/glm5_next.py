@@ -240,6 +240,8 @@ def _log_phases(tokens: int) -> None:
         logging.getLogger(__name__).warning("vllm_aligned call start: tokens=%d allocated=%.2f GiB reserved=%.2f GiB",
                                             tokens, torch.cuda.memory_allocated() / 2**30,
                                             torch.cuda.memory_reserved() / 2**30)  # fmt: skip
+        if os.environ.get(MEMTRACE_ENV) == "1":
+            _log_live_tensors(logging.getLogger(__name__))
     _ARENA["offset"], _ARENA["spilled"] = 0, 0
     if os.environ.get(MALLOC_TRIM_ENV) == "1":
         libc = _libc()
@@ -254,6 +256,37 @@ def _log_phases(tokens: int) -> None:
             empty()
     _torch_profile_step(_CALL["index"] + 1)
     _CALL.update(index=_CALL["index"] + 1, tokens=tokens, start=now)
+
+
+_FIRST_ALLOCATED: list = []
+
+
+def _log_live_tensors(log: Any) -> None:
+    """Once a call starts 2 GiB above the first call's allocation: the live CUDA tensors that are not parameters, by
+    kind (a parameter's ``.grad``, or other) and shape, the largest first; which a step left behind."""
+    import collections
+    import gc
+
+    allocated = torch.cuda.memory_allocated()
+    if not _FIRST_ALLOCATED:
+        _FIRST_ALLOCATED.append(allocated)
+    if allocated - _FIRST_ALLOCATED[0] < 2 * 2**30:
+        return
+    grads = {id(obj.grad) for obj in gc.get_objects() if isinstance(obj, torch.nn.Parameter) and obj.grad is not None}
+    sizes: collections.Counter = collections.Counter()
+    counts: collections.Counter = collections.Counter()
+    for obj in gc.get_objects():
+        try:
+            if isinstance(obj, torch.Tensor) and obj.is_cuda and not isinstance(obj, torch.nn.Parameter):
+                key = ("grad" if id(obj) in grads else "other", obj.dtype, tuple(obj.shape))
+                sizes[key] += obj.untyped_storage().nbytes()
+                counts[key] += 1
+        except (RuntimeError, ReferenceError):
+            continue
+    top = ", ".join(f"{kind} {str(dtype).replace('torch.', '')}{list(shape)}x{counts[(kind, dtype, shape)]}={size / 2**30:.2f}"
+                    for (kind, dtype, shape), size in sizes.most_common(12))  # fmt: skip
+    total = {kind: sum(v for (k, _, _), v in sizes.items() if k == kind) / 2**30 for kind in ("grad", "other")}
+    log.warning("vllm_aligned live tensors: grad %.2f GiB, other %.2f GiB; largest: %s", total["grad"], total["other"], top)
 
 
 def _host_memory() -> dict[str, float]:
