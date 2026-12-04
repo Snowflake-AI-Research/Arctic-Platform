@@ -121,6 +121,7 @@ def manager_methods(monkeypatch):
         ("config", "ensure_dflash_max_position_patch"),
         ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
         ("router_replay", "ensure_router_replay_vllm_patches"),
+        ("xgrammar_request_errors", "ensure_xgrammar_request_error_isolation"),
         ("xgrammar_stop_mask", "ensure_xgrammar_stop_mask_fix"),
         ("dense_prompt_logprobs", "ensure_dense_prompt_logprobs_patch"),
         ("flashmla_sparse_dcp", "ensure_flashmla_sparse_bf16_dcp"),
