@@ -130,7 +130,9 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spati
     in order, and the values have to hold exactly the patches the grids describe. Media needs the merge size.
     """
     kinds = _present_kinds(media, spec)
-    if kinds and spatial_merge_size is None:
+    if not kinds:
+        return
+    if spatial_merge_size is None:
         raise ValueError("checking media needs the model's spatial_merge_size to check its grids")
     for kind in kinds:
         values, grid, row_ids = (media[key] for key in kind.keys)

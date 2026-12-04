@@ -70,6 +70,20 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     pytest.importorskip("ray")
     pytest.importorskip("deepspeed")
     from arctic_platform.common import deepspeed_worker as mod
+    from arctic_platform.model.parallel import groups
+
+    ep, sp, mpu = object(), object(), object()
+    monkeypatch.setattr(
+        mod.dist, "all_gather_object", lambda output, host: output.__setitem__(slice(None), [host] * 8)
+    )
+    monkeypatch.setattr(groups, "expert_parallel_group", lambda size: ep)
+
+    def setup(sp_size, ep_size, **kwargs):
+        assert ep_size == 8
+        assert kwargs["world_size"] == 8
+        return groups.SPGroups(mpu if sp_size > 1 else None, sp if sp_size > 1 else None, sp_size, 0)
+
+    monkeypatch.setattr(groups, "setup_parallel_groups", setup)
 
     model_path = tmp_path / "glm5_next"
     model_path.mkdir()
@@ -82,11 +96,12 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     monkeypatch.setattr(mod, "pr0", lambda *args: None)
     monkeypatch.setattr(worker, "ds_training_config", lambda *args: {"train_micro_batch_size_per_gpu": 1})
 
-    def build(spec):
+    def build(spec, *, parallel_groups):
         # Spec validation imports kernels that query the real device, so fake it only afterwards.
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
         monkeypatch.setattr(torch.cuda, "get_device_properties", lambda gpu: SimpleNamespace(uuid="test"))
         observed["spec"] = spec
+        assert parallel_groups == {"ep_group": ep, "sp_group": None}
         return SimpleNamespace(model=model)
 
     def initialize(model, ds_config, **kwargs):
@@ -107,14 +122,15 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
                 "model_provider": "prime_rl",
                 "attn_implementation": "sparse_mla",
                 "ep_size": 8,
-                "sp_size": 8,
+                "sp_size": 1,
                 **({"media_job": True} if media_job else {}),
             },
         },
     )
 
     assert observed["spec"].loader == "glm5_next"
-    assert observed["spec"].parallelism.expert_parallel == observed["spec"].parallelism.sequence_parallel == 8
+    assert observed["spec"].parallelism.expert_parallel == 8
+    assert observed["spec"].parallelism.sequence_parallel == 1
     assert observed["engine"]["ep_size"] == 8
     assert observed["engine"]["mpu"] is None
     assert observed["engine"]["media_job"] is media_job
@@ -173,3 +189,40 @@ def test_set_media_job_finds_the_media_modules_once(monkeypatch):
 
     assert len(walks) == 1
     assert model.other.media_job == "not a mixin"
+
+
+def test_forward_only_worker_skips_training_engine_initialization(monkeypatch):
+    pytest.importorskip("ray")
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_worker as mod
+
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.rank, worker.world_size, worker.master_port = 0, 1, 12345
+    model = torch.nn.Identity()
+    spec = SimpleNamespace(parallelism=SimpleNamespace(expert_parallel=1, sequence_parallel=1))
+    calls = []
+    monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
+    monkeypatch.setattr(mod, "pr0", lambda *args: None)
+    monkeypatch.setattr(mod, "ds_worker_dense_model_spec", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(mod, "build_model", lambda selected: SimpleNamespace(model=model))
+    monkeypatch.setattr(
+        mod, "initialize_training_engine", lambda *args, **kwargs: pytest.fail("unexpected training engine")
+    )
+
+    def initialize(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(local_rank=0, global_steps=0), None, None, None
+
+    monkeypatch.setattr(mod.deepspeed, "initialize", initialize)
+    monkeypatch.setattr(mod, "get_accelerator", lambda: SimpleNamespace(device_name=lambda rank: "cpu"))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda gpu: SimpleNamespace(uuid="test"))
+
+    assert worker.initialize(
+        "localhost",
+        {"model_name": "unused", "job_type": "log_prob", "ds_worker_config": {"attn_implementation": "sdpa"}},
+    )
+    assert len(calls) == 1
+    assert calls[0]["model"] is model
+    assert set(calls[0]) == {"model", "config"}
+    assert "optimizer" not in calls[0]["config"]
