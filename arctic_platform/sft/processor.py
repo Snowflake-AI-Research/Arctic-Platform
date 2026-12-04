@@ -47,6 +47,7 @@ from arctic_platform.common.utils.tiled_logits import tiled_logprobs_entropy_fro
 from arctic_platform.common.utils.tiled_logits import uniform_tile_shards
 from arctic_platform.sft.sao_loss import SAO_LOSS_FN
 from arctic_platform.sft.sao_loss import sao_pg_from_hidden
+from arctic_platform.sft.vision import unpad_vision_inputs
 
 # Valid ``logits_optimization`` modes for sft_ce. ``none`` keeps the classic
 # full-logits path (``sft_ce_loss``); ``compute`` / ``memory`` compute the CE
@@ -124,7 +125,7 @@ SFT_LOSS_FNS = {"sft", "sft_ce", SAO_LOSS_FN}
 
 @register_loss_fn(SAO_LOSS_FN)
 def sao_pg_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
-    """Registered so the worker routes ``sao_pg`` to ``run_sft_pipeline``, which computes it from hidden states."""
+    """Registration stub: ``run_sft_pipeline`` computes ``sao_pg`` from hidden states."""
     raise ValueError(f"{SAO_LOSS_FN} is computed from hidden states inside run_sft_pipeline")
 
 
@@ -173,8 +174,7 @@ def sft_ce_loss(
 
 
 def _shifted_loss_weights(batch: dict) -> torch.Tensor | None:
-    """Optional per-token loss weights ``batch["loss_weights"]`` ``[B, S]`` (weight of the target ``labels[:, t]``),
-    shifted like the labels. Ignored positions are masked separately, so their weight is irrelevant."""
+    """Optional ``batch["loss_weights"]`` ``[B, S]`` (weight of target ``labels[:, t]``), shifted like the labels."""
     weights = batch.get("loss_weights")
     if weights is None:
         return None
@@ -222,8 +222,8 @@ def sft_ce_sum_from_hidden(
     CE math runs in fp32 (``logits_compute_in_fp32``) for parity with the
     full-logits ``sft_ce_loss`` path. Returns ``(ce_sum, num_valid_tokens)``.
 
-    ``memory`` projects only the valid (supervised) positions, so its LM-head cost scales with the supervised tokens,
-    not the sequence length. ``loss_weights`` (already shifted, ``[B, S-1]``) scales each target's CE.
+    ``memory`` projects only the supervised positions. ``loss_weights`` (already shifted, ``[B, S-1]``) scales each
+    target's CE.
     """
     if mode not in ("compute", "memory"):
         raise ValueError(f"sft_ce_sum_from_hidden: mode must be 'compute' or 'memory', got {mode!r}")
@@ -248,7 +248,7 @@ def sft_ce_sum_from_hidden(
         flat_valid = valid.reshape(-1)
         keep = torch.nonzero(flat_valid, as_tuple=False).squeeze(-1)
         if keep.numel() == 0:
-            # every rank must still run the LM head (ZeRO-3 gathers its weight collectively); this row weighs 0
+            # ZeRO-3 gathers the LM head collectively, so a rank without supervised tokens still runs one (weight 0) row
             keep = torch.zeros(1, dtype=torch.long, device=flat_valid.device)
         flat_hidden = shift_hidden.reshape(-1, shift_hidden.shape[-1]).index_select(0, keep)
         flat_labels = safe_labels.reshape(-1).index_select(0, keep)
@@ -312,8 +312,7 @@ _SEQ_KEYS = ("input_ids", "attention_mask", "labels", "loss_weights", "mm_token_
 def trim_right_padding(batch: dict) -> dict:
     """Drop the trailing all-pad columns of a dense right-padded ``[B, S]`` batch.
 
-    The wire batch is padded to the longest row across all DP ranks; after the split a rank only needs its own
-    longest row. Without this every rank runs the full padded rectangle through a masked attention kernel.
+    The wire batch is padded to the longest row over all DP ranks; after the split a rank only needs its own.
     """
     attn = batch.get("attention_mask")
     if not torch.is_tensor(attn) or attn.ndim != 2 or attn.shape[1] == 0:
@@ -329,39 +328,6 @@ def trim_right_padding(batch: dict) -> dict:
         if torch.is_tensor(val) and val.ndim >= 2 and val.shape[-1] == seq_len:
             out[key] = val[..., :keep]
     return out
-
-
-def unpad_vision_inputs(pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Row-aligned vision wire layout -> the flat layout Qwen-VL style models take.
-
-    The wire batch is split along dim 0 across DP ranks and GAS microbatches, so
-    vision tensors must keep one leading row per sample:
-
-    * ``pixel_values`` ``[B, P, D]``: the sample's patches, zero-padded to ``P``.
-    * ``image_grid_thw`` ``[B, N, 3]``: one ``(t, h, w)`` per image, all-zero rows for padding.
-
-    Returns ``pixel_values`` ``[sum(t*h*w), D]`` and ``image_grid_thw`` ``[n_images, 3]``,
-    in sample order (the order the processor emitted the image placeholders).
-    """
-    if pixel_values.ndim != 3 or image_grid_thw.ndim != 3 or image_grid_thw.shape[-1] != 3:
-        raise ValueError(
-            "SFT vision inputs must be row-aligned: pixel_values [B, P, D] and image_grid_thw [B, N, 3]; "
-            f"got {tuple(pixel_values.shape)} and {tuple(image_grid_thw.shape)}"
-        )
-    if pixel_values.shape[0] != image_grid_thw.shape[0]:
-        raise ValueError("pixel_values and image_grid_thw must have the same batch dimension")
-    patches, grids = [], []
-    for row in range(pixel_values.shape[0]):
-        grid = image_grid_thw[row]
-        grid = grid[grid.prod(dim=-1) > 0]
-        n_patches = int(grid.prod(dim=-1).sum().item())
-        if n_patches > pixel_values.shape[1]:
-            raise ValueError(
-                f"row {row}: image_grid_thw needs {n_patches} patches but only {pixel_values.shape[1]} sent"
-            )
-        patches.append(pixel_values[row, :n_patches])
-        grids.append(grid)
-    return torch.cat(patches, dim=0), torch.cat(grids, dim=0)
 
 
 def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_logits: bool) -> dict[str, Any]:
@@ -394,7 +360,7 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
         attn = batch["attention_mask"]
         if not bool(torch.all(attn != 0).item()):
             model_kwargs["attention_mask"] = attn
-    # Vision-language models (loader option modality="vision_language"): row-aligned, see unpad_vision_inputs.
+    # Vision-language models (loader option modality="vision_language"): row-aligned layout, see sft/vision.py.
     if batch.get("pixel_values") is not None:
         if batch.get("image_grid_thw") is None:
             raise ValueError("pixel_values requires image_grid_thw")
