@@ -84,8 +84,21 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--attn", default="sdpa")
-    ap.add_argument("--prefetch-workers", type=int, default=6)
+    ap.add_argument(
+        "--sequential",
+        action="store_true",
+        help="file order, epoch after epoch (CaPtain SFT_SAMPLING=sequential over a mix_order.py file)",
+    )
+    ap.add_argument("--prefetch-workers", type=int, default=16)
+    ap.add_argument("--prefetch-steps", type=int, default=2, help="steps tokenized ahead of the trainer")
+    ap.add_argument("--resume-step", type=int, default=0, help="resume from <checkpoint-dir>/checkpoint-<N>")
+    ap.add_argument(
+        "--wait-for-images",
+        action="store_true",
+        help="block (instead of failing) while a step's images are still being downloaded",
+    )
     ap.add_argument("--max-steps", type=int, default=0, help="stop early after N steps (smoke test)")
+    ap.add_argument("--skip-steps", type=int, default=0, help="debug: start fresh weights at step N of the schedule")
     ap.add_argument("--save-every", type=int, default=0, help="also save a resumable checkpoint every N steps")
     ap.add_argument("--metrics-file", type=Path, default=None)
     return ap.parse_args()
@@ -119,6 +132,10 @@ def make_microbatch(items: list[dict], pad_id: int) -> dict:
         "attention_mask": _pad_rows([it["attention_mask"] for it in items], 0, length),
         "labels": _pad_rows([it["labels"] for it in items], IGNORE_INDEX, length),
     }
+    if any("loss_weight" in it for it in items):
+        mb["loss_weights"] = torch.stack(
+            [torch.full((length,), float(it.get("loss_weight", 1.0)), dtype=torch.float32) for it in items]
+        )
     if all("mm_token_type_ids" in it for it in items):
         mb["mm_token_type_ids"] = _pad_rows([it["mm_token_type_ids"] for it in items], 0, length)
     if any("pixel_values" in it for it in items):
@@ -154,14 +171,17 @@ def make_step_batch(items: list[dict], dp: int, pad_id: int, normalizer: float) 
     }
 
 
-def step_order(n_rows: int, rows_per_step: int, total_steps: int, seed: int) -> list[list[int]]:
-    """Random epochs without replacement (HF Trainer's RandomSampler), chunked into optimizer steps."""
+def step_order(
+    n_rows: int, rows_per_step: int, total_steps: int, seed: int, sequential: bool = False
+) -> list[list[int]]:
+    """Epochs without replacement, chunked into optimizer steps: file order (``sequential``) or a seeded shuffle
+    per epoch (HF Trainer's RandomSampler)."""
     order: list[int] = []
     epoch = 0
     while len(order) < total_steps * rows_per_step:
-        rng = random.Random(seed * 1_000_003 + epoch)
         perm = list(range(n_rows))
-        rng.shuffle(perm)
+        if not sequential:
+            random.Random(seed * 1_000_003 + epoch).shuffle(perm)
         order.extend(perm)
         epoch += 1
     return [order[s * rows_per_step : (s + 1) * rows_per_step] for s in range(total_steps)]
@@ -262,36 +282,42 @@ def main() -> None:
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     total_steps = math.ceil(args.epochs * len(ds) / args.rows_per_step)
     total_steps_run = min(total_steps, args.max_steps) if args.max_steps else total_steps
-    order = step_order(len(ds), args.rows_per_step, total_steps, args.seed)
-    weighted = [
-        r["id"]
-        for r in rows
-        if (r.get("meta") or {}).get("loss_weight") not in (None, 1, 1.0)
-        or (args.qa_loss_weight != 1.0 and (r.get("meta") or {}).get("source") in ("qapack", "auxqa", "general"))
-    ]
-    if weighted:
-        raise SystemExit(
-            f"{len(weighted)} rows carry a per-row loss weight; unsupported here (agent-only data expected)"
-        )
-    print(
-        f"[robo-sft] rows={len(ds)} steps={total_steps} (running {total_steps_run}) C={args.loss_tokens_per_step}"
-    )
+    order = step_order(len(ds), args.rows_per_step, total_steps, args.seed, args.sequential)
+    print(f"[robo-sft] rows={len(ds)} steps={total_steps} (running {total_steps_run}) C={args.loss_tokens_per_step}")
 
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.metrics_file or (args.checkpoint_dir / "metrics.jsonl")
     client = ArcticSFTClient(client_config(args, total_steps))
-    pool = ThreadPoolExecutor(max_workers=args.prefetch_workers)
+    start = args.skip_steps
+    if args.resume_step:
+        res = client.load_checkpoint(path=str(args.checkpoint_dir), step=args.resume_step)
+        start = int(res.get("global_step") or args.resume_step)
+        print(f"[robo-sft] resumed {res}", flush=True)
+    item_pool = ThreadPoolExecutor(max_workers=args.prefetch_workers)
+    step_pool = ThreadPoolExecutor(max_workers=max(1, args.prefetch_steps))
+
+    def wait_for_images(step: int) -> None:
+        missing = [p for i in order[step] for p in rows[i].get("images") or [] if not (args.image_root / p).exists()]
+        while missing:
+            print(f"[robo-sft] step {step + 1}: waiting for {len(missing)} images", flush=True)
+            time.sleep(30)
+            missing = [p for p in missing if not (args.image_root / p).exists()]
 
     def build(step: int):
-        items = list(pool.map(lambda i: ds[i], order[step]))
+        if args.wait_for_images:
+            wait_for_images(step)
+        items = list(item_pool.map(lambda i: ds[i], order[step]))
         return make_step_batch(items, args.training_gpus, pad_id, args.loss_tokens_per_step)
 
     try:
-        pending = pool.submit(build, 0)
-        for step in range(total_steps_run):
-            batch = pending.result()
-            if step + 1 < total_steps_run:
-                pending = pool.submit(build, step + 1)
+        pending = {
+            s: step_pool.submit(build, s) for s in range(start, min(start + args.prefetch_steps, total_steps_run))
+        }
+        for step in range(start, total_steps_run):
+            batch = pending.pop(step).result()
+            nxt = step + args.prefetch_steps
+            if nxt < total_steps_run:
+                pending[nxt] = step_pool.submit(build, nxt)
             t0 = time.time()
             out = client.train_step(batch)
             m = out.get("metrics") or {}
@@ -309,19 +335,21 @@ def main() -> None:
                 "grad_norm": _first(m.get("grad_norm")),
                 "learning_rate": _first(m.get("last_lr")),
                 "sec": round(time.time() - t0, 1),
+                "time": round(time.time(), 1),
             }
             print(json.dumps(rec), flush=True)
             with metrics_path.open("a") as f:
                 f.write(json.dumps(rec) + "\n")
             if args.save_every and (step + 1) % args.save_every == 0 and step + 1 < total_steps_run:
-                client.save_checkpoint(path=str(args.checkpoint_dir / f"checkpoint-{step + 1}"), step=step + 1)
+                client.save_checkpoint(path=str(args.checkpoint_dir), step=step + 1, save_total_limit=2)
         final = args.checkpoint_dir / "final"
         res = client.save_checkpoint(path=str(final), step=total_steps_run, export_hf=True)
         print("[robo-sft] saved", res)
         finalize_hf_checkpoint(args.model, Path(res["hf_path"]))
         print(f"[robo-sft] HF checkpoint (weights + processor files): {res['hf_path']}")
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        step_pool.shutdown(wait=False, cancel_futures=True)
+        item_pool.shutdown(wait=False, cancel_futures=True)
         client.shutdown()
 
 
