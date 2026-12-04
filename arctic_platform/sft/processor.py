@@ -45,9 +45,7 @@ from arctic_platform.common.utils.tiled_logits import logprobs_entropy_from_flat
 from arctic_platform.common.utils.tiled_logits import pad_rows_for_shards
 from arctic_platform.common.utils.tiled_logits import tiled_logprobs_entropy_from_hidden
 from arctic_platform.common.utils.tiled_logits import uniform_tile_shards
-from arctic_platform.sft.sao_loss import SAO_LOSS_FN
-from arctic_platform.sft.sao_loss import sao_pg_from_hidden
-from arctic_platform.sft.vision import unpad_vision_inputs
+from arctic_platform.common.utils.vision import unpad_vision_inputs
 
 # Valid ``logits_optimization`` modes for sft_ce. ``none`` keeps the classic
 # full-logits path (``sft_ce_loss``); ``compute`` / ``memory`` compute the CE
@@ -120,13 +118,7 @@ def sft_loss(
 LOGIT_LOSS_FNS = {"sft_ce"}
 
 # Dispatched by ``run_sft_pipeline`` in the DeepSpeed worker.
-SFT_LOSS_FNS = {"sft", "sft_ce", SAO_LOSS_FN}
-
-
-@register_loss_fn(SAO_LOSS_FN)
-def sao_pg_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
-    """Registration stub: ``run_sft_pipeline`` computes ``sao_pg`` from hidden states."""
-    raise ValueError(f"{SAO_LOSS_FN} is computed from hidden states inside run_sft_pipeline")
+SFT_LOSS_FNS = {"sft", "sft_ce"}
 
 
 # Opt-in: worker injects ``global_num_tokens`` + ``dp_size`` before the loss runs.
@@ -360,7 +352,7 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
         attn = batch["attention_mask"]
         if not bool(torch.all(attn != 0).item()):
             model_kwargs["attention_mask"] = attn
-    # Vision-language models (loader option modality="vision_language"): row-aligned layout, see sft/vision.py.
+    # Vision-language models (loader option modality="vision_language"): row-aligned layout, see common/utils/vision.py.
     if batch.get("pixel_values") is not None:
         if batch.get("image_grid_thw") is None:
             raise ValueError("pixel_values requires image_grid_thw")
@@ -424,18 +416,17 @@ def run_sft_pipeline(
         )
     peak_mem_gib = float(config.get("logits_optimization_peak_mem_size_in_gib", 4) or 4)
     hidden_ce = loss_fn_name == "sft_ce" and logits_opt in ("compute", "memory")
-    sao = loss_fn_name == SAO_LOSS_FN
 
     # ``need_logits`` = keep the full logits tensor for the loss (only the classic
     # sft_ce path). ``omit_labels`` also drops HF's own CE when we compute it.
     need_logits = loss_fn_name in LOGIT_LOSS_FNS and not hidden_ce
-    omit_labels = need_logits or hidden_ce or sao
+    omit_labels = need_logits or hidden_ce
 
     if not _batch_is_packed(batch, meta):
         batch = trim_right_padding(batch)
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
     model_kwargs = _build_sft_model_kwargs(batch, meta, labels, omit_labels)
-    if hidden_ce or sao:
+    if hidden_ce:
         # Request last-layer hidden states (post-final-norm) and keep only the
         # last token's logits so HF doesn't project the whole sequence to vocab.
         model_kwargs["output_hidden_states"] = True
@@ -461,13 +452,7 @@ def run_sft_pipeline(
             outputs = engine(**model_kwargs)
         _cuda_sync()
 
-    if sao:
-        dp_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
-        with sft_profile.timed("loss"):
-            loss, metrics = sao_pg_from_hidden(
-                getattr(engine, "module", engine), outputs.hidden_states[-1], batch, model_kwargs, config, dp_size
-            )
-    elif hidden_ce:
+    if hidden_ce:
         # Tiled / chunked CE straight from hidden states — the full logits are
         # never materialized (memory) or never fully softmaxed at once (compute).
         hf_model = getattr(engine, "module", engine)

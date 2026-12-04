@@ -1185,14 +1185,6 @@ class ArcticRLRayServer:
         body = body or {}
         root = body.get("path") or info.get("checkpoint_path", None)
         assert root is not None, f"checkpoint_path is required for training jobs {job_id}"
-        if body.get("checkpoint_type") == "weights-only":
-            # HF weights straight to ``path``: no resumable DeepSpeed state, no checkpoint-N nesting.
-            async with self._training_op_lock:
-                self._verify_job(job_id, "training")
-                results = await self._await_training_refs(
-                    lambda: [w.export_hf_weights.remote(root) for w in self.training_workers],
-                )
-            return {"job_id": job_id, "path": root, "hf_path": results[0] if results else None, "global_step": None}
         step = body.get("step")
         path, prune_root = resolve_checkpoint_save_paths(root, step)
         os.makedirs(path, exist_ok=True)
