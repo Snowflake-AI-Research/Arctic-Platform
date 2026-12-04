@@ -43,8 +43,7 @@ class TestSFTRegistry(TestCasePlus):
     def test_loss_fns_registered(self):
         self.assertIn("sft", LOSS_FNS)
         self.assertIn("sft_ce", LOSS_FNS)
-        self.assertIn("sao_pg", LOSS_FNS)
-        self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce", "sao_pg"})
+        self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
         self.assertEqual(LOGIT_LOSS_FNS, {"sft_ce"})
         # Only sft_ce needs global-token injection; sft uses HF's per-shard mean.
         self.assertEqual(SFT_GLOBAL_TOKEN_LOSS_FNS, {"sft_ce"})

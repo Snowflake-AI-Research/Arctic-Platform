@@ -118,7 +118,7 @@ class TestDispatchDrift(TestCasePlus):
         self.assertIn("loss_fn in SFT_LOSS_FNS", src)
         self.assertIn("loss_object.is_legacy_adapter_for(legacy_sft_loss)", src)
         self.assertNotIn('loss_fn in ("sft", "sft_ce")', src)
-        self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce", "sao_pg"})
+        self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
 
 
 class TestInitFailureShutdown(TestCasePlus):

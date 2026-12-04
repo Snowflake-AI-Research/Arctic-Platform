@@ -45,8 +45,8 @@ import torch
 from arctic_platform.client import ArcticSFTClientConfig
 from arctic_platform.client import OnPremConfig
 from arctic_platform.client import TrainingConfig
+from arctic_platform.common.utils.vision import pack_vision_inputs
 from arctic_platform.sft import ArcticSFTClient
-from arctic_platform.sft.vision import pack_vision_inputs
 
 IGNORE_INDEX = -100
 # Copied next to the exported weights so the checkpoint loads with AutoProcessor / vLLM.

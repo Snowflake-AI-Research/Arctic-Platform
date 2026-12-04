@@ -20,10 +20,10 @@ import pytest
 import torch
 
 from arctic_platform.common.utils.batch import split_dict
+from arctic_platform.common.utils.vision import pack_vision_inputs
+from arctic_platform.common.utils.vision import unpad_vision_inputs
 from arctic_platform.model.loaders.huggingface import HuggingfaceOptions
 from arctic_platform.sft.processor import _build_sft_model_kwargs
-from arctic_platform.sft.vision import pack_vision_inputs
-from arctic_platform.sft.vision import unpad_vision_inputs
 
 
 def _two_rows():
