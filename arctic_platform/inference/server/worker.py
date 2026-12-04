@@ -24,6 +24,7 @@ import ray
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
+from arctic_platform.inference.server.action_mask_replay import parser_content_span
 from arctic_platform.inference.server.chat import ChatModel, resolve_chat_model
 from arctic_platform.inference.server.metrics import RingStatLogger, get_collector
 from arctic_platform.inference.server.streaming import StreamingWorkerMixin, stream_lifecycle_change
@@ -574,16 +575,6 @@ def _extract_reasoning_content(parser: Any, text: str, *, reasoning_ended: bool 
     return reasoning, content or ""
 
 
-def _find_last_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int | None:
-    if not needle or len(needle) > len(haystack):
-        return None
-    needle_len = len(needle)
-    for start in range(len(haystack) - needle_len, -1, -1):
-        if list(haystack[start : start + needle_len]) == list(needle):
-            return start
-    return None
-
-
 def _split_reasoning_content_token_ids(
     parser: Any,
     token_ids: Sequence[int],
@@ -598,15 +589,11 @@ def _split_reasoning_content_token_ids(
     if reasoning_ended is True:
         return None, ids
 
-    extract_content_ids = getattr(parser, "extract_content_ids", None)
-    if callable(extract_content_ids):
-        content_ids = [int(token_id) for token_id in extract_content_ids(ids)]
-        if content_ids:
-            start = _find_last_subsequence(ids, content_ids)
-            if start is not None:
-                return ids[:start] or None, ids[start : start + len(content_ids)]
-
-    return None, ids
+    span = parser_content_span(parser, ids)
+    if span is None:
+        return None, ids
+    start, end = span
+    return ids[:start] or None, ids[start:end]
 
 
 def _serialize_logprobs_position(pos_data: dict | None) -> dict[int, dict] | None:
@@ -1619,7 +1606,8 @@ class InferenceWorker(StreamingWorkerMixin):
         reasoning_token_ids, content_token_ids = _split_reasoning_content_token_ids(
             self._reasoning_parser,
             result.get("token_ids") or [],
-            reasoning_ended=reasoning_ended,
+            # Text the parser kept whole as content (e.g. a lone </think>) keeps all its ids as content.
+            reasoning_ended=reasoning_ended or (reasoning is None and content == result["text"]),
         )
         result["reasoning"] = reasoning
         result["content"] = content

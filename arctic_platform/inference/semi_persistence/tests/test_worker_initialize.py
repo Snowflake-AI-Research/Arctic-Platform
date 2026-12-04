@@ -114,6 +114,8 @@ def env(monkeypatch):
         "ray": _module("ray", remote=_remote),
         "arctic_platform.inference.envs": _module(
             "envs", arctic_inference_effective_enabled=lambda *a: False),
+        "arctic_platform.inference.server.action_mask_replay": _module(
+            "action_mask_replay", parser_content_span=noop),
         "arctic_platform.inference.server.chat": _module(
             "chat", ChatModel=object, resolve_chat_model=noop),
         "arctic_platform.inference.server.metrics": _module(
