@@ -23,6 +23,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.flashmla_sparse_dcp import ensure_flashmla_sparse_bf16_dcp
     from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
+    from arctic_platform.inference.vllm.glm5next_kpool_chunk_align import apply_glm5next_kpool_chunk_align_check
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
@@ -42,6 +43,7 @@ def apply_required_vllm_patches() -> None:
     ensure_tp_spec_decode_sync()
     ensure_glm5next_lora()
     ensure_kv_group_size_patch()
+    apply_glm5next_kpool_chunk_align_check()
     ensure_dflash_max_position_patch()
     ensure_mrope_yarn_fix()
     ensure_mamba_completion_refresh()
