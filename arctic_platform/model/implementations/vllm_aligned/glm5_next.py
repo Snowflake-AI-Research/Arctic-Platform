@@ -88,6 +88,9 @@ HOST_EMPTY_CACHE_ENV = "ARCTIC_VLLM_ALIGNED_HOST_EMPTY_CACHE"
 # takes the caching host allocator. Pinning costs about a second a GB, and the caching allocator's power-of-two blocks
 # grow with each new row length.
 HOST_ARENA_ENV = "ARCTIC_VLLM_ALIGNED_HOST_ARENA_GB"
+# "1": rank 0 logs its allocated GPU memory before and after each layer's backward, and the peak of its recompute and
+# of its gradients: whether the backward's memory accumulates layer by layer or peaks within one.
+MEMTRACE_ENV = "ARCTIC_VLLM_ALIGNED_MEMTRACE"
 # "1": each forward-backward starts by returning glibc's free heap pages to the system (malloc_trim), whose arenas
 # otherwise keep what the last call freed.
 MALLOC_TRIM_ENV = "ARCTIC_VLLM_ALIGNED_MALLOC_TRIM"
@@ -516,12 +519,28 @@ class _AlignedLayer(torch.autograd.Function):
         torch.use_deterministic_algorithms(True, warn_only=True)
         deterministic.fill_uninitialized_memory = False
         phase = _PHASE_PREFIX.set("bwd")
+        trace = os.environ.get(MEMTRACE_ENV) == "1" and (not torch.distributed.is_initialized()
+                                                         or torch.distributed.get_rank() == 0)  # fmt: skip
+        gib = float(1 << 30)
+        if trace:
+            before = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
         try:
             with torch.enable_grad(), _phase("recompute"):
                 replay = streams.detach().requires_grad_(streams.requires_grad)
                 out = ctx.run_stock(replay)
+            if trace:
+                recompute_peak, held = torch.cuda.max_memory_allocated(), torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
             with _phase("autograd"):
                 torch.autograd.backward(out, grad_out)
+            if trace:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "vllm_aligned bwd layer: before=%.2f recompute_peak=%.2f after_recompute=%.2f grad_peak=%.2f "
+                    "after=%.2f GiB", before / gib, recompute_peak / gib, held / gib,
+                    torch.cuda.max_memory_allocated() / gib, torch.cuda.memory_allocated() / gib)  # fmt: skip
         finally:
             _PHASE_PREFIX.reset(phase)
             torch.use_deterministic_algorithms(previous[0], warn_only=previous[1])
