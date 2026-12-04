@@ -146,7 +146,7 @@ def sao_pg_from_hidden(
     coef_t, w_t, slp_t = flat("sao_coef"), flat("sao_w"), flat("sao_sampled_lp")
     rows = torch.arange(labels.shape[0], device=device).unsqueeze(1).expand_as(select)[select]
     if n_real == 0:
-        # every rank must still run the LM head (ZeRO-3 gathers its weight collectively); this row weighs 0
+        # ZeRO-3 gathers the LM head collectively, so a rank without trained tokens still runs one (weight 0) row
         keep_pos = torch.zeros(1, dtype=torch.long, device=device)
         packed = torch.zeros(1, 1 + 2 * k, device=device)
         coef_t = w_t = slp_t = torch.zeros(1, device=device)
