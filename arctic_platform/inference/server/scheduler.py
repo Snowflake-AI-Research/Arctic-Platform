@@ -591,6 +591,9 @@ class Scheduler:
         self._drain()
 
     def _finish(self, req: _Request, submitted_time: float, result: Any) -> None:
+        if isinstance(result, dict):
+            # The pool index that served the request: the replica_id of drain_metrics.
+            result["replica_id"] = req.worker_idx
         if not req.future.done():
             req.future.set_result(result)
         if isinstance(result, dict):
