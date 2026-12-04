@@ -103,8 +103,13 @@ def test_type_checking_imports_match_exports():
     assert imported == server._EXPORTS
 
 
-def test_dir_lists_exports_before_they_load():
-    assert set(server.__all__) <= set(dir(server))
+def test_dir_lists_exports_and_submodules_before_they_load():
+    assert set(server.__all__) | set(server._SUBMODULES) <= set(dir(server))
+
+
+def test_each_listed_submodule_exists():
+    for submodule in server._SUBMODULES:
+        assert importlib.util.find_spec(f"{server.__name__}.{submodule}") is not None, submodule
 
 
 def test_each_export_is_defined_in_its_submodule():
@@ -125,23 +130,27 @@ def test_unknown_name_raises_attribute_error():
         server.NoSuchExport  # noqa: B018
 
 
-def test_stand_in_submodule_in_sys_modules_is_returned_and_not_pinned(monkeypatch):
-    # Tests stub server submodules with a bare ModuleType, which find_spec rejects for having no __spec__.
+def _from_import(name):
+    namespace = {}
+    exec(f"from {server.__name__} import {name} as found", namespace)
+    return namespace["found"]
+
+
+def test_from_import_returns_a_stand_in_from_sys_modules(monkeypatch):
+    # tests/inference/streaming/cpu_support.py stubs server.api this way; a swapped stand-in must stay current.
     name = f"{server.__name__}.stand_in_for_test"
     first, second = types.ModuleType(name), types.ModuleType(name)
     monkeypatch.setitem(sys.modules, name, first)
-    assert server.stand_in_for_test is first
+    assert _from_import("stand_in_for_test") is first
     monkeypatch.setitem(sys.modules, name, second)
-    assert server.stand_in_for_test is second
+    assert _from_import("stand_in_for_test") is second
 
 
-def test_name_that_cannot_be_a_submodule_is_absent(monkeypatch):
-    assert not hasattr(server, "a.b")
-    assert not hasattr(server, "")
-    assert not hasattr(server, "__pycache__")
-    assert f"{server.__name__}.__pycache__" not in sys.modules
-    monkeypatch.setitem(sys.modules, f"{server.__name__}.blocked_for_test", None)
-    assert not hasattr(server, "blocked_for_test")
+def test_unlisted_names_are_absent_without_importing_anything():
+    # worker is a real submodule, but not one of _SUBMODULES: hasattr must not import it (it needs vLLM).
+    for name in ("worker", "a.b", "", "__pycache__"):
+        assert not hasattr(server, name), name
+    assert f"{server.__name__}.worker" not in sys.modules
 
 
 def test_attribute_error_while_importing_a_submodule_keeps_its_cause(monkeypatch):

@@ -1,6 +1,4 @@
 import importlib
-import importlib.util
-import sys
 from typing import TYPE_CHECKING
 
 # Loaded on first access, so importing a light submodule such as ``server.config``
@@ -14,6 +12,9 @@ _EXPORTS = dict(
     WeightInfo="weight_sync",
     build_weights_info="weight_sync",
 )
+
+# Submodules reachable as package attributes without importing them first.
+_SUBMODULES = ("config", "pipeline", "replica_pool", "weight_sync")
 
 __all__ = [
     "ModelConfig",
@@ -43,19 +44,6 @@ def _import_submodule(submodule):
         raise ImportError(f"importing {__name__}.{submodule} failed: {e}") from e
 
 
-def _is_submodule(name):
-    if "." in name or name.startswith("_"):
-        # find_spec would import the parent of "weight_sync.utils" just to answer, and would find
-        # directories such as __pycache__; no submodule here is named with a leading underscore.
-        return False
-    full_name = f"{__name__}.{name}"
-    if full_name in sys.modules:
-        # Includes spec-less stand-ins that tests put in sys.modules, which find_spec rejects;
-        # a None entry blocks the import.
-        return sys.modules[full_name] is not None
-    return importlib.util.find_spec(full_name) is not None
-
-
 # Not visible to type checkers, which take the names from the TYPE_CHECKING imports and keep flagging unknown ones.
 if not TYPE_CHECKING:
 
@@ -64,11 +52,10 @@ if not TYPE_CHECKING:
             value = getattr(_import_submodule(_EXPORTS[name]), name)
             globals()[name] = value
             return value
-        if _is_submodule(name):
-            # Submodules are attributes of the package, as after an explicit import. Not cached: the import
-            # system already sets the attribute, and a stand-in swapped into sys.modules must stay current.
+        if name in _SUBMODULES:
+            # Not cached: importing a submodule sets the package attribute itself.
             return _import_submodule(name)
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
     def __dir__():
-        return sorted(set(globals()) | set(__all__))
+        return sorted(set(globals()) | set(__all__) | set(_SUBMODULES))
