@@ -449,7 +449,8 @@ def ray_task_env(env_vars: dict[str, str]) -> dict[str, str]:
     keep: tuple[str, ...] = ()
     connected = bool((env_vars.get(CONNECTION_ENV) or "").strip())
     if connected and references_env_var(env_vars.get(HARBOR_VERIFIER_ENV, ""), PAT_ENV):
-        # TODO(#618 2f): give the judge its own credential, then drop the PAT here too.
+        # TODO(#618 2f): a key-pair profile's judge uses ${ARCTIC_CORTEX_ENDPOINT_TOKEN} instead, which
+        # needs no PAT here; drop this once every profile kind has a judge credential.
         logger.info("Keeping ARCTIC_CORTEX_PAT for the LLM judge in HARBOR_VERIFIER_ENV (Arctic-Platform#618 2f)")
         keep = (PAT_ENV,)
     return env_for_child(env_vars, keep=keep)

@@ -51,9 +51,11 @@ Each rollout runs in its own sandbox (`HARBOR_ENV=snowflake`, the default). `HAR
 
 ```bash
 export HARBOR_VERIFIER_ENV='{"REWARDKIT_JUDGE": "openai/claude-sonnet-4-6",
-  "OPENAI_API_BASE": "https://<account host>/api/v2/cortex/v1", "OPENAI_API_KEY": "${ARCTIC_CORTEX_PAT}",
+  "OPENAI_API_BASE": "https://<account host>/api/v2/cortex/v1", "OPENAI_API_KEY": "${ARCTIC_CORTEX_ENDPOINT_TOKEN}",
   "LITELLM_LOCAL_MODEL_COST_MAP": "True"}'
 ```
+
+`${ARCTIC_CORTEX_ENDPOINT_TOKEN}` is a short-lived token made from your connection profile (`ARCTIC_CORTEX_CONNECTION`) just before each rollout is graded; it's never put in any process's environment. It needs a profile that signs in with a key pair, and the launcher's check stops the run before any GPUs are provisioned if yours doesn't. Other profiles keep using `"${ARCTIC_CORTEX_PAT}"` for the judge for now.
 
 A run makes one pass over the training tasks, so it trains for at most (number of tasks) / `BATCH_SIZE` steps, whatever `trainer.max_training_steps` says, and then ends with `Training done!`: 100 tasks at the default 8 per step give 12 steps. Append `trainer.epochs=N` to pass over them `N` times.
 
@@ -73,10 +75,13 @@ uv run --extra harbor harbor run -p "$EVAL_HARBOR_TASKS" -a <your agent> -m <you
   --ek base_image=sandbox-base --ek connection=MY_CONN --ek role=MY_ROLE
 ```
 
-To evaluate the model you trained with the agent you trained it in, [deploy its checkpoint](https://github.com/snowflakedb/cortex-training/blob/main/docs/guides/inference/deploy-model.md) and point the recipe's agent at the deployment. A run ends with a `weights-only` checkpoint: `cortex-training checkpoints JOB_UUID` lists it, where `JOB_UUID` is the `training=` job ID that the run logs, without the `:training:0` suffix. Use the deployment's `base_url`, its `sf-ct-...` ID as the model, and your PAT as the key. `--ak localization=true` makes the agent submit SWE-smith localization answers as it does in training; leave it out for other tasks.
+To evaluate the model you trained with the agent you trained it in, [deploy its checkpoint](https://github.com/snowflakedb/cortex-training/blob/main/docs/guides/inference/deploy-model.md) and point the recipe's agent at the deployment. A run ends with a `weights-only` checkpoint: `cortex-training checkpoints JOB_UUID` lists it, where `JOB_UUID` is the `training=` job ID that the run logs, without the `:training:0` suffix. Use the deployment's `base_url`, its `sf-ct-...` ID as the model, and, with a key-pair profile, a short-lived token from `python -m cortex_training.env openai_key=jwt -- ...` as the key (other profiles keep using the PAT for now). `--ak localization=true` makes the agent submit SWE-smith localization answers as it does in training; leave it out for other tasks.
 
 ```bash
-export OPENAI_BASE_URL=<deployment base_url> OPENAI_API_KEY="$ARCTIC_CORTEX_PAT"
+export OPENAI_BASE_URL=<deployment base_url>
+# A key-pair profile: cortex_training.env sets OPENAI_API_KEY to a short-lived token for
+# the command after `--` (run it in front of the `uv run ... harbor run` below).
+# Other profiles: export OPENAI_API_KEY="$ARCTIC_CORTEX_PAT" instead.
 sdk="git+https://github.com/OpenHands/software-agent-sdk.git@85ecfd9333d2d2cc4404dd460fd38868d9b978e2"
 PYTHONPATH=recipes/rl/harbor:recipes/rl/openhands/code_localization \
 uv run --extra harbor --with "openhands-sdk @ $sdk#subdirectory=openhands-sdk" \

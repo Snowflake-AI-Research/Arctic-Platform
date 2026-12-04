@@ -170,6 +170,81 @@ def _build_trial_config(
     )
 
 
+# In HARBOR_VERIFIER_ENV values, filled with a fresh key-pair JWT from the connection
+# (ARCTIC_CORTEX_CONNECTION) each time a trial is graded, for an LLM judge on a Cortex
+# endpoint. The token goes only into that trial's verifier config, never into os.environ.
+ENDPOINT_TOKEN_PLACEHOLDER = "${ARCTIC_CORTEX_ENDPOINT_TOKEN}"
+# Minted just before grading, so it only has to outlive one verifier run (Harbor's
+# default verifier timeout is 600 s).
+ENDPOINT_TOKEN_LIFETIME_S = 3600
+
+_endpoint_providers: dict[tuple[int, str], Any] = {}
+_endpoint_providers_lock = threading.Lock()
+
+
+class EndpointTokenError(RuntimeError):
+    """``${ARCTIC_CORTEX_ENDPOINT_TOKEN}`` can't be filled for this run."""
+
+
+def uses_endpoint_token(verifier_env: dict[str, str] | None) -> bool:
+    return any(ENDPOINT_TOKEN_PLACEHOLDER in value for value in (verifier_env or {}).values())
+
+
+def mint_endpoint_token() -> str:
+    """A fresh JWT from this process's provider for ``ARCTIC_CORTEX_CONNECTION``."""
+    from arctic_platform.client.credentials import CONNECTION_ENV
+    from arctic_platform.client.credentials import CortexTrainingProvider
+
+    connection = (os.environ.get(CONNECTION_ENV) or "").strip()
+    if not connection:
+        raise EndpointTokenError(
+            f"HARBOR_VERIFIER_ENV uses {ENDPOINT_TOKEN_PLACEHOLDER}, which needs a key-pair Snowflake connection "
+            f"profile: set {CONNECTION_ENV} (see `cortex-training login`), or use ${{ARCTIC_CORTEX_PAT}}."
+        )
+    key = (os.getpid(), connection)  # a forked child signs in itself
+    with _endpoint_providers_lock:
+        provider = _endpoint_providers.get(key)
+        if provider is None:
+            provider = _endpoint_providers[key] = CortexTrainingProvider(connection)
+    try:
+        return provider.endpoint_jwt(ENDPOINT_TOKEN_LIFETIME_S)
+    except Exception as exc:
+        raise EndpointTokenError(
+            f"{ENDPOINT_TOKEN_PLACEHOLDER} needs a profile that signs in with a key pair; connection "
+            f"{connection!r} couldn't make one ({type(exc).__name__}: {exc}). Other profiles keep using "
+            "${ARCTIC_CORTEX_PAT} for the judge for now."
+        ) from exc
+
+
+def _fill_endpoint_token(templates: dict[str, str], token: str) -> dict[str, str]:
+    return {key: value.replace(ENDPOINT_TOKEN_PLACEHOLDER, token) for key, value in templates.items()}
+
+
+def mint_endpoint_token_at_grading(trial: Any, templates: dict[str, str]) -> None:
+    """Fill ``${ARCTIC_CORTEX_ENDPOINT_TOKEN}`` in `trial`'s verifier env each time it grades.
+
+    Harbor builds the verifier when it grades, from ``trial.config.verifier.env``, in
+    ``Trial._run_shared_verifier`` and ``Trial._run_separate_verifier`` (harbor 0.25.0).
+    Those are private methods; we accept that because harbor is pinned, a test checks
+    both still exist with the arguments we pass through, and minting there is the only
+    way a token outlives an agent phase that has no time limit. After grading, the
+    placeholder is put back, so nothing written later holds the token.
+    """
+    env = trial.config.verifier.env
+    for name in ("_run_shared_verifier", "_run_separate_verifier"):
+        original = getattr(trial, name)
+
+        async def grade(*args: Any, _original: Any = original, **kwargs: Any) -> Any:
+            token = await asyncio.to_thread(mint_endpoint_token)  # may sign in: keep it off the loop
+            env.update(_fill_endpoint_token(templates, token))
+            try:
+                return await _original(*args, **kwargs)
+            finally:
+                env.update(templates)
+
+        setattr(trial, name, grade)
+
+
 async def run_harbor_trial(
     task_dir: Path,
     trials_dir: Path,
@@ -205,6 +280,8 @@ async def run_harbor_trial(
     trial_dir = trials_dir / trial_name
     try:
         trial = await Trial.create(trial_cfg)
+        if uses_endpoint_token(verifier_env):
+            mint_endpoint_token_at_grading(trial, dict(verifier_env or {}))
         result = await trial.run()
         if result.exception_info is not None and result.verifier_result is None:
             info = result.exception_info

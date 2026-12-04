@@ -35,10 +35,13 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 from arctic_platform.integrations.harbor.adapter import SNOWFLAKE_HARBOR_ENV
+from arctic_platform.integrations.harbor.adapter import EndpointTokenError
 from arctic_platform.integrations.harbor.adapter import HarborTrialError
 from arctic_platform.integrations.harbor.adapter import close_shared_resources
+from arctic_platform.integrations.harbor.adapter import mint_endpoint_token
 from arctic_platform.integrations.harbor.adapter import require_task_dir
 from arctic_platform.integrations.harbor.adapter import run_harbor_trial
+from arctic_platform.integrations.harbor.adapter import uses_endpoint_token
 
 SKIP_CHECK_VAR = "HARBOR_SKIP_TASK_CHECK"
 SANDBOX_LIMIT = 100
@@ -112,6 +115,13 @@ def check_first_task(
     verifier_env: dict[str, str] | None = None,
 ) -> None:
     """Raise ``SystemExit`` if the first task in ``train_file`` can't start, run a command, and be graded on ``env``."""
+    if uses_endpoint_token(verifier_env):
+        # Mint one token now, so a missing connection or a profile without a key pair
+        # stops the run here rather than at the first grading, on GPUs.
+        try:
+            mint_endpoint_token()
+        except EndpointTokenError as exc:
+            raise SystemExit(f"ERROR: {exc}") from exc
     with tempfile.TemporaryDirectory(prefix="harbor-rl-check-") as tmp:
         task_dir = first_task_dir(train_file, Path(tmp) / "tasks", prepare_task_fn)
         if env == SNOWFLAKE_HARBOR_ENV:

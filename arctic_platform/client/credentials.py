@@ -174,6 +174,11 @@ class CortexTrainingProvider:
         except PatRejectedError as exc:
             raise CredentialRefreshError(str(exc)) from exc
 
+    def endpoint_jwt(self, lifetime: int = 3600) -> str:
+        """A short-lived key-pair JWT for a model endpoint (an LLM judge). Raises for
+        a profile that doesn't sign in with a key pair."""
+        return self._provider.endpoint_jwt(lifetime)
+
     def close(self) -> None:
         self._provider.close()
 

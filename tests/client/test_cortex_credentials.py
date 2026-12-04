@@ -913,3 +913,10 @@ def test_env_for_child_keeps_named_variables():
         "ARCTIC_CORTEX_CONNECTION": "training",
         "ARCTIC_CORTEX_PAT": PAT,
     }
+
+
+def test_the_adapter_passes_endpoint_jwt_through(cortex_training_module):
+    provider = CortexTrainingProvider("training")
+    calls = []
+    provider._provider.endpoint_jwt = lambda lifetime=3600: calls.append(lifetime) or "jwt"
+    assert provider.endpoint_jwt(1800) == "jwt" and calls == [1800]
