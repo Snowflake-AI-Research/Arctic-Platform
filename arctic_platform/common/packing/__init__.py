@@ -68,6 +68,7 @@ from .groups import split_microbatches
 from .groups import token_budget_groups
 from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
+from .layout import LOSS_WEIGHT_KEYS
 from .layout import PackedLayout
 from .layout import active_layout_requires_token_mean
 from .layout import is_loss_weight_key
@@ -78,6 +79,7 @@ from .layout import require_prefix_continuation
 from .layout import require_router_replay_decision
 from .layout import shared_prefix_length
 from .layout import skip_share_if_router_disagree
+from .layout import unshared_groups
 from .layout import using_layout
 from .pack import IGNORE_INDEX
 from .pack import ROW_BROADCAST_KEYS
@@ -98,6 +100,7 @@ from .windows import window_row_pieces
 __all__ = [
     "DROP",
     "IGNORE_INDEX",
+    "LOSS_WEIGHT_KEYS",
     "MicrobatchSplit",
     "PackMetadata",
     "PackedLayout",
@@ -134,6 +137,7 @@ __all__ = [
     "token_validity_mask",
     "token_window",
     "unpack_output",
+    "unshared_groups",
     "using_layout",
     "window_cu_seqlens",
     "window_row_pieces",

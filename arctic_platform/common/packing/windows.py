@@ -123,7 +123,7 @@ def cu_seqlens_from_position_ids(position_ids: torch.Tensor) -> torch.Tensor:
             raise ValueError(
                 f"active PackedLayout has {layout.num_tokens} packed tokens but position_ids has {flat.numel()}; "
                 "sequence-parallel shards (SP >= 2) and padded calls (pad_packed_microbatch) are not supported "
-                "inside using_layout until the GatedDeltaNet / executor PRs define them"
+                "inside using_layout"
             )
         return layout.cu_seqlens.to(device=position_ids.device, dtype=torch.int32)
     if flat.numel() == 0:

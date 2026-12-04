@@ -51,7 +51,7 @@ Rows that share a prompt can share one packed copy of it. `PackedLayout.build(at
 
 A model call runs inside `using_layout(model, layout)`, which stashes the layout on every submodule. Mixers read their boundaries from the stash rather than from `position_ids == 0`, since a continuation's positions do not restart at 0. A call holds one of three kinds of layout:
 
-- `None`: every mixer keeps its stock path. This marks a model as wrapped, so it can run inside another model's sharing context.
+- `None`: every mixer keeps its stock path. Like a model with no layout, it runs only while no other layout is active.
 - Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does, with the layout's segments.
 - Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call, so a sharing job still gets unshared layouts for calls whose groups are all singletons.
 
@@ -59,13 +59,17 @@ Sharing is fail-closed:
 
 - `build` and `pack_with_layout` refuse a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and a batch that is not the one the layout was built from. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
 - `pack_with_layout` refuses a loss that would read a shared logit, which one packed position computes for every row of its group. Loss masks (`LOSS_WEIGHT_KEYS` and any other `[B, S]` key ending in `_mask`) are in the predict-next frame and must be zero there. Scored `labels` are checked at the logit that scores them, so a sharing call with labels passes `label_shift`: `1` for Hugging Face labels, where logit `t - 1` scores `labels[t]` (SFT), and `0` for labels already aligned to their logit. A call with `loss=True` must carry a mask or labels.
-- `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward) and an MoE model has an explicit router-replay decision. The loss must be token-mean.
+- `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward) and an MoE model has an explicit router-replay decision. Supported mixers are Arctic-Platform attentions registered with `register_native_prefix_attention` and Hugging Face attentions registered by class name with `register_hf_prefix_attention`.
+- `agg_loss` refuses any `loss_agg_mode` but token-mean while a sharing layout is active.
 - Code with no stash that reads boundaries while a sharing context is active (another model's attention, `position_ids == 0` helpers) raises instead of reading another call's segments.
+- Arctic-Platform SDPA attention has no varlen path, so it refuses any layout with more than one segment, sharing or not; packed layouts need FlashAttention.
 
 Context rules:
 
 - Keep the context open through backward. The prefix gather runs again in activation-checkpoint recompute, and `unpack`'s backward hook raises if the context has exited.
-- One thread holds contexts at a time. They nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
+- One thread holds contexts at a time, and no other thread may run a model forward while one is active: code with no module to read, such as `cu_seqlens_from_position_ids`, would hand it the active call's segments.
+- Contexts nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
+- Only a Hugging Face model can run inside another call's context, under its own layout (an unshared one is fine). An Arctic-Platform model reads its segments through `cu_seqlens_from_position_ids`, which raises when the stack holds two calls' layouts, since it cannot tell which call it serves; run such calls one after the other.
 - Sequence-parallel shards and padded calls cannot run inside a context yet.
 
 ## What a worker receives

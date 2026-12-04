@@ -17,15 +17,13 @@
 
 Pack/unpack gathers from one source row per packed token so a shared position is not
 last-write-wins and is not gradient-counted once per row. ``layout.cu_seqlens`` are
-attention segments, not loss rows. Until the loss-alignment PR, sharing-on is
-token-mean only.
+attention segments, not loss rows. Sharing-on supports token-mean loss aggregation only.
 
 Lifetime: :func:`using_layout` is the only way to activate a layout. It must wrap forward,
 loss, and backward of one model call. Entering with a sharing layout validates every
 sequence mixer (:func:`require_prefix_continuation`) and the router-replay decision for
 MoE models, and raises before anything runs. Calling it per model call is the caller's
-job. Training does not use this API yet: that is deliberate until the executor PR
-(``plan_calls`` / ``execute_calls``). PR1 users are the CPU tests and the on-prem GPU gate.
+job. Nothing in training enters a layout yet.
 
 Hold the context through backward. Activation checkpointing re-runs forward inside
 backward and that recompute reads the same stash. If the context has exited by then,
@@ -39,17 +37,21 @@ if its layout's context is gone, which catches that case only when the loss flow
 One thread per process. Contexts nest, but only on the thread that entered the outermost
 one; another thread entering while any context is active raises. The active-layout stack
 and the Hugging Face registry override are process globals. Reads are not thread-checked:
-autograd runs backward, and checkpoint recompute, on its own device threads.
+autograd runs backward, and checkpoint recompute, on its own device threads. So no other
+thread may run a model forward while a context is active: code with no module to read
+(``cu_seqlens_from_position_ids``) would hand it the active call's segments.
 
-Every model that runs while a context is active needs its own :func:`using_layout` (an
-unshared layout is fine). Arctic-Platform attention (flash or SDPA) with no stash raises while
-any context is active, because ``cu_seqlens_from_position_ids`` would hand it another call's
-segments, and SDPA also raises on a layout with several segments. Hugging Face attention that
-dispatches through ``transformers``' registry (every implementation but eager) raises with no
-stash while a sharing context is active. With nested
-contexts the loss and position-id guards fire if any layout in the stack shares, and
-``cu_seqlens_from_position_ids`` raises when the stack holds more than one layout, since it
-cannot tell which call it is serving.
+A model with no layout (none stashed, or ``None``) only runs while no other layout is active.
+Arctic-Platform attention (flash or SDPA) with no layout raises while any layout is active,
+because ``cu_seqlens_from_position_ids`` would hand it another call's segments, and SDPA also
+raises on a layout with several segments. Hugging Face attention that dispatches through
+``transformers``' registry (every implementation but eager) raises with no layout while a
+sharing context is active. A Hugging Face model can run inside another call's context under
+its own layout (an unshared one is fine). An Arctic-Platform model cannot: it reads its
+segments through ``cu_seqlens_from_position_ids``, which raises when the stack holds two
+different layouts, since it cannot tell which call it is serving. Run such calls one after
+the other. With nested contexts the loss and position-id guards fire if any layout in the
+stack shares.
 
 Attention reads the layout stashed on its own module. Arctic-Platform ``FlashAttention``
 gathers K/V itself. Hugging Face flash attention gets the gather from a wrapper that
@@ -67,10 +69,10 @@ Mixers are found by class name and by a direct ``Conv1d`` child; any that is not
 flash attentions above (Mamba / SSM, GatedDeltaNet, short convolutions) refuses a sharing
 layout, because it would restart its state at each continuation instead of carrying the root's.
 
-Not supported inside :func:`using_layout` until the GatedDeltaNet and executor PRs define
-them: sequence parallelism (SP >= 2, a shard's ``position_ids`` do not cover the layout)
-and padded calls (``pad_packed_microbatch``). Both fail the packed-token-count checks in
-``cu_seqlens_from_position_ids`` and :func:`prefix_varlen_args`.
+Not supported inside :func:`using_layout`: sequence parallelism (SP >= 2, a shard's
+``position_ids`` do not cover the layout) and padded calls (``pad_packed_microbatch``). Both
+fail the packed-token-count checks in ``cu_seqlens_from_position_ids`` and
+:func:`prefix_varlen_args`.
 
 MoE policy (documentation only; nothing here adjusts token counts): a shared root token goes
 through the router and experts once per call, so ``tokens_per_expert``, expert-bias updates,
@@ -147,10 +149,7 @@ def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
 def active_layout_requires_token_mean(loss_agg_mode: str) -> None:
     """Refuse any ``loss_agg_mode`` but token-mean while a sharing layout is active."""
     if prefix_sharing_active() and loss_agg_mode != "token-mean":
-        raise ValueError(
-            "prefix sharing only supports loss_agg_mode='token-mean' until the loss-alignment PR; "
-            f"got {loss_agg_mode!r}"
-        )
+        raise ValueError(f"prefix sharing only supports loss_agg_mode='token-mean'; got {loss_agg_mode!r}")
 
 
 def require_no_prefix_sharing(what: str) -> None:
@@ -240,9 +239,9 @@ class PackedLayout:
         src_col: Int64 ``[T]``. Client column gathered for each packed token (valid-token
             columns, so left padding is skipped).
         logical_row: Int64 ``[T]``. Client row that owns this packed token for later loss
-            reduction. Not ``layout.cu_seqlens``. It equals ``src_row`` in this PR because
-            every root is gathered from, and attributed to, its group's first row; it is a
-            separate field because a root copied for a split group (executor PR) is still
+            reduction. Not ``layout.cu_seqlens``. :meth:`build` sets it equal to ``src_row``
+            because every root is gathered from, and attributed to, its group's first row; it
+            is a separate field because a root copied for a split group would still be
             gathered from one row but owned by the rows of its fragment.
         packed_loss_scale_factor: Pre-pack width ``S`` (including padding). Seq-mean-token-sum-norm
             uses this, not packed ``T``.
@@ -314,7 +313,7 @@ class PackedLayout:
         if attention_mask.ndim != 2:
             raise ValueError(f"attention_mask must be [B, S], got {tuple(attention_mask.shape)}")
         if len(groups) != len(shared):
-            raise ValueError("groups and shared must have the same length")
+            raise ValueError(f"groups and shared must have the same length, got {len(groups)} and {len(shared)}")
         if routed_experts is not None:
             if router_replay is False:
                 raise ValueError("routed_experts were passed with router_replay=False")
@@ -323,9 +322,12 @@ class PackedLayout:
             raise ValueError("router_replay=True needs routed_experts")
         attention_mask = attention_mask.cpu()
         batch_size, sequence_length = attention_mask.shape
+        empty_groups = [i for i, rows in enumerate(groups) if not len(rows)]
+        if empty_groups:
+            raise ValueError(f"groups {empty_groups} are empty; every group needs at least one row")
         covered = [row for rows in groups for row in rows]
         if sorted(covered) != list(range(batch_size)):
-            raise ValueError("groups must partition the batch rows")
+            raise ValueError(f"groups must partition the batch rows 0..{batch_size - 1}, got rows {sorted(covered)}")
         bool_mask = attention_mask.bool()
         cols = [bool_mask[row].nonzero(as_tuple=False).flatten() for row in range(batch_size)]
         empty = [row for row, col in enumerate(cols) if col.numel() == 0]
@@ -358,11 +360,15 @@ class PackedLayout:
         for rows, n in zip(groups, shared):
             rows = list(rows)
             if n < 0:
-                raise ValueError(f"shared length must be >= 0, got {n}")
-            if n > 0 and any(n > cols[row].numel() for row in rows):
-                raise ValueError("shared length exceeds a group's valid tokens")
-            if n > 0 and len(rows) > 1 and any(n >= cols[row].numel() for row in rows):
-                raise ValueError("shared length must leave at least one continuation token")
+                raise ValueError(f"shared length must be >= 0, got {n} for group {rows}")
+            lengths = [int(cols[row].numel()) for row in rows]
+            if n > 0 and n > min(lengths):
+                raise ValueError(f"shared length {n} exceeds the valid tokens of group {rows} (lengths {lengths})")
+            if n > 0 and len(rows) > 1 and n >= min(lengths):
+                raise ValueError(
+                    f"shared length {n} must leave at least one continuation token in every row of group {rows} "
+                    f"(lengths {lengths})"
+                )
             if n == 0 or len(rows) == 1:
                 for row in rows:
                     roots.append((row, 0, int(cols[row].numel()), -1))
@@ -495,16 +501,18 @@ class PackedLayout:
         out[valid] = packed[row_index[valid]]
         return out
 
-    def require_unweighted_shared(self, weights: Tensor) -> None:
+    def require_unweighted_shared(self, weights: Tensor, name: str = "loss weight") -> None:
         """Raise if any ``[B, S]`` loss weight sits on a cell that more than one row reads."""
         if tuple(weights.shape[:2]) != tuple(self.row_index.shape):
-            raise ValueError(f"weights must be [B, S]={tuple(self.row_index.shape)}, got {tuple(weights.shape)}")
+            raise ValueError(f"{name} must be [B, S]={tuple(self.row_index.shape)}, got {tuple(weights.shape)}")
         row_index = self.row_index.to(weights.device)
         valid = row_index >= 0
-        index = row_index[valid]
-        shared = torch.bincount(index, minlength=self.num_tokens) > 1
-        if weights[valid][shared[index]].bool().any():
-            raise ValueError("a shared prefix position carries loss weight")
+        shared_token = torch.bincount(row_index[valid], minlength=self.num_tokens) > 1
+        on_shared = torch.zeros_like(valid)
+        on_shared[valid] = shared_token[row_index[valid]]
+        weighted = on_shared & weights.bool().reshape(*weights.shape[:2], -1).any(-1)
+        if weighted.any():
+            raise ValueError(f"{name} is nonzero on a shared prefix position ({_first_cell(weighted)})")
 
 
 def unshared_groups(batch_size: int) -> tuple[list[list[int]], list[int]]:
@@ -531,17 +539,25 @@ def pack_with_layout(
     A batch's ``routed_experts`` must agree with ``layout.router_replay`` and, when replayed, with
     the layout's shared cells. A ``[B, S]`` ``attention_mask``, ``position_ids`` or ``input_ids``
     must be the batch the layout was built from: the same valid cells, the layout's positions
-    (which replace the batch's, on ``input_ids``' device), and tokens that agree on every shared cell.
+    (which replace the batch's, on the device of ``input_ids``, else of ``position_ids`` or
+    ``attention_mask``), and tokens that agree on every shared cell. ``position_ids`` of any other
+    shape (such as multi-axis RoPE positions) are refused.
     """
     if label_shift not in (None, 0, 1):
         raise ValueError(f"label_shift must be 0 or 1, got {label_shift}")
     batch_size, sequence_length = layout.row_index.shape
     routed: list[Tensor] = []
-    weights: list[Tensor] = []
+    weights: list[tuple[str, Tensor]] = []
     labels: list[Tensor] = []
     identity: dict[str, Tensor] = {}
 
     def packed_value(key: str, value: Any) -> Any:
+        if key == "position_ids" and torch.is_tensor(value) and tuple(value.shape) != (batch_size, sequence_length):
+            # The layout's 1-D positions replace the batch's, which would silently drop extra (mrope) axes.
+            raise ValueError(
+                f"position_ids must be [B, S]={batch_size, sequence_length} to pack with a layout, "
+                f"got {tuple(value.shape)}"
+            )
         if key in ("attention_mask", "position_ids", "input_ids") and torch.is_tensor(value):
             if tuple(value.shape) == (batch_size, sequence_length):
                 identity[key] = value
@@ -551,7 +567,7 @@ def pack_with_layout(
             routed.append(value)
         if torch.is_tensor(value) and tuple(value.shape) == (batch_size, sequence_length):
             if is_loss_weight_key(key):
-                weights.append(value)
+                weights.append((key, value))
             elif key == "labels":
                 labels.append(value != IGNORE_INDEX)
         if key in ROW_BROADCAST_KEYS and torch.is_tensor(value) and tuple(value.shape) == (batch_size,):
@@ -570,8 +586,8 @@ def pack_with_layout(
                 "a loss call under prefix sharing needs a [B, S] loss mask or labels to keep shared positions "
                 "out of the loss"
             )
-        for value in weights:
-            layout.require_unweighted_shared(value)
+        for key, value in weights:
+            layout.require_unweighted_shared(value, key)
         for value in labels:
             if label_shift is None:
                 if value.any():
@@ -580,8 +596,11 @@ def pack_with_layout(
                         "(Hugging Face, SFT), 0 if logit t does"
                     )
                 continue
-            layout.require_unweighted_shared(_scoring_positions(value, layout.row_index >= 0, label_shift))
-    device = identity["input_ids"].device if "input_ids" in identity else layout.position_ids.device
+            layout.require_unweighted_shared(
+                _scoring_positions(value, layout.row_index >= 0, label_shift), "the logit scoring labels"
+            )
+    source = next((identity[key] for key in ("input_ids", "position_ids", "attention_mask") if key in identity), None)
+    device = layout.position_ids.device if source is None else source.device
     packed["position_ids"] = layout.position_ids.to(device).unsqueeze(0)
     return packed
 
@@ -601,23 +620,41 @@ def _scoring_positions(scored: Tensor, valid: Tensor, label_shift: int) -> Tenso
     return out
 
 
+def _first_cell(mismatch: Tensor) -> str:
+    row, col = (int(i) for i in mismatch.nonzero()[0])
+    return f"row {row}, column {col}, and {int(mismatch.sum()) - 1} more"
+
+
 def _require_batch_matches_layout(layout: PackedLayout, identity: Dict[str, Tensor]) -> None:
     row_index = layout.row_index
     valid = row_index >= 0
     mask = identity.get("attention_mask")
-    if mask is not None and not torch.equal(mask.bool().cpu(), valid.cpu()):
-        raise ValueError("the batch's attention_mask has different valid cells from the layout's")
+    if mask is not None:
+        mismatch = mask.bool().cpu() != valid.cpu()
+        if mismatch.any():
+            raise ValueError(
+                f"the batch's attention_mask has different valid cells from the layout's ({_first_cell(mismatch)})"
+            )
     positions = identity.get("position_ids")
     if positions is not None:
-        index = row_index[valid].to(positions.device)
-        expected = layout.position_ids.to(positions.device, torch.long)[index]
-        if not torch.equal(expected, positions[valid.to(positions.device)].long()):
-            raise ValueError("the batch's position_ids differ from the positions the layout was built with")
+        valid_here = valid.to(positions.device)
+        mismatch = torch.zeros_like(valid_here)
+        expected = layout.position_ids.to(positions.device, torch.long)[row_index[valid].to(positions.device)]
+        mismatch[valid_here] = expected != positions[valid_here].long()
+        if mismatch.any():
+            raise ValueError(
+                "the batch's position_ids differ from the positions the layout was built with "
+                f"({_first_cell(mismatch)})"
+            )
     ids = identity.get("input_ids")
     if ids is not None and layout.has_sharing:
-        index = row_index[valid].to(ids.device)
-        if not torch.equal(layout.pack(ids)[index], ids[valid.to(ids.device)]):
-            raise ValueError("the batch's input_ids differ across rows on a shared prefix cell")
+        valid_here = valid.to(ids.device)
+        mismatch = torch.zeros_like(valid_here)
+        mismatch[valid_here] = layout.pack(ids)[row_index[valid].to(ids.device)] != ids[valid_here]
+        if mismatch.any():
+            raise ValueError(
+                f"the batch's input_ids differ across rows on a shared prefix cell ({_first_cell(mismatch)})"
+            )
 
 
 def _require_routed_experts_match(layout: PackedLayout, routed: Sequence[Tensor]) -> None:
@@ -671,19 +708,21 @@ def prefix_sharing_active() -> bool:
 def layout_for_position_ids() -> PackedLayout | None:
     """The layout whose segments replace boundaries read from ``position_ids``, or ``None`` to read them.
 
-    The caller has no module, so it cannot tell which context's model it serves. One layout
-    (possibly entered more than once) is unambiguous. With several, any choice can hand one
-    model's segments to another model's mixers, and the packed-token-count check only catches
-    that when the widths differ, so this raises instead.
+    The caller has no module, so it cannot tell which context's model it serves. One call's
+    layout (possibly entered more than once, or as its :meth:`PackedLayout.to` copy) is
+    unambiguous; the innermost entry is returned, since a copy is the one on the caller's device.
+    With several calls' layouts, any choice can hand one model's segments to another model's
+    mixers, and the packed-token-count check only catches that when the widths differ, so this
+    raises instead.
     """
     if not _ACTIVE_LAYOUTS:
         return None
-    if any(layout is not _ACTIVE_LAYOUTS[0] for layout in _ACTIVE_LAYOUTS):
+    if any(not _same_layout(layout, _ACTIVE_LAYOUTS[0]) for layout in _ACTIVE_LAYOUTS):
         raise ValueError(
             "nested using_layout contexts with different layouts are active, so segments cannot be "
             "read from position_ids for an unknown caller; run each model call in its own, non-nested context"
         )
-    return _ACTIVE_LAYOUTS[0]
+    return _ACTIVE_LAYOUTS[-1]
 
 
 def _require_context_at_backward(origin: object) -> Callable[[Tensor], None]:
@@ -764,6 +803,7 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
             stack.enter_context(_hf_prefix_attention(model))
         token = object()
         pushed = False
+        raised = False
         try:
             for module, _ in previous_stash:
                 setattr(module, LAYOUT_ATTR, layout)
@@ -771,6 +811,9 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
             _ACTIVE_TOKENS.append(token)
             pushed = True
             yield layout
+        except BaseException:
+            raised = True
+            raise
         finally:
             in_order = True
             if pushed:
@@ -782,7 +825,8 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
                     module.__dict__.pop(LAYOUT_ATTR, None)
                 else:
                     setattr(module, LAYOUT_ATTR, previous)
-            if not in_order:
+            # An exception already propagating is the cause; replacing it would hide it.
+            if not in_order and not raised:
                 raise RuntimeError(
                     "a using_layout context exited while a context entered after it was still active; contexts "
                     "must exit innermost first, or the inner one's modules lose their stash"
@@ -792,8 +836,9 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
 def _unstashed_error(name: str) -> ValueError:
     return ValueError(
         f"{name} ran with no PackedLayout stashed while a using_layout context is active in this process; "
-        "the active layout's segments may have reached it through cu_seqlens_from_position_ids. Wrap this "
-        "model in its own using_layout (an unshared layout is fine)"
+        "the active layout's segments may have reached it through cu_seqlens_from_position_ids. Run this "
+        "model's call after the active context exits (a Hugging Face model may instead run in its own "
+        "using_layout, and an unshared layout is fine)"
     )
 
 
@@ -838,7 +883,7 @@ def prefix_varlen_args(
         raise ValueError(
             f"layout expects {layout.num_tokens} packed K/V tokens, got {k.shape[0]} / {v.shape[0]} "
             "(already gathered, or a sequence-parallel shard or padded call, which using_layout does not "
-            "support until the GatedDeltaNet / executor PRs)"
+            "support)"
         )
     cu_q = layout.cu_seqlens.to(device=k.device, dtype=torch.int32)
     if not layout.has_sharing:
@@ -992,7 +1037,7 @@ def _hf_prefix_attention(model: torch.nn.Module) -> Iterator[None]:
                 registry[impl] = previous
 
 
-_HF_PREFIX_ATTENTION = {"Qwen3Attention", "Qwen3MoeAttention"}
+_HF_PREFIX_ATTENTION: set[str] = set()
 _NATIVE_PREFIX_ATTENTION: set[type] = set()
 _SEQUENCE_MIXER_NEEDLES = (
     "Attention",
@@ -1017,6 +1062,19 @@ def register_native_prefix_attention(cls: _ModuleType) -> _ModuleType:
     """
     _NATIVE_PREFIX_ATTENTION.add(cls)
     return cls
+
+
+def register_hf_prefix_attention(*class_names: str) -> None:
+    """Accept Hugging Face attention classes, by class name, whose flash call takes the prefix wrapper.
+
+    A class qualifies when it calls ``transformers.ALL_ATTENTION_FUNCTIONS[config._attn_implementation]``
+    with packed ``[1, H, T, D]`` tensors and ``attention_mask=None``, and has been checked on GPU
+    against an unshared run.
+    """
+    _HF_PREFIX_ATTENTION.update(class_names)
+
+
+register_hf_prefix_attention("Qwen3Attention", "Qwen3MoeAttention")
 
 
 def _is_sequence_mixer(module: torch.nn.Module) -> bool:
@@ -1057,12 +1115,11 @@ def _prefix_continuation_blocker(module: torch.nn.Module) -> str | None:
 def require_prefix_continuation(model: torch.nn.Module) -> None:
     mixers = sequence_mixers(model)
     if not mixers:
-        raise ValueError("zorro/prefix sharing found no sequence mixers to validate")
+        raise ValueError("prefix sharing found no sequence mixers to validate")
     unsupported = sorted({reason for module in mixers if (reason := _prefix_continuation_blocker(module))})
     if unsupported:
         raise ValueError(
-            "zorro/prefix sharing needs prefix continuation in every sequence mixer; "
-            f"unsupported in this PR: {unsupported}"
+            f"prefix sharing needs prefix continuation in every sequence mixer; unsupported: {unsupported}"
         )
 
 
