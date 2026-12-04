@@ -23,8 +23,18 @@ multi-GPU DP.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from typing import Any
+
+from arctic_platform.client.credentials import CONNECTION_ENV
+from arctic_platform.client.credentials import PAT_ENV
+from arctic_platform.client.credentials import env_for_child
+from arctic_platform.client.credentials import references_env_var
+
+logger = logging.getLogger(__name__)
+
+HARBOR_VERIFIER_ENV = "HARBOR_VERIFIER_ENV"
 
 if TYPE_CHECKING:
     import torch
@@ -425,3 +435,21 @@ def _to_cortex_zorro_fwd_bwd(
         "context": context,
         "processing": {"post": ["compute_logprobs"], "loss_fn": "grpo", "config": proc_config},
     }
+
+
+def ray_task_env(env_vars: dict[str, str]) -> dict[str, str]:
+    """The env a launcher passes its Ray task: without a PAT when a connection is set.
+
+    The Ray task then signs in itself from ``ARCTIC_CORTEX_CONNECTION``, so
+    cortex-training must be installed where it runs (a local Ray cluster uses this
+    venv). The PAT stays when ``HARBOR_VERIFIER_ENV`` refers to it: Harbor fills in
+    ``${ARCTIC_CORTEX_PAT}`` for an LLM judge from the Ray task's own environment
+    at grading time, and without it the judge would get an empty key.
+    """
+    keep: tuple[str, ...] = ()
+    connected = bool((env_vars.get(CONNECTION_ENV) or "").strip())
+    if connected and references_env_var(env_vars.get(HARBOR_VERIFIER_ENV, ""), PAT_ENV):
+        # TODO(#618 2f): give the judge its own credential, then drop the PAT here too.
+        logger.info("Keeping ARCTIC_CORTEX_PAT for the LLM judge in HARBOR_VERIFIER_ENV (Arctic-Platform#618 2f)")
+        keep = (PAT_ENV,)
+    return env_for_child(env_vars, keep=keep)

@@ -30,7 +30,14 @@ from renderers import RendererConfig
 
 class CortexConnectionConfig(BaseConfig):
     """SnowAPI coordinates of the Cortex training endpoint. The PAT never enters a
-    config: it is read from the environment variable named by ``pat_env_var``."""
+    config: it is read from the environment variable named by ``pat_env_var``.
+
+    With ``connection`` set, cortex-training signs in with that Snowflake profile
+    instead: no PAT is needed, and an empty host, database or schema comes from
+    the profile. Each process signs in itself from the name."""
+
+    connection: str | None = Field(default_factory=lambda: os.environ.get("ARCTIC_CORTEX_CONNECTION") or None)
+    """Snowflake connection profile cortex-training signs in with. Defaults to ``$ARCTIC_CORTEX_CONNECTION``."""
 
     host: str | None = Field(default_factory=lambda: os.environ.get("ARCTIC_CORTEX_HOST"))
     """Snowflake account host. Defaults to ``$ARCTIC_CORTEX_HOST``."""
@@ -53,6 +60,10 @@ class CortexConnectionConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_complete(self):
+        if self.connection is not None and not self.connection.strip():
+            self.connection = None
+        if self.connection:  # the profile supplies what's left empty
+            return self
         missing = [name for name in ("host", "database", "schema_name") if getattr(self, name) is None]
         if missing:
             raise ValueError(

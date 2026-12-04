@@ -46,6 +46,8 @@ from typing import Optional
 
 import ray
 
+from arctic_platform.integrations._cortex_shared import ray_task_env
+
 __all__ = ["launch_driver", "main", "patch_upstream"]
 
 logger = logging.getLogger(__name__)
@@ -178,6 +180,10 @@ def launch_driver(
     skyrl_root = str(Path(upstream.__file__).resolve().parents[2])
     python_path = [skyrl_root, os.environ.get("PYTHONPATH", "")]
     env_vars["PYTHONPATH"] = os.pathsep.join(part for part in python_path if part != "")
+    # With ARCTIC_CORTEX_CONNECTION set, the Ray task signs in itself from the name and
+    # gets no PAT (unless an LLM judge needs it), so cortex-training must be installed
+    # where it runs (a local Ray cluster uses this venv).
+    env_vars = ray_task_env(env_vars)
     runtime_env = dict(env_vars=env_vars)
     # A retry would restart training from step 0 on the same Cortex jobs, and Ray retries
     # a task its memory monitor kills without limit unless max_retries is 0. Fail instead.

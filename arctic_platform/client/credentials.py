@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from collections.abc import Collection
 from collections.abc import Iterator
 from collections.abc import Mapping
 from typing import Any
@@ -207,6 +209,34 @@ def provider_for_config(config: Any) -> CredentialProvider:
             config.connection, database=config.database or None, schema=config.schema_ or None
         )
     return provider_for(config.base_url, config.pat)
+
+
+CONNECTION_ENV = "ARCTIC_CORTEX_CONNECTION"
+PAT_ENV = "ARCTIC_CORTEX_PAT"
+
+
+def references_env_var(text: str, name: str) -> bool:
+    """Whether `text` refers to the environment variable `name` (``$NAME`` or ``${NAME}``)."""
+    return re.search(rf"\$(\{{{re.escape(name)}\}}|{re.escape(name)}(?![A-Za-z0-9_]))", text) is not None
+
+
+def env_for_child(
+    env: Mapping[str, str], *pat_env_vars: str, connection: str | None = None, keep: Collection[str] = ()
+) -> dict[str, str]:
+    """`env` for a process this one starts, without a PAT when a connection is set.
+
+    With a connection (`connection`, else ``ARCTIC_CORTEX_CONNECTION`` in `env`),
+    the child signs in itself from the connection name (so cortex-training must
+    be installed where it runs), and ``ARCTIC_CORTEX_PAT`` plus any
+    `pat_env_vars` are left out: a token never travels to another process,
+    except the names in `keep`, which the child still needs. Without a
+    connection, `env` is passed on as is.
+    """
+    child = dict(env)
+    if (connection or child.get(CONNECTION_ENV) or "").strip():
+        for name in {PAT_ENV, *pat_env_vars} - set(keep):
+            child.pop(name, None)
+    return child
 
 
 def provider_for(base_url: str | None, pat: SecretStr | str | None) -> CredentialProvider:

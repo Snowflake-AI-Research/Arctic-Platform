@@ -147,6 +147,8 @@ class CortexConfig(BaseSettings):
             self.connection = None
         if self.connection and self.base_url:
             raise ValueError("cortex: set connection (sign in) or base_url (direct URL), not both.")
+        if self.connection:  # the connection wins; don't hold a PAT it won't use
+            self.pat = None
         if not (self.base_url or self.host or self.connection):
             raise ValueError(
                 "cortex: set connection (a Snowflake profile), host (PAT auth), or base_url (direct URL)."

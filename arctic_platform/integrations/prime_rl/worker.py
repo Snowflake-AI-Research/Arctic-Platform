@@ -29,7 +29,6 @@ does. The orchestrator's own pause/update/resume sequence is only a barrier here
 """
 
 import asyncio
-import os
 import re
 import shutil
 import time
@@ -66,6 +65,7 @@ from arctic_platform.client import CortexConfig as ArcticCortexConfig
 from arctic_platform.client.requests import sync_weights_request
 
 from .config import CortexWorkerConfig
+from .jobs import backend_options
 from .jobs import sub_job_id
 from .loss import grpo_processing
 from .payload import build_fwd_bwd_payload
@@ -169,11 +169,7 @@ class CortexWorker:
             training_gpus=self.cortex.training.num_gpus,
             sampling_gpus=self.cortex.sampling.num_gpus,
             backend=ArcticCortexConfig(
-                host=connection.host,
-                database=connection.database,
-                schema_=connection.schema_name,
-                endpoint=connection.endpoint,
-                pat=os.environ[connection.pat_env_var],
+                **backend_options(connection),
                 max_retries=connection.max_retries,
                 # The per-request / poll / job-ready timeouts live on the backend config.
                 request_timeout=self.cortex.request_timeout,

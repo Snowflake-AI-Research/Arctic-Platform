@@ -41,9 +41,11 @@ from arctic_platform.client.credentials import CredentialProvider
 from arctic_platform.client.credentials import CredentialRefreshError
 from arctic_platform.client.credentials import NoAuthProvider
 from arctic_platform.client.credentials import StaticPatProvider
+from arctic_platform.client.credentials import env_for_child
 from arctic_platform.client.credentials import is_auth_expired
 from arctic_platform.client.credentials import json_body
 from arctic_platform.client.credentials import provider_for
+from arctic_platform.client.credentials import references_env_var
 from arctic_platform.client.transports import cortex as cortex_transport
 from arctic_platform.client.transports.cortex import _NO_REPLAY
 from arctic_platform.client.transports.cortex import CortexTransport
@@ -777,3 +779,137 @@ def test_shutdown_with_a_pat_has_nothing_to_close():
     transport._auth_headers()
     transport.shutdown()
     transport.shutdown()
+
+
+# ─── child processes sign in themselves (2d) ────────────────────────────────
+
+
+def test_a_child_env_drops_the_pat_when_a_connection_is_set():
+    env = {"ARCTIC_CORTEX_CONNECTION": "training", "ARCTIC_CORTEX_PAT": PAT, "MY_PAT": PAT, "PATH": "/bin"}
+    assert env_for_child(env, "MY_PAT") == {"ARCTIC_CORTEX_CONNECTION": "training", "PATH": "/bin"}
+
+
+@pytest.mark.parametrize("connection", [None, "", "  "])
+def test_a_child_env_keeps_the_pat_without_a_connection(connection):
+    env = {"ARCTIC_CORTEX_PAT": PAT, "PATH": "/bin"}
+    if connection is not None:
+        env["ARCTIC_CORTEX_CONNECTION"] = connection
+    assert env_for_child(env) == env
+
+
+def _connection_config(jobs_module, **fields):
+    return jobs_module.CortexConnectionConfig(**{"host": None, "database": None, "schema_name": None, **fields})
+
+
+def test_prime_rl_takes_a_connection_alone(jobs_module, monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_CONNECTION", "training")
+    for name in ("ARCTIC_CORTEX_HOST", "ARCTIC_CORTEX_DATABASE", "ARCTIC_CORTEX_SCHEMA", "ARCTIC_CORTEX_PAT"):
+        monkeypatch.delenv(name, raising=False)
+    connection = jobs_module.CortexConnectionConfig()
+    assert connection.connection == "training" and connection.host is None
+
+
+def test_prime_rl_still_needs_the_coordinates_without_a_connection(jobs_module, monkeypatch):
+    monkeypatch.delenv("ARCTIC_CORTEX_CONNECTION", raising=False)
+    with pytest.raises(ValueError, match="Cortex connection is missing"):
+        _connection_config(jobs_module)
+
+
+def test_cortex_jobs_signs_in_with_the_connection_and_refreshes_once(jobs_module, cortex_training_module, monkeypatch):
+    monkeypatch.delenv("ARCTIC_CORTEX_PAT", raising=False)
+    jobs = jobs_module.CortexJobs(_connection_config(jobs_module, connection="training"), request_timeout=5)
+    assert isinstance(jobs.credentials, CortexTrainingProvider)
+    assert (
+        jobs.prefix
+        == "https://acme-profile.invalid/api/v2/databases/PROFILE_DB/schemas/PROFILE_SCHEMA/cortex-training"
+    )
+    answers = [httpx.Response(401, json=EXPIRED_BODY)]
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["Authorization"])
+        return answers.pop(0) if answers else httpx.Response(200, json={"status": "RUNNING"})
+
+    jobs.client = httpx.Client(transport=httpx.MockTransport(handler), timeout=5)
+    assert jobs.get("job-1") == {"status": "RUNNING"}
+    assert seen == ['Snowflake Token="session-1"', 'Snowflake Token="session-2"']
+    assert "session-" not in repr(jobs.credentials)
+
+
+def test_cortex_jobs_keeps_set_coordinates_with_a_connection(jobs_module, cortex_training_module):
+    connection = _connection_config(jobs_module, connection="training", host="other.invalid", database="MY_DB")
+    jobs = jobs_module.CortexJobs(connection, request_timeout=5)
+    assert jobs.prefix == "https://other.invalid/api/v2/databases/MY_DB/schemas/PROFILE_SCHEMA/cortex-training"
+
+
+def test_the_worker_gets_the_connection_name_and_no_pat(jobs_module, cortex_training_module, monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_PAT", PAT)
+    options = jobs_module.backend_options(_connection_config(jobs_module, connection="training"))
+    assert options["connection"] == "training" and "pat" not in options
+    backend = CortexConfig(**options)
+    assert backend.connection == "training" and backend.pat is None
+
+
+def test_the_worker_keeps_todays_pat_without_a_connection(jobs_module, monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_PAT", PAT)
+    monkeypatch.delenv("ARCTIC_CORTEX_CONNECTION", raising=False)
+    connection = _connection_config(jobs_module, host="account.invalid", database="db", schema_name="schema")
+    options = jobs_module.backend_options(connection)
+    assert options["pat"] == PAT and "connection" not in options
+    assert CortexConfig(**options).pat.get_secret_value() == PAT
+
+
+def test_a_connection_config_holds_no_pat_even_with_one_in_the_env(monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_PAT", PAT)
+    config = CortexConfig(connection="training")
+    assert config.pat is None
+    assert PAT.encode() not in pickle.dumps(config)
+
+
+def test_a_child_env_drops_the_pat_for_a_configured_connection():
+    env = {"ARCTIC_CORTEX_PAT": PAT, "PATH": "/bin"}
+    assert env_for_child(env, connection="training") == {"PATH": "/bin"}
+
+
+JUDGE_ENV = '{"REWARDKIT_JUDGE": "openai/judge", "OPENAI_API_KEY": "${ARCTIC_CORTEX_PAT}"}'
+
+
+@pytest.mark.parametrize("text", ["${ARCTIC_CORTEX_PAT}", "x $ARCTIC_CORTEX_PAT y", '"$ARCTIC_CORTEX_PAT"'])
+def test_references_env_var(text):
+    assert references_env_var(text, "ARCTIC_CORTEX_PAT")
+
+
+@pytest.mark.parametrize("text", ["", "ARCTIC_CORTEX_PAT", "$ARCTIC_CORTEX_PAT_FILE", "${ARCTIC_CORTEX_PATH}"])
+def test_does_not_reference_env_var(text):
+    assert not references_env_var(text, "ARCTIC_CORTEX_PAT")
+
+
+def test_the_ray_env_keeps_the_pat_for_a_harbor_judge_that_uses_it(caplog):
+    from arctic_platform.integrations._cortex_shared import ray_task_env
+
+    env = {"ARCTIC_CORTEX_CONNECTION": "training", "ARCTIC_CORTEX_PAT": PAT, "HARBOR_VERIFIER_ENV": JUDGE_ENV}
+    with caplog.at_level(logging.INFO):
+        assert ray_task_env(env) == env
+    assert "Keeping ARCTIC_CORTEX_PAT for the LLM judge" in caplog.text and PAT not in caplog.text
+
+
+def test_the_ray_env_drops_the_pat_with_a_connection_and_no_judge_using_it():
+    from arctic_platform.integrations._cortex_shared import ray_task_env
+
+    env = {"ARCTIC_CORTEX_CONNECTION": "training", "ARCTIC_CORTEX_PAT": PAT, "HARBOR_VERIFIER_ENV": '{"A": "b"}'}
+    assert ray_task_env(env) == {"ARCTIC_CORTEX_CONNECTION": "training", "HARBOR_VERIFIER_ENV": '{"A": "b"}'}
+
+
+def test_the_ray_env_is_unchanged_without_a_connection():
+    from arctic_platform.integrations._cortex_shared import ray_task_env
+
+    env = {"ARCTIC_CORTEX_PAT": PAT, "HARBOR_VERIFIER_ENV": JUDGE_ENV}
+    assert ray_task_env(env) == env
+
+
+def test_env_for_child_keeps_named_variables():
+    env = {"ARCTIC_CORTEX_CONNECTION": "training", "ARCTIC_CORTEX_PAT": PAT, "MY_PAT": PAT}
+    assert env_for_child(env, "MY_PAT", keep=("ARCTIC_CORTEX_PAT",)) == {
+        "ARCTIC_CORTEX_CONNECTION": "training",
+        "ARCTIC_CORTEX_PAT": PAT,
+    }

@@ -50,6 +50,8 @@ from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS
 from prime_rl.utils.process import ProcessGroup
 from prime_rl.utils.process import set_proc_title
 
+from arctic_platform.client.credentials import env_for_child
+
 from .config import CortexRLConfig
 from .config import CortexWorkerConfig
 from .jobs import CortexJobs
@@ -130,6 +132,9 @@ def cortex_rl(config: CortexRLConfig) -> None:
 
         # Shared W&B mode, as under `rl`: the worker logs the trainer side of one run.
         wandb_shared_env = {"WANDB_SHARED_MODE": "1", "WANDB_RUN_ID": os.environ["PRL_RUN_ID"]}
+        # With a connection, each child signs in itself and gets no PAT.
+        connection = config.cortex.connection
+        child_env = env_for_child(os.environ, connection.pat_env_var, connection=connection.connection)
         with ProcessGroup() as processes:
             for split, source in env_servers(config):
                 name = source.resolved_name
@@ -137,7 +142,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
                 processes.start(
                     f"{split} env server {name}",
                     ["env-server", "@", (config_dir / ENVS_DIR / split / f"{name}.json").as_posix()],
-                    env={**os.environ, **DEFAULT_COMMON_ENV_VARS, **config.env_vars, **config.orchestrator.env_vars},
+                    env={**child_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars, **config.orchestrator.env_vars},
                     log_path=log_dir / ENVS_DIR / split / f"{name}.log",
                 )
 
@@ -146,7 +151,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
                 "cortex",
                 [sys.executable, "-m", WORKER_MODULE, "@", worker_config.as_posix()],
                 env={
-                    **os.environ,
+                    **child_env,
                     **DEFAULT_COMMON_ENV_VARS,
                     "LOGURU_FORCE_COLORS": "1",
                     **config.env_vars,
@@ -162,7 +167,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
                 "orchestrator",
                 ["orchestrator", "@", (config_dir / ORCHESTRATOR_CONFIG).as_posix()],
                 env={
-                    **os.environ,
+                    **child_env,
                     **DEFAULT_COMMON_ENV_VARS,
                     "LOGURU_FORCE_COLORS": "1",
                     "WANDB_PROGRAM": f"python -m {__package__}.rl",

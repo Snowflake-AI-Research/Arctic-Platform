@@ -31,6 +31,7 @@ from tenacity import retry_if_exception
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential_jitter
 
+from arctic_platform.client.credentials import CortexTrainingProvider
 from arctic_platform.client.credentials import CredentialProvider
 from arctic_platform.client.credentials import CredentialRefreshError
 from arctic_platform.client.credentials import StaticPatProvider
@@ -164,14 +165,21 @@ class CortexJobs:
     """SnowAPI control plane of one Cortex endpoint, authenticated with a PAT."""
 
     def __init__(self, connection: CortexConnectionConfig, request_timeout: float):
-        pat = os.environ.get(connection.pat_env_var)
-        if not pat:
-            raise ValueError(f"Cortex needs a programmatic access token in ${connection.pat_env_var}.")
-        self.credentials: CredentialProvider = StaticPatProvider(pat)
-        self.prefix = (
-            f"https://{connection.host}/api/v2/databases/{connection.database}"
-            f"/schemas/{connection.schema_name}/{connection.endpoint}"
-        )
+        self.credentials: CredentialProvider
+        if getattr(connection, "connection", None):
+            self.credentials = provider = CortexTrainingProvider(
+                connection.connection, database=connection.database or None, schema=connection.schema_name or None
+            )
+            base = f"https://{connection.host}" if connection.host else provider.base_url
+            database = connection.database or provider.database
+            schema = connection.schema_name or provider.schema
+        else:
+            pat = os.environ.get(connection.pat_env_var)
+            if not pat:
+                raise ValueError(f"Cortex needs a programmatic access token in ${connection.pat_env_var}.")
+            self.credentials = StaticPatProvider(pat)
+            base, database, schema = f"https://{connection.host}", connection.database, connection.schema_name
+        self.prefix = f"{base.rstrip('/')}/api/v2/databases/{database}/schemas/{schema}/{connection.endpoint}"
         # Auth headers go on each request, from the provider, not on the client.
         self.client = httpx.Client(timeout=request_timeout)
 
@@ -261,3 +269,22 @@ class CortexJobs:
 
     def close(self) -> None:
         self.client.close()
+
+
+def backend_options(connection: CortexConnectionConfig) -> dict[str, Any]:
+    """`CortexConfig` sign-in fields for a process that talks to Cortex itself.
+
+    With a connection, only its name: the process signs in itself and gets no PAT.
+    Otherwise the PAT from ``pat_env_var``, as before.
+    """
+    options: dict[str, Any] = {
+        "host": connection.host,
+        "database": connection.database or "",
+        "schema_": connection.schema_name or "",
+        "endpoint": connection.endpoint,
+    }
+    if connection.connection:
+        options["connection"] = connection.connection
+    else:
+        options["pat"] = os.environ[connection.pat_env_var]
+    return options
