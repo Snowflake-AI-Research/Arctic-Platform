@@ -539,7 +539,8 @@ def pack_with_layout(
     the layout's shared cells. A ``[B, S]`` ``attention_mask``, ``position_ids`` or ``input_ids``
     must be the batch the layout was built from: the same valid cells, the layout's positions
     (which replace the batch's, on the device of ``input_ids``, else of ``position_ids``, else of
-    the layout; the mask is dropped from the packed batch, so it does not say where the call runs), and tokens that agree on every shared cell. ``position_ids`` of any other
+    the layout; the mask is dropped from the packed batch, so it does not say where the call runs), and,
+    when the layout shares, tokens that agree on every shared cell. ``position_ids`` of any other
     shape (such as multi-axis RoPE positions) are refused.
     """
     if label_shift not in (None, 0, 1):
