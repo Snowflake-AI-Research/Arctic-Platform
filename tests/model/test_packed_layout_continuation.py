@@ -17,11 +17,13 @@
 
 The flash kernels are replaced by ``flash_attn_varlen_reference`` (pure torch, bottom-right causal), so these
 tests check the wiring -- which K/V each continuation sees, which segments the model uses, what the layout
-stash does across checkpoint recompute -- not the CUDA kernels. Kernel numerics need a GPU and are not covered here.
+stash does across checkpoint recompute -- not the CUDA kernels. Kernel numerics need a GPU and are covered by
+``test_packed_layout_gpu.py``.
 Hugging Face models run transformers' own ``flash_attention_forward``; only the kernels it imports are swapped.
 
 Each model call runs three ways on one batch: prefix sharing on, a sharing-off layout, and every row on its own.
-Response log-probs and every parameter gradient must agree in float64; disabling the prefix gather must not.
+Response log-probs and every parameter gradient must agree (the model is float64 except inside the RMSNorms, see
+the tolerances below); disabling the prefix gather must not. ``test_packed_layout_gpu.py`` runs the real kernels.
 """
 
 import functools
@@ -67,7 +69,8 @@ HEAD_DIM = 8
 F64_ATOL = 1e-10
 # Share-on gradients only. Both RMSNorm implementations normalize in float32 and cast back, so the root's K
 # gradient, which sums every row's contribution before that cast, is rounded to float32 once instead of once per
-# row: |diff| <= 2**-24 * |grad|, and grads here are <= 0.5. Dropping the gather is off by > 1e-3.
+# row: |diff| <= 2**-24 * |grad|, which stays far below 1e-7 for the small gradients here. Dropping the gather is off
+# by > 1e-3 (see the negative controls).
 SHARED_GRAD_ATOL = 1e-7
 
 

@@ -953,13 +953,13 @@ def require_bottom_right_causal_flash(model: torch.nn.Module) -> None:
 
 
 def _fa4_varlen_backward_available() -> bool:
-    """flash-attn-4's ``flash_attn_varlen_func`` takes ``max_seqlen_k``; the copy flash_attn 2.8 bundles does not."""
+    """flash-attn-4's ``flash_attn_varlen_func`` takes ``max_seqlen_q`` and ``max_seqlen_k``; the copy flash_attn 2.8 bundles does not."""
     try:
         from flash_attn.cute import flash_attn_varlen_func
     # Some flash_attn builds raise AttributeError, not ImportError, while importing ``flash_attn.cute``.
     except (ImportError, AttributeError):
         return False
-    return "max_seqlen_k" in inspect.signature(flash_attn_varlen_func).parameters
+    return {"max_seqlen_q", "max_seqlen_k"} <= set(inspect.signature(flash_attn_varlen_func).parameters)
 
 
 def _hf_prefix_attention_fn(orig: Callable, impl: str = "flash_attention_2") -> Callable:

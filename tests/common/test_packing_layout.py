@@ -705,8 +705,10 @@ def test_fa4_varlen_backward_is_told_from_the_importable_flash_attn_cute(monkeyp
         cute.flash_attn_varlen_func = varlen
         monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
 
-    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_k=None: None)
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=None, max_seqlen_k=None: None)
     assert _FA4_VARLEN_BACKWARD_AVAILABLE() is True
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
     serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None: None)
     assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
     monkeypatch.setitem(sys.modules, "flash_attn.cute", None)
