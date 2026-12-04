@@ -25,6 +25,7 @@ Response log-probs and every parameter gradient must agree in float64; disabling
 """
 
 import functools
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -608,6 +609,38 @@ def test_hf_registry_scoping_refuses_what_it_cannot_scope(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(type(ALL_ATTENTION_FUNCTIONS), "__contains__", lambda self, key: False)
         refuses("attention implementation 'flash_attention_2' is not registered with transformers")
+    # Every refusal left the process as it found it: no stash, no active layout, no wrapper, no owning thread.
+    assert all(layout_module.LAYOUT_ATTR not in module.__dict__ for module in model.modules())
+    assert layout_module.get_active_packed_layout() is None
+    assert "flash_attention_2" not in ALL_ATTENTION_FUNCTIONS._local_mapping
+    errors = []
+
+    def other_thread():
+        try:
+            with using_layout(
+                nn.Linear(1, 1), PackedLayout.build(torch.ones(1, 2, dtype=torch.long), *unshared_groups(1))
+            ):
+                pass
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=other_thread)
+    worker.start()
+    worker.join()
+    assert not errors
+
+
+def test_hf_registry_scoping_restores_an_entry_the_user_registered(monkeypatch):
+    """A user's own override of an attention implementation survives the context, wrapper and all."""
+    batch, groups, _ = _batch()
+    shared, _ = _layouts(batch, groups)
+    model = _hf_model(Qwen3ForCausalLM, _hf_config(Qwen3Config))
+    override = lambda *args, **kwargs: None  # noqa: E731
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._local_mapping, "flash_attention_2", override)
+    with using_layout(model, shared):
+        wrapped = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
+        assert wrapped is not override and getattr(wrapped, layout_module._HF_PREFIX_MARK)
+    assert ALL_ATTENTION_FUNCTIONS["flash_attention_2"] is override
 
 
 @pytest.mark.parametrize("impl", ["flash_attention_2", "sdpa"])

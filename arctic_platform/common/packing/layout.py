@@ -23,7 +23,7 @@ Lifetime: :func:`using_layout` is the only way to activate a layout. It must wra
 loss, and backward of one model call. Entering with a sharing layout validates every
 sequence mixer (:func:`require_prefix_continuation`) and the router-replay decision for
 MoE models, and raises before anything runs. Calling it per model call is the caller's
-job. Nothing in training enters a layout.
+job.
 
 Hold the context through backward. Activation checkpointing re-runs forward inside
 backward and that recompute reads the same stash. If the context has exited by then,
