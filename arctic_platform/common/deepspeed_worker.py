@@ -91,7 +91,8 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
     """Create DeepSpeed ranks and initialize them. Destroy every spawned actor if any step fails.
 
     ``actor_options(rank)`` is the kwargs for ``DeepSpeedWorker.options``. Rank 0's host is the
-    distributed rendezvous master so off-node ranks do not hang on their own localhost.
+    distributed rendezvous master so off-node ranks do not hang on their own localhost. Returns the
+    workers and whether their model applies vocabulary action masks; every rank loads the same model.
     """
     workers = []
     try:
@@ -99,10 +100,11 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
             workers.append(DeepSpeedWorker.options(**actor_options(rank)).remote(rank, gpus, master_port))
         master_addr = await workers[0].get_ip.remote()
         await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
+        applies_action_masks = await workers[0].applies_action_masks.remote()
     except Exception:
         await asyncio.gather(*[w.destroy.remote() for w in workers], return_exceptions=True)
         raise
-    return workers
+    return workers, applies_action_masks
 
 
 @ray.remote
@@ -911,6 +913,11 @@ class DeepSpeedWorker:
         shifted_ids = kwargs["input_ids"][:, 1:]
         token_log_probs = log_probs[:, :-1].gather(-1, shifted_ids.unsqueeze(-1)).squeeze(-1)
         return token_log_probs.cpu()
+
+    def applies_action_masks(self) -> bool:
+        from arctic_platform.model.implementations.gpu.action_masks import model_applies_action_masks
+
+        return model_applies_action_masks(self.engine.module)
 
     def max_param_bytes(self) -> int:
         max_bytes = 0

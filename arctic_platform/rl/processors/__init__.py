@@ -20,6 +20,7 @@ functions are registered in the global registries (POST_PROCESSORS,
 LOSS_FNS).
 """
 
+from .base_loss import REFUSES_ACTION_MASKS
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
 from .base_loss import REQUIRES_TOKEN_LOGPROBS
 from .base_loss import BaseLoss
@@ -146,6 +147,7 @@ __all__ = [
     "prepare_request_loss",
     "REQUIRES_ALIGNED_TOKEN_LOGPROBS",
     "REQUIRES_TOKEN_LOGPROBS",
+    "REFUSES_ACTION_MASKS",
     "resolve_loss",
     "register_post_processor",
     "register_loss_fn",
