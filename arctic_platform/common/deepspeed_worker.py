@@ -702,6 +702,10 @@ class DeepSpeedWorker:
         else:
             prepare_loss()
 
+        pre_scale = meta_data.get("pre_scale_grads")
+        if backward and pre_scale is not None and float(pre_scale) != 1.0:
+            self._scale_held_grads(float(pre_scale))
+
         for i, micro_batch in enumerate(micro_batch_data):
 
             # time.sleep(1)
@@ -847,6 +851,22 @@ class DeepSpeedWorker:
             pipeline_outputs["_sequence_parallel_info"] = sp_info
         return pipeline_outputs
 
+    def _scale_held_grads(self, factor: float) -> None:
+        """Multiply the gradients accumulated since the last step (``meta["pre_scale_grads"]``).
+
+        Lets a client renormalise earlier ``fwd_bwd`` calls of one optimizer step once its final normaliser is known.
+        """
+        from deepspeed.utils import safe_get_local_grad
+        from deepspeed.utils import safe_set_local_grad
+
+        with torch.no_grad():
+            for param in self.engine.module.parameters():
+                if not param.requires_grad:
+                    continue
+                grad = safe_get_local_grad(param)
+                if grad is not None:
+                    safe_set_local_grad(param, grad * factor)
+
     def forward_backward(self, batch: dict) -> dict:
         tname = timers.start("forward_backward")
         results = self._forward_maybe_backward(batch, backward=True)
@@ -976,6 +996,54 @@ class DeepSpeedWorker:
                     logger.warning("HF export load_state_dict missing=%s unexpected=%s", missing, unexpected)
                 model.save_pretrained(hf_dir, safe_serialization=True)
             logger.info("Exported HF checkpoint to %s", hf_dir)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.barrier()
+        return hf_dir if self.rank == 0 else None
+
+    def export_hf_weights(self, hf_dir: str, dtype: str = "bfloat16", shard_bytes: int = 5 * 2**30) -> str | None:
+        """Write the live weights to ``hf_dir`` as sharded safetensors + index (no DeepSpeed checkpoint first).
+
+        Tensor names are the module's parameter names, as in the ``zero_to_fp32`` export of a full save. Collective:
+        every rank joins the ZeRO-3 gathers; rank 0 writes. For frequent weight publication (e.g. a sampler reloading
+        from disk) where the resumable optimizer state is not needed; config/tokenizer files are the caller's.
+        """
+        import json
+        import os
+
+        import deepspeed
+        from safetensors.torch import save_file
+
+        model = self.engine.module
+        target = getattr(torch, dtype)
+        state_dict = {}
+        params = list(model.named_parameters())
+        for start in range(0, len(params), 64):
+            group = params[start : start + 64]
+            with deepspeed.zero.GatheredParameters([p for _, p in group], modifier_rank=None):
+                if self.rank == 0:
+                    for name, param in group:
+                        state_dict[name] = param.detach().to(target).cpu().clone()
+        if self.rank == 0:
+            os.makedirs(hf_dir, exist_ok=True)
+            shards, current, size = [], {}, 0
+            for name in sorted(state_dict):
+                nbytes = state_dict[name].numel() * state_dict[name].element_size()
+                if current and size + nbytes > shard_bytes:
+                    shards.append(current)
+                    current, size = {}, 0
+                current[name] = state_dict[name].contiguous()
+                size += nbytes
+            if current:
+                shards.append(current)
+            weight_map = {}
+            for i, shard in enumerate(shards, start=1):
+                fname = f"model-{i:05d}-of-{len(shards):05d}.safetensors"
+                save_file(shard, os.path.join(hf_dir, fname), metadata={"format": "pt"})
+                weight_map.update({k: fname for k in shard})
+            total = sum(t.numel() * t.element_size() for t in state_dict.values())
+            with open(os.path.join(hf_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+                json.dump({"metadata": {"total_size": total}, "weight_map": weight_map}, f)
+            logger.info("Exported HF weights (%d shards) to %s", len(shards), hf_dir)
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.barrier()
         return hf_dir if self.rank == 0 else None
