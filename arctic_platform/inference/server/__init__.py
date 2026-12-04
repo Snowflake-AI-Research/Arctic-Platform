@@ -1,9 +1,17 @@
-from arctic_platform.inference.server.config import ModelConfig
-from arctic_platform.inference.server.pipeline import Pipeline
-from arctic_platform.inference.server.replica_pool import ReplicaPool, ensure_ray
-from arctic_platform.inference.server.weight_sync import (
-    NCCLEngine, WeightInfo, build_weights_info,
-)
+import importlib
+from typing import TYPE_CHECKING
+
+# Loaded on first access, so importing a light submodule such as ``server.config``
+# does not pull in vLLM, torch and Ray through the engine modules.
+_EXPORTS = {
+    "ModelConfig": "config",
+    "Pipeline": "pipeline",
+    "ReplicaPool": "replica_pool",
+    "ensure_ray": "replica_pool",
+    "NCCLEngine": "weight_sync",
+    "WeightInfo": "weight_sync",
+    "build_weights_info": "weight_sync",
+}
 
 __all__ = [
     "ModelConfig",
@@ -14,3 +22,24 @@ __all__ = [
     "WeightInfo",
     "build_weights_info",
 ]
+
+if TYPE_CHECKING:
+    from arctic_platform.inference.server.config import ModelConfig
+    from arctic_platform.inference.server.pipeline import Pipeline
+    from arctic_platform.inference.server.replica_pool import ReplicaPool
+    from arctic_platform.inference.server.replica_pool import ensure_ray
+    from arctic_platform.inference.server.weight_sync import NCCLEngine
+    from arctic_platform.inference.server.weight_sync import WeightInfo
+    from arctic_platform.inference.server.weight_sync import build_weights_info
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{_EXPORTS[name]}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
