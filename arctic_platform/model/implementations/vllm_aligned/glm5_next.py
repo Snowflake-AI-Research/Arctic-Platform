@@ -361,13 +361,16 @@ _MallInfo2 = _malloc_info_type()
 # Comma-separated call indices: rank 0 runs torch.profiler from each such call's start to the next call's (its
 # forward and backward) and logs the top operations and kernels by device time.
 TORCH_PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_TORCH_PROFILE"
+# Comma-separated global ranks that run the capture (default "0"), to compare a rank that waits with one that works.
+TORCH_PROFILE_RANKS_ENV = "ARCTIC_VLLM_ALIGNED_TORCH_PROFILE_RANKS"
 _TORCH_PROFILER: list = []
 
 
 def _torch_profile_step(index: int) -> None:
     """Ends the running capture (logging it) and starts one if call ``index`` is listed in :data:`TORCH_PROFILE_ENV`."""
     wanted = {int(i) for i in os.environ.get(TORCH_PROFILE_ENV, "").split(",") if i.strip()}
-    if not wanted or (torch.distributed.is_initialized() and torch.distributed.get_rank() != 0):
+    ranks = {int(r) for r in os.environ.get(TORCH_PROFILE_RANKS_ENV, "0").split(",") if r.strip()}
+    if not wanted or (torch.distributed.is_initialized() and torch.distributed.get_rank() not in ranks):
         return
     if _TORCH_PROFILER:
         import json
@@ -382,8 +385,9 @@ def _torch_profile_step(index: int) -> None:
             device = getattr(e, "cuda_time_total", 0) if device is None else device
             rows.append({"name": e.key[:90], "device_ms": round(device / 1000, 2), "calls": e.count})
         rows.sort(key=lambda r: -r["device_ms"])
-        logging.getLogger(__name__).warning("vllm_aligned kernels: call=%d tokens=%d %s", started, _CALL["tokens"],
-                                            json.dumps(rows[:60]))  # fmt: skip
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        logging.getLogger(__name__).warning("vllm_aligned kernels: rank=%d call=%d tokens=%d %s", rank, started,
+                                            _CALL["tokens"], json.dumps(rows[:60]))  # fmt: skip
     if index in wanted:
         prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                   torch.profiler.ProfilerActivity.CUDA])  # fmt: skip
