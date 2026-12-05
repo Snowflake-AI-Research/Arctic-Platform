@@ -193,7 +193,10 @@ def agg_loss(
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
                 if cu_seqlens is not None:
-                    raise ValueError("seq-mean-token-sum-norm on a packed call needs loss_scale_factor")
+                    raise ValueError(
+                        "seq-mean-token-sum-norm on a packed call needs a loss_scale_factor: "
+                        "set actor_config['loss_scale_factor']"
+                    )
                 horizon = loss_mask.shape[-1]
                 loss_scale_factor = horizon
             loss /= loss_scale_factor
@@ -446,7 +449,8 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
     # print(f"_verl_grpo_loss: {log_probs.shape=}")
 
     global_batch_info = {k: meta[k] for k in ["dp_size", "batch_num_tokens", "global_batch_size"]}
-    global_batch_info["loss_scale_factor"] = None
+    # A packed call has no response horizon to default to; verl's actor config names it.
+    global_batch_info["loss_scale_factor"] = actor_config.get("loss_scale_factor")
     if "cu_seqlens" in meta:
         global_batch_info["cu_seqlens"] = meta["cu_seqlens"]
 

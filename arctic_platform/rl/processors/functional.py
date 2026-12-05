@@ -399,6 +399,11 @@ def agg_loss(
 
         if prompt_group_ids is None:
             raise ValueError("prompt-mean requires prompt_group_ids (one int per sequence) or sequence_loss_weights.")
+        if prompt_group_ids.reshape(-1).shape[0] != seq_sum.shape[0]:
+            raise ValueError(
+                "prompt_group_ids must have one value per sequence when loss_agg_mode='prompt-mean': got "
+                f"{prompt_group_ids.reshape(-1).shape[0]} for {seq_sum.shape[0]} sequences."
+            )
         _, ids = torch.unique(
             prompt_group_ids.to(loss_mat.device).long(),
             return_inverse=True,

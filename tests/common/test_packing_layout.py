@@ -667,7 +667,7 @@ def test_agg_loss_reduces_by_row_under_sharing_layout_and_norm_needs_a_scale():
 
     # isort: on
 
-    batch, layout = _shared_layout()
+    _, layout = _shared_layout()
     loss_mat, loss_mask = torch.ones(2, 3), torch.ones(2, 3)
     with using_layout(FlashAttention(), layout):
         for fn in (agg_loss, verl_agg_loss):

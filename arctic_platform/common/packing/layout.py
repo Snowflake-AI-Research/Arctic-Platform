@@ -17,7 +17,8 @@
 
 Pack/unpack gathers from one source row per packed token so a shared position is not
 last-write-wins and is not gradient-counted once per row. ``layout.cu_seqlens`` are
-attention segments, not loss rows. Sharing-on supports token-mean loss aggregation only.
+attention segments, not loss rows: a per-sequence loss reduces by row through ``segment_row`` and
+``row_values_by_segment``.
 
 Lifetime: :func:`using_layout` is the only way to activate a layout. It must wrap forward,
 loss, and backward of one model call. Entering with a sharing layout validates every

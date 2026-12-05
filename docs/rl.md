@@ -667,7 +667,8 @@ the model's GatedDeltaNet chunk. The worker refuses the flag at load unless
 every sequence mixer supports prefix continuation and the flash kernels align
 causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
 Every `loss_agg_mode` reduces by client row under sharing (`seq-mean-*`, `prompt-mean`, `token-mean`); a shared root carries
-no loss weight, so it adds no count and no sum.
+no loss weight, so it adds no count and no sum. `seq-mean-token-sum-norm` on `verl_grpo` needs
+`actor_config.loss_scale_factor`: a packed call has no response horizon to default to.
 
 A request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job.

@@ -109,7 +109,8 @@ Sharing is fail-closed:
 - `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward, or GatedDeltaNet below) and an MoE model has an explicit router-replay decision. Hugging Face attentions are registered by class name with `register_hf_prefix_attention`. Arctic-Platform attention shares only inside models registered as verified end to end (`register_prefix_sharing_model`; today the custom Qwen3.5-MoE).
 - A per-sequence `loss_agg_mode` reduces by client row under sharing: a shared root has no loss weight, and per-row
   `[B]` vectors reach the loss in segment order (`PackedLayout.row_values_by_segment`). `seq-mean-token-sum-norm`
-  needs an explicit `loss_scale_factor`, since a segment's length is not its row's.
+  needs an explicit `loss_scale_factor`, since a segment's length is not its row's; the `verl_grpo` loss reads it from
+  `actor_config['loss_scale_factor']` and refuses a packed call without one.
 - GatedDeltaNet continues a root in two parts. The causal conv gets the root's last `kernel_size - 1` prefix inputs prepended to each continuation, and the gated delta rule runs the roots with `output_final_state=True`, then each continuation from its root's fp32 state. It needs causal-conv1d's `causal_conv1d_fn` with `seq_idx` and FLA's chunked rule with `initial_state` (the `[gdn]` extra pins the verified releases), and every shared root to hold a multiple of 64 tokens (the rule's chunk size), and at least `kernel_size - 1`. Hugging Face models get the adapter at load (`apply_gated_delta_net_prefix_continuation`); without a stash it runs the stock forward.
 - Code with no stash that reads boundaries while a sharing context is active (another model's attention, `position_ids == 0` helpers) raises instead of reading another call's segments.
 
