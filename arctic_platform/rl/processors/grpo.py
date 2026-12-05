@@ -580,8 +580,6 @@ def _internal_grpo_loss_fn(
             metrics.update(nll_trainable_token_count=0.0, nll_sum=0.0)
         if sampler_kl_coef > 0.0:
             metrics.update(sampler_kl_coef=sampler_kl_coef, sampler_kl_token_count=0.0, sampler_kl_sum=0.0)
-        if score_centering_topk:
-            metrics.update(dict.fromkeys(SCORE_CENTERING_METRICS, 0.0))
     else:
         if use_sapo_loss and use_cispo_loss:
             raise ValueError("use_sapo_loss and use_cispo_loss are mutually exclusive.")
@@ -1234,8 +1232,13 @@ def _grpo_model_call_count_callback(model_call_counts: Sequence[int | None], con
 
 
 def _grpo_model_forward_callback(model_kwargs: dict, context: dict, config: dict, output_keys: list[str]) -> None:
-    """Ask the grouped LM head for the sampler's top-k head when score centering is on (the KD term's gate)."""
-    if config.get("score_centering_topk") and model_kwargs.get("dss_compute_logprobs"):
+    """Ask the grouped LM head for the sampler's top-k head when score centering is on."""
+    if config.get("score_centering_topk"):
+        if not model_kwargs.get("dss_compute_logprobs"):
+            raise ValueError(
+                "score_centering_topk > 0 requires the chunked log-prob forward (model kwarg dss_compute_logprobs), "
+                "the only forward that returns the grouped head's group_log_probs"
+            )
         token_ids = context["sampler_topk_token_ids"]
         # Generic padding writes id 0 into the column: only the loss_mask positions carry a head.
         trained = context["loss_mask"].to(token_ids.device).bool()[..., None]

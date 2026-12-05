@@ -325,6 +325,13 @@ def test_each_refusal_names_its_key(key, config, context):
         assert "score_centering_topk" in str(refusal.value)
 
 
+@pytest.mark.parametrize("loss_fn", ["grpo", "ap_grpo"])
+def test_forward_without_the_grouped_head_is_refused_by_name(loss_fn):
+    frame = _frame(*_trainer(), _K)
+    with pytest.raises(ValueError, match="score_centering_topk.*dss_compute_logprobs"):
+        resolve_loss(loss_fn).model_forward_callback({}, frame, _config(frame, _WEIGHTS["cap"], _K), [])
+
+
 @pytest.mark.parametrize("prefix", ["", "ap_"])
 @pytest.mark.parametrize(
     ("loss_fn", "config", "context"),
