@@ -158,6 +158,17 @@ def test_sao_pg_is_a_registered_hidden_state_loss():
     assert "sao_pg" in SFT_LOSS_FNS and "sao_pg" in LOSS_FNS
 
 
+def test_resolved_loss_is_still_the_sft_adapter_after_the_trip_to_a_worker():
+    """The coordinator resolves the loss and Ray pickles it to the workers, whose SFT dispatch compares the adapter's
+    function with the registry's by identity: the stub has to survive the pickle as the same object."""
+    import cloudpickle
+
+    from arctic_platform.rl.processors import resolve_loss
+
+    shipped = cloudpickle.loads(cloudpickle.dumps(resolve_loss("sao_pg")))
+    assert shipped.is_legacy_adapter_for(LOSS_FNS["sao_pg"])
+
+
 @pytest.mark.parametrize("n_rows", [1, 2, 5, 7, 16, 33])
 @pytest.mark.parametrize("shards", [1, 3, 4])
 def test_pad_rows_for_shards_gives_exactly_the_agreed_tile_count(n_rows, shards):

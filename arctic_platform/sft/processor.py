@@ -125,14 +125,18 @@ SFT_LOSS_FNS = {"sft", "sft_ce"}
 HIDDEN_STATE_LOSS_FNS: dict[str, Any] = {}
 
 
+def _hidden_state_only_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
+    """Registry stub of a hidden-state loss. Module-level on purpose: the coordinator's resolved loss is pickled to the
+    workers, and only a function pickled by reference is still the registry's object there (the worker's SFT dispatch
+    compares them by identity)."""
+    raise ValueError("this loss is computed from hidden states inside run_sft_pipeline")
+
+
 def register_hidden_state_loss(name: str):
     """Register a loss that ``run_sft_pipeline`` computes from hidden states (so it can use the tiled LM head)."""
 
     def decorator(fn):
-        def not_a_logits_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
-            raise ValueError(f"{name} is computed from hidden states inside run_sft_pipeline")
-
-        register_loss_fn(name)(not_a_logits_loss)
+        register_loss_fn(name)(_hidden_state_only_loss)
         HIDDEN_STATE_LOSS_FNS[name] = fn
         SFT_LOSS_FNS.add(name)
         return fn
