@@ -110,7 +110,7 @@ SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
 # The gradient of a call with a turn plan. "" (default): the per-op backward through the plan. "stock": the logprobs are
 # the plan's exact ones, computed without autograd, and the gradient is a stock forward's over the plain rows (exact
 # value, stock gradient). "compare": as "stock", and on the first PLAN_COMPARE_CALLS such calls rank 0 first logs how
-# the two gradients of the trained tokens' summed logprobs differ on a sample of parameters (_compare_plan_gradients).
+# the two gradients of the trained tokens' summed logprobs differ on some parameters (_compare_plan_gradients).
 PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
 PLAN_COMPARE_CALLS = 2
 # "1": time the forward's and backward's phases with CUDA events; rank 0 logs the totals at the next call ("all":
@@ -2730,8 +2730,8 @@ _PLAN_CALLS = [0]
 def _compare_plan_gradients(model: Any, exact: Callable, stock: Callable,
                             trained: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
     """For ``L`` the trained tokens' summed logprobs: ``dL`` through the plan's per-op backward (``exact()``) and
-    through a stock forward over the plain rows (``stock()``), on the embedding, final norm, LM head and every
-    non-expert parameter of the first KDA, the first MLA and the last layer, summed over all ranks; rank 0 logs each
+    through a stock forward over the plain rows (``stock()``), on the final norm, LM head and every non-expert
+    parameter of the first KDA, the first MLA and the last layer, summed over all ranks; rank 0 logs each
     tensor's cosine and norm ratio (stock / exact). Returns the exact logprobs (no graph) and the stock ones (graph
     kept, for the training step)."""
     import json
@@ -2745,34 +2745,44 @@ def _compare_plan_gradients(model: Any, exact: Callable, stock: Callable,
     picks = sorted({*kda[:1], *mla[:1], len(layers) - 1})
     named = [(f"layers.{i}.{n}", p) for i in picks for n, p in layers[i].named_parameters()
              if p.requires_grad and "experts" not in n]  # fmt: skip
-    outer = [("embed_tokens.weight", backbone.embed_tokens.weight), ("norm.weight", backbone.norm.weight),
-             ("lm_head.weight", model.lm_head.weight)]  # fmt: skip
+    # The embedding's gradient is dense over the vocabulary and mostly zero: left out.
+    outer = [("norm.weight", backbone.norm.weight), ("lm_head.weight", model.lm_head.weight)]
     mask = trained.float()
+
+    def summed(g: torch.Tensor | None, p: torch.Tensor) -> torch.Tensor:
+        g = torch.zeros(p.shape, dtype=torch.float32, device=p.device) if g is None else g.float()
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(g)
+        return g
 
     _CAPTURE = {p: torch.zeros(p.shape, dtype=torch.float32, device=p.device) for _, p in named}
     try:
         value = exact()
         grads = torch.autograd.grad((value * mask).sum(), [p for _, p in outer], allow_unused=True)
-        g_exact = [g for g in grads] + [_CAPTURE[p] for _, p in named]
+        # on the host while the stock forward runs: the stock forward's peak is the stock arm's
+        g_exact = [summed(g, p).cpu() for g, (_, p) in zip(list(grads) + [_CAPTURE[p] for _, p in named], outer + named)]
     finally:
         _CAPTURE = None
+    del grads
     value = value.detach()
+    rank0 = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    if rank0:
+        logging.getLogger(__name__).warning("vllm_aligned plan gradient compare: stock forward from allocated=%.2f GiB",
+                                            torch.cuda.memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0)  # fmt: skip
     reference = stock()
     params = [p for _, p in outer + named]
     g_stock = torch.autograd.grad((reference * mask).sum(), params, retain_graph=True, allow_unused=True)
 
     stats = {}
     for (name, p), a, b in zip(outer + named, g_exact, g_stock):
-        a = torch.zeros(p.shape, dtype=torch.float32, device=p.device) if a is None else a.float()
-        b = torch.zeros(p.shape, dtype=torch.float32, device=p.device) if b is None else b.float()
-        if torch.distributed.is_initialized():
-            torch.distributed.all_reduce(a)
-            torch.distributed.all_reduce(b)
+        a, b = a.to(p.device), summed(b, p)
         na, nb = a.norm().item(), b.norm().item()
         stats[name] = {"cos": round((a * b).sum().item() / max(na * nb, 1e-30), 6),
                        "ratio": round(nb / max(na, 1e-30), 4), "rel": round((a - b).norm().item() / max(na, 1e-30), 4),
                        "norm_exact": float(f"{na:.4g}")}  # fmt: skip
-    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        del a, b
+    del g_stock
+    if rank0:
         logging.getLogger(__name__).warning("vllm_aligned plan gradient compare: call=%d %s", _PLAN_CALLS[0],
                                             json.dumps(stats))  # fmt: skip
     return value, reference
