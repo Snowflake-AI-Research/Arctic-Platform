@@ -70,6 +70,7 @@ EXPECTED_KEYS = {
     "compile.fullgraph": ("trainer", "speed"),
     "peft": ("trainer", "mode"),
     "zorro_train": ("trainer", "mode"),
+    "shard_dense": ("trainer", "memory"),
 }
 EXPECTED_PROFILES = {
     "huggingface",

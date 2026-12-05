@@ -37,6 +37,7 @@ def register(registry: Registry) -> None:
         ],
         unsupported={
             "numerics.row_invariant_projections": "this loader does not install the projection pad",
+            "shard_dense": "the dflash2 loader trains only its draft; dense_shard is the huggingface loader's",
             "checkpointing.mode": (
                 "the loader has no activation checkpointing; it rejects `patches.gradient_checkpointing`"
             ),
