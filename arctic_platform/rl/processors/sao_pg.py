@@ -59,11 +59,13 @@ def reference_model(path: str, device, attn_implementation: str | None):
         from transformers import AutoModelForImageTextToText
 
         _REFERENCE.clear()
+        # device_map streams the shards to the GPU; moving a memory-mapped model afterwards page-faults it in at network
+        # file system speed on every rank at once.
         model = AutoModelForImageTextToText.from_pretrained(
-            path, dtype=torch.bfloat16, attn_implementation=attn_implementation
+            path, dtype=torch.bfloat16, attn_implementation=attn_implementation, device_map={"": device}
         )
         model.config.use_cache = False
-        model.to(device).eval().requires_grad_(False)
+        model.eval().requires_grad_(False)
         _REFERENCE[path] = model
     return model
 
