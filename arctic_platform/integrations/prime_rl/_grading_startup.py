@@ -89,22 +89,24 @@ def grading_per_turn_budget(response) -> bool:
 
 
 def apply() -> None:
-    """Apply the grading-policy patches to verifiers. Idempotent and defensive: a failure
-    (e.g. verifiers not installed in this process) is logged to stderr, never raised, so it
-    cannot break interpreter startup for unrelated processes sharing the venv."""
+    """Apply the grading-policy patches to verifiers. Silently skip if verifiers is absent.
+    Other failures are logged to stderr, never raised, so the hook cannot break interpreter
+    startup for unrelated processes sharing the venv. Idempotent.
+    """
     global _APPLIED
     if _APPLIED:
         return
     try:
         _apply()
     except Exception as exc:  # pragma: no cover - defensive startup guard
-        print(f"[arctic prime-rl] grading-policy patch skipped: {exc!r}", file=sys.stderr)
+        if not (isinstance(exc, ModuleNotFoundError) and exc.name == "verifiers"):
+            print(f"[arctic prime-rl] grading-policy patch skipped: {exc!r}", file=sys.stderr)
     _APPLIED = True
 
 
 def _apply() -> None:
     # Importing verifiers here (not at module top) keeps the startup hook cheap in processes
-    # that never use verifiers, and lets the defensive guard in apply() swallow its absence.
+    # that never use verifiers, and lets apply() silently skip its absence.
     from pydantic.fields import FieldInfo
 
     # --- Edit 1: AgentConfig.grading_policy (a real field so the recipe's
