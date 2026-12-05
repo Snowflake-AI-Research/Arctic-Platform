@@ -31,6 +31,9 @@ from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     stage_sampling_params as _stage_dense_prompt_logprobs,
     take_dense as _take_dense_prompt_logprobs,
 )
+from arctic_platform.inference.vllm.dense_sample_logprobs import (
+    stage_sampling_params as _stage_dense_sample_logprobs,
+)
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
 from arctic_platform.inference.vllm.startup_error import (
     ENV_VAR as _STARTUP_ERROR_DIR_ENV,
@@ -643,6 +646,7 @@ def _result_from_output(
     final_output: Any,
     *,
     return_sampled_logprobs_only: bool,
+    return_sampled_topk_logprobs: bool = False,
     cache_tx: Any = None,
     sample_id: str | None = None,
     replay_id: str | None = None,
@@ -702,7 +706,9 @@ def _result_from_output(
             ]
 
     if choice.logprobs is not None:
-        if return_sampled_logprobs_only:
+        if return_sampled_topk_logprobs:
+            result.update(choice.logprobs.result_fields())
+        elif return_sampled_logprobs_only:
             result["logprobs"] = _sampled_logprobs_for_output(choice)
         else:
             result["logprobs"] = [
@@ -1495,6 +1501,9 @@ class InferenceWorker(StreamingWorkerMixin):
         # Park the dense-prompt-logprobs opt-in in extra_args so SamplingParams
         # accepts it and the engine-side patch can read it back off the request.
         _stage_dense_prompt_logprobs(sampling_params)
+        return_sampled_topk_logprobs = _stage_dense_sample_logprobs(
+            sampling_params, sampled_logprobs_only=return_sampled_logprobs_only
+        )
         _coerce_structured_outputs_params(sampling_params)
         params = SamplingParams(**sampling_params)
         if router_replay_required and params.routed_experts_prompt_start:
@@ -1525,6 +1534,7 @@ class InferenceWorker(StreamingWorkerMixin):
         result = _result_from_output(
             final_output,
             return_sampled_logprobs_only=return_sampled_logprobs_only,
+            return_sampled_topk_logprobs=return_sampled_topk_logprobs,
             cache_tx=self._router_replay_tx,
             sample_id=sample_id,
             replay_id=replay_id,

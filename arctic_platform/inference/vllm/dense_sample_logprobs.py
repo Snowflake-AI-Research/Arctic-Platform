@@ -1,0 +1,147 @@
+# Copyright 2026 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Opt-in dense top-k log-probs for generated tokens.
+
+A generate request with ``return_sampled_topk_logprobs = true``, beside
+``return_sampled_logprobs_only = true`` and ``logprobs = k``, gets two more
+result vectors, n = ``len(token_ids)``:
+
+- ``topk_token_ids``  int32 ``[n * k]``, row-major ``[n, k]``: per generated
+  token, the k ids the sampler rated most likely, most likely first;
+- ``topk_logprobs``  float32 ``[n * k]``: their log-probs, from the same row the
+  sampled token's ``logprobs`` entry comes from.
+
+A slot the sampler could not fill (fewer than k finite log-probs, as under a
+grammar mask) carries id -1 and log-prob -inf. ``logprobs`` keeps its values.
+The engine's rows are copied into arrays as they arrive: no ``Logprob``
+objects, no per-position dicts, no detokenized candidates. A request without
+the key runs vLLM's own path.
+
+vLLM coupling (the same in 0.33.0 and 0.34.0):
+
+- ``LogprobsProcessor.from_new_request`` is the only place the request's
+  ``extra_args`` is in scope; the patch gives an opted-in request a
+  :class:`DenseSampleLogprobs` as its ``logprobs`` container there, and
+  ``CompletionOutput.logprobs`` is that container (cumulative and final-only
+  output; delta output slices it and is not supported).
+- ``LogprobsProcessor._update_sample_logprobs`` receives one engine step's
+  ``LogprobsLists``: ``logprob_token_ids`` and ``logprobs`` ``[m, W]``, one row
+  per token emitted that step (m > 1 when speculative decoding accepts drafts),
+  column 0 the emitted token and columns 1.. the batch's widest top-k, sorted.
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import Any
+
+import numpy as np
+import torch
+
+from arctic_platform.inference.utils import require_supported_vllm_version
+
+#: Top-level request key; the worker moves it into ``SamplingParams.extra_args``.
+REQUEST_KEY = "return_sampled_topk_logprobs"
+
+_PATCH_ATTR = "_dss_dense_sample_logprobs_patch"
+_INITIAL_ROWS = 256
+
+
+def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool) -> bool:
+    """Move :data:`REQUEST_KEY` into ``extra_args`` in place; whether it was set.
+
+    Raises:
+        ValueError: the key is anything but true, or comes without
+            ``return_sampled_logprobs_only = true`` and ``logprobs >= 1``.
+    """
+    if REQUEST_KEY not in sampling_params:
+        return False
+    value = sampling_params.pop(REQUEST_KEY)
+    num_logprobs = sampling_params.get("logprobs")
+    if value is not True or not sampled_logprobs_only or num_logprobs is None or num_logprobs < 1:
+        raise ValueError(
+            f"{REQUEST_KEY} must be true, with return_sampled_logprobs_only=true and logprobs >= 1; "
+            f"got {REQUEST_KEY}={value!r}, return_sampled_logprobs_only={sampled_logprobs_only!r}, "
+            f"logprobs={num_logprobs!r}"
+        )
+    sampling_params["extra_args"] = {**(sampling_params.get("extra_args") or {}), REQUEST_KEY: True}
+    return True
+
+
+class DenseSampleLogprobs:
+    """One request's sampled-token and top-k log-probs, a row per generated token."""
+
+    def __init__(self, num_logprobs: int):
+        self.num_tokens = 0
+        self._topk_ids = np.empty((_INITIAL_ROWS, num_logprobs), dtype=np.int32)
+        # Column 0 is the emitted token's log-prob, columns 1.. the top-k's.
+        self._logprobs = np.empty((_INITIAL_ROWS, num_logprobs + 1), dtype=np.float32)
+
+    def append(self, token_ids: np.ndarray, logprobs: np.ndarray) -> None:
+        """Copy one engine step's ``[m, W]`` rows, W >= k + 1."""
+        end = self.num_tokens + len(logprobs)
+        if end > len(self._logprobs):
+            rows = max(end, 2 * len(self._logprobs))
+            # np.resize keeps the leading rows (it repeats the data to fill).
+            self._topk_ids = np.resize(self._topk_ids, (rows, self._topk_ids.shape[1]))
+            self._logprobs = np.resize(self._logprobs, (rows, self._logprobs.shape[1]))
+        width = self._logprobs.shape[1]
+        self._topk_ids[self.num_tokens : end] = token_ids[:, 1:width]
+        self._logprobs[self.num_tokens : end] = logprobs[:, :width]
+        self.num_tokens = end
+
+    def result_fields(self) -> dict[str, Any]:
+        """``logprobs`` as the sampled-only path returns it, and the two dense vectors."""
+        logprobs = self._logprobs[: self.num_tokens]
+        topk_logprobs = np.ascontiguousarray(logprobs[:, 1:])
+        topk_ids = np.where(np.isneginf(topk_logprobs), np.int32(-1), self._topk_ids[: self.num_tokens])
+        return {
+            "logprobs": logprobs[:, 0].tolist(),
+            "topk_token_ids": torch.from_numpy(topk_ids.reshape(-1)),
+            "topk_logprobs": torch.from_numpy(topk_logprobs.reshape(-1)),
+        }
+
+
+def ensure_dense_sample_logprobs_patch() -> None:
+    """Keep an opted-in request's sample log-probs as arrays. Idempotent."""
+    require_supported_vllm_version("dense sample logprobs")
+
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+
+    if getattr(LogprobsProcessor._update_sample_logprobs, _PATCH_ATTR, False):
+        return
+
+    original_from_new_request = LogprobsProcessor.from_new_request.__func__
+    original_update = LogprobsProcessor._update_sample_logprobs
+
+    # wraps copies the wrapped function's tags, so an earlier patch of this method still finds its own.
+    @functools.wraps(original_from_new_request)
+    def from_new_request(cls, tokenizer, request):
+        processor = original_from_new_request(cls, tokenizer, request)
+        if REQUEST_KEY in (request.sampling_params.extra_args or {}):
+            processor.logprobs = DenseSampleLogprobs(processor.num_logprobs)
+        return processor
+
+    def _update_sample_logprobs(self, logprobs_lists):
+        if not isinstance(self.logprobs, DenseSampleLogprobs):
+            original_update(self, logprobs_lists)
+            return
+        self.logprobs.append(logprobs_lists.logprob_token_ids, logprobs_lists.logprobs)
+        self.cumulative_logprob += float(logprobs_lists.logprobs[:, 0].sum(dtype=np.float64))
+
+    setattr(_update_sample_logprobs, _PATCH_ATTR, True)
+    LogprobsProcessor.from_new_request = classmethod(from_new_request)
+    LogprobsProcessor._update_sample_logprobs = _update_sample_logprobs
