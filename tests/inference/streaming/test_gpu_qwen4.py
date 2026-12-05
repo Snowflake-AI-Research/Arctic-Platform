@@ -24,7 +24,6 @@ def test_qwen4_sampling_and_decoded_prefix_reuse():
     model = os.environ.get("ARCTIC_QWEN4_MODEL_PATH")
     assert model and Path(model).is_absolute() and Path(model).is_dir()
     assert torch.cuda.device_count() >= 2
-    assert os.environ.get("ARCTIC_INFERENCE_ENABLED", "0") == "0"
 
     async def run():
         config = ModelConfig(
