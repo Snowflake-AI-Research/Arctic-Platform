@@ -203,23 +203,28 @@ def _glm53_layout_model():
     return model
 
 
-@pytest.mark.parametrize("wide", [False, True])
-def test_record_width_names_its_pool_code_layout(wide):
+@pytest.mark.parametrize(("planes", "width"), [(0, 749), (1, 793), (2, 837), (4, 925)])
+def test_record_width_names_its_pool_code_layout(planes, width):
     model = _glm53_layout_model()
     moe_routes = _record_routes(model)
     torch.manual_seed(0)
-    codes = torch.randint(1, 2**17 if wide else 2**16, (3, 11, 512))
-    codes[0, :, :4] = torch.tensor([2**16, 2**17 - 1, 2**16 - 1, 1]) if wide else torch.tensor([65535, 1, 2, 3])
+    codes = torch.randint(1, 2 ** (16 + planes), (3, 11, 512))
+    codes[0, :, :4] = (
+        torch.tensor([2 ** (15 + planes), 2 ** (16 + planes) - 1, 2**16 - 1, 1])
+        if planes
+        else torch.tensor([65535, 1, 2, 3])
+    )
     codes[1, :, -5:] = 0  # unused slots
-    # The sampler's record: 45 routing rows, then per sparse layer 64 rows of each code's low 16 bits and, in a wide
-    # record, 4 rows holding bit 16 of pool j in entry j // 16 at bit j % 16.
-    high = torch.zeros(3, 11, 32 if wide else 0, dtype=torch.long)
-    for j in range(512 if wide else 0):
-        high[:, :, j // 16] |= (codes[:, :, j] >> 16) << (j % 16)
+    # The sampler's record: 45 routing rows, then per sparse layer 64 rows of each code's low 16 bits and, per plane p,
+    # 4 rows holding bit 16 + p of pool j in entry j // 16 at bit j % 16.
+    high = torch.zeros(3, 11, 32 * planes, dtype=torch.long)
+    for p in range(planes):
+        for j in range(512):
+            high[:, :, 32 * p + j // 16] |= ((codes[:, :, j] >> (16 + p)) & 1) << (j % 16)
     pools = torch.cat([codes % 2**16, high], dim=-1).view(3, -1, 8)
     record = torch.cat([torch.randint(0, 8, (3, 45, 8)), pools], dim=1)[None].to(torch.uint16).long()
     record[0, 2] = -1  # a fresh position (no capture): the trainer keeps its own choice
-    assert record.shape[2] == (793 if wide else 749)
+    assert record.shape[2] == width
 
     replays, select = [], cp._select_sparse_indices
 
