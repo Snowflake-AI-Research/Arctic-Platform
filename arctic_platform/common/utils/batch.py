@@ -336,6 +336,28 @@ def reconstruct_position_ids_(batch_data: dict) -> None:
     batch_data["position_ids"] = (attention_mask_long.cumsum(dim=-1) - 1).clamp_(min=0) * attention_mask_long
 
 
+def _refuse_media_split(batch_data) -> None:
+    """Refuse to cut a batch with media leaves across DP workers.
+
+    The cutter slices every tensor by its first dimension, but media leaves count patches (``pixel_values``) or
+    items (grids, row ids) rather than rows, and row ids are global to the batch: a cut would hand each worker
+    pixels and grids of other rows. A caller that splits a media batch by its rows first (``select_rows`` and
+    ``select_media_rows`` in ``common.packing``, as a service's dispatch does) sends each worker its own batch.
+    """
+    from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import registered_media_keys
+
+    media_keys = registered_media_keys()
+    microbatches = batch_data if isinstance(batch_data, list) else [batch_data]
+    keys = sorted({key for mb in microbatches if isinstance(mb, dict) for key in mb if key in media_keys})
+    if keys:
+        raise MediaBatchError(
+            f"this server splits a batch across DP workers by its first dimension, which media leaves {keys} do not"
+            " share: split a media batch by its rows before sending it (select_rows and select_media_rows), or use"
+            " one worker"
+        )
+
+
 def sequence_parallel_worker_groups(worker_info: list[dict] | None, num_workers: int, sp_size: int) -> list[list[int]]:
     """Bind ordered SP rank memberships to worker-list indices, without assuming rank layout."""
     num_workers = resolve_parallelism_degree(num_workers, "num_workers")
@@ -419,6 +441,8 @@ def _split_batch(
 
     reorder_indices = None
     meta_data = dict(meta_data)
+    if dp_size > 1:
+        _refuse_media_split(batch_data)
     meta_data.update(dp_size=dp_size)
 
     if isinstance(batch_data, list):
