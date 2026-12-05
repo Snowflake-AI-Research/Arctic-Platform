@@ -32,6 +32,7 @@ from torch.utils.checkpoint import CheckpointError
 from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.common.packing import IGNORE_INDEX
+from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.common.packing import layout as layout_module
@@ -128,6 +129,17 @@ def _rows(lengths, pad=None, left_pad=0):
         "labels": labels,
         "attention_mask": mask,
     }
+
+
+def test_pack_with_layout_refuses_media_leaves():
+    # A media leaf's leading dimension counts patches or images, so the [B, S] rule could mis-slice it, and a
+    # layout does not renumber the row ids of its items.
+    batch, layout = _shared_layout(lengths=(4, 4))
+    pixels = torch.zeros(2, 4)
+    with pytest.raises(MediaBatchError, match="pixel_values"):
+        pack_with_layout({**batch, "pixel_values": pixels}, layout, label_shift=0)
+    with pytest.raises(MediaBatchError, match="pixel_values"):
+        pack_with_layout({**batch, "context": {"pixel_values": pixels}}, layout, label_shift=0)
 
 
 def _shared_layout(lengths=(4, 4), shared=3, **build_kwargs):

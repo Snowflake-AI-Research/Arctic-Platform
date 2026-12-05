@@ -106,6 +106,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from .errors import MediaBatchError
+from .media_spec import registered_media_keys
 from .pack import IGNORE_INDEX
 from .pack import ROW_BROADCAST_KEYS
 from .walk import DROP
@@ -514,6 +516,15 @@ def unshared_groups(batch_size: int) -> tuple[list[list[int]], list[int]]:
     return [[row] for row in range(batch_size)], [0] * batch_size
 
 
+def _batch_keys(batch: Dict[str, Any]) -> set[str]:
+    keys: set[str] = set()
+    for key, value in batch.items():
+        keys.add(key)
+        if isinstance(value, dict):
+            keys |= _batch_keys(value)
+    return keys
+
+
 def pack_with_layout(
     data: Dict[str, Any], layout: PackedLayout, *, label_shift: int | None = None, loss: bool = False
 ) -> Dict[str, Any]:
@@ -537,8 +548,13 @@ def pack_with_layout(
     (which replace the batch's, on the device of ``input_ids``, else of ``position_ids``, else of
     the layout; the mask is dropped from the packed batch, so it does not say where the call runs), and,
     when the layout shares, tokens that agree on every shared cell. ``position_ids`` of any other
-    shape (such as multi-axis RoPE positions) are refused.
+    shape (such as multi-axis RoPE positions) are refused, and so is a batch that carries media leaves
+    (``media_spec.py``): their leading dimension counts patches or images, and a layout does not renumber
+    their row ids.
     """
+    sent = sorted(registered_media_keys().intersection(_batch_keys(data)))
+    if sent:
+        raise MediaBatchError(f"media leaves {sent} cannot be packed with a PackedLayout; use pack_microbatch")
     if label_shift not in (None, 0, 1):
         raise ValueError(f"label_shift must be 0 or 1, got {label_shift}")
     batch_size, sequence_length = layout.row_index.shape
