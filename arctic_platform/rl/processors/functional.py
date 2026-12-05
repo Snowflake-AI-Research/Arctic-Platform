@@ -1023,6 +1023,19 @@ class RatioMasks:
         return result
 
 
+def _ratio_band_drops(
+    masks: RatioMasks, log_ratio: torch.Tensor, sides: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """Tokens of each advantage sign whose unclamped ``log p - log q`` lies below or above that sign's ratio band."""
+    drops = {}
+    for sign, bounds in (("pos", masks.ratio_bounds_pos), ("neg", masks.ratio_bounds_neg)):
+        if bounds is not None:
+            log_low = math.log(bounds[0]) if bounds[0] > 0.0 else -math.inf
+            drops[f"ratio_mask_{sign}_low_drop"] = sides[sign] & (log_ratio < log_low)
+            drops[f"ratio_mask_{sign}_high_drop"] = sides[sign] & (log_ratio > math.log(bounds[1]))
+    return drops
+
+
 @torch.no_grad()
 def _ratio_mask_keep(
     masks: RatioMasks,
@@ -1036,12 +1049,7 @@ def _ratio_mask_keep(
     log_ratio = torch.where(loss_mask, logprobs.detach() - old_logprobs, torch.zeros_like(old_logprobs))
     # ``advantages`` is token-level here; a zero advantage counts as positive for every sign-split gate below.
     sides = {"pos": loss_mask & (advantages >= 0), "neg": loss_mask & (advantages < 0)}
-    drops: dict[str, torch.Tensor] = {}
-    for sign, bounds in (("pos", masks.ratio_bounds_pos), ("neg", masks.ratio_bounds_neg)):
-        if bounds is not None:
-            log_low = math.log(bounds[0]) if bounds[0] > 0.0 else -math.inf
-            drops[f"ratio_mask_{sign}_low_drop"] = sides[sign] & (log_ratio < log_low)
-            drops[f"ratio_mask_{sign}_high_drop"] = sides[sign] & (log_ratio > math.log(bounds[1]))
+    drops = _ratio_band_drops(masks, log_ratio, sides)
     if masks.prob_diff_max_pos is not None or masks.prob_diff_max_neg is not None:
         prob_gap = logprobs.detach().exp() - old_logprobs.exp()
         for sign, limit, gap in (
@@ -1191,6 +1199,112 @@ def _rebalance_ratio_mask_mass(
     return advantages * scale, stats
 
 
+def cispo_weight(
+    ratio: torch.Tensor, *, is_weight_clip_max: float | None, eps_clip: float, eps_clip_higher: float | None
+) -> torch.Tensor:
+    """The CISPO policy term's weight of an importance ratio: capped at ``is_weight_clip_max``, else the PPO band."""
+    if is_weight_clip_max is not None:
+        return torch.clamp(ratio, max=is_weight_clip_max)
+    eps_high = eps_clip if eps_clip_higher is None else eps_clip_higher
+    return torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_high)
+
+
+SCORE_CENTERING_TAIL_FLOOR = 1e-6
+SCORE_CENTERING_METRICS = (
+    "score_centering_token_count",
+    "score_centering_coef_abs_sum",
+    "score_centering_term_sum",
+    "score_centering_sampler_head_mass_sum",
+    "score_centering_trainer_head_mass_sum",
+    "score_centering_sampled_in_head_count",
+    "score_centering_sampled_logq_gap_sum",
+    "score_centering_head_kl_sum",
+)
+
+
+@dataclass(frozen=True)
+class ScoreCenteringHead:
+    """Per-token sampler head (id -1 pads) and matching trainer log-probs followed by the complement bucket."""
+
+    token_ids: torch.Tensor
+    sampler_log_probs: torch.Tensor
+    group_log_probs: torch.Tensor
+    sampled_token_ids: torch.Tensor
+
+
+def _score_centering_weight(
+    log_ratio: torch.Tensor,
+    advantages: torch.Tensor,
+    clip: Callable[[torch.Tensor], torch.Tensor],
+    ratio_masks: RatioMasks | None,
+) -> torch.Tensor:
+    """f(log p - log q, sign A): the policy term's clipped ratio, 0 outside the ratio band of the advantage's sign."""
+    weight = clip(log_ratio.clamp(min=-20.0, max=20.0).exp())
+    if ratio_masks is not None:
+        sides = {"pos": advantages >= 0, "neg": advantages < 0}
+        for dropped in _ratio_band_drops(ratio_masks, log_ratio, sides).values():
+            weight = torch.where(dropped, 0.0, weight)
+    return weight
+
+
+def _group_log_probs_for_loss(rows: torch.Tensor, padding: torch.Tensor) -> torch.Tensor:
+    padding = padding.to(rows.device)
+    logp = rows.double().masked_fill(padding, -math.inf)
+    if logp.requires_grad:
+        # Over distinct ids the buckets are a log-softmax, so a zero-sum gradient leaves the logit gradient unchanged;
+        # summing to zero in float64 keeps the head's float32 q * sum(grad) from cancelling near-certain buckets.
+        def zero_sum(grad):
+            probs = rows.detach().double().masked_fill(padding, -math.inf).softmax(-1)
+            return grad - probs * grad.sum(-1, keepdim=True)
+
+        logp.register_hook(zero_sum)
+    return logp
+
+
+def _score_centering_term(
+    head: ScoreCenteringHead,
+    advantages: torch.Tensor,
+    old_logprobs: torch.Tensor,
+    loss_mask: torch.Tensor,
+    weight: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Per-token ``A * sum_v sg[c_v] log p_v``, with ``c_v = q_v f(p_v/q_v) - rho f(1/rho) p_v``.
+
+    The constant-ratio complement gives the exact expectation under that tail model (arXiv 2609.20807, eq. 14). Every
+    head ``q`` is used as received, so the term depends on the prefix only, never on the drawn token.
+    """
+    valid = loss_mask[..., None] & (head.token_ids >= 0)
+    sampled = valid & (head.token_ids == head.sampled_token_ids[..., None])
+    logq = head.sampler_log_probs.detach()
+    q = torch.where(valid, logq.double().exp(), 0.0)
+    trainer_logp = head.group_log_probs[..., :-1].detach()
+    scored = valid & torch.isfinite(trainer_logp)
+    padding = torch.cat((~scored, torch.zeros_like(loss_mask[..., None])), -1)
+    groups = _group_log_probs_for_loss(head.group_log_probs, padding)
+    logp = torch.where(scored, groups[..., :-1], 0.0)
+    p = groups[..., :-1].detach().exp()
+    q_tail = (1.0 - q.sum(-1)).clamp(min=SCORE_CENTERING_TAIL_FLOOR)
+    p_tail = groups[..., -1].detach().exp().clamp(min=SCORE_CENTERING_TAIL_FLOOR)
+    log_rho = q_tail.log() - p_tail.log()
+    alpha = log_rho.exp() * weight(-log_rho, advantages)
+    head_weight = weight(trainer_logp - logq, advantages[..., None])
+    coef = torch.where(scored, q * head_weight - alpha[..., None] * p, 0.0)
+    term = advantages * (coef * logp).sum(-1)
+    totals = torch.stack(
+        [
+            loss_mask.sum().double(),
+            coef.abs().sum(),
+            term.detach().sum(),
+            q.sum(),
+            p.sum(),
+            sampled.sum().double(),
+            torch.where(sampled, (logq - old_logprobs.double()[..., None]).abs(), 0.0).sum(),
+            torch.where(scored, q * (logq - logp.detach()), 0.0).sum(),
+        ]
+    )
+    return term, dict(zip(SCORE_CENTERING_METRICS, totals.tolist()))
+
+
 def cispo_actor_loss_fn(
     logprobs: torch.Tensor,
     proximal_logprobs: torch.Tensor,
@@ -1215,6 +1329,7 @@ def cispo_actor_loss_fn(
     nll_mask: torch.Tensor | None = None,
     ratio_masks: RatioMasks | None = None,
     ratio_m2_keep: torch.Tensor | None = None,
+    score_centering: ScoreCenteringHead | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """CISPO policy loss (https://arxiv.org/abs/2506.13585).
 
@@ -1227,6 +1342,9 @@ def cispo_actor_loss_fn(
     When ``is_weight_clip_max`` is set, upper-cap the stop-gradient
     importance weight at that max with no lower clip. Otherwise fall back to
     the older PPO-style epsilon band.
+
+    ``score_centering`` adds :func:`_score_centering_term` on every ``loss_mask`` token, with the policy term's
+    per-token factors and aggregation; it requires the proximal log-probs to be ``old_logprobs``.
     """
     objective_mask = loss_mask
     nll_loss = None
@@ -1278,17 +1396,26 @@ def cispo_actor_loss_fn(
             ratio_mask_counts.update(mass_stats)
     logprobs = _safe_masked_operand(logprobs, loss_mask)
 
-    if is_weight_clip_max is not None:
-        if is_weight_clip_max <= 0.0:
-            raise ValueError(f"is_weight_clip_max must be positive, got {is_weight_clip_max}")
-        clipped_ratio = torch.clamp(ratio, max=is_weight_clip_max)
-    else:
-        eps_high = eps_clip if eps_clip_higher is None else eps_clip_higher
-        clipped_ratio = torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_high)
+    if is_weight_clip_max is not None and is_weight_clip_max <= 0.0:
+        raise ValueError(f"is_weight_clip_max must be positive, got {is_weight_clip_max}")
+    clip = partial(
+        cispo_weight, is_weight_clip_max=is_weight_clip_max, eps_clip=eps_clip, eps_clip_higher=eps_clip_higher
+    )
+    clipped_ratio = clip(ratio)
     clip_mask = (ratio != clipped_ratio).logical_and(loss_mask)
 
     # CISPO: -sg(clip(r)) * A * log π_θ — gradient flows ONLY through `logprobs`
     pg_loss = _masked_values(-clipped_ratio.detach() * advantages * logprobs, policy_mask)
+    if score_centering is not None:
+        # The policy term takes the ratio band through policy_mask; the head's slots take it through the weight.
+        centering, score_centering_metrics = _score_centering_term(
+            score_centering,
+            advantages,
+            old_logprobs,
+            loss_mask,
+            partial(_score_centering_weight, clip=clip, ratio_masks=ratio_masks),
+        )
+        pg_loss = pg_loss + centering.to(pg_loss.dtype)
 
     # Behavioral IS correction (decoupled PPO). Identical plumbing to PPO.
     behav_kl = torch.where(loss_mask, proximal_logprobs - old_logprobs, torch.zeros_like(proximal_logprobs))
@@ -1334,4 +1461,6 @@ def cispo_actor_loss_fn(
         ).sum()
         ratio_mask_counts["log_ratio_sq_sum"] = log_ratio_sq.detach().sum()
         stat["ratio_mask_metrics"] = {**ratio_masks.echo(), **_reduce_ratio_mask_counts(ratio_mask_counts)}
+    if score_centering is not None:
+        stat["score_centering_metrics"] = score_centering_metrics
     return pg_loss, stat
