@@ -2,8 +2,8 @@
 
 ``server/worker.py`` imports ray, vLLM and half the server package at module
 scope, none of which is installed where these tests run, so it is loaded from
-its file with each of those imports stubbed. ``tests/inference/`` holds the
-fuller worker tests, which need the real packages.
+its file with each of those imports stubbed, as is ``server/engine_builder.py``.
+``tests/inference/`` holds the fuller worker tests, which need the real packages.
 
 semi_p builds its config on the plain path and hands it, with the engine
 kwargs, to ``semip_frontend.restore_and_attach`` where the plain path builds
@@ -28,6 +28,7 @@ import pytest
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _INFERENCE = os.path.dirname(os.path.dirname(_HERE))
 _WORKER = os.path.join(_INFERENCE, "server", "worker.py")
+_ENGINE_BUILDER = os.path.join(_INFERENCE, "server", "engine_builder.py")
 
 _RING = object()
 _ADDRESS_IN_USE = RuntimeError("DistNetworkError: EADDRINUSE address already in use")
@@ -151,6 +152,12 @@ def env(monkeypatch):
     stubs["vllm"].plugins = stubs["vllm.plugins"]
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
+    # Registered under its own name, so worker.py's import finds it without running the server package's __init__.
+    builder_spec = importlib.util.spec_from_file_location(
+        "arctic_platform.inference.server.engine_builder", _ENGINE_BUILDER)
+    builder = importlib.util.module_from_spec(builder_spec)
+    monkeypatch.setitem(sys.modules, builder_spec.name, builder)
+    builder_spec.loader.exec_module(builder)
     spec = importlib.util.spec_from_file_location("worker_under_test", _WORKER)
     worker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker)

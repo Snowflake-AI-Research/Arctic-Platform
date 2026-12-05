@@ -2935,14 +2935,14 @@ def _joint_hit(agents: list[Any], paths: _ImagePaths,
 def _is_address_in_use(exc: BaseException) -> bool:
     """Whether ``exc`` is CRIU failing to rebind a port still in ``TIME_WAIT``.
 
-    Two probes, because the failure can arrive in two shapes. ``worker.py``'s
+    Two probes, because the failure can arrive in two shapes. ``engine_builder``'s
     helper walks ``__cause__`` / ``__context__`` / exception groups for a real
     ``OSError``, which covers the chained case; but the ``Instance`` reports a
     worker-side failure as ``RuntimeError("command 'criu_restore' failed: ...")``
     carrying CRIU's stderr as *text*, with nothing to walk. Match the string too.
     """
     with contextlib.suppress(Exception):
-        from arctic_platform.inference.server.worker import _is_address_in_use_error
+        from arctic_platform.inference.server.engine_builder import _is_address_in_use_error
         if _is_address_in_use_error(exc):
             return True
     return "address already in use" in str(exc).lower()

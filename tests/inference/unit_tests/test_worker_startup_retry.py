@@ -40,6 +40,7 @@ if "vllm" not in sys.modules:
         module.__path__ = []
         sys.modules[name] = module
 
+from arctic_platform.inference.server import engine_builder as builder_mod
 from arctic_platform.inference.server import worker as worker_mod
 from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
@@ -76,8 +77,18 @@ def test_is_address_in_use_error_walks_exception_chain():
     startup_error = RuntimeError("Engine core initialization failed")
     startup_error.__cause__ = bind_error
 
-    assert worker_mod._is_address_in_use_error(startup_error)
-    assert not worker_mod._is_address_in_use_error(RuntimeError("CUDA out of memory"))
+    assert builder_mod._is_address_in_use_error(startup_error)
+    assert not builder_mod._is_address_in_use_error(RuntimeError("CUDA out of memory"))
+
+
+def test_semi_p_restore_finds_an_address_in_use_cause():
+    from arctic_platform.inference.server import semip_engine
+
+    restore_error = RuntimeError("restore failed")
+    restore_error.__cause__ = OSError(98, "EADDRINUSE")
+
+    # Only the chain walk finds it: the message has no "address already in use" for the text fallback.
+    assert semip_engine._is_address_in_use(restore_error)
 
 
 @pytest.mark.parametrize("synced, checkpoint", [(["kv_b_proj"], None), (["q_b_proj"], ["q_b_proj", "kv_b_proj"])])
@@ -113,8 +124,8 @@ def test_initialize_rejects_kv_b_lora_on_mla_before_engine_start(monkeypatch, tm
 @pytest.mark.parametrize("use_mla, targets", [(True, ["q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj"]), (False, ["kv_b_proj"])])
 def test_mla_lora_guard_allows_servable_targets(use_mla, targets):
     config = types.SimpleNamespace(use_mla=use_mla)
-    worker_mod._validate_mla_lora_targets(config, {"target_modules": targets})
-    worker_mod._validate_mla_lora_targets(config, None)
+    builder_mod._validate_mla_lora_targets(config, {"target_modules": targets})
+    builder_mod._validate_mla_lora_targets(config, None)
 
 
 def test_arctic_patch_fallback_stays_flag_independent(monkeypatch):
@@ -138,7 +149,7 @@ def test_arctic_patch_fallback_stays_flag_independent(monkeypatch):
         lambda: calls.append("arctic"),
     )
 
-    worker_mod._ensure_arctic_vllm_patches()
+    builder_mod._ensure_arctic_vllm_patches()
 
     assert calls == ["required", "arctic"]
 
@@ -293,7 +304,7 @@ def test_unreadable_console_keeps_original_startup_error(monkeypatch, tmp_path):
     def deny_open(path, *args, **kwargs):
         raise PermissionError(13, "Permission denied", str(path))
 
-    monkeypatch.setattr(worker_mod, "open", deny_open, raising=False)
+    monkeypatch.setattr(builder_mod, "open", deny_open, raising=False)
     exc = _initialize_with_failing_engine_core(monkeypatch, tmp_path)
     assert type(exc) is RuntimeError
     assert "See root cause above" in str(exc)
@@ -334,7 +345,7 @@ def _initialize_with_engine_attempts(monkeypatch, tmp_path, attempts):
     class FakeAsyncLLM:
         @classmethod
         def from_vllm_config(cls, vllm_config, stat_loggers):
-            seen_dirs.append(os.environ.get(worker_mod._STARTUP_ERROR_DIR_ENV))
+            seen_dirs.append(os.environ.get(builder_mod._STARTUP_ERROR_DIR_ENV))
             attempts[len(seen_dirs) - 1]()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
@@ -391,7 +402,7 @@ def test_initialize_failure_carries_the_engine_root_cause(monkeypatch, tmp_path)
     assert rendered.count("Engine console tail") == 1
     assert rendered.index("Root cause in") < rendered.index("Engine console tail")
     assert not os.path.exists(seen_dirs[0])
-    assert worker_mod._STARTUP_ERROR_DIR_ENV not in os.environ
+    assert builder_mod._STARTUP_ERROR_DIR_ENV not in os.environ
 
 
 def test_initialize_failure_without_a_record_is_raised_unchanged(monkeypatch, tmp_path, caplog):
@@ -411,7 +422,7 @@ def test_unreadable_record_keeps_the_original_error(monkeypatch, tmp_path, caplo
     def unreadable(directory):
         raise PermissionError(13, "Permission denied", directory)
 
-    monkeypatch.setattr(worker_mod, "earliest_startup_error", unreadable)
+    monkeypatch.setattr(builder_mod, "earliest_startup_error", unreadable)
     original = RuntimeError(_GENERIC_STARTUP_ERROR)
 
     exc, _ = _initialize_with_engine_attempts(
@@ -427,15 +438,15 @@ def test_unreadable_record_keeps_the_original_error(monkeypatch, tmp_path, caplo
 
 def test_capture_directory_failure_is_logged(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger=worker_mod.logger.name)
-    monkeypatch.delenv(worker_mod._STARTUP_ERROR_DIR_ENV, raising=False)
+    monkeypatch.delenv(builder_mod._STARTUP_ERROR_DIR_ENV, raising=False)
 
     def no_space(prefix):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(worker_mod.tempfile, "mkdtemp", no_space)
+    monkeypatch.setattr(builder_mod.tempfile, "mkdtemp", no_space)
 
-    assert worker_mod._begin_engine_startup_capture() is None
-    assert worker_mod._STARTUP_ERROR_DIR_ENV not in os.environ
+    assert builder_mod._begin_engine_startup_capture() is None
+    assert builder_mod._STARTUP_ERROR_DIR_ENV not in os.environ
     assert any("not recorded for this attempt" in record.getMessage() for record in caplog.records)
 
 
@@ -453,7 +464,7 @@ def test_record_from_a_previous_attempt_is_ignored(monkeypatch, tmp_path):
     assert "stale root" not in str(exc)
     assert len(set(seen_dirs)) == 2 and None not in seen_dirs
     assert not any(os.path.exists(directory) for directory in seen_dirs)
-    assert worker_mod._STARTUP_ERROR_DIR_ENV not in os.environ
+    assert builder_mod._STARTUP_ERROR_DIR_ENV not in os.environ
 
 
 class _OutOfMemoryError(RuntimeError):
@@ -479,7 +490,7 @@ def test_initialize_failure_of_another_type_keeps_its_type(monkeypatch, tmp_path
 def test_engine_startup_error_converts_only_a_plain_runtime_error(tmp_path, exc):
     (tmp_path / "1.json").write_text('{"process": "EngineCore", "type": "RuntimeError", "message": "x", "time": 1.0}')
 
-    assert worker_mod._engine_startup_error(exc, str(tmp_path)) is None
-    assert str(worker_mod._engine_startup_error(RuntimeError("generic"), str(tmp_path))) == (
+    assert builder_mod._engine_startup_error(exc, str(tmp_path)) is None
+    assert str(builder_mod._engine_startup_error(RuntimeError("generic"), str(tmp_path))) == (
         "generic\nRoot cause in EngineCore: RuntimeError: x"
     )
