@@ -1078,7 +1078,8 @@ def test_a_planned_call_with_the_stock_plan_gradient_returns_exact_values_with_t
 
     monkeypatch.setattr(glm5_next, "aligned_logprobs", aligned_logprobs)
     monkeypatch.setenv(glm5_next.PLAN_GRAD_ENV, "stock")
-    model = types.SimpleNamespace(_vllm_aligned_stock_forward=stock_forward)
+    model = types.SimpleNamespace(_vllm_aligned_stock_forward=stock_forward,
+                                  model=types.SimpleNamespace(language_model=types.SimpleNamespace(layers=[])))  # fmt: skip
     out = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
                                        vllm_aligned_plan=torch.zeros(1, 6, 1, 3, dtype=torch.int32))["logprobs"]  # fmt: skip
     assert grad_inside == [False]
@@ -1091,3 +1092,33 @@ def test_a_planned_call_with_the_stock_plan_gradient_returns_exact_values_with_t
     plain = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
                                          vllm_aligned_plan=torch.zeros(1, 6, 1, 3, dtype=torch.int32))["logprobs"]  # fmt: skip
     assert grad_inside == [False, True] and torch.equal(plain, exact.view(1, 6))
+
+
+def test_the_stock_pass_checkpoints_each_layer_and_restores_the_layers_after():
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    class Layer(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(4, 4)
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            return torch.tanh(self.linear(x))
+
+    torch.manual_seed(0)
+    layers = [Layer(), Layer()]
+    for layer in layers:
+        layer.eval()
+    x = torch.randn(3, 4, requires_grad=True)
+    with glm5_next._checkpointed_layers(layers):
+        out = layers[1](layers[0](x))
+    assert all(not layer.gradient_checkpointing and not layer.training for layer in layers)
+    out.sum().backward()
+    assert [layer.calls for layer in layers] == [2, 2]  # each forward ran again in the backward
+    want = x.detach().clone().requires_grad_(True)
+    layers[1](layers[0](want)).sum().backward()
+    assert torch.allclose(x.grad, want.grad)

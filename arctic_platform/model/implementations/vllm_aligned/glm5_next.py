@@ -2709,9 +2709,10 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
         return {"logprobs": exact()}
 
     def stock():
-        out = self._vllm_aligned_stock_forward(input_ids=input_ids, attention_mask=attention_mask,
-                                               position_ids=position_ids, labels=labels, temperature=temperature,
-                                               dss_compute_logprobs=True, **kwargs)  # fmt: skip
+        with _checkpointed_layers(self.model.language_model.layers):
+            out = self._vllm_aligned_stock_forward(input_ids=input_ids, attention_mask=attention_mask,
+                                                   position_ids=position_ids, labels=labels, temperature=temperature,
+                                                   dss_compute_logprobs=True, **kwargs)  # fmt: skip
         return out["logprobs"].view(input_ids.shape).float()
 
     if mode == "compare" and _PLAN_CALLS[0] < PLAN_COMPARE_CALLS:
@@ -2725,6 +2726,31 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
 
 
 _PLAN_CALLS = [0]
+
+
+@contextlib.contextmanager
+def _checkpointed_layers(layers: Any):
+    """Each decoder layer recomputed in the backward (non-reentrant checkpointing). The aligned model never turns the
+    stock layers' checkpointing on, so a stock forward with autograd would otherwise keep every layer's activations."""
+    import functools
+
+    from torch.utils.checkpoint import checkpoint
+
+    saved = [(layer, layer.gradient_checkpointing, getattr(layer, "_gradient_checkpointing_func", None), layer.training)
+             for layer in layers]  # fmt: skip
+    for layer, *_ in saved:
+        layer.gradient_checkpointing = True
+        layer._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=False)
+        layer.training = True
+    try:
+        yield
+    finally:
+        for layer, flag, func, training in saved:
+            layer.gradient_checkpointing, layer.training = flag, training
+            if func is None:
+                del layer._gradient_checkpointing_func
+            else:
+                layer._gradient_checkpointing_func = func
 
 
 def _compare_plan_gradients(model: Any, exact: Callable, stock: Callable,
