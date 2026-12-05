@@ -80,6 +80,7 @@ def owner_split_request(cfg, *, checkpoint_parent: Path, hostfile: Path) -> dict
     from deepspeed.runtime.engine import DeepSpeedEngine
     from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
     from dss.ray_dss.jobs.checkpointing import build_checkpointer
+    from dss.ray_dss.jobs.gpu import training
 
     from arctic_platform.correctness.harness import optimizer
     from arctic_platform.correctness.harness.storage import parse_hostfile
@@ -89,6 +90,7 @@ def owner_split_request(cfg, *, checkpoint_parent: Path, hostfile: Path) -> dict
         "schema": "native-optimizer-owner-split-request-v1",
         "source_files": {
             "training": _installed_source("dss.ray_dss.jobs.gpu.training"),
+            "worker": _callback_source(training._DeepSpeedWorker.save),
             "expert_checkpointer": _callback_source(checkpointer.save_resumable),
             "base_checkpointer": _callback_source(checkpointer.save_adapters),
             "engine": _callback_source(DeepSpeedEngine.save_checkpoint),
