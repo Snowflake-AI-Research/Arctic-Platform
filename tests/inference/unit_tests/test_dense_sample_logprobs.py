@@ -39,7 +39,7 @@ GRAMMAR = {"structured_outputs": {"json": {"type": "object"}}}
 SPECULATORS = "vllm.v1.worker.gpu.spec_decode"
 
 
-def _engine(logprobs_mode="raw_logprobs", speculative=None):
+def _engine(logprobs_mode="raw_logprobs", speculative=None, async_scheduling=True):
     """The ``AsyncLLM`` as staging reads it; ``speculative`` overrides a DFlash2 config with standard verification."""
     spec = None
     if speculative is not None:
@@ -48,8 +48,10 @@ def _engine(logprobs_mode="raw_logprobs", speculative=None):
             "method": "dflash", "model": "draft", "speculator_config": dflash2,
             "rejection_sample_method": "standard", "enable_adaptive_verification": False, **speculative,
         })
-    model_config = SimpleNamespace(logprobs_mode=logprobs_mode)
-    return SimpleNamespace(vllm_config=SimpleNamespace(model_config=model_config, speculative_config=spec))
+    return SimpleNamespace(vllm_config=SimpleNamespace(
+        model_config=SimpleNamespace(logprobs_mode=logprobs_mode), speculative_config=spec,
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+    ))
 
 
 ENGINE = _engine()
@@ -311,11 +313,12 @@ def test_stage_refuses_what_it_cannot_honour(params, sampled_only):
             speculator_class=f"{SPECULATORS}.xpress.speculator.XPressSpeculator")}), {}, "DFlash2 drafter"),
         (_engine(speculative={"rejection_sample_method": "block"}), {}, "rejection_sample_method"),
         (_engine(speculative={"enable_adaptive_verification": True}), {}, "enable_adaptive_verification"),
-        (_engine(speculative={}), GRAMMAR, "structured_outputs"),
-        (_engine(speculative={}), {"guided_json": {"type": "object"}}, "guided_json"),
+        (_engine(speculative={}, async_scheduling=False), GRAMMAR, "async_scheduling"),
+        (_engine(speculative={}, async_scheduling=False), {"guided_json": {"type": "object"}}, "async_scheduling"),
+        (_engine(speculative={}), {"thinking_token_budget": 8}, "thinking_token_budget"),
     ],
-    ids=["logprobs mode", "dflash", "xpress", "block verification", "adaptive verification", "grammar",
-         "guided json"],
+    ids=["logprobs mode", "dflash", "xpress", "block verification", "adaptive verification",
+         "grammar, sync", "guided json, sync", "thinking budget"],
 )
 def test_an_engine_whose_draw_may_not_follow_the_row_is_refused(engine, params, setting):
     with pytest.raises(ValueError, match=setting):
@@ -324,8 +327,13 @@ def test_an_engine_whose_draw_may_not_follow_the_row_is_refused(engine, params, 
 
 @pytest.mark.parametrize(
     "engine, params",
-    [(ENGINE, GRAMMAR), (_engine(speculative={}), {})],
-    ids=["no speculator, grammar", "dflash2"],
+    [
+        (ENGINE, GRAMMAR),
+        (_engine(speculative={}), {}),
+        (_engine(speculative={}), GRAMMAR),
+        (_engine(speculative={}, async_scheduling=False), {}),
+    ],
+    ids=["no speculator, grammar", "dflash2", "dflash2, grammar, async", "dflash2, sync"],
 )
 def test_an_engine_whose_draw_follows_the_row_is_served(patched, engine, params):
     assert "topk_token_ids" in _generate({**DENSE, **params}, engine=engine)

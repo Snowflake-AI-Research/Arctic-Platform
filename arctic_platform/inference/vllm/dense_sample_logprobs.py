@@ -36,8 +36,10 @@ The key is refused unless the engine's draw is known to follow the returned
 row: the engine's ``logprobs_mode`` is ``raw_logprobs``, and with speculative
 decoding the drafter is DFlash2 (whose acceptance test reads the scores its
 draft was drawn from), verified with ``rejection_sample_method = "standard"``
-and adaptive verification off, and the request has no structured outputs
-(a grammar may drop a refused draft before verification).
+and adaptive verification off; a request with structured outputs needs the
+engine's async scheduling (the path on which the draw under a grammar was
+checked), and ``thinking_token_budget`` is refused (its forcing can lift a
+masked logit after the grammar).
 
 vLLM coupling (the same in 0.33.0 and 0.34.0):
 
@@ -107,8 +109,14 @@ def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool,
                 f"enable_adaptive_verification off; got {spec.rejection_sample_method!r}, "
                 f"{spec.enable_adaptive_verification!r}"
             )
-        if sampling_params.get("structured_outputs") is not None or sampling_params.get("guided_json") is not None:
-            raise ValueError(f"{REQUEST_KEY} with speculative decoding refuses structured_outputs and guided_json")
+        grammar = any(sampling_params.get(key) is not None for key in ("structured_outputs", "guided_json"))
+        if grammar and not engine.vllm_config.scheduler_config.async_scheduling:
+            raise ValueError(
+                f"{REQUEST_KEY} with speculative decoding and structured_outputs or guided_json needs the engine's "
+                "async_scheduling on"
+            )
+        if sampling_params.get("thinking_token_budget") is not None:
+            raise ValueError(f"{REQUEST_KEY} with speculative decoding refuses thinking_token_budget")
     sampling_params["extra_args"] = {**(sampling_params.get("extra_args") or {}), REQUEST_KEY: True}
 
 
