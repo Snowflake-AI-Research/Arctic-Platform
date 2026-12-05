@@ -215,7 +215,7 @@ def pack_call(
         model_batch.update(windows)
         context.update(windows)
     context["cu_seqlens"] = layout.cu_seqlens.to(device)
-    context["packed_loss_scale_factor"] = layout.packed_loss_scale_factor
+    context["packed_loss_scale_factor"] = int(selected["attention_mask"].shape[1])
     if row_action_masks is not None:
         masks = _call_action_masks(row_action_masks, call, selected["attention_mask"], layout)
         if masks is not None:

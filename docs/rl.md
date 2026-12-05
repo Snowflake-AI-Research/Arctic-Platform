@@ -172,7 +172,7 @@ the packed row as one sequence. `seq-mean-token-mean` therefore averages each
 sequence's tokens and then the sequences. `seq-mean-token-sum-norm` divides
 by the context's `packed_loss_scale_factor` when GRPO receives one, which is
 the padded row width `S`: DSS sets it from `pack_meta.sequence_length`, and
-this package's planned calls from `PackedLayout.packed_loss_scale_factor`. When none is supplied,
+this package's planned calls from the shard's `attention_mask` width. When none is supplied,
 it divides by the longest packed segment, after summing each segment's length
 over sequence-parallel ranks. Earlier releases divided packed input by the
 packed row's token count. Without `global_batch_size`, all three divide by the
@@ -220,6 +220,11 @@ unprefixed `grpo` additionally accepts its grouped-distillation `kd_coef`,
 rejected by name in the batching and validation callbacks and again in the
 loss, so a misspelled key such as `teacher_tao` fails instead of training
 without its term.
+For `grpo`, `ap_grpo`, and their `_echo_v1` and `_mixed_v1` variants, omit
+`entropy_coeff` or send a JSON number equal to zero. With fixed batch weights,
+the detached sampled-token surprisal contributes no policy gradient.
+The separate `verl_grpo` loss applies `meta.actor_config.entropy_coeff` when
+the model supplies entropy.
 `ap_grpo_echo_v1` requires `aux_ce_weight` and `echo_global_num_sequences`;
 its `echo_observation_token_counts` batch column supplies the full observation
 denominator when sequence parallelism splits observation tokens, and the

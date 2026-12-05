@@ -23,6 +23,7 @@ Arctic-Platform and Hugging Face attention modules.
 import sys
 import threading
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -32,6 +33,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from arctic_platform.common.packing import IGNORE_INDEX
+from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.common.packing import layout as layout_module
@@ -44,6 +46,7 @@ from arctic_platform.common.packing import shared_prefix_length
 from arctic_platform.common.packing import skip_share_if_router_disagree
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import LAYOUT_ATTR
+from arctic_platform.common.packing.layout import _scoring_positions
 from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 from arctic_platform.common.packing.layout import dense_causal_attention
 from arctic_platform.common.packing.layout import get_active_packed_layout
@@ -63,6 +66,7 @@ from arctic_platform.testing_utils import torch_assert_equal
 F64_ATOL = 1e-12
 # The autouse fixture below replaces it; this is the real one.
 _INSTALLED_VERSION = layout_module._installed_version
+_FA4_VARLEN_BACKWARD_AVAILABLE = layout_module._fa4_varlen_backward_available
 
 
 @pytest.fixture(autouse=True)
@@ -127,6 +131,17 @@ def _rows(lengths, pad=None, left_pad=0):
         "labels": labels,
         "attention_mask": mask,
     }
+
+
+def test_pack_with_layout_refuses_media_leaves():
+    # A media leaf's leading dimension counts patches or images, so the [B, S] rule could mis-slice it, and a
+    # layout does not renumber the row ids of its items.
+    batch, layout = _shared_layout(lengths=(4, 4))
+    pixels = torch.zeros(2, 4)
+    with pytest.raises(MediaBatchError, match="pixel_values"):
+        pack_with_layout({**batch, "pixel_values": pixels}, layout, label_shift=0)
+    with pytest.raises(MediaBatchError, match="pixel_values"):
+        pack_with_layout({**batch, "context": {"pixel_values": pixels}}, layout, label_shift=0)
 
 
 def _shared_layout(lengths=(4, 4), shared=3, **build_kwargs):
@@ -287,6 +302,8 @@ def test_build_refuses_multi_plane_positions():
         ([[0, 1]], [-1], r"must be >= 0, got -1 for group \[0, 1\]"),
         ([[0], [1]], [5, 0], r"shared length 5 exceeds the valid tokens of group \[0\] \(lengths \[4\]\)"),
         ([[0, 1]], [3], r"at least one continuation token in every row of group \[0, 1\] \(lengths \[4, 3\]\)"),
+        # With several rows the prefix check reads the rows first, so it reports the row.
+        ([[0, 1]], [9], r"shared length 9 exceeds row 0's 4 valid tokens"),
     ],
 )
 def test_build_refuses_a_malformed_plan(groups, shared, match):
@@ -296,6 +313,14 @@ def test_build_refuses_a_malformed_plan(groups, shared, match):
         PackedLayout.build(
             batch["attention_mask"], groups, shared, batch["position_ids"], input_ids=batch["input_ids"]
         )
+
+
+def test_build_refuses_a_missing_input_ids_and_misshapen_position_ids():
+    batch = _rows([4, 4])
+    with pytest.raises(ValueError, match="input_ids are required when sharing a prefix"):
+        PackedLayout.build(batch["attention_mask"], [[0, 1]], [3], batch["position_ids"])
+    with pytest.raises(ValueError, match=r"position_ids must be \[B, S\]=\(2, 4\), got \(2, 3\)"):
+        PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"][:, :3])
 
 
 def test_layout_compares_by_identity():
@@ -462,6 +487,18 @@ def test_pack_with_layout_refuses_loss_weight_on_shared_cells():
     pack_with_layout({**batch, "loss_mask": torch.ones(2, 5, dtype=torch.long)}, unshared)
 
 
+def test_pack_with_layout_checks_loss_weights_with_trailing_dimensions():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    del batch["labels"]
+    loss_mask = torch.zeros(2, 5, 1, dtype=torch.long)
+    loss_mask[:, 3:, 0] = batch["attention_mask"][:, 3:]
+    pack_with_layout({**batch, "loss_mask": loss_mask}, layout)
+    loss_mask[1, 0, 0] = 1
+    # The mask is packed with the batch, so a nonzero weight on a shared cell must not pass unchecked.
+    with pytest.raises(ValueError, match=r"loss_mask is nonzero on a shared prefix position \(row 1, column 0"):
+        pack_with_layout({**batch, "loss_mask": loss_mask}, layout)
+
+
 def test_pack_with_layout_checks_labels_in_their_scoring_frame():
     batch, layout = _shared_layout(lengths=(5, 4))
     loss_mask = torch.zeros(2, 5, dtype=torch.long)
@@ -470,7 +507,7 @@ def test_pack_with_layout_checks_labels_in_their_scoring_frame():
     labels = batch["labels"]
     assert (labels[:, :3] == IGNORE_INDEX).all() and (labels[:, 3] != IGNORE_INDEX).all()
     pack_with_layout(batch, layout, label_shift=0)
-    with pytest.raises(ValueError, match="shared prefix"):
+    with pytest.raises(ValueError, match="the logit scoring labels is nonzero on a shared prefix position"):
         pack_with_layout(batch, layout, label_shift=1)
     with pytest.raises(ValueError, match="label_shift"):
         pack_with_layout(batch, layout)
@@ -517,7 +554,58 @@ def test_pack_with_layout_puts_position_ids_on_the_batch_device(monkeypatch):
     no_ids = {key: value for key, value in batch.items() if key != "input_ids"}
     packed = pack_with_layout({**no_ids, "position_ids": batch["position_ids"].to("meta")}, layout, label_shift=0)
     assert packed["position_ids"].device.type == "meta"
+    # The attention mask is dropped from the packed batch, so it does not decide the device.
+    only_mask = {key: value for key, value in no_ids.items() if key != "position_ids"}
+    packed = pack_with_layout(
+        {**only_mask, "attention_mask": batch["attention_mask"].to("meta")}, layout, label_shift=0
+    )
+    assert packed["position_ids"].device.type == "cpu"
     assert pack_with_layout(batch, layout, label_shift=0)["position_ids"].device.type == "cpu"
+
+
+@pytest.mark.parametrize("label_shift", [0, 1])
+def test_scoring_positions_moves_labels_onto_the_logits_that_score_them(label_shift):
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(20):
+        valid = torch.rand(5, 9, generator=generator) > 0.4  # any pattern: left, right or scattered padding
+        scored = torch.rand(5, 9, generator=generator) > 0.5
+        want = torch.zeros_like(scored)
+        for row in range(5):
+            cols = valid[row].nonzero().flatten()
+            if label_shift == 0:
+                want[row] = scored[row]
+            else:
+                want[row, cols[:-label_shift]] = scored[row, cols[label_shift:]]
+        assert torch.equal(_scoring_positions(scored, valid, label_shift), want)
+
+
+def test_pack_with_layout_writes_positions_where_the_batch_keeps_them():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    nested = {key: value for key, value in batch.items() if key != "position_ids"}
+    nested["context"] = {"position_ids": batch["position_ids"]}
+    packed = pack_with_layout(nested, layout, label_shift=0)
+    assert "position_ids" not in packed
+    torch_assert_equal(packed["context"]["position_ids"], layout.position_ids.unsqueeze(0))
+
+
+def test_pack_with_layout_checks_every_copy_of_an_identity_key():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    ids = batch["input_ids"].clone()
+    ids[1, 0] += 1
+    # The copy the walk meets first is the wrong one; a correct copy after it must not hide it.
+    with pytest.raises(ValueError, match=r"input_ids .*\(row 1, column 0, and 0 more\)"):
+        pack_with_layout(
+            {**batch, "input_ids": ids, "context": {"input_ids": batch["input_ids"]}}, layout, label_shift=0
+        )
+    with pytest.raises(ValueError, match=r"position_ids .*\(row 0, column 0, and 8 more\)"):
+        pack_with_layout(
+            {**batch, "position_ids": batch["position_ids"] + 1, "context": {"position_ids": batch["position_ids"]}},
+            layout,
+            label_shift=0,
+        )
+    wrong = {"context": {"input_ids": ids}}
+    with pytest.raises(ValueError, match=r"input_ids .*\(row 1, column 0, and 0 more\)"):
+        pack_with_layout({**batch, **wrong}, layout, label_shift=0)
 
 
 def test_pack_with_layout_requires_the_batch_it_was_built_from():
@@ -550,10 +638,17 @@ def test_router_replay_must_be_explicit_for_moe():
     assert opted_out.router_replay is False
     _, replayed = _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long))
     assert replayed.router_replay is True and replayed.has_sharing
-    with pytest.raises(ValueError, match="router_replay=False"):
+    # Replayed routes that differ on the shared prefix turn the group's sharing off inside build.
+    disagreeing = torch.zeros(2, 4, 2, dtype=torch.long)
+    disagreeing[1, 1, 0] = 5
+    _, skipped = _shared_layout(routed_experts=disagreeing)
+    assert skipped.router_replay is True and not skipped.has_sharing
+    with pytest.raises(ValueError, match="routed_experts were passed with router_replay=False"):
         _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long), router_replay=False)
     with pytest.raises(ValueError, match="needs routed_experts"):
         _shared_layout(router_replay=True)
+    with pytest.raises(ValueError, match=r"routed_experts must be \[B, S, \.\.\.\], got \(2, 3, 2\)"):
+        _shared_layout(routed_experts=torch.zeros(2, 3, 2, dtype=torch.long))
 
     with pytest.raises(ValueError, match="MoE model"):
         with using_layout(MoeModel(), unstated):
@@ -629,6 +724,72 @@ def test_installed_version_parses_major_minor(monkeypatch):
     monkeypatch.setattr(importlib.metadata, "version", lambda _: "dev")
     with pytest.raises(ValueError, match="cannot parse the installed flash_attn version 'dev'"):
         _INSTALLED_VERSION("flash_attn")
+
+
+def test_fa4_varlen_backward_is_told_from_the_importable_flash_attn_cute(monkeypatch):
+    """flash-attn-4's varlen function takes ``max_seqlen_k``; flash_attn 2.8's bundled copy, a broken or no import does not."""
+    import importlib.abc
+    import importlib.util
+    import types
+
+    parent = types.ModuleType("flash_attn")
+    parent.__path__ = []
+    monkeypatch.setitem(sys.modules, "flash_attn", parent)
+
+    def serve(varlen):
+        cute = types.ModuleType("flash_attn.cute")
+        cute.flash_attn_varlen_func = varlen
+        monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=None, max_seqlen_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is True
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+
+    class Broken(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            raise AttributeError("module 'cutlass.cute.core' has no attribute 'ThrMma'")
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            return importlib.util.spec_from_loader(name, Broken()) if name == "flash_attn.cute" else None
+
+    monkeypatch.delitem(sys.modules, "flash_attn.cute")
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+
+
+def test_installed_version_is_none_for_a_missing_package(monkeypatch):
+    import importlib.metadata
+
+    def missing(_):
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    assert _INSTALLED_VERSION("flash_attn_3") is None
+
+
+def test_unpack_backward_hook_accepts_a_copy_of_the_active_layout():
+    x, _, layout, _ = _attention_batch()
+    copy = layout.to("cpu")
+    assert copy is not layout
+    module = FlashAttention().double()
+    for entered, unpacked in ((layout, copy), (copy, layout)):
+        h = x.clone().requires_grad_(True)
+        with using_layout(module, entered):
+            out = module(entered.pack(h), entered.cu_seqlens, entered.max_len_q)
+            unpacked.unpack(out).sum().backward()
+        assert h.grad is not None
+    out = module(layout.pack(x.clone().requires_grad_(True)), layout.cu_seqlens, layout.max_len_q)
+    with pytest.raises(RuntimeError, match="after its using_layout exited"):
+        copy.unpack(out).sum().backward()
 
 
 def test_reference_kernel_refuses_arguments_it_does_not_model():
@@ -809,6 +970,10 @@ def test_require_prefix_continuation_rejects_unsupported_mixers(monkeypatch):
         module = FlashAttention()
         module._flash_attn_version = version
         require_prefix_continuation(module)
+    undeclared = FlashAttention()
+    undeclared._flash_attn_version = None
+    with pytest.raises(ValueError, match="no _flash_attn_version"):
+        require_prefix_continuation(undeclared)
     unknown = FlashAttention()
     unknown._flash_attn_version = 5
     with pytest.raises(ValueError, match="flash-attn 5"):
@@ -857,6 +1022,38 @@ def test_custom_qwen3_5_moe_is_a_verified_prefix_sharing_model():
     except ImportError as exc:
         pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
     assert modeling_qwen3_5_moe.Qwen3_5MoeModel in layout_module._PREFIX_SHARING_MODELS
+
+
+def test_pack_with_layout_refuses_routed_experts_that_do_not_match_the_layout():
+    batch, replayed = _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long))
+    routed = torch.zeros(2, 4, 2, dtype=torch.long)
+    pack_with_layout({**batch, "routed_experts": routed}, replayed, label_shift=0)
+    with pytest.raises(ValueError, match="layout was built with routed_experts but the batch carries none"):
+        pack_with_layout(batch, replayed, label_shift=0)
+    with pytest.raises(ValueError, match=r"routed_experts must be \[B, S, \.\.\.\]=\(2, 4\), got \(2, 3, 2\)"):
+        pack_with_layout({**batch, "routed_experts": routed[:, :3]}, replayed, label_shift=0)
+    _, opted_out = _shared_layout(router_replay=False)
+    with pytest.raises(
+        ValueError, match="batch carries routed_experts but the layout was built with router_replay=False"
+    ):
+        pack_with_layout({**batch, "routed_experts": routed}, opted_out, label_shift=0)
+    _, unstated = _shared_layout()
+    with pytest.raises(ValueError, match="PackedLayout.build was not given them"):
+        pack_with_layout({**batch, "routed_experts": routed}, unstated, label_shift=0)
+
+
+def test_moe_models_are_detected_by_class_name_or_config():
+    class Block(nn.Module):
+        def __init__(self, **config):
+            super().__init__()
+            self.config = SimpleNamespace(**config)
+
+    assert layout_module.is_moe_model(MoeModel())
+    assert layout_module.is_moe_model(Block(num_experts=8))
+    assert layout_module.is_moe_model(Block(n_routed_experts=4))
+    # Zero experts, a bool and a non-integer do not make a model MoE.
+    for config in ({"num_experts": 0}, {"num_experts": True}, {"num_experts": None}, {}):
+        assert not layout_module.is_moe_model(Block(**config))
 
 
 def test_sharing_refuses_state_space_and_conv_mixers():
