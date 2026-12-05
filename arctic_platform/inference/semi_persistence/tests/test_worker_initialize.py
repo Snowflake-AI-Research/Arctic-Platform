@@ -129,6 +129,9 @@ def env(monkeypatch):
         "arctic_platform.inference.vllm.dense_prompt_logprobs": _module(
             "dense", RESULT_KEY="dense", stage_sampling_params=noop,
             take_dense=noop),
+        "arctic_platform.inference.vllm.dense_sample_logprobs": _module(
+            "dense_sample", REQUEST_KEY="return_sampled_topk_logprobs",
+            DenseSampleLogprobs=type("DenseSampleLogprobs", (), {}), stage_sampling_params=noop),
         "arctic_platform.inference.vllm.required_patches": _module(
             "required_patches", log_required_vllm_patches=noop),
         "arctic_platform.inference.vllm.router_replay": _module(

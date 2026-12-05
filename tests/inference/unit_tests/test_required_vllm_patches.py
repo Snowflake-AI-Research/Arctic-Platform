@@ -10,6 +10,7 @@ from arctic_platform.inference.vllm import config
 from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import dense_prompt_logprobs
+from arctic_platform.inference.vllm import dense_sample_logprobs
 from arctic_platform.inference.vllm import flashmla_sparse_dcp
 from arctic_platform.inference.vllm import glm5next_lora
 from arctic_platform.inference.vllm import hybrid_state_fixes
@@ -49,6 +50,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         dense_prompt_logprobs,
         "ensure_dense_prompt_logprobs_patch",
         lambda: calls.append("dense_prompt_logprobs"),
+    )
+    monkeypatch.setattr(
+        dense_sample_logprobs,
+        "ensure_dense_sample_logprobs_patch",
+        lambda: calls.append("dense_sample_logprobs"),
     )
     monkeypatch.setattr(
         flashmla_sparse_dcp,
@@ -131,6 +137,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "decoded_tail_prefix_hit",
         "xgrammar",
         "dense_prompt_logprobs",
+        "dense_sample_logprobs",
         "flashmla_sparse_bf16_dcp",
         "spec_decode_grammar",
         "hybrid_state",

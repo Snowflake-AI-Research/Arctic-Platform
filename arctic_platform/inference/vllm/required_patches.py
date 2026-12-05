@@ -42,6 +42,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
+    from arctic_platform.inference.vllm.dense_sample_logprobs import ensure_dense_sample_logprobs_patch
     from arctic_platform.inference.vllm.flashmla_sparse_dcp import ensure_flashmla_sparse_bf16_dcp
     from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
@@ -64,6 +65,7 @@ def apply_required_vllm_patches() -> None:
         ensure_decoded_tail_prefix_hit,
         ensure_xgrammar_stop_mask_fix,
         ensure_dense_prompt_logprobs_patch,
+        ensure_dense_sample_logprobs_patch,
         ensure_flashmla_sparse_bf16_dcp,
         ensure_spec_decode_grammar_fix,
         apply_hybrid_state_fixes,
