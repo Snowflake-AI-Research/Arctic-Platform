@@ -849,3 +849,18 @@ def test_verl_grpo_sharing_matches_no_sharing(mode):
     assert shared
     _assert_same(on_engine, off_engine)
     assert on["avg_loss"] == pytest.approx(off["avg_loss"], abs=1e-9)
+
+
+@require_torch_gpu
+@pytest.mark.parametrize("sharing", [False, True])
+def test_pack_call_orders_per_row_vectors_by_segment_on_gpu(sharing):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    batch = _with_row_vectors(batch, groups, weights=True)
+    plan = _plan(batch, groups, first_weighted) if sharing else _plan(batch)
+    on_gpu = {key: value.cuda() for key, value in batch.items()}
+    for call in plan:
+        want = pack_call(batch, META, call, "cpu")
+        got = pack_call(on_gpu, META, call, "cuda")
+        for key in ("prompt_group_ids", "sequence_loss_weights"):
+            assert got.context[key].is_cuda and got.context[key].shape[0] == want.layout.num_segments
+            assert torch.equal(got.context[key].cpu(), want.context[key]), key
