@@ -23,6 +23,7 @@ from transformers.models.glm5_next.modeling_glm5_next import Glm5NextForConditio
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextDecoderLayer
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextMoE
 
+from arctic_platform.common.glm5next_indexer_replay import MAX_CODE_PLANES
 from arctic_platform.common.glm5next_indexer_replay import pool_codes
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
@@ -141,7 +142,7 @@ class Glm5NextTextDecoderLayerPrimeRL(Glm5NextTextDecoderLayer):
             )
         else:
             if routed_experts is not None and routed_experts.shape[2] != self._replay_layers:
-                # The record's width names its layout: narrow, or wide with the bit-16 plane.
+                # The record's width names its layout: the codes' low 16 bits and their bit planes.
                 if routed_experts.shape[2] not in self._indexer_pool_rows:
                     raise ValueError(
                         f"routed_experts carries {routed_experts.shape[2]} rows per token; this model expects "
@@ -187,7 +188,8 @@ class Glm5NextForConditionalGenerationPrimeRL(
         text_config = config.text_config
         fp32_parity = getattr(config, "fp32_parity", True)
         sparse, num_layers = sparse_layers(text_config), text_config.num_hidden_layers
-        layouts = [rows for rows in (pool_rows(text_config), pool_rows(text_config, wide=True)) if rows is not None]
+        layouts = (pool_rows(text_config, planes) for planes in range(MAX_CODE_PLANES + 1))
+        layouts = [rows for rows in layouts if rows is not None]
         for layer_idx, layer in enumerate(self.model.language_model.layers):
             layer.__class__ = Glm5NextTextDecoderLayerPrimeRL
             layer._replay_layer_idx = layer_idx
