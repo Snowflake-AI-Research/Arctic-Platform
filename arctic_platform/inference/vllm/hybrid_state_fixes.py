@@ -266,8 +266,16 @@ def apply_hybrid_state_fixes() -> None:
     if _PATCHED:
         return
 
+    from arctic_platform.inference.utils import VLLM_VERSION_QWEN4, require_supported_vllm_version
+
+    version = require_supported_vllm_version("hybrid state fixes")
     GDNAttentionMetadataBuilderPatch.apply_patch()
-    SingleTypeKVCacheManagerPatch.apply_patch()
-    MambaManagerPatch.apply_patch()
+    if version == VLLM_VERSION_QWEN4:
+        from arctic_platform.inference.vllm.hybrid_state_fixes_035 import MambaManagerPatch035
+
+        MambaManagerPatch035.apply_patch()
+    else:
+        SingleTypeKVCacheManagerPatch.apply_patch()
+        MambaManagerPatch.apply_patch()
     KVBlockZeroerPatch.apply_patch()
     _PATCHED = True

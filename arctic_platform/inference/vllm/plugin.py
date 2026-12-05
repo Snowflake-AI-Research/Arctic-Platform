@@ -18,7 +18,7 @@ import sys
 from vllm.platforms import current_platform
 
 import arctic_platform.inference.envs as envs
-from arctic_platform.inference.utils import require_supported_vllm_version
+from arctic_platform.inference.utils import VLLM_VERSION_QWEN4, get_runtime_vllm_version, require_supported_vllm_version
 from arctic_platform.inference.vllm.startup_error import install_startup_error_handler
 
 
@@ -43,6 +43,12 @@ def arctic_inference_plugin():
 
         ensure_fp32_lm_head_vllm_patches()
         return
+
+    if get_runtime_vllm_version() == VLLM_VERSION_QWEN4:
+        raise RuntimeError(
+            "Arctic optimization patches are not yet compatible with the Qwen4 vLLM build. "
+            "Set ARCTIC_INFERENCE_ENABLED=0 for Qwen4 sampling."
+        )
 
     if not envs.ARCTIC_INFERENCE_SKIP_PLATFORM_CHECK:
         if not current_platform.is_cuda():

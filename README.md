@@ -127,6 +127,11 @@ cd Arctic-Platform
 pip install -e ".[rl]"
 ```
 
+For Qwen4 sampling on Linux x86-64, install `.[inference-qwen4]` instead of
+`.[inference]` or `.[rl]`. It uses a pinned vLLM development build; leave
+`ARCTIC_INFERENCE_ENABLED=0` because Arctic's optional optimizations have not
+yet been ported to that build.
+
 # Citation
 
 If you use Arctic Platform in your research, please consider citing:

@@ -199,9 +199,8 @@ sft = [
     "transformers==5.20.2",
 ]
 
-# Sampling stack that lives in arctic_platform.inference. Not referenced by
-# [cortex] or [sft]. vLLM stays on this extra.
-inference = [
+# Sampling dependencies shared by the stable and Qwen4 preview installations.
+inference-common = [
     "exceptiongroup>=1.0; python_version < '3.11'",
     "fastapi",
     "kvcached==0.1.4",
@@ -209,8 +208,19 @@ inference = [
     "ray",
     "tqdm",
     "uvicorn",
+]
+
+inference = [
+    "arctic_platform[inference-common]",
     "vllm==0.34.0",
     "xgrammar==0.2.8",
+]
+
+# vLLM's Qwen4 support has not yet been released. This wheel is for Linux x86_64.
+inference-qwen4 = [
+    "arctic_platform[inference-common]",
+    "vllm @ https://wheels.vllm.ai/937ab3837e9b19af5e79681c800e3c2edd3920e5/vllm-0.35.0rc1.dev267%2Bg937ab3837-cp38-abi3-manylinux_2_28_x86_64.whl",
+    "xgrammar==0.2.9",
 ]
 
 # [sft] plus the in-tree Arctic Inference sampler. That extra pins vLLM.
