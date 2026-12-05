@@ -33,6 +33,8 @@ from typing import Sequence
 
 import torch
 
+from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+from arctic_platform.common.loss_frame import loss_frame
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import shared_lengths
@@ -70,12 +72,14 @@ def _valid_mask(batch: dict) -> torch.Tensor:
     return mask.bool()
 
 
-def first_weighted_positions(batch: dict) -> Optional[list[int]]:
+def first_weighted_positions(batch: dict, frame: Optional[str] = None) -> Optional[list[int]]:
     """Each row's first position, in valid-token order, whose output a loss or caller reads; ``None`` if unknown.
 
-    That is the first nonzero cell of any loss mask (:func:`is_loss_weight_key`), which is in the predict-next frame,
-    and, with verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). A
-    row with neither reads nothing before its end.
+    That is the first nonzero cell of any loss mask (:func:`is_loss_weight_key`). A ``predict_next`` mask marks the
+    logit that is read; a ``token_aligned`` mask marks the token that logit scores, one position later, so the read
+    position is one before the mask's. With no declared ``frame`` (:mod:`~arctic_platform.common.loss_frame`) the
+    masks are read as ``predict_next`` and, with verl's left-padded ``prompts``, the row's last prompt token (it
+    predicts the first response token) counts too. A row with neither reads nothing before its end.
     """
     valid = _valid_mask(batch)
     order = valid.long().cumsum(-1) - 1
@@ -86,9 +90,17 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
         if torch.is_tensor(weights) and tuple(weights.shape) == tuple(valid.shape):
             weighted = weights.bool() & valid
             at = torch.where(weighted, order, lengths[:, None]).min(-1).values
+            if frame == TOKEN_ALIGNED:
+                # A row with no weighted cell keeps its length; the first token has no logit before it.
+                at = torch.where(at < lengths, (at - 1).clamp(min=0), at)
             first = at if first is None else torch.minimum(first, at)
     prompts = batch.get("prompts")
-    if torch.is_tensor(prompts) and prompts.ndim == 2 and int(prompts.shape[1]) <= int(valid.shape[1]):
+    if (
+        frame is None
+        and torch.is_tensor(prompts)
+        and prompts.ndim == 2
+        and int(prompts.shape[1]) <= int(valid.shape[1])
+    ):
         at = (valid[:, : int(prompts.shape[1])].sum(-1) - 1).clamp(min=0)
         first = at if first is None else torch.minimum(first, at)
     return None if first is None else [int(value) for value in first.tolist()]
@@ -132,7 +144,9 @@ def _per_token(batch: dict, key: str, valid: torch.Tensor) -> Optional[torch.Ten
     return None
 
 
-def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[list[list[int]]], Optional[list[int]]]:
+def shard_sharing(
+    batch: dict, settings: CallPlanSettings, frame: Optional[str] = None
+) -> tuple[Optional[list[list[int]]], Optional[list[int]]]:
     """One shard's ``(prompt_groups, shared)`` for :func:`plan_calls`, or ``(None, None)`` to share nothing.
 
     A group shares the valid tokens before its earliest read position, cut to the tokens all its rows agree on and
@@ -143,7 +157,7 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     and unshares one whose routes differ, which would pack more than the plan billed.
     """
     groups = prompt_groups(batch)
-    first = first_weighted_positions(batch)
+    first = first_weighted_positions(batch, frame)
     input_ids = batch.get("input_ids")
     if groups is None or first is None or not torch.is_tensor(input_ids):
         return None, None
@@ -185,7 +199,8 @@ def plan_request_calls(shards: Sequence[dict], meta: dict, settings: CallPlanSet
     budget, min_calls = call_budget(settings, meta)
     groups = shared = None
     if settings.prefix_sharing:
-        sharing = [shard_sharing(shard, settings) for shard in shards]
+        frame = loss_frame(meta)
+        sharing = [shard_sharing(shard, settings, frame) for shard in shards]
         groups = [shard_groups for shard_groups, _ in sharing]
         shared = [shard_shared for _, shard_shared in sharing]
     return plan_calls(lengths, budget, shard_prompt_groups=groups, shard_shared=shared, min_calls=min_calls)

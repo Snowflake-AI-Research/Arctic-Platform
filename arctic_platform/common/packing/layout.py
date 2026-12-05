@@ -122,6 +122,9 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from arctic_platform.common.loss_frame import LOSS_FRAMES
+from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+
 from .errors import MediaBatchError
 from .media_spec import registered_media_keys
 from .pack import IGNORE_INDEX
@@ -574,7 +577,12 @@ def _batch_keys(batch: Dict[str, Any]) -> set[str]:
 
 
 def pack_with_layout(
-    data: Dict[str, Any], layout: PackedLayout, *, label_shift: int | None = None, loss: bool = False
+    data: Dict[str, Any],
+    layout: PackedLayout,
+    *,
+    label_shift: int | None = None,
+    loss: bool = False,
+    loss_frame: str | None = None,
 ) -> Dict[str, Any]:
     """Pack ``[B, S, ...]`` leaves with ``layout``; drop ``attention_mask`` like ``pack_microbatch``.
 
@@ -584,7 +592,8 @@ def pack_with_layout(
     computed on packed tokens would count a weighted root once instead of once per row, so under
     sharing every ``[B, S]`` loss weight (:func:`is_loss_weight_key`) and every scored ``labels``
     cell must sit on an unshared logit position (:meth:`PackedLayout.require_unweighted_shared`).
-    Loss weights are in the predict-next frame. ``labels[t]`` is scored by the logit at valid
+    Loss weights are in the predict-next frame unless ``loss_frame`` is ``"token_aligned"`` (verl, ZoRRo): a weight at
+    token ``t`` then reads the logit one valid token earlier, and that logit must be unshared. ``labels[t]`` is scored by the logit at valid
     token ``t - label_shift``: ``1`` for Hugging Face labels (SFT, ``logits[:, :-1]`` against
     ``labels[:, 1:]``), ``0`` for labels already aligned to their logit (RL ``compute_logprobs``).
     A sharing call that scores any label must pass ``label_shift``. With ``loss=True`` a sharing
@@ -605,6 +614,8 @@ def pack_with_layout(
         raise MediaBatchError(f"media leaves {sent} cannot be packed with a PackedLayout; use pack_microbatch")
     if label_shift not in (None, 0, 1):
         raise ValueError(f"label_shift must be 0 or 1, got {label_shift}")
+    if loss_frame is not None and loss_frame not in LOSS_FRAMES:
+        raise ValueError(f"loss_frame must be one of {LOSS_FRAMES} or None, got {loss_frame!r}")
     batch_size, sequence_length = layout.row_index.shape
     routed: list[Tensor] = []
     weights: list[tuple[str, Tensor]] = []
@@ -648,6 +659,9 @@ def pack_with_layout(
                 "out of the loss"
             )
         for key, value in weights:
+            if loss_frame == TOKEN_ALIGNED:
+                cells = value.bool().reshape(batch_size, sequence_length, -1).any(-1)
+                value = _scoring_positions(cells, layout.row_index >= 0, 1)
             layout.require_unweighted_shared(value, key)
         for value in labels:
             if label_shift is None:

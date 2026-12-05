@@ -34,13 +34,19 @@ runs correctly here:
   caller's `attention_mask` raises.
 * **Log-prob calls keep arrival order.** `to_cortex_fwd_payload` stamps
   `balance_batch` false and does not send `prompt_group_ids`.
-* **Non-ZoRRo clipping stays inert.** That training request drops
-  `old_log_probs`, so the server re-derives π_old from the live forward.
-  The returned logprobs are the caller's snapshot; they are not sent back
-  as `old_log_probs_shifted`.
+* **Non-ZoRRo clipping needs a declared snapshot frame.** A training
+  request with `old_log_probs` and `meta["old_log_probs_frame"]` sends them as
+  `old_log_probs_shifted` on the predict-next frame: `predict_next` as they
+  are, `token_aligned` (SkyRL's aligned forward) moved one column left. With
+  no declared frame the request drops them and the server re-derives π_old
+  from the live forward, because the frame cannot be guessed here. An
+  explicit `old_log_probs_shifted` argument wins.
 * **ZoRRo training sends that snapshot.** `fwd_bwd` places it on
   `context.old_log_probs_shifted`, in the caller's columns and unshifted,
-  because ZoRRo log-probs sit on the response token they score. There is
+  because ZoRRo log-probs sit on the response token they score, and stamps
+  `context.loss_frame = "token_aligned"`. A server running a packed
+  predict-next loss refuses that frame rather than read every tensor one
+  position off. There is
   still no reference forward, so a multi-epoch update against a frozen
   policy is not available.
 * **No KL-to-reference.** There are no reference log-probs to build the term

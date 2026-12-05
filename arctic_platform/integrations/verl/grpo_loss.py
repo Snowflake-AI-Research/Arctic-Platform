@@ -35,6 +35,8 @@ from typing import Optional
 
 import torch
 
+from arctic_platform.common.loss_frame import PREDICT_NEXT
+from arctic_platform.common.loss_frame import loss_frame
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
@@ -468,8 +470,19 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
     if global_batch_info[request_total] is None:
         raise ValueError(f"verl_grpo with loss_agg_mode={loss_agg_mode!r} needs the request's {request_total} on meta")
 
+    frame = loss_frame(meta)
     if meta.get("zorro_train_enable", False):
+        if frame == PREDICT_NEXT:
+            raise ValueError(
+                "zorro_train_enable scores each response token itself (token-aligned); loss_frame='predict_next' "
+                "would read it one position off"
+            )
         log_probs = shift_log_probs_left(log_probs.squeeze(0), batch)
+    elif frame == PREDICT_NEXT:
+        # The client sent the masks, advantages and old log-probs on the logit that scores each token, the frame
+        # of the forward's log-probs, so nothing moves.
+        log_probs = log_probs.squeeze(0)
+        log_probs = log_probs.values() if log_probs.is_nested else log_probs
     else:
         log_probs = mask_and_pad_for_log_probs(log_probs.squeeze(0), batch)
 

@@ -463,6 +463,25 @@ def test_require_unweighted_shared():
         layout.require_unweighted_shared(weights)
 
 
+def test_a_token_aligned_weight_reads_the_logit_before_it():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    del batch["labels"]
+    # Cells 0-2 are shared. A weight on token 3 is on an unshared cell, but its logit is cell 2's.
+    loss_mask = torch.zeros(2, 5, dtype=torch.long)
+    loss_mask[:, 3:] = batch["attention_mask"][:, 3:]
+    batch["loss_mask"] = loss_mask
+    pack_with_layout(batch, layout, loss=True)
+    pack_with_layout(batch, layout, loss=True, loss_frame="predict_next")
+    with pytest.raises(ValueError, match="shared prefix"):
+        pack_with_layout(batch, layout, loss=True, loss_frame="token_aligned")
+    # One token later, the logit that scores it is the first unshared one.
+    batch["loss_mask"] = torch.zeros(2, 5, dtype=torch.long)
+    batch["loss_mask"][:, 4:] = batch["attention_mask"][:, 4:]
+    pack_with_layout(batch, layout, loss=True, loss_frame="token_aligned")
+    with pytest.raises(ValueError, match="loss_frame must be one of"):
+        pack_with_layout(batch, layout, loss=True, loss_frame="bogus")
+
+
 def test_pack_with_layout_refuses_loss_weight_on_shared_cells():
     batch, layout = _shared_layout(lengths=(5, 4))
     del batch["labels"]

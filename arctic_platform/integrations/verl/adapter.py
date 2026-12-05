@@ -47,6 +47,7 @@ from arctic_platform.client import SamplingConfig
 from arctic_platform.client import TrainingConfig
 from arctic_platform.common.balance_metadata import prompt_rows_for_balance
 from arctic_platform.common.balance_metadata import stamp_client_balance
+from arctic_platform.integrations.verl.update_frame import update_to_predict_next
 from arctic_platform.rl.ray_server import ArcticRLRayServerState
 
 logger = logging.getLogger(__name__)
@@ -719,6 +720,7 @@ class ArcticRLClientWrapper(RemoteBackend):
             if name in payload["batch"]:
                 payload["batch"][name] = _left_pad(payload["batch"][name], seq_len)
         payload["batch"]["loss_mask"] = payload["batch"]["response_mask"]
+        update_to_predict_next(payload)
 
         fwd_bwd_response = await self._client.fwd_bwd(payload)
         step_response = await self._client.step()

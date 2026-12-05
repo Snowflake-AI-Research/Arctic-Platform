@@ -210,3 +210,56 @@ def test_alignment_is_every_mixers_chunk_and_longest_minimum():
     assert prefix_sharing_alignment(nn.Sequential(_Attention())) == (None, 1)
     model = nn.Sequential(_GatedDeltaNet(64, 4), _Attention(), _GatedDeltaNet(48, 6))
     assert prefix_sharing_alignment(model) == (192, 5)
+
+
+def _token_aligned_mask(batch, key="response_mask"):
+    """verl's mask: nonzero on each response token itself."""
+    mask = batch["attention_mask"].clone()
+    mask[:, : batch["prompts"].shape[1]] = 0
+    return {**batch, key: mask}
+
+
+def test_a_declared_frame_finds_the_first_read_position_from_the_mask_alone():
+    batch = _token_aligned_mask(_verl_batch([[5, 6, 7], [5, 6]], [[8, 9], [8]]))
+    with_prompts = first_weighted_positions(batch)
+    assert with_prompts == [2, 1]
+    # With no declared frame and no prompts the mask is read as predict-next: one position late for verl.
+    without = {key: value for key, value in batch.items() if key != "prompts"}
+    assert first_weighted_positions(without) == [3, 2]
+    # Declared token-aligned, the read position is one before the first marked token.
+    assert first_weighted_positions(without, "token_aligned") == with_prompts
+    # Declared predict-next, the mask is already on the logits, so the prompt rule is not needed or applied.
+    moved = {**without, "response_mask": torch.roll(batch["response_mask"], -1, dims=1)}
+    assert first_weighted_positions(moved, "predict_next") == with_prompts
+    assert first_weighted_positions({**batch, "response_mask": moved["response_mask"]}, "predict_next") == with_prompts
+
+
+def test_a_token_aligned_row_with_no_marked_token_reads_nothing_and_a_first_token_reads_the_first():
+    batch = _token_aligned_mask(_verl_batch([[5, 6, 7], [5, 6]], [[8, 9], [8]]))
+    mask = batch["response_mask"].clone()
+    mask[1] = 0
+    batch = {**batch, "response_mask": mask}
+    assert first_weighted_positions({k: v for k, v in batch.items() if k != "prompts"}, "token_aligned") == [2, 3]
+    first_cell = torch.zeros_like(mask)
+    first_cell[:, 0] = 1
+    batch = {**batch, "response_mask": first_cell}
+    # Row 0's column 0 is its first token (nothing scores it, so it reads position 0); row 1's is padding.
+    assert first_weighted_positions({k: v for k, v in batch.items() if k != "prompts"}, "token_aligned") == [0, 3]
+
+
+def test_a_request_declares_its_frame_on_meta_and_the_planner_shares_one_token_less_than_the_legacy_guess():
+    prompt = list(range(10, 20))
+    batch = _token_aligned_mask(_verl_batch([prompt, prompt, [1, 2, 3]], [[30, 31], [40], [50]]))
+    batch = {key: value for key, value in batch.items() if key != "prompts"}
+    batch["prompt_group_ids"] = torch.tensor([0, 0, 1])
+    meta = {"max_token_len_per_gpu": 100}
+    legacy = shard_sharing(batch, SHARING)
+    declared = shard_sharing(batch, SHARING, "token_aligned")
+    # Read as predict-next, the first response token (column 10) puts the boundary on the logit that scores it.
+    assert legacy[1][0] == 10 and declared[1][0] == 9
+    (plan,) = plan_request_calls([batch], {**meta, "loss_frame": "token_aligned"}, SHARING)
+    assert sum(call.has_sharing for call in plan) == 1
+    (plan_legacy,) = plan_request_calls([batch], meta, SHARING)
+    assert [call.tokens for call in plan] != [call.tokens for call in plan_legacy]
+    with pytest.raises(ValueError, match="loss_frame must be one of"):
+        plan_request_calls([batch], {**meta, "loss_frame": "bogus"}, SHARING)

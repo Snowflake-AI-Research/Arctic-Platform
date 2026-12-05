@@ -37,6 +37,8 @@ from typing import Sequence
 
 import torch
 
+from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+from arctic_platform.common.loss_frame import loss_frame
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import pack_with_layout
@@ -194,7 +196,8 @@ def pack_call(
     the per-row ``[B]`` vectors a per-sequence loss reads go to segment order (:data:`_ROW_VECTOR_FILLS`). A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
     the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
     batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
-    :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).
+    :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``). The
+    request's declared ``loss_frame`` says where its loss masks sit (:mod:`~arctic_platform.common.loss_frame`).
     """
     input_ids = batch_input_ids(batch)
     if input_ids is None or "attention_mask" not in batch:
@@ -214,7 +217,7 @@ def pack_call(
         routed_experts=routed if torch.is_tensor(routed) else None,
         router_replay=None if torch.is_tensor(routed) else False,
     )
-    packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss)
+    packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss, loss_frame=loss_frame(meta))
     # The loss reads these off the model batch, which wins over the context.
     for key, root_fill in _ROW_VECTOR_FILLS.items():
         value = packed.get(key)
@@ -293,6 +296,12 @@ def execute_calls(
         loss_object = resolve_loss(loss_fn_name)
     if backward and loss_fn_name is None:
         raise ValueError("processing requires 'loss_fn' for a backward pass")
+    if loss_fn_name is not None and loss_fn_name != "verl_grpo" and loss_frame(meta) == TOKEN_ALIGNED:
+        raise ValueError(
+            f"loss_fn {loss_fn_name!r} reads its per-token tensors in the predict-next frame, but the request "
+            "declares loss_frame='token_aligned' (the frame verl and ZoRRo send); convert the masks, advantages and "
+            "old log-probs on the client (token_aligned_to_predict_next) and declare 'predict_next'"
+        )
 
     batch = dict(batch)
     row_masks = _take_row_action_masks(batch, meta, calls, n_rows)

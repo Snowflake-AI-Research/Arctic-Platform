@@ -234,12 +234,16 @@ def to_cortex_fwd_bwd_payload(
 ) -> dict:
     """Reshape a SkyRL fwd_bwd payload into Cortex's wire shape.
 
-    Any ``old_log_probs`` in the batch are dropped: server-side GRPO defaults
-    π_old to ``logprobs.detach()`` (π_old ≡ π_new), correct for single-epoch
-    on-policy. A caller whose ratio is against another policy, such as the
-    sampler's, passes ``old_log_probs_shifted`` -- ``[B, S]`` in the frame
-    Cortex scores in, entry ``i`` being the log-prob of token ``i + 1`` -- and
-    it is sent as π_old.
+    Server-side GRPO defaults π_old to ``logprobs.detach()`` (π_old ≡ π_new),
+    correct for single-epoch on-policy. A caller whose ratio is against another
+    policy passes it one of two ways. ``old_log_probs_shifted`` -- ``[B, S]`` in
+    the frame Cortex scores in, entry ``i`` being the log-prob of token
+    ``i + 1`` -- is sent as π_old, as is. Or the batch carries ``old_log_probs``
+    ``[B, S]`` and ``meta["old_log_probs_frame"]`` names its frame
+    (:mod:`~arctic_platform.common.loss_frame`): ``predict_next`` is sent as it
+    is, ``token_aligned`` (verl, SkyRL's aligned forward) moves one column left
+    first. A batch's ``old_log_probs`` with no declared frame are dropped, since
+    their frame cannot be known here and a guess would shift π_old by a token.
 
     Requires ``loss_mask`` or ``response_mask``; falling back to
     ``attention_mask`` would train on prompt tokens.
@@ -250,8 +254,9 @@ def to_cortex_fwd_bwd_payload(
     unpacked worker reads. A packed job that asks for ZoRRo is refused. ZoRRo
     sends ``prompt_group_ids`` derived from the original ``prompts`` block and
     the snapshot as ``context["old_log_probs_shifted"]`` in the caller's
-    columns. The non-ZoRRo path drops ``old_log_probs`` and the server
-    re-derives π_old. Only a real ``True`` selects the ZoRRo path.
+    columns, token-scored, and declares ``loss_frame='token_aligned'`` so a
+    server running a packed predict-next loss refuses it instead of reading every
+    tensor one position off. Only a real ``True`` selects the ZoRRo path.
     """
     import torch
 
@@ -298,6 +303,8 @@ def to_cortex_fwd_bwd_payload(
             old_log_probs,
         )
 
+    if old_log_probs_shifted is None and torch.is_tensor(old_log_probs):
+        old_log_probs_shifted = _declared_old_log_probs(old_log_probs, meta.get("old_log_probs_frame"), input_ids)
     forwarded = {"input_ids": input_ids}
     for k in ("position_ids", "labels"):
         if k in tensors:
@@ -335,6 +342,24 @@ def to_cortex_fwd_bwd_payload(
         "context": context,
         "processing": {"post": ["compute_logprobs"], "loss_fn": "grpo", "config": proc_config},
     }
+
+
+def _declared_old_log_probs(old_log_probs, frame, input_ids):
+    """The batch's ``old_log_probs`` on the predict-next frame, or ``None`` when no frame is declared."""
+    from arctic_platform.common.loss_frame import LOSS_FRAMES
+    from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+    from arctic_platform.common.loss_frame import token_aligned_to_predict_next
+
+    if frame is None:
+        return None
+    if frame not in LOSS_FRAMES:
+        raise ValueError(f"old_log_probs_frame must be one of {LOSS_FRAMES} or absent, got {frame!r}")
+    if old_log_probs.ndim != 2 or tuple(old_log_probs.shape) != tuple(input_ids.shape):
+        raise ValueError(
+            f"old_log_probs must be [B, S]={tuple(input_ids.shape)} like input_ids to be sent as the snapshot, "
+            f"got {tuple(old_log_probs.shape)}"
+        )
+    return token_aligned_to_predict_next(old_log_probs) if frame == TOKEN_ALIGNED else old_log_probs
 
 
 def _copy_batch_prompt_group_ids(meta: dict, tensors: dict) -> None:
@@ -409,6 +434,7 @@ def _to_cortex_zorro_fwd_bwd(
         "input_ids": input_ids,
         "advantages": advantages,
         "loss_mask": loss_mask,
+        "loss_frame": "token_aligned",
         **{key: meta[key] for key in ("temperature", "calculate_entropy") if key in meta},
     }
     if torch.is_tensor(old_log_probs):

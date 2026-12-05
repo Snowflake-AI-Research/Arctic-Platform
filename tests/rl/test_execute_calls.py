@@ -913,3 +913,71 @@ def test_verl_seq_mean_token_sum_norm_runs_with_an_actor_scale_factor():
     meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": "seq-mean-token-sum"}
     plain = execute_calls(Engine(), verl, meta, VERL_PROCESSING, _plan(batch), backward=True, device="cpu")
     assert plain["avg_loss"] == pytest.approx(7 * off["avg_loss"], abs=1e-8)
+
+
+def _predict_next_request(verl, meta, groups):
+    """The same verl request after the client moved it onto the logits (no ``prompts``), and its planned calls."""
+    from arctic_platform.common.call_plan import CallPlanSettings
+    from arctic_platform.common.call_plan import plan_request_calls
+    from arctic_platform.integrations.verl.update_frame import update_to_predict_next
+
+    payload = {"batch": {key: value for key, value in verl.items() if key != "prompts"}, "meta": dict(meta)}
+    group_ids = torch.zeros(int(verl["input_ids"].shape[0]), dtype=torch.long)
+    for number, group in enumerate(groups):
+        group_ids[group] = number
+    payload["batch"]["prompt_group_ids"] = group_ids
+    update_to_predict_next(payload)
+    (plan,) = plan_request_calls([payload["batch"]], payload["meta"], CallPlanSettings(prefix_sharing=True))
+    return payload["batch"], payload["meta"], plan
+
+
+@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-sum", "seq-mean-token-mean"])
+def test_verl_predict_next_request_without_prompts_matches_the_token_aligned_one(mode):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": mode}
+    reference = Engine()
+    want = execute_calls(reference, verl, meta, VERL_PROCESSING, _plan(batch), backward=True, device="cpu")
+    moved, moved_meta, plan = _predict_next_request(verl, meta, groups)
+    assert moved_meta["loss_frame"] == "predict_next" and "prompts" not in moved
+    assert any(call.has_sharing for call in plan)
+    engine = Engine()
+    got = execute_calls(engine, moved, moved_meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    _assert_same(engine, reference)
+    assert got["avg_loss"] == pytest.approx(want["avg_loss"], abs=1e-9)
+
+
+def test_a_token_aligned_declaration_is_refused_by_a_predict_next_loss_and_read_by_verl_grpo():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    with pytest.raises(ValueError, match="predict-next frame"):
+        execute_calls(
+            Engine(),
+            batch,
+            {**META, "loss_frame": "token_aligned"},
+            {"loss_fn": "ap_grpo", "post": ["compute_logprobs"], "config": {}},
+            plan,
+            backward=True,
+            device="cpu",
+        )
+    verl, meta = _verl_request(batch)
+    reference = execute_calls(Engine(), verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    declared = execute_calls(
+        Engine(), verl, {**meta, "loss_frame": "token_aligned"}, VERL_PROCESSING, plan, backward=True, device="cpu"
+    )
+    assert declared["avg_loss"] == reference["avg_loss"]
+
+
+def test_verl_grpo_refuses_predict_next_with_zorro_train_enable():
+    from arctic_platform.integrations.verl.grpo_loss import verl_grpo_loss
+
+    _, meta = _verl_request(_shard(PROMPTS, RESPONSES)[0])
+    meta = {**meta, "zorro_train_enable": True, "loss_frame": "predict_next"}
+    with pytest.raises(ValueError, match="token-aligned"):
+        verl_grpo_loss(
+            {"logprobs": torch.zeros(1, 4)},
+            {"response_mask": torch.ones(4), "old_log_probs": torch.zeros(4), "advantages": torch.zeros(4)},
+            meta,
+            {},
+            "cpu",
+        )

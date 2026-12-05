@@ -670,6 +670,17 @@ Every `loss_agg_mode` reduces by client row under sharing (`seq-mean-*`, `prompt
 no loss weight, so it adds no count and no sum. `seq-mean-token-sum-norm` on `verl_grpo` needs
 `actor_config.loss_scale_factor`: a packed call has no response horizon to default to.
 
+A request says where its per-token tensors sit with `meta["loss_frame"]`. `predict_next`: cell `t` belongs to the logit at
+`t`, which scores token `t + 1` (prime_rl, tinker, TRL). `token_aligned`: cell `t` belongs to token `t` (verl, ZoRRo).
+Declared, the planner finds the shared prefix's end from the loss masks alone (one position before a token-aligned
+mask's first cell), and `pack_with_layout` checks a token-aligned mask at the logit that scores it. Undeclared keeps the
+legacy rule: masks read as `predict_next`, plus the last prompt token when verl's `prompts` is sent. The verl adapter
+moves its update payload (`old_log_probs`, `advantages`, `response_mask`, `loss_mask`, `ref_log_prob`) one column left and
+declares `predict_next`, and `verl_grpo` then skips its own shift; with `zorro_train_enable` it stays token-aligned and
+declares nothing. Every other loss reads `predict_next` and refuses a request that declares `token_aligned`. The entropy
+term of an undeclared (token-aligned) non-ZoRRo verl request still pairs the logit-aligned entropy with a token-aligned
+mask, one position off; a `predict_next` request does not have that mismatch.
+
 A request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job.
 
