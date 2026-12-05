@@ -22,6 +22,7 @@ layout of ``arctic_platform.common.glm5next_indexer_replay``.
 
 import sys
 from copy import copy
+from functools import partial
 
 import torch
 
@@ -69,6 +70,15 @@ def ensure_glm5next_indexer_replay() -> None:
         rows, _, max_pool_code = layout
         return num_layers + sparse * rows, max(num_experts, min(max_pool_code, UINT16_MAX) + 1), top_k
 
+    def capture_pools(op, module, capture, planes, hidden_states, *args, **kwargs):
+        topk_indices = op(hidden_states, *args, **kwargs)
+        k = module.index_kpool
+        # The last token distinguishes complete pools from a short prefill's partial tail.
+        last = topk_indices[: hidden_states.shape[0], k - 1 : module.topk_tokens : k]
+        codes = torch.div(last, k, rounding_mode="floor") + 1
+        capture(0, pool_entries(codes, planes))
+        return topk_indices
+
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
         for module in model.modules():
@@ -92,24 +102,8 @@ def ensure_glm5next_indexer_replay() -> None:
             pool_capture.shape_per_token = (1, width)
             pool_capture.device_buffer = capturer.device_buffer[:, first_row : first_row + rows].view(-1, 1, width)
 
-            def forward(
-                hidden_states,
-                *args,
-                _op=op._forward_method,
-                _capture=pool_capture,
-                _module=module,
-                _planes=planes,
-                **kwargs,
-            ):
-                topk_indices = _op(hidden_states, *args, **kwargs)
-                k = _module.index_kpool
-                # The last token distinguishes complete pools from a short prefill's partial tail.
-                last = topk_indices[: hidden_states.shape[0], k - 1 : _module.topk_tokens : k]
-                codes = torch.div(last, k, rounding_mode="floor") + 1
-                _capture.capture(0, pool_entries(codes, _planes))
-                return topk_indices
-
-            op._forward_method = forward  # CustomOp dispatches through the method it bound at construction
+            # CustomOp dispatches through the method it bound at construction.
+            op._forward_method = partial(capture_pools, op._forward_method, module, pool_capture.capture, planes)
 
     bind_with_indexers._arctic_indexer_replay = True  # type: ignore[attr-defined]
     routed_experts_capturer._get_routed_experts_shape = widened_shape

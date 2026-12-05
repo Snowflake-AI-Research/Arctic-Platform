@@ -15,8 +15,8 @@
 
 """Layout of the GLM-5.3 pool selections appended to routed-expert records.
 
-A pool code is the pool index + 1 (0 marks an empty slot). Records are 16-bit, so a layout stores each code's low 16
-bits, then one plane per higher bit the window's codes need: plane p holds bit 16 + p of 16 codes per entry."""
+A pool code is the pool index + 1 (0 marks an empty slot). Each record entry holds up to 16 bits. The low words
+come first, then plane p packs bit 16 + p of 16 consecutive codes into each entry."""
 
 import torch
 
@@ -35,8 +35,7 @@ def pool_rows(text_config, planes: int = 0) -> int | None:
     """Capture rows per sparse-attention layer; None when the pools (or a bit plane) do not fill whole rows."""
     pools = text_config.index_topk // text_config.index_kpool
     rows, remainder = divmod(pools, text_config.num_experts_per_tok)
-    plane_rows, plane_remainder = divmod(pools, CODE_BITS * text_config.num_experts_per_tok)
-    return None if remainder or (planes and plane_remainder) else rows + planes * plane_rows
+    return None if remainder or (planes and rows % CODE_BITS) else rows + planes * (rows // CODE_BITS)
 
 
 def pool_entries(codes: torch.Tensor, planes: int) -> torch.Tensor:
@@ -55,8 +54,8 @@ def pool_codes(entries: torch.Tensor, pools: int) -> torch.Tensor:
     low, high = entries[..., :pools], entries[..., pools:]
     if high.shape[-1] == 0:
         return low
-    bits = (high.unsqueeze(-1) >> torch.arange(CODE_BITS, device=high.device)) & 1
-    bits = bits.flatten(-2).unflatten(-1, (-1, pools))
+    high = high.unflatten(-1, (-1, pools // CODE_BITS))
+    bits = ((high.unsqueeze(-1) >> torch.arange(CODE_BITS, device=high.device)) & 1).flatten(-2)
     bit = torch.arange(CODE_BITS, CODE_BITS + bits.shape[-2], device=high.device)
     return low | (bits << bit.unsqueeze(-1)).sum(-2)
 

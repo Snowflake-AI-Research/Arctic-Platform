@@ -93,6 +93,11 @@ def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monke
     assert writes[[0, 3]].eq(0).all() and writes[:, :layers].eq(0).all()
     assert len(calls) == 2  # restore the local token batch once per main-model indexer
 
+    # Four pools fill two routing rows, but their high bits cannot fill a row.
+    model_config.max_model_len = text.index_kpool * 2**16 + 1
+    with pytest.raises(ValueError, match="whole routed-expert rows"):
+        routed_experts_capturer._get_routed_experts_shape(vllm_config)
+
 
 def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
     """One step of GLM-5.3 routes and pool codes through the real wrappers and vLLM capturer, as vLLM returns it."""
@@ -180,8 +185,8 @@ def test_pool_codes_past_16_bits_reach_the_trainer_decoder(monkeypatch, max_mode
     rows = 64 + 4 * planes
     high = torch.zeros(3, len(GLM53_SPARSE), planes, GLM53_POOLS // 16, dtype=torch.long)
     for p in range(planes):
-        for j in range(GLM53_POOLS):
-            high[:, :, p, j // 16] |= ((codes[:, :, j] >> (16 + p)) & 1) << (j % 16)
+        for bit in range(16):
+            high[:, :, p] |= ((codes[:, :, bit::16] >> (16 + p)) & 1) << bit
     layout = torch.cat([codes % 2**16, high.flatten(2)], dim=-1).view(3, -1, 8)
     assert record.dtype == torch.uint16 and record.shape == (3, GLM53_LAYERS + len(GLM53_SPARSE) * rows, 8)
     assert torch.equal(record[:, GLM53_LAYERS:].long(), layout)
