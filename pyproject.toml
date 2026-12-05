@@ -195,12 +195,12 @@ sft = [
     "safetensors",
     "tensordict",
     "torch>=2.9",  # checkpoint(early_stop=...) and CPU grouped matrix multiplication
-    # Keep training and sampling on the verified release allowed by vLLM 0.34.
+    # Keep training and sampling on a release allowed by the vLLM build.
     "transformers==5.20.2",
 ]
 
-# Sampling dependencies shared by the stable and Qwen4 preview installations.
-inference-common = [
+# Sampling stack that lives in arctic_platform.inference.
+inference = [
     "exceptiongroup>=1.0; python_version < '3.11'",
     "fastapi",
     "kvcached==0.1.4",
@@ -208,17 +208,7 @@ inference-common = [
     "ray",
     "tqdm",
     "uvicorn",
-]
-
-inference = [
-    "arctic_platform[inference-common]",
-    "vllm==0.34.0",
-    "xgrammar==0.2.8",
-]
-
-# vLLM's Qwen4 support has not yet been released. This wheel is for Linux x86_64.
-inference-qwen4 = [
-    "arctic_platform[inference-common]",
+    # Qwen4 support is not yet released; this wheel is for Linux x86_64.
     "vllm @ https://wheels.vllm.ai/937ab3837e9b19af5e79681c800e3c2edd3920e5/vllm-0.35.0rc1.dev267%2Bg937ab3837-cp38-abi3-manylinux_2_28_x86_64.whl",
     "xgrammar==0.2.9",
 ]

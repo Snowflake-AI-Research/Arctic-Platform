@@ -5,13 +5,20 @@ from arctic_platform.inference.utils import (
 )
 
 
-def test_compatible_version_for_each_inference_extra(monkeypatch):
-    monkeypatch.setattr("arctic_platform.inference.utils.requires", lambda _: [
-        'vllm==0.34.0; extra == "inference"',
-        'vllm @ https://wheels.vllm.ai/commit/vllm-0.35.0rc1.dev267%2Bg937ab3837-cp38-abi3-manylinux_2_28_x86_64.whl ; extra == "inference-qwen4"',
-    ])
-    assert get_compatible_vllm_version() == VLLM_VERSION_034
-    assert get_compatible_vllm_version("inference-qwen4") == VLLM_VERSION_QWEN4
+@pytest.mark.parametrize(
+    "requirement,expected",
+    [
+        ('vllm==0.34.0; extra == "inference"', VLLM_VERSION_034),
+        (
+            'vllm @ https://wheels.vllm.ai/commit/'
+            'vllm-0.35.0rc1.dev267%2Bg937ab3837-cp38-abi3-manylinux_2_28_x86_64.whl ; extra == "inference"',
+            VLLM_VERSION_QWEN4,
+        ),
+    ],
+)
+def test_compatible_version_from_inference_extra(monkeypatch, requirement, expected):
+    monkeypatch.setattr("arctic_platform.inference.utils.requires", lambda _: [requirement])
+    assert get_compatible_vllm_version() == expected
 
 
 @pytest.mark.parametrize(
