@@ -1093,6 +1093,21 @@ def test_a_planned_call_with_the_stock_plan_gradient_returns_exact_values_with_t
                                          vllm_aligned_plan=torch.zeros(1, 6, 1, 3, dtype=torch.int32))["logprobs"]  # fmt: skip
     assert grad_inside == [False, True] and torch.equal(plain, exact.view(1, 6))
 
+    def planless(*args, plan=None, **kw):
+        grad_inside.append(torch.is_grad_enabled())
+        return exact.clone()
+
+    monkeypatch.setattr(glm5_next, "aligned_logprobs", planless)
+    monkeypatch.setenv(glm5_next.PLAN_GRAD_ENV, "stock")
+    glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True)
+    assert grad_inside[-1]  # "stock" leaves a call without a plan to the aligned backward
+    monkeypatch.setenv(glm5_next.PLAN_GRAD_ENV, "stock_all")
+    scale.grad = None
+    out = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True)["logprobs"]
+    assert not grad_inside[-1] and torch.equal(out.detach(), exact.view(1, 6))
+    (out * weights).sum().backward()
+    assert torch.allclose(scale.grad, (weights * labels.float()).sum())
+
 
 def test_the_stock_pass_checkpoints_each_layer_and_restores_the_layers_after():
     from transformers.modeling_layers import GradientCheckpointingLayer

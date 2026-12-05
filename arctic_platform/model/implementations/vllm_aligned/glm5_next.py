@@ -111,6 +111,8 @@ SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
 # the plan's exact ones, computed without autograd, and the gradient is a stock forward's over the plain rows (exact
 # value, stock gradient). "compare": as "stock", and on the first PLAN_COMPARE_CALLS such calls rank 0 first logs how
 # the two gradients of the trained tokens' summed logprobs differ on some parameters (_compare_plan_gradients).
+# "stock_all": as "stock" for every call with autograd, with a plan or not: the whole backward is the stock trainer's
+# (so its options that act on the stock backward, combine_replay and router_replay_recompute, apply).
 PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
 PLAN_COMPARE_CALLS = 2
 # "1": time the forward's and backward's phases with CUDA events; rank 0 logs the totals at the next call ("all":
@@ -2705,7 +2707,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
                                 plan=None if plan is None else plan.to(input_ids.device)).view(input_ids.shape)  # fmt: skip
 
     mode = os.environ.get(PLAN_GRAD_ENV, "")
-    if plan is None or not torch.is_grad_enabled() or mode not in ("stock", "compare"):
+    if not torch.is_grad_enabled() or mode not in ("stock", "compare", "stock_all") or (plan is None and mode != "stock_all"):
         return {"logprobs": exact()}
 
     def stock():
@@ -2715,7 +2717,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
                                                    dss_compute_logprobs=True, **kwargs)  # fmt: skip
         return out["logprobs"].view(input_ids.shape).float()
 
-    if mode == "compare" and _PLAN_CALLS[0] < PLAN_COMPARE_CALLS:
+    if mode == "compare" and plan is not None and _PLAN_CALLS[0] < PLAN_COMPARE_CALLS:
         value, reference = _compare_plan_gradients(self, exact, stock, trained.view(input_ids.shape))
     else:
         with torch.no_grad():
