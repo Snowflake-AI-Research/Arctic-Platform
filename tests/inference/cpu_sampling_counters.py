@@ -30,6 +30,16 @@ NS = types.SimpleNamespace
 
 
 class SamplingCounterContract(unittest.TestCase):
+    def test_scheduler_preemptions_are_counted_even_without_iteration_stats(self):
+        collector = metrics.WorkerMetricsCollector(min_interval_s=60)
+        stats = NS(kv_cache_usage=.5, num_running_reqs=1, num_waiting_reqs=0,
+                   spec_decoding_stats=None, num_preempted_reqs=2)
+        iteration = NS(num_generation_tokens=1, prompt_token_stats=NS(computed=0))
+        collector.push_snapshot(stats, iteration)
+        collector.push_snapshot(stats, None)
+        self.assertEqual(collector.totals()['num_preempted_reqs'], 4)
+        self.assertEqual(len(collector.drain_snapshots()), 1)
+
     def test_iteration_totals_survive_thinning_eviction_and_repeated_drains(self):
         collector = metrics.WorkerMetricsCollector(max_snapshots=1, min_interval_s=1)
         metrics._COLLECTORS[0] = collector

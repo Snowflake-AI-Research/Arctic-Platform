@@ -100,6 +100,12 @@ CHAT_MODELS = MappingProxyType(
         # Qwen3.8-Flash-Next.
         "Qwen4ExpForCausalLM": _QWEN3_5,
         "Qwen4ExpForConditionalGeneration": _QWEN3_5,
+        "Qwen4MoeForConditionalGeneration": ChatModel(
+            "qwen4",
+            "qwen4",
+            thinking_optional=True,
+            reasoning_efforts=MappingProxyType({"minimal": "low", "medium": "high", "max": "xhigh"}),
+        ),
         # GLM-5.2's template has High for "high" and Max for anything else (its
         # default), so lower requests map to High rather than Max. GLM-5.3's
         # also has Low, which the probe finds, so "low" and "minimal" stay Low
