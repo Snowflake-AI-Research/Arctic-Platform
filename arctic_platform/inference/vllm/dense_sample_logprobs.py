@@ -62,8 +62,8 @@ _PATCH_ATTR = "_dss_dense_sample_logprobs_patch"
 _INITIAL_ROWS = 256
 
 
-def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool) -> bool:
-    """Move :data:`REQUEST_KEY` into ``extra_args`` in place; whether it was set.
+def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool) -> None:
+    """Move :data:`REQUEST_KEY`, if set, into ``extra_args`` in place.
 
     Raises:
         ValueError: the key is anything but true, or comes without
@@ -71,7 +71,7 @@ def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool)
             ``logprob_token_ids`` (vLLM then returns those ids in place of the top-k).
     """
     if REQUEST_KEY not in sampling_params:
-        return False
+        return
     value = sampling_params.pop(REQUEST_KEY)
     num_logprobs = sampling_params.get("logprobs")
     token_ids = sampling_params.get("logprob_token_ids")
@@ -82,7 +82,6 @@ def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool)
             f"logprobs={num_logprobs!r}, logprob_token_ids={token_ids!r}"
         )
     sampling_params["extra_args"] = {**(sampling_params.get("extra_args") or {}), REQUEST_KEY: True}
-    return True
 
 
 class DenseSampleLogprobs:
@@ -144,7 +143,9 @@ def ensure_dense_sample_logprobs_patch() -> None:
             original_update(self, logprobs_lists)
             return
         self.logprobs.append(logprobs_lists.logprob_token_ids, logprobs_lists.logprobs)
-        self.cumulative_logprob += float(logprobs_lists.logprobs[:, 0].sum(dtype=np.float64))
+        # vLLM adds each token's log-prob to the float64 total in turn, within a speculative step too.
+        running = np.append(self.cumulative_logprob, logprobs_lists.logprobs[:, 0])
+        self.cumulative_logprob = np.cumsum(running)[-1].item()
 
     setattr(_update_sample_logprobs, _PATCH_ATTR, True)
     LogprobsProcessor.from_new_request = classmethod(from_new_request)

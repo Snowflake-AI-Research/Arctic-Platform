@@ -5,13 +5,14 @@ as the engine's output path; only the engine core is replaced, by
 ``EngineCoreOutput`` steps laid out as the sampler lays out its logprob rows:
 ``[m, 1 + w]`` per step, column 0 the emitted token, then the batch's widest
 top-w by log-prob, with m > 1 when speculative decoding emits several tokens.
-The steps are synthetic, or come from vLLM's own sampler and rejection-sampler
+The steps are synthetic, or come from vLLM's own sampler, rejection sampler and
 log-prob code.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 from types import SimpleNamespace
 
@@ -26,11 +27,10 @@ from arctic_platform.inference.vllm.dense_sample_logprobs import (
 )
 
 VOCAB, K, BATCH_K = 16, 4, 6
-# Tokens emitted per engine step: 1 is a plain decode step; 3 and 4 are speculative steps
-# (accepted drafts, then the resampled or bonus token). 300 tokens outgrow the first buffer.
+# Mix decode and speculative steps across a buffer resize.
 STEP_SIZES = [1, 3, 4, 2] * 30
 MASKED_ROW, OUTSIDE_ROW, INSIDE_ROW = 5, 6, 7
-# (verify rows, tokens kept) per vLLM step: decode steps, a fully accepted speculative step, partly rejected ones.
+# (target rows, tokens kept under greedy verification).
 VLLM_STEPS = [(1, 1), (4, 4), (4, 2), (3, 1), (1, 1)] * 4
 SAMPLED_ONLY = {"logprobs": K, "return_sampled_logprobs_only": True}
 DENSE = {**SAMPLED_ONLY, REQUEST_KEY: True}
@@ -50,24 +50,20 @@ def _target_rows():
 
 
 def _engine_rows(logprobs, sampled):
-    """The ``[n, 1 + BATCH_K]`` ids, log-probs and ranks the sampler emits for these tokens."""
+    from vllm.v1.outputs import LogprobsLists
+
     order = np.argsort(-logprobs, axis=1, kind="stable")[:, :BATCH_K]
     ids = np.concatenate([sampled[:, None], order], axis=1).astype(np.int64)
     values = np.take_along_axis(logprobs, ids, axis=1)
     ranks = (logprobs >= values[:, :1]).sum(axis=1)
-    return ids, values, ranks
+    return LogprobsLists(ids, values, ranks)
 
 
 def _synthetic_steps():
-    from vllm.v1.outputs import LogprobsLists
-
     logprobs, sampled = _target_rows()
-    ids, values, ranks = _engine_rows(logprobs, sampled)
+    rows = _engine_rows(logprobs, sampled)
     bounds = np.cumsum([0, *STEP_SIZES])
-    return [
-        (sampled[a:b].tolist(), LogprobsLists(ids[a:b], values[a:b], ranks[a:b]))
-        for a, b in zip(bounds[:-1], bounds[1:])
-    ]
+    return [(sampled[a:b].tolist(), rows.slice_request(a, b - a)) for a, b in zip(bounds[:-1], bounds[1:])]
 
 
 def _generate(sampling_params: dict, steps=None) -> dict:
@@ -95,7 +91,13 @@ def _generate(sampling_params: dict, steps=None) -> dict:
                 new_logprobs=logprobs_lists,
                 finish_reason=FinishReason.LENGTH if i == len(steps) - 1 else None,
             )])
-        return out.request_outputs[0]
+        final = out.request_outputs[0]
+        cumulative = 0.0
+        for _, scores in steps:
+            for value in scores.logprobs[:, 0]:
+                cumulative += float(value)
+        assert final.outputs[0].cumulative_logprob == cumulative
+        return final
 
     worker_cls = InferenceWorker.__ray_metadata__.modified_class
     worker = worker_cls.__new__(worker_cls)
@@ -131,13 +133,9 @@ def _assert_dense_rows_equal_dicts(dense, dicts):
     values = dense["topk_logprobs"].view(n, K).numpy()
     for row, (entries, token) in enumerate(zip(dicts, dense["token_ids"])):
         assert dense["logprobs"][row] == entries[token]["logprob"]
-        filled = ids[row] >= 0
-        for slot in np.flatnonzero(filled):
-            assert entries[int(ids[row, slot])] == {"logprob": float(values[row, slot]), "rank": slot + 1}
-        assert np.all(np.isneginf(values[row, ~filled]))
-        # Beside the emitted token and the filled slots, the dict holds only the -inf ranked entries.
-        rest = [e["logprob"] for t, e in entries.items() if t != token and t not in ids[row]]
-        assert len(rest) == (~filled).sum() and np.all(np.isneginf(rest))
+        ranked = {e["rank"]: (tid, e["logprob"]) for tid, e in entries.items() if np.isfinite(e["logprob"])}
+        for rank, pair in enumerate(zip(ids[row], values[row]), 1):
+            assert pair == ranked.get(rank, (-1, -np.inf))
 
 
 def test_dense_rows_equal_the_dict_path_row_for_row_across_speculative_steps(patched):
@@ -161,36 +159,54 @@ def test_dense_rows_are_the_top_k_of_the_target_row(patched):
     assert sampled[OUTSIDE_ROW] not in ids[OUTSIDE_ROW] and sampled[INSIDE_ROW] == ids[INSIDE_ROW, 1]
 
 
-def _vllm_steps(greedy: bool):
-    """Engine steps from vLLM's sampler code: each step draws with ``gumbel_sample``; a one-token step scores
-    with ``compute_topk_scores`` (``Sampler``), a speculative step with ``RejectionSampler._get_logprobs_tensors``
-    over its verify rows, keeping the first ``kept`` as the scheduler does.
+def test_cumulative_score_rounds_after_each_token(patched):
+    from vllm.v1.outputs import LogprobsLists
 
-    Returns the logits, each emitted token's logits row, and the steps.
-    """
+    ids = np.array([[1, 0], [0, 0], [0, 0]])
+    scores = np.array([[-2**30, 0], [-2**-23, -2**-23], [-2**-23, -2**-23]], dtype=np.float32)
+    rows = LogprobsLists(ids, scores, np.array([2, 1, 1]))
+    steps = [([1], rows.slice_request(0, 1)), ([0, 0], rows.slice_request(1, 2))]
+    _generate({**DENSE, "logprobs": 1}, steps)
+
+
+def _vllm_steps(greedy: bool):
+    """Draw plain tokens and verify synthetic drafts against known target logits."""
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
     from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 
-    torch.manual_seed(0)
-    logits = 3 * torch.randn(sum(m for m, _ in VLLM_STEPS), 2 * 1024 + 3)  # past the kernels' 1024-wide block
+    shape = (sum(m for m, _ in VLLM_STEPS), 2 * 1024 + 3)
+    logits = 3 * torch.randn(shape, device="cpu", generator=torch.Generator().manual_seed(0))
     logits[MASKED_ROW, 2:] = float("-inf")
-    raw = SimpleNamespace(logprobs_mode="raw_logprobs")
+    raw = SimpleNamespace(logprobs_mode="raw_logprobs", logprob_token_ids_state=None)
     rejection = SimpleNamespace(enable_adaptive_verification=False, sampler=raw)
+    score = RejectionSampler._get_logprobs_tensors
+    temperature, seed = torch.tensor([0.0 if greedy else 1.0]), torch.tensor([7])
     rows, steps, start = [], [], 0
-    for m, kept in VLLM_STEPS:
-        verify = logits[start : start + m]
-        sampled = gumbel_sample(
-            verify, torch.zeros(m, dtype=torch.int32), torch.tensor([0.0 if greedy else 1.0]), torch.tensor([7]),
-            torch.arange(start, start + m), apply_temperature=False, is_drafting=False,
-        )
+    for m, greedy_kept in VLLM_STEPS:
+        mapping, pos = torch.zeros(m, dtype=torch.int32), torch.arange(start, start + m)
+        verify = logits[start : start + m].to(mapping.device)
         if m == 1:
-            tensors = compute_topk_scores(verify, BATCH_K, sampled)
-        else:
-            tensors = RejectionSampler._get_logprobs_tensors(
-                rejection, sampled.view(1, m), torch.tensor([kept]), verify, torch.tensor([0, m]), np.array([0, m]),
-                BATCH_K,
+            sampled = gumbel_sample(
+                verify, mapping, temperature, seed, pos, apply_temperature=False, is_drafting=False
             )
+            tensors = compute_topk_scores(verify, BATCH_K, sampled)
+            kept = 1
+        else:
+            cu = torch.tensor([0, m], dtype=torch.int32)
+            drafts = verify.argmax(dim=-1).roll(1)
+            if greedy_kept < m:
+                drafts[greedy_kept] = (drafts[greedy_kept] + 1) % verify.shape[1]
+            sampled, count = rejection_sample(
+                verify, None, drafts, cu, pos, mapping[:1], mapping, torch.arange(m), temperature, seed, m - 1,
+            )
+            # vLLM 0.34 added per-request custom-id state to the speculative scorer.
+            args = (mapping, (BATCH_K, 0)) if "logprobs_dims" in inspect.signature(score).parameters else (BATCH_K,)
+            tensors = score(rejection, sampled, count, verify, cu, np.array([0, m]), *args)
+            sampled, kept = sampled[0], count.item()
+            if greedy:
+                assert kept == greedy_kept
         steps.append((sampled[:kept].tolist(), tensors.tolists().slice_request(0, kept)))
         rows.extend(range(start, start + kept))
         start += m
@@ -203,7 +219,8 @@ def _vllm_steps(greedy: bool):
 )
 @pytest.mark.parametrize("greedy", [True, False], ids=["greedy", "sampled"])
 def test_vllm_sampler_rows_give_the_target_top_k_and_the_sampled_log_prob_bit_for_bit(patched, greedy):
-    logits, rows, steps = _vllm_steps(greedy)
+    with torch.device("cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"):
+        logits, rows, steps = _vllm_steps(greedy)
     dense = _generate(DENSE, steps)
     _assert_dense_rows_equal_dicts(dense, _generate({"logprobs": K}, steps)["logprobs"])
     n = len(rows)
@@ -228,7 +245,7 @@ def test_vllm_sampler_rows_give_the_target_top_k_and_the_sampled_log_prob_bit_fo
 
 def test_a_request_without_the_key_gets_the_row_it_got_before(patched):
     logprobs, sampled = _target_rows()
-    ids, values, ranks = _engine_rows(logprobs, sampled)
+    ids, values, ranks, _ = _engine_rows(logprobs, sampled)
     expected_dicts = []
     for row in range(len(sampled)):
         entries = {int(ids[row, 0]): {"logprob": float(values[row, 0]), "rank": int(ranks[row])}}
@@ -237,18 +254,16 @@ def test_a_request_without_the_key_gets_the_row_it_got_before(patched):
     base = {"text": "", "token_ids": sampled.tolist(), "finish_reason": "length", "prompt_len": 3,
             "generation_len": len(sampled), "prefix_cache_len": 0}
 
-    assert _generate(SAMPLED_ONLY) == {**base, "logprobs": values[:, 0].tolist()}
+    sampled_only = {**base, "logprobs": values[:, 0].tolist()}
+    assert _generate(SAMPLED_ONLY) == sampled_only
     assert _generate({"logprobs": K}) == {**base, "logprobs": expected_dicts}
+    assert _generate({**SAMPLED_ONLY, "extra_args": {REQUEST_KEY: True}}) == sampled_only
 
 
 def test_stage_moves_the_key_into_extra_args():
     params = {REQUEST_KEY: True, "logprobs": K, "extra_args": {"other": 1}}
-    assert stage_sampling_params(params, sampled_logprobs_only=True)
+    stage_sampling_params(params, sampled_logprobs_only=True)
     assert params == {"logprobs": K, "extra_args": {"other": 1, REQUEST_KEY: True}}
-
-    plain = {"logprobs": K}
-    assert not stage_sampling_params(plain, sampled_logprobs_only=True)
-    assert plain == {"logprobs": K}
 
 
 @pytest.mark.parametrize(

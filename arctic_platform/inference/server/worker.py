@@ -32,6 +32,8 @@ from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     take_dense as _take_dense_prompt_logprobs,
 )
 from arctic_platform.inference.vllm.dense_sample_logprobs import (
+    REQUEST_KEY as _SAMPLED_TOPK_KEY,
+    DenseSampleLogprobs,
     stage_sampling_params as _stage_dense_sample_logprobs,
 )
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
@@ -646,7 +648,6 @@ def _result_from_output(
     final_output: Any,
     *,
     return_sampled_logprobs_only: bool,
-    return_sampled_topk_logprobs: bool = False,
     cache_tx: Any = None,
     sample_id: str | None = None,
     replay_id: str | None = None,
@@ -706,7 +707,7 @@ def _result_from_output(
             ]
 
     if choice.logprobs is not None:
-        if return_sampled_topk_logprobs:
+        if isinstance(choice.logprobs, DenseSampleLogprobs):
             result.update(choice.logprobs.result_fields())
         elif return_sampled_logprobs_only:
             result["logprobs"] = _sampled_logprobs_for_output(choice)
@@ -1465,6 +1466,7 @@ class InferenceWorker(StreamingWorkerMixin):
         return_action_masks = bool(sampling_params.pop(_RETURN_ACTION_MASKS_PARAM_KEY, False))
         extra_args = dict(sampling_params.get("extra_args", None) or {})
         extra_args.pop(_RETURN_ACTION_MASKS_PARAM_KEY, None)
+        extra_args.pop(_SAMPLED_TOPK_KEY, None)  # set only by staging the top-level key
         if FORCED_ROUTES_KEY in extra_args:  # an out-of-range expert id there would fault the engine's gather
             raise ValueError(f"{FORCED_ROUTES_KEY} is set by the server from {_REPLAY_PREFIX_ID_PARAM_KEY}")
         prefix_replay_id = extra_args.pop(_REPLAY_PREFIX_ID_PARAM_KEY, None)
@@ -1501,9 +1503,7 @@ class InferenceWorker(StreamingWorkerMixin):
         # Park the dense-prompt-logprobs opt-in in extra_args so SamplingParams
         # accepts it and the engine-side patch can read it back off the request.
         _stage_dense_prompt_logprobs(sampling_params)
-        return_sampled_topk_logprobs = _stage_dense_sample_logprobs(
-            sampling_params, sampled_logprobs_only=return_sampled_logprobs_only
-        )
+        _stage_dense_sample_logprobs(sampling_params, sampled_logprobs_only=return_sampled_logprobs_only)
         _coerce_structured_outputs_params(sampling_params)
         params = SamplingParams(**sampling_params)
         if router_replay_required and params.routed_experts_prompt_start:
@@ -1534,7 +1534,6 @@ class InferenceWorker(StreamingWorkerMixin):
         result = _result_from_output(
             final_output,
             return_sampled_logprobs_only=return_sampled_logprobs_only,
-            return_sampled_topk_logprobs=return_sampled_topk_logprobs,
             cache_tx=self._router_replay_tx,
             sample_id=sample_id,
             replay_id=replay_id,
