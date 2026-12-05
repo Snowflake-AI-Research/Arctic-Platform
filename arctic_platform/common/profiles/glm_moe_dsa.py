@@ -50,6 +50,7 @@ def register(registry: Registry) -> None:
         ],
         unsupported={
             "numerics.row_invariant_projections": "this loader does not install the projection pad",
+            "shard_dense": "the huggingface loader's option (patches.dense_shard)",
             "numerics.fp32_parity": "no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp",
             "numerics.fp32_residual": "this loader has no fp32_residual option; only huggingface has one",
             "numerics.fp32_routed_weighting": "no fp32_routed_weighting option; see glm5_next, qwen4_exp",
