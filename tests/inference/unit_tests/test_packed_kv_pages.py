@@ -18,7 +18,7 @@ from vllm.config.speculative import SpeculativeConfig  # noqa: E402
 from vllm.model_executor.layers.mamba.abstract import MambaBase  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.utils.hashing import sha256  # noqa: E402
-from vllm.utils.math_utils import cdiv  # noqa: E402
+from vllm.utils.math_utils import cdiv, round_up  # noqa: E402
 from vllm.v1.core import kv_cache_planning as planning  # noqa: E402
 from vllm.v1.core import kv_cache_utils  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
@@ -63,6 +63,7 @@ class _Ns:
 
 
 class _Spec:
+    speculator_config = _Ns(num_lookahead_tokens=NUM_SPEC + 1, num_prefill_lookahead_tokens=1)
     method = "dflash"
     num_speculative_tokens = NUM_SPEC
     draft_model_config = None
@@ -85,7 +86,7 @@ class _Config:
     num_speculative_tokens = VllmConfig.num_speculative_tokens
     num_lookahead_tokens = VllmConfig.num_lookahead_tokens
     num_prefill_lookahead_tokens = VllmConfig.num_prefill_lookahead_tokens
-    num_hash_lookahead_tokens = VllmConfig.num_hash_lookahead_tokens
+    _resolve_num_hash_lookahead_tokens = VllmConfig._resolve_num_hash_lookahead_tokens
     use_v2_model_runner = True
     diffusion_config = None
     kv_transfer_config = None
@@ -100,6 +101,7 @@ class _Config:
         )
         self.cache_config = _Ns(
             block_size=BLOCK,
+            enable_extensible_kv_cache=False,
             mamba_cache_mode="align",
             enable_prefix_caching=True,
             prefix_match_unit=None,
@@ -113,6 +115,7 @@ class _Config:
         self.attention_config = _Ns(hisparse_config=None)
         self.device_config = _Ns(device_type="cuda")
         self.speculative_config = _Spec() if draft is not None else None
+        self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
 
 
 def layer_specs(dcp, draft):
@@ -137,7 +140,8 @@ def layer_specs(dcp, draft):
             specs |= {f"{name}.attn": latent, f"{name}.index": index, f"{name}.tail": tail}
         else:
             specs[f"{name}.mamba"] = MambaSpec(
-                shapes=((3 + num_spec, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32),
+                shapes=((3 + num_spec, 3073), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32),
+                state_alignment=16, block_stride_alignment=16,
                 block_size=BLOCK, page_size_padded=MAMBA_PADDED_PAGE, mamba_cache_mode="align",
                 num_speculative_blocks=num_spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16,
             )
@@ -286,13 +290,17 @@ def test_allocation_matches_the_charge(dcp, draft, packed):
             assert used <= spec.page_size_bytes
             if packed and isinstance(spec, MambaSpec):
                 assert used == spec.page_size_bytes
-                layer = _Ns(get_state_shape=lambda: spec.shapes, get_state_dtype=lambda: spec.dtypes)
+                layer = _Ns(
+                    get_state_shape=lambda: spec.shapes,
+                    get_state_dtype=lambda: spec.dtypes,
+                    state_alignment=spec.state_alignment,
+                )
                 MambaBase.bind_kv_cache(layer, view)
                 offset = 0
                 for state, shape, dtype in zip(layer.kv_cache, spec.shapes, spec.dtypes, strict=True):
                     assert state.shape == (config.num_blocks, *shape) and state.dtype == dtype
                     assert state[1].data_ptr() == view[0].data_ptr() + stride + offset
-                    offset += state[1].numel() * state.element_size()
+                    offset += round_up(state[1].numel() * state.element_size(), spec.state_alignment)
                 assert offset == used
             spans.append((start, start + spec.page_size_bytes))
         spans.sort()
