@@ -10,7 +10,6 @@ top-w by log-prob, with m > 1 when speculative decoding emits several tokens.
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
