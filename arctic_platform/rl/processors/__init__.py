@@ -110,6 +110,9 @@ from .pipeline import register_loss_fn
 from .pipeline import register_post_processor
 from .pipeline import run_pipeline
 
+# Hidden-state policy-gradient loss run by the SFT pipeline (importing registers sao_pg)
+from .sao_pg import sao_pg_from_hidden
+
 # SFT loss + pipeline (importing registers "sft" / "sft_ce" into LOSS_FNS)
 from .sft import LOGIT_LOSS_FNS
 from .sft import SFT_LOSS_FNS
