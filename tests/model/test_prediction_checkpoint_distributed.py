@@ -28,6 +28,7 @@ from safetensors.torch import save_file
 from torch import nn
 
 from arctic_platform.testing_utils import TestCasePlus
+from arctic_platform.testing_utils import tiny_glm5_next_config
 from arctic_platform.testing_utils import torch_assert_equal
 
 
@@ -36,14 +37,13 @@ class _CheckpointFixture(nn.Module):
 
     def __init__(self, family, rank):
         super().__init__()
-        self.config = SimpleNamespace(
-            text_config=SimpleNamespace(
-                model_type="qwen3_5_moe_text" if family == "qwen" else "glm5_next_text",
-                mtp_num_hidden_layers=1,
-                num_hidden_layers=1,
-                num_nextn_predict_layers=1,
+        if family == "qwen":
+            self.config = SimpleNamespace(
+                text_config=SimpleNamespace(model_type="qwen3_5_moe_text", mtp_num_hidden_layers=1)
             )
-        )
+        else:
+            self.config = tiny_glm5_next_config()
+            self.config.text_config.num_nextn_predict_layers = 1
         self.model = nn.Module()
         self.model.layers = nn.ModuleList([nn.Module()])
         layer = self.model.layers[0]
@@ -65,10 +65,10 @@ def _sidecar(family, model):
 
         names = sorted(_configured_names(model))
     else:
-        names = [
-            f"model.language_model.layers.1.{suffix}"
-            for suffix in ("eh_proj.weight", "enorm.weight", "hnorm.weight", "mlp.experts.0.gate_proj.weight")
-        ]
+        from arctic_platform.model.implementations.glm53.auxiliary_weights import _required_layer_names
+
+        prefix = f"model.language_model.layers.{model.config.text_config.num_hidden_layers}."
+        names = sorted(_required_layer_names(model.config, prefix, set()))
     return {
         name: (
             (torch.arange(6, dtype=torch.float32).reshape(2, 3) + index).to(
@@ -80,6 +80,7 @@ def _sidecar(family, model):
 
 
 def _checkpoint_worker(rank, rendezvous, directory, family, fault):
+    import deepspeed
     import deepspeed.utils.groups as groups
 
     from arctic_platform.model import iter_model_weights
@@ -93,6 +94,7 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
+        deepspeed.init_distributed(dist_backend="gloo", auto_mpi_discovery=False)
         groups._EXPERT_PARALLEL_GROUP["ep_size_2"] = dist.group.WORLD
         model = _CheckpointFixture(family, rank)
         payload = _sidecar(family, model)
@@ -113,51 +115,48 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
                 json.dumps({"weight_map": dict.fromkeys(payload, "model.safetensors")})
             )
         dist.barrier()
+        # Capture records errors so ordinary loading/synchronization remains available.
+        # Peers intentionally have no usable source path: only rank zero may access sidecars.
+        capture(model, source if rank == 0 else Path(directory) / "absent-on-peer")
+        failure_attribute = "_ap_preserved_mtp_failure" if family == "qwen" else "_ap_preserved_glm_auxiliary_failure"
+        assert (getattr(model, failure_attribute, None) is not None) == (fault == "capture")
+        register_weight_export(model, WeightExportContract(hf=builder))
+        # Ordinary synchronization never includes prediction tensors, even after capture fails.
+        synced = dict(iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False))
+        assert not set(synced) & set(payload)
+        live_name = "model.layers.0.mlp.experts.w2"
+        live_weight = torch.cat([torch.arange(6, dtype=torch.float32).reshape(2, 3) + offset for offset in (0, 10)])
+        assert set(synced) == ({live_name} if rank == 0 else set())
+        if rank == 0:
+            torch_assert_equal(synced[live_name], live_weight)
+        if rank == 0 and fault == "export":
+            model.__dict__.pop(attribute)
         try:
-            # Peers intentionally have no usable source path: only rank zero may access sidecars.
-            capture(model, source if rank == 0 else Path(directory) / "absent-on-peer")
+            exported = dict(iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False, include_skipped=True))
         except RuntimeError as error:
-            assert fault == "capture", str(error)
+            assert fault in ("capture", "export"), str(error)
             message = str(error)
+            assert "Cannot export preserved" in message
         else:
-            assert fault != "capture", "missing sidecar capture was accepted"
-            register_weight_export(model, WeightExportContract(hf=builder))
-            # Ordinary synchronization never includes prediction tensors.
-            synced = dict(iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False))
-            assert not set(synced) & set(payload)
-            if rank == 0 and fault == "export":
-                model.__dict__.pop(attribute)
-            try:
-                exported = dict(
-                    iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False, include_skipped=True)
-                )
-            except RuntimeError as error:
-                assert fault == "export", str(error)
-                message = str(error)
+            assert fault == "none", "rank returned success for a failed full export"
+            message = None
+            if rank == 0:
+                expected = {live_name: live_weight, **payload}
+                assert set(exported) == set(expected)
+                for name, wanted in expected.items():
+                    assert exported[name].dtype == wanted.dtype
+                    torch_assert_equal(exported[name], wanted)
+                destination = Path(directory) / "exported"
+                save_exported_state_dict(exported, str(destination))
+                reloaded = {}
+                for shard in destination.glob("*.safetensors"):
+                    reloaded.update(load_file(shard))
+                assert set(reloaded) == set(expected)
+                for name, wanted in expected.items():
+                    assert reloaded[name].dtype == wanted.dtype
+                    torch_assert_equal(reloaded[name], wanted)
             else:
-                assert fault == "none", "rank returned success for a failed full export"
-                message = None
-                if rank == 0:
-                    expected = {
-                        "model.layers.0.mlp.experts.w2": torch.cat(
-                            [torch.arange(6, dtype=torch.float32).reshape(2, 3) + offset for offset in (0, 10)]
-                        ),
-                        **payload,
-                    }
-                    assert set(exported) == set(expected)
-                    for name, wanted in expected.items():
-                        torch_assert_equal(exported[name], wanted)
-                    destination = Path(directory) / "exported"
-                    save_exported_state_dict(exported, str(destination))
-                    reloaded = {}
-                    for shard in destination.glob("*.safetensors"):
-                        reloaded.update(load_file(shard))
-                    assert set(reloaded) == set(expected)
-                    for name, wanted in expected.items():
-                        assert reloaded[name].dtype == wanted.dtype
-                        torch_assert_equal(reloaded[name], wanted)
-                else:
-                    assert exported == {}
+                assert exported == {}
         # This real collective proves both ranks reach the same terminal status without a stuck peer.
         messages = [None, None]
         dist.all_gather_object(messages, message)
