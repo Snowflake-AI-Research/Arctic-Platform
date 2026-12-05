@@ -5,11 +5,15 @@ as the engine's output path; only the engine core is replaced, by
 ``EngineCoreOutput`` steps laid out as the sampler lays out its logprob rows:
 ``[m, 1 + w]`` per step, column 0 the emitted token, then the batch's widest
 top-w by log-prob, with m > 1 when speculative decoding emits several tokens.
+The steps are synthetic, or come from vLLM's own sampler and rejection-sampler
+log-prob code.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -26,6 +30,8 @@ VOCAB, K, BATCH_K = 16, 4, 6
 # (accepted drafts, then the resampled or bonus token). 300 tokens outgrow the first buffer.
 STEP_SIZES = [1, 3, 4, 2] * 30
 MASKED_ROW, OUTSIDE_ROW, INSIDE_ROW = 5, 6, 7
+# (verify rows, tokens kept) per vLLM step: decode steps, a fully accepted speculative step, partly rejected ones.
+VLLM_STEPS = [(1, 1), (4, 4), (4, 2), (3, 1), (1, 1)] * 4
 SAMPLED_ONLY = {"logprobs": K, "return_sampled_logprobs_only": True}
 DENSE = {**SAMPLED_ONLY, REQUEST_KEY: True}
 
@@ -52,16 +58,26 @@ def _engine_rows(logprobs, sampled):
     return ids, values, ranks
 
 
-def _generate(sampling_params: dict) -> dict:
-    from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
-    from vllm.v1.engine.output_processor import OutputProcessor
+def _synthetic_steps():
     from vllm.v1.outputs import LogprobsLists
-
-    from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
     logprobs, sampled = _target_rows()
     ids, values, ranks = _engine_rows(logprobs, sampled)
     bounds = np.cumsum([0, *STEP_SIZES])
+    return [
+        (sampled[a:b].tolist(), LogprobsLists(ids[a:b], values[a:b], ranks[a:b]))
+        for a, b in zip(bounds[:-1], bounds[1:])
+    ]
+
+
+def _generate(sampling_params: dict, steps=None) -> dict:
+    """One request through the worker; ``steps`` are the engine's ``(token ids, LogprobsLists)`` per step."""
+    from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+    from vllm.v1.engine.output_processor import OutputProcessor
+
+    from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
+
+    steps = _synthetic_steps() if steps is None else steps
 
     async def generate_once(prompt_input, params, request_id, **_kwargs):
         processor = OutputProcessor(None, log_stats=False)
@@ -72,12 +88,12 @@ def _generate(sampling_params: dict) -> dict:
             ),
             None,
         )
-        for a, b in zip(bounds[:-1], bounds[1:]):
+        for i, (token_ids, logprobs_lists) in enumerate(steps):
             out = processor.process_outputs([EngineCoreOutput(
                 request_id,
-                sampled[a:b].tolist(),
-                new_logprobs=LogprobsLists(ids[a:b], values[a:b], ranks[a:b]),
-                finish_reason=FinishReason.LENGTH if b == bounds[-1] else None,
+                token_ids,
+                new_logprobs=logprobs_lists,
+                finish_reason=FinishReason.LENGTH if i == len(steps) - 1 else None,
             )])
         return out.request_outputs[0]
 
@@ -105,11 +121,9 @@ def patched(monkeypatch):
     return LogprobsProcessor
 
 
-def test_dense_rows_equal_the_dict_path_row_for_row_across_speculative_steps(patched):
-    dense = _generate(DENSE)
-    dicts = _generate({"logprobs": K})["logprobs"]
-    n = sum(STEP_SIZES)
-    assert len(dense["token_ids"]) == len(dense["logprobs"]) == len(dicts) == n
+def _assert_dense_rows_equal_dicts(dense, dicts):
+    n = len(dicts)
+    assert len(dense["token_ids"]) == len(dense["logprobs"]) == n
     assert dense["topk_token_ids"].dtype == torch.int32 and dense["topk_token_ids"].shape == (n * K,)
     assert dense["topk_logprobs"].dtype == torch.float32 and dense["topk_logprobs"].shape == (n * K,)
 
@@ -126,6 +140,12 @@ def test_dense_rows_equal_the_dict_path_row_for_row_across_speculative_steps(pat
         assert len(rest) == (~filled).sum() and np.all(np.isneginf(rest))
 
 
+def test_dense_rows_equal_the_dict_path_row_for_row_across_speculative_steps(patched):
+    dicts = _generate({"logprobs": K})["logprobs"]
+    assert len(dicts) == sum(STEP_SIZES)
+    _assert_dense_rows_equal_dicts(_generate(DENSE), dicts)
+
+
 def test_dense_rows_are_the_top_k_of_the_target_row(patched):
     logprobs, sampled = _target_rows()
     dense = _generate(DENSE)
@@ -139,6 +159,71 @@ def test_dense_rows_are_the_top_k_of_the_target_row(patched):
     np.testing.assert_array_equal(dense["logprobs"], logprobs[np.arange(n), sampled])
     assert (ids[MASKED_ROW] == -1).sum() == K - 2
     assert sampled[OUTSIDE_ROW] not in ids[OUTSIDE_ROW] and sampled[INSIDE_ROW] == ids[INSIDE_ROW, 1]
+
+
+def _vllm_steps(greedy: bool):
+    """Engine steps from vLLM's sampler code: each step draws with ``gumbel_sample``; a one-token step scores
+    with ``compute_topk_scores`` (``Sampler``), a speculative step with ``RejectionSampler._get_logprobs_tensors``
+    over its verify rows, keeping the first ``kept`` as the scheduler does.
+
+    Returns the logits, each emitted token's logits row, and the steps.
+    """
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+    torch.manual_seed(0)
+    logits = 3 * torch.randn(sum(m for m, _ in VLLM_STEPS), 2 * 1024 + 3)  # past the kernels' 1024-wide block
+    logits[MASKED_ROW, 2:] = float("-inf")
+    raw = SimpleNamespace(logprobs_mode="raw_logprobs")
+    rejection = SimpleNamespace(enable_adaptive_verification=False, sampler=raw)
+    rows, steps, start = [], [], 0
+    for m, kept in VLLM_STEPS:
+        verify = logits[start : start + m]
+        sampled = gumbel_sample(
+            verify, torch.zeros(m, dtype=torch.int32), torch.tensor([0.0 if greedy else 1.0]), torch.tensor([7]),
+            torch.arange(start, start + m), apply_temperature=False, is_drafting=False,
+        )
+        if m == 1:
+            tensors = compute_topk_scores(verify, BATCH_K, sampled)
+        else:
+            tensors = RejectionSampler._get_logprobs_tensors(
+                rejection, sampled.view(1, m), torch.tensor([kept]), verify, torch.tensor([0, m]), np.array([0, m]),
+                BATCH_K,
+            )
+        steps.append((sampled[:kept].tolist(), tensors.tolists().slice_request(0, kept)))
+        rows.extend(range(start, start + kept))
+        start += m
+    return logits, rows, steps
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1",
+    reason="vLLM's sampler kernels are Triton: run on a GPU or with TRITON_INTERPRET=1",
+)
+@pytest.mark.parametrize("greedy", [True, False], ids=["greedy", "sampled"])
+def test_vllm_sampler_rows_give_the_target_top_k_and_the_sampled_log_prob_bit_for_bit(patched, greedy):
+    logits, rows, steps = _vllm_steps(greedy)
+    dense = _generate(DENSE, steps)
+    _assert_dense_rows_equal_dicts(dense, _generate({"logprobs": K}, steps)["logprobs"])
+    n = len(rows)
+    ids = dense["topk_token_ids"].view(n, K).numpy()
+    head = dense["topk_logprobs"].view(n, K).numpy()
+
+    target = torch.log_softmax(logits[rows].double(), dim=-1).numpy()
+    expected_ids = np.argsort(-target, axis=1, kind="stable")[:, :K]
+    expected = np.take_along_axis(target, expected_ids, axis=1)
+    np.testing.assert_array_equal(ids, np.where(np.isneginf(expected), -1, expected_ids))
+    np.testing.assert_allclose(head, expected, rtol=1e-5)
+
+    in_head = ids == np.array(dense["token_ids"])[:, None]
+    row, slot = np.nonzero(in_head)
+    sampled = np.array(dense["logprobs"], dtype=np.float32)
+    np.testing.assert_array_equal(head[row, slot].view(np.int32), sampled[row].view(np.int32))
+    if greedy:
+        assert in_head[:, 0].all()
+    else:
+        assert in_head[:, 1:].any() and not in_head.any(axis=1).all()
 
 
 def test_a_request_without_the_key_gets_the_row_it_got_before(patched):
@@ -167,12 +252,19 @@ def test_stage_moves_the_key_into_extra_args():
 
 
 @pytest.mark.parametrize(
-    "value, sampled_only, num_logprobs",
-    [(False, True, K), ("true", True, K), (True, False, K), (True, True, None), (True, True, 0)],
+    "params, sampled_only",
+    [
+        ({REQUEST_KEY: False, "logprobs": K}, True),
+        ({REQUEST_KEY: "true", "logprobs": K}, True),
+        ({REQUEST_KEY: True, "logprobs": K}, False),
+        ({REQUEST_KEY: True}, True),
+        ({REQUEST_KEY: True, "logprobs": 0}, True),
+        ({REQUEST_KEY: True, "logprobs": K, "logprob_token_ids": [1]}, True),
+    ],
 )
-def test_stage_refuses_what_it_cannot_honour(value, sampled_only, num_logprobs):
+def test_stage_refuses_what_it_cannot_honour(params, sampled_only):
     with pytest.raises(ValueError, match=REQUEST_KEY):
-        stage_sampling_params({REQUEST_KEY: value, "logprobs": num_logprobs}, sampled_logprobs_only=sampled_only)
+        stage_sampling_params(params, sampled_logprobs_only=sampled_only)
 
 
 def test_patch_is_idempotent_beside_the_dense_prompt_patch(patched):

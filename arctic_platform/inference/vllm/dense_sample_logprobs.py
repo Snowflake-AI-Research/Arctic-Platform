@@ -25,7 +25,9 @@ result vectors, n = ``len(token_ids)``:
   sampled token's ``logprobs`` entry comes from.
 
 A slot the sampler could not fill (fewer than k finite log-probs, as under a
-grammar mask) carries id -1 and log-prob -inf. ``logprobs`` keeps its values.
+grammar mask) carries id -1 and log-prob -inf. ``logprobs`` keeps its values;
+where the sampled token is in the head, its head entry has the same float32
+bits (vLLM scores column 0 and the top-k in one pass over the row).
 The engine's rows are copied into arrays as they arrive: no ``Logprob``
 objects, no per-position dicts, no detokenized candidates. A request without
 the key runs vLLM's own path.
@@ -65,17 +67,19 @@ def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool)
 
     Raises:
         ValueError: the key is anything but true, or comes without
-            ``return_sampled_logprobs_only = true`` and ``logprobs >= 1``.
+            ``return_sampled_logprobs_only = true`` and ``logprobs >= 1``, or with
+            ``logprob_token_ids`` (vLLM then returns those ids in place of the top-k).
     """
     if REQUEST_KEY not in sampling_params:
         return False
     value = sampling_params.pop(REQUEST_KEY)
     num_logprobs = sampling_params.get("logprobs")
-    if value is not True or not sampled_logprobs_only or num_logprobs is None or num_logprobs < 1:
+    token_ids = sampling_params.get("logprob_token_ids")
+    if value is not True or not sampled_logprobs_only or num_logprobs is None or num_logprobs < 1 or token_ids:
         raise ValueError(
-            f"{REQUEST_KEY} must be true, with return_sampled_logprobs_only=true and logprobs >= 1; "
-            f"got {REQUEST_KEY}={value!r}, return_sampled_logprobs_only={sampled_logprobs_only!r}, "
-            f"logprobs={num_logprobs!r}"
+            f"{REQUEST_KEY} must be true, with return_sampled_logprobs_only=true, logprobs >= 1 and no "
+            f"logprob_token_ids; got {REQUEST_KEY}={value!r}, return_sampled_logprobs_only={sampled_logprobs_only!r}, "
+            f"logprobs={num_logprobs!r}, logprob_token_ids={token_ids!r}"
         )
     sampling_params["extra_args"] = {**(sampling_params.get("extra_args") or {}), REQUEST_KEY: True}
     return True
