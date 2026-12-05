@@ -20,14 +20,20 @@ from __future__ import annotations
 from typing import Any
 from typing import Dict
 from typing import List
+from typing import Optional
 
 import torch
 
+from .groups import batch_tensor
 from .layout import PackedLayout
 from .layout import layout_for_own_positions
 from .layout import layout_for_position_ids
 from .layout import require_stash_inside_context
+from .media import split_media
+from .media import window_media
+from .media_spec import MediaSpec
 from .pack import PackMetadata
+from .pack import is_mrope_position_ids
 from .walk import map_batch_values
 
 
@@ -52,20 +58,37 @@ def token_shard(
     metadata: PackMetadata,
     shard_count: int,
     shard_index: int,
+    *,
+    spec: Optional[MediaSpec] = None,
+    spatial_merge_size: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Slice a packed ``[1, T, ...]`` call down to one shard's contiguous token window.
 
     Concatenating the shards' windows in index order reproduces the packed sequence exactly, which is what the
     provider adapters rely on when they all-gather ``position_ids`` to rebuild global varlen boundaries.
+    Multimodal ``[channels, 1, T]`` positions are cut on their token axis the same way.
+
+    Media is not cut: a window gets every image or video whose tokens sit inside it, whole (``window_media``).
+    An item whose tokens straddle any of the call's window boundaries is refused on every shard alike, with a
+    ValueError naming the item, its token span and the boundary; a caller avoids it by moving the boundary off
+    the item, padding or reordering the text before it. Finding those tokens takes the call's packed
+    ``mm_token_type_ids``, the model's media ``spec`` and its ``spatial_merge_size``, which a call carrying media
+    must pass.
+
+    Each window owns its storage. A slice of a ``[1, T]`` tensor is already contiguous, so ``contiguous()`` would
+    return a view of the whole call, and pickling a view copies its whole storage.
     """
     start, end = token_window(metadata.padded_tokens, shard_count, shard_index)
     unpadded_tokens = int(metadata.cu_seqlens[-1])
+    packed, media = split_media(packed, spec=spec)
 
     def sliced(key: str, value):
+        if is_mrope_position_ids(key, value, metadata.padded_tokens):
+            return value[:, :, start:end].clone(memory_format=torch.contiguous_format)
         if torch.is_tensor(value) and value.ndim >= 2:
             token_count = int(value.shape[1])
             if token_count == metadata.padded_tokens:
-                return value[:, start:end].contiguous()
+                return value[:, start:end].clone(memory_format=torch.contiguous_format)
             if token_count == unpadded_tokens != metadata.padded_tokens:
                 raise ValueError(
                     f"{key!r} still has the unpadded token width ({token_count}, packed width is "
@@ -74,7 +97,21 @@ def token_shard(
                 )
         return value
 
-    return map_batch_values(packed, sliced)
+    window = map_batch_values(packed, sliced)
+    if media:
+        assert spec is not None, "split_media refuses media leaves without a spec"
+        window.update(
+            window_media(
+                media,
+                batch_tensor(packed, "mm_token_type_ids", min_dims=2),
+                metadata.cu_seqlens,
+                (start, end),
+                spec=spec,
+                spatial_merge_size=spatial_merge_size,
+                boundaries=range(0, metadata.padded_tokens + 1, max(end - start, 1)),
+            )
+        )
+    return window
 
 
 def window_cu_seqlens(
@@ -141,7 +178,7 @@ def cu_seqlens_from_position_ids(
             raise ValueError(
                 f"active PackedLayout has {layout.num_tokens} packed tokens but position_ids has {flat.numel()}; "
                 "sequence-parallel shards (SP >= 2) must be gathered to the whole call first, and padded calls "
-                "(pad_packed_microbatch) are not supported under prefix sharing until the executor PR"
+                "(pad_packed_microbatch) are not supported under prefix sharing"
             )
         own = layout.position_ids.to(device=flat.device, dtype=flat.dtype)
         if not torch.equal(own, flat):
