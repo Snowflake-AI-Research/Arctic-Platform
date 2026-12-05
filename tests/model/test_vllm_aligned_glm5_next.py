@@ -1108,6 +1108,13 @@ def test_a_planned_call_with_the_stock_plan_gradient_returns_exact_values_with_t
     (out * weights).sum().backward()
     assert torch.allclose(scale.grad, (weights * labels.float()).sum())
 
+    calls = len(grad_inside)
+    stale = torch.zeros(1, 6, 1, 3, dtype=torch.int32)  # the client's mark: no position computed
+    out = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                       vllm_aligned_plan=stale)["logprobs"]  # fmt: skip
+    assert len(grad_inside) == calls  # no exact forward
+    assert torch.equal(out.detach(), scale.detach() * labels.float())
+
 
 def test_the_stock_pass_checkpoints_each_layer_and_restores_the_layers_after():
     from transformers.modeling_layers import GradientCheckpointingLayer

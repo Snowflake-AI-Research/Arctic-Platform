@@ -112,7 +112,8 @@ SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
 # value, stock gradient). "compare": as "stock", and on the first PLAN_COMPARE_CALLS such calls rank 0 first logs how
 # the two gradients of the trained tokens' summed logprobs differ on some parameters (_compare_plan_gradients).
 # "stock_all": as "stock" for every call with autograd, with a plan or not: the whole backward is the stock trainer's
-# (so its options that act on the stock backward, combine_replay and router_replay_recompute, apply).
+# (so its options that act on the stock backward, combine_replay and router_replay_recompute, apply). A call whose plan
+# computes no position (the client's mark for a call with no turn at the trainer's weights) skips the exact forward.
 PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
 PLAN_COMPARE_CALLS = 2
 # "1": time the forward's and backward's phases with CUDA events; rank 0 logs the totals at the next call ("all":
@@ -2721,6 +2722,15 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
                                                    dss_compute_logprobs=True, **kwargs)  # fmt: skip
         return out["logprobs"].view(input_ids.shape).float()
 
+    if mode == "stock_all" and plan is not None:
+        # The client marks a call none of whose turns the trainer can match (sampled at older weights) with a plan
+        # that computes no position: its logprobs are the stock forward's. Every rank must agree, as the exact
+        # forward's collectives span the data-parallel groups.
+        computes = bool((plan[..., 0] > 0).any())
+        if not _any_rank(computes):
+            return {"logprobs": stock()}
+        if not computes:
+            plan = None  # other ranks run the exact forward: this one runs its plan-free one alongside
     if mode == "compare" and plan is not None and _PLAN_CALLS[0] < PLAN_COMPARE_CALLS:
         value, reference = _compare_plan_gradients(self, exact, stock, trained.view(input_ids.shape))
     else:
@@ -2732,6 +2742,16 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
 
 
 _PLAN_CALLS = [0]
+
+
+def _any_rank(flag: bool) -> bool:
+    """Whether ``flag`` holds on any rank of the default group (``flag`` alone when not distributed)."""
+    if not torch.distributed.is_initialized():
+        return flag
+    device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    value = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX)
+    return bool(value.item())
 
 
 @contextlib.contextmanager
