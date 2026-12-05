@@ -2733,16 +2733,22 @@ _PLAN_CALLS = [0]
 @contextlib.contextmanager
 def _checkpointed_layers(layers: Any):
     """Each decoder layer recomputed in the backward (non-reentrant checkpointing). The aligned model never turns the
-    stock layers' checkpointing on, so a stock forward with autograd would otherwise keep every layer's activations."""
+    stock layers' checkpointing on, so a stock forward with autograd would otherwise keep every layer's activations.
+    As the stock trainer's whole-block checkpointing: the recompute runs to the block's end (an early stop skips the
+    MoE's combine and leaves the expert-parallel backend's handles pending), and each router replays the experts it
+    chose in the forward (a recomputed top-k can differ in the last bits, and with it every shape in the block)."""
     import functools
 
     from torch.utils.checkpoint import checkpoint
 
+    from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
+
     saved = [(layer, layer.gradient_checkpointing, getattr(layer, "_gradient_checkpointing_func", None), layer.training)
              for layer in layers]  # fmt: skip
     for layer, *_ in saved:
+        install_self_router_replay(layer)
         layer.gradient_checkpointing = True
-        layer._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=False)
+        layer._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=False, early_stop=False)
         layer.training = True
     try:
         yield
