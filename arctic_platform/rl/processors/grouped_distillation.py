@@ -1002,6 +1002,10 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
         kd = None
         try:
             kd = resolve_kd_term(config, context)
+            if kd is not None and config.get("score_centering_topk"):
+                raise ValueError(
+                    "score_centering_topk > 0 is not supported with kd_coef > 0: both need group_token_ids"
+                )
             if kd is not None:
                 super().validation_callback(context, config)
                 local_weight_sum = float(self._weights(context).sum(dtype=torch.float64).item())

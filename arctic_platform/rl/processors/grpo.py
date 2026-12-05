@@ -34,8 +34,10 @@ from arctic_platform.common.registry import register_loss_fn
 from .base_loss import PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
 from .functional import RATIO_MASK_CONFIG_KEYS
+from .functional import SCORE_CENTERING_METRICS
 from .functional import EchoBatchDenominator
 from .functional import RatioMasks
+from .functional import ScoreCenteringHead
 from .functional import _config_nonnegative
 from .functional import _full_observation_denominator
 from .functional import _get_sequence_parallel_group
@@ -147,9 +149,29 @@ def _source_statistics(stat: dict, mask: torch.Tensor) -> dict[str, float]:
     return metrics
 
 
+_SCORE_CENTERING_MEANS = (
+    ("score_centering_coef_abs_mean", "score_centering_coef_abs_sum", "score_centering_token_count"),
+    ("score_centering_term_mean", "score_centering_term_sum", "score_centering_token_count"),
+    ("score_centering_sampler_head_mass_mean", "score_centering_sampler_head_mass_sum", "score_centering_token_count"),
+    ("score_centering_trainer_head_mass_mean", "score_centering_trainer_head_mass_sum", "score_centering_token_count"),
+    ("score_centering_sampled_in_head_frac", "score_centering_sampled_in_head_count", "score_centering_token_count"),
+    (
+        "score_centering_sampled_logq_gap_mean",
+        "score_centering_sampled_logq_gap_sum",
+        "score_centering_sampled_in_head_count",
+    ),
+    ("score_centering_head_kl_mean", "score_centering_head_kl_sum", "score_centering_token_count"),
+)
+
+
 def _grpo_metrics_callback(_worker_metrics: Sequence[dict], metrics: dict) -> None:
     if {"sampler_kl_sum", "sampler_kl_token_count"}.issubset(metrics):
         metrics["sampler_kl"] = float(metrics["sampler_kl_sum"]) / max(float(metrics["sampler_kl_token_count"]), 1.0)
+    if "score_centering_token_count" in metrics:
+        metrics.update(
+            (name, float(metrics[total]) / max(float(metrics[count]), 1.0))
+            for name, total, count in _SCORE_CENTERING_MEANS
+        )
     totals = {
         "grpo_stats_token_count",
         "grpo_importance_weight_sum",
@@ -410,6 +432,7 @@ def _internal_grpo_loss_fn(
     teacher_clip: float | None = None,
     teacher_clip_negative: float | None = None,
     ratio_masks: RatioMasks | None = None,
+    score_centering_topk: int = 0,
 ) -> Tuple[torch.Tensor, dict]:
     """Internal GRPO loss — same interface as dss/loss_fns/grpo.py."""
     dp_size = _resolve_dp_size(dp_size, batch_num_tokens)
@@ -496,6 +519,8 @@ def _internal_grpo_loss_fn(
             )
         if sampler_kl_coef > 0.0:
             metrics.update(sampler_kl_coef=sampler_kl_coef, sampler_kl_token_count=0.0, sampler_kl_sum=0.0)
+        if score_centering_topk:
+            metrics.update(dict.fromkeys(SCORE_CENTERING_METRICS, 0.0))
         return zero_loss, metrics
 
     # Degenerate-shard logprob sanitization. Under Ulysses SP a short/padded batch
@@ -567,6 +592,8 @@ def _internal_grpo_loss_fn(
             metrics.update(nll_trainable_token_count=0.0, nll_sum=0.0)
         if sampler_kl_coef > 0.0:
             metrics.update(sampler_kl_coef=sampler_kl_coef, sampler_kl_token_count=0.0, sampler_kl_sum=0.0)
+        if score_centering_topk:
+            metrics.update(dict.fromkeys(SCORE_CENTERING_METRICS, 0.0))
     else:
         if use_sapo_loss and use_cispo_loss:
             raise ValueError("use_sapo_loss and use_cispo_loss are mutually exclusive.")
@@ -625,6 +652,7 @@ def _internal_grpo_loss_fn(
                 nll_mask=nll_mask,
                 ratio_masks=ratio_masks,
                 ratio_m2_keep=ratio_m2_keep,
+                score_centering=input_data["score_centering_head"],
             )
         else:
             loss, stat = ppo_actor_loss_fn(
@@ -732,6 +760,8 @@ def _internal_grpo_loss_fn(
         metrics["grpo_entropy_sum"] = float(torch.where(stats_mask, entropy.double(), 0.0).sum())
         metrics.update(stat.get("ratio_mask_metrics", {}))
         metrics.update(sampler_kl_metrics)
+        if score_centering_topk:
+            metrics.update(stat["score_centering_metrics"])
         if nll_mask is not None:
             metrics.update(
                 nll_trainable_token_count=float(nll_mask.sum()),
@@ -869,6 +899,7 @@ _GRPO_CONFIG_DEFAULTS: dict[str, Any] = {
     "sampler_kl_coef": 0.0,
     "sampler_kl_type": "k1",
     "sampler_kl_ratio_cap": 5.0,
+    "score_centering_topk": 0,
 }
 _ECHO_CONFIG_DEFAULTS: dict[str, Any] = {
     "aux_ce_weight": None,
@@ -885,6 +916,18 @@ def _grpo_config_values(config: dict) -> dict:
     values = {**_GRPO_CONFIG_DEFAULTS, **_ECHO_CONFIG_DEFAULTS}
     values.update((key, config[key]) for key in values.keys() & config.keys())
     return values
+
+
+def _score_centering_head(model_outputs: dict, context: dict, logprobs: torch.Tensor) -> ScoreCenteringHead:
+    """The sampler's head columns and the grouped head's output, in ``logprobs``' layout plus a trailing head axis."""
+    token_ids = context["sampler_topk_token_ids"].to(logprobs.device)
+    width = token_ids.shape[-1]
+    return ScoreCenteringHead(
+        token_ids=token_ids.reshape(*logprobs.shape, width),
+        sampler_log_probs=context["sampler_topk_log_probs"].to(logprobs.device).reshape(*logprobs.shape, width),
+        group_log_probs=model_outputs["group_log_probs"].reshape(*logprobs.shape, width + 1),
+        sampled_token_ids=context["labels"].to(logprobs.device).reshape(logprobs.shape),
+    )
 
 
 def _grpo_loss(
@@ -970,6 +1013,11 @@ def _grpo_loss(
         ``|log r| = log(cap)``); optional context ``sampler_kl_weights`` gives ``w`` per token, or on a padded request
         as one value per sequence that each of its tokens takes (finite, non-negative, default 1; required to carry
         ``sequence_loss_weights`` under token-mean),
+        ``score_centering_topk`` (default 0, off; k in 1..20 adds the score-centering term of
+        ``functional._score_centering_term`` over the sampler's top-k head, read from context
+        ``sampler_topk_token_ids`` and ``sampler_topk_log_probs`` (``[..., k]`` beside ``loss_mask``, id -1 for a pad)
+        and the grouped LM head's ``group_log_probs``; only for loss_fns ``grpo`` and ``ap_grpo`` with CISPO, see
+        :func:`_validate_score_centering`),
         ``aux_ce_weight`` (λ of the ECHO Environment-Prediction auxiliary
         loss, arXiv 2605.24517, IN PAPER UNITS: set it exactly as the paper's
         λ — the implementation compensates for the aggregation mode's
@@ -1072,6 +1120,9 @@ def _grpo_loss(
         "echo_observation_mask": context.get("echo_observation_mask"),
         "echo_observation_token_counts": context.get("echo_observation_token_counts"),
         "labels": context.get("labels"),
+        "score_centering_head": (
+            _score_centering_head(model_outputs, context, logprobs) if values["score_centering_topk"] else None
+        ),
     }
     if input_data["sft_mask"] is not None:
         input_data["sft_mask"] = input_data["sft_mask"].to(logprobs.device)
@@ -1196,6 +1247,18 @@ def _grpo_model_call_count_callback(model_call_counts: Sequence[int | None], con
         raise ValueError(
             f"{', '.join(required)} requires exactly one synchronized model call per worker, got {counts!r}"
         )
+
+
+def _grpo_model_forward_callback(model_kwargs: dict, context: dict, config: dict, output_keys: list[str]) -> None:
+    """Ask the grouped LM head for the sampler's top-k head when score centering is on."""
+    if config.get("score_centering_topk") and model_kwargs.get("dss_compute_logprobs"):
+        token_ids = context["sampler_topk_token_ids"]
+        # Generic padding writes id 0 into the column: only the loss_mask positions carry a head.
+        trained = context["loss_mask"].to(token_ids.device).bool()[..., None]
+        model_kwargs["group_token_ids"] = torch.where(trained, token_ids, -1).reshape(
+            *context["input_ids"].shape, token_ids.shape[-1]
+        )
+        output_keys.append("group_log_probs")
 
 
 def _grpo_preflight_mask(microbatch: dict) -> torch.Tensor:
@@ -1530,10 +1593,61 @@ def _validate_plain_config(config: dict, variant: _GrpoVariant) -> None:
     _reject_entropy_coeff(config, variant.plain_name)
 
 
+_SCORE_CENTERING_MAX_TOPK = 20
+_SCORE_CENTERING_COLUMNS = ("sampler_topk_token_ids", "sampler_topk_log_probs")
+_SCORE_CENTERING_EXCLUDED_KEYS = (
+    "prob_diff_mask_max_pos",
+    "prob_diff_mask_max_neg",
+    "seq_mask_bounds_pos",
+    "seq_mask_bounds_neg",
+    "ratio_m2_threshold",
+)
+# Options that change the policy term's mask or weight beyond its clip and ratio band; the mixed variants refuse them.
+_EXTRA_WEIGHT_CONFIG_KEYS = ("m2_threshold", "c_clip", "behav_imp_weight_cap", "current_version")
+_EXTRA_WEIGHT_CONTEXT_KEYS = ("prox_logp_shifted", "rollout_is_weights")
+
+
+def _validate_score_centering(context: dict, config: dict, loss_fn_name: str) -> None:
+    """Refuse every setting under which the term would not centre the policy term's gradient, naming each one."""
+    topk = config.get("score_centering_topk", 0)
+    if isinstance(topk, bool) or not isinstance(topk, int) or not 0 <= topk <= _SCORE_CENTERING_MAX_TOPK:
+        raise ValueError(f"score_centering_topk must be an integer in [0, {_SCORE_CENTERING_MAX_TOPK}], got {topk!r}")
+    if topk == 0:
+        return
+    temperature = context.get("temperature")
+    conflicts = {
+        f"loss_fn={loss_fn_name!r}": (
+            loss_fn_name not in (_CORTEX_GRPO_VARIANT.plain_name, _AP_GRPO_VARIANT.plain_name)
+        ),
+        "use_cispo_loss": config.get("use_cispo_loss") is not True,
+        "importance_sampling_level": config.get("importance_sampling_level", "token") != "token",
+        "prox_logp_method": config.get("prox_logp_method", PROX_LOGP_METHOD_RECOMPUTE) != PROX_LOGP_METHOD_RECOMPUTE,
+        **{key: config.get(key) is not None for key in _EXTRA_WEIGHT_CONFIG_KEYS},
+        **{f"context {key}": context.get(key) is not None for key in _EXTRA_WEIGHT_CONTEXT_KEYS},
+        "teacher_tau": config.get("teacher_tau") not in (None, 0),
+        "ratio_mask_rebalance": config.get("ratio_mask_rebalance", False) is not False,
+        **{key: key in config for key in _SCORE_CENTERING_EXCLUDED_KEYS},
+        "temperature": temperature is not None and not bool((torch.as_tensor(temperature) == 1).all()),
+    }
+    refused = [name for name, hit in conflicts.items() if hit]
+    if refused:
+        raise ValueError(f"score_centering_topk={topk} is not supported with {refused}")
+    if not torch.is_tensor(context.get("old_log_probs_shifted")):
+        raise ValueError(f"score_centering_topk={topk} requires context 'old_log_probs_shifted'")
+    for name in _SCORE_CENTERING_COLUMNS:
+        value = context.get(name)
+        if not torch.is_tensor(value) or tuple(value.shape[-1:]) != (topk,):
+            raise ValueError(
+                f"score_centering_topk={topk} requires context {name!r} with trailing size {topk}, "
+                f"got {_describe_context_value(value)}"
+            )
+
+
 def _validate_plain_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -> None:
     context, _ = _validate_grpo_context(context, config, variant)
     _reject_nll_mask(context, variant)
     _validate_plain_config(config, variant)
+    _validate_score_centering(context, config, variant.plain_name)
 
 
 def _run_synchronized_grpo_validation(context: dict, config: dict, validator) -> None:
@@ -1567,6 +1681,7 @@ def _grpo_registration(variant: _GrpoVariant, validator, *, mixed: bool = False,
         "validation_callback": partial(_grpo_validation_callback, validator=validator, variant=variant),
         "packed_loss_reduction": partial(_grpo_packed_loss_reduction, variant=variant, mixed=mixed, echo=echo),
         "model_call_count_callback": _grpo_model_call_count_callback,
+        "model_forward_callback": _grpo_model_forward_callback,
         "metrics_callback": _grpo_metrics_callback,
     }
 
@@ -1635,10 +1750,10 @@ def _validate_mixed_config(context: dict, config: dict, variant: _GrpoVariant) -
     for key in ("use_sapo_loss", "use_decoupled_loss", "use_kl_loss"):
         if config.get(key):
             raise ValueError(f"{name} does not support config {key}={config[key]!r}")
-    for key in ("m2_threshold", "c_clip", "behav_imp_weight_cap", "current_version"):
+    for key in _EXTRA_WEIGHT_CONFIG_KEYS:
         if config.get(key) is not None:
             raise ValueError(f"{name} does not support config {key}={config[key]!r}; omit it or send null")
-    for key in ("prox_logp_shifted", "rollout_is_weights"):
+    for key in _EXTRA_WEIGHT_CONTEXT_KEYS:
         if context.get(key) is not None:
             raise ValueError(
                 f"{name} does not support context column {key}, got {_describe_context_value(context[key])}"
@@ -1649,6 +1764,7 @@ def _validate_mixed_grpo_context(context: dict, config: dict, variant: _GrpoVari
     context, loss_mask = _validate_grpo_context(context, config, variant)
     _validate_mixed_config(context, config, variant)
     _validate_nll_mask(context["nll_mask"], loss_mask)
+    _validate_score_centering(context, config, variant.mixed_name)
 
 
 def _validate_echo_config(config: dict, loss_fn_name: str) -> None:
@@ -1680,6 +1796,7 @@ def _validate_echo_grpo_context(context: dict, config: dict, variant: _GrpoVaria
     context, loss_mask = _validate_grpo_context(context, config, variant)
     _validate_echo_config(config, variant.echo_name)
     _reject_nll_mask(context, variant)
+    _validate_score_centering(context, config, variant.echo_name)
     sft_mask = context.get("sft_mask")
     observation_mask = context.get("echo_observation_mask")
     if sft_mask is None or observation_mask is None:
