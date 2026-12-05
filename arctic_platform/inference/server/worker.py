@@ -1503,7 +1503,9 @@ class InferenceWorker(StreamingWorkerMixin):
         # Park the dense-prompt-logprobs opt-in in extra_args so SamplingParams
         # accepts it and the engine-side patch can read it back off the request.
         _stage_dense_prompt_logprobs(sampling_params)
-        _stage_dense_sample_logprobs(sampling_params, sampled_logprobs_only=return_sampled_logprobs_only)
+        _stage_dense_sample_logprobs(
+            sampling_params, sampled_logprobs_only=return_sampled_logprobs_only, engine=self.llm
+        )
         _coerce_structured_outputs_params(sampling_params)
         params = SamplingParams(**sampling_params)
         if router_replay_required and params.routed_experts_prompt_start:

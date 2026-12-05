@@ -32,6 +32,13 @@ The engine's rows are copied into arrays as they arrive: no ``Logprob``
 objects, no per-position dicts, no detokenized candidates. A request without
 the key runs vLLM's own path.
 
+The key is refused unless the engine's draw is known to follow the returned
+row: the engine's ``logprobs_mode`` is ``raw_logprobs``, and with speculative
+decoding the drafter is DFlash2 (whose acceptance test reads the scores its
+draft was drawn from), verified with ``rejection_sample_method = "standard"``
+and adaptive verification off, and the request has no structured outputs
+(a grammar may drop a refused draft before verification).
+
 vLLM coupling (the same in 0.33.0 and 0.34.0):
 
 - ``LogprobsProcessor.from_new_request`` is the only place the request's
@@ -60,15 +67,18 @@ REQUEST_KEY = "return_sampled_topk_logprobs"
 
 _PATCH_ATTR = "_dss_dense_sample_logprobs_patch"
 _INITIAL_ROWS = 256
+_DFLASH2_SPECULATOR = "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
 
 
-def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool) -> None:
+def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool, engine: Any) -> None:
     """Move :data:`REQUEST_KEY`, if set, into ``extra_args`` in place.
 
     Raises:
         ValueError: the key is anything but true, or comes without
             ``return_sampled_logprobs_only = true`` and ``logprobs >= 1``, or with
-            ``logprob_token_ids`` (vLLM then returns those ids in place of the top-k).
+            ``logprob_token_ids`` (vLLM then returns those ids in place of the top-k);
+            or ``engine`` (the ``AsyncLLM``) is configured so that its draw may not
+            follow the returned row (see the module docstring).
     """
     if REQUEST_KEY not in sampling_params:
         return
@@ -81,7 +91,30 @@ def stage_sampling_params(sampling_params: dict, *, sampled_logprobs_only: bool)
             f"logprob_token_ids; got {REQUEST_KEY}={value!r}, return_sampled_logprobs_only={sampled_logprobs_only!r}, "
             f"logprobs={num_logprobs!r}, logprob_token_ids={token_ids!r}"
         )
+    mode = engine.vllm_config.model_config.logprobs_mode
+    if mode != "raw_logprobs":
+        raise ValueError(f"{REQUEST_KEY} needs the engine's logprobs_mode='raw_logprobs'; got {mode!r}")
+    spec = engine.vllm_config.speculative_config
+    if spec is not None:
+        if not _builds_dflash2(spec):
+            raise ValueError(
+                f"{REQUEST_KEY} with speculative decoding needs the DFlash2 drafter; got speculative_config "
+                f"method={spec.method!r}, model={spec.model!r}"
+            )
+        if spec.rejection_sample_method != "standard" or spec.enable_adaptive_verification:
+            raise ValueError(
+                f"{REQUEST_KEY} with speculative decoding needs rejection_sample_method='standard' and "
+                f"enable_adaptive_verification off; got {spec.rejection_sample_method!r}, "
+                f"{spec.enable_adaptive_verification!r}"
+            )
+        if sampling_params.get("structured_outputs") is not None or sampling_params.get("guided_json") is not None:
+            raise ValueError(f"{REQUEST_KEY} with speculative decoding refuses structured_outputs and guided_json")
     sampling_params["extra_args"] = {**(sampling_params.get("extra_args") or {}), REQUEST_KEY: True}
+
+
+def _builds_dflash2(spec: Any) -> bool:
+    # vllm/v1/worker/gpu/spec_decode/__init__.py::init_speculator builds the class this config names.
+    return spec.speculator_config.speculator_class == _DFLASH2_SPECULATOR
 
 
 class DenseSampleLogprobs:

@@ -6,7 +6,8 @@ as the engine's output path; only the engine core is replaced, by
 ``[m, 1 + w]`` per step, column 0 the emitted token, then the batch's widest
 top-w by log-prob, with m > 1 when speculative decoding emits several tokens.
 The steps are synthetic, or come from vLLM's own sampler, rejection sampler and
-log-prob code.
+log-prob code. The worker's ``AsyncLLM`` is a stand-in holding the engine config
+fields staging reads.
 """
 
 from __future__ import annotations
@@ -34,6 +35,24 @@ MASKED_ROW, OUTSIDE_ROW, INSIDE_ROW = 5, 6, 7
 VLLM_STEPS = [(1, 1), (4, 4), (4, 2), (3, 1), (1, 1)] * 4
 SAMPLED_ONLY = {"logprobs": K, "return_sampled_logprobs_only": True}
 DENSE = {**SAMPLED_ONLY, REQUEST_KEY: True}
+GRAMMAR = {"structured_outputs": {"json": {"type": "object"}}}
+SPECULATORS = "vllm.v1.worker.gpu.spec_decode"
+
+
+def _engine(logprobs_mode="raw_logprobs", speculative=None):
+    """The ``AsyncLLM`` as staging reads it; ``speculative`` overrides a DFlash2 config with standard verification."""
+    spec = None
+    if speculative is not None:
+        dflash2 = SimpleNamespace(speculator_class=f"{SPECULATORS}.dflash2.speculator.DFlash2Speculator")
+        spec = SimpleNamespace(**{
+            "method": "dflash", "model": "draft", "speculator_config": dflash2,
+            "rejection_sample_method": "standard", "enable_adaptive_verification": False, **speculative,
+        })
+    model_config = SimpleNamespace(logprobs_mode=logprobs_mode)
+    return SimpleNamespace(vllm_config=SimpleNamespace(model_config=model_config, speculative_config=spec))
+
+
+ENGINE = _engine()
 
 
 def _target_rows():
@@ -66,7 +85,7 @@ def _synthetic_steps():
     return [(sampled[a:b].tolist(), rows.slice_request(a, b - a)) for a, b in zip(bounds[:-1], bounds[1:])]
 
 
-def _generate(sampling_params: dict, steps=None) -> dict:
+def _generate(sampling_params: dict, steps=None, engine=ENGINE) -> dict:
     """One request through the worker; ``steps`` are the engine's ``(token ids, LogprobsLists)`` per step."""
     from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
     from vllm.v1.engine.output_processor import OutputProcessor
@@ -104,7 +123,7 @@ def _generate(sampling_params: dict, steps=None) -> dict:
     worker.__dict__.update(
         state=WorkerLifecycleState.READY, _stream_cleanup_failed=False, _router_replay_tx=None,
         _replica_label=None, _reasoning_parser=None, _return_reasoning_content=False,
-        _active_lora_int_id=None, _generate_once=generate_once,
+        _active_lora_int_id=None, _generate_once=generate_once, llm=engine,
     )
     return asyncio.run(worker.generate([3, 1, 4], {"max_tokens": 1000, **sampling_params}))
 
@@ -262,7 +281,7 @@ def test_a_request_without_the_key_gets_the_row_it_got_before(patched):
 
 def test_stage_moves_the_key_into_extra_args():
     params = {REQUEST_KEY: True, "logprobs": K, "extra_args": {"other": 1}}
-    stage_sampling_params(params, sampled_logprobs_only=True)
+    stage_sampling_params(params, sampled_logprobs_only=True, engine=ENGINE)
     assert params == {"logprobs": K, "extra_args": {"other": 1, REQUEST_KEY: True}}
 
 
@@ -279,7 +298,37 @@ def test_stage_moves_the_key_into_extra_args():
 )
 def test_stage_refuses_what_it_cannot_honour(params, sampled_only):
     with pytest.raises(ValueError, match=REQUEST_KEY):
-        stage_sampling_params(params, sampled_logprobs_only=sampled_only)
+        stage_sampling_params(params, sampled_logprobs_only=sampled_only, engine=ENGINE)
+
+
+@pytest.mark.parametrize(
+    "engine, params, setting",
+    [
+        (_engine("processed_logprobs"), {}, "logprobs_mode"),
+        (_engine(speculative={"speculator_config": SimpleNamespace(
+            speculator_class=f"{SPECULATORS}.dflash.speculator.DFlashSpeculator")}), {}, "DFlash2 drafter"),
+        (_engine(speculative={"speculator_config": SimpleNamespace(
+            speculator_class=f"{SPECULATORS}.xpress.speculator.XPressSpeculator")}), {}, "DFlash2 drafter"),
+        (_engine(speculative={"rejection_sample_method": "block"}), {}, "rejection_sample_method"),
+        (_engine(speculative={"enable_adaptive_verification": True}), {}, "enable_adaptive_verification"),
+        (_engine(speculative={}), GRAMMAR, "structured_outputs"),
+        (_engine(speculative={}), {"guided_json": {"type": "object"}}, "guided_json"),
+    ],
+    ids=["logprobs mode", "dflash", "xpress", "block verification", "adaptive verification", "grammar",
+         "guided json"],
+)
+def test_an_engine_whose_draw_may_not_follow_the_row_is_refused(engine, params, setting):
+    with pytest.raises(ValueError, match=setting):
+        _generate({**DENSE, **params}, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "engine, params",
+    [(ENGINE, GRAMMAR), (_engine(speculative={}), {})],
+    ids=["no speculator, grammar", "dflash2"],
+)
+def test_an_engine_whose_draw_follows_the_row_is_served(patched, engine, params):
+    assert "topk_token_ids" in _generate({**DENSE, **params}, engine=engine)
 
 
 def test_patch_is_idempotent_beside_the_dense_prompt_patch(patched):
