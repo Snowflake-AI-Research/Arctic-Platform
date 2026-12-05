@@ -85,6 +85,29 @@ from .layout import shared_prefix_length
 from .layout import skip_share_if_router_disagree
 from .layout import unshared_groups
 from .layout import using_layout
+from .media import MediaBatchError
+from .media import MediaStraddleError
+from .media import check_media
+from .media import media_token_spans
+from .media import select_media_rows
+from .media import split_media
+from .media import window_media
+from .media_spec import IMAGE_MEDIA
+from .media_spec import QWEN_VL_MEDIA_SPEC
+from .media_spec import VIDEO_MEDIA
+from .media_spec import MediaKind
+from .media_spec import MediaSpec
+from .media_spec import media_spec_for
+from .media_spec import merged_item_tokens
+from .media_spec import register_media_spec
+from .media_spec import registered_media_keys
+from .media_spec import registered_media_kinds
+from .mrope import IMAGE_TOKEN_TYPE
+from .mrope import MROPE_CHANNELS
+from .mrope import TEXT_TOKEN_TYPE
+from .mrope import VIDEO_TOKEN_TYPE
+from .mrope import mrope_position_ids
+from .mrope import vision_position_ids
 from .pack import IGNORE_INDEX
 from .pack import ROW_BROADCAST_KEYS
 from .pack import PackMetadata
@@ -116,6 +139,14 @@ __all__ = [
     "PackMetadata",
     "PackedLayout",
     "PlannedCall",
+    "IMAGE_MEDIA",
+    "IMAGE_TOKEN_TYPE",
+    "MediaBatchError",
+    "MediaKind",
+    "MediaStraddleError",
+    "MediaSpec",
+    "MROPE_CHANNELS",
+    "QWEN_VL_MEDIA_SPEC",
     "ROW_BROADCAST_KEYS",
     "active_layout_requires_token_mean",
     "batch_input_ids",
@@ -123,10 +154,15 @@ __all__ = [
     "batch_position_ids",
     "batch_seqlen",
     "batch_tensor",
+    "check_media",
     "costliest_first",
     "cu_seqlens_from_position_ids",
     "is_loss_weight_key",
     "map_batch_values",
+    "media_spec_for",
+    "media_token_spans",
+    "merged_item_tokens",
+    "mrope_position_ids",
     "pack_microbatch",
     "pack_with_layout",
     "packed_token_index",
@@ -140,14 +176,20 @@ __all__ = [
     "require_router_replay_decision",
     "schedule_calls",
     "select_rows",
-    "sequence_pad_value",
+    "register_media_spec",
+    "registered_media_keys",
+    "registered_media_kinds",
+    "select_media_rows",
     "shard_valid_lengths",
     "shared_lengths",
+    "split_groups_to_count",
+    "split_media",
+    "sequence_pad_value",
     "shared_prefix_length",
     "singleton_microbatch_groups",
     "skip_share_if_router_disagree",
-    "split_groups_to_count",
     "split_microbatches",
+    "TEXT_TOKEN_TYPE",
     "token_budget_groups",
     "token_budget_microbatch_groups",
     "token_shard",
@@ -156,6 +198,10 @@ __all__ = [
     "unpack_output",
     "unshared_groups",
     "using_layout",
+    "VIDEO_MEDIA",
+    "VIDEO_TOKEN_TYPE",
+    "vision_position_ids",
     "window_cu_seqlens",
+    "window_media",
     "window_row_pieces",
 ]

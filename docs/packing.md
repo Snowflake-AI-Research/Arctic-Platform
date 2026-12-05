@@ -36,6 +36,52 @@ Invariants to preserve:
 - Anything aligned against a token's neighbour -- a shift, a roll -- happens before packing. After packing, a row's neighbour is the next row.
 - A `ROW_BROADCAST_KEYS` leaf (`sampler_kl_weights`) may arrive as one value per row, `[B]`; packing writes that value on each of the row's tokens. It cannot wait for the loss: a window can hold as many tokens as rows, and then its 1-D leaves no longer say which they count.
 
+## Multimodal positions
+
+Qwen vision-language models rotate each token by temporal, height and width positions (M-RoPE). `mrope_position_ids(mm_token_type_ids, cu_seqlens, spatial_merge_size=..., image_grid_thw=..., video_grid_thw=...)` builds them for a packed call as `[4, 1, T]`:
+
+- Channel 0 is the plain text position, `0 .. len - 1` within each packed row. `cu_seqlens_from_position_ids` reads a 3-D tensor's channel 0, so varlen boundaries still derive from the positions.
+- Channels 1-3 are temporal, height and width. Text advances all three together; a run of image tokens lays out its merged patch grid from the current position, and the text after it resumes at the current position plus the grid's largest side. A video is `t` frames of `[1, h, w]`, each placed like an image.
+- Each row restarts at 0, so a packed row gets the positions it would get alone. Tail padding is 0 on every channel. A media run may not cross a row boundary, and every grid row must be used.
+
+Token types are 0 text, 1 image, 2 video; grids are `[t, h, w]` in patches before the spatial merge, in packed order. An image grid has `t == 1`; one with another `t` is refused.
+
+## Media
+
+A batch carries each media kind as three top-level leaves, named by the model's media spec (below). For Qwen-VL, images are `pixel_values` (`[patches, patch_dim]`, every image's patches concatenated), `image_grid_thw` (`[images, 3]`) and `image_row_ids` (`[images]`, the row each image belongs to, non-decreasing), and video is `pixel_values_videos`, `video_grid_thw` and `video_row_ids`. Image `i` owns `prod(grid_i)` consecutive patches and the spec's `item_tokens` of its grid (Qwen-VL: `prod(grid_i) / merge**2`) consecutive tokens of its row. Code: `media.py`.
+
+These leaves are matched by the spec's keys, never by shape. Their leading dimension counts patches or images, so the row and token rules above would mis-slice them whenever a count happened to equal the row count or the token width. So every entry point that can meet media takes the model's spec as `spec=`, and a batch carrying a leaf of any registered spec without one is refused.
+
+- `select_rows(..., spec=..., spatial_merge_size=...)` moves each row's media with it and renumbers the row ids to the new order.
+- `pack_microbatch(data, spec=..., spatial_merge_size=...)` checks the media against the rows and passes it through: packing keeps rows in order, so a row id still names its row in the packed call.
+- `pad_packed_microbatch(..., spec=...)` leaves media alone.
+- `token_shard(..., spec=..., spatial_merge_size=...)` gives each window every image or video whose tokens sit inside it, whole (a vision tower encodes complete items, and the window holds all of the item's placeholder tokens). An item whose tokens straddle a window boundary is refused, naming the item, its token span and the boundary, on every window of the call: each window would otherwise get all its pixels but only part of its tokens. A caller avoids a straddle by moving the boundary off the item: pad or reorder the text before it. Locating the tokens takes the packed `mm_token_type_ids` and the merge size, so a call carrying media must pass both; an image whose tokens are not in its own row, or grids that disagree with the token count, are refused.
+- Multimodal `[4, 1, T]` `position_ids` are padded with zeros and cut on their token axis like any token leaf, so gathering the windows' positions still rebuilds the call's boundaries.
+
+Media leaves ride at the top level only; one inside `context` is refused.
+
+`check_media` is the one check of a media batch, and `select_rows`, `pack_microbatch`, `media_token_spans` and `token_shard` (`window_media`) all run it first, so each takes the merge size along with the spec when the batch carries media. Grids and row ids have to be integer tensors; every grid size at least 1; `h` and `w` divisible by the merge size; an image grid one frame (`t == 1`, as processors emit it, so the M-RoPE layout matches Hugging Face's); and an item at most `2**31 - 1` patches (`MAX_ITEM_PATCHES`, checked in Python ints, so no product wraps). Row ids have to name rows of the batch or call, in order, and the values have to hold exactly the patches the grids describe, no fewer and no more. `mrope_position_ids` runs the same grid check (`check_grid_thw`) on its grids.
+
+### Media spec per model
+
+`media_spec_for(model_type)` (`media_spec.py`) returns the `MediaSpec` that states one model family's layout, or `None` for a model with no registered media. Packing reads the layout from it and nowhere else:
+
+- `kinds` / `modalities` / `keys`: the media the model takes, each a `MediaKind` with its values, grid and row-id leaf names and its token type, and the set of all those leaf names;
+- `placeholder_ids(config)`: `{modality: token id}` read from the model config (Qwen-VL: `image_token_id`, `video_token_id`, top-level or under `text_config`);
+- `spatial_merge_size(config)`: the vision tower's merge factor (Qwen-VL: `vision_config.spatial_merge_size`);
+- `position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)`: the packed call's position ids (Qwen-VL: `mrope_position_ids` over the call's image and video grids);
+- `item_tokens(grid_thw, spatial_merge_size)`: each item's token count, `[items]` from `[items, 3]` grids; a video's split evenly over its `t` frames. Defaults to `merged_item_tokens`, `t * h * w / merge**2`.
+
+`registered_media_keys()` and `registered_media_kinds()` are the leaves and kinds of every registered spec, for code that has to recognize a media leaf without a model's spec in hand, e.g. to refuse one nested in a sub-dict.
+
+The Qwen-VL entry is registered for `qwen4_exp` only: its Arctic modeling takes `[4, 1, T]` M-RoPE `position_ids` and both `pixel_values` and `pixel_values_videos`. Other Qwen vision-language model types are left out until their Arctic code path does the same: Arctic's `qwen3_5_moe` modeling flattens `position_ids.view(-1)` to find its packed rows and has no `pixel_values_videos` parameter, and `qwen3_vl`, `qwen3_vl_moe` and `qwen3_5` have no Arctic modeling that reads `[4, 1, T]` positions. A family with another layout adds its own with `register_media_spec(model_type, spec)`; a model type registered twice is refused.
+
+A caller that places media for a model takes its spec from the model's `model_type` (`media_spec_for`), passes it to the helpers above, and checks each item's tokens with `media_token_spans`; `media_spec_for` gives None for a model type with no spec.
+
+### Media under context parallelism
+
+A media call is sharded for CP by window: `token_shard` gives each rank its window with the whole media items in it, and refuses an item that straddles windows.
+
 ## Cost
 
 One index and one kernel per tensor, not per row. `packed_token_index(valid_lengths, cu_seqlens, sequence_length)` gives every packed token's position in the flattened `[B * S, ...]` batch; packing is an `index_select` against it and unpacking an `index_copy_`, for any trailing shape and any number of leaves. The index is built once per call and reused for every leaf, so cost tracks tokens rather than rows: on an H200, packing six `[B, S]` leaves plus a `[B, S, 512]` leaf takes 0.36 ms at 8, 32 and 128 rows.
@@ -51,14 +97,15 @@ Rows that share a prompt can share one packed copy of it. `PackedLayout.build(at
 
 A model call runs inside `using_layout(model, layout)`, which stashes the layout on every submodule. Mixers read their boundaries from the stash rather than from `position_ids == 0`, since a continuation's positions do not restart at 0. A call holds one of three kinds of layout:
 
-- `None`: every mixer keeps its stock path. Like a model with no layout, it runs only while no other layout is active.
-- Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does, with the layout's segments.
-- Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call, so a sharing job still gets unshared layouts for calls whose groups are all singletons.
+- `None`: every mixer keeps its stock path. Like a model with no layout, Arctic-Platform attention under it runs only while no other layout is active, and Hugging Face attention only while no sharing context is active (eager attention bypasses `transformers`' attention registry, so nothing guards it).
+- Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does. Arctic-Platform attention reads the layout's segments; Hugging Face attention still reads boundaries from positions that restart at 0, as it does for any packed batch.
+- Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call: a call whose groups are all singletons is unshared.
 
 Sharing is fail-closed:
 
-- `build` and `pack_with_layout` refuse a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and a batch that is not the one the layout was built from. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
-- `pack_with_layout` refuses a loss that would read a shared logit, which one packed position computes for every row of its group. Loss masks (`LOSS_WEIGHT_KEYS` and any other `[B, S]` key ending in `_mask`) are in the predict-next frame and must be zero there. Scored `labels` are checked at the logit that scores them, so a sharing call with labels passes `label_shift`: `1` for Hugging Face labels, where logit `t - 1` scores `labels[t]` (SFT), and `0` for labels already aligned to their logit. A call with `loss=True` must carry a mask or labels.
+- `build` refuses a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and `pack_with_layout` refuses an `attention_mask` or `position_ids` that is not the one the layout was built from, and, under a sharing layout, `input_ids` that differ across rows on a shared cell. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
+- `pack_with_layout` refuses a loss that would read a shared logit, which one packed position computes for every row of its group. Loss masks (`LOSS_WEIGHT_KEYS` and any other `[B, S]` key ending in `_mask`) are in the predict-next frame and must be zero there. A mask of another shape, such as a response-only `[B, R]`, is neither checked nor packed. Scored `labels` are checked at the logit that scores them, so a sharing call with labels passes `label_shift`: `1` for Hugging Face labels, where logit `t - 1` scores `labels[t]` (SFT), and `0` for labels already aligned to their logit. A call with `loss=True` must carry a mask or labels.
+- `pack_with_layout` refuses a batch carrying media leaves (`pixel_values` and the other keys of a registered media spec): their leading dimension counts patches or images, and a layout does not renumber their row ids. Use `pack_microbatch` for a media batch.
 - `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward, or GatedDeltaNet below) and an MoE model has an explicit router-replay decision. Hugging Face attentions are registered by class name with `register_hf_prefix_attention`. Arctic-Platform attention shares only inside models registered as verified end to end (`register_prefix_sharing_model`; today the custom Qwen3.5-MoE).
 - `agg_loss` refuses any `loss_agg_mode` but token-mean while a sharing layout is active.
 - GatedDeltaNet continues a root in two parts. The causal conv gets the root's last `kernel_size - 1` prefix inputs prepended to each continuation, and the gated delta rule runs the roots with `output_final_state=True`, then each continuation from its root's fp32 state. It needs causal-conv1d's `causal_conv1d_fn` with `seq_idx` and FLA's chunked rule with `initial_state` (the `[gdn]` extra pins the verified releases), and every shared root to hold a multiple of 64 tokens (the rule's chunk size), and at least `kernel_size - 1`. Hugging Face models get the adapter at load (`apply_gated_delta_net_prefix_continuation`); without a stash it runs the stock forward.
@@ -66,10 +113,11 @@ Sharing is fail-closed:
 
 Context rules:
 
-- Keep the context open through backward. The prefix gather runs again in activation-checkpoint recompute, and `unpack`'s backward hook raises if the context has exited.
-- One thread holds contexts at a time, and no other thread may run a model forward while one is active: code with no module to read, such as `cu_seqlens_from_position_ids`, would hand it the active call's segments. Contexts nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
+- Keep the context open through backward. The prefix gather runs again in activation-checkpoint recompute. After the context exits, non-reentrant recompute raises, while reentrant recompute drops the gather and returns finite, wrong gradients; `unpack`'s backward hook raises only when the loss flows through `unpack`.
+- One thread holds contexts at a time, and no other thread may run a model forward while one is active: code with no module to read, such as `cu_seqlens_from_position_ids`, would hand it the active call's segments.
+- Contexts nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first. Every model that runs while a sharing context is active needs its own `using_layout` (an unshared layout is fine).
 - Under sequence parallelism the layout describes the whole call, not a rank's window. The prefix gather runs where a mixer sees the whole packed sequence for its local heads: after the all-to-all in DeepSpeed's Hugging Face Ulysses attention (registered through `register_hf_ulysses`), in the custom Qwen3.5-MoE's Ulysses attention, and in the head-parallel GatedDeltaNet. Each rank's token count is checked against the layout after the exchange.
-- Padded calls cannot run inside a sharing context yet.
+- Padded calls cannot run inside a sharing context yet. Hugging Face attention under an unshared layout reads its own `position_ids` and is not checked.
 
 ## What a worker receives
 
