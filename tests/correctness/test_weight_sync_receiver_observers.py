@@ -82,6 +82,8 @@ def receiver(request, monkeypatch):
     namespace["_FUSED_EXPERT_PROJS"] = ("w1", "w2", "w3")
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *args: None)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *args: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (0, 0))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     return SimpleNamespace(**namespace)
 
@@ -109,7 +111,7 @@ class _Engine:
     def __init__(self, value):
         self.value = value
 
-    def receive_weights(self):
+    def receive_weights(self, in_row_blocks=None):
         yield "weight", self.value
 
 
@@ -140,7 +142,10 @@ def test_native_tensor_writes_survive_removing_observations(receiver, monkeypatc
         def destination_name(self, name):
             return "weight" if path == "fused" else None
 
-        def feed(self, name, tensor):
+        def loads_row_blocks(self, name):
+            return False
+
+        def feed(self, name, tensor, first_row=0):
             writes.append((name, tensor))
             self.model.weight.copy_(tensor)
 
@@ -149,6 +154,7 @@ def test_native_tensor_writes_survive_removing_observations(receiver, monkeypatc
         "arctic_platform.inference.server.weight_sync.utils",
         _DirectParamWriter=Writer,
         _ShardAwareFusedWriter=Writer,
+        _is_lora_adapter_name=lambda name: pytest.fail(f"Unexpected unplaced tensor: {name}"),
     )
     worker = _worker(receiver, model)
     result = (worker._load_direct if path == "direct" else worker._load_batched)(model, _Engine(value))
@@ -170,8 +176,9 @@ def test_native_fp8_feed_survives_removing_observations(receiver, monkeypatch, f
 
     class Updater:
         pending = 0
+        unplaced = ()
 
-        def __init__(self, model, dtype, device):
+        def __init__(self, model, dtype, device, *, source_config=None):
             pass
 
         def feed(self, name, tensor):
@@ -180,7 +187,12 @@ def test_native_fp8_feed_survives_removing_observations(receiver, monkeypatch, f
                 raise ValueError("native quantizer failed")
             model.weight.copy_(tensor)
 
-    _module(monkeypatch, "arctic_platform.inference.server.weight_sync.utils", _FP8InplaceUpdater=Updater)
+    _module(
+        monkeypatch,
+        "arctic_platform.inference.server.weight_sync.utils",
+        _FP8InplaceUpdater=Updater,
+        _is_lora_adapter_name=lambda name: pytest.fail(f"Unexpected unplaced tensor: {name}"),
+    )
     worker = _worker(receiver, model)
     if failure:
         with pytest.raises(RuntimeError, match="FP8 weight sync failed") as caught:

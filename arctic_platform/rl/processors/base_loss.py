@@ -30,6 +30,7 @@ from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
+from arctic_platform.common.registry import REFUSES_ACTION_MASKS  # noqa: F401  # re-exported
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
 from arctic_platform.common.registry import resolve_fn
 from arctic_platform.registry import RegistryMeta

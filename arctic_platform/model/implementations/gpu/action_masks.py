@@ -77,11 +77,30 @@ def _require_1d_array(value: object | None, *, name: str) -> list[object]:
     return values
 
 
+def model_applies_action_masks(model: torch.nn.Module) -> bool:
+    """Whether ``model``'s forward applies vocabulary action masks, which only the chunked LM heads do.
+
+    The dense and Inkling heads mark the model; the MoE head is a ``FusedOutputLinear`` module.
+    """
+    from arctic_platform.model.implementations.moe.layers.lm_head import FusedOutputLinear
+
+    if getattr(model, "_dss_chunked_lm_head_logprobs", False) is True:
+        return True
+    return any(isinstance(module, FusedOutputLinear) for module in model.modules())
+
+
 def constrains_any_row(action_masks: object | None) -> bool:
-    """Whether a request's ``action_masks`` constrain anything; a row-aligned list of only ``None`` does not."""
-    if isinstance(action_masks, list):
-        return any(mask is not None for mask in action_masks)
-    return action_masks is not None
+    """Whether ``action_masks`` constrain any position past 0; ``None`` and a mask with none constrain none.
+
+    Position 0 has no source logit, so the head drops it.
+
+    Takes a request's row-aligned list or one mask. A malformed mask raises, as in :func:`normalize_action_masks`.
+    """
+    for masks in action_masks if isinstance(action_masks, list) else [action_masks]:
+        normalized = normalize_action_masks(masks)
+        if normalized is not None and any(position > 0 for position in normalized["positions"]):
+            return True
+    return False
 
 
 def normalize_action_masks(raw: object | None, *, context: str = "action_masks") -> ActionMasks | None:
@@ -122,8 +141,14 @@ def normalize_action_masks(raw: object | None, *, context: str = "action_masks")
         raise ValueError(f"{context}.set_offsets must start at 0")
     if set_offsets and set_offsets[-1] != len(token_ids):
         raise ValueError(f"{context}.set_offsets last value must equal len(token_ids)")
+    if any(start > end for start, end in zip(set_offsets, set_offsets[1:])):
+        raise ValueError(f"{context}.set_offsets must not decrease")
+    if set_indices and (min(set_indices) < 0 or max(set_indices) >= len(set_modes_allow)):
+        raise ValueError(f"{context}.set_indices must be in [0, len(set_modes_allow))")
     if positions != sorted(set(positions)):
         raise ValueError(f"{context}.positions must be sorted and unique")
+    if positions and positions[0] < 0:
+        raise ValueError(f"{context}.positions must not be negative")
     if positions and positions[-1] >= seq_len:
         raise ValueError(f"{context}.positions exceed seq_len")
     if token_ids and (min(token_ids) < 0 or max(token_ids) >= vocab_size):
@@ -175,9 +200,8 @@ def action_masks_from_entries(
             positions.append(int(position))
             set_indices.append(set_index)
             continue
+        # A set with no tokens still constrains: the head masks every token at or past the mask's vocab_size.
         ids = tuple(sorted(int(token_id) for token_id in raw_ids))
-        if not ids:
-            continue
         key = (bool(mode_allow), ids)
         set_index = set_keys.get(key)
         if set_index is None:
