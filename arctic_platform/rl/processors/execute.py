@@ -167,6 +167,16 @@ def _call_action_masks(row_masks: list, call: PlannedCall, attention_mask: torch
     return action_masks_from_entries(seq_len=layout.num_tokens + 1, vocab_size=vocab_size, entries=entries)
 
 
+# Per-row ``[B]`` context vectors read per sequence, with what a shared root takes: ``None`` is its group's first row
+# (a value every row of a prompt shares), a number is a neutral value for a root, which carries no loss weight.
+_ROW_VECTOR_FILLS: dict[str, float | None] = {
+    "prompt_group_ids": None,
+    "prompt_token_counts": None,
+    "sequence_loss_weights": 0.0,
+    "echo_observation_token_counts": 0.0,
+}
+
+
 def pack_call(
     batch: dict,
     meta: dict,
@@ -180,8 +190,8 @@ def pack_call(
     """Select ``call``'s rows from the shard ``batch`` and pack them with their layout.
 
     The layout shares the call's planned groups. Its positions replace the batch's, and ``cu_seqlens`` are its
-    attention segments; under sharing those are not loss rows, which is why sharing is token-mean only until the
-    loss PR. A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
+    attention segments. Under sharing a shared root is a segment with no loss weight, and an all-pad row has none, so
+    the per-row ``[B]`` vectors a per-sequence loss reads go to segment order (:data:`_ROW_VECTOR_FILLS`). A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
     the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
     batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
     :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).
@@ -192,6 +202,7 @@ def pack_call(
     n_rows = int(input_ids.shape[0])
     rows = torch.as_tensor(call.rows, dtype=torch.long)
     selected = select_rows(batch, rows, n_rows)
+    n_selected = int(rows.numel())
     groups, shared = call.local_groups()
     routed = selected.get("routed_experts")
     layout = PackedLayout.build(
@@ -204,6 +215,11 @@ def pack_call(
         router_replay=None if torch.is_tensor(routed) else False,
     )
     packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss)
+    # The loss reads these off the model batch, which wins over the context.
+    for key, root_fill in _ROW_VECTOR_FILLS.items():
+        value = packed.get(key)
+        if torch.is_tensor(value) and tuple(value.shape) == (n_selected,):
+            packed[key] = layout.row_values_by_segment(value, root_fill)
     # The shard can stay on the host while the model runs on ``device``.
     packed["position_ids"] = packed["position_ids"].to(device)
     model_batch = {key: value for key, value in packed.items() if key not in _ENGINE_FWD_KEYS or key in batch}

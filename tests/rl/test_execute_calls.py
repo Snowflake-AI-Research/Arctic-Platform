@@ -528,14 +528,19 @@ def _verl_request(batch):
 VERL_PROCESSING = {"loss_fn": "verl_grpo", "post": ["compute_logprobs"], "config": {}}
 
 
+@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-sum", "seq-mean-token-mean"])
 @pytest.mark.parametrize("sharing", [False, True])
-def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing):
+def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing, mode):
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)
+    meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": mode}
     reference = Engine()
     losses, metrics = [], []
-    for rows in torch.arange(int(batch["input_ids"].shape[0])).tensor_split(2):
-        chunk = select_rows(verl, rows, int(batch["input_ids"].shape[0]))
+    n_rows = int(batch["input_ids"].shape[0])
+    # run_pipeline unpads a padded chunk to one packed row without segment boundaries, so a per-sequence mode reads
+    # a chunk of several rows as one sequence; one row per chunk is today's loop for those.
+    for rows in torch.arange(n_rows).tensor_split(2 if mode == "token-mean" else n_rows):
+        chunk = select_rows(verl, rows, n_rows)
         out = run_pipeline(reference, (), dict(chunk), dict(meta), VERL_PROCESSING, "cpu", return_tensors=True)
         losses.append(out["avg_loss"])
         metrics.append(out["metrics"])
@@ -544,12 +549,22 @@ def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing):
     assert any(call.has_sharing for call in plan) == sharing
     engine = Engine()
     result = execute_calls(engine, verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
-    _assert_same(engine, reference)
-    assert sum(losses) == pytest.approx(result["avg_loss"] * len(plan), abs=1e-9)
+    # A per-sequence mode's reference runs one row per chunk, so its float32 log-probs round differently.
+    tolerance = 1e-9 if mode == "token-mean" else 1e-7
+    _assert_same(engine, reference, atol=ATOL if mode == "token-mean" else 1e-7)
+    assert sum(losses) == pytest.approx(result["avg_loss"] * len(plan), abs=tolerance)
     want = combine_metric_microbatches(metrics)
     assert result["metrics"].keys() == want.keys()
     for key, value in want.items():
-        assert result["metrics"][key] == pytest.approx(value, abs=1e-9), key
+        assert result["metrics"][key] == pytest.approx(value, abs=tolerance), key
+
+
+def test_verl_seq_mean_token_sum_norm_on_a_packed_call_needs_a_scale_factor():
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": "seq-mean-token-sum-norm"}
+    with pytest.raises(ValueError, match="needs loss_scale_factor"):
+        execute_calls(Engine(), verl, meta, VERL_PROCESSING, _plan(batch), backward=True, device="cpu")
 
 
 @pytest.mark.parametrize(
@@ -623,3 +638,214 @@ def test_verl_grpo_planned_calls_on_gpu_match_cpu(sharing, backward):
         want_grads = on_cpu.grads()
         for name, grad in on_gpu.grads().items():
             torch_assert_close(grad.cpu(), want_grads[name], atol=GPU_ATOL, rtol=0)
+
+
+# --- reduction by logical row under sharing -------------------------------------------------------------------------
+
+LOSS_MODES = ("token-mean", "seq-mean-token-sum", "seq-mean-token-sum-norm", "seq-mean-token-mean", "prompt-mean")
+
+
+def _with_row_vectors(batch, groups, weights=False):
+    """Per-row ``[B]`` vectors a per-sequence loss reads, as a client sends them."""
+    rows = int(batch["input_ids"].shape[0])
+    ids = torch.zeros(rows, dtype=torch.long)
+    for number, group in enumerate(groups):
+        ids[list(group)] = 10 + number
+    out = {**batch, "prompt_group_ids": ids}
+    if weights:
+        out["sequence_loss_weights"] = 0.5 + torch.arange(rows, dtype=torch.float64) / rows
+    return out
+
+
+def _run_mode(batch, plan, mode, backward=True, meta=None, **config):
+    processing = {**PROCESSING, "config": {"loss_agg_mode": mode, **config}}
+    engine = Engine()
+    result = execute_calls(
+        engine, batch, meta or META, processing, plan, backward=backward, device="cpu", return_tensors=True
+    )
+    return engine, result
+
+
+def _assert_sharing_matches(batch, groups, first_weighted, mode, *, budget=4096, meta=None, **config):
+    shared_plan = _plan(batch, groups, first_weighted, budget=budget)
+    assert any(call.has_sharing for call in shared_plan)
+    off_engine, off = _run_mode(batch, _plan(batch, budget=budget), mode, meta=meta, **config)
+    on_engine, on = _run_mode(batch, shared_plan, mode, meta=meta, **config)
+    assert float(off["avg_loss"]) != 0.0
+    assert on["avg_loss"] == pytest.approx(off["avg_loss"], abs=ATOL)
+    torch_assert_close(
+        _weighted(on["batch"]["logprobs"], batch), _weighted(off["batch"]["logprobs"], batch), atol=ATOL, rtol=0
+    )
+    _assert_same(on_engine, off_engine)
+    return on["avg_loss"], off["avg_loss"]
+
+
+@pytest.mark.parametrize("mode", LOSS_MODES)
+def test_every_loss_agg_mode_reduces_by_row_under_sharing(mode):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    _assert_sharing_matches(_with_row_vectors(batch, groups), groups, first_weighted, mode)
+
+
+@pytest.mark.parametrize("mode", ["seq-mean-token-sum", "seq-mean-token-mean"])
+def test_sharing_matches_when_the_planner_splits_calls_and_the_request_total_is_global(mode):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    meta = {**META, "global_batch_size": 6}
+    _assert_sharing_matches(_with_row_vectors(batch, groups), groups, first_weighted, mode, budget=24, meta=meta)
+
+
+def test_prompt_mean_with_sequence_loss_weights_follows_each_row_under_sharing():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    _assert_sharing_matches(_with_row_vectors(batch, groups, weights=True), groups, first_weighted, "prompt-mean")
+
+
+def test_prompt_mean_with_weights_on_a_split_group_matches_one_call_under_sharing():
+    batch, groups, first_weighted = _shard((6,), ((5, 4, 3, 5),))
+    batch = _with_row_vectors(batch, groups, weights=True)
+    split = _plan(batch, groups, first_weighted, budget=17)
+    assert len(split) == 2 and all(call.has_sharing for call in split)
+    one_engine, one = _run_mode(batch, _plan(batch), "prompt-mean")
+    split_engine, out = _run_mode(batch, split, "prompt-mean")
+    assert out["avg_loss"] == pytest.approx(one["avg_loss"], abs=ATOL)
+    _assert_same(split_engine, one_engine)
+
+
+def test_an_all_pad_row_does_not_shift_the_per_row_vectors_of_the_rows_after_it():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    batch = _with_row_vectors(batch, groups, weights=True)
+    # Row 1 loses every token; it gets no segment, so the later rows' weights must still land on their own rows.
+    for key in ("attention_mask", "loss_mask", "input_ids", "position_ids"):
+        batch[key][1] = 0
+    first_weighted = list(first_weighted)
+    groups = [[0, 1, 2], [3, 4], [5]]
+    plan = _plan(batch, groups, first_weighted)
+    _, on = _run_mode(batch, plan, "prompt-mean")
+    reference = {**batch, "sequence_loss_weights": batch["sequence_loss_weights"].clone()}
+    _, off = _run_mode(reference, _plan(batch), "prompt-mean")
+    assert on["avg_loss"] == pytest.approx(off["avg_loss"], abs=ATOL)
+
+
+def _near_policy(batch, seed=3):
+    """Behavior log-probs near the tiny LM's (about ``-log(VOCAB)``), so ratio masks keep some tokens and drop others."""
+    generator = torch.Generator().manual_seed(seed)
+    old = -torch.log(torch.tensor(float(VOCAB))) + 0.4 * torch.randn(batch["loss_mask"].shape, generator=generator)
+    return {**batch, "old_log_probs_shifted": old.double()}
+
+
+def _with_echo(batch, groups):
+    """Turn each row's last policy token into an observation token that also trains with NLL (``sft_mask``)."""
+    out = _with_row_vectors(batch, groups)
+    loss_mask = out["loss_mask"].clone()
+    observation = torch.zeros_like(loss_mask)
+    for row in range(int(loss_mask.shape[0])):
+        cols = loss_mask[row].nonzero().flatten()
+        if cols.numel() > 1:
+            loss_mask[row, cols[-1]] = 0
+            observation[row, cols[-1]] = 1
+    out.update(
+        loss_mask=loss_mask,
+        sft_mask=observation.clone(),
+        echo_observation_mask=observation,
+        echo_observation_token_counts=observation.sum(1),
+    )
+    return out
+
+
+SEQUENCE_LEVEL_CONFIGS = {
+    "gspo": {"importance_sampling_level": "sequence"},
+    "gspo_sapo": {"importance_sampling_level": "sequence", "use_sapo_loss": True},
+    "cispo_ratio_masks": {
+        "use_cispo_loss": True,
+        "ratio_stats": True,
+        "ratio_mask_bounds_pos": [0.7, 1.4],
+        "ratio_mask_bounds_neg": [0.7, 1.4],
+        "seq_mask_bounds_pos": [-0.3, 0.3],
+        "seq_mask_bounds_neg": [-0.3, 0.3],
+    },
+    "cispo_m2": {"use_cispo_loss": True, "ratio_m2_threshold": 1e-3},
+    "cispo_mean_k3": {
+        "use_cispo_loss": True,
+        "seq_mask_stat": "mean_k3",
+        "seq_mask_bounds_pos": [-0.3, 0.3],
+        "seq_mask_bounds_neg": [-0.3, 0.3],
+    },
+}
+
+
+@pytest.mark.parametrize("name", sorted(SEQUENCE_LEVEL_CONFIGS))
+@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-mean"])
+def test_sequence_level_losses_match_without_sharing(name, mode):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    _assert_sharing_matches(
+        _near_policy(_with_row_vectors(batch, groups)), groups, first_weighted, mode, **SEQUENCE_LEVEL_CONFIGS[name]
+    )
+
+
+def test_sequence_level_metrics_count_each_row_once_under_sharing():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    batch = _near_policy(_with_row_vectors(batch, groups))
+    config = SEQUENCE_LEVEL_CONFIGS["cispo_ratio_masks"]
+    _, on = _run_mode(batch, _plan(batch, groups, first_weighted), "token-mean", **config)
+    _, off = _run_mode(batch, _plan(batch), "token-mean", **config)
+    counted = [key for key in off["metrics"] if "sequence_count" in key]
+    assert float(off["metrics"]["seq_mask_dropped_sequence_count"]) > 0
+    assert sum(float(off["metrics"][key]) for key in counted if "seq_stat_bin" in key) == 6
+    for key in counted:
+        assert float(on["metrics"][key]) == pytest.approx(float(off["metrics"][key])), key
+
+
+@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-mean", "prompt-mean"])
+def test_echo_matches_without_sharing(mode):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    batch = _with_echo(batch, groups)
+    rows = int(batch["input_ids"].shape[0])
+    processing = {
+        "loss_fn": "ap_grpo_echo_v1",
+        "post": ["compute_logprobs"],
+        "config": {"loss_agg_mode": mode, "aux_ce_weight": 0.3, "echo_global_num_sequences": rows},
+    }
+    if mode == "prompt-mean":
+        batch["sequence_loss_weights"] = torch.ones(rows, dtype=torch.float64)
+    results = []
+    for plan in (_plan(batch), _plan(batch, groups, first_weighted)):
+        engine = Engine()
+        result = execute_calls(engine, batch, META, processing, plan, backward=True, device="cpu", return_tensors=True)
+        results.append((engine, result))
+    (off_engine, off), (on_engine, on) = results
+    assert any(call.has_sharing for call in _plan(batch, groups, first_weighted))
+    assert on["avg_loss"] == pytest.approx(off["avg_loss"], abs=ATOL)
+    _assert_same(on_engine, off_engine)
+    for key, value in off["metrics"].items():
+        assert float(on["metrics"][key]) == pytest.approx(float(value), rel=1e-5, abs=1e-9), key
+
+
+def test_grouped_distillation_targets_of_a_sharing_call_cover_every_weighted_token():
+    from arctic_platform.rl.processors.grouped_distillation import _prediction_target_mask
+
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    (call,) = [c for c in _plan(batch, groups, first_weighted) if c.has_sharing][:1]
+    packed = pack_call(batch, META, call, "cpu", loss=True)
+    assert packed.layout.has_sharing
+    request = {
+        "cu_seqlens": packed.context["cu_seqlens"],
+        "position_ids": packed.context["position_ids"].reshape(1, -1),
+    }
+    ids = packed.context["input_ids"].reshape(1, -1)
+    targets = _prediction_target_mask(request, ids).reshape(-1)
+    weighted = packed.context["loss_mask"].reshape(-1).bool()
+    assert weighted.any() and bool(targets[weighted].all())
+
+
+@pytest.mark.parametrize("mode", ["seq-mean-token-sum", "seq-mean-token-mean"])
+def test_verl_grpo_sharing_matches_no_sharing(mode):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": mode}
+    runs = []
+    for plan in (_plan(batch, budget=24), _plan(batch, groups, first_weighted, budget=24)):
+        engine = Engine()
+        result = execute_calls(engine, verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+        runs.append((engine, result, any(call.has_sharing for call in plan)))
+    (off_engine, off, _), (on_engine, on, shared) = runs
+    assert shared
+    _assert_same(on_engine, off_engine)
+    assert on["avg_loss"] == pytest.approx(off["avg_loss"], abs=1e-9)

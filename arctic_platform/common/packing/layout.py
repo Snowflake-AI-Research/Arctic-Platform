@@ -169,12 +169,6 @@ def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
     return (first_weighted // chunk) * chunk
 
 
-def active_layout_requires_token_mean(loss_agg_mode: str) -> None:
-    """Refuse any ``loss_agg_mode`` but token-mean while a sharing layout is active."""
-    if prefix_sharing_active() and loss_agg_mode != "token-mean":
-        raise ValueError(f"prefix sharing only supports loss_agg_mode='token-mean'; got {loss_agg_mode!r}")
-
-
 def require_no_prefix_sharing(what: str) -> None:
     """Raise if any active layout shares: ``what`` infers segments from ``position_ids == 0``."""
     if prefix_sharing_active():
@@ -268,6 +262,9 @@ class PackedLayout:
             caller declared there is no replay in this job, ``None`` if neither was stated.
             :func:`using_layout` refuses a sharing layout with ``None`` on an MoE model, and
             :func:`pack_with_layout` checks it against the batch's ``routed_experts``.
+        segment_row: Int64 ``[num_segments]``. Client row each segment is gathered from; a shared root is
+            gathered from, and attributed to, its group's first row. A loss that reduces per sequence reads the
+            segments, so per-row ``[B]`` vectors reach it through :meth:`row_values_by_segment`.
         origin: Identity shared by a layout and its :meth:`to` copies, so backward can tell
             whether this layout's context is still active.
     """
@@ -280,6 +277,7 @@ class PackedLayout:
     src_row: Tensor
     src_col: Tensor
     logical_row: Tensor
+    segment_row: Tensor
     router_replay: bool | None = None
     origin: object = field(default_factory=object, repr=False)
 
@@ -420,6 +418,7 @@ class PackedLayout:
             src_row=src_row,
             src_col=src_col,
             logical_row=src_row.clone(),
+            segment_row=torch.tensor([row for row, *_ in segments], dtype=torch.long),
             router_replay=router_replay,
         )
 
@@ -482,7 +481,30 @@ class PackedLayout:
             src_row=self.src_row.to(device),
             src_col=self.src_col.to(device),
             logical_row=self.logical_row.to(device),
+            segment_row=self.segment_row.to(device),
         )
+
+    @cached_property
+    def shared_roots(self) -> Tensor:
+        """Bool ``[num_segments]``: roots that a continuation attends into. They carry no loss weight."""
+        roots = torch.zeros(self.num_segments, dtype=torch.bool, device=self.parent.device)
+        roots[self.parent[self.parent >= 0]] = True
+        return roots
+
+    def row_values_by_segment(self, values: Tensor, shared_root_fill: float | None = None) -> Tensor:
+        """Re-index a per-row ``[B, ...]`` value to ``[num_segments, ...]``, the order a packed loss reduces in.
+
+        A segment takes its row's value. A shared root holds the shared prefix of several rows and no loss weight, so
+        it takes ``shared_root_fill``, or, when that is ``None``, the value of the group's first row (right for a value
+        every row of a prompt group shares, such as ``prompt_group_ids``).
+        """
+        if values.ndim < 1 or values.shape[0] != self.row_index.shape[0]:
+            raise ValueError(f"expected one value per row ({self.row_index.shape[0]}), got {tuple(values.shape)}")
+        out = values[self.segment_row.to(values.device)]
+        if shared_root_fill is not None:
+            out = out.clone()
+            out[self.shared_roots.to(values.device)] = shared_root_fill
+        return out
 
     def pack(self, rows: Tensor) -> Tensor:
         """Gather ``[B, S, ...]`` onto packed tokens from one source cell each."""

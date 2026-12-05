@@ -35,10 +35,10 @@ from typing import Optional
 
 import torch
 
-from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
+from arctic_platform.rl.processors.functional import _per_sequence_loss_totals
 from arctic_platform.rl.processors.pipeline import register_loss_fn
 
 
@@ -135,6 +135,13 @@ def masked_mean(values, mask, axis=None):
     return s / (mask.sum(axis=axis) + 1e-8)
 
 
+def _sequence_totals(loss_mat: torch.Tensor, loss_mask: torch.Tensor, cu_seqlens: Optional[torch.Tensor]):
+    if cu_seqlens is None:
+        return torch.sum(loss_mat * loss_mask, dim=-1), torch.sum(loss_mask, dim=-1)
+    sums, counts = _per_sequence_loss_totals(loss_mat, loss_mask, cu_seqlens.to(loss_mat.device))
+    return sums, counts
+
+
 def agg_loss(
     loss_mat: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -143,6 +150,7 @@ def agg_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
 ):
     """
     Aggregate the loss across global batch to ensure the loss is invariant to fsdp/megatron parallelism.
@@ -160,12 +168,14 @@ def agg_loss(
         global_batch_size: global batch size
         loss_scale_factor: scale factor for "seq-mean-token-sum-norm" mode. If None, uses loss_mask.shape[-1].
             Set this to a constant value to ensure consistent normalization throughout training.
+        cu_seqlens: sequence boundaries of a packed 1-D call. The per-sequence modes then reduce each segment as one
+            sequence; without them a packed call would be one sequence. Under prefix sharing the segments are one root
+            per group plus one continuation per row; a root has no loss weight, so the modes reduce by row.
 
     Returns:
         loss: `a scalar torch.Tensor`
             aggregated loss
     """
-    active_layout_requires_token_mean(loss_agg_mode)
     if loss_agg_mode == "token-mean":
         if batch_num_tokens is None:
             if dp_size > 1:
@@ -173,8 +183,8 @@ def agg_loss(
             batch_num_tokens = loss_mask.sum()
         loss = masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
     elif loss_agg_mode in ["seq-mean-token-sum", "seq-mean-token-sum-norm"]:
-        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1)  # token-sum
-        seq_mask = (torch.sum(loss_mask, dim=-1) > 0).float()  # exclude fully masked sequences
+        seq_losses, seq_counts = _sequence_totals(loss_mat, loss_mask, cu_seqlens)  # token-sum
+        seq_mask = (seq_counts > 0).float()  # exclude fully masked sequences
         if global_batch_size is None:
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
@@ -182,12 +192,14 @@ def agg_loss(
         loss = masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
+                if cu_seqlens is not None:
+                    raise ValueError("seq-mean-token-sum-norm on a packed call needs loss_scale_factor")
                 horizon = loss_mask.shape[-1]
                 loss_scale_factor = horizon
             loss /= loss_scale_factor
     elif loss_agg_mode == "seq-mean-token-mean":
-        seq_mask = torch.sum(loss_mask, dim=-1)  # per-sequence token count
-        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1) / (seq_mask + 1e-8)  # token-mean
+        seq_losses, seq_mask = _sequence_totals(loss_mat, loss_mask, cu_seqlens)  # per-sequence sum and token count
+        seq_losses = seq_losses / (seq_mask + 1e-8)  # token-mean
         seq_mask = (seq_mask > 0).float()  # exclude fully masked sequences
         if global_batch_size is None:
             if dp_size > 1:
@@ -435,6 +447,8 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
 
     global_batch_info = {k: meta[k] for k in ["dp_size", "batch_num_tokens", "global_batch_size"]}
     global_batch_info["loss_scale_factor"] = None
+    if "cu_seqlens" in meta:
+        global_batch_info["cu_seqlens"] = meta["cu_seqlens"]
 
     metrics = {}
 

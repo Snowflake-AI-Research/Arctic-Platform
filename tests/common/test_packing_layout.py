@@ -47,7 +47,6 @@ from arctic_platform.common.packing import skip_share_if_router_disagree
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import LAYOUT_ATTR
 from arctic_platform.common.packing.layout import _scoring_positions
-from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 from arctic_platform.common.packing.layout import dense_causal_attention
 from arctic_platform.common.packing.layout import get_active_packed_layout
 from arctic_platform.common.packing.layout import get_stashed_layout
@@ -660,16 +659,7 @@ def test_router_replay_must_be_explicit_for_moe():
         pass
 
 
-def test_token_mean_required_when_sharing():
-    _, layout = _shared_layout()
-    with using_layout(FlashAttention(), layout):
-        active_layout_requires_token_mean("token-mean")
-        with pytest.raises(ValueError, match="token-mean"):
-            active_layout_requires_token_mean("seq-mean-token-sum")
-    active_layout_requires_token_mean("seq-mean-token-sum")
-
-
-def test_agg_loss_rejects_seq_mean_under_sharing_layout():
+def test_agg_loss_reduces_by_row_under_sharing_layout_and_norm_needs_a_scale():
     # rl.processors must load before the verl module, which it imports back.
     # isort: off
     from arctic_platform.rl.processors.functional import agg_loss
@@ -677,14 +667,35 @@ def test_agg_loss_rejects_seq_mean_under_sharing_layout():
 
     # isort: on
 
+    batch, layout = _shared_layout()
     loss_mat, loss_mask = torch.ones(2, 3), torch.ones(2, 3)
-    _, layout = _shared_layout()
     with using_layout(FlashAttention(), layout):
         for fn in (agg_loss, verl_agg_loss):
             torch_assert_equal(fn(loss_mat, loss_mask, "token-mean"), torch.tensor(1.0))
-            with pytest.raises(ValueError, match="token-mean"):
-                fn(loss_mat, loss_mask, "seq-mean-token-sum")
-    torch_assert_equal(verl_agg_loss(loss_mat, loss_mask, "seq-mean-token-sum"), torch.tensor(3.0))
+            torch_assert_equal(fn(loss_mat, loss_mask, "seq-mean-token-sum"), torch.tensor(3.0))
+        with pytest.raises(ValueError, match="needs loss_scale_factor"):
+            agg_loss(loss_mat, loss_mask, "seq-mean-token-sum-norm")
+        torch_assert_equal(
+            agg_loss(loss_mat, loss_mask, "seq-mean-token-sum-norm", loss_scale_factor=3), torch.tensor(1.0)
+        )
+    torch_assert_equal(agg_loss(loss_mat, loss_mask, "seq-mean-token-sum-norm"), torch.tensor(1.0))
+
+
+def test_segment_row_follows_segments_and_skips_empty_rows():
+    batch = _rows([4, 4, 3, 0])
+    batch["input_ids"][1, :3] = batch["input_ids"][0, :3]
+    layout = PackedLayout.build(
+        batch["attention_mask"], [[0, 1], [2], [3]], [3, 0, 0], batch["position_ids"], input_ids=batch["input_ids"]
+    )
+    # Roots first (the group's first row, then the singleton), then one continuation per sharing row; row 3 has none.
+    assert layout.segment_row.tolist() == [0, 2, 0, 1]
+    assert layout.shared_roots.tolist() == [True, False, False, False]
+    ids = torch.tensor([7, 7, 9, 5])
+    torch_assert_equal(layout.row_values_by_segment(ids), torch.tensor([7, 9, 7, 7]))
+    torch_assert_equal(layout.row_values_by_segment(ids, 0), torch.tensor([0, 9, 7, 7]))
+    with pytest.raises(ValueError, match="one value per row"):
+        layout.row_values_by_segment(ids[:3])
+    assert layout.to("cpu").segment_row.tolist() == layout.segment_row.tolist()
 
 
 def test_cu_seqlens_from_position_ids_uses_active_layout():
@@ -826,8 +837,6 @@ def test_nested_unshared_context_keeps_sharing_guards():
             assert get_active_packed_layout() is inner
             with pytest.raises(ValueError, match="position_ids == 0"):
                 require_no_prefix_sharing("helper")
-            with pytest.raises(ValueError, match="token-mean"):
-                active_layout_requires_token_mean("seq-mean-token-sum")
             # Either layout's segments could be the wrong call's, so neither is returned.
             with pytest.raises(ValueError, match="nested using_layout contexts"):
                 cu_seqlens_from_position_ids(packed["position_ids"])
@@ -839,7 +848,6 @@ def test_nested_unshared_context_keeps_sharing_guards():
     expected = cu_seqlens_from_position_ids(positions)
     with using_layout(other, inner):
         require_no_prefix_sharing("helper")
-        active_layout_requires_token_mean("seq-mean-token-sum")
         torch_assert_equal(cu_seqlens_from_position_ids(positions), expected)
 
 
