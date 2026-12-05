@@ -30,6 +30,7 @@ from safetensors.torch import save_file
 from torch import nn
 
 from arctic_platform.testing_utils import TestCasePlus
+from arctic_platform.testing_utils import tiny_glm5_next_config
 from arctic_platform.testing_utils import torch_assert_equal
 
 
@@ -38,46 +39,13 @@ class _CheckpointFixture(nn.Module):
 
     def __init__(self, family, rank):
         super().__init__()
-        self.config = SimpleNamespace(
-            text_config=SimpleNamespace(
-                model_type="qwen3_5_moe_text" if family == "qwen" else "glm5_next_text",
-                mtp_num_hidden_layers=1,
-                num_hidden_layers=1,
-                num_nextn_predict_layers=1,
+        if family == "qwen":
+            self.config = SimpleNamespace(
+                text_config=SimpleNamespace(model_type="qwen3_5_moe_text", mtp_num_hidden_layers=1)
             )
-        )
-        if family == "glm":
-            from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
-
-            self.config.text_config = Glm5NextTextConfig(
-                vocab_size=32,
-                pad_token_id=0,
-                eos_token_id=1,
-                hidden_size=16,
-                intermediate_size=32,
-                moe_intermediate_size=8,
-                num_hidden_layers=1,
-                num_nextn_predict_layers=1,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-                n_shared_experts=1,
-                n_routed_experts=2,
-                num_experts_per_tok=1,
-                q_lora_rank=8,
-                kv_lora_rank=4,
-                qk_rope_head_dim=0,
-                qk_nope_head_dim=4,
-                v_head_dim=4,
-                index_n_heads=2,
-                index_head_dim=4,
-                index_topk=4,
-                index_kpool=2,
-                linear_num_heads=2,
-                linear_head_dim=4,
-                hc_mult=2,
-                layer_types=["deepseek_sparse_attention"],
-                mlp_layer_types=["sparse"],
-            )
+        else:
+            self.config = tiny_glm5_next_config()
+            self.config.text_config.num_nextn_predict_layers = 1
         self.model = nn.Module()
         self.model.layers = nn.ModuleList([nn.Module()])
         layer = self.model.layers[0]
@@ -101,7 +69,8 @@ def _sidecar(family, model):
     else:
         from arctic_platform.model.implementations.glm53 import auxiliary_weights
 
-        names = sorted(auxiliary_weights._required_layer_names(model.config, "model.language_model.layers.1.", set()))
+        prefix = f"model.language_model.layers.{model.config.text_config.num_hidden_layers}."
+        names = sorted(auxiliary_weights._required_layer_names(model.config, prefix, set()))
     return {
         name: (
             (torch.arange(6, dtype=torch.float32).reshape(2, 3) + index).to(
@@ -146,7 +115,11 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
             else glm._build_iter_full_hf_weights_with_auxiliary
         )
         attribute = "_ap_preserved_mtp_weights" if family == "qwen" else auxiliary_weights.STATE_ATTRIBUTE
-        missing = "mtp.fc.weight" if family == "qwen" else "model.language_model.layers.1.self_attn.o_proj.weight"
+        missing = (
+            "mtp.fc.weight"
+            if family == "qwen"
+            else f"model.language_model.layers.{model.config.text_config.num_hidden_layers}.self_attn.o_proj.weight"
+        )
         if rank == 0:
             source.mkdir()
             if fault == "capture":
@@ -159,6 +132,8 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
         # Capture records failures on both ranks without preventing ordinary synchronization.
         # Peers intentionally have no usable source path: only rank zero may access sidecars.
         capture(model, source if rank == 0 else Path(directory) / "absent-on-peer")
+        failure_attribute = "_ap_preserved_mtp_failure" if family == "qwen" else "_ap_preserved_glm_auxiliary_failure"
+        assert (getattr(model, failure_attribute, None) is not None) == (fault == "capture")
         register_weight_export(model, WeightExportContract(hf=builder))
         synced = dict(iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False))
         assert not set(synced) & set(payload)
