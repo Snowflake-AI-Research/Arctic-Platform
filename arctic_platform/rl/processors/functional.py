@@ -1224,12 +1224,7 @@ SCORE_CENTERING_METRICS = (
 
 @dataclass(frozen=True)
 class ScoreCenteringHead:
-    """The sampler's top-k head at each loss position, shaped like ``logprobs`` plus a trailing head axis of width k.
-
-    ``group_log_probs`` is the grouped LM head's output at ``token_ids`` (k trainer log-probs, then the complement
-    bucket); ``sampled_token_ids`` is the token each position's ``old_logprobs`` scores, read only by the metrics.
-    Pad slots carry id -1.
-    """
+    """Per-token sampler head (id -1 pads) and matching trainer log-probs followed by the complement bucket."""
 
     token_ids: torch.Tensor
     sampler_log_probs: torch.Tensor
@@ -1252,6 +1247,20 @@ def _score_centering_weight(
     return weight
 
 
+def _group_log_probs_for_loss(rows: torch.Tensor, padding: torch.Tensor) -> torch.Tensor:
+    padding = padding.to(rows.device)
+    logp = rows.double().masked_fill(padding, -math.inf)
+    if logp.requires_grad:
+        # Over distinct ids the buckets are a log-softmax, so a zero-sum gradient leaves the logit gradient unchanged;
+        # summing to zero in float64 keeps the head's float32 q * sum(grad) from cancelling near-certain buckets.
+        def zero_sum(grad):
+            probs = rows.detach().double().masked_fill(padding, -math.inf).softmax(-1)
+            return grad - probs * grad.sum(-1, keepdim=True)
+
+        logp.register_hook(zero_sum)
+    return logp
+
+
 def _score_centering_term(
     head: ScoreCenteringHead,
     advantages: torch.Tensor,
@@ -1259,39 +1268,38 @@ def _score_centering_term(
     loss_mask: torch.Tensor,
     weight: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Per-token ``A * sum_v sg[c_v] log p_v`` over the sampler's head (arXiv 2609.20807, eq. 14), and its sums.
+    """Per-token ``A * sum_v sg[c_v] log p_v``, with ``c_v = q_v f(p_v/q_v) - rho f(1/rho) p_v``.
 
-    ``c_v = q_v f(p_v / q_v) - rho f(1 / rho) p_v`` with ``rho = q_tail / p_tail``: the expectation under ``y ~ q`` of
-    the policy term's ``f(p_y / q_y) grad log p_y``, the vocabulary outside the head being one bucket of constant
-    ratio, so for a constant advantage the two terms' expected gradients cancel. Every head ``q`` is used as received,
-    so the term depends on the prefix only, never on the drawn token.
+    The constant-ratio complement gives the exact expectation under that tail model (arXiv 2609.20807, eq. 14). Every
+    head ``q`` is used as received, so the term depends on the prefix only, never on the drawn token.
     """
-    width = head.token_ids.shape[-1]
     valid = loss_mask[..., None] & (head.token_ids >= 0)
     sampled = valid & (head.token_ids == head.sampled_token_ids[..., None])
-    logq = head.sampler_log_probs.double()
-    q = torch.where(valid, logq.exp(), 0.0)
-    trainer_logp = head.group_log_probs[..., :width]
+    logq = head.sampler_log_probs.detach()
+    q = torch.where(valid, logq.double().exp(), 0.0)
+    trainer_logp = head.group_log_probs[..., :-1].detach()
     scored = valid & torch.isfinite(trainer_logp)
-    logp = torch.where(scored, trainer_logp, 0.0)
-    detached_logp = logp.detach().double()
-    p = torch.where(scored, detached_logp.exp(), 0.0)
+    padding = torch.cat((~scored, torch.zeros_like(loss_mask[..., None])), -1)
+    groups = _group_log_probs_for_loss(head.group_log_probs, padding)
+    logp = torch.where(scored, groups[..., :-1], 0.0)
+    p = groups[..., :-1].detach().exp()
     q_tail = (1.0 - q.sum(-1)).clamp(min=SCORE_CENTERING_TAIL_FLOOR)
-    p_tail = head.group_log_probs[..., width].detach().double().exp().clamp(min=SCORE_CENTERING_TAIL_FLOOR)
+    p_tail = groups[..., -1].detach().exp().clamp(min=SCORE_CENTERING_TAIL_FLOOR)
     log_rho = q_tail.log() - p_tail.log()
     alpha = log_rho.exp() * weight(-log_rho, advantages)
-    coef = torch.where(scored, q * weight(detached_logp - logq, advantages[..., None]) - alpha[..., None] * p, 0.0)
-    term = advantages * (coef.to(logp.dtype) * logp).sum(-1)
+    head_weight = weight(trainer_logp - logq, advantages[..., None])
+    coef = torch.where(scored, q * head_weight - alpha[..., None] * p, 0.0)
+    term = advantages * (coef * logp).sum(-1)
     totals = torch.stack(
         [
             loss_mask.sum().double(),
             coef.abs().sum(),
-            term.detach().double().sum(),
+            term.detach().sum(),
             q.sum(),
             p.sum(),
             sampled.sum().double(),
             torch.where(sampled, (logq - old_logprobs.double()[..., None]).abs(), 0.0).sum(),
-            torch.where(scored, q * (logq - detached_logp), 0.0).sum(),
+            torch.where(scored, q * (logq - logp.detach()), 0.0).sum(),
         ]
     )
     return term, dict(zip(SCORE_CENTERING_METRICS, totals.tolist()))
@@ -1407,7 +1415,7 @@ def cispo_actor_loss_fn(
             loss_mask,
             partial(_score_centering_weight, clip=clip, ratio_masks=ratio_masks),
         )
-        pg_loss = pg_loss + centering
+        pg_loss = pg_loss + centering.to(pg_loss.dtype)
 
     # Behavioral IS correction (decoupled PPO). Identical plumbing to PPO.
     behav_kl = torch.where(loss_mask, proximal_logprobs - old_logprobs, torch.zeros_like(proximal_logprobs))

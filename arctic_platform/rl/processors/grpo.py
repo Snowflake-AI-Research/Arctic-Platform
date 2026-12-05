@@ -149,29 +149,17 @@ def _source_statistics(stat: dict, mask: torch.Tensor) -> dict[str, float]:
     return metrics
 
 
-_SCORE_CENTERING_MEANS = (
-    ("score_centering_coef_abs_mean", "score_centering_coef_abs_sum", "score_centering_token_count"),
-    ("score_centering_term_mean", "score_centering_term_sum", "score_centering_token_count"),
-    ("score_centering_sampler_head_mass_mean", "score_centering_sampler_head_mass_sum", "score_centering_token_count"),
-    ("score_centering_trainer_head_mass_mean", "score_centering_trainer_head_mass_sum", "score_centering_token_count"),
-    ("score_centering_sampled_in_head_frac", "score_centering_sampled_in_head_count", "score_centering_token_count"),
-    (
-        "score_centering_sampled_logq_gap_mean",
-        "score_centering_sampled_logq_gap_sum",
-        "score_centering_sampled_in_head_count",
-    ),
-    ("score_centering_head_kl_mean", "score_centering_head_kl_sum", "score_centering_token_count"),
-)
-
-
 def _grpo_metrics_callback(_worker_metrics: Sequence[dict], metrics: dict) -> None:
     if {"sampler_kl_sum", "sampler_kl_token_count"}.issubset(metrics):
         metrics["sampler_kl"] = float(metrics["sampler_kl_sum"]) / max(float(metrics["sampler_kl_token_count"]), 1.0)
     if "score_centering_token_count" in metrics:
-        metrics.update(
-            (name, float(metrics[total]) / max(float(metrics[count]), 1.0))
-            for name, total, count in _SCORE_CENTERING_MEANS
-        )
+        tokens = max(metrics["score_centering_token_count"], 1.0)
+        for stat in ("coef_abs", "term", "sampler_head_mass", "trainer_head_mass", "head_kl"):
+            metrics[f"score_centering_{stat}_mean"] = metrics[f"score_centering_{stat}_sum"] / tokens
+        hits = metrics["score_centering_sampled_in_head_count"]
+        metrics["score_centering_sampled_in_head_frac"] = hits / tokens
+        gap = metrics["score_centering_sampled_logq_gap_sum"]
+        metrics["score_centering_sampled_logq_gap_mean"] = gap / max(hits, 1.0)
     totals = {
         "grpo_stats_token_count",
         "grpo_importance_weight_sum",
@@ -652,7 +640,7 @@ def _internal_grpo_loss_fn(
                 nll_mask=nll_mask,
                 ratio_masks=ratio_masks,
                 ratio_m2_keep=ratio_m2_keep,
-                score_centering=input_data["score_centering_head"],
+                score_centering=input_data["score_centering_head"] if score_centering_topk else None,
             )
         else:
             loss, stat = ppo_actor_loss_fn(
@@ -919,13 +907,13 @@ def _grpo_config_values(config: dict) -> dict:
 
 
 def _score_centering_head(model_outputs: dict, context: dict, logprobs: torch.Tensor) -> ScoreCenteringHead:
-    """The sampler's head columns and the grouped head's output, in ``logprobs``' layout plus a trailing head axis."""
+    """Consume the grouped output before the pipeline assembles per-token response columns."""
     token_ids = context["sampler_topk_token_ids"].to(logprobs.device)
     width = token_ids.shape[-1]
     return ScoreCenteringHead(
         token_ids=token_ids.reshape(*logprobs.shape, width),
         sampler_log_probs=context["sampler_topk_log_probs"].to(logprobs.device).reshape(*logprobs.shape, width),
-        group_log_probs=model_outputs["group_log_probs"].reshape(*logprobs.shape, width + 1),
+        group_log_probs=model_outputs.pop("group_log_probs").reshape(*logprobs.shape, width + 1),
         sampled_token_ids=context["labels"].to(logprobs.device).reshape(logprobs.shape),
     )
 
@@ -1013,11 +1001,8 @@ def _grpo_loss(
         ``|log r| = log(cap)``); optional context ``sampler_kl_weights`` gives ``w`` per token, or on a padded request
         as one value per sequence that each of its tokens takes (finite, non-negative, default 1; required to carry
         ``sequence_loss_weights`` under token-mean),
-        ``score_centering_topk`` (default 0, off; k in 1..20 adds the score-centering term of
-        ``functional._score_centering_term`` over the sampler's top-k head, read from context
-        ``sampler_topk_token_ids`` and ``sampler_topk_log_probs`` (``[..., k]`` beside ``loss_mask``, id -1 for a pad)
-        and the grouped LM head's ``group_log_probs``; only for loss_fns ``grpo`` and ``ap_grpo`` with CISPO, see
-        :func:`_validate_score_centering`),
+        ``score_centering_topk`` (0 disables, 1..20 enables CISPO score centering on ``grpo`` and ``ap_grpo``;
+        see :func:`_validate_score_centering` and :func:`functional._score_centering_term`),
         ``aux_ce_weight`` (λ of the ECHO Environment-Prediction auxiliary
         loss, arXiv 2605.24517, IN PAPER UNITS: set it exactly as the paper's
         λ — the implementation compensates for the aggregation mode's
@@ -1120,10 +1105,9 @@ def _grpo_loss(
         "echo_observation_mask": context.get("echo_observation_mask"),
         "echo_observation_token_counts": context.get("echo_observation_token_counts"),
         "labels": context.get("labels"),
-        "score_centering_head": (
-            _score_centering_head(model_outputs, context, logprobs) if values["score_centering_topk"] else None
-        ),
     }
+    if values["score_centering_topk"]:
+        input_data["score_centering_head"] = _score_centering_head(model_outputs, context, logprobs)
     if input_data["sft_mask"] is not None:
         input_data["sft_mask"] = input_data["sft_mask"].to(logprobs.device)
     if input_data["echo_observation_mask"] is not None:
@@ -1250,7 +1234,7 @@ def _grpo_model_call_count_callback(model_call_counts: Sequence[int | None], con
 
 
 def _grpo_model_forward_callback(model_kwargs: dict, context: dict, config: dict, output_keys: list[str]) -> None:
-    """Ask the grouped LM head for the sampler's top-k head when score centering is on."""
+    """Ask the grouped LM head for the sampler's top-k head when score centering is on (the KD term's gate)."""
     if config.get("score_centering_topk") and model_kwargs.get("dss_compute_logprobs"):
         token_ids = context["sampler_topk_token_ids"]
         # Generic padding writes id 0 into the column: only the loss_mask positions carry a head.
@@ -1594,7 +1578,6 @@ def _validate_plain_config(config: dict, variant: _GrpoVariant) -> None:
 
 
 _SCORE_CENTERING_MAX_TOPK = 20
-_SCORE_CENTERING_COLUMNS = ("sampler_topk_token_ids", "sampler_topk_log_probs")
 _SCORE_CENTERING_EXCLUDED_KEYS = (
     "prob_diff_mask_max_pos",
     "prob_diff_mask_max_neg",
@@ -1608,7 +1591,6 @@ _EXTRA_WEIGHT_CONTEXT_KEYS = ("prox_logp_shifted", "rollout_is_weights")
 
 
 def _validate_score_centering(context: dict, config: dict, loss_fn_name: str) -> None:
-    """Refuse every setting under which the term would not centre the policy term's gradient, naming each one."""
     topk = config.get("score_centering_topk", 0)
     if isinstance(topk, bool) or not isinstance(topk, int) or not 0 <= topk <= _SCORE_CENTERING_MAX_TOPK:
         raise ValueError(f"score_centering_topk must be an integer in [0, {_SCORE_CENTERING_MAX_TOPK}], got {topk!r}")
@@ -1627,14 +1609,17 @@ def _validate_score_centering(context: dict, config: dict, loss_fn_name: str) ->
         "teacher_tau": config.get("teacher_tau") not in (None, 0),
         "ratio_mask_rebalance": config.get("ratio_mask_rebalance", False) is not False,
         **{key: key in config for key in _SCORE_CENTERING_EXCLUDED_KEYS},
-        "temperature": temperature is not None and not bool((torch.as_tensor(temperature) == 1).all()),
+        # float64, as the grouped head's own check compares: a float32 cast rounds 1 + 1e-9 to 1.
+        "temperature": (
+            temperature is not None and not bool((torch.as_tensor(temperature, dtype=torch.float64) == 1).all())
+        ),
     }
     refused = [name for name, hit in conflicts.items() if hit]
     if refused:
         raise ValueError(f"score_centering_topk={topk} is not supported with {refused}")
     if not torch.is_tensor(context.get("old_log_probs_shifted")):
         raise ValueError(f"score_centering_topk={topk} requires context 'old_log_probs_shifted'")
-    for name in _SCORE_CENTERING_COLUMNS:
+    for name in ("sampler_topk_token_ids", "sampler_topk_log_probs"):
         value = context.get(name)
         if not torch.is_tensor(value) or tuple(value.shape[-1:]) != (topk,):
             raise ValueError(

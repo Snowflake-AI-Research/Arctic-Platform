@@ -29,6 +29,7 @@ from arctic_platform.common.packing.pack import pack_microbatch
 from arctic_platform.common.packing.pack import pad_packed_microbatch
 from arctic_platform.common.packing.windows import token_shard
 from arctic_platform.common.packing.windows import window_cu_seqlens
+from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.model.implementations.moe.layers.lm_head import FusedOutputLinear
 from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors.functional import SCORE_CENTERING_METRICS
@@ -36,6 +37,7 @@ from arctic_platform.rl.processors.functional import RatioMasks
 from arctic_platform.rl.processors.functional import _ratio_mask_keep
 from arctic_platform.rl.processors.functional import _score_centering_weight
 from arctic_platform.rl.processors.functional import cispo_weight
+from arctic_platform.rl.processors.grouped_distillation import _student_groups_from_logits
 
 _B, _S, _V, _K, _H = 2, 7, 12, 4, 5
 _WEIGHTS = {
@@ -51,7 +53,6 @@ _WEIGHTS = {
 
 
 def _f(log_ratio: float, advantage: float, config: dict) -> float:
-    """The contract's weight: the policy term's clipped ratio, 0 outside the band of the advantage's sign."""
     ratio = math.exp(min(max(log_ratio, -20.0), 20.0))
     if "is_weight_clip_max" in config:
         weight = min(ratio, config["is_weight_clip_max"])
@@ -70,13 +71,9 @@ def _reference(logits: torch.Tensor, frame: dict, config: dict) -> tuple[torch.T
         advantage, sampled = float(frame["advantages"][b, t]), int(frame["labels"][b, t])
         old, logp = float(frame["old_log_probs_shifted"][b, t]), log_probs[b, t]
         token = -advantage * _f(float(logp[sampled]) - old, advantage, config) * logp[sampled]
-        head = [
-            (v, logq)
-            for v, logq in zip(
-                frame["sampler_topk_token_ids"][b, t].tolist(), frame["sampler_topk_log_probs"][b, t].double().tolist()
-            )
-            if v >= 0
-        ]
+        ids = frame["sampler_topk_token_ids"][b, t].tolist()
+        sampler = frame["sampler_topk_log_probs"][b, t].tolist()
+        head = [(v, logq) for v, logq in zip(ids, sampler) if v >= 0]
         q_tail = max(1 - sum(math.exp(logq) for _, logq in head), 1e-6)
         p_tail = max(1 - sum(math.exp(float(logp[v])) for v, _ in head), 1e-6)
         alpha = q_tail / p_tail * _f(-math.log(q_tail / p_tail), advantage, config)
@@ -121,10 +118,8 @@ def _frame(input_ids: torch.Tensor, logits: torch.Tensor, k: int, seed: int = 0)
 
 
 def _config(frame: dict, weights: dict, k: int) -> dict:
-    return (
-        dict(use_cispo_loss=True, dp_size=1, batch_num_tokens=float(frame["loss_mask"].sum()), score_centering_topk=k)
-        | weights
-    )
+    tokens = float(frame["loss_mask"].sum())
+    return dict(use_cispo_loss=True, dp_size=1, batch_num_tokens=tokens, score_centering_topk=k) | weights
 
 
 def _dense_loss(frame: dict, config: dict, logits: torch.Tensor):
@@ -137,14 +132,12 @@ def _dense_loss(frame: dict, config: dict, logits: torch.Tensor):
     log_probs = logits.log_softmax(-1)
     outputs = {"logprobs": log_probs.gather(-1, frame["labels"][..., None].long()).squeeze(-1)}
     if "group_token_ids" in model_kwargs:
-        ids = model_kwargs["group_token_ids"].long()
-        member = (torch.arange(logits.shape[-1]) == ids[..., None]).any(-2)
-        head = log_probs.gather(-1, ids.clamp(min=0)).masked_fill(ids < 0, -math.inf)
-        tail = log_probs.detach().masked_fill(member, -math.inf).logsumexp(-1, keepdim=True)
-        outputs["group_log_probs"] = torch.cat([head, tail], -1)
+        ids = model_kwargs["group_token_ids"].flatten(0, 1).long()
+        groups = _student_groups_from_logits(logits.flatten(0, 1), ids, ~frame["loss_mask"].flatten())
+        outputs["group_log_probs"] = groups.reshape(*logits.shape[:-1], -1)
     loss, metrics = loss_object.loss(outputs, {}, frame, config, "cpu")
     loss.backward()
-    return loss, logits.grad, metrics, model_kwargs
+    return loss, logits.grad, metrics
 
 
 def _trainer(seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -164,18 +157,27 @@ def test_loss_gradient_and_metrics_match_float64_reference(weights, k):
     expected, expected_sums = _reference(reference_logits, frame, config)
     expected.backward()
 
-    loss, grad, metrics, _ = _dense_loss(frame, config, logits)
+    loss, grad, metrics = _dense_loss(frame, config, logits)
 
-    in_head, positions = (
-        expected_sums[f"score_centering_{name}"] for name in ("sampled_in_head_count", "token_count")
-    )
-    assert 0 < in_head and (in_head < positions) == (k < _V)
-    # An aligned frame: the sampled token's head log-prob is its old log-prob, bit for bit.
+    hits = expected_sums["score_centering_sampled_in_head_count"]
+    assert 0 < hits and (hits < expected_sums["score_centering_token_count"]) == (k < _V)
     assert metrics["score_centering_sampled_logq_gap_sum"] == 0.0
     assert loss.item() == pytest.approx(expected.item(), rel=0, abs=2e-5)
     torch.testing.assert_close(grad.double(), reference_logits.grad, rtol=0, atol=1e-5)
-    assert {name: metrics[name] for name in SCORE_CENTERING_METRICS} == pytest.approx(
-        expected_sums, rel=1e-5, abs=1e-5
+    assert {key: metrics[key] for key in expected_sums} == pytest.approx(expected_sums, rel=1e-5, abs=1e-5)
+
+
+def _one_token(sampler, ids, sampled=0, advantage=1.0):
+    old = sampler[sampled].reshape(1, 1)
+    labels = torch.tensor([[sampled]])
+    return dict(
+        input_ids=labels,
+        labels=labels,
+        loss_mask=torch.ones_like(labels, dtype=torch.bool),
+        advantages=torch.full_like(old, advantage),
+        old_log_probs_shifted=old,
+        sampler_topk_token_ids=ids.int().reshape(1, 1, -1),
+        sampler_topk_log_probs=sampler[ids].reshape(1, 1, -1),
     )
 
 
@@ -183,8 +185,7 @@ def test_loss_gradient_and_metrics_match_float64_reference(weights, k):
 @pytest.mark.parametrize("weights", ["cap", "cap_signed_bands", "cap5_band"])
 @pytest.mark.parametrize("advantage", [1.0, -1.0])
 def test_expected_gradient_over_the_sampler_vanishes_only_with_the_term(advantage, weights, k):
-    """Sum over every sampled token y of q_y times the gradient of the policy term plus the centering term, in
-    float64: zero when the tail model is exact (k = vocabulary leaves no tail), and not zero without the term."""
+    """With an exact tail, the centered gradient at a constant advantage vanishes in expectation over the draw."""
     generator = torch.Generator().manual_seed(3)
     logits = 2 * torch.randn(1, 1, _V, generator=generator, dtype=torch.float64)
     trainer = logits.log_softmax(-1)[0, 0]
@@ -196,23 +197,43 @@ def test_expected_gradient_over_the_sampler_vanishes_only_with_the_term(advantag
         sampler[tail] = trainer[tail] + sampler[tail].logsumexp(0) - trainer[tail].logsumexp(0)
     norms = {}
     for topk in (k, 0):
-        expected = torch.zeros(1, 1, _V, dtype=torch.float64)
+        expected = torch.zeros_like(logits)
         for sampled in range(_V):
-            frame = dict(
-                input_ids=torch.zeros(1, 1, dtype=torch.long),
-                labels=torch.tensor([[sampled]]),
-                loss_mask=torch.ones(1, 1, dtype=torch.bool),
-                advantages=torch.full((1, 1), advantage, dtype=torch.float64),
-                old_log_probs_shifted=sampler[sampled].reshape(1, 1),
-                sampler_topk_token_ids=ids.int().reshape(1, 1, k),
-                sampler_topk_log_probs=sampler[ids].reshape(1, 1, k),
-            )
-            config = dict(use_cispo_loss=True, dp_size=1, batch_num_tokens=1.0, score_centering_topk=topk)
-            _, grad, _, _ = _dense_loss(frame, config | _WEIGHTS[weights], logits)
+            frame = _one_token(sampler, ids, sampled, advantage)
+            _, grad, _ = _dense_loss(frame, _config(frame, _WEIGHTS[weights], topk), logits)
             expected += sampler[sampled].exp() * grad
         norms[topk] = expected.abs().max().item()
     assert norms[k] < 1e-12
     assert norms[0] > 1e-3
+
+
+def test_head_uses_the_policy_float32_band_edge():
+    logits = torch.tensor([0.0] + [-math.log(4)] * 4).reshape(1, 1, 5)
+    frame = _one_token(torch.tensor([0.25] + [0.1875] * 4).log(), torch.tensor([0]))
+    config = _config(frame, dict(is_weight_clip_max=4, ratio_mask_bounds_pos=[0, 2]), 1)
+    _, _, metrics = _dense_loss(frame, config, logits)
+    assert metrics["ratio_mask_pos_high_drop_count"] == 0
+    assert metrics["score_centering_coef_abs_sum"] == pytest.approx(0.0, abs=1e-7)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_nearly_certain_grouped_head_matches_logit_gradient(dtype):
+    head = FusedOutputLinear(1, 2, 1, fp32_lm_head=True)
+    head.weight = torch.nn.Parameter(torch.tensor([[100.0], [86.0]]))
+    frame = _one_token(torch.full((2,), math.log(0.5)), torch.tensor([0]))
+    config = _config(frame, _WEIGHTS["eps_band"], 1)
+    ref = head.weight.detach().double().reshape(1, 1, 2).requires_grad_(True)
+    expected, sums = _reference(ref, frame, config)
+    expected.backward()
+    outputs = head(torch.ones(1, 1, 1), frame["labels"], group_token_ids=frame["sampler_topk_token_ids"])
+    groups = outputs["group_log_probs"].to(dtype)
+    loss, metrics = resolve_loss("grpo").loss(outputs | dict(group_log_probs=groups), {}, frame, config, "cpu")
+    loss.backward()
+    expected_term = -sums["score_centering_coef_abs_sum"] * groups[0, 0, 0].item()
+    assert metrics["score_centering_term_sum"] == pytest.approx(expected_term, rel=1e-6)
+    torch.testing.assert_close(
+        head.weight.grad.double().reshape_as(ref), ref.grad, rtol=torch.finfo(dtype).eps, atol=1e-6
+    )
 
 
 _OFF_CASES = {
@@ -254,6 +275,7 @@ def _off_path_digest(case: str, extra: dict) -> str:
     loss_object.model_forward_callback(model_kwargs, context, config, output_keys)
     loss, metrics = loss_object.loss({"logprobs": logprobs}, {}, context, config, "cpu")
     loss.backward()
+    assert model_kwargs == {"dss_compute_logprobs": True}
     record = repr((sorted(metrics.items()), sorted(model_kwargs), output_keys)).encode()
     return hashlib.sha256(loss.detach().numpy().tobytes() + logprobs.grad.numpy().tobytes() + record).hexdigest()
 
@@ -262,9 +284,6 @@ def _off_path_digest(case: str, extra: dict) -> str:
 @pytest.mark.parametrize("case", list(_OFF_CASES))
 def test_off_is_bitwise_the_loss_and_metrics_before_score_centering(case, extra):
     assert _off_path_digest(case, extra) == _OFF_DIGESTS[case]
-
-
-_TEACHER = dict(teacher_log_probs_shifted=torch.zeros(_B, _S))
 
 
 @pytest.mark.parametrize(
@@ -279,15 +298,15 @@ _TEACHER = dict(teacher_log_probs_shifted=torch.zeros(_B, _S))
         ("c_clip", dict(c_clip=3.0), {}),
         ("behav_imp_weight_cap", dict(behav_imp_weight_cap=5.0), {}),
         ("current_version", dict(current_version=1), {}),
-        ("teacher_tau", dict(teacher_tau=0.5, teacher_clip=1.0), _TEACHER),
+        ("teacher_tau", dict(teacher_tau=0.5, teacher_clip=1.0), dict(teacher_log_probs_shifted=torch.zeros(_B, _S))),
         ("prob_diff_mask_max_pos", dict(prob_diff_mask_max_pos=0.1), {}),
         ("prob_diff_mask_max_neg", dict(prob_diff_mask_max_neg=0.1), {}),
         ("seq_mask_bounds_pos", dict(seq_mask_bounds_pos=[-1.0, 1.0]), {}),
         ("seq_mask_bounds_neg", dict(seq_mask_bounds_neg=[-1.0, 1.0]), {}),
         ("ratio_m2_threshold", dict(ratio_m2_threshold=0.1), {}),
         ("ratio_mask_rebalance", dict(ratio_mask_rebalance=True), {}),
-        ("temperature", {}, dict(temperature=torch.tensor(0.7))),
-        ("kd_coef", dict(kd_coef=0.5, kd_batch_num_tokens=4.0), {}),
+        ("temperature", {}, dict(temperature=1.0 + 1e-9)),
+        ("kd_coef", dict(kd_coef=0.5, kd_batch_num_tokens=0), dict(kd_mask=torch.zeros(_B, _S))),
         ("score_centering_topk", dict(score_centering_topk=21), {}),
         ("old_log_probs_shifted", {}, dict(old_log_probs_shifted=None)),
         ("sampler_topk_log_probs", {}, dict(sampler_topk_log_probs=None)),
@@ -295,14 +314,18 @@ _TEACHER = dict(teacher_log_probs_shifted=torch.zeros(_B, _S))
     ],
 )
 def test_each_refusal_names_its_key(key, config, context):
-    input_ids, logits = _trainer()
-    frame = _frame(input_ids, logits, _K)
+    frame = _frame(*_trainer(), _K)
     context = {name: value for name, value in (frame | context).items() if value is not None}
-    with pytest.raises(ValueError, match=re.escape(key)) as refusal:
-        resolve_loss("grpo").validation_callback(context, _config(frame, _WEIGHTS["cap"], _K) | config)
-    assert "score_centering_topk" in str(refusal.value)
+    config = _config(frame, _WEIGHTS["cap"], _K) | config
+    loss = resolve_loss("grpo")
+    request = dict(context=context, processing=dict(config=config))
+    for check in (lambda: loss.validation_callback(context, config), lambda: loss.batching_callback(request)):
+        with pytest.raises(ValueError, match=re.escape(key)) as refusal:
+            check()
+        assert "score_centering_topk" in str(refusal.value)
 
 
+@pytest.mark.parametrize("prefix", ["", "ap_"])
 @pytest.mark.parametrize(
     ("loss_fn", "config", "context"),
     [
@@ -310,16 +333,15 @@ def test_each_refusal_names_its_key(key, config, context):
         ("grpo_echo_v1", dict(aux_ce_weight=0.1, echo_global_num_sequences=_B), {}),
     ],
 )
-def test_mixed_and_echo_variants_refuse_score_centering(loss_fn, config, context):
-    input_ids, logits = _trainer()
-    frame = _frame(input_ids, logits, _K) | context
-    with pytest.raises(ValueError, match=re.escape(f"loss_fn={loss_fn!r}")):
+def test_mixed_and_echo_variants_refuse_score_centering(prefix, loss_fn, config, context):
+    loss_fn = prefix + loss_fn
+    frame = _frame(*_trainer(), _K) | context
+    with pytest.raises(ValueError, match=f"score_centering_topk.*loss_fn={loss_fn!r}"):
         resolve_loss(loss_fn).validation_callback(frame, _config(frame, _WEIGHTS["cap"], _K) | config)
 
 
 def _sequence_parallel_windows(loss_fn: str, frame: dict, config: dict, embedding, weight, shard_count: int):
-    """Pack the rows into one ``[1, T]`` call, pad, cut ``shard_count`` token windows, and run each through the
-    loss's callbacks and the real chunked grouped head, as a sequence-parallel worker does."""
+    """Run the real grouped head and loss callbacks on each packed token window."""
     lengths = torch.tensor([_S, _S - 1])
     attention_mask = torch.arange(_S) < lengths[:, None]
     batch = frame | dict(attention_mask=attention_mask, position_ids=torch.arange(_S).expand(_B, _S))
@@ -332,6 +354,7 @@ def _sequence_parallel_windows(loss_fn: str, frame: dict, config: dict, embeddin
         loss_object.validation_callback(window, config)
         model_kwargs, output_keys = {"dss_compute_logprobs": True}, ["logprobs"]
         loss_object.model_forward_callback(model_kwargs, window, config, output_keys)
+        assert output_keys == ["logprobs", "group_log_probs"]
         untrained = ~window["loss_mask"].bool()
         assert (window["sampler_topk_token_ids"][untrained] >= 0).all()
         assert (model_kwargs["group_token_ids"][untrained] == -1).all()
@@ -341,7 +364,10 @@ def _sequence_parallel_windows(loss_fn: str, frame: dict, config: dict, embeddin
             (embedding[window["input_ids"]], window["labels"]),
             {"group_token_ids": model_kwargs["group_token_ids"]},
         )
-        loss, metrics = loss_object.loss({key: outputs[key] for key in output_keys}, {}, window, config, "cpu")
+        outputs = {key: outputs[key] for key in output_keys}
+        loss, metrics = loss_object.loss(outputs, {}, window, config, "cpu")
+        loss_object.output_callback(outputs)
+        assert set(outputs) == {"logprobs"}
         loss.backward()
         total += loss.item()
         window_metrics.append(metrics)
@@ -355,29 +381,35 @@ def test_real_grouped_head_over_sequence_parallel_windows_matches_reference(loss
     input_ids = torch.randint(0, _V, (_B, _S), generator=generator)
     embedding, weight = torch.randn(_V, _H, generator=generator), torch.randn(_V, _H, generator=generator)
     frame = _frame(input_ids, embedding[input_ids] @ weight.T, _K)
-    frame["loss_mask"][1, -2] = False
-    # Misaligned by a constant: the gap metric reads it; the term, which never reads old log-probs, does not.
+    # Shift only the drawn-token column to expose any sampled-slot substitution.
     frame["old_log_probs_shifted"] = frame["old_log_probs_shifted"] + 0.25
-    # One frame of a three-frame step: both terms divide by the step's token count.
-    config = _config(frame, _WEIGHTS[weights], _K) | dict(batch_num_tokens=3.0 * float(frame["loss_mask"].sum()))
+    config = _config(frame, _WEIGHTS[weights], _K)
+    config["batch_num_tokens"] *= 3  # One frame of a three-frame step.
     reference = [tensor.double().requires_grad_(True) for tensor in (embedding, weight)]
     expected, expected_sums = _reference(reference[0][input_ids] @ reference[1].T, frame, config)
     expected.backward()
-    assert expected_sums["score_centering_sampled_logq_gap_sum"] > 0
 
-    results = {}
-    for shard_count in (1, 2):
+    for shard_count in (1, 2, 4):
         parameters = [tensor.clone().requires_grad_(True) for tensor in (embedding, weight)]
         loss, window_metrics = _sequence_parallel_windows(loss_fn, frame, config, *parameters, shard_count)
         assert loss == pytest.approx(expected.item(), rel=0, abs=2e-5)
         for parameter, truth in zip(parameters, reference):
             torch.testing.assert_close(parameter.grad.double(), truth.grad, rtol=0, atol=2e-5)
-        results[shard_count] = window_metrics
-
-    assert len(results[2]) == 2 and all(metrics["score_centering_token_count"] > 0 for metrics in results[2])
-    for name in SCORE_CENTERING_METRICS:
-        assert sum(metrics[name] for metrics in results[2]) == pytest.approx(results[1][0][name], rel=1e-6, abs=1e-6)
-        assert results[1][0][name] == pytest.approx(expected_sums[name], rel=1e-5, abs=1e-5)
+        if shard_count == 4:
+            assert all(window_metrics[-1][key] == 0 for key in SCORE_CENTERING_METRICS)
+        pooled = combine_metric_shards(window_metrics)
+        resolve_loss(loss_fn).metrics_callback(window_metrics, pooled)
+        assert {key: pooled[key] for key in expected_sums} == pytest.approx(expected_sums, rel=1e-5, abs=1e-5)
+        assert pooled["score_centering_sampled_logq_gap_mean"] == pytest.approx(0.25)
+        tokens = expected_sums["score_centering_token_count"]
+        assert (
+            pooled["score_centering_sampled_in_head_frac"]
+            == expected_sums["score_centering_sampled_in_head_count"] / tokens
+        )
+        for stat in ("coef_abs", "term", "head_kl", "sampler_head_mass", "trainer_head_mass"):
+            assert pooled[f"score_centering_{stat}_mean"] == pytest.approx(
+                expected_sums[f"score_centering_{stat}_sum"] / tokens, abs=1e-5
+            )
 
 
 def test_band_is_the_policy_terms_on_the_unclamped_log_ratio_with_edges_kept():
@@ -391,25 +423,9 @@ def test_band_is_the_policy_terms_on_the_unclamped_log_ratio_with_edges_kept():
     clip = partial(cispo_weight, is_weight_clip_max=1e12, eps_clip=0.2, eps_clip_higher=None)
 
     weight = _score_centering_weight(log_ratio, advantages, clip, masks)
-    keep, _ = _ratio_mask_keep(
-        masks,
-        log_ratio,
-        torch.zeros_like(log_ratio),
-        advantages,
-        torch.ones_like(advantages, dtype=torch.bool),
-        None,
-        None,
-    )
+    mask = torch.ones_like(advantages, dtype=torch.bool)
+    keep, _ = _ratio_mask_keep(masks, log_ratio, torch.zeros_like(log_ratio), advantages, mask, None, None)
 
     assert keep.tolist() == [False, True, True, True, True, True, False, False, True, True, False]
     assert torch.equal(weight > 0, keep)
     assert torch.equal(weight[keep], clip(log_ratio[keep].clamp(min=-20.0, max=20.0).exp()))
-
-
-def test_metrics_callback_derives_means_from_summed_windows():
-    metrics = dict(zip(SCORE_CENTERING_METRICS, (4.0, 2.0, -1.0, 3.0, 2.8, 2.0, 0.5, 0.2)))
-    resolve_loss("grpo").metrics_callback([metrics], metrics)
-    assert metrics["score_centering_sampled_in_head_frac"] == 0.5
-    assert metrics["score_centering_sampled_logq_gap_mean"] == 0.25
-    assert metrics["score_centering_coef_abs_mean"] == 0.5
-    assert metrics["score_centering_head_kl_mean"] == 0.05

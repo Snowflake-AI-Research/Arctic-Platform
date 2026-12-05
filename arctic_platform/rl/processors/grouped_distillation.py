@@ -41,6 +41,7 @@ from .base_loss import BaseLoss
 from .causal_cross_entropy import _connected_zero
 from .causal_cross_entropy import _validate_global_normalization
 from .compute_logprobs import _LOGPROB_SLICE_BYTES
+from .functional import _group_log_probs_for_loss
 from .functional import _resolve_dp_size
 from .functional import canonicalize_loss_mask
 from .functional import resolve_global_loss_scale
@@ -369,19 +370,8 @@ def grouped_divergence(
         )
         student = torch.cat([checkpoint(_student_groups_from_logits, *rows, use_reentrant=False) for rows in slices])
     student_rows = _selected_rows(student, index, positions, width + 1, "group_log_probs")
-    log_teacher, log_student = (
-        value.double().masked_fill(padding.to(value.device), -math.inf) for value in (log_teacher, student_rows)
-    )
-    if log_student.requires_grad:
-        # Over distinct ids the buckets are a log-softmax, so this leaves the logit gradient unchanged; summing to
-        # zero in float64 keeps the head's float32 q * sum(grad) from cancelling near-certain buckets' gradients.
-        # Autograd keeps no copy of log_student, so the hook rebuilds q from the float32 rows.
-        def zero_sum(grad):
-            probs = torch.softmax(student_rows.detach().double().masked_fill(padding.to(grad.device), -math.inf), -1)
-            return grad - probs * grad.sum(-1, keepdim=True)
-
-        log_student.register_hook(zero_sum)
-
+    log_teacher = log_teacher.double().masked_fill(padding.to(log_teacher.device), -math.inf)
+    log_student = _group_log_probs_for_loss(student_rows, padding)
     teacher_mass = log_teacher.logsumexp(-1, keepdim=True)
     student_mass = log_student.detach().logsumexp(-1, keepdim=True)
     log_teacher = log_teacher - teacher_mass
@@ -424,6 +414,8 @@ def _kd_coefficient(config: dict) -> float:
     coefficient = _finite_real(raw, "kd_coef")
     if coefficient < 0:
         raise ValueError(f"kd_coef must be a finite non-negative number, got {raw!r}")
+    if coefficient > 0 and config.get("score_centering_topk"):
+        raise ValueError("score_centering_topk > 0 is not supported with kd_coef > 0: both need group_token_ids")
     return coefficient
 
 
@@ -1002,10 +994,6 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
         kd = None
         try:
             kd = resolve_kd_term(config, context)
-            if kd is not None and config.get("score_centering_topk"):
-                raise ValueError(
-                    "score_centering_topk > 0 is not supported with kd_coef > 0: both need group_token_ids"
-                )
             if kd is not None:
                 super().validation_callback(context, config)
                 local_weight_sum = float(self._weights(context).sum(dtype=torch.float64).item())
