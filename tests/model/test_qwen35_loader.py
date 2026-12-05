@@ -685,6 +685,64 @@ def test_glm_prediction_capture_checks_indexed_inventory(tmp_path, monkeypatch):
         auxiliary_weights.validate_preserved_auxiliary_weights(model)
 
 
+@pytest.mark.parametrize("family", ["qwen", "glm"])
+def test_missing_prediction_weights_warn_at_capture_without_concealing_incomplete_export(
+    tmp_path, monkeypatch, caplog, family
+):
+    import torch
+
+    from arctic_platform.model.implementations.glm53 import auxiliary_weights as glm
+    from arctic_platform.model.implementations.qwen35 import mtp_weights as qwen
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    if family == "glm":
+        model = _glm_prediction_model()
+        capture, validate = glm.capture_auxiliary_weights, glm.validate_preserved_auxiliary_weights
+    else:
+        model = _mtp_export_model()
+        capture, validate = qwen.capture_mtp_weights, qwen.validate_preserved_mtp_weights
+    capture(model, tmp_path)
+    assert "Full HF checkpoint export is unavailable" in caplog.text
+    assert "original complete checkpoint" in caplog.text
+    assert "training and weight synchronization remain available" in caplog.text
+    with pytest.raises(RuntimeError, match="Cannot preserve"):
+        validate(model)
+
+    # An incomplete previous export stays usable for training; supplying originals restores full export.
+    from safetensors.torch import save_file
+
+    tensors = (
+        _glm_prediction_tensors(model)
+        if family == "glm"
+        else {name: torch.ones(2) for name in qwen._configured_names(model)}
+    )
+    save_file(tensors, tmp_path / "model.safetensors")
+    capture(model, tmp_path)
+    validate(model)
+
+
+@pytest.mark.parametrize(
+    "model_type,expected",
+    [("qwen3_5_moe_text", "qwen"), ("qwen4_exp_text", "qwen"), ("glm5_next_text", "glm"), ("qwen3_moe", None)],
+)
+def test_prediction_capture_dispatches_only_to_matching_family(tmp_path, monkeypatch, model_type, expected):
+    from types import SimpleNamespace
+
+    import torch
+
+    from arctic_platform.model.implementations.glm53 import auxiliary_weights as glm
+    from arctic_platform.model.implementations.moe.preserved_weights import capture_prediction_weights
+    from arctic_platform.model.implementations.qwen35 import mtp_weights as qwen
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(text_config=SimpleNamespace(model_type=model_type))
+    calls = []
+    monkeypatch.setattr(qwen, "capture_mtp_weights", lambda model, source: calls.append(("qwen", model, source)))
+    monkeypatch.setattr(glm, "capture_auxiliary_weights", lambda model, source: calls.append(("glm", model, source)))
+    capture_prediction_weights(model, tmp_path)
+    assert calls == ([] if expected is None else [(expected, model, tmp_path)])
+
+
 @pytest.mark.parametrize("family,fault", [("qwen", "collision"), ("glm", "collision"), ("glm", "read")])
 def test_preserved_export_completion_failure_reaches_both_ranks(monkeypatch, family, fault):
     import torch

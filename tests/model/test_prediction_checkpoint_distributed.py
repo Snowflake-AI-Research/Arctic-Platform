@@ -15,7 +15,9 @@
 
 """Real two-rank CPU capture/export/reload controls, not large-model or NCCL qualification."""
 
+import gc
 import json
+import weakref
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,10 +67,10 @@ def _sidecar(family, model):
 
         names = sorted(_configured_names(model))
     else:
-        from arctic_platform.model.implementations.glm53.auxiliary_weights import _required_layer_names
+        from arctic_platform.model.implementations.glm53 import auxiliary_weights
 
         prefix = f"model.language_model.layers.{model.config.text_config.num_hidden_layers}."
-        names = sorted(_required_layer_names(model.config, prefix, set()))
+        names = sorted(auxiliary_weights._required_layer_names(model.config, prefix, set()))
     return {
         name: (
             (torch.arange(6, dtype=torch.float32).reshape(2, 3) + index).to(
@@ -80,7 +82,7 @@ def _sidecar(family, model):
 
 
 def _checkpoint_worker(rank, rendezvous, directory, family, fault):
-    import deepspeed
+    import deepspeed.comm as ds_dist
     import deepspeed.utils.groups as groups
 
     from arctic_platform.model import iter_model_weights
@@ -92,9 +94,16 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
     from arctic_platform.model.weight_export import register_weight_export
     from arctic_platform.model.weight_export import save_exported_state_dict
 
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    ds_dist.init_distributed(
+        dist_backend="gloo",
+        auto_mpi_discovery=False,
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    group_ref = weakref.ref(dist.group.WORLD)
     try:
-        deepspeed.init_distributed(dist_backend="gloo", auto_mpi_discovery=False)
         groups._EXPERT_PARALLEL_GROUP["ep_size_2"] = dist.group.WORLD
         model = _CheckpointFixture(family, rank)
         payload = _sidecar(family, model)
@@ -106,48 +115,73 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
             else glm._build_iter_full_hf_weights_with_auxiliary
         )
         attribute = "_ap_preserved_mtp_weights" if family == "qwen" else auxiliary_weights.STATE_ATTRIBUTE
+        missing = (
+            "mtp.fc.weight"
+            if family == "qwen"
+            else f"model.language_model.layers.{model.config.text_config.num_hidden_layers}.self_attn.o_proj.weight"
+        )
         if rank == 0:
             source.mkdir()
             if fault == "capture":
-                payload.pop(next(iter(payload)))
+                payload.pop(missing)
             save_file(payload, source / "model.safetensors")
             (source / "model.safetensors.index.json").write_text(
                 json.dumps({"weight_map": dict.fromkeys(payload, "model.safetensors")})
             )
         dist.barrier()
-        # Capture records errors so ordinary loading/synchronization remains available.
+        # Capture records failures on both ranks without preventing ordinary synchronization.
         # Peers intentionally have no usable source path: only rank zero may access sidecars.
         capture(model, source if rank == 0 else Path(directory) / "absent-on-peer")
         failure_attribute = "_ap_preserved_mtp_failure" if family == "qwen" else "_ap_preserved_glm_auxiliary_failure"
         assert (getattr(model, failure_attribute, None) is not None) == (fault == "capture")
         register_weight_export(model, WeightExportContract(hf=builder))
-        # Ordinary synchronization never includes prediction tensors, even after capture fails.
         synced = dict(iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False))
         assert not set(synced) & set(payload)
         live_name = "model.layers.0.mlp.experts.w2"
-        live_weight = torch.cat([torch.arange(6, dtype=torch.float32).reshape(2, 3) + offset for offset in (0, 10)])
+        expected_live = torch.cat([torch.arange(6, dtype=torch.float32).reshape(2, 3) + offset for offset in (0, 10)])
         assert set(synced) == ({live_name} if rank == 0 else set())
         if rank == 0:
-            torch_assert_equal(synced[live_name], live_weight)
+            torch_assert_equal(synced[live_name], expected_live)
         if rank == 0 and fault == "export":
             model.__dict__.pop(attribute)
+        if rank == 0 and fault == "finish":
+
+            def fail_read(weight):
+                raise OSError("injected terminal sidecar read failure")
+
+            if family == "qwen":
+                mtp_weights.read_preserved_weight = fail_read
+            else:
+                auxiliary_weights.read_preserved_weight = fail_read
+        published = {}
         try:
-            exported = dict(iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False, include_skipped=True))
+            for name, tensor in iter_model_weights(
+                model, "hf", is_master=rank == 0, is_zero3=False, include_skipped=True
+            ):
+                published[name] = tensor
         except RuntimeError as error:
-            assert fault in ("capture", "export"), str(error)
+            assert fault in ("capture", "export", "finish"), str(error)
+            if fault == "finish":
+                assert set(published) == {live_name}
+            else:
+                assert published == {}, "invalid sidecar published live tensors before validation"
             message = str(error)
-            assert "Cannot export preserved" in message
+            if fault == "capture":
+                assert missing in message
+            elif fault == "export":
+                assert "requires captured original" in message
+            else:
+                assert "injected terminal sidecar read failure" in message
         else:
-            assert fault == "none", "rank returned success for a failed full export"
+            assert fault == "none" or rank != 0, "writer returned success for a failed full export"
             message = None
             if rank == 0:
-                expected = {live_name: live_weight, **payload}
-                assert set(exported) == set(expected)
+                expected = {live_name: expected_live, **payload}
+                assert set(published) == set(expected)
                 for name, wanted in expected.items():
-                    assert exported[name].dtype == wanted.dtype
-                    torch_assert_equal(exported[name], wanted)
+                    torch_assert_equal(published[name], wanted)
                 destination = Path(directory) / "exported"
-                save_exported_state_dict(exported, str(destination))
+                save_exported_state_dict(published, str(destination))
                 reloaded = {}
                 for shard in destination.glob("*.safetensors"):
                     reloaded.update(load_file(shard))
@@ -156,15 +190,22 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
                     assert reloaded[name].dtype == wanted.dtype
                     torch_assert_equal(reloaded[name], wanted)
             else:
-                assert exported == {}
-        # This real collective proves both ranks reach the same terminal status without a stuck peer.
+                assert published == {}
+        # Checkpoint peers terminate cleanly; the caller propagates the writer's status.
         messages = [None, None]
         dist.all_gather_object(messages, message)
-        assert messages[0] == messages[1], messages
+        assert messages[1] is None, messages
         assert (messages[0] is None) == (fault == "none")
+        success = torch.tensor(int(message is None))
+        dist.all_reduce(success, op=dist.ReduceOp.MIN)
+        assert bool(success.item()) == (fault == "none")
         (Path(directory) / f"rank{rank}.json").write_text(json.dumps({"status": message, "fault": fault}))
     finally:
+        # Release the test-owned group before interpreter shutdown, including failed exports.
+        groups._EXPERT_PARALLEL_GROUP.pop("ep_size_2", None)
         dist.destroy_process_group()
+    gc.collect()
+    assert group_ref() is None, "the test-owned Gloo group must be released before interpreter shutdown"
 
 
 class TestPredictionCheckpointDistributed(TestCasePlus):
@@ -197,3 +238,9 @@ class TestPredictionCheckpointDistributed(TestCasePlus):
 
     def test_glm_invalid_export_reaches_both_ranks(self):
         self._run("glm", "export")
+
+    def test_qwen_terminal_read_failure_reaches_checkpoint_status_barrier(self):
+        self._run("qwen", "finish")
+
+    def test_glm_terminal_read_failure_reaches_checkpoint_status_barrier(self):
+        self._run("glm", "finish")
