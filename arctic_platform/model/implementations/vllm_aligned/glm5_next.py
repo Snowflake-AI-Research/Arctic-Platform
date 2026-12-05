@@ -2784,7 +2784,9 @@ def _compare_plan_gradients(model: Any, exact: Callable, stock: Callable,
     _CAPTURE = {p: torch.zeros(p.shape, dtype=torch.float32, device=p.device) for _, p in named}
     try:
         value = exact()
-        grads = torch.autograd.grad((value * mask).sum(), [p for _, p in outer], allow_unused=True)
+        # the embedding is asked for only so the backward runs through every layer (where _CAPTURE fills)
+        grads = torch.autograd.grad((value * mask).sum(), [p for _, p in outer] + [backbone.embed_tokens.weight],
+                                    allow_unused=True)[: len(outer)]  # fmt: skip
         # on the host while the stock forward runs: the stock forward's peak is the stock arm's
         g_exact = [summed(g, p).cpu() for g, (_, p) in zip(list(grads) + [_CAPTURE[p] for _, p in named], outer + named)]
     finally:
