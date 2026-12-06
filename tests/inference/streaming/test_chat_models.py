@@ -117,6 +117,7 @@ def test_every_trainable_architecture_has_a_chat_decision():
         ("Glm5NextForCausalLM", "glm47", "glm47", False),
         ("Qwen4ExpForConditionalGeneration", "qwen3", "qwen3_coder", True),
         ("Qwen4ExpForCausalLM", "qwen3", "qwen3_coder", True),
+        ("Qwen4MoeForConditionalGeneration", "qwen4", "qwen4", True),
         ("MiniMaxM2ForCausalLM", "minimax_m2", "minimax_m2", False),
         # Trinity-Large-Preview: no thinking, hermes-style JSON tool calls.
         ("AfmoeForCausalLM", None, "hermes", True),
@@ -193,6 +194,9 @@ def test_a_family_without_a_reasoner_takes_every_reasoning_effort():
         # Qwen3.8 refuses "minimal".
         ("Qwen3_5ForConditionalGeneration", "minimal", "low"),
         ("Qwen4ExpForConditionalGeneration", "high", "xhigh"),
+        ("Qwen4MoeForConditionalGeneration", "minimal", "low"),
+        ("Qwen4MoeForConditionalGeneration", "medium", "high"),
+        ("Qwen4MoeForConditionalGeneration", "max", "xhigh"),
         # GLM-5.3-Flash takes low and high, and reads anything else as Max.
         ("Glm5NextForConditionalGeneration", "minimal", "low"),
         ("Glm5NextForConditionalGeneration", "medium", "high"),
@@ -256,6 +260,7 @@ TEMPLATE_EFFORTS = {
     "Qwen3_5MoeForConditionalGeneration": {"low", "medium", "xhigh"},
     "Qwen4ExpForCausalLM": {"low", "medium", "xhigh"},
     "Qwen4ExpForConditionalGeneration": {"low", "medium", "xhigh"},
+    "Qwen4MoeForConditionalGeneration": {"low", "high", "xhigh"},
     # GLM-5.2's; GLM-5.3's adds low, which the probe finds.
     "GlmMoeDsaForCausalLM": {"high", "max"},
     "Glm4MoeForCausalLM": ANY,

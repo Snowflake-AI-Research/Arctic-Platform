@@ -16,15 +16,20 @@
 from importlib.metadata import requires
 
 VLLM_VERSION_034 = "0.34.0"
-SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_034,)
+VLLM_VERSION_QWEN4 = "0.35.0rc1.dev267+g937ab3837"
+SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_034, VLLM_VERSION_QWEN4)
 
 
 def get_compatible_vllm_version():
     from packaging.requirements import Requirement
+    from packaging.utils import parse_wheel_filename
+    from urllib.parse import unquote, urlparse
 
     for raw in requires("arctic-platform") or ():
         req = Requirement(raw)
-        if req.name == "vllm" and req.marker.evaluate({"extra": "inference"}):
+        if req.name == "vllm" and (req.marker is None or req.marker.evaluate({"extra": "inference"})):
+            if req.url:
+                return str(parse_wheel_filename(unquote(urlparse(req.url).path.rsplit("/", 1)[-1]))[1])
             return next(iter(req.specifier)).version
 
 

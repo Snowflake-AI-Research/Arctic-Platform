@@ -52,13 +52,10 @@ Everything this module assumes about vLLM, so an upgrade is mechanical. Line
 numbers are from vLLM 0.30; the names have been stable since v0.10.0.
 
 1. ``vllm.v1.engine.logprobs.LogprobsProcessor``
-   - A plain ``@dataclass`` (no ``slots``), so we can tag instances with
-     :data:`_WANTS_DENSE_ATTR`. **If vLLM ever adds ``slots=True`` the tag stops
-     working** and we would need a side table keyed by ``id(processor)``.
    - ``from_new_request(cls, tokenizer, request)`` is where the request -- and
      therefore ``sampling_params.extra_args`` -- is visible. The processor keeps
      no reference to the request afterwards, which is why the decision has to be
-     recorded here rather than in ``_update_prompt_logprobs``.
+     recorded in ``num_prompt_logprobs`` rather than in ``_update_prompt_logprobs``.
    - ``_update_prompt_logprobs(self, prompt_logprobs_tensors)`` signature has not
      changed since ``0630d4537a`` (v0.10.0) across 20 minor releases.
 
@@ -148,9 +145,10 @@ RESULT_KEY = "prompt_logprobs_dense"
 #: The three arrays :func:`densify` produces, and the contract clients decode.
 _DENSE_FIELDS = frozenset({"logprobs", "topk_ids", "topk_logprobs"})
 
-#: Marks a processor whose request asked for dense output. Set in the patched
-#: ``from_new_request`` because that is the only place the request is in scope.
-_WANTS_DENSE_ATTR = "_dss_wants_dense_prompt_logprobs"
+
+class _DensePromptLogprobCount(int):
+    """Mark the requested count without adding fields to a slotted processor."""
+
 
 #: Tag used to make :func:`ensure_dense_prompt_logprobs_patch` idempotent.
 _PATCH_ATTR = "_dss_dense_prompt_logprobs_patch"
@@ -305,15 +303,12 @@ def ensure_dense_prompt_logprobs_patch() -> None:
         # The request is only in scope here; the processor does not keep it.
         # Decide now and record the answer on the instance.
         processor = original_from_new_request(tokenizer, request)
-        setattr(
-            processor,
-            _WANTS_DENSE_ATTR,
-            wants_dense(getattr(request, "sampling_params", None)),
-        )
+        if wants_dense(getattr(request, "sampling_params", None)) and processor.num_prompt_logprobs is not None:
+            processor.num_prompt_logprobs = _DensePromptLogprobCount(processor.num_prompt_logprobs)
         return processor
 
     def _update_prompt_logprobs_dense(self, prompt_logprobs_tensors):
-        if not getattr(self, _WANTS_DENSE_ATTR, False):
+        if not isinstance(self.num_prompt_logprobs, _DensePromptLogprobCount):
             original_update(self, prompt_logprobs_tensors)
             return
 

@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
+import vllm
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -12,6 +14,9 @@ from arctic_platform.inference.vllm.hybrid_state_fixes import MambaManagerPatch
 from arctic_platform.inference.vllm.hybrid_state_fixes import SingleTypeKVCacheManagerPatch
 from arctic_platform.inference.vllm.hybrid_state_fixes import _sanitize_stale_gdn_metadata
 from arctic_platform.testing_utils import require_torch_gpu
+from arctic_platform.inference.utils import VLLM_VERSION_QWEN4
+
+vllm_034_only = pytest.mark.skipif(vllm.__version__ == VLLM_VERSION_QWEN4, reason="vLLM 0.34 cache manager API")
 
 
 def test_stale_gdn_rows_are_nulled_and_clamped():
@@ -30,6 +35,7 @@ def test_stale_gdn_rows_are_nulled_and_clamped():
     )
 
 
+@vllm_034_only
 def test_mamba_managers_record_blocks_when_zeroing_is_enabled():
     manager = SimpleNamespace()
 
@@ -57,6 +63,7 @@ def test_mamba_managers_record_blocks_when_zeroing_is_enabled():
     assert manager._record_new_block_ids
 
 
+@vllm_034_only
 def test_align_mode_without_zeroing_delegates_without_recording():
     manager = SimpleNamespace(mamba_cache_mode="align")
 
@@ -87,6 +94,7 @@ def test_align_mode_without_zeroing_delegates_without_recording():
     assert result == ["delegated"]
 
 
+@vllm_034_only
 def test_align_mode_records_only_physical_allocations():
 
     class BlockPool:
@@ -119,6 +127,7 @@ def test_align_mode_records_only_physical_allocations():
     assert "get_new_blocks" not in vars(pool)
 
 
+@vllm_034_only
 def test_mamba_state_tensors_are_included_in_zeroing_metadata():
     device = torch.device("cpu")
     conv_state = torch.ones((4, 3, 2), dtype=torch.float32)

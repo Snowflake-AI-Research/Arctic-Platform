@@ -177,9 +177,12 @@ class WorkerMetricsCollector:
         scheduler_stats: SchedulerStats | None,
         iteration_stats: IterationStats | None,
     ) -> None:
-        if iteration_stats is not None:
+        preemption_stats = iteration_stats
+        if preemption_stats is None or not hasattr(preemption_stats, "num_preempted_reqs"):
+            preemption_stats = scheduler_stats
+        if preemption_stats is not None and hasattr(preemption_stats, "num_preempted_reqs"):
             with self._spec_lock:
-                self._totals.num_preempted_reqs += iteration_stats.num_preempted_reqs
+                self._totals.num_preempted_reqs += preemption_stats.num_preempted_reqs
         if scheduler_stats is None:
             return
         self.num_waiting_reqs = int(scheduler_stats.num_waiting_reqs)

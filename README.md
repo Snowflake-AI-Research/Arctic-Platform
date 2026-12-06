@@ -127,6 +127,9 @@ cd Arctic-Platform
 pip install -e ".[rl]"
 ```
 
+This Qwen4 branch pins a vLLM development build for Linux x86-64 in the
+`[inference]` and `[rl]` extras.
+
 # Citation
 
 If you use Arctic Platform in your research, please consider citing:
