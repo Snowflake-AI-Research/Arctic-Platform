@@ -29,9 +29,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.model.implementations.gpu.fla_compat import get_rms_norm_gated
+
 try:
     from fla.modules import FusedRMSNormGated
-    from fla.modules.fused_norm_gate import rms_norm_gated as fla_rms_norm_gated
+
+    fla_rms_norm_gated = get_rms_norm_gated()
 except ImportError:
     FusedRMSNormGated = None  # type: ignore
     fla_rms_norm_gated = None  # type: ignore

@@ -745,10 +745,12 @@ def _distributed_full_temporal_core_worker(
 def _distributed_fla_convolution_worker(rank: int, world_size: int, port: int) -> None:
     import torch
     import torch.distributed as dist
-    from fla.modules.conv import causal_conv1d
     from fla.ops.cp import build_cp_context
 
+    from arctic_platform.model.implementations.gpu.fla_compat import get_causal_conv1d
     from arctic_platform.model.implementations.gpu.sp.gated_delta_net import context_parallel_causal_convolution
+
+    causal_conv1d = get_causal_conv1d()
 
     torch.cuda.set_device(rank)
     dist.init_process_group(

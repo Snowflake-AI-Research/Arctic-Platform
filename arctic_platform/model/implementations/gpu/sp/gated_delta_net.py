@@ -108,9 +108,9 @@ def context_parallel_causal_convolution(
     cp_context,
 ) -> torch.Tensor:
     """Run FLA causal convolution on an HF-style ``[B, D, T]`` tensor."""
-    from fla.modules.conv import causal_conv1d
+    from arctic_platform.model.implementations.gpu.fla_compat import get_causal_conv1d
 
-    output, _ = causal_conv1d(
+    output, _ = get_causal_conv1d()(
         input_tensor.transpose(1, 2),
         weight=weight,
         bias=bias,
