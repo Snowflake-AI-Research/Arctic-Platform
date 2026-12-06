@@ -293,6 +293,30 @@ def split_dict(d: dict, num_chunks: int) -> list[dict]:
     return [{k: split_vals[k][i] for k in d} for i in range(num_chunks)]
 
 
+def split_media_batch(d: dict, num_chunks: int, spec, spatial_merge_size: int | None) -> list[dict]:
+    """``split_dict`` for a batch whose top-level media leaves follow its rows, by the model's media ``spec``.
+
+    Every other leaf is cut by its first dimension as ``split_dict`` cuts it. The media leaves count patches and
+    items, not rows, so each chunk instead gets the images and videos of its own rows, their row ids renumbered to
+    the chunk (``select_media_rows``).
+    """
+    from arctic_platform.common.packing import batch_num_rows
+    from arctic_platform.common.packing import select_media_rows
+    from arctic_platform.common.packing import split_media
+
+    rest, media = split_media(d, spec=spec)
+    chunks = split_dict(rest, num_chunks)
+    if not media:
+        return chunks
+    n_rows = batch_num_rows(rest)
+    if n_rows is None:
+        raise ValueError("splitting a batch with media needs 2D input_ids to count its rows")
+    for chunk, (start, end) in zip(chunks, _row_bounds(n_rows, num_chunks)):
+        rows = torch.arange(start, end, dtype=torch.long)
+        chunk.update(select_media_rows(media, rows, n_rows, spec=spec, spatial_merge_size=spatial_merge_size))
+    return chunks
+
+
 def _flatten_assignment(assignment: list[list[int]] | None) -> list[int] | None:
     if assignment is None:
         return None
