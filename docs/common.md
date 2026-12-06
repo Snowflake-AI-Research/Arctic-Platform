@@ -26,10 +26,9 @@ Prefer `arctic_platform.common.*` imports. Back-compat shims still exist under
 `arctic_platform.rl.{ray_server,deepspeed_worker}`.
 
 `packing/` is the token-budget layout library (`pack_microbatch`, `token_shard`,
-`window_row_pieces`). The contract is [packing.md](packing.md). It is not wired
-into `run_pipeline`. DSS imports `arctic_platform.common.packing` and keeps no
-copy. `rl/processors/packing.py` (`pack_sequences`) is a separate on-prem layout
-and is unchanged.
+`window_row_pieces`). The contract is [packing.md](packing.md). DSS imports
+`arctic_platform.common.packing` and keeps no copy, and on-prem `execute_calls`
+(`rl/processors/execute.py`) packs its planned calls with it.
 `model/implementations/gpu/packing.py` re-exports `IGNORE_INDEX` and
 `cu_seqlens_from_position_ids` from this package.
 

@@ -38,12 +38,12 @@ from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
 from arctic_platform.rl.processors.causal_cross_entropy import causal_cross_entropy_loss
 from arctic_platform.rl.processors.packed_reduction import resolve_packed_loss_reduction
 from arctic_platform.rl.processors.pipeline import metric_is_summed
-from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.rl.processors.weighted_cross_entropy import OBJECTIVE_SUM_METRIC
 from arctic_platform.rl.processors.weighted_cross_entropy import WEIGHTED_TOKEN_COUNT_METRIC
 from arctic_platform.rl.processors.weighted_cross_entropy import WEIGHTS_KEY
 from arctic_platform.rl.processors.weighted_cross_entropy import weighted_cross_entropy_loss
 from arctic_platform.testing_utils import TestCasePlus
+from arctic_platform.testing_utils import run_token_budget_calls
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
@@ -225,7 +225,7 @@ class TestNativeServer(TestCasePlus):
             def remote(self, shard):
                 _, batch, meta, processing = unpack_batch(shard)
                 engine = _TableEngine(token_logprobs.clone().requires_grad_(True))
-                out = run_pipeline(engine, (), batch, meta, processing, "cpu", backward=True, pack=True)
+                out = run_token_budget_calls(engine, batch, meta, processing)
                 return _awaitable({"avg_loss": out["avg_loss"], "metrics": out["metrics"]})
 
         original_get = ray_server.ray.get
@@ -300,16 +300,8 @@ class TestPackedMicrobatches(TestCasePlus):
         runs = []
         for max_tokens_per_mb in (64, 8):
             engine = _TableEngine(token_logprobs.clone().requires_grad_(True))
-            out = run_pipeline(
-                engine,
-                (),
-                _pipeline_batch(request),
-                meta,
-                processing,
-                "cpu",
-                backward=True,
-                pack=True,
-                max_tokens_per_mb=max_tokens_per_mb,
+            out = run_token_budget_calls(
+                engine, _pipeline_batch(request), meta, processing, max_tokens_per_mb=max_tokens_per_mb
             )
             self.assertTrue(all(scale is False for scale in engine.backward_scales))
             runs.append((len(engine.backward_scales), out, engine.table.grad))
@@ -412,9 +404,7 @@ class TestRejections(TestCasePlus):
                 (meta if key == "temperature" else batch)[key] = value
             processing = {"loss_fn": _LOSS, "post": [], "config": dict(config)}
             with self.subTest(name), self.assertRaisesRegex(ValueError, pattern):
-                run_pipeline(
-                    _RefusingEngine(torch.zeros(9)), (), batch, meta, processing, "cpu", backward=True, pack=True
-                )
+                run_token_budget_calls(_RefusingEngine(torch.zeros(9)), batch, meta, processing)
 
     def test_a_valid_request_passes_every_preflight(self):
         request = {"kwargs": {"input_ids": torch.tensor([[5, 6, 7]])}, "context": _valid_context()}

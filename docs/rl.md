@@ -98,7 +98,7 @@ client2 = create_arctic_rl_client(rc)
 | `ds_config` | `{}` | Training DeepSpeed config |
 | `training_config` | `None` | Optimizer / scheduler / `training_horizon` |
 | `log_prob_ds_config` | `None` | Log-prob DeepSpeed engine |
-| `ds_worker_config` | `None` | Worker knobs, including **`zorro_train_enable`** |
+| `ds_worker_config` | `None` | Worker knobs, including **`zorro_train_enable`** and **`prefix_sharing`** |
 | `vllm_config` | `None` | Sampling / vLLM log-prob |
 | `arctic_inference_config` | `None` | **`zorro_inference`**, speculative decoding |
 | `checkpoint_path` | `None` | Required for new training jobs |
@@ -172,7 +172,7 @@ the packed row as one sequence. `seq-mean-token-mean` therefore averages each
 sequence's tokens and then the sequences. `seq-mean-token-sum-norm` divides
 by the context's `packed_loss_scale_factor` when GRPO receives one, which is
 the padded row width `S`: DSS sets it from `pack_meta.sequence_length`, and
-this package's packing pipeline from `pack_meta["S"]`. When none is supplied,
+this package's planned calls from the shard's `attention_mask` width. When none is supplied,
 it divides by the longest packed segment, after summing each segment's length
 over sequence-parallel ranks. Earlier releases divided packed input by the
 packed row's token count. Without `global_batch_size`, all three divide by the
@@ -388,14 +388,11 @@ with more than one model call on any worker is rejected before any forward, with
 a message that names `ratio_mask_rebalance` and the per-worker counts. DSS checks
 it once, when it prepares the request, on the counts of all workers, and gives
 every worker the same request-wide count. The native worker and
-`run_pipeline(pack=True)` check it on each worker, before their first forward,
-and do not exchange the verdict: the worker passes its number of
-gradient-accumulation microbatches, the pipeline its number of packed
-microbatches, which the splitter first raises to the maximum over the ranks when
-`torch.distributed` is initialised (a rank with fewer rows than that maximum
-fails in the splitter instead). Under data parallelism every worker must
-therefore see a count of one, that is one gradient-accumulation step and, with
-`pack=True`, every worker's tokens within `max_tokens_per_mb`: a worker that
+`execute_calls` check it on each worker, before their first forward, and do not
+exchange the verdict: the worker passes its number of gradient-accumulation
+microbatches, `execute_calls` the length of its call schedule, which
+`plan_calls` makes the same on every shard of the request. Under data
+parallelism every worker must therefore see a count of one: a worker that
 rejects the request while a peer has passed the check leaves that peer waiting in
 the restoration's world collective until the process-group timeout, instead of
 the request failing. Exact multi-microbatch support requires a request-wide
@@ -471,6 +468,46 @@ package's native server sums them, so its `avg_loss` is `dp_size * L_surrogate`.
 On both, the summed metric `weighted_cross_entropy_objective_sum` is
 `L_surrogate`, and `weighted_cross_entropy_weighted_token_count` counts the
 nonzero weights.
+
+## Vocabulary action masks
+
+`action_masks` constrain which tokens the policy may emit at chosen positions; the format
+is the DSS spec's (section 10.5). Send them next to `input_ids`, as a list with one entry
+per batch row, each a mask mapping or `None`. A row's `positions` index its unpadded
+sequence, so its `seq_len` is the row's valid-token count; position `p` constrains the
+label scored at `p - 1`, and position 0 is dropped.
+
+Only the chunked LM head applies them, to the log-probabilities of the `labels`. Unlike
+DSS, which sets both for its clients, the on-prem server takes them from the request, so a
+masked request carries:
+
+```python
+{
+    "kwargs": {
+        "input_ids": ..., "attention_mask": ...,
+        "labels": ...,                 # next-token targets, -100 where ignored; on every microbatch
+        "dss_compute_logprobs": True,  # on every microbatch of the request
+        "action_masks": [mask_or_None, ...],
+    },
+    "processing": {"loss_fn": "grpo", "post": ["compute_logprobs"]},
+}
+```
+
+and the job's model must load the chunked LM head: in a dense job's `ds_worker_config`,
+`fused_lm_head_token_chunk_size` with `fused_lm_head_vocab_chunk_size`; in an
+expert-parallel MoE job, `model_options.lm_head.token_chunk_size` with
+`model_options.lm_head.cross_entropy: false`, since the MoE head defaults to fused
+cross-entropy. Each job records at
+`initialize` whether its model has one.
+
+The server refuses a masked request before splitting it across workers when the job has no
+chunked LM head; when the flag or `labels` is missing on any microbatch; when the masks are on `meta` or
+`context`; when a list's length is not the row count, a mask's `seq_len` is not its row's
+valid-token count, or rows disagree on `vocab_size`; when a label is one its mask rejects
+(including any label at or past the mask's `vocab_size`); with `zorro_train_enable` or prefix sharing; on a sequence-parallel job (`sp_size > 1`); and
+when its loss refuses masks (`causal_cross_entropy`, `sft`, `sft_ce`). Masks that constrain
+nothing (`None` entries, and masks with no position past 0) are dropped from a request in
+which nothing constrains.
 
 ## Prompt-deduplicated packets
 
@@ -608,6 +645,31 @@ Shell override: `remote_backend.train.zorro_train.enable=True`.
 
 > README shorthand `zorro_train.enable` refers to the **verl yaml** path. The
 > server/client flat key is `ds_worker_config.zorro_train_enable`.
+
+## Model calls and prefix sharing
+
+The on-prem server plans every RL `fwd_bwd` / `fwd_no_grad` request's model
+calls before it dispatches the DP shards (`arctic_platform/common/call_plan.py`).
+Each shard's rows are packed into calls of at most `max_tokens_per_mb` unique
+tokens (a row longer than the budget gets a call of its own, over it), and
+every shard gets the same number of calls, padded with zero-loss
+repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
+(`training_config`, then `ds_worker_config`), else the request's
+`meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else
+none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
+The calls accumulate into the next `step()`. A request with
+`zorro_train_enable` and SFT's microbatch lists keep the worker's
+`gradient_accumulation_steps` loop.
+
+`ds_worker_config.prefix_sharing: True` also stores each prompt group's shared prompt once per call. Rows share the
+tokens they agree on before the first position a loss reads, rounded down to
+the model's GatedDeltaNet chunk. The worker refuses the flag at load unless
+every sequence mixer supports prefix continuation and the flash kernels align
+causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
+Sharing is token-mean only.
+
+A request that fails after its first backward leaves partial gradients, so the
+worker refuses later `fwd_bwd` and `step()` calls; reload the job.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 
