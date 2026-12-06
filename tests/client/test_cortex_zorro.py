@@ -145,6 +145,20 @@ def test_the_transport_accepts_a_server_that_reports_zorro(monkeypatch):
     assert transport.wait_until_ready().training == TRAINING
 
 
+def test_the_report_checked_is_the_one_the_poll_that_saw_the_job_running_read(monkeypatch):
+    # A job that dies after it ran is reported as dead by the next call, not as a server without the field.
+    dead = {"status": "JOB_STATE_FAILED", "sub_jobs": []}
+    _serve(monkeypatch, dead, _job(_report(True)))
+    transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
+    transport.start(_worker_config(prefix_sharing=True))
+    transport.wait_until_ready()
+
+
+def test_prefix_sharing_and_zorro_train_enable_are_refused_together():
+    with pytest.raises(ValueError, match="replaces zorro_train_enable"):
+        _worker_config(prefix_sharing=True, zorro_train_enable=True).to_cortex()
+
+
 def test_a_job_that_did_not_ask_for_zorro_is_not_checked(monkeypatch):
     server = _serve(monkeypatch, _job())
     transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
@@ -197,3 +211,71 @@ def test_an_unavailable_report_is_told_apart_from_a_server_that_lacks_the_field(
         check_zorro_advertised(_job({"config_status": "unavailable"}))
     with pytest.raises(RuntimeError, match="may predate training_config.zorro"):
         check_zorro_advertised(_job(_report(zorro=False)))
+
+
+def _skyrl_batch(prompt_rows):
+    import torch
+
+    prompts = torch.tensor(prompt_rows)
+    rows, width = prompts.shape[0], prompts.shape[1] + 3
+    input_ids = torch.cat([prompts, torch.ones(rows, 3, dtype=torch.long)], dim=1)
+    loss_mask = torch.cat([torch.zeros_like(prompts), torch.ones(rows, 3, dtype=torch.long)], dim=1)
+    return {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones(rows, width, dtype=torch.long),
+        "loss_mask": loss_mask,
+        "advantages": torch.ones(rows, width),
+        "prompts": prompts,
+    }
+
+
+def test_a_prefix_sharing_request_names_its_prompt_groups_from_identical_prompt_rows():
+    from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+    batch = _skyrl_batch([[5, 6], [5, 6], [7, 8], [7, 8], [5, 6]])
+    plain = to_cortex_fwd_bwd_payload(dict(batch))
+    shared = to_cortex_fwd_bwd_payload(dict(batch), share_prompt_prefixes=True)
+    assert "prompt_group_ids" not in plain["context"]
+    assert shared["context"]["prompt_group_ids"].tolist() == [0, 0, 1, 1, 0]
+
+
+def test_a_prefix_sharing_request_keeps_the_groups_the_caller_sent():
+    import torch
+
+    from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+    batch = {**_skyrl_batch([[5, 6], [5, 6]]), "prompt_group_ids": torch.tensor([3, 4])}
+    out = to_cortex_fwd_bwd_payload(batch, share_prompt_prefixes=True)
+    assert out["context"]["prompt_group_ids"].tolist() == [3, 4]
+
+
+def test_a_prefix_sharing_request_that_names_no_groups_is_refused_before_it_is_sent():
+    from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+    batch = _skyrl_batch([[5, 6], [5, 6]])
+    batch.pop("prompts")
+    with pytest.raises(ValueError, match="must name its groups"):
+        to_cortex_fwd_bwd_payload(batch, share_prompt_prefixes=True)
+    to_cortex_fwd_bwd_payload(dict(batch))
+
+
+def test_the_skyrl_shim_asks_for_prompt_groups_only_when_the_job_shares_prefixes(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from arctic_platform.integrations import _cortex_dispatch
+
+    sent = []
+
+    class Client:
+        async def fwd_bwd(self, payload):
+            sent.append(payload)
+            return {}
+
+    for fields, expected in (({"prefix_sharing": True}, [0, 0, 1]), ({}, None)):
+        shim = object.__new__(_cortex_dispatch._CortexClientShim)
+        shim._client = Client()
+        shim._unified_config = SimpleNamespace(training=SimpleNamespace(ds_worker_config=fields or None))
+        asyncio.run(shim.fwd_bwd(_skyrl_batch([[5, 6], [5, 6], [7, 8]])))
+        got = sent[-1]["context"].get("prompt_group_ids")
+        assert (got.tolist() if got is not None else None) == expected

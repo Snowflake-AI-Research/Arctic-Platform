@@ -673,7 +673,9 @@ no loss weight, so it adds no count and no sum. `seq-mean-token-sum-norm` on `ve
 On Cortex, `ds_worker_config.prefix_sharing: True` is sent as `training_config.zorro`, and the client refuses the job
 unless the job's config report (`config_report.effective_config.training_config.zorro`, read from the job's training
 sub-job, else the job, once it runs) says `true`: a server that predates the field would otherwise train every prompt in
-full without an error. The same check runs when you reattach to a job. `execute_calls` reports, for a loss that divides
+full without an error. The same check runs when you reattach to a job. A request to a sharing job must name its prompt
+groups: the SkyRL integration sends `prompt_group_ids` as given, else derives them from identical `batch["prompts"]` rows,
+and refuses a request with neither; the server refuses one that arrives without groups. `execute_calls` reports, for a loss that divides
 by the request's token count (`verl_grpo`, `trl_grpo`), the sum of its calls' losses in `avg_loss`, as the gradient
 accumulates; any other loss that declares no packed reduction reports the calls' mean. The worker's accumulation and
 sequence-parallel loops, and a `loss` metric a loss emits itself (`trl_grpo`'s, which a server's `avg_loss` is read from

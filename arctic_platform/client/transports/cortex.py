@@ -115,8 +115,9 @@ def check_zorro_advertised(job: dict) -> None:
         if training_config.get("zorro") is not True:
             status = (report or {}).get("config_status")
             reason = (
-                "the server could not build the job's config report (it is lost when the zone's API restarts), so "
-                "the setting cannot be confirmed, so the job is not known to share prefixes"
+                "the server could not build the job's config report, so the setting cannot be confirmed and the job "
+                "is not known to share prefixes; to reattach anyway, drop ds_worker_config.prefix_sharing from the "
+                "reattaching config (the job keeps whatever it was created with)"
                 if status == "unavailable"
                 else "the server may predate training_config.zorro"
             )
@@ -649,9 +650,9 @@ class CortexTransport(Transport):
         return self.jobs
 
     def wait_until_ready(self) -> JobHandles:
-        self._wait_running()
+        running = self._wait_running()
         if self._zorro_requested:  # a failed wait is cancelled by the caller (wait_or_cleanup), as for a dead job
-            check_zorro_advertised(self._job())
+            check_zorro_advertised(running)
         sub_jobs = self._capture_sub_jobs()
         # JobHandles holds each role's sub-job token, so the client's op bodies
         # (e.g. weight-sync source/target) already carry Cortex-correct ids with no
@@ -745,7 +746,8 @@ class CortexTransport(Transport):
             delay = _next_delay(delay)
         raise TimeoutError(f"cortex request {request_id} did not complete within {self.config.poll_timeout}s")
 
-    def _wait_running(self) -> None:
+    def _wait_running(self) -> dict:
+        """Block until the job runs and return the job as the poll that saw it running read it."""
         deadline = time.monotonic() + self.config.job_ready_timeout
         delay = self.poll_interval
         started = time.monotonic()
@@ -769,7 +771,7 @@ class CortexTransport(Transport):
                 last_note = elapsed
                 logger.info("Still %s (%s).", state, _clock(elapsed))
             if state == "running":
-                return
+                return job
             if state in _JOB_TERMINAL:
                 # Surface the server-side reason and any per-sub-job status so
                 # callers can distinguish rate limits, allowlist rejections,

@@ -231,8 +231,14 @@ def to_cortex_fwd_bwd_payload(
     *,
     processing: dict | None = None,
     old_log_probs_shifted: torch.Tensor | None = None,
+    share_prompt_prefixes: bool = False,
 ) -> dict:
     """Reshape a SkyRL fwd_bwd payload into Cortex's wire shape.
+
+    ``share_prompt_prefixes`` is set for a job with ``ds_worker_config.prefix_sharing``: its server stores each prompt
+    group's tokens once and needs the groups, which this shape otherwise drops with ``prompts``. The request's
+    ``prompt_group_ids`` are sent as they are, else they are derived from identical ``prompts`` rows; a request with
+    neither is refused.
 
     Server-side GRPO defaults π_old to ``logprobs.detach()`` (π_old ≡ π_new),
     correct for single-epoch on-policy. A caller whose ratio is against another
@@ -353,6 +359,14 @@ def to_cortex_fwd_bwd_payload(
     from arctic_platform.common.balance_metadata import apply_balance_metadata
 
     _copy_batch_prompt_group_ids(meta, tensors)
+    if share_prompt_prefixes and not torch.is_tensor(meta.get("prompt_group_ids")):
+        prompts = tensors.get("prompts")
+        if not torch.is_tensor(prompts) or prompts.ndim != 2:
+            raise ValueError(
+                "ds_worker_config.prefix_sharing stores each prompt group's tokens once, so a request must name its "
+                "groups: send batch['prompt_group_ids'] ([B]) or batch['prompts'] ([B, P], identical rows share)"
+            )
+        meta["prompt_group_ids"] = _prompt_row_group_ids(prompts)
     apply_balance_metadata(context, meta, input_ids, tensors.get("prompts"))
 
     return {

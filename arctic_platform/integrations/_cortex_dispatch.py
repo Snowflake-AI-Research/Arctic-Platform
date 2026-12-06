@@ -167,7 +167,11 @@ class _CortexClientShim:
     async def fwd_bwd(self, batch: dict, **legacy_kwargs: Any) -> dict:
         processing = legacy_kwargs.pop("processing", None)
         legacy_kwargs.pop("router_replay", None)
-        return await self._client.fwd_bwd(to_cortex_fwd_bwd_payload(batch, processing=processing))
+        worker = (self._unified_config.training.ds_worker_config) or {}
+        shares = worker.get("prefix_sharing") is True
+        return await self._client.fwd_bwd(
+            to_cortex_fwd_bwd_payload(batch, processing=processing, share_prompt_prefixes=shares)
+        )
 
     async def fwd_no_grad(self, batch: dict, **kwargs: Any) -> dict:
         # A reference model would need the log-prob sub-job. Zeros there would

@@ -384,6 +384,8 @@ class ArcticClientConfig(BaseModel):
         if not isinstance(prefix_sharing, bool):
             raise ValueError(f"ds_worker_config.prefix_sharing must be a bool, got {prefix_sharing!r}.")
         if prefix_sharing:
+            if worker.get("zorro_train_enable"):
+                raise ValueError("ds_worker_config.prefix_sharing replaces zorro_train_enable; set only one of them.")
             # The server reads it as training_config.zorro; CortexTransport confirms it reports the field back.
             training["zorro"] = True
         # Neutrino-only engine knobs ride along in ds_worker_config; on-prem ignores them.
