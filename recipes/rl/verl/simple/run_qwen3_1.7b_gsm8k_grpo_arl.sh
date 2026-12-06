@@ -222,7 +222,7 @@ python3 -m verl.trainer.main_ppo \
     remote_backend.train.deepspeed.zero_optimization.offload_optimizer.device=none \
     remote_backend.train.deepspeed.zero_optimization.offload_param.device=none \
     remote_backend.train.deepspeed.zero_optimization.stage=$ARCTIC_ZERO_STAGE \
-    remote_backend.train.logits.optimization=memory \
+    remote_backend.train.logits.optimization=compute \
     remote_backend.train.zorro_train.enable=$USE_ARCTIC_ZORRO \
     remote_backend.train.zorro_train.max_rollouts=$ROLL_N \
     remote_backend.training_gpus=$NGPU_PER_JOB \
