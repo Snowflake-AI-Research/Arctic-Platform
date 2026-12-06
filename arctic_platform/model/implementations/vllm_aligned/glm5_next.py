@@ -132,7 +132,10 @@ PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
 # "1": pin every FLA Triton autotuner to its first config. The backward's KDA references run FLA's chunk_kda, whose
 # autotuners benchmark each new shape on first contact (varlen turn-plan rows keep bringing new ones).
 PIN_FLA_ENV = "ARCTIC_VLLM_ALIGNED_PIN_FLA"
+# "1": log every Triton compile on rank 0 (_log_triton_compiles), to find compile stalls inside calls.
+LOG_COMPILES_ENV = "ARCTIC_VLLM_ALIGNED_LOG_COMPILES"
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
+_PHASE_NAMES: list[str] = []  # the open _phase blocks, innermost last
 _PHASES: list = []
 _MARKS: list = []
 # Peak allocated bytes: per phase (the max over its runs) and per call. Each open phase holds the peak seen before its
@@ -166,6 +169,14 @@ def differentiable():
 @contextlib.contextmanager
 def _phase(name: str):
     """With :data:`PROFILE_ENV`, times the block on the current stream (:func:`_log_phases` reports it)."""
+    _PHASE_NAMES.append(name)
+    try:
+        yield from _timed_phase(name)
+    finally:
+        _PHASE_NAMES.pop()
+
+
+def _timed_phase(name: str):
     if os.environ.get(PROFILE_ENV) not in ("1", "all"):
         yield
         return
@@ -3102,6 +3113,35 @@ def _pin_fla_autotuners() -> int:
     return pinned
 
 
+def _log_triton_compiles() -> None:
+    """Debug: log every Triton compile on rank 0 (kernel, seconds, the phase it ran in), to tell compile stalls from
+    slow kernels."""
+    import logging
+    import time
+
+    import triton.compiler.compiler as compiler
+    import triton.runtime.jit as jit
+
+    original = compiler.compile
+    log = logging.getLogger(__name__)
+
+    def compile(src, *args, **kwargs):
+        begun = time.monotonic()
+        try:
+            return original(src, *args, **kwargs)
+        finally:
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                name = getattr(getattr(src, "fn", None), "__name__", None) or getattr(src, "name", repr(src)[:60])
+                log.warning("vllm_aligned triton compile: kernel=%s seconds=%.1f phase=%s.%s call=%d", name,
+                            time.monotonic() - begun, _PHASE_PREFIX.get(), ".".join(_PHASE_NAMES), _PLAN_CALLS[0])  # fmt: skip
+
+    compiler.compile = compile
+    if getattr(jit, "compile", None) is original:
+        jit.compile = compile
+    if getattr(jit.JITFunction, "compile", None) is original:
+        jit.JITFunction.compile = staticmethod(compile)
+
+
 def apply_vllm_aligned_glm5_next(model: Any, *, token_chunk_size: int, lm_head_fp32: bool = False,
                                  ep_group: Any = None, tensor_parallel: int = 1, backward: str = "vllm",
                                  prefill_chunk: int = 0, kv_block_size: int = 0, sp_group: Any = None) -> None:  # fmt: skip
@@ -3150,6 +3190,8 @@ def apply_vllm_aligned_glm5_next(model: Any, *, token_chunk_size: int, lm_head_f
     ensure_glm5_batch_invariance()
     if os.environ.get(PIN_FLA_ENV) == "1":
         _pin_fla_autotuners()
+    if os.environ.get(LOG_COMPILES_ENV) == "1":
+        _log_triton_compiles()
     model._vllm_aligned_ep_group = ep_group
     model._vllm_aligned_tensor_parallel = int(tensor_parallel)
     model._vllm_aligned_backward = backward
