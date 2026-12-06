@@ -115,8 +115,14 @@ def check_zorro_advertised(job: dict) -> None:
         if training_config.get("zorro") is not True:
             raise RuntimeError(
                 "ds_worker_config.prefix_sharing needs a server that supports training_config.zorro, "
-                f"but the job reports zorro={training_config.get('zorro')!r}"
+                f"but the job reports zorro={training_config.get('zorro')!r} "
+                f"(config_status={(report or {}).get('config_status')!r})"
             )
+
+
+def requests_zorro(sub_jobs: list[dict]) -> bool:
+    """Whether the sub-job payloads sent to Cortex ask for ``training_config.zorro``, however the client spelled it."""
+    return any((sub.get("training_config") or {}).get("zorro") is True for sub in sub_jobs)
 
 
 # ── encoders: a filtered body -> the HTTP sends that deliver it ─────────────
@@ -622,12 +628,13 @@ class CortexTransport(Transport):
 
     def start(self, client_config: ArcticClientConfig) -> JobHandles:
         self._roles = [role for role in JOB_TYPES if client_config.gpus_for(role) > 0]
-        self._zorro_requested = (client_config.training.ds_worker_config or {}).get("prefix_sharing") is True
+        sub_jobs = client_config.to_cortex()
+        self._zorro_requested = requests_zorro(sub_jobs)
         reconnect = JobHandles.from_config(client_config)
         if reconnect.any_set:  # reattach; a sub-job token embeds its parent job id
             self.job_id = _parent_id(reconnect.require_any())
         else:
-            body = job_create_payload(client_config.to_cortex(), self.config)
+            body = job_create_payload(sub_jobs, self.config)
             self.job_id = self.call(Request("create-job", body=body))["job_id"]
             self._owns_job = True
             self._awaiting_job_visibility = True

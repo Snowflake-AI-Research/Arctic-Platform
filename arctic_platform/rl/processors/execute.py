@@ -22,10 +22,11 @@ caller steps once. A padding call repeats an earlier call with its loss scaled t
 enters every collective its peers do.
 
 A loss that declares no packed reduction keeps the worker's rule from before planning: every call backpropagates its
-loss unscaled, the reported loss is the calls' mean, and metrics combine as microbatches do. That is right for a
-fixed call count and for a loss that divides by the request's token count itself (``verl_grpo``, ``trl_grpo``,
-which declare ``NORMALIZES_BY_REQUEST_TOKENS``). Any other such loss is refused when a token budget cuts the calls,
-since its gradient would then grow with a call count that changes from step to step.
+loss unscaled and metrics combine as microbatches do. The reported loss is the calls' mean, except for a loss that
+divides by the request's token count itself (``verl_grpo``, ``trl_grpo``, which declare
+``NORMALIZES_BY_REQUEST_TOKENS``): each call's value is then its share of the request's loss, and the reported loss
+is their sum, as the gradients' is. Any other loss that declares no reduction is refused when a token budget cuts
+the calls, since its gradient would then grow with a call count that changes from step to step.
 """
 
 from __future__ import annotations
@@ -272,6 +273,7 @@ def execute_calls(
     on_backward_start: Callable[[], None] | None = None,
     pad_value: float | None = None,
     budgeted: bool = False,
+    before_backward: Callable[[torch.Tensor], None] | None = None,
 ) -> dict:
     """Run a shard's scheduled calls and return its outputs in shard row order.
 
@@ -279,6 +281,8 @@ def execute_calls(
     rank of a request passes the same number. ``on_backward_start`` runs just before each backward: a failure before
     it (validation, a forward out-of-memory) leaves the accumulation cycle intact, one after it does not.
     ``budgeted`` says a token budget cut the calls, so their count follows the batch rather than a fixed setting.
+    ``before_backward`` sees each real call's loss tensor ahead of its backward, where a check that must stop a bad
+    step before it reaches the gradients belongs.
 
     Returns ``{"batch", "metrics"}`` and, when a loss ran, ``"avg_loss"``. ``batch`` holds the per-token outputs the
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the
@@ -368,6 +372,8 @@ def execute_calls(
                     scale = 1.0 if reduction is None else reduction.loss_scales[call.source_index]
                 if on_backward_start is not None:
                     on_backward_start()
+                if before_backward is not None and not call.is_padding:
+                    before_backward(result["loss_tensor"])
                 apply_packed_loss_reduction(engine, result.pop("loss_tensor"), scale, backward=True)
         if call.is_padding:
             with torch.no_grad():
@@ -391,6 +397,7 @@ def execute_calls(
         result["avg_loss"] = combine_packed_losses(losses, reduction)
         result["metrics"] = combine_packed_metrics(metrics, reduction.reporting_weights)
     elif losses:
-        result["avg_loss"] = sum(losses) / len(losses)
+        shares = loss_object is not None and NORMALIZES_BY_REQUEST_TOKENS in loss_object.capabilities
+        result["avg_loss"] = sum(losses) if shares else sum(losses) / len(losses)
         result["metrics"] = combine_metric_microbatches(metrics)
     return result

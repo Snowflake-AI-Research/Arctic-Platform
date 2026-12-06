@@ -566,7 +566,8 @@ def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing, mode):
     # A per-sequence mode's reference runs one row per chunk, so its float32 log-probs round differently.
     tolerance = 1e-9 if mode == "token-mean" else 1e-7
     _assert_same(engine, reference, atol=ATOL if mode == "token-mean" else 1e-7)
-    assert sum(losses) == pytest.approx(result["avg_loss"] * len(plan), abs=tolerance)
+    # verl_grpo divides by the request's token count, so each call's loss is its share and the reported loss their sum.
+    assert sum(losses) == pytest.approx(result["avg_loss"], abs=tolerance)
     want = combine_metric_microbatches(metrics)
     assert result["metrics"].keys() == want.keys()
     for key, value in want.items():
@@ -607,6 +608,41 @@ def test_a_budget_refuses_an_undeclared_reduction_unless_the_loss_normalizes_by_
         execute_calls(engine, verl, meta, VERL_PROCESSING, plan, budgeted=True, **kwargs)
     assert engine.backwards == 0
     execute_calls(Engine(), verl, meta, VERL_PROCESSING, plan, budgeted=False, **kwargs)
+
+
+def test_a_loss_that_does_not_normalize_by_request_tokens_reports_the_calls_mean():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    plan = _plan(batch, groups, first_weighted, budget=24)
+    sources = len({call.source_index for call in plan})
+    assert sources > 1
+    shares = execute_calls(Engine(), verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    undeclared = resolve_loss("verl_grpo")
+    undeclared.capabilities = frozenset()
+    mean = execute_calls(
+        Engine(), verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu", loss_object=undeclared
+    )
+    assert mean["avg_loss"] * sources == pytest.approx(shares["avg_loss"], abs=1e-9)
+
+
+def test_before_backward_sees_each_real_calls_loss_and_can_stop_the_step():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted, budget=24, call_count=8)
+    real = [call for call in plan if not call.is_padding]
+    assert len(real) < len(plan)
+    seen = []
+    _execute(batch, plan, before_backward=seen.append)
+    assert len(seen) == len(real)
+    assert all(loss.requires_grad for loss in seen)
+
+    def stop(loss):
+        raise FloatingPointError("non-finite loss")
+
+    engine = Engine()
+    with pytest.raises(FloatingPointError):
+        execute_calls(engine, batch, META, PROCESSING, plan, backward=True, device="cpu", before_backward=stop)
+    assert engine.backwards == 0
+    assert engine.grads() == {}
 
 
 @require_torch_gpu

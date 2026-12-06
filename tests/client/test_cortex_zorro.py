@@ -64,7 +64,9 @@ def test_anything_but_an_explicit_true_is_refused(job, match):
 
 def test_another_sub_jobs_report_does_not_count():
     job = _job()
-    job["sub_jobs"].append({"job_type": "JOB_TYPE_SAMPLING", "sub_job_id": f"{JOB}:sampling:0", "config_report": _report(True)})
+    job["sub_jobs"].append(
+        {"job_type": "JOB_TYPE_SAMPLING", "sub_job_id": f"{JOB}:sampling:0", "config_report": _report(True)}
+    )
     with pytest.raises(RuntimeError, match="reports no config"):
         check_zorro_advertised(job)
 
@@ -94,23 +96,27 @@ def test_prefix_sharing_must_be_a_bool(value):
 
 
 class _Server:
-    def __init__(self, job: dict) -> None:
+    def __init__(self, job: dict, *earlier: dict) -> None:
+        """Answers each GET with the next of ``earlier``, then with ``job`` for good."""
         self.job = job
+        self.earlier = list(earlier)
         self.sent: list[tuple[str, str]] = []
 
     async def __call__(self, method: str, url: str, **kwargs):
         self.sent.append((method, url.rsplit("/", 1)[-1]))
         if url.endswith(":cancel"):
             return {}
-        return {"job_id": JOB} if method == "POST" else self.job
+        if method == "POST":
+            return {"job_id": JOB}
+        return self.earlier.pop(0) if self.earlier else self.job
 
     @property
     def cancels(self) -> int:
         return sum(path.endswith(":cancel") for _, path in self.sent)
 
 
-def _serve(monkeypatch, job: dict) -> _Server:
-    server = _Server(job)
+def _serve(monkeypatch, job: dict, *earlier: dict) -> _Server:
+    server = _Server(job, *earlier)
     monkeypatch.setattr(CortexTransport, "_send", lambda self, *a, **k: server(*a, **k))
     return server
 
@@ -144,4 +150,43 @@ def test_a_job_that_did_not_ask_for_zorro_is_not_checked(monkeypatch):
     transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
     transport.start(_worker_config())
     assert transport.wait_until_ready().training == TRAINING
-    assert [path for method, path in server.sent if method == "GET"] == [JOB, JOB]  # _wait_running and _capture_sub_jobs
+    assert [path for method, path in server.sent if method == "GET"] == [
+        JOB,
+        JOB,
+    ]  # _wait_running and _capture_sub_jobs
+
+
+def test_the_report_is_read_once_the_job_runs_not_while_it_is_pending(monkeypatch):
+    pending = {"status": "JOB_STATE_PENDING", "sub_jobs": [{"job_type": "JOB_TYPE_TRAINING", "sub_job_id": TRAINING}]}
+    _serve(monkeypatch, _job(_report(True)), pending, pending)
+    transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
+    transport.poll_interval = 0
+    transport.start(_worker_config(prefix_sharing=True))
+    assert transport.wait_until_ready().training == TRAINING
+
+
+def test_a_reattached_job_is_checked_like_a_created_one(monkeypatch):
+    server = _serve(monkeypatch, _job(_report(False)))
+    config = _worker_config(prefix_sharing=True)
+    config.training_job_id = TRAINING
+    transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
+    transport.start(config)
+    assert ("POST", "jobs") not in server.sent and not any(method == "POST" for method, _ in server.sent)
+    with pytest.raises(RuntimeError, match="reports zorro=False"):
+        transport.wait_until_ready()
+
+
+def test_a_zorro_request_is_found_in_the_payload_however_the_config_spelled_it(monkeypatch):
+    plain = _worker_config()
+    spelled = [{**sub, "training_config": {**sub["training_config"], "zorro": True}} for sub in plain.to_cortex()]
+    monkeypatch.setattr(ArcticClientConfig, "to_cortex", lambda self: spelled)
+    _serve(monkeypatch, _job(_report(False)))
+    transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
+    transport.start(plain)
+    with pytest.raises(RuntimeError, match="reports zorro=False"):
+        transport.wait_until_ready()
+
+
+def test_the_refusal_names_the_config_status():
+    with pytest.raises(RuntimeError, match=r"config_status='unavailable'"):
+        check_zorro_advertised(_job({"config_status": "unavailable"}))

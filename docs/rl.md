@@ -670,6 +670,12 @@ Every `loss_agg_mode` reduces by client row under sharing (`seq-mean-*`, `prompt
 no loss weight, so it adds no count and no sum. `seq-mean-token-sum-norm` on `verl_grpo` needs
 `actor_config.loss_scale_factor`: a packed call has no response horizon to default to.
 
+On Cortex, `ds_worker_config.prefix_sharing: True` is sent as `training_config.zorro`, and the client refuses the job
+unless the server's config report (`GET` job, `effective_config.training_config.zorro`) says `true`: a server that
+predates the field would otherwise train every prompt in full without an error. The same check runs when you reattach
+to a job. A loss that divides by the request's token count (`verl_grpo`, `trl_grpo`) reports the sum of its calls'
+losses, as the gradient accumulates; any other loss reports the calls' mean.
+
 ### Loss frame
 
 A request says where its per-token tensors sit with `meta["loss_frame"]`. `predict_next`: cell `t` belongs to the logit at
