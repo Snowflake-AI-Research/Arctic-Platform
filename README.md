@@ -7,47 +7,62 @@
 
 # Arctic Platform
 
-**Open-source engine and client for post-training LLMs: SFT and RL on your own
-GPUs or on Snowflake Cortex Training.**
+**Open-source software for post-training LLMs with SFT and RL, on your own GPUs
+or on Snowflake Cortex Training.**
 
-Arctic Platform (AP) is the engine that powers
+Arctic Platform (AP) fine-tunes large language models, with
+supervised fine-tuning (SFT) and reinforcement learning (RL). You can run it on
+your own GPUs. It is also the engine behind
 [Cortex Training](https://github.com/snowflakedb/cortex-training), Snowflake's
-serverless service for customizing open-weight models. You can also run it on
-your own GPUs. It gives you:
+serverless service for customizing open-weight models.
 
-- **One client API, two runtimes.** The same client and config target either
-  the managed Cortex Training service, from a CPU-only driver, or your own GPUs
-  over Ray. Batch formats and some features still differ between the two; see
-  [Ongoing work](#ongoing-work).
-- **A GPU engine built for post-training.** DeepSpeed training, vLLM + Arctic
-  Inference sampling, and NCCL / CUDA-IPC weight sync between them.
-- **Less redundant work in RL.** ZoRRo reuses shared prompts in training and
-  shared KV prefixes in decoding, on supported models.
-- **Framework adapters.** Your RL framework keeps its training loop. AP supplies
-  training, sampling and weight sync.
-- **Large-model support.** Native implementations of large MoE and
-  hybrid-attention models, plus a generic Hugging Face path.
+What AP provides:
+
+- **One API for both places it runs.** You write your training code against
+  the AP client. On Cortex Training, that code can run on a CPU-only machine; on
+  your own GPUs, AP uses Ray. Batch formats and a few features still differ
+  between the two; see [Ongoing work](#ongoing-work).
+- **Training and sampling in one engine.** AP trains with DeepSpeed, generates
+  with vLLM and Arctic Inference, and moves updated weights from training to
+  sampling over NCCL or CUDA-IPC.
+- **Less repeated work in RL.** In RL, many responses share the same prompt.
+  On supported models, ZoRRo processes that prompt once during training and
+  shares its KV cache during generation.
+- **Works with RL frameworks.** Frameworks such as SkyRL, verl and TRL keep
+  their own training loops and call AP for training, sampling and weight sync.
+- **Large models.** AP has its own implementations of large mixture-of-experts
+  (MoE) and hybrid-attention models, and loads other models through Hugging
+  Face.
 
 > **Status:** Beta. APIs are still converging, so pin a release. See
 > [Ongoing work](#ongoing-work) for known limits and where we are heading.
 
 ## Arctic Platform and Cortex Training
 
-Cortex Training is Snowflake's post-training product. Its open-source
-`cortex-training` repo holds the Python SDK, the `cortex-training` CLI and
-terminal UI, a model catalog and recipes. Its managed service runs the AP
-engine. AP is the open engine plus a client that can reach either that service
-or your own GPUs.
+Arctic Platform has two parts: an engine that trains and samples from models on
+GPUs, and a client that sends work to the engine. The engine trains with
+DeepSpeed, samples with vLLM and Arctic Inference, and syncs updated weights
+from training to sampling.
+
+The engine runs in two places. Snowflake runs it as the Cortex Training
+service, which is managed for you. You can also run it on your own GPU cluster
+with Ray. The client reaches either one with the same operations: `fwd_bwd`,
+`step`, `generate`, `sync_weights` and `save_checkpoint`.
+
+You use Cortex Training through the open-source `cortex-training` repo, which
+has the Python SDK, the `cortex-training` CLI and terminal UI, a model catalog
+and recipes. The SDK, CLI and quickstart recipes call the Cortex Training
+service directly. Framework recipes such as Tinker, Harbor and SkyRL are in
+this repo and go through the AP client, as does any training loop you write
+yourself.
 
 <p align="center">
   <img src="docs/images/arctic_platform_architecture.svg" alt="Arctic Platform architecture: the open-source Cortex Training SDK, CLI and quickstart recipes call the managed Cortex Training service directly; its framework recipes and your own framework or loop use the open-source Arctic Platform client, which reaches the Cortex Training service or your own GPU cluster; both run the open-source Arctic Platform engine for training, sampling, and models and losses." width="900">
 </p>
 
-Today the Cortex Training SDK, CLI and quickstart recipes call the service
-directly. Its framework recipes, such as Tinker, Harbor and SkyRL, are
-implemented here in AP and run through the AP client. Only the managed service
-is hosted by Snowflake. Arctic Platform and the `cortex-training` repo are
-Apache-2.0; vendored third-party code keeps its own license.
+Only the Cortex Training service is hosted by Snowflake. AP and the
+`cortex-training` repo are Apache-2.0; vendored third-party code keeps its own
+license.
 
 ## Quickstart
 
