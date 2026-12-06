@@ -38,24 +38,9 @@ Cortex Training is the managed product: an SDK, the `cortex-training` CLI, a
 model catalog and recipes. Its service runs the AP engine. AP is the open
 engine plus a client that can reach either that service or your own GPUs.
 
-```
- Cortex Training SDK & CLI          Your framework or loop
- (cortex-training repo)             (SkyRL, verl, TRL, Tinker, ...)
-            │                                   │
-            │                       ┌───────────▼───────────┐
-            │                       │ Arctic Platform client│
-            │                       └─────┬───────────┬─────┘
-            │                    Cortex   │           │  On-prem
-┌───────────▼─────────────────────────────▼───┐ ┌─────▼──────────────┐
-│ Cortex Training service (managed)           │ │ Your GPU cluster   │
-└───────────────────────┬─────────────────────┘ └─────┬──────────────┘
-                        └──────────────┬──────────────┘
-                   ┌───────────────────▼───────────────────┐
-                   │ Arctic Platform engine                │
-                   │ DeepSpeed training · vLLM + Arctic    │
-                   │ Inference sampling · ZoRRo · models   │
-                   └───────────────────────────────────────┘
-```
+<p align="center">
+  <img src="docs/images/arctic_platform_architecture.svg" alt="Arctic Platform architecture: the Cortex Training SDK calls the Cortex Training service directly; your framework or loop uses the Arctic Platform client, which reaches the Cortex Training service or your own GPU cluster; both run the Arctic Platform engine for training, sampling, and models and losses." width="900">
+</p>
 
 Today the Cortex Training SDK calls the service directly. Its framework recipes,
 such as Tinker, Harbor and SkyRL, are implemented here in AP and run through the
