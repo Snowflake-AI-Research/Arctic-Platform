@@ -18,6 +18,7 @@ if os.environ.get("ARCTIC_RUN_GPU_TESTS") == "1":
     )
 
 load_library()
+from arctic_platform.inference.server import engine_builder
 from arctic_platform.inference.server import worker as worker_module
 from arctic_platform.inference.server.chat import ChatPrompt
 from arctic_platform.inference.server.streaming import StreamLimits
@@ -166,11 +167,11 @@ def fake_vllm(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(sys.modules["vllm"], "plugins", sys.modules["vllm.plugins"], raising=False)
     monkeypatch.setattr(sys.modules["vllm"], "SamplingParams", FakeSamplingParams, raising=False)
-    monkeypatch.setattr(worker_module, "arctic_inference_effective_enabled", lambda *a: False)
-    monkeypatch.setattr(worker_module, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_module, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    monkeypatch.setattr(engine_builder, "arctic_inference_effective_enabled", lambda *a: False)
+    monkeypatch.setattr(engine_builder, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(engine_builder, "ensure_xgrammar_stop_mask_fix", lambda: None)
     monkeypatch.setattr(
-        worker_module,
+        engine_builder,
         "_create_async_engine_args",
         lambda kwargs, **_ignored: FakeEngineArgs(dict(kwargs)),
     )

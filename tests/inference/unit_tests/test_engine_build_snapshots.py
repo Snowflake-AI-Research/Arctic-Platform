@@ -13,14 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What ``InferenceWorker.initialize`` builds, held to recorded snapshots.
+"""What ``InferenceWorker.initialize`` and ``engine_builder.build_engine`` build, held to recorded snapshots.
 
 Each case builds its engine kwargs through ``ModelConfig.to_engine_kwargs``, as
 callers do, runs the real engine-argument and engine-config code, and stops at
 ``AsyncLLM.from_vllm_config``, so no weights load. The snapshot records named
 engine settings (not the whole config, which changes with the GPU type and with
-fields vLLM adds) and the chat, reasoning, grammar and LoRA state the worker
-keeps. The snapshots hold today's behaviour, not a spec: a case can record
+fields vLLM adds) and the chat, reasoning, grammar and LoRA state kept beside
+the engine. Both entry points must match the same snapshot. The snapshots hold today's behaviour, not a spec: a case can record
 something worth changing, and the change then re-records it.
 
 ``create_engine_config`` needs a CUDA platform, so this runs on a GPU host; CI
@@ -198,10 +198,10 @@ def _arctic_patches_applied():
     return "__new__" in getattr(AsyncEngineArgs, "_arctic_patches", {})
 
 
-def _snapshot(vllm_config, from_kwargs, worker, calls, root):
+def _snapshot(vllm_config, from_kwargs, state, calls, root):
     model, parallel, cache = vllm_config.model_config, vllm_config.parallel_config, vllm_config.cache_config
     structured, lora = vllm_config.structured_outputs_config, vllm_config.lora_config
-    chat = worker._chat_model
+    chat = state["chat_model"]
     snapshot = dict(
         architecture=model.architecture,
         hf_overrides=model.hf_overrides,
@@ -232,23 +232,20 @@ def _snapshot(vllm_config, from_kwargs, worker, calls, root):
             getattr(logger_cls, "__name__", repr(logger_cls)) for logger_cls in from_kwargs.get("stat_loggers", [])
         ],
         chat_model=None if chat is None else {f.name: getattr(chat, f.name) for f in dataclasses.fields(chat)},
-        chat_only_reasoner=worker._chat_only_reasoner,
-        reasoning_parser=None if worker._reasoning_parser is None else type(worker._reasoning_parser).__name__,
-        grammar_stop_token_ids=list(worker._grammar_stop_token_ids),
-        return_reasoning_content=worker._return_reasoning_content,
-        structured_outputs_enabled_in_reasoning=worker._structured_outputs_enabled_in_reasoning,
-        active_lora=[worker._active_lora_int_id, worker._active_lora_name, worker._active_lora_is_3d],
+        chat_only_reasoner=state["chat_only_reasoner"],
+        reasoning_parser=None if state["reasoning_parser"] is None else type(state["reasoning_parser"]).__name__,
+        grammar_stop_token_ids=list(state["grammar_stop_token_ids"]),
+        return_reasoning_content=state["return_reasoning_content"],
+        structured_outputs_enabled_in_reasoning=state["structured_outputs_enabled_in_reasoning"],
+        active_lora=state["active_lora"],
         engine_calls=calls,
     )
     text = json.dumps(snapshot, default=_jsonable, indent=1, sort_keys=True)
     return json.loads(text.replace(str(root), "<ROOT>"))
 
 
-def build_with_worker(engine_kwargs, extra_env, monkeypatch):
-    """initialize() on a fresh worker; returns (vllm_config, from_vllm_config kwargs, worker, engine calls)."""
+def _capture_engine_start(monkeypatch):
     import vllm.v1.engine.async_llm as async_llm_module
-
-    from arctic_platform.inference.server.worker import InferenceWorker
 
     captured, calls = {}, []
 
@@ -259,12 +256,51 @@ def build_with_worker(engine_kwargs, extra_env, monkeypatch):
             return _FakeLLM(vllm_config, calls)
 
     monkeypatch.setattr(async_llm_module, "AsyncLLM", _CapturingAsyncLLM)
+    return captured, calls
+
+
+def build_with_worker(engine_kwargs, extra_env, monkeypatch):
+    """initialize() on a fresh worker; returns (vllm_config, from_vllm_config kwargs, state, engine calls)."""
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    captured, calls = _capture_engine_start(monkeypatch)
     worker = InferenceWorker.__ray_metadata__.modified_class()
     asyncio.run(worker.initialize(dict(engine_kwargs), extra_env=extra_env))
-    return captured["vllm_config"], captured["kwargs"], worker, calls
+    state = dict(
+        chat_model=worker._chat_model,
+        chat_only_reasoner=worker._chat_only_reasoner,
+        reasoning_parser=worker._reasoning_parser,
+        grammar_stop_token_ids=worker._grammar_stop_token_ids,
+        return_reasoning_content=worker._return_reasoning_content,
+        structured_outputs_enabled_in_reasoning=worker._structured_outputs_enabled_in_reasoning,
+        active_lora=[worker._active_lora_int_id, worker._active_lora_name, worker._active_lora_is_3d],
+    )
+    return captured["vllm_config"], captured["kwargs"], state, calls
 
 
-@pytest.mark.parametrize("case", [
+def build_with_build_engine(engine_kwargs, extra_env, monkeypatch):
+    """engine_builder.build_engine(); returns what build_with_worker does."""
+    import ray
+
+    from arctic_platform.inference.server.engine_builder import build_engine
+
+    captured, calls = _capture_engine_start(monkeypatch)
+    built = asyncio.run(build_engine(dict(engine_kwargs), extra_env=extra_env))
+    assert not ray.is_initialized()
+    lora = built.checkpoint_lora
+    state = dict(
+        chat_model=built.chat_model,
+        chat_only_reasoner=built.chat_only_reasoner,
+        reasoning_parser=built.reasoning_parser,
+        grammar_stop_token_ids=built.grammar_stop_token_ids,
+        return_reasoning_content=built.return_reasoning_content,
+        structured_outputs_enabled_in_reasoning=built.structured_outputs_enabled_in_reasoning,
+        active_lora=[None, None, False] if lora is None else [lora.int_id, lora.name, lora.is_3d],
+    )
+    return captured["vllm_config"], captured["kwargs"], state, calls
+
+
+CASES = [
     "qwen3_default",
     "qwen3_text_config_overrides",
     "composite_text_config_overrides",
@@ -278,17 +314,24 @@ def build_with_worker(engine_kwargs, extra_env, monkeypatch):
     "qwen3_arctic_inference_enabled",
     "qwen3_fp32_lm_head",
     "qwen3_structured_outputs_in_reasoning",
-])
+]
+BUILDS = {"initialize": build_with_worker, "build_engine": build_with_build_engine}
+
+
+@pytest.mark.parametrize("entry, case", [(entry, case) for entry in BUILDS for case in CASES],
+                         ids=[f"{entry}-{case}" for entry in BUILDS for case in CASES])
 @require_torch_gpu
-def test_initialize_matches_snapshot(case, request, monkeypatch):
+def test_engine_build_matches_snapshot(entry, case, request, monkeypatch):
     # Each case builds in a fresh process: the Arctic patches, and other tests, change vLLM classes process-wide.
     if os.environ.get(CHILD_ENV) != "1":
-        _run_in_child(case)
+        _run_in_child(f"{entry}-{case}")
         return
+    if WRITE and entry != "initialize":
+        pytest.skip(f"{WRITE_ENV}=1 records from initialize, the entry point main has")
     models = request.getfixturevalue("models")
     engine_kwargs, extra_env = _cases(models)[case]
-    vllm_config, from_kwargs, worker, calls = build_with_worker(engine_kwargs, extra_env, monkeypatch)
-    snapshot = _snapshot(vllm_config, from_kwargs, worker, calls, models["root"])
+    vllm_config, from_kwargs, state, calls = BUILDS[entry](engine_kwargs, extra_env, monkeypatch)
+    snapshot = _snapshot(vllm_config, from_kwargs, state, calls, models["root"])
     path = SNAPSHOTS / f"{case}.json"
     if WRITE:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -298,11 +341,11 @@ def test_initialize_matches_snapshot(case, request, monkeypatch):
     assert snapshot == json.loads(path.read_text())
 
 
-def _run_in_child(case):
+def _run_in_child(test_param):
     # A case that wants Arctic Inference turns it on through initialize's extra_env, as callers do.
     env = dict(os.environ, **{CHILD_ENV: "1"})
     env.pop("ARCTIC_INFERENCE_ENABLED", None)
-    test_id = f"{__file__}::test_initialize_matches_snapshot[{case}]"
+    test_id = f"{__file__}::test_engine_build_matches_snapshot[{test_param}]"
     confcutdir = f"--confcutdir={Path(__file__).parents[1]}"
     # Not quiet: a failing child prints its snapshot diff on stdout, which pytest then shows here.
     execute_subprocess_async(
