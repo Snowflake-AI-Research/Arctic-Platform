@@ -18,7 +18,7 @@ your own GPUs. It gives you:
 - **One client API, two runtimes.** The same client and config target either
   the managed Cortex Training service, from a CPU-only driver, or your own GPUs
   over Ray. Batch formats and some features still differ between the two; see
-  [Status and roadmap](#status-and-roadmap).
+  [Ongoing work](#ongoing-work).
 - **A GPU engine built for post-training.** DeepSpeed training, vLLM + Arctic
   Inference sampling, and NCCL / CUDA-IPC weight sync between them.
 - **Less redundant work in RL.** ZoRRo reuses shared prompts in training and
@@ -29,8 +29,7 @@ your own GPUs. It gives you:
   hybrid-attention models, plus a generic Hugging Face path.
 
 > **Status:** Beta. APIs are still converging, so pin a release. See
-> [Status and roadmap](#status-and-roadmap) for what works today and where we
-> are heading.
+> [Ongoing work](#ongoing-work) for known limits and where we are heading.
 
 ## Arctic Platform and Cortex Training
 
@@ -182,55 +181,33 @@ pip install -e ".[rl]"
 | Correctness harness for qualifying new models and configs | [`arctic_platform/correctness/`](arctic_platform/correctness/) | |
 | Recipes | [`recipes/`](recipes/) | Per-recipe READMEs |
 
-## Status and roadmap
+## Ongoing work
 
-AP is in Beta. This section says what works today, where the rough edges are, and
-where we are heading. The roadmap is a direction, not a set of dated commitments.
+AP is in Beta: interfaces may change between releases, so pin a release. We are
+working on:
 
-### Where things are
+- **One client, one batch format.** Cortex and on-prem share core ops but take
+  different `fwd_bwd` batches, so the standalone SFT and RL loops run on Cortex
+  only. We are converging the formats, moving the remaining ops off the legacy
+  `arctic_platform.rl` client, and bringing the standalone loops on-prem.
+- **Closing backend gaps.** The Cortex backend has no KL-to-reference or
+  colocation, and on-prem LoRA cannot yet sync adapters to a sampler. See
+  [docs/cortex-integration.md](docs/cortex-integration.md) for the Cortex
+  limits.
+- **More training paradigms.** GRPO and SFT are supported today, and
+  on-policy distillation runs on Cortex. Next are a distillation recipe in AP
+  and preference optimization such as DPO, with losses you can contribute
+  through the registry.
+- **Faster model onboarding.** Making a new model repeatable, with standard
+  configurations and correctness checks, and broadening ZoRRo Train beyond the
+  Qwen3 family.
+- **More recipes and integrations.** Moving the verl and SkyRL recipes off
+  pinned forks, growing the set of tested recipes, and exploring more
+  frameworks. Adapter PRs are welcome.
 
-| Area | Today |
-|---|---|
-| **RL** | Works on both backends. GRPO losses (`grpo`, `ap_grpo` and variants) plus a registry for custom losses. SkyRL, verl and TRL run on-prem, and SkyRL, TRL, Tinker, prime-rl and Harbor run on Cortex. |
-| **SFT** | Works on both backends. The standalone SFT loop runs on Cortex; the on-prem path is the 2-GPU demo. |
-| **Other training paradigms** | Distillation recipes run on Cortex Training. Preference optimization such as DPO is not in AP yet. |
-| **Models** | Native loaders for large MoE and hybrid-attention models, plus the generic Hugging Face path. The [options matrix](docs/models/matrix.md) shows what each loader supports. |
-| **Efficiency** | ZoRRo Train covers Qwen3 on the Hugging Face loader. ZoRRo Inference is in the sampler. |
-| **Correctness** | A harness checks gradients, optimizer steps, checkpoint resume, weight sync and router replay. It is used to qualify new models and configs. |
-| **Client** | `arctic_platform.client` is the target API. The older `arctic_platform.rl` client remains for a few ops. |
-
-### Known differences and limits
-
-- **Backends share core ops, not batches.** Cortex and on-prem share the core
-  training and sampling operations but take different `fwd_bwd` batches, and
-  some features exist on only one side (streaming generation, for example, is
-  Cortex-only). The standalone loops therefore run on Cortex only.
-- **Cortex RL regime.** The Cortex backend has no KL-to-reference and no
-  colocation; sleep/wake calls do nothing. Details and limits are in
-  [docs/cortex-integration.md](docs/cortex-integration.md).
-- **Two client stacks.** New code should use `arctic_platform.client`. The legacy
-  `arctic_platform.rl` client still carries a few ops the unified client lacks
-  (`weight_norm`, log-prob sleep/wake, `empty_training_cache`), and SkyRL's
-  on-prem entrypoint still uses it.
-
-### Where we are heading
-
-- **One client, one batch format.** Converge the Cortex and on-prem batch
-  formats so a recipe runs on either backend. Move the remaining legacy ops onto
-  `arctic_platform.client`, retire the legacy RL client and the temporary wire
-  adapters, and bring the standalone SFT and RL loops to on-prem.
-- **More training paradigms.** Go beyond SFT and GRPO to distillation and
-  preference optimization, with losses you can contribute through the registry.
-- **Faster model onboarding.** Make adding a model repeatable: a DeepSpeed-compatible
-  implementation, standard per-model training configurations, and
-  correctness and performance checks. Broaden ZoRRo Train beyond Qwen3.
-- **More integrations and recipes.** Add frameworks such as Axolotl and unsloth,
-  move the verl and SkyRL recipes off their forked pins, and grow the set of
-  tested recipes across paradigms, model sizes and scales.
-- **Customization.** Keep the engine open so you can change a loss, a model
-  or an optimization and run your own branch.
-
-Want to shape the roadmap? Open an issue or send a PR.
+This is a direction, not a set of dated commitments. The engine is open, so you
+can change a loss, a model or an optimization and run your own branch on
+self-hosted AP. Want to shape the work? Open an issue or send a PR.
 
 ## Contributing
 
