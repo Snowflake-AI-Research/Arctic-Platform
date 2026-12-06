@@ -24,7 +24,17 @@ from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verificati
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 from arctic_platform.inference.server.chat import ChatModel, resolve_chat_model
 from arctic_platform.inference.server.metrics import RingStatLogger, get_collector
-from arctic_platform.inference.server.streaming import StreamingWorkerMixin, stream_lifecycle_change
+from arctic_platform.inference.server.streaming import (
+    StreamingWorkerMixin,
+    stream_lifecycle_change,
+)
+from arctic_platform.inference.server.media_prompts import (
+    add_media_result,
+    is_media_prompt,
+    media_modalities,
+    to_engine_prompt,
+    validate_media_prompt,
+)
 from arctic_platform.inference.server.token_prompts import check_token_tensor, is_token_tensor
 from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     RESULT_KEY as _DENSE_PROMPT_LOGPROBS_KEY,
@@ -1230,7 +1240,14 @@ class InferenceWorker(StreamingWorkerMixin):
         prompt: Any,
         *,
         enable_thinking: bool | None,
-    ) -> tuple[str | list[int], list[int], bool | None]:
+    ) -> tuple[str | list[int] | dict[str, Any], list[int], bool | None]:
+        if is_media_prompt(prompt):
+            # Placeholders are token ids like any other: the think check reads the
+            # unexpanded ids, and the media rides along untouched.
+            prompt_ids, _, reasoning_ended = self._prefill_think_for_generation(
+                prompt["prompt_token_ids"], enable_thinking=enable_thinking
+            )
+            return {**prompt, "prompt_token_ids": prompt_ids}, prompt_ids, reasoning_ended
         if is_token_tensor(prompt):
             return self._prefill_think_for_token_tensor(prompt, enable_thinking=enable_thinking)
         if isinstance(prompt, list):
@@ -1435,7 +1452,12 @@ class InferenceWorker(StreamingWorkerMixin):
         return prefix
 
     async def generate(self, prompt: Any, sampling_params: dict[str, Any]) -> dict[str, Any]:
-        """Generate for one prompt: text, ``list[int]``, or a 1-D integer CPU tensor of token ids."""
+        """Generate for one prompt: text, ``list[int]``, a 1-D integer CPU tensor of token ids, or a media prompt.
+
+        A media prompt is a dict of vLLM ``TokensPrompt`` keys (``prompt_token_ids``,
+        ``multi_modal_data``, optional ``mm_processor_kwargs`` and ``multi_modal_uuids``).
+        Its result adds the expanded ``prompt_token_ids``.
+        """
         if self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"Worker not ready: state={self.state.value}")
         if getattr(self, "_stream_cleanup_failed", False):
@@ -1443,9 +1465,12 @@ class InferenceWorker(StreamingWorkerMixin):
         # Anything else would be stringified and generated from as text.
         if is_token_tensor(prompt):
             check_token_tensor(prompt)
+        elif is_media_prompt(prompt):
+            prompt = validate_media_prompt(prompt)
         elif not isinstance(prompt, (str, list)):
             raise TypeError(
-                f"Expected a text prompt, a token-id list or a 1-D token-id tensor, got {type(prompt).__name__}"
+                "Expected a text prompt, a token-id list, a 1-D token-id tensor or a media prompt, "
+                f"got {type(prompt).__name__}"
             )
 
         from vllm import SamplingParams
@@ -1510,8 +1535,11 @@ class InferenceWorker(StreamingWorkerMixin):
             enable_thinking=enable_thinking,
         )
 
-        if isinstance(effective_prompt, list):
-            prompt_input: Any = {"prompt_token_ids": effective_prompt}
+        media = isinstance(effective_prompt, dict)
+        if media:
+            prompt_input: Any = await to_engine_prompt(effective_prompt, self.llm.model_config, self.llm.renderer)
+        elif isinstance(effective_prompt, list):
+            prompt_input = {"prompt_token_ids": effective_prompt}
         else:
             prompt_input = effective_prompt
 
@@ -1534,6 +1562,8 @@ class InferenceWorker(StreamingWorkerMixin):
             return_back_router_info=return_back_router_info,
             admitted_prefix=admitted_prefix,
         )
+        if media:
+            add_media_result(result, final_output, request_id)
         if self._return_reasoning_content:
             self._apply_reasoning_parser(result, reasoning_ended=reasoning_ended)
         if return_action_masks:
@@ -1579,6 +1609,18 @@ class InferenceWorker(StreamingWorkerMixin):
 
     def get_state(self) -> str:
         return self.state.value
+
+    def media_modalities(self) -> dict[str, int]:
+        """``{modality: placeholder token id}`` for each modality this worker's ``generate`` decodes.
+
+        Computed here, in the process that decodes and that holds the loaded
+        model (see ``media_prompts.media_modalities``): a caller on another
+        host can tell neither the modalities nor the ids. ``{}`` before the
+        engine is up or when the model takes no media.
+        """
+        if self.llm is None:
+            return {}
+        return media_modalities(self.llm.model_config)
 
     def drain_metrics(self) -> dict[str, Any]:
         """Drain snapshots and return lifetime counters without resetting them."""
