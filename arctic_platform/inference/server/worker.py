@@ -65,6 +65,7 @@ _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY = "router_replay_max_cache_bytes"
 _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY = "router_replay_cache_device"
 _ROUTER_REPLAY_CACHE_DEVICES = ("cuda", "cpu")
 _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY = "router_replay_staging_bytes"
+ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY = "router_replay_send_while_generating"
 _ENABLE_THINKING_PARAM_KEY = "enable_thinking"
 _RETURN_ACTION_MASKS_PARAM_KEY = "return_action_masks"
 _ADDRESS_IN_USE_MARKERS = (
@@ -508,6 +509,7 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
         _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
         _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
+        ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     ):
         if key in engine_kwargs:
             out[key] = engine_kwargs.pop(key)
@@ -516,6 +518,13 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         raise ValueError(
             f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY} must be one of "
             f"{list(_ROUTER_REPLAY_CACHE_DEVICES)}, got {device!r}"
+        )
+    # Only a host-memory cache sends without freezing the engines; a cache on the GPU keeps the freeze.
+    send_while_generating = out.get(ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False)
+    if not isinstance(send_while_generating, bool) or (send_while_generating and device != "cpu"):
+        raise ValueError(
+            f"{ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY} must be a bool, and true only with "
+            f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY}='cpu'; got {send_while_generating!r} with {device!r}"
         )
     staging_bytes = out.get(_ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY)
     if staging_bytes is not None:
@@ -782,19 +791,14 @@ def _maybe_cache_routed_experts(
             f"capture_len={capture_len} expected_capture_len={expected_capture_len} "
             f"capture_shape={list(routed.shape)}"
         )
-    if admitted_prefix is not None:
-        import numpy as np
-
-        routed = np.concatenate([admitted_prefix, routed])
-    elif prefix is not None:
-        import torch
-
-        routed = torch.cat([prefix, torch.as_tensor(routed[prefix_len:]).to(prefix.device, prefix.dtype)])
+    if admitted_prefix is None and prefix is not None:
+        routed = routed[prefix_len:]  # the engine captured the whole prompt; the stored prefix replaces its start
     cache_key = replay_id or sample_id
+    # The entry holds the prefix's chunks by reference and copies only this request's own rows.
     if replay_id is not None and replay_id.startswith("rr1:"):
-        cache_tx.put_new(cache_key, routed)
+        cache_tx.put_new(cache_key, routed, prefix=prefix)
     else:
-        cache_tx.put(cache_key, routed)
+        cache_tx.put(cache_key, routed, prefix=prefix)
     marker = {
         "sample_id": cache_key,
         "replay_id": cache_key,
@@ -807,7 +811,11 @@ def _maybe_cache_routed_experts(
         "prefix_len": prefix_len,
     }
     if return_back_router_info:
-        tensor = routed.detach().cpu() if hasattr(routed, "detach") else routed
+        import torch
+
+        tensor = torch.as_tensor(routed).cpu()
+        if prefix is not None:
+            tensor = torch.cat([*(chunk.cpu() for chunk in prefix.chunks), tensor.to(prefix.dtype)])
         marker.update(
             {
                 "routed_experts": tensor.tolist(),
@@ -917,6 +925,7 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx: Any = None
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
+        self._router_replay_send_task: asyncio.Task | None = None
         self._router_replay_group: Any = None
         self._replica_label: str | None = None
         self._router_replay_shm_entry: dict[str, Any] | None = None
@@ -1350,6 +1359,9 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx = RouterReplayCacheTX(
             device=tx_device,
             max_bytes=max_bytes,
+            send_while_generating=router_replay_engine_kwargs.get(
+                ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
+            ),
         )
         self._replica_label = f"pid={os.getpid()}"
         logger.info(
@@ -1436,18 +1448,14 @@ class InferenceWorker(StreamingWorkerMixin):
         history, prefix = {"layers": self._route_layers}, None
         if prefix_id is not None:
             try:
-                cached = self._router_replay_tx.get(prefix_id)
+                prefix = self._router_replay_tx.get(prefix_id)
             except KeyError:  # another replica served the earlier request, or the cache evicted it
                 pass
             else:
-                routing_only = cached.shape[1] == self._route_layers
-                # The splice keeps every row and no reference to the cached tensor: a copy of a wider capture, else a
-                # view of the sent bytes.
-                prefix = cached.to("cpu", copy=not routing_only).numpy()
-                history.update(rows=prefix[:, : self._route_layers].tobytes(), dtype=prefix.dtype.str)
-                if routing_only:
-                    prefix = np.frombuffer(history["rows"], prefix.dtype).reshape(prefix.shape)
-                params.routed_experts_prompt_start = len(prefix)
+                # The engine gets the routing rows only; the splice keeps the capture itself (immutable chunks).
+                rows = [chunk[:, : self._route_layers].cpu().numpy() for chunk in prefix.chunks]
+                history.update(rows=b"".join(np.ascontiguousarray(r) for r in rows), dtype=rows[0].dtype.str)
+                params.routed_experts_prompt_start = prefix.shape[0]
         params.extra_args = {**(params.extra_args or {}), FORCED_ROUTES_KEY: history}
         return prefix
 
@@ -1659,6 +1667,7 @@ class InferenceWorker(StreamingWorkerMixin):
         world_size: int,
         is_server: bool = False,
     ) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
         from arctic_platform.inference.server.router_replay import (
@@ -1704,12 +1713,27 @@ class InferenceWorker(StreamingWorkerMixin):
         )
         return {"status": "ok", "rank": rank, "world_size": world_size}
 
+    async def _wait_for_router_replay_send(self) -> None:
+        while self._router_replay_send_task is not None:
+            await asyncio.wait((self._router_replay_send_task,))
+
+    async def _send_host_router_replay(self) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(self._router_replay_group.send, self._router_replay_tx)
+        finally:
+            self._router_replay_send_task = None
+
     async def send_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is None:
             raise RuntimeError("router-replay sender group is not initialized")
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
-        result = self._router_replay_group.send(self._router_replay_tx)
+        if self._router_replay_tx.send_while_generating:
+            self._router_replay_send_task = asyncio.create_task(self._send_host_router_replay())
+            result = await asyncio.shield(self._router_replay_send_task)
+        else:
+            result = self._router_replay_group.send(self._router_replay_tx)
         result["tx_stats"] = self._router_replay_tx.stats()
         return result
 
@@ -1720,6 +1744,7 @@ class InferenceWorker(StreamingWorkerMixin):
         return {"status": "ok", "removed": removed, "tx_stats": self._router_replay_tx.stats()}
 
     async def close_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is not None:
             self._router_replay_group.close()
             self._router_replay_group = None
