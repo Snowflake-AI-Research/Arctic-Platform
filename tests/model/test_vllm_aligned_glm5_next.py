@@ -1161,3 +1161,223 @@ def test_the_stock_pass_checkpoints_each_layer_and_restores_the_layers_after():
     want = x.detach().clone().requires_grad_(True)
     layers[1](layers[0](want)).sum().backward()
     assert torch.allclose(x.grad, want.grad)
+
+
+def _simulated_exchange(index: torch.Tensor, expanded: torch.Tensor, local: int, chunk: int, size: int):
+    """Each rank's window after :func:`row_exchange`'s all-to-all, run by hand over every rank's plan."""
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import row_exchange
+
+    plans = [row_exchange(index, local, chunk, rank, size) for rank in range(size)]
+    sent = [expanded[rank * chunk : (rank + 1) * chunk][plan.send].split(plan.send_rows)
+            for rank, plan in enumerate(plans)]  # fmt: skip
+    windows = []
+    for rank, plan in enumerate(plans):
+        assert plan.recv_rows == [plans[source].send_rows[rank] for source in range(size)]
+        out = expanded.new_zeros((local, *expanded.shape[1:]))
+        out[plan.place] = torch.cat([sent[source][rank] for source in range(size)])
+        windows.append(out)
+    return plans, windows
+
+
+def test_row_exchange_hands_each_window_its_slots_rows_by_source_rank_then_position():
+    # 3 ranks of 4 packed positions; 14 expanded slots in shards of 5 (the last short), one position without a slot
+    index = torch.tensor([5, 6, 0, 1, 7, 8, 9, 10, 11, 12, 13, -1])
+    expanded = torch.arange(14).float() * 10 + 1
+    plans, windows = _simulated_exchange(index, expanded, local=4, chunk=5, size=3)
+
+    want = torch.where(index >= 0, expanded[index.clamp(min=0)], 0.0)
+    assert torch.equal(torch.cat(windows), want)
+    # rank 0 holds slots 0-4: slots 0 and 1 go to its own window (positions 2, 3), nothing else is its
+    assert plans[0].send.tolist() == [0, 1] and plans[0].send_rows == [2, 0, 0]
+    # rank 1 holds slots 5-9: 5, 6 to rank 0's positions 0, 1, then 7-9 to its own window (positions 4-6)
+    assert plans[1].send.tolist() == [0, 1, 2, 3, 4] and plans[1].send_rows == [2, 3, 0]
+    # rank 0 receives its own shard's rows first (positions 2, 3), then rank 1's (positions 0, 1)
+    assert plans[0].recv_rows == [2, 2, 0] and plans[0].place.tolist() == [2, 3, 0, 1]
+    # rank 1 takes slot 10 (position 7) from rank 2; rank 2 keeps slots 11-13, and position 11 gets none
+    assert plans[1].recv_rows == [0, 3, 1] and plans[1].place.tolist() == [0, 1, 2, 3]
+    assert plans[2].send_rows == [0, 1, 3] and plans[2].recv_rows == [0, 0, 3] and plans[2].place.tolist() == [0, 1, 2]
+    assert all(plan.exchange and not plan.identity for plan in plans)
+
+
+def test_row_exchange_stays_local_or_is_the_identity_when_every_window_is_its_own_shard():
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import row_exchange
+
+    planless = [row_exchange(torch.arange(8), 4, 4, rank, 2) for rank in range(2)]
+    assert all(plan.identity and not plan.exchange for plan in planless)
+    # each window reads only its own shard, out of order: no collective, but not the identity
+    index = torch.tensor([1, 0, 2, 3, 5, 4, 7, 6])
+    plans, windows = _simulated_exchange(index, torch.arange(8).float(), local=4, chunk=4, size=2)
+    assert all(not plan.exchange and not plan.identity for plan in plans)
+    assert torch.equal(torch.cat(windows), index.float())
+    # one process: the slots are an index of the expanded rows
+    one = _simulated_exchange(torch.tensor([3, 4, -1]), torch.arange(5).float(), local=3, chunk=5, size=1)
+    (plan,), (window,) = one
+    assert not plan.exchange and torch.equal(window, torch.tensor([3.0, 4.0, 0.0]))
+
+
+def _gloo_exchange(rank: int, size: int, port: int, failures) -> None:
+    import os
+
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _to_rows
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import row_exchange
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=size)
+    try:
+        index = torch.tensor([5, 6, 0, 1, 7, 8, 9, 10, 11, 12, 13, -1])
+        expanded = torch.arange(14 * 2).float().view(14, 2)
+        plan = row_exchange(index, 4, 5, rank, size)
+        rows = _to_rows(expanded[rank * 5 : (rank + 1) * 5], plan, torch.distributed.group.WORLD)
+        mine = index[rank * 4 : (rank + 1) * 4]
+        want = torch.where((mine >= 0)[:, None], expanded[mine.clamp(min=0)], 0.0)
+        if not torch.equal(rows, want):
+            failures.put((rank, rows.tolist(), want.tolist()))
+    except Exception as error:  # noqa: BLE001
+        failures.put((rank, repr(error)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_rows_exchange_through_an_uneven_all_to_all_between_processes():
+    import socket
+
+    import pytest
+    import torch.multiprocessing as mp
+
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("no gloo backend")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    failures = mp.get_context("spawn").SimpleQueue()
+    mp.start_processes(_gloo_exchange, args=(3, port, failures), nprocs=3, start_method="spawn")
+    assert failures.empty(), failures.get()
+
+
+def test_row_graph_takes_the_exact_values_and_the_stock_gradient_at_the_exact_inputs():
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    torch.manual_seed(0)
+    hc, width, top_k = 2, 4, 2
+    embed = torch.nn.Embedding(10, width)
+    layers = [types.SimpleNamespace(linear=torch.nn.Linear(width, width)) for _ in range(2)]
+    backbone = types.SimpleNamespace(embed_tokens=embed, layers=layers)
+    config = types.SimpleNamespace(hc_mult=hc)
+
+    def stock(layer, s):
+        return torch.tanh(layer.linear(s))
+
+    # rows of 6 positions; the expanded call is a span over positions 0-3 (another request) and the row's own span
+    # over 0-5, whose slots positions 0-4 return; position 5 has none
+    row_ids = torch.randint(0, 10, (6,))
+    expand_index = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3, 4, 5])
+    index = torch.tensor([4, 5, 6, 7, 8, -1])
+    plan = glm5_next.row_exchange(index, 6, 10, 0, 1)
+    records, replay = {}, {}
+    graph = glm5_next._RowGraph(backbone, row_ids, config, 1, plan, None, stock, records, replay)
+
+    covered = (index >= 0)[:, None, None]
+    with torch.no_grad():
+        streams = embed(row_ids[expand_index]).unsqueeze(1).expand(-1, hc, -1).contiguous()
+        exact_inputs = [graph.streams.detach().clone()]
+        experts = torch.randint(0, 8, (10, top_k))
+        for i, layer in enumerate(layers):
+            streams = stock(layer, streams) + 1e-3 * torch.randn(streams.shape)  # the kernels' bits differ
+            if i == 1:
+                records[id(layer)] = {"experts": experts, "topk": torch.zeros(10, 3)}
+            graph.step(layer, streams)
+            exact_inputs.append(torch.where(covered, streams[index.clamp(min=0)], 0.0))
+    out = graph.streams
+    assert torch.equal(out.detach(), exact_inputs[-1]) and out.requires_grad
+    assert not records  # each layer's record is taken as it ends
+    got = replay[id(layers[1])]["experts"]
+    assert torch.equal(got[:5], experts[index[:5]]) and got[5].tolist() == [0, 1] and id(layers[0]) not in replay
+
+    weights = torch.randn(out.shape)
+    (out * weights).sum().backward()
+    grad = weights
+    want = {}
+    for i in reversed(range(len(layers))):
+        x = exact_inputs[i].clone().requires_grad_(True)
+        params = list(layers[i].linear.parameters())
+        grads = torch.autograd.grad(stock(layers[i], x), [x, *params], grad)
+        grad, want[i] = grads[0], grads[1:]
+    for i, layer in enumerate(layers):
+        assert all(torch.allclose(p.grad, g) for p, g in zip(layer.linear.parameters(), want[i]))
+    want_embed = torch.zeros_like(embed.weight).index_add_(0, row_ids, grad.sum(1))
+    assert torch.allclose(embed.weight.grad, want_embed)
+
+
+def test_stock_recompute_takes_the_captures_rows_with_the_forwards_experts_in_the_layers_row():
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    seen = []
+
+    class Layer(torch.nn.Module):
+        block_type = "linear_attention"
+        _replay_layer_idx = 1
+        _replay_layers = 3
+        self_attn = types.SimpleNamespace()
+
+        def forward(self, streams, **kwargs):
+            seen.append(kwargs.get("routed_experts"))
+            return streams, None
+
+    layer = Layer()
+    capture = torch.arange(2 * 5 * 2).view(2, 5, 2)  # 5 rows a token: 3 layers' routes and 2 of indexer pools
+    experts = torch.tensor([[7, 8], [9, 6]])
+    for record in ({"routes": capture, "experts": experts}, {"routes": capture}, {"experts": experts}):
+        glm5_next._stock_layer_runner(None, torch.zeros(1, 2, dtype=torch.long), torch.arange(2)[None], {},
+                                      {id(layer): record})(layer, torch.zeros(2, 4, 8))  # fmt: skip
+    replaced, kept, alone = (s[0] for s in seen)
+    assert torch.equal(replaced[:, 1], experts) and torch.equal(replaced[:, [0, 2, 3, 4]], capture[:, [0, 2, 3, 4]])
+    assert torch.equal(kept, capture) and capture[0, 1].tolist() == [2, 3]  # the capture itself is left alone
+    assert alone.shape == (2, 3, 2) and torch.equal(alone[:, 1], experts) and not alone[:, [0, 2]].any()
+
+
+def test_exact_ckpt_runs_only_the_checkpointed_exact_forward_and_falls_back_like_stock_all(monkeypatch):
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    torch.manual_seed(0)
+    scale = torch.nn.Parameter(torch.tensor(2.0))
+    input_ids, labels = torch.randint(0, 50, (1, 6)), torch.randint(0, 50, (1, 6))
+    calls = []
+
+    def aligned_logprobs(*args, plan=None, checkpoint=False, **kw):
+        calls.append((plan is not None, checkpoint, torch.is_grad_enabled()))
+        return 3 * scale * labels.float().view(-1)
+
+    stock_calls = []
+
+    def stock_forward(input_ids, labels, dss_compute_logprobs, **kw):
+        stock_calls.append(dss_compute_logprobs)
+        return {"logprobs": scale * labels.float()}
+
+    monkeypatch.setattr(glm5_next, "aligned_logprobs", aligned_logprobs)
+    monkeypatch.setenv(glm5_next.PLAN_GRAD_ENV, "exact_ckpt")
+    model = types.SimpleNamespace(_vllm_aligned_stock_forward=stock_forward,
+                                  model=types.SimpleNamespace(language_model=types.SimpleNamespace(layers=[])))  # fmt: skip
+    computing = torch.ones(1, 6, 1, 3, dtype=torch.int32)
+    for plan in (computing, None):
+        kwargs = {} if plan is None else {"vllm_aligned_plan": plan}
+        out = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                           **kwargs)["logprobs"]  # fmt: skip
+        assert calls[-1] == (plan is not None, True, True) and out.requires_grad
+    assert not stock_calls
+    with torch.no_grad():
+        glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                     vllm_aligned_plan=computing)  # fmt: skip
+    assert calls[-1] == (True, False, False)
+
+    count = len(calls)
+    stale = torch.zeros(1, 6, 1, 3, dtype=torch.int32)  # the client's mark: no position computed
+    out = glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                       vllm_aligned_plan=stale)["logprobs"]  # fmt: skip
+    assert len(calls) == count and stock_calls == [True]
+    assert torch.equal(out.detach(), scale.detach() * labels.float())

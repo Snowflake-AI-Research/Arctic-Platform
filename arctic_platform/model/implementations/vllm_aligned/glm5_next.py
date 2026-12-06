@@ -114,6 +114,11 @@ SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
 # "stock_all": as "stock" for every call with autograd, with a plan or not: the whole backward is the stock trainer's
 # (so its options that act on the stock backward, combine_replay and router_replay_recompute, apply). A call whose plan
 # computes no position (the client's mark for a call with no turn at the trainer's weights) skips the exact forward.
+# "exact_ckpt": as "stock_all" without the stock forward; the exact forward is the checkpointed one (_RowGraph). Each
+# decoder layer's value at the rank's packed row positions is the exact forward's output at the expanded slot the
+# position returns (exchanged between the SP ranks, row_exchange), and its backward recomputes the stock layer over
+# the rows from the exact input, with the exact forward's experts and its own sparse top-k. A call no rank's plan
+# computes falls back as in "stock_all".
 PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
 PLAN_COMPARE_CALLS = 2
 # "size:interleave": the sampler's decode context parallelism (decode_context_parallel_size and
@@ -1583,7 +1588,7 @@ def _sequence_parallel_mixer(layer: Any, x: torch.Tensor, ctx: Any) -> torch.Ten
         ctx.sp_cache = {}
     kda = layer.block_type == "linear_attention"
     spans_of, restrict = _sp_spans(ctx, size, kda)
-    record = _record(ctx, layer)
+    record = _record(ctx, layer, topk=True)
     whole = types.SimpleNamespace(**{**vars(ctx), "sp_group": None, "replay": None if record is None else {}})
     with _phase("sp.gather"):
         x = _gather_rows(group, x, ctx.sp_chunk, ctx.sp_tokens)
@@ -1631,7 +1636,7 @@ def _mixer_partials(layer: Any, x: torch.Tensor, ctx: Any, ranks, spans: list[tu
         if queries is None or spans == [(lo, hi)]:
             return partials
         return [p[queries - lo] for p in partials]
-    record = _record(ctx, layer)
+    record = _record(ctx, layer, topk=True)
     partials = mla_partials(layer.self_attn, x, ctx.positions, ctx.cu_seqlens, ctx.config, record, tp,
                             turns and (turns.key_index, turns.key_cu), ranks, queries if restrict else None)  # fmt: skip
     if queries is None or restrict:
@@ -2158,10 +2163,13 @@ def _mlp(layer: Any, x: torch.Tensor, ctx: Any) -> torch.Tensor:
                routes=None if routes is None else routes[:, layer._replay_layer_idx], sp=sp)  # fmt: skip
 
 
-def _record(ctx: Any, layer: Any) -> dict | None:
-    """Where the forward keeps ``layer``'s discrete choices (expert ids, sparse top-k rows) for the stock recompute."""
+def _record(ctx: Any, layer: Any, topk: bool = False) -> dict | None:
+    """Where the forward keeps ``layer``'s discrete choices (expert ids, sparse top-k rows) for the stock recompute;
+    for the mixers (``topk``) none when ``ctx.replay_topk`` is False."""
     replay = getattr(ctx, "replay", None)
-    return None if replay is None else replay.setdefault(id(layer), {})
+    if replay is None or (topk and not getattr(ctx, "replay_topk", True)):
+        return None
+    return replay.setdefault(id(layer), {})
 
 
 def aligned_layer(layer: Any, streams: torch.Tensor, config: Any, ctx: Any) -> torch.Tensor:
@@ -2181,16 +2189,20 @@ def aligned_layer(layer: Any, streams: torch.Tensor, config: Any, ctx: Any) -> t
         return hc_post(out, streams, post, comb)
 
 
-def aligned_hidden(backbone: Any, input_ids: torch.Tensor, config: Any, ctx: Any, run_stock: Callable) -> torch.Tensor:
+def aligned_hidden(backbone: Any, input_ids: torch.Tensor, config: Any, ctx: Any, run_stock: Callable | None,
+                   on_layer: Callable | None = None) -> torch.Tensor:  # fmt: skip
     """The sampler's final hidden states (after ``hc_contract`` and the final RMSNorm) for packed ``input_ids``.
 
     ``run_stock(layer, streams)`` runs the stock layer on ``[tokens, hc_mult, hidden]`` streams for the backward.
+    Without autograd, ``on_layer(layer, streams)`` gets each layer's output streams.
     """
     embeds = ops.tensor_parallel_embedding(backbone.embed_tokens(input_ids.reshape(-1)), getattr(ctx, "tp", 1))
     streams = embeds.unsqueeze(1).expand(-1, config.hc_mult, -1).contiguous()
     for layer in backbone.layers:
         if not torch.is_grad_enabled():  # nothing to park for a backward
             streams = aligned_layer(layer, streams, config, ctx)
+            if on_layer is not None:
+                on_layer(layer, streams)
             continue
         streams = _AlignedLayer.apply(
             streams,
@@ -2229,7 +2241,9 @@ def _bf16_linear_forward(self, x: torch.Tensor) -> torch.Tensor:
 def _stock_replay(layer: Any, record: dict, kwargs: dict, vllm_mla_weights: bool):
     """The stock layer set up to follow the aligned forward: its sparse attention takes the forward's top-k rows, its
     MLA projections (with ``vllm_mla_weights``) run as bf16 matmuls on vLLM's dequantized weights. Yields the extra
-    layer kwargs (the forward's expert ids, ``routed_experts``, for router replay)."""
+    layer kwargs (the forward's expert ids, ``routed_experts``, for router replay): in the record's ``routes`` (a
+    ``[tokens, rows, top_k]`` capture, whose indexer pool rows the sparse attention then replays) when it has them,
+    else in rows of zeros, one per layer (the width the stock layer takes for routes alone)."""
     import types as _types
 
     swapped = []
@@ -2242,10 +2256,16 @@ def _stock_replay(layer: Any, record: dict, kwargs: dict, vllm_mla_weights: bool
                 swapped.append(module)
     extra = {}
     experts = record.get("experts")  # the aligned forward's, replayed routes included
-    if experts is not None:
+    routes = record.get("routes")
+    if experts is not None or routes is not None:
         index = layer._replay_layer_idx
-        routes = experts.new_zeros((1, experts.shape[0], index + 1, experts.shape[1]))
-        routes[0, :, index] = experts
+        if routes is None:
+            width = getattr(layer, "_replay_layers", index + 1)
+            routes = experts.new_zeros((experts.shape[0], width, experts.shape[1]))
+        routes = routes.unsqueeze(0)
+        if experts is not None:
+            routes = routes.clone()
+            routes[0, :, index] = experts.to(routes.dtype)
         extra["routed_experts"] = routes
     topk = record.get("topk")
     if topk is not None:
@@ -2286,6 +2306,84 @@ def _stock_layer_runner(backbone: Any, input_ids: torch.Tensor, position_ids: to
         return out.squeeze(0)
 
     return run
+
+
+def row_exchange(output_index: torch.Tensor, local: int, chunk: int, rank: int, size: int) -> Any:
+    """How the rows a call computed as ``size`` even shards of ``chunk`` expanded tokens (rank ``r`` slots
+    ``[r * chunk, (r + 1) * chunk)``) reach the ranks' windows of ``local`` packed positions: packed position ``p``
+    takes slot ``output_index[p]`` (none for ``-1``). Every rank derives the whole exchange from the call's index.
+
+    ``send``: the shard rows rank ``rank`` sends, by destination rank then position, ``send_rows[q]`` of them to rank
+    ``q``; ``recv_rows[r]``: the rows it gets from rank ``r``; ``place``: the window positions of the rows it gets,
+    in the order they arrive (by source rank, then position). ``exchange`` is False when every rank's window takes
+    only its own shard's rows (no rank calls the collective), ``identity`` when each takes its shard's rows in order
+    (the window is the shard)."""
+    import types
+
+    index = output_index.reshape(-1).long()
+    positions = torch.arange(index.numel(), device=index.device)
+    covered = index >= 0
+    owner = torch.where(covered, torch.div(index, chunk, rounding_mode="floor"), -1)
+    mine = covered & (owner == rank)
+    send = index[mine] - rank * chunk
+    send_rows = torch.bincount(positions[mine] // local, minlength=size)
+    window = slice(rank * local, (rank + 1) * local)
+    w_owner, w_covered = owner[window], covered[window]
+    order = torch.sort(torch.where(w_covered, w_owner, size), stable=True).indices
+    recv_rows = torch.bincount(w_owner[w_covered], minlength=size)
+    exchange = bool((owner[covered] != positions[covered] // local).any())
+    identity = (not exchange and chunk == local and bool(covered.all())
+                and torch.equal(index, positions))  # fmt: skip
+    return types.SimpleNamespace(send=send, send_rows=send_rows.tolist(), recv_rows=recv_rows.tolist(),
+                                 place=order[: int(w_covered.sum())], local=local, exchange=exchange,
+                                 identity=identity)  # fmt: skip
+
+
+def _to_rows(t: torch.Tensor, plan: Any, group: Any, fill: torch.Tensor | None = None) -> torch.Tensor:
+    """``t``'s rows (the rank's expanded shard) at its window's packed positions (:func:`row_exchange`); positions
+    without a slot take ``fill``'s rows (zeros by default)."""
+    if plan.identity:
+        return t.detach()
+    rows = t[plan.send]
+    if plan.exchange:
+        rows = _AllToAllRows.apply(group, rows, plan.send_rows, plan.recv_rows)
+    out = t.new_zeros((plan.local, *t.shape[1:])) if fill is None else fill.to(t.dtype).clone()
+    out[plan.place] = rows
+    return out
+
+
+class _RowGraph:
+    """The autograd graph of a checkpointed exact forward (``exact_ckpt``, :data:`PLAN_GRAD_ENV`) over the rank's
+    window of packed rows: the embeddings of its ``row_ids``, then for each decoder layer (:meth:`step`, as the exact
+    forward finishes it) an :class:`_AlignedLayer` whose value is the exact output at the window's positions
+    (:func:`_to_rows`) and whose backward recomputes the stock layer on the window (``run_stock``) from the exact input.
+    The stock router replays the exact forward's experts there (``replay``, whose records may hold the window's
+    captured ``routes`` for the indexer pools); its sparse attention selects its own top-k.
+
+    ``records`` is the exact forward's (``ctx.replay``): each layer's is taken as the layer ends. The layers' inputs
+    are the graph's only activations (parked under :data:`OFFLOAD_ENV`), one per layer as the stock trainer's
+    checkpoints."""
+
+    def __init__(self, backbone: Any, row_ids: torch.Tensor, config: Any, tp: int, plan: Any, group: Any,
+                 run_stock: Callable, records: dict, replay: dict):  # fmt: skip
+        self.plan, self.group, self.run_stock, self.records, self.replay = plan, group, run_stock, records, replay
+        embeds = ops.tensor_parallel_embedding(backbone.embed_tokens(row_ids.reshape(-1)), tp)
+        if not embeds.requires_grad:  # a frozen embedding: the layers' backward still has to run (adapters, experts)
+            embeds = embeds.detach().requires_grad_(True)
+        self.streams = embeds.unsqueeze(1).expand(-1, config.hc_mult, -1).contiguous()
+
+    def step(self, layer: Any, streams: torch.Tensor) -> None:
+        record = self.records.pop(id(layer), {})
+        with _phase("rows"):
+            rows = _to_rows(streams, self.plan, self.group)
+            experts = record.get("experts")
+            if experts is not None:
+                k = experts.shape[1]
+                fill = torch.arange(k, device=experts.device).expand(self.plan.local, k)  # distinct in-range ids
+                self.replay.setdefault(id(layer), {})["experts"] = _to_rows(experts, self.plan, self.group, fill)
+        run_stock = self.run_stock  # the backward's closures must not hold the graph's outputs
+        with torch.enable_grad():
+            self.streams = _AlignedLayer.apply(self.streams, lambda s: rows, lambda s: run_stock(layer, s))
 
 
 class _Substitute(torch.autograd.Function):
@@ -2657,10 +2755,12 @@ def _log_memory(model: Any, tokens: int) -> None:
 
 def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Tensor, labels: torch.Tensor,
                      trained: torch.Tensor, cu_seqlens: torch.Tensor | None, temperature: float,
-                     kwargs: dict, plan: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
+                     kwargs: dict, plan: torch.Tensor | None = None, checkpoint: bool = False) -> torch.Tensor:  # fmt: skip
     """The sampler's logprob of each ``labels`` token (``[tokens]``, fp32): each request's prompt prefilled whole
     through its first ``trained`` position, the tokens after it decoded; with a turn ``plan`` each row replayed
-    request by request as the sampler computed it (:func:`turn_layout`), and ``trained`` not used."""
+    request by request as the sampler computed it (:func:`turn_layout`), and ``trained`` not used. With
+    ``checkpoint`` the gradient is the stock layers' recomputed over the packed rows
+    (:func:`_checkpointed_logprobs`)."""
     import types
 
     backbone = model.model.language_model
@@ -2683,9 +2783,10 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     cu = layout.cu_seqlens.to(torch.int32)
     if routes is not None:
         routes = routes[: input_ids.numel()]
+    rows = (input_ids.reshape(-1), position_ids.reshape(-1), labels.reshape(-1), routes)  # the packed call's
     turns = None
     if plan is not None:
-        if mode == "stock" and torch.is_grad_enabled():
+        if mode == "stock" and torch.is_grad_enabled() and not checkpoint:
             raise NotImplementedError("the stock backward cannot resume a request from another's state: with a turn "
                                       "plan use vllm_aligned_backward 'vllm' or 'vllm_op'")  # fmt: skip
         plan = plan.reshape(-1, *plan.shape[-2:])
@@ -2704,13 +2805,13 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
         rank, size = torch.distributed.get_rank(group), torch.distributed.get_world_size(group)
         chunk = local if turns is None else -(-tokens // size)
         shard = slice(min(rank * chunk, tokens), min((rank + 1) * chunk, tokens))
-        if turns is None:
-            # The stock context-parallel attention (the backward's recompute) reads the global boundaries the
-            # stock backbone forward would have set.
+        if turns is None or checkpoint:
+            # The stock context-parallel attention (the backward's recompute over the rows) reads the global
+            # boundaries the stock backbone forward would have set.
             from arctic_platform.model.implementations.glm53 import context_parallel
 
             for layer in backbone.layers:
-                setattr(layer.self_attn, context_parallel._GLOBAL_POSITION_IDS, position_ids.reshape(1, -1))
+                setattr(layer.self_attn, context_parallel._GLOBAL_POSITION_IDS, rows[1].reshape(1, -1))
                 setattr(layer.self_attn, context_parallel._GLOBAL_CU_SEQLENS, cu)
     local_ids = input_ids if shard is None else input_ids.reshape(-1)[shard].reshape(1, -1)
     local_positions = position_ids if shard is None else position_ids.reshape(-1)[shard].reshape(1, -1)
@@ -2724,6 +2825,8 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
                                 prefill_chunk=getattr(model, "_vllm_aligned_prefill_chunk", 0),
                                 sp_group=group, shard=shard, sp_chunk=chunk, sp_tokens=tokens)  # fmt: skip
     _log_phases(tokens)
+    if checkpoint:
+        return _checkpointed_logprobs(model, ctx, local_ids, labels, rows, local, kwargs, temperature)
     if mode == "vllm_op":
         _log_memory(model, input_ids.numel())
         ctx.keep_moe_out = ctx.replay is not None
@@ -2760,6 +2863,46 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     return logprobs
 
 
+def _checkpointed_logprobs(model: Any, ctx: Any, local_ids: torch.Tensor, labels: torch.Tensor, rows: tuple,
+                           local: int, kwargs: dict, temperature: float) -> torch.Tensor:  # fmt: skip
+    """:func:`aligned_logprobs` with the exact forward as the checkpointed one (``exact_ckpt``): the exact logprobs of
+    the rank's ``local`` packed positions with the gradient of :class:`_RowGraph` over them, whose LM head is the
+    aligned one on the exact final streams there. ``rows`` are the packed call's ids, positions, labels and
+    router-replay routes (or None). Positions no span computes score 0 without a gradient."""
+    backbone, group, turns, shard = model.model.language_model, ctx.sp_group, ctx.turns, ctx.shard
+    row_ids, row_positions, row_labels, routes = rows
+    ctx.replay_topk = False  # the stock recompute selects its own
+    dist = torch.distributed
+    rank, size = (0, 1) if group is None else (dist.get_rank(group), dist.get_world_size(group))
+    window = slice(rank * local, (rank + 1) * local)
+    index = torch.arange(row_ids.numel(), device=row_ids.device) if turns is None else turns.output_index
+    plan = row_exchange(index, local, max(ctx.sp_chunk or ctx.sp_tokens, 1), rank, size)
+    routes = None if routes is None else routes[window].long()  # one tensor for every layer's record
+    replay = {} if routes is None else {id(layer): {"routes": routes} for layer in backbone.layers}
+    stock_kwargs = {k: v for k, v in kwargs.items() if k != "routed_experts"}  # the window's are in `replay`
+    run_stock = _stock_layer_runner(backbone, row_ids[window].reshape(1, -1), row_positions[window].reshape(1, -1),
+                                    stock_kwargs, replay)  # fmt: skip
+    graph = _RowGraph(backbone, row_ids[window], backbone.config, ctx.tp, plan, group, run_stock, ctx.replay, replay)
+    with torch.no_grad(), _phase("layers"):
+        hidden = aligned_hidden(backbone, local_ids, backbone.config, ctx, None, on_layer=graph.step)
+    streams, graph = graph.streams, None
+    head = {"tensor_parallel": ctx.tp, "temperature": temperature, "fp32": model._vllm_aligned_lm_head_fp32,
+            "token_chunk_size": model._vllm_aligned_token_chunk_size}  # fmt: skip
+    with _phase("lm_head.rows"):
+        final = ops.rms_norm(streams.mean(dim=1), backbone.norm.weight, backbone.norm.variance_epsilon, fused=False)
+        graph_logprobs = ops.lm_head_logprobs(final, model.lm_head.weight,
+                                              torch.where(index[window] >= 0, row_labels[window], -100), **head)  # fmt: skip
+    if turns is None:  # the rows are the exact forward's own tokens: the same bits
+        return graph_logprobs
+    with torch.no_grad(), _phase("lm_head"):
+        logprobs = ops.lm_head_logprobs(hidden, model.lm_head.weight,
+                                        labels.reshape(-1) if shard is None else labels.reshape(-1)[shard], **head)  # fmt: skip
+        if group is not None:
+            logprobs = _gather_rows(group, logprobs, ctx.sp_chunk, ctx.sp_tokens)
+        logprobs = torch.where(index >= 0, logprobs[index.clamp(min=0)], 0.0)[window]
+    return logprobs + (graph_logprobs - graph_logprobs.detach())
+
+
 def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=None, labels=None, temperature=None,
                        dss_compute_logprobs: bool = False, **kwargs):  # fmt: skip
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import _scalar_temperature
@@ -2779,13 +2922,15 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
     labels = labels.to(input_ids.device)
     trained = (loss_mask if loss_mask is not None else labels != -100).to(input_ids.device)
 
-    def exact():
+    def exact(**extra):
         return aligned_logprobs(self, input_ids, position_ids, labels, trained, kwargs.get("cu_seq_lens_q"),
                                 _scalar_temperature(temperature), kwargs,
-                                plan=None if plan is None else plan.to(input_ids.device)).view(input_ids.shape)  # fmt: skip
+                                plan=None if plan is None else plan.to(input_ids.device), **extra).view(input_ids.shape)  # fmt: skip
 
     mode = os.environ.get(PLAN_GRAD_ENV, "")
-    if not torch.is_grad_enabled() or mode not in ("stock", "compare", "stock_all") or (plan is None and mode != "stock_all"):
+    every_call = mode in ("stock_all", "exact_ckpt")
+    if (not torch.is_grad_enabled() or mode not in ("stock", "compare", "stock_all", "exact_ckpt")
+            or (plan is None and not every_call)):  # fmt: skip
         return {"logprobs": exact()}
 
     def stock():
@@ -2795,7 +2940,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
                                                    dss_compute_logprobs=True, **kwargs)  # fmt: skip
         return out["logprobs"].view(input_ids.shape).float()
 
-    if mode == "stock_all" and plan is not None:
+    if every_call and plan is not None:
         # The client marks a call none of whose turns the trainer can match (sampled at older weights) with a plan
         # that computes no position: its logprobs are the stock forward's. Every rank must agree, as the exact
         # forward's collectives span the data-parallel groups.
@@ -2804,6 +2949,8 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
             return {"logprobs": stock()}
         if not computes:
             plan = None  # other ranks run the exact forward: this one runs its plan-free one alongside
+    if mode == "exact_ckpt":
+        return {"logprobs": exact(checkpoint=True)}
     if mode == "compare" and plan is not None and _PLAN_CALLS[0] < PLAN_COMPARE_CALLS:
         value, reference = _compare_plan_gradients(self, exact, stock, trained.view(input_ids.shape))
     else:
