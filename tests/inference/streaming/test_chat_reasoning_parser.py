@@ -178,7 +178,7 @@ def fake_vllm(monkeypatch):
 
 
 def start_worker(**engine_kwargs):
-    worker = worker_module.InferenceWorker.__ray_metadata__.modified_class()
+    worker = worker_module.InferenceWorker()
     asyncio.run(worker.initialize({"model": "m", **engine_kwargs}))
     return worker
 

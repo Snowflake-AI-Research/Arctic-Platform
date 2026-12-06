@@ -75,7 +75,7 @@ def test_cleanup_scope_is_scoped_by_zone_and_model(monkeypatch, tmp_path):
 
 def test_inference_worker_shutdown_cleans_registered_shm(monkeypatch, tmp_path):
     _configure_tmp_dirs(monkeypatch, tmp_path)
-    worker_cls = InferenceWorker.__ray_metadata__.modified_class
+    worker_cls = InferenceWorker
     worker = worker_cls()
     entry = shm.register_expected_buffer(
         scope="zone-a",

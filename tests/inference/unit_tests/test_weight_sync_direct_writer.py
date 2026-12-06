@@ -1747,7 +1747,7 @@ def test_worker_gathers_full_and_loaded_parameter_traces(monkeypatch):
             ]
 
     monkeypatch.setenv("ARCTIC_INFERENCE_DUMP_PARAM_L2", "1")
-    worker_class = InferenceWorker.__ray_metadata__.modified_class
+    worker_class = InferenceWorker
     result = asyncio.run(
         worker_class.sync_weights_broadcast(
             SimpleNamespace(

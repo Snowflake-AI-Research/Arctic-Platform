@@ -234,7 +234,7 @@ class ScriptedEngine:
 def make_worker(script=THINK_THEN_ANSWER, chat_engine=None, max_model_len=131072):
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state = WorkerLifecycleState.READY
     worker.llm = ScriptedEngine(script, max_model_len)
     worker._stream_sampling_params = lambda params: params
