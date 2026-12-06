@@ -25,7 +25,8 @@ A loss that declares no packed reduction keeps the worker's rule from before pla
 loss unscaled and metrics combine as microbatches do. The reported loss is the calls' mean, except for a loss that
 divides by the request's token count itself (``verl_grpo``, ``trl_grpo``, which declare
 ``NORMALIZES_BY_REQUEST_TOKENS``): each call's value is then its share of the request's loss, and the reported loss
-is their sum, as the gradients' is. Any other loss that declares no reduction is refused when a token budget cuts
+is their sum, as the gradients' is. This is the loss this function reports; the worker's accumulation and
+sequence-parallel loops, and a ``"loss"`` metric a loss emits itself, still report means. Any other loss that declares no reduction is refused when a token budget cuts
 the calls, since its gradient would then grow with a call count that changes from step to step.
 """
 
@@ -282,7 +283,8 @@ def execute_calls(
     it (validation, a forward out-of-memory) leaves the accumulation cycle intact, one after it does not.
     ``budgeted`` says a token budget cut the calls, so their count follows the batch rather than a fixed setting.
     ``before_backward`` sees each real call's loss tensor ahead of its backward, where a check that must stop a bad
-    step before it reaches the gradients belongs.
+    step before it reaches the gradients belongs; it runs before ``on_backward_start``, so a stop it raises leaves the
+    accumulation cycle intact.
 
     Returns ``{"batch", "metrics"}`` and, when a loss ran, ``"avg_loss"``. ``batch`` holds the per-token outputs the
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the
@@ -370,10 +372,10 @@ def execute_calls(
                     scale = 0.0
                 else:
                     scale = 1.0 if reduction is None else reduction.loss_scales[call.source_index]
-                if on_backward_start is not None:
-                    on_backward_start()
                 if before_backward is not None and not call.is_padding:
                     before_backward(result["loss_tensor"])
+                if on_backward_start is not None:
+                    on_backward_start()
                 apply_packed_loss_reduction(engine, result.pop("loss_tensor"), scale, backward=True)
         if call.is_padding:
             with torch.no_grad():

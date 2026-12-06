@@ -544,7 +544,7 @@ VERL_PROCESSING = {"loss_fn": "verl_grpo", "post": ["compute_logprobs"], "config
 
 @pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-sum", "seq-mean-token-mean"])
 @pytest.mark.parametrize("sharing", [False, True])
-def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing, mode):
+def test_verl_grpo_planned_calls_match_todays_gas_loop_gradients_and_total_loss(sharing, mode):
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)
     meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": mode}
@@ -638,11 +638,22 @@ def test_before_backward_sees_each_real_calls_loss_and_can_stop_the_step():
     def stop(loss):
         raise FloatingPointError("non-finite loss")
 
-    engine = Engine()
+    engine, starts = Engine(), []
     with pytest.raises(FloatingPointError):
-        execute_calls(engine, batch, META, PROCESSING, plan, backward=True, device="cpu", before_backward=stop)
+        execute_calls(
+            engine,
+            batch,
+            META,
+            PROCESSING,
+            plan,
+            backward=True,
+            device="cpu",
+            before_backward=stop,
+            on_backward_start=lambda: starts.append(True),
+        )
     assert engine.backwards == 0
     assert engine.grads() == {}
+    assert starts == []  # the accumulation cycle was not broken
 
 
 @require_torch_gpu

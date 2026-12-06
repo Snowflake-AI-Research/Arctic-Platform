@@ -673,8 +673,11 @@ no loss weight, so it adds no count and no sum. `seq-mean-token-sum-norm` on `ve
 On Cortex, `ds_worker_config.prefix_sharing: True` is sent as `training_config.zorro`, and the client refuses the job
 unless the server's config report (`GET` job, `effective_config.training_config.zorro`) says `true`: a server that
 predates the field would otherwise train every prompt in full without an error. The same check runs when you reattach
-to a job. A loss that divides by the request's token count (`verl_grpo`, `trl_grpo`) reports the sum of its calls'
-losses, as the gradient accumulates; any other loss reports the calls' mean.
+to a job. On the planned path, a loss that divides by the request's token count (`verl_grpo`, `trl_grpo`) reports
+the sum of its calls' losses in `avg_loss`, as the gradient accumulates; any other loss that declares no packed
+reduction reports the calls' mean. The worker's accumulation and sequence-parallel loops, and a `loss` metric a loss
+emits itself (`trl_grpo`), still report means, so a client that logs that metric sees a smaller number on-prem than
+the planned path's `avg_loss`; gradients are the same.
 
 ### Loss frame
 
