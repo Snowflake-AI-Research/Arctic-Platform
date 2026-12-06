@@ -1013,6 +1013,7 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
 
     from arctic_platform.inference.vllm.batch_invariant_fp32_logits import matmul_fp32_out
     from arctic_platform.inference.vllm.glm5_batch_invariance import deterministic_topk
+    from arctic_platform.inference.vllm.sparse_topk_order import sort_topk_ids
 
     topk_tokens, kpool = config.index_topk, config.index_kpool
     query_positions = positions if queries is None else positions[queries]
@@ -1070,8 +1071,10 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
                                     ke[part], int(row_ends.max()))  # fmt: skip
         deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk[part])
         del logits
-    expanded = kpool_ops.expand_pools_and_append_tail(pool_topk.to(torch.int64),
-                                                      (query_positions[long_rows] + 1).to(torch.int32), kpool)  # fmt: skip
+    # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
+    pools = sort_topk_ids(pool_topk.to(torch.int64))
+    expanded = kpool_ops.expand_pools_and_append_tail(pools, (query_positions[long_rows] + 1).to(torch.int32),
+                                                      kpool)  # fmt: skip
     rows = torch.full((long_rows.numel(), width), -1, dtype=torch.int32, device=x.device)
     rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
     out[long_rows] = rows
