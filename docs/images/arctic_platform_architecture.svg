@@ -3,11 +3,11 @@
   <desc id="d">The Cortex Training SDK and CLI call the Cortex Training service directly. Your framework or loop uses the Arctic Platform client, which reaches either the managed Cortex Training service or your own GPU cluster. Both run the Arctic Platform engine: training, sampling, and models and losses.</desc>
 
   <defs>
-    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arrowSnow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#29B5E8"/>
     </marker>
-    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" fill="#7D44CF"/>
+    <marker id="arrowMid" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#11567F"/>
     </marker>
     <marker id="arrowGray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#5B5B5B"/>
@@ -19,12 +19,11 @@
   <rect x="1" y="1" width="1198" height="778" rx="17" fill="none" stroke="#E3E8EE" stroke-width="2"/>
 
   <!-- ============ Row 1: entry points ============ -->
-  <!-- Cortex Training SDK -->
-  <rect x="40" y="36" width="440" height="104" rx="14" fill="#E6F6FC" stroke="#29B5E8" stroke-width="2.5"/>
-  <rect x="40" y="36" width="10" height="104" rx="5" fill="#29B5E8"/>
-  <text x="68" y="76" font-size="23" font-weight="700" fill="#11567F">Cortex Training SDK &amp; CLI</text>
-  <text x="68" y="104" font-size="16" fill="#3E6C82">Python SDK · cortex-training CLI · model catalog</text>
-  <text x="68" y="126" font-size="14" fill="#5B5B5B">cortex-training repository</text>
+  <!-- Cortex Training SDK (Mid-Blue) -->
+  <rect x="40" y="36" width="440" height="104" rx="14" fill="#11567F"/>
+  <text x="68" y="76" font-size="23" font-weight="700" fill="#FFFFFF">Cortex Training SDK &amp; CLI</text>
+  <text x="68" y="104" font-size="16" fill="#CFEFFB">Python SDK · cortex-training CLI · model catalog</text>
+  <text x="68" y="126" font-size="14" fill="#9FD9F0">cortex-training repository</text>
 
   <!-- Your framework or loop -->
   <rect x="520" y="36" width="640" height="104" rx="14" fill="#F4F6F8" stroke="#8A94A0" stroke-width="2.5"/>
@@ -40,31 +39,31 @@
   </g>
 
   <!-- SDK -> service (direct) -->
-  <path d="M260 140 L260 372" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#arrowBlue)"/>
-  <rect x="132" y="236" width="256" height="30" rx="15" fill="#FFFFFF" stroke="#29B5E8" stroke-width="1.5"/>
+  <path d="M260 140 L260 372" stroke="#11567F" stroke-width="3" fill="none" marker-end="url(#arrowMid)"/>
+  <rect x="132" y="236" width="256" height="30" rx="15" fill="#FFFFFF" stroke="#11567F" stroke-width="1.5"/>
   <text x="260" y="256" font-size="14" font-weight="600" text-anchor="middle" fill="#11567F">calls the service directly</text>
 
   <!-- Framework -> AP client -->
-  <path d="M840 140 L840 192" stroke="#8A94A0" stroke-width="3" fill="none" marker-end="url(#arrowGray)"/>
+  <path d="M840 140 L840 192" stroke="#5B5B5B" stroke-width="3" fill="none" marker-end="url(#arrowGray)"/>
 
-  <!-- ============ Row 2: AP client ============ -->
-  <rect x="520" y="196" width="640" height="112" rx="14" fill="#F1E9FB" stroke="#7D44CF" stroke-width="2.5"/>
-  <rect x="520" y="196" width="10" height="112" rx="5" fill="#7D44CF"/>
-  <text x="548" y="236" font-size="23" font-weight="700" fill="#4A2392">Arctic Platform client</text>
-  <text x="548" y="264" font-size="16" fill="#6A4A9E">One op surface: fwd_bwd · step · generate · sync_weights · save_checkpoint</text>
-  <text x="548" y="288" font-size="14" fill="#5B5B5B">arctic_platform.client · framework adapters in arctic_platform.integrations</text>
+  <!-- ============ Row 2: AP client (Snowflake Blue header) ============ -->
+  <rect x="520" y="196" width="640" height="112" rx="14" fill="#E9F7FD" stroke="#29B5E8" stroke-width="2.5"/>
+  <path d="M520 242 L520 210 A14 14 0 0 1 534 196 L1146 196 A14 14 0 0 1 1160 210 L1160 242 Z" fill="#29B5E8"/>
+  <text x="548" y="228" font-size="23" font-weight="700" fill="#FFFFFF">Arctic Platform client</text>
+  <text x="548" y="266" font-size="16" fill="#11567F">One op surface: fwd_bwd · step · generate · sync_weights · save_checkpoint</text>
+  <text x="548" y="290" font-size="14" fill="#5B5B5B">arctic_platform.client · framework adapters in arctic_platform.integrations</text>
 
   <!-- Client -> runtimes -->
-  <path d="M600 308 L600 372" stroke="#7D44CF" stroke-width="3" fill="none" marker-end="url(#arrowPurple)"/>
-  <rect x="436" y="332" width="150" height="28" rx="14" fill="#FFFFFF" stroke="#7D44CF" stroke-width="1.5"/>
-  <text x="511" y="351" font-size="13.5" font-weight="600" text-anchor="middle" fill="#4A2392">Cortex transport</text>
+  <path d="M600 308 L600 372" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#arrowSnow)"/>
+  <rect x="436" y="332" width="150" height="28" rx="14" fill="#FFFFFF" stroke="#29B5E8" stroke-width="1.5"/>
+  <text x="511" y="351" font-size="13.5" font-weight="600" text-anchor="middle" fill="#11567F">Cortex transport</text>
 
-  <path d="M960 308 L960 372" stroke="#7D44CF" stroke-width="3" fill="none" marker-end="url(#arrowPurple)"/>
-  <rect x="976" y="332" width="166" height="28" rx="14" fill="#FFFFFF" stroke="#7D44CF" stroke-width="1.5"/>
-  <text x="1059" y="351" font-size="13.5" font-weight="600" text-anchor="middle" fill="#4A2392">On-prem transport</text>
+  <path d="M960 308 L960 372" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#arrowSnow)"/>
+  <rect x="976" y="332" width="166" height="28" rx="14" fill="#FFFFFF" stroke="#29B5E8" stroke-width="1.5"/>
+  <text x="1059" y="351" font-size="13.5" font-weight="600" text-anchor="middle" fill="#11567F">On-prem transport</text>
 
   <!-- ============ Row 3: runtimes ============ -->
-  <!-- Cortex Training service -->
+  <!-- Cortex Training service (Mid-Blue) -->
   <rect x="40" y="376" width="640" height="104" rx="14" fill="#11567F"/>
   <text x="68" y="418" font-size="23" font-weight="700" fill="#FFFFFF">Cortex Training service</text>
   <text x="68" y="446" font-size="16" fill="#CFEFFB">Managed by Snowflake · serverless · multi-tenant GPU capacity</text>
@@ -73,54 +72,55 @@
   <text x="594" y="416" font-size="14" font-weight="700" text-anchor="middle" fill="#FFFFFF">SNOWFLAKE</text>
 
   <!-- Your GPU cluster -->
-  <rect x="720" y="376" width="440" height="104" rx="14" fill="#FFFFFF" stroke="#11567F" stroke-width="2.5" stroke-dasharray="8 6"/>
+  <rect x="720" y="376" width="440" height="104" rx="14" fill="#FFFFFF" stroke="#29B5E8" stroke-width="2.5" stroke-dasharray="8 6"/>
   <text x="748" y="418" font-size="23" font-weight="700" fill="#11567F">Your GPU cluster</text>
-  <text x="748" y="446" font-size="16" fill="#3E6C82">Self-hosted · Ray · NVIDIA GPUs</text>
+  <text x="748" y="446" font-size="16" fill="#11567F">Self-hosted · Ray · NVIDIA GPUs</text>
   <text x="748" y="468" font-size="14" fill="#5B5B5B">You run the Arctic Platform engine</text>
 
   <!-- runtimes -> engine -->
-  <path d="M360 480 L360 532" stroke="#7D44CF" stroke-width="3" fill="none" marker-end="url(#arrowPurple)"/>
-  <path d="M940 480 L940 532" stroke="#7D44CF" stroke-width="3" fill="none" marker-end="url(#arrowPurple)"/>
+  <path d="M360 480 L360 532" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#arrowSnow)"/>
+  <path d="M940 480 L940 532" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#arrowSnow)"/>
 
-  <!-- ============ Row 4: engine ============ -->
-  <rect x="40" y="536" width="1120" height="204" rx="16" fill="#F1E9FB" stroke="#7D44CF" stroke-width="2.5"/>
-  <text x="68" y="574" font-size="23" font-weight="700" fill="#4A2392">Arctic Platform engine</text>
-  <rect x="344" y="555" width="104" height="26" rx="13" fill="#7D44CF"/>
-  <text x="396" y="573" font-size="13" font-weight="700" text-anchor="middle" fill="#FFFFFF">OPEN SOURCE</text>
-  <text x="1132" y="574" font-size="14" text-anchor="end" fill="#5B5B5B">Ray · NCCL · CUDA-IPC weight sync</text>
+  <!-- ============ Row 4: engine (Snowflake Blue header) ============ -->
+  <rect x="40" y="536" width="1120" height="204" rx="16" fill="#E9F7FD" stroke="#29B5E8" stroke-width="2.5"/>
+  <path d="M40 594 L40 552 A16 16 0 0 1 56 536 L1144 536 A16 16 0 0 1 1160 552 L1160 594 Z" fill="#29B5E8"/>
+  <text x="68" y="573" font-size="23" font-weight="700" fill="#FFFFFF">Arctic Platform engine</text>
+  <rect x="344" y="554" width="116" height="26" rx="13" fill="#FF9F36"/>
+  <text x="402" y="572" font-size="13" font-weight="700" text-anchor="middle" fill="#3D2600">OPEN SOURCE</text>
+  <text x="1132" y="573" font-size="14" font-weight="600" text-anchor="end" fill="#FFFFFF">Ray · NCCL · CUDA-IPC weight sync</text>
 
   <!-- Training -->
-  <rect x="68" y="596" width="320" height="120" rx="12" fill="#FFFFFF" stroke="#B79AE6" stroke-width="2"/>
-  <text x="90" y="628" font-size="19" font-weight="700" fill="#4A2392">Training</text>
-  <text x="90" y="654" font-size="15" fill="#2B2F36">DeepSpeed + optimizer</text>
-  <text x="90" y="676" font-size="15" fill="#2B2F36">SFT and RL losses · LoRA</text>
-  <text x="90" y="698" font-size="15" font-weight="600" fill="#7D44CF">ZoRRo Train</text>
+  <rect x="68" y="610" width="320" height="112" rx="12" fill="#FFFFFF" stroke="#29B5E8" stroke-width="2"/>
+  <text x="90" y="640" font-size="19" font-weight="700" fill="#11567F">Training</text>
+  <text x="90" y="664" font-size="15" fill="#2B2F36">DeepSpeed · SFT and RL losses</text>
+  <rect x="86" y="676" width="120" height="30" rx="8" fill="#D9F2FB"/>
+  <text x="98" y="696" font-size="15" font-weight="700" fill="#11567F">ZoRRo Train</text>
 
   <!-- Sampling -->
-  <rect x="448" y="596" width="320" height="120" rx="12" fill="#FFFFFF" stroke="#B79AE6" stroke-width="2"/>
-  <text x="470" y="628" font-size="19" font-weight="700" fill="#4A2392">Sampling</text>
-  <text x="470" y="654" font-size="15" fill="#2B2F36">vLLM + Arctic Inference</text>
-  <text x="470" y="676" font-size="15" fill="#2B2F36">Router replay · Semi-Persistence</text>
-  <text x="470" y="698" font-size="15" font-weight="600" fill="#7D44CF">ZoRRo Inference</text>
+  <rect x="448" y="610" width="320" height="112" rx="12" fill="#FFFFFF" stroke="#29B5E8" stroke-width="2"/>
+  <text x="470" y="640" font-size="19" font-weight="700" fill="#11567F">Sampling</text>
+  <text x="470" y="664" font-size="15" fill="#2B2F36">vLLM + Arctic Inference · router replay</text>
+  <rect x="466" y="676" width="148" height="30" rx="8" fill="#D9F2FB"/>
+  <text x="478" y="696" font-size="15" font-weight="700" fill="#11567F">ZoRRo Inference</text>
 
   <!-- Models -->
-  <rect x="828" y="596" width="304" height="120" rx="12" fill="#FFFFFF" stroke="#B79AE6" stroke-width="2"/>
-  <text x="850" y="628" font-size="19" font-weight="700" fill="#4A2392">Models &amp; losses</text>
-  <text x="850" y="654" font-size="15" fill="#2B2F36">Native MoE and hybrid-attention models</text>
-  <text x="850" y="676" font-size="15" fill="#2B2F36">Generic Hugging Face loader</text>
-  <text x="850" y="698" font-size="15" fill="#2B2F36">Packing · custom loss registry</text>
+  <rect x="828" y="610" width="304" height="112" rx="12" fill="#FFFFFF" stroke="#29B5E8" stroke-width="2"/>
+  <text x="850" y="640" font-size="19" font-weight="700" fill="#11567F">Models &amp; losses</text>
+  <text x="850" y="664" font-size="15" fill="#2B2F36">Native MoE and hybrid-attention models</text>
+  <text x="850" y="688" font-size="15" fill="#2B2F36">Hugging Face loader · packing</text>
+  <text x="850" y="710" font-size="15" fill="#2B2F36">Custom loss registry</text>
 
   <!-- Training <-> Sampling weight sync -->
-  <path d="M394 650 L442 650" stroke="#7D44CF" stroke-width="2.5" fill="none" marker-end="url(#arrowPurple)" marker-start="url(#arrowPurple)"/>
-  <text x="418" y="672" font-size="12" font-weight="600" text-anchor="middle" fill="#6A4A9E">weights</text>
+  <path d="M394 656 L442 656" stroke="#11567F" stroke-width="2.5" fill="none" marker-end="url(#arrowMid)" marker-start="url(#arrowMid)"/>
+  <text x="418" y="678" font-size="12" font-weight="600" text-anchor="middle" fill="#11567F">weights</text>
 
   <!-- ============ Legend ============ -->
   <g font-size="14" fill="#5B5B5B">
     <rect x="40" y="754" width="16" height="16" rx="4" fill="#29B5E8"/>
-    <text x="64" y="767">Cortex Training</text>
-    <rect x="190" y="754" width="16" height="16" rx="4" fill="#7D44CF"/>
-    <text x="214" y="767">Arctic Platform (open source)</text>
-    <rect x="426" y="754" width="16" height="16" rx="4" fill="#F4F6F8" stroke="#8A94A0"/>
-    <text x="450" y="767">Your code</text>
+    <text x="64" y="767">Arctic Platform (open source)</text>
+    <rect x="290" y="754" width="16" height="16" rx="4" fill="#11567F"/>
+    <text x="314" y="767">Cortex Training</text>
+    <rect x="440" y="754" width="16" height="16" rx="4" fill="#F4F6F8" stroke="#8A94A0"/>
+    <text x="464" y="767">Your code</text>
   </g>
 </svg>
