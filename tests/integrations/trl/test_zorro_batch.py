@@ -314,20 +314,15 @@ def test_zorro_sends_ragged_groups_with_balance_on():
     assert adapter.client.last_payload["meta"]["balance_batch"] is True
 
 
-def test_zorro_requires_server_side_loss_and_response_len_and_refuses_logits_memory():
+def test_zorro_requires_server_side_loss_and_response_len():
     with pytest.raises(ValueError, match="server_side_loss"):
         ArcticTrainingClient(client=object(), zorro_train_enable=True, response_len=4)
     with pytest.raises(ValueError, match="response_len"):
         ArcticTrainingClient(client=object(), zorro_train_enable=True, server_side_loss=True)
-    with pytest.raises(ValueError, match="logits_optimization='memory'"):
-        ArcticTrainingClient(
-            client=object(),
-            zorro_train_enable=True,
-            server_side_loss=True,
-            response_len=4,
-            logits_optimization="memory",
-        )
-    ArcticTrainingClient(client=object(), logits_optimization="memory")
+    # The tiled head serves `memory` under prefix sharing too.
+    ArcticTrainingClient(
+        client=object(), zorro_train_enable=True, server_side_loss=True, response_len=4, logits_optimization="memory"
+    )
 
 
 def _roll_frame_logprobs(input_ids):

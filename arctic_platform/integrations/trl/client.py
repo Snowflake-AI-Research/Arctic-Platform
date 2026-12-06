@@ -92,7 +92,7 @@ class ArcticTrainingClient:
         server_loss_fn: Server GRPO loss name/dotted-path used when ``server_side_loss``.
         zorro_train_enable: Send the left-padded ``[B, max_prompt_len + response_len]`` batch for a server whose
             ``ds_worker_config.prefix_sharing`` packs each prompt group into shared calls (the ZoRRo patcher is not
-            used). Requires ``server_side_loss`` and ``response_len``; refuses ``logits_optimization='memory'``.
+            used). Requires ``server_side_loss`` and ``response_len``.
     """
 
     def __init__(
@@ -137,11 +137,6 @@ class ArcticTrainingClient:
                 raise ValueError(
                     "zorro_train_enable requires response_len (== max_completion_length) so the adapter can build "
                     "the fixed-width [B, max_prompt_len + response_len] batch."
-                )
-            if logits_optimization == "memory":
-                raise ValueError(
-                    "zorro_train_enable runs server prefix sharing, which does not support "
-                    "logits_optimization='memory'; use 'compute' or 'none'"
                 )
 
     def _meta(self, *, calculate_entropy: bool) -> dict:
