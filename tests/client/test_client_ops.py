@@ -1032,8 +1032,6 @@ class TestCortexSharedHelper:
         return {"batch": batch, "meta": meta}
 
     def test_a_declared_token_aligned_request_moves_mask_advantages_and_snapshot_together(self):
-        import torch
-
         from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
 
         out = to_cortex_fwd_bwd_payload(self._snapshot_batch("token_aligned"))
