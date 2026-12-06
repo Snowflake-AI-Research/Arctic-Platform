@@ -427,3 +427,47 @@ class TiledLogProbEntropy(torch.autograd.Function):
             None,
             None,
         )
+
+
+def memory_logprobs_entropy_from_hidden(
+    model,
+    hidden_states,
+    labels,
+    temperature=1.0,
+    calculate_entropy=False,
+    peak_mem_gib=4.0,
+    logits_compute_in_fp32=False,
+    sync_shards=True,
+):
+    """`memory` logits-optimization mode over a forward that returned hidden states.
+
+    ``hidden_states`` is ``[..., H]`` and ``labels`` has its leading shape. Returns ``[N]`` log-probs and entropy
+    (``None`` unless requested) for ``N`` flattened positions, reshaped by the caller. The full ``[N, V]`` logits are
+    never built: :class:`TiledLogProbEntropy` projects one tile at a time and replays each tile in backward.
+
+    Every rank must run the same number of tiles, because under ZeRO-3 each tile gathers the lm-head weights.
+    ``sync_shards`` takes the maximum tile count over the process group when one is running.
+    """
+    from functools import partial
+
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    flat_labels = labels.reshape(-1)
+    chunk_rows = logits_chunk_rows(model.config.vocab_size, peak_mem_gib)
+    num_shards = max(1, -(-flat_hidden.shape[0] // chunk_rows))
+    if sync_shards and torch.distributed.is_available() and torch.distributed.is_initialized():
+        if torch.distributed.get_world_size() > 1:
+            local = torch.tensor(num_shards, dtype=torch.long, device=flat_hidden.device)
+            torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MAX)
+            num_shards = int(local.item())
+    compute_params, defer_compute_params_to_outer_graph = deepspeed_lm_head_compute_params(model)
+    return TiledLogProbEntropy.apply(
+        partial(tiled_logprobs_entropy_from_hidden, logits_compute_in_fp32=logits_compute_in_fp32),
+        model,
+        flat_hidden,
+        flat_labels,
+        temperature,
+        calculate_entropy,
+        num_shards,
+        compute_params,
+        defer_compute_params_to_outer_graph,
+    )
