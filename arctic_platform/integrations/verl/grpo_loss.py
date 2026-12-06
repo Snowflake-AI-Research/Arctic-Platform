@@ -39,6 +39,7 @@ from arctic_platform.common.loss_frame import PREDICT_NEXT
 from arctic_platform.common.loss_frame import loss_frame
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
+from arctic_platform.rl.processors.base_loss import READS_DECLARED_LOSS_FRAME
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
 from arctic_platform.rl.processors.functional import _per_sequence_loss_totals
 from arctic_platform.rl.processors.pipeline import register_loss_fn
@@ -53,6 +54,11 @@ def mask_and_pad_for_log_probs(tensor: torch.Tensor, batch: dict) -> torch.Tenso
     prefix-sum over +1/-1 boundary deltas, and the shift is a single roll.
     """
     values = tensor.values() if tensor.is_nested else tensor
+    if "response_lens" not in batch or "sequence_offsets" not in batch:
+        raise ValueError(
+            "a token-aligned verl request needs 'prompts' on the batch to find each response window; "
+            "send them, or move the request onto the predict-next frame (loss_frame='predict_next')"
+        )
     response_lens = batch["response_lens"]
     sequence_offsets = batch["sequence_offsets"]
 
@@ -435,7 +441,7 @@ class VerlPolicyConfig:
 
 
 @register_loss_fn("verl_grpo")
-@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS, NORMALIZES_BY_REQUEST_TOKENS)
+@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS, NORMALIZES_BY_REQUEST_TOKENS, READS_DECLARED_LOSS_FRAME)
 def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
     actor_config = meta.get("actor_config", {})
     policy_loss_config = meta.get("policy_loss_config", {})
@@ -460,7 +466,15 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
 
     response_mask = batch["response_mask"].to(bool)
     # compute policy loss
-    old_log_probs = batch["old_log_probs"]
+    frame = loss_frame(meta)
+    if frame == PREDICT_NEXT and meta.get("zorro_train_enable", False):
+        raise ValueError(
+            "zorro_train_enable scores each response token itself (token-aligned); loss_frame='predict_next' "
+            "would read it one position off"
+        )
+    # A predict-next request carries the snapshot under the repo's name for that frame, so a server that predates
+    # the frame fails on the missing ``old_log_probs`` instead of reading the moved tensors as token-aligned.
+    old_log_probs = batch["old_log_probs_shifted" if frame == PREDICT_NEXT else "old_log_probs"]
     advantages = batch["advantages"]
     rollout_is_weights = batch.get("rollout_is_weights")
 
@@ -470,13 +484,7 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
     if global_batch_info[request_total] is None:
         raise ValueError(f"verl_grpo with loss_agg_mode={loss_agg_mode!r} needs the request's {request_total} on meta")
 
-    frame = loss_frame(meta)
     if meta.get("zorro_train_enable", False):
-        if frame == PREDICT_NEXT:
-            raise ValueError(
-                "zorro_train_enable scores each response token itself (token-aligned); loss_frame='predict_next' "
-                "would read it one position off"
-            )
         log_probs = shift_log_probs_left(log_probs.squeeze(0), batch)
     elif frame == PREDICT_NEXT:
         # The client sent the masks, advantages and old log-probs on the logit that scores each token, the frame

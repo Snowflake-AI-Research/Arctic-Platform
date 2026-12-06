@@ -478,6 +478,12 @@ def test_a_token_aligned_weight_reads_the_logit_before_it():
     batch["loss_mask"] = torch.zeros(2, 5, dtype=torch.long)
     batch["loss_mask"][:, 4:] = batch["attention_mask"][:, 4:]
     pack_with_layout(batch, layout, loss=True, loss_frame="token_aligned")
+    # A weight with a trailing dim is read by its cells all the same.
+    wide = torch.zeros(2, 5, 3)
+    wide[:, 3:] = batch["attention_mask"][:, 3:, None].float()
+    batch["loss_mask"] = wide
+    with pytest.raises(ValueError, match="shared prefix"):
+        pack_with_layout(batch, layout, loss=True, loss_frame="token_aligned")
     with pytest.raises(ValueError, match="loss_frame must be one of"):
         pack_with_layout(batch, layout, loss=True, loss_frame="bogus")
 

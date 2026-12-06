@@ -47,6 +47,7 @@ from arctic_platform.client import SamplingConfig
 from arctic_platform.client import TrainingConfig
 from arctic_platform.common.balance_metadata import prompt_rows_for_balance
 from arctic_platform.common.balance_metadata import stamp_client_balance
+from arctic_platform.integrations.verl.update_frame import left_pad_response_tensors
 from arctic_platform.integrations.verl.update_frame import update_to_predict_next
 from arctic_platform.rl.ray_server import ArcticRLRayServerState
 
@@ -707,19 +708,7 @@ class ArcticRLClientWrapper(RemoteBackend):
             "loss_fn": "verl_grpo",
         }
 
-        def _left_pad(t: torch.Tensor, seq_len: int) -> torch.Tensor:
-            """Left-pad a response-only tensor to full sequence length with zeros."""
-            pad_len = seq_len - t.shape[-1]
-            if pad_len <= 0:
-                return t
-            pad = torch.zeros(*t.shape[:-1], pad_len, dtype=t.dtype, device=t.device)
-            return torch.cat([pad, t], dim=-1)
-
-        seq_len = payload["batch"]["input_ids"].shape[-1]
-        for name in ["old_log_probs", "advantages", "response_mask", "ref_log_prob"]:
-            if name in payload["batch"]:
-                payload["batch"][name] = _left_pad(payload["batch"][name], seq_len)
-        payload["batch"]["loss_mask"] = payload["batch"]["response_mask"]
+        left_pad_response_tensors(payload["batch"], payload["batch"]["input_ids"].shape[-1])
         update_to_predict_next(payload)
 
         fwd_bwd_response = await self._client.fwd_bwd(payload)

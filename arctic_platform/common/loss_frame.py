@@ -19,7 +19,8 @@
 send this, and it is what a packed loss reads.
 
 ``token_aligned``: cell ``t`` belongs to token ``t`` itself, so the logit that scores it is at ``t - 1``. verl and
-ZoRRo send this.
+ZoRRo hold their tensors this way; a client that sends them so declares it, and the verl adapter converts a packed
+update to ``predict_next`` before it sends.
 
 A request that declares nothing keeps its legacy handling: the planner reads its masks as ``predict_next`` and, for a
 caller that sends verl's left-padded ``prompts``, also counts the last prompt token as read.

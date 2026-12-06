@@ -677,7 +677,9 @@ mask's first cell), and `pack_with_layout` checks a token-aligned mask at the lo
 legacy rule: masks read as `predict_next`, plus the last prompt token when verl's `prompts` is sent. The verl adapter
 moves its update payload (`old_log_probs`, `advantages`, `response_mask`, `loss_mask`, `ref_log_prob`) one column left and
 declares `predict_next`, and `verl_grpo` then skips its own shift; with `zorro_train_enable` it stays token-aligned and
-declares nothing. Every other loss reads `predict_next` and refuses a request that declares `token_aligned`. The entropy
+declares nothing. A packed call of a loss that does not read the declared frame (it lacks `READS_DECLARED_LOSS_FRAME`) is refused by
+`execute_calls` when the request declares `token_aligned`. The converted verl snapshot travels as `old_log_probs_shifted`,
+so a server that predates the frame fails on the missing `old_log_probs` instead of reading moved tensors as token-aligned. The entropy
 term of an undeclared (token-aligned) non-ZoRRo verl request still pairs the logit-aligned entropy with a token-aligned
 mask, one position off; a `predict_next` request does not have that mismatch.
 

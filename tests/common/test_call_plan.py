@@ -258,8 +258,24 @@ def test_a_request_declares_its_frame_on_meta_and_the_planner_shares_one_token_l
     # Read as predict-next, the first response token (column 10) puts the boundary on the logit that scores it.
     assert legacy[1][0] == 10 and declared[1][0] == 9
     (plan,) = plan_request_calls([batch], {**meta, "loss_frame": "token_aligned"}, SHARING)
+    assert [call.local_groups()[1] for call in plan if call.has_sharing] == [[9, 0]]
     assert sum(call.has_sharing for call in plan) == 1
     (plan_legacy,) = plan_request_calls([batch], meta, SHARING)
     assert [call.tokens for call in plan] != [call.tokens for call in plan_legacy]
     with pytest.raises(ValueError, match="loss_frame must be one of"):
         plan_request_calls([batch], {**meta, "loss_frame": "bogus"}, SHARING)
+
+
+def test_a_declared_frame_with_prompts_present_reads_the_mask_not_the_prompt_rule():
+    prompt = list(range(10, 20))
+    batch = _token_aligned_mask(_verl_batch([prompt, prompt], [[30, 31, 32], [40, 41, 42]]))
+    batch["prompt_group_ids"] = torch.tensor([0, 0])
+    # The first response token is not marked: the loss starts at the second one.
+    late = batch["response_mask"].clone()
+    late[:, 10] = 0
+    batch["response_mask"] = late
+    meta = {"max_token_len_per_gpu": 100}
+    (legacy,) = plan_request_calls([batch], meta, SHARING)
+    (declared,) = plan_request_calls([batch], {**meta, "loss_frame": "token_aligned"}, SHARING)
+    # Legacy with prompts reads the last prompt token (9); declared reads the logit before the first marked token (10).
+    assert legacy[0].local_groups()[1] == [9] and declared[0].local_groups()[1] == [10]

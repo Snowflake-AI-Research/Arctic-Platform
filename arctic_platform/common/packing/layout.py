@@ -662,6 +662,7 @@ def pack_with_layout(
             if loss_frame == TOKEN_ALIGNED:
                 cells = value.bool().reshape(batch_size, sequence_length, -1).any(-1)
                 value = _scoring_positions(cells, layout.row_index >= 0, 1)
+                key = f"the logit scoring {key}"
             layout.require_unweighted_shared(value, key)
         for value in labels:
             if label_shift is None:

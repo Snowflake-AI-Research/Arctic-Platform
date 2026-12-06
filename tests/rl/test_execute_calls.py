@@ -940,11 +940,70 @@ def test_verl_predict_next_request_without_prompts_matches_the_token_aligned_one
     want = execute_calls(reference, verl, meta, VERL_PROCESSING, _plan(batch), backward=True, device="cpu")
     moved, moved_meta, plan = _predict_next_request(verl, meta, groups)
     assert moved_meta["loss_frame"] == "predict_next" and "prompts" not in moved
+    assert "old_log_probs" not in moved and "old_log_probs_shifted" in moved
     assert any(call.has_sharing for call in plan)
     engine = Engine()
     got = execute_calls(engine, moved, moved_meta, VERL_PROCESSING, plan, backward=True, device="cpu")
     _assert_same(engine, reference)
     assert got["avg_loss"] == pytest.approx(want["avg_loss"], abs=1e-9)
+
+
+def test_verl_predict_next_request_with_a_kl_term_matches_the_token_aligned_one():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    meta["actor_config"] = {**meta["actor_config"], "use_kl_loss": True, "kl_loss_coef": 0.3}
+    generator = torch.Generator().manual_seed(11)
+    verl["ref_log_prob"] = -torch.rand(verl["input_ids"].shape, generator=generator, dtype=torch.float64)
+    reference = Engine()
+    want = execute_calls(reference, verl, meta, VERL_PROCESSING, _plan(batch), backward=True, device="cpu")
+    moved, moved_meta, plan = _predict_next_request(verl, meta, groups)
+    engine = Engine()
+    got = execute_calls(engine, moved, moved_meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    assert (
+        want["avg_loss"]
+        != execute_calls(
+            Engine(),
+            verl,
+            {**meta, "actor_config": {**meta["actor_config"], "use_kl_loss": False}},
+            VERL_PROCESSING,
+            _plan(batch),
+            backward=True,
+            device="cpu",
+        )["avg_loss"]
+    )
+    _assert_same(engine, reference)
+    assert got["avg_loss"] == pytest.approx(want["avg_loss"], abs=1e-9)
+
+
+def test_a_token_aligned_verl_request_without_prompts_says_what_it_needs():
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    bare = {key: value for key, value in verl.items() if key != "prompts"}
+    with pytest.raises(ValueError, match="needs 'prompts'.*loss_frame='predict_next'"):
+        execute_calls(
+            Engine(),
+            bare,
+            {**meta, "loss_frame": "token_aligned"},
+            VERL_PROCESSING,
+            _plan(batch),
+            backward=True,
+            device="cpu",
+        )
+
+
+def test_pack_call_reads_the_declared_frame_when_it_checks_the_shared_prefix():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    plan = _plan(batch, groups, first_weighted)
+    call = next(call for call in plan if call.has_sharing)
+    # Token-aligned, the first response token's logit is the last prompt cell, which every row of a group shares.
+    # Move the weight one token earlier and the guard must see a weight on a shared logit.
+    early = verl["response_mask"].clone()
+    early[:, PROMPT_WIDTH - 1] = verl["attention_mask"][:, PROMPT_WIDTH - 1]
+    request = {**verl, "loss_mask": early}
+    pack_call(request, meta, call, "cpu", loss=True)
+    with pytest.raises(ValueError, match="shared prefix"):
+        pack_call(request, {**meta, "loss_frame": "token_aligned"}, call, "cpu", loss=True)
 
 
 def test_a_token_aligned_declaration_is_refused_by_a_predict_next_loss_and_read_by_verl_grpo():

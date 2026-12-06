@@ -49,6 +49,7 @@ from arctic_platform.common.utils.batch import combine_metric_microbatches
 from arctic_platform.rl.utils.batch import detensorize
 
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
+from .base_loss import READS_DECLARED_LOSS_FRAME
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
 from .packed_reduction import PackedLossReduction
@@ -296,11 +297,15 @@ def execute_calls(
         loss_object = resolve_loss(loss_fn_name)
     if backward and loss_fn_name is None:
         raise ValueError("processing requires 'loss_fn' for a backward pass")
-    if loss_fn_name is not None and loss_fn_name != "verl_grpo" and loss_frame(meta) == TOKEN_ALIGNED:
+    if (
+        loss_object is not None
+        and not loss_object.has_capability(READS_DECLARED_LOSS_FRAME)
+        and loss_frame(meta) == TOKEN_ALIGNED
+    ):
         raise ValueError(
             f"loss_fn {loss_fn_name!r} reads its per-token tensors in the predict-next frame, but the request "
-            "declares loss_frame='token_aligned' (the frame verl and ZoRRo send); convert the masks, advantages and "
-            "old log-probs on the client (token_aligned_to_predict_next) and declare 'predict_next'"
+            "declares loss_frame='token_aligned'; convert the masks, advantages and old log-probs on the client "
+            "(token_aligned_to_predict_next) and declare 'predict_next'"
         )
 
     batch = dict(batch)

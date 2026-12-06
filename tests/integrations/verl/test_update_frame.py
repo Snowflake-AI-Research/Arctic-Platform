@@ -19,6 +19,7 @@
 import pytest
 import torch
 
+from arctic_platform.integrations.verl.update_frame import left_pad_response_tensors
 from arctic_platform.integrations.verl.update_frame import update_to_predict_next
 
 
@@ -44,8 +45,10 @@ def test_every_token_tensor_moves_one_column_left_and_the_request_declares_it():
     update_to_predict_next(payload)
     batch = payload["batch"]
     assert payload["meta"]["loss_frame"] == "predict_next"
-    for key in ("response_mask", "loss_mask", "advantages", "old_log_probs"):
-        assert torch.equal(batch[key][:, :-1], before[key][:, 1:]) and not batch[key][:, -1].any(), key
+    assert "old_log_probs" not in batch  # a predict-next snapshot goes by its own name
+    for key in ("response_mask", "loss_mask", "advantages", "old_log_probs_shifted"):
+        source = "old_log_probs" if key == "old_log_probs_shifted" else key
+        assert torch.equal(batch[key][:, :-1], before[source][:, 1:]) and not batch[key][:, -1].any(), key
     # The first response token is scored by the last prompt token's logit.
     assert batch["response_mask"].tolist() == [[0, 0, 1, 1, 0, 0], [0, 0, 1, 0, 0, 0]]
     assert torch.equal(batch["input_ids"], before["input_ids"])
@@ -73,3 +76,28 @@ def test_a_tensor_that_does_not_span_the_row_is_refused():
     payload["batch"]["old_log_probs"] = payload["batch"]["old_log_probs"][:, 3:]
     with pytest.raises(ValueError, match="old_log_probs must span the full sequence"):
         update_to_predict_next(payload)
+
+
+def test_every_response_tensor_is_padded_and_then_moved_so_none_is_left_in_the_token_frame():
+    # verl's tensors are response-only [B, R]; rollout_is_weights and ref_log_prob ride the same path.
+    rows, width, response = 2, 6, 3
+    batch = {"input_ids": torch.zeros(rows, width, dtype=torch.long)}
+    for index, name in enumerate(
+        ("old_log_probs", "advantages", "response_mask", "ref_log_prob", "rollout_is_weights")
+    ):
+        batch[name] = torch.full((rows, response), float(index + 1))
+    payload = {"batch": batch, "meta": {}}
+    left_pad_response_tensors(batch, width)
+    assert batch["loss_mask"] is batch["response_mask"]
+    assert all(batch[name].shape == (rows, width) for name in ("old_log_probs", "ref_log_prob", "rollout_is_weights"))
+    update_to_predict_next(payload)
+    for name, value in (
+        ("old_log_probs_shifted", 1.0),
+        ("advantages", 2.0),
+        ("response_mask", 3.0),
+        ("loss_mask", 3.0),
+        ("ref_log_prob", 4.0),
+        ("rollout_is_weights", 5.0),
+    ):
+        # The response sat in columns 3-5; one column left it sits in columns 2-4.
+        assert batch[name][0].tolist() == [0.0, 0.0, value, value, value, 0.0], name
