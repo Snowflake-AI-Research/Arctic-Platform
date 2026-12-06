@@ -34,17 +34,20 @@ your own GPUs. It gives you:
 
 ## Arctic Platform and Cortex Training
 
-Cortex Training is the managed product: an SDK, the `cortex-training` CLI, a
-model catalog and recipes. Its service runs the AP engine. AP is the open
-engine plus a client that can reach either that service or your own GPUs.
+Cortex Training is Snowflake's post-training product. Its open-source
+`cortex-training` repo holds the Python SDK, the `cortex-training` CLI and
+terminal UI, a model catalog and recipes. Its managed service runs the AP
+engine. AP is the open engine plus a client that can reach either that service
+or your own GPUs.
 
 <p align="center">
-  <img src="docs/images/arctic_platform_architecture.svg" alt="Arctic Platform architecture: the Cortex Training SDK calls the Cortex Training service directly; your framework or loop uses the Arctic Platform client, which reaches the Cortex Training service or your own GPU cluster; both run the Arctic Platform engine for training, sampling, and models and losses." width="900">
+  <img src="docs/images/arctic_platform_architecture.svg" alt="Arctic Platform architecture: the open-source Cortex Training SDK, CLI and quickstart recipes call the managed Cortex Training service directly; its framework recipes and your own framework or loop use the open-source Arctic Platform client, which reaches the Cortex Training service or your own GPU cluster; both run the open-source Arctic Platform engine for training, sampling, and models and losses." width="900">
 </p>
 
-Today the Cortex Training SDK calls the service directly. Its framework recipes,
-such as Tinker, Harbor and SkyRL, are implemented here in AP and run through the
-AP client. Only the managed service is hosted by Snowflake. Arctic Platform is
+Today the Cortex Training SDK, CLI and quickstart recipes call the service
+directly. Its framework recipes, such as Tinker, Harbor and SkyRL, are
+implemented here in AP and run through the AP client. Only the managed service
+is hosted by Snowflake. Arctic Platform and the `cortex-training` repo are
 Apache-2.0; vendored third-party code keeps its own license.
 
 ## Quickstart
