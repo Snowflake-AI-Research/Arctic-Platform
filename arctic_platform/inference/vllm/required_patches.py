@@ -59,6 +59,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.pp_routed_experts import ensure_pp_routed_experts
     from arctic_platform.inference.vllm.resume_prefill_checkpoint import ensure_resume_prefill_checkpoint
     from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
+    from arctic_platform.inference.vllm.sampler_profile import ensure_sampler_profile
     from arctic_platform.inference.vllm.sparse_topk_order import apply_sparse_topk_order_fix
     from arctic_platform.inference.vllm.spec_decode_grammar import ensure_spec_decode_grammar_fix
     from arctic_platform.inference.vllm.sparse_mla_verify_rows import ensure_sparse_mla_verify_rows_skip_dense_mha
@@ -94,6 +95,7 @@ def apply_required_vllm_patches() -> None:
         ensure_aligned_prefill_chunks,
         ensure_prefill_chunk_report,
         ensure_layer_digest,
+        ensure_sampler_profile,
     )
     for patch in patches:
         patch()

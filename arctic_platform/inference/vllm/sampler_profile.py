@@ -33,6 +33,7 @@ import time
 import torch
 
 ENV = "ARCTIC_GLM5_SAMPLER_PROFILE"
+_INSTALLED = False
 log = logging.getLogger(__name__)
 
 
@@ -78,9 +79,11 @@ def _summary(rows: list, prof) -> dict:
 
 
 def install() -> None:
+    global _INSTALLED
     spec = os.environ.get(ENV)
-    if not spec:
+    if not spec or _INSTALLED:
         return
+    _INSTALLED = True
     fields = spec.split(",")
     skip, steps, kernel_steps = (int(v) for v in fields[:3])
     mixed_only = len(fields) > 3 and fields[3] == "mixed"
@@ -141,3 +144,8 @@ def install() -> None:
     cls.sample_tokens = sample_tokens
     log.warning("arctic sampler profile: installed (skip %d, %d steps, kernels on the last %d)", skip, steps,
                 kernel_steps)  # fmt: skip
+
+
+def ensure_sampler_profile() -> None:
+    """:func:`install` for any sampler, batch-invariant or not (the stock sampler is profiled the same way)."""
+    install()

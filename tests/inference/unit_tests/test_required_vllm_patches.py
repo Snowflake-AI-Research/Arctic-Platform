@@ -27,6 +27,7 @@ from arctic_platform.inference.vllm import pp_routed_experts
 from arctic_platform.inference.vllm import prefill_chunk_report
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
+from arctic_platform.inference.vllm import sampler_profile
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
 from arctic_platform.inference.vllm import sparse_topk_order
 from arctic_platform.inference.vllm import spec_decode_grammar
@@ -165,6 +166,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
     )
 
     monkeypatch.setattr(layer_digest, "ensure_layer_digest", lambda: calls.append("layer_digest"))
+    monkeypatch.setattr(sampler_profile, "ensure_sampler_profile", lambda: calls.append("sampler_profile"))
 
     required_patches.apply_required_vllm_patches()
 
@@ -195,6 +197,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "aligned_prefill_chunks",
         "prefill_chunk_report",
         "layer_digest",
+        "sampler_profile",
     ]
 
 
