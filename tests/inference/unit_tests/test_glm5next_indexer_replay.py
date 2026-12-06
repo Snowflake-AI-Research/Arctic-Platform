@@ -93,6 +93,11 @@ def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monke
     assert writes[[0, 3]].eq(0).all() and writes[:, :layers].eq(0).all()
     assert len(calls) == 2  # restore the local token batch once per main-model indexer
 
+    # Four pools fill two routing rows, but their high bits cannot fill a row.
+    model_config.max_model_len = text.index_kpool * 2**16 + 1
+    with pytest.raises(ValueError, match="whole routed-expert rows"):
+        routed_experts_capturer._get_routed_experts_shape(vllm_config)
+
 
 def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
     """One step of GLM-5.3 routes and pool codes through the real wrappers and vLLM capturer, as vLLM returns it."""
@@ -163,22 +168,30 @@ def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
     return capturer.snapshot_routing_data(len(codes))
 
 
-@pytest.mark.parametrize("max_model_len", [262144, 262145, 524288, 524289])
-def test_pool_codes_past_16_bits_reach_the_trainer_decoder(monkeypatch, max_model_len):
+@pytest.mark.parametrize(
+    ("max_model_len", "planes"), [(262144, 0), (262145, 1), (524288, 1), (524289, 2), (720896, 2), (4194304, 4)]
+)
+def test_pool_codes_past_16_bits_reach_the_trainer_decoder(monkeypatch, max_model_len, planes):
     max_code = (max_model_len - 1) // 4  # the last token has no capture
     torch.manual_seed(0)
     codes = torch.randint(1, max_code + 1, (3, len(GLM53_SPARSE), GLM53_POOLS))
     codes[0, :, :4] = torch.tensor([max_code, min(max_code, 65536), 65535, 1])
     codes[1, :, -5:] = 0  # unused slots
     routes = torch.randint(0, 288, (3, GLM53_LAYERS, 8))
-    if max_code > 131071:
-        with pytest.raises(ValueError, match="131071"):
-            _glm53_capture(monkeypatch, max_model_len, True, codes, routes)
-        return
     record = _glm53_capture(monkeypatch, max_model_len, True, codes, routes)
 
+    # Per sparse layer: 64 rows of each code's low 16 bits, then per plane p 4 rows holding bit 16 + p of pool j in
+    # entry j // 16 at bit j % 16 (windows to 262,144 have no plane, to 524,288 one).
+    rows = 64 + 4 * planes
+    high = torch.zeros(3, len(GLM53_SPARSE), planes, GLM53_POOLS // 16, dtype=torch.long)
+    for p in range(planes):
+        for bit in range(16):
+            high[:, :, p] |= ((codes[:, :, bit::16] >> (16 + p)) & 1) << bit
+    layout = torch.cat([codes % 2**16, high.flatten(2)], dim=-1).view(3, -1, 8)
+    assert record.dtype == torch.uint16 and record.shape == (3, GLM53_LAYERS + len(GLM53_SPARSE) * rows, 8)
+    assert torch.equal(record[:, GLM53_LAYERS:].long(), layout)
+
     # The trainer receives the record widened to int64 and decodes each sparse layer's rows by the record's width.
-    rows = (record.shape[1] - GLM53_LAYERS) // len(GLM53_SPARSE)
     cache = RouterReplayCacheTX(device="cpu", max_bytes=1 << 20)
     cache.put("sample", record.numpy())
     cached = cache.get("sample")
@@ -192,8 +205,6 @@ def test_pool_codes_past_16_bits_reach_the_trainer_decoder(monkeypatch, max_mode
     assert decoded[0][0, :2].tolist() == [max_code, min(max_code, 65536)]
     torch.testing.assert_close(torch.stack(decoded, dim=1), codes)
     torch.testing.assert_close(received[:, :GLM53_LAYERS], routes)
-    # Windows to 262,144 keep the 16-bit record (45 + 11 x 64 rows); longer ones add the bit-16 plane (11 x 4 rows).
-    assert record.dtype == torch.uint16 and record.shape == (3, 749 if max_model_len <= 262144 else 793, 8)
 
 
 def test_switch_off_captures_only_the_routing_rows(monkeypatch):
