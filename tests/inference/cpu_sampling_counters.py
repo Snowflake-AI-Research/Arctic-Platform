@@ -73,6 +73,25 @@ class SamplingCounterContract(unittest.TestCase):
         result = worker._result_from_output(output, return_sampled_logprobs_only=True)
         self.assertNotIn('spec_decode_metrics', result)
 
+    def test_a_non_finite_sampled_logprob_is_logged_once_per_request(self):
+        token_ids = [7, 8, 9, 10, 11]
+        values = [-.5, float('nan'), -.25, float('nan'), float('-inf')]
+        choice = NS(text='x', token_ids=token_ids, finish_reason='stop', spec_decode_metrics=None,
+                    logprobs=[{t: NS(logprob=v, rank=1)} for t, v in zip(token_ids, values)])
+        output = NS(outputs=[choice], prompt_token_ids=[41], num_cached_tokens=0, prompt_logprobs=None)
+        for sampled_only in (True, False):
+            with self.subTest(sampled_only=sampled_only):
+                with self.assertLogs('arctic_platform.inference.server', 'WARNING') as logs:
+                    result = worker._result_from_output(output, return_sampled_logprobs_only=sampled_only,
+                                                        request_id='req-1')
+                self.assertEqual(logs.output, [
+                    'WARNING:arctic_platform.inference.server:Non-finite sampled logprob in request req-1 '
+                    'at position 1 (token 8); 3 of 5 positions non-finite'])
+                self.assertEqual(len(result['logprobs']), 5)
+        choice.logprobs = [{t: NS(logprob=-.5, rank=1)} for t in token_ids]
+        with self.assertNoLogs('arctic_platform.inference.server', 'WARNING'):
+            worker._result_from_output(output, return_sampled_logprobs_only=True, request_id='req-2')
+
     def test_phase_timestamps_reach_results_and_non_streaming_records(self):
         choice = NS(text='x', token_ids=[42], finish_reason='stop', logprobs=None,
                     spec_decode_metrics=None)
