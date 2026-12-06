@@ -1520,19 +1520,21 @@ class ReplicaPool:
     ) -> dict[str, Any]:
         if self._workers is None:
             raise RuntimeError("ReplicaPool not initialized")
-        results = await asyncio.gather(
-            *[
-                worker.init_router_replay.remote(
-                    master_addr=master_addr,
-                    master_port=master_port,
-                    rank=rank_offset + idx,
-                    world_size=world_size,
-                    is_server=is_server and idx == 0,
-                )
-                for idx, worker in enumerate(self._workers)
-            ],
-            return_exceptions=True,
-        )
+        # Reinitializing closes the communicator a send may still be using.
+        async with self._lock:
+            results = await asyncio.gather(
+                *[
+                    worker.init_router_replay.remote(
+                        master_addr=master_addr,
+                        master_port=master_port,
+                        rank=rank_offset + idx,
+                        world_size=world_size,
+                        is_server=is_server and idx == 0,
+                    )
+                    for idx, worker in enumerate(self._workers)
+                ],
+                return_exceptions=True,
+            )
         return {
             "n_replicas": len(self._workers),
             "workers": [
@@ -1634,10 +1636,11 @@ class ReplicaPool:
     async def close_router_replay(self) -> dict[str, Any]:
         if self._workers is None:
             return {"status": "no_workers"}
-        results = await asyncio.gather(
-            *[worker.close_router_replay.remote() for worker in self._workers],
-            return_exceptions=True,
-        )
+        async with self._lock:
+            results = await asyncio.gather(
+                *[worker.close_router_replay.remote() for worker in self._workers],
+                return_exceptions=True,
+            )
         return {
             "n_replicas": len(self._workers),
             "workers": [
