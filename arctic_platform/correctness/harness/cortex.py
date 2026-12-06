@@ -780,10 +780,10 @@ class CorrectnessCortexTransport(CortexTransport):
         self._startup_status = job
         return job
 
-    def _wait_running(self) -> None:
+    def _wait_running(self) -> dict:
         self._startup_status = None
         try:
-            super()._wait_running()
+            return super()._wait_running()
         except RuntimeError as exc:
             job = self._startup_status
             if self._is_local_gateway() and isinstance(job, dict):

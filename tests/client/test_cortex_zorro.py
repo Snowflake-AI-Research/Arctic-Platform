@@ -279,3 +279,35 @@ def test_the_skyrl_shim_asks_for_prompt_groups_only_when_the_job_shares_prefixes
         asyncio.run(shim.fwd_bwd(_skyrl_batch([[5, 6], [5, 6], [7, 8]])))
         got = sent[-1]["context"].get("prompt_group_ids")
         assert (got.tolist() if got is not None else None) == expected
+
+
+@pytest.mark.parametrize("balance_batch", [True, False, None])
+def test_a_prefix_sharing_request_names_its_groups_whatever_the_balancing_switch_says(balance_batch):
+    from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+    batch = _skyrl_batch([[5, 6], [5, 6], [7, 8]])
+    if balance_batch is not None:
+        batch["context"] = {"balance_batch": balance_batch}
+    out = to_cortex_fwd_bwd_payload(batch, share_prompt_prefixes=True)
+    assert out["context"]["prompt_group_ids"].tolist() == [0, 0, 1]
+    assert out["context"].get("balance_batch") is balance_batch or balance_batch is None
+
+
+def test_prompt_groups_come_from_the_prompts_block_not_from_the_left_aligned_rows():
+    import torch
+
+    from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+    # Left-padded rows: the shared prompt [5, 6] sits at columns 1-2 until the payload left-aligns the rows, after
+    # which the first three columns of the two rows differ (their responses start at column 2).
+    input_ids = torch.tensor([[0, 5, 6, 1, 2], [0, 5, 6, 3, 4], [7, 8, 9, 1, 2]])
+    batch = {
+        "input_ids": input_ids,
+        "attention_mask": torch.tensor([[0, 1, 1, 1, 1], [0, 1, 1, 1, 1], [1, 1, 1, 1, 1]]),
+        "loss_mask": torch.tensor([[0, 0, 0, 1, 1], [0, 0, 0, 1, 1], [0, 0, 0, 1, 1]]),
+        "advantages": torch.ones(3, 5),
+        "prompts": input_ids[:, :3].clone(),
+    }
+    out = to_cortex_fwd_bwd_payload(batch, share_prompt_prefixes=True)
+    assert out["kwargs"]["input_ids"][0].tolist() == [5, 6, 1, 2, 0]
+    assert out["context"]["prompt_group_ids"].tolist() == [0, 0, 1]

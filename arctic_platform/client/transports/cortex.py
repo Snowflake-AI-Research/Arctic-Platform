@@ -116,8 +116,7 @@ def check_zorro_advertised(job: dict) -> None:
             status = (report or {}).get("config_status")
             reason = (
                 "the server could not build the job's config report, so the setting cannot be confirmed and the job "
-                "is not known to share prefixes; to reattach anyway, drop ds_worker_config.prefix_sharing from the "
-                "reattaching config (the job keeps whatever it was created with)"
+                "is not known to share prefixes; recreate the job to confirm it"
                 if status == "unavailable"
                 else "the server may predate training_config.zorro"
             )

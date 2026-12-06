@@ -622,3 +622,14 @@ def test_sizing_logs_unexpected_traceback_but_preserves_expected_oom(tmp_path, m
     else:
         assert "ValueError: original model construction failure" in console
         assert "original model construction failure" in result["error"]
+
+
+def test_the_harness_transport_hands_back_the_running_job_the_readiness_check_reads(monkeypatch):
+    running = {"status": "JOB_STATE_RUNNING", "sub_jobs": []}
+    transport = object.__new__(CorrectnessCortexTransport)
+    transport.config = CortexConfig(base_url="http://remote.test")
+    transport.poll_interval = 0.1
+    transport.job_id = "owned-parent"
+    transport._native_children = {}
+    monkeypatch.setattr(CortexTransport, "_job", lambda self: running)
+    assert transport._wait_running() is running
