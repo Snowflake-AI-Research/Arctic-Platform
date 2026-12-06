@@ -153,6 +153,9 @@ def _balance_batch_setting(train_cfg) -> bool:
     return bool(setting)
 
 
+_PACKED_LOSS_AGG_MODES = frozenset({"token-mean", "seq-mean-token-sum", "seq-mean-token-mean"})
+
+
 def _prefix_sharing_setting(train_cfg, *, logits_optimization, loss_agg_mode) -> bool:
     """Return ``remote_backend.train.zorro_train.enable``, which runs server prefix sharing.
 
@@ -169,9 +172,11 @@ def _prefix_sharing_setting(train_cfg, *, logits_optimization, loss_agg_mode) ->
             "remote_backend.train.zorro_train.enable runs server prefix sharing, which needs "
             "logits.optimization 'none' or 'compute'; 'memory' is not supported"
         )
-    if loss_agg_mode != "token-mean":
+    # A token budget can cut a request into several calls, and only these modes add up across calls.
+    if loss_agg_mode not in _PACKED_LOSS_AGG_MODES:
         raise ValueError(
-            f"remote_backend.train.zorro_train.enable needs actor.loss_agg_mode='token-mean', got {loss_agg_mode!r}"
+            f"remote_backend.train.zorro_train.enable needs actor.loss_agg_mode in {sorted(_PACKED_LOSS_AGG_MODES)}, "
+            f"got {loss_agg_mode!r}"
         )
     return True
 

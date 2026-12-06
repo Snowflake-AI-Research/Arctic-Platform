@@ -301,8 +301,11 @@ def test_prefix_sharing_setting_reads_zorro_train_enable_and_refuses_what_the_se
         setting(_zorro_train_cfg("false"), **ok)
     with pytest.raises(ValueError, match="'memory' is not supported"):
         setting(_zorro_train_cfg(True), **{**ok, "logits_optimization": "memory"})
-    with pytest.raises(ValueError, match="loss_agg_mode='token-mean'"):
-        setting(_zorro_train_cfg(True), **{**ok, "loss_agg_mode": "seq-mean-token-mean"})
+    for mode in ("seq-mean-token-sum", "seq-mean-token-mean"):
+        assert setting(_zorro_train_cfg(True), **{**ok, "loss_agg_mode": mode}) is True
+    for mode in ("seq-mean-token-sum-norm", "prompt-mean"):
+        with pytest.raises(ValueError, match="loss_agg_mode in"):
+            setting(_zorro_train_cfg(True), **{**ok, "loss_agg_mode": mode})
 
 
 def test_compute_from_fp32_inputs_is_refused(verl_stub) -> None:
