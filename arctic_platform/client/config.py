@@ -380,6 +380,12 @@ class ArcticClientConfig(BaseModel):
             training["model_options"] = options
         if worker.get("attn_implementation"):
             training["attn_implementation"] = worker["attn_implementation"]
+        prefix_sharing = worker.get("prefix_sharing", False)
+        if not isinstance(prefix_sharing, bool):
+            raise ValueError(f"ds_worker_config.prefix_sharing must be a bool, got {prefix_sharing!r}.")
+        if prefix_sharing:
+            # The server reads it as training_config.zorro; CortexTransport confirms it reports the field back.
+            training["zorro"] = True
         # Neutrino-only engine knobs ride along in ds_worker_config; on-prem ignores them.
         for key in ("ep_size", "mb_spec", "router_replay"):
             if key in worker:

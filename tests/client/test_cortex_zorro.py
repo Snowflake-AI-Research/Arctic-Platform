@@ -1,0 +1,147 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A client that asks for prompt-prefix sharing refuses a Cortex job that does not report it."""
+
+from __future__ import annotations
+
+import pytest
+
+from arctic_platform.client import ArcticClient
+from arctic_platform.client import ArcticClientConfig
+from arctic_platform.client.config import CortexConfig
+from arctic_platform.client.transports.cortex import CortexTransport
+from arctic_platform.client.transports.cortex import check_zorro_advertised
+
+JOB = "job-1"
+TRAINING = f"{JOB}:training:0"
+
+
+def _report(zorro=True) -> dict:
+    training_config = {"n_gpus": 1} if zorro is None else {"n_gpus": 1, "zorro": zorro}
+    return {"config_status": "resolved", "effective_config": {"training_config": training_config}}
+
+
+def _job(report=None, *, on_sub_job=True) -> dict:
+    sub = {"job_type": "JOB_TYPE_TRAINING", "sub_job_id": TRAINING}
+    job = {"status": "JOB_STATE_RUNNING", "sub_jobs": [sub]}
+    if report is not None:
+        (sub if on_sub_job else job)["config_report"] = report
+    return job
+
+
+@pytest.mark.parametrize("on_sub_job", [True, False])
+def test_a_job_reporting_zorro_true_is_accepted(on_sub_job):
+    check_zorro_advertised(_job(_report(True), on_sub_job=on_sub_job))
+
+
+@pytest.mark.parametrize(
+    ("job", "match"),
+    [
+        (_job(), "reports no config"),
+        (_job({"config_status": "unavailable"}), "reports zorro=None"),
+        (_job(_report(None)), "reports zorro=None"),
+        (_job(_report(False)), "reports zorro=False"),
+        (_job(_report("true")), "reports zorro='true'"),
+        (_job(_report(1)), "reports zorro=1"),
+    ],
+)
+def test_anything_but_an_explicit_true_is_refused(job, match):
+    with pytest.raises(RuntimeError, match=match):
+        check_zorro_advertised(job)
+
+
+def test_another_sub_jobs_report_does_not_count():
+    job = _job()
+    job["sub_jobs"].append({"job_type": "JOB_TYPE_SAMPLING", "sub_job_id": f"{JOB}:sampling:0", "config_report": _report(True)})
+    with pytest.raises(RuntimeError, match="reports no config"):
+        check_zorro_advertised(job)
+
+
+def _worker_config(**fields) -> ArcticClientConfig:
+    backend = CortexConfig(base_url="http://localhost:1")
+    return ArcticClientConfig(
+        model_name="m", backend=backend, training_gpus=1, training={"ds_worker_config": fields} if fields else {}
+    )
+
+
+def test_prefix_sharing_is_sent_as_the_trainings_zorro_flag():
+    [sub] = _worker_config(prefix_sharing=True).to_cortex()
+    assert sub["training_config"]["zorro"] is True
+
+
+@pytest.mark.parametrize("fields", [{}, {"prefix_sharing": False}])
+def test_a_job_without_prefix_sharing_sends_no_zorro_field(fields):
+    [sub] = _worker_config(**fields).to_cortex()
+    assert "zorro" not in sub["training_config"]
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_prefix_sharing_must_be_a_bool(value):
+    with pytest.raises(ValueError, match="prefix_sharing must be a bool"):
+        _worker_config(prefix_sharing=value).to_cortex()
+
+
+class _Server:
+    def __init__(self, job: dict) -> None:
+        self.job = job
+        self.sent: list[tuple[str, str]] = []
+
+    async def __call__(self, method: str, url: str, **kwargs):
+        self.sent.append((method, url.rsplit("/", 1)[-1]))
+        if url.endswith(":cancel"):
+            return {}
+        return {"job_id": JOB} if method == "POST" else self.job
+
+    @property
+    def cancels(self) -> int:
+        return sum(path.endswith(":cancel") for _, path in self.sent)
+
+
+def _serve(monkeypatch, job: dict) -> _Server:
+    server = _Server(job)
+    monkeypatch.setattr(CortexTransport, "_send", lambda self, *a, **k: server(*a, **k))
+    return server
+
+
+def test_the_transport_refuses_a_server_that_does_not_report_zorro(monkeypatch):
+    server = _serve(monkeypatch, _job(_report(None)))
+    transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
+    transport.start(_worker_config(prefix_sharing=True))
+    with pytest.raises(RuntimeError, match="needs a server that supports training_config.zorro"):
+        transport.wait_until_ready()
+    assert transport.jobs.training is None
+    assert server.cancels == 0  # the caller's wait_or_cleanup cancels, not the transport
+
+
+def test_the_client_cancels_the_job_it_created_when_the_server_does_not_report_zorro(monkeypatch):
+    server = _serve(monkeypatch, _job(_report(False)))
+    with pytest.raises(RuntimeError, match="reports zorro=False"):
+        ArcticClient(_worker_config(prefix_sharing=True))
+    assert server.cancels == 1
+
+
+def test_the_transport_accepts_a_server_that_reports_zorro(monkeypatch):
+    _serve(monkeypatch, _job(_report(True)))
+    transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
+    transport.start(_worker_config(prefix_sharing=True))
+    assert transport.wait_until_ready().training == TRAINING
+
+
+def test_a_job_that_did_not_ask_for_zorro_is_not_checked(monkeypatch):
+    server = _serve(monkeypatch, _job())
+    transport = CortexTransport(CortexConfig(base_url="http://localhost:1"))
+    transport.start(_worker_config())
+    assert transport.wait_until_ready().training == TRAINING
+    assert [path for method, path in server.sent if method == "GET"] == [JOB, JOB]  # _wait_running and _capture_sub_jobs

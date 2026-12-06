@@ -89,6 +89,36 @@ def _parent_id(job_id: JobId) -> str:
     return str(job_id).split(":", 1)[0]
 
 
+def check_zorro_advertised(job: dict) -> None:
+    """Raise unless the job's training config reports ``training_config.zorro`` true.
+
+    A client that asked for prompt-prefix sharing sends ``training_config.zorro``; a server that predates the field
+    would validate the job without it and train every row's prompt in full, with no error. The server's config report
+    (``effective_config``) is the one place that says what the job runs with, so the client reads it and refuses
+    anything but an explicit ``True``: a missing report, an unresolved one, and a ``False`` are all refused.
+    The report is looked up on each training sub-job, then on the job.
+    """
+    reports = [
+        sub.get("config_report")
+        for sub in job.get("sub_jobs") or []
+        if _short(sub.get("job_type"), "job_type_") == "training" and sub.get("config_report") is not None
+    ]
+    if not reports and job.get("config_report") is not None:
+        reports = [job["config_report"]]
+    if not reports:
+        raise RuntimeError(
+            "the Cortex job reports no config, so training_config.zorro cannot be confirmed; "
+            "ds_worker_config.prefix_sharing needs a server that supports it"
+        )
+    for report in reports:
+        training_config = ((report or {}).get("effective_config") or {}).get("training_config") or {}
+        if training_config.get("zorro") is not True:
+            raise RuntimeError(
+                "ds_worker_config.prefix_sharing needs a server that supports training_config.zorro, "
+                f"but the job reports zorro={training_config.get('zorro')!r}"
+            )
+
+
 # ── encoders: a filtered body -> the HTTP sends that deliver it ─────────────
 def _no_body(request: Request, body: dict) -> list[Send]:
     return [{}]
@@ -558,6 +588,7 @@ class CortexTransport(Transport):
         self._roles: list[str] = []
         self._owns_job = False
         self._awaiting_job_visibility = False
+        self._zorro_requested = False
         self._router_replay_sampling_ids: dict[tuple[str, str], str] = {}
         self.poll_interval = 0.5
         self._start_loop()
@@ -591,6 +622,7 @@ class CortexTransport(Transport):
 
     def start(self, client_config: ArcticClientConfig) -> JobHandles:
         self._roles = [role for role in JOB_TYPES if client_config.gpus_for(role) > 0]
+        self._zorro_requested = (client_config.training.ds_worker_config or {}).get("prefix_sharing") is True
         reconnect = JobHandles.from_config(client_config)
         if reconnect.any_set:  # reattach; a sub-job token embeds its parent job id
             self.job_id = _parent_id(reconnect.require_any())
@@ -605,6 +637,8 @@ class CortexTransport(Transport):
 
     def wait_until_ready(self) -> JobHandles:
         self._wait_running()
+        if self._zorro_requested:  # a failed wait is cancelled by the caller (wait_or_cleanup), as for a dead job
+            check_zorro_advertised(self._job())
         sub_jobs = self._capture_sub_jobs()
         # JobHandles holds each role's sub-job token, so the client's op bodies
         # (e.g. weight-sync source/target) already carry Cortex-correct ids with no
