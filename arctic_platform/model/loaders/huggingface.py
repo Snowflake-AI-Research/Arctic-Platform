@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
@@ -61,6 +63,19 @@ class HuggingfaceOptions(BaseModel):
             " (4 bytes per hidden value instead of 2 for a bf16 model). Requires fp32_parity; other models are"
             " unaffected."
         ),
+    )
+
+    modality: Literal["text", "vision_language"] = Field(
+        "text",
+        description=(
+            "'text' loads AutoModelForCausalLM (the text decoder only). 'vision_language' loads"
+            " AutoModelForImageTextToText so a checkpoint with a vision tower (e.g. Qwen3.5 / Qwen3-VL) keeps it and"
+            " the SFT wire batch may carry pixel_values / image_grid_thw."
+        ),
+    )
+    freeze_vision: bool = Field(
+        False,
+        description="With modality='vision_language', set requires_grad=False on every vision-tower parameter.",
     )
 
     @model_validator(mode="after")
@@ -134,12 +149,28 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
 
         # Fail before the weights load when the installed transformers is not the one the patch is verified for.
         check_stock_classes()
-    model = AutoModelForCausalLM.from_pretrained(
+    if options.modality == "vision_language":
+        from transformers import AutoModelForImageTextToText
+
+        model_cls = AutoModelForImageTextToText
+    else:
+        model_cls = AutoModelForCausalLM
+    model = model_cls.from_pretrained(
         ctx.spec.model_path_or_name,
         attn_implementation=ctx.spec.attn_implementation,
         dtype=ctx.spec.dtype,
         **kwargs,
     )
+    if options.freeze_vision:
+        if options.modality != "vision_language":
+            raise ValueError("freeze_vision requires modality='vision_language'")
+        frozen = 0
+        for name, param in model.named_parameters():
+            if "visual" in name or "vision" in name:
+                param.requires_grad_(False)
+                frozen += param.numel()
+        if frozen == 0:
+            raise ValueError("freeze_vision=True but the model has no 'visual'/'vision' parameters")
     if model.config.model_type == "qwen3":
         from transformers.loss.loss_utils import ForCausalLMLoss
 
