@@ -737,7 +737,7 @@ SKIP_ENV_VAR = "ARCTIC_GLM5_BI_SKIP"
 PATCHES = ("gdn", "one_split", "mhc_split", "mhc_unfused", "router_gate", "mla_mqa", "fp8_linear", "kda_mixed",
            "indexer_topk", "causal_rows", "indexer_knorm", "indexer_weights", "grouped_topk", "kda_pin",
            "moe_config", "kpool_chunks", "kda_checkpoints", "tp_allreduce", "kda_decode_strides",
-           "nccl_relax", "hc_contract", "cublaslt_linear", "fixed_ar")  # fmt: skip
+           "nccl_relax", "hc_contract", "cublaslt_linear", "fixed_ar", "dcp")  # fmt: skip
 # Patches applied only when their variable is "1". Without tp_allreduce, GLM-5.3-Flash-BF16 at TP 8 gives the same
 # bits on every token (16,377 decoded over 64 batched rows, batch-invariant alone vs. batched) and generates 2.9x
 # faster.
@@ -788,6 +788,10 @@ def ensure_glm5_batch_invariance() -> None:
         backend.supports_batch_invariance = classmethod(lambda cls: True)
     if "one_split" not in skip:
         flashattn_mla_sparse.flash_attn_varlen_func = _single_split(flashattn_mla_sparse.flash_attn_varlen_func)
+    if "dcp" not in skip:
+        from arctic_platform.inference.vllm.flashattn_mla_sparse_dcp import ensure_flash_attn_mla_sparse_dcp
+
+        ensure_flash_attn_mla_sparse_dcp()
     from vllm.model_executor.kernels.mhc import tilelang_kernels
     from vllm.model_executor.kernels.mhc import warmup
 
