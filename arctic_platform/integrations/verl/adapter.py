@@ -156,7 +156,7 @@ def _balance_batch_setting(train_cfg) -> bool:
 _PACKED_LOSS_AGG_MODES = frozenset({"token-mean", "seq-mean-token-sum", "seq-mean-token-mean"})
 
 
-def _prefix_sharing_setting(train_cfg, *, logits_optimization, loss_agg_mode) -> bool:
+def _prefix_sharing_setting(train_cfg, *, loss_agg_mode) -> bool:
     """Return ``remote_backend.train.zorro_train.enable``, which runs server prefix sharing.
 
     Settings the server refuses under prefix sharing are refused here, since the
@@ -167,11 +167,6 @@ def _prefix_sharing_setting(train_cfg, *, logits_optimization, loss_agg_mode) ->
         raise ValueError(f"remote_backend.train.zorro_train.enable must be a bool, got {setting!r}")
     if not setting:
         return False
-    if logits_optimization == "memory":
-        raise ValueError(
-            "remote_backend.train.zorro_train.enable runs server prefix sharing, which needs "
-            "logits.optimization 'none' or 'compute'; 'memory' is not supported"
-        )
     # A token budget can cut a request into several calls, and only these modes add up across calls.
     if loss_agg_mode not in _PACKED_LOSS_AGG_MODES:
         raise ValueError(
@@ -216,7 +211,6 @@ class ArcticRLClientWrapper(RemoteBackend):
             )
         self.prefix_sharing = _prefix_sharing_setting(
             _train_cfg,
-            logits_optimization=self.logits_optimization,
             loss_agg_mode=self.config.actor_rollout_ref.actor.get("loss_agg_mode", "token-mean"),
         )
         # False keeps arrival order. True balances sample lengths, or whole prompt groups under prefix sharing.

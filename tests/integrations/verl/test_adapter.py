@@ -292,15 +292,11 @@ def _zorro_train_cfg(enable):
 
 def test_prefix_sharing_setting_reads_zorro_train_enable_and_refuses_what_the_server_would(verl_stub) -> None:
     setting = _adapter(verl_stub)._prefix_sharing_setting
-    ok = dict(logits_optimization="compute", loss_agg_mode="token-mean")
+    ok = dict(loss_agg_mode="token-mean")
     assert setting(_zorro_train_cfg(False), **ok) is False
-    assert setting(_zorro_train_cfg(False), **{**ok, "logits_optimization": "memory"}) is False
     assert setting(_zorro_train_cfg(True), **ok) is True
-    assert setting(_zorro_train_cfg(True), **{**ok, "logits_optimization": "none"}) is True
     with pytest.raises(ValueError, match="must be a bool"):
         setting(_zorro_train_cfg("false"), **ok)
-    with pytest.raises(ValueError, match="'memory' is not supported"):
-        setting(_zorro_train_cfg(True), **{**ok, "logits_optimization": "memory"})
     for mode in ("seq-mean-token-sum", "seq-mean-token-mean"):
         assert setting(_zorro_train_cfg(True), **{**ok, "loss_agg_mode": mode}) is True
     for mode in ("seq-mean-token-sum-norm", "prompt-mean"):

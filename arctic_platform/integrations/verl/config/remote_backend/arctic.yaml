@@ -59,10 +59,10 @@ train:
   # Logprob/entropy compute strategy over vocab logits; only move off `none` on OOM.
   logits:
 
-    # none = fused single-call (fastest, ~2x peak logits mem); compute = manifest once then chunk softmax/entropy. memory is not supported: it was the ZoRRo patcher's.
+    # none = fused single-call (fastest, ~2x peak logits mem); memory = never builds the full logits: the head runs in tiles and each tile is recomputed in backward (needs sp_size=1); compute = manifest once then chunk softmax/entropy.
     optimization: none
 
-    # Per-chunk peak memory budget (GiB) for `compute`. Smaller -> more chunks, less peak, more compute.
+    # Per-chunk peak memory budget (GiB) for `memory` / `compute`. Smaller -> more chunks, less peak, more compute.
     optimization_peak_mem_size_in_gib: 4
 
     # Upcast produced logits to fp32 before logprob/entropy/loss math; no-op if already fp32.
