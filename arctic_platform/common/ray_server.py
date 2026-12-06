@@ -137,12 +137,15 @@ def _weight_norms_agree(training: float, sampling: float) -> bool:
 def _check_request_action_masks(request: dict, loss_object: object | None, job_info: dict) -> None:
     """Refuse the whole request's ``action_masks`` once, before it is split across the workers."""
     from arctic_platform.rl.processors.pipeline import check_request_action_masks
+    from arctic_platform.rl.processors.pipeline import check_request_logits_optimization
 
+    sequence_parallel = resolve_parallelism_degree(job_info.get("sp_size"), "sp_size") > 1
+    check_request_logits_optimization(request, sequence_parallel=sequence_parallel)
     check_request_action_masks(
         request,
         loss_object=loss_object,
         applies_action_masks=job_info.get("applies_action_masks", False),
-        sequence_parallel=resolve_parallelism_degree(job_info.get("sp_size"), "sp_size") > 1,
+        sequence_parallel=sequence_parallel,
     )
 
 

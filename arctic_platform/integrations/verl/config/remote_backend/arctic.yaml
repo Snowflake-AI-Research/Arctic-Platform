@@ -58,7 +58,7 @@ train:
   # Logprob/entropy compute strategy over vocab logits; only move off `none` on OOM.
   logits:
 
-    # none = fused single-call (fastest, ~2x peak logits mem); memory = never manifests full logits, recompute in backward (zorro_train.enable=True only); compute = manifest once then chunk softmax/entropy.
+    # none = fused single-call (fastest, ~2x peak logits mem); memory = never manifests full logits, recompute in backward (SP=1 only); compute = manifest once then chunk softmax/entropy.
     optimization: none
 
     # Per-chunk peak memory budget (GiB) for `memory` / `compute` modes. Smaller -> more chunks, less peak, more compute.

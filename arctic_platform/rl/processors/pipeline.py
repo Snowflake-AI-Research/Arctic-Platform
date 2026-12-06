@@ -331,6 +331,25 @@ def check_request_action_masks(
             _check_row_action_masks(masks, torch.as_tensor(part["attention_mask"]).bool(), labels=part.get("labels"))
 
 
+def check_request_logits_optimization(request: dict, *, sequence_parallel: bool = False) -> None:
+    """Refuse the ``memory`` logits head on a sequence-parallel job before the request is split.
+
+    The tiled head projects one rank's whole hidden state. Under ``sp_size > 1`` a rank holds a token partition and
+    the shifted labels cross its boundary, so the head is not wired for it yet; ZoRRo's own tiling is separate.
+    """
+    from arctic_platform.common.utils.batch import unpack_batch
+
+    _, _, meta, processing = unpack_batch(request)
+    if not sequence_parallel:
+        return
+    if not _uses_tiled_head(meta, (processing or {}).get("post", [])):
+        return
+    raise ValueError(
+        "logits optimization 'memory' is not supported with sequence parallelism (sp_size > 1) outside ZoRRo; "
+        "use 'compute' or 'none'"
+    )
+
+
 def _check_action_masks(batch: dict, meta: dict) -> None:
     """Refuse vocabulary ``action_masks`` that the forward would drop or misplace.
 
@@ -594,6 +613,69 @@ def dump_dict_payload(payload: dict, tag: str):
 c = 0
 
 
+_LOGPROB_POSTS = frozenset({"compute_entropy_and_logprobs", "ap_compute_logprobs", "compute_logprobs"})
+
+
+def _uses_tiled_head(meta: dict, post_names: list[str]) -> bool:
+    """Whether this call scores log-probs with the tiled ``memory`` head instead of full logits.
+
+    ZoRRo's patched model tiles inside its own forward. Outside it, the head runs here, and only for a call whose
+    post-processors turn logits into log-probs; any other call keeps its logits.
+    """
+    if meta.get("logits_optimization", "none") != "memory" or meta.get("zorro_train_enable", False):
+        return False
+    return any(name in _LOGPROB_POSTS for name in post_names)
+
+
+def _tiled_head_outputs(engine: Any, outputs: Any, batch: dict, meta: dict, post_names: list[str]) -> dict:
+    """``logprobs`` (and ``entropy``) from the last hidden state, matching the post-processor they replace."""
+    from arctic_platform.common.utils.tiled_logits import memory_logprobs_entropy_from_hidden
+
+    hidden_states = (
+        outputs.get("hidden_states") if isinstance(outputs, dict) else getattr(outputs, "hidden_states", None)
+    )
+    if not hidden_states:
+        raise ValueError("arctic_rl.train.logits.optimization=memory needs the model to return hidden_states")
+    hidden = hidden_states[-1]
+    batch_shape = hidden.shape[:-1]
+
+    labels = None
+    if "compute_logprobs" in post_names:
+        # compute_logprobs prefers request labels (SP-aligned) and zeroes ignore_index positions.
+        labels = {**meta, **batch}.get("labels")
+    if labels is not None:
+        labels = labels.to(hidden.device)
+        if labels.numel() != math.prod(batch_shape):
+            raise ValueError(
+                f"context labels are incompatible with hidden states: labels={tuple(labels.shape)} "
+                f"hidden={tuple(hidden.shape)}"
+            )
+    else:
+        input_ids = batch["input_ids"].to(hidden.device)
+        labels = torch.roll(input_ids.reshape(batch_shape), shifts=-1, dims=-1)
+    labels = labels.reshape(batch_shape)
+    valid = labels != -100
+    safe_labels = labels.masked_fill(~valid, 0)
+
+    # apply_temperature divides the logits only when it is in the pipeline.
+    temperature = meta.get("temperature", 1.0) if "apply_temperature" in post_names else 1.0
+    calculate_entropy = bool(meta.get("calculate_entropy"))
+    logprobs, entropy = memory_logprobs_entropy_from_hidden(
+        getattr(engine, "module", engine),
+        hidden,
+        safe_labels,
+        temperature=temperature,
+        calculate_entropy=calculate_entropy,
+        peak_mem_gib=meta.get("logits_optimization_peak_mem_size_in_gib", 4),
+        # compute_logprobs always does its softmax in fp32.
+        logits_compute_in_fp32=bool(meta.get("logits_compute_in_fp32", False)) or "compute_logprobs" in post_names,
+    )
+    result = {"logprobs": torch.where(valid.reshape(-1), logprobs, torch.zeros_like(logprobs)).view(batch_shape)}
+    if entropy is not None:
+        result["entropy"] = entropy.view(batch_shape)
+    return result
+
+
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_pipeline(
     engine,
@@ -696,6 +778,7 @@ def run_pipeline(
 
     # XXX: could the zorro parts be folded back into the model? this will also change when we start packing on the client side
     zorro_train_enable = meta.get("zorro_train_enable", False)
+    tiled_head = _uses_tiled_head(meta, post_names)
     # pr0(f"{zorro_train_enable=}")
 
     if (pack_with_unpad or zorro_train_enable) and "attention_mask" in batch and "prompts" in batch:
@@ -748,6 +831,11 @@ def run_pipeline(
             if validate_loss_callback:
                 loss_object.validation_callback(context, config)
             loss_object.model_forward_callback(fwd_kwargs, context, config, output_keys)
+        if tiled_head:
+            # The model returns the last hidden state and projects only the final position, so no [T, V] logits
+            # exist. The tiled head below projects them one tile at a time.
+            fwd_kwargs["output_hidden_states"] = True
+            fwd_kwargs["logits_to_keep"] = 1
         maybe_begin_router_replay_call(engine, fwd_kwargs, backward=backward)
         if backward is False:
             engine.eval()
@@ -768,6 +856,9 @@ def run_pipeline(
         value = outputs.get(key) if isinstance(outputs, dict) else getattr(outputs, key, None)
         if value is not None:
             model_outputs[key] = value
+    if tiled_head:
+        model_outputs.pop("logits", None)
+        model_outputs.update(_tiled_head_outputs(engine, outputs, batch, meta, post_names))
     # A call whose rows are all unconstrained still checks: another call of the request applies masks.
     if carries_action_masks and fwd_kwargs.get("dss_compute_logprobs") and "logprobs" not in model_outputs:
         raise ValueError(
@@ -1001,7 +1092,7 @@ def compute_entropy_and_logprobs_post(model_outputs: dict, batch: dict, meta: di
         if meta.get("logits_compute_in_fp32", False):
             logits = logits.float()
 
-        # arctic_rl.train.logits.optimization picks the logprob/entropy compute strategy ("memory" (tiling ) is not available unless zorro is used because the non-zorro path already has full logits manifested):
+        # arctic_rl.train.logits.optimization picks the logprob/entropy compute strategy ("memory" is done by the tiled head in run_pipeline, which never builds the full logits):
         #   none    -> single fused call over the full logits (fastest; manifests
         #              the full-size follow-up intermediates, i.e. logits memory
         #              more than once).
@@ -1016,7 +1107,10 @@ def compute_entropy_and_logprobs_post(model_outputs: dict, batch: dict, meta: di
         elif logits_optimization == "none":
             logprobs, entropy = fast_logprobs_and_entropy_from_logits(logits, labels, calculate_entropy)
         elif logits_optimization == "memory":
-            raise ValueError("arctic_rl.train.logits.optimization=memory requires zorro enabled")
+            raise ValueError(
+                "arctic_rl.train.logits.optimization=memory needs the tiled head, which run_pipeline arms only "
+                "when a log-prob post-processor is configured"
+            )
         else:
             raise ValueError(
                 f"Unknown arctic_rl.train.logits.optimization={logits_optimization!r}; "

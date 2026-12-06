@@ -16,6 +16,7 @@
 """``execute_calls`` on a tiny float64 LM: today's GAS loop, sharing on vs off, split groups, padding, backward."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -82,12 +83,25 @@ class TinyLM(nn.Module):
         self.pos = nn.Embedding(64, hidden)
         self.attn = FlashAttention(hidden)
         self.head = nn.Linear(hidden, VOCAB)
+        # The tiled `memory` head projects hidden states itself, through ``lm_head``.
+        self.lm_head = self.head
+        self.config = SimpleNamespace(vocab_size=VOCAB)
+        self.head_rows: list[int] = []
+        self.head.register_forward_hook(
+            lambda _module, args, _out: self.head_rows.append(args[0].reshape(-1, args[0].shape[-1]).shape[0])
+        )
 
-    def forward(self, input_ids, position_ids, use_cache=False, **_kwargs):
+    def forward(
+        self, input_ids, position_ids, use_cache=False, output_hidden_states=False, logits_to_keep=0, **_kwargs
+    ):
         ids, pos = input_ids.reshape(-1), position_ids.reshape(-1)
         hidden = self.embed(ids) + self.pos(pos)
         hidden = hidden + self.attn(hidden, pos)
-        return {"logits": self.head(hidden).unsqueeze(0)}
+        self.seen = {"output_hidden_states": output_hidden_states, "logits_to_keep": logits_to_keep}
+        out = {"logits": self.head(hidden[-logits_to_keep:] if logits_to_keep else hidden).unsqueeze(0)}
+        if output_hidden_states:
+            out["hidden_states"] = (hidden.unsqueeze(0),)
+        return out
 
 
 class Engine:
@@ -1073,3 +1087,151 @@ def test_verl_grpo_refuses_predict_next_with_zorro_train_enable():
             {},
             "cpu",
         )
+
+
+# --- the tiled `memory` logits head ---------------------------------------------------------------------------
+# The head works in float32 like the compute_logprobs post it replaces.
+HEAD_ATOL = 1e-5
+ROWS_PER_TILE = 5
+
+
+def _memory_meta(**extra):
+    peak_gib = ROWS_PER_TILE * VOCAB * 4 / 2**30
+    return {**META, "logits_optimization": "memory", "logits_optimization_peak_mem_size_in_gib": peak_gib, **extra}
+
+
+def _execute_with(batch, plan, meta):
+    engine = Engine(0)
+    result = execute_calls(engine, batch, meta, PROCESSING, plan, backward=True, device="cpu", return_tensors=True)
+    return engine, result
+
+
+def test_memory_head_matches_compute_and_never_builds_the_logits():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    ref_engine, ref = _execute_with(batch, plan, {**META, "logits_optimization": "compute"})
+    engine, result = _execute_with(batch, plan, _memory_meta())
+    assert result["avg_loss"] == pytest.approx(ref["avg_loss"], abs=HEAD_ATOL)
+    torch_assert_close(
+        _weighted(result["batch"]["logprobs"], batch),
+        _weighted(ref["batch"]["logprobs"], batch),
+        atol=HEAD_ATOL,
+        rtol=0,
+    )
+    _assert_same(engine, ref_engine, atol=HEAD_ATOL)
+    module = engine.module
+    assert module.seen == {"output_hidden_states": True, "logits_to_keep": 1}
+    # Tiles are cut at the budget, the single kept position is the only other projection, and backward replays them.
+    assert max(module.head_rows) <= ROWS_PER_TILE
+    assert sum(rows > 1 for rows in module.head_rows) >= 2 * sum(call.tokens > ROWS_PER_TILE for call in plan)
+    assert max(ref_engine.module.head_rows) == max(call.tokens for call in plan)
+
+
+def test_memory_head_needs_a_logprob_post_and_no_zorro():
+    from arctic_platform.rl.processors.pipeline import _uses_tiled_head
+
+    meta = _memory_meta()
+    assert _uses_tiled_head(meta, ["compute_logprobs"])
+    assert _uses_tiled_head(meta, ["apply_temperature", "compute_entropy_and_logprobs"])
+    assert not _uses_tiled_head(meta, [])
+    assert not _uses_tiled_head(meta, ["identity", "compute_entropy"])
+    assert not _uses_tiled_head({**meta, "zorro_train_enable": True}, ["compute_logprobs"])
+    assert not _uses_tiled_head({**meta, "logits_optimization": "compute"}, ["compute_logprobs"])
+
+
+@pytest.mark.parametrize(
+    ("posts", "temperature", "entropy", "with_labels"),
+    [
+        (["compute_logprobs"], 1.0, False, True),
+        (["compute_logprobs"], 0.7, False, False),
+        (["apply_temperature", "compute_entropy_and_logprobs"], 0.7, True, False),
+        (["compute_entropy_and_logprobs"], 0.7, True, True),
+    ],
+)
+def test_memory_head_scores_what_the_post_it_replaces_scores(posts, temperature, entropy, with_labels):
+    """Temperature only with ``apply_temperature``; labels only for ``compute_logprobs``; ``-100`` scores zero."""
+    from arctic_platform.rl.processors.pipeline import POST_PROCESSORS
+    from arctic_platform.rl.processors.pipeline import _resolve_fn
+    from arctic_platform.rl.processors.pipeline import _tiled_head_outputs
+
+    torch.manual_seed(3)
+    engine = Engine(0)
+    module = engine.module.float()
+    ids = torch.randint(1, VOCAB, (1, 12))
+    labels = torch.randint(1, VOCAB, (1, 12))
+    labels[0, 3:6] = -100
+    batch = {"input_ids": ids, **({"labels": labels} if with_labels else {})}
+    meta = _memory_meta(temperature=temperature, calculate_entropy=entropy)
+    hidden = torch.randn(1, 12, 16)
+    logits = module.head(hidden)
+
+    reference = {"logits": logits.clone()}
+    post_meta = {**meta, "logits_optimization": "none"}
+    for name in posts:
+        reference.update(_resolve_fn(POST_PROCESSORS, name)(reference, batch, post_meta, "cpu"))
+    outputs = _tiled_head_outputs(engine, {"hidden_states": (hidden,)}, batch, meta, posts)
+
+    torch_assert_close(outputs["logprobs"], reference["logprobs"], atol=HEAD_ATOL, rtol=0)
+    if entropy:
+        torch_assert_close(outputs["entropy"], reference["entropy"], atol=HEAD_ATOL, rtol=0)
+    else:
+        assert "entropy" not in outputs
+    if with_labels and "compute_logprobs" in posts:
+        assert bool((outputs["logprobs"][labels == -100] == 0).all())
+        assert bool((outputs["logprobs"][labels != -100] != 0).all())
+
+
+def test_memory_head_asks_for_hidden_states():
+    from arctic_platform.rl.processors.pipeline import _tiled_head_outputs
+
+    with pytest.raises(ValueError, match="hidden_states"):
+        _tiled_head_outputs(
+            Engine(0),
+            {"logits": torch.zeros(1)},
+            {"input_ids": torch.zeros(1, 2, dtype=torch.long)},
+            _memory_meta(),
+            ["compute_logprobs"],
+        )
+
+
+def test_memory_head_rejects_labels_of_the_wrong_size():
+    from arctic_platform.rl.processors.pipeline import _tiled_head_outputs
+
+    batch = {"input_ids": torch.zeros(1, 4, dtype=torch.long), "labels": torch.zeros(1, 3, dtype=torch.long)}
+    with pytest.raises(ValueError, match="incompatible"):
+        _tiled_head_outputs(
+            Engine(0), {"hidden_states": (torch.zeros(1, 4, 16),)}, batch, _memory_meta(), ["compute_logprobs"]
+        )
+
+
+def test_memory_head_syncs_the_tile_count_across_ranks(monkeypatch):
+    from arctic_platform.common.utils import tiled_logits
+
+    seen = []
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, op: tensor.fill_(7))
+    monkeypatch.setattr(
+        tiled_logits.TiledLogProbEntropy,
+        "apply",
+        lambda *args: seen.append(args[6]) or (torch.zeros(4), None),
+    )
+    tiled_logits.memory_logprobs_entropy_from_hidden(
+        Engine(0).module, torch.zeros(1, 4, 16, dtype=torch.double), torch.zeros(1, 4, dtype=torch.long)
+    )
+    assert seen == [7]
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_memory_head_is_refused_under_sequence_parallelism(sequence_parallel):
+    from arctic_platform.rl.processors.pipeline import check_request_logits_optimization
+
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    request = {"batch": batch, "meta": _memory_meta(), "processing": PROCESSING}
+    if sequence_parallel:
+        with pytest.raises(ValueError, match="sequence parallelism"):
+            check_request_logits_optimization(request, sequence_parallel=True)
+        zorro = {**request, "meta": _memory_meta(zorro_train_enable=True)}
+        check_request_logits_optimization(zorro, sequence_parallel=True)
+    else:
+        check_request_logits_optimization(request, sequence_parallel=False)
