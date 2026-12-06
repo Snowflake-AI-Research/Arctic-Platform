@@ -19,7 +19,9 @@ Importing this module does not import vLLM or any video library.
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
+import json
 import logging
 import os
 import traceback
@@ -134,6 +136,59 @@ def decodable_modalities(media_io_kwargs: dict[str, dict[str, Any]] | None = Non
     if module is not None and _importable(module):
         return frozenset({"image", "video"})
     return frozenset({"image"})
+
+
+# A 64x64, 8-frame, 2-second H.264 MP4 (1942 bytes), small enough to decode at start-up and above NVDEC's
+# minimum frame size, so every codec vLLM's loaders use can decode it.
+_PROBE_VIDEO_B64 = (
+    "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMxbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAA"
+    "AAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlx0cmFrAAAAXHRraGQAAAAD"
+    "AAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAEAAAABAAAAAAAAk"
+    "ZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHUbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAA"
+    "AAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABf21pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAA"
+    "AQAAAAx1cmwgAAAAAQAAAT9zdGJsAAAAp3N0c2QAAAAAAAAAAQAAAJdhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAEAAQABIAAAASAAAAAAA"
+    "AAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALWF2Y0MBQsAK/+EAFWdCwAraEJoQAAADABAAAAMAgPEiagEABWjOA5yA"
+    "AAAAFGJ0cnQAAAAAAAAQ1AAAAAAAAAAYc3R0cwAAAAAAAAABAAAACAAAEAAAAAAUc3RzcwAAAAAAAAABAAAAAQAAABxzdHNjAAAAAAAAAAEAAAAB"
+    "AAAACAAAAAEAAAA0c3RzegAAAAAAAAAAAAAACAAAAmEAAABSAAAAUgAAAFAAAAAgAAAAIAAAAFAAAABQAAAAFHN0Y28AAAAAAAAAAQAAA2EAAABh"
+    "dWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2"
+    "ZjYzLjEuMTAyAAAACGZyZWUAAAQ9bWRhdAAAAkMGBf//P9xF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjUgLSBILjI2NC9NUEVHLTQgQVZD"
+    "IGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI1IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCBy"
+    "ZWY9MSBkZWJsb2NrPTA6MDowIGFuYWx5c2U9MDowIG1lPWRpYSBzdWJtZT0wIHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTAgbWVf"
+    "cmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0wIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBf"
+    "b2Zmc2V0PTAgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0w"
+    "IGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MCB3ZWlnaHRwPTAga2V5aW50PTgga2V5aW50X21pbj0xIHNjZW5l"
+    "Y3V0PTAgaW50cmFfcmVmcmVzaD0wIHJjPWNyZiBtYnRyZWU9MCBjcmY9NDAuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQg"
+    "aXBfcmF0aW89MS40MCBhcT0wAIAAAAAWZYiEOiYoAAgYycnJ1111111111114AAAAE5BmiATrxkUAA5FAAORQADkUAA5FAAORQADkUAA5FAAORQA"
+    "DkUAA5FAAORQADkUAA5FAAORQADkUAA5icXifE+fF5/P5/P5/P5/P5/P5/AAAABOQZpAE68ZFAAORQADkUAA5FAAORQADkUAA5FAAORQADkUAA5F"
+    "AAORQADkUAA5FAAORQADkUAA5FAAOYnF4nxPnxefz+fz+fz+fz+fz+fwAAAATEGaYBOvGRQADkUAA5FAAORQADkUAA5FAAORQADkUAA5FAAORQAD"
+    "kUAA5FAAORQADkUAA5FAAORQADmJ8T4nz+fz+fz+fz+fz+fz+fwAAAAcQZqAE6icUAAQB8T4nxPn8/n8/n8/n8/n8/n8/gAAABxBmqATqJxQABAs"
+    "xPifE+fz+fz+fz+fz+fz+fz+AAAATEGawBOvGRQADkUAA5FAAORQADkUAA5FAAORQADkUAA5FAAORQADkUAA5FAAORQADkUAA5FAAORQADmJ8T4n"
+    "z+fz+fz+fz+fz+fz+fwAAABMQZrgE68ZFAANRQADUUAA1FAANRQADUUAA1FAANRQADUUAA1FAANRQADUUAA1FAANRQADUUAA1FAANYnxPifP5/P5"
+    "/P5/P5/P5/P5/A=="
+)
+
+# (video entry, env loader) -> why the probe clip failed to decode, or None when it decoded; one probe per process.
+_VIDEO_PROBES: dict[str, str | None] = {}
+
+
+def _video_probe_failure(media_io_kwargs: dict[str, dict[str, Any]]) -> str | None:
+    """Why the engine's video loader cannot decode the probe clip here, or None when it can.
+
+    ``decodable_modalities`` only finds the codec's library; this loads it and decodes, which is what fails when
+    the library is installed but its native dependencies (FFmpeg for torchcodec, the CUDA video codec for
+    PyNvVideoCodec) are missing or broken. Run once per configuration and cached: ``media_modalities`` calls it,
+    not every request.
+    """
+    video = (media_io_kwargs or {}).get("video") or {}
+    key = json.dumps([video, os.environ.get("VLLM_VIDEO_LOADER_BACKEND")], sort_keys=True, default=str)
+    if key not in _VIDEO_PROBES:
+        try:
+            _make_loader("video", media_io_kwargs or {}, {}).load_bytes(base64.b64decode("".join(_PROBE_VIDEO_B64)))
+            _VIDEO_PROBES[key] = None
+        except Exception as error:  # noqa: BLE001
+            _VIDEO_PROBES[key] = f"{type(error).__name__}: {error}"[:300]
+            logger.warning("video decoding is unavailable on this worker: %s", _VIDEO_PROBES[key])
+    return _VIDEO_PROBES[key]
 
 
 def is_media_prompt(prompt) -> bool:
@@ -325,35 +380,41 @@ def add_media_result(result: dict[str, Any], final_output: Any, request_id: str)
 
 
 def media_modalities(model_config: Any) -> dict[str, int]:
-    """``{modality: placeholder token id}`` for each modality ``decode_media`` decodes for this engine.
+    """``{modality: placeholder token id}`` for each modality this engine takes and ``decode_media`` decodes.
 
-    The modalities from the engine's resolved ``media_io_kwargs``, the model's
-    video loader and this process's environment and libraries, the ids from the
-    engine's HF config through the model type's media spec (else the config's
-    ``image_token_id`` / ``video_token_id``). ``{}`` when the model takes no
-    media. A modality whose placeholder id the config lacks is left out.
+    The modalities from the engine's resolved ``media_io_kwargs``, the model's video loader and this process's
+    environment and libraries; video only when that loader decodes a probe clip here
+    (``_video_probe_failure``). The engine has to allow at least one item of a modality per prompt
+    (``limit_mm_per_prompt``; none in ``language_model_only`` mode). The ids come from the engine's HF config
+    through the model type's media spec. ``{}`` when the model takes no media or its model type has no media
+    spec: a placeholder id is only advertised where the spec says which token the model's processor expands.
+    A modality whose placeholder id the config lacks is left out.
     """
-    if model_config.multimodal_config is None:
+    mm_config = model_config.multimodal_config
+    if mm_config is None:
         return {}
     ids = _placeholder_ids(model_config.hf_config)
-    decodable = decodable_modalities(engine_media_io_kwargs(model_config))
-    return {modality: ids[modality] for modality in sorted(decodable) if modality in ids}
+    media_io_kwargs = engine_media_io_kwargs(model_config)
+    found = {}
+    for modality in sorted(decodable_modalities(media_io_kwargs)):
+        if modality not in ids or mm_config.get_limit_per_prompt(modality) == 0:
+            continue
+        if modality == "video" and _video_probe_failure(media_io_kwargs) is not None:
+            continue
+        found[modality] = ids[modality]
+    return found
 
 
 def _placeholder_ids(hf_config: Any) -> dict[str, int]:
-    """``{modality: placeholder token id}`` from a loaded HF config.
+    """``{modality: placeholder token id}`` from a loaded HF config, through its ``model_type``'s media spec.
 
-    The media spec of the config's ``model_type`` gives them; a model type
-    without one falls back to the config's ``image_token_id`` /
-    ``video_token_id``, read as the Qwen-VL spec reads them.
+    ``{}`` for a model type without one. A config's ``image_token_id`` is not always the token the client has
+    to send: Gemma 3's processor expands its begin-of-image token, not ``image_token_id``.
     """
     # Imported here, not at module level: this keeps ``common.packing`` (and
     # the ``torch.nn.functional`` it imports) off the import path of this
     # module and of worker.py.
-    from arctic_platform.common.packing.media_spec import config_placeholder_ids
     from arctic_platform.common.packing.media_spec import media_spec_for
 
     spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
-    if spec is not None:
-        return spec.placeholder_ids(hf_config)
-    return config_placeholder_ids(hf_config)
+    return spec.placeholder_ids(hf_config) if spec is not None else {}

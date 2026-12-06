@@ -187,7 +187,6 @@ MODEL_CONFIGS: dict[GPUType, dict[str, dict[str, Any]]] = {
                 "dtype": "bfloat16",
                 "kernel_config": {"enable_flashinfer_autotune": False},
             },
-            extra_env={"VLLM_USE_V2_MODEL_RUNNER": "1"},
         ),
         "Qwen3-30B-A3B": dict(
             model="Qwen/Qwen3-30B-A3B",

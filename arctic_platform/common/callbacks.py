@@ -112,7 +112,7 @@ class Callback:
 
 
 class MetricsCallback(Callback):
-    """A ``Callback`` that reports metrics via ``self.log(...)``, flushed once per step."""
+    """A ``Callback`` that reports metrics via ``self.log(...)``, flushed by the trainer after the logging hook."""
 
     def __init__(self, training_config: Mapping[str, Any]) -> None:
         super().__init__(training_config)
@@ -124,7 +124,7 @@ class MetricsCallback(Callback):
                 f"{type(self).__name__} is rank_zero_only and can only log Reduce.RANK0, got {reduce.value}"
             )
         if name in self.pending:
-            raise ValueError(f"{type(self).__name__} logged {name!r} twice in one step")
+            raise ValueError(f"{type(self).__name__} logged {name!r} twice before a flush")
         self.pending[name] = (reduce, value.tolist() if hasattr(value, "tolist") else value)
 
 

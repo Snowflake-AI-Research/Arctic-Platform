@@ -70,6 +70,9 @@ def token_shard(
     the item, padding or reordering the text before it. Finding those tokens takes the call's packed
     ``mm_token_type_ids``, the model's media ``spec`` and its ``spatial_merge_size``, which a call carrying media
     must pass.
+
+    Each window owns its storage. A slice of a ``[1, T]`` tensor is already contiguous, so ``contiguous()`` would
+    return a view of the whole call, and pickling a view copies its whole storage.
     """
     start, end = token_window(metadata.padded_tokens, shard_count, shard_index)
     unpadded_tokens = int(metadata.cu_seqlens[-1])
@@ -77,11 +80,11 @@ def token_shard(
 
     def sliced(key: str, value):
         if is_mrope_position_ids(key, value, metadata.padded_tokens):
-            return value[:, :, start:end].contiguous()
+            return value[:, :, start:end].clone(memory_format=torch.contiguous_format)
         if torch.is_tensor(value) and value.ndim >= 2:
             token_count = int(value.shape[1])
             if token_count == metadata.padded_tokens:
-                return value[:, start:end].contiguous()
+                return value[:, start:end].clone(memory_format=torch.contiguous_format)
             if token_count == unpadded_tokens != metadata.padded_tokens:
                 raise ValueError(
                     f"{key!r} still has the unpadded token width ({token_count}, packed width is "

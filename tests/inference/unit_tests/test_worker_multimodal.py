@@ -122,9 +122,13 @@ IMAGE = object()
 EXPANDED = [1, 2, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, 3]
 
 
-def _model_config(media_io_kwargs=None, model="qwen-vl"):
-    """A ModelConfig with a MultiModalConfig; the default *model* names no video processor."""
-    mm_config = SimpleNamespace(media_io_kwargs=media_io_kwargs or {})
+def _model_config(media_io_kwargs=None, model="qwen-vl", limits=None):
+    """A ModelConfig with a MultiModalConfig; the default *model* names no video processor. *limits* are the
+    engine's per-prompt item limits by modality, vLLM's 999 for one it does not name."""
+    mm_config = SimpleNamespace(
+        media_io_kwargs=media_io_kwargs or {},
+        get_limit_per_prompt=lambda modality: (limits or {}).get(modality, 999),
+    )
     return SimpleNamespace(model=model, max_model_len=4096, multimodal_config=mm_config)
 
 
@@ -581,6 +585,10 @@ def _video_libraries(monkeypatch, *present, backend=None):
         return real(name, package)
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    # The libraries found here also decode: media_modalities' decode probe passes.
+    from arctic_platform.inference.server import media_prompts
+
+    monkeypatch.setattr(media_prompts, "_video_probe_failure", lambda _media_io_kwargs: None)
     if backend is None:
         monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
     else:
@@ -1161,17 +1169,94 @@ def test_worker_media_modalities_empty_for_text_only_model(monkeypatch):
     assert worker.media_modalities() == {}
 
 
-def test_worker_media_modalities_ids_without_a_media_spec(monkeypatch):
-    # No spec for this model type: the config's own ids, each only when set, read top-level then from
-    # text_config as the Qwen-VL spec reads them.
+def test_worker_media_modalities_are_empty_without_a_media_spec(monkeypatch):
+    """A model type without a media spec advertises nothing, whatever ids its config carries: a config's
+    image_token_id is not always the token its processor expands (Gemma 3 expands its begin-of-image token)."""
     _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
-    worker = _media_worker(hf_config=SimpleNamespace(model_type="other_vl", image_token_id=77))
-    assert worker.media_modalities() == {"image": 77}
+    worker = _media_worker(hf_config=SimpleNamespace(model_type="gemma3", image_token_id=262144, boi_token_id=255999))
+    assert worker.media_modalities() == {}
     nested = SimpleNamespace(image_token_id=78, video_token_id=79)
     worker = _media_worker(hf_config=SimpleNamespace(model_type="other_vl", image_token_id=77, text_config=nested))
-    assert worker.media_modalities() == {"image": 77, "video": 79}
-    worker = _media_worker(hf_config=SimpleNamespace(model_type="other_vl"))
     assert worker.media_modalities() == {}
+
+
+@pytest.mark.parametrize(
+    "limits, expected",
+    [
+        ({"image": 0}, {"video": 902}),
+        ({"video": 0}, {"image": 901}),
+        ({"image": 0, "video": 0}, {}),
+        ({"image": 1, "video": 1}, _ENGINE_IDS),
+    ],
+    ids=["no-images", "no-videos", "neither", "one-each"],
+)
+def test_worker_media_modalities_leave_out_what_the_engine_allows_none_of(monkeypatch, limits, expected):
+    """A modality the engine takes zero of per prompt (limit_mm_per_prompt, or language_model_only, where vLLM's
+    get_limit_per_prompt answers 0 for every modality) is not advertised: the engine would reject it."""
+    _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
+    worker = _media_worker()
+    worker.llm.model_config = _model_config(media_io_kwargs=_ENGINE_VIDEO_KWARGS, limits=limits)
+    worker.llm.model_config.hf_config = _ENGINE_HF_CONFIG
+    assert worker.media_modalities() == expected
+
+
+def test_worker_media_modalities_leave_out_video_its_loader_cannot_decode(monkeypatch):
+    """The codec's library is installed but decoding fails (torchcodec without a loadable FFmpeg): video is not
+    advertised, while decodable_modalities, which only finds the library, still answers for each request."""
+    from arctic_platform.inference.server import media_prompts
+
+    _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
+    monkeypatch.setattr(media_prompts, "_video_probe_failure", lambda _kwargs: "RuntimeError: no FFmpeg")
+    assert _media_worker().media_modalities() == {"image": 901}
+    assert media_prompts.decodable_modalities(_ENGINE_VIDEO_KWARGS) == {"image", "video"}
+
+
+def test_the_video_probe_decodes_once_per_configuration(monkeypatch):
+    """The probe loads the clip with the engine's video loader once per (video entry, env loader) and reports
+    why it failed; a second ask is answered from the cache."""
+    from arctic_platform.inference.server import media_prompts
+
+    calls = []
+
+    class Loader:
+        def __init__(self, fail):
+            self.fail = fail
+
+        def load_bytes(self, data):
+            calls.append(data)
+            if self.fail:
+                raise RuntimeError("could not load libtorchcodec")
+            return [], {}
+
+    monkeypatch.setattr(media_prompts, "_VIDEO_PROBES", {})
+    monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
+    monkeypatch.setattr(
+        media_prompts,
+        "_make_loader",
+        lambda modality, kwargs, loaders: Loader(kwargs["video"]["backend"] == "torchcodec"),
+    )
+    ok, broken = {"video": {"backend": "opencv"}}, {"video": {"backend": "torchcodec"}}
+    assert media_prompts._video_probe_failure(ok) is None
+    assert media_prompts._video_probe_failure(broken) == "RuntimeError: could not load libtorchcodec"
+    assert media_prompts._video_probe_failure(ok) is None
+    assert media_prompts._video_probe_failure(broken) == "RuntimeError: could not load libtorchcodec"
+    assert len(calls) == 2
+    assert media_prompts.sniff_media_format(calls[0]) == "mp4"
+
+
+def test_the_video_probe_clip_is_a_short_decodable_h264_mp4():
+    av = pytest.importorskip("av")
+    import base64
+    import io
+
+    from arctic_platform.inference.server import media_prompts
+
+    clip = base64.b64decode("".join(media_prompts._PROBE_VIDEO_B64))
+    with av.open(io.BytesIO(clip)) as container:
+        stream = container.streams.video[0]
+        frames = list(container.decode(video=0))
+    assert stream.codec_context.name == "h264"
+    assert (frames[0].width, frames[0].height) == (64, 64) and len(frames) == 8
 
 
 class _RemoteMethod:
