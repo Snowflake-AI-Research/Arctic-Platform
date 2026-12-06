@@ -32,7 +32,7 @@ import torch.distributed as dist
 import torch.distributed.nn.functional as dist_autograd
 from deepspeed.utils import groups
 
-from arctic_platform.common.packing.layout import active_layout_requires_token_mean
+from arctic_platform.common.packing.layout import prefix_sharing_active
 
 _GLOBAL_LOSS_SCALE_KEYS = ("dp_size", "batch_num_tokens", "global_batch_size")
 
@@ -313,8 +313,12 @@ def agg_loss(
     default to local counts when omitted. Every mode compensates for
     DeepSpeed's DP gradient averaging. Under sequence parallelism, packed
     segment boundaries must cover each token window with one segment per row.
+
+    Under prefix sharing the segments are a shared root per group plus one continuation per row. A root has no loss
+    weight, so it adds no count and no sum, and the per-sequence modes reduce by row. Per-row ``[B]`` inputs
+    (``prompt_group_ids``, ``prompt_token_counts``, ``sequence_loss_weights``) must be in segment order, which
+    ``PackedLayout.row_values_by_segment`` produces; a count that is not the segment count is refused.
     """
-    active_layout_requires_token_mean(loss_agg_mode)
     _validate_loss_denominators(batch_num_tokens, global_batch_size)
     if loss_scale_factor is not None and (
         isinstance(loss_scale_factor, bool) or not isinstance(loss_scale_factor, Integral) or loss_scale_factor < 1
@@ -341,6 +345,11 @@ def agg_loss(
         loss = ((seq_losses * seq_mask).sum() / global_batch_size) * dp_size
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
+                if prefix_sharing_active():
+                    raise ValueError(
+                        "seq-mean-token-sum-norm under prefix sharing needs loss_scale_factor: a segment's length "
+                        "is not its row's length"
+                    )
                 if cu_seqlens is not None and (loss_mat.ndim == 1 or loss_mat.shape[0] == 1):
                     sequence_lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(loss_mat.device)
                     if sp_group is not None:
@@ -390,6 +399,11 @@ def agg_loss(
 
         if prompt_group_ids is None:
             raise ValueError("prompt-mean requires prompt_group_ids (one int per sequence) or sequence_loss_weights.")
+        if prompt_group_ids.reshape(-1).shape[0] != seq_sum.shape[0]:
+            raise ValueError(
+                "prompt_group_ids must have one value per sequence when loss_agg_mode='prompt-mean': got "
+                f"{prompt_group_ids.reshape(-1).shape[0]} for {seq_sum.shape[0]} sequences."
+            )
         _, ids = torch.unique(
             prompt_group_ids.to(loss_mat.device).long(),
             return_inverse=True,

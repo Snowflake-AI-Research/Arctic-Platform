@@ -665,7 +665,28 @@ tokens they agree on before the first position a loss reads, rounded down to
 the model's GatedDeltaNet chunk. The worker refuses the flag at load unless
 every sequence mixer supports prefix continuation and the flash kernels align
 causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
-Sharing is token-mean only.
+Every `loss_agg_mode` reduces by client row under sharing (`seq-mean-*`, `prompt-mean`, `token-mean`); a shared root carries
+no loss weight, so it adds no count and no sum. `seq-mean-token-sum-norm` on `verl_grpo` needs
+`actor_config.loss_scale_factor`: a packed call has no response horizon to default to.
+
+### Loss frame
+
+A request says where its per-token tensors sit with `meta["loss_frame"]`. `predict_next`: cell `t` belongs to the logit at
+`t`, which scores token `t + 1` (prime_rl, tinker, TRL). `token_aligned`: cell `t` belongs to token `t` (verl, ZoRRo).
+Declared, the planner finds the shared prefix's end from the loss masks alone (one position before a token-aligned
+mask's first cell), and `pack_with_layout` checks a token-aligned mask at the logit that scores it. Undeclared keeps the
+legacy rule: masks read as `predict_next`, plus the last prompt token when verl's `prompts` is sent.
+
+The verl adapter left-pads its response-only tensors to the full width, then moves `old_log_probs`, `advantages`,
+`response_mask`, `loss_mask`, `ref_log_prob` and `rollout_is_weights` one column left and declares `predict_next`;
+`verl_grpo` then skips its own shift. With `zorro_train_enable` the tensors are left-padded and stay token-aligned,
+and the request declares nothing. The converted snapshot travels as `old_log_probs_shifted`, so a server that predates
+the frame fails on the missing `old_log_probs` instead of reading moved tensors as token-aligned.
+
+`execute_calls` refuses a request that declares `token_aligned` when its loss lacks `READS_DECLARED_LOSS_FRAME`. That
+check covers planned calls only; a `zorro_train_enable` or SFT-microbatch request runs the worker's gradient-accumulation
+loop and never reaches it. The entropy term of an undeclared (token-aligned) non-ZoRRo verl request still pairs the
+logit-aligned entropy with a token-aligned mask, one position off; a `predict_next` request does not have that mismatch.
 
 A request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job.

@@ -34,13 +34,20 @@ runs correctly here:
   caller's `attention_mask` raises.
 * **Log-prob calls keep arrival order.** `to_cortex_fwd_payload` stamps
   `balance_batch` false and does not send `prompt_group_ids`.
-* **Non-ZoRRo clipping stays inert.** That training request drops
-  `old_log_probs`, so the server re-derives π_old from the live forward.
-  The returned logprobs are the caller's snapshot; they are not sent back
-  as `old_log_probs_shifted`.
+* **Non-ZoRRo clipping needs a declared frame.** `meta["loss_frame"]` says
+  where the request's per-token tensors sit. `predict_next` sends them as they
+  are. `token_aligned` (SkyRL's aligned forward) moves `loss_mask`,
+  `advantages` and `old_log_probs` one column left together, so each stays on
+  the logit that scores its token, and each must span the full width of
+  `input_ids`. With a declared frame, `old_log_probs` is sent as
+  `old_log_probs_shifted`. With no declared frame the request drops them and
+  the server re-derives π_old from the live forward, because the frame cannot
+  be guessed here. An explicit `old_log_probs_shifted` argument wins.
 * **ZoRRo training sends that snapshot.** `fwd_bwd` places it on
   `context.old_log_probs_shifted`, in the caller's columns and unshifted,
-  because ZoRRo log-probs sit on the response token they score. There is
+  because ZoRRo log-probs sit on the response token they score. A ZoRRo
+  request that declares `loss_frame="predict_next"` is refused at the client.
+  There is
   still no reference forward, so a multi-epoch update against a frozen
   policy is not available.
 * **No KL-to-reference.** There are no reference log-probs to build the term

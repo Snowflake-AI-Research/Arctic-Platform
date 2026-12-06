@@ -43,6 +43,9 @@ PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG = "preserves_explicit_loss_scale_config"
 # The loss divides by a request-wide token count from meta, so each model call's loss is already its share of the
 # request's and the calls' losses add up without a packed reduction, however many calls a token budget cuts.
 NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
+# The loss reads a request's per-token tensors in the frame the request declares (``loss_frame``), including
+# ``token_aligned``. Every other loss reads the predict-next frame and refuses a ``token_aligned`` declaration.
+READS_DECLARED_LOSS_FRAME = "reads_declared_loss_frame"
 _LOSS_OBJECT_KEY = "_arctic_platform_loss_object"
 
 

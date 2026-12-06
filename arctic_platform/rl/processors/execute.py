@@ -37,6 +37,8 @@ from typing import Sequence
 
 import torch
 
+from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+from arctic_platform.common.loss_frame import loss_frame
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import pack_with_layout
@@ -47,6 +49,7 @@ from arctic_platform.common.utils.batch import combine_metric_microbatches
 from arctic_platform.rl.utils.batch import detensorize
 
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
+from .base_loss import READS_DECLARED_LOSS_FRAME
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
 from .packed_reduction import PackedLossReduction
@@ -167,6 +170,16 @@ def _call_action_masks(row_masks: list, call: PlannedCall, attention_mask: torch
     return action_masks_from_entries(seq_len=layout.num_tokens + 1, vocab_size=vocab_size, entries=entries)
 
 
+# Per-row ``[B]`` context vectors read per sequence, with what a shared root takes: ``None`` is its group's first row
+# (a value every row of a prompt shares), a number is a neutral value for a root, which carries no loss weight.
+_ROW_VECTOR_FILLS: dict[str, float | None] = {
+    "prompt_group_ids": None,
+    "prompt_token_counts": None,
+    "sequence_loss_weights": 0.0,
+    "echo_observation_token_counts": 0.0,
+}
+
+
 def pack_call(
     batch: dict,
     meta: dict,
@@ -180,11 +193,12 @@ def pack_call(
     """Select ``call``'s rows from the shard ``batch`` and pack them with their layout.
 
     The layout shares the call's planned groups. Its positions replace the batch's, and ``cu_seqlens`` are its
-    attention segments; under sharing those are not loss rows, which is why sharing is token-mean only until the
-    loss PR. A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
+    attention segments. Under sharing a shared root is a segment with no loss weight, and an all-pad row has none, so
+    the per-row ``[B]`` vectors a per-sequence loss reads go to segment order (:data:`_ROW_VECTOR_FILLS`). A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
     the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
     batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
-    :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).
+    :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``). The
+    request's declared ``loss_frame`` says where its loss masks sit (:mod:`~arctic_platform.common.loss_frame`).
     """
     input_ids = batch_input_ids(batch)
     if input_ids is None or "attention_mask" not in batch:
@@ -192,6 +206,7 @@ def pack_call(
     n_rows = int(input_ids.shape[0])
     rows = torch.as_tensor(call.rows, dtype=torch.long)
     selected = select_rows(batch, rows, n_rows)
+    n_selected = int(rows.numel())
     groups, shared = call.local_groups()
     routed = selected.get("routed_experts")
     layout = PackedLayout.build(
@@ -203,7 +218,12 @@ def pack_call(
         routed_experts=routed if torch.is_tensor(routed) else None,
         router_replay=None if torch.is_tensor(routed) else False,
     )
-    packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss)
+    packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss, loss_frame=loss_frame(meta))
+    # The loss reads these off the model batch, which wins over the context.
+    for key, root_fill in _ROW_VECTOR_FILLS.items():
+        value = packed.get(key)
+        if torch.is_tensor(value) and tuple(value.shape) == (n_selected,):
+            packed[key] = layout.row_values_by_segment(value, root_fill)
     # The shard can stay on the host while the model runs on ``device``.
     packed["position_ids"] = packed["position_ids"].to(device)
     model_batch = {key: value for key, value in packed.items() if key not in _ENGINE_FWD_KEYS or key in batch}
@@ -277,6 +297,16 @@ def execute_calls(
         loss_object = resolve_loss(loss_fn_name)
     if backward and loss_fn_name is None:
         raise ValueError("processing requires 'loss_fn' for a backward pass")
+    if (
+        loss_object is not None
+        and not loss_object.has_capability(READS_DECLARED_LOSS_FRAME)
+        and loss_frame(meta) == TOKEN_ALIGNED
+    ):
+        raise ValueError(
+            f"loss_fn {loss_fn_name!r} reads its per-token tensors in the predict-next frame, but the request "
+            "declares loss_frame='token_aligned'; convert the masks, advantages and old log-probs on the client "
+            "(token_aligned_to_predict_next) and declare 'predict_next'"
+        )
 
     batch = dict(batch)
     row_masks = _take_row_action_masks(batch, meta, calls, n_rows)

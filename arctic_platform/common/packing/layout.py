@@ -17,7 +17,8 @@
 
 Pack/unpack gathers from one source row per packed token so a shared position is not
 last-write-wins and is not gradient-counted once per row. ``layout.cu_seqlens`` are
-attention segments, not loss rows. Sharing-on supports token-mean loss aggregation only.
+attention segments, not loss rows: a per-sequence loss reduces by row through ``segment_row`` and
+``row_values_by_segment``.
 
 Lifetime: :func:`using_layout` is the only way to activate a layout. It must wrap forward,
 loss, and backward of one model call. Entering with a sharing layout validates every
@@ -121,6 +122,9 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from arctic_platform.common.loss_frame import LOSS_FRAMES
+from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+
 from .errors import MediaBatchError
 from .media_spec import registered_media_keys
 from .pack import IGNORE_INDEX
@@ -167,12 +171,6 @@ def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
     if chunk <= 0:
         raise ValueError(f"chunk must be positive, got {chunk}")
     return (first_weighted // chunk) * chunk
-
-
-def active_layout_requires_token_mean(loss_agg_mode: str) -> None:
-    """Refuse any ``loss_agg_mode`` but token-mean while a sharing layout is active."""
-    if prefix_sharing_active() and loss_agg_mode != "token-mean":
-        raise ValueError(f"prefix sharing only supports loss_agg_mode='token-mean'; got {loss_agg_mode!r}")
 
 
 def require_no_prefix_sharing(what: str) -> None:
@@ -268,6 +266,9 @@ class PackedLayout:
             caller declared there is no replay in this job, ``None`` if neither was stated.
             :func:`using_layout` refuses a sharing layout with ``None`` on an MoE model, and
             :func:`pack_with_layout` checks it against the batch's ``routed_experts``.
+        segment_row: Int64 ``[num_segments]``. Client row each segment is gathered from; a shared root is
+            gathered from, and attributed to, its group's first row. A loss that reduces per sequence reads the
+            segments, so per-row ``[B]`` vectors reach it through :meth:`row_values_by_segment`.
         origin: Identity shared by a layout and its :meth:`to` copies, so backward can tell
             whether this layout's context is still active.
     """
@@ -280,6 +281,7 @@ class PackedLayout:
     src_row: Tensor
     src_col: Tensor
     logical_row: Tensor
+    segment_row: Tensor
     router_replay: bool | None = None
     origin: object = field(default_factory=object, repr=False)
 
@@ -420,6 +422,7 @@ class PackedLayout:
             src_row=src_row,
             src_col=src_col,
             logical_row=src_row.clone(),
+            segment_row=torch.tensor([row for row, *_ in segments], dtype=torch.long),
             router_replay=router_replay,
         )
 
@@ -482,7 +485,30 @@ class PackedLayout:
             src_row=self.src_row.to(device),
             src_col=self.src_col.to(device),
             logical_row=self.logical_row.to(device),
+            segment_row=self.segment_row.to(device),
         )
+
+    @cached_property
+    def shared_roots(self) -> Tensor:
+        """Bool ``[num_segments]``: roots that a continuation attends into. They carry no loss weight."""
+        roots = torch.zeros(self.num_segments, dtype=torch.bool, device=self.parent.device)
+        roots[self.parent[self.parent >= 0]] = True
+        return roots
+
+    def row_values_by_segment(self, values: Tensor, shared_root_fill: float | None = None) -> Tensor:
+        """Re-index a per-row ``[B, ...]`` value to ``[num_segments, ...]``, the order a packed loss reduces in.
+
+        A segment takes its row's value. A shared root holds the shared prefix of several rows and no loss weight, so
+        it takes ``shared_root_fill``, or, when that is ``None``, the value of the group's first row (right for a value
+        every row of a prompt group shares, such as ``prompt_group_ids``).
+        """
+        if values.ndim < 1 or values.shape[0] != self.row_index.shape[0]:
+            raise ValueError(f"expected one value per row ({self.row_index.shape[0]}), got {tuple(values.shape)}")
+        out = values[self.segment_row.to(values.device)]
+        if shared_root_fill is not None:
+            out = out.clone()
+            out[self.shared_roots.to(values.device)] = shared_root_fill
+        return out
 
     def pack(self, rows: Tensor) -> Tensor:
         """Gather ``[B, S, ...]`` onto packed tokens from one source cell each."""
@@ -551,7 +577,12 @@ def _batch_keys(batch: Dict[str, Any]) -> set[str]:
 
 
 def pack_with_layout(
-    data: Dict[str, Any], layout: PackedLayout, *, label_shift: int | None = None, loss: bool = False
+    data: Dict[str, Any],
+    layout: PackedLayout,
+    *,
+    label_shift: int | None = None,
+    loss: bool = False,
+    loss_frame: str | None = None,
 ) -> Dict[str, Any]:
     """Pack ``[B, S, ...]`` leaves with ``layout``; drop ``attention_mask`` like ``pack_microbatch``.
 
@@ -561,7 +592,8 @@ def pack_with_layout(
     computed on packed tokens would count a weighted root once instead of once per row, so under
     sharing every ``[B, S]`` loss weight (:func:`is_loss_weight_key`) and every scored ``labels``
     cell must sit on an unshared logit position (:meth:`PackedLayout.require_unweighted_shared`).
-    Loss weights are in the predict-next frame. ``labels[t]`` is scored by the logit at valid
+    Loss weights are in the predict-next frame unless ``loss_frame`` is ``"token_aligned"`` (verl, ZoRRo): a weight at
+    token ``t`` then reads the logit one valid token earlier, and that logit must be unshared. ``labels[t]`` is scored by the logit at valid
     token ``t - label_shift``: ``1`` for Hugging Face labels (SFT, ``logits[:, :-1]`` against
     ``labels[:, 1:]``), ``0`` for labels already aligned to their logit (RL ``compute_logprobs``).
     A sharing call that scores any label must pass ``label_shift``. With ``loss=True`` a sharing
@@ -582,6 +614,8 @@ def pack_with_layout(
         raise MediaBatchError(f"media leaves {sent} cannot be packed with a PackedLayout; use pack_microbatch")
     if label_shift not in (None, 0, 1):
         raise ValueError(f"label_shift must be 0 or 1, got {label_shift}")
+    if loss_frame is not None and loss_frame not in LOSS_FRAMES:
+        raise ValueError(f"loss_frame must be one of {LOSS_FRAMES} or None, got {loss_frame!r}")
     batch_size, sequence_length = layout.row_index.shape
     routed: list[Tensor] = []
     weights: list[tuple[str, Tensor]] = []
@@ -625,6 +659,10 @@ def pack_with_layout(
                 "out of the loss"
             )
         for key, value in weights:
+            if loss_frame == TOKEN_ALIGNED:
+                cells = value.bool().reshape(batch_size, sequence_length, -1).any(-1)
+                value = _scoring_positions(cells, layout.row_index >= 0, 1)
+                key = f"the logit scoring {key}"
             layout.require_unweighted_shared(value, key)
         for value in labels:
             if label_shift is None:
