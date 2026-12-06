@@ -656,6 +656,33 @@ def test_before_backward_sees_each_real_calls_loss_and_can_stop_the_step():
     assert starts == []  # the accumulation cycle was not broken
 
 
+def test_before_backward_stopping_a_later_call_leaves_the_earlier_calls_gradients():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted, budget=24)
+    assert sum(not call.is_padding for call in plan) > 1
+    seen = []
+
+    def stop_on_the_second(loss):
+        seen.append(loss)
+        if len(seen) == 2:
+            raise FloatingPointError("non-finite loss")
+
+    engine, starts = Engine(), []
+    with pytest.raises(FloatingPointError):
+        execute_calls(
+            engine,
+            batch,
+            META,
+            PROCESSING,
+            plan,
+            backward=True,
+            device="cpu",
+            before_backward=stop_on_the_second,
+            on_backward_start=lambda: starts.append(True),
+        )
+    assert engine.backwards == 1 and starts == [True]
+
+
 @require_torch_gpu
 @pytest.mark.parametrize("sharing", [False, True])
 def test_pack_call_of_a_batch_on_gpu_stays_on_gpu(sharing):

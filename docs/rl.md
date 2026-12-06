@@ -671,13 +671,14 @@ no loss weight, so it adds no count and no sum. `seq-mean-token-sum-norm` on `ve
 `actor_config.loss_scale_factor`: a packed call has no response horizon to default to.
 
 On Cortex, `ds_worker_config.prefix_sharing: True` is sent as `training_config.zorro`, and the client refuses the job
-unless the server's config report (`GET` job, `effective_config.training_config.zorro`) says `true`: a server that
-predates the field would otherwise train every prompt in full without an error. The same check runs when you reattach
-to a job. On the planned path, a loss that divides by the request's token count (`verl_grpo`, `trl_grpo`) reports
-the sum of its calls' losses in `avg_loss`, as the gradient accumulates; any other loss that declares no packed
-reduction reports the calls' mean. The worker's accumulation and sequence-parallel loops, and a `loss` metric a loss
-emits itself (`trl_grpo`), still report means, so a client that logs that metric sees a smaller number on-prem than
-the planned path's `avg_loss`; gradients are the same.
+unless the job's config report (`config_report.effective_config.training_config.zorro`, read from the job's training
+sub-job, else the job, once it runs) says `true`: a server that predates the field would otherwise train every prompt in
+full without an error. The same check runs when you reattach to a job. `execute_calls` reports, for a loss that divides
+by the request's token count (`verl_grpo`, `trl_grpo`), the sum of its calls' losses in `avg_loss`, as the gradient
+accumulates; any other loss that declares no packed reduction reports the calls' mean. The worker's accumulation and
+sequence-parallel loops, and a `loss` metric a loss emits itself (`trl_grpo`'s, which a server's `avg_loss` is read from
+where a loss emits one), still report means, so the number a client logs can be smaller than that sum by the call count;
+gradients are the same.
 
 ### Loss frame
 

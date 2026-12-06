@@ -113,10 +113,16 @@ def check_zorro_advertised(job: dict) -> None:
     for report in reports:
         training_config = ((report or {}).get("effective_config") or {}).get("training_config") or {}
         if training_config.get("zorro") is not True:
+            status = (report or {}).get("config_status")
+            reason = (
+                "the server could not build the job's config report (it is lost when the zone's API restarts), so "
+                "the setting cannot be confirmed, so the job is not known to share prefixes"
+                if status == "unavailable"
+                else "the server may predate training_config.zorro"
+            )
             raise RuntimeError(
-                "ds_worker_config.prefix_sharing needs a server that supports training_config.zorro, "
-                f"but the job reports zorro={training_config.get('zorro')!r} "
-                f"(config_status={(report or {}).get('config_status')!r})"
+                "ds_worker_config.prefix_sharing needs a server that supports training_config.zorro, but the job "
+                f"reports zorro={training_config.get('zorro')!r} (config_status={status!r}): {reason}"
             )
 
 

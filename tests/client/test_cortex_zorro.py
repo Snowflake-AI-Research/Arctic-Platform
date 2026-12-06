@@ -190,3 +190,10 @@ def test_a_zorro_request_is_found_in_the_payload_however_the_config_spelled_it(m
 def test_the_refusal_names_the_config_status():
     with pytest.raises(RuntimeError, match=r"config_status='unavailable'"):
         check_zorro_advertised(_job({"config_status": "unavailable"}))
+
+
+def test_an_unavailable_report_is_told_apart_from_a_server_that_lacks_the_field():
+    with pytest.raises(RuntimeError, match="could not build the job's config report"):
+        check_zorro_advertised(_job({"config_status": "unavailable"}))
+    with pytest.raises(RuntimeError, match="may predate training_config.zorro"):
+        check_zorro_advertised(_job(_report(zorro=False)))

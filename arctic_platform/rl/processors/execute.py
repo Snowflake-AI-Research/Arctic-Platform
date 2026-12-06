@@ -283,8 +283,9 @@ def execute_calls(
     it (validation, a forward out-of-memory) leaves the accumulation cycle intact, one after it does not.
     ``budgeted`` says a token budget cut the calls, so their count follows the batch rather than a fixed setting.
     ``before_backward`` sees each real call's loss tensor ahead of its backward, where a check that must stop a bad
-    step before it reaches the gradients belongs; it runs before ``on_backward_start``, so a stop it raises leaves the
-    accumulation cycle intact.
+    step before it reaches the gradients belongs; it runs before that call's ``on_backward_start``, so a stop it
+    raises on the first real call leaves the accumulation cycle intact, and one on a later call leaves the earlier
+    calls' gradients in the engine.
 
     Returns ``{"batch", "metrics"}`` and, when a loss ran, ``"avg_loss"``. ``batch`` holds the per-token outputs the
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the
