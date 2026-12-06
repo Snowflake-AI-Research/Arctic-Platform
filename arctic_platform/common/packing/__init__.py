@@ -72,7 +72,6 @@ from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
 from .layout import LOSS_WEIGHT_KEYS
 from .layout import PackedLayout
-from .layout import active_layout_requires_token_mean
 from .layout import is_loss_weight_key
 from .layout import pack_with_layout
 from .layout import prefix_sharing_alignment
@@ -148,7 +147,6 @@ __all__ = [
     "MROPE_CHANNELS",
     "QWEN_VL_MEDIA_SPEC",
     "ROW_BROADCAST_KEYS",
-    "active_layout_requires_token_mean",
     "batch_input_ids",
     "batch_num_rows",
     "batch_position_ids",

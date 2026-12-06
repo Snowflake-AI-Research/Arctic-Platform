@@ -1013,6 +1013,128 @@ class TestCortexSharedHelper:
         # The batch's own ``old_log_probs`` are still dropped.
         assert "old_log_probs" not in out["kwargs"]
 
+    def _snapshot_batch(self, frame):
+        """verl-shaped rows: row 1 is left-padded. Token-aligned, each tensor sits on the response tokens (cols 2, 3)."""
+        import torch
+
+        ids = torch.tensor([[1, 2, 3, 4], [0, 5, 7, 8]])
+        attn = torch.tensor([[1, 1, 1, 1], [0, 1, 1, 1]])
+        mask = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]])
+        old = torch.tensor([[0.0, 0.0, -0.1, -0.2], [0.0, 0.0, -0.7, -0.8]])
+        meta = {} if frame is None else {"loss_frame": frame}
+        batch = {
+            "input_ids": ids,
+            "attention_mask": attn,
+            "advantages": mask.to(torch.float32) * torch.tensor([[1.0], [2.0]]),
+            "response_mask": mask,
+            "old_log_probs": old,
+        }
+        return {"batch": batch, "meta": meta}
+
+    def test_a_declared_token_aligned_request_moves_mask_advantages_and_snapshot_together(self):
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        out = to_cortex_fwd_bwd_payload(self._snapshot_batch("token_aligned"))
+        sent = out["context"]["old_log_probs_shifted"]
+        mask = out["context"]["loss_mask"]
+        # Each tensor moved one column left (row 1's real cells then to the front), so on the cells the mask marks,
+        # the snapshot and the advantage are the ones of the token each logit scores.
+        assert mask.tolist() == [[False, True, True, False], [True, True, False, False]]
+        assert sent[0][mask[0]].tolist() == pytest.approx([-0.1, -0.2])
+        assert sent[1][mask[1]].tolist() == pytest.approx([-0.7, -0.8])
+        adv = out["context"]["advantages"]
+        assert adv[0][mask[0]].tolist() == [1.0, 1.0] and adv[1][mask[1]].tolist() == [2.0, 2.0]
+        assert "old_log_probs" not in out["kwargs"]
+
+    def test_a_declared_predict_next_snapshot_is_sent_as_it_is(self):
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        out = to_cortex_fwd_bwd_payload(self._snapshot_batch("predict_next"))
+        sent = out["context"]["old_log_probs_shifted"]
+        assert sent[0].tolist() == pytest.approx([0.0, 0.0, -0.1, -0.2])
+        assert sent[1].tolist() == pytest.approx([0.0, -0.7, -0.8, 0.0])
+        assert out["context"]["loss_mask"].tolist() == [[False, False, True, True], [False, True, True, False]]
+
+    def test_a_snapshot_with_no_declared_frame_is_dropped(self):
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        out = to_cortex_fwd_bwd_payload(self._snapshot_batch(None))
+        assert "old_log_probs_shifted" not in out["context"] and "old_log_probs" not in out["kwargs"]
+
+    def test_an_unknown_frame_or_a_tensor_of_another_width_is_refused(self):
+        import torch
+
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        with pytest.raises(ValueError, match="loss_frame must be one of"):
+            to_cortex_fwd_bwd_payload(self._snapshot_batch("shifted"))
+        for frame, name, expected in (
+            ("token_aligned", "old_log_probs", "old_log_probs"),
+            ("token_aligned", "advantages", "advantages"),
+            ("token_aligned", "response_mask", "loss_mask"),
+            ("predict_next", "old_log_probs", "old_log_probs"),
+        ):
+            batch = self._snapshot_batch(frame)
+            batch["batch"][name] = torch.zeros(2, 2)
+            with pytest.raises(ValueError, match=f"{expected} must be .*like input_ids"):
+                to_cortex_fwd_bwd_payload(batch)
+
+    def test_a_token_aligned_tensor_that_is_not_a_tensor_is_refused_not_left_unmoved(self):
+        import numpy as np
+
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        batch = self._snapshot_batch("token_aligned")
+        batch["batch"]["advantages"] = np.zeros((2, 4), dtype=np.float32)
+        with pytest.raises(TypeError, match="advantages must be a tensor"):
+            to_cortex_fwd_bwd_payload(batch)
+
+    def test_an_explicit_old_log_probs_shifted_wins_over_a_declared_snapshot(self):
+        import torch
+
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        explicit = torch.full((2, 4), -3.0)
+        for frame in ("predict_next", "token_aligned"):
+            batch = self._snapshot_batch(frame)
+            # The unused batch snapshot is not read, so even a wrong width does not matter.
+            batch["batch"]["old_log_probs"] = torch.zeros(2, 2)
+            out = to_cortex_fwd_bwd_payload(batch, old_log_probs_shifted=explicit)
+            loss_mask = out["context"]["loss_mask"]
+            assert torch.equal(out["context"]["old_log_probs_shifted"][loss_mask], torch.full((4,), -3.0))
+
+    def _zorro_batch(self, **meta):
+        import torch
+
+        ids = torch.tensor([[0, 10, 11, 20, 21]])
+        mask = torch.tensor([[0, 0, 0, 1, 1]], dtype=torch.bool)
+        return {
+            "batch": {
+                "input_ids": ids,
+                "attention_mask": torch.tensor([[0, 1, 1, 1, 1]]),
+                "prompts": ids[:, :3],
+                "response_mask": mask,
+                "advantages": mask.to(torch.float32),
+                "old_log_probs": torch.zeros(1, 5),
+            },
+            "meta": {
+                "zorro_train_enable": True,
+                "max_prompt_len": 3,
+                "max_response_len": 2,
+                "pad_token_id": 0,
+                **meta,
+            },
+        }
+
+    def test_a_zorro_request_accepts_its_token_aligned_frame_and_refuses_another(self):
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        assert "loss_frame" not in to_cortex_fwd_bwd_payload(self._zorro_batch())["context"]
+        declared = to_cortex_fwd_bwd_payload(self._zorro_batch(loss_frame="token_aligned"))
+        assert "loss_frame" not in declared["context"]
+        with pytest.raises(ValueError, match="ZoRRo scores each response token itself"):
+            to_cortex_fwd_bwd_payload(self._zorro_batch(loss_frame="predict_next"))
+
     def test_already_aligned_batch_is_passed_through(self):
         """An already-conformant batch must not pay for
         a gather -- and must not be perturbed by one."""

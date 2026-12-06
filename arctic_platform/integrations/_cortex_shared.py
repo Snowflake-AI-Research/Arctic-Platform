@@ -234,12 +234,18 @@ def to_cortex_fwd_bwd_payload(
 ) -> dict:
     """Reshape a SkyRL fwd_bwd payload into Cortex's wire shape.
 
-    Any ``old_log_probs`` in the batch are dropped: server-side GRPO defaults
-    π_old to ``logprobs.detach()`` (π_old ≡ π_new), correct for single-epoch
-    on-policy. A caller whose ratio is against another policy, such as the
-    sampler's, passes ``old_log_probs_shifted`` -- ``[B, S]`` in the frame
-    Cortex scores in, entry ``i`` being the log-prob of token ``i + 1`` -- and
-    it is sent as π_old.
+    Server-side GRPO defaults π_old to ``logprobs.detach()`` (π_old ≡ π_new),
+    correct for single-epoch on-policy. A caller whose ratio is against another
+    policy passes it one of two ways. ``old_log_probs_shifted`` -- ``[B, S]`` in
+    the frame Cortex scores in, entry ``i`` being the log-prob of token
+    ``i + 1`` -- is sent as π_old, as is. Or the batch carries ``old_log_probs``
+    ``[B, S]`` and the request declares its frame with ``meta["loss_frame"]``
+    (:mod:`~arctic_platform.common.loss_frame`): ``predict_next`` sends it as it
+    is; ``token_aligned`` (verl, SkyRL's aligned forward) moves ``loss_mask``,
+    ``advantages`` and ``old_log_probs`` one column left together, so they stay
+    on the same tokens. A batch's ``old_log_probs`` with no declared frame are
+    dropped, since their frame cannot be known here and a guess would shift π_old
+    by a token.
 
     Requires ``loss_mask`` or ``response_mask``; falling back to
     ``attention_mask`` would train on prompt tokens.
@@ -250,10 +256,15 @@ def to_cortex_fwd_bwd_payload(
     unpacked worker reads. A packed job that asks for ZoRRo is refused. ZoRRo
     sends ``prompt_group_ids`` derived from the original ``prompts`` block and
     the snapshot as ``context["old_log_probs_shifted"]`` in the caller's
-    columns. The non-ZoRRo path drops ``old_log_probs`` and the server
-    re-derives π_old. Only a real ``True`` selects the ZoRRo path.
+    columns, token-scored. A request that declares ``predict_next`` with ZoRRo
+    is refused: ZoRRo scores each response token itself. Only a real ``True``
+    selects the ZoRRo path.
     """
     import torch
+
+    from arctic_platform.common.loss_frame import PREDICT_NEXT
+    from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+    from arctic_platform.common.loss_frame import loss_frame
 
     payload = dict(batch)
     processing_in = processing or payload.pop("processing", None)
@@ -286,7 +297,13 @@ def to_cortex_fwd_bwd_payload(
         raise ValueError("cortex fwd_bwd requires 'advantages' [B, S]")
     old_log_probs = tensors.pop("old_log_probs", None)
 
+    frame = loss_frame(meta)
     if meta.get("zorro_train_enable") is True:
+        if frame == PREDICT_NEXT:
+            raise ValueError(
+                "ZoRRo scores each response token itself (token-aligned); loss_frame='predict_next' would read it "
+                "one position off"
+            )
         return _to_cortex_zorro_fwd_bwd(
             tensors,
             meta,
@@ -298,6 +315,15 @@ def to_cortex_fwd_bwd_payload(
             old_log_probs,
         )
 
+    if frame == TOKEN_ALIGNED:
+        loss_mask = _to_predict_next(loss_mask, "loss_mask", input_ids)
+        advantages = _to_predict_next(advantages, "advantages", input_ids)
+        if old_log_probs_shifted is None:
+            old_log_probs = _to_predict_next(old_log_probs, "old_log_probs", input_ids)
+    if frame is not None and old_log_probs_shifted is None and torch.is_tensor(old_log_probs):
+        if frame == PREDICT_NEXT:
+            _require_full_width(old_log_probs, "old_log_probs", input_ids)
+        old_log_probs_shifted = old_log_probs
     forwarded = {"input_ids": input_ids}
     for k in ("position_ids", "labels"):
         if k in tensors:
@@ -335,6 +361,28 @@ def to_cortex_fwd_bwd_payload(
         "context": context,
         "processing": {"post": ["compute_logprobs"], "loss_fn": "grpo", "config": proc_config},
     }
+
+
+def _require_full_width(value, name, input_ids):
+    if value.ndim != 2 or tuple(value.shape) != tuple(input_ids.shape):
+        raise ValueError(
+            f"{name} must be [B, S]={tuple(input_ids.shape)} like input_ids to move with the request's frame, "
+            f"got {tuple(value.shape)}"
+        )
+
+
+def _to_predict_next(value, name, input_ids):
+    """``value`` one column left; an absent one stays absent."""
+    import torch
+
+    from arctic_platform.common.loss_frame import token_aligned_to_predict_next
+
+    if value is None:
+        return None
+    if not torch.is_tensor(value):
+        raise TypeError(f"{name} must be a tensor to move with the request's frame, got {type(value).__name__}")
+    _require_full_width(value, name, input_ids)
+    return token_aligned_to_predict_next(value)
 
 
 def _copy_batch_prompt_group_ids(meta: dict, tensors: dict) -> None:
