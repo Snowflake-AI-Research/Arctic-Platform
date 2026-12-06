@@ -87,6 +87,23 @@ def test_causal_topk_and_buffer_width_follow_vllm():
     assert rows.tolist() == [[0, -1, -1, -1], [0, 1, 2, -1]]
 
 
+def test_each_dcp_rank_gets_the_top_k_rows_its_kv_shard_holds_in_order_at_the_front(monkeypatch):
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    topk = torch.tensor([[9, 0, 4, 5, 1, 8, -1, -1], [3, 2, 1, 0, -1, -1, -1, -1]])
+    rows = torch.where(topk >= 0, topk + torch.tensor([[100], [200]]), -1).to(torch.int32)
+    shards = glm5_next.dcp_shard_rows(rows, topk, size=2, interleave=2)  # rank 0 holds tokens 0, 1, 4, 5, 8, 9
+    assert [s.tolist() for s, _ in shards] == [
+        [[109, 100, 104, 105, 101, 108, -1, -1], [201, 200, -1, -1, -1, -1, -1, -1]],
+        [[-1] * 8, [203, 202, -1, -1, -1, -1, -1, -1]],
+    ]
+    assert [c.tolist() for _, c in shards] == [[6, 2], [0, 2]]
+    monkeypatch.delenv(glm5_next.DCP_ENV, raising=False)
+    assert glm5_next.sampler_dcp() == (1, 1)
+    monkeypatch.setenv(glm5_next.DCP_ENV, "8:4")
+    assert glm5_next.sampler_dcp() == (8, 4)
+
+
 def test_mla_kv_up_weights_split_kv_b_proj_per_head():
     import types
 

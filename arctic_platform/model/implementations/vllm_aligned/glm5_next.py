@@ -116,6 +116,11 @@ SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
 # computes no position (the client's mark for a call with no turn at the trainer's weights) skips the exact forward.
 PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
 PLAN_COMPARE_CALLS = 2
+# "size:interleave": the sampler's decode context parallelism (decode_context_parallel_size and
+# cp_kv_cache_interleave_size, its comm backend "a2a"); sparse MLA then attends per KV shard and merges as it does
+# (_dcp_sparse_mla_kernel), DCP_CHUNK_ENV query rows at a time (default 4,096: the merge holds `size` partials).
+DCP_ENV = "ARCTIC_VLLM_ALIGNED_DCP"
+DCP_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_DCP_CHUNK"
 # "1": time the forward's and backward's phases with CUDA events; rank 0 logs the totals at the next call ("all":
 # every rank also logs its own, to find the slowest data-parallel rank).
 PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
@@ -1258,7 +1263,10 @@ def mla_partials(attn: Any, x: torch.Tensor, positions: torch.Tensor, cu_seqlens
         k_cache = v_cache[..., :64]
     # One call over every rank's heads: FA3 gives each head the bits of the rank's own call (heads are independent),
     # and the reference's FlashMLA pads a call's heads to 64, so per-rank calls of a few heads would each pay for 64.
-    outs = _op(_sparse_mla_kernel, "ref_sparse_mla", torch.cat(q_ropes, 1), k_cache, v_cache, torch.cat(q_latents, 1),
+    dcp, interleave = sampler_dcp()
+    kernel = _sparse_mla_kernel if dcp == 1 else functools.partial(_dcp_sparse_mla_kernel, topk=topk, size=dcp,
+                                                                   interleave=interleave)  # fmt: skip
+    outs = _op(kernel, "ref_sparse_mla", torch.cat(q_ropes, 1), k_cache, v_cache, torch.cat(q_latents, 1),
                rows, valid, softmax_scale=(nope + rope) ** -0.5)  # fmt: skip
     partials = []
     for i, rank in enumerate(ranks):
@@ -1303,6 +1311,68 @@ def _sparse_mla_kernel(q_rope, k_cache, v_cache, q_v, rows, valid, *, softmax_sc
         causal=True,
         fa_version=3,
     )
+
+
+def sampler_dcp() -> tuple[int, int]:
+    """The sampler's ``(decode_context_parallel_size, cp_kv_cache_interleave_size)`` from ``ARCTIC_VLLM_ALIGNED_DCP``
+    (``"size:interleave"``); ``(1, 1)`` when unset."""
+    value = os.environ.get(DCP_ENV, "").strip()
+    if not value:
+        return 1, 1
+    size, interleave = (int(part) for part in value.split(":"))
+    return size, interleave
+
+
+def dcp_shard_rows(rows: torch.Tensor, topk: torch.Tensor, size: int,
+                   interleave: int) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
+    """Each DCP rank's ``(rows, count)``: the top-k rows whose request-relative token (``topk``) it holds, in the
+    top-k order and compacted to the front with ``-1`` after, as vLLM's one-tile DCP index filter leaves them."""
+    owner = torch.where(topk >= 0, (topk // interleave) % size, -1)
+    column = torch.arange(rows.shape[1], device=rows.device)
+    shards = []
+    for rank in range(size):
+        mine = owner == rank
+        order = torch.sort((~mine).to(torch.int8), dim=-1, stable=True).indices
+        count = mine.sum(-1, dtype=torch.int32)
+        shards.append((torch.where(column[None, :] < count[:, None], rows.gather(1, order), -1), count))
+    return shards
+
+
+def _dcp_sparse_mla_kernel(q_rope, k_cache, v_cache, q_v, rows, valid, *, softmax_scale: float, topk: torch.Tensor,
+                           size: int, interleave: int, **_) -> torch.Tensor:  # fmt: skip
+    """:func:`_sparse_mla_kernel` as the sampler runs it at decode context parallel ``size``: each rank's FA3 call
+    over the rows its KV shard holds, with its LSE, merged by vLLM's all-to-all combine (the ranks in rank order)."""
+    from vllm.v1.attention.backends.mla import flashattn_mla_sparse
+    from vllm.v1.attention.ops.dcp import _dcp_a2a_unpack_combine
+
+    tokens, heads, latent = q_v.shape
+    out = q_v.new_empty((tokens, heads, latent))
+    step = int(os.environ.get(DCP_CHUNK_ENV, 4096))
+    for start in range(0, tokens, step):
+        part = slice(start, min(tokens, start + step))
+        n = part.stop - part.start
+        recv = q_v.new_empty((size, n, heads, latent + 2))
+        for rank, (shard, count) in enumerate(dcp_shard_rows(rows[part], topk[part], size, interleave)):
+            partial_out, lse = flashattn_mla_sparse.flash_attn_varlen_func(
+                q=q_rope[part],
+                k=k_cache,
+                v=v_cache,
+                q_v=q_v[part],
+                max_seqlen_q=1,
+                cu_seqlens_q=torch.arange(n + 1, dtype=torch.int32, device=q_v.device),
+                max_seqlen_k=shard.shape[1],
+                seqused_k=count,
+                block_table=shard,
+                softmax_scale=softmax_scale,
+                causal=True,
+                fa_version=3,
+                return_softmax_lse=True,
+            )
+            recv[rank, :, :, :latent] = partial_out
+            # the all-to-all packs each fp32 LSE into two 16-bit lanes, low half first
+            recv[rank, :, :, latent:] = lse.float().t().contiguous().view(q_v.dtype).view(n, heads, 2)
+        out[part] = _dcp_a2a_unpack_combine(recv, latent, 2, False, True)
+    return out
 
 
 def _gather_tokens(group: Any, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
