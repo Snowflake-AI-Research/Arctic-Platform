@@ -23,6 +23,7 @@ from transformers.models.glm5_next.modeling_glm5_next import Glm5NextForConditio
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextDecoderLayer
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextMoE
 
+from arctic_platform.common.glm5next_indexer_replay import pool_codes
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
 from arctic_platform.model.implementations.fp8 import BlockFp8Linear
@@ -140,13 +141,14 @@ class Glm5NextTextDecoderLayerPrimeRL(Glm5NextTextDecoderLayer):
             )
         else:
             if routed_experts is not None and routed_experts.shape[2] != self._replay_layers:
-                rows = self._indexer_pool_rows
-                if rows is None or routed_experts.shape[2] != self._replay_layers_with_pools:
+                # The record's width names its layout: narrow, or wide with the bit-16 plane.
+                if routed_experts.shape[2] not in self._indexer_pool_rows:
                     raise ValueError(
                         f"routed_experts carries {routed_experts.shape[2]} rows per token; this model expects "
                         f"{self._replay_layers}, or {self._replay_layers_with_pools} with sparse-attention selections"
                     )
-                kwargs["indexer_pools"] = routed_experts[:, :, rows].flatten(2)
+                rows = self._indexer_pool_rows[routed_experts.shape[2]]
+                kwargs["indexer_pools"] = pool_codes(routed_experts[:, :, rows].flatten(2), self._indexer_pools)
             hidden_states, _, topk_indices = self.self_attn(
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
@@ -184,17 +186,20 @@ class Glm5NextForConditionalGenerationPrimeRL(
         super().__init__(config)
         text_config = config.text_config
         fp32_parity = getattr(config, "fp32_parity", True)
-        sparse, rows, num_layers = sparse_layers(text_config), pool_rows(text_config), text_config.num_hidden_layers
+        sparse, num_layers = sparse_layers(text_config), text_config.num_hidden_layers
+        layouts = [rows for rows in (pool_rows(text_config), pool_rows(text_config, wide=True)) if rows is not None]
         for layer_idx, layer in enumerate(self.model.language_model.layers):
             layer.__class__ = Glm5NextTextDecoderLayerPrimeRL
             layer._replay_layer_idx = layer_idx
             layer._fp32_parity = fp32_parity
             layer._replay_layers = num_layers
-            layer._replay_layers_with_pools = num_layers + len(sparse) * (rows or 0)
-            layer._indexer_pool_rows = None
-            if layer_idx in sparse and rows is not None:
-                first = num_layers + sparse.index(layer_idx) * rows
-                layer._indexer_pool_rows = slice(first, first + rows)
+            layer._replay_layers_with_pools = [num_layers + len(sparse) * rows for rows in layouts]
+            layer._indexer_pools = text_config.index_topk // text_config.index_kpool
+            layer._indexer_pool_rows = {}
+            if layer_idx in sparse:
+                for width, rows in zip(layer._replay_layers_with_pools, layouts):
+                    first = num_layers + sparse.index(layer_idx) * rows
+                    layer._indexer_pool_rows[width] = slice(first, first + rows)
             if not isinstance(layer.mlp, Glm5NextTextMoE):
                 continue
             layer.mlp = MoE(

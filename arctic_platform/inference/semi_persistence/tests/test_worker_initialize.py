@@ -48,7 +48,7 @@ def _vllm_config(kwargs):
     ns = types.SimpleNamespace
     return ns(
         structured_outputs_config=ns(enable_in_reasoning=False),
-        model_config=ns(skip_tokenizer_init=True, architecture="QwenForCausalLM"),
+        model_config=ns(skip_tokenizer_init=True, architecture="QwenForCausalLM", get_total_num_hidden_layers=lambda: 2),
         kwargs=dict(kwargs),
     )
 
@@ -114,6 +114,8 @@ def env(monkeypatch):
         "ray": _module("ray", remote=_remote),
         "arctic_platform.inference.envs": _module(
             "envs", arctic_inference_effective_enabled=lambda *a: False),
+        "arctic_platform.inference.server.action_mask_replay": _module(
+            "action_mask_replay", parser_content_span=noop),
         "arctic_platform.inference.server.chat": _module(
             "chat", ChatModel=object, resolve_chat_model=noop),
         "arctic_platform.inference.server.metrics": _module(
@@ -127,6 +129,8 @@ def env(monkeypatch):
         "arctic_platform.inference.vllm.dense_prompt_logprobs": _module(
             "dense", RESULT_KEY="dense", stage_sampling_params=noop,
             take_dense=noop),
+        "arctic_platform.inference.vllm.required_patches": _module(
+            "required_patches", log_required_vllm_patches=noop),
         "arctic_platform.inference.vllm.router_replay": _module(
             "router_replay", FORCED_ROUTES_KEY="forced_routes"),
         "arctic_platform.inference.vllm.spec_decode_grammar": _module(
@@ -268,12 +272,13 @@ def test_semi_p_loads_the_checkpoint_adapter_into_the_restored_engine(
 def test_semi_p_serves_router_replay(env):
     worker = _initialize(env, semi_p=True, enable_return_routed_experts=True,
                          router_replay_max_cache_bytes=1024)
-    [(kwargs, _, _)] = env.called("restore_and_attach")
+    [(kwargs, _, vllm_config)] = env.called("restore_and_attach")
     assert kwargs["enable_return_routed_experts"] is True
     assert "router_replay_max_cache_bytes" not in kwargs
     assert env.called("router_replay_shm") == [("job-1",)]
     assert env.called("router_replay_tx") == [(True,)]
     assert worker._force_routes_enabled
+    assert worker._route_layers == vllm_config.model_config.get_total_num_hidden_layers()
 
 
 def test_semi_p_without_forced_route_support_captures_only(env, caplog):

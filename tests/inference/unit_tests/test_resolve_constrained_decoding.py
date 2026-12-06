@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 
 def _new_worker(worker_cls):
     worker = worker_cls.__new__(worker_cls)
@@ -1192,6 +1194,104 @@ def test_worker_returns_reasoning_and_content_token_ids_when_enabled():
     assert result["content"] == "{}"
     assert result["reasoning_token_ids"] == [10, 12, 11]
     assert result["content_token_ids"] == [5, 6]
+
+
+class _VocabTokenizer(_FakeTokenizer):
+
+    def get_vocab(self):
+        return {"<think>": 10, "</think>": 11, "r": 12, "<tool_call>": 13, "</tool_call>": 14}
+
+
+@pytest.mark.parametrize(
+    ("token_ids", "text", "reasoning", "content", "reasoning_token_ids", "content_token_ids"),
+    [
+        ([12, 11, 7], "r</think>ok", "r", "ok", [12, 11], [7]),
+        # The text parser drops a later </think>; its id stays in content.
+        ([12, 11, 7, 11, 5, 6], "r</think>ok</think>{}", "r", "ok{}", [12, 11], [7, 11, 5, 6]),
+        # A tool-call start ends reasoning and is content.
+        ([12, 13, 5, 6, 11, 7], "r<tool_call>{}</think>ok", "r", "<tool_call>{}ok", [12], [13, 5, 6, 11, 7]),
+        ([12, 7], "rok", "rok", "", [12, 7], []),
+    ],
+)
+def test_worker_splits_token_ids_at_the_first_reasoning_end(
+    token_ids, text, reasoning, content, reasoning_token_ids, content_token_ids
+):
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.action_mask_replay import _content_token_span
+    from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
+
+    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+
+    async def fake_generate_once(*args, **kwargs):
+        choice = SimpleNamespace(text=text, token_ids=token_ids, finish_reason="stop", logprobs=None)
+        return SimpleNamespace(outputs=[choice], prompt_token_ids=[9], num_cached_tokens=0, prompt_logprobs=None)
+
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    worker_instance = _new_worker(WorkerClass)
+    worker_instance.state = WorkerLifecycleState.READY
+    worker_instance._router_replay_tx = None
+    worker_instance._replica_label = None
+    worker_instance._reasoning_parser = parser
+    worker_instance._return_reasoning_content = True
+    worker_instance._generate_once = fake_generate_once
+    worker_instance.llm = SimpleNamespace(get_tokenizer=lambda: _FakeTokenizer())
+
+    result = asyncio.run(worker_instance.generate([9], {"max_tokens": 8}))
+    replay_span = _content_token_span(
+        token_ids, text=text, tokenizer=_FakeTokenizer(), reasoning_parser=parser, reasoning_ended=None
+    )
+
+    assert (result["reasoning"], result["content"]) == (reasoning, content)
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (reasoning_token_ids, content_token_ids)
+    assert replay_span == (len(reasoning_token_ids), len(token_ids))
+
+
+def test_worker_keeps_marker_only_text_and_its_ids_as_content():
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    result = {"text": "</think>", "token_ids": [11]}
+    InferenceWorker.__ray_metadata__.modified_class._apply_reasoning_parser(
+        SimpleNamespace(_reasoning_parser=parser), result
+    )
+
+    assert (result["reasoning"], result["content"]) == (None, "</think>")
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (None, [11])
+
+
+def test_worker_preserves_multitoken_reasoning_end():
+    from vllm.parser.plamo3 import END_THINK
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    tokenizer = _VocabTokenizer()
+    tokenizer.encode = lambda text, **kwargs: list(text.encode())
+    parser = ReasoningParserManager.get_reasoning_parser("plamo3")(tokenizer)
+    ids = [12, *tokenizer.encode(END_THINK), 7]
+    result = {"text": f"r{END_THINK}ok", "token_ids": ids}
+    InferenceWorker.__ray_metadata__.modified_class._apply_reasoning_parser(
+        SimpleNamespace(_reasoning_parser=parser), result
+    )
+
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (ids[:-1], [7])
+
+
+def test_parser_content_span_keeps_the_parser_split_when_parser_starts_in_content():
+    from vllm.parser.engine.parser_engine import ReasoningEnd
+
+    from arctic_platform.inference.server.action_mask_replay import parser_content_span
+
+    parser = SimpleNamespace(
+        find_reasoning_end=lambda _ids: ReasoningEnd(1, False),
+        is_reasoning_end=lambda _ids: True,
+        extract_content_ids=lambda ids: ids,
+    )
+
+    assert parser_content_span(parser, [7, 11, 7]) == (0, 3)
 
 
 def test_reasoning_parser_empty_result_treats_text_as_content():

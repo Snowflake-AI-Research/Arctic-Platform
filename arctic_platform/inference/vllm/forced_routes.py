@@ -45,9 +45,11 @@ class _RouteHistory:
         self.parent = parent["rows"] if 0 < prefix_len < prompt_len else b""
         self.row_bytes = len(self.parent) // prefix_len if self.parent else 0
         self.dtype = parent.get("dtype")
+        self.layers = parent["layers"]  # routing rows per position; a capture can carry further rows
 
     def record(self, rows: np.ndarray) -> None:
         if rows.size:
+            rows = np.ascontiguousarray(rows[:, : self.layers])
             self.row_bytes = rows[0].nbytes
             self.dtype = rows.dtype.str
             self.suffix.extend(memoryview(rows).cast("B"))
@@ -62,7 +64,7 @@ class _RouteHistory:
             rows = b"".join((first, last))
         else:
             rows = self.parent[offset:]
-        return {"start": start, "dtype": self.dtype, "rows": rows}
+        return {"start": start, "dtype": self.dtype, "rows": rows, "layers": self.layers}
 
 
 def _patch_scheduler() -> None:
@@ -104,12 +106,11 @@ def _patch_scheduler() -> None:
 class ForcedRoutes:
     """One worker's stored rows by request index, and the forced ids and mask of the step being run."""
 
-    def __init__(self, max_num_reqs: int, row_shape: tuple[int, ...], ids: torch.Tensor):
+    def __init__(self, max_num_reqs: int, ids: torch.Tensor):
         # Stored positions [start, end) by request index, as Model Runner V2's RequestState holds per-request state.
         self.start = np.zeros(max_num_reqs, dtype=np.int64)
         self.end = np.zeros(max_num_reqs, dtype=np.int64)
         self.rows: dict[int, np.ndarray] = {}
-        self.row_shape = row_shape
         self.ids = ids
         self.mask = torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
         self.forcing = False
@@ -118,7 +119,7 @@ class ForcedRoutes:
         forced = (request.sampling_params.extra_args or {}).get(FORCED_ROUTES_KEY)
         if not isinstance(forced, dict):  # vLLM's own API passes only scalars and lists here
             return
-        rows = np.frombuffer(forced["rows"], dtype=forced["dtype"]).reshape(-1, *self.row_shape)
+        rows = np.frombuffer(forced["rows"], dtype=forced["dtype"]).reshape(-1, forced["layers"], self.ids.shape[2])
         self.start[req_index], self.end[req_index] = forced["start"], forced["start"] + len(rows)
         self.rows[req_index] = rows
 
@@ -217,7 +218,7 @@ def install(runner: Any) -> ForcedRoutes:
     layers = [module for module in runner.model.modules() if isinstance(module, MoERunner)]
     # Stage only the rows MoE routers read; a capture can carry further rows per token.
     ids = buffer.new_zeros(buffer.shape[0], 1 + max(module.layer_id for module in layers), buffer.shape[2])
-    forced = ForcedRoutes(runner.max_num_reqs, buffer.shape[1:], ids)
+    forced = ForcedRoutes(runner.max_num_reqs, ids)
     for module in layers:
         bind_router(module.router, module.layer_id, forced)
     return forced

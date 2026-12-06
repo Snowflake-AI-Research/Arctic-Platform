@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import logging
+import math
 import os
 import random
 import re
@@ -22,6 +24,7 @@ import ray
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
+from arctic_platform.inference.server.action_mask_replay import parser_content_span
 from arctic_platform.inference.server.chat import ChatModel, resolve_chat_model
 from arctic_platform.inference.server.metrics import RingStatLogger, get_collector
 from arctic_platform.inference.server.streaming import StreamingWorkerMixin, stream_lifecycle_change
@@ -31,6 +34,7 @@ from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     stage_sampling_params as _stage_dense_prompt_logprobs,
     take_dense as _take_dense_prompt_logprobs,
 )
+from arctic_platform.inference.vllm.required_patches import log_required_vllm_patches
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
 from arctic_platform.inference.vllm.spec_decode_grammar import (
     ensure_spec_decode_grammar_fix,
@@ -58,6 +62,7 @@ _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY = "router_replay_max_cache_bytes"
 _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY = "router_replay_cache_device"
 _ROUTER_REPLAY_CACHE_DEVICES = ("cuda", "cpu")
 _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY = "router_replay_staging_bytes"
+ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY = "router_replay_send_while_generating"
 _ENABLE_THINKING_PARAM_KEY = "enable_thinking"
 _RETURN_ACTION_MASKS_PARAM_KEY = "return_action_masks"
 _ADDRESS_IN_USE_MARKERS = (
@@ -501,6 +506,7 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
         _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
         _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
+        ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     ):
         if key in engine_kwargs:
             out[key] = engine_kwargs.pop(key)
@@ -509,6 +515,13 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         raise ValueError(
             f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY} must be one of "
             f"{list(_ROUTER_REPLAY_CACHE_DEVICES)}, got {device!r}"
+        )
+    # Only a host-memory cache sends without freezing the engines; a cache on the GPU keeps the freeze.
+    send_while_generating = out.get(ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False)
+    if not isinstance(send_while_generating, bool) or (send_while_generating and device != "cpu"):
+        raise ValueError(
+            f"{ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY} must be a bool, and true only with "
+            f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY}='cpu'; got {send_while_generating!r} with {device!r}"
         )
     staging_bytes = out.get(_ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY)
     if staging_bytes is not None:
@@ -562,16 +575,6 @@ def _extract_reasoning_content(parser: Any, text: str, *, reasoning_ended: bool 
     return reasoning, content or ""
 
 
-def _find_last_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int | None:
-    if not needle or len(needle) > len(haystack):
-        return None
-    needle_len = len(needle)
-    for start in range(len(haystack) - needle_len, -1, -1):
-        if list(haystack[start : start + needle_len]) == list(needle):
-            return start
-    return None
-
-
 def _split_reasoning_content_token_ids(
     parser: Any,
     token_ids: Sequence[int],
@@ -586,15 +589,11 @@ def _split_reasoning_content_token_ids(
     if reasoning_ended is True:
         return None, ids
 
-    extract_content_ids = getattr(parser, "extract_content_ids", None)
-    if callable(extract_content_ids):
-        content_ids = [int(token_id) for token_id in extract_content_ids(ids)]
-        if content_ids:
-            start = _find_last_subsequence(ids, content_ids)
-            if start is not None:
-                return ids[:start] or None, ids[start : start + len(content_ids)]
-
-    return None, ids
+    span = parser_content_span(parser, ids)
+    if span is None:
+        return None, ids
+    start, end = span
+    return ids[:start] or None, ids[start:end]
 
 
 def _serialize_logprobs_position(pos_data: dict | None) -> dict[int, dict] | None:
@@ -640,6 +639,23 @@ def _sampled_logprobs_for_output(choice: Any) -> list[float]:
     if len(logprobs) < len(token_ids):
         logprobs.extend([0.0] * (len(token_ids) - len(logprobs)))
     return logprobs
+
+
+def _host_memory() -> dict[str, int]:
+    """RSS summed over this worker and its child processes (engine core, local TP workers), and the node's
+    available memory."""
+    try:
+        import psutil
+
+        process = psutil.Process()
+        rss = process.memory_info().rss
+        for child in process.children(recursive=True):
+            with contextlib.suppress(psutil.NoSuchProcess):  # exited since it was listed
+                rss += child.memory_info().rss
+        return {"process_tree_rss_bytes": rss, "node_available_bytes": psutil.virtual_memory().available}
+    except Exception as exc:  # Optional telemetry must not lose snapshots already drained.
+        logger.warning("Host memory read failed: %s: %s", type(exc).__name__, exc)
+        return {}
 
 
 def _result_from_output(
@@ -706,11 +722,20 @@ def _result_from_output(
 
     if choice.logprobs is not None:
         if return_sampled_logprobs_only:
-            result["logprobs"] = _sampled_logprobs_for_output(choice)
+            sampled = result["logprobs"] = _sampled_logprobs_for_output(choice)
+            nonfinite_positions = (i for i, value in enumerate(sampled) if not math.isfinite(value))
         else:
-            result["logprobs"] = [
-                _serialize_logprobs_position(pos) for pos in choice.logprobs
-            ]
+            positions = result["logprobs"] = [_serialize_logprobs_position(pos) for pos in choice.logprobs]
+            nonfinite_positions = (
+                i for i, (token, pos) in enumerate(zip(choice.token_ids, positions))
+                if pos and (entry := pos.get(token) or pos.get(str(token))) and not math.isfinite(entry["logprob"])
+            )
+        if (first := next(nonfinite_positions, None)) is not None:
+            count = 1 + sum(1 for _ in nonfinite_positions)
+            logger.warning(
+                "Non-finite sampled logprob in request %s at position %d (token %d); %d of %d positions non-finite",
+                request_id, first, choice.token_ids[first], count, len(choice.token_ids),
+            )
 
     _maybe_cache_routed_experts(
         result,
@@ -775,19 +800,14 @@ def _maybe_cache_routed_experts(
             f"capture_len={capture_len} expected_capture_len={expected_capture_len} "
             f"capture_shape={list(routed.shape)}"
         )
-    if admitted_prefix is not None:
-        import numpy as np
-
-        routed = np.concatenate([admitted_prefix, routed])
-    elif prefix is not None:
-        import torch
-
-        routed = torch.cat([prefix, torch.as_tensor(routed[prefix_len:]).to(prefix.device, prefix.dtype)])
+    if admitted_prefix is None and prefix is not None:
+        routed = routed[prefix_len:]  # the engine captured the whole prompt; the stored prefix replaces its start
     cache_key = replay_id or sample_id
+    # The entry holds the prefix's chunks by reference and copies only this request's own rows.
     if replay_id is not None and replay_id.startswith("rr1:"):
-        cache_tx.put_new(cache_key, routed)
+        cache_tx.put_new(cache_key, routed, prefix=prefix)
     else:
-        cache_tx.put(cache_key, routed)
+        cache_tx.put(cache_key, routed, prefix=prefix)
     marker = {
         "sample_id": cache_key,
         "replay_id": cache_key,
@@ -800,7 +820,11 @@ def _maybe_cache_routed_experts(
         "prefix_len": prefix_len,
     }
     if return_back_router_info:
-        tensor = routed.detach().cpu() if hasattr(routed, "detach") else routed
+        import torch
+
+        tensor = torch.as_tensor(routed).cpu()
+        if prefix is not None:
+            tensor = torch.cat([*(chunk.cpu() for chunk in prefix.chunks), tensor.to(prefix.dtype)])
         marker.update(
             {
                 "routed_experts": tensor.tolist(),
@@ -894,6 +918,9 @@ class InferenceWorker(StreamingWorkerMixin):
     """Ray actor that hosts an in-process vLLM AsyncLLM engine."""
 
     _force_routes_enabled = False
+    # The finished engine step profile's files, held for the next drain_metrics, and the task that takes them.
+    _engine_step_profile_files: dict[str, bytes] | None = None
+    _engine_step_profile_task: asyncio.Task | None = None
 
     def __init__(self) -> None:
         # First, so that everything below is loggable.  Reported rather than
@@ -910,6 +937,7 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx: Any = None
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
+        self._router_replay_send_task: asyncio.Task | None = None
         self._router_replay_group: Any = None
         self._replica_label: str | None = None
         self._router_replay_shm_entry: dict[str, Any] | None = None
@@ -978,6 +1006,10 @@ class InferenceWorker(StreamingWorkerMixin):
     ) -> None:
         if extra_env:
             os.environ.update(extra_env)
+        # vLLM rank k runs on the k-th visible GPU; Ray lists them in any order, which sets NCCL's summation order.
+        devices = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        if "CUDA_VISIBLE_DEVICES" not in (extra_env or {}) and all(d.isdecimal() for d in devices):
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(sorted(devices, key=int))
 
         # Multi-node coordinators use num_gpus=0 (CVD=''). Clear before any CUDA
         # touch so router-replay NCCL can use a local GPU.
@@ -1015,6 +1047,7 @@ class InferenceWorker(StreamingWorkerMixin):
         # same way and for the same reason: AsyncEngineArgs rejects what it
         # does not know, and Ray actor handles are certainly that.
         semi_p_agents = engine_kwargs.pop("semi_p_agents", None)
+        profile = engine_kwargs.pop("engine_step_profile", None)
 
         from arctic_platform.inference.semi_persistence import matched_baseline
         if not semi_p and matched_baseline.requested():
@@ -1090,6 +1123,10 @@ class InferenceWorker(StreamingWorkerMixin):
                     from arctic_platform.inference.server.semip_frontend import restore_and_attach
                     self.llm = await restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
                 else:
+                    if profile is not None:
+                        from arctic_platform.inference.server import engine_step_profile
+                        vllm_config.profiler_config = engine_step_profile.profiler_config(
+                            tempfile.mkdtemp(prefix="arctic-engine-step-profile-"))
                     self.llm = AsyncLLM.from_vllm_config(
                         vllm_config,
                         stat_loggers=[RingStatLogger],
@@ -1122,6 +1159,8 @@ class InferenceWorker(StreamingWorkerMixin):
                 _end_engine_startup_capture(startup_error_dir)
         self._maybe_init_router_replay_tx(engine_kwargs, router_replay_engine_kwargs)
         if engine_kwargs.get("enable_return_routed_experts"):
+            # The engine forces only the decoder layers' routing rows, which lead every capture row.
+            self._route_layers = vllm_config.model_config.get_total_num_hidden_layers()
             await self._init_forced_routes()
         # The live grammar now always masks the sampler's stop set, so replay
         # mirrors it unconditionally. get_tokenizer() raises under
@@ -1133,7 +1172,13 @@ class InferenceWorker(StreamingWorkerMixin):
         self._maybe_init_reasoning_parser(reasoning_parser_name)
         if lora_adapter_path:
             await self._load_checkpoint_lora_adapter(lora_adapter_path)
+        if profile is not None:
+            started = await self.llm.collective_rpc(
+                "start_engine_step_profile", args=(profile["start_step"], profile["num_steps"]))
+            if started[0]:
+                self._engine_step_profile_task = asyncio.create_task(self._take_engine_step_profile())
         self.state = WorkerLifecycleState.READY
+        log_required_vllm_patches()
         logger.info("Worker %d initialized: model=%s", os.getpid(), engine_kwargs.get("model"))
 
     async def _load_checkpoint_lora_adapter(self, lora_path: str) -> None:
@@ -1335,6 +1380,9 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx = RouterReplayCacheTX(
             device=tx_device,
             max_bytes=max_bytes,
+            send_while_generating=router_replay_engine_kwargs.get(
+                ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
+            ),
         )
         self._replica_label = f"pid={os.getpid()}"
         logger.info(
@@ -1418,17 +1466,17 @@ class InferenceWorker(StreamingWorkerMixin):
         completion splice, or None when it is not here. An empty record still tracks the request's own rows."""
         import numpy as np
 
-        history, prefix = {}, None
+        history, prefix = {"layers": self._route_layers}, None
         if prefix_id is not None:
             try:
-                rows = self._router_replay_tx.get(prefix_id).cpu().numpy()
+                prefix = self._router_replay_tx.get(prefix_id)
             except KeyError:  # another replica served the earlier request, or the cache evicted it
                 pass
             else:
-                history = {"rows": rows.tobytes(), "dtype": rows.dtype.str}
-                # A view of the sent bytes: the request holds no reference to the cached tensor.
-                prefix = np.frombuffer(history["rows"], rows.dtype).reshape(rows.shape)
-                params.routed_experts_prompt_start = len(rows)
+                # The engine gets the routing rows only; the splice keeps the capture itself (immutable chunks).
+                rows = [chunk[:, : self._route_layers].cpu().numpy() for chunk in prefix.chunks]
+                history.update(rows=b"".join(np.ascontiguousarray(r) for r in rows), dtype=rows[0].dtype.str)
+                params.routed_experts_prompt_start = prefix.shape[0]
         params.extra_args = {**(params.extra_args or {}), FORCED_ROUTES_KEY: history}
         return prefix
 
@@ -1558,12 +1606,29 @@ class InferenceWorker(StreamingWorkerMixin):
         reasoning_token_ids, content_token_ids = _split_reasoning_content_token_ids(
             self._reasoning_parser,
             result.get("token_ids") or [],
-            reasoning_ended=reasoning_ended,
+            # Text the parser kept whole as content (e.g. a lone </think>) keeps all its ids as content.
+            reasoning_ended=reasoning_ended or (reasoning is None and content == result["text"]),
         )
         result["reasoning"] = reasoning
         result["content"] = content
         result["reasoning_token_ids"] = reasoning_token_ids
         result["content_token_ids"] = content_token_ids
+
+    async def _take_engine_step_profile(self) -> None:
+        """Wait for rank 0's profiling session to end, then hold its files for the next drain_metrics."""
+        from arctic_platform.inference.server import engine_step_profile
+        try:
+            while (files := (await self.llm.collective_rpc("take_engine_step_profile"))[0]) is None:
+                await asyncio.sleep(engine_step_profile.POLL_S)
+        except Exception:
+            # Generation does not depend on the profile; the engine keeps serving without it.
+            logger.warning("engine step profile: could not take the trace from rank 0", exc_info=True)
+            return
+        if not files:
+            logger.warning("engine step profile: the session ended without files (see rank 0's profiler warning)")
+            return
+        logger.info("engine step profile: %s", {name: len(data) for name, data in files.items()})
+        self._engine_step_profile_files = files
 
     async def is_healthy(self) -> bool:
         if self.llm is not None and self.state == WorkerLifecycleState.READY:
@@ -1584,13 +1649,18 @@ class InferenceWorker(StreamingWorkerMixin):
             action_mask_replay_cache_stats,
         )
 
-        return {
+        payload = {
             "pid": os.getpid(),
             "snapshots": get_collector().drain_snapshots(),
             "engine_totals": get_collector().totals(),
             "spec_decoding": get_collector().spec_decoding_totals(),
             "action_mask_replay_cache": action_mask_replay_cache_stats(),
+            "host_memory": _host_memory(),
         }
+        if self._engine_step_profile_files is not None:
+            payload["engine_step_profile"] = self._engine_step_profile_files
+            self._engine_step_profile_files = None
+        return payload
 
     def num_waiting_reqs(self) -> int:
         return get_collector().num_waiting_reqs
@@ -1615,6 +1685,7 @@ class InferenceWorker(StreamingWorkerMixin):
         world_size: int,
         is_server: bool = False,
     ) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
         from arctic_platform.inference.server.router_replay import (
@@ -1660,13 +1731,45 @@ class InferenceWorker(StreamingWorkerMixin):
         )
         return {"status": "ok", "rank": rank, "world_size": world_size}
 
+    async def _wait_for_router_replay_send(self) -> None:
+        while self._router_replay_send_task is not None:
+            await asyncio.wait((self._router_replay_send_task,))
+
+    async def _send_host_router_replay(self) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(self._router_replay_group.send, self._router_replay_tx)
+        finally:
+            self._router_replay_send_task = None
+
     async def send_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is None:
             raise RuntimeError("router-replay sender group is not initialized")
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
-        result = self._router_replay_group.send(self._router_replay_tx)
-        result["tx_stats"] = self._router_replay_tx.stats()
+        if self._router_replay_tx.send_while_generating:
+            self._router_replay_send_task = asyncio.create_task(self._send_host_router_replay())
+            result = await asyncio.shield(self._router_replay_send_task)
+            result["tx_stats"] = self._router_replay_tx.stats()
+            return result
+        import torch
+
+        group, cache_tx = self._router_replay_group, self._router_replay_tx
+        stream = None
+        if group.device.type == "cuda":
+            from vllm.utils.torch_utils import current_stream
+
+            stream = current_stream()
+
+        def send() -> dict[str, Any]:
+            if stream is not None:
+                # vLLM's setter: PyNccl and the exchange's sync stay on the stream the cache's copies are queued on.
+                torch.cuda.set_stream(stream)
+            return group.send(cache_tx)
+
+        # Off the event loop: discards, health checks and metrics are answered while the exchange blocks.
+        result = await asyncio.to_thread(send)
+        result["tx_stats"] = cache_tx.stats()
         return result
 
     async def discard_router_replay(self, sample_ids: list[str]) -> dict[str, Any]:
@@ -1676,6 +1779,7 @@ class InferenceWorker(StreamingWorkerMixin):
         return {"status": "ok", "removed": removed, "tx_stats": self._router_replay_tx.stats()}
 
     async def close_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is not None:
             self._router_replay_group.close()
             self._router_replay_group = None
@@ -1875,10 +1979,12 @@ class InferenceWorker(StreamingWorkerMixin):
     ) -> dict[str, Any]:
         """Receive + load weights on all TP workers via NCCL broadcast (rank 0 = trainer).
 
+        A weight load returns each TP rank's ``recv_l2_sq`` in ``rank_recv_l2_sq`` and the
+        sum of squares of the parameters it holds afterwards in ``rank_model_l2_sq_after``.
         When ``envs.ARCTIC_INFERENCE_DUMP_PARAM_L2`` is set (opt-in, default off),
-        each TP rank's full-model and loaded-destination L2 maps are gathered
-        here (only rank 0's dict escapes ``collective_rpc``). Mapping and skip
-        artifacts remain on the rank-0 result for TP1 trace validation.
+        each TP rank's full-model and loaded-destination L2 maps are gathered here.
+        Mapping and skip artifacts remain on the rank-0 result for TP1 trace
+        validation.
         """
         results = await self.llm.collective_rpc(
             "sync_weights_broadcast",
@@ -1894,11 +2000,17 @@ class InferenceWorker(StreamingWorkerMixin):
                 {key: value for key, value in r.items() if key.startswith(("mem_", "device_"))} for r in results
             ]
         from arctic_platform.inference import envs
+        head = dict(results[0]) if engine_only else _with_rank_recv_l2_sq(results)
+        if not engine_only:
+            rank_sums = []
+            for result in results:
+                value = result.get("model_l2_sq_after") if isinstance(result, dict) else None
+                rank_sums.append(value if isinstance(value, float) and math.isfinite(value) else None)
+            head["rank_model_l2_sq_after"] = rank_sums
         if not envs.ARCTIC_INFERENCE_DUMP_PARAM_L2:
-            return results[0]
+            return head
         # Verification path only: preserve the original full-model trace and
         # gather the loaded-only trace under a distinct field.
-        head = dict(results[0])
         head["all_rank_param_l2"] = [
             (r.get("param_l2") if isinstance(r, dict) else None) for r in results
         ]
@@ -1947,6 +2059,7 @@ class InferenceWorker(StreamingWorkerMixin):
             self._active_lora_is_3d = bool(
                 results[0].get("is_3d_lora_weight", False) if results else False
             )
+            return _with_rank_recv_l2_sq(results)
         return results[0] if results else {}
 
     @stream_lifecycle_change
@@ -2043,6 +2156,8 @@ class InferenceWorker(StreamingWorkerMixin):
         return results[0] if results else {}
 
     def shutdown(self) -> None:
+        if self._engine_step_profile_task is not None:
+            self._engine_step_profile_task.cancel()
         self._cleanup_registered_router_replay_shm()
         if self.llm is not None:
             # semi_p engine holds an out-of-process Instance; tear it down.

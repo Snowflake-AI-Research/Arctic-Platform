@@ -359,6 +359,27 @@ def _find_last_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> in
     return None
 
 
+def parser_content_span(reasoning_parser: Any, token_ids: Sequence[int]) -> tuple[int, int] | None:
+    """Content span of a completion, cut at the FIRST reasoning end, where the text parser also cuts.
+
+    An explicit end token stays in reasoning; an implicit one (a tool-call start) is content. With no end the
+    span is empty: reasoning is still open. A parser with no single-id end, or that starts in content, keeps
+    its own `extract_content_ids` split. None when that yields no content ids.
+    """
+    find_reasoning_end = getattr(reasoning_parser, "find_reasoning_end", None)
+    end = find_reasoning_end(list(token_ids)) if callable(find_reasoning_end) else None
+    if end is not None and not reasoning_parser.is_reasoning_end([]):
+        start = end.offset if end.implicit or end.offset == len(token_ids) else end.offset + 1
+        return start, len(token_ids)
+    extract_content_ids = getattr(reasoning_parser, "extract_content_ids", None)
+    if callable(extract_content_ids):
+        content_ids = [int(token_id) for token_id in extract_content_ids(list(token_ids))]
+        start = _find_last_subsequence(token_ids, content_ids)
+        if start is not None:
+            return start, start + len(content_ids)
+    return None
+
+
 def _encode_text(tokenizer: Any, text: str) -> list[int]:
     encode = getattr(tokenizer, "encode", None)
     if callable(encode):
@@ -439,13 +460,9 @@ def _content_token_span(
     if reasoning_ended is True:
         return 0, len(completion_token_ids)
 
-    extract_content_ids = getattr(reasoning_parser, "extract_content_ids", None)
-    if callable(extract_content_ids):
-        content_ids = [int(token_id) for token_id in extract_content_ids(list(completion_token_ids))]
-        if content_ids:
-            start = _find_last_subsequence(completion_token_ids, content_ids)
-            if start is not None:
-                return start, start + len(content_ids)
+    span = parser_content_span(reasoning_parser, completion_token_ids)
+    if span is not None:
+        return span
 
     _reasoning, content = _extract_reasoning_content(
         reasoning_parser,

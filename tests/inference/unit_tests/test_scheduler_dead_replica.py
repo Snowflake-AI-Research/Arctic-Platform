@@ -44,8 +44,8 @@ async def test_requests_routed_to_a_dead_replica_finish_on_a_live_one(death):
     scheduler._keys["group"] = 0
     futures = [scheduler.submit(f"p{i}", {}, routing_key="group") for i in range(4)]
     assert len(scheduler._workers[0].waiting) == 2
-    assert await asyncio.wait_for(asyncio.gather(*futures), timeout=1) == [{"text": f"p{i}"} for i in range(4)]
-    assert await asyncio.wait_for(scheduler.submit("next", {}, routing_key="group"), 1) == {"text": "next"}
+    assert await asyncio.wait_for(asyncio.gather(*futures), timeout=1) == [{"text": f"p{i}", "replica_id": 1} for i in range(4)]
+    assert await asyncio.wait_for(scheduler.submit("next", {}, routing_key="group"), 1) == {"text": "next", "replica_id": 1}
     assert [scheduler.is_worker_available(i) for i in range(2)] == [False, True]
     assert all(ws.active_requests == 0 and not ws.inflight for ws in scheduler._workers)
     scheduler.mark_worker_unavailable(1)
@@ -76,6 +76,42 @@ async def test_a_request_that_kills_every_engine_is_rerouted_only_once():
     assert sum(ws.quarantined for ws in scheduler._workers) == 2
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["death_recorded", "death_first_seen_by_freeze"])
+async def test_router_replay_send_after_a_death_fails_and_leaves_the_live_replicas_serving(recorded):
+    def replica(death: type[Exception] | None = None) -> MagicMock:
+        worker = _worker(death)
+        replies = dict(
+            freeze_generation={"status": "frozen"},
+            resume_generation={"status": "resumed"},
+            send_router_replay={"status": "ok"},
+            discard_router_replay={"status": "ok", "removed": 1},
+        )
+        for name, reply in replies.items():
+            getattr(worker, name).remote = RemoteMock(side_effect=death or (lambda *_, reply=reply: reply))
+        return worker
+
+    dead, live = replica(ray.exceptions.ActorDiedError), replica()
+    pool = ReplicaPool()
+    pool._workers = [dead, live]
+    pool._scheduler = Scheduler(pool._workers, capacity=1)
+    if recorded:
+        pool._scheduler.record_worker_error(dead, ray.exceptions.ActorDiedError())
+    with pytest.raises(RuntimeError, match=r"inference workers \[0\]"):
+        await asyncio.wait_for(pool.send_router_replay(), 1)
+    assert not pool._scheduler.paused
+    # The transfer's collectives need every rank, so no live rank may enter them without the dead one.
+    live.send_router_replay.remote.assert_not_called()
+    assert live.freeze_generation.remote.call_count == live.resume_generation.remote.call_count == int(not recorded)
+    assert pool._scheduler.dead_worker_indices() == [0]
+    pool._scheduler._keys["group"] = 0
+    assert [r["text"] for r in await asyncio.wait_for(pool.generate([1], {}, routing_key="group"), 1)] == [[1]]
+    dead.generate.remote.assert_not_called()
+    assert await pool.discard_router_replay(["s"]) == {
+        "requested": 1, "removed": 1, "workers": [{"status": "ok", "removed": 1}]
+    }
+    dead.discard_router_replay.remote.assert_not_called()
+
+
 async def test_late_death_does_not_quarantine_a_replacement():
     scheduler = Scheduler([_worker(EngineDeadError)], capacity=64)
     future = scheduler.submit("p", {})
@@ -84,7 +120,7 @@ async def test_late_death_does_not_quarantine_a_replacement():
     scheduler.mark_worker_unavailable(0)
     scheduler.update_worker_handle(0, _worker())
     scheduler.mark_worker_available(0)
-    assert await asyncio.wait_for(future, timeout=1) == {"text": "p"}
+    assert (await asyncio.wait_for(future, timeout=1))["text"] == "p"
     assert scheduler.is_worker_available(0)
 
 
@@ -107,7 +143,7 @@ async def test_health_monitor_removes_a_dead_engine_before_generate(monkeypatch)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     await asyncio.wait_for(pool._monitor_health(), 1)
     pool._scheduler._keys["group"] = 0
-    assert await pool.generate([1], {}, routing_key="group") == [{"text": [1]}]
+    assert await pool.generate([1], {}, routing_key="group") == [{"text": [1], "replica_id": 1}]
     dead.generate.remote.assert_not_called()
     pool._scheduler.remove_last_worker()
     with pytest.raises(EngineDeadError):

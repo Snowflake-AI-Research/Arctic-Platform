@@ -30,6 +30,7 @@ from arctic_platform.common.registry import BATCHING_CALLBACK_ATTR
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
+from arctic_platform.common.registry import MODEL_FORWARD_CALLBACK_ATTR
 from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.common.utils.batch import metric_is_summed
 
@@ -45,7 +46,6 @@ from .functional import canonicalize_loss_mask
 from .functional import resolve_global_loss_scale
 from .grpo import _CORTEX_GRPO_VARIANT
 from .grpo import _raise_synchronized_validation_error
-from .grpo import _request_grpo_contexts
 from .grpo import _validate_plain_grpo_context
 
 _DISTILLATION_METRICS = (
@@ -943,9 +943,7 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
 
     def batching_callback(self, request: dict) -> None:
         callback = getattr(LOSS_FNS[self.name], BATCHING_CALLBACK_ATTR, None)
-        request_contexts = _request_grpo_contexts(request)
-        has_policy_request = any(torch.is_tensor(context.get("input_ids")) for context in request_contexts)
-        if callback is not None and has_policy_request:
+        if callback is not None:
             callback(_policy_request(request))
         processing = request.get("processing")
         if not isinstance(processing, dict):
@@ -974,6 +972,18 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
         callback = getattr(LOSS_FNS[self.name], MODEL_CALL_COUNT_CALLBACK_ATTR, None)
         if callback is not None:
             callback(model_call_counts, config)
+
+    def model_forward_callback(
+        self,
+        model_kwargs: dict,
+        context: dict,
+        config: dict,
+        output_keys: list[str],
+    ) -> None:
+        callback = getattr(LOSS_FNS[self.name], MODEL_FORWARD_CALLBACK_ATTR, None)
+        if callback is not None:
+            callback(model_kwargs, context, _policy_config(config), output_keys)
+        super().model_forward_callback(model_kwargs, context, config, output_keys)
 
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         _aggregate_distillation_metrics(worker_metrics, metrics)

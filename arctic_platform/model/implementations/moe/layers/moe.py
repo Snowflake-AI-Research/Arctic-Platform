@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn.functional as F
@@ -20,6 +21,9 @@ from ..config import EPCommBackend
 from ..distributed.combine_replay import CombineReplay
 from ..distributed.ep_backend import get_ep_comm_module
 from ..distributed.ep_backend import uses_dispatch_ep
+from ...gpu.router_replay_recompute import _checkpoint_contexts
+from ...gpu.router_replay_recompute import _in_recompute as in_recompute
+from ...gpu.router_replay_recompute import _install_recompute_detector as install_recompute_detector
 from ...kernels.sonic_experts import sonic_routed_experts
 from ...kernels.sonic_experts import sonic_routed_experts_applicable
 from ..routing_weights import apply_routing_weights
@@ -169,6 +173,26 @@ class MoEArgs:
     swiglu_limit: float | None = None
 
 
+class _ExpertSwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate, up):
+        silu = F.silu(gate)
+        ctx.save_for_backward(gate, up, silu)
+        return silu * up
+
+    @staticmethod
+    def backward(ctx, grad):
+        gate, up, silu = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            silu = F.silu(gate)
+        elif gate.is_cuda and gate.shape == up.shape and not torch.compiler.is_compiling():
+            from arctic_platform.model.implementations.kernels.fused_swiglu import swiglu_backward
+
+            return swiglu_backward(gate, up, grad, limit=None, silu=silu)
+        grad_gate = torch.ops.aten.silu_backward(grad.float() * up.float(), gate.float())
+        return grad_gate.to(gate.dtype), grad * silu
+
+
 def _apply_swiglu(
     gate: torch.Tensor,
     up: torch.Tensor,
@@ -177,6 +201,9 @@ def _apply_swiglu(
     if limit is not None:
         gate = gate.clamp(max=limit)
         up = up.clamp(min=-limit, max=limit)
+    # Keep the rounded SiLU used by the forward and up gradient, but form the gate gradient in FP32.
+    if gate.dtype == up.dtype == torch.bfloat16:
+        return _ExpertSwiGLU.apply(gate, up)
     return F.silu(gate) * up
 
 
@@ -842,6 +869,25 @@ class GroupedExperts(nn.Module):
         nn.init.trunc_normal_(self.w3, mean=0.0, std=init_std)
 
 
+class _RowScoreSums(torch.autograd.Function):
+    """``out[r] = Σ_{t: rows[t] = r} scores[t] / Σ_j scores[t, j]``; the last row collects excluded tokens and is
+    discarded. Backward keeps ``scores``, which the score function already holds, the row index and the token sums,
+    rather than a second [tokens, experts] tensor."""
+
+    @staticmethod
+    def forward(ctx, scores: torch.Tensor, rows: torch.Tensor, num_rows: int) -> torch.Tensor:
+        # Excluded tokens divide by 1: a pad row's scores can all underflow to 0.
+        totals = scores.sum(dim=-1, keepdim=True).masked_fill((rows == num_rows - 1)[:, None], 1.0)
+        ctx.save_for_backward(scores, rows, totals)
+        return scores.new_zeros(num_rows, scores.shape[1]).index_add_(0, rows, scores / totals)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        scores, rows, totals = ctx.saved_tensors
+        row_grad = grad.index_select(0, rows)
+        return (row_grad - (row_grad * scores).sum(dim=-1, keepdim=True) / totals) / totals, None, None
+
+
 class TokenChoiceTopKRouter(nn.Module):
     """This class implements token-choice routing. In token-choice top-K routing, each token is
         routed to top K experts based on the router scores.
@@ -876,10 +922,30 @@ class TokenChoiceTopKRouter(nn.Module):
         self.route_scale = route_scale
         # Off unless the caller opts in via enable_fresh_replay_routing(); otherwise replay stays gather-only.
         self.fresh_replay_routing = False
+        self.balance_rows: tuple[torch.Tensor, int] | None = None
+        self.balance_stats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._balance_checkpoint_rows: WeakKeyDictionary | None = None
 
     def enable_fresh_replay_routing(self) -> None:
         """Route ``ROUTER_REPLAY_FRESH`` tokens in ``routed_experts`` with this router's own gate."""
         self.fresh_replay_routing = True
+
+    def gate_logits(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fp32_logits:
+            # Autocast would run the GEMM in bf16 despite the fp32 operands.
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return F.linear(x.float(), self.gate.weight.float())
+        return self.gate(x)
+
+    def route_scores(self, logits: torch.Tensor) -> torch.Tensor:
+        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
+        if self.score_func == "sigmoid":
+            return torch.sigmoid(logits.to(torch.float32))
+        if self.score_func == "softmax":
+            return F.softmax(logits.to(torch.float32), dim=1)
+        if self.score_func == "sqrtsoftplus":
+            return F.softplus(logits.to(torch.float32)).sqrt()
+        raise NotImplementedError(f"Unknown score function {self.score_func}")
 
     def forward(
         self, x: torch.Tensor, expert_bias: torch.Tensor | None = None, routed_experts: torch.Tensor | None = None
@@ -888,22 +954,7 @@ class TokenChoiceTopKRouter(nn.Module):
         assert (
             routed_experts is None or routed_experts.shape[-1] == self.top_k
         ), f"routed_experts shape: {routed_experts.shape}, top_k: {self.top_k}"
-        if self.fp32_logits:
-            # Autocast would run the GEMM in bf16 despite the fp32 operands.
-            with torch.autocast(device_type=x.device.type, enabled=False):
-                scores = F.linear(x.float(), self.gate.weight.float())
-        else:
-            scores = self.gate(x)
-
-        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
-        if self.score_func == "sigmoid":
-            scores = torch.sigmoid(scores.to(torch.float32))
-        elif self.score_func == "softmax":
-            scores = F.softmax(scores.to(torch.float32), dim=1)
-        elif self.score_func == "sqrtsoftplus":
-            scores = F.softplus(scores.to(torch.float32)).sqrt()
-        else:
-            raise NotImplementedError(f"Unknown score function {self.score_func}")
+        scores = self.route_scores(self.gate_logits(x))
 
         # top scores shape (bs*slen, top_k)
         # NOTE: The expert_bias is only used for routing. The gating value
@@ -926,6 +977,18 @@ class TokenChoiceTopKRouter(nn.Module):
         else:
             top_scores, selected_experts_indices = torch.topk(scores, k=self.top_k, dim=1)
 
+        if self._balance_checkpoint_rows is not None:
+            # Self replay first probes topk, then runs the actual router with its picks.
+            if routed_experts is not None or not getattr(self, "_self_replay_wrapped", False):
+                balance_rows = self.balance_rows
+                for frame, recomputing, _ in _checkpoint_contexts():
+                    if recomputing:
+                        balance_rows = self._balance_checkpoint_rows.get(frame)
+                    elif balance_rows is not None:
+                        self._balance_checkpoint_rows[frame] = balance_rows
+                if balance_rows is not None:
+                    self._record_balance_stats(scores, selected_experts_indices, *balance_rows)
+
         if self.route_norm:
             denominator = top_scores.sum(dim=-1, keepdim=True) + 1e-20
             top_scores = top_scores / denominator
@@ -941,8 +1004,53 @@ class TokenChoiceTopKRouter(nn.Module):
 
         return top_scores, selected_experts_indices, num_tokens_per_expert
 
+    def _record_balance_stats(
+        self, scores: torch.Tensor, selected: torch.Tensor, rows: torch.Tensor, num_rows: int
+    ) -> None:
+        """Per packed row: its routed tokens' normalized scores summed per expert (fp32, with gradient), their picks
+        per expert, and their count. A replay pad row repeats one expert in every slot, so it is not a routed token.
+        The activation-checkpoint recompute runs the same ops, so both passes save the same tensors, and records
+        nothing."""
+        if self.top_k > 1:
+            rows = torch.where((selected[:, 1:] != selected[:, :1]).any(dim=1), rows, num_rows)
+        score_sums = _RowScoreSums.apply(scores, rows, num_rows + 1)
+        with torch.no_grad():
+            picks = scores.new_zeros((num_rows + 1) * self.num_experts).index_add_(
+                0,
+                (rows[:, None] * self.num_experts + selected).reshape(-1),
+                scores.new_ones(selected.numel()),
+            )
+            tokens = scores.new_zeros(num_rows + 1).index_add_(0, rows, scores.new_ones(rows.shape[0]))
+        if not in_recompute():
+            self.balance_stats.append(
+                (score_sums[:num_rows], picks.view(num_rows + 1, self.num_experts)[:num_rows], tokens[:num_rows])
+            )
+
     def init_weights(self, init_std: float):
         nn.init.trunc_normal_(self.gate.weight, mean=0.0, std=init_std)
+
+
+def arm_balance_stats(model: nn.Module, rows: tuple[torch.Tensor, int], replay: bool) -> list[TokenChoiceTopKRouter]:
+    """Record one model call's statistics. Each checkpoint frame keeps its own row boundaries for backward."""
+    routers = [module for module in model.modules() if isinstance(module, TokenChoiceTopKRouter)]
+    if not routers:
+        raise ValueError("MoE balance statistics need routers of type TokenChoiceTopKRouter")
+    if replay and any(router.top_k < 2 for router in routers):
+        raise NotImplementedError("MoE balance statistics need top_k >= 2 to tell a replay pad row from a route")
+    install_recompute_detector()
+    for router in routers:
+        if router._balance_checkpoint_rows is None:
+            router._balance_checkpoint_rows = WeakKeyDictionary()
+        router.balance_rows = rows
+    return routers
+
+
+def collect_balance_stats(routers: list[TokenChoiceTopKRouter]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The armed routers' statistics of one model call, stacked over router calls: ``[L, B, E]``, ``[L, B, E]``,
+    ``[L, B]``."""
+    records = [record for router in routers for record in router.balance_stats]
+    score_sums, picks, tokens = (torch.stack(values) for values in zip(*records))
+    return score_sums, picks, tokens
 
 
 # NOTE: the reason we make this a stateless module is to support
