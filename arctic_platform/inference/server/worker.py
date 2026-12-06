@@ -588,7 +588,7 @@ class InferenceWorker(StreamingWorkerMixin):
         start = _start_async_llm
         if semi_p:
             from arctic_platform.inference.server.semip_frontend import restore_and_attach
-            start = lambda vllm_config: restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)  # noqa: E731
+            start = lambda vllm_config: restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
         started = await _start(
             prepared,
             start=start,

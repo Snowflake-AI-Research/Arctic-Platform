@@ -262,7 +262,7 @@ def test_semi_p_loads_the_checkpoint_adapter_into_the_restored_engine(
         env, monkeypatch, tmp_path):
     async def load(llm, lora_path):
         env.record("load_checkpoint_lora_adapter", llm, lora_path)
-        return env.builder._CheckpointLora(int_id=1, name="default", is_3d=False)
+        return env.builder.CheckpointLora(int_id=1, name="default", is_3d=False)
 
     monkeypatch.setattr(env.builder, "_load_checkpoint_lora", load)
     (tmp_path / "adapter_config.json").write_text("{}")

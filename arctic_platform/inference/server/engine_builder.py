@@ -489,7 +489,9 @@ class _StartedEngine:
 
 
 @dataclass
-class _CheckpointLora:
+class CheckpointLora:
+    """The checkpoint's LoRA adapter, as loaded into the engine."""
+
     int_id: int
     name: str
     is_3d: bool
@@ -499,7 +501,11 @@ class _CheckpointLora:
 
 @dataclass
 class BuiltEngine:
-    """A started vLLM engine and the serving state Arctic keeps beside it."""
+    """A started vLLM engine and the serving state Arctic keeps beside it.
+
+    Keep it for as long as ``llm`` serves: ``checkpoint_lora.served_dir`` is
+    deleted when it is garbage-collected.
+    """
 
     llm: Any
     vllm_config: Any
@@ -509,19 +515,40 @@ class BuiltEngine:
     grammar_stop_token_ids: tuple[int, ...]
     return_reasoning_content: bool
     structured_outputs_enabled_in_reasoning: bool
-    checkpoint_lora: _CheckpointLora | None
+    checkpoint_lora: CheckpointLora | None
+
+
+_WORKER_ONLY_ENGINE_KEYS = (
+    "semi_p",
+    "semi_p_model_dir",
+    "semi_p_agents",
+    "enable_return_routed_experts",
+    _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
+    _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
+    _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
+)
 
 
 async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str, str] | None = None) -> BuiltEngine:
     """Build a vLLM engine as the sampling zone's workers do, for a process without a Ray runtime.
 
     ``engine_kwargs`` and ``extra_env`` are what ``ModelConfig.to_engine_kwargs`` and
-    ``ModelConfig.extra_env`` give. Router replay and semi-persistence need the
-    worker, so this sets up neither.
+    ``ModelConfig.extra_env`` give; the serving options are popped from
+    ``engine_kwargs`` in place. Router replay and semi-persistence need
+    ``InferenceWorker``, so asking for either raises ``ValueError``.
     """
+    worker_only = sorted(key for key in _WORKER_ONLY_ENGINE_KEYS if engine_kwargs.get(key))
+    if worker_only:
+        raise ValueError(f"build_engine cannot serve {worker_only}: they need InferenceWorker")
+    for key in _WORKER_ONLY_ENGINE_KEYS:
+        engine_kwargs.pop(key, None)
     prepared = _prepare(engine_kwargs, extra_env=extra_env)
     started = await _start(prepared)
-    return await _finish(started)
+    try:
+        return await _finish(started)
+    except BaseException:
+        started.llm.shutdown()
+        raise
 
 
 def _prepare(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str, str] | None = None) -> _PreparedEngine:
@@ -718,7 +745,7 @@ def _reasoning_parser(reasoning_parser_name: str | None, llm: Any) -> Any:
     return parser
 
 
-async def _load_checkpoint_lora(llm: Any, lora_path: str) -> _CheckpointLora:
+async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
     from vllm.lora.request import LoRARequest
 
     cfg_path = os.path.join(lora_path, "adapter_config.json")
@@ -747,7 +774,7 @@ async def _load_checkpoint_lora(llm: Any, lora_path: str) -> _CheckpointLora:
             f"e.g. {sorted(never_bound)[:3]}"
         )
     logger.info("Loaded checkpoint LoRA adapter from %s (3d=%s)", lora_path, is_3d)
-    return _CheckpointLora(int_id=1, name="default", is_3d=is_3d, served_dir=served_dir)
+    return CheckpointLora(int_id=1, name="default", is_3d=is_3d, served_dir=served_dir)
 
 
 async def _served_checkpoint_lora_path(

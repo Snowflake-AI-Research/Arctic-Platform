@@ -21,6 +21,7 @@ covered by ``test_engine_build_snapshots.py`` on a GPU host.
 """
 
 import asyncio
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -78,6 +79,83 @@ def test_build_engine_passes_extra_env_to_prepare(monkeypatch):
     assert calls[0][2] == {"extra_env": {"ARCTIC_INFERENCE_ENABLED": "1"}}
 
 
+@pytest.mark.parametrize("key", ["semi_p", "semi_p_agents", "enable_return_routed_experts",
+                                 "router_replay_max_cache_bytes"])
+def test_build_engine_refuses_what_only_the_worker_serves(monkeypatch, key):
+    monkeypatch.setattr(engine_builder, "_prepare", lambda *a, **k: pytest.fail("prepared a worker-only engine"))
+
+    with pytest.raises(ValueError, match=key):
+        asyncio.run(engine_builder.build_engine({"model": "m", key: 1}))
+
+
+def test_build_engine_drops_unset_worker_only_keys(monkeypatch):
+    calls = []
+    monkeypatch.setattr(engine_builder, "_prepare", _record(calls, "prepare", result="prepared"))
+
+    async def start(prepared, **kwargs):
+        return "started"
+
+    async def finish(started):
+        return started
+
+    monkeypatch.setattr(engine_builder, "_start", start)
+    monkeypatch.setattr(engine_builder, "_finish", finish)
+
+    asyncio.run(engine_builder.build_engine({"model": "m", "semi_p": False, "enable_return_routed_experts": False}))
+
+    assert calls[0][1] == ({"model": "m"},)
+
+
+def test_build_engine_shuts_the_engine_down_when_finish_fails(monkeypatch):
+    llm = _FakeLLM()
+    monkeypatch.setattr(engine_builder, "_prepare", lambda *a, **k: "prepared")
+
+    async def start(prepared, **kwargs):
+        return engine_builder._StartedEngine(
+            llm=llm, vllm_config=_FakeVllmConfig(), chat_model=None, chat_only_reasoner=False,
+            reasoning_parser_name=None, lora_adapter_path="/adapters/a",
+        )
+
+    async def load_lora(llm, lora_path):
+        raise RuntimeError("LoRA adapter has 1 module(s) that match no served module")
+
+    monkeypatch.setattr(engine_builder, "_start", start)
+    monkeypatch.setattr(engine_builder, "_load_checkpoint_lora", load_lora)
+
+    with pytest.raises(RuntimeError, match="match no served module"):
+        asyncio.run(engine_builder.build_engine({"model": "m"}))
+    assert llm.shut_down
+
+
+def test_prepare_pops_serving_options_and_applies_extra_env(monkeypatch, tmp_path):
+    (tmp_path / "adapter_config.json").write_text('{"target_modules": ["q_proj"]}')
+    monkeypatch.setattr("vllm.plugins.load_general_plugins", lambda: None)
+    monkeypatch.setattr(engine_builder, "arctic_inference_effective_enabled", lambda: False)
+    monkeypatch.setattr(engine_builder, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(engine_builder, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    # Registered with monkeypatch so teardown removes what _prepare sets.
+    monkeypatch.setenv("ARCTIC_ENGINE_BUILD_TEST_ENV", "0")
+    engine_kwargs = {
+        "model": "m", "reasoning_parser": "qwen3", "tool_call_parser": "qwen3_coder", "chat_reasoning_parser": "qwen3",
+        "return_reasoning_content": True, "lora_adapter_path": str(tmp_path), "lora_peft_config": {"r": 8},
+        "forest_cascade_attn_configs": {}, "router_replay_cache_device": "cpu",
+    }
+
+    prepared = engine_builder._prepare(engine_kwargs, extra_env={"ARCTIC_ENGINE_BUILD_TEST_ENV": "1"})
+
+    assert os.environ["ARCTIC_ENGINE_BUILD_TEST_ENV"] == "1"
+    assert prepared.engine_kwargs is engine_kwargs
+    assert engine_kwargs == {
+        "model": "m", "reasoning_parser": "qwen3",
+        "worker_extension_cls": "arctic_platform.inference.server.weight_sync.WeightSyncExtension",
+    }
+    assert (prepared.tool_call_parser, prepared.chat_reasoning_parser) == ("qwen3_coder", "qwen3")
+    assert prepared.return_reasoning_content and prepared.reasoning_parser_name == "qwen3"
+    assert prepared.checkpoint_peft_config == {"target_modules": ["q_proj"]}
+    assert prepared.lora_peft_config == {"r": 8}
+    assert prepared.router_replay_engine_kwargs == {"router_replay_cache_device": "cpu"}
+
+
 def test_start_retries_only_on_address_in_use(monkeypatch):
     attempts = []
 
@@ -114,11 +192,16 @@ def test_start_raises_the_first_failure_it_does_not_retry(monkeypatch, error, re
         raise error
 
     monkeypatch.setattr(engine_builder, "_create_async_engine_args", create_engine_args)
+    failed = []
     prepared = engine_builder._PreparedEngine(engine_kwargs={"model": "m"}, arctic_enabled=False)
 
     with pytest.raises(RuntimeError, match=str(error)):
-        asyncio.run(engine_builder._start(prepared, start=lambda vllm_config: _FakeLLM(), retry=retry))
+        asyncio.run(engine_builder._start(
+            prepared, start=lambda vllm_config: _FakeLLM(), after_failed_attempt=lambda: failed.append(True),
+            retry=retry,
+        ))
     assert len(attempts) == 1
+    assert failed == [True]
 
 
 def test_start_awaits_an_async_start_and_runs_before_start_first(monkeypatch):
@@ -144,7 +227,7 @@ def test_finish_loads_checkpoint_lora_only_when_a_path_is_given(monkeypatch):
 
     async def load_lora(llm, lora_path):
         loaded.append(lora_path)
-        return engine_builder._CheckpointLora(int_id=1, name="default", is_3d=False)
+        return engine_builder.CheckpointLora(int_id=1, name="default", is_3d=False)
 
     monkeypatch.setattr(engine_builder, "_load_checkpoint_lora", load_lora)
     started = engine_builder._StartedEngine(
@@ -171,4 +254,7 @@ class _FakeVllmConfig:
 
 
 class _FakeLLM:
-    pass
+    shut_down = False
+
+    def shutdown(self):
+        self.shut_down = True
