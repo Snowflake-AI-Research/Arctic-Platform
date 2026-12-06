@@ -991,6 +991,39 @@ def test_a_token_aligned_verl_request_without_prompts_says_what_it_needs():
         )
 
 
+def test_a_predict_next_declaration_runs_on_a_loss_that_does_not_read_the_frame():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    declared = execute_calls(
+        Engine(),
+        batch,
+        {**META, "loss_frame": "predict_next"},
+        {"loss_fn": "ap_grpo", "post": ["compute_logprobs"], "config": {}},
+        plan,
+        backward=True,
+        device="cpu",
+    )
+    undeclared = execute_calls(
+        Engine(),
+        batch,
+        META,
+        {"loss_fn": "ap_grpo", "post": ["compute_logprobs"], "config": {}},
+        plan,
+        backward=True,
+        device="cpu",
+    )
+    assert declared["avg_loss"] == undeclared["avg_loss"]
+
+
+def test_verl_grpo_names_the_missing_snapshot_key_for_the_declared_frame():
+    from arctic_platform.integrations.verl.grpo_loss import verl_grpo_loss
+
+    _, meta = _verl_request(_shard(PROMPTS, RESPONSES)[0])
+    batch = {"response_mask": torch.ones(4), "old_log_probs": torch.zeros(4), "advantages": torch.zeros(4)}
+    with pytest.raises(KeyError, match="old_log_probs_shifted.*predict_next"):
+        verl_grpo_loss({"logprobs": torch.zeros(1, 4)}, batch, {**meta, "loss_frame": "predict_next"}, {}, "cpu")
+
+
 def test_pack_call_reads_the_declared_frame_when_it_checks_the_shared_prefix():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)

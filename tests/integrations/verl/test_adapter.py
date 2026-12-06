@@ -235,6 +235,33 @@ def test_update_actor_densifies_jagged_prompts(verl_stub) -> None:
     assert client.payloads[0]["meta"]["prompt_group_ids"].tolist() == [0, 0]
 
 
+def test_a_non_zorro_update_is_sent_on_the_predict_next_frame_and_a_zorro_one_is_not(verl_stub) -> None:
+    adapter = _adapter(verl_stub)
+    actor_config = SimpleNamespace(calculate_entropy=False, use_kl_loss=False, policy_loss=None)
+    sent = {}
+    for zorro in (False, True):
+        wrapper = _balance_wrapper(adapter, balance_batch=True, zorro=zorro)
+        wrapper._client = _RecordingClient()
+        batch = _two_row_batch(same_prompt=True, dense_prompts=True)
+        batch["old_log_probs"] = torch.tensor([[-1.0, -2.0], [-3.0, -4.0]])
+        asyncio.run(
+            wrapper.update_actor(batch, actor_config=actor_config, pad_token_id=0, rollout_n=2, temperature=1.0)
+        )
+        sent[zorro] = wrapper._client.payloads[0]
+
+    moved = sent[False]
+    assert moved["meta"]["loss_frame"] == "predict_next"
+    assert "old_log_probs" not in moved["batch"]
+    # [B, R=2] response tensors were left-padded to the 4 columns, then moved one column left: columns 1-2.
+    assert moved["batch"]["response_mask"].tolist() == [[0, 1, 1, 0], [0, 1, 1, 0]]
+    assert moved["batch"]["loss_mask"].tolist() == [[0, 1, 1, 0], [0, 1, 1, 0]]
+    assert moved["batch"]["old_log_probs_shifted"].tolist() == [[0.0, -1.0, -2.0, 0.0], [0.0, -3.0, -4.0, 0.0]]
+    # A ZoRRo update is left-padded but stays in the token frame and declares nothing.
+    token_aligned = sent[True]
+    assert "loss_frame" not in token_aligned["meta"]
+    assert token_aligned["batch"]["old_log_probs"].tolist() == [[0.0, 0.0, -1.0, -2.0], [0.0, 0.0, -3.0, -4.0]]
+
+
 def test_update_actor_balance_off_skips_the_prompt_block_check(verl_stub) -> None:
     adapter = _adapter(verl_stub)
     wrapper = _balance_wrapper(adapter, balance_batch=False, zorro=True)

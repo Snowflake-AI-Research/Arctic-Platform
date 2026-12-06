@@ -474,7 +474,10 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
         )
     # A predict-next request carries the snapshot under the repo's name for that frame, so a server that predates
     # the frame fails on the missing ``old_log_probs`` instead of reading the moved tensors as token-aligned.
-    old_log_probs = batch["old_log_probs_shifted" if frame == PREDICT_NEXT else "old_log_probs"]
+    snapshot_key = "old_log_probs_shifted" if frame == PREDICT_NEXT else "old_log_probs"
+    if snapshot_key not in batch:
+        raise KeyError(f"verl_grpo needs {snapshot_key!r} on a request with loss_frame={frame!r}")
+    old_log_probs = batch[snapshot_key]
     advantages = batch["advantages"]
     rollout_is_weights = batch.get("rollout_is_weights")
 

@@ -279,3 +279,15 @@ def test_a_declared_frame_with_prompts_present_reads_the_mask_not_the_prompt_rul
     (declared,) = plan_request_calls([batch], {**meta, "loss_frame": "token_aligned"}, SHARING)
     # Legacy with prompts reads the last prompt token (9); declared reads the logit before the first marked token (10).
     assert legacy[0].local_groups()[1] == [9] and declared[0].local_groups()[1] == [10]
+
+
+def test_a_declared_predict_next_request_with_prompts_present_does_not_apply_the_prompt_rule():
+    prompt = list(range(10, 20))
+    batch = _token_aligned_mask(_verl_batch([prompt, prompt], [[30, 31, 32], [40, 41, 42]]))
+    # The predict-next mask is the token-aligned one a column left, and it skips the first response token's logit.
+    mask = torch.roll(batch["response_mask"], -1, dims=1)
+    mask[:, 9] = 0
+    batch["response_mask"] = mask
+    # Undeclared, the last prompt token (9) is counted as read because `prompts` is present; declared, only the mask is.
+    assert first_weighted_positions(batch) == [9, 9]
+    assert first_weighted_positions(batch, "predict_next") == [10, 10]

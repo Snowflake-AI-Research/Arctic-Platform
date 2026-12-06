@@ -45,9 +45,9 @@ runs correctly here:
   be guessed here. An explicit `old_log_probs_shifted` argument wins.
 * **ZoRRo training sends that snapshot.** `fwd_bwd` places it on
   `context.old_log_probs_shifted`, in the caller's columns and unshifted,
-  because ZoRRo log-probs sit on the response token they score, and stamps
-  `context.loss_frame = "token_aligned"`. A ZoRRo request that declares
-  `predict_next` is refused at the client. There is
+  because ZoRRo log-probs sit on the response token they score. A ZoRRo
+  request that declares `loss_frame="predict_next"` is refused at the client.
+  There is
   still no reference forward, so a multi-epoch update against a frozen
   policy is not available.
 * **No KL-to-reference.** There are no reference log-probs to build the term

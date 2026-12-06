@@ -256,9 +256,8 @@ def to_cortex_fwd_bwd_payload(
     unpacked worker reads. A packed job that asks for ZoRRo is refused. ZoRRo
     sends ``prompt_group_ids`` derived from the original ``prompts`` block and
     the snapshot as ``context["old_log_probs_shifted"]`` in the caller's
-    columns, token-scored, and stamps ``context["loss_frame"] = "token_aligned"``,
-    which is what it is. A request that declares ``predict_next`` with ZoRRo is
-    refused: ZoRRo scores each response token itself. Only a real ``True``
+    columns, token-scored. A request that declares ``predict_next`` with ZoRRo
+    is refused: ZoRRo scores each response token itself. Only a real ``True``
     selects the ZoRRo path.
     """
     import torch
@@ -317,12 +316,13 @@ def to_cortex_fwd_bwd_payload(
         )
 
     if frame == TOKEN_ALIGNED:
-        loss_mask, advantages, old_log_probs = (
-            _to_predict_next(value, name, input_ids)
-            for name, value in (("loss_mask", loss_mask), ("advantages", advantages), ("old_log_probs", old_log_probs))
-        )
+        loss_mask = _to_predict_next(loss_mask, "loss_mask", input_ids)
+        advantages = _to_predict_next(advantages, "advantages", input_ids)
+        if old_log_probs_shifted is None:
+            old_log_probs = _to_predict_next(old_log_probs, "old_log_probs", input_ids)
     if frame is not None and old_log_probs_shifted is None and torch.is_tensor(old_log_probs):
-        _require_full_width(old_log_probs, "old_log_probs", input_ids)
+        if frame == PREDICT_NEXT:
+            _require_full_width(old_log_probs, "old_log_probs", input_ids)
         old_log_probs_shifted = old_log_probs
     forwarded = {"input_ids": input_ids}
     for k in ("position_ids", "labels"):
@@ -372,13 +372,15 @@ def _require_full_width(value, name, input_ids):
 
 
 def _to_predict_next(value, name, input_ids):
-    """``value`` one column left, where it is a per-token tensor; an absent one stays absent."""
+    """``value`` one column left; an absent one stays absent."""
     import torch
 
     from arctic_platform.common.loss_frame import token_aligned_to_predict_next
 
+    if value is None:
+        return None
     if not torch.is_tensor(value):
-        return value
+        raise TypeError(f"{name} must be a tensor to move with the request's frame, got {type(value).__name__}")
     _require_full_width(value, name, input_ids)
     return token_aligned_to_predict_next(value)
 
@@ -455,7 +457,6 @@ def _to_cortex_zorro_fwd_bwd(
         "input_ids": input_ids,
         "advantages": advantages,
         "loss_mask": loss_mask,
-        "loss_frame": "token_aligned",
         **{key: meta[key] for key in ("temperature", "calculate_entropy") if key in meta},
     }
     if torch.is_tensor(old_log_probs):
