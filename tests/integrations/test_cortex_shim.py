@@ -16,9 +16,13 @@
 
 from __future__ import annotations
 
+import warnings
 from types import SimpleNamespace
 
+import pytest
+
 from arctic_platform.integrations._cortex_dispatch import _to_unified_config
+from arctic_platform.integrations._cortex_dispatch import _warn_when_sharing_without_a_call_budget
 from arctic_platform.integrations._cortex_dispatch import legacy_max_seq_len
 from arctic_platform.integrations._cortex_dispatch import placement_timeout
 from arctic_platform.rl.config import ArcticRLClientConfig
@@ -68,3 +72,50 @@ def test_placement_timeout_grows_only_past_the_client_default():
     assert placement_timeout(600.0, None) == 600.0
     assert placement_timeout(600.0, 300.0) == 600.0
     assert placement_timeout(600.0, 14400.0) == 14400.0
+
+
+def _training_sub_job(legacy):
+    (job,) = _to_unified_config(legacy).to_cortex()
+    return job["training_config"]
+
+
+def test_the_skyrl_call_token_budget_reaches_the_cortex_training_job(monkeypatch):
+    # trainer.arctic_rl.max_tokens_per_mb is a legacy training_config key; without it Cortex plans against its default.
+    monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://example.invalid")
+    legacy = ArcticRLClientConfig(
+        model_name="Qwen/Qwen3-0.6B", training_gpus=1, training_config={"mb_spec": {"max_tokens_per_mb": 40960}}
+    )
+    assert _training_sub_job(legacy)["mb_spec"] == {"max_tokens_per_mb": 40960}
+
+
+def test_a_worker_config_budget_wins_over_the_legacy_training_config_one(monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://example.invalid")
+    legacy = ArcticRLClientConfig(
+        model_name="Qwen/Qwen3-0.6B",
+        training_gpus=1,
+        training_config={"mb_spec": {"max_tokens_per_mb": 1}},
+        ds_worker_config={"mb_spec": {"max_tokens_per_mb": 2}},
+    )
+    assert _training_sub_job(legacy)["mb_spec"] == {"max_tokens_per_mb": 2}
+
+
+def test_no_budget_sends_no_mb_spec(monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://example.invalid")
+    legacy = ArcticRLClientConfig(model_name="Qwen/Qwen3-0.6B", training_gpus=1)
+    assert "mb_spec" not in _training_sub_job(legacy)
+
+
+@pytest.mark.parametrize(
+    "worker, warns",
+    [
+        ({"prefix_sharing": True}, True),
+        ({"prefix_sharing": True, "mb_spec": {"max_tokens_per_mb": 40960}}, False),
+        ({}, False),
+    ],
+)
+def test_a_sharing_job_without_a_call_budget_is_warned(worker, warns):
+    unified = SimpleNamespace(training=SimpleNamespace(ds_worker_config=worker or None))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _warn_when_sharing_without_a_call_budget(unified)
+    assert any("shares nothing" in str(w.message) for w in caught) is warns

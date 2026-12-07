@@ -400,7 +400,7 @@ def execute_calls(
         result["avg_loss"] = combine_packed_losses(losses, reduction)
         result["metrics"] = combine_packed_metrics(metrics, reduction.reporting_weights)
     elif losses:
-        shares = loss_object is not None and NORMALIZES_BY_REQUEST_TOKENS in loss_object.capabilities
-        result["avg_loss"] = sum(losses) if shares else sum(losses) / len(losses)
+        sums_call_losses = loss_object is not None and NORMALIZES_BY_REQUEST_TOKENS in loss_object.capabilities
+        result["avg_loss"] = sum(losses) if sums_call_losses else sum(losses) / len(losses)
         result["metrics"] = combine_metric_microbatches(metrics)
     return result

@@ -680,7 +680,8 @@ by the request's token count (`verl_grpo`, `trl_grpo`), the sum of its calls' lo
 accumulates; any other loss that declares no packed reduction reports the calls' mean. The worker's accumulation and
 sequence-parallel loops, and a `loss` metric a loss emits itself (`trl_grpo`'s, which a server's `avg_loss` is read from
 where a loss emits one), still report means, so the number a client logs can be smaller than that sum by the call count;
-gradients are the same.
+gradients are the same. On Arctic Platform's own server both `verl_grpo` and `trl_grpo` emit a `loss` metric that the
+reported loss is read from, so the sum shows only in a server that averages the workers' `avg_loss`, as DSS's head does.
 
 ### Loss frame
 

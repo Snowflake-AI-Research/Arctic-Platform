@@ -29,6 +29,7 @@ legacy client. Reached via
 from __future__ import annotations
 
 import asyncio
+import warnings
 from typing import Any
 
 from arctic_platform.integrations._cortex_shared import restore_left_aligned_logprobs
@@ -80,6 +81,12 @@ def _to_unified_config(legacy: _LegacyConfig):
     if "optimizer" in tc_in and "optimizer" not in ds_config:
         ds_config["optimizer"] = tc_in["optimizer"]
 
+    # The token budget of a model call (SkyRL's trainer.arctic_rl.max_tokens_per_mb) is a legacy training_config key;
+    # Cortex reads it from the training sub-job, which to_cortex fills from ds_worker_config.
+    worker_config = dict(legacy.ds_worker_config or {})
+    if "mb_spec" in tc_in and "mb_spec" not in worker_config:
+        worker_config["mb_spec"] = tc_in["mb_spec"]
+
     fields: dict[str, Any] = {
         "model_name": legacy.model_name,
         "seed": legacy.seed,
@@ -89,7 +96,7 @@ def _to_unified_config(legacy: _LegacyConfig):
         "backend": CortexConfig(job_ready_timeout=legacy.job_ready_timeout),
         "training": TrainingConfig(
             ds_config=ds_config or None,
-            ds_worker_config=legacy.ds_worker_config or None,
+            ds_worker_config=worker_config or None,
             checkpoint_path=legacy.checkpoint_path,
             full_determinism=legacy.full_determinism,
         ),
@@ -108,6 +115,17 @@ def _to_unified_config(legacy: _LegacyConfig):
     return U(**fields)
 
 
+def _warn_when_sharing_without_a_call_budget(unified) -> None:
+    worker = unified.training.ds_worker_config or {}
+    if worker.get("prefix_sharing") is True and "mb_spec" not in worker:
+        warnings.warn(
+            "prefix_sharing without trainer.arctic_rl.max_tokens_per_mb: Cortex plans each model call against its "
+            "default token budget, and a prompt group (its prompt plus every response) that does not fit in one call "
+            "shares nothing. Set max_tokens_per_mb to at least one group's token count.",
+            stacklevel=3,
+        )
+
+
 class _CortexClientShim:
     """Async facade over ``AsyncArcticRLClient`` for the legacy SkyRL adapter.
     Unified-client calls are delegated via ``__getattr__``; only the two
@@ -119,6 +137,7 @@ class _CortexClientShim:
 
         self._legacy_config = legacy_config
         self._unified_config = _to_unified_config(legacy_config)
+        _warn_when_sharing_without_a_call_budget(self._unified_config)
         self._client = AsyncArcticRLClient(self._unified_config, wait=wait)
 
     @property
