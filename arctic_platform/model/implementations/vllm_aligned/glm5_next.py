@@ -137,6 +137,9 @@ LOG_COMPILES_ENV = "ARCTIC_VLLM_ALIGNED_LOG_COMPILES"
 # "1": pin the stock GLM-5.3 FP8 indexer kernel (the backward recompute's) to one config: its autotuner benchmarks six
 # for every new sequence-length bucket (0.8-2.9 s each, ~15 a rank in a run) and picked this one every time.
 PIN_INDEXER_ENV = "ARCTIC_VLLM_ALIGNED_PIN_INDEXER"
+# "0": run the layers' backward with torch's default (atomic) index and scatter accumulations, as the stock backward
+# does. The logprobs stay exact; gradients then vary run to run at the last bits.
+DETERMINISTIC_BWD_ENV = "ARCTIC_VLLM_ALIGNED_DETERMINISTIC_BWD"
 EXPERT_ROWS_MULTIPLE = 16
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
 _PHASE_NAMES: list[str] = []  # the open _phase blocks, innermost last
@@ -596,8 +599,9 @@ class _AlignedLayer(torch.autograd.Function):
 
         previous = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
                     deterministic.fill_uninitialized_memory)  # fmt: skip
-        torch.use_deterministic_algorithms(True, warn_only=True)
-        deterministic.fill_uninitialized_memory = False
+        if os.environ.get(DETERMINISTIC_BWD_ENV, "1") != "0":
+            torch.use_deterministic_algorithms(True, warn_only=True)
+            deterministic.fill_uninitialized_memory = False
         phase = _PHASE_PREFIX.set("bwd")
         trace = os.environ.get(MEMTRACE_ENV) == "1" and (not torch.distributed.is_initialized()
                                                          or torch.distributed.get_rank() == 0)  # fmt: skip
@@ -639,6 +643,7 @@ class _AlignedLayer(torch.autograd.Function):
 
 
 KDA_O_NORM_EPS = 1e-5  # vLLM builds the gated output norm with FusedRMSNormGated's default eps, not rms_norm_eps
+KDA_DECODE_INDEX_WIDTH = 8192
 
 
 def _length_bucket(n: int) -> int:
@@ -731,7 +736,10 @@ def _kda_core_kernel(q, k, v, g, beta, a_log, dt_bias, *, layout: Any, lower_bou
         if step.decode:
             # Contiguous q/k/v (token stride heads * head_dim), as the sampler passes them (``kda_decode_strides``):
             # the kernel's compiled variant, and its rounding, depends on whether that stride is a multiple of 16.
-            slots = step.slots[:, None].expand(step.slots.numel(), max(step.max_len, 1)).contiguous()
+            # The kernel takes the indices' row stride as a constexpr (address arithmetic only): a fixed row width
+            # keeps one compiled variant instead of one per decode-step length (0.2 s each, 1,100 a run).
+            width = max(KDA_DECODE_INDEX_WIDTH, _length_bucket(step.max_len))
+            slots = step.slots[:, None].expand(step.slots.numel(), width).contiguous()
             out, _ = fused_recurrent_kda(
                 q=q[:, rows].contiguous(), k=k[:, rows].contiguous(), v=v[:, rows].contiguous(), g=g[:, rows],
                 beta=beta[rows].unsqueeze(0), initial_state=recurrent, use_qk_l2norm_in_kernel=True,
@@ -2975,6 +2983,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
         if not computes:
             plan = None  # other ranks run the exact forward: this one runs its plan-free one alongside
     if mode == "exact_ckpt":
+        _PLAN_CALLS[0] += 1
         return {"logprobs": exact(checkpoint=True)}
     if mode == "compare" and plan is not None and _PLAN_CALLS[0] < PLAN_COMPARE_CALLS:
         value, reference = _compare_plan_gradients(self, exact, stock, trained.view(input_ids.shape))
