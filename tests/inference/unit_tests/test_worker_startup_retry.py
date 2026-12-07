@@ -12,7 +12,7 @@ import pytest
 if "vllm" not in sys.modules:
     vllm_module = types.ModuleType("vllm")
     vllm_module.__path__ = []
-    vllm_module.__version__ = "0.33.0"
+    vllm_module.__version__ = "0.34.0"
     scheduler_module = types.ModuleType("vllm.v1.core.sched.scheduler")
 
     def check_stop(*args, **kwargs):
@@ -47,7 +47,7 @@ from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifec
 def _install_fake_vllm(monkeypatch, async_llm_cls):
     vllm_mod = types.ModuleType("vllm")
     vllm_mod.__path__ = []
-    vllm_mod.__version__ = "0.33.0"
+    vllm_mod.__version__ = "0.34.0"
     plugins_mod = types.ModuleType("vllm.plugins")
     plugins_mod.load_general_plugins = lambda: None
     v1_mod = types.ModuleType("vllm.v1")
@@ -98,7 +98,7 @@ def test_initialize_rejects_kv_b_lora_on_mla_before_engine_start(monkeypatch, tm
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
     for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches",
-                 "ensure_xgrammar_stop_mask_fix", "ensure_spec_decode_grammar_fix"):
+                 "ensure_xgrammar_stop_mask_fix"):
         monkeypatch.setattr(worker_mod, name, lambda: None)
     monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
     kwargs = {"model": "test-model", "lora_peft_config": {"target_modules": synced}}
@@ -172,7 +172,6 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
     monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
     monkeypatch.setattr(
         worker_mod,
         "_create_async_engine_args",
@@ -269,7 +268,6 @@ def test_initialize_drops_reasoning_parser_when_tokenizer_lacks_think_tokens(
     monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
     monkeypatch.setattr(
         worker_mod,
         "_create_async_engine_args",
@@ -312,7 +310,6 @@ def _initialize_with_failing_engine_core(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
     monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
     worker = InferenceWorker.__ray_metadata__.modified_class()
 
@@ -389,7 +386,6 @@ def _initialize_with_engine_attempts(monkeypatch, tmp_path, attempts):
     monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
     monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_ATTEMPTS", str(len(attempts)))
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
