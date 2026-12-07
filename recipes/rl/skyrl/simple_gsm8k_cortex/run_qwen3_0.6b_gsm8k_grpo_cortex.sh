@@ -67,7 +67,8 @@ if ! grep -q "_align_predict_next_log_probs" "${SKYRL_HOME}/integrations/arctic_
     exit 1
 fi
 # The launcher also passes trainer.arctic_rl.max_tokens_per_mb, which only the pinned commit and later accept together
-# with use_zorro as server prefix sharing (earlier fork commits lack the field, or refuse it on the ZoRRo patcher path).
+# with use_zorro as server prefix sharing. Earlier fork commits lack the field (up to d3fec455), refuse it
+# (7508dc4b, 135e8be2), or run use_zorro as the ZoRRo patcher (798f22bb).
 if ! grep -A2 "if arl.use_zorro:" "${SKYRL_HOME}/integrations/arctic_rl/config.py" 2>/dev/null \
         | grep -q 'ds_worker_config\["prefix_sharing"\]'; then
     echo "ERROR: ${SKYRL_HOME} predates the fork commit README.md names (use_zorro as server prefix sharing, with"
@@ -110,7 +111,8 @@ PROMPT_LEN="${PROMPT_LEN:-512}"
 RESPONSE_LEN="${RESPONSE_LEN:-1024}"
 # Cortex plans each model call against this token budget (training_config.mb_spec). A whole prompt group per call
 # (prompt + N_SAMPLES responses) lets the call store the prompt once; a smaller budget splits groups and shares less.
-MAX_TOKENS_PER_MB="${MAX_TOKENS_PER_MB:-$(( PROMPT_LEN + N_SAMPLES * RESPONSE_LEN ))}"
+# Each row keeps its own last prompt token outside the shared prompt (its logit is read), hence the + 1 per sample.
+MAX_TOKENS_PER_MB="${MAX_TOKENS_PER_MB:-$(( PROMPT_LEN + N_SAMPLES * (RESPONSE_LEN + 1) ))}"
 LR="${LR:-1e-6}"
 TOTAL_EPOCHS="${TOTAL_EPOCHS:-1}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-10}"

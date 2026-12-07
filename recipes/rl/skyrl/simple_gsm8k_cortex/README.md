@@ -68,7 +68,7 @@ and cancel the job ("the server may predate training_config.zorro"). Against suc
 `trainer.arctic_rl.use_zorro=false` after the script's arguments (they are forwarded to SkyRL's Hydra config); that
 path has not been run with this recipe's `max_tokens_per_mb`.
 
-The launcher refuses a `SKYRL_HOME` whose `integrations/arctic_rl/trainer.py` lacks `_align_predict_next_log_probs` (commit `e8d3ad63`) or whose `config.py` lacks `use_zorro` as server prefix sharing (this commit; earlier fork commits either lack `max_tokens_per_mb` or refuse it), and passes `trainer.arctic_rl.max_tokens_per_mb` (default `PROMPT_LEN + N_SAMPLES * RESPONSE_LEN`, one whole prompt group per Cortex call; override with `MAX_TOKENS_PER_MB`).
+The launcher refuses a `SKYRL_HOME` whose `integrations/arctic_rl/trainer.py` lacks `_align_predict_next_log_probs` (commit `e8d3ad63`) or whose `config.py` lacks `use_zorro` as server prefix sharing (this commit; earlier fork commits lack `max_tokens_per_mb`, refuse it, or run `use_zorro` as the ZoRRo patcher), and passes `trainer.arctic_rl.max_tokens_per_mb` (default `PROMPT_LEN + N_SAMPLES * (RESPONSE_LEN + 1)`, one whole prompt group per Cortex call, since each row keeps its own last prompt token outside the shared prompt; override with `MAX_TOKENS_PER_MB`).
 
 ## 2. Set Cortex env
 
