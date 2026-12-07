@@ -81,3 +81,30 @@ def test_register_hf_ulysses_restores_class_when_registration_raises(monkeypatch
     with pytest.raises(RuntimeError, match="registration failed"):
         groups.register_hf_ulysses("/model", core_attn_implementation="sdpa", sp_size=2, micro_batch_size=1)
     assert ds_ulysses.UlyssesSPAttentionHF is original
+
+
+@require_deepspeed
+def test_register_hf_ulysses_accepts_a_config_holder(monkeypatch):
+    from deepspeed.runtime.sequence_parallel.ulysses_sp import UlyssesSPAttentionHF
+
+    from arctic_platform.model.parallel import groups
+
+    config = SimpleNamespace(num_attention_heads=8, num_key_value_heads=4, head_dim=32)
+    holder = SimpleNamespace(config=config)
+    mpu = SimpleNamespace(
+        get_sequence_parallel_group=lambda: "group",
+        get_sequence_parallel_world_size=lambda: 2,
+        get_sequence_parallel_rank=lambda: 0,
+    )
+    calls = []
+
+    def register(cls, **kwargs):
+        calls.append(kwargs)
+        return mpu
+
+    monkeypatch.setattr(UlyssesSPAttentionHF, "register_with_transformers", classmethod(register))
+    result = groups.register_hf_ulysses(
+        holder, core_attn_implementation="flash_attention_2", sp_size=2, micro_batch_size=1
+    )
+    assert result == (mpu, "group", 2, 0)
+    assert calls[0]["model_name_or_path"] is holder
