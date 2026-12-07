@@ -17,6 +17,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from packaging.version import Version
+from vllm import __version__ as vllm_version
+
+if Version(vllm_version) >= Version("0.34.0"):
+    pytest.skip("ModelRunner V1 metadata applies to vLLM 0.33", allow_module_level=True)
 from vllm.model_executor.layers.attention import mla_attention
 from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonImpl
 from vllm.utils import torch_utils

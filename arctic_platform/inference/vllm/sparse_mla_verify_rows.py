@@ -37,28 +37,29 @@ def ensure_sparse_mla_verify_rows_skip_dense_mha() -> None:
     if getattr(original, "_arctic_verify_rows", False):
         return
 
-    make_slice = ubatch_utils._make_metadata_with_slice
+    make_slice = getattr(ubatch_utils, "_make_metadata_with_slice", None)
+    if make_slice is not None:
+        @wraps(make_slice)
+        def slice_with_phase(ubatch_slice, attn_metadata):
+            result = make_slice(ubatch_slice, attn_metadata)
+            if attn_metadata.is_prefilling is not None:
+                result.is_prefilling = attn_metadata.is_prefilling[ubatch_slice.request_slice]
+            return result
 
-    @wraps(make_slice)
-    def slice_with_phase(ubatch_slice, attn_metadata):
-        result = make_slice(ubatch_slice, attn_metadata)
-        if attn_metadata.is_prefilling is not None:
-            result.is_prefilling = attn_metadata.is_prefilling[ubatch_slice.request_slice]
-        return result
+        ubatch_utils._make_metadata_with_slice = slice_with_phase
 
     @wraps(original)
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = original(self, common_prefix_len, common_attn_metadata, fast_build)
-        is_prefilling = common_attn_metadata.is_prefilling
         prefill = metadata.prefill
-        if prefill is not None and prefill.use_dense_mha and is_prefilling is not None:
+        is_prefilling = common_attn_metadata.is_prefilling
+        if prefill is not None and is_prefilling is not None:
             rows = slice(metadata.num_decodes, metadata.num_decodes + metadata.num_prefills)
             if not is_prefilling[rows].all():
+                # Host context lengths can include rejected drafts under async scheduling.
                 prefill.use_dense_mha = False
-                # The masked-MHA selector can otherwise re-enter unmasked forward_mha below index_topk.
                 prefill.topk_mask_workspace = None
         return metadata
 
     build._arctic_verify_rows = True
-    ubatch_utils._make_metadata_with_slice = slice_with_phase
     SparseMLACommonMetadataBuilder.build = build
