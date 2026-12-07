@@ -20,6 +20,7 @@ from arctic_platform.inference.server.chat import (
     ChatPrompt,
     validate_chat_prompt,
 )
+from arctic_platform.inference.server.media_prompts import is_media_prompt, valid_token_ids
 
 logger = logging.getLogger(__name__)
 
@@ -215,13 +216,19 @@ def schema_depth(value) -> int:
 
 
 def validate_request(prompt, sampling_params):
-    if isinstance(prompt, str):
+    """Check a stream's prompt and sampling parameters; return copies of both.
+
+    A stream takes no media: a prompt with ``multi_modal_data`` is refused, and
+    media prompts go through ``generate``. Streaming media can come with a caller
+    that needs it.
+    """
+    if is_media_prompt(prompt):
+        raise ValueError("Streams take no multi_modal_data; media prompts go through generate")
+    elif isinstance(prompt, str):
         if not prompt or len(prompt.encode("utf-8")) > 1024 * 1024:
             raise ValueError("Prompt must contain 1..1048576 UTF-8 bytes")
     elif isinstance(prompt, list):
-        if not 0 < len(prompt) <= 131072 or any(
-            type(token) is not int or not 0 <= token < 2**31 for token in prompt
-        ):
+        if not valid_token_ids(prompt):
             raise ValueError("Prompt must contain 1..131072 nonnegative token IDs")
         prompt = list(prompt)
     elif isinstance(prompt, ChatPrompt):
@@ -769,11 +776,16 @@ class EngineStream:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            # Imported here: clients load this module without vLLM.
+            from vllm.v1.engine.exceptions import EngineDeadError
+
             param = None
             if isinstance(exc, StreamError):
                 code = exc.code
                 context_limit_source = exc.context_limit_source
                 param = exc.param
+            elif isinstance(exc, EngineDeadError):
+                code, context_limit_source = "engine_dead", None
             else:
                 code, context_limit_source = classify_engine_error(exc)
             self.buffer.fail(
@@ -1235,6 +1247,8 @@ class ClientStream(AsyncIterator):
                     raise StreamError("scheduler_stopped")
                 self.worker = self.scheduler._take(self.request, stream=True)
                 if self.worker is None:
+                    if (death := self.scheduler._pool_error()) is not None:
+                        raise death()
                     await self.scheduler._wake.wait()
             self.submitted_at = time.time()
             self.registration = asyncio.ensure_future(
@@ -1297,6 +1311,11 @@ class ClientStream(AsyncIterator):
                 or not isinstance(event["param"], str)
             ):
                 raise StreamError("invalid_terminal_error")
+            if event["code"] == "engine_dead":
+                from vllm.v1.engine.exceptions import EngineDeadError
+
+                self.worker.quarantine(EngineDeadError)
+                event = {**event, "code": "engine_error"}
             result = await self.abort(event["code"])
             self.error_delivered = True
             if result["status"] == "cleanup_unconfirmed":
@@ -1395,7 +1414,8 @@ class ClientStream(AsyncIterator):
                     status = result["status"]
                     if status == "not_found":
                         status = "already_terminal"
-            except Exception:
+            except Exception as exc:
+                self.worker.record_death(exc)
                 status = "cleanup_unconfirmed"
         if self.remote_stream is not None:
             import ray
@@ -1417,6 +1437,7 @@ class ClientStream(AsyncIterator):
         self.closed = True
         if self.worker is not None:
             self.worker.active_requests = max(0, self.worker.active_requests - 1)
+            self.worker.release_key(self.request)
             self.worker.streaming_requests = max(0, self.worker.streaming_requests - 1)
         if self.usage is not None and self.error is None:
             from arctic_platform.inference.server.metrics import RequestRecord
