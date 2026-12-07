@@ -42,10 +42,14 @@ _SUPPORTED_X = (torch.bfloat16, torch.float16)
 _SUPPORTED_RESIDUAL = (torch.bfloat16, torch.float16, torch.float32)
 
 
+def fused_norm_requested() -> bool:
+    """Whether ARCTIC_FUSED_ADD_RMS_NORM=1 is set and Triton is available."""
+    return HAVE_TRITON and os.environ.get("ARCTIC_FUSED_ADD_RMS_NORM", "0") == "1"
+
+
 def fused_norm_enabled(x: torch.Tensor, residual: torch.Tensor) -> bool:
     return (
-        HAVE_TRITON
-        and os.environ.get("ARCTIC_FUSED_ADD_RMS_NORM", "0") == "1"
+        fused_norm_requested()
         and x.is_cuda
         and x.dtype in _SUPPORTED_X
         and residual.dtype in _SUPPORTED_RESIDUAL

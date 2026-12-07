@@ -617,9 +617,20 @@ def install_packed_seq_tiled_remat(model: nn.Module, token_budget: int, tile_for
 
 
 def _chunk_parity_norms(model: nn.Module, token_budget: int) -> int:
-    """Give fp32-parity fused norms the mixer token budget, so their fp32 backward does not span the whole row."""
-    from arctic_platform.model.implementations.gpu import qwen3_5_dense_parity
+    """Give fp32-parity fused norms the mixer token budget, so their fp32 backward does not span the whole row.
 
+    Skipped when the Triton fused norm is requested (ARCTIC_FUSED_ADD_RMS_NORM=1): its backward allocates only its
+    outputs, so there are no full-row fp32 temporaries to bound, and chunking only adds launches. On one H200,
+    Qwen3.5-4B tiling at 229,376 tokens was 0.47 s faster per forward + backward unchunked with the same peak memory,
+    and still fit at its 368,640-token wall. Inputs the fused kernel does not take (fp32, CPU) then run the eager
+    formula over the whole row.
+    """
+    from arctic_platform.model.implementations.gpu import qwen3_5_dense_parity
+    from arctic_platform.model.implementations.gpu.fused_add_rms_norm_triton import fused_norm_requested
+
+    if fused_norm_requested():
+        logger.info("tiled_remat: fp32-parity fused norms left unchunked (ARCTIC_FUSED_ADD_RMS_NORM=1)")
+        return 0
     if not any(hasattr(m, qwen3_5_dense_parity._NORM_EPSILON_ATTRIBUTE) for m in model.modules()):
         return 0
     n_norms = qwen3_5_dense_parity.chunk_fused_norms(model, token_budget)

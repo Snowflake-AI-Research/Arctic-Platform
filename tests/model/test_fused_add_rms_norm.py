@@ -23,7 +23,9 @@ import pytest
 import torch
 
 from arctic_platform.model.implementations.gpu import fused_add_rms_norm_triton
+from arctic_platform.model.implementations.gpu import qwen3_5_dense_parity
 from arctic_platform.model.implementations.gpu import vllm_rounding
+from arctic_platform.model.patches import packed_seq_tiled_remat
 from arctic_platform.testing_utils import set_seed
 
 _EPS = 1e-6
@@ -89,6 +91,18 @@ def test_fused_is_no_less_accurate_than_eager(monkeypatch, rows, hidden, x_dtype
         # Small slack for values that round to the neighbouring representable number on one path only.
         assert fused_error.mean() <= eager_error.mean() * 1.05 + 1e-12, name
         assert fused_error.max() <= eager_error.max() * 1.5 + 1e-9, name
+
+
+@pytest.mark.skipif(not fused_add_rms_norm_triton.HAVE_TRITON, reason="needs Triton")
+@pytest.mark.parametrize("fused", [False, True])
+def test_tiled_remat_chunks_norms_only_without_the_fused_kernel(monkeypatch, fused):
+    calls = []
+    monkeypatch.setattr(qwen3_5_dense_parity, "chunk_fused_norms", lambda model, budget: calls.append(budget) or 1)
+    monkeypatch.setenv("ARCTIC_FUSED_ADD_RMS_NORM", "1" if fused else "0")
+    model = torch.nn.Module()
+    setattr(model, qwen3_5_dense_parity._NORM_EPSILON_ATTRIBUTE, _EPS)
+    assert packed_seq_tiled_remat._chunk_parity_norms(model, 8192) == (0 if fused else 1)
+    assert calls == ([] if fused else [8192])
 
 
 @_needs_triton_on_cuda
