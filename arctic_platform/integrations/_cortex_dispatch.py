@@ -137,7 +137,8 @@ def _declaring_skyrl_frame(batch: dict) -> dict:
     scores the token after the row. Declared, the payload moves all three one column left together.
 
     ``old_log_probs`` is token-aligned only on a SkyRL that moves it onto the token before sending (the fork's
-    ``_align_predict_next_log_probs``); the upstream ``skyrl-v0.3.0`` trainer sends it predict-next.
+    ``_align_predict_next_log_probs``, commit ``e8d3ad63``), so the Cortex recipe pins that fork and its launcher
+    refuses a checkout without the commit; the upstream ``skyrl-v0.3.0`` trainer sends it predict-next.
     """
     from arctic_platform.common.loss_frame import LOSS_FRAME_KEY
     from arctic_platform.common.loss_frame import TOKEN_ALIGNED

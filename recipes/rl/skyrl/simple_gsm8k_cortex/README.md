@@ -32,8 +32,8 @@ pattern upstream's `integrations/arctic_rl/examples/` launchers use.
 curl -LsSf https://astral.sh/uv/install.sh | sh
 source $HOME/.local/bin/env   # if uv is not already on your PATH
 
-git clone https://github.com/NovaSky-AI/SkyRL
-git -C SkyRL checkout skyrl-v0.3.0
+git clone https://github.com/sfc-gh-truwase/SkyRL
+git -C SkyRL checkout 135e8be2e50c695fbecc47471e74719f385662d1   # branch cortex-training-for-novasky-pr
 export SKYRL_HOME=$PWD/SkyRL
 ```
 
@@ -49,17 +49,17 @@ driver needs `[sft]` for the RL client's imports, not `[rl]`: `[rl]` adds
 `arctic-inference`, which compiles from source and is unused when Cortex
 serves sampling.
 
-**On the tag.** This recipe runs on upstream `skyrl-v0.3.0`, not the fork pin
-that [`../README.md`](../README.md) prescribes for the FSDP recipes. It never
-constructs an FSDP worker, so the `named_non_persistent_buffers` breakage that
-keeps those recipes on the fork does not reach this path.
+**On the pin.** This recipe runs on the Snowflake SkyRL fork
+(`sfc-gh-truwase/SkyRL`, branch `cortex-training-for-novasky-pr`) at `135e8be2`, not on
+upstream `skyrl-v0.3.0` and not on the FSDP recipes' pin in [`../README.md`](../README.md). It never constructs an
+FSDP worker, so the `named_non_persistent_buffers` breakage that keeps those recipes on their own pin does not reach
+this path.
 
-The shim declares `loss_frame='token_aligned'` for SkyRL batches. That is right
-for `loss_mask` and `advantages` on any SkyRL, and for `old_log_probs` only on a
-SkyRL that moves them onto the token before sending (fork commit `e8d3ad63`,
-`_align_predict_next_log_probs`). `skyrl-v0.3.0` sends them in the predict-next
-frame, so the shim would shift them one column too far; do not train on a tag
-without that commit until the shim or SkyRL declares the frame per tensor.
+The fork is required, not optional. The shim declares `loss_frame='token_aligned'` for SkyRL batches, which is right
+for `loss_mask` and `advantages` on any SkyRL but for `old_log_probs` only on a SkyRL that moves them onto the token
+before sending (`_align_predict_next_log_probs`, fork commit `e8d3ad63`); `skyrl-v0.3.0` sends them predict-next, so the
+shim would shift them one column too far. The fork also carries the Cortex forward-only posts and `prefix_sharing`
+that this recipe uses. The launcher refuses a `SKYRL_HOME` that does not contain `e8d3ad63`.
 
 ## 2. Set Cortex env
 

@@ -3,7 +3,8 @@
 # Cortex sub-jobs own training + sampling; the SkyRL driver is CPU-only.
 #
 # Pre-reqs (see README.md):
-#   1. SkyRL cloned at skyrl-v0.3.0 with SKYRL_HOME exported.
+#   1. The Snowflake SkyRL fork cloned at the commit README.md names (it must contain e8d3ad63) with SKYRL_HOME
+#      exported.
 #   2. ARCTIC_CORTEX_* env vars set (see README.md step 2).
 #   3. Data: README.md step 3 -> $DATA_DIR/{train,validation}.parquet.
 #
@@ -54,6 +55,14 @@ fi
 
 if [[ -z "${SKYRL_HOME:-}" || ! -d "${SKYRL_HOME}/integrations/arctic_rl" ]]; then
     echo "ERROR: SKYRL_HOME is unset or doesn't contain integrations/arctic_rl/."
+    exit 1
+fi
+# The shim declares SkyRL's old_log_probs token-aligned; only a SkyRL that moves them onto the token before sending
+# (fork commit e8d3ad63) sends them that way. Upstream skyrl-v0.3.0 sends them predict-next.
+if git -C "${SKYRL_HOME}" rev-parse --git-dir >/dev/null 2>&1 \
+        && ! git -C "${SKYRL_HOME}" merge-base --is-ancestor e8d3ad63 HEAD 2>/dev/null; then
+    echo "ERROR: ${SKYRL_HOME} does not contain fork commit e8d3ad63 (old_log_probs on the token)."
+    echo "       Clone https://github.com/sfc-gh-truwase/SkyRL and check out the commit README.md names."
     exit 1
 fi
 export PYTHONPATH="${SKYRL_HOME}:${PYTHONPATH:-}"
