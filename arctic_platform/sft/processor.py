@@ -31,6 +31,7 @@ from typing import Any
 
 import torch
 
+from arctic_platform.common.packing.media_spec import IMAGE_MEDIA
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import _resolve_fn
 from arctic_platform.common.registry import register_loss_fn
@@ -45,7 +46,6 @@ from arctic_platform.common.utils.tiled_logits import logprobs_entropy_from_flat
 from arctic_platform.common.utils.tiled_logits import pad_rows_for_shards
 from arctic_platform.common.utils.tiled_logits import tiled_logprobs_entropy_from_hidden
 from arctic_platform.common.utils.tiled_logits import uniform_tile_shards
-from arctic_platform.common.utils.vision import unpad_vision_inputs
 
 # Valid ``logits_optimization`` modes for sft_ce. ``none`` keeps the classic
 # full-logits path (``sft_ce_loss``); ``compute`` / ``memory`` compute the CE
@@ -352,13 +352,10 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
         attn = batch["attention_mask"]
         if not bool(torch.all(attn != 0).item()):
             model_kwargs["attention_mask"] = attn
-    # Vision-language models (loader option modality="vision_language"): row-aligned layout, see common/utils/vision.py.
-    if batch.get("pixel_values") is not None:
-        if batch.get("image_grid_thw") is None:
-            raise ValueError("pixel_values requires image_grid_thw")
-        model_kwargs["pixel_values"], model_kwargs["image_grid_thw"] = unpad_vision_inputs(
-            batch["pixel_values"], batch["image_grid_thw"]
-        )
+    # Vision-language models (loader option modality="vision_language") take the images flat, in row order.
+    if batch.get(IMAGE_MEDIA.values_key) is not None:
+        model_kwargs[IMAGE_MEDIA.values_key] = batch[IMAGE_MEDIA.values_key]
+        model_kwargs[IMAGE_MEDIA.grid_key] = batch[IMAGE_MEDIA.grid_key]
     if batch.get("mm_token_type_ids") is not None:
         model_kwargs["mm_token_type_ids"] = batch["mm_token_type_ids"]
     if not need_logits:
@@ -366,19 +363,37 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
     return model_kwargs
 
 
-def _refuse_media(batch: dict) -> None:
-    """Refuse a batch with media leaves: this pipeline gives the model text inputs only."""
+def _check_media(engine, batch: dict) -> None:
+    """Images (``IMAGE_MEDIA`` leaves, Qwen-VL layout) are the one media this pipeline forwards; refuse the rest.
+
+    Image ``i`` belongs to row ``image_row_ids[i]``. The HF model matches images to placeholder tokens in flattened
+    ``input_ids`` order, so the leaves must agree with the rows and stay in row order (``check_media``).
+    """
     from arctic_platform.common.packing import MEDIA_BYTES_KEYS
+    from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
     from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import batch_num_rows
+    from arctic_platform.common.packing import check_media
     from arctic_platform.common.packing import registered_media_keys
 
     media_keys = registered_media_keys() | set(MEDIA_BYTES_KEYS.values())
-    keys = sorted(key for key in batch if key in media_keys and batch[key] is not None)
+    keys = sorted(key for key in batch if key in media_keys and batch[key] is not None and key not in IMAGE_MEDIA.keys)
     if keys:
         raise MediaBatchError(
-            f"run_sft_pipeline gives the model text inputs only, so media leaves {keys} would be dropped and their"
-            " placeholder tokens trained as text"
+            f"run_sft_pipeline forwards images only, so media leaves {keys} would be dropped and their placeholder"
+            " tokens trained as text"
         )
+    images = {key: batch[key] for key in IMAGE_MEDIA.keys if batch.get(key) is not None}
+    if not images:
+        return
+    config = getattr(getattr(engine, "module", engine), "config", None)
+    if getattr(config, "vision_config", None) is None:
+        raise MediaBatchError(
+            f"run_sft_pipeline got a model without a vision tower, so media leaves {sorted(images)} would be dropped;"
+            " load it with the huggingface loader option modality='vision_language'"
+        )
+    merge = QWEN_VL_MEDIA_SPEC.spatial_merge_size(config)
+    check_media(images, batch_num_rows(batch), spec=QWEN_VL_MEDIA_SPEC, spatial_merge_size=merge)
 
 
 def run_sft_pipeline(
@@ -396,12 +411,13 @@ def run_sft_pipeline(
     Packed batches (Axolotl ``sample_packing``) additionally carry
     ``position_ids`` with per-document resets; those are forwarded so HF FA2
     can run varlen attention instead of a dense padded rectangle. No GRPO
-    packing/unpad pipeline — SFT stays on the plain HF causal-LM surface, so a
-    batch with media leaves is refused (``MediaBatchError``).
+    packing/unpad pipeline — SFT stays on the plain HF causal-LM surface. A
+    vision-language model also takes images (``_check_media``); any other
+    media leaf is refused (``MediaBatchError``).
     """
     from arctic_platform import sft_profile
 
-    _refuse_media(batch)
+    _check_media(engine, batch)
     see_memory_usage("run_sft_pipeline start", force=True)
     loss_fn_name = processing.get("loss_fn", "sft")
     config = processing.get("config", {}) or {}

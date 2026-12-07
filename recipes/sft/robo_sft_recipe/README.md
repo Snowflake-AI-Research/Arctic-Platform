@@ -19,7 +19,7 @@ templating, image preprocessing, assistant-only labels, prefix-pack `supervise_t
 | Change | Why |
 |---|---|
 | Loader options `modality="vision_language"`, `freeze_vision` | The default loader builds `AutoModelForCausalLM`, which drops Qwen3.5's vision tower. These load `AutoModelForImageTextToText` and freeze the tower. |
-| `arctic_platform.common.utils.vision`: `pack_vision_inputs` / `unpad_vision_inputs` | Image tensors on the wire keep one leading row per sample (`pixel_values [B, P, D]`, `image_grid_thw [B, N, 3]`), because the server splits every tensor on dim 0 over ranks. The client packs, the server restores the flat Qwen-VL layout. `pixel_values`, `image_grid_thw` and `mm_token_type_ids` are forwarded to the model. |
+| Images in `run_sft_pipeline` and the on-prem DP split | Images ride as the media leaves of `docs/packing.md` (`pixel_values`, `image_grid_thw`, `image_row_ids`). Given a list of microbatches and `meta["spatial_merge_size"]`, the server cuts each microbatch's images with their rows (`split_media_batch`) instead of refusing them. `run_sft_pipeline` checks them (`check_media`), forwards `pixel_values`, `image_grid_thw` and `mm_token_type_ids` to the model, and still refuses video and any other media. |
 | `meta["loss_token_normalizer"]` (`sft_ce`) | Divides by a constant `C` instead of the step's own token count (CaPtain `--loss-tokens-per-step`). |
 | `batch["loss_weights"]` `[B, S]` (`sft_ce`) | Per-token loss weights (CaPtain's weighted visual-QA rows). |
 | Rank-uniform LM-head tiles (`uniform_tile_shards`) | Under ZeRO-3 every tile gathers the `lm_head` weight collectively. Ranks that needed a different tile count deadlocked; the count is now the max over ranks and rows are zero-padded to it. |
