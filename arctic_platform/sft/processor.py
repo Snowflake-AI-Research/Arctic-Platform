@@ -120,7 +120,6 @@ LOGIT_LOSS_FNS = {"sft_ce"}
 # Dispatched by ``run_sft_pipeline`` in the DeepSpeed worker.
 SFT_LOSS_FNS = {"sft", "sft_ce"}
 
-
 # Opt-in: worker injects ``global_num_tokens`` + ``dp_size`` before the loss runs.
 SFT_GLOBAL_TOKEN_LOSS_FNS = {"sft_ce"}
 
