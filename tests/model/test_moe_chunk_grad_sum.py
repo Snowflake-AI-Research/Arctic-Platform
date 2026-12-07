@@ -165,7 +165,9 @@ def test_inkling2_expert_lora_chunked_dispatch_matches_single_dispatch(monkeypat
             parameter.normal_(std=0.1)
     model = get_peft_model(
         model,
-        LoraConfig(r=8, lora_alpha=16, target_modules=[], target_parameters=["experts.w1", "experts.w2", "experts.w3"]),
+        LoraConfig(
+            r=8, lora_alpha=16, target_modules=[], target_parameters=["experts.w1", "experts.w2", "experts.w3"]
+        ),
         autocast_adapter_dtype=False,
     )
     install_unfused_expert_lora_activation()
