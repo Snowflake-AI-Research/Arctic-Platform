@@ -131,6 +131,38 @@ def test_iter_model_weights_forwards_complete_hf_export_mode():
     assert received == [True]
 
 
+@pytest.mark.parametrize("is_master", [False, True])
+@pytest.mark.parametrize("include_skipped", [False, True])
+@pytest.mark.parametrize("coordinated", [False, True])
+@pytest.mark.parametrize("after_tensor", [False, True])
+def test_checkpoint_coordinated_abort_boundary(is_master, include_skipped, coordinated, after_tensor):
+    from arctic_platform.model.weight_export import CollectiveWeightExportError
+
+    model = nn.Linear(2, 2)
+    error_type = CollectiveWeightExportError if coordinated else RuntimeError
+    reached = []
+
+    def builder(_model):
+        def iterator(*, include_skipped=False):
+            if after_tensor:
+                reached.append("ordinary stream completed")
+                if is_master:
+                    yield "registered.weight", model.weight
+            raise error_type("coordinated sidecar failure")
+            yield "unreachable", model.weight
+
+        return iterator
+
+    register_weight_export(model, WeightExportContract(hf=builder))
+    stream = iter_model_weights(model, "hf", is_master=is_master, is_zero3=False, include_skipped=include_skipped)
+    if coordinated and include_skipped and not is_master:
+        assert list(stream) == []
+    else:
+        with pytest.raises(error_type, match="coordinated sidecar failure"):
+            list(stream)
+    assert reached == (["ordinary stream completed"] if after_tensor else [])
+
+
 def test_iter_lora_weights_normalizes_dense_adapter_names():
     tensor = torch.ones(2, 2)
     model = _Model(
@@ -765,13 +797,7 @@ def test_hf_checkpoint_export_of_a_peft_model_writes_the_unmerged_base(monkeypat
     from peft import LoraConfig
     from peft import get_peft_model
 
-    class AdapterBase(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.proj = nn.Linear(4, 4, bias=False)
-            self.config = dict(model_type="test")
-
-    model = get_peft_model(AdapterBase(), LoraConfig(r=2, target_modules=["proj"]))
+    model = get_peft_model(_AdapterBase(), LoraConfig(r=2, target_modules=["proj"]))
     base_weight = model.base_model.model.proj.base_layer.weight
 
     with pytest.raises(ValueError, match="weight_format='lora'"):
