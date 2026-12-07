@@ -3115,31 +3115,27 @@ def _pin_fla_autotuners() -> int:
 
 def _log_triton_compiles() -> None:
     """Debug: log every Triton compile on rank 0 (kernel, seconds, the phase it ran in), to tell compile stalls from
-    slow kernels."""
+    slow kernels. Every kernel's cache miss goes through ``JITFunction._do_compile`` (each kernel keeps its own
+    reference to ``compile``)."""
     import logging
     import time
 
-    import triton.compiler.compiler as compiler
     import triton.runtime.jit as jit
 
-    original = compiler.compile
+    original = jit.JITFunction._do_compile
     log = logging.getLogger(__name__)
 
-    def compile(src, *args, **kwargs):
+    def _do_compile(self, *args, **kwargs):
         begun = time.monotonic()
         try:
-            return original(src, *args, **kwargs)
+            return original(self, *args, **kwargs)
         finally:
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                name = getattr(getattr(src, "fn", None), "__name__", None) or getattr(src, "name", repr(src)[:60])
+                name = getattr(getattr(self, "fn", None), "__name__", None) or repr(self)[:60]
                 log.warning("vllm_aligned triton compile: kernel=%s seconds=%.1f phase=%s.%s call=%d", name,
                             time.monotonic() - begun, _PHASE_PREFIX.get(), ".".join(_PHASE_NAMES), _PLAN_CALLS[0])  # fmt: skip
 
-    compiler.compile = compile
-    if getattr(jit, "compile", None) is original:
-        jit.compile = compile
-    if getattr(jit.JITFunction, "compile", None) is original:
-        jit.JITFunction.compile = staticmethod(compile)
+    jit.JITFunction._do_compile = _do_compile
 
 
 def apply_vllm_aligned_glm5_next(model: Any, *, token_chunk_size: int, lm_head_fp32: bool = False,
