@@ -26,6 +26,7 @@ from torch import nn
 from arctic_platform.testing_utils import get_unique_port_number
 from arctic_platform.testing_utils import require_deepspeed
 from arctic_platform.testing_utils import require_torch_gpu
+from arctic_platform.testing_utils import require_torch_multi_gpu
 from arctic_platform.testing_utils import reserve_free_port
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
@@ -267,3 +268,163 @@ def test_heterogeneous_ulysses_roundtrips_both_head_layouts():
         assert process.exitcode == 0
     for rank, failures in sorted(results):
         assert failures == [], f"rank {rank}: {failures}"
+
+
+def _gemma_gpu_training_worker(rank: int, world: int, port: int, queue):
+    import copy
+    import traceback
+
+    try:
+        os.environ.update(
+            MASTER_ADDR="127.0.0.1",
+            MASTER_PORT=str(port),
+            RANK=str(rank),
+            WORLD_SIZE=str(world),
+            LOCAL_RANK=str(rank),
+        )
+        torch.cuda.set_device(rank)
+        import deepspeed
+        import deepspeed.comm as dist
+        from transformers import Gemma4Config
+        from transformers import Gemma4ForCausalLM
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        from arctic_platform.model.implementations.gpu.sp.heterogeneous_ulysses import (
+            HeterogeneousUlyssesSPAttentionHF,
+        )
+
+        deepspeed.init_distributed(
+            dist_backend="nccl", auto_mpi_discovery=False, distributed_port=port, rank=rank, world_size=world
+        )
+        torch.set_float32_matmul_precision("highest")
+        # Use the same math SDPA backend at both head counts.
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        set_seed(0)
+        text = Gemma4Config(
+            text_config={
+                "hidden_size": 128,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "head_dim": 32,
+                "num_global_key_value_heads": 1,
+                "global_head_dim": 64,
+                "intermediate_size": 256,
+                "sliding_window": 16,
+                "max_position_embeddings": 32,
+                "vocab_size": 32,
+                "hidden_size_per_layer_input": 0,
+                "attention_k_eq_v": True,
+                "attn_implementation": "sdpa",
+            }
+        ).get_text_config()
+        text._attn_implementation = "sdpa"
+        text.allow_global_per_layer_attribute_access = True
+        reference = Gemma4ForCausalLM(text).cuda(rank).train()
+        model = copy.deepcopy(reference)
+        # Token 0 is the model's padding ID; every position here is a real token.
+        ids = torch.arange(1, 9, device=rank).view(1, 8)
+        positions = torch.arange(8, device=rank).view(1, 8)
+        targets = torch.roll(ids, shifts=-1, dims=-1)
+
+        # Match each rank's linear input shape while leaving reference attention unsharded.
+        def chunk_linear(module, inputs, output):
+            value = inputs[0]
+            if value.ndim != 3 or value.shape[1] != 8:
+                return output
+            return torch.cat(
+                [torch.nn.functional.linear(part, module.weight, module.bias) for part in value.chunk(world, dim=1)],
+                dim=1,
+            )
+
+        handles = [
+            module.register_forward_hook(chunk_linear)
+            for module in reference.modules()
+            if isinstance(module, torch.nn.Linear)
+        ]
+        try:
+            baseline_logits = reference(input_ids=ids, position_ids=positions, use_cache=False).logits
+        finally:
+            for handle in handles:
+                handle.remove()
+        baseline_loss = torch.nn.functional.cross_entropy(baseline_logits.reshape(-1, 32), targets.reshape(-1))
+        baseline_loss.backward()
+
+        original_attention = ALL_ATTENTION_FUNCTIONS["sdpa"]
+        attention = HeterogeneousUlyssesSPAttentionHF(
+            attn=original_attention,
+            batch_size=1,
+            attn_head_count=text.num_attention_heads,
+            attn_head_size=text.head_dim,
+            kv_head_count=text.num_key_value_heads,
+            num_hidden_layers=text.num_hidden_layers,
+            process_group=dist.get_world_group(),
+            seq_length_is_variable=True,
+        )
+
+        def wrapped(module, query, key, value, attention_mask, *args, **kwargs):
+            return attention(module, query, key, value, None, *args, **kwargs)
+
+        ALL_ATTENTION_FUNCTIONS["sdpa"] = wrapped
+        try:
+            lo, hi = rank * 4, (rank + 1) * 4
+            local_logits = model(input_ids=ids[:, lo:hi], position_ids=positions[:, lo:hi], use_cache=False).logits
+            loss = (
+                torch.nn.functional.cross_entropy(
+                    local_logits.reshape(-1, 32), targets[:, lo:hi].reshape(-1), reduction="sum"
+                )
+                / 8
+            )
+            loss.backward()
+            outputs = [torch.empty_like(local_logits) for _ in range(world)]
+            dist.all_gather(outputs, local_logits.detach())
+            torch_assert_close(torch.cat(outputs, dim=1), baseline_logits.detach(), rtol=0, atol=1e-5)
+            total_loss = loss.detach().clone()
+            dist.all_reduce(total_loss)
+            torch_assert_close(total_loss, baseline_loss.detach(), rtol=0, atol=1e-5)
+            for (name, parameter), (baseline_name, baseline_parameter) in zip(
+                model.named_parameters(), reference.named_parameters(), strict=True
+            ):
+                assert name == baseline_name
+                if baseline_parameter.grad is None:
+                    assert parameter.grad is None, name
+                    continue
+                dist.all_reduce(parameter.grad)
+                torch_assert_close(parameter.grad, baseline_parameter.grad, rtol=0, atol=1e-5, msg=name)
+                torch_assert_close(
+                    parameter.detach() - 0.01 * parameter.grad,
+                    baseline_parameter.detach() - 0.01 * baseline_parameter.grad,
+                    rtol=0,
+                    atol=1e-6,
+                    msg=name,
+                )
+            queue.put((rank, None))
+        finally:
+            ALL_ATTENTION_FUNCTIONS["sdpa"] = original_attention
+            torch.distributed.destroy_process_group()
+    except BaseException:
+        queue.put((rank, traceback.format_exc()))
+
+
+@require_deepspeed
+@require_torch_multi_gpu
+def test_gemma4_gpu_sequence_parallel_training_matches_shape_matched_reference():
+    port = reserve_free_port(get_unique_port_number() + 1, span=7)
+    context = torch.multiprocessing.get_context("spawn")
+    queue = context.Queue()
+    processes = [context.Process(target=_gemma_gpu_training_worker, args=(rank, 2, port, queue)) for rank in range(2)]
+    try:
+        for process in processes:
+            process.start()
+        for _ in processes:
+            rank, error = queue.get(timeout=180)
+            assert error is None, f"rank {rank}: {error}"
+    finally:
+        for process in processes:
+            process.join(timeout=10)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+    assert all(process.exitcode == 0 for process in processes)
