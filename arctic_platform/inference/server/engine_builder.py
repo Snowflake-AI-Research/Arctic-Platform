@@ -35,7 +35,7 @@ import stat
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 from arctic_platform.inference.server.chat import ChatModel, resolve_chat_model
@@ -45,6 +45,11 @@ from arctic_platform.inference.vllm.startup_error import (
     earliest_startup_error,
 )
 from arctic_platform.inference.vllm.xgrammar_stop_mask import ensure_xgrammar_stop_mask_fix
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.reasoning import ReasoningParser
+    from vllm.v1.engine.async_llm import AsyncLLM
 
 logger = logging.getLogger("arctic_platform.inference.server")
 
@@ -507,11 +512,11 @@ class BuiltEngine:
     deleted when it is garbage-collected.
     """
 
-    llm: Any
-    vllm_config: Any
+    llm: AsyncLLM
+    vllm_config: VllmConfig
     chat_model: ChatModel | None
     chat_only_reasoner: bool
-    reasoning_parser: Any
+    reasoning_parser: ReasoningParser | None
     grammar_stop_token_ids: tuple[int, ...]
     return_reasoning_content: bool
     structured_outputs_enabled_in_reasoning: bool

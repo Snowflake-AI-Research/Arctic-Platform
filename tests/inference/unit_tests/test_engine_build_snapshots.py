@@ -20,8 +20,9 @@ callers do, runs the real engine-argument and engine-config code, and stops at
 ``AsyncLLM.from_vllm_config``, so no weights load. The snapshot records named
 engine settings (not the whole config, which changes with the GPU type and with
 fields vLLM adds) and the chat, reasoning, grammar and LoRA state kept beside
-the engine. Both entry points must match the same snapshot. The snapshots hold today's behaviour, not a spec: a case can record
-something worth changing, and the change then re-records it.
+the engine. Both entry points must match the same snapshot. The snapshots hold
+today's behaviour, not a spec: a case can record something worth changing, and
+the change then re-records it.
 
 ``create_engine_config`` needs a CUDA platform, so this runs on a GPU host; CI
 skips ``tests/inference``. Run it before and after changing engine construction.
@@ -327,7 +328,7 @@ def test_engine_build_matches_snapshot(entry, case, request, monkeypatch):
         _run_in_child(f"{entry}-{case}")
         return
     if WRITE and entry != "initialize":
-        pytest.skip(f"{WRITE_ENV}=1 records through initialize, which main also has")
+        pytest.skip(f"{WRITE_ENV}=1 records through initialize, which the code before your change also has")
     models = request.getfixturevalue("models")
     engine_kwargs, extra_env = _cases(models)[case]
     vllm_config, from_kwargs, state, calls = BUILDS[entry](engine_kwargs, extra_env, monkeypatch)

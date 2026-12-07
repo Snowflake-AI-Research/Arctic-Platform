@@ -15,18 +15,29 @@
 
 """``engine_builder.build_engine``: the three steps, their order, and the retry contract.
 
-These run on CPU: the steps, or the engine-args and engine constructors, are
-replaced with fakes, so no vLLM config or GPU is needed. The real build is
-covered by ``test_engine_build_snapshots.py`` on a GPU host.
+These run on CPU, in CI's streaming suite: the steps, or the engine-args and
+engine constructors, are replaced with fakes, so no vLLM or GPU is needed. The
+real build is covered by ``unit_tests/test_engine_build_snapshots.py`` on a GPU host.
 """
 
 import asyncio
 import os
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
 
-from arctic_platform.inference.server import engine_builder
+from cpu_support import load_library
+
+if os.environ.get("ARCTIC_RUN_GPU_TESTS") == "1":
+    pytest.skip(
+        "CPU fake-engine harness must run separately from GPU tests",
+        allow_module_level=True,
+    )
+
+load_library()
+from arctic_platform.inference.server import engine_builder  # noqa: E402
 
 
 def _record(calls, name, result=None):
@@ -141,7 +152,10 @@ def test_build_engine_shuts_the_engine_down_when_finish_fails(monkeypatch, shutd
 
 def test_prepare_pops_serving_options_and_applies_extra_env(monkeypatch, tmp_path):
     (tmp_path / "adapter_config.json").write_text('{"target_modules": ["q_proj"]}')
-    monkeypatch.setattr("vllm.plugins.load_general_plugins", lambda: None)
+    plugins = types.ModuleType("vllm.plugins")
+    plugins.load_general_plugins = lambda: None
+    monkeypatch.setitem(sys.modules, "vllm.plugins", plugins)
+    monkeypatch.setattr(sys.modules["vllm"], "plugins", plugins, raising=False)
     monkeypatch.setattr(engine_builder, "arctic_inference_effective_enabled", lambda: False)
     monkeypatch.setattr(engine_builder, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(engine_builder, "ensure_xgrammar_stop_mask_fix", lambda: None)
