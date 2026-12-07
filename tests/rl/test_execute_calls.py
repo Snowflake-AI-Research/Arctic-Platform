@@ -432,6 +432,73 @@ def test_every_call_is_validated_before_the_first_forward():
     assert forwards == [] and starts == [] and engine.backwards == 0
 
 
+def _vote_run(batch, plan, vote, *, reject=False):
+    engine = Engine()
+    forwards = []
+    engine.module.register_forward_hook(lambda *_: forwards.append(True))
+    loss_object = resolve_loss(PROCESSING["loss_fn"])
+    if reject:
+
+        def refuse(context, config):
+            raise ValueError("this shard's calls are refused")
+
+        loss_object.validation_callback = refuse
+    execute_calls(
+        engine,
+        batch,
+        META,
+        PROCESSING,
+        plan,
+        backward=True,
+        device="cpu",
+        loss_object=loss_object,
+        preflight_vote=vote,
+    )
+    return forwards
+
+
+def test_a_rank_that_passed_its_checks_stops_when_another_rank_refused():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    seen = []
+    forwards = []
+
+    def a_peer_refused(failed):
+        seen.append(failed)
+        return True
+
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        forwards = _vote_run(batch, plan, a_peer_refused)
+    assert seen == [False] and forwards == []
+
+
+def test_a_rank_that_refused_raises_its_own_error_after_voting():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    seen = []
+
+    def vote(failed):
+        seen.append(failed)
+        return failed
+
+    with pytest.raises(ValueError, match="this shard's calls are refused"):
+        _vote_run(batch, plan, vote, reject=True)
+    assert seen == [True]
+
+
+def test_every_rank_votes_once_even_when_nothing_failed():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    seen = []
+
+    def vote(failed):
+        seen.append(failed)
+        return failed
+
+    forwards = _vote_run(batch, plan, vote)
+    assert seen == [False] and forwards
+
+
 def test_forward_only_matches_and_runs_no_backward():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     processing = {"loss_fn": None, "post": ["compute_logprobs"], "config": {}}

@@ -119,9 +119,11 @@ def _warn_when_sharing_without_a_call_budget(unified) -> None:
     worker = unified.training.ds_worker_config or {}
     if worker.get("prefix_sharing") is True and "mb_spec" not in worker:
         warnings.warn(
-            "prefix_sharing without trainer.arctic_rl.max_tokens_per_mb: Cortex plans each model call against its "
-            "default token budget, and a prompt group (its prompt plus every response) that does not fit in one call "
-            "shares nothing. Set max_tokens_per_mb to at least one group's token count.",
+            "prefix_sharing without trainer.arctic_rl.max_tokens_per_mb: Cortex plans each model call against the "
+            "server's default token budget (the request's own max_token_len_per_gpu is not used there). A prompt "
+            "group whose prompt and responses exceed it is split across calls and each piece stores the prompt "
+            "again, so the speedup shrinks with the split. Set max_tokens_per_mb to at least one group's token "
+            "count.",
             stacklevel=3,
         )
 

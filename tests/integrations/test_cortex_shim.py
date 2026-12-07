@@ -118,4 +118,21 @@ def test_a_sharing_job_without_a_call_budget_is_warned(worker, warns):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         _warn_when_sharing_without_a_call_budget(unified)
-    assert any("shares nothing" in str(w.message) for w in caught) is warns
+    assert any("max_tokens_per_mb" in str(w.message) for w in caught) is warns
+
+
+def test_the_shim_warns_when_it_is_built_for_a_sharing_job_without_a_call_budget(monkeypatch):
+    import arctic_platform.client as client_module
+    from arctic_platform.integrations._cortex_dispatch import _CortexClientShim
+
+    monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://example.invalid")
+    monkeypatch.setattr(client_module, "AsyncArcticRLClient", lambda config, wait=True: SimpleNamespace())
+    legacy = ArcticRLClientConfig(
+        model_name="Qwen/Qwen3-0.6B", training_gpus=1, ds_worker_config={"prefix_sharing": True}
+    )
+    with pytest.warns(UserWarning, match="max_tokens_per_mb"):
+        _CortexClientShim(legacy)
+    legacy = legacy.model_copy(update={"training_config": {"mb_spec": {"max_tokens_per_mb": 8192}}})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _CortexClientShim(legacy)

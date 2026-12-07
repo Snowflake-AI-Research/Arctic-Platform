@@ -275,6 +275,7 @@ def execute_calls(
     pad_value: float | None = None,
     budgeted: bool = False,
     before_backward: Callable[[torch.Tensor], None] | None = None,
+    preflight_vote: Callable[[bool], bool] | None = None,
 ) -> dict:
     """Run a shard's scheduled calls and return its outputs in shard row order.
 
@@ -286,6 +287,9 @@ def execute_calls(
     step before it reaches the gradients belongs; it runs before that call's ``on_backward_start``, so a stop it
     raises on the first real call leaves the accumulation cycle intact, and one on a later call leaves the earlier
     calls' gradients in the engine.
+    ``preflight_vote`` takes whether this rank refused its calls before running any (a loss that cannot reduce this
+    many calls, a bad batch) and returns whether any rank did, so a refusal only some ranks reach stops them all
+    instead of leaving the rest in the first collective; it is called once on every rank, refused or not.
 
     Returns ``{"batch", "metrics"}`` and, when a loss ran, ``"avg_loss"``. ``batch`` holds the per-token outputs the
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the
@@ -316,33 +320,46 @@ def execute_calls(
         )
 
     batch = dict(batch)
-    row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
-    packed: dict[int, PackedCall] = {}
-    for call in calls:
-        if call.source_index not in packed:
-            packed[call.source_index] = pack_call(
-                batch, meta, call, device, row_action_masks=row_masks, loss=loss_object is not None
+
+    def prepare() -> tuple[dict[int, PackedCall], PackedLossReduction | None]:
+        row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
+        packed: dict[int, PackedCall] = {}
+        for call in calls:
+            if call.source_index not in packed:
+                packed[call.source_index] = pack_call(
+                    batch, meta, call, device, row_action_masks=row_masks, loss=loss_object is not None
+                )
+        if sorted(packed) != list(range(len(packed))):
+            raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
+        reduction: PackedLossReduction | None = None
+        if loss_object is not None:
+            loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
+            reduction = resolve_packed_loss_reduction(
+                processing,
+                [packed[index].context for index in range(len(packed))],
+                require_declared=False,
+                loss_object=loss_object,
             )
-    if sorted(packed) != list(range(len(packed))):
-        raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
-    reduction: PackedLossReduction | None = None
-    if loss_object is not None:
-        loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
-        reduction = resolve_packed_loss_reduction(
-            processing,
-            [packed[index].context for index in range(len(packed))],
-            require_declared=False,
-            loss_object=loss_object,
-        )
-        if reduction is None and budgeted and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities:
-            raise ValueError(
-                f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
-                f"{len(packed)} model calls a token budget cut this shard into; register it with "
-                "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide "
-                "token count, or drop the token budget"
-            )
-        for index in range(len(packed)):
-            validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+            if reduction is None and budgeted and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities:
+                raise ValueError(
+                    f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
+                    f"{len(packed)} model calls a token budget cut this shard into; register it with "
+                    "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide "
+                    "token count, or drop the token budget"
+                )
+            for index in range(len(packed)):
+                validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+        return packed, reduction
+
+    refusal: Exception | None = None
+    try:
+        packed, reduction = prepare()
+    except Exception as error:  # noqa: BLE001 -- re-raised below, once every rank has voted
+        refusal = error
+    if preflight_vote is not None and preflight_vote(refusal is not None) and refusal is None:
+        raise RuntimeError("another rank refused its calls before running them, so this rank stops with it")
+    if refusal is not None:
+        raise refusal
 
     model = _model(engine)
     counters = _routing_counters(model)
