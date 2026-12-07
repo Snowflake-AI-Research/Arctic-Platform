@@ -943,7 +943,7 @@ def test_qwen_dcp_capture_uses_original_source_before_converted_cache(
 
     monkeypatch.setattr(
         model_builder,
-        "capture_mtp_weights",
+        "capture_prediction_weights",
         capture,
     )
     monkeypatch.setattr(
