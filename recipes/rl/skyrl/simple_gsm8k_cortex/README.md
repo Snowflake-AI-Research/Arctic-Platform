@@ -59,7 +59,7 @@ The fork is required, not optional. The shim declares `loss_frame='token_aligned
 for `loss_mask` and `advantages` on any SkyRL but for `old_log_probs` only on a SkyRL that moves them onto the token
 before sending (`_align_predict_next_log_probs`, fork commit `e8d3ad63`); `skyrl-v0.3.0` sends them predict-next, so the
 shim would shift them one column too far. The fork also carries the Cortex forward-only posts, and at this commit `trainer.arctic_rl.use_zorro` runs as server
-prefix sharing (`ds_worker_config.prefix_sharing`, which the client sends as `training_config.zorro`). The launcher refuses a `SKYRL_HOME` that does not contain `e8d3ad63`.
+prefix sharing (`ds_worker_config.prefix_sharing`, which the client sends as `training_config.zorro`). The launcher refuses a `SKYRL_HOME` whose `integrations/arctic_rl/trainer.py` lacks `_align_predict_next_log_probs` (commit `e8d3ad63`), and passes `trainer.arctic_rl.max_tokens_per_mb` (default `PROMPT_LEN + N_SAMPLES * RESPONSE_LEN`, one whole prompt group per Cortex call; override with `MAX_TOKENS_PER_MB`).
 
 ## 2. Set Cortex env
 

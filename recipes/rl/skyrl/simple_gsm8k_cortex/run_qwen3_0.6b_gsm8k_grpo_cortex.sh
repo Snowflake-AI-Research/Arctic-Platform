@@ -58,10 +58,10 @@ if [[ -z "${SKYRL_HOME:-}" || ! -d "${SKYRL_HOME}/integrations/arctic_rl" ]]; th
     exit 1
 fi
 # The shim declares SkyRL's old_log_probs token-aligned; only a SkyRL that moves them onto the token before sending
-# (fork commit e8d3ad63) sends them that way. Upstream skyrl-v0.3.0 sends them predict-next.
-if git -C "${SKYRL_HOME}" rev-parse --git-dir >/dev/null 2>&1 \
-        && ! git -C "${SKYRL_HOME}" merge-base --is-ancestor e8d3ad63 HEAD 2>/dev/null; then
-    echo "ERROR: ${SKYRL_HOME} does not contain fork commit e8d3ad63 (old_log_probs on the token)."
+# (the fork's _align_predict_next_log_probs, commit e8d3ad63) sends them that way. Upstream skyrl-v0.3.0 sends them
+# predict-next. The check reads the checkout's code, so it holds for a tarball and a shallow clone as well.
+if ! grep -q "_align_predict_next_log_probs" "${SKYRL_HOME}/integrations/arctic_rl/trainer.py" 2>/dev/null; then
+    echo "ERROR: ${SKYRL_HOME} lacks the fork's _align_predict_next_log_probs (old_log_probs on the token)."
     echo "       Clone https://github.com/sfc-gh-truwase/SkyRL and check out the commit README.md names."
     exit 1
 fi
@@ -99,6 +99,9 @@ N_SAMPLES="${N_SAMPLES:-4}"
 MICRO_BSZ="${MICRO_BSZ:-4}"
 PROMPT_LEN="${PROMPT_LEN:-512}"
 RESPONSE_LEN="${RESPONSE_LEN:-1024}"
+# Cortex plans each model call against this token budget (training_config.mb_spec). A whole prompt group per call
+# (prompt + N_SAMPLES responses) lets the call store the prompt once; a smaller budget splits groups and shares less.
+MAX_TOKENS_PER_MB="${MAX_TOKENS_PER_MB:-$(( PROMPT_LEN + N_SAMPLES * RESPONSE_LEN ))}"
 LR="${LR:-1e-6}"
 TOTAL_EPOCHS="${TOTAL_EPOCHS:-1}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-10}"
@@ -310,6 +313,7 @@ uv run --isolated --extra skyrl-train \
     trainer.arctic_rl.colocate=false \
     trainer.arctic_rl.attn_implementation=flash_attention_3 \
     trainer.arctic_rl.use_liger=false \
+    trainer.arctic_rl.max_tokens_per_mb=${MAX_TOKENS_PER_MB} \
     trainer.algorithm.advantage_estimator=grpo \
     trainer.policy.model.path="${MODEL}" \
     data.train_data="['${TRAIN_FILES}']" \
