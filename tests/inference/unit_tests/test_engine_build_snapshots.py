@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What ``InferenceWorker.initialize`` and ``engine_builder.build_engine`` build, held to recorded snapshots.
+"""What ``InferenceWorker.initialize`` and ``build_engine`` build, held to recorded snapshots.
 
 Each case builds its engine kwargs through ``ModelConfig.to_engine_kwargs``, as
 callers do, runs the real engine-argument and engine-config code, and stops at
@@ -327,7 +327,7 @@ def test_engine_build_matches_snapshot(entry, case, request, monkeypatch):
         _run_in_child(f"{entry}-{case}")
         return
     if WRITE and entry != "initialize":
-        pytest.skip(f"{WRITE_ENV}=1 records from initialize, the entry point main has")
+        pytest.skip(f"{WRITE_ENV}=1 records through initialize, which main also has")
     models = request.getfixturevalue("models")
     engine_kwargs, extra_env = _cases(models)[case]
     vllm_config, from_kwargs, state, calls = BUILDS[entry](engine_kwargs, extra_env, monkeypatch)

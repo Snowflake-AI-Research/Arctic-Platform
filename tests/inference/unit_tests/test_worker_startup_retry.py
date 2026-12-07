@@ -193,12 +193,51 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
 
     worker_cls = InferenceWorker.__ray_metadata__.modified_class
     worker = worker_cls()
+    cleanups = []
+    worker._cleanup_registered_router_replay_shm = lambda: cleanups.append(True)
 
     asyncio.run(worker.initialize({"model": "test-model"}, model_id="job-1"))
 
     assert len(calls) == 2
+    assert cleanups == [True], "router-replay shm is released after each failed attempt"
     assert worker.state == WorkerLifecycleState.READY
     assert isinstance(worker.llm, FakeAsyncLLM)
+
+
+def test_initialize_keeps_the_remapped_checkpoint_lora_dir(monkeypatch, tmp_path):
+    import tempfile
+
+    class FakeEngineArgs:
+        def create_engine_config(self):
+            return types.SimpleNamespace(
+                structured_outputs_config=types.SimpleNamespace(enable_in_reasoning=False),
+                model_config=types.SimpleNamespace(skip_tokenizer_init=True, architecture="LlamaForCausalLM"),
+            )
+
+    class FakeAsyncLLM:
+        @classmethod
+        def from_vllm_config(cls, vllm_config, stat_loggers):
+            return cls()
+
+    served_dir = tempfile.TemporaryDirectory(prefix="arctic-checkpoint-lora-")
+
+    async def load_lora(llm, lora_path):
+        return builder_mod.CheckpointLora(int_id=1, name="default", is_3d=False, served_dir=served_dir)
+
+    _install_fake_vllm(monkeypatch, FakeAsyncLLM)
+    for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches", "ensure_xgrammar_stop_mask_fix"):
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
+    monkeypatch.setattr(builder_mod, "_load_checkpoint_lora", load_lora)
+    (tmp_path / "adapter_config.json").write_text("{}")
+    worker = InferenceWorker.__ray_metadata__.modified_class()
+
+    asyncio.run(worker.initialize({"model": "test-model", "lora_adapter_path": str(tmp_path)}, model_id="job-1"))
+
+    # vLLM reloads an evicted adapter from this directory, so the worker must hold it.
+    assert worker._served_checkpoint_lora_dir is served_dir
+    assert os.path.isdir(served_dir.name)
+    assert worker._active_lora_int_id == 1
 
 
 def test_initialize_drops_reasoning_parser_when_tokenizer_lacks_think_tokens(

@@ -518,15 +518,10 @@ class BuiltEngine:
     checkpoint_lora: CheckpointLora | None
 
 
-_WORKER_ONLY_ENGINE_KEYS = (
-    "semi_p",
-    "semi_p_model_dir",
-    "semi_p_agents",
-    "enable_return_routed_experts",
-    _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
-    _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
-    _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
-)
+# What turns on a feature only InferenceWorker serves. semi_p_model_dir is
+# dropped as the worker drops it; the router-replay sizing keys go through
+# _prepare's validation and do nothing while replay is off, as in the worker.
+_WORKER_ONLY_ENGINE_KEYS = ("semi_p", "semi_p_agents", "enable_return_routed_experts")
 
 
 async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str, str] | None = None) -> BuiltEngine:
@@ -537,17 +532,24 @@ async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str,
     ``engine_kwargs`` in place. Router replay and semi-persistence need
     ``InferenceWorker``, so asking for either raises ``ValueError``.
     """
+    from arctic_platform.inference.semi_persistence import matched_baseline
+
     worker_only = sorted(key for key in _WORKER_ONLY_ENGINE_KEYS if engine_kwargs.get(key))
+    if matched_baseline.requested({**os.environ, **(extra_env or {})}):
+        worker_only.append(matched_baseline.MATCH_ENV)
     if worker_only:
         raise ValueError(f"build_engine cannot serve {worker_only}: they need InferenceWorker")
-    for key in _WORKER_ONLY_ENGINE_KEYS:
+    for key in (*_WORKER_ONLY_ENGINE_KEYS, "semi_p_model_dir"):
         engine_kwargs.pop(key, None)
     prepared = _prepare(engine_kwargs, extra_env=extra_env)
     started = await _start(prepared)
     try:
         return await _finish(started)
     except BaseException:
-        started.llm.shutdown()
+        try:
+            started.llm.shutdown()
+        except Exception:
+            logger.exception("Engine shutdown after a failed build also failed")
         raise
 
 

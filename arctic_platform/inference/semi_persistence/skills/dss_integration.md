@@ -253,31 +253,31 @@ directory rather than two.
 ## 3. The worker hook
 
 `InferenceWorker.initialize` in `arctic_platform/inference/server/worker.py`
-changes in one place. A semi_p job runs the plain path's start-up unchanged --
-the vLLM patches, the engine kwargs with `WeightSyncExtension`,
-`create_engine_config`, chat mode, the router-replay shared memory -- and
-restores where the plain path builds:
+changes in one place. It builds through `engine_builder`'s steps (`_prepare`,
+`_start`, `_finish`), and a semi_p job runs them unchanged -- the vLLM
+patches, the engine kwargs with `WeightSyncExtension`, `create_engine_config`,
+chat mode, the router-replay shared memory -- except that `_start` restores
+where the plain path builds:
 
 ```python
 semi_p = bool(engine_kwargs.pop("semi_p", False))
 engine_kwargs.pop("semi_p_model_dir", None)
 semi_p_agents = engine_kwargs.pop("semi_p_agents", None)
 ...
-vllm_config = engine_args.create_engine_config()
-...
+prepared = _prepare(engine_kwargs)
+start = _start_async_llm  # AsyncLLM.from_vllm_config(..., stat_loggers=[RingStatLogger])
 if semi_p:
     from arctic_platform.inference.server.semip_frontend import restore_and_attach
-    self.llm = await restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
-else:
-    self.llm = AsyncLLM.from_vllm_config(vllm_config, stat_loggers=[RingStatLogger])
+    start = lambda vllm_config: restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
+started = await _start(prepared, start=start, ..., retry=not semi_p)
 ```
 
-Everything after that line runs for both paths: the router-replay transmitter,
-the grammar stop tokens, the reasoning parser, the checkpoint LoRA adapter
-(`lora_adapter_path`, loaded with `self.llm.add_lora`), then `READY`. The
-branch sits inside the address-in-use retry loop, but a semi_p failure is not
-retried there: the restore retries its own ports, so another attempt would
-only repeat a whole restore. `matched_baseline` stays plain-only.
+Everything after `_start` runs for both paths: the router-replay transmitter,
+then `_finish` (the grammar stop tokens, the reasoning parser, the checkpoint
+LoRA adapter from `lora_adapter_path`, loaded with `add_lora`), then `READY`.
+`_start` holds the address-in-use retry loop, but a semi_p failure is not
+retried there (`retry=False`): the restore retries its own ports, so another
+attempt would only repeat a whole restore. `matched_baseline` stays plain-only.
 
 The `pop` calls are unconditional, before the branch, because
 `AsyncEngineArgs` rejects unknown kwargs on the cold path too. The second one

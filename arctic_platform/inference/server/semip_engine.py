@@ -71,7 +71,7 @@ _NON_VLLM_ENGINE_KEYS = frozenset({
 # that vLLM rejects is dropped when it holds one of these; anything else is a
 # real request we cannot honour, so it raises. See _strip_kwargs_vllm_rejects.
 # "{}" is here for forest_cascade_attn_configs, whose documented default means
-# "all backend defaults" and which worker.py itself pops on the non-Arctic path.
+# "all backend defaults" and which engine_builder._prepare pops on the non-Arctic path.
 _UNSET_LIKE = (None, False, 0, "", "{}")
 
 # Root of the derived image cache. The default is a cluster fact rather than a

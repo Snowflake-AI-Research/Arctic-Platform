@@ -79,13 +79,20 @@ def test_build_engine_passes_extra_env_to_prepare(monkeypatch):
     assert calls[0][2] == {"extra_env": {"ARCTIC_INFERENCE_ENABLED": "1"}}
 
 
-@pytest.mark.parametrize("key", ["semi_p", "semi_p_agents", "enable_return_routed_experts",
-                                 "router_replay_max_cache_bytes"])
+@pytest.mark.parametrize("key", ["semi_p", "semi_p_agents", "enable_return_routed_experts"])
 def test_build_engine_refuses_what_only_the_worker_serves(monkeypatch, key):
     monkeypatch.setattr(engine_builder, "_prepare", lambda *a, **k: pytest.fail("prepared a worker-only engine"))
 
     with pytest.raises(ValueError, match=key):
         asyncio.run(engine_builder.build_engine({"model": "m", key: 1}))
+
+
+def test_build_engine_refuses_semi_p_matched_collectives(monkeypatch):
+    monkeypatch.setattr(engine_builder, "_prepare", lambda *a, **k: pytest.fail("prepared a worker-only engine"))
+    monkeypatch.delenv("SEMIP_MATCH_COLLECTIVES", raising=False)
+
+    with pytest.raises(ValueError, match="SEMIP_MATCH_COLLECTIVES"):
+        asyncio.run(engine_builder.build_engine({"model": "m"}, extra_env={"SEMIP_MATCH_COLLECTIVES": "1"}))
 
 
 def test_build_engine_drops_unset_worker_only_keys(monkeypatch):
@@ -101,13 +108,18 @@ def test_build_engine_drops_unset_worker_only_keys(monkeypatch):
     monkeypatch.setattr(engine_builder, "_start", start)
     monkeypatch.setattr(engine_builder, "_finish", finish)
 
-    asyncio.run(engine_builder.build_engine({"model": "m", "semi_p": False, "enable_return_routed_experts": False}))
+    asyncio.run(engine_builder.build_engine({
+        "model": "m", "semi_p": False, "enable_return_routed_experts": False, "semi_p_model_dir": "/images",
+        "router_replay_cache_device": "cpu",
+    }))
 
-    assert calls[0][1] == ({"model": "m"},)
+    # The sizing key is left for _prepare, which validates and pops it as the worker's build does.
+    assert calls[0][1] == ({"model": "m", "router_replay_cache_device": "cpu"},)
 
 
-def test_build_engine_shuts_the_engine_down_when_finish_fails(monkeypatch):
-    llm = _FakeLLM()
+@pytest.mark.parametrize("shutdown_fails", [False, True])
+def test_build_engine_shuts_the_engine_down_when_finish_fails(monkeypatch, shutdown_fails):
+    llm = _FakeLLM(shutdown_fails=shutdown_fails)
     monkeypatch.setattr(engine_builder, "_prepare", lambda *a, **k: "prepared")
 
     async def start(prepared, **kwargs):
@@ -159,20 +171,20 @@ def test_prepare_pops_serving_options_and_applies_extra_env(monkeypatch, tmp_pat
 def test_start_retries_only_on_address_in_use(monkeypatch):
     attempts = []
 
-    def create_engine_args(kwargs, **_):
-        attempts.append(kwargs)
+    def start(vllm_config):
+        attempts.append(vllm_config)
         if len(attempts) == 1:
             raise RuntimeError("EADDRINUSE: address already in use")
-        return _FakeEngineArgs()
+        return _FakeLLM()
 
-    monkeypatch.setattr(engine_builder, "_create_async_engine_args", create_engine_args)
+    monkeypatch.setattr(engine_builder, "_create_async_engine_args", lambda kwargs, **_: _FakeEngineArgs())
     monkeypatch.setattr(engine_builder, "_resolve_chat_mode", lambda *_: (None, False))
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
     failed = []
     prepared = engine_builder._PreparedEngine(engine_kwargs={"model": "m"}, arctic_enabled=False)
 
     started = asyncio.run(engine_builder._start(
-        prepared, start=lambda vllm_config: _FakeLLM(), after_failed_attempt=lambda: failed.append(True),
+        prepared, start=start, after_failed_attempt=lambda: failed.append(True),
     ))
 
     assert len(attempts) == 2
@@ -254,7 +266,11 @@ class _FakeVllmConfig:
 
 
 class _FakeLLM:
-    shut_down = False
+    def __init__(self, shutdown_fails=False):
+        self.shut_down = False
+        self.shutdown_fails = shutdown_fails
 
     def shutdown(self):
         self.shut_down = True
+        if self.shutdown_fails:
+            raise RuntimeError("engine core already gone")
