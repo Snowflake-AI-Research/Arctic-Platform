@@ -486,6 +486,33 @@ def test_a_rank_that_refused_raises_its_own_error_after_voting():
     assert seen == [True]
 
 
+def test_a_peer_refusal_is_told_apart_from_a_refusal_by_its_type():
+    from arctic_platform.rl.processors.execute import PeerRefusal
+
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    with pytest.raises(PeerRefusal) as stopped:
+        _vote_run(batch, plan, lambda failed: True)
+    assert stopped.value.is_peer_refusal is True
+    with pytest.raises(ValueError) as refused:
+        _vote_run(batch, plan, lambda failed: failed, reject=True)
+    assert not getattr(refused.value, "is_peer_refusal", False)
+
+
+def test_a_vote_that_fails_keeps_the_ranks_own_refusal():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+
+    def broken_collective(failed):
+        raise TimeoutError("collective timed out")
+
+    with pytest.raises(ValueError, match="this shard's calls are refused") as refused:
+        _vote_run(batch, plan, broken_collective, reject=True)
+    assert isinstance(refused.value.__cause__, TimeoutError)
+    with pytest.raises(TimeoutError):
+        _vote_run(batch, plan, broken_collective)
+
+
 def test_every_rank_votes_once_even_when_nothing_failed():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     plan = _plan(batch, groups, first_weighted)

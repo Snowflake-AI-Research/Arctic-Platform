@@ -64,6 +64,15 @@ from .pipeline import run_pipeline
 from .pipeline import validate_packed_call
 
 
+class PeerRefusal(RuntimeError):
+    """This rank's calls were fine, but another rank refused its own and the ranks stop together.
+
+    ``is_peer_refusal`` lets a caller that gathers the ranks' errors report the refusing rank's error, not this one.
+    """
+
+    is_peer_refusal = True
+
+
 @dataclass(frozen=True)
 class PackedCall:
     """One planned call, packed: the layout, the call's batch (model inputs and per-row data, as the unpadding path
@@ -356,8 +365,15 @@ def execute_calls(
         packed, reduction = prepare()
     except Exception as error:  # noqa: BLE001 -- re-raised below, once every rank has voted
         refusal = error
-    if preflight_vote is not None and preflight_vote(refusal is not None) and refusal is None:
-        raise RuntimeError("another rank refused its calls before running them, so this rank stops with it")
+    if preflight_vote is not None:
+        try:
+            peer_refused = preflight_vote(refusal is not None)
+        except Exception as vote_error:  # a peer died or the collective timed out: keep this rank's own reason
+            if refusal is not None:
+                raise refusal from vote_error
+            raise
+        if peer_refused and refusal is None:
+            raise PeerRefusal("another rank refused its calls before running them, so this rank stops with it")
     if refusal is not None:
         raise refusal
 

@@ -675,7 +675,7 @@ unless the job's config report (`config_report.effective_config.training_config.
 sub-job, else the job, once it runs) says `true`: a server that predates the field would otherwise train every prompt in
 full without an error. The same check runs when you reattach to a job. Cortex plans each call against its own token budget, `training_config.mb_spec.max_tokens_per_mb` (the SkyRL integration
 sends `trainer.arctic_rl.max_tokens_per_mb` there); a request's `max_token_len_per_gpu` is not used, and a prompt group
-that does not fit in one call is split, each piece storing the prompt again. The SkyRL shim declares `loss_frame='token_aligned'` when a request declares none (SkyRL builds `loss_mask`, `advantages` and
+that does not fit in one call is split, each piece storing the prompt again. The SkyRL shim declares `loss_frame='token_aligned'` when a request declares none, so the OpenHands and harbor recipes, which train through that shim, get the same shift on Cortex (SkyRL builds `loss_mask`, `advantages` and
 `old_log_probs` on the token each belongs to), so they are moved to the logit that scores them like any token-aligned
 client's. A request to a sharing job must name its prompt
 groups: the SkyRL integration sends `prompt_group_ids` as given, else derives them from identical `batch["prompts"]` rows,
