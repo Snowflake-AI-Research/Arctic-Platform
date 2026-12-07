@@ -270,7 +270,7 @@ def test_heterogeneous_ulysses_roundtrips_both_head_layouts():
         assert failures == [], f"rank {rank}: {failures}"
 
 
-def _gemma_gpu_training_worker(rank: int, world: int, port: int, queue):
+def _gemma_gpu_training_worker(rank: int, world: int, port: int, queue, use_deepspeed: bool):
     import copy
     import traceback
 
@@ -353,52 +353,94 @@ def _gemma_gpu_training_worker(rank: int, world: int, port: int, queue):
         baseline_loss.backward()
 
         original_attention = ALL_ATTENTION_FUNCTIONS["sdpa"]
-        attention = HeterogeneousUlyssesSPAttentionHF(
-            attn=original_attention,
-            batch_size=1,
-            attn_head_count=text.num_attention_heads,
-            attn_head_size=text.head_dim,
-            kv_head_count=text.num_key_value_heads,
-            num_hidden_layers=text.num_hidden_layers,
-            process_group=dist.get_world_group(),
-            seq_length_is_variable=True,
-        )
-
-        def wrapped(module, query, key, value, attention_mask, *args, **kwargs):
-            return attention(module, query, key, value, None, *args, **kwargs)
-
-        ALL_ATTENTION_FUNCTIONS["sdpa"] = wrapped
         try:
+            if use_deepspeed:
+                from types import SimpleNamespace
+
+                import deepspeed.utils.groups as ds_groups
+
+                from arctic_platform.model.parallel.groups import register_hf_ulysses
+
+                register_config = copy.deepcopy(text)
+                register_config.allow_global_per_layer_attribute_access = False
+                sp_groups = register_hf_ulysses(
+                    SimpleNamespace(config=register_config),
+                    core_attn_implementation="sdpa",
+                    sp_size=world,
+                    micro_batch_size=1,
+                )
+                ds_groups.mpu = sp_groups.mpu
+                config = {
+                    "train_micro_batch_size_per_gpu": 1,
+                    "train_batch_size": 1,
+                    "gradient_accumulation_steps": 1,
+                    "sequence_parallel_size": world,
+                    "zero_optimization": {"stage": 1},
+                    "zero_allow_untested_optimizer": True,
+                    "gradient_clipping": 0.0,
+                    "bf16": {"enabled": False},
+                    "fp16": {"enabled": False},
+                }
+                optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+                engine, _, _, _ = deepspeed.initialize(
+                    model=model, optimizer=optimizer, config=config, mpu=sp_groups.mpu
+                )
+                runner = engine
+            else:
+                attention = HeterogeneousUlyssesSPAttentionHF(
+                    attn=original_attention,
+                    batch_size=1,
+                    attn_head_count=text.num_attention_heads,
+                    attn_head_size=text.head_dim,
+                    kv_head_count=text.num_key_value_heads,
+                    num_hidden_layers=text.num_hidden_layers,
+                    process_group=dist.get_world_group(),
+                    seq_length_is_variable=True,
+                )
+
+                def wrapped(module, query, key, value, attention_mask, *args, **kwargs):
+                    return attention(module, query, key, value, None, *args, **kwargs)
+
+                ALL_ATTENTION_FUNCTIONS["sdpa"] = wrapped
+                runner = model
+
             lo, hi = rank * 4, (rank + 1) * 4
-            local_logits = model(input_ids=ids[:, lo:hi], position_ids=positions[:, lo:hi], use_cache=False).logits
+            local_logits = runner(input_ids=ids[:, lo:hi], position_ids=positions[:, lo:hi], use_cache=False).logits
             loss = (
                 torch.nn.functional.cross_entropy(
                     local_logits.reshape(-1, 32), targets[:, lo:hi].reshape(-1), reduction="sum"
                 )
                 / 8
             )
-            loss.backward()
+            if use_deepspeed:
+                engine.backward(loss)
+            else:
+                loss.backward()
             outputs = [torch.empty_like(local_logits) for _ in range(world)]
             dist.all_gather(outputs, local_logits.detach())
             torch_assert_close(torch.cat(outputs, dim=1), baseline_logits.detach(), rtol=0, atol=1e-5)
             total_loss = loss.detach().clone()
             dist.all_reduce(total_loss)
             torch_assert_close(total_loss, baseline_loss.detach(), rtol=0, atol=1e-5)
+            if use_deepspeed:
+                engine.step()
             for (name, parameter), (baseline_name, baseline_parameter) in zip(
                 model.named_parameters(), reference.named_parameters(), strict=True
             ):
                 assert name == baseline_name
                 if baseline_parameter.grad is None:
-                    assert parameter.grad is None, name
+                    if not use_deepspeed:
+                        assert parameter.grad is None, name
+                    torch_assert_close(parameter.detach(), baseline_parameter.detach(), rtol=0, atol=0, msg=name)
                     continue
-                dist.all_reduce(parameter.grad)
-                torch_assert_close(parameter.grad, baseline_parameter.grad, rtol=0, atol=1e-5, msg=name)
+                if use_deepspeed:
+                    updated = parameter.detach()
+                else:
+                    dist.all_reduce(parameter.grad)
+                    torch_assert_close(parameter.grad, baseline_parameter.grad, rtol=0, atol=1e-5, msg=name)
+                    updated = parameter.detach() - 0.01 * parameter.grad
                 torch_assert_close(
-                    parameter.detach() - 0.01 * parameter.grad,
-                    baseline_parameter.detach() - 0.01 * baseline_parameter.grad,
-                    rtol=0,
-                    atol=1e-6,
-                    msg=name,
+                    updated, baseline_parameter.detach() - 0.01 * baseline_parameter.grad, rtol=0, atol=1e-6, msg=name
                 )
             queue.put((rank, None))
         finally:
@@ -410,11 +452,15 @@ def _gemma_gpu_training_worker(rank: int, world: int, port: int, queue):
 
 @require_deepspeed
 @require_torch_multi_gpu
-def test_gemma4_gpu_sequence_parallel_training_matches_shape_matched_reference():
+@pytest.mark.parametrize("use_deepspeed", [False, True], ids=["adapter", "deepspeed-zero1"])
+def test_gemma4_gpu_sequence_parallel_training_matches_shape_matched_reference(use_deepspeed):
     port = reserve_free_port(get_unique_port_number() + 1, span=7)
     context = torch.multiprocessing.get_context("spawn")
     queue = context.Queue()
-    processes = [context.Process(target=_gemma_gpu_training_worker, args=(rank, 2, port, queue)) for rank in range(2)]
+    processes = [
+        context.Process(target=_gemma_gpu_training_worker, args=(rank, 2, port, queue, use_deepspeed))
+        for rank in range(2)
+    ]
     try:
         for process in processes:
             process.start()
