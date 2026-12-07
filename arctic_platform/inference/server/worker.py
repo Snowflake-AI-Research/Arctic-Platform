@@ -25,16 +25,24 @@ from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verificati
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 from arctic_platform.inference.server.chat import ChatModel, resolve_chat_model
 from arctic_platform.inference.server.metrics import RingStatLogger, get_collector
-from arctic_platform.inference.server.streaming import StreamingWorkerMixin, stream_lifecycle_change
+from arctic_platform.inference.server.streaming import (
+    StreamingWorkerMixin,
+    stream_lifecycle_change,
+)
+from arctic_platform.inference.server.media_prompts import (
+    add_media_result,
+    is_media_prompt,
+    media_modalities,
+    to_engine_prompt,
+    validate_media_prompt,
+)
 from arctic_platform.inference.server.token_prompts import check_token_tensor, is_token_tensor
 from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     RESULT_KEY as _DENSE_PROMPT_LOGPROBS_KEY,
     stage_sampling_params as _stage_dense_prompt_logprobs,
     take_dense as _take_dense_prompt_logprobs,
 )
-from arctic_platform.inference.vllm.spec_decode_grammar import (
-    ensure_spec_decode_grammar_fix,
-)
+from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
 from arctic_platform.inference.vllm.startup_error import (
     ENV_VAR as _STARTUP_ERROR_DIR_ENV,
     earliest_startup_error,
@@ -653,6 +661,7 @@ def _result_from_output(
     request_id: str | None = None,
     replica_label: str | None = None,
     return_back_router_info: bool = False,
+    admitted_prefix: Any = None,
 ) -> dict[str, Any]:
     if not final_output or not final_output.outputs:
         return {
@@ -730,6 +739,7 @@ def _result_from_output(
         request_id=request_id,
         replica_label=replica_label,
         return_back_router_info=return_back_router_info,
+        admitted_prefix=admitted_prefix,
     )
     return result
 
@@ -745,6 +755,7 @@ def _maybe_cache_routed_experts(
     request_id: str | None,
     replica_label: str | None,
     return_back_router_info: bool,
+    admitted_prefix: Any = None,
 ) -> None:
     if cache_tx is None or sample_id is None:
         return
@@ -754,9 +765,24 @@ def _maybe_cache_routed_experts(
     if routed is None:
         logger.warning("router-replay: routed_experts missing for sample_id=%s", sample_id)
         return
-    capture_len = int(routed.shape[0])
+    # The prefix the request was admitted with, else (engines that cannot force routes) the named capture now.
+    prefix = admitted_prefix
+    if prefix is None and prefix_replay_id is not None:
+        try:
+            prefix = cache_tx.get(prefix_replay_id)
+        except KeyError:  # another replica served the earlier request, or the cache evicted it
+            pass
+    prefix_len = 0 if prefix is None else int(prefix.shape[0])
     prompt_len = int(result["prompt_len"])
     generation_len = int(result["generation_len"])
+    if prefix is not None:
+        if prefix_len >= prompt_len or tuple(prefix.shape[1:]) != tuple(routed.shape[1:]):
+            raise ValueError(
+                "router-replay prefix capture must end inside the prompt, with the same layer/top-k shape "
+                f"trajectory_id={sample_id!r} replay_id={replay_id!r} prefix_replay_id={prefix_replay_id!r} "
+                f"prefix_shape={list(prefix.shape)} prompt_len={prompt_len} capture_shape={list(routed.shape)}"
+            )
+    capture_len = int(routed.shape[0]) + (prefix_len if admitted_prefix is not None else 0)
     expected_capture_len = prompt_len + generation_len - 1
     if capture_len != expected_capture_len:
         raise ValueError(
@@ -766,24 +792,14 @@ def _maybe_cache_routed_experts(
             f"capture_len={capture_len} expected_capture_len={expected_capture_len} "
             f"capture_shape={list(routed.shape)}"
         )
-    # This request re-prefills the prefix capture's positions; keep the routes the earlier request sampled with.
-    prefix_len = 0
-    if prefix_replay_id is not None:
-        try:
-            prefix = cache_tx.get(prefix_replay_id)
-        except KeyError:  # another replica served the earlier request, or the cache evicted it
-            prefix = None
-        if prefix is not None:
-            if prefix.shape[0] >= prompt_len or tuple(prefix.shape[1:]) != tuple(routed.shape[1:]):
-                raise ValueError(
-                    "router-replay prefix capture must end inside the prompt, with the same layer/top-k shape "
-                    f"trajectory_id={sample_id!r} replay_id={replay_id!r} prefix_replay_id={prefix_replay_id!r} "
-                    f"prefix_shape={list(prefix.shape)} prompt_len={prompt_len} capture_shape={list(routed.shape)}"
-                )
-            import torch
+    if admitted_prefix is not None:
+        import numpy as np
 
-            prefix_len = int(prefix.shape[0])
-            routed = torch.cat([prefix, torch.as_tensor(routed[prefix_len:]).to(prefix.device, prefix.dtype)])
+        routed = np.concatenate([admitted_prefix, routed])
+    elif prefix is not None:
+        import torch
+
+        routed = torch.cat([prefix, torch.as_tensor(routed[prefix_len:]).to(prefix.device, prefix.dtype)])
     cache_key = replay_id or sample_id
     if replay_id is not None and replay_id.startswith("rr1:"):
         cache_tx.put_new(cache_key, routed)
@@ -893,6 +909,8 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
 @ray.remote
 class InferenceWorker(StreamingWorkerMixin):
     """Ray actor that hosts an in-process vLLM AsyncLLM engine."""
+
+    _force_routes_enabled = False
 
     def __init__(self) -> None:
         # First, so that everything below is loggable.  Reported rather than
@@ -1040,7 +1058,6 @@ class InferenceWorker(StreamingWorkerMixin):
 
         _ensure_router_replay_vllm_patches()
         ensure_xgrammar_stop_mask_fix()
-        ensure_spec_decode_grammar_fix()
 
         from vllm.v1.engine.async_llm import AsyncLLM
 
@@ -1120,6 +1137,10 @@ class InferenceWorker(StreamingWorkerMixin):
             finally:
                 _end_engine_startup_capture(startup_error_dir)
         self._maybe_init_router_replay_tx(engine_kwargs, router_replay_engine_kwargs)
+        if engine_kwargs.get("enable_return_routed_experts"):
+            # The engine forces only the decoder layers' routing rows, which lead every capture row.
+            self._route_layers = vllm_config.model_config.get_total_num_hidden_layers()
+            await self._init_forced_routes()
         # The live grammar now always masks the sampler's stop set, so replay
         # mirrors it unconditionally. get_tokenizer() raises under
         # skip_tokenizer_init, and such an engine cannot compile a grammar to
@@ -1229,7 +1250,14 @@ class InferenceWorker(StreamingWorkerMixin):
         prompt: Any,
         *,
         enable_thinking: bool | None,
-    ) -> tuple[str | list[int], list[int], bool | None]:
+    ) -> tuple[str | list[int] | dict[str, Any], list[int], bool | None]:
+        if is_media_prompt(prompt):
+            # Placeholders are token ids like any other: the think check reads the
+            # unexpanded ids, and the media rides along untouched.
+            prompt_ids, _, reasoning_ended = self._prefill_think_for_generation(
+                prompt["prompt_token_ids"], enable_thinking=enable_thinking
+            )
+            return {**prompt, "prompt_token_ids": prompt_ids}, prompt_ids, reasoning_ended
         if is_token_tensor(prompt):
             return self._prefill_think_for_token_tensor(prompt, enable_thinking=enable_thinking)
         if isinstance(prompt, list):
@@ -1284,6 +1312,16 @@ class InferenceWorker(StreamingWorkerMixin):
         if parser is None or not hasattr(parser, "is_reasoning_end"):
             return None
         return bool(parser.is_reasoning_end(prompt_ids))
+
+    async def _init_forced_routes(self) -> None:
+        replies = await self.llm.collective_rpc("forced_route_support")
+        reasons = {reason for reason in replies if reason is not None}
+        self._force_routes_enabled = not reasons
+        if reasons:
+            logger.warning(
+                "Router replay: re-prefilled prefix positions keep the engine's own routes, as before, because %s",
+                "; ".join(sorted(reasons)),
+            )
 
     def _maybe_init_router_replay_tx(
         self,
@@ -1400,8 +1438,36 @@ class InferenceWorker(StreamingWorkerMixin):
             grammar_stop_token_ids=grammar_stop_token_ids,
         )
 
+    def _supply_route_history(self, prefix_id: str | None, params: Any) -> Any:
+        """Attach the named capture for the engine to force where it recomputes those positions; return it for the
+        completion splice, or None when it is not here. An empty record still tracks the request's own rows."""
+        import numpy as np
+
+        history, prefix = {"layers": self._route_layers}, None
+        if prefix_id is not None:
+            try:
+                cached = self._router_replay_tx.get(prefix_id)
+            except KeyError:  # another replica served the earlier request, or the cache evicted it
+                pass
+            else:
+                routing_only = cached.shape[1] == self._route_layers
+                # The splice keeps every row and no reference to the cached tensor: a copy of a wider capture, else a
+                # view of the sent bytes.
+                prefix = cached.to("cpu", copy=not routing_only).numpy()
+                history.update(rows=prefix[:, : self._route_layers].tobytes(), dtype=prefix.dtype.str)
+                if routing_only:
+                    prefix = np.frombuffer(history["rows"], prefix.dtype).reshape(prefix.shape)
+                params.routed_experts_prompt_start = len(prefix)
+        params.extra_args = {**(params.extra_args or {}), FORCED_ROUTES_KEY: history}
+        return prefix
+
     async def generate(self, prompt: Any, sampling_params: dict[str, Any]) -> dict[str, Any]:
-        """Generate for one prompt: text, ``list[int]``, or a 1-D integer CPU tensor of token ids."""
+        """Generate for one prompt: text, ``list[int]``, a 1-D integer CPU tensor of token ids, or a media prompt.
+
+        A media prompt is a dict of vLLM ``TokensPrompt`` keys (``prompt_token_ids``,
+        ``multi_modal_data``, optional ``mm_processor_kwargs`` and ``multi_modal_uuids``).
+        Its result adds the expanded ``prompt_token_ids``.
+        """
         if self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"Worker not ready: state={self.state.value}")
         if getattr(self, "_stream_cleanup_failed", False):
@@ -1409,9 +1475,12 @@ class InferenceWorker(StreamingWorkerMixin):
         # Anything else would be stringified and generated from as text.
         if is_token_tensor(prompt):
             check_token_tensor(prompt)
+        elif is_media_prompt(prompt):
+            prompt = validate_media_prompt(prompt)
         elif not isinstance(prompt, (str, list)):
             raise TypeError(
-                f"Expected a text prompt, a token-id list or a 1-D token-id tensor, got {type(prompt).__name__}"
+                "Expected a text prompt, a token-id list, a 1-D token-id tensor or a media prompt, "
+                f"got {type(prompt).__name__}"
             )
 
         from vllm import SamplingParams
@@ -1425,6 +1494,8 @@ class InferenceWorker(StreamingWorkerMixin):
         return_action_masks = bool(sampling_params.pop(_RETURN_ACTION_MASKS_PARAM_KEY, False))
         extra_args = dict(sampling_params.get("extra_args", None) or {})
         extra_args.pop(_RETURN_ACTION_MASKS_PARAM_KEY, None)
+        if FORCED_ROUTES_KEY in extra_args:  # an out-of-range expert id there would fault the engine's gather
+            raise ValueError(f"{FORCED_ROUTES_KEY} is set by the server from {_REPLAY_PREFIX_ID_PARAM_KEY}")
         prefix_replay_id = extra_args.pop(_REPLAY_PREFIX_ID_PARAM_KEY, None)
         if extra_args:
             sampling_params["extra_args"] = extra_args
@@ -1461,14 +1532,24 @@ class InferenceWorker(StreamingWorkerMixin):
         _stage_dense_prompt_logprobs(sampling_params)
         _coerce_structured_outputs_params(sampling_params)
         params = SamplingParams(**sampling_params)
+        if router_replay_required and params.routed_experts_prompt_start:
+            raise ValueError("A full router-replay capture requires routed_experts_prompt_start=0")
+        admitted_prefix = None
+        if router_replay_required and self._force_routes_enabled:
+            admitted_prefix = self._supply_route_history(prefix_replay_id, params)
+            if admitted_prefix is None:
+                prefix_replay_id = None
         request_id = str(uuid4())
         effective_prompt, prompt_token_ids, reasoning_ended = self._prefill_think_for_generation(
             prompt,
             enable_thinking=enable_thinking,
         )
 
-        if isinstance(effective_prompt, list):
-            prompt_input: Any = {"prompt_token_ids": effective_prompt}
+        media = isinstance(effective_prompt, dict)
+        if media:
+            prompt_input: Any = await to_engine_prompt(effective_prompt, self.llm.model_config, self.llm.renderer)
+        elif isinstance(effective_prompt, list):
+            prompt_input = {"prompt_token_ids": effective_prompt}
         else:
             prompt_input = effective_prompt
 
@@ -1489,7 +1570,10 @@ class InferenceWorker(StreamingWorkerMixin):
             request_id=request_id,
             replica_label=self._replica_label,
             return_back_router_info=return_back_router_info,
+            admitted_prefix=admitted_prefix,
         )
+        if media:
+            add_media_result(result, final_output, request_id)
         if self._return_reasoning_content:
             self._apply_reasoning_parser(result, reasoning_ended=reasoning_ended)
         if return_action_masks:
@@ -1523,7 +1607,10 @@ class InferenceWorker(StreamingWorkerMixin):
         result["reasoning_token_ids"] = reasoning_token_ids
         result["content_token_ids"] = content_token_ids
 
-    def is_healthy(self) -> bool:
+    async def is_healthy(self) -> bool:
+        if self.llm is not None and self.state == WorkerLifecycleState.READY:
+            # Raises EngineDeadError once the engine core has died; the lifecycle state does not change.
+            await self.llm.check_health()
         return self.llm is not None and self.state in (
             WorkerLifecycleState.READY,
             WorkerLifecycleState.SLEEPING,
@@ -1532,6 +1619,18 @@ class InferenceWorker(StreamingWorkerMixin):
 
     def get_state(self) -> str:
         return self.state.value
+
+    def media_modalities(self) -> dict[str, int]:
+        """``{modality: placeholder token id}`` for each modality this worker's ``generate`` decodes.
+
+        Computed here, in the process that decodes and that holds the loaded
+        model (see ``media_prompts.media_modalities``): a caller on another
+        host can tell neither the modalities nor the ids. ``{}`` before the
+        engine is up or when the model takes no media.
+        """
+        if self.llm is None:
+            return {}
+        return media_modalities(self.llm.model_config)
 
     def drain_metrics(self) -> dict[str, Any]:
         """Drain snapshots and return lifetime counters without resetting them."""
@@ -1843,6 +1942,11 @@ class InferenceWorker(StreamingWorkerMixin):
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
         if not results:
             return {}
+        if not engine_only:
+            # Every rank receives and loads the whole model: rank 0's reply carries each rank's memory figures.
+            results[0]["rank_memory"] = [
+                {key: value for key, value in r.items() if key.startswith(("mem_", "device_"))} for r in results
+            ]
         from arctic_platform.inference import envs
         if not envs.ARCTIC_INFERENCE_DUMP_PARAM_L2:
             return results[0]
