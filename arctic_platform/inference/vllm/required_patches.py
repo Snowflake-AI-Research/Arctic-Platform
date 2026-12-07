@@ -18,8 +18,9 @@
 
 def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
-    from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
+    from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
+    from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
@@ -32,9 +33,11 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.xgrammar_stop_mask import ensure_xgrammar_stop_mask_fix
 
     ensure_router_replay_vllm_patches()
+    ensure_decoded_tail_prefix_hit()
     ensure_xgrammar_stop_mask_fix()
-    ensure_dense_prompt_logprobs_patch()
     ensure_spec_decode_grammar_fix()
+    ensure_deepseek_v41_lora()
+    ensure_dense_prompt_logprobs_patch()
     apply_hybrid_state_fixes()
     ensure_tp_spec_decode_sync()
     apply_sparse_topk_order_fix()
@@ -43,4 +46,3 @@ def apply_required_vllm_patches() -> None:
     ensure_dflash_max_position_patch()
     ensure_mrope_yarn_fix()
     ensure_mamba_completion_refresh()
-    ensure_deepseek_v41_lora()
