@@ -577,7 +577,7 @@ def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_
             sizes = defaultdict(list)
             for op in ops:
                 sizes[getattr(op, side)].append(op.nbytes)
-            assert all(sum(s) <= budget or len(s) == 1 for s in sizes.values())
+            assert {rank: s for rank, s in sizes.items() if sum(s) > budget and len(s) > 1} == {}
     # Every op runs once, and each sender/receiver pair's ops keep plan order across rounds.
     flat = [op for ops in rounds for op in ops]
     assert Counter(flat) == Counter(ex.plan)
