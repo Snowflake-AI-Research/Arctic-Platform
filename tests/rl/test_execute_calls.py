@@ -432,9 +432,11 @@ def test_every_call_is_validated_before_the_first_forward():
     assert forwards == [] and starts == [] and engine.backwards == 0
 
 
-def _vote_run(batch, plan, vote, *, reject=False):
+def _vote_run(batch, plan, vote, *, reject=False, record=None):
     engine = Engine()
     forwards = []
+    if record is not None:  # a run that raises returns nothing, so the caller reads what ran from here
+        record.update(engine=engine, forwards=forwards)
     engine.module.register_forward_hook(lambda *_: forwards.append(True))
     loss_object = resolve_loss(PROCESSING["loss_fn"])
     if reject:
@@ -461,15 +463,16 @@ def test_a_rank_that_passed_its_checks_stops_when_another_rank_refused():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     plan = _plan(batch, groups, first_weighted)
     seen = []
-    forwards = []
+    ran = {}
 
     def a_peer_refused(failed):
         seen.append(failed)
         return True
 
     with pytest.raises(RuntimeError, match="another rank refused"):
-        forwards = _vote_run(batch, plan, a_peer_refused)
-    assert seen == [False] and forwards == []
+        _vote_run(batch, plan, a_peer_refused, record=ran)
+    assert seen == [False]
+    assert ran["forwards"] == [] and ran["engine"].backwards == 0
 
 
 def test_a_rank_that_refused_raises_its_own_error_after_voting():
