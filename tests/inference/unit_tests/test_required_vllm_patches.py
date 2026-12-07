@@ -3,6 +3,7 @@ from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import glm5next_lora
+from arctic_platform.inference.vllm import glm5next_mhc_post_pre
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
@@ -74,6 +75,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_mamba_completion_refresh",
         lambda: calls.append("mamba_completion_refresh"),
     )
+    monkeypatch.setattr(
+        glm5next_mhc_post_pre,
+        "ensure_glm5next_mhc_post_pre",
+        lambda: calls.append("glm5next_mhc_post_pre"),
+    )
 
     required_patches.apply_required_vllm_patches()
 
@@ -91,4 +97,5 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",
+        "glm5next_mhc_post_pre",
     ]
