@@ -34,11 +34,13 @@ from pydantic import ConfigDict
 from pydantic import Field
 
 from arctic_platform.common.optimizer import OptimizerSettings
+from arctic_platform.debug.deepspeed_zero_initialization import maybe_trace_zero_initialization
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_configure_router_replay_trace
 from arctic_platform.debug.weight_sync import maybe_configure_broadcast_training
 from arctic_platform.model.implementations.fp8 import keeps_fp32
 from arctic_platform.model.implementations.fp8 import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.implementations.moe.vlm import set_media_job
 
 logger = logging.getLogger(__name__)
 
@@ -258,13 +260,15 @@ def initialize_training_engine(
     model_path: str,
     rank: int,
     adam_w_mode: bool = True,
+    media_job: bool = False,
 ):
     """Build the optimizer, keep FP8 storage, and call ``deepspeed.initialize``.
 
     Returns ``(engine, optimizer, optimizer_choice)``. ``optimizer`` and
     ``optimizer_choice`` are ``None`` when the job has no optimizer.
     ``mpu`` is forwarded only when it is set, so ZeRO reduces sequence-parallel
-    gradients over the sequence-data-parallel group.
+    gradients over the sequence-data-parallel group. ``media_job`` says whether
+    the job takes media, alike on every rank (``set_media_job``).
     """
     ds_config = maybe_configure_broadcast_training(ds_config)
     ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
@@ -292,12 +296,14 @@ def initialize_training_engine(
     import deepspeed
 
     init_kwargs = {"mpu": mpu} if mpu is not None else {}
-    if built is not None:
-        engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=ds_config, **init_kwargs)
-    else:
-        if ds_config.get("optimizer") is not None:
-            init_kwargs["model_parameters"] = model.parameters()
-        engine, built, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
+    with maybe_trace_zero_initialization(ds_config, rank) as init_config:
+        if built is not None:
+            engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=init_config, **init_kwargs)
+        else:
+            if init_config.get("optimizer") is not None:
+                init_kwargs["model_parameters"] = model.parameters()
+            engine, built, _, _ = deepspeed.initialize(model=model, config=init_config, **init_kwargs)
+    set_media_job(engine, media_job)
     return engine, built, choice
 
 

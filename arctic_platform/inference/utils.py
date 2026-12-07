@@ -13,19 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 from importlib.metadata import requires
 
-VLLM_VERSION_033 = "0.33.0"
-SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_033,)
+VLLM_VERSION_034 = "0.34.0"
+SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_034,)
 
 
 def get_compatible_vllm_version():
-    reqs = requires("arctic-platform")
-    for req in reqs:
-        match = re.match("vllm==(.*); extra == \"inference\"", req)
-        if match is not None:
-            return match.groups()[0]
+    from packaging.requirements import Requirement
+
+    for raw in requires("arctic-platform") or ():
+        req = Requirement(raw)
+        if req.name == "vllm" and req.marker.evaluate({"extra": "inference"}):
+            return next(iter(req.specifier)).version
 
 
 def get_runtime_vllm_version() -> str:
@@ -49,7 +49,10 @@ def require_supported_vllm_version(
 ) -> str:
     if version is None:
         version = get_runtime_vllm_version()
-    if _public_vllm_version(version) not in SUPPORTED_VLLM_VERSIONS:
+    if (
+        version not in SUPPORTED_VLLM_VERSIONS
+        and _public_vllm_version(version) not in SUPPORTED_VLLM_VERSIONS
+    ):
         supported = ", ".join(f"v{item}" for item in SUPPORTED_VLLM_VERSIONS)
         raise RuntimeError(
             f"{feature} supports vLLM {supported} only; found "
