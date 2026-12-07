@@ -16,12 +16,15 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
 from typing import Any
 
 import torch
 from torch import nn
 
 from arctic_platform.common.config import validate_peft_config
+from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.patch import register_patch
 
@@ -135,6 +138,114 @@ def _resolve_peft_config_class(peft_module: Any, peft_config: dict[str, Any]) ->
     return getattr(peft_module, config_class_name)
 
 
+_LEADING_GLOBAL_FLAGS = re.compile(r"\(\?([aiLmsux]+)\)")
+
+
+def _nestable(pattern: str) -> str:
+    """``pattern`` as one group that can sit inside another regex: its leading global inline flags (``(?i)``),
+    which Python only accepts at the start of a whole pattern, become the group's scoped flags."""
+    flags = _LEADING_GLOBAL_FLAGS.match(pattern)
+    if flags:
+        return f"(?{flags.group(1)}:{pattern[flags.end():]})"
+    return f"(?:{pattern})"
+
+
+def vision_exclusion(prefix: str) -> str:
+    """The ``exclude_modules`` regex for the vision tower at ``prefix``: the module and everything under it."""
+    return f"(?:{re.escape(prefix)}(?:\\..*)?)"
+
+
+def vision_exclusion_prefix(exclude_modules: Any) -> str | None:
+    """The vision tower prefix when ``exclude_modules`` is exactly ``vision_exclusion(prefix)``, else None.
+
+    ``exclude_vision_encoder`` adds that exclusion to every adapter of a model with a media spec; a caller comparing
+    an adapter's config with the one it asked for (the correctness harness) reads the two alike through this.
+    """
+    head, tail = "(?:", vision_exclusion("")[len("(?:") :]
+    if (
+        not isinstance(exclude_modules, str)
+        or not exclude_modules.startswith(head)
+        or not exclude_modules.endswith(tail)
+    ):
+        return None
+    prefix = re.sub(r"\\(.)", r"\1", exclude_modules[len(head) : len(exclude_modules) - len(tail)])
+    return prefix if prefix and vision_exclusion(prefix) == exclude_modules else None
+
+
+def exclude_vision_encoder(
+    model: nn.Module, peft_config: dict[str, Any], *, supports_exclude_modules: bool = True
+) -> dict[str, Any]:
+    """Return ``peft_config`` so that no adapter lands on the vision encoder.
+
+    For a model type with a media spec (``common.packing.media_spec``, the models this repo trains on images and
+    video), adapters train the language model only; the vision tower stays frozen whatever the targets. Text-only
+    models, and vision models with no media spec, get ``peft_config`` back unchanged, as before media specs.
+
+    A PEFT type with ``exclude_modules`` (LoRA) gets the vision prefix there. PEFT matches a string
+    ``exclude_modules`` as a full-name regex and a list by name suffix, so a caller's exclusion is folded into one
+    regex alongside the vision prefix, its leading inline flags scoped to its own group. A PEFT type without
+    ``exclude_modules`` (``supports_exclude_modules=False``, as VeRA) gets the prefix excluded from its
+    ``target_modules`` instead, which PEFT matches the same way; ``"all-linear"`` cannot be narrowed so and is
+    refused. PEFT does not apply ``exclude_modules`` to ``target_parameters``, so a suffix that also matches vision
+    parameters is replaced by the full names of its language-model matches.
+    """
+    from arctic_platform.common.packing.media_spec import media_spec_for
+
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if media_spec_for(model_type or "") is None:
+        return peft_config
+    vision = get_vision_encoder(model)
+    if vision is None:
+        return peft_config
+    prefix = next((name for name, module in model.named_modules() if module is vision), None)
+    if not prefix:
+        return peft_config
+    if supports_exclude_modules:
+        patterns = [vision_exclusion(prefix)]
+        excluded = peft_config.get("exclude_modules")
+        if isinstance(excluded, str):
+            patterns.append(_nestable(excluded))
+        elif excluded:
+            # ``LoraConfig.to_dict()`` gives a set; sort it so every rank builds (and saves) the same regex.
+            names = sorted(excluded) if isinstance(excluded, (set, frozenset)) else excluded
+            patterns.extend(rf"(?:(?:.*\.)?{re.escape(name)})" for name in names)
+        peft_config = {**peft_config, "exclude_modules": "|".join(patterns)}
+    else:
+        peft_config = {**peft_config, "target_modules": _targets_outside(peft_config.get("target_modules"), prefix)}
+    targets = peft_config.get("target_parameters")
+    if targets:
+        # PEFT's own match for target_parameters: the full name, or a suffix after a dot.
+        matched = [
+            name
+            for name, _ in model.named_parameters()
+            if any(name == target or name.endswith(f".{target}") for target in targets)
+        ]
+        kept = [name for name in matched if not name.startswith(f"{prefix}.")]
+        if len(kept) < len(matched):
+            if not kept:
+                raise ValueError(f"peft.target_parameters={list(targets)} only match the frozen vision tower {prefix}")
+            peft_config["target_parameters"] = kept
+    return peft_config
+
+
+def _targets_outside(target_modules: Any, prefix: str) -> Any:
+    """``target_modules`` as one full-name regex that matches what it matched, except under ``prefix``."""
+    if target_modules is None:
+        return None
+    if target_modules == "all-linear":
+        raise ValueError(
+            'peft.target_modules="all-linear" would reach the frozen vision tower, and this PEFT type has no'
+            " exclude_modules to keep it out: name the language-model modules to target"
+        )
+    if isinstance(target_modules, str):
+        targets = _nestable(target_modules)
+    else:
+        names = sorted(target_modules) if isinstance(target_modules, (set, frozenset)) else list(target_modules)
+        # PEFT matches a list entry as the full name or a suffix after a dot.
+        targets = "(?:" + "|".join(rf"(?:.*\.)?{re.escape(name)}" for name in names) + ")"
+    return rf"(?!{re.escape(prefix)}(?:\.|$)){targets}"
+
+
 def apply_peft(
     model: nn.Module,
     peft_config: dict[str, Any] | None,
@@ -146,6 +257,8 @@ def apply_peft(
     ``peft_type`` accepts PEFT's canonical registry names (e.g. ``LORA``) and
     legacy config-class names (e.g. ``Lora``). FP8 bases disable PEFT's adapter autocast and cast all trainable
     tensors to ``optimization_dtype`` (default bf16) before optimizer flat buffers are built.
+    A model with a media spec gets no adapters on its vision encoder, whatever the targets (see
+    ``exclude_vision_encoder``).
     Expert integration is installed by the registered patch after PEFT wraps the
     fully transformed model.
     """
@@ -155,7 +268,10 @@ def apply_peft(
 
     import peft
 
-    config = _resolve_peft_config_class(peft, peft_config)(**peft_config)
+    config_class = _resolve_peft_config_class(peft, peft_config)
+    supports_exclude = "exclude_modules" in {field.name for field in dataclasses.fields(config_class)}
+    peft_config = exclude_vision_encoder(model, peft_config, supports_exclude_modules=supports_exclude)
+    config = config_class(**peft_config)
     if model_has_fp8_weights(model):
         model = peft.get_peft_model(model, config, autocast_adapter_dtype=False)
         cast_trainable_params_off_fp8(model, optimization_dtype)

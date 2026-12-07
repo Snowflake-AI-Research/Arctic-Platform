@@ -20,6 +20,9 @@ functions are registered in the global registries (POST_PROCESSORS,
 LOSS_FNS).
 """
 
+# The job's media flag, for a caller that builds its engine itself
+from arctic_platform.model.implementations.moe.vlm import set_media_job
+
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
 from .base_loss import REQUIRES_TOKEN_LOGPROBS
 from .base_loss import BaseLoss
@@ -151,6 +154,7 @@ __all__ = [
     "register_loss_fn",
     "_resolve_fn",
     "run_pipeline",
+    "set_media_job",
     "identity_post",
     "compute_entropy_and_logprobs_post",
     "compute_logprobs_post",

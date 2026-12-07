@@ -241,6 +241,7 @@ class DeepSpeedWorker:
                 model_path=model_name,
                 rank=self.rank,
                 adam_w_mode=engine_spec.adam_w_mode,
+                media_job=bool(ds_worker_config.get("media_job", False)),
             )
         else:
             # Forward-only/log-prob remains a separate no-optimizer contract.
@@ -455,6 +456,31 @@ class DeepSpeedWorker:
         return cfg
 
     # move batch to device
+    def _split_for_gradient_accumulation(self, batch_data: dict, steps: int) -> list[dict]:
+        """``batch_data`` as ``steps`` microbatches of its rows, each with its own rows' images and videos.
+
+        A batch with no top-level media leaves is cut as before. With media, the engine's media spec says which
+        leaves are media and which row owns each item; a model without one cannot say, so more than one
+        microbatch of its media is refused rather than cut by patch and item counts.
+        """
+        from arctic_platform.common.packing import MediaBatchError
+        from arctic_platform.common.packing import media_spec_for
+        from arctic_platform.common.packing import registered_media_keys
+        from arctic_platform.common.utils.batch import split_media_batch
+
+        if steps <= 1 or not any(batch_data.get(key) is not None for key in registered_media_keys()):
+            return split_dict(batch_data, steps)
+        config = getattr(getattr(self.engine, "module", self.engine), "config", None)
+        model_type = getattr(config, "model_type", None)
+        spec = media_spec_for(model_type or "")
+        if spec is None:
+            raise MediaBatchError(
+                f"model_type {model_type!r} has no media spec to say which row owns each image, so its media"
+                f" batch cannot be split into {steps} gradient accumulation microbatches; send them as a list"
+                " of microbatches, or use gradient_accumulation_steps=1"
+            )
+        return split_media_batch(batch_data, steps, spec, spec.spatial_merge_size(config))
+
     def _move_batch_to_device(self, batch: Any, device: torch.device):
         if isinstance(batch, dict):
             return {k: self._move_batch_to_device(v, device) for k, v in batch.items()}
@@ -559,7 +585,7 @@ class DeepSpeedWorker:
                     )
                 micro_batch_data.extend(batch_data)
             else:
-                micro_batch_data.extend(split_dict(batch_data, grad_accum_steps))
+                micro_batch_data.extend(self._split_for_gradient_accumulation(batch_data, grad_accum_steps))
 
         sp_info = None
         if self.sp_size > 1:
