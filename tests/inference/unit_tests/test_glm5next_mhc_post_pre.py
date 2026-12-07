@@ -11,7 +11,8 @@ from arctic_platform.inference.vllm.required_patches import apply_required_vllm_
 def test_post_pre_site_reads_the_stored_residual():
     apply_required_vllm_patches()
     layer = SimpleNamespace(
-        hc_post=Mock(return_value=sentinel.stored), hc_pre=Mock(return_value=(sentinel.post, sentinel.comb, sentinel.x))
+        hc_post=Mock(return_value=sentinel.stored),
+        hc_pre=Mock(return_value=(sentinel.post, sentinel.comb, sentinel.x)),
     )
 
     got = Glm5NextDecoderLayer.hc_fused_post_pre(
