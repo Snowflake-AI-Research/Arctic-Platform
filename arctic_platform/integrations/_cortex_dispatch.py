@@ -128,6 +128,27 @@ def _warn_when_sharing_without_a_call_budget(unified) -> None:
         )
 
 
+def _declaring_skyrl_frame(batch: dict) -> dict:
+    """``batch`` declaring ``loss_frame='token_aligned'`` unless it declares a frame itself.
+
+    SkyRL builds ``loss_mask`` (``response_mask``), ``advantages`` and ``old_log_probs`` on the token each belongs to,
+    as verl does, and never says so. Cortex scores in the predict-next frame, so a batch that does not declare its
+    frame has those tensors read one token off: the first response token is never trained and the last mask cell
+    scores the token after the row. Declared, the payload moves all three one column left together.
+    """
+    from arctic_platform.common.loss_frame import LOSS_FRAME_KEY
+    from arctic_platform.common.loss_frame import TOKEN_ALIGNED
+
+    declared = dict(batch)
+    wrapped = isinstance(declared.get("batch"), dict)
+    key = "meta" if wrapped else "context"
+    bag = dict(declared.get(key) or {})
+    if bag.get(LOSS_FRAME_KEY) is None:
+        bag[LOSS_FRAME_KEY] = TOKEN_ALIGNED
+    declared[key] = bag
+    return declared
+
+
 class _CortexClientShim:
     """Async facade over ``AsyncArcticRLClient`` for the legacy SkyRL adapter.
     Unified-client calls are delegated via ``__getattr__``; only the two
@@ -191,7 +212,9 @@ class _CortexClientShim:
         worker = (self._unified_config.training.ds_worker_config) or {}
         shares = worker.get("prefix_sharing") is True
         return await self._client.fwd_bwd(
-            to_cortex_fwd_bwd_payload(batch, processing=processing, share_prompt_prefixes=shares)
+            to_cortex_fwd_bwd_payload(
+                _declaring_skyrl_frame(batch), processing=processing, share_prompt_prefixes=shares
+            )
         )
 
     async def fwd_no_grad(self, batch: dict, **kwargs: Any) -> dict:

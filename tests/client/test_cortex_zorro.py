@@ -311,3 +311,54 @@ def test_prompt_groups_come_from_the_prompts_block_not_from_the_left_aligned_row
     out = to_cortex_fwd_bwd_payload(batch, share_prompt_prefixes=True)
     assert out["kwargs"]["input_ids"][0].tolist() == [5, 6, 1, 2, 0]
     assert out["context"]["prompt_group_ids"].tolist() == [0, 0, 1]
+
+
+def _send_through_the_shim(request):
+    import asyncio
+    from types import SimpleNamespace
+
+    from arctic_platform.integrations import _cortex_dispatch
+
+    sent = []
+
+    class Client:
+        async def fwd_bwd(self, payload):
+            sent.append(payload)
+            return {}
+
+    shim = object.__new__(_cortex_dispatch._CortexClientShim)
+    shim._client = Client()
+    shim._unified_config = SimpleNamespace(training=SimpleNamespace(ds_worker_config=None))
+    asyncio.run(shim.fwd_bwd(request))
+    return sent[-1]
+
+
+def _skyrl_request(frame="unset"):
+    import torch
+
+    batch = _skyrl_batch([[5, 6], [7, 8]])
+    batch["old_log_probs"] = torch.arange(10, dtype=torch.float32).reshape(2, 5) - 20
+    meta = {} if frame == "unset" else {"loss_frame": frame}
+    return batch, {"batch": dict(batch), "meta": meta, "processing": {"loss_fn": "verl_grpo"}}
+
+
+def test_the_skyrl_shim_reads_skyrls_token_aligned_tensors_as_token_aligned():
+    # SkyRL puts loss_mask, advantages and old_log_probs on the token each belongs to and declares nothing: the
+    # prompt is columns 0-1, the response columns 2-4. Cortex scores the logit at column t against token t + 1.
+    batch, request = _skyrl_request()
+    context = _send_through_the_shim(request)["context"]
+    assert context["loss_mask"].long().tolist() == [[0, 1, 1, 1, 0]] * 2
+    assert context["old_log_probs_shifted"].tolist() == [row[1:] + [0.0] for row in batch["old_log_probs"].tolist()]
+
+
+def test_the_skyrl_shim_leaves_a_frame_the_request_declares():
+    batch, request = _skyrl_request("predict_next")
+    context = _send_through_the_shim(request)["context"]
+    assert context["loss_mask"].long().tolist() == [[0, 0, 1, 1, 1]] * 2
+    assert context["old_log_probs_shifted"].tolist() == batch["old_log_probs"].tolist()
+
+
+def test_the_skyrl_shim_declares_the_frame_on_a_flat_batch_too():
+    batch, _ = _skyrl_request()
+    context = _send_through_the_shim(dict(batch))["context"]
+    assert context["loss_mask"].long().tolist() == [[0, 1, 1, 1, 0]] * 2
