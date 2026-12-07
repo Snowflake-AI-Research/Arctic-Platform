@@ -21,7 +21,7 @@ Reproduces the CaPtain SFT recipe (HF Trainer + DeepSpeed ZeRO-3) through
 
 Data handling (chat template, assistant-only labels, prefix-pack ``supervise_turns``, the text-hint mask,
 per-row ``loss_weight``) is *not* re-implemented: it is imported unchanged from a CaPtain checkout
-(``--captain-repo``), so the tokens and labels are byte-identical to the original trainer.
+(``--captain-repo``), so the tokens and labels are the original trainer's.
 
 Loss: ``sft_ce`` with ``logits_optimization=memory`` (supervised positions only, never the full
 ``[T, 248k]`` logits) and ``meta["loss_token_normalizer"] = C``, i.e. ``sum(token NLL) / C`` on every step,
@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--data", type=Path, nargs="+", required=True, help="CaPtain SFT jsonl file(s)")
     ap.add_argument("--image-root", type=Path, required=True, help="dir the row image paths are relative to")
     ap.add_argument("--checkpoint-dir", type=Path, required=True, help="output dir (DeepSpeed state + hf/ export)")
-    ap.add_argument("--training-gpus", type=int, default=8, help="data-parallel world size on this node")
+    ap.add_argument("--training-gpus", type=int, default=8, help="data-parallel world size (all GPUs)")
     ap.add_argument("--rows-per-step", type=int, default=16, help="global batch: rows per optimizer step")
     ap.add_argument("--epochs", type=float, default=15.0)
     ap.add_argument("--lr", type=float, default=1e-5)
@@ -91,7 +91,6 @@ def parse_args() -> argparse.Namespace:
         help="block (instead of failing) while a step's images are still being downloaded",
     )
     ap.add_argument("--max-steps", type=int, default=0, help="stop early after N steps (smoke test)")
-    ap.add_argument("--skip-steps", type=int, default=0, help="debug: start fresh weights at step N of the schedule")
     ap.add_argument("--save-every", type=int, default=0, help="also save a resumable checkpoint every N steps")
     ap.add_argument("--metrics-file", type=Path, default=None)
     return ap.parse_args()
@@ -282,7 +281,7 @@ def main() -> None:
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.metrics_file or (args.checkpoint_dir / "metrics.jsonl")
     client = ArcticSFTClient(client_config(args, total_steps))
-    start = args.skip_steps
+    start = 0
     if args.resume_step:
         res = client.load_checkpoint(path=str(args.checkpoint_dir), step=args.resume_step)
         start = int(res.get("global_step") or args.resume_step)
