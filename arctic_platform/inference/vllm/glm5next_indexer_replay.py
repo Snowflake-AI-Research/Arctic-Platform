@@ -17,7 +17,8 @@
 
 With ``additional_config={"arctic_router_replay_indexer": True}`` (for the Arctic inference server, in
 ``extra_engine_kwargs``) each sparse-attention layer's selected pools follow the decoder layers' routing rows, in the
-layout of ``arctic_platform.common.glm5next_indexer_replay``.
+layout of ``arctic_platform.common.glm5next_indexer_replay``. Where the engine forces stored rows (``forced_routes``), a
+recomputed position attends to the pools its stored row records, as its MoE layers take the stored experts.
 """
 
 import sys
@@ -25,6 +26,7 @@ from copy import copy
 
 import torch
 
+from arctic_platform.common.glm5next_indexer_replay import pool_codes
 from arctic_platform.common.glm5next_indexer_replay import pool_entries
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
@@ -72,6 +74,7 @@ def ensure_glm5next_indexer_replay() -> None:
 
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
+        capturer.forced_routes = None  # forced_routes.install sets it on an engine that forces stored rows
         for module in model.modules():
             vllm_config = getattr(module, "vllm_config", None)
             if getattr(module, "indexer_op", None) is None or vllm_config is None:
@@ -93,12 +96,19 @@ def ensure_glm5next_indexer_replay() -> None:
             pool_capture.shape_per_token = (1, width)
             pool_capture.device_buffer = capturer.device_buffer[:, first_row : first_row + rows].view(-1, 1, width)
 
-            def forward(hidden_states, *args, _op=op._forward_method, _capture=pool_capture, _module=module, **kwargs):
+            def forward(hidden_states, *args, _op=op._forward_method, _capture=pool_capture, _module=module,
+                        _rows=slice(first_row, first_row + rows), **kwargs):
                 topk_indices = _op(hidden_states, *args, **kwargs)
-                k = _module.index_kpool
+                k, n = _module.index_kpool, hidden_states.shape[0]
+                # Attention reads this buffer in place: k columns per pool slot, then the unfinished pool's tail.
+                slots = topk_indices[:n, : _module.topk_tokens].unflatten(1, (-1, k))
+                forced = capturer.forced_routes
+                if forced is not None:  # recomputed positions take their recorded pools; a 0 code keeps the slot
+                    stored = pool_codes(forced.ids[:n, _rows].flatten(1), slots.shape[1])[..., None]
+                    keep = ~forced.mask[:n, None, None] | (stored == 0)
+                    slots.copy_(torch.where(keep, slots, (stored - 1) * k + torch.arange(k, device=slots.device)))
                 # The last token distinguishes complete pools from a short prefill's partial tail.
-                last = topk_indices[: hidden_states.shape[0], k - 1 : _module.topk_tokens : k]
-                codes = torch.div(last, k, rounding_mode="floor") + 1
+                codes = torch.div(slots[..., -1], k, rounding_mode="floor") + 1
                 _capture.capture(0, pool_entries(codes, _capture.shape_per_token[1]))
                 return topk_indices
 

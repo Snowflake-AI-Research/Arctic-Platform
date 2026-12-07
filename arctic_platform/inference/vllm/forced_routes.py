@@ -45,7 +45,7 @@ class _RouteHistory:
         self.parent = parent["rows"] if 0 < prefix_len < prompt_len else b""
         self.row_bytes = len(self.parent) // prefix_len if self.parent else 0
         self.dtype = parent.get("dtype")
-        self.layers = parent["layers"]  # routing rows per position; a capture can carry further rows
+        self.layers = parent["layers"]  # rows per position as the server sends them: the whole capture
 
     def record(self, rows: np.ndarray) -> None:
         if rows.size:
@@ -214,13 +214,13 @@ def install(runner: Any) -> ForcedRoutes:
     """Bind every MoE router of ``runner.model``; call only when ``unsupported(runner)`` is None."""
     from vllm.model_executor.layers.fused_moe.layer import MoERunner
 
-    buffer = runner.aux_output_connector._capturer.device_buffer
+    capturer = runner.aux_output_connector._capturer
     layers = [module for module in runner.model.modules() if isinstance(module, MoERunner)]
-    # Stage only the rows MoE routers read; a capture can carry further rows per token.
-    ids = buffer.new_zeros(buffer.shape[0], 1 + max(module.layer_id for module in layers), buffer.shape[2])
-    forced = ForcedRoutes(runner.max_num_reqs, ids)
+    # Stage every capture row: the MoE routers' and any further ones (GLM-5.3's pools, glm5next_indexer_replay).
+    forced = ForcedRoutes(runner.max_num_reqs, torch.zeros_like(capturer.device_buffer))
     for module in layers:
         bind_router(module.router, module.layer_id, forced)
+    capturer.forced_routes = forced
     return forced
 
 
