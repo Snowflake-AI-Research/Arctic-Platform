@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import logging
+import math
 import os
 import random
 import re
@@ -650,6 +652,23 @@ def _sampled_logprobs_for_output(choice: Any) -> list[float]:
     return logprobs
 
 
+def _host_memory() -> dict[str, int]:
+    """RSS summed over this worker and its child processes (engine core, local TP workers), and the node's
+    available memory."""
+    try:
+        import psutil
+
+        process = psutil.Process()
+        rss = process.memory_info().rss
+        for child in process.children(recursive=True):
+            with contextlib.suppress(psutil.NoSuchProcess):  # exited since it was listed
+                rss += child.memory_info().rss
+        return {"process_tree_rss_bytes": rss, "node_available_bytes": psutil.virtual_memory().available}
+    except Exception as exc:  # Optional telemetry must not lose snapshots already drained.
+        logger.warning("Host memory read failed: %s: %s", type(exc).__name__, exc)
+        return {}
+
+
 def _result_from_output(
     final_output: Any,
     *,
@@ -714,11 +733,20 @@ def _result_from_output(
 
     if choice.logprobs is not None:
         if return_sampled_logprobs_only:
-            result["logprobs"] = _sampled_logprobs_for_output(choice)
+            sampled = result["logprobs"] = _sampled_logprobs_for_output(choice)
+            nonfinite_positions = (i for i, value in enumerate(sampled) if not math.isfinite(value))
         else:
-            result["logprobs"] = [
-                _serialize_logprobs_position(pos) for pos in choice.logprobs
-            ]
+            positions = result["logprobs"] = [_serialize_logprobs_position(pos) for pos in choice.logprobs]
+            nonfinite_positions = (
+                i for i, (token, pos) in enumerate(zip(choice.token_ids, positions))
+                if pos and (entry := pos.get(token) or pos.get(str(token))) and not math.isfinite(entry["logprob"])
+            )
+        if (first := next(nonfinite_positions, None)) is not None:
+            count = 1 + sum(1 for _ in nonfinite_positions)
+            logger.warning(
+                "Non-finite sampled logprob in request %s at position %d (token %d); %d of %d positions non-finite",
+                request_id, first, choice.token_ids[first], count, len(choice.token_ids),
+            )
 
     _maybe_cache_routed_experts(
         result,
@@ -1640,6 +1668,7 @@ class InferenceWorker(StreamingWorkerMixin):
             "engine_totals": get_collector().totals(),
             "spec_decoding": get_collector().spec_decoding_totals(),
             "action_mask_replay_cache": action_mask_replay_cache_stats(),
+            "host_memory": _host_memory(),
         }
 
     def num_waiting_reqs(self) -> int:
@@ -1925,10 +1954,12 @@ class InferenceWorker(StreamingWorkerMixin):
     ) -> dict[str, Any]:
         """Receive + load weights on all TP workers via NCCL broadcast (rank 0 = trainer).
 
+        A weight load returns each TP rank's ``recv_l2_sq`` in ``rank_recv_l2_sq`` and the
+        sum of squares of the parameters it holds afterwards in ``rank_model_l2_sq_after``.
         When ``envs.ARCTIC_INFERENCE_DUMP_PARAM_L2`` is set (opt-in, default off),
-        each TP rank's full-model and loaded-destination L2 maps are gathered
-        here (only rank 0's dict escapes ``collective_rpc``). Mapping and skip
-        artifacts remain on the rank-0 result for TP1 trace validation.
+        each TP rank's full-model and loaded-destination L2 maps are gathered here.
+        Mapping and skip artifacts remain on the rank-0 result for TP1 trace
+        validation.
         """
         results = await self.llm.collective_rpc(
             "sync_weights_broadcast",
@@ -1944,11 +1975,17 @@ class InferenceWorker(StreamingWorkerMixin):
                 {key: value for key, value in r.items() if key.startswith(("mem_", "device_"))} for r in results
             ]
         from arctic_platform.inference import envs
+        head = dict(results[0]) if engine_only else _with_rank_recv_l2_sq(results)
+        if not engine_only:
+            rank_sums = []
+            for result in results:
+                value = result.get("model_l2_sq_after") if isinstance(result, dict) else None
+                rank_sums.append(value if isinstance(value, float) and math.isfinite(value) else None)
+            head["rank_model_l2_sq_after"] = rank_sums
         if not envs.ARCTIC_INFERENCE_DUMP_PARAM_L2:
-            return results[0]
+            return head
         # Verification path only: preserve the original full-model trace and
         # gather the loaded-only trace under a distinct field.
-        head = dict(results[0])
         head["all_rank_param_l2"] = [
             (r.get("param_l2") if isinstance(r, dict) else None) for r in results
         ]
@@ -1997,6 +2034,7 @@ class InferenceWorker(StreamingWorkerMixin):
             self._active_lora_is_3d = bool(
                 results[0].get("is_3d_lora_weight", False) if results else False
             )
+            return _with_rank_recv_l2_sq(results)
         return results[0] if results else {}
 
     @stream_lifecycle_change
