@@ -269,7 +269,7 @@ def original_param_and_lora_delta(module: nn.Module, name: str) -> tuple[Tensor,
     return original, delta
 
 
-def _fp8_linear_fwd(x: Tensor, weight: Tensor, scale: Tensor) -> Tensor:
+def _fp8_linear_fwd(x: Tensor, weight: Tensor, scale: Tensor, block_size: int) -> Tensor:
     """``x @ weight.T`` with block-scaled FP8 weights. ``x`` is 2D."""
     if x.shape[0] == 0:
         return x.new_empty((0, weight.shape[0]))
@@ -277,6 +277,11 @@ def _fp8_linear_fwd(x: Tensor, weight: Tensor, scale: Tensor) -> Tensor:
     if not x.is_cuda:
         restored = dequantize_from_fp8_blockwise(weight, scale, dtype=x.dtype)
         return F.linear(x, restored)
+    if not _disable_ue8m0_cast():
+        # DeepGEMM packs FP32 scales into UE8M0 on Blackwell and traps unless each is a power of two, which
+        # checkpoint block scales and the activation scales above are not.
+        out = x.to(torch.bfloat16) @ _decode_fp8_to_bf16(weight, scale, block_size).t()
+        return out if x.dtype == torch.bfloat16 else out.to(dtype=x.dtype)
     dg = _require_deep_gemm()
     act, act_scale = _quantize_act_fp8_1x128(x)
     out = torch.empty(x.shape[0], weight.shape[0], device=x.device, dtype=torch.bfloat16)
@@ -376,7 +381,7 @@ class _BlockFp8LinearFn(torch.autograd.Function):
         ctx.x_shape = x.shape
         ctx.go_dtype = x.dtype
         ctx.block_size = block_size
-        y = _fp8_linear_fwd(x.reshape(-1, x.shape[-1]), weight, scale)
+        y = _fp8_linear_fwd(x.reshape(-1, x.shape[-1]), weight, scale, block_size)
         return y.view(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
@@ -665,11 +670,16 @@ def grouped_fp8_mm(
     """Grouped ``x_e @ W_e.T`` for tokens packed by expert.
 
     Uses DeepGEMM ``m_grouped_fp8_gemm_nt_contiguous`` on CUDA when weights are
-    FP8; otherwise dequantizes and falls back to ``torch._grouped_mm``.
+    FP8 (on Blackwell, BF16 GEMMs on decoded experts, as in ``_fp8_linear_fwd``);
+    otherwise dequantizes and falls back to ``torch._grouped_mm``.
     """
     if scale is None or block_size is None:
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
         return torch._grouped_mm(x.bfloat16(), weight.bfloat16().transpose(-2, -1), offs=offsets).type_as(x)
+    if x.is_cuda and not _disable_ue8m0_cast():
+        offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
+        rows = int(offsets[-1]) if offsets.numel() else 0
+        return grouped_fp8_decoded_mm(x, weight, scale, offsets, rows, block_size)
     return _GroupedBlockFp8MmFn.apply(x, weight, scale, num_tokens_per_expert, block_size)
 
 

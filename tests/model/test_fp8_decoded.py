@@ -72,6 +72,38 @@ def test_grouped_fp8_mm_input_gradient_decodes_and_zeroes_padding_rows():
     assert (x.grad[routed:] == 0).all()
 
 
+def _no_deep_gemm():
+    raise AssertionError("DeepGEMM takes only power-of-two FP32 scales on Blackwell")
+
+
+def test_fp8_linear_forward_decodes_on_blackwell(monkeypatch):
+    monkeypatch.setattr(fp8, "_disable_ue8m0_cast", lambda: False)
+    monkeypatch.setattr(fp8, "_deep_gemm", _no_deep_gemm)
+    torch.manual_seed(0)
+    weight, scale = _quantized(1536, 4096)
+    x = torch.randn(700, 4096, device="cuda").bfloat16()
+    out = fp8.fp8_linear(x, weight, scale, 128)
+    expected = x.float() @ fp8.dequantize_from_fp8_blockwise(weight, scale, dtype=torch.float32).T
+    assert out.dtype == torch.bfloat16
+    assert _rel(out, expected) < 1e-2
+
+
+def test_grouped_fp8_mm_forward_decodes_on_blackwell(monkeypatch):
+    monkeypatch.setattr(fp8, "_disable_ue8m0_cast", lambda: False)
+    monkeypatch.setattr(fp8, "_deep_gemm", _no_deep_gemm)
+    torch.manual_seed(0)
+    weight, scale = _quantized(4, 512, 768)
+    counts = torch.tensor([100, 0, 37, 255], device="cuda")
+    routed = int(counts.sum())
+    x = torch.randn(routed + 9, 768, device="cuda").bfloat16()
+    out = fp8.grouped_fp8_mm(x, weight, scale, counts, 128)
+    decoded = fp8.dequantize_from_fp8_blockwise(weight, scale, dtype=torch.float32)
+    tokens = torch.split(x[:routed].float(), counts.tolist())
+    expected = torch.cat([t @ decoded[i].T for i, t in enumerate(tokens)])
+    assert _rel(out[:routed], expected) < 1e-2
+    assert (out[routed:] == 0).all()
+
+
 def test_grouped_fp8_decoded_mm_matches_decoded_weights_and_zeroes_padding_rows():
     torch.manual_seed(0)
     weight, scale = _quantized(4, 512, 768)
