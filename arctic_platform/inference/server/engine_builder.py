@@ -518,29 +518,29 @@ class BuiltEngine:
     checkpoint_lora: CheckpointLora | None
 
 
-# What turns on a feature only InferenceWorker serves. semi_p_model_dir is
-# dropped as the worker drops it; the router-replay sizing keys go through
-# _prepare's validation and do nothing while replay is off, as in the worker.
-_WORKER_ONLY_ENGINE_KEYS = ("semi_p", "semi_p_agents", "enable_return_routed_experts")
-
-
 async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str, str] | None = None) -> BuiltEngine:
     """Build a vLLM engine as the sampling zone's workers do, for a process without a Ray runtime.
 
     ``engine_kwargs`` and ``extra_env`` are what ``ModelConfig.to_engine_kwargs`` and
     ``ModelConfig.extra_env`` give; the serving options are popped from
-    ``engine_kwargs`` in place. Router replay and semi-persistence need
-    ``InferenceWorker``, so asking for either raises ``ValueError``.
+    ``engine_kwargs`` in place, and ``extra_env`` stays in ``os.environ``.
+    Router replay, semi-persistence and its matched baseline
+    (``SEMIP_MATCH_COLLECTIVES=1``) need ``InferenceWorker``, so asking for any
+    of them raises ``ValueError``. The router-replay sizing keys are validated
+    and, with replay off, unused, as in the worker.
     """
     from arctic_platform.inference.semi_persistence import matched_baseline
 
-    worker_only = sorted(key for key in _WORKER_ONLY_ENGINE_KEYS if engine_kwargs.get(key))
-    if matched_baseline.requested({**os.environ, **(extra_env or {})}):
-        worker_only.append(matched_baseline.MATCH_ENV)
+    semi_p, semi_p_agents = _pop_semi_p_options(engine_kwargs)
+    worker_only = [name for name, requested in (
+        ("semi_p", semi_p),
+        ("semi_p_agents", bool(semi_p_agents)),
+        ("enable_return_routed_experts", bool(engine_kwargs.get("enable_return_routed_experts"))),
+        (matched_baseline.MATCH_ENV, matched_baseline.requested({**os.environ, **(extra_env or {})})),
+    ) if requested]
     if worker_only:
         raise ValueError(f"build_engine cannot serve {worker_only}: they need InferenceWorker")
-    for key in (*_WORKER_ONLY_ENGINE_KEYS, "semi_p_model_dir"):
-        engine_kwargs.pop(key, None)
+    engine_kwargs.pop("enable_return_routed_experts", None)
     prepared = _prepare(engine_kwargs, extra_env=extra_env)
     started = await _start(prepared)
     try:
@@ -551,6 +551,20 @@ async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str,
         except Exception:
             logger.exception("Engine shutdown after a failed build also failed")
         raise
+
+
+def _pop_semi_p_options(engine_kwargs: dict[str, Any]) -> tuple[bool, Any]:
+    """Pop the semi-persistence options, which AsyncEngineArgs rejects; returns ``(semi_p, semi_p_agents)``."""
+    semi_p = bool(engine_kwargs.pop("semi_p", False))
+    # Popped unconditionally even though it is no longer a config field: a
+    # dss that predates the derived image cache still sends it, and
+    # BaseConfig's extra="allow" would carry it into AsyncEngineArgs.
+    engine_kwargs.pop("semi_p_model_dir", None)
+    # The other node-partitions of an engine whose TP group spans pods. Popped the
+    # same way and for the same reason: AsyncEngineArgs rejects what it
+    # does not know, and Ray actor handles are certainly that.
+    semi_p_agents = engine_kwargs.pop("semi_p_agents", None)
+    return semi_p, semi_p_agents
 
 
 def _prepare(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str, str] | None = None) -> _PreparedEngine:
@@ -657,6 +671,7 @@ async def _start(
                     "Tokenizer lacks think tokens; dropping reasoning_parser=%r",
                     dropped,
                 )
+                # Recorded on the caller's PreparedEngine too, so a later attempt keeps the reasoner dropped.
                 prepared.reasoning_parser_name = None
                 engine_args = _create_async_engine_args(
                     attempt_kwargs,
@@ -743,7 +758,7 @@ def _reasoning_parser(reasoning_parser_name: str | None, llm: Any) -> Any:
 
     parser_cls = ReasoningParserManager.get_reasoning_parser(reasoning_parser_name)
     parser = parser_cls(llm.get_tokenizer())
-    logger.info("Worker %d reasoning parser enabled: %s", os.getpid(), reasoning_parser_name)
+    logger.info("Reasoning parser enabled in pid %d: %s", os.getpid(), reasoning_parser_name)
     return parser
 
 

@@ -21,6 +21,7 @@ from arctic_platform.inference.server.engine_builder import (
     _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
     _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
     _finish,
+    _pop_semi_p_options,
     _prepare,
     _start,
     _start_async_llm,
@@ -566,17 +567,8 @@ class InferenceWorker(StreamingWorkerMixin):
             )
 
         # Semi-persistence: restore a pre-warmed CRIU image instead of a cold
-        # vLLM load. Pop the flags before AsyncEngineArgs (which rejects unknown
-        # kwargs); if set, _start restores where it would build.
-        semi_p = bool(engine_kwargs.pop("semi_p", False))
-        # Popped unconditionally even though it is no longer a config field: a
-        # dss that predates the derived image cache still sends it, and
-        # BaseConfig's extra="allow" would carry it into AsyncEngineArgs.
-        engine_kwargs.pop("semi_p_model_dir", None)
-        # The other node-partitions of an engine whose TP group spans pods. Popped the
-        # same way and for the same reason: AsyncEngineArgs rejects what it
-        # does not know, and Ray actor handles are certainly that.
-        semi_p_agents = engine_kwargs.pop("semi_p_agents", None)
+        # vLLM load; if set, _start restores where it would build.
+        semi_p, semi_p_agents = _pop_semi_p_options(engine_kwargs)
 
         from arctic_platform.inference.semi_persistence import matched_baseline
         if not semi_p and matched_baseline.requested():
@@ -585,10 +577,13 @@ class InferenceWorker(StreamingWorkerMixin):
                         matched_baseline.MATCH_ENV, ", ".join(changed) or "nothing to change below TP 2")
 
         prepared = _prepare(engine_kwargs)
-        start = _start_async_llm
         if semi_p:
             from arctic_platform.inference.server.semip_frontend import restore_and_attach
-            start = lambda vllm_config: restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
+
+            def start(vllm_config):
+                return restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
+        else:
+            start = _start_async_llm
         started = await _start(
             prepared,
             start=start,

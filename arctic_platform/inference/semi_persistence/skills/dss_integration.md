@@ -260,15 +260,14 @@ chat mode, the router-replay shared memory -- except that `_start` restores
 where the plain path builds:
 
 ```python
-semi_p = bool(engine_kwargs.pop("semi_p", False))
-engine_kwargs.pop("semi_p_model_dir", None)
-semi_p_agents = engine_kwargs.pop("semi_p_agents", None)
+semi_p, semi_p_agents = _pop_semi_p_options(engine_kwargs)  # pops semi_p, semi_p_model_dir, semi_p_agents
 ...
 prepared = _prepare(engine_kwargs)
 start = _start_async_llm  # AsyncLLM.from_vllm_config(..., stat_loggers=[RingStatLogger])
 if semi_p:
     from arctic_platform.inference.server.semip_frontend import restore_and_attach
-    start = lambda vllm_config: restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
+    def start(vllm_config):
+        return restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
 started = await _start(prepared, start=start, ..., retry=not semi_p)
 ```
 

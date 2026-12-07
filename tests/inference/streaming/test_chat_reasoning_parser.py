@@ -184,6 +184,31 @@ def start_worker(**engine_kwargs):
     return worker
 
 
+@pytest.mark.parametrize("engine_kwargs", [
+    {},
+    {"chat_reasoning_parser": "qwen3", "tool_call_parser": "hermes"},
+    {"reasoning_parser": "qwen3", "return_reasoning_content": True},
+    {"semi_p": False, "semi_p_model_dir": "/images"},
+])
+def test_build_engine_builds_what_the_worker_builds(fake_vllm, engine_kwargs):
+    worker = start_worker(**engine_kwargs)
+    worker_engine_kwargs = fake_vllm["engine_kwargs"]
+
+    built = asyncio.run(engine_builder.build_engine({"model": "m", **engine_kwargs}))
+
+    assert fake_vllm["engine_kwargs"] == worker_engine_kwargs
+    assert built.chat_model == worker._chat_model
+    assert built.chat_only_reasoner == worker._chat_only_reasoner
+    assert type(built.reasoning_parser) is type(worker._reasoning_parser)
+    assert built.return_reasoning_content == worker._return_reasoning_content
+    assert built.structured_outputs_enabled_in_reasoning == worker._structured_outputs_enabled_in_reasoning
+
+
+def test_build_engine_refuses_semi_p(fake_vllm):
+    with pytest.raises(ValueError, match="semi_p"):
+        asyncio.run(engine_builder.build_engine({"model": "m", "semi_p": True}))
+
+
 def replayed_masks(monkeypatch):
     calls = []
     module = types.ModuleType("arctic_platform.inference.server.action_mask_replay")
