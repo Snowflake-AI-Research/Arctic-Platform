@@ -14,6 +14,48 @@ With two 8-GPU nodes in one Ray cluster the same script runs the full CaPtain mi
 templating, image preprocessing, assistant-only labels, prefix-pack `supervise_turns`, the text-hint mask
 (`--mask-text-hints`) and per-row `loss_weight` are the original code, not a port.
 
+## Citation and licenses
+
+This recipe re-implements the SFT stage of **CaPtain** on Arctic. The method, data mix, hyperparameters and the code it
+imports are the work of the CaPtain authors, Yijia Fan, Xilin He, Yilei Jiang, Dongming Wu, Jiaxu Wang and
+Xiangyu Yue ([paper](https://arxiv.org/abs/2610.40799), [code](https://github.com/waltstephen/CaPtain),
+[project page](https://waltstephen.github.io/captain/)). If you use this recipe, please cite them:
+
+```bibtex
+@misc{fan2026captainpipelineposttrainingcodeaspolicy,
+      title={CaPtain: A Pipeline for Post-Training Code-as-Policy Robot Agents},
+      author={Yijia Fan and Xilin He and Yilei Jiang and Dongming Wu and Jiaxu Wang and Xiangyu Yue},
+      year={2026},
+      eprint={2610.40799},
+      archivePrefix={arXiv},
+      primaryClass={cs.RO},
+      url={https://arxiv.org/abs/2610.40799},
+}
+```
+
+Each piece keeps its own license. Nothing in the second to fifth rows is part of this repository.
+
+| Piece | Authors / source | License | How it is used here |
+|---|---|---|---|
+| This recipe and the SDK changes | Snowflake | Apache-2.0 (repository `LICENSE`) | the code in this repository |
+| CaPtain code (`sft/train/train_sft.py`, `sup_tokens.py`, `untie_base.py`) | CaPtain authors | MIT, Copyright (c) 2026 the authors | imported at run time from your CaPtain checkout (`--captain-repo`); its hyperparameters are reproduced here. The notice is in [`NOTICE`](NOTICE) |
+| CaPtain SFT data (24,440 rows) | CaPtain authors | MIT, plus third-party sets and terms listed below | read from `--data` and `--image-root`; not distributed here |
+| Base model [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | Qwen team, Alibaba Cloud | Apache-2.0 | `--model`; untied with CaPtain's `untie_base.py`; not distributed here |
+| LIBERO scene renders in the data | [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) authors | MIT (as stated on the CaPtain data card) | part of the data |
+
+Read the data card's "Licenses and terms" before you train on the data or share what you train. In short, as it states:
+
+- The agent trajectories were generated with OpenAI models, and OpenAI's terms of use apply to the generated outputs,
+  in particular for training models that compete with them.
+- The visual-QA images under `images/qa_general/` are third-party and are **not** covered by the data's MIT license.
+  Terms differ by source: for example CC BY 4.0 (CLEVR, TextCaps), ODC-BY 1.0 (PixMo-Points), Apache-2.0 (Robo2VLM),
+  GPL-3.0 (ChartQA), CC BY-NC 4.0 (ShareGPT4V), and research-use-only terms (InfographicVQA, ST-VQA); COCO images
+  follow the Flickr terms of use. Some items contain personal data already present in their sources.
+- CaPtain states that the released model weights follow the base model's license, Apache-2.0. Whether the weights you
+  train from this data may be used or released commercially depends on the terms above; check them for your use.
+
+This README is not legal advice. The authoritative text is the data card and the license of each source.
+
 ## What the recipe needed from the SDK
 
 | Change | Why |
