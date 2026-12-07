@@ -28,6 +28,7 @@ import time
 
 import torch
 
+from arctic_platform.common.peft import TRAINER_TO_SERVED_LORA_NAME
 from arctic_platform.common.peft import normalize_lora_peft_config
 from arctic_platform.common.weight_checksum import tensor_l2_sq as _tensor_l2_sq
 from arctic_platform.debug.weight_sync import maybe_admit_broadcast_receiver
@@ -1085,9 +1086,16 @@ class WeightSyncExtension:
         return adapter_manager
 
     def served_lora_names(self, names: list[str]) -> list[str]:
-        """Rename trainer adapter tensors the way LoRA weight sync does before building a ``LoRAModel``."""
-        prefix = _served_lm_module_prefix(getattr(self.model_runner, "model", None))
-        return [_remap_lora_key(name, prefix) for name in names]
+        """Rename checkpoint adapter tensors the way LoRA weight sync does before building a ``LoRAModel``.
+
+        Packs saved before their family renamed adapters on save still carry trainer module names; those are
+        renamed to the served modules too.
+        """
+        model = getattr(self.model_runner, "model", None)
+        prefix = _served_lm_module_prefix(model)
+        model_type = getattr(getattr(model, "config", None), "model_type", None)
+        served_name = TRAINER_TO_SERVED_LORA_NAME.get(model_type, lambda name: name)
+        return [_remap_lora_key(served_name(name), prefix) for name in names]
 
     def unbound_lora_modules(self, lora_int_id: int) -> list[str]:
         """Modules of a registered adapter that no served LoRA layer will read."""
@@ -1095,7 +1103,13 @@ class WeightSyncExtension:
         lora_model = adapter_manager.get_adapter(lora_int_id)
         if lora_model is None:
             raise RuntimeError(f"LoRA adapter id {lora_int_id} is not registered")
-        return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+        # Look each layer up as activation does, which also accepts text-only names under a multimodal wrapper.
+        read = {
+            id(weights)
+            for module_name in adapter_manager.modules
+            if (weights := adapter_manager._get_lora_layer_weights(lora_model, module_name)) is not None
+        }
+        return sorted(name for name, weights in lora_model.loras.items() if id(weights) not in read)
 
     def sync_lora_weights_broadcast(
         self,

@@ -1165,18 +1165,26 @@ class InferenceWorker(StreamingWorkerMixin):
         added = await self.llm.add_lora(request)
         if not added:
             raise RuntimeError(f"vLLM failed to load LoRA adapter from {lora_path}")
-        # vLLM only checks leaf names on load; a module that matches no served layer is silently dropped.
-        unbound_per_rank = await self.llm.collective_rpc("unbound_lora_modules", args=(1,))
-        never_bound = set.intersection(*(set(names) for names in unbound_per_rank)) if unbound_per_rank else set()
-        if never_bound:
-            raise RuntimeError(
-                f"LoRA adapter {lora_path} has {len(never_bound)} module(s) that match no served module, "
-                f"e.g. {sorted(never_bound)[:3]}"
-            )
+        await self._require_bound_lora_modules(1, f"LoRA adapter {lora_path}")
         self._active_lora_int_id = 1
         self._active_lora_name = "default"
         self._active_lora_is_3d = is_3d
         logger.info("Loaded checkpoint LoRA adapter from %s (3d=%s)", lora_path, is_3d)
+
+    async def _require_bound_lora_modules(self, lora_int_id: int, adapter: str) -> None:
+        """Fail if a module of the registered adapter binds no served layer on any rank.
+
+        vLLM only checks leaf names when it builds an adapter; a module that matches no served layer is silently
+        dropped, and requests for the adapter sample from the base model there. A rank may serve only some layers
+        (pipeline parallelism), so a module counts as unbound only when no rank binds it.
+        """
+        unbound_per_rank = await self.llm.collective_rpc("unbound_lora_modules", args=(lora_int_id,))
+        never_bound = set.intersection(*(set(names) for names in unbound_per_rank)) if unbound_per_rank else set()
+        if never_bound:
+            raise RuntimeError(
+                f"{adapter} has {len(never_bound)} module(s) that match no served module, "
+                f"e.g. {sorted(never_bound)[:3]}"
+            )
 
     async def _served_checkpoint_lora_path(self, lora_path: str) -> str:
         """``lora_path``, or a copy whose tensor names use the served module tree (as LoRA weight sync remaps them)."""
@@ -1986,6 +1994,7 @@ class InferenceWorker(StreamingWorkerMixin):
         )
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
         if not engine_only:
+            await self._require_bound_lora_modules(lora_int_id, f"Synced LoRA adapter {lora_name!r}")
             self._active_lora_int_id = lora_int_id
             self._active_lora_name = lora_name
             self._active_lora_is_3d = bool(
