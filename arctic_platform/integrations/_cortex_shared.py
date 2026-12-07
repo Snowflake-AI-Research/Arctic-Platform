@@ -411,17 +411,16 @@ def _copy_batch_prompt_group_ids(meta: dict, tensors: dict) -> None:
 
 
 def _prompt_row_group_ids(prompts):
-    """One id per row, shared by identical prompt rows, in first-seen order."""
+    """One id per row, shared by identical prompt rows (numbered in first-seen order)."""
     import torch
 
-    ids = []
-    seen: dict[tuple, int] = {}
-    for row in prompts:
-        key = tuple(row.tolist())
-        if key not in seen:
-            seen[key] = len(seen)
-        ids.append(seen[key])
-    return torch.tensor(ids, dtype=torch.int64)
+    unique, inverse = torch.unique(prompts, dim=0, return_inverse=True)
+    # ``unique`` sorts the groups; number them in the order their first row appears.
+    first_row = torch.full((unique.shape[0],), prompts.shape[0], dtype=torch.int64)
+    first_row.scatter_reduce_(0, inverse, torch.arange(prompts.shape[0], dtype=torch.int64), reduce="amin")
+    rank = torch.empty_like(first_row)
+    rank[torch.argsort(first_row)] = torch.arange(unique.shape[0], dtype=torch.int64)
+    return rank[inverse]
 
 
 def _to_cortex_zorro_fwd_bwd(

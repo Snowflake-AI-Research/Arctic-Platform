@@ -71,6 +71,16 @@ def test_another_sub_jobs_report_does_not_count():
         check_zorro_advertised(job)
 
 
+def test_the_training_sub_jobs_report_wins_over_the_jobs():
+    refused = _job(_report(False))
+    refused["config_report"] = _report(True)
+    with pytest.raises(RuntimeError, match="reports zorro=False"):
+        check_zorro_advertised(refused)
+    accepted = _job(_report(True))
+    accepted["config_report"] = _report(False)
+    check_zorro_advertised(accepted)
+
+
 def _worker_config(**fields) -> ArcticClientConfig:
     backend = CortexConfig(base_url="http://localhost:1")
     return ArcticClientConfig(
