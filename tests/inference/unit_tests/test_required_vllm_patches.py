@@ -17,6 +17,7 @@ from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
+from arctic_platform.inference.vllm import sparse_mla_verify_rows
 from arctic_platform.inference.vllm import sparse_topk_order
 from arctic_platform.inference.vllm import spec_decode_grammar
 from arctic_platform.inference.vllm import tp_spec_decode_sync
@@ -62,6 +63,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("tp_spec_decode_sync"),
     )
     monkeypatch.setattr(
+        sparse_mla_verify_rows,
+        "ensure_sparse_mla_verify_rows_skip_mha",
+        lambda: calls.append("sparse_mla_verify_rows"),
+    )
+    monkeypatch.setattr(
         sparse_topk_order,
         "apply_sparse_topk_order_fix",
         lambda: calls.append("sparse_topk_order"),
@@ -100,6 +106,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "dense_prompt_logprobs",
         "hybrid_state",
         "tp_spec_decode_sync",
+        "sparse_mla_verify_rows",
         "sparse_topk_order",
         "glm5next_lora",
         "kv_group_size",
