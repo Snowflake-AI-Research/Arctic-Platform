@@ -576,7 +576,8 @@ def test_a_vote_that_fails_keeps_the_ranks_own_refusal():
 
 def test_every_rank_votes_once_even_when_nothing_failed():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
-    plan = _plan(batch, groups, first_weighted)
+    plan = _plan(batch, groups, first_weighted, budget=24)
+    assert len(plan) > 1, "the vote must be once per request, not once per call"
     seen = []
 
     def vote(failed):
