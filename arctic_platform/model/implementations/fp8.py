@@ -326,23 +326,31 @@ def _fp8_linear_bwd_input(
     return dx
 
 
-_DECODE_WORKSPACES: dict[torch.device, Tensor] = {}
+_DECODE_WORKSPACES: dict[tuple[torch.device, torch.cuda.Stream], Tensor] = {}
 
 
 def _decode_workspace(shape: tuple[int, ...], device: torch.device) -> Tensor:
-    """A BF16 view of ``shape`` on ``device``'s decode workspace, grown to the largest decode seen.
+    """A BF16 view of ``shape`` on the current stream's decode workspace, grown to the largest decode seen.
 
     Frozen block-FP8 weights are decoded for one GEMM at a time on the current stream (expert stacks of up to
     512 MiB at Qwen3.6 EP2), so one reused buffer replaces a fresh allocation per GEMM. Those large requests,
     made in backward when activations fill most of the GPU, are what made the caching allocator map new memory
-    mid-step; mapping blocks the host for up to seconds on H200. The view is valid until the next decode.
+    mid-step; mapping blocks the host for up to seconds on H200. The view is valid until the next decode on
+    the same stream.
+
+    Each stream gets its own buffer: work on one stream is ordered, so a decode cannot overwrite a weight that an
+    earlier GEMM on that stream has yet to read, but a decode on another stream can. Forward and backward run on
+    one stream, so training keeps a single buffer per device; a second decoding stream adds one buffer the size
+    of its largest decode. A buffer is allocated on the stream that uses it, so dropping it when it grows is
+    ordered after that stream's queued GEMMs.
     """
     numel = math.prod(shape)
-    buffer = _DECODE_WORKSPACES.get(device)
+    key = (device, torch.cuda.current_stream(device))
+    buffer = _DECODE_WORKSPACES.get(key)
     if buffer is None or buffer.numel() < numel:
-        _DECODE_WORKSPACES.pop(device, None)
+        _DECODE_WORKSPACES.pop(key, None)
         buffer = torch.empty(numel, dtype=torch.bfloat16, device=device)
-        _DECODE_WORKSPACES[device] = buffer
+        _DECODE_WORKSPACES[key] = buffer
     return buffer[:numel].view(shape)
 
 
@@ -352,7 +360,8 @@ def _decode_fp8_to_bf16(
     """BF16 copy of a CUDA block-FP8 matrix or expert stack, for one GEMM on the current stream.
 
     Tuples of stacks (e.g. gate and up) are decoded side by side along the output rows into one stack. CUDA
-    decodes land in the shared decode workspace: use the result for one GEMM and do not keep it.
+    decodes land in the current stream's decode workspace: use the result for one GEMM on that stream and do not
+    keep it.
     """
     from arctic_platform.model.implementations.kernels.fp8_block_dequant import dequantize_fp8_blocks
 
@@ -488,6 +497,20 @@ def fp8_linear_with_expert_lora(
     return y if extra is None else y + extra
 
 
+def _routed_rows_must_fit(x: Tensor, rows: int, num_tokens_per_expert: Tensor | None = None) -> None:
+    """Refuse expert offsets that reach past the last row of ``x``.
+
+    ``torch._grouped_mm`` reads ``x`` up to the last offset, so an overstated count reads whatever follows the
+    allocation into an expert's output (see ``_offsets_must_cover_no_more_than_the_rows`` in the MoE layer).
+    """
+    if rows > x.shape[0]:
+        counts = "" if num_tokens_per_expert is None else f"; num_tokens_per_expert={num_tokens_per_expert.tolist()}"
+        raise ValueError(
+            f"FP8 expert offsets reach row {rows} of a {tuple(x.shape)} operand, {rows - x.shape[0]} past its end. "
+            f"The per-expert counts and the rows must come from one source{counts}"
+        )
+
+
 def _pad_tokens_for_deepgemm(
     x: Tensor,
     num_tokens_per_expert: Tensor,
@@ -495,6 +518,7 @@ def _pad_tokens_for_deepgemm(
 ) -> tuple[Tensor, Tensor, list[int], int, list[int]]:
     counts = num_tokens_per_expert.tolist()
     n_real = int(sum(counts))
+    _routed_rows_must_fit(x, n_real, num_tokens_per_expert)
     n_tail = x.shape[0] - n_real
     pieces: list[Tensor] = []
     ids: list[Tensor] = []
@@ -552,6 +576,7 @@ class _GroupedBlockFp8MmFn(torch.autograd.Function):
             restored = dequantize_from_fp8_blockwise(weight, scale, dtype=x.dtype)
             offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
             ctx.counts = num_tokens_per_expert.tolist()
+            _routed_rows_must_fit(x, int(sum(ctx.counts)), num_tokens_per_expert)
             ctx.n_tail = 0
             return torch._grouped_mm(x.bfloat16(), restored.bfloat16().transpose(-2, -1), offs=offsets).type_as(x)
         dg = _require_deep_gemm()
@@ -657,6 +682,7 @@ def grouped_fp8_decoded_mm(
     experts = weight[0].shape[0] if isinstance(weight, tuple) else weight.shape[0]
     if offsets.numel() != experts:
         raise ValueError(f"{offsets.numel()} expert offsets for {experts} FP8 experts")
+    _routed_rows_must_fit(x, rows)
     return _GroupedDecodedFp8MmFn.apply(x, weight, scale, offsets, rows, block_size)
 
 

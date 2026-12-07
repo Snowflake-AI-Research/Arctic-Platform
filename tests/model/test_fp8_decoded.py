@@ -104,6 +104,52 @@ def test_grouped_fp8_mm_forward_decodes_on_blackwell(monkeypatch):
     assert (out[routed:] == 0).all()
 
 
+def test_decoded_fp8_linear_keeps_its_weight_when_another_stream_decodes_before_its_gemm(monkeypatch):
+    monkeypatch.setattr(fp8, "_disable_ue8m0_cast", lambda: False)
+    monkeypatch.setattr(fp8, "_deep_gemm", _no_deep_gemm)
+    ones, ones_scale = fp8.quantize_to_fp8_blockwise(torch.ones(256, 128, device="cuda"), 128)
+    twos, twos_scale = fp8.quantize_to_fp8_blockwise(torch.full((256, 128), 2.0, device="cuda"), 128)
+    decode = fp8._decode_fp8_to_bf16
+    side = torch.cuda.Stream()
+
+    def decode_then_interleave(weight, scale, block_size):
+        decoded = decode(weight, scale, block_size)
+        if weight.data_ptr() == ones.data_ptr():
+            # The side stream's decode runs after this one and before the GEMM that reads it.
+            main = torch.cuda.current_stream()
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                decode(twos, twos_scale, block_size)
+            main.wait_stream(side)
+        return decoded
+
+    monkeypatch.setattr(fp8, "_decode_fp8_to_bf16", decode_then_interleave)
+    out = fp8.fp8_linear(torch.ones(64, 128, device="cuda").bfloat16(), ones, ones_scale, 128)
+    torch.testing.assert_close(out, torch.full_like(out, 128.0))
+
+
+@pytest.mark.parametrize("forced_decode", [True, False], ids=["decoded", "deep_gemm"])
+def test_grouped_fp8_mm_refuses_counts_past_the_rows(monkeypatch, forced_decode):
+    if forced_decode:
+        monkeypatch.setattr(fp8, "_disable_ue8m0_cast", lambda: False)
+        monkeypatch.setattr(fp8, "_deep_gemm", _no_deep_gemm)
+    elif not fp8._disable_ue8m0_cast() or fp8._deep_gemm() is None:
+        pytest.skip("the grouped DeepGEMM path runs on Hopper with DeepGEMM installed")
+    weight, scale = _quantized(4, 512, 768)
+    counts = torch.tensor([100, 0, 37, 255], device="cuda")
+    x = torch.randn(int(counts.sum()) - 1, 768, device="cuda").bfloat16()
+    with pytest.raises(ValueError, match="1 past its end"):
+        fp8.grouped_fp8_mm(x, weight, scale, counts, 128)
+
+
+def test_grouped_fp8_decoded_mm_refuses_rows_past_the_operand():
+    weight, scale = _quantized(4, 512, 768)
+    offsets = torch.cumsum(torch.tensor([100, 0, 37, 255], device="cuda"), 0, dtype=torch.int32)
+    x = torch.randn(391, 768, device="cuda").bfloat16()
+    with pytest.raises(ValueError, match="1 past its end"):
+        fp8.grouped_fp8_decoded_mm(x, weight, scale, offsets, 392, 128)
+
+
 def test_grouped_fp8_decoded_mm_matches_decoded_weights_and_zeroes_padding_rows():
     torch.manual_seed(0)
     weight, scale = _quantized(4, 512, 768)
@@ -167,7 +213,7 @@ def test_mn_major_activation_quant_matches_the_per_group_kernel_and_layout(rows,
     assert torch.equal(s, s_ref) and s.stride() == s_ref.stride()
 
 
-def test_decodes_reuse_one_workspace_per_device():
+def test_decodes_reuse_one_workspace_per_stream():
     torch.manual_seed(0)
     small, small_scale = _quantized(2, 256, 384)
     large, large_scale = _quantized(2, 512, 768)
@@ -178,3 +224,11 @@ def test_decodes_reuse_one_workspace_per_device():
     # The smaller decode lands in the buffer the larger one grew; each result is right when it is used.
     assert second.data_ptr() == first.data_ptr()
     torch.testing.assert_close(second.float(), expected, rtol=8e-3, atol=1e-6)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        other = fp8._decode_fp8_to_bf16(small, small_scale, 128)
+    torch.cuda.current_stream().wait_stream(side)
+    assert other.data_ptr() != first.data_ptr()
+    torch.testing.assert_close(other.float(), expected, rtol=8e-3, atol=1e-6)
