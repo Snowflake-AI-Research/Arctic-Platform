@@ -415,6 +415,7 @@ def _prompt_row_group_ids(prompts):
     import torch
 
     unique, inverse = torch.unique(prompts, dim=0, return_inverse=True)
+    inverse = inverse.cpu()  # the ids go over the wire; the index tensors below are built on the CPU
     # ``unique`` sorts the groups; number them in the order their first row appears.
     first_row = torch.full((unique.shape[0],), prompts.shape[0], dtype=torch.int64)
     first_row.scatter_reduce_(0, inverse, torch.arange(prompts.shape[0], dtype=torch.int64), reduce="amin")
