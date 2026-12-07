@@ -134,6 +134,7 @@ def manager_methods(monkeypatch):
         ("glm5next_lora", "ensure_glm5next_lora"),
         ("sparse_mla_verify_rows", "ensure_sparse_mla_verify_rows_skip_dense_mha"),
         ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
+        ("glm5next_mhc_post_pre", "ensure_glm5next_mhc_post_pre"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
         ("kda_spec_single_state", "ensure_kda_spec_single_state_patch"),
         ("resume_prefill_checkpoint", "ensure_resume_prefill_checkpoint"),
