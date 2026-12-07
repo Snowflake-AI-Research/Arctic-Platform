@@ -166,8 +166,10 @@ looks fine and learns nothing:**
   across tens of steps while reward looks plausible is the signature of the
   same problem.
 
-`approx_kl` reads exactly **0.0** and that is expected, not a bug — see the
-clipping note below.
+`approx_kl` is near zero and clipping rarely binds, which is expected — see the
+clipping note below. The curve above was measured before the SkyRL shim began
+declaring `token_aligned` (so before Cortex took SkyRL's own old log-probs), and
+has not been re-measured.
 
 ## 6. Scaling up, and the ceiling we hit
 
@@ -228,15 +230,16 @@ Two consequences for scaling up:
   log-probs to build a KL term from. Asking for them raises rather than
   silently substituting zeros, which would make the KL a function of the
   current policy alone.
-* **`approx_kl` reads exactly 0.0, and clipping is inert by construction.**
-  Cortex re-derives π_old from the live forward rather than taking a
-  rollout-time snapshot. On this path that is exact rather than approximate:
-  SkyRL's Arctic trainer issues one `fwd_bwd` and one optimizer step per
-  collected batch, and `MINI_BSZ` only sets the server's gradient-accumulation
-  chunk, so the policy cannot move within a step and π_old ≡ π_new holds. The
-  ratio is 1, `eps_clip` never binds, and this is single-update on-policy GRPO.
-  The consequence to know is that a recipe relying on clipping to take several
-  updates per batch cannot be reproduced here.
+* **`approx_kl` is near zero, and clipping rarely binds.** The shim declares
+  `loss_frame='token_aligned'`, so Cortex takes SkyRL's own old log-probs (the
+  separate no-grad forward SkyRL runs before each step) as π_old. SkyRL's Arctic
+  trainer issues one `fwd_bwd` and one optimizer step per collected batch, and
+  `MINI_BSZ` only sets the server's gradient-accumulation chunk, so the policy
+  cannot move within a step and π_old and π_new differ only numerically (the
+  no-grad and training forwards differ in mode and packing, and under prompt
+  sharing in which prompts share a row). The ratio is close to 1, `eps_clip`
+  seldom binds, and this is single-update on-policy GRPO. A recipe relying on
+  clipping to take several updates per batch cannot be reproduced here.
 * Every batch knob is env-overridable (`TRAIN_BSZ`, `MINI_BSZ`, `N_SAMPLES`,
   `MICRO_BSZ`, `PROMPT_LEN`, `RESPONSE_LEN`, `LR`, `TOTAL_EPOCHS`,
   `EVAL_INTERVAL`), but the defaults are the sibling's and the curve in section

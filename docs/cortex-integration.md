@@ -42,7 +42,8 @@ runs correctly here:
   `input_ids`. With a declared frame, `old_log_probs` is sent as
   `old_log_probs_shifted`. With no declared frame the request drops them and
   the server re-derives π_old from the live forward, because the frame cannot
-  be guessed here. An explicit `old_log_probs_shifted` argument wins.
+  be guessed here. The SkyRL shim declares `token_aligned` when a request
+  declares none, so SkyRL's own old log-probs reach the server. An explicit `old_log_probs_shifted` argument wins.
 * **ZoRRo training sends that snapshot.** `fwd_bwd` places it on
   `context.old_log_probs_shifted`, in the caller's columns and unshifted,
   because ZoRRo log-probs sit on the response token they score. A ZoRRo

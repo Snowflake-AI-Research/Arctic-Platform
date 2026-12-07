@@ -298,7 +298,9 @@ def execute_calls(
     calls' gradients in the engine.
     ``preflight_vote`` takes whether this rank refused its calls before running any (a loss that cannot reduce this
     many calls, a bad batch) and returns whether any rank did, so a refusal only some ranks reach stops them all
-    instead of leaving the rest in the first collective; it is called once on every rank, refused or not.
+    instead of leaving the rest in the first collective; it is called once on every rank, refused or not, after the
+    request-level checks (``calls`` and ``input_ids``, which every rank of a request shares). Only a worker that wires
+    it gets that protection; DSS's zorro worker does, and ``DeepSpeedWorker._execute_planned_calls`` does not.
 
     Returns ``{"batch", "metrics"}`` and, when a loss ran, ``"avg_loss"``. ``batch`` holds the per-token outputs the
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the

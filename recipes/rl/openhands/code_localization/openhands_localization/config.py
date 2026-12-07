@@ -67,11 +67,15 @@ def validate_openhands_cfg(cfg: Any) -> None:
     if algo.use_entropy_loss:
         errors.append("trainer.algorithm.use_entropy_loss is not forwarded to Cortex; set it to false")
     if cfg.trainer.update_epochs_per_batch != 1:
-        errors.append("trainer.update_epochs_per_batch must be 1: Cortex re-derives old log-probs every step")
+        errors.append(
+            "trainer.update_epochs_per_batch must be 1: SkyRL recomputes old log-probs from the current policy at "
+            "every step"
+        )
     if cfg.trainer.policy_mini_batch_size != cfg.trainer.train_batch_size:
         errors.append(
-            "trainer.policy_mini_batch_size must equal trainer.train_batch_size: Cortex has no old log-probs, "
-            "so a second optimizer step on the same batch would be an uncorrected off-policy update"
+            "trainer.policy_mini_batch_size must equal trainer.train_batch_size: SkyRL recomputes old log-probs "
+            "from the current policy at every step, so a second optimizer step on the same batch would be an "
+            "uncorrected off-policy update"
         )
     resume = cfg.trainer.resume_mode
     if resume is not None and resume != "none":
