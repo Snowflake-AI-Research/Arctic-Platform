@@ -661,8 +661,12 @@ def _semip_param_tensors(worker, state=None):
     storages that are not weights; they are left out of the host copy."""
     mr = worker.model_runner
     models = [("main", mr.model)]
-    drafter = getattr(mr, "drafter", None)
-    dm = getattr(drafter, "model", None) if drafter is not None else None
+    get_draft_model = getattr(mr, "get_draft_model", None)
+    if get_draft_model is not None:
+        dm = get_draft_model()
+    else:
+        drafter = getattr(mr, "drafter", None)
+        dm = getattr(drafter, "model", None) if drafter is not None else None
     if dm is not None:
         models.append(("drafter", dm))
     t = {}
@@ -1174,8 +1178,12 @@ def _semip_lora_wrappers(worker):
 
     mr = worker.model_runner
     models = [("main", mr.model)]
-    drafter = getattr(mr, "drafter", None)
-    dm = getattr(drafter, "model", None) if drafter is not None else None
+    get_draft_model = getattr(mr, "get_draft_model", None)
+    if get_draft_model is not None:
+        dm = get_draft_model()
+    else:
+        drafter = getattr(mr, "drafter", None)
+        dm = getattr(drafter, "model", None) if drafter is not None else None
     if dm is not None:
         models.append(("drafter", dm))
     return {ns: {name for name, m in model.named_modules()
