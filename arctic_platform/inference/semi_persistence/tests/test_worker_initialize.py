@@ -49,6 +49,7 @@ def _vllm_config(kwargs):
     return ns(
         structured_outputs_config=ns(enable_in_reasoning=False),
         model_config=ns(skip_tokenizer_init=True, architecture="QwenForCausalLM", get_total_num_hidden_layers=lambda: 2),
+        additional_config=kwargs.get("additional_config"),
         kwargs=dict(kwargs),
     )
 
@@ -151,6 +152,8 @@ def env(monkeypatch):
             "semip_frontend", restore_and_attach=env.restore_and_attach),
         "vllm": _module("vllm"),
         "vllm.plugins": _module("vllm.plugins", load_general_plugins=noop),
+        "vllm.model_executor.layers.fused_moe": _module("fused_moe", routed_experts_capturer=_module(
+            "capturer", _get_routed_experts_shape=lambda config: (5, 288, 8))),  # 2 decoder layers + 3 further rows
         "vllm.v1": _module("vllm.v1"),
         "vllm.v1.engine": _module("vllm.v1.engine"),
         "vllm.v1.engine.async_llm": _module(
@@ -272,16 +275,18 @@ def test_semi_p_loads_the_checkpoint_adapter_into_the_restored_engine(
     assert env.called("load_checkpoint_lora_adapter") == [(env.attached, "/lora")]
 
 
-def test_semi_p_serves_router_replay(env):
-    worker = _initialize(env, semi_p=True, enable_return_routed_experts=True,
-                         router_replay_max_cache_bytes=1024)
-    [(kwargs, _, vllm_config)] = env.called("restore_and_attach")
+@pytest.mark.parametrize("capture,force,rows", [(True, False, 2), (False, True, 2), (True, True, 5)])
+def test_semi_p_serves_router_replay(env, capture, force, rows):
+    keys = {"arctic_router_replay_indexer": capture, "arctic_router_replay_force_indexer": force}
+    worker = _initialize(env, semi_p=True, enable_return_routed_experts=True, router_replay_max_cache_bytes=1024,
+                         additional_config=keys)
+    [(kwargs, _, _)] = env.called("restore_and_attach")
     assert kwargs["enable_return_routed_experts"] is True
     assert "router_replay_max_cache_bytes" not in kwargs
     assert env.called("router_replay_shm") == [("job-1",)]
     assert env.called("router_replay_tx") == [(True,)]
     assert worker._force_routes_enabled
-    assert worker._route_layers == vllm_config.model_config.get_total_num_hidden_layers()
+    assert worker._route_layers == rows
 
 
 def test_semi_p_without_forced_route_support_captures_only(env, caplog):

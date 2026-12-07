@@ -10,11 +10,15 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.distributed.aux_output_connector import worker as aux_worker
+from vllm.model_executor.layers.fused_moe import routed_experts_capturer
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.custom_routing_router import CustomRoutingRouter
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import FusedTopKBiasRouter
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import FusedTopKRouter
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import GroupedTopKRouter
+from vllm.models.glm5next.common.sparse_indexer import _fill_causal_indices
+from vllm.models.glm5next.nvidia.ops.kpool_compress import append_tail_to_topk, expand_pools_to_tokens
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import Request
@@ -24,8 +28,10 @@ from arctic_platform.inference.server.router_replay import RouterReplayCacheTX
 from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 from arctic_platform.inference.vllm import forced_routes
 from arctic_platform.inference.vllm.forced_routes import ForcedRoutes, bind_router
+from arctic_platform.inference.vllm.glm5next_indexer_replay import INDEXER_REPLAY_KEY, ensure_glm5next_indexer_replay
 
 E, K, D = 16, 4, 8  # experts, top-k, hidden width
+FORCE_INDEXER_KEY = "arctic_router_replay_force_indexer"  # the engine key that forces GLM-5.3's pools as well
 
 
 def _router(bias):
@@ -115,12 +121,13 @@ class _V2Runner:
     """The Model Runner V2 methods ``patch_model_runner`` wraps, reduced to their request bookkeeping."""
 
     def __init__(self, model, data_parallel_size=1, num_prefill_lookahead_tokens=1, kv_transfer_config=None,
-                 extra_rows=0):
+                 extra_rows=0, additional_config=None):
         self.model, self.device, self.aux_output_connector = model, torch.device("cpu"), None
         self.capture_rows = L + extra_rows  # rows past the routing ones, as GLM-5.3's pool selections add
         parallel = SimpleNamespace(data_parallel_size=data_parallel_size)
         self.vllm_config = SimpleNamespace(parallel_config=parallel, kv_transfer_config=kv_transfer_config,
-                                           num_prefill_lookahead_tokens=num_prefill_lookahead_tokens)
+                                           num_prefill_lookahead_tokens=num_prefill_lookahead_tokens,
+                                           additional_config=additional_config)
         self.max_num_reqs, self.req_states, self.pooling_runner = 8, SimpleNamespace(req_id_to_index={}), None
 
     def initialize_kv_cache(self):
@@ -237,7 +244,7 @@ class _ToyEngine:
         extra = np.arange((self.runner.capture_rows - L) * K).reshape(-1, K)
         used[:, L:] = len(prompt) + np.arange(len(used))[:, None, None] + extra
         request = SimpleNamespace(id=request_id, params=params, prompt=prompt, hit=hit, done=asyncio.Future(),
-                                  used=used, out=[])
+                                  used=used, staged=np.zeros_like(used), out=[])
         request.used[:hit] = source[:hit] if hit else 0
         request.computed = max(0, hit - self.replay_window)
         request.prefill_shift = 0.5 * torch.randn(L, 64, E, generator=torch.Generator().manual_seed(len(prompt)))
@@ -288,6 +295,8 @@ class _ToyEngine:
             forced = mask[rows].nonzero().flatten() + r.computed
             if len(forced):
                 self.forced_steps[-1][r.id] = forced.tolist()
+                staged = self.runner._forced_routes.ids[rows][mask[rows]]
+                r.staged[forced.numpy(), : staged.shape[1]] = staged.numpy()
             r.computed += n
             if r.computed >= len(r.prompt):
                 r.out.append(1000 + len(r.prompt) + len(r.out))
@@ -305,12 +314,12 @@ class _ToyEngine:
                                           prompt_logprobs=None, routed_experts=returned))
 
 
-def _two_turns(engine, between=None, skip_reads=False):
+def _two_turns(engine, between=None, skip_reads=False, route_layers=L):
     """Run two continuations and one independent request through InferenceWorker.generate."""
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     worker = InferenceWorker.__ray_metadata__.modified_class()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
-    worker._route_layers = L
+    worker._route_layers = route_layers
     forced_routes.ensure_forced_routes_patch()
 
     async def collective_rpc(method):
@@ -389,6 +398,130 @@ def test_the_engine_receives_only_the_routing_rows_of_a_wider_capture(extra_rows
             assert np.all(r.used[hit:n, L:] != returned[parent][hit:, L:])
         np.testing.assert_array_equal(returned[child][:n], returned[parent])
         np.testing.assert_array_equal(returned[child][n:], r.used[n:])
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_forcing_the_pools_stages_every_row_of_a_wider_capture(capture):
+    engine = _ToyEngine(extra_rows=4, additional_config={FORCE_INDEXER_KEY: True, INDEXER_REPLAY_KEY: capture})
+    layers = engine.runner.capture_rows if capture else L
+    assert engine.runner._forced_routes.ids.shape[1] == layers
+    returned, ran, _ = _two_turns(engine, route_layers=layers)
+    for child, parent, hit in (("a2", "a1", 4), ("b2", "b1", 8)):
+        r = ran[child]
+        expected = returned[parent][:, :layers]
+        assert r.params.extra_args[forced_routes.FORCED_ROUTES_KEY]["rows"] == expected.tobytes()
+        np.testing.assert_array_equal(r.staged[hit:len(expected), :layers], expected[hit:])
+
+
+POOL, POOLS = 2, 64  # GLM-5.3's indexer at toy width: index_kpool tokens per pool, index_topk // index_kpool pools
+WIDTH = 256  # vLLM's top-k buffer row: the selected pools' tokens, then the unfinished pool's tail, rounded to 128
+
+
+def _pool_rows(pool_ids, positions):
+    """vLLM's kpool indexer output for selected pool ids (-1 empty): each pool's tokens, then the unfinished tail."""
+    seq = positions.int() + 1
+    tokens = expand_pools_to_tokens(pool_ids, pool_ids >= 0, POOL * POOLS, POOL)
+    return F.pad(append_tail_to_topk(tokens, seq, seq // POOL, POOL), (0, WIDTH - POOL * POOLS - POOL + 1), value=-1)
+
+
+def _causal_rows(positions):
+    rows = torch.empty(len(positions), WIDTH, dtype=torch.int32)
+    _fill_causal_indices(rows, positions)
+    return rows
+
+
+def _some_pools(positions, gen):
+    """For each position, up to POOLS of its complete pools in a random order, then -1 slots."""
+    picks = [torch.randperm((p + 1) // POOL, generator=gen)[:POOLS] for p in positions.tolist()]
+    return torch.stack([F.pad(pick, (0, POOLS - len(pick)), value=-1) for pick in picks])
+
+
+@pytest.mark.parametrize("force_pools", [True, False], ids=["forced", "default"])
+@pytest.mark.parametrize("max_model_len", [1024, 2**18], ids=["16-bit-codes", "bit-16-plane"])
+def test_recomputed_positions_attend_to_the_recorded_pools(monkeypatch, max_model_len, force_pools):
+    text = SimpleNamespace(model_type="glm5_next_text", layer_types=["linear_attention", "deepseek_sparse_attention"],
+                           index_topk=POOL * POOLS, index_kpool=POOL, num_experts_per_tok=K)
+    model_config = SimpleNamespace(hf_text_config=text, max_model_len=max_model_len, get_num_experts=lambda: E,
+                                   get_total_num_hidden_layers=lambda: 2, get_num_experts_per_tok=lambda: K)
+    engine_keys = {INDEXER_REPLAY_KEY: True, FORCE_INDEXER_KEY: force_pools}
+    vllm_config = SimpleNamespace(model_config=model_config, additional_config=engine_keys,
+                                  parallel_config=SimpleNamespace(data_parallel_rank=0, tensor_parallel_size=1))
+    for owner, name in ((routed_experts_capturer, "_get_routed_experts_shape"),
+                        (routed_experts_capturer, "bind_routed_experts_capturer"),
+                        (aux_worker, "bind_routed_experts_capturer")):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    ensure_glm5next_indexer_replay()
+    rows = 12  # one step: request a's rows, request b's rows, graph padding
+    monkeypatch.setattr(routed_experts_capturer, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(routed_experts_capturer, "dbo_current_ubatch_token_offset", lambda: 0)
+    ctx = SimpleNamespace(dp_metadata=None, batch_descriptor=SimpleNamespace(num_tokens=rows))
+    monkeypatch.setattr(routed_experts_capturer, "get_forward_context", lambda: ctx)
+
+    class Op(torch.nn.Module):  # vLLM's op fills its top-k buffer in place, which attention reads, and returns it
+        def forward(self, *args, **kwargs):
+            return self._forward_method(*args, **kwargs)
+
+    indexer = torch.nn.Module()
+    indexer.vllm_config, indexer.config, indexer.prefix = vllm_config, text, "model.layers.1.self_attn.indexer"
+    indexer.topk_tokens, indexer.index_kpool, indexer.indexer_op = text.index_topk, text.index_kpool, Op()
+    indexer.indexer_op._forward_method = lambda hidden_states: indexer.buffer
+    model = torch.nn.ModuleList([_MoERunner(0, _router(None)), _MoERunner(1, _router(None)), indexer])
+    capturer = routed_experts_capturer.RoutedExpertsCapturer(rows, vllm_config)
+    aux_worker.bind_routed_experts_capturer(model, capturer)
+    runner = _V2Runner(model, additional_config=engine_keys)
+    runner.aux_output_connector = SimpleNamespace(_capturer=capturer)
+    model.use_shardq = True
+    assert (forced_routes.unsupported(runner) is not None) == force_pools
+    model.use_shardq = False
+    assert forced_routes.unsupported(runner) is None
+    runner._forced_routes = forced_routes.install(runner)
+
+    def step(selected):
+        indexer.buffer = torch.cat([selected, torch.full((rows - len(selected), WIDTH), -1, dtype=torch.int32)])
+        op_output = indexer.buffer.clone()
+        indexer.indexer_op(torch.zeros(rows, D))
+        return op_output, indexer.buffer, capturer.snapshot_routing_data(rows)
+
+    # The first pass: request a prefills positions 6-8 alone (every earlier token); b's positions select 64 pools.
+    gen = torch.Generator().manual_seed(0)
+    first = max_model_len - 8  # the longer window's codes need the bit-16 plane
+    a, b = torch.arange(6, 9), torch.arange(first, first + 4)
+    recorded, attended, record = step(torch.cat([_causal_rows(a), _pool_rows(_some_pools(b, gen), b)]))
+    torch.testing.assert_close(attended, recorded)  # nothing is forced without stored rows
+    assert record.dtype == torch.uint16 and record.shape[1] == 2 + (17 if max_model_len > 2**17 else 16)
+    stored = record[:7].numpy()
+
+    # The continuations recompute a's positions 6-9 and b's first 6, with stored rows for the first pass's positions.
+    for name, start, parent in (("a", 6, stored[:3]), ("b", first, stored[3:])):
+        payload = {"start": start, "dtype": parent.dtype.str, "rows": parent.tobytes(), "layers": parent.shape[1]}
+        runner.add_requests(SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(
+            req_id=name, sampling_params=SamplingParams(extra_args={forced_routes.FORCED_ROUTES_KEY: payload}))]))
+    runner.prepare_inputs(["a"], np.array([0, 1]), np.array([6]))
+    short = _causal_rows(a[:1])  # token 6 sits in a slot whose final token is -1 and whose stored code is zero
+    torch.testing.assert_close(step(short)[1][:1], short)
+    runner.prepare_inputs(["a", "b"], np.array([0, 4, 10]), np.array([6, first]))
+    forced, kept = [0, 1, 2, 4, 5, 6, 7], [3, 8, 9, 10, 11]
+    assert runner._forced_routes.mask.nonzero().flatten().tolist() == forced
+    runner._forced_routes.ids[8].copy_(runner._forced_routes.ids[7])  # stale ids in an unmasked row
+    # With a long request in the batch every row selects pools: a's its complete ones, in the kernel's order.
+    a, b = torch.arange(6, 10), torch.arange(first, first + 6)
+    fresh, attended, record = step(torch.cat([_pool_rows(_some_pools(a, gen), a), _pool_rows(_some_pools(b, gen), b)]))
+    if not force_pools:  # without the key the engine stages the routers' rows only and every row keeps its pools
+        assert runner._forced_routes.ids.shape[1] == 2
+        torch.testing.assert_close(attended, fresh)
+        return
+
+    # b's recomputed positions attend exactly as on the first pass.
+    assert not torch.equal(fresh[4:8], recorded[3:7])
+    torch.testing.assert_close(attended[4:8], recorded[3:7])
+    # a's take the recorded pools, which were every complete one in order: empty slots and the tail are this pass's.
+    complete = torch.where(torch.arange(POOLS) < (a[:3, None] + 1) // POOL, torch.arange(POOLS), -1)
+    assert not torch.equal(fresh[:3], _pool_rows(complete, a[:3]))
+    torch.testing.assert_close(attended[:3], _pool_rows(complete, a[:3]))
+    # Positions past the stored rows, and graph padding, keep this pass's selection.
+    torch.testing.assert_close(attended[kept], fresh[kept])
+    # The capture records the pools the forward attended to: the first pass's on the recomputed positions.
+    np.testing.assert_array_equal(record[forced, 2:].numpy(), stored[:, 2:])
 
 
 def test_an_unsupported_engine_keeps_its_own_routes_and_splices_the_parent_as_before(caplog):

@@ -55,7 +55,7 @@ def pool_codes(entries: torch.Tensor, pools: int) -> torch.Tensor:
     if high.shape[-1] == 0:
         return low
     high = high.unflatten(-1, (-1, pools // CODE_BITS))
-    bits = ((high.unsqueeze(-1) >> torch.arange(CODE_BITS, device=high.device)) & 1).flatten(-2)
+    bits = ((high.unsqueeze(-1) >> torch.arange(CODE_BITS, device=high.device, dtype=torch.int32)) & 1).flatten(-2)
     bit = torch.arange(CODE_BITS, CODE_BITS + bits.shape[-2], device=high.device)
     return low | (bits << bit.unsqueeze(-1)).sum(-2)
 

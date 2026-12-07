@@ -27,12 +27,22 @@ from functools import partial
 import torch
 
 from arctic_platform.common.glm5next_indexer_replay import code_planes
+from arctic_platform.common.glm5next_indexer_replay import pool_codes
 from arctic_platform.common.glm5next_indexer_replay import pool_entries
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
 
 INDEXER_REPLAY_KEY = "arctic_router_replay_indexer"
+FORCE_INDEXER_KEY = "arctic_router_replay_force_indexer"
 UINT16_MAX = 65535
+
+
+def forces_pools(vllm_config) -> bool:
+    """With both keys, a position the engine recomputes under forced routes attends to the pools its stored row
+    records. Cost: a continuation sends every capture row of its parent, not the routing rows alone, and the engine
+    stages max_num_batched_tokens x capture rows x top-k int32."""
+    keys = vllm_config.additional_config or {}
+    return bool(keys.get(FORCE_INDEXER_KEY) and keys.get(INDEXER_REPLAY_KEY))
 
 
 def _layout(vllm_config) -> tuple[int, int, int] | None:
@@ -70,11 +80,17 @@ def ensure_glm5next_indexer_replay() -> None:
         rows, _, max_pool_code = layout
         return num_layers + sparse * rows, max(num_experts, min(max_pool_code, UINT16_MAX) + 1), top_k
 
-    def capture_pools(op, module, capture, planes, hidden_states, *args, **kwargs):
+    def capture_pools(op, module, capture, planes, capturer, rows, hidden_states, *args, **kwargs):
         topk_indices = op(hidden_states, *args, **kwargs)
-        k = module.index_kpool
+        k, n = module.index_kpool, hidden_states.shape[0]
         # The last token distinguishes complete pools from a short prefill's partial tail.
-        last = topk_indices[: hidden_states.shape[0], k - 1 : module.topk_tokens : k]
+        last = topk_indices[:n, k - 1 : module.topk_tokens : k]
+        if (forced := getattr(capturer, "forced_routes", None)) is not None:
+            slots = topk_indices[:n, : last.shape[1] * k].unflatten(1, (last.shape[1], k))
+            stored = pool_codes(forced.ids[:n, rows].flatten(1), last.shape[1])[..., None]
+            offsets = torch.arange(k, dtype=slots.dtype, device=slots.device)
+            use = forced.mask[:n, None, None] & (stored != 0)
+            slots.copy_(torch.where(use, (stored - 1) * k + offsets, slots))
         codes = torch.div(last, k, rounding_mode="floor") + 1
         capture(0, pool_entries(codes, planes))
         return topk_indices
@@ -103,7 +119,8 @@ def ensure_glm5next_indexer_replay() -> None:
             pool_capture.device_buffer = capturer.device_buffer[:, first_row : first_row + rows].view(-1, 1, width)
 
             # CustomOp dispatches through the method it bound at construction.
-            op._forward_method = partial(capture_pools, op._forward_method, module, pool_capture.capture, planes)
+            op._forward_method = partial(capture_pools, op._forward_method, module, pool_capture.capture, planes,
+                                          capturer, slice(first_row, first_row + rows))
 
     bind_with_indexers._arctic_indexer_replay = True  # type: ignore[attr-defined]
     routed_experts_capturer._get_routed_experts_shape = widened_shape
