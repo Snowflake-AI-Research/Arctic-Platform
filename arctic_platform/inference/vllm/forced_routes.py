@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from arctic_platform.inference.vllm.glm5next_indexer_replay import forces_pools
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
 
 if TYPE_CHECKING:
@@ -45,7 +46,7 @@ class _RouteHistory:
         self.parent = parent["rows"] if 0 < prefix_len < prompt_len else b""
         self.row_bytes = len(self.parent) // prefix_len if self.parent else 0
         self.dtype = parent.get("dtype")
-        self.layers = parent["layers"]  # rows per position as the server sends them: the whole capture
+        self.layers = parent["layers"]  # rows per position the server sends: the routing rows, or the whole capture
 
     def record(self, rows: np.ndarray) -> None:
         if rows.size:
@@ -214,13 +215,16 @@ def install(runner: Any) -> ForcedRoutes:
     """Bind every MoE router of ``runner.model``; call only when ``unsupported(runner)`` is None."""
     from vllm.model_executor.layers.fused_moe.layer import MoERunner
 
-    capturer = runner.aux_output_connector._capturer
+    buffer = runner.aux_output_connector._capturer.device_buffer
     layers = [module for module in runner.model.modules() if isinstance(module, MoERunner)]
-    # Stage every capture row: the MoE routers' and any further ones (GLM-5.3's pools, glm5next_indexer_replay).
-    forced = ForcedRoutes(runner.max_num_reqs, torch.zeros_like(capturer.device_buffer))
+    pools = forces_pools(runner.vllm_config)
+    # Stage the rows MoE routers read; a capture can carry further rows per token, staged only to force the pools.
+    rows = buffer.shape[1] if pools else 1 + max(module.layer_id for module in layers)
+    forced = ForcedRoutes(runner.max_num_reqs, buffer.new_zeros(buffer.shape[0], rows, buffer.shape[2]))
     for module in layers:
         bind_router(module.router, module.layer_id, forced)
-    capturer.forced_routes = forced
+    if pools:  # the indexer capture (glm5next_indexer_replay) rewrites the forced positions' pools
+        runner.aux_output_connector._capturer.forced_routes = forced
     return forced
 
 

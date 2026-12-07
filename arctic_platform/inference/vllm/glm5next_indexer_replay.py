@@ -17,8 +17,7 @@
 
 With ``additional_config={"arctic_router_replay_indexer": True}`` (for the Arctic inference server, in
 ``extra_engine_kwargs``) each sparse-attention layer's selected pools follow the decoder layers' routing rows, in the
-layout of ``arctic_platform.common.glm5next_indexer_replay``. Where the engine forces stored rows (``forced_routes``), a
-recomputed position attends to the pools its stored row records, as its MoE layers take the stored experts.
+layout of ``arctic_platform.common.glm5next_indexer_replay``.
 """
 
 import sys
@@ -32,8 +31,17 @@ from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
 
 INDEXER_REPLAY_KEY = "arctic_router_replay_indexer"
+FORCE_INDEXER_KEY = "arctic_router_replay_force_indexer"
 UINT16_MAX = 65535
 MAX_POOL_CODE = 2**17 - 1  # the bit-16 plane
+
+
+def forces_pools(vllm_config) -> bool:
+    """With ``FORCE_INDEXER_KEY`` (and the pools in the capture), a position the engine recomputes under forced routes
+    attends to the pools its stored row records, as its MoE layers take the stored experts. Cost: each continuation
+    sends every capture row of its parent (capture rows x top-k x record bytes per parent position, not the routing
+    rows alone), and the engine stages max_num_batched_tokens x capture rows x top-k x 4 B."""
+    return bool((vllm_config.additional_config or {}).get(FORCE_INDEXER_KEY))
 
 
 def _layout(vllm_config) -> tuple[int, int] | None:
@@ -74,7 +82,7 @@ def ensure_glm5next_indexer_replay() -> None:
 
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
-        capturer.forced_routes = None  # forced_routes.install sets it on an engine that forces stored rows
+        capturer.forced_routes = None  # forced_routes.install sets it on an engine that forces_pools
         for module in model.modules():
             vllm_config = getattr(module, "vllm_config", None)
             if getattr(module, "indexer_op", None) is None or vllm_config is None:

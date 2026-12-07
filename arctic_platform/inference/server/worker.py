@@ -1128,10 +1128,15 @@ class InferenceWorker(StreamingWorkerMixin):
                 _end_engine_startup_capture(startup_error_dir)
         self._maybe_init_router_replay_tx(engine_kwargs, router_replay_engine_kwargs)
         if engine_kwargs.get("enable_return_routed_experts"):
+            from arctic_platform.inference.vllm.glm5next_indexer_replay import forces_pools
             from vllm.model_executor.layers.fused_moe import routed_experts_capturer
 
-            # The engine forces every capture row: the decoder layers' routes, then any further rows (GLM-5.3's pools).
-            self._route_layers = routed_experts_capturer._get_routed_experts_shape(vllm_config)[0]
+            # The engine forces the decoder layers' routing rows, which lead every capture row, or with forces_pools
+            # every capture row.
+            self._route_layers = (
+                routed_experts_capturer._get_routed_experts_shape(vllm_config)[0] if forces_pools(vllm_config)
+                else vllm_config.model_config.get_total_num_hidden_layers()
+            )
             await self._init_forced_routes()
         # The live grammar now always masks the sampler's stop set, so replay
         # mirrors it unconditionally. get_tokenizer() raises under

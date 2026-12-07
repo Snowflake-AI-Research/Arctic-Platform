@@ -32,6 +32,7 @@ from arctic_platform.inference.vllm.forced_routes import ForcedRoutes, bind_rout
 from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
 
 E, K, D = 16, 4, 8  # experts, top-k, hidden width
+FORCE_INDEXER_KEY = "arctic_router_replay_force_indexer"  # the engine key that forces GLM-5.3's pools as well
 
 
 def _router(bias):
@@ -121,12 +122,13 @@ class _V2Runner:
     """The Model Runner V2 methods ``patch_model_runner`` wraps, reduced to their request bookkeeping."""
 
     def __init__(self, model, data_parallel_size=1, num_prefill_lookahead_tokens=1, kv_transfer_config=None,
-                 extra_rows=0):
+                 extra_rows=0, additional_config=None):
         self.model, self.device, self.aux_output_connector = model, torch.device("cpu"), None
         self.capture_rows = L + extra_rows  # rows past the routing ones, as GLM-5.3's pool selections add
         parallel = SimpleNamespace(data_parallel_size=data_parallel_size)
         self.vllm_config = SimpleNamespace(parallel_config=parallel, kv_transfer_config=kv_transfer_config,
-                                           num_prefill_lookahead_tokens=num_prefill_lookahead_tokens)
+                                           num_prefill_lookahead_tokens=num_prefill_lookahead_tokens,
+                                           additional_config=additional_config)
         self.max_num_reqs, self.req_states, self.pooling_runner = 8, SimpleNamespace(req_id_to_index={}), None
         self.speculator = None
 
@@ -295,7 +297,8 @@ class _ToyEngine:
             forced = mask[rows].nonzero().flatten() + r.computed
             if len(forced):
                 self.forced_steps[-1][r.id] = forced.tolist()
-                r.staged[forced.numpy()] = self.runner._forced_routes.ids[rows][mask[rows]].numpy()
+                staged = self.runner._forced_routes.ids[rows][mask[rows]]
+                r.staged[forced.numpy(), : staged.shape[1]] = staged.numpy()
             r.computed += n
             if r.computed >= len(r.prompt):
                 r.out.append(1000 + len(r.prompt) + len(r.out))
@@ -313,12 +316,12 @@ class _ToyEngine:
                                           prompt_logprobs=None, routed_experts=returned))
 
 
-def _two_turns(engine, between=None, skip_reads=False):
+def _two_turns(engine, between=None, skip_reads=False, route_layers=L):
     """Run two continuations and one independent request through InferenceWorker.generate."""
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     worker = InferenceWorker.__ray_metadata__.modified_class()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
-    worker._route_layers = engine.runner.capture_rows
+    worker._route_layers = route_layers
     forced_routes.ensure_forced_routes_patch()
 
     async def collective_rpc(method):
@@ -382,20 +385,33 @@ def test_recomputed_positions_use_the_named_parents_experts(mode, window):
 
 
 @pytest.mark.parametrize("extra_rows", [0, 4])
-def test_the_engine_stages_every_row_of_a_wider_capture(extra_rows):
+def test_the_engine_receives_only_the_routing_rows_of_a_wider_capture(extra_rows):
     engine = _ToyEngine(extra_rows=extra_rows)
     returned, ran, _ = _two_turns(engine)
     for child, parent, hit in (("a2", "a1", 4), ("b2", "b1", 8)):
         r = ran[child]
-        # Every stored row crosses to the engine, which stages the further rows with the routes it forces.
-        assert r.params.extra_args[forced_routes.FORCED_ROUTES_KEY]["rows"] == returned[parent].tobytes()
+        # Only the stored routing rows cross to the engine; they are the whole capture without further rows.
+        assert r.params.extra_args[forced_routes.FORCED_ROUTES_KEY]["rows"] == returned[parent][:, :L].tobytes()
         positions = [p for step in engine.forced_steps for p in step.get(r.id, [])]
         assert positions == list(range(hit, len(returned[parent])))
         n = len(returned[parent])
-        np.testing.assert_array_equal(r.staged[hit:n], returned[parent][hit:])
         np.testing.assert_array_equal(r.used[:n, :L], returned[parent][:, :L])
+        if extra_rows:
+            assert np.all(r.used[hit:n, L:] != returned[parent][hit:, L:])
         np.testing.assert_array_equal(returned[child][:n], returned[parent])
         np.testing.assert_array_equal(returned[child][n:], r.used[n:])
+
+
+def test_forcing_the_pools_stages_every_row_of_a_wider_capture():
+    engine = _ToyEngine(extra_rows=4, additional_config={FORCE_INDEXER_KEY: True})
+    returned, ran, _ = _two_turns(engine, route_layers=engine.runner.capture_rows)  # the server sends every row
+    for child, parent, hit in (("a2", "a1", 4), ("b2", "b1", 8)):
+        r = ran[child]
+        # Every stored row crosses to the engine, which stages the further rows with the routes it forces.
+        assert r.params.extra_args[forced_routes.FORCED_ROUTES_KEY]["rows"] == returned[parent].tobytes()
+        n = len(returned[parent])
+        np.testing.assert_array_equal(r.staged[hit:n], returned[parent][hit:])
+        np.testing.assert_array_equal(returned[child][:n], returned[parent])
 
 
 POOL, POOLS = 2, 64  # GLM-5.3's indexer at toy width: index_kpool tokens per pool, index_topk // index_kpool pools
@@ -422,13 +438,15 @@ def _some_pools(positions, gen):
     return torch.stack([F.pad(pick, (0, POOLS - len(pick)), value=-1) for pick in picks])
 
 
+@pytest.mark.parametrize("force_pools", [True, False], ids=["forced", "default"])
 @pytest.mark.parametrize("max_model_len", [1024, 2**18], ids=["16-bit-codes", "bit-16-plane"])
-def test_recomputed_positions_attend_to_the_recorded_pools(monkeypatch, max_model_len):
+def test_recomputed_positions_attend_to_the_recorded_pools(monkeypatch, max_model_len, force_pools):
     text = SimpleNamespace(model_type="glm5_next_text", layer_types=["linear_attention", "deepseek_sparse_attention"],
                            index_topk=POOL * POOLS, index_kpool=POOL, num_experts_per_tok=K)
     model_config = SimpleNamespace(hf_text_config=text, max_model_len=max_model_len, get_num_experts=lambda: E,
                                    get_total_num_hidden_layers=lambda: 2, get_num_experts_per_tok=lambda: K)
-    vllm_config = SimpleNamespace(model_config=model_config, additional_config={"arctic_router_replay_indexer": True},
+    engine_keys = {"arctic_router_replay_indexer": True, FORCE_INDEXER_KEY: force_pools}
+    vllm_config = SimpleNamespace(model_config=model_config, additional_config=engine_keys,
                                   parallel_config=SimpleNamespace(data_parallel_rank=0, tensor_parallel_size=1))
     for owner, name in ((routed_experts_capturer, "_get_routed_experts_shape"), (scheduler, "check_stop"),
                         (routed_experts_capturer, "bind_routed_experts_capturer"), (utils, "check_stop"),
@@ -456,7 +474,7 @@ def test_recomputed_positions_attend_to_the_recorded_pools(monkeypatch, max_mode
     model = torch.nn.ModuleList([_MoERunner(0, _router(None)), _MoERunner(1, _router(None)), indexer])
     capturer = routed_experts_capturer.RoutedExpertsCapturer(rows, vllm_config)
     aux_worker.bind_routed_experts_capturer(model, capturer)
-    runner = _V2Runner(model)
+    runner = _V2Runner(model, additional_config=engine_keys)
     runner.aux_output_connector = SimpleNamespace(_capturer=capturer)
     assert forced_routes.unsupported(runner) is None
     runner._forced_routes = forced_routes.install(runner)
@@ -487,6 +505,10 @@ def test_recomputed_positions_attend_to_the_recorded_pools(monkeypatch, max_mode
     # With a long request in the batch every row selects pools: a's its complete ones, in the kernel's order.
     a, b = torch.arange(6, 10), torch.arange(first, first + 6)
     fresh, attended, record = step(torch.cat([_pool_rows(_some_pools(a, gen), a), _pool_rows(_some_pools(b, gen), b)]))
+    if not force_pools:  # without the key the engine stages the routers' rows only and every row keeps its pools
+        assert runner._forced_routes.ids.shape[1] == 2
+        torch.testing.assert_close(attended, fresh)
+        return
 
     # b's recomputed positions attend exactly as on the first pass.
     assert not torch.equal(fresh[4:8], recorded[3:7])
