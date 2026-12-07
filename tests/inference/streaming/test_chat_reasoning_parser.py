@@ -169,7 +169,6 @@ def fake_vllm(monkeypatch):
     monkeypatch.setattr(worker_module, "arctic_inference_effective_enabled", lambda *a: False)
     monkeypatch.setattr(worker_module, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_module, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_module, "ensure_spec_decode_grammar_fix", lambda: None)
     monkeypatch.setattr(
         worker_module,
         "_create_async_engine_args",
@@ -461,7 +460,7 @@ def test_a_semi_p_engine_reports_chat_support_as_a_plain_one_does(fake_vllm, mon
         restored.append(engine_kwargs)
         return FakeEngine()
 
-    module = types.ModuleType("arctic_platform.inference.server.semip_asyncllm")
+    module = types.ModuleType("arctic_platform.inference.server.semip_frontend")
     module.restore_and_attach = restore_and_attach
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(chat_module, "ChatEngine", lambda llm, model: _ProbedEngine(model))

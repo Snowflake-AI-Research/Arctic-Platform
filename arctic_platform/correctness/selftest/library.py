@@ -25,6 +25,7 @@ import builtins
 import contextlib
 import copy
 import hashlib
+import importlib.util
 import inspect
 import io
 import itertools
@@ -35,6 +36,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,7 @@ import time
 import traceback
 import types
 import weakref
+import zlib
 from argparse import Namespace
 from collections import OrderedDict
 from concurrent.futures import Future
@@ -49,7 +52,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import asdict
 from dataclasses import dataclass
+from dataclasses import replace
 from decimal import ROUND_CEILING
 from decimal import Decimal
 from pathlib import Path
@@ -79,8 +84,10 @@ from safetensors.torch import load_file
 from safetensors.torch import save
 from safetensors.torch import save_file
 from torch import nn
+from transformers import AutoConfig
 from transformers import Qwen3Config
 from transformers import Qwen3ForCausalLM
+from transformers.utils import hub
 
 from arctic_platform import wire
 from arctic_platform.client import ArcticClientConfig as runtime_clients_ArcticClientConfig
@@ -92,8 +99,14 @@ from arctic_platform.client.transport import initialize_or_cleanup
 from arctic_platform.client.transports.cortex import _DEFAULT
 from arctic_platform.client.transports.cortex import CortexTransport
 from arctic_platform.client.transports.cortex import _SendPolicy
+from arctic_platform.common.utils.batch import unpack_batch
 from arctic_platform.correctness import api
+from arctic_platform.correctness.checks import checkpoint_resume
+from arctic_platform.correctness.checks import e2e_sft_train_validate as lora_training_check
 from arctic_platform.correctness.checks import fwd_bwd_step
+from arctic_platform.correctness.checks import inference_checkpoint_loss as inference_rl_check
+from arctic_platform.correctness.checks import rl_router_replay
+from arctic_platform.correctness.checks import rl_weight_sync
 from arctic_platform.correctness.checks.optimizer_state import COMPARISON_STATE_KEYS
 from arctic_platform.correctness.checks.optimizer_state import OPTIMIZER_NORM_CRITERION
 from arctic_platform.correctness.checks.optimizer_state import STATE_KEYS
@@ -109,6 +122,10 @@ from arctic_platform.correctness.harness import execution
 from arctic_platform.correctness.harness import execution as cli
 from arctic_platform.correctness.harness import gateway as ap_driver
 from arctic_platform.correctness.harness import gateway as hosted
+from arctic_platform.correctness.harness import gateway as rl_driver
+from arctic_platform.correctness.harness import inference as export
+from arctic_platform.correctness.harness import inference as projection
+from arctic_platform.correctness.harness import inference as router_replay_trace
 from arctic_platform.correctness.harness import lora as deterministic_lora
 from arctic_platform.correctness.harness import lora as lora_init
 from arctic_platform.correctness.harness import lora as native_adapter
@@ -143,6 +160,7 @@ from arctic_platform.correctness.harness.config import placement_widths
 from arctic_platform.correctness.harness.config import scaled_for_placement
 from arctic_platform.correctness.harness.config import validate_against_host
 from arctic_platform.correctness.harness.cortex import LOCAL_NATIVE_FORWARD_ENV
+from arctic_platform.correctness.harness.cortex import Checkpoint
 from arctic_platform.correctness.harness.cortex import CorrectnessClient
 from arctic_platform.correctness.harness.cortex import CorrectnessCortexTransport
 from arctic_platform.correctness.harness.cortex import CortexTrainingConfig
@@ -155,12 +173,18 @@ from arctic_platform.correctness.harness.gateway import UnsafeCleanupError as op
 from arctic_platform.correctness.harness.gateway import _gateway_runtime
 from arctic_platform.correctness.harness.gateway import _training_client_config
 from arctic_platform.correctness.harness.gateway import build_payload
+from arctic_platform.correctness.harness.gateway import pack
+from arctic_platform.correctness.harness.gateway import pack_logit_aligned
+from arctic_platform.correctness.harness.gateway import rl_batch
+from arctic_platform.correctness.harness.gateway import rl_gpu_count
+from arctic_platform.correctness.harness.gateway import sampling_payload
 from arctic_platform.correctness.harness.lora import canonical_name
 from arctic_platform.correctness.harness.optimizer import align
 from arctic_platform.correctness.harness.optimizer import canonical_ap_tensor_groups
 from arctic_platform.correctness.harness.registry import TestOutcome
 from arctic_platform.correctness.harness.registry import TestOutcome as Outcome
 from arctic_platform.correctness.harness.registry import TestResult as Result
+from arctic_platform.correctness.harness.registry import registered_tests
 from arctic_platform.correctness.harness.report import activity
 from arctic_platform.correctness.harness.report import arm_verdict
 from arctic_platform.correctness.harness.report import write
@@ -168,6 +192,8 @@ from arctic_platform.correctness.harness.runner import OPTIMIZER_LEARNING_RATE
 from arctic_platform.correctness.harness.runner import assert_applicable_tests_registered
 from arctic_platform.correctness.harness.sft import IGNORE_INDEX
 from arctic_platform.correctness.harness.sft import SEED
+from arctic_platform.correctness.harness.sft import build_synthetic_batch as build_batch
+from arctic_platform.correctness.harness.sft import load
 from arctic_platform.correctness.harness.storage import CORRECTNESS_TMPDIR_ENV
 from arctic_platform.correctness.harness.storage import ReferencePrerequisiteError
 from arctic_platform.correctness.onboarding import calibration as RENDER_MODULE
@@ -177,6 +203,7 @@ from arctic_platform.correctness.onboarding import synth_model
 from arctic_platform.correctness.reference import hf_single_gpu
 from arctic_platform.correctness.reference import optimizer_step
 from arctic_platform.correctness.reference import process_determinism
+from arctic_platform.correctness.reference.adamw_trajectory import AdamWTrajectory
 from arctic_platform.correctness.reference.hf_single_gpu import build_engine
 from arctic_platform.correctness.reference.hf_single_gpu import fixed_row_groups
 from arctic_platform.correctness.reference.hf_single_gpu import mixer_boundaries
@@ -184,6 +211,14 @@ from arctic_platform.correctness.reference.hf_single_gpu import mixer_call_input
 from arctic_platform.correctness.reference.hf_single_gpu import reference_row_groups
 from arctic_platform.correctness.reference.optimizer_step import run_adamw_step
 from arctic_platform.correctness.reference.qwen4_reference import load_qwen4_reference
+from arctic_platform.debug import training as debug_router_replay_trace
+from arctic_platform.debug import training as replay_evidence
+from arctic_platform.debug import weight_sync as broadcast
+from arctic_platform.debug import weight_sync as broadcast_evidence
+from arctic_platform.debug import weight_sync as ep
+from arctic_platform.debug import weight_sync as sampler_evidence_evidence
+from arctic_platform.debug.weight_sync import global_inventory
+from arctic_platform.debug.weight_sync import tensor_manifest
 
 # Helpers
 
@@ -2304,6 +2339,146 @@ def test_console_activity_prints_one_progress_line_when_output_is_not_interactiv
     assert stream.getvalue() == "  Running Arctic Platform gas1 ...\n"
 
 
+def test_console_run_progress_reports_phases_outside_the_saved_log(tmp_path):
+    stream = io.StringIO()
+    with (tmp_path / "full.log").open("w") as log:
+        with execution.console.RunProgress("recipe / single-step-grads", stream=stream):
+            with execution._saved_output(log):
+                print("private execution details")
+                with execution.console.activity("Starting Arctic Platform gateway"):
+                    with execution.console.activity("Running Arctic Platform gas1"):
+                        print("private tensor measurements")
+    output = stream.getvalue()
+    assert "recipe / single-step-grads: Preparing configuration" in output
+    assert "recipe / single-step-grads: Starting Arctic Platform gateway" in output
+    assert "recipe / single-step-grads: Running Arctic Platform gas1" in output
+    assert "private" not in output
+    saved = (tmp_path / "full.log").read_text()
+    assert "private execution details" in saved
+    assert "Running Arctic Platform gas1" in saved
+    assert "private tensor measurements" in saved
+    assert execution.console._RUN_PROGRESS.get() is None
+
+
+def test_console_run_progress_periodic_wait_stops_when_the_context_exits():
+    import threading
+
+    notified = threading.Event()
+
+    class Stream(io.StringIO):
+        def write(self, value):
+            count = super().write(value)
+            if "backend completion not yet reported" in value:
+                notified.set()
+            return count
+
+    stream = Stream()
+    clock = [100.0]
+    progress = execution.console.RunProgress(
+        "recipe / single-step-grads", stream=stream, interval=0.01, clock=lambda: clock[0]
+    )
+    with progress:
+        clock[0] = 165.0
+        with execution.console.activity("Running Arctic Platform gas4", stream=None):
+            assert notified.wait(2)
+    assert "Still waiting: recipe / single-step-grads; Running Arctic Platform gas4" in stream.getvalue()
+    assert "elapsed 00:01:05" in stream.getvalue()
+    assert progress._thread is not None and not progress._thread.is_alive()
+    assert execution.console._RUN_PROGRESS.get() is None
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_console_run_progress_restores_context_and_joins_after_failure(error):
+    progress = execution.console.RunProgress("recipe / test", stream=io.StringIO())
+    with pytest.raises(error):
+        with progress:
+            raise error("synthetic failure")
+    assert progress._thread is not None and not progress._thread.is_alive()
+    assert execution.console._RUN_PROGRESS.get() is None
+
+
+def test_console_run_progress_nested_activity_restores_the_waiting_phase():
+    progress = execution.console.RunProgress("recipe / test", stream=io.StringIO())
+    with progress:
+        initial_phase = progress.phase
+        with execution.console.activity("Starting Arctic Platform gateway"):
+            assert progress.phase == "Starting Arctic Platform gateway"
+            with execution.console.activity("Running Arctic Platform gas1"):
+                assert progress.phase == "Running Arctic Platform gas1"
+            assert progress.phase == "Starting Arctic Platform gateway"
+        assert progress.phase == initial_phase
+
+
+def test_console_run_progress_restores_context_if_reporting_thread_cannot_start(monkeypatch):
+    def fail(thread):
+        raise RuntimeError("synthetic thread startup failure")
+
+    monkeypatch.setattr(execution.console.threading.Thread, "start", fail)
+    progress = execution.console.RunProgress("recipe / test", stream=io.StringIO())
+    with pytest.raises(RuntimeError, match="synthetic thread startup failure"):
+        with progress:
+            pytest.fail("execution must not start")
+    assert execution.console._RUN_PROGRESS.get() is None
+
+
+def test_console_run_progress_blocked_output_does_not_block_context_cleanup():
+    import threading
+
+    blocked = threading.Event()
+    release = threading.Event()
+
+    class Stream(io.StringIO):
+        def write(self, value):
+            if "Still waiting:" in value:
+                blocked.set()
+                release.wait(5)
+            return super().write(value)
+
+    progress = execution.console.RunProgress("recipe / test", stream=Stream(), interval=0.01)
+    try:
+        with pytest.raises(RuntimeError, match="synthetic backend failure"):
+            with progress:
+                assert blocked.wait(2)
+                progress.update("Backend cleanup", announce=False)
+                raise RuntimeError("synthetic backend failure")
+        assert progress._stop.is_set()
+        assert progress._thread is not None and progress._thread.is_alive()
+        assert execution.console._RUN_PROGRESS.get() is None
+    finally:
+        release.set()
+        if progress._thread is not None:
+            progress._thread.join(timeout=2)
+    assert not progress._thread.is_alive()
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_console_run_progress_reports_automatic_gateway_startup(monkeypatch, tmp_path, checkpoint):
+    stream = io.StringIO()
+    progress = execution.console.RunProgress("recipe / test", stream=stream)
+    observed = []
+    admission = {"fixture": "reviewed"}
+
+    @contextmanager
+    def gateway(directory, **options):
+        assert progress.phase == "Starting Arctic Platform gateway"
+        assert directory == tmp_path
+        assert options["runtime_admission"] is admission
+        observed.append("start")
+        yield "http://127.0.0.1:1234"
+        observed.append("stop")
+
+    monkeypatch.setattr(execution, "local_cortex_gateway", gateway)
+    monkeypatch.setattr(cortex_fixture, "local_checkpoint_bridge", nullcontext)
+    args = SimpleNamespace(_automatic_cortex_gateway=True, _automatic_checkpoint_bridge=checkpoint, out=tmp_path)
+    with progress:
+        initial_phase = progress.phase
+        with execution._regression_gateway(args, runtime_admission=admission) as url:
+            assert url == "http://127.0.0.1:1234"
+            assert progress.phase == initial_phase
+    assert observed == ["start", "stop"]
+    assert "recipe / test: Starting Arctic Platform gateway" in stream.getvalue()
+
+
 def test_console_passing_gate_reports_passed_tensors() -> None:
     result = Result(
         test_id="single-step-grads",
@@ -2633,6 +2808,7 @@ def test_operator_onboarding_uses_imported_config_before_preparation(tmp_path, m
 def _onboarding_prerequisites(tmp_path, monkeypatch):
     from arctic_platform.correctness.harness import config as config_module
     from arctic_platform.correctness.harness import registry
+    from arctic_platform.correctness.models import original
     from arctic_platform.correctness.onboarding import onboard
 
     args = execution.parse_args(["onboard", "--config", str(tmp_path / "model.json")])
@@ -2671,6 +2847,7 @@ def _onboarding_prerequisites(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(config_module, "load_config", lambda *a: config)
     monkeypatch.setattr(registry, "registered_tests", lambda: tests)
+    monkeypatch.setattr(original, "onboard_original_model", lambda *a, **kw: None)
     monkeypatch.setattr(ap_driver, "_allocation_hostfile", lambda: None)
     calls = []
     result = {
@@ -3491,6 +3668,1029 @@ def test_operator_api_test_only_selects_all_reviewed_configs_in_order():
     assert len(set(selected)) == len(selected)
 
 
+def _onboarding_status_request(root, *, tests=("single-step-grads",), config=_operator_api_CONFIG):
+    return api.RunRequest(config=config, tests=tests, config_dir=root / "configs")
+
+
+def _onboarding_status_record(root, test_id="single-step-grads", *, combined=False, participation=False):
+    path = api.catalog(root / "configs")[_operator_api_CONFIG]
+    cfg = load_config(path)
+    spec = ConfigSpec.read(root / "specs" / f"{cfg.config_id}.json")
+    ctx = SimpleNamespace(cfg=cfg, spec=spec, reference_records_dir=root / "reference_data")
+    paths = []
+    for arm in spec.arms:
+        identity = {
+            "schema": records.SCHEMA_VERSION,
+            "check_id": test_id,
+            "criterion": records.CRITERIA[test_id],
+            "config_id": cfg.config_id,
+            "config_checksum": spec.config_checksum,
+            "parameter_name_map": spec.param_name_map,
+            "recipe": {
+                "arm": arm.name,
+                "optimizer": {} if combined else None,
+                "synthetic_inputs": {"rows": arm.global_batch_size, "max_seq_len": arm.max_seq_len},
+            },
+        }
+        if test_id == "single-step-grads":
+            identity["gate"] = asdict(spec.test_tolerances[test_id])
+        destination = records._record_path(ctx, identity)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        measurements = _reference_records_measurements(test_id)
+        if participation:
+            inventory = {
+                "schema": "trainable-parameter-participation-v1",
+                "parameters": {
+                    _reference_records_PARAMETER: {"shape": [2, 3], "state": "active"},
+                    "visual.weight": {
+                        "shape": [2, 3],
+                        "state": "inactive",
+                        "evidence": {
+                            "kind": "text-decoder-bypass",
+                            "module": "visual",
+                            "calls": 0,
+                            "outside_decoder_and_head": True,
+                            "forward_sha256": "a" * 64,
+                        },
+                    },
+                },
+            }
+            measurements["participation"] = inventory
+            if test_id == "single-step-optimizer":
+                witness = {"shape": [2, 3], "dtype": "torch.float32", "sha256": "b" * 64}
+                measurements["optimizer_norms"].update(
+                    participation=deepcopy(inventory),
+                    inactive_weights={
+                        "visual.weight": {
+                            kind: {"before": deepcopy(witness), "after": deepcopy(witness)}
+                            for kind in ("parameter", "master")
+                        }
+                    },
+                )
+        destination.write_bytes(records._record_bytes(identity, measurements))
+        paths.append(destination)
+    return paths
+
+
+@pytest.mark.usefixtures("_operator_api_catalog")
+def test_onboarding_status_queries_every_registered_pair_and_deduplicates_filters(_operator_api_catalog):
+    request = _onboarding_status_request(_operator_api_catalog, tests=(), config=None)
+    statuses = api.onboarding_status(request)
+    assert len(statuses) == 3 * len(registered_tests())
+    assert len({(item.config_id, item.test_id) for item in statuses}) == len(statuses)
+    request = _onboarding_status_request(_operator_api_catalog, tests=("single-step-grads",) * 2)
+    assert len(api.onboarding_status(request)) == 1
+    assert api.onboarding_status(request)[0].references.state == "missing"
+    assert "rerun onboarding" in api.onboarding_status(request)[0].references.reason
+    assert api.onboarding_status(request)[0].historical.state == "missing"
+
+
+@pytest.mark.parametrize(
+    "fault,expected",
+    [
+        ("missing", "missing"),
+        ("checksum", "stale"),
+        ("identity", "stale"),
+        ("cases", "stale"),
+        ("attention", "stale"),
+        ("malformed", "malformed"),
+        ("duplicates", "malformed"),
+        ("unknown", "malformed"),
+        ("tolerance", "not_reviewed"),
+        ("decimal", "malformed"),
+    ],
+)
+def test_onboarding_status_missing_stale_and_malformed_specs(_operator_api_catalog, fault, expected):
+    root = _operator_api_catalog
+    path = root / "specs" / f"{_operator_api_CONFIG}.json"
+    raw = json.loads(path.read_text())
+    if fault == "missing":
+        path.unlink()
+    elif fault == "malformed":
+        path.write_text("{broken")
+    else:
+        if fault == "checksum":
+            raw["config_checksum"] = "stale"
+        elif fault == "identity":
+            raw["config_id"] = "other"
+        elif fault == "cases":
+            raw["arms"][0]["global_batch_size"] += 1
+        elif fault == "attention":
+            raw["attn_implementations"] = ["sdpa"]
+        elif fault == "duplicates":
+            raw["applicable_tests"] *= 2
+        elif fault == "unknown":
+            raw["applicable_tests"].append("unknown")
+        elif fault == "tolerance":
+            raw["test_tolerances"].pop("single-step-grads")
+        elif fault == "decimal":
+            raw["test_tolerances"]["single-step-grads"]["computed_gate"] = "invalid"
+        path.write_text(json.dumps(raw))
+    result = api.onboarding_status(_onboarding_status_request(root))[0]
+    assert result.spec.state == expected
+    assert result.status == expected
+    assert result.reason
+
+
+def test_onboarding_status_missing_specs_are_not_hidden_from_catalog(_operator_api_catalog):
+    root = _operator_api_catalog
+    (root / "specs" / f"{_operator_api_CONFIG}.json").unlink()
+    assert _operator_api_CONFIG not in api.catalog(root / "configs")
+    statuses = api.onboarding_status(_onboarding_status_request(root, config=None))
+    assert any(item.config_id == _operator_api_CONFIG and item.spec.state == "missing" for item in statuses)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "checksum", "identity", "shape", "arm", "optimizer-mode", "gate", "scalar", "json", "duplicate"]
+)
+def test_onboarding_status_reference_metadata_is_checked_without_claiming_readiness(_operator_api_catalog, fault):
+    root = _operator_api_catalog
+    paths = _onboarding_status_record(root)
+    raw = json.loads(paths[0].read_text())
+    if fault == "checksum":
+        raw["payload_sha256"] = "corrupt"
+    elif fault == "identity":
+        raw["identity"]["config_checksum"] = "old"
+    elif fault == "shape":
+        raw["identity"]["recipe"]["synthetic_inputs"]["rows"] += 1
+    elif fault == "arm":
+        raw["identity"]["recipe"]["synthetic_inputs"]["batch"] = {"name": "gas4"}
+    elif fault == "optimizer-mode":
+        raw["identity"]["recipe"]["optimizer"] = {}
+    elif fault == "gate":
+        raw["identity"]["gate"]["absolute"] += 0.1
+    elif fault == "scalar":
+        raw["measurements"].pop("grad_norms")
+        raw["payload_sha256"] = records._digest(raw["measurements"])
+    if fault == "json":
+        paths[0].write_text("[]")
+    elif fault == "duplicate":
+        paths[0].write_text('{"schema":1,"schema":1}')
+    else:
+        paths[0].write_text(json.dumps(raw))
+    result = api.onboarding_status(_onboarding_status_request(root))[0]
+    expected = (
+        "metadata_valid"
+        if fault is None
+        else "stale" if fault in {"identity", "shape", "arm", "optimizer-mode", "gate"} else "malformed"
+    )
+    assert result.references.state == expected
+    assert result.status == expected
+    if fault is None:
+        assert "not proof" in result.reason
+        assert "full workload/runtime identity not checked" in result.references.reason
+        assert len(result.references.paths) == 2
+
+
+@pytest.fixture
+def _onboarding_status_scoped_paths(monkeypatch):
+    ordinary_path = records._record_path
+
+    def scoped_path(ctx, identity):
+        path = ordinary_path(ctx, identity)
+        rows = identity.get("recipe", {}).get("synthetic_inputs", {}).get("rows")
+        if rows is None or path.parent.name.startswith("rows-per-gas-"):
+            return path
+        gas = int(path.stem.removeprefix("gas"))
+        return path.parent / f"rows-per-gas-{rows // gas}" / path.name
+
+    monkeypatch.setattr(records, "_record_path", scoped_path)
+
+
+@pytest.mark.usefixtures("_onboarding_status_scoped_paths")
+@pytest.mark.parametrize("test_id", ["single-step-grads", "single-step-optimizer"])
+@pytest.mark.parametrize("layout", ["scoped", "unscoped"])
+def test_onboarding_status_reads_scoped_or_older_complete_reference_set(_operator_api_catalog, test_id, layout):
+    root = _operator_api_catalog
+    paths = _onboarding_status_record(root, test_id)
+    if layout == "unscoped":
+        older_paths = [path.parent.parent / path.name for path in paths]
+        for path, older in zip(paths, older_paths):
+            path.rename(older)
+        paths[0].parent.rmdir()
+        paths = older_paths
+    before = {str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
+    result = api.onboarding_status(_onboarding_status_request(root, tests=(test_id,)))[0]
+    assert result.references.state == "metadata_valid"
+    assert result.references.paths == tuple(map(str, paths))
+    assert {
+        str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()
+    } == before
+
+
+@pytest.mark.usefixtures("_onboarding_status_scoped_paths")
+@pytest.mark.parametrize("test_id", ["single-step-grads", "single-step-optimizer"])
+@pytest.mark.parametrize(
+    "fault,expected", [("missing", "missing"), ("empty", "missing"), ("json", "malformed"), ("shape", "stale")]
+)
+def test_onboarding_status_current_set_never_borrows_older_arms(_operator_api_catalog, test_id, fault, expected):
+    root = _operator_api_catalog
+    paths = _onboarding_status_record(root, test_id)
+    for path in paths:
+        (path.parent.parent / path.name).write_bytes(path.read_bytes())
+    if fault == "missing":
+        paths[-1].unlink()
+    elif fault == "empty":
+        for path in paths:
+            path.unlink()
+    elif fault == "json":
+        paths[0].write_text("{broken")
+    else:
+        raw = json.loads(paths[0].read_text())
+        raw["identity"]["recipe"]["synthetic_inputs"]["rows"] *= 2
+        paths[0].write_text(json.dumps(raw))
+    result = api.onboarding_status(_onboarding_status_request(root, tests=(test_id,)))[0]
+    assert result.references.state == expected
+    assert all("rows-per-gas-" in path for path in result.references.paths)
+
+
+@pytest.mark.usefixtures("_onboarding_status_scoped_paths")
+@pytest.mark.parametrize("test_id", ["single-step-grads", "single-step-optimizer"])
+def test_onboarding_status_current_set_ignores_corrupt_older_records(_operator_api_catalog, test_id):
+    root = _operator_api_catalog
+    paths = _onboarding_status_record(root, test_id)
+    for path in paths:
+        (path.parent.parent / path.name).write_text("{broken")
+    result = api.onboarding_status(_onboarding_status_request(root, tests=(test_id,)))[0]
+    assert result.references.state == "metadata_valid"
+    assert result.references.paths == tuple(map(str, paths))
+
+
+@pytest.mark.usefixtures("_onboarding_status_scoped_paths")
+@pytest.mark.parametrize("test_id", ["single-step-grads", "single-step-optimizer"])
+def test_onboarding_status_other_row_width_cannot_satisfy_reviewed_case(_operator_api_catalog, test_id):
+    root = _operator_api_catalog
+    paths = _onboarding_status_record(root, test_id)
+    width = int(paths[0].parent.name.removeprefix("rows-per-gas-"))
+    paths[0].parent.rename(paths[0].parent.with_name(f"rows-per-gas-{width * 2}"))
+    result = api.onboarding_status(_onboarding_status_request(root, tests=(test_id,)))[0]
+    assert result.references.state == "missing"
+
+
+@pytest.mark.parametrize("state", ["parameter_update_residual", "exp_avg", "exp_avg_sq", "gate"])
+def test_onboarding_status_optimizer_norm_overflow_is_reported_as_malformed(_operator_api_catalog, capsys, state):
+    root = _operator_api_catalog
+    _onboarding_status_record(root, combined=True)
+    paths = _onboarding_status_record(root, "single-step-optimizer", combined=True)
+    raw = json.loads(paths[0].read_text())
+    if state == "gate":
+        raw["measurements"]["optimizer_norm_gate"]["absolute"] = 10**400
+    else:
+        raw["measurements"]["optimizer_norms"]["parameters"][_reference_records_PARAMETER][state] = 10**400
+    raw["payload_sha256"] = records._digest(raw["measurements"])
+    paths[0].write_text(json.dumps(raw))
+    assert paths[0].stat().st_size < records.MAX_RECORD_BYTES
+    before = {str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
+
+    request = _onboarding_status_request(root, tests=("single-step-grads", "single-step-optimizer"))
+    results = {result.test_id: result for result in api.onboarding_status(request)}
+    assert results["single-step-grads"].status == "metadata_valid"
+    result = results["single-step-optimizer"]
+    assert result.spec.state == "valid"
+    assert result.status == result.references.state == "malformed"
+    assert "cannot validate reference metadata" in result.reason
+    assert "too large" in result.reason
+
+    output = root.parent / "optimizer-overflow.md"
+    assert (
+        api.main(
+            [
+                "report-runnable",
+                "--config-dir",
+                str(root / "configs"),
+                "--config",
+                _operator_api_CONFIG,
+                "--test",
+                "single-step-optimizer",
+                "--out",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert "Runnable report:" in capsys.readouterr().out
+    text = output.read_text()
+    assert "`malformed`" in text and "too large" in text
+    assert {str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in paths} == before
+
+
+def test_onboarding_status_combined_gradient_and_optimizer_records_are_selection_specific(_operator_api_catalog):
+    root = _operator_api_catalog
+    _onboarding_status_record(root, combined=True)
+    _onboarding_status_record(root, "single-step-optimizer", combined=True)
+    request = _onboarding_status_request(root, tests=("single-step-grads", "single-step-optimizer"))
+    result = api.onboarding_status(request)
+    assert all(item.references.state == "metadata_valid" for item in result)
+    assert "with-optimizer" in result[0].references.paths[0]
+    assert api.onboarding_status(_onboarding_status_request(root))[0].references.state == "missing"
+
+
+@pytest.mark.parametrize(
+    "fault,expected",
+    [
+        ("settings", "not_reviewed"),
+        ("budget", "not_reviewed"),
+        ("object", "malformed"),
+        ("zero", "malformed"),
+        ("negative", "malformed"),
+        ("boolean", "malformed"),
+        ("null", "malformed"),
+    ],
+)
+def test_onboarding_status_optimizer_requires_frozen_reference_budget(_operator_api_catalog, fault, expected):
+    root = _operator_api_catalog
+    _onboarding_status_record(root, "single-step-optimizer", combined=True)
+    spec_path = root / "specs" / f"{_operator_api_CONFIG}.json"
+    raw = json.loads(spec_path.read_text())
+    settings = raw["test_settings"]["single-step-optimizer"]
+    if fault == "settings":
+        raw["test_settings"].pop("single-step-optimizer")
+    elif fault == "budget":
+        settings.pop("reference_token_budget")
+    elif fault == "object":
+        raw["test_settings"]["single-step-optimizer"] = []
+    else:
+        settings["reference_token_budget"] = {"zero": 0, "negative": -1, "boolean": True, "null": None}[fault]
+    spec_path.write_text(json.dumps(raw))
+    result = api.onboarding_status(_onboarding_status_request(root, tests=("single-step-optimizer",)))[0]
+    assert result.spec.state == result.status == expected
+    assert "optimizer" in result.reason
+    assert result.references.state == "unverified"
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "stale", "unbound", "bad_success", "missing_pair", "malformed", "wrong_config", "failed"]
+)
+def test_onboarding_status_historical_success_is_separate_and_bound_to_per_test_spec(_operator_api_catalog, fault):
+    root = _operator_api_catalog
+    spec_path = root / "specs" / f"{_operator_api_CONFIG}.json"
+    spec = ConfigSpec.read(spec_path)
+    # Compare with the existing writer, so query-side identity cannot drift silently.
+    identity = onboard._onboarding_spec_identity(json.loads(spec.to_json()), "single-step-grads")
+    saved = {"status": "onboarded", "exit_code": 0, "spec_identity": identity, "runtime_identity": "past-runtime"}
+    if fault == "stale":
+        saved["spec_identity"] = "old"
+    elif fault == "unbound":
+        saved.pop("spec_identity")
+    elif fault == "bad_success":
+        saved["exit_code"] = 1
+    elif fault == "failed":
+        saved.update(status="failed", exit_code=1, reason="original validation exception")
+    summary = {"config_id": _operator_api_CONFIG, "results": {"single-step-grads": saved}}
+    if fault == "missing_pair":
+        summary["results"] = {}
+    elif fault == "wrong_config":
+        summary["config_id"] = "other"
+    summary_path = spec_path.with_suffix(".onboarding.json")
+    summary_path.write_text("[]" if fault == "malformed" else json.dumps(summary))
+    result = api.onboarding_status(_onboarding_status_request(root))[0]
+    expected = {
+        "stale": "stale",
+        "unbound": "unbound",
+        "bad_success": "malformed",
+        "missing_pair": "missing",
+        "malformed": "malformed",
+        "wrong_config": "stale",
+    }.get(fault, "current_spec")
+    assert result.historical.state == expected
+    assert result.status == "missing"  # Historical success cannot replace missing references.
+    if fault is None:
+        assert result.historical.outcome == "onboarded"
+        assert result.historical.runtime_identity == "past-runtime"
+    if fault == "failed":
+        assert "original validation exception" in result.historical.reason
+
+
+def test_onboarding_status_unknown_selectors_fail_without_backend(_operator_api_catalog, monkeypatch):
+    monkeypatch.setattr(api, "local_config_path", lambda *a: pytest.fail("query imported config"))
+    monkeypatch.setattr(execution, "_client_backend", lambda *a: pytest.fail("query initialized backend"))
+    with pytest.raises(ValueError, match="unknown check"):
+        api.onboarding_status(_onboarding_status_request(_operator_api_catalog, tests=("unknown",)))
+    with pytest.raises(ValueError, match="unknown configuration"):
+        api.onboarding_status(_onboarding_status_request(_operator_api_catalog, config="unknown"))
+
+
+def test_onboarding_status_external_paths_use_import_identity_without_importing(
+    _operator_api_catalog, tmp_path, monkeypatch
+):
+    root = _operator_api_catalog
+    native = api.catalog(root / "configs")[_operator_api_CONFIG]
+    source = tmp_path / "cortex-training/model-catalog/models/external/standard/h200-training-full.json"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(native.read_bytes())
+    monkeypatch.setattr(api, "local_config_path", lambda *a: pytest.fail("query imported config"))
+    monkeypatch.setattr(config_module, "local_gpu_type", lambda: pytest.fail("query probed GPUs"))
+    before = sorted(str(path) for path in root.rglob("*"))
+    result = api.onboarding_status(_onboarding_status_request(root, config=source))[0]
+    assert result.config_id == "external-standard-h200-training-full"
+    assert result.spec.state == "missing"
+    assert result.reason == f"no spec; run onboarding for {source}"
+    assert sorted(str(path) for path in root.rglob("*")) == before
+
+
+@pytest.mark.parametrize("catalog_source", [False, True])
+def test_onboarding_status_external_and_imported_configs_share_reviewed_identity(
+    _operator_api_catalog, tmp_path, monkeypatch, catalog_source
+):
+    root = _operator_api_catalog
+    native = api.catalog(root / "configs")[_operator_api_CONFIG]
+    directory = (
+        tmp_path / "cortex-training/model-catalog/models/qwen3-8b/standard"
+        if catalog_source
+        else tmp_path / "incoming"
+    )
+    directory.mkdir(parents=True)
+    source = directory / "h200-training-full.json"
+    source.write_bytes(native.read_bytes())
+    imported = config_module.local_config_path(source, root / "configs")
+    cfg = load_config(imported)
+    spec = ConfigSpec.read(root / "specs" / f"{_operator_api_CONFIG}.json")
+    spec.config_id = cfg.config_id
+    spec.config_path = str(imported)
+    spec.write(root / "specs" / f"{cfg.config_id}.json")
+    before = {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    monkeypatch.setattr(api, "local_config_path", lambda *a: pytest.fail("query imported config"))
+    monkeypatch.setattr(config_module, "local_gpu_type", lambda: pytest.fail("query probed GPUs"))
+    external_status = api.onboarding_status(_onboarding_status_request(root, config=source))[0]
+    imported_status = api.onboarding_status(_onboarding_status_request(root, config=imported))[0]
+    id_status = api.onboarding_status(_onboarding_status_request(root, config=cfg.config_id))[0]
+    assert external_status.config_id == imported_status.config_id == id_status.config_id
+    assert external_status.spec == imported_status.spec == id_status.spec
+    assert external_status.spec.state == "valid"
+    assert external_status.historical.state == "missing"
+    assert external_status.references == imported_status.references == id_status.references
+    assert {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    # Imported reviewed workflows do not require a historical summary to select regression.
+    assert len(api.select(_onboarding_status_request(root, config=cfg.config_id))) == 1
+
+
+@pytest.mark.parametrize(
+    "contents,reason",
+    [
+        ("{broken", "Expecting"),
+        ("[]", "configuration must be a JSON object"),
+        (json.dumps({**_cortex_recipe(), "hardware": "A100"}), "hardware must be one of"),
+        (json.dumps({"backend": {"type": "unsupported"}}), "validation error"),
+    ],
+)
+def test_onboarding_status_malformed_or_unsupported_configs_return_actionable_reasons(
+    _operator_api_catalog, contents, reason
+):
+    root = _operator_api_catalog
+    source = root / "configs" / "h200-invalid.json"
+    source.write_text(contents)
+    statuses = api.onboarding_status(
+        _onboarding_status_request(root, tests=("single-step-grads", "e2e-sft-train-validate"), config=source)
+    )
+    assert len(statuses) == 2
+    assert all(item.status == "malformed" and reason in item.reason for item in statuses)
+    assert all(item.references.state == "unverified" and item.historical.state == "unverified" for item in statuses)
+
+
+@pytest.mark.parametrize("command", ["list", "report-runnable"])
+def test_discovery_help_does_not_inspect_artifacts(monkeypatch, capsys, command):
+    monkeypatch.setattr(api, "onboarding_status", lambda *a, **kw: pytest.fail("help inspected artifacts"))
+    with pytest.raises(SystemExit) as caught:
+        api.main([command, "--help"])
+    assert caught.value.code == 0
+    output = capsys.readouterr().out
+    assert "--json" not in output
+    assert ("--config" in output) is (command == "report-runnable")
+    assert ("--test" in output) is (command == "report-runnable")
+
+
+def test_discovery_list_only_shows_onboardable_tests(monkeypatch, capsys):
+    from arctic_platform.correctness.harness import registry
+
+    definitions = registry.test_definitions()
+    hosted = replace(next(iter(definitions.values())), test_id="hosted-only", requires_hosted_control_plane=True)
+    monkeypatch.setattr(api, "test_definitions", lambda: {**definitions, hosted.test_id: hosted})
+    monkeypatch.setattr(api, "catalog", lambda *a, **kw: pytest.fail("list inspected configs"))
+    monkeypatch.setattr(api, "onboarding_status", lambda *a, **kw: pytest.fail("list inspected artifacts"))
+    assert api.main(["list"]) == 0
+    output = capsys.readouterr().out
+    assert output.startswith("Tests:\n")
+    assert "Configurations:" not in output and "hosted-only" not in output
+    assert re.findall(r"^([a-z][a-z0-9-]+)\s+", output, re.MULTILINE) == sorted(definitions)
+    for definition in definitions.values():
+        assert definition.title in output and definition.criterion in output
+
+
+@pytest.mark.parametrize(
+    "flags", [["--json"], ["--config", "unknown"], ["--test", "single-step-grads"], ["--config-dir", "unused"]]
+)
+def test_discovery_list_rejects_old_status_options(capsys, flags):
+    with pytest.raises(SystemExit) as caught:
+        api.main(["list", *flags])
+    assert caught.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
+def _discovery_artifact_snapshot(root):
+    return {
+        str(path.relative_to(root)): (path.read_bytes(), path.stat().st_mtime_ns) if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+def test_report_runnable_matrix_filters_and_duplicate_tests(_operator_api_catalog, capsys):
+    root = _operator_api_catalog
+    _onboarding_status_record(root, combined=True, participation=True)
+    _onboarding_status_record(root, "single-step-optimizer", combined=True, participation=True)
+    output = root.parent / "reports" / "runnable.md"
+    before = _discovery_artifact_snapshot(root)
+    assert (
+        api.main(
+            [
+                "report-runnable",
+                "--config-dir",
+                str(root / "configs"),
+                "--test",
+                "single-step-optimizer",
+                "--test",
+                "single-step-grads",
+                "--test",
+                "single-step-grads",
+                "--out",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert "Runnable report:" in capsys.readouterr().out
+    text = output.read_text()
+    table = text.split("Legend:", 1)[0]
+    assert "| config | single-step-grads | single-step-optimizer |" in table
+    assert len(re.findall(r"^\| \[", table, re.MULTILINE)) == 3
+    assert table.count("[R](") == 2 and table.count("[?](") == 4
+    assert "R+S+E+?+- 6(2+0+0+4+0)" in table
+    assert "current hardware, backend and runtime" in text
+    assert "Recorded onboarding:" in text and "not proof" in text
+    assert _discovery_artifact_snapshot(root) == before
+
+
+@pytest.mark.parametrize(
+    "gates, expected",
+    [
+        ((0.001, 0.001), "1e-3"),
+        ((0.003, 0.001), "3e-3/1e-3"),
+        ((0.0, 0.0), "0e0"),
+    ],
+)
+def test_report_runnable_gates_use_reviewed_arm_records(_operator_api_catalog, gates, expected):
+    root = _operator_api_catalog
+    _onboarding_status_record(root, combined=True)
+    paths = _onboarding_status_record(root, "single-step-optimizer", combined=True)
+    for path, gate in zip(paths, gates, strict=True):
+        raw = json.loads(path.read_text())
+        raw["measurements"]["optimizer_norm_gate"]["absolute"] = gate
+        raw["payload_sha256"] = records._digest(raw["measurements"])
+        path.write_text(json.dumps(raw))
+    before = _discovery_artifact_snapshot(root)
+    request = _onboarding_status_request(root, tests=("single-step-grads", "single-step-optimizer"))
+    statuses = {status.test_id: status for status in api.onboarding_status(request)}
+    assert statuses["single-step-optimizer"].references.gates == gates
+    text = api.runnable_report(request)
+    table = text.split("Legend:", 1)[0]
+    assert re.search(r"\[R\]\(#[^)]+\) 5e-3", table)
+    assert re.search(rf"\[R\]\(#[^)]+\) {re.escape(expected)}", table)
+    assert f"Absolute gate: `{expected}`" in text
+    assert "not a measured pass" in text
+    assert _discovery_artifact_snapshot(root) == before
+
+
+@pytest.mark.parametrize("precision", [2, 28])
+@pytest.mark.parametrize(
+    "gates, expected",
+    [
+        ((0.029,), "2.9e-2"),
+        ((0.001, 0.001), "1e-3"),
+        ((0.003, 0.001), "3e-3/1e-3"),
+        ((31.778,), "3.1778e1"),
+        ((300,), "3e2"),
+        ((123456789012345678901234567890123456789,), "1.23456789012345678901234567890123456789e38"),
+        ((0.0,), "0e0"),
+    ],
+)
+def test_report_runnable_gate_text_preserves_exact_values(gates, expected, precision):
+    from decimal import localcontext
+
+    with localcontext() as context:
+        context.prec = precision
+        assert api._gate_text(gates) == expected
+
+
+@pytest.mark.parametrize(
+    "test_id, expected",
+    [
+        ("inference-checkpoint-loss", 1e-3),
+        ("e2e-sft-train-validate", 3e-2),
+        ("checkpoint-resume-loss", 0.029),
+    ],
+)
+def test_report_runnable_gates_follow_fixed_or_frozen_criteria(_operator_api_catalog, test_id, expected):
+    root = _operator_api_catalog
+    path = root / "specs" / f"{_operator_api_CONFIG}.json"
+    spec = ConfigSpec.read(path)
+    spec.applicable_tests.append(test_id)
+    if test_id == "checkpoint-resume-loss":
+        spec.test_tolerances[test_id] = config_module.TestTolerance(absolute=expected)
+    spec.write(path)
+    request = _onboarding_status_request(root, tests=(test_id,))
+    status = api.onboarding_status(request)[0]
+    assert status.spec.gates == (expected,)
+    text = api.runnable_report(request)
+    if status.status == "metadata_valid":
+        assert f" {api._gate_text((expected,))}" in text.split("Legend:", 1)[0]
+    else:
+        assert "Absolute gate:" not in text
+
+
+@pytest.mark.parametrize("selector", ["id", "path"])
+def test_report_runnable_exact_config_selection_and_custom_reference_root(_operator_api_catalog, capsys, selector):
+    root = _operator_api_catalog
+    _onboarding_status_record(root, participation=True)
+    references = root.parent / "custom-references"
+    (root / "reference_data").rename(references)
+    selected = _operator_api_CONFIG if selector == "id" else str(api.catalog(root / "configs")[_operator_api_CONFIG])
+    output = root.parent / "selected.md"
+    before = _discovery_artifact_snapshot(root)
+    reference_before = _discovery_artifact_snapshot(references)
+    assert (
+        api.main(
+            [
+                "report-runnable",
+                "--config-dir",
+                str(root / "configs"),
+                "--config",
+                selected,
+                "--config",
+                selected,
+                "--test",
+                "single-step-grads",
+                "--reference-records-dir",
+                str(references),
+                "--out",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert "Runnable report:" in capsys.readouterr().out
+    table = output.read_text().split("Legend:", 1)[0]
+    assert len(re.findall(r"^\| \[", table, re.MULTILINE)) == 1
+    assert "[R](" in table and "--second" not in table and "--third" not in table
+    assert _discovery_artifact_snapshot(root) == before
+    assert _discovery_artifact_snapshot(references) == reference_before
+
+
+@pytest.mark.parametrize(
+    "flags,reason",
+    [
+        (["--test", "unknown"], "unknown check"),
+        (["--config", "unknown"], "unknown configuration"),
+        (["--config", _operator_api_CONFIG, "--config", _operator_api_CONFIG + "--second"], "one unique --config"),
+    ],
+)
+def test_report_runnable_invalid_filters_do_not_write(_operator_api_catalog, capsys, flags, reason):
+    root = _operator_api_catalog
+    output = root.parent / "not-created" / "report.md"
+    before = _discovery_artifact_snapshot(root)
+    argv = ["report-runnable", "--config-dir", str(root / "configs"), "--out", str(output), *flags]
+    assert api.main(argv) == 2
+    assert reason in capsys.readouterr().err
+    assert not output.parent.exists()
+    assert _discovery_artifact_snapshot(root) == before
+
+
+@pytest.mark.parametrize("destination", ["config", "spec", "reference", "progress", "json", "symlink"])
+def test_report_runnable_output_safety_preserves_artifacts(_operator_api_catalog, capsys, destination):
+    root = _operator_api_catalog
+    references = root / "reference_data"
+    references.mkdir(exist_ok=True)
+    outputs = {
+        "config": root / "configs" / "report.md",
+        "spec": root / "specs" / "report.md",
+        "reference": references / "report.md",
+        "progress": root.parent / "correctness-progress.md",
+        "json": root.parent / "report.json",
+        "symlink": root.parent / "linked.md",
+    }
+    output = outputs[destination]
+    if destination == "symlink":
+        target = root / "specs" / "protected.md"
+        target.write_text("retain this artifact\n")
+        output.symlink_to(target)
+    else:
+        output.write_text("retain this artifact\n")
+    before = _discovery_artifact_snapshot(root)
+    assert api.main(["report-runnable", "--config-dir", str(root / "configs"), "--out", str(output)]) == 2
+    assert "Cannot report runnable tests:" in capsys.readouterr().err
+    assert output.read_text() == "retain this artifact\n"
+    assert _discovery_artifact_snapshot(root) == before
+
+
+def test_report_runnable_empty_catalog_is_not_a_pass(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "empty"
+    monkeypatch.setattr(api, "PACKAGE_DIR", root)
+    output = tmp_path / "empty.md"
+    assert api.main(["report-runnable", "--config-dir", str(root / "configs"), "--out", str(output)]) == 0
+    assert "Runnable report:" in capsys.readouterr().out
+    text = output.read_text()
+    assert "R+S+E+?+- 0(0+0+0+0+0)" in text
+    assert not re.findall(r"^\| \[", text, re.MULTILINE)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("fault", ["config", "spec", "reference"])
+def test_report_runnable_malformed_artifacts_are_reported_not_passed(_operator_api_catalog, capsys, fault):
+    root = _operator_api_catalog
+    paths = _onboarding_status_record(root, participation=True)
+    path = {
+        "config": api.catalog(root / "configs")[_operator_api_CONFIG],
+        "spec": root / "specs" / f"{_operator_api_CONFIG}.json",
+        "reference": paths[0],
+    }[fault]
+    path.write_text("{broken")
+    before = _discovery_artifact_snapshot(root)
+    output = root.parent / "malformed.md"
+    assert (
+        api.main(
+            [
+                "report-runnable",
+                "--config-dir",
+                str(root / "configs"),
+                "--config",
+                _operator_api_CONFIG,
+                "--test",
+                "single-step-grads",
+                "--out",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert "Runnable report:" in capsys.readouterr().out
+    text = output.read_text()
+    assert "[E](" in text and "[R](" not in text
+    assert "`malformed`" in text and "Expecting" in text
+    assert _discovery_artifact_snapshot(root) == before
+
+
+def test_report_runnable_escapes_literal_markdown_in_reasons_and_config_labels(_operator_api_catalog):
+    root = _operator_api_catalog
+    original = api.catalog(root / "configs")[_operator_api_CONFIG]
+    config = original.with_stem(original.stem + "[literal]")
+    config.write_bytes(original.read_bytes())
+    identifier = config_module.config_id(config)
+    reason = "![remote](https://example.com/pixel) | <script>bad</script>\nnext"
+    summary = {
+        "config_id": identifier,
+        "results": {"single-step-grads": {"status": "failed", "exit_code": 1, "reason": reason}},
+    }
+    (root / "specs" / f"{identifier}.onboarding.json").write_text(json.dumps(summary))
+    before = _discovery_artifact_snapshot(root)
+    text = api.runnable_report(_onboarding_status_request(root, config=identifier))
+    assert "![remote](https://example.com/pixel)" not in text
+    assert "&#91;remote&#93;" in text and "https://example.com/pixel" in text
+    assert "&#91;literal&#93;" in text
+    assert "[literal]" not in text
+    assert "&#124;" in text and "&lt;script&gt;bad&lt;/script&gt; next" in text
+    assert _discovery_artifact_snapshot(root) == before
+
+
+@pytest.mark.parametrize("value", ["1e999", "-1", "true"])
+def test_onboarding_status_checkpoint_gate_rejects_nonfinite_or_invalid_scalars(_operator_api_catalog, value):
+    root = _operator_api_catalog
+    path = root / "specs" / f"{_operator_api_CONFIG}.json"
+    raw = json.loads(path.read_text())
+    raw["applicable_tests"].append("checkpoint-resume-loss")
+    raw["test_tolerances"]["checkpoint-resume-loss"] = {"absolute": "GATE_VALUE"}
+    path.write_text(json.dumps(raw).replace('"GATE_VALUE"', value))
+    before = _discovery_artifact_snapshot(root)
+    result = api.onboarding_status(_onboarding_status_request(root, tests=("checkpoint-resume-loss",)))[0]
+    assert result.status == result.spec.state == "malformed"
+    assert result.reason
+    assert _discovery_artifact_snapshot(root) == before
+
+
+def test_report_runnable_and_api_are_read_only_without_onboarding_import(_operator_api_catalog, monkeypatch):
+    root = _operator_api_catalog
+    _onboarding_status_record(root)
+    paths = [path for path in root.rglob("*") if path.is_file()]
+    before = {str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if "onboard" in name:
+            pytest.fail(f"query imported heavyweight onboarding: {name}")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    monkeypatch.setattr(api, "local_config_path", lambda *a: pytest.fail("query imported config"))
+    monkeypatch.setattr(config_module, "local_gpu_type", lambda: pytest.fail("query probed GPUs"))
+    monkeypatch.setattr(execution, "_client_backend", lambda *a: pytest.fail("query initialized backend"))
+    monkeypatch.setattr(records, "_publication_lock", lambda *a, **kw: pytest.fail("query opened writable lock"))
+    assert (
+        api.main(
+            [
+                "report-runnable",
+                "--config-dir",
+                str(root / "configs"),
+                "--config",
+                _operator_api_CONFIG,
+                "--test",
+                "single-step-grads",
+                "--out",
+                str(root.parent / "read-only.md"),
+            ]
+        )
+        == 0
+    )
+    assert api.onboarding_status(_onboarding_status_request(root))[0].status == "metadata_valid"
+    assert {
+        str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()
+    } == before
+
+
+def _discovery_fresh_process(root, *, argv=None, config=None, tests=()):
+    repository = Path(__file__).resolve().parents[3]
+    program = """
+import importlib.abc
+import json
+import runpy
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+blocked = (
+    "torch", "ray", "deepspeed", "dss", "transformers", "vllm", "peft",
+    "arctic_platform.model", "arctic_platform.inference",
+    "arctic_platform.correctness.models", "arctic_platform.correctness.checks",
+    "arctic_platform.correctness.onboarding", "arctic_platform.correctness.reference",
+    "arctic_platform.correctness.harness.execution",
+    "arctic_platform.correctness.harness.gateway",
+    "arctic_platform.correctness.harness.cortex",
+    "arctic_platform.correctness.harness.optimizer",
+    "arctic_platform.correctness.harness.runner",
+)
+def forbidden(name):
+    return any(name == prefix or name.startswith(prefix + ".") for prefix in blocked)
+
+assert not any(forbidden(name) for name in sys.modules), "interpreter already initialized a backend"
+class BlockBackend(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if forbidden(fullname):
+            raise AssertionError("discovery attempted runtime/model import: " + fullname)
+sys.meta_path.insert(0, BlockBackend())
+sys.path.insert(0, sys.argv[1])
+root = Path(sys.argv[2])
+payload = json.loads(sys.argv[3])
+from arctic_platform.correctness import api
+from arctic_platform.correctness.harness import registry
+api.PACKAGE_DIR = root
+assert len(registry.test_definitions()) == 7
+assert all(entry.fn is None for entry in registry.test_definitions().values())
+if payload["argv"] is None:
+    request = api.RunRequest(config=payload["config"], tests=tuple(payload["tests"]), config_dir=root / "configs")
+    statuses = api.onboarding_status(request)
+    text = api.runnable_report(request, output=root.parent / "api-only.md")
+    print(json.dumps({"statuses": [asdict(item) for item in statuses], "report": text}))
+else:
+    sys.argv = ["arctic_platform.correctness", *payload["argv"]]
+    try:
+        runpy.run_module("arctic_platform.correctness", run_name="__main__")
+    except SystemExit as exc:
+        assert exc.code in (None, 0), exc.code
+assert not any(forbidden(name) for name in sys.modules), "discovery loaded a backend or model"
+"""
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            program,
+            str(repository),
+            str(root),
+            json.dumps({"argv": argv, "config": str(config) if config is not None else None, "tests": tests}),
+        ],
+        cwd=repository,
+        env={
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize("argv", [["list"], ["list", "--help"], ["report-runnable", "--help"]])
+def test_discovery_fresh_cli_never_imports_backends_or_models(tmp_path, argv):
+    root = tmp_path / "absent-catalog"
+    result = _discovery_fresh_process(root, argv=argv)
+    assert result.returncode == 0, result.stdout + result.stderr
+    if argv == ["list"]:
+        assert "Tests:" in result.stdout and "Configurations:" not in result.stdout
+        assert len(re.findall(r"^([a-z][a-z0-9-]+)\s+", result.stdout, re.MULTILINE)) == 7
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "api"])
+def test_discovery_fresh_empty_report_never_imports_backends_or_writes_metadata(tmp_path, entrypoint):
+    root = tmp_path / "absent-catalog"
+    output = tmp_path / "empty-report.md"
+    argv = (
+        ["report-runnable", "--config-dir", str(root / "configs"), "--out", str(output)]
+        if entrypoint == "cli"
+        else None
+    )
+    result = _discovery_fresh_process(root, argv=argv)
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = output.read_text() if entrypoint == "cli" else json.loads(result.stdout)["report"]
+    assert "R+S+E+?+- 0(0+0+0+0+0)" in text
+    assert output.exists() is (entrypoint == "cli")
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "api"])
+def test_discovery_fresh_valid_scalar_participation_records_are_read_only(_operator_api_catalog, entrypoint):
+    root = _operator_api_catalog
+    tests = ("single-step-grads", "single-step-optimizer")
+    for test_id in tests:
+        _onboarding_status_record(root, test_id, combined=True, participation=True)
+    before = _discovery_artifact_snapshot(root)
+    output = root.parent / "fresh-report.md"
+    argv = (
+        [
+            "report-runnable",
+            "--config-dir",
+            str(root / "configs"),
+            "--config",
+            _operator_api_CONFIG,
+            "--test",
+            tests[0],
+            "--test",
+            tests[1],
+            "--out",
+            str(output),
+        ]
+        if entrypoint == "cli"
+        else None
+    )
+    result = _discovery_fresh_process(root, argv=argv, config=_operator_api_CONFIG, tests=tests)
+    assert result.returncode == 0, result.stdout + result.stderr
+    if entrypoint == "cli":
+        text = output.read_text()
+    else:
+        payload = json.loads(result.stdout)
+        assert len(payload["statuses"]) == 2
+        assert all(item["status"] == "metadata_valid" for item in payload["statuses"])
+        assert all(len(item["references"]["paths"]) == 2 for item in payload["statuses"])
+        text = payload["report"]
+    assert text.count("[R](") == 2 and "R+S+E+?+- 2(2+0+0+0+0)" in text
+    assert output.exists() is (entrypoint == "cli")
+    assert _discovery_artifact_snapshot(root) == before
+
+
+def test_discovery_metadata_parity_and_custom_decorator_support(monkeypatch):
+    from arctic_platform.correctness.harness import registry
+
+    definitions = registry.test_definitions()
+    executable = registry.registered_tests()
+    assert len(definitions) == len(executable) == 7
+    assert list(definitions) == list(registry._TEST_DEFINITIONS)
+    assert set(definitions) == set(executable)
+    for identifier, definition in definitions.items():
+        assert definition.fn is None
+        assert callable(executable[identifier].fn)
+        assert asdict(definition) == asdict(replace(executable[identifier], fn=None))
+        assert asdict(definition) == asdict(registry._TEST_DEFINITIONS[identifier])
+    monkeypatch.setattr(registry, "_REGISTRY", dict(executable))
+
+    @registry.correctness_test(
+        "custom-discovery",
+        title="Custom test",
+        criterion="Custom criterion",
+        compares_to_reference=False,
+        requires_hosted_control_plane=True,
+        workload_modes=("rl",),
+    )
+    def custom():
+        pass
+
+    entry = registry.registered_tests()["custom-discovery"]
+    assert entry.fn is custom
+    assert entry.title == "Custom test" and entry.criterion == "Custom criterion"
+    assert not entry.compares_to_reference and entry.requires_hosted_control_plane
+    assert entry.workload_modes == ("rl",)
+    assert asdict(registry.test_definitions()["custom-discovery"]) == asdict(replace(entry, fn=None))
+
+
 @pytest.mark.usefixtures("_operator_api_catalog")
 @pytest.mark.parametrize(
     "selection,match",
@@ -3547,7 +4747,7 @@ def test_operator_batch_total_runtime_is_last_after_reports_and_failure_guidance
     tmp_path, monkeypatch, capsys, verdict
 ):
     _operator_api_fake_batches(monkeypatch, [verdict])
-    ticks = iter([100.0, 165.0, 167.01])
+    ticks = iter([100.0, 100.0, 165.0, 167.01])
     monkeypatch.setattr(execution.time, "monotonic", lambda: next(ticks))
     result = api.run(
         api.RunRequest(config=_operator_api_CONFIG, tests=(_operator_api_TEST,)),
@@ -3557,6 +4757,8 @@ def test_operator_batch_total_runtime_is_last_after_reports_and_failure_guidance
     assert lines[-1] == "Total run time: 00:01:08"
     assert sum(line.startswith("Total run time:") for line in lines) == 1
     assert f"Selected tests: {_operator_api_TEST}" in lines
+    assert any("Complete execution log (available during the run):" in line for line in lines)
+    assert any(f"{_operator_api_CONFIG} / {_operator_api_TEST}: Preparing configuration" in line for line in lines)
     assert any(line.startswith("Report:") for line in lines[:-1])
     if isinstance(verdict, Exception):
         assert lines[-2].startswith("Action required:")
@@ -3597,9 +4799,10 @@ def test_onboarding_total_runtime_is_last_and_retained_in_console_log(tmp_path, 
     assert onboard.logged_run(args) == int(failure)
     captured = capsys.readouterr()
     if failure:
-        banner = "\n\n!!!!! ONBOARDING FAILED : ValueError: synthetic onboarding failure !!!!!\n\n\n"
+        banner = "\n\n!!!!! ONBOARDING FAILED : ValueError: synthetic onboarding failure !!!!!\n\n"
         assert banner in captured.err
         assert banner in (args._diagnostics_dir / "onboarding.log").read_text()
+        assert f"Complete log: {args._diagnostics_dir / 'onboarding.log'}" in captured.err
     assert captured.out.splitlines()[-1] == "Total run time: 00:01:08"
     assert (args._diagnostics_dir / "onboarding.log").read_text().splitlines()[-1] == "Total run time: 00:01:08"
     assert "AP_CORRECTNESS_LOGDIR" not in os.environ
@@ -3697,7 +4900,7 @@ def test_operator_api_mixed_batch_continues_and_retains_every_pair(tmp_path, mon
     assert result.exit_code == 1 and (not result.stopped_unsafe)
     assert len(result.results) == 3
     assert "ReferencePrerequisiteError" in (tmp_path / "full.log").read_text()
-    assert "Traceback" not in capsys.readouterr().out
+    assert "ReferencePrerequisiteError: prepared reference missing" in capsys.readouterr().out
     assert (tmp_path / "batch.json").is_file()
 
 
@@ -3799,7 +5002,9 @@ def test_operator_api_logger_traceback_is_saved_and_handlers_are_restored(tmp_pa
     )
     assert result.cases[0]["status"] == "blocked"
     assert "Traceback" in (tmp_path / "full.log").read_text()
-    assert "Traceback" not in capsys.readouterr().err
+    console = capsys.readouterr()
+    assert "ReferencePrerequisiteError: missing prepared identity" in console.out
+    assert "Traceback" not in console.err
     assert root.handlers == previous
 
 
@@ -5780,7 +6985,7 @@ def test_legacy_gateway_only_matching_orphan_recovered(
     process = root / "999003"
     (process / "fd").mkdir(parents=True)
     checkout = tmp_path / "checkout"
-    skill = checkout / "skills" / "correctness" / "SKILL.md"
+    skill = checkout / ".agents" / "skills" / "correctness" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("correctness")
     log_path = (
@@ -6126,7 +7331,7 @@ def test_demo_artifact_commands_stage_reusable_inputs_and_clean_only_owned_scrat
     )
     assert ignored.returncode == 1 and not ignored.stdout
     assert (
-        text.index("Use skills/correctness/SKILL.md to fix onboarding for\n")
+        text.index("Use .agents/skills/correctness/SKILL.md to fix onboarding for\n")
         < staging_header.start()
         < cleanup_header.start()
     )
@@ -7699,6 +8904,20 @@ def test_reference_records_missing_record_has_actionable_onboarding_command_with
     assert _reference_records_ctx.reference_record_paths == {}
 
 
+@pytest.mark.parametrize("full_model", [False, True])
+def test_full_model_e2e_missing_record_command_preserves_scope(
+    _reference_records_ctx, _reference_records_identity, full_model
+):
+    ctx = _reference_records_ctx
+    ctx.local_gateway_full_model = full_model
+    identity = _reference_records_identity_for(_reference_records_identity, "e2e-sft-train-validate")
+    with pytest.raises(records.ReferencePrerequisiteError) as error:
+        records.load_record(ctx, identity)
+    command = str(error.value)
+    assert ("--local-gateway-full-model" in command) is full_model
+    assert ("--local-cortex-fixture" in command) is not full_model
+
+
 def _reference_records_set(identity, *, generation="current"):
     entries = []
     for arm in ("gas1", "gas4"):
@@ -8503,6 +9722,7 @@ def native_runtime_worker(native_scope_training_actor):
         worker._engine.optimizer = Optimizer()
         sources = {
             "training": training_source,
+            "worker": training_source,
             "expert_checkpointer": _callback_source_descriptor(Checkpointer.save_resumable),
             "base_checkpointer": _callback_source_descriptor(Checkpointer.save_adapters),
             "engine": _callback_source_descriptor(Engine.save_checkpoint),
@@ -10546,9 +11766,9 @@ def test_native_optimizer_owner_split_cli_guarded_forwarding(
     config.at_gpu_width = lambda width: SimpleNamespace(
         config_id=config.config_id, n_gpus=width, sub_job=dict(config.sub_job), training=dict(config.training)
     )
-    spec = SimpleNamespace(model=SimpleNamespace(cache_path=str(tmp_path / "model")))
     backend = CortexConfig(base_url="http://127.0.0.1:8003")
     tests = selected or ["single-step-grads", "single-step-optimizer"]
+    spec = SimpleNamespace(model=SimpleNamespace(cache_path=str(tmp_path / "model")), applicable_tests=tests)
     owners = []
     calls = []
 
@@ -13918,6 +15138,7 @@ def native_original_adapter(tmp_path, monkeypatch):
     assert lora_init.identity_metadata(source) == metadata
     files = shared.original_adapter_files(source, identity, metadata)
     training = ModuleType("selected_native_training_control")
+    training.__file__ = __file__
     calls = []
     result = (object(), object(), object())
 
@@ -14004,6 +15225,7 @@ def gateway_optional_adapter_control(monkeypatch):
     from arctic_platform.correctness.harness import lora as native_lora
 
     training = ModuleType("dss.ray_dss.jobs.gpu.training")
+    training.__file__ = __file__
 
     def constructor(self, cfg):
         raise AssertionError("no worker execution in capability discovery")
@@ -14147,13 +15369,19 @@ def test_native_original_composition_manager_actor_table_restores_after_spawn(
     monkeypatch.setattr(native_lora, "_request", lambda cfg: request)
     monkeypatch.setattr(native_lora, "_verify_runtime", lambda actual, sources: events.append(("verify", actual)))
 
-    def coordinator(actual, actual_request, ref):
+    def coordinator(actual, actual_request, ref, *, first_two):
         assert actual is training and actual_request is request and ref == "owned-existing-cluster-ref"
+        assert first_two is False
         return selected
 
     monkeypatch.setattr(native_lora, "_coordinator_class", coordinator)
     manager = ZoneManager()
-    info = SimpleNamespace(config=object(), layout=[SimpleNamespace(gpu_ids=[0, 1])])
+    info = SimpleNamespace(
+        config=SimpleNamespace(
+            model_dump=lambda **kwargs: {"training_config": {"debug": {"correctness_first_two": False}}}
+        ),
+        layout=[SimpleNamespace(gpu_ids=[0, 1])],
+    )
     native_lora.install_manager(manager)
     captured = None
     try:
@@ -15685,7 +16913,7 @@ def test_native_spawn_globals_installed_manager_leaves_unselected_training_dispa
     control = native_spawn_globals_control
     control.coordinator(namespace)
     control.ordinary = True
-    control.participation = True
+    control.participation = False
     actor = control.training.GPUTrainingJob
     ordinary_config = SimpleNamespace(
         model_dump=lambda **kwargs: {
@@ -15714,9 +16942,8 @@ def test_native_spawn_globals_installed_manager_leaves_unselected_training_dispa
         def _spawn_actor(self, actual_info):
             assert actual_info is info
             selected = manager_module._ACTOR_CLS[actor_key]
-            assert issubclass(selected, actor.__ray_metadata__.modified_class)
-            assert selected.__name__ == "ParticipationCoordinator"
-            coordinator = selected()
+            assert selected is actor
+            coordinator = selected.__ray_metadata__.modified_class()
             spawned.append(coordinator)
             return asyncio.run(
                 coordinator._spawn_workers(control.config, control.ranks, "owned-master", 12345, control.source_stage)
@@ -15729,11 +16956,10 @@ def test_native_spawn_globals_installed_manager_leaves_unselected_training_dispa
     before_globals = dict(control.spawn_globals)
     manager = ZoneManager()
     native_lora.install_manager(manager)
-    assert manager._spawn_actor(info) is None
+    assert manager._spawn_actor(info) is control.spawn_result
     control.restored()
     assert control.events == ["native-spawn", "native-constructor"]
-    assert len(control.selected) == 1 and issubclass(control.selected[0], control.worker_base)
-    assert control.selected[0] is not control.worker_base
+    assert control.selected == [control.worker_base]
     assert not hasattr(spawned[0], "_correctness_original_adapter_receipts")
     assert control.gets == control.adapter.calls == []
     assert not hasattr(spawned[0]._workers[0], "original_adapter_receipt")
@@ -15867,6 +17093,7 @@ def native_shared_pack_control(generated_adapter_config, tmp_path, monkeypatch):
 
     def namespace(mode="detached"):
         training = ModuleType("dss.ray_dss.jobs.gpu.training")
+        training.__file__ = __file__
         training.__dict__.update(
             _native_shared_pack_control=control, peft=peft, shared=shared, torch=torch, _bytes=_bytes
         )
@@ -16475,6 +17702,7 @@ def native_ray_tracing_controls(tmp_path, monkeypatch):
         from arctic_platform.correctness.harness import lora as native_adapter
 
         training = ModuleType("selected_native_tracing_control")
+        training.__file__ = __file__
         tensor_specs = [
             lora_init.LoraTensorSpec(f"tiny.lora_{factor}.weight", (1, 1), "float32") for factor in ("A", "B")
         ]
@@ -16552,6 +17780,7 @@ def native_ray_tracing_controls(tmp_path, monkeypatch):
             },
         }
         training = ModuleType("dss.ray_dss.jobs.gpu.training")
+        training.__file__ = __file__
         control = SimpleNamespace(
             native=native_lora,
             training=training,
@@ -18648,6 +19877,147 @@ def test_onboarding_checkout_root_does_not_adopt_config_git_when_library_is_not_
     assert not (library / ".git").exists()
 
 
+def test_short_sequence_regression_cli_and_api_preserve_explicit_tokens():
+    request, options = api.parse_run_args(
+        ["--config", "synthetic.config", "--test", "single-step-optimizer", "--tokens", "128"]
+    )
+    assert options.tokens == 128
+    assert execution._validate_regression_tokens(api._namespace(request, options)) == 128
+    _, defaults = api.parse_run_args(["--config", "synthetic.config"])
+    assert defaults.tokens is None
+
+
+@pytest.mark.parametrize(
+    "tokens,config,all_configs,tests",
+    [
+        (0, "synthetic.config", False, ("single-step-grads",)),
+        (-1, "synthetic.config", False, ("single-step-grads",)),
+        (True, "synthetic.config", False, ("single-step-grads",)),
+        (256, None, False, ("single-step-grads",)),
+        (256, "synthetic.config", True, ("single-step-grads",)),
+        (256, "synthetic.config", False, ()),
+        (256, "synthetic.config", False, ("checkpoint-resume-loss",)),
+        (256, "synthetic.config", False, ("single-step-grads", "inference-checkpoint-loss")),
+    ],
+)
+def test_short_sequence_regression_rejects_invalid_selection_before_work(
+    monkeypatch, tokens, config, all_configs, tests
+):
+    monkeypatch.setattr(api, "select", lambda *a: pytest.fail("invalid tokens reached catalog or target"))
+    with pytest.raises(ValueError, match="--tokens"):
+        api.run(api.RunRequest(config=config, all_configs=all_configs, tests=tests), api.RunOptions(tokens=tokens))
+
+
+@pytest.mark.parametrize("test_id", ["single-step-grads", "single-step-optimizer"])
+def test_onboarding_final_regression_child_accepts_tokens(tmp_path, monkeypatch, test_id):
+    args = execution.parse_args(["onboard", "--config", "synthetic.config", "--test", test_id, "--tokens", "128"])
+    args.output_dir = tmp_path
+    args.checkout_root = tmp_path
+    args.test_spec = tmp_path / "reviewed.json"
+    args.test_spec.write_text("unchanged frozen specification")
+    captured = []
+
+    def process(command, **kwargs):
+        parsed = execution.parse_args(command[3:])
+        request = api.request_from_args(parsed)
+        options = api.options_from_args(parsed)
+        assert request.tests == (test_id,)
+        assert options.tokens == 128 and options.test_spec == args.test_spec
+        assert execution._validate_regression_tokens(api._namespace(request, options)) == 128
+        captured.append(command)
+        (Path(parsed.out) / "report.json").write_text('{"totals": {"pass": 2, "fail": 0}}')
+        return SimpleNamespace(stdout=io.StringIO("synthetic child\n"), wait=lambda: 0)
+
+    monkeypatch.setattr(onboard.subprocess, "Popen", process)
+    assert onboard._run_final_regression(args, {"layers": 4})["status"] == "pass"
+    assert len(captured) == 1 and captured[0].count("--tokens") == 1
+    assert args.test_spec.read_text() == "unchanged frozen specification"
+
+
+@pytest.mark.parametrize("requested_tokens", [None, 128, 256, 8193])
+@pytest.mark.parametrize("damage", [None, "identity", "checksum", "rows", "attention"])
+def test_short_sequence_regression_requires_exact_frozen_cases(tmp_path, monkeypatch, requested_tokens, damage):
+    path = tmp_path / "synthetic.config"
+    path.write_text(
+        json.dumps(
+            _config_factory_native_config(
+                {
+                    "n_gpus": 8,
+                    "max_seq_len": 8192,
+                    "attn_implementation": "sdpa",
+                    "ds_config": {"data_types": {"grad_accum_dtype": "fp32"}},
+                }
+            )
+        )
+    )
+    cfg = load_config(path)
+    spec = config_module.TestSpec(
+        config_id=cfg.config_id,
+        config_path=str(path),
+        config_checksum=config_checksum(cfg),
+        model=ModelSpec("synthetic-not-loaded", 1, None, 42, 1, "synthetic-not-loaded", "synthetic-only", None),
+        arms=[
+            ArmSpec(arm.name, arm.global_batch_size, 256, arm.total_tokens, arm.total_tokens, 1, 0.0)
+            for arm in arms_for(256, cfg.n_gpus)
+        ],
+        attn_implementations=["sdpa"],
+        applicable_tests=["single-step-optimizer"],
+    )
+    if damage == "identity":
+        spec.config_id = "foreign-config"
+    elif damage == "checksum":
+        spec.config_checksum = "0" * 64
+    elif damage == "rows":
+        spec.arms[0].global_batch_size += 1
+    elif damage == "attention":
+        spec.attn_implementations = ["unreviewed"]
+    candidate = tmp_path / "reviewed.json"
+    spec.write(candidate)
+    before_spec = candidate.read_bytes()
+    original_config = copy.deepcopy(cfg.sub_job)
+    monkeypatch.setattr(execution, "_configure_regression_target", lambda args: args)
+    monkeypatch.setattr(execution, "_resolve_configs", lambda *a, **kw: [path])
+    monkeypatch.setattr(execution, "load_config", lambda *a: cfg)
+    monkeypatch.setattr(execution, "_run_vocab_size", lambda *a, **kw: 128)
+    captured = []
+    reported = []
+
+    def finish(results, *args, **kwargs):
+        reported.extend(results)
+        return 0 if len(captured) == 1 else 1
+
+    def target(config, spec, arms, **kwargs):
+        captured.append(arms)
+        return []
+
+    monkeypatch.setattr(execution, "_finish", finish)
+    args = execution.parse_args(
+        [
+            "run",
+            "--config",
+            str(path),
+            "--test",
+            "single-step-optimizer",
+            "--test-spec",
+            str(candidate),
+            "--base-url",
+            "http://127.0.0.1:8003",
+            "--out",
+            str(tmp_path / "report"),
+            *(["--tokens", str(requested_tokens)] if requested_tokens is not None else []),
+        ]
+    )
+    status = execution._run_configs(args, executor=target)
+    if requested_tokens == 256 and damage is None:
+        assert status == 0 and not reported
+        assert [(arm.global_batch_size, arm.max_seq_len) for arm in captured[0]] == [(8, 256), (32, 256)]
+    else:
+        assert status != 0 and captured == []
+        assert len(reported) == 1 and reported[0].outcome is Outcome.FAIL
+    assert candidate.read_bytes() == before_spec
+    assert cfg.sub_job == original_config
+
+
 # Data fast storage.
 
 
@@ -18834,6 +20204,712 @@ def test_fixed_tolerance_onboarding_reference_checks_keep_their_own_paths() -> N
     assert MODULE._onboarding_kind("single-step-optimizer") == "single-step-optimizer"
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("has_spec", [False, True])
+def test_full_model_e2e_bootstrap_isolated_from_gradient_fixture(
+    _onboarding_prerequisites, monkeypatch, has_spec, explicit
+):
+    from arctic_platform.correctness.harness import registry
+
+    state = _onboarding_prerequisites
+    state.args.test_id = "e2e-sft-train-validate"
+    state.args.local_gateway_full_model = explicit
+    tests = dict(registry.registered_tests())
+    tests[state.args.test_id] = SimpleNamespace(
+        test_id=state.args.test_id,
+        compares_to_reference=True,
+        requires_hosted_control_plane=False,
+        workload_modes=("sft",),
+    )
+    monkeypatch.setattr(registry, "registered_tests", lambda: tests)
+    if has_spec:
+        state.args.test_spec.write_text("{}")
+    seen = []
+
+    def parent(child):
+        state.onboard._configure_fixture_target(child, state.config, [child.test_id])
+        full_model = child.test_id == "e2e-sft-train-validate"
+        assert child.local_gateway_full_model is full_model
+        assert child.local_cortex_fixture is not full_model
+        assert child._automatic_cortex_gateway
+        if full_model:
+            assert child.test_spec.exists()
+        seen.append(child.test_id)
+        child.test_spec.write_text("{}")
+        return 0
+
+    monkeypatch.setattr(state.onboard, "_parent", parent)
+    assert state.onboard._onboard_configuration(state.args) == 0
+    assert seen == (["e2e-sft-train-validate"] if has_spec else ["single-step-grads", "e2e-sft-train-validate"])
+    assert state.args.local_gateway_full_model is explicit
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+def test_full_model_e2e_all_selection_does_not_change_other_children(_onboarding_prerequisites, monkeypatch, fixture):
+    from arctic_platform.correctness.harness import registry
+
+    state = _onboarding_prerequisites
+    state.args.local_cortex_fixture = fixture
+    tests = dict(registry.registered_tests())
+    tests.pop("hosted")
+    tests["e2e-sft-train-validate"] = SimpleNamespace(
+        test_id="e2e-sft-train-validate",
+        compares_to_reference=True,
+        requires_hosted_control_plane=False,
+        workload_modes=("sft",),
+    )
+    monkeypatch.setattr(registry, "registered_tests", lambda: tests)
+    prepared = []
+    monkeypatch.setattr(
+        state.onboard, "_prepare_references", lambda child: prepared.append(child.reference_tests) or 0
+    )
+    seen = []
+
+    def parent(child):
+        assert child.local_gateway_full_model is (child.test_id == "e2e-sft-train-validate" and not fixture)
+        seen.append(child.test_id)
+        child.test_spec.write_text("{}")
+        return 0
+
+    monkeypatch.setattr(state.onboard, "_parent", parent)
+    assert state.onboard._onboard_configuration(state.args) == 0
+    assert set(seen) == {"single-step-grads", "single-step-optimizer", "e2e-sft-train-validate"}
+    assert prepared == [
+        (
+            ["single-step-grads", "single-step-optimizer", "e2e-sft-train-validate"]
+            if fixture
+            else ["single-step-grads", "single-step-optimizer"]
+        )
+    ]
+    assert not state.args.local_gateway_full_model
+
+
+@pytest.mark.parametrize(("command", "duplicate"), [("onboard", False), ("run", False), ("run", True)])
+@pytest.mark.parametrize("base_url", [None, "http://127.0.0.1:8003"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_full_model_e2e_gateway_selection(monkeypatch, tmp_path, command, base_url, explicit, duplicate):
+    from arctic_platform.correctness.harness import execution
+    from arctic_platform.correctness.onboarding import onboard
+
+    for name in ("HOST", "BASE_URL", "PAT"):
+        monkeypatch.delenv(f"ARCTIC_CORTEX_{name}", raising=False)
+    cfg = SimpleNamespace(is_rl=False)
+    argv = [command, "--config", str(tmp_path / "recipe.json"), "--test", "e2e-sft-train-validate"]
+    if duplicate:
+        argv += ["--test", "e2e-sft-train-validate"]
+    if explicit:
+        argv.append("--local-gateway-full-model")
+    if base_url is not None:
+        argv += ["--base-url", base_url]
+    args = execution.parse_args(argv)
+    if command == "onboard":
+        onboard._configure_fixture_target(args, cfg, [args.test_id])
+        configured = args
+    else:
+        monkeypatch.setattr(execution, "_resolve_configs", lambda *a, **kw: [tmp_path / "recipe.json"])
+        monkeypatch.setattr(execution, "load_config", lambda *a: cfg)
+        configured = execution._configure_regression_target(args)
+    assert getattr(configured, "_automatic_cortex_gateway", False) is (base_url is None)
+    assert not configured.local_cortex_fixture
+    assert configured.local_gateway_full_model
+    if base_url is not None:
+        assert configured.base_url == base_url
+
+
+@pytest.mark.parametrize(
+    "exception",
+    ["rl", "onprem", "hosted", "fixture", "receipt", "gradient", "mixed", "probe"],
+)
+def test_full_model_e2e_selection_preserves_other_modes(monkeypatch, tmp_path, exception):
+    from arctic_platform.correctness.harness.execution import _configure_e2e_model
+
+    for name in ("HOST", "BASE_URL", "PAT"):
+        monkeypatch.delenv(f"ARCTIC_CORTEX_{name}", raising=False)
+    args = execution.parse_args(
+        ["onboard", "--config", str(tmp_path / "recipe.json"), "--test", "e2e-sft-train-validate"]
+    )
+    cfg = SimpleNamespace(is_rl=exception == "rl")
+    selection = [args.test_id]
+    if exception == "onprem":
+        args.backend = "onprem"
+    elif exception == "hosted":
+        args.base_url = "https://example.com"
+    elif exception == "fixture":
+        args.local_cortex_fixture = True
+    elif exception == "receipt":
+        args.cortex_fixture = tmp_path / "receipt.json"
+    elif exception == "gradient":
+        selection = ["single-step-grads"]
+    elif exception == "mixed":
+        selection.append("single-step-grads")
+    elif exception == "probe":
+        args.probe_layers = 4
+    _configure_e2e_model(args, cfg, selection)
+    assert not args.local_gateway_full_model
+
+
+def test_full_model_e2e_retry_normalizes_automatic_and_explicit_selection(_incremental_onboarding, monkeypatch):
+    from arctic_platform.correctness.models import original
+
+    state = _incremental_onboarding
+    monkeypatch.setattr(original, "_admission_path", lambda *a: state.args.test_spec)
+    monkeypatch.setattr(original, "validate_local_full_model", lambda *a, **kw: None)
+    state.args.test_id = "e2e-sft-train-validate"
+    state.tests[state.args.test_id] = SimpleNamespace(
+        test_id=state.args.test_id,
+        compares_to_reference=True,
+        requires_hosted_control_plane=False,
+        workload_modes=("sft",),
+    )
+    state.args.local_gateway_full_model = True
+    assert state.onboard._onboard_configuration(state.args) == 0
+    state.args.local_gateway_full_model = False
+    monkeypatch.setattr(state.onboard, "_parent", lambda *a: pytest.fail("compatible E2E retry ran again"))
+    assert state.onboard._onboard_configuration(state.args) == 0
+
+
+@pytest.mark.parametrize("base_url", [None, "http://127.0.0.1:8003"])
+def test_full_model_e2e_final_command_keeps_model_and_gateway_ownership(monkeypatch, tmp_path, base_url):
+    args = execution.parse_args(
+        [
+            "onboard",
+            "--config",
+            str(tmp_path / "recipe.json"),
+            "--test",
+            "e2e-sft-train-validate",
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+    args.base_url = base_url
+    args.checkout_root = tmp_path
+    onboard._configure_fixture_target(args, SimpleNamespace(is_rl=False), [args.test_id])
+    captured = []
+
+    def process(command, **kwargs):
+        captured.append(command)
+        output = Path(command[command.index("--out") + 1])
+        (output / "report.json").write_text(json.dumps({"totals": {"pass": 1, "fail": 0}}))
+        return SimpleNamespace(stdout=io.StringIO(), wait=lambda: 0)
+
+    monkeypatch.setattr(onboard.subprocess, "Popen", process)
+    if base_url is None:
+        monkeypatch.setattr(
+            onboard, "_validation_gateway", lambda *a: pytest.fail("parent started the child-owned gateway")
+        )
+    assert onboard._run_final_regression(args, {"layers": 4})["status"] == "pass"
+    command = captured[0]
+    assert "--local-gateway-full-model" in command
+    assert "--local-cortex-fixture" not in command
+    assert ("--base-url" in command) is (base_url is not None)
+    if base_url is not None:
+        assert command[command.index("--base-url") + 1] == base_url
+
+
+def test_full_model_e2e_reference_preparation_selects_original_without_starting_gateway(tmp_path):
+    args = execution.parse_args(
+        [
+            "onboard",
+            "--config",
+            str(tmp_path / "recipe.json"),
+            "--test",
+            "e2e-sft-train-validate",
+            "--prepare-references",
+        ]
+    )
+    onboard._configure_fixture_target(args, SimpleNamespace(is_rl=False), [args.test_id])
+    assert args.local_gateway_full_model
+    assert not args.local_cortex_fixture
+    assert not getattr(args, "_automatic_cortex_gateway", False)
+    assert args.base_url is None
+
+
+@pytest.mark.parametrize("damage", [None, "weights", "schema", "layers", "config", "tokenizer", "indexed"])
+def test_original_single_file_model_admission(tmp_path, monkeypatch, damage):
+    from safetensors.torch import save_file
+    from transformers.utils import hub
+
+    from arctic_platform.client import CortexConfig
+    from arctic_platform.correctness.models import original
+
+    revision = "a" * 40
+    cache = tmp_path / "hub"
+    root = cache / "models--unit--model" / "snapshots" / revision
+    root.mkdir(parents=True)
+    config_bytes = b'{"num_hidden_layers":1}'
+    (root / "config.json").write_bytes(config_bytes)
+    for filename in ("tokenizer.json", "tokenizer_config.json"):
+        (root / filename).write_text("{}")
+    weights = root / "model.safetensors"
+    save_file({"model.layers.0.weight": torch.zeros((2, 3), dtype=torch.bfloat16)}, weights)
+    schema = {"model.layers.0.weight": ["BF16", [2, 3]]}
+    metadata = original.OriginalModelMetadata(
+        model_name="unit/model",
+        config_id=None,
+        source_checkpoints=("unit/model",),
+        revision=revision,
+        config_sha256=hashlib.sha256(config_bytes).hexdigest(),
+        index_sha256=None,
+        layer_pattern=r"model\.layers\.(\d+)\.",
+        tensor_count=1,
+        shard_count=1,
+        payload_bytes=12,
+        vocabulary_shape=None,
+        schema_sha256=hashlib.sha256(
+            json.dumps(schema, sort_keys=True, separators=(",", ":")).encode("ascii")
+        ).hexdigest(),
+        dtype_bytes={"BF16": 2},
+        weights_sha256=hashlib.sha256(weights.read_bytes()).hexdigest(),
+    )
+    if damage == "weights":
+        save_file({"model.layers.0.weight": torch.ones((2, 3), dtype=torch.bfloat16)}, weights)
+    elif damage == "schema":
+        metadata = replace(metadata, schema_sha256="0" * 64)
+    elif damage == "layers":
+        (root / "config.json").write_text('{"num_hidden_layers":2}')
+        metadata = replace(metadata, config_sha256=hashlib.sha256((root / "config.json").read_bytes()).hexdigest())
+    elif damage == "config":
+        (root / "config.json").write_text("{}")
+    elif damage == "tokenizer":
+        (root / "tokenizer.json").unlink()
+    elif damage == "indexed":
+        metadata = replace(metadata, weights_sha256=None)
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"model.layers.0.weight": "model.safetensors"}})
+        )
+    monkeypatch.setattr(original, "ORIGINAL_MODELS", {"unit/model": metadata})
+    monkeypatch.setattr(original, "require_data_fast_path", lambda path, **kw: Path(path).resolve())
+    monkeypatch.setattr(hub, "cached_file", lambda *a, **kw: str(root / "config.json"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("DSS_ALLOW_REMOTE_MODELS", "1")
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    cfg = SimpleNamespace(model_name="unit/model", config_id="unit", path=tmp_path / "recipe.json")
+    spec = SimpleNamespace(model=SimpleNamespace(source_checkpoint="unit/model"))
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    if damage in (None, "indexed"):
+        assert original.validate_local_full_model(backend, cfg, spec) == root
+    else:
+        with pytest.raises(ValueError, match="offline full model"):
+            original.validate_local_full_model(backend, cfg, spec)
+
+
+def test_original_missing_admission_never_substitutes_fixture():
+    from arctic_platform.correctness.models import original
+
+    cfg = SimpleNamespace(model_name="unadmitted/model", config_id="unit")
+    spec = SimpleNamespace(model=SimpleNamespace(source_checkpoint=cfg.model_name))
+    with pytest.raises(ValueError, match="unadmitted/model.*run full-model onboarding.*not a full-model substitute"):
+        original._original_model(cfg, spec)
+
+
+def test_original_qwen_small_model_pin():
+    from arctic_platform.correctness.models import original
+
+    cfg = SimpleNamespace(model_name="Qwen/Qwen3-0.6B", config_id="qwen-small")
+    spec = SimpleNamespace(model=SimpleNamespace(source_checkpoint=cfg.model_name))
+    metadata = original._original_model(cfg, spec)
+    assert metadata.revision == "c1899de289a04d12100db370d81485cdf75e47ca"
+    assert metadata.weights_sha256 is not None
+    assert metadata.tensor_count == 311
+
+
+def _automatic_original_case(tmp_path, monkeypatch, *, indexed=False, local=False):
+    from huggingface_hub import snapshot_download
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config
+    from transformers import Qwen3ForCausalLM
+
+    from arctic_platform.correctness.models import original
+
+    cache = tmp_path / "hub"
+    root = cache / "models--unit--fresh" / "snapshots" / ("b" * 40)
+    root.mkdir(parents=True)
+    model_config = Qwen3Config(
+        vocab_size=4,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        tie_word_embeddings=False,
+        architectures=["Qwen3ForCausalLM"],
+    )
+    model_config._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(model_config)
+    model_config.save_pretrained(root)
+    (root / "tokenizer_config.json").write_text("{}")
+    (root / "tokenizer.json").write_text("{}")
+    tensors = {name: value.to(torch.bfloat16).contiguous() for name, value in model.state_dict().items()}
+    if indexed:
+        mapping = {}
+        for index, shard in enumerate(("alpha.safetensors", "beta.safetensors")):
+            contents = {name: tensor for i, (name, tensor) in enumerate(tensors.items()) if i % 2 == index}
+            save_file(contents, str(root / shard))
+            mapping.update({name: shard for name in contents})
+        (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}))
+    else:
+        save_file(tensors, str(root / "model.safetensors"))
+    recipe = tmp_path / "configs" / "fresh" / "standard" / "h200-training-full.json"
+    recipe.parent.mkdir(parents=True)
+    cfg = LoadedConfig(
+        config_id="fresh-standard-h200-training-full",
+        path=recipe,
+        sub_job={
+            "job_type": "training",
+            "model_name": str(root) if local else "unit/fresh",
+            "training_config": {"n_gpus": 1},
+        },
+    )
+    recipe.write_text(json.dumps({"sub_job_configs": [cfg.sub_job]}))
+    spec = SimpleNamespace(model=SimpleNamespace(source_checkpoint=cfg.model_name))
+    monkeypatch.setattr(original, "require_data_fast_path", lambda path, **kw: Path(path).resolve())
+    monkeypatch.setattr(original.storage, "require_git_records_dir", lambda path: Path(path).resolve())
+
+    def resolve(model, **kwargs):
+        assert model == cfg.model_name
+        assert kwargs["local_files_only"] is True
+        assert kwargs["cache_dir"] == str(cache)
+        assert kwargs["revision"] in (None, "b" * 40)
+        return str(root)
+
+    monkeypatch.setattr(sys.modules[snapshot_download.__module__], "snapshot_download", resolve)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", resolve)
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("DSS_ALLOW_REMOTE_MODELS", "1")
+    return original, cfg, spec, root, tmp_path / "references"
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("local", [False, True])
+def test_automatic_original_onboarding_and_read_only_regression(tmp_path, monkeypatch, indexed, local):
+    original, cfg, spec, root, records = _automatic_original_case(tmp_path, monkeypatch, indexed=indexed, local=local)
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    path = original.onboard_original_model(backend, cfg, records_dir=records)
+    assert path == records / "fresh/standard/h200-training-full/original-model.json"
+    record = json.loads(path.read_text())
+    from safetensors import safe_open
+
+    with safe_open(root / ("alpha.safetensors" if indexed else "model.safetensors"), framework="pt") as stream:
+        count = len(stream.keys())
+    if indexed:
+        with safe_open(root / "beta.safetensors", framework="pt") as stream:
+            count += len(stream.keys())
+    assert record["checkpoint"]["tensor_count"] == count
+    assert record["checkpoint"]["shard_count"] == (2 if indexed else 1)
+    assert record["revision"] == (None if local else "b" * 40)
+    assert len(path.read_bytes()) < 4096
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    assert original.onboard_original_model(backend, cfg, records_dir=records) == path
+    assert original.validate_local_full_model(backend, cfg, spec, records_dir=records) == root
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    spec.model.source_checkpoint = str(root)
+    assert original.validate_local_full_model(backend, cfg, spec, records_dir=records) == root
+    spec.model.source_checkpoint = str(tmp_path / "reduced")
+    with pytest.raises(ValueError, match="different source"):
+        original.validate_local_full_model(backend, cfg, spec, records_dir=records)
+
+
+@pytest.mark.parametrize(
+    "damage", ["config", "tokenizer", "weights", "recipe", "record", "missing", "extra", "symlink"]
+)
+def test_automatic_original_identity_changes_are_not_silently_accepted(tmp_path, monkeypatch, damage):
+    from safetensors.torch import load_file
+    from safetensors.torch import save_file
+
+    original, cfg, spec, root, records = _automatic_original_case(tmp_path, monkeypatch)
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    path = original.onboard_original_model(backend, cfg, records_dir=records)
+    before = path.read_bytes()
+    if damage == "config":
+        (root / "config.json").write_text('{"num_hidden_layers":2}')
+    elif damage == "tokenizer":
+        (root / "tokenizer.json").write_text('{"changed":true}')
+    elif damage == "weights":
+        tensors = load_file(root / "model.safetensors")
+        tensors["lm_head.weight"].add_(1)
+        save_file(tensors, str(root / "model.safetensors"))
+    elif damage == "recipe":
+        cfg.sub_job["seed"] = 999
+    elif damage == "record":
+        path.write_text('{"schema":"original-model-v1","schema":"broken"}')
+    elif damage == "missing":
+        (root / "model.safetensors").unlink()
+    elif damage == "extra":
+        save_file({"extra": torch.zeros(1)}, str(root / "unindexed.safetensors"))
+    else:
+        external = tmp_path / "outside-tokenizer.json"
+        external.write_text("{}")
+        (root / "tokenizer.json").unlink()
+        (root / "tokenizer.json").symlink_to(external)
+    for operation in (
+        lambda: original.validate_local_full_model(backend, cfg, spec, records_dir=records),
+        lambda: original.onboard_original_model(backend, cfg, records_dir=records),
+    ):
+        with pytest.raises(ValueError):
+            operation()
+    if damage != "record":
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damage", ["unsafe", "wrong_keys", "duplicate", "empty"])
+def test_automatic_original_rejects_invalid_index_without_publishing(tmp_path, monkeypatch, damage):
+    from safetensors.torch import save_file
+
+    original, cfg, _, root, records = _automatic_original_case(tmp_path, monkeypatch, indexed=True)
+    path = root / "model.safetensors.index.json"
+    index = json.loads(path.read_text())
+    if damage == "unsafe":
+        index["weight_map"]["model.layers.0.self_attn.q_proj.weight"] = "../alpha.safetensors"
+    elif damage == "wrong_keys":
+        index["weight_map"]["other"] = index["weight_map"].pop("model.layers.0.self_attn.q_proj.weight")
+    elif damage == "duplicate":
+        save_file({"model.layers.0.self_attn.q_proj.weight": torch.zeros(1)}, str(root / "beta.safetensors"))
+    else:
+        index["weight_map"] = {}
+    path.write_text(json.dumps(index))
+    with pytest.raises(ValueError):
+        original.onboard_original_model(CortexConfig(base_url="http://127.0.0.1:1"), cfg, records_dir=records)
+    assert not list(records.rglob("original-model.json"))
+
+
+def test_automatic_original_normalizes_transformers_layer_count(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+    from transformers import GPT2Config
+    from transformers import GPT2LMHeadModel
+
+    original, cfg, spec, root, records = _automatic_original_case(tmp_path, monkeypatch)
+    model_config = GPT2Config(
+        n_layer=1, n_embd=8, n_head=2, n_positions=16, vocab_size=4, architectures=["GPT2LMHeadModel"]
+    )
+    model_config._attn_implementation = "eager"
+    model = GPT2LMHeadModel(model_config)
+    model_config.save_pretrained(root)
+    tensors = {name: value.clone() for name, value in model.state_dict().items() if name != "lm_head.weight"}
+    save_file(tensors, str(root / "model.safetensors"))
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    path = original.onboard_original_model(backend, cfg, records_dir=records)
+    assert json.loads(path.read_text())["checkpoint"]["num_hidden_layers"] == 1
+    assert original.validate_local_full_model(backend, cfg, spec, records_dir=records) == root
+
+
+def test_automatic_original_can_resolve_default_causal_architecture(tmp_path, monkeypatch):
+    original, cfg, spec, root, records = _automatic_original_case(tmp_path, monkeypatch)
+    config_path = root / "config.json"
+    config = json.loads(config_path.read_text())
+    config.pop("architectures")
+    config_path.write_text(json.dumps(config))
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    original.onboard_original_model(backend, cfg, records_dir=records)
+    assert original.validate_local_full_model(backend, cfg, spec, records_dir=records) == root
+
+
+def test_automatic_original_keeps_reviewed_schema_pins(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from arctic_platform.correctness.onboarding import synth_model
+
+    original, cfg, spec, root, records = _automatic_original_case(tmp_path, monkeypatch)
+    identity = original._checkpoint_identity(root, root.parents[2])
+    metadata = replace(
+        original.ORIGINAL_MODELS["Qwen/Qwen3-0.6B"],
+        model_name=cfg.model_name,
+        revision="b" * 40,
+        config_sha256=identity["files"]["config.json"]["sha256"],
+        weights_sha256=identity["files"]["model.safetensors"]["sha256"],
+        schema_sha256=identity["tensor_schema_sha256"],
+    )
+    monkeypatch.setattr(original, "ORIGINAL_MODELS", {cfg.model_name: metadata})
+    monkeypatch.setattr(synth_model, "_meta_model", lambda *a: pytest.fail("reviewed schema re-instantiated"))
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    original.onboard_original_model(backend, cfg, records_dir=records)
+    assert original.validate_local_full_model(backend, cfg, spec, records_dir=records) == root
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("damage", ["layer", "tensor", "shape"])
+def test_automatic_original_requires_complete_configured_schema(tmp_path, monkeypatch, indexed, damage):
+    from safetensors.torch import load_file
+    from safetensors.torch import save_file
+
+    original, cfg, _, root, records = _automatic_original_case(tmp_path, monkeypatch, indexed=indexed)
+    if damage == "layer":
+        config_path = root / "config.json"
+        config = json.loads(config_path.read_text())
+        config["num_hidden_layers"] = 2
+        config["layer_types"] *= 2
+        config_path.write_text(json.dumps(config))
+    else:
+        name = "model.layers.0.self_attn.q_proj.weight"
+        index_path = root / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text()) if indexed else None
+        shard = index["weight_map"][name] if indexed else "model.safetensors"
+        tensors = load_file(root / shard)
+        if damage == "tensor":
+            del tensors[name]
+            if indexed:
+                del index["weight_map"][name]
+                index_path.write_text(json.dumps(index))
+        else:
+            tensors[name] = tensors[name][:-1].contiguous()
+        save_file(tensors, str(root / shard))
+    with pytest.raises(ValueError, match="missing configured tensors|shape differs"):
+        original.onboard_original_model(CortexConfig(base_url="http://127.0.0.1:1"), cfg, records_dir=records)
+    assert not list(records.rglob("original-model.json"))
+
+
+def test_automatic_original_regression_never_creates_admission(tmp_path, monkeypatch):
+    original, cfg, spec, _, records = _automatic_original_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download", lambda *a, **kw: pytest.fail("regression resolved an unpinned source")
+    )
+    with pytest.raises(ValueError, match="run full-model onboarding"):
+        original.validate_local_full_model(CortexConfig(base_url="http://127.0.0.1:1"), cfg, spec, records_dir=records)
+    assert not records.exists()
+
+
+def test_automatic_original_allows_only_cache_contained_hf_links(tmp_path, monkeypatch):
+    original, cfg, spec, root, records = _automatic_original_case(tmp_path, monkeypatch)
+    blob = root.parents[2] / "blobs" / "tokenizer"
+    blob.parent.mkdir()
+    (root / "tokenizer.json").rename(blob)
+    (root / "tokenizer.json").symlink_to(blob)
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    original.onboard_original_model(backend, cfg, records_dir=records)
+    assert original.validate_local_full_model(backend, cfg, spec, records_dir=records) == root
+
+
+def test_automatic_original_detects_concurrent_source_change(tmp_path, monkeypatch):
+    original, cfg, _, root, records = _automatic_original_case(tmp_path, monkeypatch)
+    digest = original.hashlib.file_digest
+
+    def changed(stream, algorithm):
+        result = digest(stream, algorithm)
+        if stream.name.endswith("model.safetensors"):
+            (root / "tokenizer.json").write_text('{"changed":true}')
+        return result
+
+    monkeypatch.setattr(original.hashlib, "file_digest", changed)
+    with pytest.raises(ValueError, match="changed during"):
+        original.onboard_original_model(CortexConfig(base_url="http://127.0.0.1:1"), cfg, records_dir=records)
+    assert not list(records.rglob("original-model.json"))
+
+
+def test_automatic_original_preflight_registers_full_model_only(tmp_path, monkeypatch):
+    from arctic_platform.correctness.models import original
+
+    args = execution.parse_args(
+        ["onboard", "--config", str(tmp_path / "recipe.json"), "--test", "e2e-sft-train-validate"]
+    )
+    args._prerequisites_checked = True
+    config = SimpleNamespace(is_rl=False, training={}, sub_job={"dtype": "float32"})
+    calls = []
+    monkeypatch.setattr(original, "onboard_original_model", lambda backend, cfg, **kw: calls.append((cfg, kw)))
+    onboard._onboarding_preflight(args, config, [args.test_id])
+    assert calls == [(config, {"records_dir": args.reference_records_dir})]
+    calls.clear()
+    args.local_cortex_fixture = True
+    args.local_gateway_full_model = False
+    onboard._onboarding_preflight(args, config, [args.test_id])
+    assert not calls
+
+
+def test_automatic_original_identity_survives_reference_set_replacement(
+    tmp_path, monkeypatch, _reference_records_ctx, _reference_records_identity
+):
+    original, cfg, _, _, root = _automatic_original_case(tmp_path, monkeypatch)
+    cfg.config_id = _reference_records_ctx.config_id
+    _reference_records_ctx.cfg = cfg
+    path = original.onboard_original_model(CortexConfig(base_url="http://127.0.0.1:1"), cfg, records_dir=root)
+    before = path.read_bytes()
+    for generation in ("old", "current"):
+        entries = _reference_records_set(_reference_records_identity, generation=generation)
+        _publish_reference_set(_reference_records_ctx, entries)
+        assert path.read_bytes() == before
+
+
+def test_automatic_original_failed_publication_leaves_no_partial_record(tmp_path, monkeypatch):
+    original, cfg, _, _, root = _automatic_original_case(tmp_path, monkeypatch)
+
+    def failed(*args):
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(original.os, "replace", failed)
+    with pytest.raises(OSError, match="publication failed"):
+        original.onboard_original_model(CortexConfig(base_url="http://127.0.0.1:1"), cfg, records_dir=root)
+    assert not list(root.rglob("original-model.json"))
+    assert not list(root.rglob(".original-model-*"))
+
+
+def test_automatic_original_runner_forwards_the_custom_reference_root(tmp_path, monkeypatch):
+    config_path, spec_path = _synthetic_config_spec(tmp_path / "fixture")
+    cfg = load_config(config_path)
+    spec = Spec.read(spec_path)
+    custom = tmp_path / "custom-references"
+
+    def validate(backend, actual_cfg, actual_spec, *, records_dir):
+        assert actual_cfg.config_id == cfg.config_id and actual_spec is spec
+        assert config_checksum(actual_cfg) == config_checksum(cfg)
+        assert records_dir == custom
+        raise RuntimeError("forwarded reference root")
+
+    monkeypatch.setattr(runner, "validate_local_full_model", validate)
+    with pytest.raises(RuntimeError, match="forwarded reference root"):
+        runner.execute(
+            cfg,
+            spec,
+            [],
+            vocab_size=4,
+            select=["e2e-sft-train-validate"],
+            client_backend=CortexConfig(base_url="http://127.0.0.1:1"),
+            local_gateway_full_model=True,
+            reference_records_dir=custom,
+        )
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "changed", "records-root"])
+def test_automatic_original_completed_retry_requires_selected_identity(tmp_path, monkeypatch, damage):
+    from arctic_platform.correctness.harness import config as config_module
+
+    original, cfg, _, root, records = _automatic_original_case(tmp_path, monkeypatch)
+    backend = CortexConfig(base_url="http://127.0.0.1:1")
+    path = original.onboard_original_model(backend, cfg, records_dir=records)
+    _, spec_path = _synthetic_config_spec(tmp_path / "fixture")
+    spec = Spec.read(spec_path)
+    spec.config_id = cfg.config_id
+    spec.config_checksum = config_checksum(cfg)
+    spec.model.source_checkpoint = cfg.model_name
+    spec.applicable_tests.append("e2e-sft-train-validate")
+    spec.write(spec_path)
+    args = execution.parse_args(["onboard", "--config", str(cfg.path), "--test", "e2e-sft-train-validate"])
+    args.test_spec = spec_path
+    args.reference_records_dir = records
+    execution._configure_e2e_model(args, cfg, [args.test_id])
+    value = json.loads(spec.to_json())
+    saved = {
+        "status": "onboarded",
+        "exit_code": 0,
+        "spec_identity": onboard._onboarding_spec_identity(value, args.test_id),
+        "options": onboard._onboarding_options(args),
+        "runtime_identity": onboard._onboarding_runtime_identity(onboard._onboarding_runtime_sources()),
+    }
+    summary = {"results": {args.test_id: saved}}
+    monkeypatch.setattr(config_module, "load_config", lambda *a: cfg)
+    if damage == "missing":
+        path.unlink()
+    elif damage == "changed":
+        (root / "tokenizer.json").write_text('{"changed":true}')
+    elif damage == "records-root":
+        args.reference_records_dir = tmp_path / "other-references"
+    before = path.read_bytes() if path.exists() else None
+    assert onboard._completed_onboarding(args, value, summary, args.test_id) == (saved if damage is None else None)
+    assert (path.read_bytes() if path.exists() else None) == before
+    if damage == "missing":
+        original.onboard_original_model(backend, cfg, records_dir=records)
+        assert onboard._completed_onboarding(args, value, summary, args.test_id) == saved
+
+
 # Helper storage.
 
 
@@ -18886,7 +20962,7 @@ def test_fixed_tolerance_onboarding_reference_checks_keep_their_own_paths() -> N
             False,
             8,
             "http://127.0.0.1:8003",
-            "does not support test id",
+            "local Cortex fixture onboarding requires supervised Cortex",
         ),
     ],
 )
@@ -19268,6 +21344,22 @@ def test_hf_reference_onboarding_preparation_dispatches_frozen_workload_without_
     assert keywords["reference_calibration_workers"] is None
     assert keywords["client_backend"].base_url == "http://127.0.0.1:1"
     assert keywords["reference_records_dir"] == reference_records.DEFAULT_RECORDS_DIR
+
+
+def test_full_model_e2e_explicit_reduced_reference_preparation(_hf_reference_onboarding_prepared_args, monkeypatch):
+    args, spec = _hf_reference_onboarding_prepared_args
+    args.test_id = "e2e-sft-train-validate"
+    args.local_cortex_fixture = True
+    calls = []
+    monkeypatch.setattr(runner, "execute", lambda *a, **k: calls.append((a, k)) or [])
+    monkeypatch.setattr(onboard, "_validation_gateway", lambda *a: pytest.fail("preparation started a target"))
+    assert onboard.run(args) == 0
+    assert len(calls) == 1
+    positional, keywords = calls[0]
+    assert positional[1] is spec
+    assert keywords["prepare_references"] is True
+    assert keywords["select"] == ["e2e-sft-train-validate"]
+    assert not keywords["local_gateway_full_model"]
 
 
 @pytest.mark.parametrize("field", ["config_checksum", "config_id"])
@@ -20681,7 +22773,7 @@ def test_local_cortex_reference_publication_runs_after_frozen_gate_before_valida
         assert keywords["reference_records_dir"] == state.args.reference_records_dir
         assert keywords["reference_token_budget"] == state.args.reference_token_budget
         assert keywords["workdir"] == state.args.output_dir / f"gpu{state.cfg.n_gpus}"
-        assert "local_gateway_full_model" not in keywords
+        assert keywords.get("local_gateway_full_model", False) is False
     else:
         assert state.calls == []
     manifest = json.loads((state.args.output_dir / "onboarding.json").read_text())
@@ -22242,6 +24334,7 @@ def test_client_backends_cortex_transport_sends_hardware_and_lists_durable_check
 def test_client_backends_cortex_refuses_checks_requiring_local_model_identity(tmp_path, monkeypatch, check):
     cfg = SimpleNamespace(
         config_id="unit",
+        is_rl=False,
         n_gpus=8,
         sub_job={"dtype": "bfloat16"},
         training={"dtype": "bfloat16"},
@@ -22415,6 +24508,7 @@ def test_client_backends_cortex_model_options_preserve_internal_debug_without_a_
 
 
 _SELFTEST_FIXTURES = (
+    "_onboarding_status_scoped_paths",
     "_isolated_gateway_ownership",
     "_operator_api_catalog",
     "_external_operator_catalog",
@@ -22491,10 +24585,23 @@ _SELFTEST_FIXTURES = (
     "_local_cortex_shutdown_gateway",
     "_client_backends_no_network",
     "_synthetic_runtime_inputs",
+    "_inference_export_case",
+    "_inference_rendezvous_inference_run",
+    "_native_checkpoint_bridge",
+    "_remaining_selected_later_recipe",
 )
 
 
 _SELFTEST_GROUPS = {
+    "remaining_selection_and_checkpoint_regressions": (
+        "test_remaining_selected_later_float32_onboarding_reaches_fixture_without_first_two_guard",
+        "test_remaining_selected_later_float32_runner_reaches_placement_without_first_two_guard",
+        "test_remaining_selected_later_float32_regression_reaches_spec_without_first_two_guard",
+        "test_remaining_checkpoint_unmarked_training_bypasses_first_two_runtime_capture",
+        "test_remaining_gateway_invalid_first_two_boolean_fails_before_runtime_or_dispatch",
+        "test_remaining_checkpoint_native_training_completes_multiple_steps_without_first_two_capture",
+        "test_remaining_checkpoint_bridge_restores_flags_on_success_failure_and_interrupt",
+    ),
     "catalog_configuration": (
         "test_cortex_recipe_import_preserves_bytes_settings_and_training_wire",
         "test_cortex_recipe_invalid_hardware_fails_before_import",
@@ -22623,6 +24730,33 @@ _SELFTEST_GROUPS = {
         "test_onboarding_missing_module_install_hint_follows_provider",
         "test_onboarding_allocation_prerequisites_require_every_host_response",
         "test_operator_api_test_only_selects_all_reviewed_configs_in_order",
+        "test_onboarding_status_queries_every_registered_pair_and_deduplicates_filters",
+        "test_onboarding_status_missing_stale_and_malformed_specs",
+        "test_onboarding_status_missing_specs_are_not_hidden_from_catalog",
+        "test_onboarding_status_reference_metadata_is_checked_without_claiming_readiness",
+        "test_onboarding_status_combined_gradient_and_optimizer_records_are_selection_specific",
+        "test_onboarding_status_optimizer_requires_frozen_reference_budget",
+        "test_onboarding_status_historical_success_is_separate_and_bound_to_per_test_spec",
+        "test_onboarding_status_unknown_selectors_fail_without_backend",
+        "test_onboarding_status_external_paths_use_import_identity_without_importing",
+        "test_onboarding_status_external_and_imported_configs_share_reviewed_identity",
+        "test_onboarding_status_malformed_or_unsupported_configs_return_actionable_reasons",
+        "test_discovery_help_does_not_inspect_artifacts",
+        "test_discovery_list_only_shows_onboardable_tests",
+        "test_discovery_list_rejects_old_status_options",
+        "test_report_runnable_matrix_filters_and_duplicate_tests",
+        "test_report_runnable_exact_config_selection_and_custom_reference_root",
+        "test_report_runnable_invalid_filters_do_not_write",
+        "test_report_runnable_output_safety_preserves_artifacts",
+        "test_report_runnable_empty_catalog_is_not_a_pass",
+        "test_report_runnable_malformed_artifacts_are_reported_not_passed",
+        "test_report_runnable_escapes_literal_markdown_in_reasons_and_config_labels",
+        "test_onboarding_status_checkpoint_gate_rejects_nonfinite_or_invalid_scalars",
+        "test_report_runnable_and_api_are_read_only_without_onboarding_import",
+        "test_discovery_fresh_cli_never_imports_backends_or_models",
+        "test_discovery_fresh_empty_report_never_imports_backends_or_writes_metadata",
+        "test_discovery_fresh_valid_scalar_participation_records_are_read_only",
+        "test_discovery_metadata_parity_and_custom_decorator_support",
         "test_operator_api_bad_selectors_fail_before_backend",
         "test_operator_batch_total_runtime_is_last_after_reports_and_failure_guidance",
         "test_compatibility_total_runtime_follows_all_report_and_verdict_output",
@@ -23115,6 +25249,12 @@ _SELFTEST_GROUPS = {
         "test_hosted_determinism_training_client_config_pins_determinism",
         "test_client_backends_cortex_model_options_preserve_internal_debug_without_a_bridge",
     ),
+    "remaining_checkpoint_resume_checkpoint_state": ("test_native_checkpoint_bridge_rejects_wrong_restored_state",),
+    "remaining_inference_schema": (
+        "test_inference_export_header_schema_coverage_fail_closed",
+        "test_inference_export_cleanup_exited_leader_stubborn_descendant_is_killed_and_group_empty",
+        "test_reviewed_weight_format_callers_inference_training_and_reload_preserve_format_and_recipe",
+    ),
 }
 
 
@@ -23127,8 +25267,12 @@ _SELFTEST_AUTO_FIXTURES = {
     "model_fixtures": [],
     "optimizer_math": [],
     "onboarding_storage": ["_synthetic_onboarding_environment"],
+    "checkpoint_state": [],
     "local_transport": [],
     "runtime_clients": ["_synthetic_runtime_inputs", "_external_operator_catalog"],
+    "remaining_checkpoint_resume_checkpoint_state": (),
+    "remaining_inference_schema": ("_inference_sampling_model_configs",),
+    "remaining_selection_and_checkpoint_regressions": (),
 }
 
 
@@ -24245,3 +26389,6737 @@ def test_no_debug_reduced_fixture_rejects_invalid_authenticated_binding(tmp_path
     with pytest.raises(ValueError, match="differs|differ|does not match"):
         validate_reduced_fixture_support(payload, spec, binding)
     assert (spec, binding, payload) == before
+
+
+# Standalone checkpoint, inference and SFT trajectory controls.
+
+
+@pytest.mark.parametrize("failure", [None, "comparison", "executor", "interrupt"])
+@pytest.mark.parametrize("inherited", [False, True], ids=["unset-flags", "prior-flags"])
+def test_checkpoint_regression_owns_bridge_and_restores_flags_after_both_arms(
+    _automatic_regression_gateway, monkeypatch, failure, inherited
+):
+    state = _automatic_regression_gateway
+    names = (
+        cortex_fixture.LOCAL_NATIVE_FORWARD_ENV,
+        cortex_fixture.LOCAL_CHECKPOINT_BRIDGE_ENV,
+    )
+    for name in names:
+        if inherited:
+            monkeypatch.setenv(name, "prior-value")
+        else:
+            monkeypatch.delenv(name, raising=False)
+    observed = []
+
+    def execute(cfg, spec, arms, **options):
+        assert state.process.terminate.call_count == 0
+        assert {name: os.environ.get(name) for name in names} == dict.fromkeys(names, "1")
+        assert options["client_backend"].base_url == "http://127.0.0.1:54321"
+        assert options["select"] == ["checkpoint-resume-loss"]
+        assert options["local_cortex_fixture"] is True
+        observed.extend(arm.name for arm in arms)
+        if failure == "executor":
+            raise RuntimeError("synthetic checkpoint execution failed")
+        if failure == "interrupt":
+            raise KeyboardInterrupt()
+        return [
+            Result(
+                "checkpoint-resume-loss",
+                cfg.config_id,
+                Outcome.FAIL if failure == "comparison" else Outcome.PASS,
+                arm=arm.name,
+            )
+            for arm in arms
+        ]
+
+    result = api.run(
+        api.RunRequest(config=_operator_api_CONFIG, tests=("checkpoint-resume-loss",)),
+        api.RunOptions(out=state.out, case=("gas1", "gas4")),
+        executor=execute,
+    )
+    assert observed == ["gas1", "gas4"]
+    assert result.exit_code == (0 if failure is None else 1)
+    assert [case["status"] for case in result.cases] == [
+        {None: "pass", "comparison": "fail", "executor": "error", "interrupt": "error"}[failure]
+    ]
+    state.start.assert_called_once()
+    assert state.start.call_args.args[0][:3] == [
+        sys.executable,
+        "-m",
+        "arctic_platform.correctness.harness.gateway",
+    ]
+    assert {name: state.start.call_args.kwargs["env"][name] for name in names} == dict.fromkeys(names, "1")
+    state.process.terminate.assert_called_once()
+    state.process.wait.assert_called_once_with(timeout=120)
+    assert {name: os.environ.get(name) for name in names} == dict.fromkeys(names, "prior-value" if inherited else None)
+    assert (state.out / "full.log").is_file() and (state.out / "report.json").is_file()
+    assert checkpoint_resume.ITERATIONS == 20 and checkpoint_resume.CHECKPOINT_ITERATION == 10
+
+
+@pytest.mark.parametrize("mode", ["endpoint", "environment", "onprem", "publication", "later-check"])
+def test_checkpoint_automatic_bridge_does_not_replace_unsupported_or_external_target(
+    _automatic_regression_gateway, monkeypatch, mode
+):
+    args = execution.parse_args(["run", "--config", _operator_api_CONFIG, "--test", "checkpoint-resume-loss"])
+    if mode == "endpoint":
+        args.base_url = "http://127.0.0.1:8003"
+    elif mode == "environment":
+        monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://127.0.0.1:8003")
+    elif mode == "onprem":
+        args.backend = "onprem"
+    elif mode == "publication":
+        args.cortex_fixture = Path("publication.json")
+    else:
+        args.test = ["checkpoint-resume-loss", "inference-checkpoint-loss"]
+    assert execution._configure_regression_target(args) is args
+    assert not getattr(args, "_automatic_checkpoint_bridge", False)
+    _automatic_regression_gateway.start.assert_not_called()
+
+
+def test_checkpoint_automatic_bridge_does_not_mix_first_two_fixture_contracts(
+    _automatic_regression_gateway,
+):
+    args = execution.parse_args(
+        [
+            "run",
+            "--config",
+            _operator_api_CONFIG,
+            "--test",
+            "checkpoint-resume-loss",
+            "--test",
+            "single-step-grads",
+        ]
+    )
+    assert execution._configure_regression_target(args) is args
+    assert not getattr(args, "_automatic_checkpoint_bridge", False)
+    _automatic_regression_gateway.start.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["startup", "cleanup"])
+def test_checkpoint_bridge_failure_restores_flags_and_retains_unsafe_shutdown(
+    _automatic_regression_gateway, monkeypatch, failure
+):
+    state = _automatic_regression_gateway
+    names = (
+        cortex_fixture.LOCAL_NATIVE_FORWARD_ENV,
+        cortex_fixture.LOCAL_CHECKPOINT_BRIDGE_ENV,
+    )
+    for name in names:
+        monkeypatch.setenv(name, "prior-value")
+    if failure == "startup":
+        state.process.poll.return_value = 7
+        state.process.returncode = 7
+    else:
+        state.process.wait.side_effect = [
+            subprocess.TimeoutExpired("checkpoint gateway", 120),
+            0,
+        ]
+        monkeypatch.setattr(ap_driver.os, "killpg", Mock())
+    observed = []
+
+    def execute(cfg, *a, **k):
+        observed.append("target")
+        return [Result("checkpoint-resume-loss", cfg.config_id, Outcome.PASS)]
+
+    result = api.run(
+        api.RunRequest(config=_operator_api_CONFIG, tests=("checkpoint-resume-loss",)),
+        api.RunOptions(out=state.out),
+        executor=execute,
+    )
+    assert result.exit_code == 1 and result.cases[0]["status"] == "error"
+    assert result.stopped_unsafe
+    assert observed == (["target"] if failure == "cleanup" else [])
+    assert {name: os.environ.get(name) for name in names} == dict.fromkeys(names, "prior-value")
+    assert ("did not shut down cleanly" if failure == "cleanup" else "exited 7") in (
+        state.out / "full.log"
+    ).read_text()
+    state.start.assert_called_once()
+    if failure == "cleanup":
+        ap_driver.os.killpg.assert_called_once_with(12345, ap_driver.signal.SIGKILL)
+    else:
+        state.process.wait.assert_called_once_with()
+
+
+@pytest.mark.parametrize("slots,sp_size", [(8, 1), (16, 1), (8, 8), (16, 8)])
+@pytest.mark.parametrize("provider", ["huggingface", "prime_rl"])
+@pytest.mark.parametrize("reviewed_arms", [False, True])
+def test_checkpoint_calibration_calibration_preserves_config_accumulation_and_identical_work(
+    monkeypatch, tmp_path, slots, sp_size, provider, reviewed_arms
+):
+    reviewed_spec = object()
+    training = {
+        "n_gpus": slots,
+        "sp_size": sp_size,
+        "model_provider": provider,
+        "mb_spec": {"max_tokens_per_mb": 64},
+        "ds_config": {"gradient_accumulation_steps": 1},
+    }
+    original = deepcopy(training)
+    definitions = [ArmDefinition(name, slots * gas, 64) for name, gas in (("gas1", 1), ("gas4", 4))]
+    arms = [
+        (
+            ArmSpec(arm.name, arm.global_batch_size, arm.max_seq_len, arm.total_tokens, 1, 1, 0.0)
+            if reviewed_arms
+            else arm
+        )
+        for arm in definitions
+    ]
+    transports = []
+
+    class Transport:
+
+        def __init__(self, workdir, config, model, seed, **kwargs):
+            assert config == original
+            assert model == "/models/reduced" and seed == SEED
+            self.workdir, self.options, self.jobs = (workdir, kwargs, [])
+            transports.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        @contextlib.contextmanager
+        def job(self):
+            calls = []
+            self.jobs.append(calls)
+
+            def step(body, *, learning_rate):
+                calls.append((body, learning_rate))
+                return float(len(calls))
+
+            yield SimpleNamespace(fwd_bwd_step=step)
+
+    monkeypatch.setattr(checkpoint_resume, "GatewayTransport", Transport)
+    raw, where = checkpoint_resume.measure_undeterministic_loss_range(
+        training,
+        "/models/reduced",
+        slots=slots,
+        vocab_size=128,
+        arms=arms,
+        workdir=tmp_path,
+        attn_implementation="flash_attention_3",
+        spec=reviewed_spec,
+    )
+    assert len(transports) == 2
+    assert raw == 0.0 and where == "gas1 loss at iteration 1"
+    for arm, transport in zip(definitions, transports, strict=True):
+        assert transport.workdir == tmp_path / arm.name
+        assert transport.options == {
+            "slots": slots,
+            "attn_implementation": "flash_attention_3",
+            "determinism": "off",
+            "spec": reviewed_spec,
+        }
+        assert len(transport.jobs) == 3
+        for job in transport.jobs:
+            assert len(job) == 10
+            for iteration, (body, rate) in enumerate(job, start=1):
+                batch = build_batch(arm.name, arm.global_batch_size, arm.max_seq_len, 128, seed=SEED + iteration)
+                assert isinstance(body["batch"], dict)
+                wire = body["batch"]
+                for field in ("input_ids", "position_ids"):
+                    assert torch.equal(wire[field], getattr(batch, field))
+                labels = batch.shifted_labels() if provider == "prime_rl" else batch.labels
+                assert torch.equal(wire["labels"], labels)
+                assert body["processing"] == {"loss_fn": "sft"}
+                assert rate == checkpoint_resume.LEARNING_RATE
+        for run in transport.jobs[1:]:
+            assert all((body is prior for (body, _), (prior, _) in zip(run, transport.jobs[0], strict=True)))
+    assert training == original
+
+
+class _e2e_reference_records_Tokenizer:
+    pad_token_id = 0
+    bos_token_id = 1
+    eos_token_id = 2
+    padding_side = "right"
+    offset = 0
+
+    def __len__(self):
+        return 1000
+
+    def __call__(self, text, *, add_special_tokens):
+        assert add_special_tokens is True
+        return {"input_ids": [1, *[ord(value) + 10 + self.offset for value in text]]}
+
+
+def _e2e_reference_records_forbidden(*args, **kwargs):
+    raise AssertionError("HF, product initialization, or an extra allocation was reached")
+
+
+@pytest.fixture
+def _e2e_reference_records_ctx(tmp_path, monkeypatch):
+    model = tmp_path / "full-model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"vocab_size": 1000, "layer_types": ["full_attention"]}))
+    (model / "model.safetensors").write_bytes(b"mock full-model content")
+    (model / "tokenizer.json").write_text('{"mock":true}')
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "train.parquet").write_bytes(b"ordered train source")
+    (dataset / "test.parquet").write_bytes(b"ordered held-out source")
+    monkeypatch.setenv(lora_training_check.GSM8K_DATA_ROOT_ENV, str(dataset))
+    tokenizer = _e2e_reference_records_Tokenizer()
+    monkeypatch.setattr(lora_training_check.gsm8k, "load_tokenizer", lambda path: tokenizer)
+
+    def rows(path, *, start=0, count=None):
+        values = [(f"train-{index}", str(index)) for index in range(200)]
+        if Path(path).name == "test.parquet":
+            values = [(f"held-{index}", str(index)) for index in range(8)]
+        return values[start:] if count is None else values[start : start + count]
+
+    monkeypatch.setattr(lora_training_check.gsm8k, "read_rows", rows)
+    training = {"train_batch_size": 2, "optimizer": {"name": "AdamW", "lr": 0.0001}}
+    cfg = SimpleNamespace(
+        training=training,
+        effective_training=training,
+        max_tokens_per_mb=512,
+        n_gpus=4,
+        dp_size=4,
+        gpu_type="h200",
+        sub_job={"dtype": "bfloat16"},
+        optimizer_dtype="float32",
+        fused_cross_entropy=False,
+        lm_head_token_chunk_size=None,
+    )
+    context = SimpleNamespace(
+        cfg=cfg,
+        config_id="full-model-h200-e2e",
+        spec=SimpleNamespace(
+            model=SimpleNamespace(cache_path=str(model)),
+            config_checksum="frozen-config",
+            config_path=tmp_path / "config",
+        ),
+        workdir=tmp_path / "work",
+        attn_implementation="sdpa",
+        prepare_references=False,
+        reference_records_dir=tmp_path / "records",
+        reference_record_paths={},
+        tokenizer=tokenizer,
+        dataset=dataset,
+    )
+    return context
+
+
+def _e2e_reference_records_measurements(inputs):
+    return {
+        "train_losses": [2.0] * 100,
+        "train_gradient_norms": [1.0] * 100,
+        "optimizer_steps": 100,
+        "validation_cross_entropy": 1.5,
+        "scored_answer_tokens": inputs.recipe["scored_answer_tokens"],
+        "active_tokens": [batch["active_tokens"] for batch in inputs.recipe["train_batches"]],
+        "peak_gib": 3.0,
+        "trainable_parameters": 8,
+    }
+
+
+def _e2e_reference_records_publish(ctx, inputs=None):
+    inputs = lora_training_check.prepare_inputs(ctx) if inputs is None else inputs
+    identity = reference_records.workload_identity(ctx, lora_training_check.TEST_ID, inputs.recipe)
+    reference = _e2e_reference_records_measurements(inputs)
+    path = reference_records.publish_record(ctx, identity, reference)
+    return (inputs, identity, reference, path)
+
+
+def _e2e_reference_records_guard_launches(monkeypatch):
+    monkeypatch.setattr(lora_training_check, "run_reference_trajectory", _e2e_reference_records_forbidden)
+    monkeypatch.setattr(lora_training_check.subprocess, "Popen", _e2e_reference_records_forbidden)
+    monkeypatch.setattr(lora_training_check, "gateway", _e2e_reference_records_forbidden)
+    monkeypatch.setattr(lora_training_check, "running_job", _e2e_reference_records_forbidden)
+
+
+def test_e2e_reference_records_prepared_regression_runs_one_target_and_zero_hf(
+    _e2e_reference_records_ctx, monkeypatch
+):
+    inputs, _, reference, _ = _e2e_reference_records_publish(_e2e_reference_records_ctx)
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(reference_records, "publish_record", _e2e_reference_records_forbidden)
+    calls = []
+
+    def target(context, replay, directory, adapter):
+        assert context is _e2e_reference_records_ctx
+        assert directory == inputs.workdir / "ap"
+        assert adapter is None
+        lora_training_check.validate_replay(inputs)
+        calls.append(replay.steps)
+        return (
+            [2.0] * 100,
+            torch.full(
+                (
+                    len(inputs.validation_examples),
+                    int(inputs.measured["validation_padded_width"]),
+                ),
+                -1.5,
+            ),
+        )
+
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", target)
+    result = lora_training_check.run(_e2e_reference_records_ctx)[0]
+    assert result.outcome is Outcome.PASS
+    assert calls == [100]
+    assert result.metrics["n_gpus_ap"] == _e2e_reference_records_ctx.cfg.n_gpus
+    assert "n_gpus_dss" not in result.metrics
+    assert result.metrics["gated_quantities"] == 2
+    assert result.metrics["train_steps_recorded"] == 100
+    assert result.metrics["scored_answer_tokens"] == reference["scored_answer_tokens"]
+    diagnostic = json.loads((inputs.workdir / "trajectories.json").read_text())
+    assert diagnostic["reference_train_losses"] == reference["train_losses"]
+    assert diagnostic["reference_train_gradient_norms"] == reference["train_gradient_norms"]
+    assert not any(("logprobs" in key for key in diagnostic))
+    assert len([key for key in result.metrics if key.startswith("train_loss_abs_diff_step_")]) == 100
+
+
+def test_e2e_reference_records_missing_record_stops_before_target_and_prints_full_traceback(
+    _e2e_reference_records_ctx, monkeypatch, caplog
+):
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    with caplog.at_level(logging.ERROR):
+        result = lora_training_check.run(_e2e_reference_records_ctx)[0]
+    assert result.outcome is Outcome.FAIL
+    assert "prepared HF reference missing" in result.summary
+    assert "--prepare-references" in result.summary
+    assert "--local-cortex-fixture" in result.summary
+    assert "Traceback (most recent call last)" in caplog.text
+
+
+def test_e2e_reference_records_corrupt_record_cannot_fall_back_to_hf(_e2e_reference_records_ctx, monkeypatch):
+    _, _, _, path = _e2e_reference_records_publish(_e2e_reference_records_ctx)
+    record = json.loads(path.read_text())
+    record["measurements"]["train_losses"][0] = 123.0
+    path.write_text(json.dumps(record))
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    with pytest.raises(reference_records.ReferencePrerequisiteError, match="corrupt or incompatible"):
+        lora_training_check._run(_e2e_reference_records_ctx)
+
+
+def test_e2e_reference_records_shared_sft_source_is_bound_and_drift_requires_explicit_preparation(
+    _e2e_reference_records_ctx, monkeypatch
+):
+    _, identity, _, _ = _e2e_reference_records_publish(_e2e_reference_records_ctx)
+    source = reference_records.file_identity(Path(lora_training_check.__file__).parents[1] / "harness" / "sft.py")
+    assert identity["sft_source"] == source
+    original = reference_records.file_identity
+
+    def changed(path, *, refresh=False):
+        value = original(path, refresh=refresh)
+        return {**value, "sha256": "0" * 64} if Path(path).name == "sft.py" else value
+
+    monkeypatch.setattr(reference_records, "file_identity", changed)
+    _e2e_reference_records_guard_launches(monkeypatch)
+    with pytest.raises(
+        reference_records.ReferencePrerequisiteError,
+        match="prepared HF reference incompatible",
+    ):
+        lora_training_check._run(_e2e_reference_records_ctx)
+
+
+def test_e2e_reference_records_old_unbound_e2e_record_is_not_silently_relabelled(
+    _e2e_reference_records_ctx, monkeypatch
+):
+    inputs = lora_training_check.prepare_inputs(_e2e_reference_records_ctx)
+    identity = reference_records.workload_identity(
+        _e2e_reference_records_ctx, lora_training_check.TEST_ID, inputs.recipe
+    )
+    old = {key: value for key, value in identity.items() if key != "sft_source"}
+    path = reference_records.publish_record(
+        _e2e_reference_records_ctx, old, _e2e_reference_records_measurements(inputs)
+    )
+    before = path.read_bytes()
+    _e2e_reference_records_guard_launches(monkeypatch)
+    with pytest.raises(
+        reference_records.ReferencePrerequisiteError,
+        match="prepared HF reference incompatible",
+    ):
+        lora_training_check._run(_e2e_reference_records_ctx)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("train_losses", [2.0] * 99),
+        ("train_losses", [float("nan")] * 100),
+        ("train_gradient_norms", [1.0] * 99),
+        ("train_gradient_norms", [-1.0] * 100),
+        ("train_gradient_norms", [True] * 100),
+        ("optimizer_steps", 99),
+        ("validation_cross_entropy", float("inf")),
+        ("scored_answer_tokens", 999999),
+        ("scored_answer_tokens", True),
+        ("active_tokens", [0] * 100),
+        ("validation_logprobs", [[-1.5]]),
+    ],
+)
+def test_e2e_reference_records_incomplete_or_nonfinite_scalars_stop_before_target(
+    _e2e_reference_records_ctx, monkeypatch, key, value
+):
+    inputs = lora_training_check.prepare_inputs(_e2e_reference_records_ctx)
+    reference = _e2e_reference_records_measurements(inputs)
+    reference[key] = value
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(reference_records, "load_record", lambda context, identity: reference)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    with pytest.raises(reference_records.ReferencePrerequisiteError):
+        lora_training_check._run(_e2e_reference_records_ctx)
+
+
+@pytest.mark.parametrize("change", ["dataset", "tokenizer", "model", "grouping", "budget", "gate"])
+def test_e2e_reference_records_input_or_workload_drift_requires_a_new_record_before_target(
+    _e2e_reference_records_ctx, monkeypatch, change
+):
+    _e2e_reference_records_publish(_e2e_reference_records_ctx)
+    if change == "dataset":
+        (_e2e_reference_records_ctx.dataset / "train.parquet").write_bytes(b"different ordered source")
+    elif change == "tokenizer":
+        _e2e_reference_records_ctx.tokenizer.offset = 1
+    elif change == "model":
+        (Path(_e2e_reference_records_ctx.spec.model.cache_path) / "model.safetensors").write_bytes(
+            b"different full-model content"
+        )
+    elif change == "grouping":
+        _e2e_reference_records_ctx.cfg.training["train_batch_size"] = 1
+    elif change == "budget":
+        _e2e_reference_records_ctx.cfg.max_tokens_per_mb = 256
+    else:
+        monkeypatch.setattr(lora_training_check, "TOLERANCE", 0.04)
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    with pytest.raises(
+        reference_records.ReferencePrerequisiteError,
+        match="prepared HF reference incompatible",
+    ):
+        lora_training_check._run(_e2e_reference_records_ctx)
+
+
+def test_e2e_reference_records_relocated_source_paths_preserve_identity_and_sequential_selection(
+    _e2e_reference_records_ctx, tmp_path, monkeypatch
+):
+    first = lora_training_check.prepare_inputs(_e2e_reference_records_ctx)
+    staged = tmp_path / "relocated-dataset"
+    staged.mkdir()
+    for name in ("train.parquet", "test.parquet"):
+        (staged / name).write_bytes((_e2e_reference_records_ctx.dataset / name).read_bytes())
+    monkeypatch.setenv(lora_training_check.GSM8K_DATA_ROOT_ENV, str(staged))
+    second = lora_training_check.prepare_inputs(_e2e_reference_records_ctx)
+    assert first.recipe == second.recipe
+    assert first.replay.steps == 100
+    assert first.recipe["dataset"]["train"] == {
+        "start": 0,
+        "count": 200,
+        "rows_per_step": 2,
+    }
+    assert first.recipe["dataset"]["train_groups"] == [{"start": step * 2, "count": 2} for step in range(100)]
+    assert str(tmp_path) not in json.dumps(first.recipe)
+    assert first.recipe["preprocessing"]["labels"] == "answer-only-huggingface"
+    assert first.recipe["dataset"]["validation"]["minimum_rows"] == 4
+
+
+def test_e2e_reference_records_replay_tampering_after_record_load_stops_before_target(
+    _e2e_reference_records_ctx, monkeypatch
+):
+    inputs, _, reference, _ = _e2e_reference_records_publish(_e2e_reference_records_ctx)
+    monkeypatch.setattr(lora_training_check, "prepare_inputs", lambda context: inputs)
+
+    def load_record(context, identity):
+        batch = lora_training_check.load(inputs.replay.train_batch_paths[0])
+        batch.labels[0, -1] += 1
+        lora_training_check.save(batch, inputs.replay.train_batch_paths[0])
+        return reference
+
+    monkeypatch.setattr(reference_records, "load_record", load_record)
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    with pytest.raises(reference_records.ReferencePrerequisiteError, match="replay differs"):
+        lora_training_check._run(_e2e_reference_records_ctx)
+
+
+@pytest.mark.parametrize("lora", [False, True])
+def test_e2e_reference_records_explicit_preparation_runs_hf_once_publishes_scalars_and_never_runs_target(
+    _e2e_reference_records_ctx, monkeypatch, lora
+):
+    _e2e_reference_records_ctx.prepare_references = True
+    adapter = None
+    if lora:
+        _e2e_reference_records_ctx.cfg.training["peft_config"] = {"r": 4}
+        adapter = _e2e_reference_records_ctx.workdir / "adapter"
+        monkeypatch.setattr(deterministic_lora, "materialize_adapter", lambda *args: adapter)
+        monkeypatch.setattr(deterministic_lora, "identity_metadata", lambda path: {"mock": "exact-init"})
+    monkeypatch.setattr(deterministic_lora, "bind_payload", _e2e_reference_records_forbidden)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    calls = []
+
+    def reference(context, replay, directory, prepared_adapter):
+        assert prepared_adapter == adapter
+        inputs = lora_training_check.prepare_inputs(context)
+        values = _e2e_reference_records_measurements(inputs)
+        calls.append(replay.steps)
+        values.pop("validation_cross_entropy")
+        values.pop("scored_answer_tokens")
+        values["validation_logprobs"] = torch.full(
+            (
+                len(inputs.validation_examples),
+                int(inputs.measured["validation_padded_width"]),
+            ),
+            -1.5,
+        ).tolist()
+        return values
+
+    monkeypatch.setattr(lora_training_check, "run_reference_trajectory", reference)
+    assert lora_training_check.run(_e2e_reference_records_ctx) == []
+    assert calls == [100]
+    paths = list(_e2e_reference_records_ctx.reference_records_dir.rglob("*.json"))
+    assert len(paths) == 1
+    record = json.loads(paths[0].read_text())
+    assert record["measurements"]["validation_cross_entropy"] == 1.5
+    assert len(record["measurements"]["train_losses"]) == 100
+    assert len(record["measurements"]["train_gradient_norms"]) == 100
+    assert "validation_logprobs" not in record["measurements"]
+    assert list(_e2e_reference_records_ctx.reference_records_dir.rglob("*.pt")) == []
+    assert list(_e2e_reference_records_ctx.reference_records_dir.rglob("*.safetensors")) == []
+    monkeypatch.setattr(lora_training_check, "run_reference_trajectory", _e2e_reference_records_forbidden)
+    assert lora_training_check.run(_e2e_reference_records_ctx) == []
+    assert calls == [100]
+
+
+def test_e2e_reference_records_preparation_exception_propagates_instead_of_becoming_empty_success(
+    _e2e_reference_records_ctx, monkeypatch
+):
+    _e2e_reference_records_ctx.prepare_references = True
+
+    def fail(context):
+        raise RuntimeError("actual preparation traceback")
+
+    monkeypatch.setattr(lora_training_check, "prepare_reference_record", fail)
+    with pytest.raises(RuntimeError, match="actual preparation traceback"):
+        lora_training_check.run(_e2e_reference_records_ctx)
+
+
+def test_e2e_reference_records_preparation_requires_explicit_mode(_e2e_reference_records_ctx, monkeypatch):
+    monkeypatch.setattr(lora_training_check, "prepare_inputs", _e2e_reference_records_forbidden)
+    with pytest.raises(reference_records.ReferencePrerequisiteError, match="explicit"):
+        lora_training_check.prepare_reference_record(_e2e_reference_records_ctx)
+
+
+def test_e2e_reference_records_corrupt_existing_record_is_not_reprepared(_e2e_reference_records_ctx, monkeypatch):
+    _, _, _, path = _e2e_reference_records_publish(_e2e_reference_records_ctx)
+    path.write_text("invalid JSON")
+    _e2e_reference_records_ctx.prepare_references = True
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    with pytest.raises(
+        reference_records.ReferencePrerequisiteError,
+        match="prepared HF reference corrupt",
+    ):
+        lora_training_check.run(_e2e_reference_records_ctx)
+
+
+def test_e2e_reference_records_unsupported_lora_init_fails_before_hf_or_target(
+    _e2e_reference_records_ctx, monkeypatch
+):
+    _e2e_reference_records_ctx.cfg.training["peft_config"] = {"r": 4}
+    monkeypatch.setattr(
+        deterministic_lora,
+        "materialize_adapter",
+        lambda *args: _e2e_reference_records_ctx.workdir / "adapter",
+    )
+    monkeypatch.setattr(deterministic_lora, "identity_metadata", _e2e_reference_records_forbidden)
+    _e2e_reference_records_guard_launches(monkeypatch)
+    monkeypatch.setattr(lora_training_check, "run_ap_trajectory", _e2e_reference_records_forbidden)
+    with pytest.raises(deterministic_lora.LoraInitializationPrerequisiteError, match="public"):
+        lora_training_check._run(_e2e_reference_records_ctx)
+
+
+def test_e2e_reference_records_staged_dataset_root_must_be_fast_storage(_e2e_reference_records_ctx, monkeypatch):
+    monkeypatch.setenv(lora_training_check.GSM8K_DATA_ROOT_ENV, "/code/staged-gsm8k")
+    with pytest.raises(ValueError, match="/data-fast"):
+        lora_training_check.dataset_paths()
+
+
+def test_e2e_reference_records_reference_options_are_shared_with_hf_command(
+    _e2e_reference_records_ctx,
+):
+    options = lora_training_check.reference_options(
+        _e2e_reference_records_ctx, _e2e_reference_records_ctx.spec.model.cache_path
+    )
+    command = lora_training_check.reference_command(
+        _e2e_reference_records_ctx, None, Path("replay"), Path("output"), None
+    )
+    assert command[command.index("--ce-chunk") + 1] == str(options["ce_chunk"])
+    assert command[command.index("--token-budget") + 1] == str(options["token_budget"])
+    assert command[command.index("--learning-rate") + 1] == str(options["learning_rate"])
+    assert json.loads(command[command.index("--optimizer-config") + 1]) == options["optimizer_config"]
+
+
+def _e2e_sft_train_validate_assert_nested_equal(left, right):
+    import torch
+
+    if isinstance(left, torch.Tensor):
+        assert torch.equal(left, right)
+    elif isinstance(left, dict):
+        assert left.keys() == right.keys()
+        for key in left:
+            _e2e_sft_train_validate_assert_nested_equal(left[key], right[key])
+    elif isinstance(left, list):
+        assert len(left) == len(right)
+        for left_item, right_item in zip(left, right):
+            _e2e_sft_train_validate_assert_nested_equal(left_item, right_item)
+    else:
+        assert left == right
+
+
+_e2e_sft_train_validate_STEPS = 4
+
+_e2e_sft_train_validate_ROWS_PER_STEP = 2
+
+_e2e_sft_train_validate_ADAMW = {
+    "name": "AdamW",
+    "lr": 2e-05,
+    "weight_decay": 0.0,
+    "betas": [0.9, 0.999],
+    "eps": 1e-08,
+}
+
+_e2e_sft_train_validate_OVER_GATE = lora_training_check.TOLERANCE * 3
+
+
+def _e2e_sft_train_validate_examples(count: int, *, first: int = 0):
+    """Rows of unequal length, each with a distinct token stream, so no two steps share a batch."""
+    return [
+        gsm8k.Example(
+            question=f"q{first + index}",
+            prompt="Question: q\nAnswer:",
+            completion=" a",
+            input_ids=tuple(range(10 * (first + index) + 1, 10 * (first + index) + 4 + index % 3)),
+            n_prompt=2,
+        )
+        for index in range(count)
+    ]
+
+
+def _e2e_sft_train_validate_a_replay(
+    tmp_path: Path, steps: int = _e2e_sft_train_validate_STEPS
+) -> lora_training_check.Replay:
+    rows = _e2e_sft_train_validate_examples(steps * _e2e_sft_train_validate_ROWS_PER_STEP)
+    return lora_training_check.materialize_replay(
+        lora_training_check.replay_batches(rows, _e2e_sft_train_validate_ROWS_PER_STEP, steps, pad_id=0),
+        gsm8k.build_batch("validation", _e2e_sft_train_validate_examples(3, first=100), pad_id=0),
+        tmp_path / "replay",
+    )
+
+
+def test_e2e_sft_train_validate_mixer_packing_is_selected_from_checkpoint_layers(
+    tmp_path,
+) -> None:
+    from arctic_platform.correctness.reference.model_features import uses_mixer_packing
+
+    (tmp_path / "config.json").write_text(json.dumps({"layer_types": ["linear_attention", "full_attention"]}))
+    assert uses_mixer_packing(tmp_path) is True
+    (tmp_path / "config.json").write_text(json.dumps({"layer_types": ["full_attention"]}))
+    assert uses_mixer_packing(tmp_path) is False
+
+
+def test_e2e_sft_train_validate_mixer_packing_keeps_each_sequence_in_its_own_reference_call() -> None:
+    from arctic_platform.correctness.reference.hf_single_gpu import reference_row_groups
+
+    lengths = [4, 4]
+    assert reference_row_groups(lengths, 4, 64, mixer_packing=True) == [[0], [1]]
+    assert reference_row_groups(lengths, 4, 64, mixer_packing=False) == [[0, 1]]
+
+
+def test_e2e_sft_train_validate_every_step_gets_its_own_batch_from_the_training_slice() -> None:
+    rows = _e2e_sft_train_validate_examples(_e2e_sft_train_validate_STEPS * _e2e_sft_train_validate_ROWS_PER_STEP)
+    batches = lora_training_check.replay_batches(
+        rows,
+        _e2e_sft_train_validate_ROWS_PER_STEP,
+        _e2e_sft_train_validate_STEPS,
+        pad_id=0,
+    )
+    assert len(batches) == _e2e_sft_train_validate_STEPS
+    assert all((batch.rows == _e2e_sft_train_validate_ROWS_PER_STEP for batch in batches))
+    seen = [tuple(row) for batch in batches for row in batch.input_ids.tolist()]
+    assert len(set(seen)) == len(rows)
+
+
+def test_e2e_sft_train_validate_a_slice_that_does_not_fill_the_steps_is_refused() -> None:
+    with pytest.raises(ValueError, match="need 8 examples"):
+        lora_training_check.replay_batches(
+            _e2e_sft_train_validate_examples(7),
+            _e2e_sft_train_validate_ROWS_PER_STEP,
+            _e2e_sft_train_validate_STEPS,
+            pad_id=0,
+        )
+
+
+def test_e2e_sft_train_validate_both_engines_are_handed_the_same_replay_files_in_the_same_order(
+    tmp_path,
+) -> None:
+    """The one property that makes the comparison a comparison: one list of files, read by both sides."""
+    replay = _e2e_sft_train_validate_a_replay(tmp_path)
+    manifest = json.loads(lora_training_check.write_replay_manifest(replay, tmp_path / "replay.json").read_text())
+    training_bodies, _ = lora_training_check.request_bodies(replay, model_provider="huggingface")
+    assert manifest["train_batches"] == [str(path) for path in replay.train_batch_paths]
+    assert manifest["validation_batch"] == str(replay.validation_batch_path)
+    assert len(training_bodies) == replay.steps
+    expected = [pack(load(path), model_provider="huggingface") for path in replay.train_batch_paths]
+    _e2e_sft_train_validate_assert_nested_equal(training_bodies, expected)
+    assert (
+        len({body["batch"]["input_ids"].detach().cpu().numpy().tobytes() for body in training_bodies}) == replay.steps
+    )
+
+
+def test_e2e_sft_train_validate_the_held_out_request_carries_logit_aligned_labels(
+    tmp_path,
+) -> None:
+    import torch
+
+    "The forward-only route shifts nothing, so the same bytes ``/fwd-bwd`` takes would score one off."
+    replay = _e2e_sft_train_validate_a_replay(tmp_path)
+    validation_batch = load(replay.validation_batch_path)
+    _, validation_body = lora_training_check.request_bodies(replay, model_provider="huggingface")
+    _e2e_sft_train_validate_assert_nested_equal(validation_body, pack_logit_aligned(validation_batch))
+    assert not torch.equal(
+        validation_body["batch"]["labels"],
+        pack(validation_batch, model_provider="huggingface")["batch"]["labels"],
+    )
+
+
+def test_e2e_sft_train_validate_the_training_requests_carry_the_convention_their_dispatch_expects(
+    tmp_path,
+) -> None:
+    """``/fwd-bwd`` shifts HuggingFace-convention labels itself; pre-shifting them would double it."""
+    replay = _e2e_sft_train_validate_a_replay(tmp_path)
+    packed = {"train": [], "validation": []}
+
+    def record_train(batch, *, model_provider):
+        packed["train"].append(batch.name)
+        return f"train:{batch.name}".encode()
+
+    def record_validation(batch):
+        packed["validation"].append(batch.name)
+        return f"validation:{batch.name}".encode()
+
+    original = (lora_training_check.pack, lora_training_check.pack_logit_aligned)
+    lora_training_check.pack, lora_training_check.pack_logit_aligned = (record_train, record_validation)
+    try:
+        training_bodies, validation_body = lora_training_check.request_bodies(replay, model_provider="huggingface")
+    finally:
+        lora_training_check.pack, lora_training_check.pack_logit_aligned = original
+    assert packed["train"] == [f"train-step-{step:03d}" for step in range(1, replay.steps + 1)]
+    assert packed["validation"] == ["validation"]
+    assert validation_body == b"validation:validation"
+    assert len(training_bodies) == replay.steps
+
+
+def _e2e_sft_train_validate_a_verdict(reference, target, reference_validation=1.5, target_validation=1.5):
+    return lora_training_check.verdict(
+        SimpleNamespace(config_id="example"),
+        reference,
+        target,
+        reference_validation,
+        target_validation,
+    )
+
+
+def test_e2e_sft_train_validate_the_verdict_gates_on_the_final_training_loss_and_the_validation_loss() -> None:
+    assert lora_training_check.gated_training_steps(100) == (100,)
+    result = _e2e_sft_train_validate_a_verdict([2.5] * 100, [2.5] * 100)
+    assert result.metrics["gated_quantities"] == 2.0
+    assert result.metrics["train_steps_recorded"] == 100.0
+
+
+def test_e2e_sft_train_validate_two_identical_trajectories_pass_and_still_record_every_step() -> None:
+    losses = [2.5 - 0.01 * step for step in range(10)]
+    result = _e2e_sft_train_validate_a_verdict(losses, list(losses))
+    assert result.outcome is Outcome.PASS
+    assert result.mismatches == []
+    assert result.reason == ""
+    assert result.metrics["stated_criterion_abs"] == lora_training_check.TOLERANCE
+    assert result.metrics["first_disagreeing_train_step"] == 0.0
+    assert [f"train_loss_abs_diff_step_{step:03d}" in result.metrics for step in range(1, 11)] == [True] * 10
+
+
+def test_e2e_sft_train_validate_a_mid_run_disagreement_that_closes_by_the_final_step_does_not_decide_the_outcome() -> (
+    None
+):
+    """The trajectory is reported and not gated, so the widest step does not reach ``max_abs_diff``."""
+    reference = [2.5] * 10
+    target = [
+        2.5,
+        2.5,
+        2.5 + _e2e_sft_train_validate_OVER_GATE * 2,
+        2.5 + _e2e_sft_train_validate_OVER_GATE,
+    ] + [2.5] * 6
+    result = _e2e_sft_train_validate_a_verdict(reference, target)
+    assert result.outcome is Outcome.PASS
+    assert result.metrics["final_train_loss_abs_diff"] == pytest.approx(0.0)
+    assert result.metrics["max_abs_diff"] == pytest.approx(0.0)
+    assert result.metrics["trajectory_steps_over_gate"] == 2.0
+    assert result.metrics["worst_train_loss_step"] == 3.0
+    assert result.metrics["worst_train_loss_abs_diff"] == pytest.approx(_e2e_sft_train_validate_OVER_GATE * 2)
+    assert result.metrics["first_disagreeing_train_step"] == 3.0
+
+
+def test_e2e_sft_train_validate_a_disagreement_at_step_one_is_read_as_the_forward_and_not_as_accumulation() -> None:
+    result = _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5 + _e2e_sft_train_validate_OVER_GATE] * 10)
+    assert result.outcome is Outcome.FAIL
+    assert result.metrics["first_disagreeing_train_step"] == 1.0
+    assert "step 1" in result.reason
+    assert "not one that accumulated" in result.reason
+
+
+def test_e2e_sft_train_validate_a_disagreement_that_appears_later_is_read_as_accumulation() -> None:
+    """The distinction the trajectory exists for: same final magnitude, opposite cause."""
+    result = _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] * 5 + [2.5 + _e2e_sft_train_validate_OVER_GATE] * 5)
+    assert result.outcome is Outcome.FAIL
+    assert result.metrics["first_disagreeing_train_step"] == 6.0
+    assert "step 6 of 10" in result.reason
+    assert "accumulated over 5 optimizer steps" in result.reason
+
+
+def test_e2e_sft_train_validate_an_onset_at_the_second_step_counts_one_elapsed_optimizer_step() -> None:
+    """The sentence counts optimizer steps, and one of them is a step rather than steps."""
+    result = _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] + [2.5 + _e2e_sft_train_validate_OVER_GATE] * 9)
+    assert result.outcome is Outcome.FAIL
+    assert result.metrics["first_disagreeing_train_step"] == 2.0
+    assert "first disagree at step 2 of 10" in result.reason
+    assert "accumulated over 1 optimizer step rather" in result.reason
+
+
+def test_e2e_sft_train_validate_the_final_training_loss_fails_on_its_own() -> None:
+    result = _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] * 9 + [2.5 + _e2e_sft_train_validate_OVER_GATE])
+    assert result.outcome is Outcome.FAIL
+    assert [mismatch.name for mismatch in result.mismatches] == [
+        lora_training_check.TRAIN_LOSS_QUANTITY.format(step=10)
+    ]
+    assert result.metrics["final_train_loss_abs_diff"] == pytest.approx(_e2e_sft_train_validate_OVER_GATE)
+
+
+def test_e2e_sft_train_validate_a_validation_disagreement_fails_on_its_own() -> None:
+    result = _e2e_sft_train_validate_a_verdict(
+        [2.5] * 10,
+        [2.5] * 10,
+        reference_validation=1.75,
+        target_validation=1.75 + _e2e_sft_train_validate_OVER_GATE,
+    )
+    assert result.outcome is Outcome.FAIL
+    assert [mismatch.name for mismatch in result.mismatches] == [lora_training_check.VALIDATION_QUANTITY]
+    assert result.reason == ""
+    assert result.metrics["validation_abs_diff"] == pytest.approx(_e2e_sft_train_validate_OVER_GATE)
+
+
+def test_e2e_sft_train_validate_the_first_and_widest_step_are_reported_whatever_the_verdict() -> None:
+    """A passing run still states where the two runs started and how far apart they ever got."""
+    under = lora_training_check.TOLERANCE / 2
+    result = _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] + [2.5 + under] * 8 + [2.5])
+    assert result.outcome is Outcome.PASS
+    assert result.metrics["first_train_loss_abs_diff"] == 0.0
+    assert result.metrics["worst_train_loss_abs_diff"] == pytest.approx(under)
+    assert "step 1 0.000e-03" in result.summary
+    assert "neither gated" in result.summary
+
+
+def test_e2e_sft_train_validate_the_stated_gate_decides_the_outcome() -> None:
+    """The stated gate, asserted where it acts: either side of ``TOLERANCE`` decides the outcome."""
+    inside, outside = (lora_training_check.TOLERANCE * 0.9, lora_training_check.TOLERANCE * 1.1)
+    assert _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] * 9 + [2.5 + inside]).outcome is Outcome.PASS
+    assert _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] * 9 + [2.5 + outside]).outcome is Outcome.FAIL
+    assert _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] * 10, 1.75, 1.75 + inside).outcome is Outcome.PASS
+    assert _e2e_sft_train_validate_a_verdict([2.5] * 10, [2.5] * 10, 1.75, 1.75 + outside).outcome is Outcome.FAIL
+
+
+def test_e2e_sft_train_validate_reference_fused_cross_entropy_matches_product_selection(
+    tmp_path,
+) -> None:
+    from arctic_platform.correctness.harness.config import LoadedConfig
+
+    def cfg(training):
+        return LoadedConfig(
+            "example",
+            tmp_path / "example.config",
+            {"model_name": "example", "training_config": training},
+        )
+
+    assert cfg({"model_provider": "prime_rl"}).fused_cross_entropy == "liger"
+    assert cfg({"model_provider": "prime_rl", "fused_cross_entropy": False}).fused_cross_entropy is False
+    assert cfg({"model_provider": "huggingface"}).fused_cross_entropy is False
+
+
+@pytest.mark.parametrize("name", ["AdamW", "FusedAdam", "torch_adamw"])
+def test_e2e_sft_train_validate_reference_uses_independent_unfused_pytorch_adamw(
+    name,
+) -> None:
+    trajectory = AdamWTrajectory(
+        _e2e_sft_train_validate_model(),
+        {**_e2e_sft_train_validate_ADAMW, "name": name},
+        learning_rate=0.01,
+        gradient_clipping=None,
+        optimizer_dtype="float32",
+    )
+    trajectory.step(_e2e_sft_train_validate_gradients(trajectory._model))
+    assert type(trajectory._optimizer) is torch.optim.AdamW
+    assert trajectory._optimizer.defaults["fused"] is False
+    assert trajectory._optimizer.defaults["foreach"] is False
+
+
+def test_e2e_sft_train_validate_trajectories_of_different_lengths_are_refused() -> None:
+    with pytest.raises(ValueError, match="one loss per step"):
+        _e2e_sft_train_validate_a_verdict([2.5] * 5, [2.5] * 4)
+
+
+def _e2e_sft_train_validate_model() -> torch.nn.Module:
+    """A weight and a bias, so the no-decay group is populated as it is for a real model."""
+    torch.manual_seed(0)
+    return torch.nn.Linear(4, 3, bias=True)
+
+
+def _e2e_sft_train_validate_gradients(model, value: float = 0.1) -> dict:
+    return {name: torch.full_like(parameter, value) for name, parameter in model.named_parameters()}
+
+
+def _e2e_sft_train_validate_trajectory(model) -> AdamWTrajectory:
+    return AdamWTrajectory(
+        model,
+        _e2e_sft_train_validate_ADAMW,
+        learning_rate=0.01,
+        gradient_clipping=None,
+        optimizer_dtype="float32",
+    )
+
+
+def test_e2e_sft_train_validate_the_optimizer_moments_persist_across_steps() -> None:
+    """Adam's step counter and both moments carry forward; a rebuilt optimizer would report step 1."""
+    model = _e2e_sft_train_validate_model()
+    trajectory = _e2e_sft_train_validate_trajectory(model)
+    gradients = _e2e_sft_train_validate_gradients(model)
+    trajectory.step(gradients)
+    after_one = trajectory.state_norms()
+    trajectory.step(gradients)
+    after_two = trajectory.state_norms()
+    assert trajectory.steps == 2
+    assert {entry["step"] for entry in after_one.values()} == {1.0}
+    assert {entry["step"] for entry in after_two.values()} == {2.0}
+    assert after_two["weight"]["exp_avg_sq"] > after_one["weight"]["exp_avg_sq"]
+
+
+def test_e2e_sft_train_validate_a_step_reads_the_moments_the_step_before_it_wrote() -> None:
+    """One gradient, two optimizers: the update differs by exactly the history one of them carries.
+
+    An Adam update at zero weight decay depends on the gradient and on the moments, not on the parameter
+    value, so the two deltas below differ for one reason only. A trajectory that rebuilt its optimizer per
+    step, or cleared its state, would produce the fresh delta at every step of a hundred-step run.
+    """
+    carried = _e2e_sft_train_validate_model()
+    trajectory = _e2e_sft_train_validate_trajectory(carried)
+    trajectory.step(_e2e_sft_train_validate_gradients(carried, 0.1))
+    before = carried.weight.detach().clone()
+    trajectory.step(_e2e_sft_train_validate_gradients(carried, 0.5))
+    carried_delta = carried.weight.detach() - before
+    fresh = _e2e_sft_train_validate_model()
+    start = fresh.weight.detach().clone()
+    _e2e_sft_train_validate_trajectory(fresh).step(_e2e_sft_train_validate_gradients(fresh, 0.5))
+    fresh_delta = fresh.weight.detach() - start
+    assert not torch.allclose(carried_delta, fresh_delta, atol=1e-09)
+    assert carried_delta.abs().max().item() < fresh_delta.abs().max().item()
+
+
+def test_e2e_sft_train_validate_the_step_is_written_back_into_the_model() -> None:
+    """The next step's forward reads the model, so a step that only moved the master copy is lost."""
+    model = _e2e_sft_train_validate_model()
+    trajectory = _e2e_sft_train_validate_trajectory(model)
+    before = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+    trajectory.step(_e2e_sft_train_validate_gradients(model))
+    for name, parameter in model.named_parameters():
+        assert not torch.equal(parameter.detach(), before[name])
+
+
+def test_e2e_sft_train_validate_the_single_step_reference_cannot_be_looped(
+    tmp_path,
+) -> None:
+    """Why the trajectory exists: ``run_adamw_step`` clears its state, so twice is once, twice over."""
+    model = _e2e_sft_train_validate_model()
+    gradients = _e2e_sft_train_validate_gradients(model)
+    updates = []
+    manifests = []
+    for attempt in (1, 2):
+        artifact = run_adamw_step(
+            model,
+            gradients,
+            _e2e_sft_train_validate_ADAMW,
+            learning_rate=0.01,
+            gradient_clipping=None,
+            optimizer_dtype="float32",
+            output_dir=tmp_path / f"attempt-{attempt}",
+        )
+        manifests.append(json.loads(artifact.manifest_path.read_text()))
+        updates.append({entry["name"]: entry["parameter_update_norm"] for entry in manifests[-1]["parameters"]})
+    assert updates[0] == updates[1]
+    assert [manifest["step"] for manifest in manifests] == [1, 1]
+
+
+def test_e2e_sft_train_validate_a_gradient_missing_for_an_owned_parameter_is_refused() -> None:
+    model = _e2e_sft_train_validate_model()
+    trajectory = _e2e_sft_train_validate_trajectory(model)
+    gradients = _e2e_sft_train_validate_gradients(model)
+    trajectory.step(gradients)
+    with pytest.raises(ValueError, match="the trainable set changed mid-run"):
+        trajectory.step({"weight": gradients["weight"]})
+
+
+def test_e2e_sft_train_validate_an_optimizer_that_is_not_adamw_is_refused() -> None:
+    with pytest.raises(ValueError, match="AdamW semantics"):
+        AdamWTrajectory(
+            _e2e_sft_train_validate_model(),
+            {"name": "SGD"},
+            learning_rate=0.01,
+            gradient_clipping=None,
+            optimizer_dtype="float32",
+        )
+
+
+_checkpoint_resume_CONTROL = checkpoint_resume.CHECKPOINT_ITERATION
+
+_checkpoint_resume_FINAL = checkpoint_resume.ITERATIONS
+
+
+class _checkpoint_resume_Gate:
+
+    def tolerance_for(self, test_id: str) -> float:
+        assert test_id == checkpoint_resume.TEST_ID
+        return 0.001
+
+
+def _checkpoint_resume_verdict(reference: dict, target: dict):
+    return checkpoint_resume._verdict(
+        SimpleNamespace(config_id="example", spec=_checkpoint_resume_Gate()),
+        SimpleNamespace(name="gas1"),
+        reference,
+        target,
+    )
+
+
+def test_checkpoint_resume_identical_losses_pass() -> None:
+    result = _checkpoint_resume_verdict(
+        {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.75},
+        {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.75},
+    )
+    assert result.outcome is Outcome.PASS
+    assert result.mismatches == []
+    assert result.metrics["max_abs_diff"] == 0.0
+    assert result.metrics["stated_criterion_abs"] == 0.001
+
+
+def test_checkpoint_resume_a_final_loss_inside_the_tolerance_passes() -> None:
+    result = _checkpoint_resume_verdict(
+        {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.75},
+        {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.7505},
+    )
+    assert result.outcome is Outcome.PASS
+    assert result.metrics[f"target_loss_iteration_{_checkpoint_resume_FINAL}"] == 1.7505
+
+
+def test_checkpoint_resume_a_final_loss_outside_the_tolerance_fails() -> None:
+    """The resume verdict: ten steps run from restored weights, optimizer moments and scheduler state."""
+    result = _checkpoint_resume_verdict(
+        {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.75},
+        {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.753},
+    )
+    assert result.outcome is Outcome.FAIL
+    assert [mismatch.name for mismatch in result.mismatches] == [f"loss at iteration {_checkpoint_resume_FINAL}"]
+    assert result.worst_name == f"loss at iteration {_checkpoint_resume_FINAL}"
+    assert result.metrics[f"reference_loss_iteration_{_checkpoint_resume_FINAL}"] == 1.75
+
+
+def test_checkpoint_resume_a_control_disagreement_is_explained_rather_than_blamed_on_the_resume() -> None:
+    """Before the checkpoint the two runs are one computation, so a difference there does not measure the resume."""
+    result = _checkpoint_resume_verdict(
+        {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.75},
+        {_checkpoint_resume_CONTROL: 2.6, _checkpoint_resume_FINAL: 1.75},
+    )
+    assert result.outcome is Outcome.FAIL
+    assert [mismatch.name for mismatch in result.mismatches] == [f"loss at iteration {_checkpoint_resume_CONTROL}"]
+    assert str(_checkpoint_resume_CONTROL) in result.reason
+    assert (
+        _checkpoint_resume_verdict(
+            {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.75},
+            {_checkpoint_resume_CONTROL: 2.5, _checkpoint_resume_FINAL: 1.9},
+        ).reason
+        == ""
+    )
+
+
+def test_checkpoint_resume_a_resumed_arctic_job_loads_the_saved_path_after_creation(tmp_path, monkeypatch) -> None:
+    calls = []
+
+    class Client:
+
+        def load_checkpoint(self, *, path):
+            calls.append(("load", path))
+
+    @contextlib.contextmanager
+    def running_job(session, payload):
+        calls.append(("create", payload["model_name"]))
+        yield SimpleNamespace(client=Client())
+
+    monkeypatch.setattr(ap_driver, "running_job", running_job)
+    transport = ap_driver.GatewayTransport(tmp_path, {"n_gpus": 1}, "/models/reduced", 1234, slots=1)
+    checkpoint = Checkpoint(reference="/checkpoints/global_step10", source_job="/checkpoints/global_step10")
+    with transport.job(resume_from=checkpoint):
+        pass
+    assert calls == [("create", "/models/reduced"), ("load", "/checkpoints/global_step10")]
+
+
+def test_checkpoint_resume_arctic_checkpoint_reference_is_the_saved_path(tmp_path) -> None:
+
+    class Client:
+
+        def save_checkpoint(self):
+            return {"path": "/checkpoints/global_step10", "global_step": 10}
+
+    wrapped = ap_driver.GatewayTrainingJob(ap_driver.GatewaySession(tmp_path, 1), SimpleNamespace(client=Client()))
+    checkpoint = wrapped.save_resumable()
+    assert checkpoint.reference == "/checkpoints/global_step10"
+    assert checkpoint.source_job == "/checkpoints/global_step10"
+
+
+def test_checkpoint_resume_every_iteration_gets_its_own_batch() -> None:
+    """A run that replayed one batch instead of advancing would reach iteration 20 on the wrong data."""
+    batches = checkpoint_resume.iteration_batches(
+        SimpleNamespace(vocab_size=128), SimpleNamespace(name="gas1", global_batch_size=2, max_seq_len=64)
+    )
+    assert len(batches) == _checkpoint_resume_FINAL
+    rows = {tuple(batch.input_ids.flatten().tolist()) for batch in batches}
+    assert len(rows) == _checkpoint_resume_FINAL
+
+
+class _checkpoint_resume_Job:
+    """A job that answers every request with a loss decided by the request's own bytes.
+
+    Two jobs sent the same body therefore report the same loss, so a run whose halves consumed the
+    intended batches agrees at both recorded iterations and one that replayed or skipped a batch does not.
+    """
+
+    def __init__(self, resume_from) -> None:
+        self.resume_from = resume_from
+        self.bodies: list = []
+        self.rates: list = []
+        self.saved = None
+
+    def fwd_bwd_step(self, body: bytes, *, learning_rate: float) -> float:
+        self.bodies.append(body)
+        self.rates.append(learning_rate)
+        batches = body["batch"] if isinstance(body["batch"], list) else [body["batch"]]
+        tokens = torch.cat([batch["input_ids"] for batch in batches]).detach().cpu().numpy().tobytes()
+        return float(zlib.crc32(tokens))
+
+    def save_resumable(self) -> Checkpoint:
+        self.saved = Checkpoint(reference="cp_saved", source_job="job-1")
+        return self.saved
+
+
+class _checkpoint_resume_Transport:
+    """Records every job a check creates, in the order it created them."""
+
+    def __init__(self) -> None:
+        self.jobs: list = []
+
+    def __enter__(self) -> "_checkpoint_resume_Transport":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        return None
+
+    @contextlib.contextmanager
+    def job(self, *, resume_from=None):
+        created = _checkpoint_resume_Job(resume_from)
+        self.jobs.append(created)
+        yield created
+
+
+def _checkpoint_resume_context(transport, tmp_path):
+    return SimpleNamespace(
+        config_id="example",
+        workdir=tmp_path,
+        vocab_size=128,
+        cfg=SimpleNamespace(training={}),
+        spec=_checkpoint_resume_Gate(),
+        arms=[SimpleNamespace(name="gas1", global_batch_size=2, max_seq_len=64, ap_microbatches=1)],
+        transport_for=lambda workdir: transport,
+    )
+
+
+def test_checkpoint_resume_the_resumed_job_continues_the_data_order_at_batch_11(tmp_path) -> None:
+    """Three jobs: twenty iterations uninterrupted, then ten, then iterations 11 to 20 from the checkpoint."""
+    transport = _checkpoint_resume_Transport()
+    ctx = _checkpoint_resume_context(transport, tmp_path)
+    results = checkpoint_resume.run(ctx)
+    bodies = checkpoint_resume._iteration_bodies(ctx, ctx.arms[0])
+    uninterrupted, first_half, resumed = transport.jobs
+
+    def body_tokens(values):
+        return [body["batch"]["input_ids"].tolist() for body in values]
+
+    assert body_tokens(uninterrupted.bodies) == body_tokens(bodies)
+    assert uninterrupted.resume_from is None
+    assert body_tokens(first_half.bodies) == body_tokens(bodies[:_checkpoint_resume_CONTROL])
+    assert body_tokens(resumed.bodies) == body_tokens(bodies[_checkpoint_resume_CONTROL:])
+    assert len(resumed.bodies) == _checkpoint_resume_FINAL - _checkpoint_resume_CONTROL
+    assert resumed.resume_from == first_half.saved
+    assert [result.outcome for result in results] == [Outcome.PASS]
+
+
+def test_checkpoint_resume_every_iteration_steps_at_the_check_s_own_learning_rate(tmp_path) -> None:
+    transport = _checkpoint_resume_Transport()
+    checkpoint_resume.run(_checkpoint_resume_context(transport, tmp_path))
+    rates = {rate for job in transport.jobs for rate in job.rates}
+    assert rates == {checkpoint_resume.LEARNING_RATE}
+
+
+def test_checkpoint_resume_gas4_uses_identical_plain_requests_for_uninterrupted_and_resumed_jobs(tmp_path) -> None:
+    transport = _checkpoint_resume_Transport()
+    ctx = _checkpoint_resume_context(transport, tmp_path)
+    ctx.config_id = "qwen3-8b-h200-train-sft-full-4gpus-64k"
+    ctx.arms = [SimpleNamespace(name="gas4", global_batch_size=8, max_seq_len=64, ap_microbatches=4)]
+    calls = []
+
+    def transport_for(workdir):
+        calls.append(workdir)
+        return transport
+
+    ctx.transport_for = transport_for
+    results = checkpoint_resume.run(ctx)
+    assert calls == [tmp_path / checkpoint_resume.TEST_ID / "gas4"]
+    assert [result.outcome for result in results] == [Outcome.PASS]
+    bodies = checkpoint_resume._iteration_bodies(ctx, ctx.arms[0])
+    expected = checkpoint_resume.iteration_batches(ctx, ctx.arms[0])
+    for body, batch in zip(bodies, expected):
+        assert isinstance(body["batch"], dict)
+        assert body["batch"]["input_ids"].shape == (8, 64)
+        assert torch.equal(body["batch"]["input_ids"], batch.input_ids)
+        assert torch.equal(body["batch"]["labels"], batch.labels)
+        assert body["processing"] == {"loss_fn": "sft"}
+    uninterrupted, first_half, resumed = transport.jobs
+    for full_body, split_body in zip(uninterrupted.bodies, first_half.bodies + resumed.bodies):
+        assert torch.equal(full_body["batch"]["input_ids"], split_body["batch"]["input_ids"])
+    assert resumed.resume_from == first_half.saved
+
+
+def test_checkpoint_resume_gateway_transport_preserves_config_accumulation_for_all_three_jobs(
+    tmp_path, monkeypatch
+) -> None:
+    payloads = []
+
+    @contextlib.contextmanager
+    def running_job(session, payload):
+        payloads.append(payload)
+        yield SimpleNamespace(client=SimpleNamespace(load_checkpoint=lambda **kwargs: None))
+
+    monkeypatch.setattr(ap_driver, "running_job", running_job)
+    transport = ap_driver.GatewayTransport(
+        tmp_path,
+        {
+            "n_gpus": 4,
+            "ds_config": {
+                "train_micro_batch_size_per_gpu": 1,
+                "train_batch_size": 4,
+                "gradient_accumulation_steps": 1,
+            },
+        },
+        "/models/reduced",
+        1234,
+        slots=4,
+    )
+    for checkpoint in (None, None, Checkpoint(reference="/saved/step10", source_job="/saved/step10")):
+        with transport.job(resume_from=checkpoint):
+            pass
+    assert len(payloads) == 3
+    assert all((payload["training_config"]["ds_config"]["gradient_accumulation_steps"] == 1 for payload in payloads))
+    assert all((payload["training_config"]["ds_config"]["train_batch_size"] == 4 for payload in payloads))
+
+
+def test_checkpoint_resume_a_case_that_raises_fails_that_case_alone(tmp_path) -> None:
+
+    class Refusing(_checkpoint_resume_Transport):
+
+        @contextlib.contextmanager
+        def job(self, *, resume_from=None):
+            raise RuntimeError("no capacity")
+            yield
+
+    results = checkpoint_resume.run(_checkpoint_resume_context(Refusing(), tmp_path))
+    assert [result.outcome for result in results] == [Outcome.FAIL]
+    assert results[0].summary == "RuntimeError: no capacity"
+
+
+def test_checkpoint_resume_loss_range_gate_is_twice_the_range_rounded_up() -> None:
+    gate = checkpoint_resume.loss_range_gate(0.1001, "gas1 loss at iteration 10")
+    assert gate.calibration_runs == 3
+    assert gate.multiplier == 2.0
+    assert gate.computed_gate == 0.2002
+    assert gate.absolute == 0.201
+    assert gate.worst_tensor == "gas1 loss at iteration 10"
+
+
+def test_checkpoint_resume_a_zero_loss_range_still_meets_the_minimum_gate() -> None:
+    gate = checkpoint_resume.loss_range_gate(0.0, "gas1 loss at iteration 1")
+    assert gate.absolute == 0.001
+
+
+def test_checkpoint_resume_owned_cancellation_failure_stops_before_next_arm(
+    _local_cortex_shutdown_gateway, monkeypatch, tmp_path
+):
+    from arctic_platform.correctness.checks import checkpoint_resume
+
+    state, _, create = _local_cortex_shutdown_gateway
+    transport, original = create()
+    client = object.__new__(CorrectnessClient)
+    client.transport = transport
+    client.jobs = transport.jobs
+    config_path, _ = _synthetic_config_spec(tmp_path / "inputs")
+    config = load_config(config_path)
+    workload = RuntimeError("checkpoint create failed: rc=0, receipts={}")
+    state.error = aiohttp.ClientConnectionError("owned cancellation failed")
+    admissions = []
+    monkeypatch.setattr(hosted, "ArcticClient", lambda cfg: client)
+
+    def transport_for(workdir):
+        admissions.append(workdir.name)
+        return hosted.HostedTransport(original, config)
+
+    def run_arm(ctx, actual_transport, arm):
+        with actual_transport.job():
+            raise workload
+
+    monkeypatch.setattr(checkpoint_resume, "_run_arm", run_arm)
+    context = SimpleNamespace(
+        config_id=config.config_id,
+        workdir=tmp_path,
+        arms=[SimpleNamespace(name="gas1"), SimpleNamespace(name="gas4")],
+        transport_for=transport_for,
+    )
+    with pytest.raises(local_transport_UnsafeCleanupError) as caught:
+        checkpoint_resume.run(context)
+    assert admissions == ["gas1"]
+    assert caught.value.workload_error is workload and caught.value.shutdown_error is state.error
+    assert "checkpoint create failed" in str(caught.value) and "owned-parent:training:0" in str(caught.value)
+    assert len(state.calls) == 1 and state.closed
+
+
+_inference_checkpoint_loss_ROWS = [
+    gsm8k.Example(
+        question="q0",
+        prompt="Question: q0\nAnswer:",
+        completion=" a0",
+        input_ids=(11, 12, 13, 14, 15, 16),
+        n_prompt=3,
+    ),
+    gsm8k.Example(
+        question="q1",
+        prompt="Question: q1\nAnswer:",
+        completion=" a1",
+        input_ids=(21, 22, 23, 24),
+        n_prompt=2,
+    ),
+]
+
+
+def _inference_checkpoint_loss_positional_logprobs_tensor(rows, width: int) -> torch.Tensor:
+    """What the forward-only route returns if the log-probability at logit position ``s`` were ``s``."""
+    return torch.arange(width, dtype=torch.float32).repeat(len(rows), 1)
+
+
+def _inference_checkpoint_loss_positional_log_prob_results(rows):
+    """What the sampling zone returns for the same model: position 0 absent, entry ``k`` scoring ``k + 1``."""
+    return [
+        {
+            "token_ids": list(row.input_ids[1:]),
+            "logprobs": [float(k) for k in range(row.length - 1)],
+            "seq_len": row.length - 1,
+        }
+        for row in rows
+    ]
+
+
+def test_inference_checkpoint_loss_exported_checkpoint_reuses_the_validated_tokenizer(
+    tmp_path,
+) -> None:
+
+    class Tokenizer:
+
+        def __init__(self):
+            self.saved_to = None
+
+        def save_pretrained(self, path):
+            self.saved_to = path
+
+    tokenizer = Tokenizer()
+    checkpoint = tmp_path / "hf"
+    checkpoint.mkdir()
+    inference_rl_check.materialize_checkpoint_tokenizer(tokenizer, checkpoint)
+    assert tokenizer.saved_to == checkpoint
+
+
+def test_inference_checkpoint_loss_correctness_sampling_disables_cuda_graphs() -> None:
+    from arctic_platform.correctness.harness.gateway import sampling_payload
+
+    payload = sampling_payload("/checkpoint", 42, dtype="bfloat16", n_gpus=1, max_seq_len=4096)
+    extra = payload["inference_config"]["vllm_config"]["extra_engine_kwargs"]
+    assert extra["enforce_eager"] is True
+    assert extra["disable_custom_all_reduce"] is True
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16", "float32"])
+def test_inference_checkpoint_loss_sampling_payload_accepts_real_server_schema(dtype):
+    from arctic_platform.inference.server.config import ModelConfig
+
+    payload = sampling_payload("/checkpoint", 42, dtype=dtype, n_gpus=4, max_seq_len=4096)
+    engine_config = ModelConfig(model=payload["model_name"], **payload["inference_config"]["vllm_config"])
+    engine = engine_config.to_engine_kwargs()
+    assert payload["dtype"] == engine["dtype"] == dtype
+    assert engine["disable_custom_all_reduce"] is True
+    assert engine["enforce_eager"] is True
+    assert engine["tensor_parallel_size"] == 4
+    assert engine["max_model_len"] == 4096
+    assert engine["gpu_memory_utilization"] == 0.85
+
+
+def test_inference_checkpoint_loss_forward_request_asks_for_per_token_logprobs() -> None:
+    batch = gsm8k.build_batch("validation", _inference_checkpoint_loss_ROWS, pad_id=0)
+    body = inference_rl_check.pack_logit_aligned(batch)
+    assert body["processing"]["return_logprobs"] is True
+    assert body["meta"]["labels_are_shifted"] is True
+
+
+def test_inference_checkpoint_loss_forward_request_attends_to_prompts_and_masks_only_padding() -> None:
+    batch = gsm8k.build_batch("validation", _inference_checkpoint_loss_ROWS, pad_id=0)
+    attention_mask = inference_rl_check.pack_logit_aligned(batch)["batch"]["attention_mask"]
+    for index, row in enumerate(_inference_checkpoint_loss_ROWS):
+        assert attention_mask[index, : row.length].tolist() == [1] * row.length
+        assert attention_mask[index, row.length :].tolist() == [0] * (attention_mask.shape[1] - row.length)
+
+
+def test_inference_checkpoint_loss_the_reduction_is_the_negative_mean_over_every_answer_token() -> None:
+    value, count = inference_rl_check.cross_entropy([[-1.0, -2.0], [-3.0]])
+    assert count == 3
+    assert value == pytest.approx(2.0)
+
+
+def test_inference_checkpoint_loss_the_reduction_pools_across_rows_rather_than_averaging_row_means() -> None:
+    """A per-row mean would weight a one-token answer as heavily as a hundred-token one."""
+    pooled, _ = inference_rl_check.cross_entropy([[-1.0, -1.0, -1.0, -1.0], [-5.0]])
+    assert pooled == pytest.approx(1.8)
+
+
+def test_inference_checkpoint_loss_the_reduction_refuses_an_empty_batch() -> None:
+    with pytest.raises(ValueError, match="not a measurement"):
+        inference_rl_check.cross_entropy([[], []])
+
+
+def test_inference_checkpoint_loss_the_training_side_reads_the_logits_that_predict_the_answer_tokens() -> None:
+    """Answer tokens of a row of length L beginning at p are predicted by logits p-1 through L-2."""
+    width = max((row.length for row in _inference_checkpoint_loss_ROWS))
+    spans = inference_rl_check.reference_answer_logprobs(
+        _inference_checkpoint_loss_positional_logprobs_tensor(_inference_checkpoint_loss_ROWS, width),
+        _inference_checkpoint_loss_ROWS,
+    )
+    assert spans == [[2.0, 3.0, 4.0], [1.0, 2.0]]
+    assert [len(span) for span in spans] == [row.answer_tokens for row in _inference_checkpoint_loss_ROWS]
+
+
+def test_inference_checkpoint_loss_the_sampling_side_reads_the_same_logit_positions() -> None:
+    """The arrays differ in length by the position vLLM does not report, and the slice is the same."""
+    spans = inference_rl_check.target_answer_logprobs(
+        _inference_checkpoint_loss_positional_log_prob_results(_inference_checkpoint_loss_ROWS),
+        _inference_checkpoint_loss_ROWS,
+    )
+    assert spans == [[2.0, 3.0, 4.0], [1.0, 2.0]]
+
+
+def test_inference_checkpoint_loss_the_two_sides_agree_when_the_model_does() -> None:
+    """The whole point: one set of per-position log-probabilities reduces to one number on both paths."""
+    width = max((row.length for row in _inference_checkpoint_loss_ROWS))
+    reference, _ = inference_rl_check.cross_entropy(
+        inference_rl_check.reference_answer_logprobs(
+            _inference_checkpoint_loss_positional_logprobs_tensor(_inference_checkpoint_loss_ROWS, width),
+            _inference_checkpoint_loss_ROWS,
+        )
+    )
+    target, _ = inference_rl_check.cross_entropy(
+        inference_rl_check.target_answer_logprobs(
+            _inference_checkpoint_loss_positional_log_prob_results(_inference_checkpoint_loss_ROWS),
+            _inference_checkpoint_loss_ROWS,
+        )
+    )
+    assert reference == target
+
+
+def test_inference_checkpoint_loss_a_row_carrying_a_logprob_for_position_zero_is_refused() -> None:
+    """An entry per position, rather than one per position after the first, shifts every answer token."""
+    results = _inference_checkpoint_loss_positional_log_prob_results(_inference_checkpoint_loss_ROWS)
+    results[0]["logprobs"] = [0.0] + results[0]["logprobs"]
+    with pytest.raises(RuntimeError, match="one per position after the first"):
+        inference_rl_check.target_answer_logprobs(results, _inference_checkpoint_loss_ROWS)
+
+
+def test_inference_checkpoint_loss_a_row_scored_against_other_tokens_is_refused() -> None:
+    """What a ranked ``top_k`` or a mismatched tokenizer in the served tree produces."""
+    results = _inference_checkpoint_loss_positional_log_prob_results(_inference_checkpoint_loss_ROWS)
+    results[1]["token_ids"] = [99, 99, 99]
+    with pytest.raises(RuntimeError, match="token stream"):
+        inference_rl_check.target_answer_logprobs(results, _inference_checkpoint_loss_ROWS)
+
+
+def test_inference_checkpoint_loss_unshifted_labels_would_score_the_wrong_span() -> None:
+    """Why the forward-only request is packed with shifted labels.
+
+    ``pack`` sends HuggingFace-convention labels for a ``huggingface`` provider because ``/fwd-bwd``
+    shifts them at dispatch. The forward-only route does not, so those labels would make the route report
+    the log-probability of the token AT each position instead of the one after it -- the span below,
+    shifted by one, which is a different measurement rather than a noisier one.
+    """
+    batch = gsm8k.build_batch("validation", _inference_checkpoint_loss_ROWS, pad_id=0)
+    shifted = batch.shifted_labels()
+    row, example = (0, _inference_checkpoint_loss_ROWS[0])
+    span = slice(example.n_prompt - 1, example.length - 1)
+    assert shifted[row, span].tolist() == list(example.input_ids[example.n_prompt :])
+    assert batch.labels[row, span].tolist() != list(example.input_ids[example.n_prompt :])
+
+
+def test_inference_checkpoint_loss_the_steps_consume_the_training_slice_once_each() -> None:
+    rows_per_step = 2
+    examples = [
+        gsm8k.Example(
+            question=f"q{index}",
+            prompt="p",
+            completion=" a",
+            input_ids=(index + 1, index + 2, index + 3),
+            n_prompt=1,
+        )
+        for index in range(inference_rl_check.TRAIN_STEPS * rows_per_step)
+    ]
+    batches = inference_rl_check.training_batches(examples, rows_per_step, pad_id=0)
+    assert len(batches) == inference_rl_check.TRAIN_STEPS
+    assert all((batch.rows == rows_per_step for batch in batches))
+    seen = [tuple(row) for batch in batches for row in batch.input_ids.tolist()]
+    assert len(set(seen)) == len(examples)
+
+
+@pytest.mark.parametrize(
+    "composite,ngram,kernel,expected",
+    [(True, 3, 4, 144), (False, 2, 7, 192), (True, 5, 1, 64)],
+)
+@pytest.mark.parametrize(
+    "config_id",
+    [inference_rl_check._FLASHNEXT_CONFIG_ID, "qwen3.8-flash-next-h200-train-rl-32gpus-sp16-256k"],
+)
+@pytest.mark.parametrize("layers", [4, 48])
+def test_inference_ple_padding_floor_uses_effective_offline_config(
+    monkeypatch, composite, ngram, kernel, expected, config_id, layers
+):
+    text = SimpleNamespace(
+        model_type="qwen4_exp_text",
+        num_hidden_layers=layers,
+        ngram_size=ngram,
+        ple_conv_kernel_size=kernel,
+    )
+    source = SimpleNamespace(model_type="qwen4_exp", text_config=text) if composite else text
+    cfg = SimpleNamespace(
+        config_id=config_id,
+        sp_size=16,
+        training={"model_provider": "prime_rl"},
+    )
+    calls = []
+
+    def offline(path, **kwargs):
+        calls.append((path, kwargs))
+        return source
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", offline)
+    assert (
+        inference_rl_check._minimum_context_parallel_row_tokens(SimpleNamespace(cfg=cfg), "/actual/local/model")
+        == expected
+    )
+    assert calls == [("/actual/local/model", {"local_files_only": True})]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("ngram_size", True),
+        ("ngram_size", 0),
+        ("ngram_size", None),
+        ("ple_conv_kernel_size", -1),
+        ("ple_conv_kernel_size", 4.0),
+        ("num_hidden_layers", 0),
+        ("num_hidden_layers", -1),
+        ("num_hidden_layers", True),
+        ("num_hidden_layers", 4.0),
+        ("num_hidden_layers", None),
+        ("model_type", "qwen3"),
+    ],
+)
+def test_inference_ple_padding_refuses_missing_or_invalid_config(monkeypatch, field, value):
+    text = SimpleNamespace(
+        model_type="qwen4_exp_text",
+        num_hidden_layers=48,
+        ngram_size=3,
+        ple_conv_kernel_size=4,
+    )
+    setattr(text, field, value)
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *args, **kwargs: text)
+    cfg = SimpleNamespace(
+        config_id=inference_rl_check._FLASHNEXT_CONFIG_ID,
+        sp_size=16,
+        training={"model_provider": "prime_rl"},
+    )
+    with pytest.raises(ValueError, match="context-parallel Flash-Next requires"):
+        inference_rl_check._minimum_context_parallel_row_tokens(SimpleNamespace(cfg=cfg), "/actual/local/model")
+
+
+@pytest.mark.parametrize(
+    "config_id,provider,sp",
+    [
+        ("other", "prime_rl", 16),
+        (inference_rl_check._FLASHNEXT_CONFIG_ID, "huggingface", 16),
+        (inference_rl_check._FLASHNEXT_CONFIG_ID, "prime_rl", 1),
+    ],
+)
+def test_inference_ple_padding_leaves_unaffected_routes_without_config_reads(monkeypatch, config_id, provider, sp):
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda *args, **kwargs: pytest.fail("unaffected route config read"),
+    )
+    cfg = SimpleNamespace(config_id=config_id, sp_size=sp, training={"model_provider": provider})
+    assert inference_rl_check._minimum_context_parallel_row_tokens(SimpleNamespace(cfg=cfg), "unused") == 0
+    sentinel = object()
+    assert inference_rl_check._extend_short_causal_rows(sentinel, 0, 0) is sentinel
+
+
+@pytest.mark.parametrize("long_row", [False, True])
+@pytest.mark.parametrize("shifted", [False, True])
+def test_inference_ple_padding_survives_real_pack_and_all_sequence_shards(long_row, shifted):
+    from arctic_platform.common.packing.pack import IGNORE_INDEX
+    from arctic_platform.common.packing.pack import pack_microbatch
+    from arctic_platform.common.packing.pack import pad_packed_microbatch
+    from arctic_platform.common.packing.windows import cu_seqlens_from_position_ids
+    from arctic_platform.common.packing.windows import token_shard
+
+    rows = list(_inference_checkpoint_loss_ROWS)
+    if long_row:
+        rows[0] = replace(rows[0], input_ids=tuple(range(1, 182)))
+    batch = gsm8k.build_batch("validation", rows, pad_id=0)
+    original = copy.deepcopy(batch)
+    padded = inference_rl_check._extend_short_causal_rows(batch, 144, pad_id=0)
+    assert padded.name == batch.name and padded.rows == batch.rows
+    assert padded.active_tokens == batch.active_tokens
+    for field in ("input_ids", "position_ids", "labels"):
+        assert torch.equal(getattr(batch, field), getattr(original, field))
+    for index, row in enumerate(rows):
+        for field in ("input_ids", "position_ids", "labels"):
+            assert torch.equal(
+                getattr(padded, field)[index, : row.length],
+                getattr(batch, field)[index, : row.length],
+            )
+        assert padded.labels[index, row.length :].eq(IGNORE_INDEX).all()
+        assert padded.input_ids[index, row.length :].eq(0).all()
+        assert padded.position_ids[index, : max(row.length, 144)].tolist() == list(range(max(row.length, 144)))
+
+    body = (
+        inference_rl_check.pack_logit_aligned(padded)
+        if shifted
+        else inference_rl_check.pack(padded, model_provider="huggingface")
+    )
+    original_body = (
+        inference_rl_check.pack_logit_aligned(batch)
+        if shifted
+        else inference_rl_check.pack(batch, model_provider="huggingface")
+    )
+    # A token-budget group may contain just the shortest row, even in a wider ragged batch.
+    for indices in ([0], [1], [0, 1]):
+        group = {key: value[indices] for key, value in body["batch"].items()}
+        packed, metadata = pack_microbatch(group)
+        assert metadata.valid_lengths.tolist() == [max(rows[index].length, 144) for index in indices]
+        expected_labels = original_body["batch"]["labels"][indices]
+        assert torch.equal(
+            packed["labels"][packed["labels"] != IGNORE_INDEX],
+            expected_labels[expected_labels != IGNORE_INDEX],
+        )
+        assert cu_seqlens_from_position_ids(packed["position_ids"]).tolist() == metadata.cu_seqlens.tolist()
+        packed, metadata = pad_packed_microbatch(packed, metadata, 16)
+        shards = [token_shard(packed, metadata, 16, rank) for rank in range(16)]
+        assert all(shard["input_ids"].shape[1] >= 9 for shard in shards)
+        for field in ("input_ids", "position_ids", "labels"):
+            assert torch.equal(torch.cat([shard[field] for shard in shards], dim=1), packed[field])
+
+
+def test_inference_ple_padding_already_long_rows_are_identity_noop():
+    rows = [replace(row, input_ids=tuple(range(1, 162))) for row in _inference_checkpoint_loss_ROWS]
+    batch = gsm8k.build_batch("train", rows, pad_id=0)
+    assert inference_rl_check._extend_short_causal_rows(batch, 144, 0) is batch
+
+
+@pytest.mark.parametrize("token_budget", [128, 256])
+def test_inference_ple_padding_real_run_packs_training_and_validation_without_reselecting(
+    tmp_path, monkeypatch, token_budget
+):
+    train = [replace(_inference_checkpoint_loss_ROWS[0], question=f"train{index}") for index in range(10)]
+    validation = [_inference_checkpoint_loss_ROWS[1]]
+    cfg = SimpleNamespace(
+        config_id=inference_rl_check._FLASHNEXT_CONFIG_ID,
+        model_name="/actual/local/model",
+        n_gpus=16,
+        sp_size=16,
+        dp_size=1,
+        max_tokens_per_mb=token_budget,
+        sub_job={},
+        training={
+            "model_provider": "prime_rl",
+            "train_batch_size": 1,
+            "optimizer": {"lr": 2e-5},
+        },
+    )
+    ctx = SimpleNamespace(cfg=cfg, workdir=tmp_path, attn_implementation="qsa_flex")
+    monkeypatch.setattr(
+        inference_rl_check.gsm8k,
+        "load_tokenizer",
+        lambda path: SimpleNamespace(pad_token_id=0, eos_token_id=0),
+    )
+    monkeypatch.setattr(
+        inference_rl_check.gsm8k,
+        "read_rows",
+        lambda split, **kwargs: train if split == inference_rl_check.TRAIN_SPLIT else validation,
+    )
+    monkeypatch.setattr(inference_rl_check.gsm8k, "tokenize_examples", lambda tokenizer, rows: rows)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "select_by_token_budget", lambda *args: (validation, 4))
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(
+            model_type="qwen4_exp_text",
+            num_hidden_layers=48,
+            ngram_size=3,
+            ple_conv_kernel_size=4,
+        ),
+    )
+    monkeypatch.setattr(inference_rl_check, "build_payload", lambda *args, **kwargs: {})
+    real_pack, real_validation_pack = inference_rl_check.pack, inference_rl_check.pack_logit_aligned
+    packed = []
+
+    def training_body(batch, **kwargs):
+        packed.append(batch)
+        return real_pack(batch, **kwargs)
+
+    def validation_body(batch):
+        packed.append(batch)
+        return real_validation_pack(batch)
+
+    monkeypatch.setattr(inference_rl_check, "pack", training_body)
+    monkeypatch.setattr(inference_rl_check, "pack_logit_aligned", validation_body)
+
+    def no_gateway(*args, **kwargs):
+        raise RuntimeError("stop before network")
+
+    monkeypatch.setattr(inference_rl_check, "gateway", no_gateway)
+    if token_budget == 128:
+        with pytest.raises(ValueError, match="unchanged token budget; rows cannot be dropped"):
+            inference_rl_check._run(ctx)
+        assert packed == []
+    else:
+        with pytest.raises(RuntimeError, match="stop before network"):
+            inference_rl_check._run(ctx)
+        assert len(packed) == inference_rl_check.TRAIN_STEPS + 1
+        for batch, row in zip(packed, validation + train):
+            assert batch.rows == 1 and batch.seq_len == 144
+            assert batch.input_ids[0, : row.length].tolist() == list(row.input_ids)
+            assert batch.active_tokens == row.answer_tokens
+
+
+def test_inference_checkpoint_loss_agreement_inside_the_gate_passes_and_outside_it_fails() -> None:
+    context = SimpleNamespace(config_id="example", cfg=SimpleNamespace(gpu_type="h200"))
+    inside = inference_rl_check.verdict(context, 1.75, 1.7505)
+    outside = inference_rl_check.verdict(context, 1.75, 1.753)
+    assert inside.outcome is Outcome.PASS
+    assert inside.mismatches == []
+    assert inside.metrics["stated_criterion_abs"] == 0.001
+    assert outside.outcome is Outcome.FAIL
+    assert [mismatch.name for mismatch in outside.mismatches] == [inference_rl_check.QUANTITY]
+    assert outside.metrics["reference_cross_entropy"] == 1.75
+    assert outside.metrics["target_cross_entropy"] == 1.753
+    assert outside.metrics["max_abs_diff"] == pytest.approx(0.003)
+
+
+def test_inference_checkpoint_loss_b200_uses_three_milliabsolute_gate() -> None:
+    context = SimpleNamespace(config_id="b200-example", cfg=SimpleNamespace(gpu_type="b200"))
+    result = inference_rl_check.verdict(context, 4.299332, 4.297708)
+    assert result.outcome is Outcome.PASS
+    assert result.metrics["stated_criterion_abs"] == 0.003
+    assert result.metrics["max_abs_diff"] == pytest.approx(0.001624)
+
+
+def _inference_checkpoint_loss_generate_results():
+    return [
+        {
+            "prompt_len": row.length,
+            "prompt_logprobs": [
+                None,
+                *[
+                    {999: {"logprob": -99.0}, str(token): {"logprob": -float(position)}}
+                    for position, token in enumerate(row.input_ids[1:])
+                ],
+            ],
+            "token_ids": [999],
+        }
+        for row in _inference_checkpoint_loss_ROWS
+    ]
+
+
+def test_inference_checkpoint_loss_cortex_selects_expected_prompt_tokens_not_first_dictionary_entries():
+    results = _inference_checkpoint_loss_generate_results()
+    results[0]["prompt_logprobs"][1] = {
+        999: {"logprob": -99.0},
+        _inference_checkpoint_loss_ROWS[0].input_ids[1]: -0.0,
+    }
+    normalized = inference_rl_check.cortex_prompt_logprobs(results, _inference_checkpoint_loss_ROWS)
+    assert [row["token_ids"] for row in normalized] == [
+        list(row.input_ids[1:]) for row in _inference_checkpoint_loss_ROWS
+    ]
+    assert inference_rl_check.target_answer_logprobs(normalized, _inference_checkpoint_loss_ROWS) == [
+        [-2.0, -3.0, -4.0],
+        [-1.0, -2.0],
+    ]
+
+
+@pytest.mark.parametrize(
+    "results",
+    [
+        None,
+        {},
+        [],
+        _inference_checkpoint_loss_generate_results()[:1],
+        _inference_checkpoint_loss_generate_results() + [{}],
+    ],
+)
+def test_inference_checkpoint_loss_cortex_rejects_wrong_generate_row_counts(results):
+    with pytest.raises(RuntimeError, match="one row per validation example"):
+        inference_rl_check.cortex_prompt_logprobs(results, _inference_checkpoint_loss_ROWS)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "non_dict_row",
+        "missing_positions",
+        "short_positions",
+        "long_positions",
+        "initial_dict",
+        "interior_none",
+        "empty_position",
+        "missing_token",
+        "duplicate_token",
+        "wrong_prompt_length",
+        "missing_logprob",
+        "nan",
+        "inf",
+        "bool",
+        "text",
+    ],
+)
+def test_inference_checkpoint_loss_cortex_rejects_malformed_prompt_logprobs(change):
+    results = _inference_checkpoint_loss_generate_results()
+    row = results[0]
+    token = _inference_checkpoint_loss_ROWS[0].input_ids[1]
+    if change == "non_dict_row":
+        results[0] = None
+    elif change == "missing_positions":
+        del row["prompt_logprobs"]
+    elif change == "short_positions":
+        row["prompt_logprobs"].pop()
+    elif change == "long_positions":
+        row["prompt_logprobs"].append({token: -1.0})
+    elif change == "initial_dict":
+        row["prompt_logprobs"][0] = {}
+    elif change == "wrong_prompt_length":
+        row["prompt_len"] += 1
+    else:
+        values = {
+            "interior_none": None,
+            "empty_position": {},
+            "missing_token": {999: {"logprob": -1.0}},
+            "duplicate_token": {token: -1.0, str(token): -1.0},
+            "missing_logprob": {token: {"rank": 1}},
+            "nan": {token: {"logprob": float("nan")}},
+            "inf": {token: {"logprob": float("-inf")}},
+            "bool": {token: {"logprob": True}},
+            "text": {token: {"logprob": "-1.0"}},
+        }
+        row["prompt_logprobs"][1] = values[change]
+    with pytest.raises(RuntimeError):
+        inference_rl_check.cortex_prompt_logprobs(results, _inference_checkpoint_loss_ROWS)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        0,
+        -1,
+        _inference_checkpoint_loss_ROWS[0].length,
+        _inference_checkpoint_loss_ROWS[0].length + 1,
+    ],
+)
+def test_inference_checkpoint_loss_cortex_rejects_invalid_answer_boundaries(boundary):
+    examples = [
+        replace(_inference_checkpoint_loss_ROWS[0], n_prompt=boundary),
+        _inference_checkpoint_loss_ROWS[1],
+    ]
+    with pytest.raises(RuntimeError, match="answer span"):
+        inference_rl_check.cortex_prompt_logprobs(_inference_checkpoint_loss_generate_results(), examples)
+
+
+@pytest.mark.parametrize(
+    "results",
+    [
+        [],
+        _inference_checkpoint_loss_positional_log_prob_results(_inference_checkpoint_loss_ROWS)[:1],
+        _inference_checkpoint_loss_positional_log_prob_results(_inference_checkpoint_loss_ROWS) + [{}],
+    ],
+)
+def test_inference_checkpoint_loss_target_extraction_does_not_silently_truncate_rows(
+    results,
+):
+    with pytest.raises(RuntimeError, match="validation examples"):
+        inference_rl_check.target_answer_logprobs(results, _inference_checkpoint_loss_ROWS)
+
+
+@pytest.mark.parametrize("shape", [(1, 6), (3, 6), (2, 6, 1)])
+def test_inference_checkpoint_loss_reference_extraction_requires_exact_rows_and_rank(
+    shape,
+):
+    with pytest.raises(RuntimeError, match="two-dimensional row"):
+        inference_rl_check.reference_answer_logprobs(torch.zeros(shape), _inference_checkpoint_loss_ROWS)
+
+
+def test_inference_checkpoint_loss_nonfinite_answer_scores_fail_instead_of_passing_the_gate():
+    values = _inference_checkpoint_loss_positional_logprobs_tensor(_inference_checkpoint_loss_ROWS, 6)
+    values[0, _inference_checkpoint_loss_ROWS[0].n_prompt] = float("nan")
+    with pytest.raises(RuntimeError, match="finite"):
+        inference_rl_check.reference_answer_logprobs(values, _inference_checkpoint_loss_ROWS)
+    results = _inference_checkpoint_loss_positional_log_prob_results(_inference_checkpoint_loss_ROWS)
+    results[0]["logprobs"][0] = float("nan")
+    with pytest.raises(RuntimeError, match="finite"):
+        inference_rl_check.target_answer_logprobs(results, _inference_checkpoint_loss_ROWS)
+
+
+@pytest.mark.parametrize("model_name", [None, "", "   ", "/node/local/model"])
+def test_inference_checkpoint_loss_cortex_requires_full_configured_model_before_loading_tokenizer(
+    model_name, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        inference_rl_check.gsm8k,
+        "load_tokenizer",
+        lambda *args: pytest.fail("must reject before tokenizer load"),
+    )
+    ctx = SimpleNamespace(
+        client_backend=CortexConfig(base_url="http://unused"),
+        cfg=SimpleNamespace(model_name=model_name),
+        target_model_name="published-reduced-fixture",
+        spec=SimpleNamespace(model=SimpleNamespace(cache_path="/local/reference")),
+    )
+    with pytest.raises(ValueError, match="full configured model"):
+        inference_rl_check._run(ctx)
+
+
+def _inference_export_locality_node(host="127.0.0.1", slots=8):
+    return {
+        "host": host,
+        "slots": slots,
+        "hostname": socket.gethostname(),
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "python": sys.executable,
+        "python_sha256": hashlib.sha256(Path(sys.executable).resolve().read_bytes()).hexdigest(),
+    }
+
+
+@pytest.fixture
+def _inference_export_locality_admission(monkeypatch, tmp_path):
+    hostfile = tmp_path / "hostfile"
+    hostfile.write_text("127.0.0.1 slots=8\n")
+    monkeypatch.setattr(export, "_LOCAL_HOSTFILE", hostfile)
+    return {
+        "allocation_id": "test-allocation",
+        "hostfile_content": hostfile.read_text(),
+        "hostfile_sha256": hashlib.sha256(hostfile.read_bytes()).hexdigest(),
+        "nodes": [_inference_export_locality_node()],
+    }
+
+
+@pytest.fixture
+def _inference_export_prescribed_hostfile(_inference_export_locality_admission, monkeypatch, tmp_path):
+    hostfile = export._LOCAL_HOSTFILE
+    target = tmp_path / "data-fast-hostfile"
+    hostfile.rename(target)
+    hostfile.symlink_to(target)
+    monkeypatch.setattr(export, "_LOCAL_HOSTFILE_TARGET", target)
+    return _inference_export_locality_admission
+
+
+_inference_sampling_topology_MODEL_EXPERTS = {
+    "Qwen/Qwen3-8B": {},
+    "Qwen/Qwen3.8-Flash-Next": {"num_experts": 512},
+    "zai-org/GLM-5.3-Flash": {"n_routed_experts": 288},
+    "zai-org/GLM-5.3-Flash-BF16": {"n_routed_experts": 288},
+}
+
+
+@pytest.fixture(autouse=False)
+def _inference_sampling_model_configs(monkeypatch):
+    read = inference_rl_check._model_config
+
+    def model_config(source):
+        if source in _inference_sampling_topology_MODEL_EXPERTS:
+            return {"text_config": dict(_inference_sampling_topology_MODEL_EXPERTS[source])}
+        return read(source)
+
+    monkeypatch.setattr(inference_rl_check, "_model_config", model_config)
+
+
+_local_cortex_inference_FULL_CONFIG = {
+    "model_type": "qwen3",
+    "architectures": ["Qwen3ForCausalLM"],
+    "num_hidden_layers": 36,
+    "hidden_size": 4096,
+    "intermediate_size": 12288,
+    "vocab_size": 151936,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "tie_word_embeddings": False,
+}
+
+_local_cortex_inference_ROWS = [
+    gsm8k.Example(
+        question="validation0",
+        prompt="p",
+        completion=" a",
+        input_ids=(1, 2, 3),
+        n_prompt=1,
+    ),
+    gsm8k.Example(
+        question="validation1",
+        prompt="p",
+        completion=" b",
+        input_ids=(1, 4, 5),
+        n_prompt=1,
+    ),
+]
+
+
+class _local_cortex_inference_Tokenizer:
+    special_tokens_map = {"eos_token": "eos"}
+
+    def get_vocab(self):
+        return {"p": 1, "a": 2, "b": 4, "eos": 5}
+
+    def save_pretrained(self, path):
+        (path / "tokenizer.json").write_text(json.dumps({"model": {"vocab": self.get_vocab()}}))
+        (path / "tokenizer_config.json").write_text(json.dumps(self.special_tokens_map))
+
+
+@pytest.fixture
+def _local_cortex_inference_export_factory(tmp_path, monkeypatch):
+    source = tmp_path / "source-index.json"
+    index = {
+        "metadata": {"total_size": 4},
+        "weight_map": {"model.weight": "model.safetensors"},
+    }
+    source.write_text(json.dumps(index))
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(**_local_cortex_inference_FULL_CONFIG),
+    )
+    monkeypatch.setattr(hub, "cached_file", lambda *args, **kwargs: str(source))
+    monkeypatch.setattr(inference_rl_check.gsm8k, "load_tokenizer", lambda *args: _local_cortex_inference_Tokenizer())
+
+    def create(path):
+        path.mkdir(parents=True)
+        (path / "config.json").write_text(json.dumps(_local_cortex_inference_FULL_CONFIG))
+        (path / "model.safetensors.index.json").write_text(json.dumps(index))
+        save_file(
+            {"model.weight": torch.ones(2, dtype=torch.bfloat16)},
+            str(path / "model.safetensors"),
+        )
+        return path
+
+    return create
+
+
+def _local_cortex_inference_context(tmp_path, backend=None):
+    config_path, _ = _synthetic_config_spec(tmp_path / "inputs")
+    cfg = load_config(config_path)
+    return SimpleNamespace(
+        cfg=cfg,
+        config_id=cfg.config_id,
+        client_backend=backend or CortexConfig(base_url="http://127.0.0.1:8003"),
+        attn_implementation="sdpa",
+        workdir=tmp_path,
+        target_model_name="must-not-use-reduced",
+        spec=SimpleNamespace(model=SimpleNamespace(cache_path="/unavailable-reduced")),
+    )
+
+
+def test_local_cortex_inference_local_sampling_uses_exact_export_same_backend_one_gpu_no_source(
+    tmp_path,
+    _local_cortex_inference_export_factory,
+    _inference_export_prescribed_hostfile,
+):
+    ctx = _local_cortex_inference_context(tmp_path)
+    weights = _local_cortex_inference_export_factory(tmp_path / "global_step10")
+    ctx.inference_export_allocation = _inference_export_prescribed_hostfile
+    _local_cortex_inference_Tokenizer().save_pretrained(weights)
+    ctx._inference_export_locality = export.distribute_local_inference_export(
+        weights, ctx.inference_export_allocation, timeout_s=30
+    )
+    config = inference_rl_check.local_cortex_sampling_config(ctx, ctx.client_backend, weights, 10240)
+    payload = config.to_cortex()[0]
+    assert config.backend == ctx.client_backend
+    assert config.hardware == "H200"
+    assert payload["model_name"] == str(weights)
+    assert payload["inference_config"]["n_gpus"] == 1
+    assert config.source_checkpoint_info is None
+    assert "source_checkpoint_info" not in payload
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        CortexConfig(base_url="https://remote"),
+        CortexConfig(base_url="http://127.0.0.1:8003", pat="test-not-a-credential"),
+        CortexConfig(base_url="http://127.0.0.1:8003/invalid"),
+    ],
+)
+def test_local_cortex_inference_local_sampling_refuses_nonlocal_or_authenticated_backend(tmp_path, backend):
+    with pytest.raises(ValueError, match="local Cortex"):
+        inference_rl_check.local_cortex_sampling_config(
+            _local_cortex_inference_context(tmp_path, backend), backend, tmp_path, 10240
+        )
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "reduced_config",
+        "missing_config",
+        "remote_code",
+        "missing_index",
+        "missing_tensor",
+        "unsafe_shard",
+        "missing_shard",
+        "extra_shard",
+        "symlink_shard",
+        "wrong_dtype",
+        "wrong_byte_count",
+        "invalid_metadata",
+        "truncated_weights",
+    ],
+)
+def test_local_cortex_inference_local_export_rejects_incomplete_or_mismatched_weights(
+    tmp_path, _local_cortex_inference_export_factory, broken
+):
+    weights = _local_cortex_inference_export_factory(tmp_path / "weights")
+    if broken in {"reduced_config", "remote_code"}:
+        config = dict(_local_cortex_inference_FULL_CONFIG)
+        config.update({"num_hidden_layers": 4} if broken == "reduced_config" else {"auto_map": {"x": "y"}})
+        (weights / "config.json").write_text(json.dumps(config))
+    elif broken == "missing_config":
+        (weights / "config.json").rename(weights / "missing-config")
+    elif broken == "missing_index":
+        (weights / "model.safetensors.index.json").rename(weights / "missing-index")
+    elif broken in {"missing_tensor", "unsafe_shard", "wrong_byte_count"}:
+        index = json.loads((weights / "model.safetensors.index.json").read_text())
+        if broken == "missing_tensor":
+            index["weight_map"] = {"different": "model.safetensors"}
+        elif broken == "unsafe_shard":
+            index["weight_map"]["model.weight"] = "../model.safetensors"
+        else:
+            index["metadata"]["total_size"] = 999
+        (weights / "model.safetensors.index.json").write_text(json.dumps(index))
+    elif broken == "missing_shard":
+        (weights / "model.safetensors").rename(weights / "missing-shard")
+    elif broken == "extra_shard":
+        save_file({"x": torch.zeros(1)}, str(weights / "extra.safetensors"))
+    elif broken == "symlink_shard":
+        (weights / "model.safetensors").rename(tmp_path / "outside.safetensors")
+        (weights / "model.safetensors").symlink_to(tmp_path / "outside.safetensors")
+    elif broken == "wrong_dtype":
+        save_file({"model.weight": torch.ones(2)}, str(weights / "model.safetensors"))
+    elif broken == "invalid_metadata":
+        (weights / "config.json").write_text("[]")
+    elif broken == "truncated_weights":
+        (weights / "model.safetensors").write_bytes(b"bad")
+    with pytest.raises(Exception):
+        inference_rl_check.validate_local_inference_export(_local_cortex_inference_context(tmp_path), weights)
+
+
+@pytest.mark.parametrize("broken", ["path", "tag", "version", "wrong_step", "tokenizer"])
+def test_local_cortex_inference_save_receipt_and_tokenizer_fail_closed(
+    tmp_path, _local_cortex_inference_export_factory, monkeypatch, broken
+):
+    ctx = _local_cortex_inference_context(tmp_path)
+    root = tmp_path / "save"
+    root.mkdir()
+    _local_cortex_inference_export_factory(root / "global_step10")
+    monkeypatch.setattr(inference_rl_check, "correctness_workdir", lambda prefix: root)
+    result = {
+        "checkpoint_path": str(root),
+        "checkpoint_tag": "global_step10",
+        "version": 10,
+    }
+    if broken == "path":
+        result["checkpoint_path"] = str(tmp_path)
+    elif broken == "tag":
+        result["checkpoint_tag"] = "cp_unsupported"
+    elif broken == "version":
+        result["version"] = 9
+    elif broken == "wrong_step":
+        result.update(checkpoint_tag="global_step9", version=9)
+    elif broken == "tokenizer":
+
+        class WrongTokenizer(_local_cortex_inference_Tokenizer):
+
+            def get_vocab(self):
+                return {"wrong": 999}
+
+        monkeypatch.setattr(inference_rl_check.gsm8k, "load_tokenizer", lambda path: WrongTokenizer())
+    client = SimpleNamespace(save_checkpoint=lambda **kwargs: result)
+    with pytest.raises(RuntimeError):
+        inference_rl_check.save_local_inference_checkpoint(
+            ctx, ctx.client_backend, client, _local_cortex_inference_Tokenizer()
+        )
+    assert root.exists()
+    assert (root / "global_step10/model.safetensors").exists()
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_local_cortex_inference_local_execution_preserves_recipe_and_closes_owned_clients(
+    tmp_path,
+    _local_cortex_inference_export_factory,
+    _inference_export_prescribed_hostfile,
+    monkeypatch,
+    malformed,
+):
+    ctx = _local_cortex_inference_context(tmp_path)
+    ctx.inference_export_allocation = _inference_export_prescribed_hostfile
+    events = []
+    saved = []
+
+    def save(**kwargs):
+        saved.append(kwargs)
+        root = inference_rl_check.Path(kwargs["path"])
+        _local_cortex_inference_export_factory(root / "global_step10")
+        return {
+            "checkpoint_path": str(root),
+            "checkpoint_tag": "global_step10",
+            "version": 10,
+        }
+
+    @contextmanager
+    def gateway(directory, slots, **kwargs):
+        assert kwargs["backend"] is ctx.client_backend
+        assert slots == 5
+        events.append("gateway-enter")
+        try:
+            yield "session"
+        finally:
+            events.append("gateway-exit")
+
+    @contextmanager
+    def training(session, payload):
+        assert payload["model_name"] == "Qwen/Qwen3-8B"
+        events.append("training-enter")
+        try:
+            yield SimpleNamespace(client=SimpleNamespace(save_checkpoint=save))
+        finally:
+            events.append("training-exit")
+
+    @contextmanager
+    def sampling(config):
+        assert events[-1] == "training-exit"
+        assert config.source_checkpoint_info is None
+        assert config.to_cortex()[0]["model_name"].endswith("/global_step10")
+        events.append("sampling-enter")
+        results = [
+            {
+                "prompt_len": row.length,
+                "prompt_logprobs": [
+                    None,
+                    *[{str(token): {"logprob": -1.0}} for token in row.input_ids[1:]],
+                ],
+            }
+            for row in _local_cortex_inference_ROWS
+        ]
+        if malformed:
+            results[0]["prompt_logprobs"][1] = {999: -1.0}
+        try:
+            yield SimpleNamespace(generate=lambda *args, **kwargs: results)
+        finally:
+            events.append("sampling-exit")
+
+    def read_rows(path, count=None):
+        return (
+            [
+                gsm8k.Example(
+                    question=f"train{i}",
+                    prompt="p",
+                    completion=" a",
+                    input_ids=(1, 2, 3),
+                    n_prompt=1,
+                )
+                for i in range(count)
+            ]
+            if count is not None
+            else _local_cortex_inference_ROWS
+        )
+
+    learning_rates = []
+    monkeypatch.setattr(inference_rl_check, "gateway", gateway)
+    monkeypatch.setattr(inference_rl_check, "running_job", training)
+    monkeypatch.setattr(inference_rl_check, "CorrectnessClient", sampling)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "read_rows", read_rows)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "tokenize_examples", lambda tokenizer, rows: rows)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "padding_token_id", lambda tokenizer: 0)
+    monkeypatch.setattr(
+        inference_rl_check.gsm8k,
+        "select_by_token_budget",
+        lambda *args: (_local_cortex_inference_ROWS, 3),
+    )
+    monkeypatch.setattr(
+        inference_rl_check,
+        "fwd_bwd_step",
+        lambda *args, **kwargs: learning_rates.append(kwargs["learning_rate"]) or SimpleNamespace(avg_loss=2.0),
+    )
+    monkeypatch.setattr(inference_rl_check, "forward_logprobs", lambda *args: torch.full((2, 3), -1.0))
+    monkeypatch.setattr(
+        inference_rl_check,
+        "save_and_resolve_checkpoint_id",
+        lambda *args: pytest.fail("no hosted catalog"),
+    )
+    monkeypatch.setattr(
+        inference_rl_check,
+        "_onprem_sampling_and_reload",
+        lambda *args: pytest.fail("no reload diagnostic"),
+    )
+    result = inference_rl_check.run(ctx)[0]
+    assert result.outcome is (TestOutcome.FAIL if malformed else TestOutcome.PASS)
+    assert learning_rates == [inference_rl_check.configured_learning_rate(ctx.cfg)] * 10
+    assert len(saved) == 1
+    assert saved[0]["checkpoint_type"] == "weights-only"
+    assert saved[0]["export_hf"] is False
+    assert saved[0]["path"].startswith("/data-fast/")
+    assert events == [
+        "gateway-enter",
+        "training-enter",
+        "training-exit",
+        "sampling-enter",
+        "sampling-exit",
+        "gateway-exit",
+    ]
+    if not malformed:
+        assert result.metrics["train_steps"] == 10
+        assert result.metrics["stated_criterion_abs"] == 0.001
+        assert result.metrics["learning_rate"] == inference_rl_check.configured_learning_rate(ctx.cfg)
+
+
+@pytest.fixture
+def _standalone_checkpoint_catalog(_operator_api_catalog):
+    for spec_path in (_operator_api_catalog / "specs").glob("*.json"):
+        spec = Spec.read(spec_path)
+        if "checkpoint-resume-loss" not in spec.applicable_tests:
+            spec.applicable_tests.append("checkpoint-resume-loss")
+        spec.test_tolerances["checkpoint-resume-loss"] = Tolerance(absolute=0.001)
+        spec.write(spec_path)
+    return _operator_api_catalog
+
+
+_SELFTEST_FIXTURES += (
+    "_e2e_reference_records_ctx",
+    "_inference_export_locality_admission",
+    "_inference_export_prescribed_hostfile",
+    "_inference_sampling_model_configs",
+    "_local_cortex_inference_export_factory",
+    "_standalone_checkpoint_catalog",
+)
+_SELFTEST_GROUPS["operator_interface"] += (
+    "test_checkpoint_regression_owns_bridge_and_restores_flags_after_both_arms",
+    "test_checkpoint_automatic_bridge_does_not_replace_unsupported_or_external_target",
+    "test_checkpoint_automatic_bridge_does_not_mix_first_two_fixture_contracts",
+    "test_checkpoint_bridge_failure_restores_flags_and_retains_unsafe_shutdown",
+)
+_SELFTEST_GROUPS["reference_records"] += (
+    "test_checkpoint_calibration_calibration_preserves_config_accumulation_and_identical_work",
+)
+_SELFTEST_GROUPS["lora_training"] += (
+    "test_e2e_reference_records_prepared_regression_runs_one_target_and_zero_hf",
+    "test_e2e_reference_records_missing_record_stops_before_target_and_prints_full_traceback",
+    "test_e2e_reference_records_corrupt_record_cannot_fall_back_to_hf",
+    "test_e2e_reference_records_shared_sft_source_is_bound_and_drift_requires_explicit_preparation",
+    "test_e2e_reference_records_old_unbound_e2e_record_is_not_silently_relabelled",
+    "test_e2e_reference_records_incomplete_or_nonfinite_scalars_stop_before_target",
+    "test_e2e_reference_records_input_or_workload_drift_requires_a_new_record_before_target",
+    "test_e2e_reference_records_relocated_source_paths_preserve_identity_and_sequential_selection",
+    "test_e2e_reference_records_replay_tampering_after_record_load_stops_before_target",
+    "test_e2e_reference_records_explicit_preparation_runs_hf_once_publishes_scalars_and_never_runs_target",
+    "test_e2e_reference_records_preparation_exception_propagates_instead_of_becoming_empty_success",
+    "test_e2e_reference_records_preparation_requires_explicit_mode",
+    "test_e2e_reference_records_corrupt_existing_record_is_not_reprepared",
+    "test_e2e_reference_records_unsupported_lora_init_fails_before_hf_or_target",
+    "test_e2e_reference_records_staged_dataset_root_must_be_fast_storage",
+    "test_e2e_reference_records_reference_options_are_shared_with_hf_command",
+    "test_e2e_sft_train_validate_mixer_packing_is_selected_from_checkpoint_layers",
+    "test_e2e_sft_train_validate_mixer_packing_keeps_each_sequence_in_its_own_reference_call",
+    "test_e2e_sft_train_validate_every_step_gets_its_own_batch_from_the_training_slice",
+    "test_e2e_sft_train_validate_a_slice_that_does_not_fill_the_steps_is_refused",
+    "test_e2e_sft_train_validate_both_engines_are_handed_the_same_replay_files_in_the_same_order",
+    "test_e2e_sft_train_validate_the_held_out_request_carries_logit_aligned_labels",
+    "test_e2e_sft_train_validate_the_training_requests_carry_the_convention_their_dispatch_expects",
+    "test_e2e_sft_train_validate_the_verdict_gates_on_the_final_training_loss_and_the_validation_loss",
+    "test_e2e_sft_train_validate_two_identical_trajectories_pass_and_still_record_every_step",
+    "test_e2e_sft_train_validate_a_mid_run_disagreement_that_closes_by_the_final_step_does_not_decide_the_outcome",
+    "test_e2e_sft_train_validate_a_disagreement_at_step_one_is_read_as_the_forward_and_not_as_accumulation",
+    "test_e2e_sft_train_validate_a_disagreement_that_appears_later_is_read_as_accumulation",
+    "test_e2e_sft_train_validate_an_onset_at_the_second_step_counts_one_elapsed_optimizer_step",
+    "test_e2e_sft_train_validate_the_final_training_loss_fails_on_its_own",
+    "test_e2e_sft_train_validate_a_validation_disagreement_fails_on_its_own",
+    "test_e2e_sft_train_validate_the_first_and_widest_step_are_reported_whatever_the_verdict",
+    "test_e2e_sft_train_validate_the_stated_gate_decides_the_outcome",
+    "test_e2e_sft_train_validate_reference_fused_cross_entropy_matches_product_selection",
+    "test_e2e_sft_train_validate_reference_uses_independent_unfused_pytorch_adamw",
+    "test_e2e_sft_train_validate_trajectories_of_different_lengths_are_refused",
+    "test_e2e_sft_train_validate_the_optimizer_moments_persist_across_steps",
+    "test_e2e_sft_train_validate_a_step_reads_the_moments_the_step_before_it_wrote",
+    "test_e2e_sft_train_validate_the_step_is_written_back_into_the_model",
+    "test_e2e_sft_train_validate_the_single_step_reference_cannot_be_looped",
+    "test_e2e_sft_train_validate_a_gradient_missing_for_an_owned_parameter_is_refused",
+    "test_e2e_sft_train_validate_an_optimizer_that_is_not_adamw_is_refused",
+)
+_SELFTEST_GROUPS["checkpoint_state"] = (
+    "test_checkpoint_resume_identical_losses_pass",
+    "test_checkpoint_resume_a_final_loss_inside_the_tolerance_passes",
+    "test_checkpoint_resume_a_final_loss_outside_the_tolerance_fails",
+    "test_checkpoint_resume_a_control_disagreement_is_explained_rather_than_blamed_on_the_resume",
+    "test_checkpoint_resume_a_resumed_arctic_job_loads_the_saved_path_after_creation",
+    "test_checkpoint_resume_arctic_checkpoint_reference_is_the_saved_path",
+    "test_checkpoint_resume_every_iteration_gets_its_own_batch",
+    "test_checkpoint_resume_the_resumed_job_continues_the_data_order_at_batch_11",
+    "test_checkpoint_resume_every_iteration_steps_at_the_check_s_own_learning_rate",
+    "test_checkpoint_resume_gas4_uses_identical_plain_requests_for_uninterrupted_and_resumed_jobs",
+    "test_checkpoint_resume_gateway_transport_preserves_config_accumulation_for_all_three_jobs",
+    "test_checkpoint_resume_a_case_that_raises_fails_that_case_alone",
+    "test_checkpoint_resume_loss_range_gate_is_twice_the_range_rounded_up",
+    "test_checkpoint_resume_a_zero_loss_range_still_meets_the_minimum_gate",
+)
+_SELFTEST_AUTO_FIXTURES["checkpoint_state"] = ()
+_SELFTEST_GROUPS["local_transport"] += ("test_checkpoint_resume_owned_cancellation_failure_stops_before_next_arm",)
+_SELFTEST_GROUPS["inference_checkpoint_loss"] = (
+    "test_inference_checkpoint_loss_exported_checkpoint_reuses_the_validated_tokenizer",
+    "test_inference_checkpoint_loss_correctness_sampling_disables_cuda_graphs",
+    "test_inference_checkpoint_loss_sampling_payload_accepts_real_server_schema",
+    "test_inference_checkpoint_loss_forward_request_asks_for_per_token_logprobs",
+    "test_inference_checkpoint_loss_forward_request_attends_to_prompts_and_masks_only_padding",
+    "test_inference_checkpoint_loss_the_reduction_is_the_negative_mean_over_every_answer_token",
+    "test_inference_checkpoint_loss_the_reduction_pools_across_rows_rather_than_averaging_row_means",
+    "test_inference_checkpoint_loss_the_reduction_refuses_an_empty_batch",
+    "test_inference_checkpoint_loss_the_training_side_reads_the_logits_that_predict_the_answer_tokens",
+    "test_inference_checkpoint_loss_the_sampling_side_reads_the_same_logit_positions",
+    "test_inference_checkpoint_loss_the_two_sides_agree_when_the_model_does",
+    "test_inference_checkpoint_loss_a_row_carrying_a_logprob_for_position_zero_is_refused",
+    "test_inference_checkpoint_loss_a_row_scored_against_other_tokens_is_refused",
+    "test_inference_checkpoint_loss_unshifted_labels_would_score_the_wrong_span",
+    "test_inference_checkpoint_loss_the_steps_consume_the_training_slice_once_each",
+    "test_inference_ple_padding_floor_uses_effective_offline_config",
+    "test_inference_ple_padding_refuses_missing_or_invalid_config",
+    "test_inference_ple_padding_leaves_unaffected_routes_without_config_reads",
+    "test_inference_ple_padding_survives_real_pack_and_all_sequence_shards",
+    "test_inference_ple_padding_already_long_rows_are_identity_noop",
+    "test_inference_ple_padding_real_run_packs_training_and_validation_without_reselecting",
+    "test_inference_checkpoint_loss_agreement_inside_the_gate_passes_and_outside_it_fails",
+    "test_inference_checkpoint_loss_b200_uses_three_milliabsolute_gate",
+    "test_inference_checkpoint_loss_cortex_selects_expected_prompt_tokens_not_first_dictionary_entries",
+    "test_inference_checkpoint_loss_cortex_rejects_wrong_generate_row_counts",
+    "test_inference_checkpoint_loss_cortex_rejects_malformed_prompt_logprobs",
+    "test_inference_checkpoint_loss_cortex_rejects_invalid_answer_boundaries",
+    "test_inference_checkpoint_loss_target_extraction_does_not_silently_truncate_rows",
+    "test_inference_checkpoint_loss_reference_extraction_requires_exact_rows_and_rank",
+    "test_inference_checkpoint_loss_nonfinite_answer_scores_fail_instead_of_passing_the_gate",
+    "test_inference_checkpoint_loss_cortex_requires_full_configured_model_before_loading_tokenizer",
+    "test_local_cortex_inference_local_sampling_uses_exact_export_same_backend_one_gpu_no_source",
+    "test_local_cortex_inference_local_sampling_refuses_nonlocal_or_authenticated_backend",
+    "test_local_cortex_inference_local_export_rejects_incomplete_or_mismatched_weights",
+    "test_local_cortex_inference_save_receipt_and_tokenizer_fail_closed",
+    "test_local_cortex_inference_local_execution_preserves_recipe_and_closes_owned_clients",
+)
+_SELFTEST_AUTO_FIXTURES["inference_checkpoint_loss"] = ("_inference_sampling_model_configs",)
+
+
+@pytest.fixture
+def _native_checkpoint_bridge(monkeypatch):
+    from fastapi import FastAPI
+
+    from arctic_platform.correctness.harness import gateway
+
+    parents = {}
+    snowapi = SimpleNamespace(_parents=parents)
+    monkeypatch.setitem(sys.modules, "dss.ray_dss", SimpleNamespace(gateway_snowapi=snowapi))
+    state = SimpleNamespace(
+        calls=[],
+        verified=[],
+        roots=[],
+        counter=0,
+        response={},
+        create_error=None,
+        closed=False,
+        created=[],
+        replicated=[],
+        replication_error=None,
+        events=[],
+    )
+    zone = SimpleNamespace(num_gpus=4, nodes=[SimpleNamespace(model_dump=lambda **kw: {"host": "node-a", "gpus": 4})])
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            state.closed = True
+
+    gw = SimpleNamespace(app=FastAPI(lifespan=lifespan), _jobs={})
+
+    async def create(config):
+        if state.create_error:
+            raise state.create_error
+        state.created.append(config.model_dump(mode="json", by_alias=True))
+        state.counter += 1
+        child = f"child-{state.counter}"
+        gw._jobs[child] = zone
+        parents[child] = SimpleNamespace(
+            state="running",
+            cancel_requested=False,
+            children={"training": SimpleNamespace(job_id=child, status="ready")},
+        )
+        return child
+
+    async def request(zone_arg, method, path, **kwargs):
+        assert zone_arg is zone
+        state.calls.append((method, path, copy.deepcopy(kwargs)))
+        state.events.append(path.rsplit("/", 1)[-1])
+        child = path.split("/")[-2]
+        body = kwargs["json_body"]
+        return {
+            "job_id": child,
+            "checkpoint_path": body.get("path", "/tmp/dss.ray_dss/ds/job-owned-store"),
+            "checkpoint_tag": "global_step10",
+            "version": 10,
+            "checkpoint_id": body.get("checkpoint_id"),
+            "stage_path": "",
+            **state.response,
+        }
+
+    def retain(root):
+        state.roots.append(str(root))
+        return {
+            "path": str(root),
+            "source_job_id": "owned-store",
+            "native_path": "/tmp/dss.ray_dss/ds/job-owned-store",
+        }
+
+    gw._create_child_job = create
+    gw._zone_for_job = lambda child: gw._jobs[child]
+    gw._zone_request_and_wait = request
+
+    def verify(binding):
+        state.verified.append(copy.deepcopy(binding))
+        state.events.append("verify")
+
+    def replicate(binding, tag, hosts, ep_size):
+        state.replicated.append((copy.deepcopy(binding), tag, list(hosts), ep_size))
+        state.events.append("replicate")
+        if state.replication_error is not None:
+            raise state.replication_error
+
+    store = SimpleNamespace(create=retain, verify=verify, materialize_expert_replicas=replicate)
+    gateway.install_checkpoint_routes(gw, store)
+    state.gw, state.parents, state.zone, state.store = gw, parents, zone, store
+    state.config = {
+        "job_type": "training",
+        "job_id": "generated",
+        "model_name": "control-model",
+        "training_config": {"load_optimizer_states": True, "optimizer": {"lr": 1e-5}},
+    }
+
+    async def child(config=None):
+        class Config:
+            def __init__(self, raw):
+                self.raw = copy.deepcopy(raw)
+                self.job_id = self.raw["job_id"]
+
+            def model_dump(self, **kwargs):
+                return copy.deepcopy(self.raw)
+
+            @classmethod
+            def model_validate(cls, raw):
+                return cls(raw)
+
+        raw = copy.deepcopy(state.config if config is None else config)
+        return await gw._create_child_job(Config(raw))
+
+    async def invoke(route, child_id, **body):
+        endpoint = next(route_obj.endpoint for route_obj in gw.app.routes if route_obj.path == route)
+        return await endpoint(job_id=child_id, body=endpoint.__annotations__["body"](**body))
+
+    state.child, state.invoke = child, invoke
+    return state
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"job_id": "other-child"},
+        {"checkpoint_path": "/data-fast/control-resume"},
+        {"checkpoint_tag": "global_step9", "version": 9},
+        {"checkpoint_id": "global_step9"},
+    ],
+)
+def test_native_checkpoint_bridge_rejects_wrong_restored_state(_native_checkpoint_bridge, response):
+    state = _native_checkpoint_bridge
+
+    async def scenario():
+        source = await state.child()
+        saved = await state.invoke(
+            "/correctness/save-checkpoint", source, path="/data-fast/control-resume", checkpoint_type="resumable"
+        )
+        del state.gw._jobs[source]
+        target = await state.child()
+        state.response = response
+        with pytest.raises(RuntimeError):
+            await state.invoke("/correctness/load-checkpoint", target, checkpoint_id=saved["checkpoint_id"])
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture(params=["qwen3_5", "qwen3_5_moe"])
+def _inference_export_case(request):
+    family = request.param
+    original_class, text_type, exported_class = projection.FAMILIES[family]
+    text = {
+        "model_type": text_type,
+        "num_hidden_layers": 2,
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "vocab_size": 8,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "tie_word_embeddings": False,
+        "dtype": "bfloat16",
+        "use_cache": True,
+        "layer_types": ["linear_attention", "full_attention"],
+        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+        "linear_conv_kernel_dim": 4,
+        "mtp_num_hidden_layers": 1,
+    }
+    if family.endswith("_moe"):
+        text["num_experts"] = 4
+        text["num_experts_per_tok"] = 2
+    source = {
+        "model_type": family,
+        "architectures": [original_class],
+        "text_config": text,
+        "vision_config": {"depth": 1},
+    }
+    exported = {
+        **copy.deepcopy(text),
+        "architectures": [exported_class],
+        "transformers_version": "synthetic-only",
+        "use_cache": False,
+    }
+    schema = {
+        "model.language_model.layers.0.norm.weight": ["F32", [4]],
+        "model.language_model.layers.1.norm.weight": ["BF16", [4]],
+        "model.language_model.embed_tokens.weight": ["BF16", [8, 4]],
+        "lm_head.weight": ["BF16", [8, 4]],
+        "model.visual.block.weight": ["BF16", [4, 4]],
+        "mtp.fc.weight": ["BF16", [4, 8]],
+    }
+    if family.endswith("_moe"):
+        schema["model.language_model.layers.0.mlp.experts.gate_up_proj"] = [
+            "BF16",
+            [4, 16, 4],
+        ]
+    output = {
+        name: ["BF16", list(row[1])]
+        for name, row in schema.items()
+        if name.startswith("model.language_model.") or name == "lm_head.weight"
+    }
+    return (source, exported, schema, output)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing-text",
+        "extra-text",
+        "vision-export",
+        "mtp-export",
+        "rename",
+        "same-byte-shape",
+        "fp32",
+        "bool-shape",
+        "unknown-source",
+        "source-layer-missing",
+    ],
+)
+def test_inference_export_header_schema_coverage_fail_closed(_inference_export_case, failure):
+    _, _, source, exported = _inference_export_case
+    name = "model.language_model.layers.1.norm.weight"
+    if failure == "missing-text":
+        exported.pop(name)
+    elif failure == "extra-text":
+        exported["model.language_model.extra.weight"] = ["BF16", [4]]
+    elif failure == "vision-export":
+        exported["model.visual.block.weight"] = ["BF16", [4, 4]]
+    elif failure == "mtp-export":
+        exported["mtp.fc.weight"] = ["BF16", [4, 8]]
+    elif failure == "rename":
+        exported["model.layers.1.norm.weight"] = exported.pop(name)
+    elif failure == "same-byte-shape":
+        exported[name][1] = [2, 2]
+    elif failure == "fp32":
+        exported[name] = ["F32", [4]]
+    elif failure == "bool-shape":
+        exported[name][1] = [True, 4]
+    elif failure == "unknown-source":
+        source["unreviewed.weight"] = ["BF16", [4]]
+    else:
+        source.pop(name)
+        exported.pop(name)
+    with pytest.raises(ValueError):
+        projection.validate_text_projection(*_inference_export_case)
+
+
+@pytest.fixture
+def _inference_rendezvous_inference_run(tmp_path, monkeypatch):
+    tokenizer = SimpleNamespace(save_pretrained=lambda path: None)
+    distribution = {
+        "examples": 1,
+        "minimum_tokens": 4,
+        "median_tokens": 4,
+        "maximum_tokens": 4,
+    }
+    cfg = SimpleNamespace(
+        model_name="Qwen/Qwen3-8B",
+        training={"model_provider": "huggingface", "dtype": "bfloat16"},
+        sub_job={},
+        n_gpus=16,
+        dp_size=16,
+        max_tokens_per_mb=8192,
+    )
+    ctx = SimpleNamespace(
+        cfg=cfg,
+        spec=SimpleNamespace(model=SimpleNamespace(cache_path=str(tmp_path / "model"))),
+        workdir=tmp_path,
+        attn_implementation="flash_attention_3",
+    )
+    monkeypatch.setattr(inference_rl_check, "configured_learning_rate", lambda cfg: 0.01)
+    monkeypatch.setattr(inference_rl_check, "configured_rows_per_step", lambda cfg: 1)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "load_tokenizer", lambda path: tokenizer)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "padding_token_id", lambda value: 0)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "read_rows", lambda *args, **kwargs: [])
+    monkeypatch.setattr(inference_rl_check.gsm8k, "tokenize_examples", lambda *args: [])
+    monkeypatch.setattr(inference_rl_check.gsm8k, "length_distribution", lambda rows: distribution)
+    example = SimpleNamespace(prompt="question", completion=" answer")
+    monkeypatch.setattr(inference_rl_check.gsm8k, "select_by_token_budget", lambda *args: ([example], 4))
+    monkeypatch.setattr(inference_rl_check.gsm8k, "assert_disjoint", lambda *args: None)
+    monkeypatch.setattr(inference_rl_check.gsm8k, "build_batch", lambda *args: object())
+    monkeypatch.setattr(
+        inference_rl_check, "training_batches", lambda *args: [object()] * inference_rl_check.TRAIN_STEPS
+    )
+    monkeypatch.setattr(inference_rl_check, "pack_logit_aligned", lambda batch: {})
+    monkeypatch.setattr(inference_rl_check, "pack", lambda *args, **kwargs: {})
+    monkeypatch.setattr(inference_rl_check, "build_payload", lambda *args, **kwargs: {"job_type": "training"})
+    monkeypatch.setattr(inference_rl_check, "sampling_payload", lambda *args, **kwargs: {"job_type": "sampling"})
+    monkeypatch.setattr(inference_rl_check, "fwd_bwd_step", lambda *args, **kwargs: SimpleNamespace(avg_loss=2.0))
+    monkeypatch.setattr(inference_rl_check, "forward_logprobs", lambda *args: None)
+    monkeypatch.setattr(inference_rl_check, "reference_answer_logprobs", lambda *args: [[-2.0]])
+    monkeypatch.setattr(inference_rl_check, "target_answer_logprobs", lambda *args: [[-2.0]])
+    monkeypatch.setattr(inference_rl_check, "log_probs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(inference_rl_check, "save_weights_only_checkpoint", lambda *args: str(tmp_path / "hf"))
+    monkeypatch.setattr(inference_rl_check, "verdict", lambda *args: "verified")
+    ports, jobs, allocations = ([], [], [])
+
+    @contextmanager
+    def gateway(path, slots, *, backend):
+        assert isinstance(backend, OnPremConfig)
+        yield object()
+
+    @contextmanager
+    def running_job(url, payload):
+        ports.append(os.environ.get("MASTER_PORT"))
+        jobs.append(payload["job_type"])
+        if len(jobs) == 3 and failure[0]:
+            raise RuntimeError("reload failed")
+        yield object()
+
+    def allocate_port(*args, **kwargs):
+        allocations.append((args, kwargs))
+        return 30001
+
+    failure = [False]
+    monkeypatch.setattr(inference_rl_check, "gateway", gateway)
+    monkeypatch.setattr(inference_rl_check, "running_job", running_job)
+    monkeypatch.setattr(inference_rl_check, "get_unique_port_number", lambda: 30000, raising=False)
+    monkeypatch.setattr(inference_rl_check, "reserve_free_port", allocate_port, raising=False)
+    return SimpleNamespace(context=ctx, ports=ports, jobs=jobs, allocations=allocations, failure=failure)
+
+
+def _reviewed_weight_format_callers_config(tmp_path, weight_format, *, lora=False):
+    training = {
+        "ds_config": {
+            "train_batch_size": 1,
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": 1,
+            "bf16": {"enabled": True},
+            "data_types": {"grad_accum_dtype": "fp32"},
+            "optimizer": {"type": "AdamW", "params": {"lr": 0.001}},
+        },
+        "ds_worker_config": {"sp_size": 1, "attn_implementation": "sdpa"},
+    }
+    if weight_format is not None:
+        training["weight_format"] = weight_format
+    if lora:
+        training["peft"] = {"type": "lora", "rank": 2, "alpha": 4, "target_modules": ["q_proj"]}
+    recipe = {
+        "model_name": "Qwen/Qwen3-8B",
+        "seed": SEED,
+        "dtype": "bfloat16",
+        "max_seq_len": 4096,
+        "training_gpus": 1,
+        "sampling_gpus": 0,
+        "training": training,
+        "sampling": {},
+        "backend": {"type": "onprem"},
+    }
+    path = tmp_path / "synthetic-weight-format.json"
+    path.write_text(json.dumps(recipe))
+    return load_config(path)
+
+
+def _reviewed_weight_format_callers_assert_payload(payload, cfg, model_path, *, gradient_norms_per_param=True):
+    expected = rl_driver.build_payload(
+        cfg.training,
+        model_path,
+        SEED,
+        attn_implementation="sdpa",
+        gradient_norms_per_param=gradient_norms_per_param,
+    )
+    observed = deepcopy(payload)
+    assert ("weight_format" in observed) == (cfg.sub_job.get("weight_format") is not None)
+    assert observed.pop("weight_format", None) == cfg.sub_job.get("weight_format")
+    assert observed == expected
+    assert "weight_format" not in observed["training_config"]
+
+
+@pytest.mark.parametrize("weight_format", [None, "vllm", "hf", "lora"])
+def test_reviewed_weight_format_callers_inference_training_and_reload_preserve_format_and_recipe(
+    _inference_rendezvous_inference_run, tmp_path, monkeypatch, weight_format
+):
+    run = _inference_rendezvous_inference_run
+    run.context.cfg = _reviewed_weight_format_callers_config(tmp_path, weight_format)
+    run.context.attn_implementation = "sdpa"
+    before = deepcopy(run.context.cfg)
+    captured = []
+
+    @contextmanager
+    def running_job(session, payload):
+        captured.append(payload)
+        yield "job"
+
+    monkeypatch.setattr(inference_rl_check, "running_job", running_job)
+    monkeypatch.setattr(inference_rl_check, "build_payload", rl_driver.build_payload)
+    monkeypatch.setattr(inference_rl_check, "materialize_checkpoint_tokenizer", lambda *args: None)
+    assert inference_rl_check._run(run.context) == "verified"
+    assert [payload["job_type"] for payload in captured] == [
+        "training",
+        "sampling",
+        "training",
+    ]
+    _reviewed_weight_format_callers_assert_payload(
+        captured[0],
+        run.context.cfg,
+        run.context.cfg.model_name,
+        gradient_norms_per_param=False,
+    )
+    _reviewed_weight_format_callers_assert_payload(
+        captured[2],
+        run.context.cfg,
+        str(tmp_path / "hf"),
+        gradient_norms_per_param=False,
+    )
+    assert run.context.cfg == before
+
+
+def test_inference_export_cleanup_exited_leader_stubborn_descendant_is_killed_and_group_empty():
+    import ctypes
+    import signal
+    import threading
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    previous = ctypes.c_int()
+    assert libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0
+    assert libc.prctl(36, 1, 0, 0, 0) == 0
+    leader = None
+    sentinel = None
+    reaper = None
+    try:
+        sentinel = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"], start_new_session=True)
+        leader = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os,signal,time\n"
+                    "reader,writer=os.pipe()\n"
+                    "child=os.fork()\n"
+                    "if child==0:\n"
+                    " os.close(reader)\n"
+                    " signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                    " os.write(writer,b'ready');os.close(writer)\n"
+                    " while True: time.sleep(1)\n"
+                    "os.close(writer);os.read(reader,5);os.close(reader)\n"
+                    "print(child,flush=True)\n"
+                    "os._exit(0)\n"
+                ),
+            ],
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        descendant = int(leader.stdout.readline())
+        assert leader.wait(timeout=5) == 0
+        reaped = []
+        reaper = threading.Thread(target=lambda: reaped.append(os.waitpid(descendant, 0)), daemon=True)
+        reaper.start()
+        started = time.monotonic()
+        export._stop_local_children([leader])
+        reaper.join(timeout=1)
+        assert time.monotonic() - started < 7
+        assert len(reaped) == 1 and reaped[0][0] == descendant
+        assert os.WIFSIGNALED(reaped[0][1]) and os.WTERMSIG(reaped[0][1]) == signal.SIGKILL
+        with pytest.raises(ProcessLookupError):
+            os.killpg(leader.pid, 0)
+        assert sentinel.poll() is None
+    finally:
+        if leader is not None:
+            try:
+                os.killpg(leader.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            leader.wait(timeout=5)
+            leader.stdout.close()
+        if reaper is not None:
+            reaper.join(timeout=5)
+        if sentinel is not None:
+            sentinel.terminate()
+            sentinel.wait(timeout=5)
+        assert libc.prctl(36, previous.value, 0, 0, 0) == 0
+
+
+@pytest.fixture(params=["native", "cortex"])
+def _remaining_selected_later_recipe(tmp_path, request):
+    from arctic_platform.correctness.harness.config import load_config
+
+    ds = {"bf16": {"enabled": False}, "data_types": {"grad_accum_dtype": "fp32"}}
+    training = {"n_gpus": 1, "sp_size": 1, "max_seq_len": 128, "ds_config": ds, "attn_implementation": "sdpa"}
+    if request.param == "native":
+        raw = {
+            "model_name": "unused/no-download-model",
+            "dtype": "float32",
+            "training_gpus": 1,
+            "max_seq_len": 128,
+            "training": {"ds_config": ds, "ds_worker_config": {"sp_size": 1, "attn_implementation": "sdpa"}},
+        }
+    else:
+        raw = {
+            "sub_job_configs": [
+                {
+                    "job_type": "training",
+                    "model_name": "unused/no-download-model",
+                    "dtype": "float32",
+                    "training_config": training,
+                }
+            ]
+        }
+    source = tmp_path / "selected-later.json"
+    source.write_text(json.dumps(raw) + "\n")
+    return load_config(source)
+
+
+def _remaining_selected_later_identity(config):
+    from arctic_platform.correctness.harness.config import config_checksum
+
+    return (
+        config.path.read_bytes(),
+        copy.deepcopy(config.sub_job),
+        config.native.model_dump() if config.native is not None else None,
+        config_checksum(config),
+    )
+
+
+@pytest.mark.parametrize("test_id", ["checkpoint-resume-loss", "inference-checkpoint-loss", "e2e-sft-train-validate"])
+def test_remaining_selected_later_float32_onboarding_reaches_fixture_without_first_two_guard(
+    _remaining_selected_later_recipe, monkeypatch, test_id
+):
+    from arctic_platform.correctness.harness import engine_admission
+    from arctic_platform.correctness.harness import execution
+    from arctic_platform.correctness.onboarding import onboard
+
+    config = _remaining_selected_later_recipe
+    before = _remaining_selected_later_identity(config)
+    args = execution.parse_args(["onboard", "--config", str(config.path), "--test-id", test_id])
+    args._prerequisites_checked = True
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("selected later check reached the first-two dtype or accumulation guard")
+
+    calls = []
+    monkeypatch.setattr(onboard, "validate_first_two_model_dtype", forbidden)
+    monkeypatch.setattr(engine_admission, "validate_reference_accumulation", forbidden)
+    monkeypatch.setattr(onboard, "_configure_fixture_target", lambda *args: calls.append(args[2]))
+    onboard._onboarding_preflight(args, config, [test_id])
+    assert calls == [[test_id]]
+    assert _remaining_selected_later_identity(config) == before
+
+
+@pytest.mark.parametrize("test_id", ["checkpoint-resume-loss", "inference-checkpoint-loss", "e2e-sft-train-validate"])
+def test_remaining_selected_later_float32_runner_reaches_placement_without_first_two_guard(
+    _remaining_selected_later_recipe, monkeypatch, test_id
+):
+    from arctic_platform.correctness.harness import runner
+
+    config = _remaining_selected_later_recipe
+    before = _remaining_selected_later_identity(config)
+    calls = []
+
+    def placement(width):
+        calls.append(width)
+        raise RuntimeError("selected later placement sentinel")
+
+    monkeypatch.setattr(
+        runner,
+        "validate_first_two_model_dtype",
+        lambda *args: pytest.fail("selected later check reached the first-two dtype guard"),
+    )
+    monkeypatch.setattr(config, "at_gpu_width", placement)
+    with pytest.raises(RuntimeError, match="selected later placement sentinel"):
+        runner.execute(config, None, [], vocab_size=128, select=[test_id])
+    assert calls == [1]
+    assert _remaining_selected_later_identity(config) == before
+
+
+@pytest.mark.parametrize("test_id", ["checkpoint-resume-loss", "inference-checkpoint-loss", "e2e-sft-train-validate"])
+def test_remaining_selected_later_float32_regression_reaches_spec_without_first_two_guard(
+    _remaining_selected_later_recipe, monkeypatch, tmp_path, test_id
+):
+    from arctic_platform.client import CortexConfig
+    from arctic_platform.correctness.harness import engine_admission
+    from arctic_platform.correctness.harness import execution
+
+    config = _remaining_selected_later_recipe
+    before = _remaining_selected_later_identity(config)
+    args = execution.parse_args(["run", "--config", str(config.path), "--test", test_id])
+    args.out = tmp_path / "report"
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("selected later check reached the first-two guard or target execution")
+
+    monkeypatch.setattr(execution, "_configure_regression_target", lambda args: args)
+    monkeypatch.setattr(execution, "_client_backend", lambda args: CortexConfig(base_url="http://unused.invalid"))
+    monkeypatch.setattr(execution, "_resolve_configs", lambda *args, **kwargs: [config.path])
+    monkeypatch.setattr(execution, "ensure_no_interrupted_builds", lambda: None)
+    monkeypatch.setattr(execution, "validate_first_two_model_dtype", forbidden)
+    monkeypatch.setattr(engine_admission, "validate_reference_accumulation", forbidden)
+    monkeypatch.setattr(execution, "_frozen_spec", lambda *args, **kwargs: calls.append("spec"))
+    monkeypatch.setattr(execution, "_finish", lambda *args, **kwargs: 0)
+    assert execution._run_configs(args, executor=forbidden) == 0
+    assert calls == ["spec"]
+    assert _remaining_selected_later_identity(config) == before
+
+
+@pytest.mark.parametrize("debug", [None, {}, {"correctness_first_two": False}])
+def test_remaining_checkpoint_unmarked_training_bypasses_first_two_runtime_capture(monkeypatch, tmp_path, debug):
+    from arctic_platform.correctness.harness import engine_admission
+
+    monkeypatch.setenv(engine_admission.RUNTIME_ADMISSION_ENV, "{}")
+    monkeypatch.setitem(sys.modules, "dss.ray_dss.jobs.gpu", None)
+    monkeypatch.setitem(sys.modules, "dss.ray_dss.stage_info", None)
+    config = SimpleNamespace(training_config=SimpleNamespace(debug=copy.deepcopy(debug)))
+    before = copy.deepcopy(config.training_config.debug)
+    calls = []
+
+    async def original(zone, submitted, job_id):
+        calls.append((zone, submitted, job_id))
+        return "created"
+
+    service = SimpleNamespace(_create_job_v0=original)
+
+    async def create():
+        with engine_admission.gateway_runtime_scope(service, tmp_path / "unused-hostfile", first_two_only=True):
+            assert await service._create_job_v0("checkpoint-zone", config, "checkpoint-child") == "created"
+
+    asyncio.run(create())
+    assert calls == [("checkpoint-zone", config, "checkpoint-child")]
+    assert config.training_config.debug == before
+    assert service._create_job_v0 is original
+
+
+@pytest.mark.parametrize("marker", [0, 1, "false", "true", None, [], {}])
+def test_remaining_gateway_invalid_first_two_boolean_fails_before_runtime_or_dispatch(monkeypatch, tmp_path, marker):
+    from arctic_platform.correctness.harness import engine_admission
+
+    monkeypatch.setenv(engine_admission.RUNTIME_ADMISSION_ENV, "{}")
+    monkeypatch.setitem(sys.modules, "dss.ray_dss.jobs.gpu", None)
+    monkeypatch.setitem(sys.modules, "dss.ray_dss.stage_info", None)
+    config = SimpleNamespace(training_config=SimpleNamespace(debug={"correctness_first_two": marker}))
+
+    async def forbidden(*args):
+        pytest.fail("invalid first-two marker reached job dispatch")
+
+    service = SimpleNamespace(_create_job_v0=forbidden)
+
+    async def create():
+        with engine_admission.gateway_runtime_scope(service, tmp_path / "unused-hostfile", first_two_only=True):
+            with pytest.raises(ValueError, match="correctness_first_two must be an explicit boolean"):
+                await service._create_job_v0("checkpoint-zone", config, "checkpoint-child")
+
+    asyncio.run(create())
+    assert service._create_job_v0 is forbidden
+    assert config.training_config.debug == {"correctness_first_two": marker}
+
+
+def test_remaining_checkpoint_native_training_completes_multiple_steps_without_first_two_capture(tmp_path):
+    import torch
+
+    from arctic_platform.correctness.harness import gateway
+
+    calls = []
+
+    class Client:
+        config = SimpleNamespace(backend=object())
+
+        def fwd_bwd(self, body):
+            calls.append(("backward", body))
+            return {"avg_loss": float(3 - len([kind for kind, value in calls if kind == "backward"]))}
+
+        def step(self, learning_rate):
+            calls.append(("step", learning_rate))
+            return {"gradient_norms_per_param": {"weight": 1.0}}
+
+    client = Client()
+    job = gateway.ArcticJob(client=client, job_type="training")
+    session = gateway.GatewaySession(workdir=tmp_path, slots=1)
+    bodies = [
+        {
+            "batch": {
+                "input_ids": torch.tensor([[step, step + 1]]),
+                "labels": torch.tensor([[step, step + 1]]),
+            },
+            "processing": {"loss_fn": "sft"},
+        }
+        for step in (1, 2)
+    ]
+    results = [gateway.fwd_bwd_step(session, job, body, learning_rate=0.001) for body in bodies]
+    assert [result.avg_loss for result in results] == [2.0, 1.0]
+    assert [result.grad_norms for result in results] == [{"weight": 1.0}, {"weight": 1.0}]
+    assert all(result.participation is None and result.optimizer_state_manifest is None for result in results)
+    assert [kind for kind, value in calls] == ["backward", "step", "backward", "step"]
+    assert calls[0][1] is bodies[0] and calls[2][1] is bodies[1]
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+@pytest.mark.parametrize("failure", [None, RuntimeError, KeyboardInterrupt])
+def test_remaining_checkpoint_bridge_restores_flags_on_success_failure_and_interrupt(monkeypatch, inherited, failure):
+    from arctic_platform.correctness.harness import cortex
+
+    names = (cortex.LOCAL_NATIVE_FORWARD_ENV, cortex.LOCAL_CHECKPOINT_BRIDGE_ENV)
+    for name in names:
+        if inherited:
+            monkeypatch.setenv(name, "prior-value")
+        else:
+            monkeypatch.delenv(name, raising=False)
+    previous = {name: os.environ.get(name) for name in names}
+
+    def exercise():
+        with cortex.local_checkpoint_bridge():
+            assert {name: os.environ.get(name) for name in names} == dict.fromkeys(names, "1")
+            if failure is not None:
+                raise failure("checkpoint bridge sentinel")
+
+    if failure is None:
+        exercise()
+    else:
+        with pytest.raises(failure, match="checkpoint bridge sentinel"):
+            exercise()
+    assert {name: os.environ.get(name) for name in names} == previous
+
+
+@pytest.mark.parametrize("family", ["qwen3_5_moe_text", "qwen4_exp_text", "glm5_next_text"])
+@pytest.mark.parametrize("count", [None, 0, 1])
+@pytest.mark.parametrize("legacy_hash", [False, True])
+def test_remaining_checkpoint_local_transport_checks_prediction_admission_before_job(
+    tmp_path, monkeypatch, family, count, legacy_hash
+):
+    from arctic_platform.correctness.harness import gateway
+
+    spec, _, _ = _no_debug_reduced_fixture(tmp_path, family, count)
+    (tmp_path / "model.safetensors").write_bytes(b"reviewed fixture weights")
+    if legacy_hash:
+        spec.model.content_hash = hash_directory(tmp_path)
+    (tmp_path / "tokenizer_config.json").write_text("{}")
+    if not legacy_hash:
+        spec.model.content_hash = hash_directory(tmp_path)
+    training = {"model_provider": "prime_rl", "ds_config": {}}
+    before = deepcopy(training)
+    original_bytes = (tmp_path / "config.json").read_bytes()
+    monkeypatch.setattr(gateway, "require_data_fast_path", lambda path, **kwargs: Path(path))
+    monkeypatch.setattr(gateway, "running_job", lambda *args: pytest.fail("fixture admission started a target job"))
+
+    def transport():
+        return gateway.GatewayTransport(tmp_path / "work", training, spec.model.cache_path, SEED, slots=1, spec=spec)
+
+    if count == 1:
+        with pytest.raises(ValueError, match="cannot authorize omitted MTP weights"):
+            transport()
+    else:
+        admitted = transport()
+        assert admitted.payload["model_name"] == spec.model.cache_path
+        assert admitted.payload["training_config"]["model_provider"] == "prime_rl"
+    assert training == before
+    assert (tmp_path / "config.json").read_bytes() == original_bytes
+    assert not (tmp_path / "work").exists()
+
+
+@pytest.mark.parametrize("damage", ["config", "weights", "model-path"])
+def test_remaining_checkpoint_local_transport_refuses_changed_fixture_inventory(tmp_path, monkeypatch, damage):
+    from arctic_platform.correctness.harness import gateway
+
+    spec, _, _ = _no_debug_reduced_fixture(tmp_path, "qwen4_exp_text", 0)
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(b"reviewed fixture weights")
+    spec.model.content_hash = hash_directory(tmp_path)
+    model_path = spec.model.cache_path
+    if damage == "model-path":
+        model_path = str(tmp_path / "another-model")
+    elif damage == "weights":
+        weights.write_bytes(b"modified fixture weights with a different size")
+    else:
+        config = tmp_path / "config.json"
+        config.write_bytes(config.read_bytes() + b"\n")
+    monkeypatch.setattr(gateway, "require_data_fast_path", lambda path, **kwargs: Path(path))
+    monkeypatch.setattr(gateway, "running_job", lambda *args: pytest.fail("unreviewed fixture started a target job"))
+    with pytest.raises(ValueError, match="differs|differ"):
+        gateway.GatewayTransport(
+            tmp_path / "work", {"model_provider": "prime_rl"}, model_path, SEED, slots=1, spec=spec
+        )
+    assert not (tmp_path / "work").exists()
+
+
+@pytest.mark.parametrize("provider,seed", [("huggingface", 0), ("prime_rl", None), ("prime_rl", 17)])
+def test_remaining_checkpoint_nonreduced_transport_does_not_scan_fixture(tmp_path, monkeypatch, provider, seed):
+    from arctic_platform.correctness.harness import gateway
+
+    spec = SimpleNamespace(model=SimpleNamespace(seed=seed, cache_path=str(tmp_path / "absent")))
+    monkeypatch.setattr(gateway, "require_data_fast_path", lambda path, **kwargs: Path(path))
+    monkeypatch.setattr(gateway, "hash_directory", lambda *args, **kwargs: pytest.fail("nonreduced model was scanned"))
+    transport = gateway.GatewayTransport(
+        tmp_path / "work", {"model_provider": provider}, spec.model.cache_path, SEED, slots=1, spec=spec
+    )
+    assert transport.payload["model_name"] == spec.model.cache_path
+    assert not (tmp_path / "work").exists()
+
+
+def test_remaining_checkpoint_onprem_runner_forwards_reviewed_spec_to_transport(tmp_path, monkeypatch):
+    from arctic_platform.client import OnPremConfig
+    from arctic_platform.correctness.harness import gateway
+    from arctic_platform.correctness.harness import runner
+
+    spec = SimpleNamespace(model=SimpleNamespace(cache_path="/models/reviewed"))
+    cfg = SimpleNamespace(training={"model_provider": "prime_rl"}, n_gpus=4)
+    context = SimpleNamespace(
+        transport_factory=None,
+        client_backend=OnPremConfig(),
+        cfg=cfg,
+        spec=spec,
+        attn_implementation="sdpa",
+    )
+    calls = []
+    sentinel = object()
+
+    def create(*args, **kwargs):
+        calls.append((args, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(gateway, "GatewayTransport", create)
+    assert runner.RunContext.transport_for(context, tmp_path) is sentinel
+    assert calls == [
+        (
+            (tmp_path, cfg.training, spec.model.cache_path, SEED),
+            {"slots": 4, "attn_implementation": "sdpa", "spec": spec},
+        )
+    ]
+
+
+# RL Transfer And Router Evidence Controls
+
+
+class _PackedModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.packed = torch.nn.Parameter(torch.zeros(4))
+        self.other = torch.nn.Parameter(torch.zeros(1))
+
+    def load_weights(self, weights):
+        for name, value in weights:
+            if name == "left":
+                self.packed.data[:2].copy_(value)
+            elif name == "right":
+                self.packed.data[2:].copy_(value)
+            elif name == "other":
+                self.other.data.copy_(value)
+        return None
+
+
+class _sampler_evidence_Sender:
+    def __init__(self):
+        self.seen = None
+
+    def send(self, weights):
+        self.seen = weights
+        return {"status": "done", "native_receipt": 17}
+
+
+def _verifier(model):
+    return sampler_evidence_evidence.ShadowVerifier(model, max_shadow_bytes=1024)
+
+
+def test_native_broadcast_training_configuration_disabled_is_unchanged(monkeypatch):
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "previous")
+    ds_config = {"bf16": {"enabled": True}}
+    assert broadcast.maybe_configure_broadcast_training(ds_config) is ds_config
+    assert broadcast.os.environ[sampler_evidence_evidence.VERIFY_ENV] == "previous"
+
+
+@pytest.mark.parametrize("option", [True, False])
+def test_native_broadcast_training_configuration_consumes_only_its_option(monkeypatch, option):
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "previous")
+    ds_config = {"bf16": {"enabled": True}, broadcast.TRAINING_OPTION: option}
+    before = copy.deepcopy(ds_config)
+    result = broadcast.maybe_configure_broadcast_training(ds_config)
+    assert result == {"bf16": {"enabled": True}}
+    assert ds_config == before
+    assert broadcast.os.environ[sampler_evidence_evidence.VERIFY_ENV] == ("1" if option else "previous")
+
+
+@pytest.mark.parametrize("option", ["1", 1, None, {}])
+def test_native_broadcast_training_configuration_rejects_nonboolean_opt_in(monkeypatch, option):
+    monkeypatch.delenv(sampler_evidence_evidence.VERIFY_ENV, raising=False)
+    with pytest.raises(ValueError, match="must be a boolean"):
+        broadcast.maybe_configure_broadcast_training({broadcast.TRAINING_OPTION: option})
+    assert sampler_evidence_evidence.VERIFY_ENV not in broadcast.os.environ
+
+
+def test_native_broadcast_sampling_disabled_does_not_inspect_settings():
+    sampling = object()
+    assert broadcast.maybe_configure_broadcast_sampling(sampling, verify=False) is sampling
+
+
+@pytest.mark.parametrize("extra_env", [None, {}, {sampler_evidence_evidence.VERIFY_ENV: "1", "OTHER_SETTING": "kept"}])
+def test_native_broadcast_sampling_configuration_preserves_original(extra_env):
+    from arctic_platform.client.config import SamplingConfig
+
+    sampling = SamplingConfig(vllm={"extra_env": extra_env})
+    before = sampling.model_dump()
+    result = broadcast.maybe_configure_broadcast_sampling(sampling, verify=True)
+    assert result.vllm["extra_env"] == {**(extra_env or {}), sampler_evidence_evidence.VERIFY_ENV: "1"}
+    assert sampling.model_dump() == before
+    assert result is not sampling
+
+
+@pytest.mark.parametrize("extra_env", ["invalid", [], {sampler_evidence_evidence.VERIFY_ENV: "0"}])
+def test_native_broadcast_sampling_rejects_invalid_or_conflicting_settings(extra_env):
+    sampling = SimpleNamespace(vllm={"extra_env": extra_env})
+    with pytest.raises(ValueError, match="extra_env must be an object|conflicting"):
+        broadcast.maybe_configure_broadcast_sampling(sampling, verify=True)
+
+
+@pytest.mark.parametrize(
+    ("configured", "inherited", "expected"),
+    [
+        (None, None, None),
+        (None, str(16 << 30), str(16 << 30)),
+        (str(8 << 30), None, str(8 << 30)),
+        ("01024", "1024", "1024"),
+    ],
+)
+def test_native_broadcast_sampling_propagates_explicit_shadow_limit(monkeypatch, configured, inherited, expected):
+    from arctic_platform.client.config import SamplingConfig
+
+    key = broadcast.SHADOW_MAX_BYTES_ENV
+    if inherited is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, inherited)
+    extra_env = {"OTHER_SETTING": "kept"}
+    if configured is not None:
+        extra_env[key] = configured
+    sampling = SamplingConfig(vllm={"extra_env": extra_env})
+    before = sampling.model_dump()
+    result = broadcast.maybe_configure_broadcast_sampling(sampling, verify=True)
+    assert result.vllm["extra_env"].get(key) == expected
+    assert result.vllm["extra_env"]["OTHER_SETTING"] == "kept"
+    assert sampling.model_dump() == before
+
+
+@pytest.mark.parametrize("invalid", ["0", "-1", "", "unlimited", "1.5", 1024, True])
+def test_native_broadcast_sampling_rejects_invalid_shadow_limit(monkeypatch, invalid):
+    key = broadcast.SHADOW_MAX_BYTES_ENV
+    monkeypatch.delenv(key, raising=False)
+    sampling = SimpleNamespace(vllm={"extra_env": {key: invalid}})
+    with pytest.raises(ValueError, match="positive integer byte limit"):
+        broadcast.maybe_configure_broadcast_sampling(sampling, verify=True)
+
+
+def test_native_broadcast_sampling_rejects_conflicting_shadow_limits(monkeypatch):
+    key = broadcast.SHADOW_MAX_BYTES_ENV
+    monkeypatch.setenv(key, str(16 << 30))
+    sampling = SimpleNamespace(vllm={"extra_env": {key: str(8 << 30)}})
+    with pytest.raises(ValueError, match="conflicting weight-sync shadow byte limits"):
+        broadcast.maybe_configure_broadcast_sampling(sampling, verify=True)
+
+
+def test_native_broadcast_sampling_rejects_invalid_parent_shadow_limit(monkeypatch):
+    monkeypatch.setenv(broadcast.SHADOW_MAX_BYTES_ENV, "unlimited")
+    sampling = SimpleNamespace(vllm={})
+    with pytest.raises(ValueError, match="positive integer byte limit"):
+        broadcast.maybe_configure_broadcast_sampling(sampling, verify=True)
+
+
+@pytest.mark.parametrize("option", [None, False, True])
+def test_native_broadcast_training_engine_consumes_opt_in_before_deepspeed(monkeypatch, option):
+    from arctic_platform.common import deepspeed_engine
+
+    monkeypatch.delenv(sampler_evidence_evidence.VERIFY_ENV, raising=False)
+    ds_config = {"bf16": {"enabled": True}}
+    if option is not None:
+        ds_config[broadcast.TRAINING_OPTION] = option
+    before = copy.deepcopy(ds_config)
+    seen = []
+
+    def initialize(**kwargs):
+        seen.append((kwargs["config"], sampler_evidence_evidence.enabled()))
+        return object(), None, None, None
+
+    monkeypatch.setitem(sys.modules, "deepspeed", SimpleNamespace(initialize=initialize))
+    monkeypatch.setattr(deepspeed_engine, "preserve_fp8_params_through_ds_cast", lambda model: (0, 0))
+    engine, optimizer, choice = deepspeed_engine.initialize_training_engine(
+        object(), ds_config, optimizer=None, ep_size=1, mpu=None, model_path="unused", rank=0
+    )
+    assert seen == [({"bf16": {"enabled": True}}, option is True)]
+    assert engine is not None and optimizer is None and choice is None
+    assert ds_config == before
+
+
+@pytest.mark.parametrize("previous", [None, "original", "1"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_native_broadcast_parent_environment_is_restored(monkeypatch, previous, fail):
+    if previous is None:
+        monkeypatch.delenv(sampler_evidence_evidence.VERIFY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, previous)
+    try:
+        with broadcast.weight_sync_verification_environment():
+            assert sampler_evidence_evidence.enabled()
+            if fail:
+                raise RuntimeError("synthetic sync failure")
+    except RuntimeError:
+        assert fail
+    assert broadcast.os.environ.get(sampler_evidence_evidence.VERIFY_ENV) == previous
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64, torch.uint8, torch.bool])
+@pytest.mark.parametrize("layout", ["dense", "transpose", "slice", "scalar", "empty", "expanded"])
+@pytest.mark.parametrize("chunk_bytes", [16, 128, 8192])
+def test_sampler_evidence_manifest_bounded_hash_preserves_exact_bytes(monkeypatch, dtype, layout, chunk_bytes):
+    base = torch.arange(240).reshape(4, 6, 10).to(dtype)
+    value = {
+        "dense": base,
+        "transpose": base.transpose(0, 2),
+        "slice": base[:, ::2, 1::3],
+        "scalar": base[0, 0, 0],
+        "empty": base[:0],
+        "expanded": base[:1].expand(3, -1, -1),
+    }[layout]
+    expected = hashlib.sha256(value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
+    before = value.clone()
+    digest = hashlib.sha256()
+    sizes = []
+
+    def update(raw):
+        assert isinstance(raw, memoryview)
+        sizes.append(raw.nbytes)
+        digest.update(raw)
+
+    monkeypatch.setattr(sampler_evidence_evidence, "_MANIFEST_CHUNK_BYTES", chunk_bytes)
+    monkeypatch.setattr(
+        sampler_evidence_evidence.hashlib,
+        "sha256",
+        lambda: SimpleNamespace(update=update, hexdigest=digest.hexdigest),
+    )
+    record = sampler_evidence_evidence.tensor_manifest(value)
+    assert record == dict(
+        shape=list(value.shape),
+        dtype=str(dtype).removeprefix("torch."),
+        numel=value.numel(),
+        sha256=expected,
+    )
+    assert len(sizes) > 0 and max(sizes) <= chunk_bytes
+    assert sum(sizes) == value.numel() * value.element_size()
+    assert torch.equal(value, before)
+
+
+def test_sampler_evidence_shadow_view_narrow_writes_have_actual_destinations():
+    class ViewModel(_PackedModel):
+        def load_weights(self, weights):
+            for name, value in weights:
+                self.packed.data.view(2, 2).narrow(0, 1, 1).copy_(value.reshape(1, 2))
+
+    model = ViewModel()
+    verifier = _verifier(model)
+    verifier.load("tail", torch.tensor([3.0, 4.0]))
+    result = verifier.finish()
+    assert result["received"]["tail"]["destinations"] == ["packed"]
+    assert result["destinations"]["packed"] == {"uncovered": 2, "mismatched": 0}
+    assert model.packed.tolist() == [0.0, 0.0, 3.0, 4.0]
+
+
+@pytest.mark.parametrize("operation", ["write", "read"])
+def test_sampler_evidence_shadow_oversized_storage_rejected_before_use(operation):
+    model = _PackedModel()
+    size = model.packed.untyped_storage().nbytes()
+    verifier = sampler_evidence_evidence.ShadowVerifier(model, max_shadow_bytes=size - 1)
+
+    def loader(name, value):
+        if operation == "write":
+            model.packed.data.copy_(value)
+        else:
+            model.packed.data.clone()
+
+    with pytest.raises(ValueError, match="explicit"):
+        verifier.load("packed", torch.ones_like(model.packed), loader=loader)
+    assert model.packed.tolist() == [0.0] * 4
+    assert verifier.backings == {} and verifier.peak_bytes == 0
+
+
+def test_sampler_evidence_shadow_exception_never_exposes_nan_to_live_model():
+    class FailingModel(_PackedModel):
+        def load_weights(self, weights):
+            super().load_weights(weights)
+            raise RuntimeError("fixture loader failed")
+
+    model = FailingModel()
+    verifier = _verifier(model)
+    with pytest.raises(RuntimeError, match="fixture loader"):
+        verifier.load("left", torch.tensor([1.0, 2.0]))
+    assert model.packed.tolist() == [1.0, 2.0, 0.0, 0.0]
+    assert not torch.isnan(model.packed).any()
+    assert verifier.received == {}
+
+
+class _IntegerBufferModel(_PackedModel):
+    def __init__(self, *, persistent=True):
+        super().__init__()
+        self.register_buffer("ngram", torch.zeros(4, dtype=torch.int64), persistent=persistent)
+
+    def load_weights(self, weights):
+        for _, value in weights:
+            self.ngram.copy_(value.to(device=self.ngram.device, dtype=self.ngram.dtype))
+
+
+def test_sampler_evidence_shadow_integer_buffer_complete_copy_is_byte_verified():
+    model = _IntegerBufferModel()
+    verifier = _verifier(model)
+    original = model.ngram
+    value = torch.tensor([0, -1, 2**53 + 1, -(2**53 + 1)])
+    verifier.load("wire.ngram", value)
+    record = verifier.finish()
+    assert model.ngram is original
+    assert torch.equal(model.ngram, value)
+    assert record["received"]["wire.ngram"]["destinations"] == ["ngram"]
+    assert record["destinations"]["ngram"] == {"uncovered": 0, "mismatched": 0}
+    assert record["non_parameter_destinations"] == []
+    assert record["untouched_parameters"] == {"packed": 4, "other": 1}
+    assert record["shadow_bytes"]["peak"] == model.ngram.untyped_storage().nbytes()
+    assert verifier.backings == {}
+
+
+def test_sampler_evidence_shadow_selected_source_drift_prevents_load(monkeypatch):
+    model = _PackedModel()
+    verifier = _verifier(model)
+    verifier.sources = {__file__: "0" * 64}
+    with pytest.raises(RuntimeError, match="source changed"):
+        verifier.load("left", torch.tensor([1.0, 2.0]))
+    assert model.packed.tolist() == [0.0] * 4
+
+
+def test_sampler_evidence_shadow_custom_native_operation_fails_before_mutation():
+    library = torch.library.Library("sampler_evidence_fixture", "DEF")
+    library.define("mutate(Tensor(a!) destination, Tensor value) -> ()")
+    library.impl("mutate", lambda destination, value: destination.copy_(value), "CPU")
+
+    class CustomModel(_PackedModel):
+        def load_weights(self, weights):
+            torch.ops.sampler_evidence_fixture.mutate(self.packed.data[:2], weights[0][1])
+
+    model = CustomModel()
+    with pytest.raises(ValueError, match="unobservable native"):
+        _verifier(model).load("left", torch.tensor([1.0, 2.0]))
+    assert model.packed.tolist() == [0.0] * 4
+
+
+def test_native_broadcast_shadow_observes_real_fused_expert_callback(monkeypatch):
+    path = Path(__file__).resolve().parents[3] / "arctic_platform/inference/server/weight_sync/utils.py"
+    spec = importlib.util.spec_from_file_location("_native_broadcast_writer_control", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_weight = torch.nn.Parameter(torch.zeros(1, 4, 2))
+            self.w2_weight = torch.nn.Parameter(torch.zeros(1, 2, 2))
+
+        def _map_global_expert_id_to_local_expert_id(self, expert_id):
+            return expert_id
+
+        def weight_loader(self, parameter, value, weight_name, shard, expert_id, **kwargs):
+            target = parameter.data[expert_id]
+            if shard == "w1":
+                target = target[:2]
+            elif shard == "w3":
+                target = target[2:]
+            target.copy_(value)
+            return True
+
+    class FusedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = Experts()
+
+        def load_weights(self, weights):
+            raise AssertionError("the fused path must not substitute model.load_weights")
+
+    model = FusedModel()
+    verifier = _verifier(model)
+    writer = module._ShardAwareFusedWriter(model, torch.device("cpu"))
+    broadcast.maybe_bind_broadcast_loader(verifier, writer)
+    w13 = torch.arange(8.0).reshape(1, 4, 2)
+    w2 = torch.arange(4.0).reshape(1, 2, 2)
+    with broadcast.maybe_observe_broadcast_tensor(verifier, writer.feed, "experts.w13_weight", w13):
+        assert writer.feed("experts.w13_weight", w13) is True
+    with broadcast.maybe_observe_broadcast_tensor(verifier, writer.feed, "experts.w2_weight", w2):
+        assert writer.feed("experts.w2_weight", w2) is True
+    result = broadcast.maybe_broadcast_receiver_result({"status": "done"}, verifier, rank=3)
+    assert result["rank"] == 3
+    assert result["weight_sync_verification"]["destinations"] == {
+        "experts.w13_weight": {"uncovered": 0, "mismatched": 0},
+        "experts.w2_weight": {"uncovered": 0, "mismatched": 0},
+    }
+    assert result["weight_sync_verification"]["untouched_parameters"] == {}
+    assert torch.equal(model.experts.w13_weight, w13)
+    assert torch.equal(model.experts.w2_weight, w2)
+
+
+def test_native_broadcast_shadow_observes_actual_direct_view_copy():
+    model = _PackedModel()
+    verifier = _verifier(model)
+    view = model.packed.data.view(2, 2)[1]
+    value = torch.tensor([3.0, 4.0])
+    with broadcast.maybe_observe_broadcast_tensor(
+        verifier, lambda name, tensor: view.copy_(tensor), "actual-view", value
+    ):
+        result = view.copy_(value)
+    assert result is view
+    assert verifier.finish()["destinations"]["packed"] == {"uncovered": 2, "mismatched": 0}
+    assert model.packed.tolist() == [0.0, 0.0, 3.0, 4.0]
+
+
+def _collect_broadcast(rows, *, world=2, offset=1, engine_only=False):
+    llm = SimpleNamespace(vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(world_size=world)))
+    return broadcast.maybe_collect_broadcast_verification(rows, engine_only=engine_only, llm=llm, rank_offset=offset)
+
+
+def test_native_broadcast_collective_preserves_every_actual_rank(monkeypatch):
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    rows = [
+        {"status": "done", "rank": rank, "weight_sync_verification": {"status": "ok", "rank": rank}} for rank in (2, 1)
+    ]
+    result = _collect_broadcast(rows)
+    assert result[0]["all_rank_weight_sync_verification"] == [row["weight_sync_verification"] for row in rows]
+    assert result[1] is rows[1]
+    assert "all_rank_weight_sync_verification" not in rows[0]
+
+
+@pytest.mark.parametrize("case", ["missing", "duplicate", "wrong-rank", "no-proof", "wrong-proof-rank"])
+def test_native_broadcast_collective_rejects_incomplete_identity(monkeypatch, case):
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    rows = [{"rank": rank, "weight_sync_verification": {"status": "ok", "rank": rank}} for rank in (1, 2)]
+    if case == "missing":
+        rows.pop()
+    elif case == "duplicate":
+        rows[1] = copy.deepcopy(rows[0])
+    elif case == "wrong-rank":
+        rows[1]["rank"] = 8
+    elif case == "no-proof":
+        rows[1].pop("weight_sync_verification")
+    else:
+        rows[1]["weight_sync_verification"]["rank"] = 7
+    with pytest.raises(RuntimeError, match="every actual sampler rank"):
+        _collect_broadcast(rows)
+
+
+def test_native_broadcast_disabled_and_engine_only_do_not_read_missing_configuration(monkeypatch):
+    rows = [{"status": "done"}]
+    monkeypatch.delenv(sampler_evidence_evidence.VERIFY_ENV, raising=False)
+    assert broadcast.maybe_collect_broadcast_verification(rows, engine_only=False, llm=object(), rank_offset=1) is rows
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    assert broadcast.maybe_collect_broadcast_verification(rows, engine_only=True, llm=object(), rank_offset=1) is rows
+
+
+def test_native_broadcast_disabled_preserves_stream_callback_and_result(monkeypatch):
+    monkeypatch.delenv(sampler_evidence_evidence.VERIFY_ENV, raising=False)
+    weights = iter([("weight", torch.ones(2))])
+    result = {"status": "done"}
+
+    def send(actual):
+        assert actual is weights
+        return result
+
+    with broadcast.maybe_observe_broadcast_send(object(), weights, send) as (stream, evidence):
+        actual = send(stream)
+    assert broadcast.maybe_annotate_weight_sync_result(actual, evidence) is result
+    assert broadcast.maybe_begin_broadcast_load(object(), object(), object()) is None
+    assert broadcast.maybe_broadcast_receiver_result(result, None, rank=1) is result
+    broadcast.maybe_bind_broadcast_trainer_inventory(object(), is_master=True, is_zero3=True)
+    broadcast.maybe_admit_broadcast_receiver(object(), engine_only=False)
+    value = torch.ones(2)
+    with broadcast.maybe_observe_broadcast_tensor(None, send, "weight", value):
+        assert value.sum() == 2
+
+
+@pytest.mark.parametrize("failure", [None, "mutation", "missing-inventory", "duplicate-name", "transport"])
+def test_native_broadcast_sender_observes_once_and_always_resets_context(monkeypatch, failure):
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    value = torch.ones(2)
+    weights = iter([("weight", value)] * (2 if failure == "duplicate-name" else 1))
+    seen = []
+
+    def send(actual):
+        state = broadcast._SEND.get()
+        if failure != "missing-inventory":
+            state.update(
+                trainer_parameters={"numel": 2, "count": 1},
+                trainer_inventory={"parameters": {"weight": {"global_numel": 2}}},
+                evidence_sources=sampler_evidence_evidence.source_files(send),
+            )
+        for name, tensor in actual:
+            seen.append((name, tensor))
+            if failure == "mutation":
+                tensor.add_(1)
+        if failure == "transport":
+            raise RuntimeError("transport failed")
+        return {"status": "done", "actual_receipt": 7}
+
+    if failure:
+        with pytest.raises((ValueError, RuntimeError)):
+            with broadcast.maybe_observe_broadcast_send(_sampler_evidence_Sender(), weights, send) as (
+                stream,
+                evidence,
+            ):
+                send(stream)
+    else:
+        with broadcast.maybe_observe_broadcast_send(_sampler_evidence_Sender(), weights, send) as (stream, evidence):
+            result = send(stream)
+        result = broadcast.maybe_annotate_weight_sync_result(result, evidence)
+        assert result["actual_receipt"] == 7
+        assert result["sent_manifest"] == {"weight": sampler_evidence_evidence.tensor_manifest(value)}
+        assert result["trainer_parameters"] == {"numel": 2, "count": 1}
+        assert len(seen) == 1 and seen[0][1] is value
+    assert broadcast._SEND.get() is None
+
+
+@pytest.fixture
+def native_broadcast_evidence_groups(monkeypatch):
+    import torch.distributed as dist
+
+    created, released = [], []
+
+    def create(*, backend):
+        assert backend == "gloo"
+        group = object()
+        created.append(group)
+        return group
+
+    def release(group):
+        released.append(group)
+
+    monkeypatch.setattr(dist, "new_group", create)
+    monkeypatch.setattr(dist, "destroy_process_group", release)
+    yield created, released
+    assert released == created
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_native_broadcast_evidence_group_released_after_collective(
+    monkeypatch, failure, native_broadcast_evidence_groups
+):
+    import torch.distributed as dist
+
+    created, released = native_broadcast_evidence_groups
+    records = [None, None]
+    local = dict(rank=0)
+
+    def gather(actual, value, *, group):
+        assert group is created[-1] and released == []
+        assert actual is records and value is local
+        if failure:
+            raise RuntimeError("evidence collective failed")
+        actual[:] = [value, dict(rank=1)]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    if failure:
+        with pytest.raises(RuntimeError, match="evidence collective failed"):
+            broadcast._gather_broadcast_evidence(records, local)
+    else:
+        broadcast._gather_broadcast_evidence(records, local)
+        assert records == [dict(rank=0), dict(rank=1)]
+    assert len(created) == 1 and released == created
+
+
+def test_native_broadcast_inventory_collects_actual_rank_before_binding(monkeypatch, native_broadcast_evidence_groups):
+    import torch.distributed as dist
+
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    model = torch.nn.Linear(2, 1, bias=False)
+    calls = []
+
+    def gather(records, local, *, group):
+        assert group is native_broadcast_evidence_groups[0][-1]
+        calls.append(local)
+        records[:] = [local, {**copy.deepcopy(local), "rank": 1}]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    token = broadcast._SEND.set({"trainer_parameters": None, "trainer_inventory": None})
+    try:
+        broadcast.maybe_bind_broadcast_trainer_inventory(model, is_master=True, is_zero3=False)
+        state = broadcast._SEND.get()
+        assert state["trainer_parameters"] == {"numel": 2, "count": 1}
+        assert state["trainer_inventory"]["parameters"]["weight"]["global_numel"] == 2
+        assert len(calls) == 1
+    finally:
+        broadcast._SEND.reset(token)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "trainable-skip",
+        "mutation",
+        "replacement",
+        "missing-completion",
+        "sent-skip",
+        "replica-drift",
+        "changed-skip",
+        "invalid-rank",
+        "missing-rank",
+    ],
+)
+def test_native_broadcast_frozen_skips_require_all_rank_unchanged_storage(
+    monkeypatch, case, native_broadcast_evidence_groups
+):
+    import torch.distributed as dist
+
+    monkeypatch.setenv(broadcast.VERIFY_ENV, "1")
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.register_parameter("frozen", torch.nn.Parameter(torch.ones(3), requires_grad=case == "trainable-skip"))
+    model.frozen._dss_skip_weight_sync = True
+    calls = []
+
+    def gather(records, local, *, group):
+        assert group is native_broadcast_evidence_groups[0][-1]
+        calls.append(local)
+        replica = copy.deepcopy(local)
+        replica["rank"] = 1
+        if case == "replica-drift" and len(calls) == 2:
+            replica["parameters"]["frozen"]["sha256"] = "0" * 64
+        elif case == "invalid-rank" and len(calls) == 2:
+            replica["world_size"] = 3
+        elif case == "missing-rank" and len(calls) == 2:
+            replica = None
+        records[:] = [local, replica]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+
+    def send(stream):
+        broadcast.maybe_bind_broadcast_trainer_inventory(model, is_master=True, is_zero3=False)
+        list(stream)
+
+    def weights():
+        yield "weight", model.weight
+        if case == "sent-skip":
+            yield "frozen", model.frozen
+        if case == "mutation":
+            model.frozen.data.add_(1)
+        elif case == "replacement":
+            model.frozen.data = model.frozen.detach().clone()
+        elif case == "changed-skip":
+            model.frozen._dss_skip_weight_sync = False
+        if case != "missing-completion":
+            broadcast.maybe_complete_broadcast_trainer_inventory(model, is_master=True)
+
+    try:
+        if case == "complete":
+            with broadcast.maybe_observe_broadcast_send(_sampler_evidence_Sender(), weights(), send) as (
+                stream,
+                evidence,
+            ):
+                send(stream)
+            assert len(calls) == 2
+            assert evidence["trainer_parameters"]["numel"] == 5
+            assert evidence["trainer_inventory"]["parameters"]["frozen"]["skip_weight_sync"] is True
+            assert evidence["trainer_skipped_parameters"]["schema"] == "frozen-weight-sync-skip-v1"
+        else:
+            with pytest.raises((ValueError, RuntimeError), match="frozen|skip"):
+                with broadcast.maybe_observe_broadcast_send(_sampler_evidence_Sender(), weights(), send) as (
+                    stream,
+                    evidence,
+                ):
+                    send(stream)
+    finally:
+        broadcast._EXPORT.set(None)
+    assert broadcast._SEND.get() is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["complete", "unexported-drift", "exported-drift", "duplicate", "copied", "partial", "mutation"],
+)
+def test_native_broadcast_buffer_binding_requires_actual_complete_unique_replica(
+    monkeypatch, case, native_broadcast_evidence_groups
+):
+    import torch.distributed as dist
+
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.register_buffer("exported", torch.arange(4, dtype=torch.float32))
+    model.register_buffer("counter", torch.ones(3))
+
+    def gather(records, local, *, group):
+        assert group is native_broadcast_evidence_groups[0][-1]
+        replica = copy.deepcopy(local)
+        replica["rank"] = 1
+        if case in ("exported-drift", "unexported-drift"):
+            name = "exported" if case == "exported-drift" else "counter"
+            replica["buffers"][name]["sha256"] = "0" * 64
+        records[:] = [local, replica]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    value = model.exported.clone() if case == "copied" else model.exported
+    if case == "partial":
+        value = value[:2]
+    weights = [("weight", model.weight), ("native.bias", value)]
+    if case == "duplicate":
+        weights.append(("second.bias", value))
+
+    def send(stream):
+        broadcast.maybe_bind_broadcast_trainer_inventory(model, is_master=True, is_zero3=False)
+        if case == "mutation":
+            model.exported.add_(1)
+        return list(stream)
+
+    if case in ("exported-drift", "duplicate", "mutation"):
+        with pytest.raises((ValueError, RuntimeError), match="replica bytes|sent more than once|changed"):
+            with broadcast.maybe_observe_broadcast_send(_sampler_evidence_Sender(), weights, send) as (stream, _):
+                send(stream)
+    else:
+        with broadcast.maybe_observe_broadcast_send(_sampler_evidence_Sender(), weights, send) as (stream, evidence):
+            actual = send(stream)
+        assert actual[1][1] is value
+        expected = {} if case in ("copied", "partial") else {"native.bias": "exported"}
+        assert evidence["trainer_buffers"] == {
+            "numel": 7,
+            "count": 2,
+            "wire_numel": 4 if expected else 0,
+            "wire_sources": expected,
+        }
+        assert evidence["trainer_parameters"] == {"numel": 2, "count": 1}
+    assert broadcast._SEND.get() is None
+
+
+@pytest.mark.parametrize("case", ["buffer-alias", "parameter-alias", "enumeration"])
+def test_native_broadcast_invalid_buffer_inventory_fails_collectively(
+    monkeypatch, case, native_broadcast_evidence_groups
+):
+    import torch.distributed as dist
+
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.register_buffer("first", torch.ones(4))
+    if case == "buffer-alias":
+        model.register_buffer("second", model.first)
+    elif case == "parameter-alias":
+        model.register_buffer("second", model.weight.detach())
+    else:
+
+        def fail_enumeration(**kwargs):
+            raise RuntimeError("buffer enumeration failed")
+
+        monkeypatch.setattr(model, "named_buffers", fail_enumeration)
+    calls = []
+
+    def gather(records, local, *, group):
+        assert group is native_broadcast_evidence_groups[0][-1]
+        calls.append(local)
+        records[:] = [local, {**copy.deepcopy(local), "rank": 1}]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="collective trainer inventory failed"):
+        broadcast.maybe_bind_broadcast_trainer_inventory(model, is_master=True, is_zero3=False)
+    assert len(calls) == 1 and calls[0]["error"] is not None
+
+
+def test_native_broadcast_trainer_replica_disagreement_is_rejected():
+    records = [
+        {"rank": rank, "parameters": {"shared": {"sha256": digest}, "expert": {"sha256": str(rank % 2)}}}
+        for rank, digest in enumerate(["same"] * 4)
+    ]
+    inventory = {"parameters": {"shared": {"ep_groups": []}, "expert": {"ep_groups": [[0, 1], [2, 3]]}}}
+    broadcast._verify_trainer_replicas(records, inventory)
+    records[2]["parameters"]["expert"]["sha256"] = "different"
+    with pytest.raises(ValueError, match="replica bytes disagree"):
+        broadcast._verify_trainer_replicas(records, inventory)
+
+
+def test_native_broadcast_quantized_receive_rejected_before_transport(monkeypatch):
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+    for quantization in (None, "fp8"):
+        receiver = SimpleNamespace(model_config=SimpleNamespace(quantization=quantization))
+        broadcast.maybe_admit_broadcast_receiver(receiver, engine_only=False)
+    receiver = SimpleNamespace(model_config=SimpleNamespace(quantization="gptq"))
+    broadcast.maybe_admit_broadcast_receiver(receiver, engine_only=True)
+    with pytest.raises(ValueError, match="quantized"):
+        broadcast.maybe_admit_broadcast_receiver(receiver, engine_only=False)
+
+
+_FP8_FIXTURE_NAMESPACE = "ap_fp8_replay_fixture"
+
+
+_FP8_FIXTURE_LIBRARY = []
+
+
+def _fp8_fixture_operations():
+    if not _FP8_FIXTURE_LIBRARY:
+        library = torch.library.Library(_FP8_FIXTURE_NAMESPACE, "DEF")
+        library.define("dynamic_scaled_fp8_quant(Tensor(a!) result, Tensor input, Tensor(b!) scale) -> ()")
+        library.define("unrelated(Tensor(a!) result, Tensor input) -> ()")
+
+        def quantize(result, input, scale):
+            scale.copy_(input.float().abs().amax().clamp(min=1e-12).reshape(1) / 448.0)
+            result.copy_((input.float() / scale).clamp(-448.0, 448.0).to(result.dtype))
+
+        library.impl("dynamic_scaled_fp8_quant", quantize, "CPU")
+        library.impl("unrelated", lambda result, input: result.copy_(input.to(result.dtype)), "CPU")
+        _FP8_FIXTURE_LIBRARY.append(library)
+    return getattr(torch.ops, _FP8_FIXTURE_NAMESPACE)
+
+
+class _Fp8FixtureLinear(torch.nn.Module):
+    """A block-free FP8 linear in vLLM's layout: ``weight`` is stored transposed, ``weight_scale`` is per tensor."""
+
+    def __init__(self, output_sizes, input_size):
+        super().__init__()
+        self.output_sizes = list(output_sizes)
+        weight = torch.zeros(input_size, sum(output_sizes)).to(torch.float8_e4m3fn)
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+
+    def weight_loader(self, parameter, value, shard=None):
+        if shard is None:
+            parameter.data.copy_(value)
+            return
+        index = {"q": 0, "k": 1, "v": 2}.get(shard, shard)
+        start = sum(self.output_sizes[:index])
+        parameter.data.narrow(0, start, self.output_sizes[index]).copy_(value)
+
+
+class _Fp8FixtureModel(torch.nn.Module):
+    def __init__(self, linear):
+        super().__init__()
+        self.attn = torch.nn.Module()
+        self.attn.qkv_proj = linear.QKVParallelLinear([2, 2, 2], 4)
+        self.norm = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16), requires_grad=False)
+
+    def load_weights(self, weights):
+        raise AssertionError("the FP8 updater writes parameters directly")
+
+
+def _fp8_fixture(monkeypatch, *, corrupt=False, build=None):
+    operations = _fp8_fixture_operations()
+    names = ("dynamic_scaled_fp8_quant", "static_scaled_fp8_quant")
+    monkeypatch.setattr(broadcast, "FP8_QUANT_OPERATIONS", (_FP8_FIXTURE_NAMESPACE, names))
+
+    def scaled_fp8_quant(input, scale=None):
+        output = torch.empty(input.shape, dtype=torch.float8_e4m3fn, device=input.device)
+        scale = torch.zeros(1, dtype=torch.float32, device=input.device)
+        operations.dynamic_scaled_fp8_quant(output, input, scale)
+        return output, scale
+
+    linear = ModuleType("vllm.model_executor.layers.linear")
+    linear.ColumnParallelLinear = type("ColumnParallelLinear", (_Fp8FixtureLinear,), {})
+    linear.MergedColumnParallelLinear = type("MergedColumnParallelLinear", (linear.ColumnParallelLinear,), {})
+    linear.QKVParallelLinear = type("QKVParallelLinear", (linear.MergedColumnParallelLinear,), {})
+    linear.RowParallelLinear = type("RowParallelLinear", (_Fp8FixtureLinear,), {})
+    parameter = ModuleType("vllm.model_executor.parameter")
+    parameter.BasevLLMParameter = type("BasevLLMParameter", (torch.nn.Parameter,), {})
+    custom_ops = ModuleType("vllm._custom_ops")
+    custom_ops.scaled_fp8_quant = scaled_fp8_quant
+    package = ModuleType("vllm")
+    package.__path__ = []
+    package._custom_ops = custom_ops
+    for name, module in (
+        ("vllm", package),
+        ("vllm._custom_ops", custom_ops),
+        ("vllm.model_executor", ModuleType("vllm.model_executor")),
+        ("vllm.model_executor.layers", ModuleType("vllm.model_executor.layers")),
+        ("vllm.model_executor.layers.linear", linear),
+        ("vllm.model_executor.parameter", parameter),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    path = Path(__file__).resolve().parents[3] / "arctic_platform/inference/server/weight_sync/utils.py"
+    spec = importlib.util.spec_from_file_location("_native_broadcast_fp8_updater_control", path)
+    utils = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, utils)
+    spec.loader.exec_module(utils)
+
+    class Updater(utils._FP8InplaceUpdater):
+        corrupting = False
+
+        def _flush_module(self, mod_path):
+            super()._flush_module(mod_path)
+            mod = self._fp8_modules[mod_path]
+            if self.corrupting:
+                first = mod.weight.data[:1, :1]
+                first.copy_((-first.float() - 1.0).to(first.dtype))
+
+    model = (build or _Fp8FixtureModel)(linear)
+    updater_type = Updater if corrupt else utils._FP8InplaceUpdater
+    updater = updater_type(model, torch.bfloat16, torch.device("cpu"))
+    if corrupt:
+        updater.corrupting = True
+    verifier = sampler_evidence_evidence.ShadowVerifier(model, max_shadow_bytes=1024)
+    replay = broadcast.maybe_bind_fp8_updater(
+        verifier, updater, lambda: updater_type(model, torch.bfloat16, torch.device("cpu"))
+    )
+    return SimpleNamespace(
+        model=model, updater=updater, replay=replay, verifier=verifier, operations=operations, quant=scaled_fp8_quant
+    )
+
+
+def _fp8_feed(fixture, stream):
+    for name, value in stream:
+        with broadcast.maybe_observe_fp8_tensor(fixture.verifier, fixture.updater, fixture.replay, name, value):
+            fixture.updater.feed(name, value)
+
+
+def _fp8_stream():
+    generator = torch.Generator().manual_seed(7)
+    shards = [(f"attn.{leaf}_proj.weight", torch.randn(2, 4, generator=generator).bfloat16()) for leaf in "qkv"]
+    return shards + [("norm", torch.arange(4, dtype=torch.bfloat16))]
+
+
+def test_native_broadcast_fp8_replay_quantizes_fused_shards_into_private_backings(monkeypatch):
+    fixture = _fp8_fixture(monkeypatch)
+    stream = _fp8_stream()
+    _fp8_feed(fixture, stream[:1])
+    assert set(fixture.updater._bufs) == set(fixture.replay._bufs) == {"attn.qkv_proj"}
+    live_buffer, replay_buffer = fixture.updater._bufs["attn.qkv_proj"], fixture.replay._bufs["attn.qkv_proj"]
+    assert sampler_evidence_evidence._storage(live_buffer) != sampler_evidence_evidence._storage(replay_buffer)
+    assert fixture.verifier.backings == {}
+    _fp8_feed(fixture, stream[1:])
+    result = fixture.verifier.finish()
+    assert fixture.updater.pending == fixture.replay.pending == 0
+    fused = ["attn.qkv_proj.weight", "attn.qkv_proj.weight_scale"]
+    assert {name: entry["destinations"] for name, entry in result["received"].items()} == {
+        "attn.q_proj.weight": fused,
+        "attn.k_proj.weight": fused,
+        "attn.v_proj.weight": fused,
+        "norm": ["norm"],
+    }
+    assert result["destinations"] == {name: {"uncovered": 0, "mismatched": 0} for name in [*fused, "norm"]}
+    assert result["untouched_parameters"] == {} and result["changed_after_verification"] == []
+    assert list(result["admitted_native_operations"]) == [f"{_FP8_FIXTURE_NAMESPACE}.dynamic_scaled_fp8_quant.default"]
+    weight = torch.cat([value for _, value in stream[:3]])
+    expected, scale = fixture.quant(weight)
+    live = fixture.model.attn.qkv_proj.weight
+    assert torch.equal(live.view(torch.uint8), expected.t().contiguous().view(torch.uint8))
+    assert torch.equal(fixture.model.attn.qkv_proj.weight_scale, scale)
+    assert result["shadow_bytes"]["peak"] <= result["shadow_bytes"]["limit"]
+
+
+def test_native_broadcast_fp8_corrupting_updater_is_mismatched(monkeypatch):
+    fixture = _fp8_fixture(monkeypatch, corrupt=True)
+    _fp8_feed(fixture, _fp8_stream())
+    result = fixture.verifier.finish()
+    assert result["destinations"]["attn.qkv_proj.weight"] == {"uncovered": 0, "mismatched": 1}
+    assert result["destinations"]["attn.qkv_proj.weight_scale"] == {"uncovered": 0, "mismatched": 0}
+
+
+def test_native_broadcast_fp8_incomplete_fused_module_is_uncovered(monkeypatch):
+    fixture = _fp8_fixture(monkeypatch)
+    stream = _fp8_stream()
+    _fp8_feed(fixture, [stream[0], stream[1], stream[3]])
+    result = fixture.verifier.finish()
+    assert fixture.updater.pending == fixture.replay.pending == 1
+    assert result["received"]["attn.k_proj.weight"]["destinations"] == [
+        "attn.qkv_proj.weight",
+        "attn.qkv_proj.weight_scale",
+    ]
+    assert result["destinations"]["attn.qkv_proj.weight"] == {"uncovered": 24, "mismatched": 0}
+    assert result["destinations"]["attn.qkv_proj.weight_scale"] == {"uncovered": 1, "mismatched": 0}
+    assert result["untouched_parameters"] == {}
+
+
+def test_native_broadcast_fp8_unadmitted_native_operation_still_fails(monkeypatch):
+    fixture = _fp8_fixture(monkeypatch)
+    norm = fixture.model.norm
+
+    def unrelated(name, value):
+        fixture.operations.unrelated(norm.data, value)
+
+    with pytest.raises(ValueError, match="unobservable native"):
+        with fixture.verifier.observe_load("norm", torch.ones(4, dtype=torch.bfloat16), loader=unrelated):
+            unrelated("norm", torch.ones(4, dtype=torch.bfloat16))
+    assert norm.tolist() == [0.0] * 4
+
+
+def test_native_broadcast_fp8_bind_requires_independent_fresh_replay(monkeypatch):
+    fixture = _fp8_fixture(monkeypatch)
+    verifier = sampler_evidence_evidence.ShadowVerifier(fixture.model, max_shadow_bytes=1024)
+    with pytest.raises(ValueError, match="fresh independent updater"):
+        broadcast.maybe_bind_fp8_updater(verifier, fixture.updater, lambda: fixture.updater)
+    assert broadcast.maybe_bind_fp8_updater(None, fixture.updater, lambda: pytest.fail("built a replay")) is None
+
+
+def _tensor(shape, value=1, dtype=torch.bfloat16):
+    return torch.full(shape, value, dtype=dtype)
+
+
+def _records():
+    return [
+        {
+            "rank": rank,
+            "world_size": 8,
+            "parameters": {
+                "expert": {
+                    **tensor_manifest(_tensor((1, 2), rank + 1)),
+                    "requires_grad": True,
+                    "ep_ranks": list(range(8)),
+                },
+                "normal": {**tensor_manifest(_tensor((2,), 1)), "requires_grad": True, "ep_ranks": None},
+            },
+            "buffers": {
+                "bias": {**tensor_manifest(_tensor((2,), 2)), "requires_grad": False, "ep_ranks": None},
+            },
+        }
+        for rank in range(8)
+    ]
+
+
+def test_ep_evidence_global_inventory_counts_ep_shards_once_and_buffers_separately():
+    inventory = ep.global_inventory(_records())
+    assert inventory["parameters"]["expert"]["global_numel"] == 16
+    assert inventory["parameters"]["normal"]["global_numel"] == 2
+    assert inventory["buffers"]["bias"]["global_numel"] == 2
+    assert inventory["parameters"]["expert"]["ep_groups"] == [list(range(8))]
+
+
+@pytest.mark.parametrize("defect", ["duplicate_rank", "missing_tensor", "reordered_group", "geometry", "hash"])
+def test_ep_evidence_rank_inventory_omissions_or_inconsistent_groups_rejected(defect):
+    records = _records()
+    if defect == "duplicate_rank":
+        records[-1]["rank"] = 0
+    elif defect == "missing_tensor":
+        records[-1]["parameters"].pop("normal")
+    elif defect == "reordered_group":
+        records[-1]["parameters"]["expert"]["ep_ranks"].reverse()
+    elif defect == "geometry":
+        records[-1]["parameters"]["expert"]["numel"] = 3
+    else:
+        records[-1]["parameters"]["expert"]["sha256"] = "x" * 64
+    with pytest.raises(ValueError):
+        ep.global_inventory(records)
+
+
+_rl_config_TRAINING_CONFIG = {
+    "max_seq_len": 4096,
+    "n_gpus": 8,
+    "train_batch_size": 2,
+    "attn_implementation": "flash_attention_3",
+}
+
+
+_rl_config_SAMPLING_CONFIG = {"max_seq_len": 4096, "n_gpus": 8}
+
+
+def _rl_checks_config_spec(tmp_path):
+    path = tmp_path / "rl.config"
+    path.write_text(
+        json.dumps(_config_factory_native_config(_rl_config_TRAINING_CONFIG, sampling=_rl_config_SAMPLING_CONFIG))
+    )
+    cfg = load_config(path)
+    spec = _applicable_tests_spec(["rl-weight-sync", "rl-router-replay"])
+    spec.config_id = cfg.config_id
+    spec.config_path = str(path)
+    return cfg, spec
+
+
+def test_rl_checks_rl_shutdown_failure_is_unsafe(monkeypatch, tmp_path):
+    from arctic_platform.correctness.harness.gateway import UnsafeCleanupError
+
+    failure = RuntimeError("RL cancel failed")
+    cfg, _ = _rl_checks_config_spec(tmp_path)
+
+    class Client:
+
+        __exit__ = rl_driver.ArcticClient.__exit__
+
+        def __init__(self, config):
+            pass
+
+        def shutdown(self):
+            raise failure
+
+    monkeypatch.setattr(rl_driver, "RLClient", Client)
+    payload = {"training_config": cfg.training, "model_name": cfg.model_name}
+    with pytest.raises(UnsafeCleanupError) as caught:
+        with rl_driver.running_rl_client(cfg, payload, cfg.model_name, tmp_path):
+            pass
+    assert caught.value.__cause__ is failure
+
+
+def test_rl_checks_native_broadcast_configuration_reaches_both_cortex_workers(tmp_path, monkeypatch):
+    cfg, _ = _rl_checks_config_spec(tmp_path)
+    before = cfg.native.model_dump()
+    payload = rl_driver.build_payload(cfg.training, cfg.model_name, SEED)
+    payload["training_config"].setdefault("ds_config", {})[broadcast_evidence.TRAINING_OPTION] = True
+    configurations, closed = [], []
+
+    class Client:
+        __exit__ = rl_driver.ArcticClient.__exit__
+
+        def __init__(self, config):
+            configurations.append(config)
+
+        def shutdown(self):
+            closed.append(True)
+
+    monkeypatch.setattr(rl_driver, "RLClient", Client)
+    with rl_driver.running_rl_client(
+        cfg,
+        payload,
+        cfg.model_name,
+        tmp_path,
+        backend=CortexConfig(base_url="http://127.0.0.1:8003"),
+        weight_sync_verification=True,
+    ):
+        pass
+    native = configurations[0]
+    roundtrip = CortexTrainingConfig.model_validate_json(native.model_dump_json())
+    jobs = {job["job_type"]: job for job in roundtrip.to_cortex()}
+    training = jobs["training"]["training_config"]
+    sampling = jobs["sampling"]["inference_config"]
+    assert training["ds_config"][broadcast_evidence.TRAINING_OPTION] is True
+    assert sampling["vllm_config"]["extra_env"][rl_weight_sync.VERIFY_ENV] == "1"
+    assert roundtrip.training_gpus == cfg.native.training_gpus
+    assert roundtrip.sampling_gpus == cfg.native.sampling_gpus
+    assert cfg.native.model_dump() == before
+    assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    "url,host,pat",
+    [
+        ("http://127.0.0.1:8003/private", None, None),
+        ("http://127.0.0.1:8003?secret=x", None, None),
+        ("http://127.0.0.1:8003", "hosted-account", None),
+        ("http://127.0.0.1:8003", None, "secret"),
+    ],
+)
+@pytest.mark.parametrize("check_id", ["rl-weight-sync", "rl-router-replay"])
+def test_rl_checks_broadcast_rejects_decorated_or_hosted_local_routes(tmp_path, monkeypatch, url, host, pat, check_id):
+    cfg, spec = _rl_checks_config_spec(tmp_path)
+    monkeypatch.setattr(
+        registered_tests()[check_id],
+        "fn",
+        lambda ctx: pytest.fail("must reject before model work"),
+    )
+    with pytest.raises(ValueError, match="unauthenticated HTTP loopback"):
+        runner.execute_rl(
+            cfg,
+            spec,
+            vocab_size=128,
+            select=[check_id],
+            workdir=tmp_path,
+            client_backend=CortexConfig(base_url=url, host=host, pat=pat),
+        )
+
+
+def test_rl_checks_local_gateway_admits_both_observed_rl_checks(tmp_path, monkeypatch):
+    cfg, spec = _rl_checks_config_spec(tmp_path)
+    before = cfg.native.model_dump()
+    seen = []
+
+    def weight_sync(ctx):
+        seen.append(ctx.cfg.native.model_dump())
+        return [
+            rl_weight_sync.verdict(
+                ctx,
+                [],
+                {
+                    "sent_tensors": 1,
+                    "sent_elements": 2,
+                    "trainer_elements": 2,
+                    "sampler_ranks": 1,
+                },
+                weight_format="vllm",
+            )
+        ]
+
+    monkeypatch.setattr(registered_tests()["rl-weight-sync"], "fn", weight_sync)
+
+    def router_replay(ctx):
+        seen.append(ctx.cfg.native.model_dump())
+        samples = _rl_checks_samples()
+        failed, metrics = rl_router_replay.judge(samples, [_rl_checks_trace(samples)], full_recompute=True)
+        return [rl_router_replay.verdict(ctx, failed, metrics)]
+
+    monkeypatch.setattr(registered_tests()["rl-router-replay"], "fn", router_replay)
+    results = runner.execute_rl(
+        cfg,
+        spec,
+        vocab_size=128,
+        select=["rl-weight-sync", "rl-router-replay"],
+        workdir=tmp_path,
+        client_backend=CortexConfig(base_url="http://127.0.0.1:8003"),
+    )
+    assert seen == [cfg.at_gpu_width(cfg.n_gpus).native.model_dump()] * 2
+    assert cfg.native.model_dump() == before
+    assert {result.test_id: result.outcome for result in results} == {
+        "rl-weight-sync": Outcome.PASS,
+        "rl-router-replay": Outcome.PASS,
+    }
+
+
+def test_rl_checks_rl_execution_retains_traceback_for_unwrapped_check_failure(monkeypatch, tmp_path, capsys):
+    from arctic_platform.correctness.harness import runner
+    from arctic_platform.correctness.harness.registry import registered_tests
+
+    cfg, spec = _rl_checks_config_spec(tmp_path)
+
+    def fail(ctx):
+        raise RuntimeError("synthetic check failed before returning")
+
+    monkeypatch.setattr(registered_tests()["rl-weight-sync"], "fn", fail)
+    results = runner.execute_rl(cfg, spec, vocab_size=128, select=["rl-weight-sync"], workdir=tmp_path)
+    assert len(results) == 1 and results[0].outcome is Outcome.FAIL
+    assert results[0].error_type == "RuntimeError"
+    assert "RuntimeError: synthetic check failed before returning" in capsys.readouterr().err
+
+
+def _rl_checks_entry(numel, digest):
+    return {"shape": [numel], "dtype": "bfloat16", "numel": numel, "sha256": digest}
+
+
+def _rl_checks_sync(ranks=2):
+    sent = {
+        "a.weight": _rl_checks_entry(4, "aa"),
+        "b.weight": _rl_checks_entry(6, "bb"),
+    }
+    record = {
+        "status": "ok",
+        "received": {name: {**entry, "destinations": [name]} for name, entry in sent.items()},
+        "destinations": {
+            "a.weight": {"numel": 2, "uncovered": 0, "mismatched": 0, "equal": True},
+            "b.weight": {"numel": 3, "uncovered": 0, "mismatched": 0, "equal": True},
+        },
+        "untouched_parameters": {},
+        "non_parameter_destinations": [],
+        "unverifiable_destinations": [],
+    }
+    return {
+        "weight_format": "vllm",
+        "targets": [
+            {
+                "send": {
+                    "results": [
+                        {
+                            "sent_manifest": sent,
+                            "trainer_parameters": {"count": 2, "numel": 10},
+                        },
+                        {"sent_manifest": None},
+                    ]
+                },
+                "recv": {
+                    "recv": {
+                        "workers": [
+                            {"all_rank_weight_sync_verification": [copy.deepcopy(record) for _ in range(ranks)]}
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+
+
+def _rl_checks_rank(sync, index):
+    return sync["targets"][0]["recv"]["recv"]["workers"][0]["all_rank_weight_sync_verification"][index]
+
+
+def test_rl_checks_weight_sync_agreement_passes():
+    failed, metrics = rl_weight_sync.judge(_rl_checks_sync())
+    assert failed == []
+    assert metrics["sent_elements"] == metrics["trainer_elements"] == 10
+    assert metrics["sampler_ranks"] == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["complete", "missing-proof", "missing-rank", "changed-bytes", "trainable", "wrong-count", "extra-sent"]
+)
+def test_rl_checks_weight_sync_subtracts_only_collectively_proven_frozen_skips(case):
+    sync = _rl_checks_sync()
+    sender = sync["targets"][0]["send"]["results"][0]
+    records = []
+    for rank in range(2):
+        parameters = {
+            name: dict(**tensor_manifest(torch.ones(size, dtype=torch.bfloat16)), requires_grad=True, ep_ranks=None)
+            for name, size in (("a.weight", 4), ("b.weight", 6))
+        }
+        parameters["frozen"] = dict(
+            **tensor_manifest(torch.ones(3, dtype=torch.bfloat16)),
+            requires_grad=case == "trainable",
+            ep_ranks=None,
+            skip_weight_sync=True,
+        )
+        records.append(dict(rank=rank, world_size=2, parameters=parameters, buffers={}))
+    sender["trainer_parameters"]["numel"] = 13
+    if case == "trainable":
+        with pytest.raises(ValueError, match="explicitly frozen"):
+            broadcast.global_inventory(records)
+        return
+    sender["trainer_inventory"] = broadcast.global_inventory(records)
+    after = [
+        dict(
+            rank=record["rank"],
+            world_size=2,
+            error=None,
+            parameters={
+                "frozen": {key: record["parameters"]["frozen"][key] for key in rl_weight_sync._MANIFEST_FIELDS}
+            },
+        )
+        for record in records
+    ]
+    sender["trainer_skipped_parameters"] = dict(schema="frozen-weight-sync-skip-v1", before=records, after=after)
+    if case == "missing-proof":
+        sender.pop("trainer_skipped_parameters")
+    elif case == "missing-rank":
+        after.pop()
+    elif case == "changed-bytes":
+        after[1]["parameters"]["frozen"]["sha256"] = "0" * 64
+    elif case == "wrong-count":
+        sender["trainer_parameters"]["numel"] = 14
+    elif case == "extra-sent":
+        sender["sent_manifest"]["frozen"] = after[0]["parameters"]["frozen"]
+    if case in ("complete", "extra-sent"):
+        failed, metrics = rl_weight_sync.judge(sync)
+        assert metrics["trainer_skipped_frozen_elements"] == 3
+        assert metrics["trainer_elements"] == 10
+        assert (len(failed) == 0) is (case == "complete")
+    else:
+        with pytest.raises(RuntimeError, match="frozen"):
+            rl_weight_sync.judge(sync)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "nonexported",
+        "missing-binding",
+        "missing-inventory",
+        "duplicate",
+        "wrong-shape",
+        "wrong-dtype",
+        "ep-buffer",
+        "wrong-count",
+        "arbitrary-extra",
+        "legacy-nonexported",
+    ],
+)
+def test_rl_checks_weight_sync_counts_only_bound_exported_buffers(case):
+    sync = _rl_checks_sync()
+    sender = sync["targets"][0]["send"]["results"][0]
+    sender["trainer_parameters"] = {"count": 1, "numel": 6}
+    source = {
+        "local_shape": [4],
+        "local_numel": 4,
+        "global_numel": 4,
+        "dtype": "bfloat16",
+        "requires_grad": False,
+        "ep_groups": [],
+    }
+    sender["trainer_inventory"] = {
+        "buffers": {"bias": source, "counter": {**source, "local_shape": [3], "local_numel": 3, "global_numel": 3}}
+    }
+    sender["trainer_buffers"] = {
+        "numel": 7,
+        "count": 2,
+        "wire_numel": 4,
+        "wire_sources": {"a.weight": "bias"},
+    }
+    if case in ("nonexported", "legacy-nonexported"):
+        sender["trainer_parameters"]["numel"] = 10
+        sender["trainer_buffers"].update(wire_numel=0, wire_sources={})
+        if case == "legacy-nonexported":
+            sender["trainer_buffers"].pop("wire_sources")
+            sender.pop("trainer_inventory")
+    elif case == "missing-binding":
+        sender["trainer_buffers"].pop("wire_sources")
+    elif case == "missing-inventory":
+        sender.pop("trainer_inventory")
+    elif case == "duplicate":
+        sender["trainer_buffers"]["wire_sources"]["second.bias"] = "bias"
+        sender["sent_manifest"]["second.bias"] = copy.deepcopy(sender["sent_manifest"]["a.weight"])
+    elif case == "wrong-shape":
+        source["local_shape"] = [2, 2]
+    elif case == "wrong-dtype":
+        source["dtype"] = "float32"
+    elif case == "ep-buffer":
+        source["ep_groups"] = [[0, 1]]
+    elif case == "wrong-count":
+        sender["trainer_buffers"]["wire_numel"] = 5
+    elif case == "arbitrary-extra":
+        sender["sent_manifest"]["extra.weight"] = _rl_checks_entry(4, "extra")
+        for rank in range(2):
+            _rl_checks_rank(sync, rank)["received"]["extra.weight"] = {
+                **sender["sent_manifest"]["extra.weight"],
+                "destinations": ["a.weight"],
+            }
+    if case in ("complete", "nonexported", "legacy-nonexported", "arbitrary-extra"):
+        failed, metrics = rl_weight_sync.judge(sync)
+        assert metrics["trainer_elements"] == 10
+        assert metrics["trainer_exported_buffer_elements"] == (4 if case in ("complete", "arbitrary-extra") else 0)
+        assert [failure.name for failure in failed] == (["trainer elements sent"] if case == "arbitrary-extra" else [])
+    else:
+        with pytest.raises(RuntimeError):
+            rl_weight_sync.judge(sync)
+
+
+@pytest.mark.parametrize(
+    "mutate,expected",
+    [
+        (
+            lambda s: s["targets"][0]["send"]["results"][0]["trainer_parameters"].update(numel=12),
+            "trainer elements sent",
+        ),
+        (
+            lambda s: _rl_checks_rank(s, 1)["received"].pop("b.weight"),
+            "sampler rank 1: b.weight not received",
+        ),
+        (
+            lambda s: _rl_checks_rank(s, 0)["received"]["a.weight"].update(sha256="xx"),
+            "different bytes",
+        ),
+        (
+            lambda s: _rl_checks_rank(s, 0)["received"]["a.weight"].update(destinations=[]),
+            "written to no parameter",
+        ),
+        (
+            lambda s: _rl_checks_rank(s, 0)["destinations"]["a.weight"].update(uncovered=1),
+            "no tensor wrote",
+        ),
+        (
+            lambda s: _rl_checks_rank(s, 0)["destinations"]["b.weight"].update(mismatched=2),
+            "differing from what was written",
+        ),
+        (
+            lambda s: _rl_checks_rank(s, 0)["untouched_parameters"].update({"visual.w": 5}),
+            "written by no tensor",
+        ),
+        (
+            lambda s: _rl_checks_rank(s, 1).update(changed_after_verification=["b.weight"]),
+            "sampler rank 1: b.weight changed after its shadow verification",
+        ),
+    ],
+)
+def test_rl_checks_weight_sync_disagreement_fails(mutate, expected):
+    sync = _rl_checks_sync()
+    mutate(sync)
+    failed, _ = rl_weight_sync.judge(sync)
+    assert any((expected in m.name for m in failed)), [m.name for m in failed]
+
+
+def test_rl_checks_weight_sync_without_sampler_verification_raises():
+    sync = _rl_checks_sync()
+    sync["targets"][0]["recv"] = {"recv": {"workers": [{}]}}
+    with pytest.raises(RuntimeError, match=rl_weight_sync.VERIFY_ENV):
+        rl_weight_sync.judge(sync)
+
+
+_RL_CHECKS_LORA_SHAPES = {
+    "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": (2, 4),
+    "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": (3, 2),
+    "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": (2, 4),
+    "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": (4, 2),
+}
+
+
+def _rl_checks_lora_adapters():
+    return {
+        name: torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols) + index
+        for index, (name, (rows, cols)) in enumerate(_RL_CHECKS_LORA_SHAPES.items())
+    }
+
+
+def _rl_checks_lora_records(sent, ranks=2):
+    return [
+        {
+            "status": "ok",
+            "weight_format": "lora",
+            "rank": rank,
+            "world_size": ranks + 1,
+            "received": {name: {**entry, "destinations": [f"{name}.installed"]} for name, entry in sent.items()},
+        }
+        for rank in range(1, ranks + 1)
+    ]
+
+
+def _rl_checks_lora_sync(records=None):
+    """A LoRA sync from two DP trainer ranks holding frozen base weights beside their trainable adapters."""
+    sent = {name: tensor_manifest(value) for name, value in _rl_checks_lora_adapters().items()}
+    parameters = {
+        name.removesuffix(".weight") + ".default.weight": dict(**entry, requires_grad=True, ep_ranks=None)
+        for name, entry in sent.items()
+    }
+    for name, shape in (
+        ("base_model.model.model.layers.0.self_attn.q_proj.base_layer.weight", (3, 4)),
+        ("base_model.model.model.layers.0.self_attn.o_proj.base_layer.weight", (4, 4)),
+    ):
+        parameters[name] = dict(**tensor_manifest(torch.ones(shape)), requires_grad=False, ep_ranks=None)
+    inventory = global_inventory(
+        [dict(rank=rank, world_size=2, parameters=copy.deepcopy(parameters), buffers={}) for rank in range(2)]
+    )
+    return {
+        "weight_format": "lora",
+        "targets": [
+            {
+                "send": {
+                    "results": [
+                        {
+                            "weight_format": "lora",
+                            "sent_manifest": sent,
+                            "trainer_parameters": {
+                                "count": len(parameters),
+                                "numel": sum(entry["global_numel"] for entry in inventory["parameters"].values()),
+                            },
+                            "trainer_inventory": inventory,
+                            "trainer_buffers": {"numel": 0, "count": 0, "wire_numel": 0, "wire_sources": {}},
+                        },
+                        {"sent_manifest": None},
+                    ]
+                },
+                "recv": {
+                    "recv": {
+                        "weight_format": "lora",
+                        "workers": [
+                            {
+                                "all_rank_weight_sync_verification": (
+                                    _rl_checks_lora_records(sent) if records is None else records
+                                )
+                            }
+                        ],
+                    }
+                },
+            }
+        ],
+    }
+
+
+def _rl_checks_lora_ranks(sync):
+    return sync["targets"][0]["recv"]["recv"]["workers"][0]["all_rank_weight_sync_verification"]
+
+
+def test_rl_checks_lora_weight_sync_agreement_passes():
+    failed, metrics = rl_weight_sync.judge(_rl_checks_lora_sync())
+    assert failed == []
+    assert metrics["sent_elements"] == metrics["trainer_elements"] == 30
+    assert metrics["trainer_parameter_elements"] == 58
+    assert metrics["sampler_ranks"] == 2
+    assert metrics["sampler_ranks_missing"] == 0
+
+
+def test_rl_checks_lora_weight_sync_holdings_are_the_trainable_parameters():
+    sync = _rl_checks_lora_sync()
+    sync["weight_format"] = "vllm"
+    failed, metrics = rl_weight_sync.judge(sync)
+    assert failed[0].name == "trainer elements sent"
+    assert len(failed) == 9
+    assert all("has no shadow-verification record" in failure.name for failure in failed[1:])
+    assert metrics["trainer_elements"] == 58
+
+
+_Q_B = "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"
+
+
+_O_B = "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight"
+
+
+@pytest.mark.parametrize(
+    "case,expected,metric",
+    [
+        ("trainer-unsent", "trainer elements sent", None),
+        ("uninstalled", f"sampler rank 2: {_Q_B} received but installed into no LoRA-manager module", "dropped"),
+        ("not-received", f"sampler rank 1: {_O_B} not received", "missing"),
+        ("bytes", f"sampler rank 1: {_Q_B} received with different bytes", "differing"),
+        ("extra", "sampler rank 2: extra.lora_A.weight received but not sent", "extra"),
+        ("missing-rank", "sampler rank 2: no verification record", "ranks_missing"),
+    ],
+)
+def test_rl_checks_lora_weight_sync_disagreement_fails(case, expected, metric):
+    sync = _rl_checks_lora_sync()
+    ranks = _rl_checks_lora_ranks(sync)
+    if case == "trainer-unsent":
+        sync["targets"][0]["send"]["results"][0]["sent_manifest"].pop(_O_B)
+        for record in ranks:
+            record["received"].pop(_O_B)
+    elif case == "uninstalled":
+        ranks[1]["received"][_Q_B]["destinations"] = []
+    elif case == "not-received":
+        ranks[0]["received"].pop(_O_B)
+    elif case == "bytes":
+        ranks[0]["received"][_Q_B]["sha256"] = "0" * 64
+    elif case == "extra":
+        ranks[1]["received"]["extra.lora_A.weight"] = {**ranks[1]["received"][_Q_B], "destinations": ["extra"]}
+    elif case == "missing-rank":
+        ranks.pop()
+    failed, metrics = rl_weight_sync.judge(sync)
+    assert [failure.name for failure in failed if expected in failure.name], [failure.name for failure in failed]
+    if metric is not None:
+        assert metrics[f"sampler_{metric}"] == 1
+
+
+@pytest.mark.parametrize("case", ["world-sizes-differ", "duplicate-rank", "trainer-rank", "no-inventory"])
+def test_rl_checks_lora_weight_sync_malformed_evidence_raises(case):
+    sync = _rl_checks_lora_sync()
+    ranks = _rl_checks_lora_ranks(sync)
+    if case == "world-sizes-differ":
+        ranks[1]["world_size"] = 4
+    elif case == "duplicate-rank":
+        ranks[1]["rank"] = 1
+    elif case == "trainer-rank":
+        ranks[0]["rank"] = 0
+    elif case == "no-inventory":
+        sync["targets"][0]["send"]["results"][0].pop("trainer_inventory")
+    with pytest.raises(RuntimeError):
+        rl_weight_sync.judge(sync)
+
+
+def _rl_checks_samples():
+    rows = [
+        ([5, 6, 7], 2, [[[1], [2]], [[3], [4]]]),
+        ([8, 9, 4], 1, [[[5], [6]], [[7], [0]]]),
+    ]
+    samples = []
+    for index, (tokens, prompt_len, routed_experts) in enumerate(rows):
+        marker = {
+            "replay_id": f"rr1:{index}",
+            "prompt_len": prompt_len,
+            "generation_len": len(tokens) - prompt_len,
+            "capture_len": len(routed_experts),
+            "routed_experts": routed_experts,
+            "routed_experts_shape": [len(routed_experts), 2, 1],
+            "routed_experts_dtype": "uint8",
+        }
+        samples.append({"tokens": tokens, "prompt_len": prompt_len, "marker": marker, "routing": routed_experts})
+    return samples
+
+
+def _rl_checks_trace(samples):
+    tokens = samples[0]["tokens"] + samples[1]["tokens"]
+    positions = [0, 1, 2, 0, 1, 2]
+    routed = copy.deepcopy(samples[0]["routing"] + [[[0], [0]]] + samples[1]["routing"] + [[[0], [0]]])
+    router = [
+        {
+            "layer": layer,
+            "phase": phase,
+            "replayed": True,
+            "indices": [row[layer] for row in routed],
+        }
+        for phase in ("forward", "recompute")
+        for layer in (0, 1)
+    ]
+    return {
+        "rank": 0,
+        "expected_layers": [0, 1],
+        "model_inventory": _rl_evidence_inventory(experts=16),
+        "received": {s["marker"]["replay_id"]: copy.deepcopy(s["routing"]) for s in samples},
+        "calls": [
+            {
+                "padding": False,
+                "input_ids": tokens,
+                "position_ids": positions,
+                "routed_experts": routed,
+                "router": router,
+            }
+        ],
+        "unattributed_router_calls": [],
+    }
+
+
+def test_rl_checks_router_replay_agreement_passes():
+    samples = _rl_checks_samples()
+    failed, metrics = rl_router_replay.judge(samples, [_rl_checks_trace(samples)], full_recompute=True)
+    assert failed == []
+    assert metrics["compared_positions"] == 4
+    assert metrics["forward_invocations"] == metrics["recompute_invocations"] == 2
+
+
+def test_rl_checks_router_trace_hooks_external_router_implementations():
+    import torch
+
+    class TokenChoiceTopKRouter(torch.nn.Module):
+
+        def forward(self, hidden, *, routed_experts=None):
+            indices = routed_experts if routed_experts is not None else torch.zeros_like(hidden, dtype=torch.long)
+            return (hidden, indices, torch.ones(1))
+
+    class Layer(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.router = TokenChoiceTopKRouter()
+
+    class Model(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([Layer()])
+
+    model = Model()
+    model.config = _router_replay_evidence_model().config
+    trace = debug_router_replay_trace.start(model)
+    trace.begin_call(
+        {
+            "input_ids": torch.tensor([[1]]),
+            "position_ids": torch.tensor([[0]]),
+            "routed_experts": torch.tensor([[[0]]]),
+        },
+        padding=False,
+    )
+    model.layers[0].router(torch.zeros(1, 1), routed_experts=torch.tensor([[3]]))
+    exported = debug_router_replay_trace.finish(0)
+    assert exported["calls"][0]["router"] == [{"layer": 0, "phase": "forward", "replayed": True, "indices": [[3]]}]
+    model.layers[0].router(torch.zeros(1, 1), routed_experts=torch.tensor([[2]]))
+    assert len(exported["calls"][0]["router"]) == 1
+
+
+@pytest.fixture
+def _router_replay_evidence_case(tmp_path):
+    replay_evidence.finish(0)
+    model = _router_replay_evidence_model()
+    option = {
+        "request_id": "request-1",
+        "output_dir": "/data-fast/tmp/router-replay-selftest",
+    }
+    result = replay_evidence.maybe_configure_router_replay_trace(
+        {replay_evidence.TRAINING_OPTION: option, "bf16": {"enabled": True}}, model, 0
+    )
+    assert result == {"bf16": {"enabled": True}}
+    replay_evidence._publication["output_dir"] = tmp_path
+    engine = SimpleNamespace(global_rank=0)
+    kwargs = {
+        "input_ids": torch.tensor([[1, 2]]),
+        "position_ids": torch.tensor([[0, 1]]),
+        "routed_experts": torch.tensor([[[[2]], [[3]]]]),
+    }
+    try:
+        yield engine, kwargs, tmp_path
+    finally:
+        replay_evidence.finish(0)
+
+
+def test_router_replay_evidence_disabled_helpers_leave_inputs_unchanged():
+    replay_evidence.finish(0)
+    config = {"bf16": {"enabled": True}}
+    assert replay_evidence.maybe_configure_router_replay_trace(config, None, 0) is config
+    replay_evidence.maybe_record_router_replay_received("sample", None)
+    replay_evidence.maybe_begin_router_replay_call(None, None, backward=True)
+    replay_evidence.maybe_complete_router_replay_call(None)
+    assert replay_evidence.active() is None
+
+
+@pytest.mark.parametrize("operation", ["receive", "begin", "complete"])
+def test_router_replay_evidence_rejects_publication_without_active_trace(
+    _router_replay_evidence_case, monkeypatch, operation
+):
+    engine, kwargs, _ = _router_replay_evidence_case
+    with monkeypatch.context() as patch:
+        patch.setattr(replay_evidence, "_active", None)
+        with pytest.raises(RuntimeError, match="publication has no active trace"):
+            if operation == "receive":
+                replay_evidence.maybe_record_router_replay_received("sample", None)
+            elif operation == "begin":
+                replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward=True)
+            else:
+                replay_evidence.maybe_complete_router_replay_call(engine)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        True,
+        {},
+        {"request_id": "../escape", "output_dir": "/data-fast/tmp"},
+        {"request_id": "valid", "output_dir": "/code/tmp"},
+    ],
+)
+def test_router_replay_evidence_rejects_invalid_option_before_installing_hooks(option):
+    with pytest.raises(ValueError):
+        replay_evidence.maybe_configure_router_replay_trace({replay_evidence.TRAINING_OPTION: option}, None, 0)
+    assert replay_evidence.active() is None
+
+
+def test_router_replay_evidence_publishes_only_after_successful_backward(
+    _router_replay_evidence_case,
+):
+    engine, kwargs, output = _router_replay_evidence_case
+    replay_evidence.maybe_record_router_replay_received("rr1:sample", torch.tensor([[[2]]]))
+    replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward="loss_only")
+    assert list(output.iterdir()) == []
+    replay_evidence.maybe_complete_router_replay_call(engine)
+    record = json.loads((output / "rank-0-call-0.json").read_text())
+    assert record["schema"] == replay_evidence.TRACE_SCHEMA
+    assert record["request_id"] == "request-1" and record["rank"] == record["call_index"] == 0
+    assert record["received"] == {"rr1:sample": [[[2]]]}
+    assert record["calls"][0]["input_ids"] == [1, 2]
+    assert record["calls"][0]["routed_experts"] == [[[2]], [[3]]]
+    assert record["calls"][0]["padding"] is False
+    with pytest.raises(RuntimeError, match="unique preceding"):
+        replay_evidence.maybe_complete_router_replay_call(engine)
+
+
+def test_router_replay_evidence_rejects_incomplete_call_and_duplicate_rx(
+    _router_replay_evidence_case,
+):
+    engine, kwargs, _ = _router_replay_evidence_case
+    replay_evidence.maybe_record_router_replay_received("rr1:sample", torch.tensor([[[2]]]))
+    with pytest.raises(ValueError, match="duplicate"):
+        replay_evidence.maybe_record_router_replay_received("rr1:sample", torch.tensor([[[3]]]))
+    replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward="loss_only")
+    with pytest.raises(RuntimeError, match="no successful backward"):
+        replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward="loss_only")
+
+
+def test_router_replay_evidence_checks_rank_and_does_not_trace_forward_only(
+    _router_replay_evidence_case,
+):
+    engine, kwargs, output = _router_replay_evidence_case
+    replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward=False)
+    assert replay_evidence.active().calls == [] and list(output.iterdir()) == []
+    with pytest.raises(RuntimeError, match="rank differs"):
+        replay_evidence.maybe_begin_router_replay_call(SimpleNamespace(global_rank=1), kwargs, backward=True)
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [("cpu", torch.float32), ("cuda", torch.float32), ("cuda", torch.bfloat16)],
+    ids=["cpu-float32", "cuda-float32", "cuda-bfloat16"],
+)
+@pytest.mark.parametrize("backward_path", ["tensor", "packed"])
+def test_router_replay_evidence_hooks_actual_nonreentrant_router_recompute(
+    monkeypatch, tmp_path, device, dtype, backward_path
+):
+    from torch.utils.checkpoint import checkpoint
+
+    from arctic_platform.model.implementations.moe.layers.moe import TokenChoiceTopKRouter
+    from arctic_platform.rl.processors.packed_reduction import apply_packed_loss_reduction
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA runtime required")
+    if device == "cpu":
+        histc = torch.histc
+        monkeypatch.setattr(torch, "histc", lambda value, **kwargs: histc(value.float(), **kwargs))
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = TokenChoiceTopKRouter(
+                dim=8,
+                num_experts=6,
+                top_k=2,
+                score_func="softmax",
+                route_norm=True,
+                route_scale=1.0,
+            )
+            self.projection = torch.nn.Linear(8, 8, bias=False)
+
+        def forward(self, hidden, routed):
+            scores, _, _ = self.router(hidden, routed_experts=routed)
+            return self.projection(hidden) * scores.sum(-1, keepdim=True)
+
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([Block()])
+    model.config = _router_replay_evidence_model().config
+    model.config.num_experts_per_tok = 2
+    model.to(device=device, dtype=dtype)
+    routed = torch.tensor([[1, 2], [3, 4]], device=device)
+    option = {
+        "request_id": "actual-router-backward",
+        "output_dir": "/data-fast/tmp/router-replay-selftest",
+    }
+    replay_evidence.maybe_configure_router_replay_trace({replay_evidence.TRAINING_OPTION: option}, model, 0)
+    replay_evidence._publication["output_dir"] = tmp_path
+    trace = replay_evidence.active()
+
+    def backward(loss, *, scale_wrt_gas):
+        assert scale_wrt_gas is False
+        assert list(tmp_path.iterdir()) == []
+        loss.backward()
+
+    engine = SimpleNamespace(global_rank=0, backward=backward)
+    try:
+        replay_evidence.maybe_begin_router_replay_call(
+            engine,
+            {
+                "input_ids": torch.tensor([[1, 2]], device=device),
+                "position_ids": torch.tensor([[0, 1]], device=device),
+                "routed_experts": routed[:, None, :],
+            },
+            backward="loss_only",
+        )
+        hidden = torch.randn(2, 8, device=device, dtype=dtype)
+        loss = checkpoint(model.layers[0], hidden, routed, use_reentrant=False).sum()
+        assert list(tmp_path.iterdir()) == []
+        if backward_path == "packed":
+            assert apply_packed_loss_reduction(engine, loss, 0.25, backward=True) is None
+        else:
+            loss.backward()
+            replay_evidence.maybe_complete_router_replay_call(engine)
+        observations = trace.calls[0]["router"]
+        assert [entry["phase"] for entry in observations] == ["forward", "recompute"]
+        assert all(entry["layer"] == 0 and entry["replayed"] for entry in observations)
+        assert all(entry["indices"] == routed.tolist() for entry in observations)
+        assert model.layers[0].projection.weight.grad is not None
+        assert torch.isfinite(model.layers[0].projection.weight.grad).all()
+        records = list(tmp_path.iterdir())
+        assert len(records) == 1
+        record = json.loads(records[0].read_text())
+        assert record["request_id"] == option["request_id"]
+        assert record["rank"] == record["call_index"] == 0
+        assert record["calls"][0]["router"] == observations
+    finally:
+        replay_evidence.finish(0)
+
+
+def _router_replay_collector_receipt(rank=0, calls=2, host="node-0"):
+    return {
+        "host": host,
+        "request_id": "request-1",
+        "records": [
+            {
+                "filename": f"rank-{rank}-call-{index}.json",
+                "sha256": "retained-raw-artifact-digest",
+                "record": {
+                    "schema": replay_evidence.TRACE_SCHEMA,
+                    "request_id": "request-1",
+                    "rank": rank,
+                    "call_index": index,
+                    "expected_layers": [0],
+                    "model_inventory": _rl_evidence_inventory(depth=1, expected_layers=(0,)),
+                    "received": {"sample": [[[1]]]},
+                    "calls": [{"padding": False, "router": [], "input_ids": [index]}],
+                    "unattributed_router_calls": [],
+                },
+            }
+            for index in range(calls)
+        ],
+    }
+
+
+def test_router_replay_evidence_collector_requires_every_rank_and_call():
+    receipts = [_router_replay_collector_receipt(rank) for rank in range(2)]
+    traces = router_replay_trace._merge_trace_receipts(receipts, request_id="request-1", ranks=2, calls=2)
+    assert [trace["rank"] for trace in traces] == [0, 1]
+    assert all([call["input_ids"] for call in trace["calls"]] == [[0], [1]] for trace in traces)
+    with pytest.raises(ValueError, match="rank 1 lacks"):
+        router_replay_trace._merge_trace_receipts(receipts[:1], request_id="request-1", ranks=2, calls=2)
+    receipts[1]["records"].pop()
+    with pytest.raises(ValueError, match="exact 2"):
+        router_replay_trace._merge_trace_receipts(receipts, request_id="request-1", ranks=2, calls=2)
+
+
+@pytest.mark.parametrize(
+    "mutation, expected",
+    [
+        (lambda rows: rows.append(copy.deepcopy(rows[0])), "duplicate"),
+        (lambda rows: rows[0]["records"][0]["record"].update(rank=2), "identity"),
+        (
+            lambda rows: rows[0]["records"][0]["record"].update(call_index=True),
+            "identity",
+        ),
+        (
+            lambda rows: rows[0]["records"][0]["record"].update(request_id="old"),
+            "identity",
+        ),
+        (lambda rows: rows[0]["records"][0]["record"].update(calls=[]), "exactly one"),
+        (
+            lambda rows: rows[0]["records"][1]["record"].update(received={}),
+            "RX observations changed",
+        ),
+    ],
+)
+def test_router_replay_evidence_collector_rejects_incomplete_or_mixed_identity(mutation, expected):
+    receipts = [_router_replay_collector_receipt()]
+    mutation(receipts)
+    with pytest.raises(ValueError, match=expected):
+        router_replay_trace._merge_trace_receipts(receipts, request_id="request-1", ranks=1, calls=2)
+
+
+@pytest.mark.parametrize("count", [None, 0, -1, True, 1.5])
+def test_router_replay_evidence_collector_requires_actual_model_call_count(count):
+    with pytest.raises(ValueError, match="actual rl_model_calls"):
+        router_replay_trace.collect_traces({}, {"metrics": {"rl_model_calls": count}}, ranks=1)
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "duplicate", "token", "hostfile", "exit"])
+def test_router_replay_evidence_collector_checks_actual_fanout(tmp_path, monkeypatch, fault):
+    hostfile = tmp_path / "hostfile"
+    hostfile.write_text("10.0.0.1 slots=1\n10.0.0.2 slots=1\n")
+    monkeypatch.setattr(rl_driver, "_allocation_hostfile", lambda: hostfile)
+    monkeypatch.setattr(storage, "require_data_fast_path", lambda path, **kwargs: tmp_path / "traces")
+    monkeypatch.setattr(storage, "_ds_ssh", lambda: "/allocation/ds_ssh")
+    commands = []
+
+    def fanout(command, **kwargs):
+        commands.append(command)
+        assert command[:3] == ["/allocation/ds_ssh", "-f", str(hostfile)]
+        encoded = command[3].split()[1]
+        import base64
+
+        script = base64.b64decode(encoded).decode()
+        import ast
+
+        call = next(line for line in script.splitlines() if line.startswith("receipt = "))
+        arguments = ast.parse(call).body[0].value.args
+        token = ast.literal_eval(arguments[-1])
+        lines = []
+        for rank in range(2):
+            receipt = _router_replay_collector_receipt(rank, host=f"node-{rank}")
+            receipt["token"] = "wrong" if fault == "token" else token
+            lines.extend(
+                f"10.0.0.{rank + 1}: {router_replay_trace._RECEIPT}{json.dumps(chunk)}"
+                for chunk in router_replay_trace._receipt_chunks(receipt)
+            )
+        if fault == "missing":
+            lines.pop()
+        elif fault == "duplicate":
+            lines.append(lines[0])
+        elif fault == "hostfile":
+            hostfile.write_text("10.0.0.3 slots=2\n")
+        return SimpleNamespace(returncode=int(fault == "exit"), stdout="\n".join(lines), stderr="")
+
+    monkeypatch.setattr(router_replay_trace.subprocess, "run", fanout)
+    option = {"request_id": "request-1", "output_dir": "/data-fast/tmp/traces"}
+    if fault:
+        with pytest.raises((ValueError, RuntimeError), match="collector|collection"):
+            router_replay_trace.collect_traces(option, {"metrics": {"rl_model_calls": 2}}, ranks=2)
+        assert not (tmp_path / "traces" / "request-1-receipts.json").exists()
+    else:
+        traces = router_replay_trace.collect_traces(option, {"metrics": {"rl_model_calls": 2}}, ranks=2)
+        assert [trace["rank"] for trace in traces] == [0, 1]
+        assert len(json.loads((tmp_path / "traces" / "request-1-receipts.json").read_text())) == 2
+    assert len(commands) == 1
+
+
+def test_router_replay_evidence_collector_transfers_large_interleaved_receipts():
+    receipts, rows = [], []
+    for rank in range(2):
+        receipt = _router_replay_collector_receipt(rank, host=f"node-{rank}")
+        receipt["token"] = "transfer-token"
+        receipt["records"][0]["record"]["received"]["sample"] = [[[index % 128] for index in range(180000)]]
+        receipts.append(receipt)
+        rows.extend((f"10.0.0.{rank + 1}", chunk) for chunk in router_replay_trace._receipt_chunks(receipt))
+    assert len(json.dumps(receipts).encode()) > 2 * 1024 * 1024
+    lines = [f"{host}: {router_replay_trace._RECEIPT}{json.dumps(chunk)}" for host, chunk in reversed(rows)]
+    assert all(len(line.encode()) < 8192 for line in lines)
+    actual = router_replay_trace._decode_trace_chunks(
+        "transport banner\n" + "\n".join(lines),
+        hosts=["10.0.0.1", "10.0.0.2"],
+        request_id="request-1",
+        token="transfer-token",
+    )
+    assert actual == receipts
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "data",
+        "base64",
+        "digest",
+        "token",
+        "request",
+        "node",
+        "host",
+        "count",
+        "index",
+        "size",
+    ],
+)
+def test_router_replay_evidence_collector_rejects_bad_transfer_chunks(fault):
+    receipt = _router_replay_collector_receipt()
+    receipt["token"] = "transfer-token"
+    receipt["records"][0]["record"]["calls"][0]["input_ids"] = list(range(5000))
+    chunks = list(router_replay_trace._receipt_chunks(receipt))
+    assert len(chunks) > 2
+    host = "10.0.0.1"
+    if fault == "missing":
+        chunks.pop(1)
+    elif fault == "duplicate":
+        chunks.append(copy.deepcopy(chunks[0]))
+    elif fault == "data":
+        chunks[0]["data"] = "A" + chunks[0]["data"][1:]
+    elif fault == "base64":
+        chunks[0]["data"] = "!" + chunks[0]["data"][1:]
+    elif fault == "digest":
+        for chunk in chunks:
+            chunk["sha256"] = "0" * 64
+    elif fault == "token":
+        chunks[0]["token"] = "other-token"
+    elif fault == "request":
+        chunks[0]["request_id"] = "other-request"
+    elif fault == "node":
+        chunks[0]["host"] = "other-node"
+    elif fault == "host":
+        host = "10.0.0.2"
+    elif fault == "count":
+        chunks[0]["count"] += 1
+    elif fault == "index":
+        chunks[0]["index"] = True
+    elif fault == "size":
+        chunks[0]["data"] = chunks[0]["data"][:-4]
+    output = "\n".join(f"{host}: {router_replay_trace._RECEIPT}{json.dumps(chunk)}" for chunk in chunks)
+    with pytest.raises((ValueError, RuntimeError), match="collector|collection"):
+        router_replay_trace._decode_trace_chunks(
+            output,
+            hosts=["10.0.0.1"],
+            request_id="request-1",
+            token="transfer-token",
+        )
+
+
+def test_router_replay_evidence_observes_rx_only_and_successful_packed_backward(
+    _router_replay_evidence_case, monkeypatch
+):
+    from arctic_platform.rl.processors.packed_reduction import apply_packed_loss_reduction
+
+    path = Path(__file__).resolve().parents[2] / "inference/server/router_replay/cache.py"
+    spec = importlib.util.spec_from_file_location("_router_replay_cache_control", path)
+    cache = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, cache)
+    spec.loader.exec_module(cache)
+    engine, kwargs, output = _router_replay_evidence_case
+    tx, rx = cache.RouterReplayCacheTX("cpu", 1024), cache.RouterReplayCacheRX("cpu", 1024)
+    routed = torch.tensor([[[2]]], dtype=torch.uint8)
+    tx.put("rr1:sample", routed)
+    tx.pop("rr1:sample")
+    assert replay_evidence.active().received == {}
+    rx.put("rr1:sample", routed)
+    assert torch.equal(rx.pop("rr1:sample"), routed)
+    assert replay_evidence.active().received == {"rr1:sample": [[[2]]]}
+    replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward="loss_only")
+
+    def failed_backward(*args, **kwargs):
+        raise RuntimeError("actual backward failed")
+
+    engine.backward = failed_backward
+    with pytest.raises(RuntimeError, match="actual backward"):
+        apply_packed_loss_reduction(engine, torch.tensor(1.0), 0.0, backward=True)
+    assert list(output.iterdir()) == []
+    assert replay_evidence.active() is None
+    assert replay_evidence._publication is None
+    replay_evidence.maybe_configure_router_replay_trace(
+        {
+            replay_evidence.TRAINING_OPTION: {
+                "request_id": "fresh-success",
+                "output_dir": "/data-fast/tmp/router-replay-selftest",
+            }
+        },
+        _router_replay_evidence_model(),
+        0,
+    )
+    replay_evidence._publication["output_dir"] = output
+    replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward="loss_only")
+    engine.backward = lambda loss, **kwargs: None
+    apply_packed_loss_reduction(engine, torch.tensor(1.0), 0.0, backward=True)
+    assert len(list(output.iterdir())) == 1
+    assert json.loads(next(output.iterdir()).read_text())["calls"][0]["padding"] is False
+
+
+@pytest.mark.parametrize(
+    "mutate,expected",
+    [
+        (
+            lambda t: t["received"].update({"rr1:1": [[[5], [6]], [[7], [1]]]}),
+            "routing received differs",
+        ),
+        (
+            lambda t: t["calls"][0]["routed_experts"][1].__setitem__(0, [9]),
+            "routed_experts differ",
+        ),
+        (
+            lambda t: t["calls"][0]["router"][3].update(indices=[[9]] * 6),
+            "layer 1 recompute tokens",
+        ),
+        (
+            lambda t: t["calls"][0]["router"][0].update(replayed=False),
+            "computed its own routing",
+        ),
+        (lambda t: t["calls"][0]["router"].pop(2), "layer 0 has no recompute"),
+        (
+            lambda t: t["unattributed_router_calls"].append({"layer": 0}),
+            "outside a traced call",
+        ),
+        (lambda t: t["received"].pop("rr1:0"), "sample 0: no training rank received"),
+    ],
+)
+def test_rl_checks_router_replay_disagreement_fails(mutate, expected):
+    samples = _rl_checks_samples()
+    trace = _rl_checks_trace(samples)
+    mutate(trace)
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any((expected in m.name for m in failed)), [m.name for m in failed]
+
+
+def test_rl_checks_router_replay_recompute_not_required_without_full_checkpointing():
+    samples = _rl_checks_samples()
+    trace = _rl_checks_trace(samples)
+    trace["calls"][0]["router"] = [r for r in trace["calls"][0]["router"] if r["phase"] == "forward"]
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=False)
+    assert failed == []
+    assert rl_router_replay.expects_full_recompute({"ac_config": {"mode": "full", "freq": 1}})
+    assert not rl_router_replay.expects_full_recompute({})
+
+
+def test_rl_checks_rl_batch_scores_only_answer_predictions():
+    batch = rl_batch([[5, 6, 7, 8], [9, 4]], [2, 1], pad_id=0)
+    assert batch["kwargs"]["input_ids"].tolist() == [[5, 6, 7, 8], [9, 4, 0, 0]]
+    assert batch["kwargs"]["attention_mask"].tolist() == [[1, 1, 1, 1], [1, 1, 0, 0]]
+    assert batch["context"]["loss_mask"].tolist() == [[0, 1, 1, 0], [1, 0, 0, 0]]
+
+
+def test_rl_checks_rl_batch_uses_native_scalar_temperature_boundary():
+    request = rl_batch([[5, 6, 7, 8], [9, 4]], [2, 1], pad_id=0)
+    _, batch, meta, processing = unpack_batch(request)
+    assert "temperature" not in request["kwargs"]
+    assert request["context"]["temperature"] == meta["temperature"] == 1.0
+    assert batch["input_ids"].tolist() == [[5, 6, 7, 8], [9, 4, 0, 0]]
+    assert batch["loss_mask"].tolist() == [[0, 1, 1, 0], [1, 0, 0, 0]]
+    assert batch["advantages"].eq(1).all()
+    assert processing == {
+        "post": ["compute_logprobs"],
+        "loss_fn": "grpo",
+        "config": {"loss_agg_mode": "token-mean"},
+    }
+
+
+@pytest.mark.parametrize("long_row", [False, True])
+def test_rl_checks_minimum_causal_tail_survives_packing_without_scoring_extra_tokens(long_row):
+    from arctic_platform.common.packing.pack import pack_microbatch
+    from arctic_platform.common.packing.pack import pad_packed_microbatch
+    from arctic_platform.common.packing.windows import token_shard
+
+    rows = [list(range(1, 182)) if long_row else [5, 6, 7, 8], [9, 4]]
+    starts = [2, 1]
+    original = rl_batch(rows, starts, pad_id=0)
+    request = rl_batch(rows, starts, pad_id=0, minimum_row_tokens=144)
+    _, batch, _, _ = unpack_batch(request)
+    width = batch["input_ids"].shape[1]
+    batch["position_ids"] = torch.arange(width).expand(len(rows), width).clone()
+    for index, row in enumerate(rows):
+        length = len(row)
+        assert batch["input_ids"][index, :length].tolist() == row
+        assert batch["input_ids"][index, length:].eq(0).all()
+        assert torch.equal(
+            batch["loss_mask"][index, :length],
+            original["context"]["loss_mask"][index, :length],
+        )
+        assert batch["loss_mask"][index, length - 1 :].eq(0).all()
+    for indices in ([0], [1], [0, 1]):
+        group = {key: value[indices] for key, value in batch.items()}
+        packed, metadata = pack_microbatch(group)
+        assert metadata.valid_lengths.tolist() == [max(len(rows[index]), 144) for index in indices]
+        selected = packed["loss_mask"].bool()
+        expected_targets = [rows[index][starts[index] :] for index in indices]
+        assert packed["input_ids"].roll(-1, dims=1)[selected].tolist() == [
+            token for targets in expected_targets for token in targets
+        ]
+        assert int(selected.sum()) == sum(len(rows[index]) - starts[index] for index in indices)
+        packed, metadata = pad_packed_microbatch(packed, metadata, 16)
+        shards = [token_shard(packed, metadata, 16, rank) for rank in range(16)]
+        assert all(shard["input_ids"].shape[1] >= 9 for shard in shards)
+        for field in ("input_ids", "position_ids", "loss_mask", "advantages"):
+            assert torch.equal(torch.cat([shard[field] for shard in shards], dim=1), packed[field])
+
+
+@pytest.mark.parametrize("minimum", [-1, True, 1.5])
+def test_rl_checks_rl_batch_rejects_invalid_minimum_row_tokens(minimum):
+    with pytest.raises(ValueError, match="minimum_row_tokens must be a nonnegative integer"):
+        rl_batch([[1, 2]], [1], pad_id=0, minimum_row_tokens=minimum)
+
+
+def _router_replay_examples_fixture(monkeypatch, prompt_lengths):
+    rows = [(f"question {index}", "answer") for index in range(len(prompt_lengths))]
+    reads = []
+
+    def read_rows(path, *, start=0, count=None):
+        assert path == rl_router_replay.TRAIN_SPLIT
+        reads.append(count)
+        return list(rows if count is None else rows[start : start + count])
+
+    def tokenize_examples(tokenizer, selected):
+        examples = []
+        for question, answer in selected:
+            length = prompt_lengths[int(question.split()[1])]
+            examples.append(
+                rl_router_replay.gsm8k.Example(
+                    question=question,
+                    prompt=question,
+                    completion=answer,
+                    input_ids=tuple(range(1, length + 3)),
+                    n_prompt=length,
+                )
+            )
+        return examples
+
+    monkeypatch.setattr(rl_router_replay.gsm8k, "read_rows", read_rows)
+    monkeypatch.setattr(rl_router_replay.gsm8k, "tokenize_examples", tokenize_examples)
+    return reads
+
+
+def test_rl_checks_router_replay_rows_span_the_context_parallel_minimum(monkeypatch):
+    from arctic_platform.common.packing.pack import pack_microbatch
+    from arctic_platform.common.packing.pack import pad_packed_microbatch
+    from arctic_platform.common.packing.windows import token_shard
+
+    reads = _router_replay_examples_fixture(monkeypatch, [41, 150, 143, 144, 200])
+    leading = rl_router_replay.replay_examples(object(), 2, 0)
+    assert [example.question for example in leading] == ["question 0", "question 1"]
+    assert reads == [2]
+
+    selected = rl_router_replay.replay_examples(object(), 2, 144)
+    assert [example.question for example in selected] == ["question 1", "question 3"]
+    # The replay batch attends exactly prompt plus generation, so the shortest admissible row is the prompt alone.
+    rows = [list(example.input_ids[: example.n_prompt]) for example in selected]
+    batch = rl_batch(rows, [example.n_prompt for example in selected], pad_id=0)
+    assert batch["kwargs"]["attention_mask"].sum(dim=1).tolist() == [len(row) for row in rows]
+    _, unpacked, _, _ = unpack_batch(batch)
+    width = unpacked["input_ids"].shape[1]
+    unpacked["position_ids"] = torch.arange(width).expand(len(rows), width).clone()
+    for index in range(len(rows)):
+        packed, metadata = pack_microbatch({key: value[[index]] for key, value in unpacked.items()})
+        packed, metadata = pad_packed_microbatch(packed, metadata, 16)
+        assert all(token_shard(packed, metadata, 16, rank)["input_ids"].shape[1] >= 9 for rank in range(16))
+
+
+@pytest.mark.parametrize("minimum", [-1, True, 1.5])
+def test_rl_checks_router_replay_examples_reject_invalid_minimum(monkeypatch, minimum):
+    _router_replay_examples_fixture(monkeypatch, [200])
+    with pytest.raises(ValueError, match="minimum_prompt_tokens must be a nonnegative integer"):
+        rl_router_replay.replay_examples(object(), 1, minimum)
+
+
+def test_rl_checks_router_replay_examples_refuse_a_split_without_enough_long_prompts(monkeypatch):
+    _router_replay_examples_fixture(monkeypatch, [200, 10, 143])
+    with pytest.raises(ValueError, match="holds 1 prompt\\(s\\) of at least 144 tokens"):
+        rl_router_replay.replay_examples(object(), 2, 144)
+
+
+def test_rl_checks_router_replay_selects_rows_with_the_configured_minimum(monkeypatch, tmp_path):
+    cfg, _ = _rl_checks_config_spec(tmp_path)
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
+    calls = []
+
+    class Selected(Exception):
+        pass
+
+    def minimum_context_parallel_row_tokens(actual_cfg, model_path):
+        calls.append(("minimum", actual_cfg, model_path))
+        return 144
+
+    def replay_examples(actual_tokenizer, rows, minimum_prompt_tokens):
+        calls.append(("examples", actual_tokenizer, rows, minimum_prompt_tokens))
+        raise Selected
+
+    monkeypatch.setattr(rl_router_replay.gsm8k, "load_tokenizer", lambda path: tokenizer)
+    monkeypatch.setattr(rl_router_replay, "minimum_context_parallel_row_tokens", minimum_context_parallel_row_tokens)
+    monkeypatch.setattr(rl_router_replay, "replay_examples", replay_examples)
+    with pytest.raises(Selected):
+        rl_router_replay._run(SimpleNamespace(cfg=cfg))
+    assert calls == [
+        ("minimum", cfg, cfg.model_name),
+        ("examples", tokenizer, rl_router_replay.configured_rows_per_step(cfg), 144),
+    ]
+
+
+def test_rl_checks_gpu_count_includes_both_sub_jobs(tmp_path):
+    path = tmp_path / "job.config"
+    path.write_text(
+        json.dumps(_config_factory_native_config(_rl_config_TRAINING_CONFIG, sampling=_rl_config_SAMPLING_CONFIG))
+    )
+    cfg = load_config(path)
+    assert rl_gpu_count(cfg) == 16
+
+
+# Architectural Router Coverage Controls
+
+
+def _router_replay_evidence_model(*, num_hidden_layers=1, mlp_only_layers=(), decoder_sparse_step=1):
+    from arctic_platform.model.implementations.moe.layers.moe import TokenChoiceTopKRouter
+    from arctic_platform.model.implementations.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
+
+    model = torch.nn.Module()
+    model.config = Qwen3MoeConfig(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=16,
+        moe_intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=num_hidden_layers,
+        num_experts=6,
+        num_experts_per_tok=1,
+        mlp_only_layers=list(mlp_only_layers),
+        decoder_sparse_step=decoder_sparse_step,
+    )
+    layers = []
+    for index in range(num_hidden_layers):
+        layer = torch.nn.Module()
+        layer.mlp = torch.nn.Module()
+        if index not in mlp_only_layers and (index + 1) % decoder_sparse_step == 0:
+            layer.mlp.router = TokenChoiceTopKRouter(
+                dim=8,
+                num_experts=6,
+                top_k=1,
+                score_func="softmax",
+                route_norm=True,
+                route_scale=1.0,
+            )
+        layers.append(layer)
+    model.layers = torch.nn.ModuleList(layers)
+    return model
+
+
+def _rl_evidence_samples():
+    routing = [[[1], [2]], [[3], [4]], [[5], [0]], [[2], [3]]]
+    return [
+        {
+            "tokens": [10, 11, 12, 13, 14],
+            "prompt_len": 2,
+            "marker": {
+                "replay_id": "rr1:coverage",
+                "prompt_len": 2,
+                "generation_len": 3,
+                "capture_len": 4,
+                "routed_experts": routing,
+                "routed_experts_shape": [4, 2, 1],
+                "routed_experts_dtype": "uint8",
+            },
+            "routing": routing,
+        }
+    ]
+
+
+def _rl_evidence_window(samples, positions, *, rank=0, expected_layers=(0, 1)):
+    sample = samples[0]
+    capture = sample["routing"]
+    routed = [copy.deepcopy(capture[position]) if position < len(capture) else [[0], [0]] for position in positions]
+    return {
+        "rank": rank,
+        "expected_layers": list(expected_layers),
+        "model_inventory": _rl_evidence_inventory(expected_layers=expected_layers),
+        "received": {
+            sample["marker"]["replay_id"]: copy.deepcopy(
+                capture[min(positions) : min(max(positions) + 1, len(capture))]
+            )
+        },
+        "calls": [
+            {
+                "padding": False,
+                "input_ids": [sample["tokens"][position] for position in positions],
+                "position_ids": list(positions),
+                "routed_experts": routed,
+                "router": [
+                    {
+                        "layer": layer,
+                        "phase": phase,
+                        "replayed": True,
+                        "indices": [row[layer] for row in routed],
+                    }
+                    for phase in ("forward", "recompute")
+                    for layer in expected_layers
+                ],
+            }
+        ],
+        "unattributed_router_calls": [],
+    }
+
+
+def test_rl_checks_router_replay_missing_entire_bound_layer_fails():
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    trace["calls"][0]["router"] = [entry for entry in trace["calls"][0]["router"] if entry["layer"] == 0]
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert [entry.name for entry in failed] == [
+        "rank 0 call 0: layer 1 has no forward router invocation",
+        "rank 0 call 0: layer 1 has no recompute router invocation",
+    ]
+
+
+@pytest.mark.parametrize("inventory", [None, [], [0, 0], [True], [0, -1], ["0"], [0, 2], (0, 1)])
+def test_rl_checks_router_replay_invalid_bound_inventory_fails(inventory):
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    if inventory is None:
+        trace.pop("expected_layers")
+    else:
+        trace["expected_layers"] = inventory
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("invalid bound router inventory" in entry.name for entry in failed)
+
+
+def test_rl_checks_router_replay_bound_inventory_must_agree_across_ranks():
+    samples = _rl_evidence_samples()
+    traces = [
+        _rl_evidence_window(samples, [0, 1]),
+        _rl_evidence_window(samples, [2, 3, 4], rank=1, expected_layers=(0,)),
+    ]
+    failed, _ = rl_router_replay.judge(samples, traces, full_recompute=True)
+    assert any("expected_layers differs across ranks" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize("across_ranks", [False, True])
+def test_rl_checks_router_replay_duplicate_positions_cannot_hide_capture_holes(across_ranks):
+    samples = _rl_evidence_samples()
+    first = _rl_evidence_window(samples, [0, 1])
+    if across_ranks:
+        traces = [first, _rl_evidence_window(samples, [0, 1], rank=1)]
+    else:
+        first["calls"].append(copy.deepcopy(first["calls"][0]))
+        traces = [first]
+    failed, metrics = rl_router_replay.judge(samples, traces, full_recompute=True)
+    assert metrics["compared_positions"] == metrics["captured_positions"] == 4
+    assert any("lack exact [0, capture_len) coverage" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize("padding", ["none", "schedule", "sp-only"])
+def test_rl_checks_router_replay_exact_sp_coverage_preserves_padding_and_last_token(padding):
+    samples = _rl_evidence_samples()
+    traces = [_rl_evidence_window(samples, [0, 1]), _rl_evidence_window(samples, [2, 3, 4], rank=1)]
+    if padding != "none":
+        traces.append(
+            {
+                "rank": 2,
+                "expected_layers": [0, 1],
+                "model_inventory": _rl_evidence_inventory(),
+                "received": {},
+                "calls": [
+                    {
+                        "padding": padding == "schedule",
+                        "input_ids": [0, 0],
+                        "position_ids": [0, 1],
+                        "routed_experts": None,
+                        "router": [],
+                    }
+                ],
+                "unattributed_router_calls": [],
+            }
+        )
+    failed, metrics = rl_router_replay.judge(samples, traces, full_recompute=True)
+    assert failed == []
+    assert metrics["compared_positions"] == 4
+    assert metrics["padding_calls"] == int(padding == "schedule")
+    assert metrics["unattributed_tokens"] == (2 if padding == "sp-only" else 0)
+
+
+def test_rl_checks_router_replay_exact_coverage_rejects_one_missing_position():
+    samples = _rl_evidence_samples()
+    traces = [_rl_evidence_window(samples, [0, 1]), _rl_evidence_window(samples, [3, 4], rank=1)]
+    failed, _ = rl_router_replay.judge(samples, traces, full_recompute=True)
+    assert any("lack exact [0, capture_len) coverage" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize("missing_rank", [0, 1])
+def test_rl_checks_router_replay_each_participating_rank_requires_its_own_rx(missing_rank):
+    samples = _rl_evidence_samples()
+    traces = [_rl_evidence_window(samples, [0, 1]), _rl_evidence_window(samples, [2, 3, 4], rank=1)]
+    traces[missing_rank]["received"] = {}
+    failed, metrics = rl_router_replay.judge(samples, traces, full_recompute=True)
+    assert [entry.name for entry in failed] == [
+        f"rank {missing_rank}: sample 0 has no RX record for its captured window"
+    ]
+    assert metrics["compared_positions"] == metrics["captured_positions"] == 4
+
+
+def test_rl_checks_router_replay_dense_decoder_layer_requires_no_router():
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5), expected_layers=(1,))
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert failed == []
+
+
+@pytest.mark.parametrize("layer", [True, -1, 2, "0"])
+def test_rl_checks_router_replay_invocations_outside_bound_inventory_fail(layer):
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    trace["calls"][0]["router"][0]["layer"] = layer
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("outside the bound inventory" in entry.name for entry in failed)
+
+
+def test_router_replay_evidence_fixture_binds_inventory_before_observations(_router_replay_evidence_case):
+    engine, kwargs, output = _router_replay_evidence_case
+    trace = replay_evidence.active()
+    exported = trace.export(0)
+    assert exported["expected_layers"] == [0]
+    assert exported["model_inventory"]["expected_layers"] == [0]
+    assert exported["model_inventory"]["model_type"] == "qwen3_moe"
+    assert exported["model_inventory"]["num_hidden_layers"] == 1
+    assert exported["model_inventory"]["num_experts_per_tok"] == 1
+    assert exported["model_inventory"]["num_experts"] == 6
+    assert replay_evidence.active().calls == []
+    replay_evidence.maybe_begin_router_replay_call(engine, kwargs, backward="loss_only")
+    replay_evidence.maybe_complete_router_replay_call(engine)
+    record = json.loads((output / "rank-0-call-0.json").read_text())
+    assert record["expected_layers"] == [0]
+    assert record["model_inventory"] == exported["model_inventory"]
+    assert record["calls"][0]["router"] == []
+
+
+@pytest.mark.parametrize(
+    "depth,dense,step,expected",
+    [(1, (), 1, [0]), (4, (1,), 2, [3]), (4, (0, 2), 1, [1, 3])],
+)
+def test_router_replay_evidence_config_roster_is_independent_of_observations(depth, dense, step, expected):
+    replay_evidence.finish(0)
+    model = _router_replay_evidence_model(num_hidden_layers=depth, mlp_only_layers=dense, decoder_sparse_step=step)
+    inventory = replay_evidence.router_replay_model_inventory(model.config.to_dict())
+    assert inventory["expected_layers"] == expected
+    assert inventory["num_experts_per_tok"] == model.config.num_experts_per_tok == 1
+    try:
+        trace = replay_evidence.start(model)
+        assert trace.calls == []
+        assert trace.export(0)["model_inventory"] == inventory
+        assert trace.export(0)["expected_layers"] == expected
+    finally:
+        replay_evidence.finish(0)
+
+
+def test_router_replay_evidence_config_roster_rejects_missing_installed_router():
+    replay_evidence.finish(0)
+    model = _router_replay_evidence_model(num_hidden_layers=2)
+    config = model.config.to_dict()
+    inventory = replay_evidence.router_replay_model_inventory(config)
+    assert inventory["expected_layers"] == [0, 1]
+    del model.layers[1].mlp.router
+    assert replay_evidence.router_replay_model_inventory(model.config.to_dict()) == inventory
+    try:
+        with pytest.raises(ValueError, match="architectural roster"):
+            replay_evidence.start(model)
+        assert replay_evidence.active() is None
+        assert model.layers[0].mlp.router._forward_hooks == {}
+    finally:
+        replay_evidence.finish(0)
+
+
+def test_router_replay_evidence_config_roster_rejects_extra_router_in_dense_layer():
+    replay_evidence.finish(0)
+    model = _router_replay_evidence_model(num_hidden_layers=2, mlp_only_layers=(0,))
+    assert replay_evidence.router_replay_model_inventory(model.config.to_dict())["expected_layers"] == [1]
+    model.layers[0].mlp.router = copy.deepcopy(model.layers[1].mlp.router)
+    try:
+        with pytest.raises(ValueError, match="architectural roster"):
+            replay_evidence.start(model)
+        assert replay_evidence.active() is None
+    finally:
+        replay_evidence.finish(0)
+
+
+def test_router_replay_evidence_config_roster_rejects_unknown_model_family():
+    config = _router_replay_evidence_model().config.to_dict()
+    config["model_type"] = "unverified_moe"
+    with pytest.raises(NotImplementedError, match="unverified router-replay layer predicate"):
+        replay_evidence.router_replay_model_inventory(config)
+
+
+@pytest.mark.parametrize("top_k", [None, True, 0, 7])
+def test_router_replay_evidence_config_roster_rejects_invalid_routing_top_k(top_k):
+    config = _router_replay_evidence_model().config.to_dict()
+    config["num_experts_per_tok"] = top_k
+    with pytest.raises(ValueError, match="routing top-k"):
+        replay_evidence.router_replay_model_inventory(config)
+
+
+def test_router_replay_evidence_collector_preserves_bound_inventory():
+    receipts = [_router_replay_collector_receipt(rank) for rank in range(2)]
+    traces = router_replay_trace._merge_trace_receipts(receipts, request_id="request-1", ranks=2, calls=2)
+    assert [trace["expected_layers"] for trace in traces] == [[0], [0]]
+    assert all(trace["model_inventory"] == _rl_evidence_inventory(depth=1, expected_layers=(0,)) for trace in traces)
+
+
+@pytest.mark.parametrize("inventory", [None, [], [0, 0], [True], [-1], ["0"], (0,)])
+def test_router_replay_evidence_collector_rejects_missing_or_invalid_inventory(inventory):
+    receipt = _router_replay_collector_receipt()
+    record = receipt["records"][0]["record"]
+    if inventory is None:
+        record.pop("expected_layers")
+    else:
+        record["expected_layers"] = inventory
+    with pytest.raises(ValueError, match="expected_layers"):
+        router_replay_trace._merge_trace_receipts([receipt], request_id="request-1", ranks=1, calls=2)
+
+
+@pytest.mark.parametrize("across_ranks", [False, True])
+def test_router_replay_evidence_collector_rejects_inventory_drift(across_ranks):
+    receipts = [_router_replay_collector_receipt()]
+    if across_ranks:
+        receipts.append(_router_replay_collector_receipt(rank=1))
+        receipts[1]["records"][0]["record"]["expected_layers"] = [0, 1]
+    else:
+        receipts[0]["records"][1]["record"]["expected_layers"] = [0, 1]
+    with pytest.raises(ValueError, match="expected_layers differs"):
+        router_replay_trace._merge_trace_receipts(receipts, request_id="request-1", ranks=len(receipts), calls=2)
+
+
+# Opt-In Router Failure Cleanup Controls
+
+
+def test_router_cleanup_disabled_identity_and_no_torch_import(monkeypatch):
+    from arctic_platform.debug import training
+
+    monkeypatch.setattr(training, "_active", None)
+    monkeypatch.setattr(training, "_publication", None)
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "torch" or name.startswith("torch."):
+            raise AssertionError("disabled cleanup imported torch")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    sentinel = object()
+
+    def native(value):
+        return value
+
+    assert training.maybe_cleanup_router_replay_on_failure(native) is native
+    assert training.maybe_cleanup_router_replay_on_failure()(native) is native
+    wrapped = training.maybe_cleanup_router_replay_on_failure(native, runtime=True)
+    assert wrapped(sentinel) is sentinel
+    assert wrapped.__wrapped__ is native
+
+
+@pytest.mark.parametrize("failure_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_router_cleanup_runtime_failure_removes_hooks_and_preserves_exception(monkeypatch, failure_type):
+    from arctic_platform.debug import training
+
+    monkeypatch.setattr(training, "_active", None)
+    monkeypatch.setattr(training, "_publication", None)
+    removed = []
+    failure = failure_type("native failure")
+
+    class Handle:
+        def remove(self):
+            removed.append("removed")
+
+    trace = training.RouterReplayTrace.__new__(training.RouterReplayTrace)
+    trace._hook_handles = [Handle(), Handle()]
+
+    @training.maybe_cleanup_router_replay_on_failure(runtime=True)
+    def initialize_then_fail():
+        training._active = trace
+        training._publication = {"rank": 3, "completed": 0}
+        raise failure
+
+    with pytest.raises(failure_type) as caught:
+        initialize_then_fail()
+    assert caught.value is failure
+    assert removed == ["removed", "removed"]
+    assert trace._hook_handles == []
+    assert training.active() is None
+    assert training._publication is None
+
+
+def test_router_cleanup_failure_cannot_mask_native_failure(monkeypatch):
+    from arctic_platform.debug import training
+
+    failure = ValueError("native failure")
+    attempts = []
+    monkeypatch.setattr(training, "_active", None)
+    monkeypatch.setattr(training, "_publication", {"rank": 7})
+
+    def failing_cleanup(rank):
+        attempts.append(rank)
+        raise OSError("cleanup failure")
+
+    monkeypatch.setattr(training, "maybe_finish_router_replay_trace", failing_cleanup)
+
+    @training.maybe_cleanup_router_replay_on_failure
+    def native():
+        raise failure
+
+    with pytest.raises(ValueError) as caught:
+        native()
+    assert caught.value is failure
+    assert attempts == [7]
+
+
+def test_router_cleanup_success_preserves_active_trace(monkeypatch):
+    from arctic_platform.debug import training
+
+    trace = object()
+    publication = {"rank": 1}
+    sentinel = object()
+    monkeypatch.setattr(training, "_active", trace)
+    monkeypatch.setattr(training, "_publication", publication)
+
+    @training.maybe_cleanup_router_replay_on_failure(runtime=True)
+    def native():
+        return sentinel
+
+    assert native() is sentinel
+    assert training.active() is trace
+    assert training._publication is publication
+
+
+_SELFTEST_FIXTURES = tuple(
+    dict.fromkeys(
+        (
+            *_SELFTEST_FIXTURES,
+            *(
+                "_isolated_gateway_ownership",
+                "_external_operator_catalog",
+                "_dense_checkpoint_onboarding_cli",
+                "_operator_api_catalog",
+                "_onboarding_prerequisites",
+                "_incremental_onboarding",
+                "_independent_onboarding",
+                "_node_prerequisites",
+                "_native_optimizer_scope_runner",
+                "_onboarding_retry_sources",
+                "_automatic_regression_gateway",
+                "_native_gateway_command",
+                "_owned_gateway_descendant",
+                "_stale_gateway_record",
+                "_gateway_scratch_launch_transport",
+                "gateway_scratch_peer_runtime",
+                "gateway_scratch_peer_request",
+                "gateway_scratch_peer_transport",
+                "_prepared_reference_runner_prepared_runner",
+                "_reference_records_ctx",
+                "_reference_records_identity",
+                "_reference_execution_engine",
+                "native_scope_training_actor",
+                "native_runtime_worker",
+                "_cortex_optimizer_capture_no_network",
+                "_cortex_optimizer_capture_artifact_stubs",
+                "_cortex_optimizer_capture_lifecycle",
+                "_ap_driver_optimizer_capture_initializer",
+                "_native_participation_worker",
+                "_optimizer_capture_capture_worker",
+                "_optimizer_capture_capture_server",
+                "_local_cortex_optimizer_no_network",
+                "_local_cortex_optimizer_local_capture",
+                "_maintained_native_capture",
+                "_dense_collection_case",
+                "_dense_collection_capture_case",
+                "_dense_native_child_identity_case",
+                "_dense_head_snapshot_case",
+                "_strict_ssh_consumer_new_dense_case",
+                "_synthetic_optimizer_inputs",
+                "dense_allocation_runner_case",
+                "adapter_pack",
+                "generated_adapter_config",
+                "worker_adapter_transfer",
+                "native_original_adapter",
+                "gateway_optional_adapter_control",
+                "native_reserved_listener_control",
+                "native_adapter_layout_control",
+                "native_adapter_layout_rollback_control",
+                "native_original_registered_control",
+                "owned_worker_lease_new_control",
+                "native_spawn_globals_control",
+                "native_shared_pack_control",
+                "native_shared_pack_capability",
+                "native_shared_pack_coordinator",
+                "native_ray_tracing_controls",
+                "_reference_free_metadata_workspace",
+                "_reference_free_metadata_no_model",
+                "_optimizer_norms_artifact_root",
+                "_optimizer_reference_fast_output",
+                "_synthetic_onboarding_environment",
+                "_onboarding_checkout_roots",
+                "_data_fast_storage_fast_root",
+                "_helper_storage_unsafe_destination",
+                "_hf_reference_onboarding_prepared_args",
+                "_rendered_calibration_workers",
+                "_calibration_driver",
+                "_sizing_reuse_case",
+                "_onboarding_storage_fast_root",
+                "_local_cortex_reference_publication",
+                "_local_cortex_optimizer_onboarding",
+                "_optimizer_validation_child",
+                "_qwen4_residency_new_architecture",
+                "_local_cortex_shutdown_gateway",
+                "_client_backends_no_network",
+                "_synthetic_runtime_inputs",
+                "_e2e_reference_records_ctx",
+                "_inference_export_locality_admission",
+                "_inference_export_prescribed_hostfile",
+                "_inference_sampling_model_configs",
+                "_local_cortex_inference_export_factory",
+                "_standalone_checkpoint_catalog",
+                "_native_checkpoint_bridge",
+                "_inference_export_case",
+                "_inference_rendezvous_inference_run",
+                "_remaining_selected_later_recipe",
+                "native_broadcast_evidence_groups",
+                "_router_replay_evidence_case",
+            ),
+        )
+    )
+)
+
+
+def _rl_evidence_inventory(*, depth=2, expected_layers=(0, 1), experts=6, top_k=1):
+    return replay_evidence.router_replay_model_inventory(
+        {
+            "model_type": "qwen3_moe",
+            "num_hidden_layers": depth,
+            "num_experts": experts,
+            "num_experts_per_tok": top_k,
+            "mlp_only_layers": [layer for layer in range(depth) if layer not in expected_layers],
+            "decoder_sparse_step": 1,
+        }
+    )
+
+
+def test_rl_checks_weight_sync_requires_each_claimed_destination_record():
+    sync = _rl_checks_sync()
+    record = _rl_checks_rank(sync, 0)
+    record["destinations"].clear()
+    failed, metrics = rl_weight_sync.judge(sync)
+    assert any("has no shadow-verification record" in entry.name for entry in failed)
+    assert metrics["sampler_missing_destination_records"] == 2
+
+
+def test_native_broadcast_sender_source_inspection_failure_does_not_leave_context(monkeypatch):
+    monkeypatch.setenv(sampler_evidence_evidence.VERIFY_ENV, "1")
+
+    def fail(*args):
+        raise ValueError("source inspection failed")
+
+    monkeypatch.setattr(broadcast, "source_files", fail)
+    with pytest.raises(ValueError, match="source inspection failed"):
+        with broadcast.maybe_observe_broadcast_send(object(), iter(()), fail):
+            pytest.fail("source inspection should fail before entering the send")
+    assert broadcast._SEND.get() is None
+
+
+@pytest.mark.parametrize("outcome", ["close", "failure", "complete"])
+def test_native_broadcast_nonmaster_export_always_releases_its_inventory(monkeypatch, outcome):
+    from arctic_platform.model import weight_export
+
+    monkeypatch.setenv(broadcast.VERIFY_ENV, "1")
+    model = torch.nn.Linear(2, 1, bias=False)
+    completed = []
+    failure = ValueError("native exporter failed")
+
+    def bind(actual, *, is_master, is_zero3):
+        assert not is_master and not is_zero3
+        broadcast._EXPORT.set({"model": actual})
+
+    def builder(actual):
+        def weights():
+            yield "weight", actual.weight
+            if outcome == "failure":
+                raise failure
+
+        return weights
+
+    monkeypatch.setattr(weight_export, "maybe_bind_broadcast_trainer_inventory", bind)
+    monkeypatch.setattr(
+        weight_export,
+        "maybe_complete_broadcast_trainer_inventory",
+        lambda actual, **kwargs: completed.append(actual),
+    )
+    monkeypatch.setattr(weight_export, "weight_export_contract", lambda actual: SimpleNamespace(vllm=builder))
+    stream = weight_export.iter_model_weights(model, "vllm", is_master=False, is_zero3=False)
+    assert next(stream)[0] == "weight"
+    assert broadcast._EXPORT.get()["model"] is model
+    if outcome == "close":
+        stream.close()
+    elif outcome == "failure":
+        with pytest.raises(ValueError, match="native exporter failed") as caught:
+            next(stream)
+        assert caught.value is failure
+    else:
+        with pytest.raises(StopIteration):
+            next(stream)
+    assert broadcast._EXPORT.get() is None
+    assert completed == ([model] if outcome == "complete" else [])
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_rl_checks_rl_shutdown_preserves_workload_and_resource_ownership(monkeypatch, tmp_path, cancelled, unsafe):
+    cfg, _ = _rl_checks_config_spec(tmp_path)
+    workload = KeyboardInterrupt("cancelled") if cancelled else ValueError("model failed")
+    cleanup = (
+        rl_driver.UnsafeCleanupError("cleanup failed", owned_parent="parent", owned_children={"training": "child"})
+        if unsafe
+        else RuntimeError("cleanup failed")
+    )
+
+    class Client:
+        __exit__ = rl_driver.ArcticClient.__exit__
+
+        def __init__(self, config):
+            pass
+
+        def shutdown(self):
+            raise cleanup
+
+    monkeypatch.setattr(rl_driver, "RLClient", Client)
+    payload = {"training_config": cfg.training, "model_name": cfg.model_name}
+    with pytest.raises(KeyboardInterrupt if cancelled else rl_driver.UnsafeCleanupError) as caught:
+        with rl_driver.running_rl_client(cfg, payload, cfg.model_name, tmp_path):
+            raise workload
+    if cancelled:
+        assert caught.value is workload
+        assert caught.value.__cause__ is cleanup
+    else:
+        assert caught.value.workload_error is workload
+        if unsafe:
+            assert caught.value is cleanup
+            assert caught.value.owned_parent == "parent"
+            assert caught.value.owned_children == {"training": "child"}
+        else:
+            assert caught.value.shutdown_error is cleanup
+
+
+@pytest.mark.parametrize(
+    "field", ["model_type", "num_hidden_layers", "num_experts_per_tok", "num_experts", "resolved_model_config_sha256"]
+)
+@pytest.mark.parametrize("across_ranks", [False, True])
+def test_router_replay_evidence_collector_rejects_full_model_binding_drift(field, across_ranks):
+    receipts = [_router_replay_collector_receipt()]
+    if across_ranks:
+        receipts.append(_router_replay_collector_receipt(rank=1))
+        changed = receipts[1]["records"][0]["record"]["model_inventory"]
+    else:
+        changed = receipts[0]["records"][1]["record"]["model_inventory"]
+    if field == "model_type":
+        changed[field] = "glm4_moe"
+    elif field == "resolved_model_config_sha256":
+        changed[field] = "f" * 64
+    else:
+        changed[field] += 1
+    with pytest.raises(ValueError, match="model_inventory differs"):
+        router_replay_trace._merge_trace_receipts(receipts, request_id="request-1", ranks=len(receipts), calls=2)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda record: record.pop("model_inventory"),
+        lambda record: record.update(model_inventory={}),
+        lambda record: record["model_inventory"].update(num_hidden_layers=True),
+        lambda record: record["model_inventory"].update(num_experts_per_tok=0),
+        lambda record: record["model_inventory"].update(num_experts=0),
+        lambda record: record["model_inventory"].update(expected_layers=[1]),
+        lambda record: record["model_inventory"].update(resolved_model_config_sha256="not-a-digest"),
+    ],
+)
+def test_router_replay_evidence_collector_rejects_invalid_full_model_binding(mutate):
+    receipt = _router_replay_collector_receipt()
+    mutate(receipt["records"][0]["record"])
+    with pytest.raises(ValueError, match="model_inventory"):
+        router_replay_trace._merge_trace_receipts([receipt], request_id="request-1", ranks=1, calls=2)
+
+
+def test_router_replay_evidence_node_collector_requires_full_model_binding(tmp_path, monkeypatch):
+    root = tmp_path / "request-1"
+    root.mkdir()
+    record = _router_replay_collector_receipt(calls=1)["records"][0]["record"]
+    record.pop("model_inventory")
+    (root / "rank-0-call-0.json").write_text(json.dumps(record))
+    from arctic_platform.correctness.harness import storage
+
+    monkeypatch.setattr(storage, "require_data_fast_path", lambda value, **kwargs: tmp_path)
+    with pytest.raises(ValueError, match="model_inventory"):
+        router_replay_trace._node_trace_receipt("/data-fast/fixture", "request-1", "transfer-token")
+
+
+def test_rl_checks_router_replay_cannot_shrink_roster_below_bound_model_inventory():
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    trace["expected_layers"] = [0]
+    trace["calls"][0]["router"] = [entry for entry in trace["calls"][0]["router"] if entry["layer"] == 0]
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("model_inventory expected_layers differs" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize("field,value", [("num_hidden_layers", 3), ("num_experts_per_tok", 2), ("num_experts", 5)])
+def test_rl_checks_router_replay_capture_geometry_must_match_bound_model(field, value):
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    trace["model_inventory"][field] = value
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("invalid captured geometry" in entry.name for entry in failed)
+
+
+def test_rl_checks_router_replay_full_model_binding_must_agree_across_ranks():
+    samples = _rl_evidence_samples()
+    traces = [_rl_evidence_window(samples, [0, 1]), _rl_evidence_window(samples, [2, 3, 4], rank=1)]
+    traces[1]["model_inventory"]["resolved_model_config_sha256"] = "f" * 64
+    failed, _ = rl_router_replay.judge(samples, traces, full_recompute=True)
+    assert any("model_inventory differs across ranks" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda sample: sample["marker"].update(capture_len=3),
+        lambda sample: sample["marker"].update(capture_len=True),
+        lambda sample: sample["marker"].update(generation_len=4),
+        lambda sample: sample["marker"].update(prompt_len=1),
+        lambda sample: sample["marker"].pop("routed_experts_shape"),
+        lambda sample: sample["marker"].update(routed_experts_shape=[4, 2, 2]),
+        lambda sample: sample["marker"].update(routed_experts_dtype="float32"),
+        lambda sample: sample["routing"][0][0].clear(),
+    ],
+)
+def test_rl_checks_router_replay_sampler_marker_and_tensor_geometry_are_required(mutate):
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    mutate(samples[0])
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("invalid captured geometry" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize("index", [True, 1.0, -1, 6])
+def test_rl_checks_router_replay_equal_invalid_expert_indices_do_not_pass(index):
+    samples = _rl_evidence_samples()
+    samples[0]["routing"][0][0][0] = index
+    trace = _rl_evidence_window(samples, range(5))
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("invalid captured geometry" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize("part", ["received", "router"])
+@pytest.mark.parametrize("index", [True, 1.0])
+def test_rl_checks_router_replay_python_equal_noninteger_observations_do_not_pass(part, index):
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    if part == "received":
+        trace["received"]["rr1:coverage"][0][0][0] = index
+    else:
+        trace["calls"][0]["router"][0]["indices"][0][0] = index
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("geometry" in entry.name for entry in failed)
+
+
+@pytest.mark.parametrize("part", ["input_ids", "position_ids", "routed_experts"])
+def test_rl_checks_router_replay_model_call_vectors_require_matching_lengths(part):
+    samples = _rl_evidence_samples()
+    trace = _rl_evidence_window(samples, range(5))
+    trace["calls"][0][part].append(copy.deepcopy(trace["calls"][0][part][-1]))
+    failed, _ = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    assert any("invalid captured geometry" in entry.name for entry in failed)
+
+
+def test_rl_checks_router_replay_sampler_replay_ids_cannot_alias():
+    samples = _rl_checks_samples()
+    samples[1]["marker"]["replay_id"] = samples[0]["marker"]["replay_id"]
+    failed, _ = rl_router_replay.judge(samples, [_rl_checks_trace(samples)], full_recompute=True)
+    assert any("replay identities are duplicated" in entry.name for entry in failed)
+
+
+def test_rl_checks_router_replay_empty_evidence_cannot_pass():
+    failed, _ = rl_router_replay.judge([], [], full_recompute=True)
+    assert [entry.name for entry in failed] == ["no generated samples to compare"]
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "uint16"])
+def test_rl_checks_router_replay_native_uint16_preserves_large_expert_indices(dtype):
+    samples = _rl_evidence_samples()
+    samples[0]["marker"]["routed_experts_dtype"] = dtype
+    samples[0]["routing"][0][0][0] = 300
+    trace = _rl_evidence_window(samples, range(5))
+    trace["model_inventory"] = _rl_evidence_inventory(experts=512)
+    failed, metrics = rl_router_replay.judge(samples, [trace], full_recompute=True)
+    if dtype == "uint8":
+        assert any("does not fit its declared native dtype" in entry.name for entry in failed)
+    else:
+        assert failed == []
+        assert metrics["compared_positions"] == 4
+
+
+_local_creation_batch_error = (
+    "AssertionError: Check batch related parameters. train_batch_size is not equal to "
+    "micro_batch_per_gpu * gradient_acc_step * world_size 8 != 1 * 1 * 2.0"
+)
+
+
+@pytest.mark.parametrize("encoding", ["mapping", "json", "http-repr", "human-log", "inline-msg"])
+def test_local_cortex_creation_failure_reports_owned_deepspeed_cause(tmp_path, encoding):
+    child = "owned-native-child"
+    path = tmp_path / "training-zone-control.log"
+    remote_traceback = (
+        "Traceback (most recent call last):\n"
+        '  File "deepspeed/runtime/config.py", line 1000, in _batch_assertion\n'
+        "    assert train_batch == micro_batch * grad_acc * self.world_size\n"
+        + _local_creation_batch_error
+    )
+    if encoding == "human-log":
+        text = f"12:00:00 ERROR [zone] Failed to create job {child}\n{remote_traceback}\n12:00:01 INFO done\n"
+    elif encoding == "inline-msg":
+        text = json.dumps({"msg": f"Failed to create job {child}\n{remote_traceback}"}) + "\n"
+    else:
+        text = json.dumps({"msg": f"Failed to create job {child}", "exc": remote_traceback}) + "\n"
+    path.write_text(text)
+    detail = {
+        "message": f"job {child} failed",
+        "zone_id": path.stem,
+        "zone_log_path": str(path),
+        "init_debug": None,
+    }
+    reason = (
+        json.dumps({"detail": detail})
+        if encoding == "json"
+        else f"sub-job training failed: 500: {detail!r}" if encoding == "http-repr" else detail
+    )
+    result = cortex_fixture._local_creation_failure(reason, {"training": child})
+    assert result.startswith(f"Remote server error: {_local_creation_batch_error}\n")
+    assert f"Server log: {path}" in result and remote_traceback in result
+    assert "INFO done" not in result
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Failed to create job owned-native-child-extra\n",
+        "Failed to create job owned-native-child \n",
+        "Failed to create job unrelated-child\n",
+        "prefix Failed to create job owned-native-child\n",
+        "Failed to create job owned-native-child: ",
+    ],
+)
+def test_local_cortex_creation_failure_rejects_inline_message_near_prefixes(message):
+    record = json.dumps({"msg": message + _local_creation_batch_error})
+    assert cortex_fixture._creation_failure_traceback(record, "owned-native-child") is None
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "different-child",
+        "different-message-child",
+        "different-zone",
+        "missing",
+        "directory",
+        "symlink",
+        "unreadable",
+        "malformed-reason",
+        "oversized-reason",
+        "no-traceback",
+    ],
+)
+def test_local_cortex_creation_failure_never_attributes_unrelated_or_unreadable_log(tmp_path, monkeypatch, broken):
+    child = "owned-native-child"
+    path = tmp_path / "training-zone-control.log"
+    detail = {"message": f"job {child} failed", "zone_id": path.stem, "zone_log_path": str(path)}
+    if broken == "directory":
+        path.mkdir()
+    elif broken != "missing":
+        path.write_text(
+            json.dumps(
+                {
+                    "msg": f"Failed to create job {('unrelated-child' if broken == 'different-child' else child)}",
+                    "exc": "no exception in this record" if broken == "no-traceback" else _local_creation_batch_error,
+                }
+            )
+            + "\n"
+        )
+    if broken == "different-message-child":
+        detail["message"] = "job unrelated-child failed"
+    elif broken == "different-zone":
+        detail["zone_id"] = "training-zone-unrelated"
+    elif broken == "symlink":
+        link = tmp_path / "training-zone-link.log"
+        link.symlink_to(path)
+        detail.update(zone_id=link.stem, zone_log_path=str(link))
+    elif broken == "unreadable":
+        original_open = os.open
+
+        def opened(value, *args, **kwargs):
+            if Path(value) == path:
+                raise PermissionError("unreadable control")
+            return original_open(value, *args, **kwargs)
+
+        monkeypatch.setattr(cortex_fixture.os, "open", opened)
+    reason = (
+        "sub-job failed: {malformed}"
+        if broken == "malformed-reason"
+        else "{" + "x" * 65536 if broken == "oversized-reason" else detail
+    )
+    assert cortex_fixture._local_creation_failure(reason, {"training": child}) is None
+
+
+def test_local_cortex_creation_failure_selects_exact_json_record_and_bounds_log_read(tmp_path):
+    path = tmp_path / "training-zone-control.log"
+    child = "owned-native-child"
+    path.write_text(
+        "x" * (1 << 20)
+        + "\n"
+        + json.dumps({"msg": f"Failed to create job {child}", "exc": _local_creation_batch_error})
+        + "\n"
+        + json.dumps({"msg": "Failed to create job unrelated-child", "exc": "ValueError: stale unrelated failure"})
+        + "\n"
+    )
+    result = cortex_fixture._local_creation_failure(
+        {"message": f"job {child} failed", "zone_id": path.stem, "zone_log_path": str(path)},
+        {"training": child},
+    )
+    assert _local_creation_batch_error in result
+    assert "stale unrelated failure" not in result and len(result) < 2000
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("recoverable", [False, True])
+def test_local_cortex_creation_failure_real_poll_preserves_cause_and_banner(
+    tmp_path, monkeypatch, capsys, local, recoverable
+):
+    from arctic_platform.correctness.onboarding import onboard
+
+    child = "owned-native-child"
+    path = tmp_path / "training-zone-control.log"
+    path.write_text(json.dumps({"msg": f"Failed to create job {child}", "exc": _local_creation_batch_error}))
+    transport = object.__new__(CorrectnessCortexTransport)
+    transport.config = CortexConfig(base_url="http://127.0.0.1:8003" if local else "http://remote.test")
+    transport.poll_interval = 0.1
+    transport.job_id = "owned-parent"
+    transport._native_children = {"training": child}
+    detail = {"message": f"job {child} failed", "zone_id": path.stem, "zone_log_path": str(path)}
+    if not recoverable:
+        detail["zone_log_path"] = str(tmp_path / "missing.log")
+    monkeypatch.setattr(CortexTransport, "_job", lambda self: {"status": "failed", "reason": detail})
+    with pytest.raises(RuntimeError) as caught:
+        transport._wait_running()
+    reason = str(caught.value)
+    assert "terminal state 'failed'" in reason
+    if local and recoverable:
+        assert reason.startswith(f"Remote server error: {_local_creation_batch_error}\n")
+        assert isinstance(caught.value.__cause__, RuntimeError)
+    else:
+        assert "Remote server error:" not in reason
+    onboard._onboarding_failure(reason)
+    assert reason.splitlines()[0] in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("unsafe_cleanup", [False, True])
+def test_onboarding_target_creation_error_leads_final_banner_and_preserves_unsafe_stop(
+    tmp_path, monkeypatch, capsys, unsafe_cleanup
+):
+    from arctic_platform.correctness.onboarding import onboard
+
+    args = execution.parse_args(["onboard", "--config", str(tmp_path / "model.json"), "--test", "single-step-grads"])
+    args.output_dir = tmp_path
+    args.checkout_root = tmp_path
+    cause = f"Remote server error: {_local_creation_batch_error}"
+    reason = cause + "\nServer log: /tmp/raydss/training-zone-control.log"
+    if unsafe_cleanup:
+        reason = "UnsafeCleanupError: Original workload failed: RuntimeError: " + reason
+
+    def child(command, **kwargs):
+        out = args.output_dir / "validation" / "4-layers"
+        (out / "report.json").write_text(
+            json.dumps(
+                {
+                    "totals": {"error": 1},
+                    "results": [{"test_id": args.test_id, "arm": "gas1", "outcome": "error", "reason": reason}],
+                }
+            )
+        )
+        (out / "batch.json").write_text(json.dumps({"stopped_unsafe": unsafe_cleanup}))
+        return SimpleNamespace(stdout=io.StringIO(reason + "\n"), wait=lambda: 1)
+
+    monkeypatch.setattr(onboard.subprocess, "Popen", child)
+    error_type = operator_interface_UnsafeCleanupError if unsafe_cleanup else RuntimeError
+    with pytest.raises(error_type, match="8 != 1") as caught:
+        validation = onboard._run_final_regression(args, {"layers": 4})
+        onboard._require_validation_pass(validation, "final 4-layer regression")
+    assert str(caught.value).splitlines()[0] == f"single-step-grads / gas1: {reason.splitlines()[0]}"
+    assert "Server log:" in str(caught.value) and "Complete log:" in str(caught.value)
+    if unsafe_cleanup:
+        assert "Further onboarding stopped" in str(caught.value)
+        assert not (tmp_path / "validation" / "4-layers" / "validation.json").exists()
+    onboard._onboarding_failure(str(caught.value))
+    printed = capsys.readouterr().err
+    assert f"!!!!! ONBOARDING FAILED : {str(caught.value).splitlines()[0]} !!!!!" in printed
+    assert "8 != 1 * 1 * 2.0" in printed

@@ -32,6 +32,7 @@ def register(registry: Registry) -> None:
             "lm_head.cross_entropy",
         ],
         unsupported={
+            "numerics.row_invariant_projections": "this loader does not install the projection pad",
             "checkpointing.targets": "only full activation checkpointing is supported",
             "liger": "native Inkling causal LM loss is used",
             "moe.sonicmoe": "routed experts use grouped GEMM or the expert loop",

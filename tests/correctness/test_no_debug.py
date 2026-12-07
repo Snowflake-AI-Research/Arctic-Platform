@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU CLI admission without added debug modules, model downloads or a target service."""
+"""CPU admission controls and seven-test CLI registration without model downloads or a target service."""
 
 import json
 import re
@@ -79,27 +79,65 @@ class TestNoDebugCorrectness(TestCasePlus):
             *arguments,
         )
 
-    def test_list_registers_only_two_supervised_checks_without_debug(self):
-        config_root = self.get_auto_remove_tmp_dir()
-        result = self._cli("list", "--config-dir", str(config_root))
+    def test_list_registers_all_seven_tests(self):
+        result = self._cli("list")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Configurations:", result.stdout)
         tests = result.stdout.split("Tests:", 1)[1]
         identifiers = re.findall(r"^([a-z][a-z0-9-]+)\s+", tests, re.MULTILINE)
-        self.assertEqual(identifiers, ["single-step-grads", "single-step-optimizer"])
+        self.assertEqual(len(identifiers), 7)
+        self.assertCountEqual(
+            identifiers,
+            [
+                "single-step-grads",
+                "single-step-optimizer",
+                "checkpoint-resume-loss",
+                "inference-checkpoint-loss",
+                "e2e-sft-train-validate",
+                "rl-weight-sync",
+                "rl-router-replay",
+            ],
+        )
 
     def test_onboard_help_loads_without_debug(self):
         result = self._cli("onboard", "--help")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("--test-id", result.stdout)
-        self.assertIn("single-step-grads", result.stdout)
-        self.assertIn("single-step-optimizer", result.stdout)
-        self.assertNotIn("inference-checkpoint-loss", result.stdout)
+        help_text = re.sub(r"-[ \t]*\r?\n[ \t]*", "-", result.stdout)
+        for identifier in [
+            "single-step-grads",
+            "single-step-optimizer",
+            "checkpoint-resume-loss",
+            "inference-checkpoint-loss",
+            "e2e-sft-train-validate",
+            "rl-weight-sync",
+            "rl-router-replay",
+        ]:
+            self.assertIn(identifier, help_text)
 
     def test_run_help_loads_without_debug(self):
         result = self._cli("run", "--help")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("--test", result.stdout)
+        self.assertIn("--tokens", result.stdout)
         self.assertIn("--reference-records-dir", result.stdout)
+
+    def test_onboarding_regression_tokens_survive_cli_and_api_without_debug(self):
+        result = self._run_isolated(
+            """
+            from arctic_platform.correctness import api
+            from arctic_platform.correctness.harness.execution import _validate_regression_tokens
+
+            for test_id in ("single-step-grads", "single-step-optimizer"):
+                request, options = api.parse_run_args([
+                    "--config", "synthetic.config", "--test", test_id, "--tokens", "128",
+                ])
+                assert request.tests == (test_id,)
+                assert options.tokens == 128
+                assert _validate_regression_tokens(api._namespace(request, options)) == 128
+            """
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_onboarding_cpu_admission_rejects_before_model_or_target_work(self):
         directory = self.get_auto_remove_tmp_dir()

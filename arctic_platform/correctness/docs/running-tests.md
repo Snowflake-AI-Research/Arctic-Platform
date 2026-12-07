@@ -1,13 +1,45 @@
-# Running The First Two Correctness Checks
+# Running The Seven Correctness Tests
 
-**Run these commands from an already prepared, allocated head node.** The library does not allocate machines, install a runtime, download a missing reference during regression, or modify reviewed numerical gates. Onboarding and regression can start and stop their owned installed local DSS gateway. The correctness backend is `cortex-training`; `cortex` remains a compatibility alias.
+**Run onboarding and regression from an already prepared, allocated head node.** The library does not allocate machines, install a runtime, download a missing reference during regression, or modify reviewed numerical gates. Onboarding and regression can start and stop their owned installed local DSS gateway. The correctness backend is `cortex-training`; `cortex` remains a compatibility alias. The metadata discovery commands below can also run on a CPU host.
 
-**This branch measures inside correctness without changing production code.** Seed-0 reduced pretrained `prime_rl` fixtures with positive prediction-layer counts require loading and authentication absent from main: `mtp_num_hidden_layers` for `qwen3_5_moe_text` and `qwen4_exp_text`, or `num_nextn_predict_layers` for `glm5_next_text`. Such fixtures fail explicitly. Absent or zero counts pass this admission check unchanged; do not remove prediction layers or alter reviewed gates to bypass it.
+**This checkout registers seven correctness tests, including two reinforcement-learning (RL) comparisons.** `single-step-grads`, `single-step-optimizer`, `checkpoint-resume-loss`, `inference-checkpoint-loss`, `e2e-sft-train-validate`, `rl-weight-sync` and `rl-router-replay` are the registered IDs. The first five tests retain their existing workload identities and prerequisites. The two RL tests require narrowly scoped, opt-in trainer/sampler evidence: actual tensor-send and receiver-write records for weight synchronization, and received routing plus forward/backward router invocations for replay. CLI discovery and help do not import these observers; ordinary training and sampling calls leave them disabled.
+
+**Reduced first-two fixtures still need compatible native model loading.** A positive prediction-layer count that the installed loader cannot authenticate is an explicit prerequisite failure, not permission to drop layers or add production hooks. Later-only selection does not inherit this reduced-fixture workflow.
+
+## Check-Specific Prerequisites
+
+**Registration is not proof that a target runtime can execute a check.** Install the compatible training/reference environment and the separately installed DSS gateway on the selected allocation. Inference additionally needs a compatible sampling runtime; CUDA and the configured attention kernels are separate prerequisites. Each participating host must import the admitted sources and read identical model, tokenizer and adapter assets. Use supported same-allocation distribution and node-local fast scratch; a head-node path is not shared storage.
+
+| Check | Required execution evidence |
+| --- | --- |
+| `single-step-grads`, `single-step-optimizer` | Compatible reduced SFT fixture, current HF records for the selected workload and GAS arms, BF16 model weights, verified FP32 accumulation and complete correctness-owned parameter coverage. Optimizer comparison additionally requires decodable first-step state. |
+| `checkpoint-resume-loss` | The same ordered batches and training identity in uninterrupted and resumed jobs; complete resumable state, authenticated saved checkpoint identity and supported restore/create-time initialization. A weights-only export is not resumable optimizer/scheduler state. This check compares AP with AP, not HF. |
+| `inference-checkpoint-loss` | Supported training-to-sampling checkpoint export, validated weights/config/tokenizer schema, identical saved weights available on each sampling node, supported sampling payload/runtime and matching answer-token coverage. Successful export alone does not establish sampler initialization or loss agreement. |
+| `e2e-sft-train-validate` | SFT configuration, matching initial weights or adapters, the same ordered 100-step replay and held-out validation inputs, compatible HF trajectory records and the target training runtime. Full-model mode requires its separately admitted local snapshot; reduced first-two records cannot substitute for an E2E record. |
+| `rl-weight-sync` | A native local training/sampling route, one completed RL optimizer step, collective trainer inventory, every sampling rank's received-tensor records and actual destination-write or LoRA-install proof. FP8 replay needs a supported independent updater. Sender checksums alone are insufficient. |
+| `rl-router-replay` | A supported MoE model with identifiable routers, sampler routing capture, trainer RX-cache observations, immutable successful-backward records for every actual rank and model call, and model-bound router-layer inventory. Routing and captured-token coverage must match exactly. |
+
+**Later-only selection retains its configured supported precision and ordinary training lifecycle.** The first-two BF16/FP32 admission and participation/optimizer capture do not become requirements for a selected later check. Do not change the recipe, widen a reviewed gate or add unrelated production changes to obtain a pass. The RL tests additionally require their enabled evidence observers and compatible native training/sampling runtimes.
+
+**Missing capabilities remain separate non-passes.** Config-only onboarding attempts applicable checks independently; it does not infer later prerequisites from a successful first-two fixture. Unsafe cleanup stops subsequent workloads. CPU controls, command help and registration are not numerical or GPU evidence.
+
+**Automatic regression startup is narrower than registration.** The local startup helper recognizes an explicit first-two-only selection, a resume-only selection or a supervised E2E-only selection. A default mixed regression selection or inference still needs the admitted execution route; listing seven IDs does not install or start missing services. Config-only onboarding selects the execution mode independently for each test.
+
+**Local supervised E2E automatically uses the original full model.** `onboard --test e2e-sft-train-validate` and `run --test e2e-sft-train-validate` select the admitted original checkpoint without requiring `--local-gateway-full-model`. With no configured endpoint, the harness owns gateway startup and cleanup; an explicit loopback `--base-url` remains externally owned. Gradient and optimizer children, including the automatic specification prerequisite, keep their reduced fixtures. An explicit `--local-cortex-fixture` or published `--cortex-fixture` retains fixture mode; hosted, on-prem and RL execution are unchanged.
+
+**Automatic selection does not waive full-model prerequisites.** Stage the pinned snapshot and tokenizer under `/data-fast`, set `HF_HUB_CACHE` to that cache, and retain `HF_HUB_OFFLINE=1` and `DSS_ALLOW_REMOTE_MODELS=1`. Multi-node execution still needs the same-job hostfile described below. Qwen3-0.6B's original single-file safetensors checkpoint is admitted by its pinned weight digest and complete tensor schema. Missing admission, cache assets or compatible trajectory records fail explicitly; the harness never falls back to a reduced model.
+
+```bash
+python -m arctic_platform.correctness onboard \
+  --config ../cortex-training/model-catalog/models/qwen3-0.6b/standard/h200-training-full.json \
+  --test e2e-sft-train-validate
+```
 
 ## Prerequisites
 
 - Install the project and its compatible PyTorch, DeepSpeed, Transformers, and PEFT dependencies in the selected interpreter.
 - Install with `python -m pip install -e '.[correctness]'`. The correctness extra supplies training and reference dependencies plus `pytest` and `pytest-instafail` for CPU selftests; the separate `testing` extra is not required for this workflow. Install CUDA and model-specific attention kernels separately.
+- For inference or RL target execution, install `python -m pip install -e '.[correctness,rl]'` on the GPU allocation. The `rl` extra adds the in-tree Arctic Inference sampler and its pinned vLLM dependency; do not require that GPU sampling stack for CPU-only selftests. The separately installed DSS service must import compatible training and sampling sources on every participating node.
 - Make the allocation's GPU family and available devices match the supplied configuration. For multiple nodes, provide the allocated hostfile through `DSS_GATEWAY_HOSTFILE` and working allocation-local `ds_ssh`.
 - Make the reviewed model and tokenizer assets readable at the paths recorded in the test specification.
 - Keep generated fixtures, adapter packs, optimizer snapshots and calibration scratch on allocation-local fast storage. The harness uses `/data-fast` defaults; `AP_CORRECTNESS_TMPDIR` can select another directory under that mount. Temporary files disappear with the allocation.
@@ -15,20 +47,75 @@
 
 ## Checks
 
-**Only two numerical checks are registered.** Both exercise the synthetic input arms recorded in the specification; the arms include gradient accumulation settings.
+**Execution reports the active configuration and test before backend work starts.** After `Selected tests`, the command prints the complete log path, preparation status, and gateway or test-arm phases as they begin. While a phase is waiting, a status line appears every 30 seconds with elapsed time. These lines confirm that the controller is waiting, not that a remote backend is healthy or making numerical progress. Detailed output stays in `full.log`, available during the run; completion and failure diagnostics retain their existing format.
+
+**Seven correctness tests are registered.** Config-only selection includes every applicable check. An explicit check ID selects that workload without changing its inputs, precision or reviewed gate.
 
 | Check ID | Comparison |
 | --- | --- |
 | `single-step-grads` | Named per-parameter gradient L2 norms against the prepared single-GPU Hugging Face reference. |
 | `single-step-optimizer` | Step-one parameter-update residual, Adam first-moment, and Adam second-moment L2 norms, with matching parameter names and shapes. |
+| `checkpoint-resume-loss` | Uninterrupted and checkpoint-resumed training losses, with identical batch order and verified restored state. |
+| `inference-checkpoint-loss` | Answer-token cross entropy from the training zone and a sampling zone serving its saved checkpoint. |
+| `e2e-sft-train-validate` | Final SFT training loss and held-out validation loss against the prepared HF reference; both trajectories remain diagnostic evidence. |
+| `rl-weight-sync` | Trained tensor bytes and element inventory against every sampling rank's received tensors and actual installed destinations. |
+| `rl-router-replay` | Sampler routing against trainer-received routing, packed-call routing and every expected MoE router's forward/recompute indices. |
 
 **Optimizer norm agreement is not elementwise agreement.** Equal L2 norms can hide a sign change, permutation, or directional error. Regression uses the reviewed criterion and calibrated gate stored in the prepared record; regression never widens that gate.
+
+## Discover Tests And Runnable Metadata
+
+**`list` shows only onboardable test IDs, titles and criteria.** It does not list configurations, inspect onboarding artifacts or generate a report. Use the separate `report-runnable` command for config-by-test metadata.
+
+```bash
+python -m arctic_platform.correctness list
+python -m arctic_platform.correctness report-runnable
+```
+
+**`report-runnable` writes `correctness-runnable.md` in the current directory by default.** The Markdown table has one row per discovered config and one column per selected test, with links to detailed metadata checks, specifications, reference records and separately recorded onboarding outcomes. Configs without reviewed specifications remain visible. Omitting selectors inspects all discovered configs and registered tests.
+
+| Option | Effect |
+| --- | --- |
+| `--out <file.md>` | Write or replace this Markdown file instead of `correctness-runnable.md`. |
+| `--config-dir <directory>` | Discover recipes in this directory instead of `arctic_platform/correctness/configs/`. |
+| `--config <ID-or-path>` | Inspect one exact config ID or existing recipe path; external files are read in place, not imported. |
+| `--test <ID>` | Select one test; repeat for a subset. Duplicate IDs are collapsed. |
+| `--reference-records-dir <directory>` | Inspect this compact HF reference root instead of `arctic_platform/correctness/reference_data/`. |
+
+**Custom discovery roots do not relocate specifications or onboarding summaries.** Those remain under this package's `specs/`. The output must be a `.md` file outside the inspected config, specification and reference directories, and must not be named `correctness-progress.md`; that file is the separate operator progress tracker.
+
+```bash
+python -m arctic_platform.correctness report-runnable \
+  --config tiny-qwen3-129m-standard-h200-training-full--fp32 \
+  --test single-step-grads --test single-step-optimizer \
+  --out ./work/reports/correctness-runnable.md
+```
+
+**Report symbols describe local metadata, not numerical results.** `R` means reviewed metadata is available, `S` stale metadata, `E` invalid metadata, `?` onboarding or reference preparation needed, and `-` inapplicable. `R` is neither a numerical pass nor full workload/runtime admission: current hardware, backend availability and complete reference/runtime identity are not verified. Historical successes remain separate recorded outcomes, even when their per-test specification identity matches.
+
+**Available absolute gates follow `R` cells in scientific notation.** Gradient and checkpoint-resume gates come from the frozen specification, optimizer gates from each prepared arm's reviewed record, and inference/E2E gates from their fixed criteria. Equal arm gates appear once; different gates appear in specification order, for example `3e-3/1e-3` for GAS1/GAS4. Exact-equality tests have no numeric gate. These are reviewed metadata, not gates proven by a new measured pass; the onboarding progress report uses gates recovered from each actual passing run.
+
+**The Python API still returns one structured result per selected config/test pair.** `onboarding_status(RunRequest(...))` separates `spec`, `references` and `historical`; omit the config selector to inspect every discovered recipe, including unreviewed configs. External paths are read in place; explicit recipe/path hardware can determine the imported config identity without creating a local config or probing hardware.
+
+```python
+from dataclasses import asdict
+from arctic_platform.correctness.api import RunRequest, onboarding_status
+
+rows = onboarding_status(RunRequest(config="<ID-or-path>", tests=("single-step-grads",)))
+data = [asdict(row) for row in rows]
+```
+
+**Reference inspection checks selected metadata, not the complete reference workload.** Specifications are checked against the config checksum, case shapes, attention and per-test coverage. Current reference records are checked for schema, payload integrity, config/check identity, frozen gradient gate, case shape and complete scalar measurements. Selecting gradients alone inspects `gradients-only` records; selecting gradients with an applicable optimizer check inspects `with-optimizer` records. Full workload, dependency, model/adapter, placement and runtime identities remain regression admission checks; legacy content-addressed records are not authenticated by this query.
+
+**Recorded onboarding outcomes remain historical even when the per-test spec identity matches.** A recorded success cannot substitute for missing compatible references, and a missing summary does not invalidate an imported reviewed specification. Rerun `onboard --config <ID-or-path>` when compatible references are missing; onboarding prepares the selected references automatically, including combined gradient/optimizer records.
+
+**Artifact inspection is read-only; only the requested Markdown report is written.** Neither discovery command imports executable checks or starts Ray, PyTorch workloads or GPU jobs. They do not probe GPUs, import configs into the checkout, prepare models or references, change gates, or publish onboarding artifacts. See [the shared API](../api.py) for the discovery flags and metadata report implementation.
 
 ## Setup
 
 **This quick demo uses `axolotl-ai-co/tiny-qwen3-129m`, a 129M-parameter Qwen3 model, with 128-token sequences on one exclusively allocated H200 GPU.** Activate a Python 3.12+ environment with working CUDA, FlashAttention-3 kernels and the installed upstream DSS GPU gateway first. The `correctness` extra installs the Cortex client, training and Hugging Face reference dependencies, and CPU selftest tools; it does not install the separate DSS service, CUDA or model-specific attention kernels. Use the existing `/checkpoint/huggingface` cache; Hugging Face downloads missing model files there automatically, requiring network access and sufficient cache space. The gateway uses the allocation's Ray runtime, so do not run on a shared cluster. No fresh GPU verification is established by the controls for gateway, progress and timing changes.
 
-**Both checks require BF16 model weights with verified FP32 gradient accumulation.** An explicit `data_types.grad_accum_dtype: "fp32"` is supported without runtime-default inspection. An omitted or null value requires the automatically owned local DSS service: admission passes the actual submitted payload through the installed engine builder and DeepSpeed's typed parsers, and verifies that the service selects only local workers. A BF16 result, nonlocal placement, supplied endpoint or unavailable builder is rejected without overriding the recipe. Other declared model dtypes are also rejected rather than converted for comparison. The demo's `--fp32` filename refers to accumulation, while its model dtype remains `bfloat16`.
+**Only the first two checks require BF16 model weights and verified FP32 gradient accumulation.** An explicit `data_types.grad_accum_dtype: "fp32"` is accepted without runtime-default inspection. An omitted value requires the automatically owned local service to verify the installed engine's resolved default. No recipe override is applied. Explicit later-only selection retains the config's supported dtype and does not arm first-two participation or optimizer-state capture. The demo's `--fp32` suffix denotes accumulation, not model dtype.
 
 **Start in the directory where you want to keep the checkout and results, then copy the blocks in order.** No pre-existing config, specification or measurement is needed. After cloning, remain in the Arctic Platform checkout: the demo config and final reports use its Git-ignored `./work/` directory. Model weights stay in `/checkpoint/huggingface`, not the checkout. A specification is generated JSON describing the reduced fixture, input batches, applicable checks and calibrated tolerances. Reference records contain compact measurements from independent single-GPU Hugging Face runs, not tensor payloads. Records must be inside the executing library's checkout, but that checkout need not be on temporary storage. Generated fixtures and calibration scratch use temporary allocation-local defaults; retain printed preparation logs separately if the allocation will disappear.
 
@@ -36,7 +123,7 @@
 set -e
 mkdir -p ./correctness-no-debug
 cd ./correctness-no-debug
-git clone --single-branch --branch stas/correctness-testing-no-debug \
+git clone --single-branch --branch stas/correctness-testing-rl-minimal-debug \
   https://github.com/Snowflake-AI-Research/Arctic-Platform.git \
   ./Arctic-Platform
 cd ./Arctic-Platform
@@ -125,11 +212,11 @@ PY
 
 **Reference folders mirror the imported config path without its extension.** The new demo's compact records use `arctic_platform/correctness/reference_data/tiny-qwen3-129m/standard/h200-training-full--fp32/<check-id>/...`. `--reference-records-dir` changes only the root prefix. Existing check-specific subdirectories and measurement filenames remain unchanged; see the [reference layout](hf-reference-onboarding.md#configuration-and-reference-layout) for examples.
 
-**Migrated config IDs remain frozen through `arctic_platform/correctness/config-layout.json`; new IDs derive from relative paths when no manifest entry exists.** New IDs join the config-relative path components, without the extension, with `-`. The new demo derives `tiny-qwen3-129m-standard-h200-training-full--fp32`; the historical unsuffixed tiny config keeps the manifest-frozen `tiny-qwen3-129m-one-h200` ID. Specifications remain `specs/<config-id>.json` and summaries remain `specs/<config-id>.onboarding.json`; use the resolved ID printed by the command or `list`, not the original filename. Historical measurement bytes and recorded identities are not rewritten or remeasured.
+**Migrated config IDs remain frozen through `arctic_platform/correctness/config-layout.json`; new IDs derive from relative paths when no manifest entry exists.** New IDs join the config-relative path components, without the extension, with `-`. The new demo derives `tiny-qwen3-129m-standard-h200-training-full--fp32`; the historical unsuffixed tiny config keeps the manifest-frozen `tiny-qwen3-129m-one-h200` ID. Specifications remain `specs/<config-id>.json` and summaries remain `specs/<config-id>.onboarding.json`; use the resolved ID printed by onboarding or recorded in the specification linked from `report-runnable`, not the original filename. Historical measurement bytes and recorded identities are not rewritten or remeasured.
 
 **Recipe variants distinguish different bytes at the same derived placement.** Distinct migrated recipes retain descriptive `--<variant>` filename suffixes and their frozen IDs. For a new noncatalog variant, append a lowercase descriptive suffix such as `--sft-4gpus` to the source filename stem before importing; changing the source basename alone does not distinguish recipes. Catalog imports retain their exact relative filenames, and conflicting bytes at that destination are rejected.
 
-**The P1 demo uses a new explicit FP32 variant rather than changing the historical tiny recipe.** The example supplies `training.ds_config.data_types.grad_accum_dtype: "fp32"` so it does not depend on runtime-default admission, and uses `tiny-qwen3-129m-one-h200--fp32.json`; prepare its specifications and references for the new derived ID. Keep the old unsuffixed config, manifest entry, specs and reference bytes unchanged.
+**The demo uses a new explicit FP32 variant for the first-two comparisons.** The explicit accumulation setting does not change the BF16 model dtype. Keep the historical recipe, specifications and reference bytes unchanged; the new variant needs compatible preparation. Default-all selection also attempts applicable later checks, but this training-only config does not supply a sampling runtime or establish resume/export/full-SFT capabilities.
 
 ## Onboarding
 
@@ -137,16 +224,16 @@ PY
 
 **Automatically managed local Cortex-training onboarding checks the target allocation too.** When the configured GPU count exceeds the local node's visible GPUs, onboarding checks every host using the existing `ds_ssh` transport and invoking Python executable. It requires every host to respond, checks GPU counts against the hostfile slots and rejects differing target dependency versions. Set `ARCTIC_HOSTFILE` or `DSS_GATEWAY_HOSTFILE` to the same-job hostfile, or use the allocation's `/job/hostfile`. Without a hostfile, a single-node gateway gets an automatically generated local hostfile. Reference dependencies and the original checkpoint are checked on the reference node; target dependencies and writable scratch/cache locations are checked on each host without assuming `/data-fast` is shared. An explicitly supplied gateway is not owned or inspected by this command. These checks do not predict model memory use or prove successful kernel execution; sizing and validation still follow.
 
-**Give onboarding only the config; references are prepared automatically.** This no-debug checkout selects all applicable registered checks: gradients followed by optimizer state. The harness derives the checkpoint from `model_name`, prepares fixture prerequisites, calibrates gates, publishes individual and combined-selection references, and validates the targets in one invocation. Do not add separate per-test or reference-preparation commands to this default workflow. The quick demo uses a four-layer fixture, 128-token sequences and one GPU, with eight nondeterministic calibration samples per arm and both gradient accumulation step (GAS) arms, GAS1 and GAS4. Eight samples is also the default for real-model onboarding. It does not establish full-model, distributed-training or maximum-sequence-length correctness.
+**Give onboarding only the config; all applicable checks are attempted independently.** No test selector or separate reference-preparation command is required for default-all onboarding. The first-two checks retain their reduced fixture workflow. Later checks need resumable state for checkpoint resume, checkpoint export plus a compatible sampler for inference, or full ordered SFT inputs and a prepared HF record for E2E. A missing capability remains that check's reported non-pass and does not suppress independent selected checks. The config-only demo is not proof that all seven tests or their numerical comparisons passed.
 
 ```bash
 python -m arctic_platform.correctness onboard \
   --config ./work/configs/tiny-qwen3-129m-one-h200--fp32.json
 ```
 
-**No manual gateway startup or fixture flag is needed for this onboarding command.** With no Cortex host or base URL configured, onboarding selects the reduced local fixture, starts the installed `dss.ray_dss.gateway_server` on loopback for target validation, and closes its owned gateway afterwards. An existing loopback gateway can be supplied with `--base-url`; onboarding does not start or stop that external service. Hosted Cortex account endpoints cannot use this reduced-fixture onboarding mode.
+**No separate gateway command is required for the supported automatically managed local route.** The harness owns startup and cleanup when no endpoint is supplied. That ownership does not supply missing resumable-state, sampler or model-loading capabilities. An explicitly supplied service remains externally owned and must satisfy the selected check's admission.
 
-**Every onboarding attempt retains diagnostics in `./work/logs/`.** The printed attempt directory contains `onboarding.log`, `report.md`, the summary, sizing results, calibration summaries, target reports and complete reference-worker logs. `AP_CORRECTNESS_LOGDIR` overrides this root. Stage headings use vertical spacing. Queued checks use `###` markers and automatic numbering, for example `### Onboarding 1/2: Single Step Grads ###` and `### Onboarding 2/2: Single Step Optimizer ###`; inner phases retain `***` markers. Prerequisite gradient onboarding counts toward the total when needed. Model fixtures, adapters and tensor scratch remain on fast storage, never Git.
+**Every onboarding attempt retains diagnostics in `./work/logs/`.** The printed attempt directory contains `onboarding.log`, reports, summaries and complete worker logs; `AP_CORRECTNESS_LOGDIR` overrides the root. Queue numbering follows the actual selected checks and fixture prerequisites, not a fixed `1/2` and `2/2`. Each result and elapsed time remains independent; unsafe cleanup stops later work. Fixtures, adapters and tensor scratch remain on fast storage.
 
 **After fixing a reported failure, repeat exactly the same command.** Small recovery records live in `./work/logs/onboarding-state/`. The harness reuses completed sizing, fixture, calibration, reference preparation and successful validation only when their inputs, source, environment and retained artifacts match. It retries failed phases and rebuilds missing or changed artifacts. A failed optimizer validation does not force another gradient calibration. Removing temporary model fixtures after an allocation ends can require rebuilding those phases; logs alone are not reusable model data.
 
@@ -179,7 +266,7 @@ PY
 
 ## Running
 
-**Run both checks with one command in one terminal, just like onboarding.** When no Cortex host or base URL is configured, regression selects the reduced fixture, starts the installed upstream DSS gateway on an available loopback port, supplies local database/schema segments, and closes only its owned gateway after execution or failure. No separate gateway command or fixture flag is required. Omitting `--test` selects both P1 checks. Regression never generates missing references or widens reviewed tolerances.
+**Run all applicable checks with one config-only command in one terminal.** Omitting `--test` selects the applicable set from the seven-test registry, not only the two reduced-fixture checks. No separate gateway command is needed for a supported automatically managed local route. Each check requires its own prepared identity and target capabilities; missing prerequisites remain separate non-passes. Regression never prepares missing references, changes precision or widens reviewed gates.
 
 ```bash
 python -m arctic_platform.correctness run \
@@ -189,7 +276,7 @@ python -m arctic_platform.correctness run \
 
 Read `./work/reports/both/report.md`, `report.json`, and `full.log`. Every run ends with its total wall-clock runtime, after the report paths and any error guidance. A missing prepared reference or failed execution is not a numerical pass. The [workload selection section](#select-a-workload) includes single-check and multi-config commands, plus how to adapt the example to another supported model.
 
-**Regression names the selected checks before running them.** The unflagged tiny demo prints `Selected tests: single-step-grads, single-step-optimizer` beneath the selected-pair count.
+**Regression names the selected checks before running them.** The config-only demo reports every applicable selected check, not a fixed two-check list.
 
 **The gateway log is retained under `./work/reports/both/cases/<config-id>/<group>/gateway.log`; no second terminal or manual shutdown is needed.** `./work/reports/both/full.log` records the exact gateway log path and detailed execution progress. An explicitly configured `--base-url` or `ARCTIC_CORTEX_BASE_URL` connects to an existing service and leaves it running; add `--local-cortex-fixture` for reduced-fixture checks on that loopback service. Remove stale host, base URL or PAT settings when switching back to automatic local execution. A multi-node run needs the allocation's real same-job hostfile and working `ds_ssh`. Reference preparation prints per-worker progress and complete log paths under `./work/logs`; compact reference records and large tensor scratch are separate from these durable logs.
 
@@ -218,9 +305,9 @@ python -m arctic_platform.correctness onboard \
 
 ## Select A Workload
 
-**A config-only selection runs both checks; a test-only selection runs every config in the supplied directory.** Catalog discovery accepts `.config` and `.json`, excludes archive/spec directories, and rejects duplicate config IDs. Configs and specs can live outside the package.
+**A config-only selection runs every applicable registered test; a test-only selection runs that test across discovered configs.** Use repeated `--test` flags for an intentional subset. The RL tests require their opt-in evidence and a supported native training/sampling route. Discovery accepts `.config` and `.json`, excludes archive/spec directories and rejects duplicate config IDs.
 
-**The following commands use the files created above.** Default-all onboarding prepares individual references as well as combined records, so no additional preparation is needed for these selections.
+**Default-all onboarding prepares compatible references for each independently successful selected workload.** Retain every check's result separately, including failed or missing later-check prerequisites. The examples below are optional narrower regression selections, not additional steps required by config-only onboarding. The explicit reference-preparation command above remains an advanced preparation-only operation.
 
 ```bash
 # One config and one check.
@@ -234,8 +321,9 @@ python -m arctic_platform.correctness run \
   --test single-step-optimizer \
   --out ./work/reports/optimizer
 
-# One config and both checks, using the combined records prepared above.
+# Optional: both first-two checks with their compatible combined reference.
 python -m arctic_platform.correctness run \
+  --test single-step-grads --test single-step-optimizer \
   --config arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full--fp32.json \
   --out ./work/reports/config
 ```
@@ -249,7 +337,7 @@ python -m arctic_platform.correctness run \
   --test single-step-optimizer \
   --out ./work/reports/all-optimizers
 
-# Every config and both checks.
+# Every config and all applicable registered checks.
 python -m arctic_platform.correctness run \
   --config-dir ./work/configs --all-configs \
   --out ./work/reports/all
@@ -259,7 +347,7 @@ python -m arctic_platform.correctness run \
 
 **A new model starts with a supported native AP training config and its actual checkpoint.** In the complete example, replace `repo_id` in `snapshot_download()` with the intended model's Hugging Face ID; keep `model_name` set to the returned snapshot path. Hugging Face reuses or populates `/checkpoint/huggingface/hub` automatically. Keep the checkpoint's configuration, tokenizer sidecars, and weights together; downloading only `config.json` is insufficient.
 
-**Change the training config to describe the intended job, not just the model name.** Set GPU counts, dtype, attention, optimizer and model-specific or LoRA settings supported by the runtime. This part supports the two supervised checks, not RL configs. Check the resolved imported path and config ID; different source filenames alone do not distinguish recipes with the same derived placement. Use an explicit distinct variant for conflicting recipes. Onboarding names the specification and summary from the resolved ID, preserving migrated IDs through the manifest.
+**Change the training config to describe the intended job, not just the model name.** Set supported GPU counts, dtype, attention, optimizer and adapter settings for the selected test. The first-two and E2E reference comparisons require SFT configs; the two RL tests require RL training and sampling sub-jobs. Import preserves recipe bytes and identity, while each numerical test has separate execution admission. Use a distinct variant for a different workload and retain existing reviewed references.
 
 **Supply the new config to the same config-only onboarding command.** Do not copy Qwen's measured gate or records onto another model. Failed onboarding is not an admitted regression input. Compact records default to this checkout's `arctic_platform/correctness/reference_data`. For multiple nodes, set `DSS_GATEWAY_HOSTFILE` to the real allocation hostfile and provide supported model/code distribution within that allocation; a head-node path is not shared storage.
 
@@ -306,7 +394,7 @@ python -m arctic_platform.correctness selftest
 **Give the coding agent only the config path and the operation you intended.** If any manual step fails, ask:
 
 ```text
-Use skills/correctness/SKILL.md to fix onboarding for
+Use .agents/skills/correctness/SKILL.md to fix onboarding for
 arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full--fp32.json,
 then run both single-step-grads and single-step-optimizer.
 Discover the environment, reports, logs and prepared artifacts yourself.

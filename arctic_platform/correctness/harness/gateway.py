@@ -48,20 +48,27 @@ from pathlib import Path
 from typing import Any
 from typing import Dict
 from typing import Iterator
+from typing import List
 from typing import Optional
+from typing import Sequence
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from arctic_platform.client import ArcticClientConfig
 from arctic_platform.client import CortexConfig
 from arctic_platform.client import OnPremConfig
+from arctic_platform.client.requests import log_probs_request
 from arctic_platform.correctness.harness.config import LoadedConfig
 from arctic_platform.correctness.harness.config import ReviewedClientConfig
+from arctic_platform.correctness.harness.config import ReviewedSamplingConfig
 from arctic_platform.correctness.harness.config import ReviewedTrainingConfig
 from arctic_platform.correctness.harness.config import TestSpec
 from arctic_platform.correctness.harness.config import correctness_microbatch_tokens
+from arctic_platform.correctness.harness.config import hash_directory
+from arctic_platform.correctness.harness.cortex import TOKENIZER_JSON_SIDECARS
 from arctic_platform.correctness.harness.cortex import Checkpoint
 from arctic_platform.correctness.harness.cortex import CorrectnessClient as ArcticClient
+from arctic_platform.correctness.harness.cortex import CorrectnessClient as RLClient
 from arctic_platform.correctness.harness.cortex import CortexTrainingConfig
 from arctic_platform.correctness.harness.cortex import UnsafeCleanupError
 from arctic_platform.correctness.harness.sft import SEED
@@ -190,7 +197,7 @@ def _legacy_owned_gateways() -> list[tuple[dict, str]]:
             checkout = (directory / "cwd").resolve()
             log_path = Path(os.readlink(directory / "fd" / "1"))
             if (
-                not (checkout / "skills" / "correctness" / "SKILL.md").is_file()
+                not (checkout / ".agents" / "skills" / "correctness" / "SKILL.md").is_file()
                 or not log_path.is_relative_to(checkout)
                 or log_path.name != "gateway.log"
                 or os.readlink(directory / "fd" / "2") != str(log_path)
@@ -1257,7 +1264,11 @@ def _training_client_config(session: GatewaySession, payload: dict) -> ArcticCli
 @contextlib.contextmanager
 def running_job(session: GatewaySession, payload: dict) -> Iterator[ArcticJob]:
     job_type = str(payload.get("job_type", "training"))
-    config = _training_client_config(session, payload)
+    config = (
+        _training_client_config(session, payload)
+        if job_type == "training"
+        else _inference_client_config(payload, backend=session.backend)
+    )
     if isinstance(session.backend, OnPremConfig):
         config.to_onprem(job_type)
     runtime = (
@@ -1576,6 +1587,7 @@ class GatewayTransport:
         slots: int,
         attn_implementation: Optional[str] = None,
         determinism: str = "best-effort",
+        spec: TestSpec | None = None,
     ) -> None:
         self.session = GatewaySession(require_data_fast_path(workdir, label="gateway transport workdir"), slots)
         self.payload = build_payload(
@@ -1585,6 +1597,42 @@ class GatewayTransport:
             attn_implementation=attn_implementation,
             determinism=determinism,
         )
+        fixture = None
+        if (
+            spec is not None
+            and type(spec.model.seed) is int
+            and spec.model.seed == 0
+            and self.payload["training_config"].get("model_provider") == "prime_rl"
+        ):
+            if self.payload["model_name"] != spec.model.cache_path:
+                raise ValueError("local reduced fixture path differs from the reviewed spec")
+            root = Path(spec.model.cache_path)
+            # Frozen specifications bind filenames and sizes, not a digest of all file bytes.
+            if (
+                hash_directory(root) != spec.model.content_hash
+                and hash_directory(root, exclude_names=TOKENIZER_JSON_SIDECARS) != spec.model.content_hash
+            ):
+                raise ValueError("local reduced fixture files differ from the reviewed spec")
+            path = root / "config.json"
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("local reduced fixture config must be a regular file")
+                raw = stream.read((16 << 20) + 1)
+            if not 0 < len(raw) <= 16 << 20:
+                raise ValueError("local reduced fixture config exceeds its metadata bound")
+            files = [{"path": "config.json", "size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}]
+            fixture = {
+                "schema_version": 1,
+                "config_id": spec.config_id,
+                "reference_path": spec.model.cache_path,
+                "reviewed_hash": spec.model.content_hash,
+                "model_name": self.payload["model_name"],
+                "fixture_sha256": (
+                    hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                ),
+                "files": files,
+            }
+        validate_reduced_fixture_support(self.payload, spec, fixture)
 
     def __enter__(self) -> "GatewayTransport":
         require_data_fast_path(self.session.workdir, label="gateway transport workdir").mkdir(
@@ -2296,7 +2344,7 @@ def main() -> None:
     store = NativeCheckpointStore(Path(hostfiles[0]))
     install_checkpoint_routes(gateway_server, store)
     install_gateway_route(gateway_server)
-    with gateway_scope(gateway_server), gateway_runtime_scope(gateway_server, Path(hostfiles[0])):
+    with gateway_scope(gateway_server), gateway_runtime_scope(gateway_server, Path(hostfiles[0]), first_two_only=True):
         gateway_server.main()
 
 
@@ -2328,3 +2376,287 @@ def ap_driver_copy_checkpoint_peft_adapter(checkpoint_root: Path, destination: P
     shutil.rmtree(destination, ignore_errors=True)
     shutil.copytree(source, destination)
     return destination
+
+
+def _inference_client_config(
+    payload: dict, *, backend: OnPremConfig | CortexConfig | None = None
+) -> ArcticClientConfig:
+    inf = deepcopy(payload.get("inference_config") or {})
+    n_gpus = int(inf.pop("n_gpus"))
+    max_seq_len = int(inf.pop("max_seq_len", 8192))
+    vllm = deepcopy(inf.pop("vllm_config", {}))
+    vllm.setdefault("max_model_len", max_seq_len)
+    job_type = payload.get("job_type")
+    config = ReviewedClientConfig(
+        model_name=payload["model_name"],
+        seed=payload.get("seed"),
+        dtype=payload.get("dtype"),
+        max_seq_len=max_seq_len,
+        sampling_gpus=n_gpus if job_type == "sampling" else 0,
+        log_prob_gpus=n_gpus if job_type == "log_prob" else 0,
+        sampling=ReviewedSamplingConfig(
+            weight_format=payload.get("weight_format"),
+            vllm=vllm,
+            arctic_inference_config=inf or None,
+        ),
+        backend=backend if backend is not None else OnPremConfig(),
+    )
+    return CortexTrainingConfig.from_reviewed(config) if isinstance(config.backend, CortexConfig) else config
+
+
+def pack_logit_aligned(batch) -> dict:
+    body = _batch_body(batch, batch.shifted_labels(), labels_are_shifted=True)
+    body["processing"]["return_logprobs"] = True
+    return body
+
+
+def sampling_payload(model_dir: str | Path, seed: int, *, dtype: str, n_gpus: int, max_seq_len: int) -> dict:
+    return {
+        "model_name": str(model_dir),
+        "job_type": "log_prob",
+        "dtype": dtype,
+        "seed": seed,
+        "inference_config": {
+            "n_gpus": n_gpus,
+            "max_seq_len": max_seq_len,
+            "vllm_config": {
+                "tensor_parallel_size": n_gpus,
+                "max_model_len": max_seq_len,
+                "trust_remote_code": True,
+                "gpu_memory_utilization": 0.85,
+                "extra_engine_kwargs": {
+                    "dtype": dtype,
+                    "disable_custom_all_reduce": True,
+                    "enforce_eager": True,
+                },
+            },
+        },
+    }
+
+
+def log_probs(
+    session: GatewaySession,
+    job: ArcticJob,
+    prompts: List[str],
+    completions: List[str],
+    *,
+    top_k: int,
+) -> List[dict]:
+    response = job.client._call(log_probs_request(job.client.jobs, prompts, completions, top_k))
+    results = response["results"]
+    if len(results) != len(prompts):
+        raise RuntimeError(f"log-probs returned {len(results)} results for {len(prompts)} prompts")
+    return list(results)
+
+
+def forward_logprobs(session: GatewaySession, job: ArcticJob, body: dict):
+    import torch
+
+    response = job.client.fwd_no_grad(training_body(job, body))
+    if "logprobs" not in response:
+        metrics = response.get("metrics") or {}
+        if "logprobs" in metrics:
+            response = metrics
+        else:
+            raise RuntimeError(f"forward response carries no logprobs: {sorted(response)}")
+    return torch.as_tensor(response["logprobs"], dtype=torch.float32)
+
+
+def minimum_context_parallel_row_tokens(cfg, model_path: str) -> int:
+    """Read PLE's required shard context from the effective Flash-Next model, including reduced fixtures."""
+    if (
+        getattr(cfg, "config_id", None)
+        not in (
+            "qwen3.8-flash-next-h200-train-sft-full-16gpus-sp16-256k",
+            "qwen3.8-flash-next-h200-train-rl-32gpus-sp16-256k",
+        )
+        or cfg.training.get("model_provider") != "prime_rl"
+        or cfg.sp_size <= 1
+    ):
+        return 0
+    from transformers import AutoConfig
+
+    source = AutoConfig.from_pretrained(model_path, local_files_only=True)
+    text = getattr(source, "text_config", source)
+    if (
+        source.model_type not in ("qwen4_exp", "qwen4_exp_text")
+        or text.model_type != "qwen4_exp_text"
+        or type(text.num_hidden_layers) is not int
+        or text.num_hidden_layers <= 0
+    ):
+        raise ValueError("context-parallel Flash-Next requires a qwen4_exp_text configuration with positive layers")
+    ngram = getattr(text, "ngram_size", None)
+    kernel = getattr(text, "ple_conv_kernel_size", None)
+    if any(type(value) is not int or value <= 0 for value in (ngram, kernel)):
+        raise ValueError("context-parallel Flash-Next requires positive integer PLE ngram and convolution sizes")
+    return cfg.sp_size * max(ngram - 1, (kernel - 1) * ngram)
+
+
+def sub_job_of_type(cfg, job_type: str) -> dict:
+    matches = [sub for sub in cfg.sub_jobs if sub.get("job_type") == job_type]
+    if len(matches) != 1:
+        raise ValueError(f"{cfg.config_id}: expected one {job_type} sub-job, found {len(matches)}")
+    return matches[0]
+
+
+def rl_gpu_count(cfg) -> int:
+    """GPUs the two sub-jobs need at once: each takes its own devices, so the count is the sum."""
+    sampling = int(sub_job_of_type(cfg, "sampling")["inference_config"]["n_gpus"])
+    return int(cfg.n_gpus) + sampling
+
+
+@contextlib.contextmanager
+def running_rl_client(
+    cfg,
+    training_payload: dict,
+    model_path: str,
+    workdir: Path,
+    *,
+    backend: OnPremConfig | CortexConfig | None = None,
+    weight_sync_verification: bool = False,
+    router_replay_verification: bool = False,
+) -> Iterator[ArcticClient]:
+    """Create one native client whose training and sampling jobs share the reviewed config."""
+    from arctic_platform.debug.training import maybe_configure_router_replay_sampling
+    from arctic_platform.debug.weight_sync import maybe_configure_broadcast_sampling
+
+    if cfg.native is None:
+        raise ValueError(f"{cfg.config_id}: native ArcticClientConfig is required")
+    session = GatewaySession(
+        Path(workdir),
+        rl_gpu_count(cfg),
+        backend if backend is not None else OnPremConfig(),
+    )
+    payload = dict(training_payload)
+    payload.setdefault("weight_format", getattr(cfg.native.training, "weight_format", None))
+    training_only = _training_client_config(session, payload)
+    updates = {
+        "model_name": str(model_path),
+        "training": training_only.training,
+        "backend": training_only.backend,
+    }
+    updates["sampling"] = maybe_configure_broadcast_sampling(cfg.native.sampling, verify=weight_sync_verification)
+    updates["sampling"] = maybe_configure_router_replay_sampling(
+        updates["sampling"], verify=router_replay_verification
+    )
+    if isinstance(session.backend, CortexConfig):
+        native = CortexTrainingConfig.from_reviewed(cfg.native, **updates)
+    else:
+        native = ReviewedClientConfig.model_validate(
+            {
+                **cfg.native.model_dump(),
+                **updates,
+                "training": training_only.training.model_dump(),
+            }
+        )
+        native.to_onprem("training")
+        native.to_onprem("sampling")
+    client = RLClient(native)
+    try:
+        training_replay = (native.training.ds_worker_config or {}).get("router_replay") or {}
+        sampling_replay = (native.sampling.arctic_inference_config or {}).get("router_replay") or {}
+        if training_replay.get("enabled") and sampling_replay.get("enabled"):
+            client.bootstrap_router_replay(max_cache_bytes=training_replay.get("max_cache_bytes"))
+        yield client
+    finally:
+        workload = sys.exc_info()
+        try:
+            client.__exit__(*workload)
+        except UnsafeCleanupError:
+            raise
+        except Exception as exc:
+            cleanup = UnsafeCleanupError(
+                "RL client shutdown failed; inspect owned resources before retrying", shutdown_error=exc
+            )
+            if workload[1] is not None:
+                cleanup.preserve_workload(workload[1])
+            raise cleanup from exc
+
+
+def generate(client: RLClient, prompts: Sequence[Sequence[int]], sampling_params: Sequence[dict]) -> List[dict]:
+    """Generate one result per prompt, preserving each row's sampling parameters."""
+    results = client.generate(
+        [list(prompt) for prompt in prompts],
+        [dict(params) for params in sampling_params],
+    )
+    if not isinstance(results, list) or len(results) != len(prompts):
+        raise RuntimeError(f"generate returned {type(results).__name__} for {len(prompts)} prompts")
+    return results
+
+
+def sync_weights(client: RLClient) -> dict:
+    """Sync the native client's training job into its sampling job."""
+    return client.sync_weights()
+
+
+def rl_fwd_bwd(client: RLClient, batch: dict, *, replay_sampling: bool = False) -> dict:
+    """Run one RL forward-backward, optionally carrying the sampler identity for router replay."""
+    replay = None
+    if replay_sampling:
+        replay = {"sampling_job_id": str(client.jobs.sampling), "identity_version": 1}
+    return client.fwd_bwd(batch, router_replay=replay)
+
+
+def step(client: RLClient, learning_rate: float) -> dict:
+    return client.step(learning_rate)
+
+
+def rl_batch(
+    rows: Sequence[Sequence[int]],
+    loss_starts: Sequence[int],
+    pad_id: int,
+    *,
+    minimum_row_tokens: int = 0,
+) -> Dict:
+    """Right-padded RL batch in the format ``tests/sp/sp_gateway_harness.py:padded_rl_batch`` sends.
+
+    ``loss_mask`` is logit aligned: the entry at ``s`` weights the prediction of the token at ``s + 1``, so a
+    row whose scored tokens begin at ``p`` carries ones over ``p - 1`` through ``len(row) - 2``.
+    A minimum row length adds attention-active, loss-free causal tails so packing retains the shard context.
+    """
+    import torch
+
+    if type(minimum_row_tokens) is not int or minimum_row_tokens < 0:
+        raise ValueError("minimum_row_tokens must be a nonnegative integer")
+    width = max(minimum_row_tokens, max(len(row) for row in rows))
+    count = len(rows)
+    input_ids = torch.full((count, width), int(pad_id), dtype=torch.long)
+    attention_mask = torch.zeros(count, width, dtype=torch.long)
+    loss_mask = torch.zeros(count, width, dtype=torch.float32)
+    for index, (row, start) in enumerate(zip(rows, loss_starts, strict=True)):
+        input_ids[index, : len(row)] = torch.tensor(list(row), dtype=torch.long)
+        attention_mask[index, : max(len(row), minimum_row_tokens)] = 1
+        loss_mask[index, start - 1 : len(row) - 1] = 1.0
+    return {
+        "args": (),
+        "kwargs": {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        },
+        "context": {
+            "input_ids": input_ids.clone(),
+            "advantages": torch.ones(count, width, dtype=torch.float32),
+            "loss_mask": loss_mask,
+            "temperature": 1.0,
+        },
+        "processing": {
+            "post": ["compute_logprobs"],
+            "loss_fn": "grpo",
+            "config": {"loss_agg_mode": "token-mean"},
+        },
+    }
+
+
+def find_key(value, key: str) -> List:
+    """Every value stored under ``key`` anywhere in a nested response, in traversal order."""
+    found: List = []
+    if isinstance(value, dict):
+        for name, item in value.items():
+            if name == key:
+                found.append(item)
+            else:
+                found.extend(find_key(item, key))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(find_key(item, key))
+    return found

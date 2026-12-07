@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
+from arctic_platform.debug.training import maybe_record_router_replay_received
+
 logger = logging.getLogger(__name__)
 
 ROUTER_REPLAY_CACHE_DTYPE = torch.uint8
@@ -503,6 +505,8 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
         now: float,
     ) -> tuple[int, list[_EvictionSummary]]:
         events: list[_EvictionSummary] = []
+        if new_bytes > self.max_bytes:
+            return projected, events  # No eviction can make this capture fit.
         if self.ttl_s > 0:
             ttl_event = _EvictionSummary(
                 reason="ttl",
@@ -592,3 +596,8 @@ class RouterReplayCacheRX(_RouterReplayCacheBase):
     Filled by ``recv_router_replay`` and drained by the per-rank
     ``fwd_bwd``. Empty after each successful step (asserted in tests).
     """
+
+    def pop(self, sample_id: str) -> torch.Tensor:
+        tensor = super().pop(sample_id)
+        maybe_record_router_replay_received(sample_id, tensor)
+        return tensor

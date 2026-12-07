@@ -26,6 +26,7 @@ def register(registry: Registry) -> None:
         # lm_head.cross_entropy accepts only false: training always uses the native causal LM loss.
         supports=["peft", "lm_head.fp32", "lm_head.token_chunk_size", "lm_head.cross_entropy"],
         unsupported={
+            "numerics.row_invariant_projections": "this loader does not install the projection pad",
             "checkpointing.targets": "only full activation checkpointing is supported",
             "liger": "native Inkling2 causal LM loss is used",
             "moe.sonicmoe": "routed experts use grouped GEMM or the expert loop",

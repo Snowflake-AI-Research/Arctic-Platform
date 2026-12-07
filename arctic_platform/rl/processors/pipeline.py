@@ -56,6 +56,7 @@ from numbers import Real
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 # Shared registries live in arctic_platform.common.registry (used by RL + SFT).
 from arctic_platform.common.registry import LOSS_FNS  # noqa: F401  # re-exported
@@ -67,6 +68,9 @@ from arctic_platform.common.utils.batch import BATCH_DIM_CONTEXT_KEYS
 from arctic_platform.common.utils.batch import META_FWD_SCALAR_KEYS
 from arctic_platform.common.utils.batch import _reject_meta_fwd_scalars_on_batch
 from arctic_platform.common.utils.tiled_logits import logprobs_entropy_from_flat_logits
+from arctic_platform.debug.training import maybe_begin_router_replay_call
+from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
+from arctic_platform.debug.training import maybe_complete_router_replay_call
 from arctic_platform.rl.utils.batch import detensorize
 from arctic_platform.rl.utils.batch import log_dp_shard_tokens
 from arctic_platform.rl.utils.debug import ProfilerContext
@@ -75,12 +79,19 @@ from arctic_platform.rl.utils.debug import see_memory_usage
 
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
+from .media import check_prepacked_media
+from .media import has_media
+from .media import microbatch_media_kwargs
+from .media import split_engine_media
+from .media import split_packing_input
+from .media import unpadded_media_kwargs
 from .microbatch import DEFAULT_MAX_TOKENS_PER_MB
 from .packed_reduction import apply_packed_loss_reduction
 from .packed_reduction import combine_packed_losses
 from .packed_reduction import combine_packed_metrics
 from .packed_reduction import metric_is_summed  # noqa: F401  # re-exported
 from .packed_reduction import resolve_packed_loss_reduction
+from .packing import packed_row_boundaries
 
 try:
     from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
@@ -91,6 +102,7 @@ except ImportError:
 
 # Model-forward keys only. Loss tensors live in batch/meta and must not reach engine().
 # Posts and losses still receive the full batch/meta dicts.
+# mm_token_type_ids is read to build position_ids, not forwarded to the engine.
 _ENGINE_FWD_KEYS = frozenset(
     {
         "input_ids",
@@ -105,6 +117,8 @@ _ENGINE_FWD_KEYS = frozenset(
         "routed_experts",
         "pixel_values",
         "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
         "dss_compute_logprobs",
         # Packed/varlen flash-attn aliases (``cu_seqlens`` itself stays blocked).
         "cu_seq_lens_q",
@@ -232,6 +246,19 @@ def _require_loss_fn(processing: dict, *, backward: bool | str) -> str | None:
 
 def _engine_rank(engine) -> Any:
     return getattr(engine, "global_rank", 0)
+
+
+def _row_boundary_kwargs(engine, cu_seqlens: torch.Tensor, device) -> dict:
+    """``packed_row_boundaries`` of a call of more than one row, for a model that reads them; else nothing.
+
+    A model whose layers carry state along the sequence (qwen4_exp's GatedDeltaNet) needs them to keep its packed
+    rows apart, and says so with ``_takes_packed_row_boundaries``; another model may not take them.
+    """
+    if int(cu_seqlens.numel()) <= 2:
+        return {}
+    if not getattr(getattr(engine, "module", engine), "_takes_packed_row_boundaries", False):
+        return {}
+    return packed_row_boundaries(cu_seqlens, device)
 
 
 # PROFILER_TYPE = "c"
@@ -376,6 +403,7 @@ def dump_dict_payload(payload: dict, tag: str):
 c = 0
 
 
+@maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_pipeline(
     engine,
     args: tuple,
@@ -455,6 +483,11 @@ def run_pipeline(
     """
     if "cu_seqlens" in batch:
         raise ValueError("cu_seqlens is meta-only; do not put it on batch")
+    if "media_job" in meta:
+        raise ValueError(
+            "media_job is the job's, not a call's: set it once when the engine is built"
+            " (initialize_training_engine(media_job=True), or set_media_job(engine, True)), not on meta"
+        )
 
     batch = dict(batch)
     # Normalize before packing. A 0-d temperature whose numel equals B*S is
@@ -512,11 +545,13 @@ def run_pipeline(
 
     # --- forward ---
     pack_with_unpad = True  # XXX: make configurable?
+    unpadded_media_rows = False
     already_packed = "cu_seqlens" in meta
     if already_packed:
         # Inner packing call and pack_for_dss already flattened sequences.
         # Unpad expects attention_mask / prompts that packed mb_kwargs omit.
         pack_with_unpad = False
+        batch = check_prepacked_media(engine, batch, len(meta["cu_seqlens"]) - 1)
 
     # XXX: could the zorro parts be folded back into the model? this will also change when we start packing on the client side
     zorro_train_enable = meta.get("zorro_train_enable", False)
@@ -548,7 +583,18 @@ def run_pipeline(
             )
         pad_token = meta["pad_token_id"]
         attention_mask_2d_bool = batch["attention_mask"].bool()
+        # Media leaves count patches and items, not tokens: keep them out of the shape-based flatten. With no media,
+        # or a model with no media spec, media rides with the batch as before media specs.
+        batch, media, media_spec = split_engine_media(engine, batch)
         batch = padded_tensor_2d_dict_to_unpadded_tensor_1d_dict(batch, attention_mask_2d_bool)
+        if has_media(media):
+            lens = attention_mask_2d_bool.sum(dim=1, dtype=torch.int32)
+            cu_seqlens = F.pad(torch.cumsum(lens, dim=0, dtype=torch.int32), (1, 0))
+            batch.update(unpadded_media_kwargs(media, media_spec, cu_seqlens, batch.get("mm_token_type_ids")))
+            batch.update(_row_boundary_kwargs(engine, cu_seqlens, batch["input_ids"].device))
+            # As on the packed path: with a cache, qwen4_exp's PLE ignores the row restarts in position_ids.
+            batch.setdefault("use_cache", False)
+            unpadded_media_rows = True
 
     log_dp_shard_tokens(
         rank,
@@ -564,12 +610,17 @@ def run_pipeline(
         # Zorro reads calculate_entropy from engine kwargs. Loss tensors stay
         # on batch and meta for posts and losses.
         fwd_kwargs = _engine_forward_kwargs(batch, meta)
+        if unpadded_media_rows:
+            # The unpadded [1, N] mask is all ones. Passed on, it stops the model from reading the row restarts
+            # in position_ids, and rows attend across each other; the packed path forwards no mask either.
+            fwd_kwargs.pop("attention_mask", None)
         output_keys = ["logits", "logprobs", "entropy", "loss"]
         if loss_object is not None:
             context = {**meta, **batch}
             if validate_loss_callback:
                 loss_object.validation_callback(context, config)
             loss_object.model_forward_callback(fwd_kwargs, context, config, output_keys)
+        maybe_begin_router_replay_call(engine, fwd_kwargs, backward=backward)
         if backward is False:
             engine.eval()
             with torch.no_grad():
@@ -645,6 +696,7 @@ def run_pipeline(
                 # Pass `scale_wrt_gas=False` so DS leaves our pre-normalized
                 # loss alone.
                 engine.backward(loss, scale_wrt_gas=False)
+                maybe_complete_router_replay_call(engine)
 
             timers.stop_and_print_elapsed(tname)
             prof_bwd.report()
@@ -712,11 +764,17 @@ def _run_pipeline_with_packing(
     from .packing import pack_sequences
     from .packing import unpack_sequences
 
-    # Combine for splitting — meta tensors are split the same way as batch
-    all_input = {**meta, **batch}  # batch takes priority on key collision
+    # Combine for splitting — meta tensors are split the same way as batch;
+    # media leaves are kept out, and each microbatch takes the media its rows own.
+    n_rows = int(batch["attention_mask"].shape[0]) if "attention_mask" in batch else 0
+    all_input, media, media_spec = split_packing_input(engine, batch, meta, n_rows)
+    with_media = has_media(media)
     mb_spec = MicroBatchSpec(max_tokens_per_mb=max_tokens_per_mb)
     mb_list = split_padded_tensor_dict_into_mb_list(all_input, mb_spec)
     n_mbs = len(mb_list.mbs)
+    mb_row_starts = [0]
+    for mb in mb_list.mbs:
+        mb_row_starts.append(mb_row_starts[-1] + int(mb["attention_mask"].shape[0]))
     if loss_object is not None:
         loss_object.model_call_count_callback([n_mbs], processing.get("config") or {})
 
@@ -754,6 +812,15 @@ def _run_pipeline_with_packing(
                 mb_kwargs[key] = packed[key]
         if "position_ids" in packed:
             mb_kwargs["position_ids"] = packed["position_ids"]
+        mb_kwargs.update(_row_boundary_kwargs(engine, packed["cu_seqlens"], packed["input_ids"].device))
+        if with_media:
+            # Rows of this microbatch, in packed order, as indices into the original batch.
+            rows = torch.as_tensor(mb_list.forward_indices[mb_row_starts[i] : mb_row_starts[i + 1]], dtype=torch.long)
+            mb_kwargs.update(
+                microbatch_media_kwargs(
+                    media, media_spec, rows, n_rows, packed.get("mm_token_type_ids"), packed["cu_seqlens"]
+                )
+            )
 
         if backward is True and hasattr(engine, "set_gradient_accumulation_boundary"):
             engine.set_gradient_accumulation_boundary(i == n_mbs - 1)
