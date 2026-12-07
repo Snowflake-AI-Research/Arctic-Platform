@@ -571,13 +571,13 @@ def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_
         ex.calls[rank]()
         peaks[rank] = device_buffers.peak
 
-    # Per round, each sender's and each receiver's bytes are within the budget unless one op alone exceeds it.
+    # Per round, each sender's and each receiver's bytes are within the budget, or are one larger op's.
     for ops in rounds:
         for side in ("sender_rank", "recv_rank"):
             sizes = defaultdict(list)
             for op in ops:
                 sizes[getattr(op, side)].append(op.nbytes)
-            assert {rank: s for rank, s in sizes.items() if sum(s) > budget and len(s) > 1} == {}
+            assert {rank: s for rank, s in sizes.items() if sum(s) > max(budget, max(s))} == {}
     # Every op runs once, and each sender/receiver pair's ops keep plan order across rounds.
     flat = [op for ops in rounds for op in ops]
     assert Counter(flat) == Counter(ex.plan)

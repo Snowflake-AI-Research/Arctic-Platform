@@ -18,7 +18,8 @@ Run as two collectives with no out-of-band coordination:
                              cache lives in host memory, one fused op per
                              round, each round staging at most
                              ``staging_bytes`` per sender, and per receiver
-                             once an RX cache does, onto the GPU.
+                             once an RX cache does and every rank supports
+                             receiver staging, onto the GPU.
 
 TCP/stateless bootstrap mirrors weight_sync's stateless_init_nccl; the only
 new ingredient is the manifest-driven plan.
@@ -368,7 +369,7 @@ class RouterReplayGroup:
 
         A ``cache_rx`` off the group's device advertises ``staging_bytes``.
         When every peer supports receiver staging, each round then lands at
-        most that on the device (or one larger capture alone), and a round's
+        most that on the device (or one larger capture), and a round's
         buffers are freed before the next round allocates its own.
         """
         if self._closed:
