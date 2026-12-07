@@ -134,6 +134,9 @@ PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
 PIN_FLA_ENV = "ARCTIC_VLLM_ALIGNED_PIN_FLA"
 # "1": log every Triton compile on rank 0 (_log_triton_compiles), to find compile stalls inside calls.
 LOG_COMPILES_ENV = "ARCTIC_VLLM_ALIGNED_LOG_COMPILES"
+# "1": pin the stock GLM-5.3 FP8 indexer kernel (the backward recompute's) to one config: its autotuner benchmarks six
+# for every new sequence-length bucket (0.8-2.9 s each, ~15 a rank in a run) and picked this one every time.
+PIN_INDEXER_ENV = "ARCTIC_VLLM_ALIGNED_PIN_INDEXER"
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
 _PHASE_NAMES: list[str] = []  # the open _phase blocks, innermost last
 _PHASES: list = []
@@ -3113,6 +3116,20 @@ def _pin_fla_autotuners() -> int:
     return pinned
 
 
+def _pin_stock_indexer() -> int:
+    """Pin the stock FP8 indexer's autotuner to ``BLOCK_M=64, BLOCK_N=128, num_warps=4, num_stages=2``."""
+    from arctic_platform.model.implementations.glm52.models.kernels import fp8_indexer
+
+    tuner = fp8_indexer._triton_fp8_indexer_kernel
+    chosen = [c for c in tuner.configs if c.kwargs == {"BLOCK_M": 64, "BLOCK_N": 128} and c.num_warps == 4
+              and c.num_stages == 2]  # fmt: skip
+    if not chosen:
+        return 0
+    tuner.configs = chosen[:1]
+    tuner.cache.clear()
+    return 1
+
+
 def _log_triton_compiles() -> None:
     """Debug: log every Triton compile on rank 0 (kernel, seconds, the phase it ran in), to tell compile stalls from
     slow kernels. Every kernel's cache miss goes through ``JITFunction._do_compile`` (each kernel keeps its own
@@ -3188,6 +3205,8 @@ def apply_vllm_aligned_glm5_next(model: Any, *, token_chunk_size: int, lm_head_f
         _pin_fla_autotuners()
     if os.environ.get(LOG_COMPILES_ENV) == "1":
         _log_triton_compiles()
+    if os.environ.get(PIN_INDEXER_ENV) == "1":
+        _pin_stock_indexer()
     model._vllm_aligned_ep_group = ep_group
     model._vllm_aligned_tensor_parallel = int(tensor_parallel)
     model._vllm_aligned_backward = backward
