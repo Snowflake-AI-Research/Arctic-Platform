@@ -3,8 +3,9 @@
 # Cortex sub-jobs own training + sampling; the SkyRL driver is CPU-only.
 #
 # Pre-reqs (see README.md):
-#   1. The Snowflake SkyRL fork cloned at the commit README.md names (it must contain e8d3ad63) with SKYRL_HOME
-#      exported.
+#   1. The Snowflake SkyRL fork cloned at the commit README.md names (46403111 or later) with SKYRL_HOME
+#      exported. The Cortex server must report training_config.zorro (the fork turns prefix sharing on by default;
+#      pass trainer.arctic_rl.use_zorro=false after the script's arguments to opt out).
 #   2. ARCTIC_CORTEX_* env vars set (see README.md step 2).
 #   3. Data: README.md step 3 -> $DATA_DIR/{train,validation}.parquet.
 #
@@ -63,6 +64,14 @@ fi
 if ! grep -q "_align_predict_next_log_probs" "${SKYRL_HOME}/integrations/arctic_rl/trainer.py" 2>/dev/null; then
     echo "ERROR: ${SKYRL_HOME} lacks the fork's _align_predict_next_log_probs (old_log_probs on the token)."
     echo "       Clone https://github.com/sfc-gh-truwase/SkyRL and check out the commit README.md names."
+    exit 1
+fi
+# The launcher also passes trainer.arctic_rl.max_tokens_per_mb, which only the pinned commit and later accept together
+# with use_zorro as server prefix sharing (earlier fork commits lack the field, or refuse it on the ZoRRo patcher path).
+if ! grep -A2 "if arl.use_zorro:" "${SKYRL_HOME}/integrations/arctic_rl/config.py" 2>/dev/null \
+        | grep -q 'ds_worker_config\["prefix_sharing"\]'; then
+    echo "ERROR: ${SKYRL_HOME} predates the fork commit README.md names (use_zorro as server prefix sharing, with"
+    echo "       max_tokens_per_mb). Check out that commit."
     exit 1
 fi
 export PYTHONPATH="${SKYRL_HOME}:${PYTHONPATH:-}"

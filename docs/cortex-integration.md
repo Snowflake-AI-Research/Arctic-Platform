@@ -43,7 +43,7 @@ runs correctly here:
   `old_log_probs_shifted`. With no declared frame the request drops them and
   the server re-derives π_old from the live forward, because the frame cannot
   be guessed here. The SkyRL shim declares `token_aligned` when a request
-  declares none, so SkyRL's own old log-probs reach the server. That needs the Snowflake SkyRL fork (commit `e8d3ad63` or later) which sends them on the token; upstream `skyrl-v0.3.0` sends them predict-next (see the SkyRL Cortex README). An explicit `old_log_probs_shifted` argument wins.
+  declares none, so SkyRL's own old log-probs reach the server. That needs the Snowflake SkyRL fork (commit `46403111` or later; `e8d3ad63` moves them onto the token) which sends them on the token; upstream `skyrl-v0.3.0` sends them predict-next (see the SkyRL Cortex README). An explicit `old_log_probs_shifted` argument wins.
 * **ZoRRo training sends that snapshot.** `fwd_bwd` places it on
   `context.old_log_probs_shifted`, in the caller's columns and unshifted,
   because ZoRRo log-probs sit on the response token they score. A ZoRRo

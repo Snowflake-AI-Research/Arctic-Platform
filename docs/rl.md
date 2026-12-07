@@ -677,7 +677,7 @@ full without an error. The same check runs when you reattach to a job. Cortex pl
 sends `trainer.arctic_rl.max_tokens_per_mb` there); a request's `max_token_len_per_gpu` is not used, and a prompt group
 that does not fit in one call is split, each piece storing the prompt again. The SkyRL shim declares `loss_frame='token_aligned'` when a request declares none, because SkyRL builds `loss_mask`, `advantages` and
 `old_log_probs` on the token each belongs to. They are then moved to the logit that scores them, like any token-aligned
-client's. The Cortex recipe therefore runs on the Snowflake SkyRL fork (commit `e8d3ad63` or later, which moves `old_log_probs` onto the token before sending); upstream `skyrl-v0.3.0` sends them predict-next (see the SkyRL Cortex README). The OpenHands and harbor recipes train through that shim, so they get the same shift on Cortex. A request to a sharing job must name its prompt
+client's. The Cortex recipe therefore runs on the Snowflake SkyRL fork (commit `46403111` or later; `e8d3ad63` moves `old_log_probs` onto the token before sending); upstream `skyrl-v0.3.0` sends them predict-next (see the SkyRL Cortex README). The OpenHands and harbor recipes train through that shim, so they get the same shift on Cortex. A request to a sharing job must name its prompt
 groups: the SkyRL integration sends `prompt_group_ids` as given, else derives them from identical `batch["prompts"]` rows,
 and refuses a request with neither; the server refuses one that arrives without groups. `execute_calls` reports, for a loss that divides
 by the request's token count (`verl_grpo`, `trl_grpo`), the sum of its calls' losses in `avg_loss`, as the gradient

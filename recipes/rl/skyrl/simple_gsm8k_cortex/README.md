@@ -59,7 +59,16 @@ The fork is required, not optional. The shim declares `loss_frame='token_aligned
 for `loss_mask` and `advantages` on any SkyRL but for `old_log_probs` only on a SkyRL that moves them onto the token
 before sending (`_align_predict_next_log_probs`, fork commit `e8d3ad63`); `skyrl-v0.3.0` sends them predict-next, so the
 shim would shift them one column too far. The fork also carries the Cortex forward-only posts, and at this commit `trainer.arctic_rl.use_zorro` runs as server
-prefix sharing (`ds_worker_config.prefix_sharing`, which the client sends as `training_config.zorro`). The launcher refuses a `SKYRL_HOME` whose `integrations/arctic_rl/trainer.py` lacks `_align_predict_next_log_probs` (commit `e8d3ad63`), and passes `trainer.arctic_rl.max_tokens_per_mb` (default `PROMPT_LEN + N_SAMPLES * RESPONSE_LEN`, one whole prompt group per Cortex call; override with `MAX_TOKENS_PER_MB`).
+prefix sharing (`ds_worker_config.prefix_sharing`, which the client sends as `training_config.zorro`).
+
+**Prefix sharing is on by default, and needs a Cortex server that supports it.** A bare launch sends
+`training_config.zorro: true`. A server that predates the field accepts it without a word, provisions all 8 GPUs
+(about 4 minutes), and only then does the client read the job's `config_report`, find no `training_config.zorro: true`,
+and cancel the job ("the server may predate training_config.zorro"). Against such a server, opt out by passing
+`trainer.arctic_rl.use_zorro=false` after the script's arguments (they are forwarded to SkyRL's Hydra config); that
+path has not been run with this recipe's `max_tokens_per_mb`.
+
+The launcher refuses a `SKYRL_HOME` whose `integrations/arctic_rl/trainer.py` lacks `_align_predict_next_log_probs` (commit `e8d3ad63`) or whose `config.py` lacks `use_zorro` as server prefix sharing (this commit; earlier fork commits either lack `max_tokens_per_mb` or refuse it), and passes `trainer.arctic_rl.max_tokens_per_mb` (default `PROMPT_LEN + N_SAMPLES * RESPONSE_LEN`, one whole prompt group per Cortex call; override with `MAX_TOKENS_PER_MB`).
 
 ## 2. Set Cortex env
 
@@ -138,7 +147,8 @@ the unified client is tracked in
 
 The whole schedule, start to finish: one epoch of GSM8K at the shipped
 defaults, all 233 steps, no overrides and no early stop. A bare
-`./run_qwen3_0.6b_gsm8k_grpo_cortex.sh` is what produced it. Held-out
+`./run_qwen3_0.6b_gsm8k_grpo_cortex.sh` produced it, on upstream `skyrl-v0.3.0` before the fork pin; a run at the pinned
+commit shares prompts on the server and has not been charted here. Held-out
 `eval/all/pass_at_1` over the full 1319-example GSM8K test set:
 
 | step | 0 | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 90 | 100 | 110 |
@@ -227,6 +237,7 @@ Two consequences for scaling up:
 | `remote_urls is no longer supported` | You are on a launcher older than `skyrl-v0.3.0` support. Current launchers pass only `external_server_urls`. |
 | `Failed to spawn: --python` from `(raylet)` | `RAY_ENABLE_UV_RUN_RUNTIME_ENV` was re-enabled. Ray then replays the driver's `uv run --isolated` line per worker, which spawns a broken command. The launcher sets it to `0`. |
 | `cortex: set base_url (direct URL) or host (PAT auth)` | The `ARCTIC_CORTEX_*` environment isn't set in this shell. See step 2. |
+| `the server may predate training_config.zorro` (after the job reaches running, about 4 minutes in) | The default run asks for prefix sharing (`use_zorro`), and this zone's server does not report `training_config.zorro: true`. Use a zone that does, or pass `trainer.arctic_rl.use_zorro=false` (see step 1). |
 
 ## Notes
 
