@@ -5,121 +5,176 @@
   <img src="docs/images/arctic_platform_logo.svg" width=500px><br>
 </h3>
 
-# Arctic Platform: Simplifying and Accelerating Post-Training for LLMs
+# Arctic Platform
 
-Arctic Platform is a framework for addressing challenges in current post-training frameworks, such as limited support for rapid prototyping and the lack of native data generation tools, by offering modularity across training and inference components, simplified code structures, and integrated pipelines for creating and cleaning synthetic data. These features enable users to enhance LLM capabilities, like code generation and complex reasoning, with greater efficiency and flexibility.
+**Open-source software for post-training LLMs with SFT and RL, on your own GPUs
+or on Snowflake Cortex Training.**
 
-For example in the RL world if one were to compare various frameworks, one will find that each framework implements its own backends, adds fragmented system optimizations and the overall performance isn't quite portable from framework to framework. Thus the intention is to provide consistent building blocks that can be easily integrated into multiple frameworks while providing:
+Arctic Platform (AP) fine-tunes large language models, with
+supervised fine-tuning (SFT) and reinforcement learning (RL). You can run it on
+your own GPUs. It is also the engine behind
+[Cortex Training](https://github.com/snowflakedb/cortex-training), Snowflake's
+serverless service for customizing open-weight models.
 
-- Unified GPU Backends, e.g. RL on-prem or remote backends
-- Unified System Optimizations leading to High Performance Portability
+What AP provides:
 
-This is a work in progress, starting with the RL components, later integrating more training and inference components.
+- **One API for both places it runs.** You write your training code against
+  the AP client. On Cortex Training, that code can run on a CPU-only machine; on
+  your own GPUs, AP uses Ray. Batch formats and a few features still differ
+  between the two; see [Ongoing work](#ongoing-work).
+- **Training and sampling in one engine.** AP trains with DeepSpeed, generates
+  with vLLM and Arctic Inference, and moves updated weights from training to
+  sampling over NCCL or CUDA-IPC.
+- **Less repeated work in RL.** In RL, many responses share the same prompt.
+  On supported models, ZoRRo processes that prompt once during training and
+  shares its KV cache during generation.
+- **Works with RL frameworks.** Frameworks such as SkyRL, verl and TRL keep
+  their own training loops and call AP for training, sampling and weight sync.
+- **Large models.** AP has its own implementations of large mixture-of-experts
+  (MoE) and hybrid-attention models, and loads other models through Hugging
+  Face.
 
-# Project Scope
+> **Status:** Beta. APIs are still converging, so pin a release. See
+> [Ongoing work](#ongoing-work) for known limits and where we are heading.
 
-Arctic Platform aims to cover the full post-training stack for LLMs behind a small, composable API. The codebase is being built out incrementally.
+## Arctic Platform and Cortex Training
 
-What is available today:
+Arctic Platform has two parts: an engine that trains and samples from models on
+GPUs, and a client that sends work to the engine. The engine trains with
+DeepSpeed, samples with vLLM and Arctic Inference, and syncs updated weights
+from training to sampling.
 
-* [**Arctic Reinforcement Learning**](#arctic-reinforcement-learning) — a high-throughput RL training/inference backend that plugs into existing RL frameworks ([docs/rl.md](docs/rl.md)).
-* [**ZoRRo Train**](#zorro-train) — a prompt-deduplication optimization that removes redundant prompt computation during RL training ([docs/rl.md#zorro-train](docs/rl.md#zorro-train)).
-* [**ZoRRo Inference**](#zorro-inference) — forest cascade attention for efficient rollout step that eliminates redundant memory accesses via grouping ([docs/rl.md#zorro-inference-forest-cascade-attention](docs/rl.md#zorro-inference-forest-cascade-attention)).
+The engine runs in two places. Snowflake runs it as the Cortex Training
+service, which is managed for you. You can also run it on your own GPU cluster
+with Ray. The client reaches either one with the same operations: `fwd_bwd`,
+`step`, `generate`, `sync_weights` and `save_checkpoint`.
 
-Full documentation index: [docs/index.md](docs/index.md) (RL, shared server infra; SFT docs forthcoming).
+You use Cortex Training through the open-source `cortex-training` repo, which
+has the Python SDK, the `cortex-training` CLI and terminal UI, a model catalog
+and recipes. The SDK, CLI and quickstart recipes call the Cortex Training
+service directly. Framework recipes such as Tinker, Harbor and SkyRL are in
+this repo and go through the AP client, as does any training loop you write
+yourself.
 
-What's coming next:
+<p align="center">
+  <img src="docs/images/arctic_platform_architecture.svg" alt="Arctic Platform architecture: the open-source Cortex Training SDK, CLI and quickstart recipes call the managed Cortex Training service directly; its framework recipes and your own framework or loop use the open-source Arctic Platform client, which reaches the Cortex Training service or your own GPU cluster; both run the open-source Arctic Platform engine for training, sampling, and models and losses." width="900">
+</p>
 
-* additional trainers (SFT/distillation), synthetic data generation and cleaning pipelines, and tighter inference integration.
+Only the Cortex Training service is hosted by Snowflake. AP and the
+`cortex-training` repo are Apache-2.0; vendored third-party code keeps its own
+license.
 
-## Arctic Reinforcement Learning
+## Quickstart
 
-Arctic RL is designed to **integrate into existing RL frameworks** rather than replace them. The RL framework keeps ownership of the training loop, rollouts, rewards, and advantage estimation; Arctic Platform provides the heavy compute engines behind a thin client:
+Pick the path that matches where you want to run.
 
-* **Training engine** — a DeepSpeed engine that runs forward/backward and the optimizer step.
-* **Log-prob / reference engine** — a forward-only DeepSpeed engine for reference / old log-prob computation.
-* **Sampling engine** — a vLLM engine with ArcticInference for fast rollouts.
+| You want to... | Install | Start here |
+|---|---|---|
+| Fine-tune or run RL on Snowflake without managing GPUs | `pip install cortex-training` | [Cortex Training getting started](https://github.com/snowflakedb/cortex-training#getting-started) |
+| Drive Cortex Training from your own loop or framework | `pip install "arctic-platform[cortex]"` | Standalone [RL](recipes/rl/standalone/README.md) and [SFT](recipes/sft/standalone/README.md) loops · [SkyRL GSM8K on Cortex](recipes/rl/skyrl/simple_gsm8k_cortex/README.md) · [Cortex backend guide](docs/cortex-integration.md) |
+| Run RL on your own GPUs | The recipe's own environment setup | Single-GPU GSM8K with [SkyRL](recipes/rl/skyrl/simple_gsm8k/README.md) or [verl](recipes/rl/verl/simple/README.md) |
+| Run SFT on your own GPUs | `pip install "arctic-platform[sft]"` | [2-GPU SFT demo](docs/sft.md#quick-start) |
 
-These engines are orchestrated over [Ray](https://www.ray.io/), can be **colocated** on shared GPUs (via fractional Ray resources) or split across separate GPUs, and keep the sampler in sync with the trainer through NCCL or CUDA-IPC weight transfer. The RL framework interacts with the compute engines over Ray. ArcticInference extends the core optimizations with multi-replica scheduling, load-balancing, weight-sync, and router-replay.
+Both Cortex paths need a Snowflake account with Cortex Training enabled. The
+on-prem RL recipes need a framework checkout and pinned dependencies, which each
+recipe README spells out.
 
-An RL framework integrates this module by constructing a client and driving the standard operations (generate, forward/backward, optimizer step, sync_weights, and wake/sleep for memory management). For example, on a single 8-GPU node one could do:
+### The client
+
+A sketch of the API shape. The recipes above contain complete, runnable loops.
 
 ```python
-from arctic_platform.rl import ArcticRLClientConfig, create_arctic_rl_client
+from arctic_platform.client import ArcticClientConfig, ArcticRLClient, OnPremConfig, TrainingConfig
 
-config = ArcticRLClientConfig(
+ds_config = {  # a minimal DeepSpeed config; docs/sft.md#quick-start has a fuller one
+    "train_batch_size": 8,
+    "zero_optimization": {"stage": 2},
+    "bf16": {"enabled": True},
+}
+
+config = ArcticClientConfig(
     model_name="Qwen/Qwen3-4B",
-    training_gpus=8,            #
-    sampling_gpus=8,
-    log_prob_gpus=0,
-    colocate=True,
+    training_gpus=4,
+    sampling_gpus=4,
+    training=TrainingConfig(checkpoint_path="/data/my-run/ckpt", ds_config=ds_config),
+    backend=OnPremConfig(),
 )
-client = create_arctic_rl_client(config)
+
+with ArcticRLClient(config) as client:
+    rollouts = client.generate(prompts=["Hello"], sampling_params={"max_tokens": 64})
+    # Your loop scores the rollouts and builds a batch, then:
+    # client.fwd_bwd(batch, processing=processing); client.step(); client.sync_weights()
 ```
 
-### Integrated
+On-prem, the driver needs `[rl]` installed and access to the GPUs through Ray.
+To target Cortex instead, pass `backend=CortexConfig()`, which reads
+`ARCTIC_CORTEX_HOST`, `_PAT`, `_DATABASE` and `_SCHEMA` from the environment; the
+[Cortex backend guide](docs/cortex-integration.md) covers its batch format.
 
-1. [SkyRL](https://github.com/NovaSky-AI/SkyRL/pull/1837). [Documentation](https://github.com/NovaSky-AI/SkyRL/tree/main/integrations/arctic_rl)
-2. TRL on Cortex. GSM8K GRPO from a CPU driver: [recipes/rl/trl/gsm8k_cortex](recipes/rl/trl/gsm8k_cortex).
+Your framework owns rollouts, rewards and advantages. AP runs the training,
+sampling and optional log-prob engines and keeps the sampler's weights in sync
+with the trainer. For SFT, use `ArcticSFTClient`; see [docs/sft.md](docs/sft.md).
 
-### Integration is done but not yet merged
+## Framework integrations
 
-1. Verl. The reference integration is [verl](https://github.com/verl-project/verl) ([https://github.com/verl-project/verl/pull/6422](https://github.com/verl-project/verl/pull/6422)), which drives Arctic RL from its PPO/GRPO trainer. End-to-end recipes live under [recipes/rl/verl](recipes/rl/verl/), including a [simple single-GPU GSM8K](https://github.com/Snowflake-AI-Research/Arctic-Platform/tree/main/recipes/rl/verl/simple) starter, [Txt2SQL](https://github.com/Snowflake-AI-Research/Arctic-Platform/tree/main/recipes/rl/verl/txt2sql) and [long-context QA](https://github.com/Snowflake-AI-Research/Arctic-Platform/tree/main/recipes/rl/verl/long_context_qa).
-2. TRL. The adapter lives under [`arctic_platform/integrations/trl/`](arctic_platform/integrations/trl/) and drives Arctic RL from TRL's `AsyncGRPOTrainer`. End-to-end recipes live under [recipes/rl/trl](recipes/rl/trl/), including a [GSM8K](recipes/rl/trl/gsm8k) starter and [Txt2SQL (BIRD)](recipes/rl/trl/txt2sql).
+| Framework | On-prem | Cortex | Where |
+|---|---|---|---|
+| [SkyRL](https://github.com/skyrl-project/SkyRL) | Yes. Recipes pin a Snowflake SkyRL fork. | Yes, on upstream `skyrl-v0.3.0` | [integrations/skyrl](arctic_platform/integrations/skyrl/) · [recipes/rl/skyrl](recipes/rl/skyrl/) |
+| [verl](https://github.com/verl-project/verl) | Yes, as a plugin. The hooks it needs are merged upstream ([verl#6422](https://github.com/verl-project/verl/pull/6422)); the validated recipes still pin the Snowflake verl fork. | No | [integrations/verl](arctic_platform/integrations/verl/) · [recipes/rl/verl](recipes/rl/verl/) |
+| [TRL](https://github.com/huggingface/trl) | Yes, through the in-tree adapter | Yes, through a recipe-local adapter | [integrations/trl](arctic_platform/integrations/trl/) · [recipes/rl/trl](recipes/rl/trl/) |
+| [Tinker cookbook](https://github.com/thinking-machines-lab/tinker-cookbook) | No | Yes | [integrations/tinker](arctic_platform/integrations/tinker/README.md) |
+| [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl) | No | Yes, as a launcher with no fork | [integrations/prime_rl](arctic_platform/integrations/prime_rl/README.md) |
+| Harbor tasks, OpenHands agents | No | Yes | [recipes/rl/harbor](recipes/rl/harbor/README.md) · [recipes/rl/openhands](recipes/rl/openhands/code_localization/README.md) |
 
-### Upcoming integrations
+Standalone [SFT](recipes/sft/standalone/README.md) and
+[RL](recipes/rl/standalone/README.md) loops use the client directly with no
+framework. Both currently target Cortex.
 
-Multiple additional frameworks integrations are in the works and will be added here once available. We are in various stages of planning or working on integration into Axolotl, unsloth, PrimeRL and potentially others.
+Want another framework? Open an issue describing the integration points you need.
 
-### ZoRRo Train
+## Core technology
 
-ZoRRo stands for Zero Redundancy Rollouts.
+- **ZoRRo Train.** In RL each prompt is sampled many times, so for long-context
+  tasks 80-95% of the tokens in a batch can be repeated prompt tokens. ZoRRo
+  Train processes each unique prompt once and matches the baseline within
+  numerical precision. It runs on Qwen3 dense, MoE and hybrid models through the
+  Hugging Face loader, not on the native loaders.
+  [Design and supported models](arctic_platform/rl/zorro_train/README.md)
+- **ZoRRo Inference.** Forest Cascade Attention reads a shared KV prefix once per
+  group of requests instead of once per request during decode.
+  [Design](arctic_platform/inference/vllm/attention/README.md)
+- **Arctic Inference.** The sampling engine is a vendored copy of
+  [Arctic Inference](https://github.com/snowflakedb/ArcticInference), a vLLM plugin,
+  pinned to the same vLLM version as the training stack. It adds router replay
+  for MoE RL and [Semi-Persistence](arctic_platform/inference/semi_persistence/README.md)
+  model swapping.
+- **Models.** Native implementations for Qwen3-MoE, Qwen3.5-MoE,
+  Qwen3.8-Flash-Next, GLM-4 MoE, GLM-5.x, DeepSeek V4 / V4.1, MiniMax M2 and
+  Nemotron-H. Compatible Hugging Face causal LMs use the generic loader, which
+  also supports LoRA, Liger kernels and `torch.compile`. The
+  [model options matrix](docs/models/matrix.md) lists which options each loader
+  supports. For the models available on Cortex Training, see its
+  [model catalog](https://github.com/snowflakedb/cortex-training/blob/main/model-catalog/README.md).
 
-In RL training (PPO/GRPO) the same prompt is sampled many times to explore different responses, therefore for long sequence tasks **80–95% of the tokens in a batch are redundant prompt tokens** — and with transformer attention’s O(n²) cost, recomputing those shared prompts dominates the bill for long-context RL.
+## Installation
 
-**ZoRRo Train** eliminates that waste with automatic **prompt deduplication** at all levels: it detects sequences that share a prompt, packs each unique prompt once, runs the model a single time over the deduplicated sequence, and transparently reconstructs per-response logprobs/entropy in the original sample order. The result is mathematically equivalent to the naive forward/backward (gradients match the baseline within numerical precision) while substantially cutting memory use and increasing throughput — the longer and more-shared the prompts, the larger the win.
+Requires Python 3.12 or later. On-prem training and sampling need Linux and
+NVIDIA GPUs with CUDA. On `main`, `[sft]` requires `torch>=2.9` and `[rl]` pins
+`vllm==0.34.0`; check `pyproject.toml` for the pins in a given release.
 
-It is installed transparently by the DeepSpeed training/log-prob engines and toggled per run via `ds_worker_config.zorro_train_enable` (verl yaml: `remote_backend.train.zorro_train.enable`). See [docs/rl.md § ZoRRo Train](docs/rl.md#zorro-train).
+| Extra | You get |
+|---|---|
+| `[cortex]` | The client only, for driving Cortex Training. Installs PyTorch but not DeepSpeed, Ray or vLLM. |
+| `[sft]` | The training engine and server, including the optional SonicMoE kernels for BF16 MoE experts |
+| `[rl]` | `[sft]` plus the Arctic Inference sampler and vLLM |
+| `[verl]`, `[trl]` | `[rl]` plus the adapter's dependencies. The framework itself is installed separately. |
+| `[tinker]`, `[prime-rl]` | `[cortex]` plus the adapter's dependencies |
+| `[harbor]` | Harbor and the Snowflake Cortex Sandboxes environment. Combine with `[cortex]`. |
+| `[gdn]` | Faster kernels for models with GatedDeltaNet layers, such as Qwen3.5 |
 
-The supported model families span dense and MoE models - see the list [here](arctic_platform/rl/zorro_train/README.md#supported-models).
-
-See [arctic_platform/rl/zorro_train/README.md](arctic_platform/rl/zorro_train/README.md) for the full design, the deduplication/attention internals, and benchmarks.
-
-### ZoRRo Inference
-
-During RL rollouts many sequences are generated from the same prompt. In the decode step, standard attention re-reads the KV cache of those shared prefixes **once per request**, so the sampler spends most of its memory bandwidth fetching identical keys and values over and over.
-
-**ZoRRo Inference** removes that waste with **Forest Cascade Attention (FCA)**, which deduplicates shared KV reads at the attention layer of the sampling engine. For each decode batch, FCA discovers groups of requests that share a KV-cache prefix. Then it splits each attention call into a single grouped pass over the shared prefix blocks plus a per-request pass over the unique suffix blocks. FCA then reduces the two partial results with rigorous weighting. This reads each shared prefix block once per *group* instead of once per *request*, cutting redundant memory accesses while remaining mathematically equivalent to standard attention — the longer and more-shared the prefixes, the larger the win.
-
-It is implemented in the vLLM sampling engine and activates transparently for decode-heavy batches with shared prefixes.
-
-See the [Forest Cascade Attention README](https://github.com/snowflakedb/ArcticInference/tree/main/arctic_inference/vllm/attention) in Arctic Inference for the full design, the grouping/attention internals, and the tuning knobs.
-
-# Quickstart
-
-To get started training a model with Arctic Platform, first [install the package](#installation), then follow [the recipes](recipes/rl/).
-
-# Installation
-
-## From PyPI
-
-The base install carries the config models only. Pick the extra for the backend you are training against, from [PyPI](https://pypi.org/project/arctic-platform/):
-
-```shell
-pip install "arctic-platform[cortex]"   # drive Cortex training over SnowAPI
-pip install "arctic-platform[sft]"      # run a local training-only server
-pip install "arctic-platform[rl]"       # ...plus the sampling stack (arctic-inference, vLLM)
-pip install "arctic-platform[verl]"     # the verl adapter
-pip install "arctic-platform[trl]"      # the TRL adapter
-```
-
-`[cortex]` is by far the lightest: it skips DeepSpeed, transformers, Ray and vLLM entirely. Importing on-prem code without the matching extra raises an error naming the one to install.
-
-While this project is being very actively developed it's probably better to install directly from [git](#from-source-git).
-
-## From source (git)
-
-To get the latest development version (or to contribute), clone the repository and install it in editable mode:
+Importing code that needs an extra you have not installed raises an error naming
+the one to install. `main` moves faster than PyPI releases, so install from
+source for the latest:
 
 ```shell
 git clone https://github.com/Snowflake-AI-Research/Arctic-Platform.git
@@ -127,7 +182,57 @@ cd Arctic-Platform
 pip install -e ".[rl]"
 ```
 
-# Citation
+## Repository map
+
+| Area | Code | Docs |
+|---|---|---|
+| Client: `ArcticSFTClient`, `ArcticRLClient`, `AsyncArcticRLClient`, with Cortex and on-prem transports | [`arctic_platform/client/`](arctic_platform/client/) | [Cortex backend](docs/cortex-integration.md) |
+| Training engine: DeepSpeed workers, optimizer, LoRA, packing, loss registry | [`arctic_platform/common/`](arctic_platform/common/) | [Common](docs/common.md) · [Packing](docs/packing.md) |
+| Models and loaders | [`arctic_platform/model/`](arctic_platform/model/) | [Model options matrix](docs/models/matrix.md) |
+| SFT | [`arctic_platform/sft/`](arctic_platform/sft/) | [SFT](docs/sft.md) |
+| RL: GRPO and custom losses, weight sync, ZoRRo Train | [`arctic_platform/rl/`](arctic_platform/rl/) | [RL](docs/rl.md) |
+| Inference: Arctic Inference, router replay, Semi-Persistence | [`arctic_platform/inference/`](arctic_platform/inference/) | |
+| Framework adapters | [`arctic_platform/integrations/`](arctic_platform/integrations/) | Per-adapter READMEs |
+| Correctness harness for qualifying new models and configs | [`arctic_platform/correctness/`](arctic_platform/correctness/) | |
+| Recipes | [`recipes/`](recipes/) | Per-recipe READMEs |
+
+## Ongoing work
+
+AP is in Beta: interfaces may change between releases, so pin a release. We are
+working on:
+
+- **One client, one batch format.** Cortex and on-prem share core ops but take
+  different `fwd_bwd` batches, so the standalone SFT and RL loops run on Cortex
+  only. We are converging the formats, moving the remaining ops off the legacy
+  `arctic_platform.rl` client, and bringing the standalone loops on-prem.
+- **Closing backend gaps.** The Cortex backend has no KL-to-reference or
+  colocation, and on-prem LoRA cannot yet sync adapters to a sampler. See
+  [docs/cortex-integration.md](docs/cortex-integration.md) for the Cortex
+  limits.
+- **More training paradigms.** GRPO and SFT are supported today, and
+  on-policy distillation runs on Cortex. Next are a distillation recipe in AP
+  and preference optimization such as DPO, with losses you can contribute
+  through the registry.
+- **Faster model onboarding.** Making a new model repeatable, with standard
+  configurations and correctness checks, and broadening ZoRRo Train beyond the
+  Qwen3 family.
+- **More recipes and integrations.** Moving the verl and SkyRL recipes off
+  pinned forks, growing the set of tested recipes, and exploring more
+  frameworks. Adapter PRs are welcome.
+
+This is a direction, not a set of dated commitments. The engine is open, so you
+can change a loss, a model or an optimization and run your own branch on
+self-hosted AP. Want to shape the work? Open an issue or send a PR.
+
+## Contributing
+
+Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[style guide](STYLE_GUIDE.md), or pick up a
+[good first issue](https://github.com/Snowflake-AI-Research/Arctic-Platform/issues?q=state%3Aopen%20label%3A%22good%20first%20issue%22).
+Report bugs and ask questions in
+[Issues](https://github.com/Snowflake-AI-Research/Arctic-Platform/issues).
+
+## Citation
 
 If you use Arctic Platform in your research, please consider citing:
 
@@ -140,6 +245,8 @@ If you use Arctic Platform in your research, please consider citing:
 }
 ```
 
-# License
+## License
 
 Apache License 2.0. See [LICENSE](https://github.com/Snowflake-AI-Research/Arctic-Platform/blob/main/LICENSE).
+Vendored third-party code keeps its original license; see the `NOTICE` and
+`LICENSE` files next to it.
