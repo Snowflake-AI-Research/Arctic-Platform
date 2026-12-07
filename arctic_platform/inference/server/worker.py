@@ -901,6 +901,9 @@ class InferenceWorker(StreamingWorkerMixin):
     """Ray actor that hosts an in-process vLLM AsyncLLM engine."""
 
     _force_routes_enabled = False
+    # The finished engine step profile's files, held for the next drain_metrics, and the task that takes them.
+    _engine_step_profile_files: dict[str, bytes] | None = None
+    _engine_step_profile_task: asyncio.Task | None = None
 
     def __init__(self) -> None:
         # First, so that everything below is loggable.  Reported rather than
@@ -1022,6 +1025,7 @@ class InferenceWorker(StreamingWorkerMixin):
         # same way and for the same reason: AsyncEngineArgs rejects what it
         # does not know, and Ray actor handles are certainly that.
         semi_p_agents = engine_kwargs.pop("semi_p_agents", None)
+        profile = engine_kwargs.pop("engine_step_profile", None)
 
         from arctic_platform.inference.semi_persistence import matched_baseline
         if not semi_p and matched_baseline.requested():
@@ -1096,6 +1100,10 @@ class InferenceWorker(StreamingWorkerMixin):
                     from arctic_platform.inference.server.semip_frontend import restore_and_attach
                     self.llm = await restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
                 else:
+                    if profile is not None:
+                        from arctic_platform.inference.server import engine_step_profile
+                        vllm_config.profiler_config = engine_step_profile.profiler_config(
+                            tempfile.mkdtemp(prefix="arctic-engine-step-profile-"))
                     self.llm = AsyncLLM.from_vllm_config(
                         vllm_config,
                         stat_loggers=[RingStatLogger],
@@ -1141,6 +1149,11 @@ class InferenceWorker(StreamingWorkerMixin):
         self._maybe_init_reasoning_parser(reasoning_parser_name)
         if lora_adapter_path:
             await self._load_checkpoint_lora_adapter(lora_adapter_path)
+        if profile is not None:
+            started = await self.llm.collective_rpc(
+                "start_engine_step_profile", args=(profile["start_step"], profile["num_steps"]))
+            if started[0]:
+                self._engine_step_profile_task = asyncio.create_task(self._take_engine_step_profile())
         self.state = WorkerLifecycleState.READY
         logger.info("Worker %d initialized: model=%s", os.getpid(), engine_kwargs.get("model"))
 
@@ -1597,6 +1610,22 @@ class InferenceWorker(StreamingWorkerMixin):
         result["reasoning_token_ids"] = reasoning_token_ids
         result["content_token_ids"] = content_token_ids
 
+    async def _take_engine_step_profile(self) -> None:
+        """Wait for rank 0's profiling session to end, then hold its files for the next drain_metrics."""
+        from arctic_platform.inference.server import engine_step_profile
+        try:
+            while (files := (await self.llm.collective_rpc("take_engine_step_profile"))[0]) is None:
+                await asyncio.sleep(engine_step_profile.POLL_S)
+        except Exception:
+            # Generation does not depend on the profile; the engine keeps serving without it.
+            logger.warning("engine step profile: could not take the trace from rank 0", exc_info=True)
+            return
+        if not files:
+            logger.warning("engine step profile: the session ended without files (see rank 0's profiler warning)")
+            return
+        logger.info("engine step profile: %s", {name: len(data) for name, data in files.items()})
+        self._engine_step_profile_files = files
+
     async def is_healthy(self) -> bool:
         if self.llm is not None and self.state == WorkerLifecycleState.READY:
             # Raises EngineDeadError once the engine core has died; the lifecycle state does not change.
@@ -1628,13 +1657,17 @@ class InferenceWorker(StreamingWorkerMixin):
             action_mask_replay_cache_stats,
         )
 
-        return {
+        payload = {
             "pid": os.getpid(),
             "snapshots": get_collector().drain_snapshots(),
             "engine_totals": get_collector().totals(),
             "spec_decoding": get_collector().spec_decoding_totals(),
             "action_mask_replay_cache": action_mask_replay_cache_stats(),
         }
+        if self._engine_step_profile_files is not None:
+            payload["engine_step_profile"] = self._engine_step_profile_files
+            self._engine_step_profile_files = None
+        return payload
 
     def num_waiting_reqs(self) -> int:
         return get_collector().num_waiting_reqs
@@ -2087,6 +2120,8 @@ class InferenceWorker(StreamingWorkerMixin):
         return results[0] if results else {}
 
     def shutdown(self) -> None:
+        if self._engine_step_profile_task is not None:
+            self._engine_step_profile_task.cancel()
         self._cleanup_registered_router_replay_shm()
         if self.llm is not None:
             # semi_p engine holds an out-of-process Instance; tear it down.

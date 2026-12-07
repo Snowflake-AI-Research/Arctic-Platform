@@ -739,7 +739,12 @@ class ReplicaPool:
                 logger.info("Initializing worker %d/%d (slot %d of %d in its "
                             "pod)", worker_idx + 1, n, slot, count)
                 worker_env = self._worker_env(slot, count, extra_env, replica_idx=worker_idx)
-                refs.append(worker.initialize.remote(engine_kwargs, worker_env, self._model_id))
+                worker_kwargs = engine_kwargs
+                profile = getattr(self._config, "engine_step_profile", None)
+                # First start of replica 0 only: a replacement or added replica is never profiled.
+                if worker_idx == 0 and profile is not None:
+                    worker_kwargs = {**engine_kwargs, "engine_step_profile": profile.model_dump()}
+                refs.append(worker.initialize.remote(worker_kwargs, worker_env, self._model_id))
                 if stagger_s > 0 and offset + 1 < len(batch):
                     await asyncio.sleep(stagger_s)
             await asyncio.gather(*refs)
