@@ -597,6 +597,17 @@ def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_
     assert max(peaks.values()) == ex.captures["rr1:big"].nbytes  # the capture larger than the budget, alone
 
 
+def test_receiver_staging_does_not_serialize_the_receivers():
+    # Every receiver needs one 16-byte capture from every sender, receiver by receiver; 16 bytes is one op per round.
+    senders, receivers = range(4, 8), range(4)
+    manifests = [
+        dataclasses.replace(_receiver(r, [f"rr1:{r}-{s}" for s in senders]), staging_bytes=16) for r in receivers
+    ] + [_sender(s, [f"rr1:{r}-{s}" for r in receivers]) for s in senders]
+    plan, _ = _compute_plan(manifests)
+
+    assert len(_plan_rounds(manifests, plan)) == 4  # each rank's own minimum, not one receiver after another
+
+
 def test_without_a_receiver_budget_the_rounds_are_the_senders_rule():
     ex = _many_to_many("cpu", 40)  # each RX cache on its NCCL device: no receiver advertises a budget
     assert [m.staging_bytes for m in ex.manifests] == [None] * 8

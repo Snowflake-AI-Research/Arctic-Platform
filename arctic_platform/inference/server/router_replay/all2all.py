@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -223,14 +224,16 @@ def _plan_rounds(
 
     Pure function of the gathered manifests and the plan, so every rank
     derives the same rounds. When a rank advertised ``staging_bytes``, each
-    sender's ops fill rounds of at most the smallest advertised budget (a
-    capture larger than the budget goes alone), keeping plan order, so each
-    sender/receiver pair posts its ops in the same order on both sides. Once
-    a receiver advertised it too and every rank supports receiver staging,
-    each round also holds at most that budget per receiver. A peer that
-    predates receiver staging budgets senders only, so then every rank does.
-    With no budget advertised, or a peer whose planner predates rounds (it
-    runs one fused op), the plan is a single round.
+    sender's ops fill consecutive rounds of at most the smallest advertised
+    budget (a capture larger than the budget goes alone), keeping plan order,
+    so each sender/receiver pair posts its ops in the same order on both
+    sides. Once a receiver advertised a budget too and every rank supports
+    receiver staging, each op instead takes the first round, no earlier than
+    its pair's previous op, in which its sender and its receiver each hold
+    nothing yet or stay within the budget with it. A peer that predates
+    receiver staging budgets senders only, so then every rank does. With no
+    budget advertised, or a peer whose planner predates rounds (it runs one
+    fused op), the plan is a single round.
     """
     budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
@@ -240,17 +243,16 @@ def _plan_rounds(
         m.staging_bytes for m in manifests if m.role == "receiver"
     )
     rounds: list[list[_TransferOp]] = []
-    # Each budgeted rank's latest round and its bytes there; its ops never go to an earlier round.
-    position: dict[int, tuple[int, int]] = {}
+    load: Counter[tuple[int, int]] = Counter()  # (round, rank) -> bytes the rank sends or receives in it
+    latest: dict[tuple[int, ...], int] = {}  # round of the latest op of each sender, or of each pair
     for op in plan:
         ranks = (op.sender_rank, op.recv_rank) if receivers else (op.sender_rank,)
-        latest = [position.get(rank, (0, 0)) for rank in ranks]
-        index = max(i for i, _ in latest)
-        used = [n if i == index else 0 for i, n in latest]
-        if any(u > 0 and u + op.nbytes > budget for u in used):
-            index, used = index + 1, [0] * len(ranks)
-        for rank, u in zip(ranks, used):
-            position[rank] = (index, u + op.nbytes)
+        index = latest.get(ranks, 0)
+        while any(0 < load[index, rank] and load[index, rank] + op.nbytes > budget for rank in ranks):
+            index += 1
+        latest[ranks] = index
+        for rank in ranks:
+            load[index, rank] += op.nbytes
         while len(rounds) <= index:
             rounds.append([])
         rounds[index].append(op)
