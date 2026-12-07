@@ -507,6 +507,15 @@ when its loss refuses masks (`causal_cross_entropy`, `sft`, `sft_ce`). Masks tha
 nothing (`None` entries, and masks with no position past 0) are dropped from a request in
 which nothing constrains.
 
+The server reads every mask into plain Python lists once per request and sends the
+normalized lists to the workers, which pack them without reading tensor contents again;
+workers leave `action_masks` on the host rather than copying them to the device.
+
+A mask set with no tokens still constrains here: at a constrained position an empty deny
+set masks every token at or past the mask's `vocab_size`, and an empty allow set rejects
+every label. The DSS server's own `action_masks_from_entries` still drops such a set, so
+the same request trains differently there until that copy matches.
+
 ## Prompt-deduplicated packets
 
 A prompt-deduplicated packet is a dense GRPO batch in which every row of a

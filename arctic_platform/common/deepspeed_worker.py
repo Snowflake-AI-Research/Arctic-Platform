@@ -107,6 +107,10 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
     return workers, applies_action_masks
 
 
+# Batch keys the worker reads on the host, so ``_move_batch_to_device`` leaves them there.
+_HOST_BATCH_KEYS = frozenset({"action_masks"})
+
+
 @ray.remote
 class DeepSpeedWorker:
     """Single-GPU worker for DeepSpeed training."""
@@ -457,11 +461,18 @@ class DeepSpeedWorker:
         return cfg
 
     # move batch to device
-    def _move_batch_to_device(self, batch: Any, device: torch.device):
+    def _move_batch_to_device(self, batch: Any, device: torch.device, host_keys: frozenset = frozenset()):
+        """Copy a batch's tensors to ``device``; values under ``host_keys`` stay where they are.
+
+        ``action_masks`` stay on the host: the worker reads them into Python once per call to pack them, and a
+        device copy would make that read one device-to-host sync per tensor field per row.
+        """
         if isinstance(batch, dict):
-            return {k: self._move_batch_to_device(v, device) for k, v in batch.items()}
+            return {
+                k: v if k in host_keys else self._move_batch_to_device(v, device, host_keys) for k, v in batch.items()
+            }
         elif isinstance(batch, (list, tuple)):
-            return [self._move_batch_to_device(v, device) for v in batch]
+            return [self._move_batch_to_device(v, device, host_keys) for v in batch]
         elif isinstance(batch, torch.Tensor):
             # Pin + non_blocking H2D: copy overlaps with subsequent CPU work on the
             # default stream; the next CUDA kernel that consumes the tensor waits.
@@ -536,9 +547,9 @@ class DeepSpeedWorker:
                 meta_data, processing = request_meta, request_processing
             with sft_profile.timed("h2d"):
                 if isinstance(batch_data, list):
-                    batch_data = [self._move_batch_to_device(mb, self._device) for mb in batch_data]
+                    batch_data = [self._move_batch_to_device(mb, self._device, _HOST_BATCH_KEYS) for mb in batch_data]
                 else:
-                    batch_data = self._move_batch_to_device(batch_data, self._device)
+                    batch_data = self._move_batch_to_device(batch_data, self._device, _HOST_BATCH_KEYS)
                 if sft_profile.enabled() and torch.cuda.is_available():
                     torch.cuda.synchronize()
 

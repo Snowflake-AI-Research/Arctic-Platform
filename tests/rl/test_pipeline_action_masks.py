@@ -600,3 +600,56 @@ def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, ma
     with pytest.raises(ValueError, match=message):
         asyncio.run(getattr(server, op)(1, request))
     assert not calls and not server._training_failed
+
+
+def _tensor_mask(masks: dict) -> dict:
+    """The spec's recommended form: every array field a tensor."""
+    return {
+        key: torch.tensor(value, dtype=torch.long) if isinstance(value, list) else value for key, value in masks.items()
+    }
+
+
+def test_each_row_mask_is_normalized_once_by_the_server_and_once_by_the_worker(monkeypatch):
+    from arctic_platform.model.implementations.gpu import action_masks as action_masks_module
+
+    rows = [_tensor_mask(_mask(3, [1, 2], token_ids=(6, 7))), _tensor_mask(_mask(4, [1, 3], token_ids=(2, 4)))]
+    seen: list[int] = []
+    normalize = action_masks_module.normalize_action_masks
+
+    def counting(raw, **kwargs):
+        seen.append(id(raw))
+        return normalize(raw, **kwargs)
+
+    monkeypatch.setattr(action_masks_module, "normalize_action_masks", counting)
+    request = _request(_batch(rows))
+    # The server's check is the one place the request's masks are normalized, tensors read into Python lists.
+    check_request_action_masks(request, loss_object=None, applies_action_masks=True)
+    assert sorted(seen[: len(rows)]) == sorted(id(row) for row in rows)
+    normalized = request["batch"]["action_masks"]
+    assert all(isinstance(value, list) for row in normalized for value in row.values() if not isinstance(value, int))
+
+    # The worker normalizes the request's rows once, then packs and checks them without normalizing again.
+    seen.clear()
+    _run(request["batch"], request["meta"])
+    assert [seen.count(id(row)) for row in normalized] == [1, 1]
+
+
+def test_tensor_masks_pack_like_list_masks():
+    list_rows = [_mask(3, [1, 2]), _mask(4, [0, 2, 3], token_ids=(3,))]
+    from_lists = _run(_batch(list_rows)).calls[0]["action_masks"]
+    from_tensors = _run(_batch([_tensor_mask(row) for row in list_rows])).calls[0]["action_masks"]
+
+    assert from_tensors == from_lists
+
+
+def test_the_worker_keeps_action_masks_off_the_device():
+    from arctic_platform.common import deepspeed_worker
+
+    worker = object.__new__(deepspeed_worker.DeepSpeedWorker.__ray_metadata__.modified_class)
+    mask = _tensor_mask(_mask(3, [1]))
+    batch = {"input_ids": torch.zeros(1, 3, dtype=torch.long), "action_masks": [mask]}
+
+    moved = worker._move_batch_to_device(batch, "meta", deepspeed_worker._HOST_BATCH_KEYS)
+
+    assert moved["input_ids"].device.type == "meta"
+    assert moved["action_masks"][0]["positions"].device.type == "cpu"
