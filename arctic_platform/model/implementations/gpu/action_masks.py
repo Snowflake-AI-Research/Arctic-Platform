@@ -89,7 +89,9 @@ def model_applies_action_masks(model: torch.nn.Module) -> bool:
     return any(isinstance(module, FusedOutputLinear) for module in model.modules())
 
 
-def normalize_row_action_masks(raw: object | None, *, context: str = "action_masks") -> object | None:
+def normalize_row_action_masks(
+    raw: object | None, *, context: str = "action_masks"
+) -> ActionMasks | list[ActionMasks | None] | None:
     """Normalize ``raw`` once: a row-aligned list becomes a list of normalized masks, anything else one mask.
 
     The result holds plain Python lists, so a caller that writes it back reads tensor contents into Python once per
@@ -100,7 +102,7 @@ def normalize_row_action_masks(raw: object | None, *, context: str = "action_mas
     return normalize_action_masks(raw, context=context)
 
 
-def normalized_masks_constrain(normalized: object | None) -> bool:
+def normalized_masks_constrain(normalized: ActionMasks | list[ActionMasks | None] | None) -> bool:
     """Whether already normalized masks (:func:`normalize_row_action_masks`) constrain any position past 0.
 
     ``None`` and a mask with no position past 0 constrain none: position 0 has no source logit, so the head drops it.

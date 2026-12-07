@@ -254,20 +254,29 @@ def check_request_action_masks(
     from arctic_platform.model.implementations.gpu.action_masks import normalized_masks_constrain
     from arctic_platform.rl.processors.base_loss import REFUSES_ACTION_MASKS
 
-    # Normalize every mask once, here, and write the result back: it holds plain Python lists, so the checks below,
-    # the split, and each worker's packing read tensor contents into Python once per request, not once per row.
+    # Normalize every mask once, here: plain Python lists, so the checks below, the split, and each worker's packing
+    # read tensor contents into Python once per row on the server, not several times per row. Checks run on staged
+    # copies of the bags, and the request itself is rewritten only once they pass, so a refusal leaves it untouched.
+    staged_request = dict(request)
     bags = []
     for name in ("kwargs", "batch", "context", "meta"):
-        value = request.get(name)
+        if name not in request:
+            continue
+        value = request[name]
+        staged = []
         for bag in value if isinstance(value, list) else [value]:
-            if isinstance(bag, dict) and bag.get("action_masks") is not None:
-                _normalize_bag_action_masks(bag)
-                bags.append((name, bag, normalized_masks_constrain(bag["action_masks"])))
-    if not any(constrains for _, _, constrains in bags):
-        for _, bag, _ in bags:
+            if isinstance(bag, dict) and "action_masks" in bag:
+                copy = dict(bag)
+                _normalize_bag_action_masks(copy)
+                bags.append((name, bag, copy, normalized_masks_constrain(copy["action_masks"])))
+                bag = copy
+            staged.append(bag)
+        staged_request[name] = staged if isinstance(value, list) else staged[0]
+    if not any(constrains for _, _, _, constrains in bags):
+        for _, bag, _, _ in bags:
             bag.pop("action_masks", None)
         return
-    if not any(constrains for name, _, constrains in bags if name in ("kwargs", "batch")):
+    if not any(constrains for name, _, _, constrains in bags if name in ("kwargs", "batch")):
         raise ValueError(_MASKS_ON_META)
     if loss_object is not None and loss_object.has_capability(REFUSES_ACTION_MASKS):
         raise ValueError(f"{loss_object.name} does not support vocabulary action_masks")
@@ -281,7 +290,7 @@ def check_request_action_masks(
             "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; "
             f"{_LOAD_CHUNKED_HEAD}"
         )
-    _, batch, meta, _ = unpack_batch(request)
+    _, batch, meta, _ = unpack_batch(staged_request)
     for part in batch if isinstance(batch, list) else [batch]:
         part = dict(part)
         # Unconstrained microbatches too: each call of a masked request runs the chunked head.
@@ -289,6 +298,8 @@ def check_request_action_masks(
         masks = part.get("action_masks")
         if isinstance(masks, list) and "attention_mask" in part:
             _check_row_action_masks(masks, torch.as_tensor(part["attention_mask"]).bool(), labels=part.get("labels"))
+    for _, bag, staged_bag, _ in bags:
+        bag["action_masks"] = staged_bag["action_masks"]
 
 
 def _normalize_bag_action_masks(bag: dict) -> None:
@@ -657,11 +668,10 @@ def run_pipeline(
     # Normalize before packing. A 0-d temperature whose numel equals B*S is
     # otherwise treated as a token row and packed into a tensor.
     meta = _normalize_meta_fwd_scalars(batch, meta)
-    # The one normalization of this call's masks; a request the server already checked arrives normalized.
+    # The one normalization of this call's masks; a request the server already checked arrives as plain lists.
     _normalize_bag_action_masks(batch)
-    if meta.get("action_masks") is not None:
-        meta = dict(meta)
-        _normalize_bag_action_masks(meta)
+    # ``meta`` is already this call's own copy.
+    _normalize_bag_action_masks(meta)
     carries_action_masks = batch.get("action_masks") is not None
     _check_action_masks(batch, meta, pack=pack)
 

@@ -605,7 +605,8 @@ def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, ma
 def _tensor_mask(masks: dict) -> dict:
     """The spec's recommended form: every array field a tensor."""
     return {
-        key: torch.tensor(value, dtype=torch.long) if isinstance(value, list) else value for key, value in masks.items()
+        key: torch.tensor(value, dtype=torch.long) if isinstance(value, list) else value
+        for key, value in masks.items()
     }
 
 
@@ -624,14 +625,15 @@ def test_each_row_mask_is_normalized_once_by_the_server_and_once_by_the_worker(m
     request = _request(_batch(rows))
     # The server's check is the one place the request's masks are normalized, tensors read into Python lists.
     check_request_action_masks(request, loss_object=None, applies_action_masks=True)
-    assert sorted(seen[: len(rows)]) == sorted(id(row) for row in rows)
+    assert seen == [id(row) for row in rows]
     normalized = request["batch"]["action_masks"]
     assert all(isinstance(value, list) for row in normalized for value in row.values() if not isinstance(value, int))
 
-    # The worker normalizes the request's rows once, then packs and checks them without normalizing again.
+    # The worker normalizes the request's rows once, then packs and checks them without normalizing again: the whole
+    # trace is the two rows, then the one packed mask the packer builds.
     seen.clear()
     _run(request["batch"], request["meta"])
-    assert [seen.count(id(row)) for row in normalized] == [1, 1]
+    assert seen[:2] == [id(row) for row in normalized] and len(seen) == 3
 
 
 def test_tensor_masks_pack_like_list_masks():
@@ -653,3 +655,26 @@ def test_the_worker_keeps_action_masks_off_the_device():
 
     assert moved["input_ids"].device.type == "meta"
     assert moved["action_masks"][0]["positions"].device.type == "cpu"
+
+
+def test_a_refused_request_keeps_its_masks_as_sent():
+    rows = [_tensor_mask(_mask(3, [1], token_ids=(6, 7))), None]
+    request = _request(_batch(rows))
+
+    with pytest.raises(ValueError, match="no chunked LM head"):
+        check_request_action_masks(request, loss_object=None, applies_action_masks=False)
+
+    assert request["batch"]["action_masks"][0] is rows[0] and torch.is_tensor(rows[0]["positions"])
+
+
+def test_an_explicit_none_is_removed_from_an_unmasked_request():
+    request = {
+        "kwargs": _without(_batch(None), "dss_compute_logprobs"),
+        "context": {"pad_token_id": 0, "action_masks": None},
+        "processing": {"loss_fn": None},
+    }
+    request["kwargs"]["action_masks"] = None
+
+    check_request_action_masks(request, loss_object=None, applies_action_masks=False)
+
+    assert "action_masks" not in request["kwargs"] and "action_masks" not in request["context"]
