@@ -29,6 +29,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .fused_add_rms_norm_triton import fused_backward
+from .fused_add_rms_norm_triton import fused_forward
+from .fused_add_rms_norm_triton import fused_norm_enabled
+
 try:
     from fla.modules import FusedRMSNormGated
     from fla.modules.fused_norm_gate import rms_norm_gated as fla_rms_norm_gated
@@ -62,6 +66,10 @@ def _compute_dtype(x: torch.Tensor) -> torch.dtype:
 
 
 def _fused_add_rms_norm_forward(ctx, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float):
+    if fused_norm_enabled(x, residual):
+        out, summed, rstd = fused_forward(x, residual, weight, eps)
+        ctx.save_for_backward(x, residual, weight, rstd)
+        return out, summed
     compute_dtype = _compute_dtype(x)
     summed = x.to(compute_dtype) + residual.to(compute_dtype)
     rstd = torch.rsqrt(summed.pow(2).mean(-1, keepdim=True) + eps)
@@ -72,6 +80,9 @@ def _fused_add_rms_norm_forward(ctx, x: torch.Tensor, residual: torch.Tensor, we
 
 def _fused_add_rms_norm_backward(ctx, grad_out: torch.Tensor, grad_residual: torch.Tensor):
     x, residual, weight, rstd = ctx.saved_tensors
+    if fused_norm_enabled(x, residual):
+        grad_x, grad_residual_out, grad_weight = fused_backward(x, residual, weight, rstd, grad_out, grad_residual)
+        return grad_x, grad_residual_out, grad_weight, None
     compute_dtype = _compute_dtype(x)
     summed = x.to(compute_dtype) + residual.to(compute_dtype)
     normed = summed * rstd
