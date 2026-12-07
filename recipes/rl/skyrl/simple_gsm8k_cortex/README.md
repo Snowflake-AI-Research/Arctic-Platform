@@ -33,7 +33,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 source $HOME/.local/bin/env   # if uv is not already on your PATH
 
 git clone https://github.com/sfc-gh-truwase/SkyRL
-git -C SkyRL checkout 135e8be2e50c695fbecc47471e74719f385662d1   # branch cortex-training-for-novasky-pr
+git -C SkyRL checkout 46403111a61c2ee0ed49bd9f01e8d65660d6267c   # branch cortex-training-for-novasky-pr
 export SKYRL_HOME=$PWD/SkyRL
 ```
 
@@ -50,7 +50,7 @@ driver needs `[sft]` for the RL client's imports, not `[rl]`: `[rl]` adds
 serves sampling.
 
 **On the pin.** This recipe runs on the Snowflake SkyRL fork
-(`sfc-gh-truwase/SkyRL`, branch `cortex-training-for-novasky-pr`) at `135e8be2`, not on
+(`sfc-gh-truwase/SkyRL`, branch `cortex-training-for-novasky-pr`) at `46403111`, not on
 upstream `skyrl-v0.3.0` and not on the FSDP recipes' pin in [`../README.md`](../README.md). It never constructs an
 FSDP worker, so the `named_non_persistent_buffers` breakage that keeps those recipes on their own pin does not reach
 this path.
@@ -58,8 +58,8 @@ this path.
 The fork is required, not optional. The shim declares `loss_frame='token_aligned'` for SkyRL batches, which is right
 for `loss_mask` and `advantages` on any SkyRL but for `old_log_probs` only on a SkyRL that moves them onto the token
 before sending (`_align_predict_next_log_probs`, fork commit `e8d3ad63`); `skyrl-v0.3.0` sends them predict-next, so the
-shim would shift them one column too far. The fork also carries the Cortex forward-only posts and `prefix_sharing`
-that this recipe uses. The launcher refuses a `SKYRL_HOME` that does not contain `e8d3ad63`.
+shim would shift them one column too far. The fork also carries the Cortex forward-only posts, and at this commit `trainer.arctic_rl.use_zorro` runs as server
+prefix sharing (`ds_worker_config.prefix_sharing`, which the client sends as `training_config.zorro`). The launcher refuses a `SKYRL_HOME` that does not contain `e8d3ad63`.
 
 ## 2. Set Cortex env
 
