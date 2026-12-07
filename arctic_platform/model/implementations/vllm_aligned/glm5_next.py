@@ -132,11 +132,12 @@ PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
 # "1": pin every FLA Triton autotuner to its first config. The backward's KDA references run FLA's chunk_kda, whose
 # autotuners benchmark each new shape on first contact (varlen turn-plan rows keep bringing new ones).
 PIN_FLA_ENV = "ARCTIC_VLLM_ALIGNED_PIN_FLA"
-# "1": log every Triton compile on rank 0 (_log_triton_compiles), to find compile stalls inside calls.
+# "1": log every Triton compile on every rank (_log_triton_compiles), to find compile stalls inside calls.
 LOG_COMPILES_ENV = "ARCTIC_VLLM_ALIGNED_LOG_COMPILES"
 # "1": pin the stock GLM-5.3 FP8 indexer kernel (the backward recompute's) to one config: its autotuner benchmarks six
 # for every new sequence-length bucket (0.8-2.9 s each, ~15 a rank in a run) and picked this one every time.
 PIN_INDEXER_ENV = "ARCTIC_VLLM_ALIGNED_PIN_INDEXER"
+EXPERT_ROWS_MULTIPLE = 16
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
 _PHASE_NAMES: list[str] = []  # the open _phase blocks, innermost last
 _PHASES: list = []
@@ -2161,8 +2162,18 @@ def _routed_experts_kernel(x, weights, ids, w13, w13_scale, w2, w2_scale, *, top
     # The kernel captures the scales in its quant config, so it is rebuilt for every call (cheap, host-side only).
     kernel, activation = _triton_experts(num_experts, top_k, hidden, intermediate2 // 2, limit, w13_scale, w2_scale,
                                          x.device)  # fmt: skip
-    return kernel.apply(x.contiguous(), w13, w2, weights, ids, activation=activation, global_num_experts=num_experts,
-                        expert_map=None, apply_router_weight_on_input=False)  # fmt: skip
+    rows = x.shape[0]
+    # Triton specializes the token count on its divisibility by 16: a call whose count falls in a class not seen yet
+    # compiles the FP8 MoE kernels anew (up to a minute, on every rank of the call). Rows padded to a multiple of 16,
+    # with zero routing weight, keep one class; every row is computed on its own, so the real rows keep their bits.
+    pad = -rows % EXPERT_ROWS_MULTIPLE
+    if pad:
+        x = torch.cat([x, x.new_zeros((pad, x.shape[1]))])
+        weights = torch.cat([weights, weights.new_zeros((pad, weights.shape[1]))])
+        ids = torch.cat([ids, ids.new_zeros((pad, ids.shape[1]))])
+    out = kernel.apply(x.contiguous(), w13, w2, weights, ids, activation=activation, global_num_experts=num_experts,
+                       expert_map=None, apply_router_weight_on_input=False)  # fmt: skip
+    return out[:rows] if pad else out
 
 
 def _mlp(layer: Any, x: torch.Tensor, ctx: Any) -> torch.Tensor:
@@ -3131,7 +3142,7 @@ def _pin_stock_indexer() -> int:
 
 
 def _log_triton_compiles() -> None:
-    """Debug: log every Triton compile on rank 0 (kernel, seconds, the phase it ran in), to tell compile stalls from
+    """Debug: log every Triton compile on every rank (kernel, seconds, the phase it ran in), to tell compile stalls from
     slow kernels. Every kernel's cache miss goes through ``JITFunction._do_compile`` (each kernel keeps its own
     reference to ``compile``)."""
     import logging
@@ -3147,10 +3158,10 @@ def _log_triton_compiles() -> None:
         try:
             return original(self, *args, **kwargs)
         finally:
-            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                name = getattr(getattr(self, "fn", None), "__name__", None) or repr(self)[:60]
-                log.warning("vllm_aligned triton compile: kernel=%s seconds=%.1f phase=%s.%s call=%d", name,
-                            time.monotonic() - begun, _PHASE_PREFIX.get(), ".".join(_PHASE_NAMES), _PLAN_CALLS[0])  # fmt: skip
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            name = getattr(getattr(self, "fn", None), "__name__", None) or repr(self)[:60]
+            log.warning("vllm_aligned triton compile: rank=%d kernel=%s seconds=%.1f phase=%s.%s call=%d", rank, name,
+                        time.monotonic() - begun, _PHASE_PREFIX.get(), ".".join(_PHASE_NAMES), _PLAN_CALLS[0])  # fmt: skip
 
     jit.JITFunction._do_compile = _do_compile
 
