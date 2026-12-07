@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from arctic_platform.common.utils.batch import _split_batch
@@ -243,6 +244,21 @@ class TestDpSizeDividesBySp(TestCasePlus):
     def test_sp_size_from_training_config(self):
         self.assertEqual(sp_size_from_job_config({"training_config": {"sp_size": 4}}), 4)
 
+    def test_sp_size_from_worker_alias(self):
+        job = JobConfig(model_name="m", ds_worker_config={"sp_size": 2})
+        self.assertEqual(job.sp_size, 2)
+        self.assertEqual(sp_size_from_job_config(job.model_dump()), 2)
+        with self.assertRaises(ValueError):
+            JobConfig(model_name="m", ds_worker_config={"sp_size": 2}, training_config={"sp_size": 4})
+        for other in (
+            {"ds_worker_config": {"sp_size": 2, "sequence_parallel": 4}},
+            {"ds_config": {"sequence_parallel_size": 4}},
+        ):
+            arguments = dict(model_name="m", ds_worker_config={"sp_size": 2})
+            arguments.update(other)
+            with self.assertRaises(ValueError):
+                JobConfig(**arguments)
+
     def test_sp_size_unset_is_one(self):
         self.assertEqual(sp_size_from_job_config({}), 1)
         self.assertEqual(sp_size_from_job_config(None), 1)
@@ -272,6 +288,16 @@ class TestDpSizeDividesBySp(TestCasePlus):
                 ds_config={"sequence_parallel_size": 4},
             )
 
+    def test_reference_job_rejects_sp_before_worker_creation(self):
+        for config in (
+            dict(ds_worker_config=dict(sp_size=2)),
+            dict(ds_config=dict(sequence_parallel_size=2)),
+            dict(log_prob_config=dict(sequence_parallel_size=2)),
+        ):
+            with self.assertRaisesRegex(ValueError, "log_prob/reference jobs do not support sequence parallelism"):
+                JobConfig(model_name="m", job_type="log_prob", **config)
+        self.assertEqual(JobConfig(model_name="m", job_type="log_prob").sp_size, 1)
+
     def test_job_config_dump_keeps_client_wire_shape(self):
         # model_dump() is forwarded verbatim to workers; sp_size is derived, not a field.
         dumped = JobConfig(model_name="m", ds_config={"sequence_parallel_size": 2}).model_dump()
@@ -288,12 +314,10 @@ class TestDpSizeDividesBySp(TestCasePlus):
         self.assertEqual(job_config.sp_size, 1)
 
     def test_log_prob_job_falls_back_to_ds_config_when_log_prob_omits_sp(self):
-        job_config = JobConfig(
-            model_name="m",
-            job_type="log_prob",
-            ds_config={"sequence_parallel_size": 2},
-        )
-        self.assertEqual(job_config.sp_size, 2)
+        config = dict(model_name="m", job_type="log_prob", ds_config=dict(sequence_parallel_size=2))
+        self.assertEqual(sp_size_from_job_config(config), 2)
+        with self.assertRaisesRegex(ValueError, "log_prob/reference jobs do not support sequence parallelism"):
+            JobConfig(**config)
 
     def test_training_job_ignores_log_prob_config_sp(self):
         job_config = JobConfig(
@@ -354,3 +378,93 @@ class TestBagIsolation(TestCasePlus):
                     "context": {"input_ids": torch.tensor([[1, 3]])},
                 }
             )
+
+
+def test_a_media_batch_is_not_cut_across_workers():
+    import pytest
+
+    from arctic_platform.common.packing import MediaBatchError
+
+    batch = {
+        "input_ids": torch.arange(8).view(4, 2),
+        "attention_mask": torch.ones(4, 2, dtype=torch.long),
+        "pixel_values": torch.zeros(6, 8),
+        "image_grid_thw": torch.tensor([[1, 2, 3]]),
+    }
+    envelope = {"batch": batch, "meta": {"balance_batch": False}, "processing": {"loss_fn": "ap_grpo"}}
+    with pytest.raises(MediaBatchError, match=r"media leaves \['image_grid_thw', 'pixel_values'\]"):
+        _split_batch(envelope, num_workers=2)
+    with pytest.raises(MediaBatchError):
+        _split_batch({**envelope, "batch": [batch]}, num_workers=2)
+    shards, _ = _split_batch(envelope, num_workers=1)
+    torch_assert_equal(shards[0]["batch"]["pixel_values"], batch["pixel_values"])
+
+
+def _two_image_rows():
+    """Two rows of 4 tokens, one 1x2x2-patch image (one merged token at merge 2) per row, at tokens 1."""
+    from arctic_platform.common.packing import IMAGE_TOKEN_TYPE
+
+    input_ids = torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23]])
+    token_types = torch.zeros_like(input_ids)
+    token_types[:, 1] = IMAGE_TOKEN_TYPE
+    pixels = torch.cat([torch.full((4, 3), 0.0), torch.full((4, 3), 1.0)])
+    return {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones_like(input_ids),
+        "mm_token_type_ids": token_types,
+        "action_masks": [[1, 1, 1, 1], [0, 1, 1, 1]],
+        "pixel_values": pixels,
+        "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]]),
+        "image_row_ids": torch.tensor([0, 1]),
+    }
+
+
+def test_split_media_batch_gives_each_chunk_its_rows_images():
+    """Two rows with one image each, cut into two microbatches: each gets its own row's pixels and grid, its row
+    id renumbered to 0; the other leaves are cut as split_dict cuts them."""
+    from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
+    from arctic_platform.common.utils.batch import split_media_batch
+
+    first, second = split_media_batch(_two_image_rows(), 2, QWEN_VL_MEDIA_SPEC, 2)
+    for chunk, row in ((first, 0), (second, 1)):
+        assert chunk["input_ids"].tolist() == [_two_image_rows()["input_ids"][row].tolist()]
+        assert chunk["action_masks"] == [_two_image_rows()["action_masks"][row]]
+        assert chunk["pixel_values"].tolist() == [[float(row)] * 3] * 4
+        assert chunk["image_grid_thw"].tolist() == [[1, 2, 2]]
+        assert chunk["image_row_ids"].tolist() == [0]
+
+
+def _worker_with_model_type(model_type):
+    from types import SimpleNamespace
+
+    from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+
+    worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
+    config = SimpleNamespace(model_type=model_type, vision_config=SimpleNamespace(spatial_merge_size=2))
+    worker.engine = SimpleNamespace(module=SimpleNamespace(config=config))
+    return worker
+
+
+def test_gradient_accumulation_splits_a_media_batch_by_its_rows():
+    worker = _worker_with_model_type("qwen4_exp")
+    first, second = worker._split_for_gradient_accumulation(_two_image_rows(), 2)
+    assert [chunk["image_row_ids"].tolist() for chunk in (first, second)] == [[0], [0]]
+    assert [chunk["pixel_values"][0, 0].item() for chunk in (first, second)] == [0.0, 1.0]
+
+
+def test_gradient_accumulation_refuses_media_a_model_has_no_spec_for():
+    from arctic_platform.common.packing import MediaBatchError
+
+    worker = _worker_with_model_type("llava")
+    with pytest.raises(MediaBatchError, match="model_type 'llava' has no media spec"):
+        worker._split_for_gradient_accumulation(_two_image_rows(), 2)
+    # One microbatch is not a split: its media reaches the model whole, as before.
+    (whole,) = worker._split_for_gradient_accumulation(_two_image_rows(), 1)
+    assert whole["image_row_ids"].tolist() == [0, 1]
+
+
+def test_gradient_accumulation_of_a_text_batch_is_unchanged():
+    worker = _worker_with_model_type("llava")
+    batch = {key: value for key, value in _two_image_rows().items() if key in ("input_ids", "attention_mask")}
+    chunks = worker._split_for_gradient_accumulation(batch, 2)
+    assert [chunk["input_ids"].tolist() for chunk in chunks] == [[[10, 11, 12, 13]], [[20, 21, 22, 23]]]
