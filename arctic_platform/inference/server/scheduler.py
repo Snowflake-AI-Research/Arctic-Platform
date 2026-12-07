@@ -359,6 +359,10 @@ class Scheduler:
             if ws.handle is handle and ws.record_death(error):
                 self._notify()
 
+    def dead_worker_indices(self) -> list[int]:
+        """Indices of the workers whose actor or engine died."""
+        return [i for i, ws in enumerate(self._workers) if ws.death is not None]
+
     def mark_worker_unavailable(self, idx: int) -> None:
         self._check_idx(idx)
         self._workers[idx].available = False
@@ -565,7 +569,8 @@ class Scheduler:
                 return True
             return False
         try:
-            future = ws.handle.generate.remote(req.prompt, req.sampling_params).as_future()
+            ref = ws.handle.generate.remote(req.prompt, req.sampling_params)
+            future = ref.as_future()
         except Exception as exc:
             ws.active_requests -= 1
             ws.release_key(req)
@@ -573,6 +578,13 @@ class Scheduler:
             return True
         ws.inflight.add(future)
         future.add_done_callback(functools.partial(self._done, req, ws, time.time()))
+
+        def cancel_call(caller: asyncio.Future) -> None:
+            # A weight update may already have cancelled the local wait while the engine is still decoding.
+            if caller.cancelled() and (not future.done() or future.cancelled()):
+                ray.cancel(ref, recursive=False)
+
+        req.future.add_done_callback(cancel_call)
         return True
 
     def _done(self, req: _Request, ws: WorkerState, submitted_time: float, future: asyncio.Future) -> None:
@@ -582,7 +594,9 @@ class Scheduler:
         died = False
         if future.cancelled():
             error: BaseException | None = RuntimeError("Request cancelled for weight update")
-        elif (error := future.exception()) is not None:
+        elif (error := future.exception()) is not None and not (
+            req.future.cancelled() and isinstance(error, ray.exceptions.TaskCancelledError)
+        ):
             logger.warning(
                 "Worker %d generate failed for request %d: %s: %s",
                 req.worker_idx, req.id, type(error).__name__, error, exc_info=error,
@@ -601,6 +615,9 @@ class Scheduler:
         self._drain()
 
     def _finish(self, req: _Request, submitted_time: float, result: Any) -> None:
+        if isinstance(result, dict):
+            # The pool index that served the request: the replica_id of drain_metrics.
+            result["replica_id"] = req.worker_idx
         if not req.future.done():
             req.future.set_result(result)
         if isinstance(result, dict):
@@ -632,7 +649,7 @@ class Scheduler:
           * ``requests``: list of :class:`RequestRecord` dicts (one per
             generation call completed since the last drain).
           * ``replicas``: snapshots, lifetime engine totals, speculative-decoding
-            counters, and replay-cache counters.
+            counters, replay-cache counters, and host memory.
 
         Calling this is idempotent and does not block scheduling.
         """
@@ -655,6 +672,7 @@ class Scheduler:
                 "engine_totals": res.get("engine_totals", {}),
                 "spec_decoding": res.get("spec_decoding", {}),
                 "action_mask_replay_cache": res.get("action_mask_replay_cache", {}),
+                "host_memory": res.get("host_memory", {}),
             })
 
         requests_payload = [r.to_dict() for r in self._request_records.drain()]
