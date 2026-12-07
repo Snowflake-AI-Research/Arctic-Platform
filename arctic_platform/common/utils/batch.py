@@ -293,6 +293,30 @@ def split_dict(d: dict, num_chunks: int) -> list[dict]:
     return [{k: split_vals[k][i] for k in d} for i in range(num_chunks)]
 
 
+def split_media_batch(d: dict, num_chunks: int, spec, spatial_merge_size: int | None) -> list[dict]:
+    """``split_dict`` for a batch whose top-level media leaves follow its rows, by the model's media ``spec``.
+
+    Every other leaf is cut by its first dimension as ``split_dict`` cuts it. The media leaves count patches and
+    items, not rows, so each chunk instead gets the images and videos of its own rows, their row ids renumbered to
+    the chunk (``select_media_rows``).
+    """
+    from arctic_platform.common.packing import batch_num_rows
+    from arctic_platform.common.packing import select_media_rows
+    from arctic_platform.common.packing import split_media
+
+    rest, media = split_media(d, spec=spec)
+    chunks = split_dict(rest, num_chunks)
+    if not media:
+        return chunks
+    n_rows = batch_num_rows(rest)
+    if n_rows is None:
+        raise ValueError("splitting a batch with media needs 2D input_ids to count its rows")
+    for chunk, (start, end) in zip(chunks, _row_bounds(n_rows, num_chunks)):
+        rows = torch.arange(start, end, dtype=torch.long)
+        chunk.update(select_media_rows(media, rows, n_rows, spec=spec, spatial_merge_size=spatial_merge_size))
+    return chunks
+
+
 def _flatten_assignment(assignment: list[list[int]] | None) -> list[int] | None:
     if assignment is None:
         return None
@@ -334,6 +358,28 @@ def reconstruct_position_ids_(batch_data: dict) -> None:
         )
     attention_mask_long = attention_mask.to(torch.long)
     batch_data["position_ids"] = (attention_mask_long.cumsum(dim=-1) - 1).clamp_(min=0) * attention_mask_long
+
+
+def _refuse_media_split(batch_data) -> None:
+    """Refuse to cut a batch with media leaves across DP workers.
+
+    The cutter slices every tensor by its first dimension, but media leaves count patches (``pixel_values``) or
+    items (grids, row ids) rather than rows, and row ids are global to the batch: a cut would hand each worker
+    pixels and grids of other rows. A caller that splits a media batch by its rows first (``select_rows`` and
+    ``select_media_rows`` in ``common.packing``, as a service's dispatch does) sends each worker its own batch.
+    """
+    from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import registered_media_keys
+
+    media_keys = registered_media_keys()
+    microbatches = batch_data if isinstance(batch_data, list) else [batch_data]
+    keys = sorted({key for mb in microbatches if isinstance(mb, dict) for key in mb if key in media_keys})
+    if keys:
+        raise MediaBatchError(
+            f"this server splits a batch across DP workers by its first dimension, which media leaves {keys} do not"
+            " share: split a media batch by its rows before sending it (select_rows and select_media_rows), or use"
+            " one worker"
+        )
 
 
 def sequence_parallel_worker_groups(worker_info: list[dict] | None, num_workers: int, sp_size: int) -> list[list[int]]:
@@ -419,6 +465,8 @@ def _split_batch(
 
     reorder_indices = None
     meta_data = dict(meta_data)
+    if dp_size > 1:
+        _refuse_media_split(batch_data)
     meta_data.update(dp_size=dp_size)
 
     if isinstance(batch_data, list):

@@ -129,8 +129,6 @@ def env(monkeypatch):
             take_dense=noop),
         "arctic_platform.inference.vllm.router_replay": _module(
             "router_replay", FORCED_ROUTES_KEY="forced_routes"),
-        "arctic_platform.inference.vllm.spec_decode_grammar": _module(
-            "spec", ensure_spec_decode_grammar_fix=noop),
         "arctic_platform.inference.vllm.startup_error": _module(
             "startup_error", ENV_VAR="ARCTIC_ENGINE_STARTUP_ERROR_DIR",
             earliest_startup_error=noop),
