@@ -294,7 +294,8 @@ def execute_calls(
     ``budgeted`` says a token budget cut the calls, so their count follows the batch rather than a fixed setting.
     ``before_backward`` sees each real call's loss tensor ahead of its backward, where a check that must stop a bad
     step before it reaches the gradients belongs; it runs before that call's ``on_backward_start``, so a stop it
-    raises on the first real call leaves the accumulation cycle intact, and one on a later call leaves the earlier
+    raises on the first real call leaves this rank's accumulation cycle intact (the check is per rank: peers that did
+    not stop are not told), and one on a later call leaves the earlier
     calls' gradients in the engine.
     ``preflight_vote`` takes whether this rank refused its calls before running any (a loss that cannot reduce this
     many calls, a bad batch) and returns whether any rank did, so a refusal only some ranks reach stops them all
@@ -371,7 +372,9 @@ def execute_calls(
             peer_refused = preflight_vote(refusal is not None)
         except Exception as vote_error:  # a peer died or the collective timed out: keep this rank's own reason
             if refusal is not None:
-                raise refusal from vote_error
+                if refusal.__cause__ is None:
+                    raise refusal from vote_error
+                raise refusal
             raise
         if peer_refused and refusal is None:
             raise PeerRefusal("another rank refused its calls before running them, so this rank stops with it")

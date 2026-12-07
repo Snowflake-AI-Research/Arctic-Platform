@@ -489,6 +489,49 @@ def test_a_rank_that_refused_raises_its_own_error_after_voting():
     assert seen == [True]
 
 
+def test_a_missing_loss_name_refusal_is_voted_like_any_other():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    seen = []
+
+    def vote(failed):
+        seen.append(failed)
+        return failed
+
+    engine = Engine()
+    with pytest.raises(ValueError, match="requires 'loss_fn'"):
+        execute_calls(engine, batch, META, {"loss_fn": None}, plan, backward=True, device="cpu", preflight_vote=vote)
+    assert seen == [True]
+
+
+def test_a_vote_error_does_not_replace_a_refusals_own_cause():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    original = KeyError("the lower-level error")
+
+    def refuse(context, config):
+        raise ValueError("refused") from original
+
+    def broken_collective(failed):
+        raise TimeoutError("collective timed out")
+
+    loss_object = resolve_loss(PROCESSING["loss_fn"])
+    loss_object.validation_callback = refuse
+    with pytest.raises(ValueError, match="refused") as refused:
+        execute_calls(
+            Engine(),
+            batch,
+            META,
+            PROCESSING,
+            plan,
+            backward=True,
+            device="cpu",
+            loss_object=loss_object,
+            preflight_vote=broken_collective,
+        )
+    assert refused.value.__cause__ is original
+
+
 def test_a_loss_frame_refusal_is_voted_like_any_other():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     plan = _plan(batch, groups, first_weighted)

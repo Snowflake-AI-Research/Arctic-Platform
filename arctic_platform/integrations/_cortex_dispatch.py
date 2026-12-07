@@ -135,6 +135,9 @@ def _declaring_skyrl_frame(batch: dict) -> dict:
     as verl does, and never says so. Cortex scores in the predict-next frame, so a batch that does not declare its
     frame has those tensors read one token off: the first response token is never trained and the last mask cell
     scores the token after the row. Declared, the payload moves all three one column left together.
+
+    ``old_log_probs`` is token-aligned only on a SkyRL that moves it onto the token before sending (the fork's
+    ``_align_predict_next_log_probs``); the upstream ``skyrl-v0.3.0`` trainer sends it predict-next.
     """
     from arctic_platform.common.loss_frame import LOSS_FRAME_KEY
     from arctic_platform.common.loss_frame import TOKEN_ALIGNED

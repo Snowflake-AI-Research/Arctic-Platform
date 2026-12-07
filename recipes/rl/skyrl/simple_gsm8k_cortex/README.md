@@ -54,6 +54,13 @@ that [`../README.md`](../README.md) prescribes for the FSDP recipes. It never
 constructs an FSDP worker, so the `named_non_persistent_buffers` breakage that
 keeps those recipes on the fork does not reach this path.
 
+The shim declares `loss_frame='token_aligned'` for SkyRL batches. That is right
+for `loss_mask` and `advantages` on any SkyRL, and for `old_log_probs` only on a
+SkyRL that moves them onto the token before sending (fork commit `e8d3ad63`,
+`_align_predict_next_log_probs`). `skyrl-v0.3.0` sends them in the predict-next
+frame, so the shim would shift them one column too far; do not train on a tag
+without that commit until the shim or SkyRL declares the frame per tensor.
+
 ## 2. Set Cortex env
 
 ```bash
