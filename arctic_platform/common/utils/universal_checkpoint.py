@@ -274,18 +274,12 @@ def autoep_layers_metadata(
     return metadata
 
 
-def stage_autoep_input(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> list[dict]:
-    """Lay out ``src_tag_dir`` in ``staging_dir`` as DeepSpeed's AutoEP saves a ZeRO-1/2 checkpoint.
+def _staging_inputs(src_tag_dir: str, expert_shards: Sequence[str]) -> tuple[dict, list, list[dict]]:
+    """The checkpoint's model states, its memory-mapped expert shards and the AutoEP layer metadata they imply.
 
-    ``expert_shards[r]`` is a ``{name: tensor}`` file with expert-parallel rank ``r``'s experts, which the
-    checkpoint's own model states hold only for rank 0. ``staging_dir`` gets links to the source files, a copy of the
-    model states carrying ``ds_autoep_layers``, and one file per (layer, expert). Returns the layer metadata.
-    """
+    Raises for a checkpoint ``ds_to_universal`` cannot convert (no model states, tensor or pipeline parallelism, shards
+    that disagree, expert weights it cannot consolidate)."""
     import torch
-    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
-    from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_EXPERTS
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
     from deepspeed.checkpoint.constants import PARAM_SHAPES
 
     state = _saved_model_state(src_tag_dir)
@@ -303,13 +297,58 @@ def stage_autoep_input(src_tag_dir: str, staging_dir: str, expert_shards: Sequen
             raise RuntimeError(
                 f"expert shard {expert_shards[rank]!r} holds {sorted(set(shard) ^ names)} unlike rank 0's shard"
             )
-    layers = autoep_layers_metadata(param_shapes, names, len(shards))
+    return state, shards, autoep_layers_metadata(param_shapes, names, len(shards))
 
+
+def _link_source_files(src_tag_dir: str, staging_dir: str) -> None:
+    """Create ``staging_dir`` holding a link to every file of ``src_tag_dir`` but the model states."""
     os.makedirs(staging_dir)
     with os.scandir(src_tag_dir) as entries:
         for entry in entries:
             if entry.name != _MODEL_STATES:
                 os.symlink(os.path.abspath(entry.path), os.path.join(staging_dir, entry.name))
+
+
+def stage_autoep_input(
+    src_tag_dir: str,
+    staging_dir: str,
+    expert_shards: Sequence[str],
+    *,
+    aio_block_size: int | None = None,
+    aio_queue_depth: int | None = None,
+    aio_intra_op_parallelism: int | None = None,
+) -> list[dict]:
+    """Lay out ``src_tag_dir`` in ``staging_dir`` as DeepSpeed's AutoEP saves a ZeRO-1/2 checkpoint.
+
+    ``expert_shards[r]`` is a ``{name: tensor}`` file with expert-parallel rank ``r``'s experts, which the
+    checkpoint's own model states hold only for rank 0. ``staging_dir`` gets links to the source files, a copy of the
+    model states carrying ``ds_autoep_layers``, and one file per (layer, expert). Returns the layer metadata.
+
+    With a DeepSpeed that has the DeepNVMe zip writer and ``FastFileReader``, the files are written by
+    ``universal_staging`` with O_DIRECT, in parallel, and the result is the same tensors under the same names; any
+    other case, or a failure of that path, takes the page-cache path below. ``aio_*`` set the DeepNVMe handles of the
+    fast path (``None``: its defaults; see ``universal_staging``).
+    """
+    import torch
+    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
+    from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
+    from deepspeed.checkpoint.constants import AUTOEP_NUM_EXPERTS
+    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
+
+    from arctic_platform.common.utils import universal_staging
+
+    layers = universal_staging.stage_in_subprocess(
+        src_tag_dir,
+        staging_dir,
+        expert_shards,
+        aio_block_size=aio_block_size,
+        aio_queue_depth=aio_queue_depth,
+        aio_intra_op_parallelism=aio_intra_op_parallelism,
+    )
+    if layers is not None:
+        return layers
+    state, shards, layers = _staging_inputs(src_tag_dir, expert_shards)
+    _link_source_files(src_tag_dir, staging_dir)
     state[AUTOEP_LAYERS_KEY] = layers
     torch.save(state, os.path.join(staging_dir, _MODEL_STATES))
     del state
@@ -457,7 +496,15 @@ def _converter_parallelism(input_dir: str) -> tuple[int, int, int]:
     return extract, merge, threads
 
 
-def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: Sequence[str] | None = None) -> None:
+def convert_to_universal(
+    src_tag_dir: str,
+    out_tag_dir: str,
+    *,
+    expert_shards: Sequence[str] | None = None,
+    aio_block_size: int | None = None,
+    aio_queue_depth: int | None = None,
+    aio_intra_op_parallelism: int | None = None,
+) -> None:
     """Convert one checkpoint tag with ``ds_to_universal`` into ``out_tag_dir``, replacing anything there.
 
     Runs in a subprocess: the converter forks worker processes, which a process holding CUDA and NCCL state must not.
@@ -465,8 +512,15 @@ def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: S
     training job runs with. A checkpoint without TP or PP needs no client merge patterns, so the converter may add the
     version-only ``universal_checkpoint_info`` that older DeepSpeed releases do not write. ``expert_shards`` lists
     each EP rank's ``{name: tensor}`` expert file, in EP rank order, for a checkpoint with expert parallelism (see
-    ``stage_autoep_input``); the staged input is removed afterwards.
+    ``stage_autoep_input``); the staged input is removed afterwards. ``aio_*`` are the block size, queue depth and
+    threads per handle of the DeepNVMe handles of staging and of ``ds_to_universal`` (``None``: their defaults); they
+    depend on the machine converting, and an older DeepSpeed's ``ds_to_universal`` does not take them.
     """
+    aio = {
+        "block_size": aio_block_size,
+        "queue_depth": aio_queue_depth,
+        "intra_op_parallelism": aio_intra_op_parallelism,
+    }
     shutil.rmtree(out_tag_dir, ignore_errors=True)
     os.makedirs(os.path.dirname(out_tag_dir) or ".", exist_ok=True)
     staging = None
@@ -476,7 +530,14 @@ def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: S
         shutil.rmtree(staging, ignore_errors=True)
     with _owned_copy(staging) if staging is not None else contextlib.nullcontext():
         if staging is not None:
-            stage_autoep_input(src_tag_dir, staging, expert_shards)
+            stage_autoep_input(
+                src_tag_dir,
+                staging,
+                expert_shards,
+                aio_block_size=aio_block_size,
+                aio_queue_depth=aio_queue_depth,
+                aio_intra_op_parallelism=aio_intra_op_parallelism,
+            )
             input_dir = staging
         cmd = [sys.executable, "-m", "deepspeed.checkpoint.ds_to_universal"]
         cmd += ["--input_folder", input_dir, "--output_folder", out_tag_dir]
@@ -484,6 +545,9 @@ def convert_to_universal(src_tag_dir: str, out_tag_dir: str, *, expert_shards: S
             cmd.append("--inject_missing_state")
         extract, merge, threads = _converter_parallelism(input_dir)
         cmd += ["--num_extract_workers", str(extract), "--num_merge_workers", str(merge)]
+        for name, value in aio.items():
+            if value is not None:
+                cmd += [f"--aio_{name}", str(value)]
         env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
         started = time.monotonic()
         result = subprocess.run(cmd, capture_output=True, text=True, env=env)

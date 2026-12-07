@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from arctic_platform.common.utils import universal_checkpoint as uc
+from arctic_platform.common.utils import universal_staging
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import require_deepspeed
 
@@ -450,6 +451,87 @@ class TestAutoEPStaging(TestCasePlus):
         torch.save({f"{_EXPERTS}.w1": torch.zeros(2, 3, 4)}, _expert_shard_paths(root / TAG)[1])
         with self.assertRaisesRegex(RuntimeError, r"holds \['layers.0.mlp.experts.w2'"):
             uc.stage_autoep_input(str(root / TAG), str(root / "staging"), _expert_shard_paths(root / TAG))
+
+    def _stage_page_cache(self, root: Path, src: Path) -> tuple[list[dict], Path]:
+        """Stage ``src`` the page-cache way, whatever this machine could do."""
+        staging = root / "staging-page-cache"
+        with mock.patch.object(universal_staging, "stage_in_subprocess", return_value=None):
+            layers = uc.stage_autoep_input(str(src), str(staging), _expert_shard_paths(src))
+        return layers, staging
+
+    def _assert_same_staging(self, left: Path, right: Path) -> None:
+        import torch
+
+        self.assertEqual(sorted(os.listdir(left)), sorted(os.listdir(right)))
+        for name in sorted(os.listdir(left)):
+            if os.path.islink(left / name):
+                self.assertEqual(os.readlink(left / name), os.readlink(right / name))
+                continue
+            a = torch.load(left / name, weights_only=False)
+            b = torch.load(right / name, weights_only=False)
+            if name == "mp_rank_00_model_states.pt":
+                self.assertEqual(a["ds_autoep_layers"], b["ds_autoep_layers"])
+                a, b = a["module"], b["module"]
+            self.assertEqual(sorted(a), sorted(b))
+            for key in a:
+                self.assertTrue(torch.equal(a[key], b[key]), f"{name}: {key}")
+                self.assertEqual(a[key].untyped_storage().nbytes(), b[key].untyped_storage().nbytes())
+
+    def test_deepnvme_staging_stages_the_same_files_as_the_page_cache_path(self):
+        if not universal_staging.available():
+            self.skipTest(
+                "needs a DeepSpeed with FastFileWriter.save(source=) and FastFileReader, and the async_io op"
+            )
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        expected_layers, expected = self._stage_page_cache(root, src)
+        with self.assertLogs(universal_staging.logger, level="INFO") as logs:
+            layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertIn("with DeepNVMe", logs.output[0])  # the fast path ran, not the fallback
+        self.assertEqual(layers, expected_layers)
+        self._assert_same_staging(root / "staging", expected)
+        self.assertEqual([n for n in os.listdir(root) if n.endswith(".staging-result.json")], [])
+
+    def test_a_failed_deepnvme_staging_falls_back_to_the_page_cache_path(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        expected_layers, expected = self._stage_page_cache(root, src)
+
+        def fail(cmd, **kwargs):
+            os.makedirs(cmd[cmd.index("--staging") + 1])  # what a worker that died halfway leaves behind
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="io_queue_init failed")
+
+        with (
+            mock.patch.object(universal_staging, "available", return_value=True),
+            mock.patch.object(universal_staging.subprocess, "run", side_effect=fail),
+            self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+        ):
+            layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertIn("io_queue_init failed", logs.output[0])
+        self.assertEqual(layers, expected_layers)
+        self._assert_same_staging(root / "staging", expected)
+
+    def test_shards_that_are_not_standalone_storages_are_staged_through_the_page_cache(self):
+        import torch
+
+        if not universal_staging.available():
+            self.skipTest(
+                "needs a DeepSpeed with FastFileWriter.save(source=) and FastFileReader, and the async_io op"
+            )
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        shards = _write_expert_parallel_checkpoint(src)
+        # Views of a larger storage: torch.save writes the whole storage, so the record is bigger than the tensor.
+        wide = {w: torch.cat([shards[0][f"{_EXPERTS}.{w}"]] * 2) for w in _EXPERT_SHAPES}
+        torch.save({f"{_EXPERTS}.{w}": wide[w][:2] for w in _EXPERT_SHAPES}, _expert_shard_paths(src)[0])
+        expected_layers, expected = self._stage_page_cache(root, src)
+        with self.assertLogs(universal_staging.logger, level="WARNING") as logs:
+            layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertIn("not a standalone contiguous storage", logs.output[0])
+        self.assertEqual(layers, expected_layers)
+        self._assert_same_staging(root / "staging", expected)
 
 
 @require_deepspeed
