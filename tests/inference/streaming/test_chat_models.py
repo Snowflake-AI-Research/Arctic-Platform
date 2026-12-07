@@ -32,6 +32,7 @@ LOADER_ARCHITECTURES = {
     },
     "qwen3_5_moe": {"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"},
     "inkling": {"InklingForCausalLM", "InklingForConditionalGeneration"},
+    "inkling2": {"Inkling2ForConditionalGeneration"},
     "glm_moe_dsa": {"GlmMoeDsaForCausalLM"},
     "generic_moe": {
         "Qwen3MoeForCausalLM",
