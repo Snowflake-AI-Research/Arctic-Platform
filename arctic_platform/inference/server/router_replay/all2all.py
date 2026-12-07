@@ -14,10 +14,11 @@ Run as two collectives with no out-of-band coordination:
                              dropped from the plan on every rank.
     C (GPU, group_start/send|recv/group_end)
                              one fused NCCL op transfers all (sid -> recv),
-                             or, when a sender's TX cache lives in host
-                             memory, one fused op per round, each round
-                             staging at most ``staging_bytes`` per sender
-                             onto the GPU.
+                             or, when a sender's TX cache or a receiver's RX
+                             cache lives in host memory, one fused op per
+                             round, each round staging at most
+                             ``staging_bytes`` per sender, and per receiver
+                             once an RX cache does, onto the GPU.
 
 TCP/stateless bootstrap mirrors weight_sync's stateless_init_nccl; the only
 new ingredient is the manifest-driven plan.
@@ -66,9 +67,10 @@ class _PerRankManifest:
     ``supports_allow_missing`` is the capability handshake: this code always
     sets it, while a manifest from a rank running an older planner (which
     raises on any missing sid) unpickles with the ``False`` class default.
-    ``staging_bytes`` is set by a sender whose TX cache is not on the NCCL
-    device: the GPU bytes it can stage per round. ``supports_staged_rounds``
-    is that field's handshake.
+    ``staging_bytes`` is set by a rank whose cache is not on the NCCL device:
+    the GPU bytes it can stage per round. ``supports_staged_rounds`` is that
+    field's handshake for senders and ``supports_receiver_staging`` for
+    receivers.
     ``token_ranges`` lets a receiver ask for one ``[start, end)`` slice of a
     capture's token axis per sid (a sid it omits arrives whole), and
     ``supports_token_ranges`` is that field's handshake.
@@ -85,6 +87,7 @@ class _PerRankManifest:
     supports_allow_missing: bool = False
     staging_bytes: int | None = None
     supports_staged_rounds: bool = False
+    supports_receiver_staging: bool = False
     token_ranges: dict[str, tuple[int, int]] | None = None
     supports_token_ranges: bool = False
 
@@ -219,24 +222,35 @@ def _plan_rounds(
     """Split the plan into the rounds every rank runs, one fused NCCL op each.
 
     Pure function of the gathered manifests and the plan, so every rank
-    derives the same rounds. When a sender advertised ``staging_bytes``, each
-    sender's ops fill consecutive rounds of at most the smallest advertised
-    budget (a capture larger than the budget goes alone), keeping plan order,
-    so each sender/receiver pair posts its ops in the same order on both
-    sides. With no budget advertised, or a peer whose planner predates rounds
-    (it runs one fused op), the plan is a single round.
+    derives the same rounds. When a rank advertised ``staging_bytes``, each
+    sender's ops fill rounds of at most the smallest advertised budget (a
+    capture larger than the budget goes alone), keeping plan order, so each
+    sender/receiver pair posts its ops in the same order on both sides. Once
+    a receiver advertised it too and every rank supports receiver staging,
+    each round also holds at most that budget per receiver. A peer that
+    predates receiver staging budgets senders only, so then every rank does.
+    With no budget advertised, or a peer whose planner predates rounds (it
+    runs one fused op), the plan is a single round.
     """
     budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
         return [plan]
     budget = min(budgets)
+    receivers = all(m.supports_receiver_staging for m in manifests) and any(
+        m.staging_bytes for m in manifests if m.role == "receiver"
+    )
     rounds: list[list[_TransferOp]] = []
+    # Each budgeted rank's latest round and its bytes there; its ops never go to an earlier round.
     position: dict[int, tuple[int, int]] = {}
     for op in plan:
-        index, used = position.get(op.sender_rank, (0, 0))
-        if used > 0 and used + op.nbytes > budget:
-            index, used = index + 1, 0
-        position[op.sender_rank] = (index, used + op.nbytes)
+        ranks = (op.sender_rank, op.recv_rank) if receivers else (op.sender_rank,)
+        latest = [position.get(rank, (0, 0)) for rank in ranks]
+        index = max(i for i, _ in latest)
+        used = [n if i == index else 0 for i, n in latest]
+        if any(u > 0 and u + op.nbytes > budget for u in used):
+            index, used = index + 1, [0] * len(ranks)
+        for rank, u in zip(ranks, used):
+            position[rank] = (index, u + op.nbytes)
         while len(rounds) <= index:
             rounds.append([])
         rounds[index].append(op)
@@ -349,6 +363,11 @@ class RouterReplayGroup:
         The result's ``capture_slices`` then maps each sid that arrived as a
         slice to ``(start, whole capture length)``; it is empty when a peer
         predates slicing, and every capture arrives whole.
+
+        A ``cache_rx`` off the group's device advertises ``staging_bytes``.
+        When every peer supports receiver staging, each round then lands at
+        most that on the device (or one larger capture alone), and a round's
+        buffers are freed before the next round allocates its own.
         """
         if self._closed:
             raise RuntimeError("RouterReplayGroup is closed")
@@ -362,6 +381,7 @@ class RouterReplayGroup:
             )
         manifest = self._build_recv_manifest(
             needed_sample_ids, discard=discard, allow_missing=allow_missing, token_ranges=token_ranges,
+            cache_device=cache_rx.device,
         )
         try:
             plan, missing, rounds = self._exchange_manifest(manifest)
@@ -439,6 +459,7 @@ class RouterReplayGroup:
             supports_allow_missing=True,
             staging_bytes=self.staging_bytes if stages else None,
             supports_staged_rounds=True,
+            supports_receiver_staging=True,
             supports_token_ranges=True,
         )
 
@@ -449,7 +470,9 @@ class RouterReplayGroup:
         discard: bool = True,
         allow_missing: bool = False,
         token_ranges: Mapping[str, tuple[int, int]] | None = None,
+        cache_device: torch.device | None = None,
     ) -> _PerRankManifest:
+        stages = cache_device is not None and torch.device(cache_device) != self.device
         return _PerRankManifest(
             role="receiver",
             rank=self.rank,
@@ -457,7 +480,9 @@ class RouterReplayGroup:
             discard=discard,
             allow_missing=allow_missing,
             supports_allow_missing=True,
+            staging_bytes=self.staging_bytes if stages else None,
             supports_staged_rounds=True,
+            supports_receiver_staging=True,
             token_ranges=None if token_ranges is None else dict(token_ranges),
             supports_token_ranges=True,
         )
@@ -558,6 +583,8 @@ class RouterReplayGroup:
             for op, dest in dests:
                 cache_rx.put(op.sample_id, dest)
             n_recv += len(dests)
+            # A cache off this device copied the round: free its buffers before the next round allocates.
+            dests = dest = None
         self._n_rounds += len(rounds)
         return n_recv
 
