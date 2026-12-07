@@ -315,22 +315,21 @@ def execute_calls(
     loss_fn_name = processing.get("loss_fn")
     if loss_object is None and loss_fn_name is not None:
         loss_object = resolve_loss(loss_fn_name)
-    if backward and loss_fn_name is None:
-        raise ValueError("processing requires 'loss_fn' for a backward pass")
-    if (
-        loss_object is not None
-        and not loss_object.has_capability(READS_DECLARED_LOSS_FRAME)
-        and loss_frame(meta) == TOKEN_ALIGNED
-    ):
-        raise ValueError(
-            f"loss_fn {loss_fn_name!r} reads its per-token tensors in the predict-next frame, but the request "
-            "declares loss_frame='token_aligned'; convert the masks, advantages and old log-probs on the client "
-            "(token_aligned_to_predict_next) and declare 'predict_next'"
-        )
-
     batch = dict(batch)
 
     def prepare() -> tuple[dict[int, PackedCall], PackedLossReduction | None]:
+        if backward and loss_fn_name is None:
+            raise ValueError("processing requires 'loss_fn' for a backward pass")
+        if (
+            loss_object is not None
+            and not loss_object.has_capability(READS_DECLARED_LOSS_FRAME)
+            and loss_frame(meta) == TOKEN_ALIGNED
+        ):
+            raise ValueError(
+                f"loss_fn {loss_fn_name!r} reads its per-token tensors in the predict-next frame, but the request "
+                "declares loss_frame='token_aligned'; convert the masks, advantages and old log-probs on the client "
+                "(token_aligned_to_predict_next) and declare 'predict_next'"
+            )
         row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
         packed: dict[int, PackedCall] = {}
         for call in calls:

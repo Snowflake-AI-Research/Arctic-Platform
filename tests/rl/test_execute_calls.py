@@ -432,7 +432,7 @@ def test_every_call_is_validated_before_the_first_forward():
     assert forwards == [] and starts == [] and engine.backwards == 0
 
 
-def _vote_run(batch, plan, vote, *, reject=False, record=None):
+def _vote_run(batch, plan, vote, *, reject=False, record=None, meta=META):
     engine = Engine()
     forwards = []
     if record is not None:  # a run that raises returns nothing, so the caller reads what ran from here
@@ -448,7 +448,7 @@ def _vote_run(batch, plan, vote, *, reject=False, record=None):
     execute_calls(
         engine,
         batch,
-        META,
+        meta,
         PROCESSING,
         plan,
         backward=True,
@@ -486,6 +486,21 @@ def test_a_rank_that_refused_raises_its_own_error_after_voting():
 
     with pytest.raises(ValueError, match="this shard's calls are refused"):
         _vote_run(batch, plan, vote, reject=True)
+    assert seen == [True]
+
+
+def test_a_loss_frame_refusal_is_voted_like_any_other():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted)
+    seen = []
+
+    def vote(failed):
+        seen.append(failed)
+        return failed
+
+    # Every rank reaches this refusal, but a rank that voted early (its own preparation failed) waits in the vote.
+    with pytest.raises(ValueError, match="predict-next frame"):
+        _vote_run(batch, plan, vote, meta={**META, "loss_frame": "token_aligned"})
     assert seen == [True]
 
 
