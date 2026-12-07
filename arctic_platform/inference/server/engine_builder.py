@@ -527,8 +527,8 @@ async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str,
     """Build a vLLM engine as the sampling zone's workers do, for a process without a Ray runtime.
 
     ``engine_kwargs`` and ``extra_env`` are what ``ModelConfig.to_engine_kwargs`` and
-    ``ModelConfig.extra_env`` give; the serving options are popped from
-    ``engine_kwargs`` in place, and ``extra_env`` stays in ``os.environ``.
+    ``ModelConfig.extra_env`` give. ``engine_kwargs`` is not changed, so a retry
+    with the same dict asks for the same engine; ``extra_env`` stays in ``os.environ``.
     Router replay, semi-persistence and its matched baseline
     (``SEMIP_MATCH_COLLECTIVES=1``) need ``InferenceWorker``, so asking for any
     of them raises ``ValueError``. The router-replay sizing keys are validated
@@ -536,6 +536,7 @@ async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str,
     """
     from arctic_platform.inference.semi_persistence import matched_baseline
 
+    engine_kwargs = dict(engine_kwargs)
     semi_p, semi_p_agents = _pop_semi_p_options(engine_kwargs)
     worker_only = [name for name, requested in (
         ("semi_p", semi_p),

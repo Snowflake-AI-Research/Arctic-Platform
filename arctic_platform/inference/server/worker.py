@@ -26,6 +26,8 @@ from arctic_platform.inference.server.engine_builder import (
     _start,
     _start_async_llm,
 )
+# Re-exported for callers that import it from here; patch it on engine_builder, where the build calls it.
+from arctic_platform.inference.server.engine_builder import _create_async_engine_args  # noqa: F401
 from arctic_platform.inference.server.metrics import get_collector
 from arctic_platform.inference.server.streaming import StreamingWorkerMixin, stream_lifecycle_change
 from arctic_platform.inference.server.token_prompts import check_token_tensor, is_token_tensor

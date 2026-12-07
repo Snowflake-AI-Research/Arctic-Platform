@@ -150,8 +150,7 @@ def test_build_engine_shuts_the_engine_down_when_finish_fails(monkeypatch, shutd
     assert llm.shut_down
 
 
-def test_prepare_pops_serving_options_and_applies_extra_env(monkeypatch, tmp_path):
-    (tmp_path / "adapter_config.json").write_text('{"target_modules": ["q_proj"]}')
+def _stub_prepare_dependencies(monkeypatch):
     plugins = types.ModuleType("vllm.plugins")
     plugins.load_general_plugins = lambda: None
     monkeypatch.setitem(sys.modules, "vllm.plugins", plugins)
@@ -159,6 +158,38 @@ def test_prepare_pops_serving_options_and_applies_extra_env(monkeypatch, tmp_pat
     monkeypatch.setattr(engine_builder, "arctic_inference_effective_enabled", lambda: False)
     monkeypatch.setattr(engine_builder, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(engine_builder, "ensure_xgrammar_stop_mask_fix", lambda: None)
+
+
+def test_build_engine_leaves_the_callers_kwargs_alone_when_it_fails(monkeypatch, tmp_path):
+    (tmp_path / "adapter_config.json").write_text("{}")
+    _stub_prepare_dependencies(monkeypatch)
+
+    async def start(prepared, **kwargs):
+        return engine_builder._StartedEngine(
+            llm=_FakeLLM(), vllm_config=_FakeVllmConfig(), chat_model=None, chat_only_reasoner=False,
+            reasoning_parser_name=None, lora_adapter_path=prepared.lora_adapter_path,
+        )
+
+    async def load_lora(llm, lora_path):
+        raise RuntimeError("LoRA adapter has 1 module(s) that match no served module")
+
+    monkeypatch.setattr(engine_builder, "_start", start)
+    monkeypatch.setattr(engine_builder, "_load_checkpoint_lora", load_lora)
+    engine_kwargs = {
+        "model": "m", "semi_p": False, "lora_adapter_path": str(tmp_path), "tool_call_parser": "hermes",
+        "chat_reasoning_parser": "qwen3", "router_replay_cache_device": "cpu",
+    }
+    asked_for = dict(engine_kwargs)
+
+    with pytest.raises(RuntimeError, match="match no served module"):
+        asyncio.run(engine_builder.build_engine(engine_kwargs))
+    # A retry with the same dict asks for the LoRA and parsers again, not a bare engine.
+    assert engine_kwargs == asked_for
+
+
+def test_prepare_pops_serving_options_and_applies_extra_env(monkeypatch, tmp_path):
+    (tmp_path / "adapter_config.json").write_text('{"target_modules": ["q_proj"]}')
+    _stub_prepare_dependencies(monkeypatch)
     # Registered with monkeypatch so teardown removes what _prepare sets.
     monkeypatch.setenv("ARCTIC_ENGINE_BUILD_TEST_ENV", "0")
     engine_kwargs = {
