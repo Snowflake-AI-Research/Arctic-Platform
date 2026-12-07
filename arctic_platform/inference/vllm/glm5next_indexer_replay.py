@@ -25,13 +25,23 @@ from copy import copy
 
 import torch
 
+from arctic_platform.common.glm5next_indexer_replay import pool_codes
 from arctic_platform.common.glm5next_indexer_replay import pool_entries
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
 
 INDEXER_REPLAY_KEY = "arctic_router_replay_indexer"
+FORCE_INDEXER_KEY = "arctic_router_replay_force_indexer"
 UINT16_MAX = 65535
 MAX_POOL_CODE = 2**17 - 1  # the bit-16 plane
+
+
+def forces_pools(vllm_config) -> bool:
+    """With both keys, a position the engine recomputes under forced routes attends to the pools its stored row
+    records. Cost: a continuation sends every capture row of its parent, not the routing rows alone, and the engine
+    stages max_num_batched_tokens x capture rows x top-k int32."""
+    keys = vllm_config.additional_config or {}
+    return bool(keys.get(FORCE_INDEXER_KEY) and keys.get(INDEXER_REPLAY_KEY))
 
 
 def _layout(vllm_config) -> tuple[int, int] | None:
@@ -93,11 +103,18 @@ def ensure_glm5next_indexer_replay() -> None:
             pool_capture.shape_per_token = (1, width)
             pool_capture.device_buffer = capturer.device_buffer[:, first_row : first_row + rows].view(-1, 1, width)
 
-            def forward(hidden_states, *args, _op=op._forward_method, _capture=pool_capture, _module=module, **kwargs):
+            def forward(hidden_states, *args, _op=op._forward_method, _capture=pool_capture, _module=module,
+                        _rows=slice(first_row, first_row + rows), **kwargs):
                 topk_indices = _op(hidden_states, *args, **kwargs)
-                k = _module.index_kpool
+                k, n = _module.index_kpool, hidden_states.shape[0]
                 # The last token distinguishes complete pools from a short prefill's partial tail.
-                last = topk_indices[: hidden_states.shape[0], k - 1 : _module.topk_tokens : k]
+                last = topk_indices[:n, k - 1 : _module.topk_tokens : k]
+                if (forced := getattr(capturer, "forced_routes", None)) is not None:
+                    slots = topk_indices[:n, : last.shape[1] * k].unflatten(1, (last.shape[1], k))
+                    stored = pool_codes(forced.ids[:n, _rows].flatten(1), last.shape[1])[..., None]
+                    offsets = torch.arange(k, dtype=slots.dtype, device=slots.device)
+                    use = forced.mask[:n, None, None] & (stored != 0)
+                    slots.copy_(torch.where(use, (stored - 1) * k + offsets, slots))
                 codes = torch.div(last, k, rounding_mode="floor") + 1
                 _capture.capture(0, pool_entries(codes, _capture.shape_per_token[1]))
                 return topk_indices
