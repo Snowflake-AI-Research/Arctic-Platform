@@ -960,6 +960,14 @@ def test_a_class_level_replacement_is_named_with_its_source(monkeypatch):
     assert _instance_forwards(model) == []
 
 
+def test_unrecognized_rotary_replacement_is_rejected(monkeypatch):
+    monkeypatch.setattr(modeling_qwen3_5, "apply_rotary_pos_emb", _replacement_forward)
+    model = _tiny_model()
+    with pytest.raises(RuntimeError, match="apply_rotary_pos_emb"):
+        hf_dense_parity.apply_fp32_parity(model, sequence_parallel=False)
+    assert _instance_forwards(model) == []
+
+
 def test_the_custom_moe_builders_class_patch_is_named():
     # Building a custom Qwen3.5-MoE model patches the stock dense classes for packed sequences, process-wide.
     from arctic_platform.model.implementations.qwen35 import model_builder
@@ -996,7 +1004,7 @@ def _cpu_liger(monkeypatch) -> list[nn.Module]:
     monkeypatch.setattr(liger_rms_norm.LigerRMSNorm, "forward", rms_norm_forward)
     monkeypatch.setattr(liger_swiglu, "_swiglu_dispatch", lambda gate, up: F.silu(gate) * up)
     # The liger patch rebinds these process-wide; monkeypatch restores them after the test.
-    for name in ("Qwen3_5RMSNorm", "Qwen3_5MLP"):
+    for name in ("Qwen3_5RMSNorm", "Qwen3_5MLP", "apply_rotary_pos_emb_vision"):
         monkeypatch.setattr(modeling_qwen3_5, name, getattr(modeling_qwen3_5, name))
     for cls in (modeling_qwen3_5.Qwen3_5ForCausalLM, modeling_qwen3_5.Qwen3_5ForConditionalGeneration):
         monkeypatch.setattr(cls, "forward", cls.forward)

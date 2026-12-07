@@ -13,20 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline V2 worker with the sparse MLA guard installed directly."""
+"""Offline worker for the sparse MLA speculative verification test."""
 
 import json
 import sys
 
 from vllm import LLM, SamplingParams
+from vllm.plugins import load_general_plugins
 
 
 class VerifyProbe:
     def install_verify_probe(self):
-        from arctic_platform.inference.vllm.sparse_mla_verify_rows import ensure_sparse_mla_verify_rows_skip_dense_mha
         from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonMetadataBuilder
 
-        ensure_sparse_mla_verify_rows_skip_dense_mha()
         original = SparseMLACommonMetadataBuilder.build
         counts = {"verify": 0, "unsafe": 0, "overbound": 0}
         self._verify_probe_counts = counts
@@ -53,6 +52,7 @@ class VerifyProbe:
 
 def main():
     model_dir, output, mode = sys.argv[1:]
+    load_general_plugins()
     options = {"attention_config": {"sparse_mla_force_mqa": True}} if mode == "forced" else {}
     llm = LLM(
         model=model_dir, skip_tokenizer_init=True, load_format="dummy", dtype="bfloat16", seed=17,

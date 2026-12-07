@@ -21,84 +21,16 @@ from pathlib import Path
 
 import pytest
 import torch
-from packaging.version import Version
-from vllm import __version__ as vllm_version
 
 from arctic_platform.testing_utils import (
-    TestCasePlus, execute_subprocess_async, require_torch_gpu, torch_assert_close,
+    TestCasePlus, execute_subprocess_async, require_torch_gpu, tiny_glm5_next_config, torch_assert_close,
 )
-
-
-def tiny_glm5_next_config():
-    """A four-layer GLM-5.3 (``glm5_next``) config small enough for CPU and single-GPU model tests."""
-    import pytest
-
-    pytest.importorskip("transformers.models.glm5_next")
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
-
-    text = Glm5NextTextConfig(
-        vocab_size=32,
-        pad_token_id=0,
-        eos_token_id=1,
-        hidden_size=16,
-        intermediate_size=32,
-        moe_intermediate_size=8,
-        num_hidden_layers=4,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        n_shared_experts=1,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        q_lora_rank=8,
-        kv_lora_rank=4,
-        qk_rope_head_dim=0,
-        qk_nope_head_dim=4,
-        v_head_dim=4,
-        index_n_heads=2,
-        index_head_dim=4,
-        index_topk=4,
-        index_kpool=2,
-        linear_num_heads=2,
-        linear_head_dim=4,
-        hc_mult=2,
-        layer_types=[
-            "linear_attention",
-            "linear_attention",
-            "linear_attention",
-            "indexed_attention",
-        ],
-        mlp_layer_types=["dense", "dense", "dense", "sparse"],
-    )
-    vision = Glm5NextVisionConfig(
-        depth=1,
-        hidden_size=8,
-        intermediate_size=16,
-        num_heads=2,
-        out_hidden_size=16,
-        projection_intermediate_size=16,
-        image_size=14,
-        patch_size=14,
-    )
-    return Glm5NextConfig(
-        text_config=text.to_dict(),
-        vision_config=vision.to_dict(),
-        image_token_id=2,
-        video_token_id=3,
-        image_start_token_id=4,
-        image_end_token_id=5,
-        video_start_token_id=6,
-        video_end_token_id=7,
-    )
 
 
 @require_torch_gpu
 @pytest.mark.vllm
 class TestSparseMLAVerifyGPU(TestCasePlus):
     def test_async_verify_matches_forced_sparse(self):
-        if Version(vllm_version) < Version("0.34.0"):
-            self.skipTest("ModelRunner V2 requires vLLM 0.34")
         if torch.cuda.device_count() < 2:
             self.skipTest("Decode context parallelism requires two GPUs")
         if any(torch.cuda.get_device_capability(i)[0] not in (9, 10) for i in range(2)):
@@ -124,7 +56,7 @@ class TestSparseMLAVerifyGPU(TestCasePlus):
         (model_dir / "config.json").write_text(json.dumps(config))
         env = {k: v for k, v in self.get_env().items()
                if not (k.startswith("VLLM_") and ("_PORT" in k or "_SERVICE_" in k))}
-        env.update(VLLM_PLUGINS="", HF_HUB_OFFLINE="1",
+        env.update(VLLM_PLUGINS="arctic_inference", ARCTIC_INFERENCE_ENABLED="0", HF_HUB_OFFLINE="1",
                    VLLM_WORKER_MULTIPROC_METHOD="spawn")
         worker = Path(__file__).with_name("sparse_mla_verify_gpu_worker.py")
         results = {}

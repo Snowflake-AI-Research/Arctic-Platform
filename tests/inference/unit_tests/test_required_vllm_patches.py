@@ -1,6 +1,7 @@
 from arctic_platform.inference.vllm import config
-from arctic_platform.inference.vllm import deepseek_v41_lora
+from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
+from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import glm5next_lora
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kv_group_size
@@ -9,6 +10,7 @@ from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
+from arctic_platform.inference.vllm import sparse_topk_order
 from arctic_platform.inference.vllm import spec_decode_grammar
 from arctic_platform.inference.vllm import tp_spec_decode_sync
 from arctic_platform.inference.vllm import xgrammar_stop_mask
@@ -22,19 +24,25 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("router"),
     )
     monkeypatch.setattr(
+        decoded_tail_prefix_hit,
+        "ensure_decoded_tail_prefix_hit",
+        lambda: calls.append("decoded_tail_prefix_hit"),
+    )
+    monkeypatch.setattr(
         xgrammar_stop_mask,
         "ensure_xgrammar_stop_mask_fix",
         lambda: calls.append("xgrammar"),
     )
     monkeypatch.setattr(
-        dense_prompt_logprobs,
-        "ensure_dense_prompt_logprobs_patch",
-        lambda: calls.append("dense_prompt_logprobs"),
-    )
-    monkeypatch.setattr(
         spec_decode_grammar,
         "ensure_spec_decode_grammar_fix",
         lambda: calls.append("spec_decode_grammar"),
+    )
+    monkeypatch.setattr(deepseek_v41_lora, "ensure_deepseek_v41_lora", lambda: calls.append("deepseek_v41_lora"))
+    monkeypatch.setattr(
+        dense_prompt_logprobs,
+        "ensure_dense_prompt_logprobs_patch",
+        lambda: calls.append("dense_prompt_logprobs"),
     )
     monkeypatch.setattr(
         hybrid_state_fixes,
@@ -45,6 +53,16 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         tp_spec_decode_sync,
         "ensure_tp_spec_decode_sync",
         lambda: calls.append("tp_spec_decode_sync"),
+    )
+    monkeypatch.setattr(
+        sparse_mla_verify_rows,
+        "ensure_sparse_mla_verify_rows_skip_mha",
+        lambda: calls.append("sparse_mla_verify_rows"),
+    )
+    monkeypatch.setattr(
+        sparse_topk_order,
+        "apply_sparse_topk_order_fix",
+        lambda: calls.append("sparse_topk_order"),
     )
     monkeypatch.setattr(
         config,
@@ -68,32 +86,23 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_mamba_completion_refresh",
         lambda: calls.append("mamba_completion_refresh"),
     )
-    monkeypatch.setattr(
-        deepseek_v41_lora,
-        "ensure_deepseek_v41_lora",
-        lambda: calls.append("deepseek_v41_lora"),
-    )
-
-    monkeypatch.setattr(
-        sparse_mla_verify_rows,
-        "ensure_sparse_mla_verify_rows_skip_dense_mha",
-        lambda: calls.append("sparse_mla_verify_rows"),
-    )
 
     required_patches.apply_required_vllm_patches()
 
     assert calls == [
         "router",
+        "decoded_tail_prefix_hit",
         "xgrammar",
-        "dense_prompt_logprobs",
         "spec_decode_grammar",
+        "deepseek_v41_lora",
+        "dense_prompt_logprobs",
         "hybrid_state",
         "tp_spec_decode_sync",
+        "sparse_mla_verify_rows",
+        "sparse_topk_order",
         "glm5next_lora",
         "kv_group_size",
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",
-        "deepseek_v41_lora",
-        "sparse_mla_verify_rows",
     ]
