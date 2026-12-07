@@ -120,7 +120,9 @@ def test_grouped_fp8_decoded_mm_stacks_side_by_side():
 
 @pytest.mark.parametrize("rows, cols", [(1001, 384), (4096, 2048)])
 def test_mn_major_activation_quant_matches_the_per_group_kernel_and_layout(rows, cols):
-    deep_gemm = pytest.importorskip("deep_gemm")
+    deep_gemm = fp8._deep_gemm()
+    if deep_gemm is None:
+        pytest.skip("DeepGEMM is unavailable")
     from arctic_platform.model.implementations.kernels.fp8_quant import per_token_group_quant_fp8
     from arctic_platform.model.implementations.kernels.fp8_quant import per_token_group_quant_fp8_mn_major
 
