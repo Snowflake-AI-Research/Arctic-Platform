@@ -95,6 +95,34 @@ Two rules keep it there:
 - Read tensor contents into Python once per call, never once per row. A `.item()` inside a row loop blocks the host on the accelerator every iteration: at 128 rows that is 27.6 ms instead of 0.36.
 - Rewrite a batch through `map_batch_values`, which walks sub-dicts and so reaches RL's `context` leaves as well as the top-level inputs. Every rewrite here goes through it -- packing, padding, window slicing, and `select_rows`, which takes a group's rows out of a shard. A rewrite that misses `context` leaves two token widths in one batch, which passes dispatch and fails at the model call.
 
+## Prefix sharing
+
+Rows that share a prompt can share one packed copy of it. `PackedLayout.build(attention_mask, groups, shared, position_ids, input_ids=...)` takes the row plan as prompt groups plus, per group, how many valid tokens to store once. Each group's prefix becomes a root segment, gathered from the group's first row, and every row's remainder becomes a continuation that attends to its root's K/V as well as its own tokens. `pack_with_layout(data, layout)` packs a batch with that layout, and `layout.unpack(packed)` returns every row with its prefix.
+
+A model call runs inside `using_layout(model, layout)`, which stashes the layout on every submodule. Mixers read their boundaries from the stash rather than from `position_ids == 0`, since a continuation's positions do not restart at 0. A call holds one of three kinds of layout:
+
+- `None`: every mixer keeps its stock path. Like a model with no layout, Arctic-Platform attention under it runs only while no other layout is active, and Hugging Face attention only while no sharing context is active (eager attention bypasses `transformers`' attention registry, so nothing guards it).
+- Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does. Arctic-Platform attention reads the layout's segments; Hugging Face attention still reads boundaries from positions that restart at 0, as it does for any packed batch.
+- Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call: a call whose groups are all singletons is unshared.
+
+Sharing is fail-closed:
+
+- `build` refuses a group whose rows disagree on the prefix's `input_ids` or `position_ids`, and `pack_with_layout` refuses an `attention_mask` or `position_ids` that is not the one the layout was built from, and, under a sharing layout, `input_ids` that differ across rows on a shared cell. Router-replay ids that disagree on a group's prefix turn that group's sharing off.
+- `pack_with_layout` refuses a loss that would read a shared logit, which one packed position computes for every row of its group. Loss masks (`LOSS_WEIGHT_KEYS` and any other `[B, S]` key ending in `_mask`) are in the predict-next frame and must be zero there. A mask of another shape, such as a response-only `[B, R]`, is neither checked nor packed. Scored `labels` are checked at the logit that scores them, so a sharing call with labels passes `label_shift`: `1` for Hugging Face labels, where logit `t - 1` scores `labels[t]` (SFT), and `0` for labels already aligned to their logit. A call with `loss=True` must carry a mask or labels.
+- `pack_with_layout` refuses a batch carrying media leaves (`pixel_values` and the other keys of a registered media spec): their leading dimension counts patches or images, and a layout does not renumber their row ids. Use `pack_microbatch` for a media batch.
+- `using_layout` refuses a sharing layout unless every sequence mixer supports continuation (flash-attn 2 >= 2.1, FA3, or FA4 with a varlen backward) and an MoE model has an explicit router-replay decision. Supported mixers are Arctic-Platform attentions registered with `register_native_prefix_attention` and Hugging Face attentions registered by class name with `register_hf_prefix_attention`, both in `arctic_platform.common.packing.layout`.
+- `agg_loss` refuses any `loss_agg_mode` but token-mean while a sharing layout is active.
+- Code with no stash that reads boundaries raises instead of reading another call's segments: Arctic-Platform attention under any active layout, and Hugging Face attention and the `position_ids == 0` helpers while a sharing context is active. `cu_seqlens_from_position_ids` has no stash to check and returns the active layout's segments (see the context rules below).
+- Arctic-Platform SDPA attention has no varlen path, so it refuses any layout with more than one segment, sharing or not; packed layouts need FlashAttention.
+
+Context rules:
+
+- Keep the context open through backward. The prefix gather runs again in activation-checkpoint recompute. After the context exits, non-reentrant recompute raises, while reentrant recompute drops the gather and returns finite, wrong gradients; `unpack`'s backward hook raises only when the loss flows through `unpack`.
+- One thread holds contexts at a time, and no other thread may run a model forward while one is active: code with no module to read, such as `cu_seqlens_from_position_ids`, would hand it the active call's segments.
+- Contexts nest on that thread over disjoint modules, or with the same layout (or its `.to()` copy). A different layout on a module another active context holds raises, since the outer call's backward or recompute would read the inner layout. Contexts exit innermost first.
+- Only a Hugging Face model can run inside another call's context, under its own layout (an unshared one is fine). An Arctic-Platform model reads its segments through `cu_seqlens_from_position_ids`, which raises when the stack holds two calls' layouts, since it cannot tell which call it serves; run such calls one after the other.
+- Sequence-parallel shards and padded calls cannot run inside a context: the Arctic-Platform models refuse them on the packed-token count, while Hugging Face attention under an unshared layout reads its own `position_ids` and is not checked.
+
 ## What a worker receives
 
 Its window of each packed call, plus metadata. No token rows: carrying those beside the windows would put every token on the wire twice. For an RL shard of seven `[B, S]` leaves at `sp=2`, the rows would be 53% of the payload when they are full and 69% when they are half padding, since packing drops the padding and a row chunk keeps it.
