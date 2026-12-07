@@ -36,6 +36,56 @@ Invariants to preserve:
 - Anything aligned against a token's neighbour -- a shift, a roll -- happens before packing. After packing, a row's neighbour is the next row.
 - A `ROW_BROADCAST_KEYS` leaf (`sampler_kl_weights`) may arrive as one value per row, `[B]`; packing writes that value on each of the row's tokens. It cannot wait for the loss: a window can hold as many tokens as rows, and then its 1-D leaves no longer say which they count.
 
+## Multimodal positions
+
+Qwen vision-language models rotate each token by temporal, height and width positions (M-RoPE). `mrope_position_ids(mm_token_type_ids, cu_seqlens, spatial_merge_size=..., image_grid_thw=..., video_grid_thw=...)` builds them for a packed call as `[4, 1, T]`:
+
+- Channel 0 is the plain text position, `0 .. len - 1` within each packed row. `cu_seqlens_from_position_ids` reads a 3-D tensor's channel 0, so varlen boundaries still derive from the positions.
+- Channels 1-3 are temporal, height and width. Text advances all three together; a run of image tokens lays out its merged patch grid from the current position, and the text after it resumes at the current position plus the grid's largest side. A video is `t` frames of `[1, h, w]`, each placed like an image.
+- Each row restarts at 0, so a packed row gets the positions it would get alone. Tail padding is 0 on every channel. A media run may not cross a row boundary, and every grid row must be used.
+
+Token types are 0 text, 1 image, 2 video; grids are `[t, h, w]` in patches before the spatial merge, in packed order. An image grid has `t == 1`; one with another `t` is refused.
+
+## Media
+
+A batch carries each media kind as three top-level leaves, named by the model's media spec (below). For Qwen-VL, images are `pixel_values` (`[patches, patch_dim]`, every image's patches concatenated), `image_grid_thw` (`[images, 3]`) and `image_row_ids` (`[images]`, the row each image belongs to, non-decreasing), and video is `pixel_values_videos`, `video_grid_thw` and `video_row_ids`. Image `i` owns `prod(grid_i)` consecutive patches and the spec's `item_tokens` of its grid (Qwen-VL: `prod(grid_i) / merge**2`) consecutive tokens of its row. Code: `media.py`.
+
+These leaves are matched by the spec's keys, never by shape. Their leading dimension counts patches or images, so the row and token rules above would mis-slice them whenever a count happened to equal the row count or the token width. So every entry point that can meet media takes the model's spec as `spec=`, and a batch carrying a leaf of any registered spec without one is refused.
+
+- `select_rows(..., spec=..., spatial_merge_size=...)` moves each row's media with it and renumbers the row ids to the new order.
+- `pack_microbatch(data, spec=..., spatial_merge_size=...)` checks the media against the rows and passes it through: packing keeps rows in order, so a row id still names its row in the packed call.
+- `pad_packed_microbatch(..., spec=...)` leaves media alone.
+- `token_shard(..., spec=..., spatial_merge_size=...)` gives each window every image or video whose tokens sit inside it, whole (a vision tower encodes complete items, and the window holds all of the item's placeholder tokens). An item whose tokens straddle a window boundary is refused, naming the item, its token span and the boundary, on every window of the call: each window would otherwise get all its pixels but only part of its tokens. A caller avoids a straddle by moving the boundary off the item: pad or reorder the text before it. Locating the tokens takes the packed `mm_token_type_ids` and the merge size, so a call carrying media must pass both; an image whose tokens are not in its own row, or grids that disagree with the token count, are refused.
+- Multimodal `[4, 1, T]` `position_ids` are padded with zeros and cut on their token axis like any token leaf, so gathering the windows' positions still rebuilds the call's boundaries.
+
+Media leaves ride at the top level only; one inside `context` is refused.
+
+`check_media` is the one check of a media batch, and `select_rows`, `pack_microbatch`, `media_token_spans` and `token_shard` (`window_media`) all run it first, so each takes the merge size along with the spec when the batch carries media. Grids and row ids have to be integer tensors; every grid size at least 1; `h` and `w` divisible by the merge size; an image grid one frame (`t == 1`, as processors emit it, so the M-RoPE layout matches Hugging Face's); and an item at most `2**31 - 1` patches (`MAX_ITEM_PATCHES`, checked in Python ints, so no product wraps). Row ids have to name rows of the batch or call, in order, and the values have to hold exactly the patches the grids describe, no fewer and no more. `mrope_position_ids` runs the same grid check (`check_grid_thw`) on its grids.
+
+### Media spec per model
+
+`media_spec_for(model_type)` (`media_spec.py`) returns the `MediaSpec` that states one model family's layout, or `None` for a model with no registered media. Packing reads the layout from it and nowhere else:
+
+- `kinds` / `modalities` / `keys`: the media the model takes, each a `MediaKind` with its values, grid and row-id leaf names and its token type, and the set of all those leaf names;
+- `placeholder_ids(config)`: `{modality: token id}` read from the model config (Qwen-VL: `image_token_id`, `video_token_id`, top-level or under `text_config`);
+- `spatial_merge_size(config)`: the vision tower's merge factor (Qwen-VL: `vision_config.spatial_merge_size`);
+- `position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)`: the packed call's position ids (Qwen-VL: `mrope_position_ids` over the call's image and video grids);
+- `item_tokens(grid_thw, spatial_merge_size)`: each item's token count, `[items]` from `[items, 3]` grids; a video's split evenly over its `t` frames. Defaults to `merged_item_tokens`, `t * h * w / merge**2`.
+
+`registered_media_keys()` and `registered_media_kinds()` are the leaves and kinds of every registered spec, for code that has to recognize a media leaf without a model's spec in hand, e.g. to refuse one nested in a sub-dict.
+
+The Qwen-VL entry is registered for `qwen4_exp` only: its Arctic modeling takes `[4, 1, T]` M-RoPE `position_ids` and both `pixel_values` and `pixel_values_videos`. Other Qwen vision-language model types are left out until their Arctic code path does the same: Arctic's `qwen3_5_moe` modeling flattens `position_ids.view(-1)` to find its packed rows and has no `pixel_values_videos` parameter, and `qwen3_vl`, `qwen3_vl_moe` and `qwen3_5` have no Arctic modeling that reads `[4, 1, T]` positions. A family with another layout adds its own with `register_media_spec(model_type, spec)`; a model type registered twice is refused.
+
+A caller that places media for a model takes its spec from the model's `model_type` (`media_spec_for`), passes it to the helpers above, and checks each item's tokens with `media_token_spans`; `media_spec_for` gives None for a model type with no spec.
+
+`run_pipeline` takes its media kinds, merge factor and position ids from the spec of the engine's `model_type`. A model type with no spec gets `pixel_values` and `image_grid_thw` as sent, with no M-RoPE positions or row ids, and any other media key is refused for it. `mm_token_type_ids` is read to build the positions and is not forwarded to the model. When `run_pipeline` puts several rows in one call itself, a model that reads packed row boundaries (qwen4_exp, whose GatedDeltaNet otherwise carries state from one row into the next) also gets `cu_seq_lens_q` / `cu_seq_lens_k`, `max_length_q` / `max_length_k` and `seq_idx`; its vision tower does not.
+
+### Media under context parallelism
+
+A job that takes media says so once, when it builds its engine, alike on every rank: `initialize_training_engine(media_job=True)` (the on-prem worker reads `ds_worker_config["media_job"]`), or `set_media_job(engine, True)` for an engine built otherwise. Only then does a model with `DummyVisionForwardMixin` (qwen4_exp) run its dummy vision forward on a text-only microbatch, after the token embedding as the real vision path does, which keeps ZeRO's gradient buckets in step across ranks whose microbatches differ in media. A job that sets nothing trains text-only as before. `run_pipeline` refuses `media_job` on `meta`: the flag is the job's, not a call's.
+
+A media call is sharded for CP by window: `token_shard` gives each rank its window with the whole media items in it, and refuses an item that straddles windows. A caller's data plane does the windowing; `run_pipeline` forwards a windowed call as it comes, and the Qwen3.8 CP wrapper (`qwen38/context_parallel.py`) runs it as it does a text-only call.
+
 ## Cost
 
 One index and one kernel per tensor, not per row. `packed_token_index(valid_lengths, cu_seqlens, sequence_length)` gives every packed token's position in the flattened `[B * S, ...]` batch; packing is an `index_select` against it and unpacking an `index_copy_`, for any trailing shape and any number of leaves. The index is built once per call and reused for every leaf, so cost tracks tokens rather than rows: on an H200, packing six `[B, S]` leaves plus a `[B, S, 512]` leaf takes 0.36 ms at 8, 32 and 128 rows.
