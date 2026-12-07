@@ -46,7 +46,7 @@ class _RouteHistory:
         self.parent = parent["rows"] if 0 < prefix_len < prompt_len else b""
         self.row_bytes = len(self.parent) // prefix_len if self.parent else 0
         self.dtype = parent.get("dtype")
-        self.layers = parent["layers"]  # rows per position the server sends: the routing rows, or the whole capture
+        self.layers = parent["layers"]  # rows per position sent by the server
 
     def record(self, rows: np.ndarray) -> None:
         if rows.size:
@@ -182,7 +182,7 @@ def bind_router(router: Any, layer_id: int, forced: ForcedRoutes) -> None:
 
 
 def unsupported(runner: Any) -> str | None:
-    """Why stored rows cannot reach every MoE router of ``runner.model``, or None when they can."""
+    """Why this runner cannot force the requested experts and pools, or None when it can."""
     from vllm.model_executor.layers.fused_moe.layer import MoERunner
     from vllm.model_executor.layers.fused_moe.routed_experts_capturer import RoutedExpertsCaptureSource
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import FusedTopKBiasRouter
@@ -196,7 +196,10 @@ def unsupported(runner: Any) -> str | None:
     if parallel.data_parallel_size > 1:
         return "data_parallel_size > 1: the router sees other DP ranks' tokens (as with sequence-parallel MoE and DBO)"
     supported = (GroupedTopKRouter, FusedTopKBiasRouter, FusedTopKRouter)
+    pools = forces_pools(runner.vllm_config)
     for module in runner.model.modules():
+        if pools and getattr(module, "use_shardq", False):
+            return "ShardQ compacts pool rows by TP rank; disable sparse_mla_shard_q to force recorded pools"
         if isinstance(module, RoutedExpertsCaptureSource):
             return f"layer {module.layer_id} captures routes directly, outside the MoE router"
         if not isinstance(module, MoERunner):
@@ -218,12 +221,12 @@ def install(runner: Any) -> ForcedRoutes:
     buffer = runner.aux_output_connector._capturer.device_buffer
     layers = [module for module in runner.model.modules() if isinstance(module, MoERunner)]
     pools = forces_pools(runner.vllm_config)
-    # Stage the rows MoE routers read; a capture can carry further rows per token, staged only to force the pools.
+    # Stage the rows MoE routers read; a capture's further rows per token are staged only to force the pools.
     rows = buffer.shape[1] if pools else 1 + max(module.layer_id for module in layers)
     forced = ForcedRoutes(runner.max_num_reqs, buffer.new_zeros(buffer.shape[0], rows, buffer.shape[2]))
     for module in layers:
         bind_router(module.router, module.layer_id, forced)
-    if pools:  # the indexer capture (glm5next_indexer_replay) rewrites the forced positions' pools
+    if pools:
         runner.aux_output_connector._capturer.forced_routes = forced
     return forced
 

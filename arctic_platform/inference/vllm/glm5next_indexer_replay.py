@@ -37,11 +37,11 @@ MAX_POOL_CODE = 2**17 - 1  # the bit-16 plane
 
 
 def forces_pools(vllm_config) -> bool:
-    """With ``FORCE_INDEXER_KEY`` (and the pools in the capture), a position the engine recomputes under forced routes
-    attends to the pools its stored row records, as its MoE layers take the stored experts. Cost: each continuation
-    sends every capture row of its parent (capture rows x top-k x record bytes per parent position, not the routing
-    rows alone), and the engine stages max_num_batched_tokens x capture rows x top-k x 4 B."""
-    return bool((vllm_config.additional_config or {}).get(FORCE_INDEXER_KEY))
+    """With both keys, a position the engine recomputes under forced routes attends to the pools its stored row
+    records. Cost: a continuation sends every capture row of its parent, not the routing rows alone, and the engine
+    stages max_num_batched_tokens x capture rows x top-k int32."""
+    keys = vllm_config.additional_config or {}
+    return bool(keys.get(FORCE_INDEXER_KEY) and keys.get(INDEXER_REPLAY_KEY))
 
 
 def _layout(vllm_config) -> tuple[int, int] | None:
@@ -82,7 +82,6 @@ def ensure_glm5next_indexer_replay() -> None:
 
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
-        capturer.forced_routes = None  # forced_routes.install sets it on an engine that forces_pools
         for module in model.modules():
             vllm_config = getattr(module, "vllm_config", None)
             if getattr(module, "indexer_op", None) is None or vllm_config is None:
@@ -108,15 +107,15 @@ def ensure_glm5next_indexer_replay() -> None:
                         _rows=slice(first_row, first_row + rows), **kwargs):
                 topk_indices = _op(hidden_states, *args, **kwargs)
                 k, n = _module.index_kpool, hidden_states.shape[0]
-                # Attention reads this buffer in place: k columns per pool slot, then the unfinished pool's tail.
-                slots = topk_indices[:n, : _module.topk_tokens].unflatten(1, (-1, k))
-                forced = capturer.forced_routes
-                if forced is not None:  # recomputed positions take their recorded pools; a 0 code keeps the slot
-                    stored = pool_codes(forced.ids[:n, _rows].flatten(1), slots.shape[1])[..., None]
-                    keep = ~forced.mask[:n, None, None] | (stored == 0)
-                    slots.copy_(torch.where(keep, slots, (stored - 1) * k + torch.arange(k, device=slots.device)))
                 # The last token distinguishes complete pools from a short prefill's partial tail.
-                codes = torch.div(slots[..., -1], k, rounding_mode="floor") + 1
+                last = topk_indices[:n, k - 1 : _module.topk_tokens : k]
+                if (forced := getattr(capturer, "forced_routes", None)) is not None:
+                    slots = topk_indices[:n, : last.shape[1] * k].unflatten(1, (last.shape[1], k))
+                    stored = pool_codes(forced.ids[:n, _rows].flatten(1), last.shape[1])[..., None]
+                    offsets = torch.arange(k, dtype=slots.dtype, device=slots.device)
+                    use = forced.mask[:n, None, None] & (stored != 0)
+                    slots.copy_(torch.where(use, (stored - 1) * k + offsets, slots))
+                codes = torch.div(last, k, rounding_mode="floor") + 1
                 _capture.capture(0, pool_entries(codes, _capture.shape_per_token[1]))
                 return topk_indices
 
