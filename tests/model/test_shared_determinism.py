@@ -49,6 +49,40 @@ def test_model_loader_filters_worker_debug_options():
     assert debug.without_training_debug_options(options) == {"debug": {"num_layers": 2, "full_determinism": True}}
 
 
+def test_precision_override_applies_after_matmul_setting():
+    import torch
+
+    matmul = torch.backends.cuda.matmul
+    previous = (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_fp16_reduced_precision_reduction,
+        matmul.allow_tf32,
+        torch.backends.cudnn.allow_tf32,
+        torch.get_float32_matmul_precision(),
+    )
+    try:
+        debug.configure_matmul_precision({"matmul_precision": "medium"})
+        debug.configure_fp32_precision({"debug": {"fp32_precision": True}})
+        assert torch.get_float32_matmul_precision() == "highest"
+        assert not matmul.allow_bf16_reduced_precision_reduction
+        assert not matmul.allow_fp16_reduced_precision_reduction
+        assert not matmul.allow_tf32
+        assert not torch.backends.cudnn.allow_tf32
+    finally:
+        torch.set_float32_matmul_precision(previous[4])
+        matmul.allow_bf16_reduced_precision_reduction = previous[0]
+        matmul.allow_fp16_reduced_precision_reduction = previous[1]
+        matmul.allow_tf32 = previous[2]
+        torch.backends.cudnn.allow_tf32 = previous[3]
+
+
+def test_precision_settings_reject_invalid_values():
+    with pytest.raises(TypeError, match="must be a bool"):
+        debug.fp32_precision_enabled({"debug": {"fp32_precision": "yes"}})
+    with pytest.raises(ValueError, match="matmul_precision"):
+        debug.configure_matmul_precision({"matmul_precision": "float32"})
+
+
 def test_refused_attention_backward_fails_or_warns(monkeypatch):
     monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
     monkeypatch.setattr(determinism, "flash_attention_deterministic_backward_refusal", lambda *_: "unsupported")

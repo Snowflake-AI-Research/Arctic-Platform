@@ -34,6 +34,10 @@ from arctic_platform.model.implementations.debug.determinism import maybe_partia
 from arctic_platform.model.implementations.debug.determinism import resolve_flash_attention_determinism
 from arctic_platform.model.implementations.debug.determinism import resolve_seed
 from arctic_platform.model.implementations.debug.determinism import withdraw_unsupported_flash_attention_determinism
+from arctic_platform.model.implementations.debug.precision import MATMUL_PRECISIONS
+from arctic_platform.model.implementations.debug.precision import configure_fp32_precision
+from arctic_platform.model.implementations.debug.precision import configure_matmul_precision
+from arctic_platform.model.implementations.debug.precision import fp32_precision_enabled
 
 __all__ = [
     "CHECKPOINT_PRESERVE_RNG_STATE",
@@ -41,10 +45,14 @@ __all__ = [
     "DEFAULT_SEED",
     "FLASH_ATTENTION_DETERMINISTIC_ENV",
     "FLASH_ATTENTION_DETERMINISTIC_MUST_COMPLY_ENV",
+    "MATMUL_PRECISIONS",
+    "configure_fp32_precision",
     "configure_full_determinism",
+    "configure_matmul_precision",
     "determinism_worker_env",
     "flash_attention_determinism_must_comply",
     "flash_attention_determinism_requested",
+    "fp32_precision_enabled",
     "full_determinism_enabled",
     "full_determinism_must_comply",
     "gradient_norms_per_param",
