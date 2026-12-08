@@ -523,6 +523,14 @@ below the tokenizer's vocabulary, the sampler still masked the model's padded to
 it, so replay emits an empty deny set at that position. A DSS server whose
 `action_masks_from_entries` drops empty sets trains such a request differently.
 
+Which copy decides, until DSS moves to a release containing this change: the on-prem
+server uses this repository's `action_masks_from_entries`, with empty sets kept. The DSS
+server packs masks with its own copy in dss-platform and applies them with the head from
+the `arctic-platform` tag it pins; a tag before this change still drops empty sets in its
+own `action_masks_from_entries`, which only runs when the masks are rebuilt (for
+example when the logits are cut with `logits_to_keep`). Until the pin moves, the same
+request can train differently on the two servers.
+
 ## Prompt-deduplicated packets
 
 A prompt-deduplicated packet is a dense GRPO batch in which every row of a
