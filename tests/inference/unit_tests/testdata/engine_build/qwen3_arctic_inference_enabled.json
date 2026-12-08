@@ -35,6 +35,7 @@
  "kv_cache_dtype": "auto",
  "lora": null,
  "max_model_len": 4096,
+ "max_num_batched_tokens": 2048,
  "max_num_seqs": 1024,
  "quantization": null,
  "reasoning_parser": null,
