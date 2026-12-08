@@ -7,6 +7,7 @@ import textwrap
 import pytest
 
 from arctic_platform.inference.vllm import config
+from arctic_platform.inference.vllm import cosmos3_video_wrapper
 from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
@@ -94,6 +95,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_mamba_completion_refresh",
         lambda: calls.append("mamba_completion_refresh"),
     )
+    monkeypatch.setattr(
+        cosmos3_video_wrapper,
+        "ensure_cosmos3_video_wrapper_fix",
+        lambda: calls.append("cosmos3_video_wrapper"),
+    )
 
     required_patches.apply_required_vllm_patches()
 
@@ -113,6 +119,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",
+        "cosmos3_video_wrapper",
     ]
 
 
