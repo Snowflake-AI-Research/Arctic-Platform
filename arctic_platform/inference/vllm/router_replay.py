@@ -64,9 +64,6 @@ def patch_scheduler_check_stop() -> None:
         sampling_params = request.sampling_params
         assert sampling_params is not None
 
-        if request.num_output_tokens < sampling_params.min_tokens:
-            return False
-
         last_token_id = request.output_token_ids[-1]
         if last_token_id == sampling_params.eos_token_id:
             request.status = RequestStatus.FINISHED_STOPPED
@@ -77,7 +74,9 @@ def patch_scheduler_check_stop() -> None:
             request.stop_reason = last_token_id
             return True
 
-        if _stop_token_sequence_matched(request):
+        # Once min_tokens is reached, a matching DSS suffix wins over the length cap.
+        min_tokens_reached = request.num_output_tokens >= sampling_params.min_tokens
+        if min_tokens_reached and _stop_token_sequence_matched(request):
             return True
 
         if (
@@ -86,6 +85,10 @@ def patch_scheduler_check_stop() -> None:
         ):
             request.status = RequestStatus.FINISHED_LENGTH_CAPPED
             return True
+
+        # vLLM's order: EOS, stop token ids and the length cap all precede min_tokens.
+        if not min_tokens_reached:
+            return False
 
         repetition_detection = sampling_params.repetition_detection
         if repetition_detection is not None and (
@@ -129,9 +132,11 @@ def ensure_router_replay_vllm_patches() -> None:
     patch_aux_output_allow_dcp()
 
     from arctic_platform.inference.vllm.forced_routes import ensure_forced_routes_patch
+    from arctic_platform.inference.vllm.own_route_rows import ensure_own_route_rows
     from vllm.v1.core.sched import scheduler as scheduler_mod
 
     ensure_forced_routes_patch()
+    ensure_own_route_rows()
     if getattr(scheduler_mod.check_stop, "_arctic_router_replay_patch", False):
         return
     from arctic_platform.inference.vllm.glm5next_indexer_replay import ensure_glm5next_indexer_replay

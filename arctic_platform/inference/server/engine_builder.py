@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import copy
 import inspect
 import json
 import logging
@@ -33,6 +34,7 @@ import re
 import shutil
 import stat
 import tempfile
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -44,6 +46,7 @@ from arctic_platform.inference.vllm.startup_error import (
     ENV_VAR as _STARTUP_ERROR_DIR_ENV,
     earliest_startup_error,
 )
+from arctic_platform.inference.vllm.required_patches import log_required_vllm_patches
 from arctic_platform.inference.vllm.xgrammar_stop_mask import ensure_xgrammar_stop_mask_fix
 
 if TYPE_CHECKING:
@@ -500,17 +503,13 @@ class CheckpointLora:
     int_id: int
     name: str
     is_3d: bool
-    # vLLM may reload the adapter from here after an LRU eviction, so it lives as long as the engine.
+    # Cleaned up with the engine: vLLM may reload the adapter from here after an LRU eviction.
     served_dir: tempfile.TemporaryDirectory | None = None
 
 
 @dataclass
 class BuiltEngine:
-    """A started vLLM engine and the serving state Arctic keeps beside it.
-
-    Keep it for as long as ``llm`` serves: ``checkpoint_lora.served_dir`` is
-    deleted when it is garbage-collected.
-    """
+    """A started vLLM engine and the serving state Arctic keeps beside it."""
 
     llm: AsyncLLM
     vllm_config: VllmConfig
@@ -534,8 +533,10 @@ async def build_engine(
     ``engine_kwargs`` and ``extra_env`` are what ``ModelConfig.to_engine_kwargs`` and
     ``ModelConfig.extra_env`` give. ``usage_context`` is passed to
     ``create_engine_config``, which picks vLLM's scheduler defaults by it: a server
-    passes ``UsageContext.OPENAI_API_SERVER`` to get the defaults ``vllm serve`` has. ``engine_kwargs`` is not changed, so a retry
-    with the same dict asks for the same engine; ``extra_env`` stays in ``os.environ``.
+    passes ``UsageContext.OPENAI_API_SERVER`` to get the defaults ``vllm serve``
+    has. ``engine_kwargs`` is not changed, nested values included (vLLM writes
+    into ``speculative_config``), so a retry with the same dict asks for the same
+    engine; ``extra_env`` stays in ``os.environ``.
     Router replay, semi-persistence and its matched baseline
     (``SEMIP_MATCH_COLLECTIVES=1``) need ``InferenceWorker``, so asking for any
     of them raises ``ValueError``. The router-replay sizing keys are validated
@@ -554,6 +555,8 @@ async def build_engine(
     if worker_only:
         raise ValueError(f"build_engine cannot serve {worker_only}: they need InferenceWorker")
     engine_kwargs.pop("enable_return_routed_experts", None)
+    # Deep, after the refusals: vLLM writes its config objects into nested dicts such as speculative_config.
+    engine_kwargs = copy.deepcopy(engine_kwargs)
     prepared = _prepare(engine_kwargs, extra_env=extra_env)
     started = await _start(prepared, usage_context=usage_context)
     try:
@@ -754,6 +757,8 @@ async def _finish(started: _StartedEngine) -> BuiltEngine:
     checkpoint_lora = None
     if started.lora_adapter_path:
         checkpoint_lora = await _load_checkpoint_lora(llm, started.lora_adapter_path)
+    # Once per engine, for the worker and build_engine alike.
+    log_required_vllm_patches()
     return BuiltEngine(
         llm=llm,
         vllm_config=vllm_config,
@@ -806,6 +811,9 @@ async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
             f"LoRA adapter {lora_path} has {len(never_bound)} module(s) that match no served module, "
             f"e.g. {sorted(never_bound)[:3]}"
         )
+    if served_dir is not None:
+        # vLLM may reload the adapter from here after an LRU eviction, so it lives as long as the engine.
+        weakref.finalize(llm, served_dir.cleanup)
     logger.info("Loaded checkpoint LoRA adapter from %s (3d=%s)", lora_path, is_3d)
     return CheckpointLora(int_id=1, name="default", is_3d=is_3d, served_dir=served_dir)
 

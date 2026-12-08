@@ -187,6 +187,26 @@ def test_build_engine_leaves_the_callers_kwargs_alone_when_it_fails(monkeypatch,
     assert engine_kwargs == asked_for
 
 
+def test_build_engine_leaves_the_callers_nested_values_alone(monkeypatch):
+    monkeypatch.setattr(engine_builder, "_prepare", lambda engine_kwargs, **_: engine_kwargs)
+
+    async def start(prepared, **kwargs):
+        # As vLLM's create_speculative_config: it writes its config objects into the dict it was given.
+        prepared["speculative_config"]["target_model_config"] = object()
+        return "started"
+
+    async def finish(started):
+        return started
+
+    monkeypatch.setattr(engine_builder, "_start", start)
+    monkeypatch.setattr(engine_builder, "_finish", finish)
+    engine_kwargs = {"model": "m", "speculative_config": {"method": "ngram", "num_speculative_tokens": 3}}
+
+    asyncio.run(engine_builder.build_engine(engine_kwargs))
+
+    assert engine_kwargs == {"model": "m", "speculative_config": {"method": "ngram", "num_speculative_tokens": 3}}
+
+
 def test_prepare_pops_serving_options_and_applies_extra_env(monkeypatch, tmp_path):
     (tmp_path / "adapter_config.json").write_text('{"target_modules": ["q_proj"]}')
     _stub_prepare_dependencies(monkeypatch)

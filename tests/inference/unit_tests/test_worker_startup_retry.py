@@ -154,7 +154,8 @@ def test_arctic_patch_fallback_stays_flag_independent(monkeypatch):
     assert calls == ["required", "arctic"]
 
 
-def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
+def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="arctic_platform.inference")
     calls = []
 
     class FakeEngineArgs:
@@ -200,6 +201,7 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
 
     assert len(calls) == 2
     assert cleanups == [True], "router-replay shm is released after each failed attempt"
+    assert sum("ran required vLLM patches:" in rec.getMessage() for rec in caplog.records) == 1
     assert worker.state == WorkerLifecycleState.READY
     assert isinstance(worker.llm, FakeAsyncLLM)
 

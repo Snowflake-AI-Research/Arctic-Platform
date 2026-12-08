@@ -28,7 +28,10 @@ the change then re-records it.
 skips ``tests/inference``. Run it before and after changing engine construction.
 To re-record (a vLLM upgrade, or an intended behaviour change), set
 ``ARCTIC_WRITE_ENGINE_BUILD_SNAPSHOTS=1`` on the Arctic code from before your
-change, with the vLLM you are moving to, then run your change without it.
+change, with the vLLM you are moving to, then run your change without it. The
+``api_server`` entry (``build_engine`` with ``UsageContext.OPENAI_API_SERVER``,
+as a server calls it) has its own ``<case>.api_server.json`` snapshots, recorded
+with ``-k api_server`` on code that has it.
 """
 
 import asyncio
@@ -49,17 +52,19 @@ SNAPSHOTS = Path(__file__).parent / "testdata" / "engine_build"
 WRITE_ENV = "ARCTIC_WRITE_ENGINE_BUILD_SNAPSHOTS"
 WRITE = os.environ.get(WRITE_ENV) == "1"
 CHILD_ENV = "ARCTIC_ENGINE_BUILD_SNAPSHOT_CHILD"
-QWEN3 = "Qwen/Qwen3-0.6B"
-NO_THINK_TOKENIZER = "hf-internal-testing/llama-tokenizer"
+# Pinned: a new tokenizer or generation_config upstream would change recorded fields with no code change.
+QWEN3 = ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca")
+NO_THINK_TOKENIZER = ("hf-internal-testing/llama-tokenizer", "d02ad6cb9dd2c2296a6332199fa2fdca5938fef0")
 TOKENIZER_FILES = [
     "config.json", "generation_config.json", "tokenizer*", "vocab.json", "merges.txt", "special_tokens_map.json",
 ]
 
 
-def _download(repo, dest):
+def _download(repo_and_revision, dest):
     from huggingface_hub import snapshot_download
 
-    snapshot_download(repo, local_dir=dest, allow_patterns=TOKENIZER_FILES)
+    repo, revision = repo_and_revision
+    snapshot_download(repo, revision=revision, local_dir=dest, allow_patterns=TOKENIZER_FILES)
     return dest
 
 
@@ -209,6 +214,7 @@ def _snapshot(vllm_config, from_kwargs, state, calls, root):
         hf_text_max_position_embeddings=model.hf_text_config.max_position_embeddings,
         trust_remote_code=model.trust_remote_code,
         max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+        max_num_batched_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
         additional_config=vllm_config.additional_config,
         arctic_patches_applied=_arctic_patches_applied(),
         fp32_lm_head_enabled=_fp32_lm_head_enabled(),
@@ -279,14 +285,14 @@ def build_with_worker(engine_kwargs, extra_env, monkeypatch):
     return captured["vllm_config"], captured["kwargs"], state, calls
 
 
-def build_with_build_engine(engine_kwargs, extra_env, monkeypatch):
+def build_with_build_engine(engine_kwargs, extra_env, monkeypatch, usage_context=None):
     """engine_builder.build_engine(); returns what build_with_worker does."""
     import ray
 
     from arctic_platform.inference.server.engine_builder import build_engine
 
     captured, calls = _capture_engine_start(monkeypatch)
-    built = asyncio.run(build_engine(dict(engine_kwargs), extra_env=extra_env))
+    built = asyncio.run(build_engine(dict(engine_kwargs), extra_env=extra_env, usage_context=usage_context))
     assert not ray.is_initialized()
     lora = built.checkpoint_lora
     state = dict(
@@ -316,7 +322,16 @@ CASES = [
     "qwen3_fp32_lm_head",
     "qwen3_structured_outputs_in_reasoning",
 ]
-BUILDS = {"initialize": build_with_worker, "build_engine": build_with_build_engine}
+def build_as_a_server(engine_kwargs, extra_env, monkeypatch):
+    """build_engine() as a server calls it, with vllm serve's usage context."""
+    from vllm.usage.usage_lib import UsageContext
+
+    return build_with_build_engine(engine_kwargs, extra_env, monkeypatch, UsageContext.OPENAI_API_SERVER)
+
+
+BUILDS = {"initialize": build_with_worker, "build_engine": build_with_build_engine, "api_server": build_as_a_server}
+# initialize and build_engine must build the same engine; a server's build has its own snapshots.
+SNAPSHOT_SUFFIX = {"initialize": "", "build_engine": "", "api_server": ".api_server"}
 
 
 @pytest.mark.parametrize("entry, case", [(entry, case) for entry in BUILDS for case in CASES],
@@ -327,13 +342,13 @@ def test_engine_build_matches_snapshot(entry, case, request, monkeypatch):
     if os.environ.get(CHILD_ENV) != "1":
         _run_in_child(f"{entry}-{case}")
         return
-    if WRITE and entry != "initialize":
-        pytest.skip(f"{WRITE_ENV}=1 records through initialize, which the code before your change also has")
+    if WRITE and entry == "build_engine":
+        pytest.skip(f"{WRITE_ENV}=1 records the shared snapshots through initialize, which code before a change has")
     models = request.getfixturevalue("models")
     engine_kwargs, extra_env = _cases(models)[case]
     vllm_config, from_kwargs, state, calls = BUILDS[entry](engine_kwargs, extra_env, monkeypatch)
     snapshot = _snapshot(vllm_config, from_kwargs, state, calls, models["root"])
-    path = SNAPSHOTS / f"{case}.json"
+    path = SNAPSHOTS / f"{case}{SNAPSHOT_SUFFIX[entry]}.json"
     if WRITE:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(snapshot, indent=1, sort_keys=True) + "\n")
