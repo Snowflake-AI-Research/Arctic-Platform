@@ -1,10 +1,14 @@
 import asyncio
+import threading
+import tracemalloc
 import weakref
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 
 import arctic_platform.inference.server.worker as worker_module
 from arctic_platform.inference.server import router_replay
@@ -30,10 +34,10 @@ class _Cache:
         self.puts = []
         self.put_news = []
 
-    def put(self, sample_id, tensor):
+    def put(self, sample_id, tensor, prefix=None):
         self.puts.append((sample_id, tensor.clone()))
 
-    def put_new(self, sample_id, tensor):
+    def put_new(self, sample_id, tensor, prefix=None):
         self.put_news.append((sample_id, tensor.clone()))
 
 
@@ -81,6 +85,24 @@ def test_result_from_output_caches_routed_experts():
     assert result["router_replay"]["generation_len"] == 1
     assert result["router_replay"]["capture_len"] == 2
     assert result["router_replay"]["routed_experts"] == routed.tolist()
+
+
+@pytest.mark.parametrize("admitted", [True, False], ids=["prefix admitted", "prefix read at completion"])
+def test_the_returned_routing_of_a_continuation_is_its_whole_capture(admitted):
+    rows = torch.from_numpy(np.random.default_rng(0).integers(0, 1 << 16, (9, 2, 2), dtype=np.uint16))
+    cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
+    cache.put_new("rr1:a", rows[:3])
+    cache.put_new("rr1:b", rows[3:5], prefix=cache.get("rr1:a"))  # a two-chunk prefix
+    result = dict(prompt_len=7, generation_len=3)
+    worker_module._maybe_cache_routed_experts(
+        result, final_output=SimpleNamespace(routed_experts=(rows[5:] if admitted else rows).numpy()), cache_tx=cache,
+        sample_id="t", replay_id="rr1:c", prefix_replay_id="rr1:b", request_id="r", replica_label="replica-a",
+        return_back_router_info=True, admitted_prefix=cache.get("rr1:b") if admitted else None,
+    )
+    info = result["router_replay"]
+    assert (info["routed_experts"], info["routed_experts_shape"], info["routed_experts_dtype"]) == (
+        rows.tolist(), [9, 2, 2], "uint16"
+    )
 
 
 def test_result_from_late_exact_output_honors_discard_tombstone():
@@ -185,7 +207,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
         return asyncio.run(worker.generate(prompt, params))["router_replay"]
 
     def cached(replay_id):
-        return cache.get(replay_id)[:, 0, 0].tolist()
+        return cache.get(replay_id).tensor()[:, 0, 0].tolist()
 
     turn1 = generate([1, 2, 3], [4, 5], [10, 11, 12, 13], "rr1:turn-1")
     turn2 = generate(
@@ -215,8 +237,8 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
                 cache.discard(["legacy"])
             else:
                 cache.put("legacy", torch.full((2, 1, 2), 9, dtype=torch.uint8))
-            if change != "insert":
-                assert original() is None
+            if change != "insert":  # the request holds the stored capture itself, not a copy
+                assert original() is not None
 
         marker = generate([1, 2, 3], [4], [1, 2, 3], f"rr1:{change}", during=change_parent,
                           dss_router_replay_prefix_id="legacy")
@@ -236,6 +258,64 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
     prefix_only = dict(max_tokens=1, extra_args=dict(dss_router_replay_prefix_id="rr1:turn-2"))
     with pytest.raises(ValueError, match="dss_router_replay_prefix_id requires dss_router_replay_id"):
         asyncio.run(worker.generate([1], prefix_only))
+
+
+class _TorchAllocations(TorchDispatchMode):
+    """Bytes of new tensor storage returned by the torch ops run under it (a view shares its input's storage)."""
+
+    def __init__(self):
+        super().__init__()
+        self.nbytes = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        inputs = {t.untyped_storage().data_ptr() for t in tree_leaves((args, kwargs)) if isinstance(t, torch.Tensor)}
+        for t in tree_leaves(out):
+            if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:
+                self.nbytes += t.untyped_storage().nbytes()
+        return out
+
+
+@pytest.mark.parametrize("force_routes", [True, False], ids=["prefix admitted", "prefix read at completion"])
+def test_a_continuation_allocates_for_its_own_rows_and_the_prefix_routing_rows_not_for_the_prefix(force_routes):
+    # A capture of 63 rows per position, 3 of them routing rows: a 16,384-position prefix is 4.1 MB.
+    layers, width, prefix_len, own_len = 3, 63, 16384, 256
+    cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 30)
+    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
+    worker._force_routes_enabled, worker._route_layers = force_routes, layers
+    rows = np.random.default_rng(0).integers(0, 1 << 16, (prefix_len + own_len, width, 2), dtype=np.uint16)
+    cache.put_new("rr1:parent", rows[:prefix_len])
+    own, whole, engine_params = rows[prefix_len:].copy(), rows.copy(), []
+
+    async def fake_generate_once(_prompt, params, _request_id, **_kwargs):
+        engine_params.append(params)
+        choice = SimpleNamespace(text="ok", token_ids=[7], finish_reason="stop", logprobs=None)
+        return SimpleNamespace(outputs=[choice], prompt_token_ids=prompt, num_cached_tokens=0, prompt_logprobs=None,
+                               routed_experts=own if params.routed_experts_prompt_start else whole)
+
+    worker._generate_once = fake_generate_once
+    prompt = list(range(prefix_len + own_len))
+    params = dict(max_tokens=1, dss_sample_id="trajectory", dss_router_replay_id="rr1:child",
+                  extra_args=dict(dss_router_replay_prefix_id="rr1:parent"))
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        with _TorchAllocations() as torch_allocations:
+            marker = asyncio.run(worker.generate(prompt, params))["router_replay"]
+        python_peak = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        tracemalloc.stop()
+
+    # Allowed: the request's own rows (stored once), the prefix's routing rows (handed to the engine, at most twice
+    # while they are gathered) and the event loop's own small objects; a single copy of the prefix is 4.1 MB.
+    allowed = 2 * own.nbytes + 2 * rows[:prefix_len, :layers].nbytes + (512 << 10)
+    assert torch_allocations.nbytes + python_peak <= allowed, (torch_allocations.nbytes, python_peak, allowed)
+    child, parent = cache.get("rr1:child"), cache.get("rr1:parent")
+    assert marker["prefix_len"] == prefix_len and torch.equal(child.tensor(), torch.from_numpy(rows))
+    assert child.chunks[0] is parent.chunks[0]  # the prefix by reference
+    if force_routes:
+        assert engine_params[0].extra_args[FORCED_ROUTES_KEY]["rows"] == rows[:prefix_len, :layers].tobytes()
 
 
 @pytest.mark.parametrize("width", [1, 2], ids=["routes", "routes+further"])  # rows per position; one routes
@@ -311,6 +391,16 @@ def test_router_replay_cache_device_is_popped_and_validated_before_engine_start(
     assert kwargs == {"model": "m"}
     with pytest.raises(ValueError, match="router_replay_cache_device must be one of"):
         _pop_router_replay_engine_kwargs({"router_replay_cache_device": "gpu"})
+    key = "router_replay_send_while_generating"
+    for invalid in ("false", 1, None):
+        with pytest.raises(ValueError, match="must be a bool"):
+            _pop_router_replay_engine_kwargs({key: invalid, "router_replay_cache_device": "cpu"})
+    for gpu_cache in ({}, {"router_replay_cache_device": "cuda"}):
+        with pytest.raises(ValueError, match="true only with router_replay_cache_device='cpu'"):
+            _pop_router_replay_engine_kwargs({key: True, **gpu_cache})
+    kwargs = {key: False, "router_replay_cache_device": "cuda", "model": "m"}
+    assert _pop_router_replay_engine_kwargs(kwargs)[key] is False
+    assert kwargs == {"model": "m"}
 
 
 @pytest.mark.parametrize("staging_bytes", [0, -1, True, "8MiB", 1.5])
@@ -340,6 +430,62 @@ def test_tx_cache_is_placed_on_the_configured_device(monkeypatch, cache_device, 
     assert worker._router_replay_tx.max_bytes == 1 << 20
     assert worker._router_replay_tx_on_host is (cache_device == "cpu")
     assert worker._router_replay_staging_bytes == (None if cache_device is None else 1 << 23)
+
+
+@pytest.mark.parametrize("send_while_generating", [True, False])
+def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generating):
+    loop_ran = threading.Event()
+
+    class _Group:
+        def send(self, tx):
+            return {"tensors_sent": 0, "loop_ran_during_send": loop_ran.wait(timeout=0.5)}
+
+    async def run():
+        worker = InferenceWorker.__ray_metadata__.modified_class()
+        engine_kwargs = {"router_replay_cache_device": "cpu"}
+        engine_kwargs["router_replay_send_while_generating"] = send_while_generating
+        router_kwargs = _pop_router_replay_engine_kwargs(engine_kwargs)
+        worker._maybe_init_router_replay_tx({"enable_return_routed_experts": True}, router_kwargs)
+        worker._router_replay_group = _Group()
+        other_work = asyncio.create_task(asyncio.sleep(0))
+        other_work.add_done_callback(lambda _: loop_ran.set())
+        result = await worker.send_router_replay()
+        await other_work
+        return result["loop_ran_during_send"]
+
+    assert asyncio.run(run()) is send_while_generating
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_a_send_even_if_its_caller_is_cancelled():
+    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker._maybe_init_router_replay_tx(
+        {"enable_return_routed_experts": True},
+        {"router_replay_cache_device": "cpu", "router_replay_send_while_generating": True},
+    )
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    closed = []
+
+    def send(tx):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        assert not closed
+        return {"tensors_sent": 0}
+
+    worker._router_replay_group = SimpleNamespace(send=send, close=lambda: closed.append(True))
+    replay = asyncio.create_task(worker.send_router_replay())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        replay.cancel()
+        close = asyncio.create_task(worker.close_router_replay())
+        await asyncio.sleep(0)
+        assert not close.done()
+    finally:
+        release.set()
+        await asyncio.gather(replay, return_exceptions=True)
+    assert (await asyncio.wait_for(close, 2))["status"] == "ok"
+    assert closed == [True]
 
 
 def test_nccl_init_keeps_a_host_tx_cache_and_its_entries(monkeypatch):

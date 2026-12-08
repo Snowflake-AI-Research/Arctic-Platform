@@ -468,6 +468,52 @@ def test_router_replay_queues_after_pause_unary_and_streaming_requests():
     asyncio.run(run())
 
 
+def test_a_send_while_generating_dispatches_and_returns_requests_during_the_send():
+    async def run():
+        replay_started = asyncio.Event()
+        replay_release = asyncio.Event()
+        stream_release = asyncio.Event()
+
+        async def generate(*_):
+            return {"text": "returned during the send"}
+
+        async def send_router_replay():
+            replay_started.set()
+            await replay_release.wait()
+            return {"status": "ok"}
+
+        pool, worker = _scheduler_pool(
+            generate=generate,
+            send_router_replay=send_router_replay,
+            stream_release=stream_release,
+        )
+        pool._router_replay_send_while_generating = True  # what initialize reads from the engine kwargs
+        scheduler = pool._scheduler
+        replay = asyncio.create_task(pool.send_router_replay())
+        await replay_started.wait()
+
+        unary = pool.submit_generate_futures("unary during the send")[0]
+        stream = pool.stream_generate("stream-during-send", "streaming during the send")
+        stream_result = asyncio.create_task(_collect_stream(stream))
+        stream_release.set()
+        try:
+            assert (await asyncio.wait_for(unary, 1))["text"] == "returned during the send"
+            assert (await asyncio.wait_for(stream_result, 1))[-1]["type"] == "completed"
+            assert not replay.done() and not scheduler.paused
+
+            replay_release.set()
+            assert (await asyncio.wait_for(replay, 1))["workers"] == [{"status": "ok"}]
+            worker.freeze_generation.remote.assert_not_awaited()
+            worker.resume_generation.remote.assert_not_awaited()
+        finally:
+            replay_release.set()
+            stream_release.set()
+            await asyncio.gather(replay, stream_result, return_exceptions=True)
+            await scheduler.shutdown()
+
+    asyncio.run(run())
+
+
 def test_router_replay_cancellation_waits_for_unsettled_collective():
     async def run():
         replay_started = asyncio.Event()
