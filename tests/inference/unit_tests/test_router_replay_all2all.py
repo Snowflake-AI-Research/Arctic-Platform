@@ -1,5 +1,11 @@
+import dataclasses
 import logging
 import pickle
+import random
+import weakref
+from collections import Counter
+from collections import defaultdict
+from collections import deque
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -25,19 +31,20 @@ def _sender(rank, held, shape=(4, 2, 2), supports_allow_missing=True, staging_by
     return _PerRankManifest(
         role="sender", rank=rank, held=list(held), shapes={sid: list(shape) for sid in held},
         supports_allow_missing=supports_allow_missing,
-        staging_bytes=staging_bytes, supports_staged_rounds=True, supports_token_ranges=True,
+        staging_bytes=staging_bytes, supports_staged_rounds=True, supports_receiver_staging=True,
+        supports_token_ranges=True,
     )
 
 
 def _receiver(rank, needed, allow_missing=False, supports_allow_missing=True, token_ranges=None):
     return _PerRankManifest(
         role="receiver", rank=rank, needed=list(needed), allow_missing=allow_missing,
-        supports_allow_missing=supports_allow_missing, supports_staged_rounds=True,
+        supports_allow_missing=supports_allow_missing, supports_staged_rounds=True, supports_receiver_staging=True,
         token_ranges=token_ranges, supports_token_ranges=True,
     )
 
 
-_PRE_ROUNDS_FIELDS = ("staging_bytes", "supports_staged_rounds")
+_PRE_ROUNDS_FIELDS = ("staging_bytes", "supports_staged_rounds", "supports_receiver_staging")
 
 
 def _legacy(
@@ -445,3 +452,201 @@ def test_empty_whole_capture_keeps_legacy_nccl_schedule(legacy_role):
         result = receiver.recv(rx, needed_sample_ids=["rr1:a"], token_ranges={"rr1:a": (0, 0)})
         assert result["capture_slices"] == {}
         assert nccl._recv_values == []
+
+
+def _rounds_by_sender(plan, budget):
+    """The rounds a planner without receiver staging derives: each sender's ops fill rounds of at most ``budget``."""
+    rounds, position = [], {}
+    for op in plan:
+        index, used = position.get(op.sender_rank, (0, 0))
+        if used > 0 and used + op.nbytes > budget:
+            index, used = index + 1, 0
+        position[op.sender_rank] = (index, used + op.nbytes)
+        rounds += [[] for _ in range(index + 1 - len(rounds))]
+        rounds[index].append(op)
+    return rounds
+
+
+class _Gathered(Exception):
+    pass
+
+
+class _RecordingPG:
+    """Keeps the manifest a rank publishes, then stops its exchange."""
+
+    def all_gather_obj(self, mine):
+        self.manifest = mine
+        raise _Gathered
+
+
+class _PairNCCL(_FakeNCCL):
+    """Per-pair FIFOs shared by every rank, as NCCL pairs a sender's and a receiver's ops in the order each posts them.
+
+    ``matched`` holds, for each message received, the fuse it was sent in and the fuse it was received in.
+    """
+
+    def __init__(self, rank, wires):
+        super().__init__()
+        self.rank, self.wires, self.matched = rank, wires, []
+
+    def send(self, tensor, dst):
+        self.wires[self.rank, dst].append((self.fuses, tensor.clone()))
+
+    def recv(self, tensor, src):
+        fuse, wire = self.wires[src, self.rank].popleft()
+        self.matched.append((fuse, self.fuses))
+        tensor.copy_(wire)
+
+
+@pytest.fixture
+def device_buffers(monkeypatch):
+    """Tensors allocated on ``cuda`` are held on the host here; ``peak`` is the most bytes of them alive at once."""
+    empty, live, state = torch.empty, weakref.WeakSet(), SimpleNamespace(peak=0)
+
+    def on_device(*args, device=None, **kwargs):
+        if device is None or torch.device(device).type != "cuda":
+            return empty(*args, device=device, **kwargs)
+        buf = empty(*args, **kwargs)
+        live.add(buf)
+        state.peak = max(state.peak, sum(t.nbytes for t in live))
+        return buf
+
+    monkeypatch.setattr(torch, "empty", on_device)
+    return state
+
+
+def _many_to_many(rx_device, budget):
+    """Receivers 0-3 (host RX caches, NCCL device ``rx_device``) and senders 4-7 (sending in place), each manifest
+    as its own rank's group publishes it.
+
+    Each receiver needs a seeded half of 32 captures of 1 to 8 positions (4 bytes each) in a seeded order, half of
+    them as a token slice; receiver 0 also needs one capture larger than ``budget``.
+    """
+    rng = random.Random(0)
+    lengths = [rng.randint(1, 8) for _ in range(32)]
+    captures = {
+        f"rr1:{i}": (torch.arange(n * 4) + 7 * i).to(torch.uint8).reshape(n, 2, 2) for i, n in enumerate(lengths)
+    }
+    needed, ranges = {}, {}
+    for rank in range(4):
+        needed[rank] = rng.sample(sorted(captures), 16)
+        ranges[rank] = {}
+        for sid in needed[rank][::2]:
+            start = rng.randint(0, captures[sid].shape[0])
+            ranges[rank][sid] = (start, rng.randint(start, captures[sid].shape[0]))
+    captures["rr1:big"] = torch.zeros(budget // 4 + 1, 2, 2, dtype=torch.uint8)
+    needed[0].insert(5, "rr1:big")
+    txs = {rank: RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20) for rank in range(4, 8)}
+    for k, (sid, capture) in enumerate(captures.items()):
+        txs[4 + k % 4].put(sid, capture)
+    rxs = {rank: RouterReplayCacheRX(device=torch.device("cpu"), max_bytes=1 << 20) for rank in range(4)}
+    wires, peers = defaultdict(deque), [None] * 8
+    groups = {
+        rank: _group("receiver", rank, peers, _PairNCCL(rank, wires), device=rx_device, staging_bytes=budget)
+        for rank in range(4)
+    }
+    groups.update({rank: _group("sender", rank, peers, _PairNCCL(rank, wires)) for rank in range(4, 8)})
+    calls = {rank: (lambda r=rank: groups[r].send(txs[r])) for rank in range(4, 8)}
+    calls.update({
+        rank: (lambda r=rank: groups[r].recv(rxs[r], needed_sample_ids=needed[r], token_ranges=ranges[r]))
+        for rank in range(4)
+    })
+    manifests = []
+    for rank in range(8):
+        groups[rank].pg = _RecordingPG()
+        with pytest.raises(Exception):  # the exchange stops once the manifest is published
+            calls[rank]()
+        manifests.append(groups[rank].pg.manifest)
+    plan, _ = _compute_plan(manifests)
+    return SimpleNamespace(
+        captures=captures, needed=needed, ranges=ranges, rxs=rxs, groups=groups, calls=calls, manifests=manifests,
+        plan=plan,
+    )
+
+
+def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_round(device_buffers):
+    budget = 40
+    ex = _many_to_many("cuda:0", budget)
+    rounds = _plan_rounds(ex.manifests, ex.plan)
+    for group in ex.groups.values():
+        group.pg = _FakePG(ex.manifests)
+    peaks = {}
+    for rank in (4, 5, 6, 7, 0, 1, 2, 3):  # senders first: a fake send never blocks
+        device_buffers.peak = 0
+        ex.calls[rank]()
+        peaks[rank] = device_buffers.peak
+
+    # Per round, each sender's and each receiver's bytes are within the budget, or are one larger op's.
+    for ops in rounds:
+        for side in ("sender_rank", "recv_rank"):
+            sizes = defaultdict(list)
+            for op in ops:
+                sizes[getattr(op, side)].append(op.nbytes)
+            assert {rank: s for rank, s in sizes.items() if sum(s) > max(budget, max(s))} == {}
+    # Every op runs once, and each sender/receiver pair's ops keep plan order across rounds.
+    flat = [op for ops in rounds for op in ops]
+    assert Counter(flat) == Counter(ex.plan)
+    for pair in {(op.sender_rank, op.recv_rank) for op in ex.plan}:
+        assert [op for op in flat if (op.sender_rank, op.recv_rank) == pair] == [
+            op for op in ex.plan if (op.sender_rank, op.recv_rank) == pair
+        ]
+    # Every rank ran these rounds: one fuse each, each message in the same fuse on both sides, landing exact.
+    assert {group.nccl.fuses for group in ex.groups.values()} == {len(rounds)}
+    for rank, rx in ex.rxs.items():
+        assert all(sent == received for sent, received in ex.groups[rank].nccl.matched)
+        for sid in ex.needed[rank]:
+            start, end = ex.ranges[rank].get(sid, (0, ex.captures[sid].shape[0]))
+            assert torch.equal(rx.pop(sid), ex.captures[sid][start:end])
+        # One round's buffers at a time on the NCCL device.
+        assert peaks[rank] == max(sum(op.nbytes for op in ops if op.recv_rank == rank) for ops in rounds)
+    assert max(peaks.values()) == ex.captures["rr1:big"].nbytes  # the capture larger than the budget, alone
+
+
+def test_receiver_staging_does_not_serialize_the_receivers():
+    # Every receiver needs one 16-byte capture from every sender, receiver by receiver; 16 bytes is one op per round.
+    senders, receivers = range(4, 8), range(4)
+    manifests = [
+        dataclasses.replace(_receiver(r, [f"rr1:{r}-{s}" for s in senders]), staging_bytes=16) for r in receivers
+    ] + [_sender(s, [f"rr1:{r}-{s}" for r in receivers]) for s in senders]
+    plan, _ = _compute_plan(manifests)
+
+    assert len(_plan_rounds(manifests, plan)) == 4  # each rank's own minimum, not one receiver after another
+
+
+def test_without_a_receiver_budget_the_rounds_are_the_senders_rule():
+    ex = _many_to_many("cpu", 40)  # each RX cache on its NCCL device: no receiver advertises a budget
+    assert [m.staging_bytes for m in ex.manifests] == [None] * 8
+    # As a sender whose TX cache is in host memory advertises its budget.
+    manifests = [dataclasses.replace(m, staging_bytes=40) if m.rank == 4 else m for m in ex.manifests]
+
+    rounds = _plan_rounds(manifests, ex.plan)
+
+    assert rounds == _rounds_by_sender(ex.plan, 40) and len(rounds) > 1
+
+
+@pytest.mark.parametrize("older_rank", [4, 0], ids=["sender", "receiver"])
+def test_a_peer_that_predates_receiver_staging_keeps_every_rank_on_the_senders_rule(older_rank):
+    ex = _many_to_many("cuda:0", 40)
+    rounds = _plan_rounds(ex.manifests, ex.plan)
+    # That peer's manifest as it unpickles here: no handshake and, as a receiver, no budget.
+    manifests = [
+        _legacy(dataclasses.replace(m), fields=("staging_bytes", "supports_receiver_staging"))
+        if m.rank == older_rank else m
+        for m in ex.manifests
+    ]
+
+    # Its planner budgets senders only, at the smallest budget any rank advertised, so every rank does.
+    assert _plan_rounds(manifests, ex.plan) == _rounds_by_sender(ex.plan, 40) != rounds
+
+
+@pytest.mark.parametrize("staging_bytes", [None, 1234])
+def test_a_receiver_advertises_the_senders_budget_only_for_a_cache_off_the_nccl_device(monkeypatch, staging_bytes):
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (4096, 1 << 30))  # the default round budget reads it
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 5678)
+    group = _group("receiver", 0, [], device="cuda:0", staging_bytes=staging_bytes)
+    host, nccl_device = torch.device("cpu"), torch.device("cuda:0")
+    budget = group._build_send_manifest({}, cache_device=host).staging_bytes
+
+    assert budget is not None
+    assert group._build_recv_manifest(["rr1:a"], cache_device=host).staging_bytes == budget
+    assert group._build_recv_manifest(["rr1:a"], cache_device=nccl_device).staging_bytes is None
