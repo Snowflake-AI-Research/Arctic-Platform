@@ -139,6 +139,7 @@ def manager_methods(monkeypatch):
         ("sparse_mla_verify_rows", "ensure_sparse_mla_verify_rows_skip_mha"),
         ("sparse_topk_order", "apply_sparse_topk_order_fix"),
         ("kv_group_size", "ensure_kv_group_size_patch"),
+        ("packed_kv_pages", "ensure_packed_kv_pages_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
         ("glm5next_lora", "ensure_glm5next_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
