@@ -999,6 +999,24 @@ def test_sp_ranks_split_kda_only_if_each_gets_requests_and_mla_only_if_each_gets
     assert spans([0, 1], 1, kda=False) == ([[(0, 1)], []], False)
 
 
+def test_kda_head_split_takes_over_an_uneven_request_cut(monkeypatch):
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    def by_requests(cu, tokens):
+        ctx = types.SimpleNamespace(tp=1, sp_chunk=-(-tokens // 2), sp_tokens=tokens, sp_cache={}, turns=None,
+                                    cu_seqlens=torch.tensor(cu, dtype=torch.int32))  # fmt: skip
+        glm5_next._sp_spans(ctx, 2, True)
+        return ctx.sp_cache[("kda_by_requests", True)]
+
+    # A long row and a short one: the only cut leaves rank 1 a tenth of the tokens.
+    assert by_requests([0, 90, 100], 100)
+    monkeypatch.setenv(glm5_next.KDA_HEAD_SPLIT_ENV, "1")
+    assert not by_requests([0, 90, 100], 100)
+    assert by_requests([0, 45, 100], 100)
+
+
 def test_a_turn_plan_rows_kda_replay_cut_out_of_the_batch_is_the_rows_own():
     import types
 

@@ -94,9 +94,10 @@ MEMTRACE_ENV = "ARCTIC_VLLM_ALIGNED_MEMTRACE"
 # "1": each forward-backward starts by returning glibc's free heap pages to the system (malloc_trim), whose arenas
 # otherwise keep what the last call freed.
 MALLOC_TRIM_ENV = "ARCTIC_VLLM_ALIGNED_MALLOC_TRIM"
-# "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
-# instead (same bits), rather than each computing all of them.
+# "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), or the split would leave a
+# copy under KDA_MIN_SHARE of an even share, they split its heads instead (same bits).
 KDA_HEAD_SPLIT_ENV = "ARCTIC_VLLM_ALIGNED_KDA_HEAD_SPLIT"
+KDA_MIN_SHARE = 0.5
 # "1": each sequence-parallel rank runs the MoE's TP ranks it owns for its share of the group's tokens, as the
 # mixers do, gathering an eighth of the experts (_sequence_parallel_moe); same bits.
 SP_MOE_ENV = "ARCTIC_VLLM_ALIGNED_SP_MOE"
@@ -1572,7 +1573,11 @@ def _sp_spans(ctx: Any, size: int, kda: bool) -> tuple[Callable[[int], list[tupl
             copies, bounds = size // tp, _sp_unit_bounds(ctx)
             cuts = [0] + [min(bounds, key=lambda b: abs(b - tokens * c / copies)) for c in range(1, copies)] + [tokens]
             cuts = [max(cuts[: i + 1]) for i in range(len(cuts))]
-            if all(lo < hi for lo, hi in zip(cuts[:-1], cuts[1:])):
+            shares = [hi - lo for lo, hi in zip(cuts[:-1], cuts[1:])]
+            # A planned call's rows can be far apart in length (the cut then lands at the long row's end, leaving one
+            # copy almost nothing): the head split, where enabled, keeps the copies even.
+            balanced = os.environ.get(KDA_HEAD_SPLIT_ENV) != "1" or min(shares) >= KDA_MIN_SHARE * tokens / copies
+            if all(share > 0 for share in shares) and balanced:
                 table = [[(cuts[s % copies], cuts[s % copies + 1])] for s in range(size)]
         ctx.sp_cache[("kda_by_requests", kda)] = table is not None
         if table is None:
