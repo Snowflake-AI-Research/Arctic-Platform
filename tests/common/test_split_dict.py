@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from arctic_platform.common.utils.batch import _split_batch
@@ -377,3 +378,93 @@ class TestBagIsolation(TestCasePlus):
                     "context": {"input_ids": torch.tensor([[1, 3]])},
                 }
             )
+
+
+def test_a_media_batch_is_not_cut_across_workers():
+    import pytest
+
+    from arctic_platform.common.packing import MediaBatchError
+
+    batch = {
+        "input_ids": torch.arange(8).view(4, 2),
+        "attention_mask": torch.ones(4, 2, dtype=torch.long),
+        "pixel_values": torch.zeros(6, 8),
+        "image_grid_thw": torch.tensor([[1, 2, 3]]),
+    }
+    envelope = {"batch": batch, "meta": {"balance_batch": False}, "processing": {"loss_fn": "ap_grpo"}}
+    with pytest.raises(MediaBatchError, match=r"media leaves \['image_grid_thw', 'pixel_values'\]"):
+        _split_batch(envelope, num_workers=2)
+    with pytest.raises(MediaBatchError):
+        _split_batch({**envelope, "batch": [batch]}, num_workers=2)
+    shards, _ = _split_batch(envelope, num_workers=1)
+    torch_assert_equal(shards[0]["batch"]["pixel_values"], batch["pixel_values"])
+
+
+def _two_image_rows():
+    """Two rows of 4 tokens, one 1x2x2-patch image (one merged token at merge 2) per row, at tokens 1."""
+    from arctic_platform.common.packing import IMAGE_TOKEN_TYPE
+
+    input_ids = torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23]])
+    token_types = torch.zeros_like(input_ids)
+    token_types[:, 1] = IMAGE_TOKEN_TYPE
+    pixels = torch.cat([torch.full((4, 3), 0.0), torch.full((4, 3), 1.0)])
+    return {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones_like(input_ids),
+        "mm_token_type_ids": token_types,
+        "action_masks": [[1, 1, 1, 1], [0, 1, 1, 1]],
+        "pixel_values": pixels,
+        "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]]),
+        "image_row_ids": torch.tensor([0, 1]),
+    }
+
+
+def test_split_media_batch_gives_each_chunk_its_rows_images():
+    """Two rows with one image each, cut into two microbatches: each gets its own row's pixels and grid, its row
+    id renumbered to 0; the other leaves are cut as split_dict cuts them."""
+    from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
+    from arctic_platform.common.utils.batch import split_media_batch
+
+    first, second = split_media_batch(_two_image_rows(), 2, QWEN_VL_MEDIA_SPEC, 2)
+    for chunk, row in ((first, 0), (second, 1)):
+        assert chunk["input_ids"].tolist() == [_two_image_rows()["input_ids"][row].tolist()]
+        assert chunk["action_masks"] == [_two_image_rows()["action_masks"][row]]
+        assert chunk["pixel_values"].tolist() == [[float(row)] * 3] * 4
+        assert chunk["image_grid_thw"].tolist() == [[1, 2, 2]]
+        assert chunk["image_row_ids"].tolist() == [0]
+
+
+def _worker_with_model_type(model_type):
+    from types import SimpleNamespace
+
+    from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+
+    worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
+    config = SimpleNamespace(model_type=model_type, vision_config=SimpleNamespace(spatial_merge_size=2))
+    worker.engine = SimpleNamespace(module=SimpleNamespace(config=config))
+    return worker
+
+
+def test_gradient_accumulation_splits_a_media_batch_by_its_rows():
+    worker = _worker_with_model_type("qwen4_exp")
+    first, second = worker._split_for_gradient_accumulation(_two_image_rows(), 2)
+    assert [chunk["image_row_ids"].tolist() for chunk in (first, second)] == [[0], [0]]
+    assert [chunk["pixel_values"][0, 0].item() for chunk in (first, second)] == [0.0, 1.0]
+
+
+def test_gradient_accumulation_refuses_media_a_model_has_no_spec_for():
+    from arctic_platform.common.packing import MediaBatchError
+
+    worker = _worker_with_model_type("llava")
+    with pytest.raises(MediaBatchError, match="model_type 'llava' has no media spec"):
+        worker._split_for_gradient_accumulation(_two_image_rows(), 2)
+    # One microbatch is not a split: its media reaches the model whole, as before.
+    (whole,) = worker._split_for_gradient_accumulation(_two_image_rows(), 1)
+    assert whole["image_row_ids"].tolist() == [0, 1]
+
+
+def test_gradient_accumulation_of_a_text_batch_is_unchanged():
+    worker = _worker_with_model_type("llava")
+    batch = {key: value for key, value in _two_image_rows().items() if key in ("input_ids", "attention_mask")}
+    chunks = worker._split_for_gradient_accumulation(batch, 2)
+    assert [chunk["input_ids"].tolist() for chunk in chunks] == [[[10, 11, 12, 13]], [[20, 21, 22, 23]]]

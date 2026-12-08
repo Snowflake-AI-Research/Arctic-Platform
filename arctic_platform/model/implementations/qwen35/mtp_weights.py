@@ -31,6 +31,8 @@ from arctic_platform.model.implementations.moe.preserved_weights import (
 )
 from arctic_platform.model.implementations.moe.preserved_weights import open_preserved_weight
 from arctic_platform.model.implementations.moe.preserved_weights import read_preserved_weight
+from arctic_platform.model.implementations.moe.preserved_weights import warn_unavailable_prediction_weights
+from arctic_platform.model.weight_export import CollectiveWeightExportError
 
 _STATE_ATTRIBUTE = "_ap_preserved_mtp_weights"
 _FAILURE_ATTRIBUTE = "_ap_preserved_mtp_failure"
@@ -152,6 +154,8 @@ def capture_mtp_weights(model: nn.Module, source_path: Path) -> None:
         dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
         setattr(model, _FAILURE_ATTRIBUTE, failure[0])
+        if is_master:
+            warn_unavailable_prediction_weights(source_path, "Qwen MTP weights", failure[0])
         return
     if is_master:
         setattr(model, _STATE_ATTRIBUTE, tuple(sorted(preserved, key=lambda weight: weight.name)))
@@ -177,7 +181,7 @@ def prepare_preserved_weights_for_export(model: nn.Module, iterator, *, descript
     if distributed:
         dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
-        raise RuntimeError(f"Cannot export preserved {description}: {failure[0]}") from cause
+        raise CollectiveWeightExportError(f"Cannot export preserved {description}: {failure[0]}") from cause
     return weights
 
 
@@ -203,7 +207,7 @@ def finish_preserved_weight_export(preserved, emitted: set[str], *, description:
     if distributed:
         dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
-        raise RuntimeError(f"Cannot finish preserved {description} export: {failure[0]}") from cause
+        raise CollectiveWeightExportError(f"Cannot finish preserved {description} export: {failure[0]}") from cause
     try:
         if is_master:
             for name, tensor in preserved.weights:
@@ -216,13 +220,9 @@ def finish_preserved_weight_export(preserved, emitted: set[str], *, description:
             raise
     finally:
         if distributed:
-            try:
-                dist.broadcast_object_list(failure, src=0)
-            except Exception:
-                if cause is None:
-                    raise
+            dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
-        raise RuntimeError(f"Cannot finish preserved {description} export: {failure[0]}") from cause
+        raise CollectiveWeightExportError(f"Cannot finish preserved {description} export: {failure[0]}") from cause
 
 
 def preserved_mtp_names(model: nn.Module):

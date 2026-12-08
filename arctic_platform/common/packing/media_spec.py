@@ -25,6 +25,11 @@ The Qwen-VL entry: placeholder ids from the config's ``image_token_id`` / ``vide
 ``IMAGE_MEDIA`` and ``VIDEO_MEDIA``, ``t * h * w / merge**2`` tokens per item, and ``[4, 1, T]`` M-RoPE positions
 (``mrope_position_ids``).
 
+``run_pipeline`` takes its media kinds, its spatial merge factor and its position ids from the spec of the engine's
+``model_type``. A model type with no spec keeps what ``run_pipeline`` did before specs: ``pixel_values`` and
+``image_grid_thw`` reach the engine as sent (no M-RoPE positions, no row ids; the model builds its own positions), and
+any other media key is refused for it.
+
 Only ``qwen4_exp`` is registered: its Arctic modeling takes ``[4, 1, T]`` M-RoPE ``position_ids`` and both
 ``pixel_values`` and ``pixel_values_videos``. Other Qwen vision-language model types are left out until their Arctic
 code path does the same: Arctic's own ``qwen3_5_moe`` modeling flattens ``position_ids.view(-1)`` to find its packed
@@ -87,6 +92,9 @@ class MediaSpec:
       call carrying ``media`` (its media leaves, by this spec's keys).
     * ``item_tokens(grid_thw, spatial_merge_size)`` -- ``[items]`` token count of each ``[items, 3]`` grid; a
       video's tokens split evenly over its ``t`` frames. Defaults to ``t * h * w / merge**2``.
+    * ``processor_layout(kind, data)`` -- one item's ``(values, grid)`` in the batch layout from vLLM's processor
+      output ``data`` (``MediaPreprocessor``), for a model whose processor returns another layout. ``None`` reads
+      the batch's own leaf names, as vLLM's Qwen-VL processors return them.
     """
 
     kinds: Tuple[MediaKind, ...]
@@ -94,6 +102,7 @@ class MediaSpec:
     spatial_merge_size: Callable[[Any], int]
     position_ids: Callable[[Mapping[str, Any], torch.Tensor, torch.Tensor, int], torch.Tensor]
     item_tokens: Callable[[torch.Tensor, int], torch.Tensor] = merged_item_tokens
+    processor_layout: Optional[Callable[[MediaKind, Any], Tuple[Any, Any]]] = None
 
     def __post_init__(self) -> None:
         names = [kind.name for kind in self.kinds]
