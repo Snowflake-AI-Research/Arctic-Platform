@@ -22,6 +22,7 @@ from vllm.utils.math_utils import cdiv, round_up  # noqa: E402
 from vllm.v1.core import kv_cache_planning as planning  # noqa: E402
 from vllm.v1.core import kv_cache_utils  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
+from vllm.v1.engine.core import EngineCore  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
     CircularBufferSpec,
     MambaSpec,
@@ -207,6 +208,23 @@ def test_uniform_pages_keep_native_groups(layout):
     assert enabled == planning.get_global_kv_cache_groups(cfg, [specs])
 
 
+@pytest.mark.parametrize("value", ["true", 1, None, []])
+def test_non_boolean_option_is_rejected_at_config_creation(value):
+    with pytest.raises(ValueError, match="arctic_packed_kv_pages.*boolean"):
+        VllmConfig(additional_config={PACKED_KV_PAGES_KEY: value})
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_boolean_option_is_accepted_at_config_creation(value):
+    assert VllmConfig(additional_config={PACKED_KV_PAGES_KEY: value}).additional_config[PACKED_KV_PAGES_KEY] is value
+
+
+def test_prebuilt_config_is_revalidated_before_cache_initialization():
+    config = _Ns(additional_config={PACKED_KV_PAGES_KEY: "true"})
+    with pytest.raises(ValueError, match="arctic_packed_kv_pages.*boolean"):
+        EngineCore._initialize_kv_caches(object.__new__(EngineCore), config)
+
+
 def test_kv_transfer_keeps_native_groups():
     cfg = _Config(1, None, packed=True)
     cfg.kv_transfer_config = _Ns(kv_connector="NixlConnector")
@@ -225,6 +243,41 @@ def test_mixed_state_sizes_keep_the_sliding_window_group():
         specs[f"state{i}"] = replace(layers["model.layers.0.mamba"], shapes=((width,),), dtypes=(torch.float32,))
     groups = planning.get_global_kv_cache_groups(cfg, [specs])
     assert [g.layer_names for g in groups if "sw0" in g.layer_names] == [["sw0", "sw1", "sw2"]]
+    cfg.additional_config.clear()
+    assert groups == planning.get_global_kv_cache_groups(cfg, [specs])
+
+
+def test_regrouping_other_layers_falls_back_to_native():
+    cfg = _Config(1, None, packed=False)
+    layers = layer_specs(1, torch.bfloat16)
+    specs = {"attn": layers["model.layers.3.attn"]}
+    specs.update({f"sw{i}": layers["draft.layers.0.attn"] for i in range(9)})
+    specs.update({
+        f"state{i}": replace(layers["model.layers.0.mamba"], page_size_padded=1_310_720)
+        for i in range(12)
+    })
+    native = planning.get_global_kv_cache_groups(cfg, [specs])
+    native_stride = planning._pool_bytes_per_block(cfg, native)
+    cfg.additional_config[PACKED_KV_PAGES_KEY] = True
+    enabled = planning.get_global_kv_cache_groups(cfg, [specs])
+    assert enabled == native
+    assert planning._pool_bytes_per_block(cfg, enabled) == native_stride
+    assert sum(isinstance(next(iter(iter_layer_specs(g.kv_cache_spec))), SlidingWindowSpec) for g in native) == 3
+
+
+def test_changed_slab_width_falls_back_to_native():
+    cfg = _Config(1, None, packed=False)
+    layers = layer_specs(1, torch.bfloat16)
+    specs = {
+        "attn": layers["model.layers.3.attn"],
+        "state": replace(layers["model.layers.0.mamba"], page_size_padded=1_310_720),
+    }
+    native = planning.get_global_kv_cache_groups(cfg, [specs])
+    native_stride = planning._pool_bytes_per_block(cfg, native)
+    cfg.additional_config[PACKED_KV_PAGES_KEY] = True
+    enabled = planning.get_global_kv_cache_groups(cfg, [specs])
+    assert enabled == native
+    assert planning._pool_bytes_per_block(cfg, enabled) == native_stride == 1_310_720
 
 
 @pytest.mark.parametrize("dcp,draft", CASES)

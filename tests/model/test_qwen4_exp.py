@@ -831,6 +831,31 @@ def test_qwen38_full_hf_export_uses_family_export_builder():
     assert integration._adapter().hf_weight_export is integration._build_iter_full_hf_weights
 
 
+def test_qwen38_uneven_ple_export_matches_transformers_checkpoint_split(monkeypatch):
+    from types import SimpleNamespace
+
+    from transformers.core_model_loading import Chunk
+
+    from arctic_platform.model.implementations.qwen38 import deepspeed_integration as integration
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(text_config=SimpleNamespace(split_ngram_parts=3))
+    name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    tensor = torch.arange(40).reshape(10, 4)
+
+    def ordinary(*, include_skipped=False):
+        yield name, tensor
+
+    monkeypatch.setattr(integration.qwen_ds, "_build_iter_full_hf_weights_with_mtp", lambda model: ordinary)
+    targets = [name.removesuffix(".weight") + f".shard_{index}.weight" for index in range(3)]
+    expected = Chunk(dim=0).convert({name: tensor}, [name], targets)
+    exported = dict(integration._build_iter_full_hf_weights(model)(include_skipped=True))
+    assert [weight.shape[0] for weight in expected.values()] == [4, 4, 2]
+    assert exported.keys() == expected.keys()
+    for key, wanted in expected.items():
+        torch.testing.assert_close(exported[key], wanted, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("parts", [0, -1, True, 1.5, "128"])
 def test_qwen38_full_hf_export_rejects_invalid_ple_part_count(monkeypatch, parts):
     from types import SimpleNamespace

@@ -15,8 +15,29 @@
 
 """Required vLLM compatibility patches independent of Arctic optimizations."""
 
+import importlib.metadata
+import json
+import logging
+
+logger = logging.getLogger(__name__)
+_ran_patch_helpers = "(batch not invoked)"
+
+
+def _package_identity() -> str:
+    # PEP 610: only a VCS install records its commit; an import from PYTHONPATH has no distribution metadata.
+    try:
+        dist = importlib.metadata.distribution("arctic_platform")
+        version = dist.version
+        commit = json.loads(dist.read_text("direct_url.json") or "{}").get("vcs_info", {}).get("commit_id", "unknown")
+    except importlib.metadata.PackageNotFoundError:
+        return "Arctic-Platform (not installed)"
+    except Exception:  # Package metadata is optional startup telemetry.
+        return "Arctic-Platform (unreadable metadata)"
+    return f"Arctic-Platform {version} (commit {commit})"
+
 
 def apply_required_vllm_patches() -> None:
+    global _ran_patch_helpers
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
@@ -28,21 +49,34 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
     from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch
     from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
+    from arctic_platform.inference.vllm.sparse_mla_verify_rows import ensure_sparse_mla_verify_rows_skip_mha
+    from arctic_platform.inference.vllm.sparse_topk_order import apply_sparse_topk_order_fix
     from arctic_platform.inference.vllm.spec_decode_grammar import ensure_spec_decode_grammar_fix
     from arctic_platform.inference.vllm.tp_spec_decode_sync import ensure_tp_spec_decode_sync
     from arctic_platform.inference.vllm.xgrammar_stop_mask import ensure_xgrammar_stop_mask_fix
 
-    ensure_router_replay_vllm_patches()
-    ensure_decoded_tail_prefix_hit()
-    ensure_xgrammar_stop_mask_fix()
-    ensure_spec_decode_grammar_fix()
-    ensure_deepseek_v41_lora()
-    ensure_dense_prompt_logprobs_patch()
-    apply_hybrid_state_fixes()
-    ensure_tp_spec_decode_sync()
-    ensure_glm5next_lora()
-    ensure_kv_group_size_patch()
-    ensure_packed_kv_pages_patch()
-    ensure_dflash_max_position_patch()
-    ensure_mrope_yarn_fix()
-    ensure_mamba_completion_refresh()
+    patches = (
+        ensure_router_replay_vllm_patches,
+        ensure_decoded_tail_prefix_hit,
+        ensure_xgrammar_stop_mask_fix,
+        ensure_spec_decode_grammar_fix,
+        ensure_deepseek_v41_lora,
+        ensure_dense_prompt_logprobs_patch,
+        apply_hybrid_state_fixes,
+        ensure_tp_spec_decode_sync,
+        ensure_sparse_mla_verify_rows_skip_mha,
+        apply_sparse_topk_order_fix,
+        ensure_glm5next_lora,
+        ensure_kv_group_size_patch,
+        ensure_packed_kv_pages_patch,
+        ensure_dflash_max_position_patch,
+        ensure_mrope_yarn_fix,
+        ensure_mamba_completion_refresh,
+    )
+    for patch in patches:
+        patch()
+    _ran_patch_helpers = ", ".join(p.__name__ for p in patches)
+
+
+def log_required_vllm_patches() -> None:
+    logger.info("%s ran required vLLM patches: %s", _package_identity(), _ran_patch_helpers)

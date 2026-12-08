@@ -136,6 +136,8 @@ def manager_methods(monkeypatch):
         ("dense_prompt_logprobs", "ensure_dense_prompt_logprobs_patch"),
         ("hybrid_state_fixes", "apply_hybrid_state_fixes"),
         ("tp_spec_decode_sync", "ensure_tp_spec_decode_sync"),
+        ("sparse_mla_verify_rows", "ensure_sparse_mla_verify_rows_skip_mha"),
+        ("sparse_topk_order", "apply_sparse_topk_order_fix"),
         ("kv_group_size", "ensure_kv_group_size_patch"),
         ("packed_kv_pages", "ensure_packed_kv_pages_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
