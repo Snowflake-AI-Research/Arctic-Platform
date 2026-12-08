@@ -210,6 +210,7 @@ def _snapshot(vllm_config, from_kwargs, worker, calls, root):
         hf_text_max_position_embeddings=model.hf_text_config.max_position_embeddings,
         trust_remote_code=model.trust_remote_code,
         max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+        max_num_batched_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
         additional_config=vllm_config.additional_config,
         arctic_patches_applied=_arctic_patches_applied(),
         fp32_lm_head_enabled=_fp32_lm_head_enabled(),
