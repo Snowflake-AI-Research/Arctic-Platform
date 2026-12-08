@@ -687,44 +687,61 @@ def test_replay_returns_empty_mask_for_empty_content_span(monkeypatch):
     }
 
 
-def test_replay_returns_empty_mask_when_rows_are_allow_all(monkeypatch):
+def _replay_with_allowed(monkeypatch, allowed, *, completion_token_ids, text):
     from vllm.sampling_params import StructuredOutputsParams
 
     replay = _install_fake_replay(monkeypatch)
 
-    class AllowAllCompiler:
+    class StepCompiler(_FakeXgrammar.GrammarCompiler):
         def compile_json_schema(self, spec, any_whitespace=True):
-            return {"kind": "json", "spec": spec, "allowed": [set(range(_FakeTokenizer.vocab_size))]}
+            return {"kind": "json", "spec": spec, "allowed": allowed}
 
-    class AllowAllGrammarCompiler(_FakeXgrammar.GrammarCompiler):
-        def compile_json_schema(self, *args, **kwargs):
-            return AllowAllCompiler().compile_json_schema(*args, **kwargs)
+    class StepXgrammar(_FakeXgrammar):
+        GrammarCompiler = StepCompiler
 
-    class AllowAllXgrammar(_FakeXgrammar):
-        GrammarCompiler = AllowAllGrammarCompiler
-
-    monkeypatch.setattr(replay, "_xgrammar", lambda: AllowAllXgrammar)
+    monkeypatch.setattr(replay, "_xgrammar", lambda: StepXgrammar)
     replay._TOKENIZER_CONTEXTS.clear()
     replay._COMPILED_GRAMMARS.clear()
-
-    masks = replay.build_action_masks_for_output(
+    return replay.build_action_masks_for_output(
         prompt_token_ids=[1],
-        completion_token_ids=[5],
-        text="{",
-        sampling_params=SimpleNamespace(
-            structured_outputs=StructuredOutputsParams(json={"type": "object"})
-        ),
+        completion_token_ids=completion_token_ids,
+        text=text,
+        sampling_params=SimpleNamespace(structured_outputs=StructuredOutputsParams(json={"type": "object"})),
         tokenizer=_FakeTokenizer(),
+    )
+
+
+def test_replay_keeps_an_empty_deny_set_where_the_grammar_allows_every_token(monkeypatch):
+    # The sampler's bitmask spans the model's padded vocabulary, so an all-allowed step still masked the tokens past
+    # the tokenizer's 16: the position is kept, with an empty deny set.
+    masks = _replay_with_allowed(
+        monkeypatch, [set(range(_FakeTokenizer.vocab_size))], completion_token_ids=[5], text="{"
     )
 
     assert masks == {
         "seq_len": 2,
         "vocab_size": 16,
-        "positions": [],
-        "set_indices": [],
-        "set_modes_allow": [],
-        "set_offsets": [0],
+        "positions": [1],
+        "set_indices": [0],
+        "set_modes_allow": [False],
+        "set_offsets": [0, 0],
         "token_ids": [],
+    }
+
+
+def test_replay_mixes_an_all_allowed_step_with_a_constrained_one(monkeypatch):
+    masks = _replay_with_allowed(
+        monkeypatch, [set(range(_FakeTokenizer.vocab_size)), {6, 7}], completion_token_ids=[5, 6], text="{}"
+    )
+
+    assert masks == {
+        "seq_len": 3,
+        "vocab_size": 16,
+        "positions": [1, 2],
+        "set_indices": [0, 1],
+        "set_modes_allow": [False, True],
+        "set_offsets": [0, 0, 2],
+        "token_ids": [6, 7],
     }
 
 
