@@ -569,7 +569,7 @@ These are the things this design does not settle and should not pretend to.
 
 1. **What exactly does `vllm_child` accept?** Section 4's projection is a rule
    with a hole in it. Needs reading `vllm_child.py`'s engine construction and
-   comparing against `worker.py`'s `AsyncEngineArgs` path, then writing the
+   comparing against the `AsyncEngineArgs` path (`engine_builder._create_async_engine_args`), then writing the
    whitelist against that rather than against a guess.
 2. **Is the `generate()` warm-up load-bearing?** vLLM captures CUDA graphs
    during engine init, so the generation is probably a smoke test rather than a

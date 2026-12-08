@@ -48,17 +48,19 @@ SNAPSHOTS = Path(__file__).parent / "testdata" / "engine_build"
 WRITE_ENV = "ARCTIC_WRITE_ENGINE_BUILD_SNAPSHOTS"
 WRITE = os.environ.get(WRITE_ENV) == "1"
 CHILD_ENV = "ARCTIC_ENGINE_BUILD_SNAPSHOT_CHILD"
-QWEN3 = "Qwen/Qwen3-0.6B"
-NO_THINK_TOKENIZER = "hf-internal-testing/llama-tokenizer"
+# Pinned: a new tokenizer or generation_config upstream would change recorded fields with no code change.
+QWEN3 = ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca")
+NO_THINK_TOKENIZER = ("hf-internal-testing/llama-tokenizer", "d02ad6cb9dd2c2296a6332199fa2fdca5938fef0")
 TOKENIZER_FILES = [
     "config.json", "generation_config.json", "tokenizer*", "vocab.json", "merges.txt", "special_tokens_map.json",
 ]
 
 
-def _download(repo, dest):
+def _download(repo_and_revision, dest):
     from huggingface_hub import snapshot_download
 
-    snapshot_download(repo, local_dir=dest, allow_patterns=TOKENIZER_FILES)
+    repo, revision = repo_and_revision
+    snapshot_download(repo, revision=revision, local_dir=dest, allow_patterns=TOKENIZER_FILES)
     return dest
 
 
