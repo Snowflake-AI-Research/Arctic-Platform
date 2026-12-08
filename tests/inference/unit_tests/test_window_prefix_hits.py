@@ -21,6 +21,7 @@ from vllm.config import VllmConfig  # noqa: E402
 from vllm.config.cache import _layout_from_name  # noqa: E402
 from vllm.config.speculative import SpeculativeConfig  # noqa: E402
 from vllm.distributed.kv_events import BlockRemoved, BlockStored  # noqa: E402
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.utils.hashing import sha256  # noqa: E402
 from vllm.utils.math_utils import cdiv  # noqa: E402
@@ -516,10 +517,17 @@ def _tokens(seed, n):
     return [(seed * 7_919 + i * 104_729) % 150_000 + 1 for i in range(n)]
 
 
-def test_partial_keys_preserve_events_and_evict_together():
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_partial_keys_preserve_events_and_evict_together(multimodal):
     hasher = kv_cache_utils.get_request_block_hasher(16, sha256, 2)
+    features = [
+        MultiModalFeatureSpec(data=None, modality="image", identifier=f"image{i}",
+                              mm_position=PlaceholderRange(offset=start, length=length))
+        for i, (start, length) in enumerate(((5, 12), (22, 17), (45, 16)))
+    ] if multimodal else None
     request = Request("producer", _tokens(8, 80), sampling_params=SamplingParams(max_tokens=1),
-                      pooling_params=None, block_hasher=hasher)
+                      pooling_params=None, block_hasher=hasher, mm_features=features,
+                      cache_salt="test-salt", session_id="test-session")
     pools = [BlockPool(4, True, 16, enable_kv_cache_events=True, num_hash_lookahead_tokens=2) for _ in range(2)]
     blocks = [pool.get_new_blocks(1)[0] for pool in pools]
     for end in (16, 32, 48):
