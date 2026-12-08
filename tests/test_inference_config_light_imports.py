@@ -18,17 +18,18 @@
 A process that only checks an engine config must not need vLLM, torch or Ray. The pytest process may already have
 imported torch, so the import runs in a fresh interpreter, where an import hook refuses those packages.
 
-Importing ``server.config`` the ordinary way runs the ``server`` package's ``__init__``, which needs vLLM; this
-suite doesn't install it, so the re-export is checked by loading ``server/config.py`` from its file, and the checks
-through the real package skip without vLLM.
+Importing ``server.config`` the ordinary way runs the ``server`` package's ``__init__``, which needs vLLM. This
+suite doesn't install vLLM, so the re-export is imported under a stand-in ``server`` package, and only the check
+through the real package skips without it.
 """
 
 from __future__ import annotations
 
 import ast
-import importlib.util
+import importlib
 import pickle
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,7 @@ import arctic_platform.inference.config as config
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import execute_subprocess_async
 
+_SERVER = "arctic_platform.inference.server"
 _SERVER_CONFIG = Path(config.__file__).parent / "server" / "config.py"
 
 _SCRIPT = """
@@ -56,12 +58,13 @@ class RefuseHeavy(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RefuseHeavy())
 
-from arctic_platform.inference.config import GPUType, ModelConfig, normalize_model_name
+from arctic_platform.inference.config import MODEL_CONFIGS, GPUType, ModelConfig, normalize_model_name
 
 config = ModelConfig(model="m", tensor_parallel_size=2)
 assert pickle.loads(pickle.dumps(config)) == config
 assert normalize_model_name("org/Model-FP8") == "Model"
 assert GPUType("H200") is GPUType.H200
+assert isinstance(MODEL_CONFIGS, dict)
 assert "arctic_platform.inference.server" not in sys.modules
 loaded = sorted(name for name in sys.modules if name.split(".")[0] in HEAVY)
 assert loaded == [], loaded
@@ -69,12 +72,15 @@ print("inference config light imports passed")
 """
 
 
-def _load_server_config():
-    spec = importlib.util.spec_from_file_location("_test_server_config_reexport", _SERVER_CONFIG)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+@pytest.fixture
+def server_config(monkeypatch):
+    # A package with the real __path__ but no __init__ code, so its config submodule imports under its own name.
+    package = types.ModuleType(_SERVER)
+    package.__path__ = [str(_SERVER_CONFIG.parent)]
+    monkeypatch.setitem(sys.modules, _SERVER, package)
+    monkeypatch.delitem(sys.modules, f"{_SERVER}.config", raising=False)
+    yield importlib.import_module(f"{_SERVER}.config")
+    sys.modules.pop(f"{_SERVER}.config", None)
 
 
 def _public_names(path: Path) -> set[str]:
@@ -84,6 +90,8 @@ def _public_names(path: Path) -> set[str]:
             names.add(node.name)
         elif isinstance(node, ast.Assign):
             names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
     return {name for name in names if not name.startswith("_")}
 
 
@@ -93,13 +101,12 @@ class TestInferenceConfigLightImports(TestCasePlus):
         self.assertIn("inference config light imports passed", result.stdout)
 
 
-def test_server_config_re_exports_every_public_name():
+def test_server_config_re_exports_every_public_name(server_config):
     # Callers of the old path must keep finding every public name defined there.
-    assert set(_load_server_config().__all__) == _public_names(Path(config.__file__))
+    assert set(server_config.__all__) == _public_names(Path(config.__file__))
 
 
-def test_server_config_re_exports_the_same_objects():
-    server_config = _load_server_config()
+def test_server_config_re_exports_the_same_objects(server_config):
     for name in server_config.__all__:
         assert getattr(server_config, name) is getattr(config, name), name
 
@@ -109,18 +116,16 @@ def test_server_config_defines_nothing_of_its_own():
     assert _public_names(_SERVER_CONFIG) == set()
 
 
+def test_a_pickle_naming_the_old_module_still_loads(server_config):
+    # Pickles made before the move name the class by its old path. Protocol 0 spells the path out as text.
+    data = pickle.dumps(config.ModelConfig(model="m"), protocol=0)
+    old = data.replace(config.__name__.encode(), server_config.__name__.encode())
+    assert old != data
+    assert pickle.loads(old) == config.ModelConfig(model="m")
+
+
 def test_real_server_package_exports_the_moved_class():
-    pytest.importorskip("vllm")
-    import arctic_platform.inference.server as server
+    server = pytest.importorskip(_SERVER, reason="the server package's __init__ needs vLLM, torch and Ray")
     import arctic_platform.inference.server.config as server_config
 
     assert server.ModelConfig is server_config.ModelConfig is config.ModelConfig
-
-
-def test_a_pickle_naming_the_old_module_still_loads():
-    # Pickles made before the move name the class by its old path. Protocol 0 spells the path out as text.
-    pytest.importorskip("vllm")
-    data = pickle.dumps(config.ModelConfig(model="m"), protocol=0)
-    old = data.replace(b"arctic_platform.inference.config", b"arctic_platform.inference.server.config")
-    assert old != data
-    assert pickle.loads(old) == config.ModelConfig(model="m")
