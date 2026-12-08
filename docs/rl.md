@@ -518,8 +518,10 @@ workers leave `action_masks` on the host rather than copying them to the device.
 
 A mask set with no tokens still constrains here: at a constrained position an empty deny
 set masks every token at or past the mask's `vocab_size`, and an empty allow set rejects
-every label. The DSS server's own `action_masks_from_entries` still drops such a set, so
-the same request trains differently there until that copy matches.
+every label. Structured-output replay keeps them too: where the grammar allows every token
+below the tokenizer's vocabulary, the sampler still masked the model's padded tokens past
+it, so replay emits an empty deny set at that position. A DSS server whose
+`action_masks_from_entries` drops empty sets trains such a request differently.
 
 ## Prompt-deduplicated packets
 

@@ -678,3 +678,27 @@ def test_an_explicit_none_is_removed_from_an_unmasked_request():
     check_request_action_masks(request, loss_object=None, applies_action_masks=False)
 
     assert "action_masks" not in request["kwargs"] and "action_masks" not in request["context"]
+
+
+def test_action_masks_from_entries_keeps_an_empty_allow_set():
+    masks = action_masks_from_entries(seq_len=4, vocab_size=VOCAB, entries=[(1, True, ()), (2, False, ())])
+
+    assert masks is not None
+    assert masks["positions"] == [1, 2]
+    assert masks["set_modes_allow"] == [True, False]
+    assert masks["set_offsets"] == [0, 0, 0]
+    assert masks["token_ids"] == []
+
+
+def test_an_empty_allow_set_rejects_every_label_but_an_ignored_one():
+    # Row 0's unpadded labels are [6, 7, -100]: position 1 constrains label 6, position 3 would constrain -100.
+    empty_allow = action_masks_from_entries(seq_len=3, vocab_size=VOCAB, entries=[(1, True, ())])
+    with pytest.raises(ValueError, match=r"action_masks\[0\] rejects label 6 at position 1"):
+        check_request_action_masks(_request(_batch([empty_allow, None])), loss_object=None, applies_action_masks=True)
+
+    # With row 0's label 7 ignored, an empty allow set at position 2, which constrains it, rejects nothing.
+    labels = torch.tensor([[-100, 6, -100, -100], [2, 3, 4, -100]])
+    on_ignored = action_masks_from_entries(seq_len=3, vocab_size=VOCAB, entries=[(2, True, ())])
+    check_request_action_masks(
+        _request(_batch([on_ignored, None], labels=labels)), loss_object=None, applies_action_masks=True
+    )

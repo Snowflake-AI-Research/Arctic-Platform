@@ -695,13 +695,13 @@ def build_action_masks_for_output(
             )
         xgr.reset_token_bitmask(bitmask)
         matcher.fill_next_token_bitmask(bitmask, 0)
-        entry = action_mask_entry_from_bitmask_words(
-            _bitmask_row_words(bitmask[0]),
-            position=position,
-            vocab_size=replay_grammar.vocab_size,
+        entries.append(
+            action_mask_entry_from_bitmask_words(
+                _bitmask_row_words(bitmask[0]),
+                position=position,
+                vocab_size=replay_grammar.vocab_size,
+            )
         )
-        if entry is not None:
-            entries.append(entry)
         if not matcher.accept_token(token_id):
             context = _replay_error_context(
                 completion_ids=completion_ids,
