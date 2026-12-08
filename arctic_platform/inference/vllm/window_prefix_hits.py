@@ -33,7 +33,9 @@ from dataclasses import fields, replace
 from functools import wraps
 from typing import Any
 
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id, maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import SlidingWindowSpec, UniformTypeKVCacheSpecs, iter_layer_specs
 
@@ -52,6 +54,47 @@ def window_prefix_hits_enabled(vllm_config: Any) -> bool:
 
 class HashGrainSlidingWindowSpec(SlidingWindowSpec):
     """A sliding-window layer whose group takes prefix hits at the hash grain."""
+
+
+def _cache_window_prefix(pool, request, block, num_tokens, group_id):
+    """Add one hash without discarding the block's existing prefix keys."""
+    block_hash = pool._get_partial_block_hash(request, num_tokens)
+    key = make_block_hash_with_group_id(block_hash, group_id)
+    if block.block_hash == key or pool.cached_block_hash_to_block.contain(key, block.block_id):
+        return
+
+    previous_hash, previous_tokens = block.block_hash, block.block_hash_num_tokens
+    pool._insert_block_hash(key, block, num_tokens=num_tokens)
+    if previous_hash is not None and previous_tokens is not None and num_tokens > previous_tokens:
+        # Keep the longest key primary for vLLM's cache accounting.
+        aliases = pool.cached_block_hashes_by_block[block.block_id]
+        aliases.remove(key)
+        aliases.add(previous_hash)
+        block.block_hash, block.block_hash_num_tokens = key, num_tokens
+
+    if pool.enable_kv_cache_events:
+        parent_hash, start = pool._get_partial_block_parent_hash_and_start(request, num_tokens)
+        mm_idx = 0
+        features = request.mm_features
+        if start > 0 and features:
+            last_pos = features[-1].mm_position
+            if last_pos.offset + last_pos.length > start:
+                mm_idx, _ = get_mm_features_in_window(features, start, num_tokens)
+        extra_keys, _ = pool.generate_event_extra_keys(request, start, num_tokens, mm_idx)
+        pool.kv_event_queue.append(
+            pool._build_block_stored_event(
+                request,
+                block_hashes=[maybe_convert_block_hash(block_hash)],
+                parent_block_hash=maybe_convert_block_hash(parent_hash) if parent_hash is not None else None,
+                start_token_idx=start,
+                end_token_idx=num_tokens,
+                block_size=num_tokens - start,
+                kv_cache_group_id=group_id,
+                extra_keys_list=[extra_keys],
+                lookahead_token_ids=[pool.get_lookahead_token_ids(request, num_tokens)]
+                if pool.num_hash_lookahead_tokens else None,
+            )
+        )
 
 
 class HashGrainSlidingWindowManager(SlidingWindowManager):
@@ -137,18 +180,18 @@ class HashGrainSlidingWindowManager(SlidingWindowManager):
             block = blocks[idx]
             start = idx * self.block_size
             last = min(boundary, start + self.block_size - unit)
-            if block.is_null or block.block_hash_num_tokens == last:
+            if block.is_null:
+                continue
+            previous = block.block_hash_num_tokens
+            # Full-block promotion removes the aliases; restore them once.
+            next_boundary = (
+                start + unit if previous is None or previous >= start + self.block_size else previous + unit
+            )
+            if next_boundary > last:
                 continue
             self._rows_written.setdefault(block.block_id, max(request.num_computed_tokens - start, 0))
-            # A longer primary replaces all shorter keys. Install it first, then restore its interior aliases.
-            for end in range(last, start, -unit):
-                self.block_pool.cache_partial_block(
-                    request=request,
-                    block=block,
-                    num_tokens=end,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                    block_size=self.block_size,
-                )
+            for end in range(next_boundary, last + unit, unit):
+                _cache_window_prefix(self.block_pool, request, block, end, self.kv_cache_group_id)
 
 
 def _hash_grain_group(group, block_size):

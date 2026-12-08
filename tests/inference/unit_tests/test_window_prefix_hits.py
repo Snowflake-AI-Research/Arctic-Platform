@@ -20,15 +20,18 @@ from vllm import envs  # noqa: E402
 from vllm.config import VllmConfig  # noqa: E402
 from vllm.config.cache import _layout_from_name  # noqa: E402
 from vllm.config.speculative import SpeculativeConfig  # noqa: E402
+from vllm.distributed.kv_events import BlockRemoved, BlockStored  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.utils.hashing import sha256  # noqa: E402
 from vllm.utils.math_utils import cdiv  # noqa: E402
 from vllm.v1.attention.backend import MultipleOf  # noqa: E402
 from vllm.v1.core import kv_cache_planning as planning  # noqa: E402
 from vllm.v1.core import kv_cache_utils  # noqa: E402
+from vllm.v1.core.block_pool import BlockPool  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager  # noqa: E402
+from vllm.v1.core.sched.scheduler import Scheduler  # noqa: E402
 from vllm.v1.engine.core import EngineCore  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
     AttentionSpec,
@@ -48,6 +51,7 @@ from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_page
 from arctic_platform.inference.vllm.window_prefix_hits import WINDOW_PREFIX_HITS_KEY  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import HashGrainSlidingWindowManager  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import HashGrainSlidingWindowSpec  # noqa: E402
+from arctic_platform.inference.vllm.window_prefix_hits import _cache_window_prefix  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import ensure_window_prefix_hits_patch  # noqa: E402
 
 BLOCK = 640
@@ -510,6 +514,84 @@ class Engine:
 
 def _tokens(seed, n):
     return [(seed * 7_919 + i * 104_729) % 150_000 + 1 for i in range(n)]
+
+
+def test_partial_keys_preserve_events_and_evict_together():
+    hasher = kv_cache_utils.get_request_block_hasher(16, sha256, 2)
+    request = Request("producer", _tokens(8, 80), sampling_params=SamplingParams(max_tokens=1),
+                      pooling_params=None, block_hasher=hasher)
+    pools = [BlockPool(4, True, 16, enable_kv_cache_events=True, num_hash_lookahead_tokens=2) for _ in range(2)]
+    blocks = [pool.get_new_blocks(1)[0] for pool in pools]
+    for end in (16, 32, 48):
+        pools[0].cache_partial_block(request, blocks[0], end, 1, 64)
+        _cache_window_prefix(pools[1], request, blocks[1], end, 1)
+    native_events = [event for event in pools[0].take_events() if isinstance(event, BlockStored)]
+    events = pools[1].take_events()
+    assert events == native_events
+    assert blocks[1].block_hash_num_tokens == 48
+    assert all(pools[1].get_cached_block(h, [1]) == [blocks[1]] for h in request.block_hashes[:3])
+    pools[1].evict_blocks({blocks[1].block_id})
+    assert all(pools[1].get_cached_block(h, [1]) is None for h in request.block_hashes[:3])
+    assert len([event for event in pools[1].take_events() if isinstance(event, BlockRemoved)]) == 3
+
+
+def test_partial_keys_are_inserted_once_per_boundary_and_restored_on_promotion(monkeypatch):
+    original_init = _Config.__init__
+
+    def fine_hashes(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self.cache_config.prefix_match_unit = 16
+
+    monkeypatch.setattr(_Config, "__init__", fine_hashes)
+    engine = Engine(8, FP8, True, dense=True)
+    (window,) = engine.windows
+    assert window.block_size == 5_120
+    pool = engine.manager.block_pool
+    insert = pool._insert_block_hash
+    inserts = []
+
+    def count_insert(key, block, num_tokens):
+        if kv_cache_utils.get_group_id(key) == window.kv_cache_group_id:
+            inserts.append(num_tokens)
+        return insert(key, block, num_tokens)
+
+    monkeypatch.setattr(pool, "_insert_block_hash", count_insert)
+    request = engine.request("producer", _tokens(9, 5_120))
+    for _ in range(320):
+        engine.step(request, 16)
+    block = window.req_to_blocks[request.request_id][0]
+    assert block.block_hash_num_tokens == 5_120
+    assert len(inserts) <= 640
+    assert all(pool.get_cached_block(h, [window.kv_cache_group_id]) == [block] for h in request.block_hashes)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_scheduler_saves_a_prompt_checkpoint_inside_the_window_block(enabled):
+    engine = Engine(8, BF16, enabled, dense=True)
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.kv_cache_manager = engine.manager
+    scheduler.cache_config = _Ns(block_size=BLOCK)
+    scheduler.block_size, scheduler.hash_block_size = BLOCK * 8, BLOCK
+    scheduler.use_eagle_block_drop = False
+    scheduler.mamba_partial_cache_hit = engine.manager.coordinator.enable_partial_hash_hits
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_prefill_checkpoint_alignment = 16
+    scheduler.mamba_shared_prefix_checkpoint = False
+    scheduler.num_hash_lookahead_tokens = 0
+    scheduler.max_num_scheduled_tokens = 512
+    scheduler.scheduler_config = _Ns(long_prefill_token_threshold=0)
+    prompt = _tokens(40, 4481)
+    request = engine.request("producer", prompt)
+    engine.requests["producer"] = request
+    while request.num_computed_tokens < len(prompt):
+        size = scheduler._mamba_block_aligned_split(request, min(512, len(prompt) - request.num_computed_tokens))
+        assert size > 0
+        engine.step(request, size)
+    engine.decode("producer", _tokens(41, 8))
+    engine.finish("producer")
+    assert engine.start("sibling", prompt[:4480] + _tokens(42, 16)) == 4480
+    if enabled:
+        assert 4480 % engine.windows[0].block_size != 0
 
 
 def two_turns(engine):

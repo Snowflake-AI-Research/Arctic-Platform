@@ -80,3 +80,4 @@ class TestWindowPrefixHitsGPU(TestCasePlus):
             # Separate BF16 engine runs can differ by a rounding step.
             torch_assert_close(torch.tensor(patched["logprobs"]), torch.tensor(native["logprobs"]), rtol=0, atol=1e-3)
         self.assertEqual(results["enabled"]["results"][1]["cached_tokens"], 5120)
+        self.assertEqual(results["enabled"]["results"][3]["cached_tokens"], 4480)

@@ -32,6 +32,7 @@ def main():
         model=model_dir, skip_tokenizer_init=True, load_format="dummy", dtype="bfloat16", seed=17,
         max_model_len=65536, max_num_seqs=2, max_num_batched_tokens=512,
         gpu_memory_utilization=0.07, enforce_eager=True, enable_prefix_caching=True,
+        prefix_match_unit=640, prefix_cache_retention_interval=None,
         tensor_parallel_size=8, decode_context_parallel_size=8, cp_kv_cache_interleave_size=4,
         distributed_executor_backend="mp",
         speculative_config={"method": "dflash", "model": draft_dir, "num_speculative_tokens": 7,
@@ -41,9 +42,11 @@ def main():
     )
     prompt = list(range(2, 126)) * 42
     sibling = prompt + list(range(2, 18))
+    interior_prompt = [127] + prompt[:4480]
+    interior_sibling = interior_prompt[:4480] + [1] * 16
     params = SamplingParams(temperature=0, max_tokens=8, logprobs=1, ignore_eos=True)
     results = []
-    for ids in (prompt, sibling):
+    for ids in (prompt, sibling, interior_prompt, interior_sibling):
         req = llm.generate([{"prompt_token_ids": ids}], params, use_tqdm=False)[0]
         out = req.outputs[0]
         results.append({
