@@ -244,10 +244,10 @@ def register(registry: Registry) -> None:
         runs_in="trainer",
         goal="parity",
         why=(
-            "GLM-5.3-Flash scores its sparse-attention indexer as vLLM does: an fp32 head gate, and Hadamard-rotated"
-            " FP8 query and pooled keys with one power-of-two scale per vector, so that near-ties between pools break"
-            " the same way. It changes which keys are selected, never a gradient. The pooled keys are computed a"
-            " second time in fp32 for each packed segment."
+            "GLM-5.3-Flash selects its sparse-attention keys as vLLM does: an fp32 head gate, and Hadamard-rotated FP8"
+            " query and pooled keys with one power-of-two scale per vector, so that near-ties between pools break the"
+            " same way. Selection runs under no_grad, so only which keys are attended changes. The pooled keys are"
+            " computed a second time in fp32 for each packed segment."
         ),
         remove_when="GPU runs show it does not bring training closer to vLLM, or selection replay is always on",
         source="`loader_options.fp8_indexer`",

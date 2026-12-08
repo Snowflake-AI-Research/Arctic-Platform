@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""With ``fp8``, the trainer attends to the tokens the vLLM 0.33 sampler's GLM-5.3 indexer selected for the same input."""
+"""With ``fp8``, the trainer attends to the tokens the vLLM 0.33 sampler's GLM-5.3 indexer selected for the same input,
+under bf16 autocast too."""
 
+from itertools import pairwise
 from unittest.mock import patch
 
 import pytest
@@ -105,34 +107,28 @@ def test_trainer_selects_the_samplers_tokens_in_packed_rows(device):
     length = sum(ROWS)
     hidden = torch.randn(1, length, 64, dtype=torch.bfloat16).to(device)
     q_resid = torch.randn(1, length, 32, dtype=torch.bfloat16).to(device)
+    mask = torch.ones(1, length, dtype=torch.bool, device=device)
     boundaries = torch.tensor([0, *torch.tensor(ROWS).cumsum(0).tolist()], dtype=torch.int32, device=device)
 
-    # Unpadded packed rows take the fused scorer on CUDA and the general path on CPU.
-    with patch.object(cp, "_unpadded_segment_indices", wraps=cp._unpadded_segment_indices) as fused:
+    with (
+        torch.autocast(device, dtype=torch.bfloat16),
+        patch.object(cp, "_unpadded_segment_indices", wraps=cp._unpadded_segment_indices) as fused,
+    ):
         trainer = cp._select_sparse_indices(
-            indexer,
-            hidden,
-            q_resid,
-            torch.ones(1, length, dtype=torch.bool, device=device),
-            boundaries,
-            cp_group=None,
-            cp_rank=0,
-            fp8=True,
+            indexer, hidden, q_resid, mask, boundaries, cp_group=None, cp_rank=0, fp8=True
         )[0]
     assert fused.call_count == (len(ROWS) if device == "cuda" else 0)
 
-    expected = []
-    for start, end in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
-        expected += [
-            {start + t for t in row} for row in _vllm_tokens(indexer, hidden[0, start:end], q_resid[0, start:end])
-        ]
+    expected = [
+        {start + t for t in row}
+        for start, end in pairwise(boundaries.tolist())
+        for row in _vllm_tokens(indexer, hidden[0, start:end], q_resid[0, start:end])
+    ]
     sparse = sum(max(0, n - (POOLS + 1) * KPOOL + 1) for n in ROWS)
     assert sparse > 200
     assert _token_sets(trainer) == expected
 
     # The data separates the two numerics: the unquantized bf16 scoring of the HF indexer picks other tokens.
     row = slice(0, ROWS[0])
-    unquantized = indexer(
-        hidden[:, row], q_resid[:, row], torch.ones(1, ROWS[0], dtype=torch.bool, device=device), None
-    )[0]
+    unquantized = indexer(hidden[:, row], q_resid[:, row], mask[:, row], None)[0]
     assert _token_sets(unquantized) != expected[row]

@@ -96,6 +96,11 @@ def _normalize_cu_seqlens(
     return cu_seqlens
 
 
+def _fp32_matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    with torch.autocast(x.device.type, enabled=False):
+        return torch.matmul(x.float(), y.float())
+
+
 def _hadamard_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """vLLM's ``fwht128_quant_fp8``: bf16 input, fp32 Hadamard butterflies, bf16 rounding, then FP8 e4m3 with one
     power-of-two scale per vector. Returns the FP8 values and their ``[..., 1]`` fp32 scales."""
@@ -230,8 +235,9 @@ def _select_sparse_indices(
         dim=-1,
     )
     packed_states = _gather_sequence_no_grad(packed_local, cp_group)
-    if fp8:  # As the vLLM sampler scores (glm5next Indexer.forward): fp32 head gate, Hadamard + FP8 query and keys.
-        weights = hidden_states.float() @ compute_weight(indexer.weights_proj).float().t()
+    matmul = _fp32_matmul if fp8 else torch.matmul
+    if fp8:
+        weights = matmul(hidden_states, compute_weight(indexer.weights_proj).t())
         weights *= indexer.softmax_scale * indexer.n_heads**-0.5
     else:
         weights = indexer.weights_proj(hidden_states.to(indexer.weights_proj.weight.dtype)).float() * (
@@ -300,13 +306,13 @@ def _select_sparse_indices(
             chunk_weights = weights[:, query_slice]
             if fp8:
                 query_fp8, query_scales = _hadamard_fp8(query[:, query_slice])
-                scores = torch.matmul(query_fp8.float(), pool_keys_transposed)
+                scores = matmul(query_fp8, pool_keys_transposed)
                 scores.relu_().mul_(key_scales)
                 chunk_weights = chunk_weights * query_scales.squeeze(-1)
             else:
                 scores = torch.matmul(query[:, query_slice].float(), pool_keys_transposed)
                 scores.mul_(indexer.softmax_scale).relu_()
-            index_scores = torch.matmul(chunk_weights.unsqueeze(-2), scores).squeeze(-2)
+            index_scores = matmul(chunk_weights.unsqueeze(-2), scores).squeeze(-2)
             del scores
 
             pool_visible = visible_tokens.gather(
