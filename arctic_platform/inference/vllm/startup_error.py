@@ -37,8 +37,12 @@ MAX_CHARS = 2000
 logger = logging.getLogger(__name__)
 
 # What vLLM 0.32 logs, with the exception, when an EngineCore or a worker dies
-# before it is ready (core.py run_engine_core, multiproc_executor.py worker_main).
-_STARTUP_FAILURES = frozenset({"EngineCore failed to start.", "WorkerProc failed to start."})
+# before it is ready (core.py run_engine_core, multiproc_executor.py worker_main),
+# or when a worker's call fails (worker_busy_loop): the EngineCore then receives
+# only that exception's message, so the type survives only in the worker's record.
+_STARTUP_FAILURES = frozenset(
+    {"EngineCore failed to start.", "WorkerProc failed to start.", "WorkerProc hit an exception."}
+)
 
 
 class StartupErrorHandler(logging.Handler):
@@ -51,6 +55,9 @@ class StartupErrorHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             if not isinstance(record.msg, str) or record.msg not in _STARTUP_FAILURES or record.exc_info is None:
+                return
+            # InferenceWorker removes the directory when startup ends; a worker call failing later is not startup.
+            if not os.path.isdir(self.directory):
                 return
             exc = record.exc_info[1]
             if exc is None:

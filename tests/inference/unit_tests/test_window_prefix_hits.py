@@ -29,6 +29,7 @@ from vllm.v1.core import kv_cache_utils  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager  # noqa: E402
+from vllm.v1.engine.core import EngineCore  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
     AttentionSpec,
     CircularBufferSpec,
@@ -88,6 +89,10 @@ class _Spec:
     needs_eagle_block_drop = SpeculativeConfig.needs_eagle_block_drop
     use_eagle_block_drop = SpeculativeConfig.use_eagle_block_drop
 
+    def __init__(self):
+        prefill = NUM_SPEC if self.method == "mtp" else 1
+        self.speculator_config = _Ns(num_lookahead_tokens=NUM_SPEC + 1, num_prefill_lookahead_tokens=prefill)
+
 
 class _Config:
     """The VllmConfig fields the KV planner reads; derived properties are VllmConfig's own."""
@@ -97,7 +102,7 @@ class _Config:
     num_speculative_tokens = VllmConfig.num_speculative_tokens
     num_lookahead_tokens = VllmConfig.num_lookahead_tokens
     num_prefill_lookahead_tokens = VllmConfig.num_prefill_lookahead_tokens
-    num_hash_lookahead_tokens = VllmConfig.num_hash_lookahead_tokens
+    _resolve_num_hash_lookahead_tokens = VllmConfig._resolve_num_hash_lookahead_tokens
     use_v2_model_runner = True
     diffusion_config = None
     kv_transfer_config = None
@@ -112,6 +117,7 @@ class _Config:
         self.parallel_config = _Ns(tensor_parallel_size=dcp, decode_context_parallel_size=dcp, pipeline_parallel_size=1)
         self.cache_config = _Ns(
             block_size=BLOCK,
+            enable_extensible_kv_cache=False,
             mamba_cache_mode="align",
             enable_prefix_caching=True,
             prefix_match_unit=None,
@@ -128,6 +134,7 @@ class _Config:
         self.attention_config = _Ns(hisparse_config=None)
         self.device_config = _Ns(device_type="cuda")
         self.speculative_config = _Spec() if draft is not None else None
+        self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
 
 
 def layer_specs(dcp, draft, window=WINDOW):
@@ -262,6 +269,18 @@ def test_attention_free_model_has_no_cache_groups():
     assert planning.get_kv_cache_groups(_Config(1, None, True), {}) == []
 
 
+@pytest.mark.parametrize("value", ["true", 1, None, []])
+def test_non_boolean_option_is_rejected_at_config_creation(value):
+    with pytest.raises(ValueError, match="arctic_window_prefix_hits.*boolean"):
+        VllmConfig(additional_config={WINDOW_PREFIX_HITS_KEY: value})
+
+
+def test_prebuilt_config_is_revalidated_before_cache_initialization():
+    config = _Ns(additional_config={WINDOW_PREFIX_HITS_KEY: "true"})
+    with pytest.raises(ValueError, match="arctic_window_prefix_hits.*boolean"):
+        EngineCore._initialize_kv_caches(object.__new__(EngineCore), config)
+
+
 @pytest.mark.parametrize("constraint", ["none", "layer_outer", "head_interleaved", "pipeline", "fixed_kernel", "td"])
 def test_window_growth_respects_the_worker_layout_and_kernel(constraint, monkeypatch):
     cfg = _Config(2, BF16, True)
@@ -312,10 +331,12 @@ def test_window_growth_preserves_the_native_hash_grain(prefix_match_unit, expect
 def test_refused_window_prefix_configurations(unsupported):
     cfg = _Config(8, BF16, True)
     cfg.speculative_config.method = "eagle"
+    cfg.num_hash_lookahead_tokens = cfg._resolve_num_hash_lookahead_tokens()
     # Lookahead hashes prove the boundary token, so EAGLE drops nothing with them.
     assert len(planning.get_kv_cache_groups(cfg, layer_specs(8, BF16))) > 1
     if unsupported == "eagle_drop":
         cfg.speculative_config.disable_lookahead_block_hashes = True
+        cfg.num_hash_lookahead_tokens = cfg._resolve_num_hash_lookahead_tokens()
     elif unsupported == "kv_transfer":
         cfg.kv_transfer_config = _Ns(kv_connector="NixlConnector")
     else:

@@ -17,10 +17,11 @@
 
 The platform pads Mamba state pages to the attention page for the uniform-page
 layout. A local KV pool that already packs mixed pages does not need that
-padding, and without it vLLM fits more Mamba layers in each group. This applies to Mamba layers
-with one common padded and unpadded page size. The planner chooses group sizes
-and the slab width from the resulting pages. KV transfer keeps native grouping
-because some connectors use a Mamba page length as the block stride.
+padding, and without it vLLM fits more Mamba layers in each group. This applies
+to Mamba layers with one common padded and unpadded page size. Models with mixed state sizes,
+such as Qwen4 configurations with GDN and PLE states, keep native grouping.
+KV transfer also keeps native grouping because some connectors use a Mamba
+page length as the block stride.
 
 Enable through vLLM's ``additional_config``:
 
@@ -33,6 +34,7 @@ For the Arctic inference server, put ``additional_config`` in
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import wraps
 from typing import Any
 
 PACKED_KV_PAGES_KEY = "arctic_packed_kv_pages"
@@ -54,8 +56,30 @@ def ensure_packed_kv_pages_patch() -> None:
 
     require_supported_vllm_version("packed Mamba KV pages")
 
+    from vllm.config import VllmConfig
     from vllm.v1.core import kv_cache_planning
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.engine.core import EngineCore
+    from vllm.v1.kv_cache_interface import MambaSpec, iter_layer_specs
+
+    post_init = VllmConfig.__post_init__
+    if not getattr(post_init, "_arctic_packed_kv_pages", False):
+        @wraps(post_init)
+        def validate_config(self, *args, **kwargs):
+            packed_kv_pages_enabled(self)
+            return post_init(self, *args, **kwargs)
+
+        validate_config._arctic_packed_kv_pages = True
+        VllmConfig.__post_init__ = validate_config
+
+    initialize_cache = EngineCore._initialize_kv_caches
+    if not getattr(initialize_cache, "_arctic_packed_kv_pages", False):
+        @wraps(initialize_cache)
+        def validate_before_cache(self, vllm_config):
+            packed_kv_pages_enabled(vllm_config)
+            return initialize_cache(self, vllm_config)
+
+        validate_before_cache._arctic_packed_kv_pages = True
+        EngineCore._initialize_kv_caches = validate_before_cache
 
     if getattr(kv_cache_planning._get_packed_kv_cache_groups, "_arctic_packed_kv_pages", False):
         return
@@ -76,7 +100,24 @@ def ensure_packed_kv_pages_patch() -> None:
         if padded == real:
             return groups
         unpadded = {name: replace(spec, page_size_padded=None) for name, spec in states.items()}
-        return original(vllm_config, kv_cache_spec | unpadded) or groups
+        candidate = original(vllm_config, kv_cache_spec | unpadded)
+        if candidate is None:
+            return groups
+
+        def non_mamba_groups(cache_groups):
+            return [
+                (group.layer_names, group.kv_cache_spec)
+                for group in cache_groups
+                if any(not isinstance(spec, MambaSpec) for spec in iter_layer_specs(group.kv_cache_spec))
+            ]
+
+        if (
+            non_mamba_groups(candidate) != non_mamba_groups(groups)
+            or kv_cache_planning._pool_bytes_per_block(vllm_config, candidate)
+            != kv_cache_planning._pool_bytes_per_block(vllm_config, groups)
+        ):
+            return groups
+        return candidate
 
     _get_packed_kv_cache_groups._arctic_packed_kv_pages = True
     _get_packed_kv_cache_groups._orig = original

@@ -18,10 +18,11 @@ from vllm.config.speculative import SpeculativeConfig  # noqa: E402
 from vllm.model_executor.layers.mamba.abstract import MambaBase  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.utils.hashing import sha256  # noqa: E402
-from vllm.utils.math_utils import cdiv  # noqa: E402
+from vllm.utils.math_utils import cdiv, round_up  # noqa: E402
 from vllm.v1.core import kv_cache_planning as planning  # noqa: E402
 from vllm.v1.core import kv_cache_utils  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
+from vllm.v1.engine.core import EngineCore  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
     CircularBufferSpec,
     MambaSpec,
@@ -63,6 +64,7 @@ class _Ns:
 
 
 class _Spec:
+    speculator_config = _Ns(num_lookahead_tokens=NUM_SPEC + 1, num_prefill_lookahead_tokens=1)
     method = "dflash"
     num_speculative_tokens = NUM_SPEC
     draft_model_config = None
@@ -85,7 +87,7 @@ class _Config:
     num_speculative_tokens = VllmConfig.num_speculative_tokens
     num_lookahead_tokens = VllmConfig.num_lookahead_tokens
     num_prefill_lookahead_tokens = VllmConfig.num_prefill_lookahead_tokens
-    num_hash_lookahead_tokens = VllmConfig.num_hash_lookahead_tokens
+    _resolve_num_hash_lookahead_tokens = VllmConfig._resolve_num_hash_lookahead_tokens
     use_v2_model_runner = True
     diffusion_config = None
     kv_transfer_config = None
@@ -100,6 +102,7 @@ class _Config:
         )
         self.cache_config = _Ns(
             block_size=BLOCK,
+            enable_extensible_kv_cache=False,
             mamba_cache_mode="align",
             enable_prefix_caching=True,
             prefix_match_unit=None,
@@ -113,6 +116,7 @@ class _Config:
         self.attention_config = _Ns(hisparse_config=None)
         self.device_config = _Ns(device_type="cuda")
         self.speculative_config = _Spec() if draft is not None else None
+        self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
 
 
 def layer_specs(dcp, draft):
@@ -137,7 +141,8 @@ def layer_specs(dcp, draft):
             specs |= {f"{name}.attn": latent, f"{name}.index": index, f"{name}.tail": tail}
         else:
             specs[f"{name}.mamba"] = MambaSpec(
-                shapes=((3 + num_spec, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32),
+                shapes=((3 + num_spec, 3073), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32),
+                state_alignment=16, block_stride_alignment=16,
                 block_size=BLOCK, page_size_padded=MAMBA_PADDED_PAGE, mamba_cache_mode="align",
                 num_speculative_blocks=num_spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16,
             )
@@ -203,6 +208,23 @@ def test_uniform_pages_keep_native_groups(layout):
     assert enabled == planning.get_global_kv_cache_groups(cfg, [specs])
 
 
+@pytest.mark.parametrize("value", ["true", 1, None, []])
+def test_non_boolean_option_is_rejected_at_config_creation(value):
+    with pytest.raises(ValueError, match="arctic_packed_kv_pages.*boolean"):
+        VllmConfig(additional_config={PACKED_KV_PAGES_KEY: value})
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_boolean_option_is_accepted_at_config_creation(value):
+    assert VllmConfig(additional_config={PACKED_KV_PAGES_KEY: value}).additional_config[PACKED_KV_PAGES_KEY] is value
+
+
+def test_prebuilt_config_is_revalidated_before_cache_initialization():
+    config = _Ns(additional_config={PACKED_KV_PAGES_KEY: "true"})
+    with pytest.raises(ValueError, match="arctic_packed_kv_pages.*boolean"):
+        EngineCore._initialize_kv_caches(object.__new__(EngineCore), config)
+
+
 def test_kv_transfer_keeps_native_groups():
     cfg = _Config(1, None, packed=True)
     cfg.kv_transfer_config = _Ns(kv_connector="NixlConnector")
@@ -221,6 +243,41 @@ def test_mixed_state_sizes_keep_the_sliding_window_group():
         specs[f"state{i}"] = replace(layers["model.layers.0.mamba"], shapes=((width,),), dtypes=(torch.float32,))
     groups = planning.get_global_kv_cache_groups(cfg, [specs])
     assert [g.layer_names for g in groups if "sw0" in g.layer_names] == [["sw0", "sw1", "sw2"]]
+    cfg.additional_config.clear()
+    assert groups == planning.get_global_kv_cache_groups(cfg, [specs])
+
+
+def test_regrouping_other_layers_falls_back_to_native():
+    cfg = _Config(1, None, packed=False)
+    layers = layer_specs(1, torch.bfloat16)
+    specs = {"attn": layers["model.layers.3.attn"]}
+    specs.update({f"sw{i}": layers["draft.layers.0.attn"] for i in range(9)})
+    specs.update({
+        f"state{i}": replace(layers["model.layers.0.mamba"], page_size_padded=1_310_720)
+        for i in range(12)
+    })
+    native = planning.get_global_kv_cache_groups(cfg, [specs])
+    native_stride = planning._pool_bytes_per_block(cfg, native)
+    cfg.additional_config[PACKED_KV_PAGES_KEY] = True
+    enabled = planning.get_global_kv_cache_groups(cfg, [specs])
+    assert enabled == native
+    assert planning._pool_bytes_per_block(cfg, enabled) == native_stride
+    assert sum(isinstance(next(iter(iter_layer_specs(g.kv_cache_spec))), SlidingWindowSpec) for g in native) == 3
+
+
+def test_changed_slab_width_falls_back_to_native():
+    cfg = _Config(1, None, packed=False)
+    layers = layer_specs(1, torch.bfloat16)
+    specs = {
+        "attn": layers["model.layers.3.attn"],
+        "state": replace(layers["model.layers.0.mamba"], page_size_padded=1_310_720),
+    }
+    native = planning.get_global_kv_cache_groups(cfg, [specs])
+    native_stride = planning._pool_bytes_per_block(cfg, native)
+    cfg.additional_config[PACKED_KV_PAGES_KEY] = True
+    enabled = planning.get_global_kv_cache_groups(cfg, [specs])
+    assert enabled == native
+    assert planning._pool_bytes_per_block(cfg, enabled) == native_stride == 1_310_720
 
 
 @pytest.mark.parametrize("dcp,draft", CASES)
@@ -286,13 +343,17 @@ def test_allocation_matches_the_charge(dcp, draft, packed):
             assert used <= spec.page_size_bytes
             if packed and isinstance(spec, MambaSpec):
                 assert used == spec.page_size_bytes
-                layer = _Ns(get_state_shape=lambda: spec.shapes, get_state_dtype=lambda: spec.dtypes)
+                layer = _Ns(
+                    get_state_shape=lambda: spec.shapes,
+                    get_state_dtype=lambda: spec.dtypes,
+                    state_alignment=spec.state_alignment,
+                )
                 MambaBase.bind_kv_cache(layer, view)
                 offset = 0
                 for state, shape, dtype in zip(layer.kv_cache, spec.shapes, spec.dtypes, strict=True):
                     assert state.shape == (config.num_blocks, *shape) and state.dtype == dtype
                     assert state[1].data_ptr() == view[0].data_ptr() + stride + offset
-                    offset += state[1].numel() * state.element_size()
+                    offset += round_up(state[1].numel() * state.element_size(), spec.state_alignment)
                 assert offset == used
             spans.append((start, start + spec.page_size_bytes))
         spans.sort()

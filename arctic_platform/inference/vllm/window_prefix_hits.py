@@ -30,6 +30,7 @@ Enable with ``--additional-config '{"arctic_window_prefix_hits": true}'`` or pas
 from __future__ import annotations
 
 from dataclasses import fields, replace
+from functools import wraps
 from typing import Any
 
 from vllm.utils.math_utils import cdiv
@@ -217,8 +218,30 @@ def ensure_window_prefix_hits_patch() -> None:
 
     require_supported_vllm_version("sliding-window prefix hits")
 
+    from vllm.config import VllmConfig
     from vllm.v1.core import kv_cache_planning
+    from vllm.v1.engine.core import EngineCore
     from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+    post_init = VllmConfig.__post_init__
+    if not getattr(post_init, "_arctic_window_prefix_hits", False):
+        @wraps(post_init)
+        def validate_config(self, *args, **kwargs):
+            window_prefix_hits_enabled(self)
+            return post_init(self, *args, **kwargs)
+
+        validate_config._arctic_window_prefix_hits = True
+        VllmConfig.__post_init__ = validate_config
+
+    initialize_cache = EngineCore._initialize_kv_caches
+    if not getattr(initialize_cache, "_arctic_window_prefix_hits", False):
+        @wraps(initialize_cache)
+        def validate_before_cache(self, vllm_config):
+            window_prefix_hits_enabled(vllm_config)
+            return initialize_cache(self, vllm_config)
+
+        validate_before_cache._arctic_window_prefix_hits = True
+        EngineCore._initialize_kv_caches = validate_before_cache
 
     if getattr(kv_cache_planning.get_kv_cache_groups, "_arctic_window_prefix_hits", False):
         return

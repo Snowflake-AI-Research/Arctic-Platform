@@ -51,7 +51,7 @@ class _OneRankDispatch:
         return rows, counts, _State(row_scores, row_tokens, len(hidden))
 
     @staticmethod
-    def combine_tokens(rows, state):
+    def combine_tokens(rows, state, **kwargs):
         if state.permuted_scores is not None:
             rows = apply_routing_weights(rows, state.permuted_scores)
         return unpermute_tokens(rows, state.permuted_indices, state.num_recv_tokens)
@@ -61,12 +61,12 @@ class _OneRankDispatch:
         pass
 
 
-@pytest.mark.parametrize("recompute", ["none", "selective", "dispatch_chunks", "full"])
+@pytest.mark.parametrize("recompute", ["none", "selective", "dispatch_chunks", "replay", "full"])
 def test_expert_gradients_sum_over_dispatch_chunks_in_fp32(monkeypatch, recompute):
     """Eight chunks of the same tokens, the last weighted 1 and the others 2**-10 in the output gradient. Summed in
     fp32 (one dispatch over all tokens, or the chunk sum), each expert-weight gradient grows by about 7 * 2**-10, and
     the chunked gradient equals the single dispatch's to bf16 rounding; a bf16 running sum meets the last chunk first
-    in backward and drops the rest. Holds under selective (routed experts), per-chunk and full-layer recompute."""
+    in backward and drops the rest. Holds under selective, per-chunk, replay and full-layer recompute."""
     histc = torch.histc
     monkeypatch.setattr(torch, "histc", lambda values, *args, **kwargs: histc(values.float(), *args, **kwargs))
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
@@ -81,7 +81,9 @@ def test_expert_gradients_sum_over_dispatch_chunks_in_fp32(monkeypatch, recomput
         for parameter in layer.parameters():
             parameter.normal_(std=0.5)
     layer.set_ep_comm_backend("deepep")
-    layer.checkpoint_dispatch_chunks = recompute == "dispatch_chunks"
+    layer.checkpoint_dispatch_chunks = recompute in ("dispatch_chunks", "replay")
+    if recompute == "replay":
+        layer.combine_replay = type("Replay", (), {"start": lambda self: None})()
     if recompute == "selective":
         checkpoint_method(layer, "_run_local_routed_experts")
     forward = (lambda x: checkpoint(layer, x, use_reentrant=False)) if recompute == "full" else layer
@@ -104,3 +106,90 @@ def test_expert_gradients_sum_over_dispatch_chunks_in_fp32(monkeypatch, recomput
         growth[chunk_size] = both / big - 1
     assert (growth[None] > 0.5 * (CHUNKS - 1) * SMALL).all(), growth
     torch.testing.assert_close(growth[TOKENS], growth[None], rtol=0.1, atol=0)
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_unfused_lora_factors_sum_chunk_gradients_in_fp32(recompute):
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = torch.nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+            self.b = torch.nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+            self._ap_lora_ab = {"w1": (self.a, self.b, 1, 1.0)}
+
+        def forward(self, x):
+            a, b, _, _ = self._ap_lora_ab["w1"]
+            return x * a * b
+
+    experts = Experts()
+    factors = experts._ap_lora_ab
+    per_chunk = moe._experts_per_chunk(experts, CHUNKS)
+    x = torch.ones(1, dtype=torch.bfloat16, requires_grad=True)
+    outputs = []
+    for i in range(CHUNKS):
+        call = per_chunk()
+        y = checkpoint(call, x, use_reentrant=False) if recompute else call(x)
+        outputs.append(y.float() * (1.0 if i == CHUNKS - 1 else SMALL))
+    sum(outputs).backward()
+    expected = torch.tensor([1 + (CHUNKS - 1) * SMALL], dtype=torch.bfloat16)
+    torch.testing.assert_close(experts.a.grad, expected, rtol=0, atol=0)
+    torch.testing.assert_close(experts.b.grad, expected, rtol=0, atol=0)
+    assert experts._ap_lora_ab is factors
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_inkling2_expert_lora_chunked_dispatch_matches_single_dispatch(monkeypatch, replay):
+    from peft import LoraConfig
+    from peft import get_peft_model
+    from peft.tuners.lora.layer import ParamWrapper
+
+    from arctic_platform.model.implementations.inkling2.modeling_inkling2 import Inkling2MoE
+    from arctic_platform.model.patches.peft import attach_unfused_expert_lora_factors
+    from arctic_platform.model.patches.peft import install_unfused_expert_lora_activation
+    from arctic_platform.testing_utils import set_seed
+    from arctic_platform.testing_utils import torch_assert_close
+    from tests.model.test_inkling2_training import tiny_config
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(expert_parallel, "get_ep_group", lambda experts: None)
+    monkeypatch.setattr(moe, "get_ep_comm_module", lambda backend: _OneRankDispatch())
+    monkeypatch.setattr(ParamWrapper, "_activate_lora", ParamWrapper._activate_lora)
+    monkeypatch.setattr(ParamWrapper, "_ap_skip_fused_expert_delta", False, raising=False)
+    monkeypatch.setattr(ParamWrapper, "_ap_activate_lora_original", None, raising=False)
+    set_seed(91)
+    model = torch.nn.Module()
+    model.mlp = Inkling2MoE(tiny_config())
+    model.mlp.set_ep_comm_backend("deepep")
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(std=0.1)
+    model = get_peft_model(
+        model,
+        LoraConfig(
+            r=8, lora_alpha=16, target_modules=[], target_parameters=["experts.w1", "experts.w2", "experts.w3"]
+        ),
+        autocast_adapter_dtype=False,
+    )
+    install_unfused_expert_lora_activation()
+    assert attach_unfused_expert_lora_factors(model) == 3
+    layer = model.base_model.model.mlp
+    if replay:
+        layer.combine_replay = type("Replay", (), {"start": lambda self: None})()
+    with torch.no_grad():
+        for name, parameter in layer.named_parameters():
+            if "lora_B" in name:
+                parameter.normal_(std=0.1)
+    hidden = torch.randn(32, 64)
+    probe = torch.randn_like(hidden)
+    records = []
+    for chunk_size in (None, 8):
+        layer.zero_grad(set_to_none=True)
+        layer.set_deepep_token_chunk_size(chunk_size)
+        inputs = hidden.clone().requires_grad_(True)
+        output = layer(inputs)
+        (output * probe).sum().backward()
+        records.append((output.detach(), inputs.grad, *[p.grad for p in layer.parameters() if p.requires_grad]))
+    assert len(records[0]) == 8
+    for actual, expected in zip(records[1], records[0], strict=True):
+        # Chunked GEMMs sum FP32 products in a different order.
+        torch_assert_close(actual, expected, rtol=0, atol=1e-5)
