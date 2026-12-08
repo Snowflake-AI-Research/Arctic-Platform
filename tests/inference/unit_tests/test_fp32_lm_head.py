@@ -33,6 +33,36 @@ import pytest
 import torch
 
 
+def _load_worker_module(monkeypatch):
+    repo_root = Path(__file__).parents[3] / "arctic_platform" / "inference"
+    server_pkg = types.ModuleType("arctic_platform.inference.server")
+    server_pkg.__path__ = [str(repo_root / "server")]
+
+    metrics_mod = types.ModuleType("arctic_platform.inference.server.metrics")
+
+    class RingStatLogger:
+        pass
+
+    def get_collector():
+        return None
+
+    metrics_mod.RingStatLogger = RingStatLogger
+    metrics_mod.get_collector = get_collector
+    monkeypatch.setitem(sys.modules, "arctic_platform.inference.server", server_pkg)
+    monkeypatch.setitem(
+        sys.modules, "arctic_platform.inference.server.metrics", metrics_mod
+    )
+
+    module_path = repo_root / "server" / "worker.py"
+    spec = importlib.util.spec_from_file_location(
+        "arctic_platform.inference.server.worker", module_path
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_engine_builder(monkeypatch):
     repo_root = Path(__file__).parents[3] / "arctic_platform" / "inference"
     server_pkg = types.ModuleType("arctic_platform.inference.server")
