@@ -245,22 +245,25 @@ def _check_kda_operands(tiny_glm_sparse_model, single_rank_group, fp32_kda):
             torch_assert_equal(actual_grad, reference_grad.to(mixed.dtype))
 
 
-def test_glm53_loader_passes_fp32_kda_to_attention(tmp_path):
+def test_glm53_loader_passes_numerics_keys_to_attention(tmp_path):
     from arctic_platform.model import ModelSpec
     from arctic_platform.model.implementations.glm53.deepspeed_integration import _adapter
     from arctic_platform.model.loaders.flash_moe import _FlashLoadOptions
 
     _tiny_config().save_pretrained(tmp_path)
     adapter = _adapter()
-    for loader_options in ({"fp32_kda": True}, {}):
+    for loader_options in ({"fp32_kda": True, "fp8_indexer": True}, {}):
         spec = ModelSpec(model_path_or_name=str(tmp_path), loader="glm5_next", loader_options=loader_options)
         options = _FlashLoadOptions.model_validate(spec.loader_options)
         config = adapter.build_model_config(str(tmp_path), 1, 1, "bfloat16", spec.attn_implementation, options)
         model = adapter.get_model(config, torch.device("meta"), torch.bfloat16)
         adapter.apply_sequence_parallelism(model, 1, None)
-        assert model.model.language_model.layers[0].self_attn._fp32_kda is bool(loader_options)
-    with pytest.raises(ValueError, match="fp32_kda"):
-        ModelSpec(model_path_or_name=str(tmp_path), loader="qwen4_exp", loader_options={"fp32_kda": True})
+        layers = model.model.language_model.layers
+        assert layers[0].self_attn._fp32_kda is bool(loader_options)
+        assert layers[-1].self_attn._fp8_indexer is bool(loader_options)
+    for key in ("fp32_kda", "fp8_indexer"):
+        with pytest.raises(ValueError, match=key):
+            ModelSpec(model_path_or_name=str(tmp_path), loader="qwen4_exp", loader_options={key: True})
 
 
 @pytest.mark.parametrize("autocast", [False, True])
