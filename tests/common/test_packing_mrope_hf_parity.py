@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packed M-RoPE positions match Hugging Face's ``get_rope_index`` for Qwen3.5 and qwen4_exp.
+"""Packed M-RoPE positions match Hugging Face's ``get_rope_index`` for Qwen3.5, qwen4_exp and cosmos3_omni.
 
 ``get_rope_index`` reads only ``config.vision_config.spatial_merge_size`` and ``get_vision_position_ids``, so it
 runs on a tiny config with no weights. Each packed row is compared with Hugging Face's positions for the same row
@@ -38,6 +38,7 @@ from arctic_platform.common.packing import mrope_position_ids
 MODELS = [
     pytest.param("qwen3_5", "Qwen3_5Model", "Qwen3_5Config", id="qwen3_5"),
     pytest.param("qwen4_exp", "Qwen4ExpModel", "Qwen4ExpConfig", id="qwen4_exp"),
+    pytest.param("cosmos3_omni", "Cosmos3OmniModel", "Cosmos3OmniConfig", id="cosmos3_omni"),
 ]
 
 
