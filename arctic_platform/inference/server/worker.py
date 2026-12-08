@@ -43,6 +43,7 @@ from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     stage_sampling_params as _stage_dense_prompt_logprobs,
     take_dense as _take_dense_prompt_logprobs,
 )
+from arctic_platform.inference.vllm.required_patches import log_required_vllm_patches
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
 from arctic_platform.inference.vllm.startup_error import (
     ENV_VAR as _STARTUP_ERROR_DIR_ENV,
@@ -1174,6 +1175,7 @@ class InferenceWorker(StreamingWorkerMixin):
         if lora_adapter_path:
             await self._load_checkpoint_lora_adapter(lora_adapter_path)
         self.state = WorkerLifecycleState.READY
+        log_required_vllm_patches()
         logger.info("Worker %d initialized: model=%s", os.getpid(), engine_kwargs.get("model"))
 
     async def _load_checkpoint_lora_adapter(self, lora_path: str) -> None:
