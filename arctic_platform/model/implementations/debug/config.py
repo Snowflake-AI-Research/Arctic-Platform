@@ -117,6 +117,28 @@ def gradient_norms_per_param(training_config: Mapping[str, Any]) -> bool:
     return value
 
 
+_TRAINING_DEBUG_OPTION_KEYS = {
+    "fp32_precision",
+    "full_determinism_must_comply",
+    "gradient_norms_per_param",
+    "gradient_sample_max_numel",
+    "router_tokens_per_expert",
+}
+
+
+def without_training_debug_options(config: dict) -> dict:
+    """Drop worker-only debug options before validating model loader options."""
+    debug = config.get("debug")
+    if not isinstance(debug, dict):
+        return config
+    debug = {key: value for key, value in debug.items() if key not in _TRAINING_DEBUG_OPTION_KEYS}
+    if debug:
+        config["debug"] = debug
+    else:
+        config.pop("debug")
+    return config
+
+
 def router_tokens_per_expert(training_config: Mapping[str, Any]) -> bool:
     """Return whether ``step`` should report how many tokens the router sent to each global expert.
 

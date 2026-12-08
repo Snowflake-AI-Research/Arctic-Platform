@@ -170,6 +170,19 @@ def test_the_same_configuration_builds_and_stays_off_the_flag_when_determinism_i
     )
 
 
+def test_best_effort_runs_backward_when_the_kernel_refuses_determinism(monkeypatch, cuda_device):
+    import torch
+
+    monkeypatch.setenv(DETERMINISM_ENV, "1")
+    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC_MUST_COMPLY", "0")
+    with pytest.warns(RuntimeWarning, match="best-effort determinism"):
+        module = _attention(REFUSED_HEAD_DIM)
+    assert not module._deterministic
+    q, k, v, cu_seqlens, max_seqlen, grad = _varlen_inputs(REFUSED_HEAD_DIM, 32, cuda_device)
+    module._compute_attention(q, k, v, cu_seqlens, max_seqlen).backward(grad)
+    assert all(tensor.grad is not None and torch.isfinite(tensor.grad).all() for tensor in (q, k, v))
+
+
 def test_the_request_the_model_passes_removes_the_replay_disagreement(monkeypatch, cuda_device):
     """The quantity the flag exists for, measured on the model's own call path rather than on the kernel's."""
     monkeypatch.delenv(DETERMINISM_ENV, raising=False)
