@@ -1,11 +1,13 @@
 """CPU completion ordering; real vLLM methods, synthetic storage, no GPU kernels.
 
-VLLM_SOURCE_ROOT may name a vLLM 0.33.0 checkout on CPU-only test hosts.
+VLLM_SOURCE_ROOT may name the pinned vLLM checkout on CPU-only test hosts.
 Otherwise read the installed vLLM package without importing its GPU runtime.
 """
 
 import ast
 from collections import defaultdict, deque, namedtuple
+import ctypes
+import gc
 import importlib.util
 import itertools
 import os
@@ -100,7 +102,15 @@ def manager_methods(monkeypatch):
         type_ignores=[],
     )
     global ns
-    ns = {"defaultdict": defaultdict, "MambaSpec": SimpleNamespace, "cdiv": lambda a, b: (a + b - 1) // b}
+    gc_funcs = [node for node in ast.parse((root.parent.parent / "utils/gc_utils.py").read_text()).body
+                if isinstance(node, ast.FunctionDef) and node.name in {"gc_untrack", "untracked_list"}]
+    untrack = ctypes.pythonapi.PyObject_GC_UnTrack
+    untrack.argtypes = [ctypes.py_object]
+    untrack.restype = None
+    ns = {"gc": gc, "_PyObject_GC_UnTrack": untrack, "defaultdict": defaultdict,
+          "MambaSpec": SimpleNamespace, "cdiv": lambda a, b: (a + b - 1) // b}
+    gc_module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *gc_funcs], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(gc_module), str(root), "exec"), ns)  # noqa: S102
     exec(compile(ast.fix_missing_locations(module), str(root), "exec"), ns)  # noqa: S102
     target = ModuleType("vllm.v1.core.single_type_kv_cache_manager")
     target.MambaManager = ns["Manager"]
@@ -111,7 +121,7 @@ def manager_methods(monkeypatch):
     monkeypatch.setitem(sys.modules, interface.__name__, interface)
     ns["original_window_cap"] = ns["WindowSpec"].max_admission_blocks_per_request
     vllm = ModuleType("vllm")
-    vllm.__version__ = "0.33.0"
+    vllm.__version__ = "0.34.0"
     monkeypatch.setitem(sys.modules, "vllm", vllm)
     # Loading the patch through the required entry point also covers vanilla vLLM.
     from arctic_platform.inference import vllm as patches
@@ -119,18 +129,18 @@ def manager_methods(monkeypatch):
 
     for name, entry in [
         ("config", "ensure_dflash_max_position_patch"),
-        ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
         ("router_replay", "ensure_router_replay_vllm_patches"),
         ("xgrammar_stop_mask", "ensure_xgrammar_stop_mask_fix"),
-        ("dense_prompt_logprobs", "ensure_dense_prompt_logprobs_patch"),
-        ("flashmla_sparse_dcp", "ensure_flashmla_sparse_bf16_dcp"),
         ("spec_decode_grammar", "ensure_spec_decode_grammar_fix"),
+        ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
+        ("dense_prompt_logprobs", "ensure_dense_prompt_logprobs_patch"),
         ("hybrid_state_fixes", "apply_hybrid_state_fixes"),
         ("tp_spec_decode_sync", "ensure_tp_spec_decode_sync"),
+        ("sparse_mla_verify_rows", "ensure_sparse_mla_verify_rows_skip_mha"),
+        ("sparse_topk_order", "apply_sparse_topk_order_fix"),
         ("kv_group_size", "ensure_kv_group_size_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
         ("glm5next_lora", "ensure_glm5next_lora"),
-        ("deepseek_v41_lora", "ensure_deepseek_v41_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")
@@ -167,7 +177,7 @@ class Queue:
 class Block:
     def __init__(self, name, pool):
         self.name = self.block_hash = name
-        self.pool = pool
+        self.pool = pool._weak_self
         self.is_null = False
         self.ref_cnt = 1
 
@@ -182,6 +192,7 @@ def setup(retained, active_last=False):
         metrics_collector=None,
         cached_block_hash_to_block=SimpleNamespace(get_one_block=mapping.get),
     )
+    pool._weak_self = lambda: pool
     pool.free_blocks = lambda blocks: ns["free_blocks"](pool, blocks)
     pool.get_num_free_blocks = lambda: len(queue.blocks)
 
@@ -450,6 +461,7 @@ def hybrid_turn(root, *, eagle, window, churn, deferred, resend=False):
         cached_block_hash_to_block=SimpleNamespace(get_one_block=mapping.get),
         hash_block_size=1,
     )
+    pool._weak_self = lambda: pool
     pool.free_blocks = lambda blocks: ns["free_blocks"](pool, blocks)
     pool.get_num_free_blocks = lambda: len(queue.blocks)
     pool.get_cached_block = lambda h, gids: (

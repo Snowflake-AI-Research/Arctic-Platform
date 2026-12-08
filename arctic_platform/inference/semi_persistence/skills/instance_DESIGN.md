@@ -280,11 +280,11 @@ executes the cached plan as pure I/O.
 ### stage (GPU main + drafter params -> worker CPU buffer)
 
 `stage()` runs `_semip_stage` on every worker via `collective_rpc` (so
-it can reach `worker.model_runner.drafter` -- `apply_model` only passes
+it can reach `worker.model_runner.speculator` -- `apply_model` only passes
 the main `nn.Module`).  Each worker builds a unified
 `name -> tensor.data` source table covering
 `main.named_parameters()` keyed `"main:p:<name>"` plus, if
-`drafter.model` exists, `drafter.model.named_parameters()` keyed
+`speculator.model` exists, `speculator.model.named_parameters()` keyed
 `"drafter:p:<name>"`.  It then walks its own `index` and copies each
 entry's `.data` (contiguous, viewed as uint8) into its own buffer at
 the recorded offset.  This captures weights in vLLM's post-processed
