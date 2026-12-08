@@ -1295,22 +1295,3 @@ def test_worker_does_not_inject_resolve_reasoning_parser_plugin(monkeypatch):
     assert captured["reasoning_parser"] == "qwen3"
     assert "reasoning_parser_plugin" not in captured
     assert worker_instance._structured_outputs_enabled_in_reasoning is False
-
-
-def test_replay_keeps_an_empty_deny_set_when_the_grammar_allows_every_token():
-    import numpy as np
-
-    from arctic_platform.inference.server.action_masks import action_mask_entry_from_bitmask_words
-    from arctic_platform.inference.server.action_masks import action_masks_from_entries
-
-    # The grammar allows every token below the tokenizer's 40; the sampler's bitmask spans the model's padded 48, so
-    # tokens 40..47 were masked here and the replayed mask must keep the position.
-    words = np.full(2, 0xFFFFFFFF, dtype=np.uint32)
-    entry = action_mask_entry_from_bitmask_words(words, position=3, vocab_size=40)
-    assert entry == (3, False, ())
-
-    masks = action_masks_from_entries(seq_len=5, vocab_size=40, entries=[entry])
-    assert masks is not None
-    assert masks["positions"] == [3]
-    assert masks["set_modes_allow"] == [False]
-    assert masks["set_offsets"] == [0, 0]

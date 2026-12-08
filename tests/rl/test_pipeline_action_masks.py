@@ -702,3 +702,43 @@ def test_an_empty_allow_set_rejects_every_label_but_an_ignored_one():
     check_request_action_masks(
         _request(_batch([on_ignored, None], labels=labels)), loss_object=None, applies_action_masks=True
     )
+
+
+def _inference_action_masks():
+    """The inference server's mask module, loaded by path: its package imports vLLM, which this suite lacks."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "arctic_platform" / "inference" / "server" / "action_masks.py"
+    spec = importlib.util.spec_from_file_location("_inference_server_action_masks", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_replay_keeps_an_empty_deny_set_when_the_grammar_allows_every_token():
+    import numpy as np
+
+    inference = _inference_action_masks()
+    # The grammar allows every token below the tokenizer's 40; the sampler's bitmask spans the model's padded
+    # vocabulary, so the tokens past 40 were masked at this position and the replayed mask must keep it.
+    words = np.full(2, 0xFFFFFFFF, dtype=np.uint32)
+    entry = inference.action_mask_entry_from_bitmask_words(words, position=3, vocab_size=40)
+    assert entry == (3, False, ())
+
+    masks = inference.action_masks_from_entries(seq_len=5, vocab_size=40, entries=[entry])
+    assert masks is not None
+    assert masks["positions"] == [3]
+    assert masks["set_modes_allow"] == [False]
+    assert masks["set_offsets"] == [0, 0]
+
+
+def test_inference_action_masks_from_entries_keeps_empty_allow_and_deny_sets():
+    inference = _inference_action_masks()
+
+    masks = inference.action_masks_from_entries(seq_len=4, vocab_size=VOCAB, entries=[(1, True, ()), (2, False, ())])
+
+    assert masks is not None
+    assert masks["positions"] == [1, 2]
+    assert masks["set_modes_allow"] == [True, False]
+    assert masks["token_ids"] == []
