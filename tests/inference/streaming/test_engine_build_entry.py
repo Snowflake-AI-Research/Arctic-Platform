@@ -279,6 +279,38 @@ def test_start_awaits_an_async_start_and_runs_before_start_first(monkeypatch):
     assert isinstance(started.llm, _FakeLLM)
 
 
+@pytest.mark.parametrize("usage_context, config_kwargs", [(None, {}), ("openai-api-server", {"usage_context": "openai-api-server"})])
+def test_start_passes_a_given_usage_context_to_the_engine_config(monkeypatch, usage_context, config_kwargs):
+    seen = []
+    monkeypatch.setattr(engine_builder, "_create_async_engine_args", lambda kwargs, **_: _FakeEngineArgs(seen))
+    monkeypatch.setattr(engine_builder, "_resolve_chat_mode", lambda *_: (None, False))
+    prepared = engine_builder._PreparedEngine(engine_kwargs={"model": "m"}, arctic_enabled=False)
+
+    asyncio.run(engine_builder._start(prepared, start=lambda vllm_config: _FakeLLM(), usage_context=usage_context))
+
+    # None keeps the worker's call as it was: vLLM's own default context.
+    assert seen == [config_kwargs]
+
+
+def test_build_engine_hands_its_usage_context_to_start(monkeypatch):
+    seen = []
+    monkeypatch.setattr(engine_builder, "_prepare", lambda *a, **k: "prepared")
+
+    async def start(prepared, **kwargs):
+        seen.append(kwargs)
+        return "started"
+
+    async def finish(started):
+        return started
+
+    monkeypatch.setattr(engine_builder, "_start", start)
+    monkeypatch.setattr(engine_builder, "_finish", finish)
+
+    asyncio.run(engine_builder.build_engine({"model": "m"}, usage_context="openai-api-server"))
+
+    assert seen == [{"usage_context": "openai-api-server"}]
+
+
 def test_finish_loads_checkpoint_lora_only_when_a_path_is_given(monkeypatch):
     loaded = []
 
@@ -301,7 +333,12 @@ def test_finish_loads_checkpoint_lora_only_when_a_path_is_given(monkeypatch):
 
 
 class _FakeEngineArgs:
-    def create_engine_config(self):
+    def __init__(self, seen=None):
+        self.seen = seen
+
+    def create_engine_config(self, **kwargs):
+        if self.seen is not None:
+            self.seen.append(kwargs)
         return _FakeVllmConfig()
 
 

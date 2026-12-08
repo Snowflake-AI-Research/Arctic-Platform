@@ -523,11 +523,18 @@ class BuiltEngine:
     checkpoint_lora: CheckpointLora | None
 
 
-async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str, str] | None = None) -> BuiltEngine:
+async def build_engine(
+    engine_kwargs: dict[str, Any],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+    usage_context: Any = None,
+) -> BuiltEngine:
     """Build a vLLM engine as the sampling zone's workers do, for a process without a Ray runtime.
 
     ``engine_kwargs`` and ``extra_env`` are what ``ModelConfig.to_engine_kwargs`` and
-    ``ModelConfig.extra_env`` give. ``engine_kwargs`` is not changed, so a retry
+    ``ModelConfig.extra_env`` give. ``usage_context`` is passed to
+    ``create_engine_config``, which picks vLLM's scheduler defaults by it: a server
+    passes ``UsageContext.OPENAI_API_SERVER`` to get the defaults ``vllm serve`` has. ``engine_kwargs`` is not changed, so a retry
     with the same dict asks for the same engine; ``extra_env`` stays in ``os.environ``.
     Router replay, semi-persistence and its matched baseline
     (``SEMIP_MATCH_COLLECTIVES=1``) need ``InferenceWorker``, so asking for any
@@ -548,7 +555,7 @@ async def build_engine(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str,
         raise ValueError(f"build_engine cannot serve {worker_only}: they need InferenceWorker")
     engine_kwargs.pop("enable_return_routed_experts", None)
     prepared = _prepare(engine_kwargs, extra_env=extra_env)
-    started = await _start(prepared)
+    started = await _start(prepared, usage_context=usage_context)
     try:
         return await _finish(started)
     except BaseException:
@@ -647,15 +654,18 @@ async def _start(
     before_start: Callable[[dict[str, Any], Any], None] | None = None,
     after_failed_attempt: Callable[[], None] | None = None,
     retry: bool = True,
+    usage_context: Any = None,
 ) -> _StartedEngine:
     """Create the engine config and start the engine, retrying a startup that hits address-in-use.
 
     ``start(vllm_config)`` returns the engine, or an awaitable of it.
     ``before_start(attempt_kwargs, vllm_config)`` runs just before it, and
     ``after_failed_attempt()`` after every attempt that raises. With
-    ``retry=False`` the first failure is raised.
+    ``retry=False`` the first failure is raised. ``usage_context``, when given,
+    goes to ``create_engine_config``.
     """
     engine_kwargs = prepared.engine_kwargs
+    config_kwargs = {} if usage_context is None else {"usage_context": usage_context}
     max_attempts = _env_int("ARCTIC_VLLM_ENGINE_STARTUP_ATTEMPTS", 5)
     retry_base_s = _env_float("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", 1.0)
     for attempt in range(1, max_attempts + 1):
@@ -667,7 +677,7 @@ async def _start(
                 enable_arctic_patches=prepared.arctic_enabled,
             )
             try:
-                vllm_config = engine_args.create_engine_config()
+                vllm_config = engine_args.create_engine_config(**config_kwargs)
             except RuntimeError as exc:
                 if "think start/end tokens" not in str(exc):
                     raise
@@ -683,7 +693,7 @@ async def _start(
                     attempt_kwargs,
                     enable_arctic_patches=prepared.arctic_enabled,
                 )
-                vllm_config = engine_args.create_engine_config()
+                vllm_config = engine_args.create_engine_config(**config_kwargs)
             _validate_mla_lora_targets(vllm_config.model_config, prepared.lora_peft_config)
             _validate_mla_lora_targets(vllm_config.model_config, prepared.checkpoint_peft_config)
             chat_model, chat_only_reasoner = _resolve_chat_mode(
