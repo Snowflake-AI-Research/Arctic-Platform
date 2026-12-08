@@ -679,7 +679,7 @@ def test_glm53_fused_indexer_selects_the_general_paths_keys():
     assert fused.shape == general.shape
     assert torch.equal((fused >= 0).sum(-1), (general >= 0).sum(-1))
     # Same inputs; scores differ only in FP32 accumulation order, so only exact near-ties may swap.
-    rows_equal = (fused.sort(-1).values == general.sort(-1).values).all(-1).float().mean().item()
+    rows_equal = (fused == general).all(-1).float().mean().item()
     assert rows_equal > 0.995
 
 
