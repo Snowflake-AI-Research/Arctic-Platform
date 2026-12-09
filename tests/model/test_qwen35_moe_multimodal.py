@@ -698,3 +698,16 @@ def test_run_pipeline_prepacked_media_matches_direct_forward():
     s0, s1, s2 = cu_seqlens.tolist()
     torch_assert_close(packed_logprobs[s0 : s1 - 1], _direct_logprobs(model, row0), rtol=1e-5, atol=1e-5)
     torch_assert_close(packed_logprobs[s1 : s2 - 1], _direct_logprobs(model, row1), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("attn_impl", ["flash_attention_2", "flash_attention_3", "flash_attention_4"])
+def test_varlen_flash_attention_refuses_3ch_position_ids(attn_impl):
+    model = _model().eval()
+    language_model = model.model.language_model
+    language_model.config._attn_implementation = attn_impl
+
+    input_ids = torch.tensor([[2, 3, 4, 5]], dtype=torch.long)
+    three_ch_positions = torch.arange(4, dtype=torch.long).view(1, 1, 4).expand(3, 1, 4)
+
+    with pytest.raises(ValueError, match="4-channel M-RoPE"):
+        language_model(input_ids=input_ids, position_ids=three_ch_positions)

@@ -116,7 +116,7 @@ def test_gather_packed_positions_rebuilds_the_call_on_the_token_axis(monkeypatch
     torch_assert_equal(gathered, call.text)
 
 
-@pytest.mark.parametrize("shape", [(8,), (2, 4, 1, 4), (4, 1, 4, 1)])
+@pytest.mark.parametrize("shape", [(8,), (3, 1, 4), (2, 1, 4), (2, 4, 1, 4), (4, 1, 4, 1)])
 def test_gather_packed_positions_refuses_other_shapes(monkeypatch, shape):
     from arctic_platform.model.implementations.gpu.sp.collectives import gather_packed_positions
 

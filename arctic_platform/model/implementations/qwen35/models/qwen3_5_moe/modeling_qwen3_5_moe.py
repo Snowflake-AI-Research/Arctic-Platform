@@ -1015,14 +1015,13 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
 
         use_varlen = self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
         if use_varlen:
-            if text_position_ids is not None:
-                cu_seqlens, max_seqlen = _cu_seqlens_from_text_positions(text_position_ids)
-            else:
-                batch_size, seq_len = inputs_embeds.shape[:2]
-                cu_seqlens = torch.arange(
-                    0, (batch_size + 1) * seq_len, seq_len, dtype=torch.int32, device=inputs_embeds.device
+            if text_position_ids is None:
+                raise ValueError(
+                    "Varlen flash attention requires 2-D text position_ids ([B, S]) or 4-channel M-RoPE "
+                    "position_ids ([4, B, S]) with channel 0 carrying per-row text positions; "
+                    f"got {tuple(position_ids.shape)}"
                 )
-                max_seqlen = int(seq_len)
+            cu_seqlens, max_seqlen = _cu_seqlens_from_text_positions(text_position_ids)
         elif (
             text_position_ids is not None
             and text_position_ids.shape[0] == 1
