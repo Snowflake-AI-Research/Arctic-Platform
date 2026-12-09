@@ -37,6 +37,7 @@ from arctic_platform.integrations.prime_rl.config import CortexTeacherConfig
 from arctic_platform.integrations.prime_rl.config import CortexTeacherProxyConfig
 from arctic_platform.integrations.prime_rl.teacher import TeacherProxy
 from arctic_platform.integrations.prime_rl.teacher import generate_response
+from arctic_platform.integrations.prime_rl.teacher import sequence_fingerprint
 from arctic_platform.testing_utils import get_unique_port_number
 from arctic_platform.testing_utils import reserve_free_port
 
@@ -140,6 +141,13 @@ def test_prime_rl_scores_through_the_proxy(generate_response_model):
     assert prompts == [token_ids]
     assert params == [{"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 0}]
     assert routing == [None]
+
+
+def test_sequence_fingerprint():
+    """The scoring log's id of a sequence, which a rollout's token ids reproduce."""
+    assert sequence_fingerprint([5, 17, 3]) == sequence_fingerprint([5, 17, 3])
+    assert sequence_fingerprint([5, 17, 3]) != sequence_fingerprint([5, 173])
+    assert len(sequence_fingerprint([5, 17, 3])) == 12
 
 
 def test_response_matches_vllm_generate_response(generate_response_model):
