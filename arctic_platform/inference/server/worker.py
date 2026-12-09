@@ -1571,7 +1571,9 @@ class InferenceWorker(StreamingWorkerMixin):
 
         media = isinstance(effective_prompt, dict)
         if media:
-            prompt_input: Any = await to_engine_prompt(effective_prompt, self.llm.model_config, self.llm.renderer)
+            prompt_input: Any = await to_engine_prompt(
+                effective_prompt, self.llm.model_config, self.llm.renderer, get_tokenizer=self.llm.get_tokenizer
+            )
         elif isinstance(effective_prompt, list):
             prompt_input = {"prompt_token_ids": effective_prompt}
         else:

@@ -13,6 +13,13 @@ The worker hands a media prompt to vLLM through ``to_engine_prompt``, adds what
 vLLM returns for it with ``add_media_result``, and answers ``media_modalities``
 from here.
 
+A model whose media spec takes images only but has a ``video_frames_token_id``
+(Inkling 2) is served video as timestamped frames (``video_as_frames``): the
+frames the engine's video loader picks, each its timestamp text then one image
+prompt placeholder (Inkling 2: its ``<|content_image|>`` marker, 200005), the
+frames themselves PNG images. Nothing video-shaped reaches
+the engine.
+
 Importing this module does not import vLLM or any video library.
 """
 
@@ -48,6 +55,7 @@ __all__ = [
     "media_modalities",
     "sniff_media_format",
     "to_engine_prompt",
+    "video_as_frames",
     "valid_token_ids",
     "validate_media_prompt",
 ]
@@ -342,7 +350,110 @@ def _make_loader(modality: str, media_io_kwargs: dict[str, dict[str, Any]], load
     raise ValueError(f"Cannot decode raw {modality} bytes; send {modality} items already decoded")
 
 
-async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> Any:
+def _png(frame: Any) -> bytes:
+    """One ``[H, W, 3]`` RGB uint8 frame as PNG bytes."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(np.asarray(frame, dtype=np.uint8))).convert("RGB").save(out, format="PNG")
+    return out.getvalue()
+
+
+def _video_frames(item: Any, index: int) -> tuple[list[bytes], list[int], float]:
+    """A decoded video item's frames as PNG bytes, their indices in the clip and the clip's fps.
+
+    The item is what ``VideoMediaIO.load_bytes`` returns (a ``MediaWithBytes`` of ``(frames, metadata)``); the
+    metadata's ``frames_indices`` and ``fps`` say which frames the loader picked and when. A loader that leaves them
+    out, or a clip with no frames or no fps, is the caller's video: ``MediaDecodeError``.
+    """
+    media = getattr(item, "media", item)
+    try:
+        frames, metadata = media
+        indices = [int(i) for i in metadata["frames_indices"]]
+        fps = float(metadata["fps"])
+        count = len(frames)
+    except (TypeError, ValueError, KeyError) as error:
+        raise MediaDecodeError(f"could not decode video {index} ({type(error).__name__})") from None
+    if count == 0 or count != len(indices) or not fps > 0:
+        raise MediaDecodeError(f"could not decode video {index} (no frames or no fps)")
+    return [_png(frames[i]) for i in range(count)], indices, fps
+
+
+def video_as_frames(
+    prompt: dict,
+    media_io_kwargs: dict[str, dict[str, Any]] | None,
+    *,
+    video_token_id: int,
+    image_token_id: int,
+    tokenizer: Any,
+) -> dict:
+    """*prompt* with each video served as timestamped frames, for a model that takes images only.
+
+    Each ``video_token_id`` in ``prompt_token_ids`` is the next ``multi_modal_data["video"]`` item. That video is
+    decoded with vLLM's ``VideoMediaIO`` and the engine's ``media_io_kwargs`` (its ``num_frames`` frames spread evenly,
+    every frame of a shorter clip); its placeholder becomes, per frame in order, the tokens of
+    ``<{t:.1f} seconds>`` (t = the frame's index / the clip's fps, ``tokenizer.encode`` without special tokens) then
+    one ``image_token_id``, and its frames, as PNG bytes decoded like any image, join the images at that place. The
+    result has images only. A video that does not decode raises ``MediaDecodeError``; a count of video placeholders
+    that differs from the count of videos raises ``ValueError``. Both before anything reaches the engine.
+    """
+    from arctic_platform.common.packing.media_spec import frames_prompt_ids
+
+    media = dict(prompt["multi_modal_data"])
+    videos = media.pop("video")
+    videos = videos if isinstance(videos, list) else [videos]
+    images = media.get("image", [])
+    images = list(images if isinstance(images, list) else [images])
+    token_ids = list(prompt["prompt_token_ids"])
+    if token_ids.count(video_token_id) != len(videos):
+        raise ValueError(
+            f"a media prompt has {token_ids.count(video_token_id)} video placeholders ({video_token_id}) for"
+            f" {len(videos)} videos"
+        )
+    if token_ids.count(image_token_id) != len(images):
+        raise ValueError(
+            f"a media prompt has {token_ids.count(image_token_id)} image placeholders ({image_token_id}) for"
+            f" {len(images)} images"
+        )
+    if not all(_is_bytes(video) for video in videos):
+        raise ValueError("a video served as frames must be sent as encoded bytes")
+    decoded = decode_media({**prompt, "multi_modal_data": {"video": videos}}, media_io_kwargs)
+    frames = [_video_frames(item, index) for index, item in enumerate(decoded["multi_modal_data"]["video"])]
+
+    def encode(text: str) -> list:
+        return list(tokenizer.encode(text, add_special_tokens=False))
+
+    ids: list[int] = []
+    ordered: list[Any] = []
+    next_image, next_video = iter(images), iter(frames)
+    for token in token_ids:
+        if token == video_token_id:
+            pngs, indices, fps = next(next_video)
+            ids.extend(frames_prompt_ids(indices, fps, image_token_id, encode))
+            ordered.extend(pngs)
+        else:
+            ids.append(token)
+            if token == image_token_id:
+                ordered.append(next(next_image))
+    served = {**prompt, "prompt_token_ids": ids, "multi_modal_data": {**media, "image": ordered}}
+    return decode_media(served, media_io_kwargs)
+
+
+def _video_frames_ids(hf_config: Any) -> tuple[int, int] | None:
+    """``(video placeholder id, image placeholder id)`` when the model's media spec serves video as frames."""
+    from arctic_platform.common.packing.media_spec import media_spec_for
+
+    spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
+    if spec is None or spec.video_frames_token_id is None:
+        return None
+    image_id = spec.sampling_placeholder_ids(hf_config).get("image")
+    return None if image_id is None else (int(spec.video_frames_token_id), int(image_id))
+
+
+async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any, get_tokenizer: Any = None) -> Any:
     """The vLLM ``TokensPrompt`` for a validated media prompt.
 
     Raw bytes are decoded with the engine's ``media_io_kwargs`` and the model's
@@ -357,7 +468,13 @@ async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> An
 
     if model_config.multimodal_config is None:
         raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
+    _refuse_engine_pads(prompt, getattr(model_config, "hf_config", None))
     info = renderer.get_mm_processor().info
+    frames_ids = (
+        _video_frames_ids(getattr(model_config, "hf_config", None)) if "video" in prompt["multi_modal_data"] else None
+    )
+    if frames_ids is not None:
+        return TokensPrompt(**await _frames_engine_prompt(prompt, model_config, info, frames_ids, get_tokenizer))
     for modality, items in prompt["multi_modal_data"].items():
         items = items if isinstance(items, list) else [items]
         if modality in MEDIA_FORMATS and any(_is_bytes(item) for item in items):
@@ -368,6 +485,66 @@ async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> An
     # Decoding is CPU work over every media byte: off the event loop.
     decoded = await asyncio.to_thread(lambda: decode_media(prompt, engine_media_io_kwargs(model_config)))
     return TokensPrompt(**decoded)
+
+
+def _refuse_engine_pads(prompt: dict, hf_config: Any) -> None:
+    """Refuse a prompt that carries an item's pads where the engine adds them itself.
+
+    A spec whose sampling prompt marks an item with another token than its pads (``prompt_placeholder_ids``;
+    Inkling 2: the marker 200005, the pads 200054) sends the marker alone: the engine appends the pads after it, so
+    pads in the prompt would be doubled, or, with no marker, refused by the engine for want of a placeholder.
+    """
+    from arctic_platform.common.packing.media_spec import media_spec_for
+
+    spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
+    if spec is None or spec.prompt_placeholder_ids is None:
+        return
+    markers = spec.sampling_placeholder_ids(hf_config)
+    token_ids = prompt["prompt_token_ids"]
+    for modality, pad in spec.placeholder_ids(hf_config).items():
+        marker = markers.get(modality)
+        if marker is not None and pad != marker and pad in token_ids:
+            raise ValueError(
+                f"a {spec.label} media prompt marks each {modality} with {marker} alone, the engine adds its"
+                f" {pad} pads; this prompt carries {token_ids.count(pad)} of them"
+            )
+
+
+async def _frames_engine_prompt(
+    prompt: dict, model_config: Any, info: Any, frames_ids: tuple[int, int], get_tokenizer: Any
+) -> dict:
+    """``to_engine_prompt`` for a model that takes video as frames: the images, frames included, are counted
+    against the engine's image limit (the images before decoding, all of them after), then ``video_as_frames``."""
+    from vllm.exceptions import VLLMValidationError
+
+    video_id, image_id = frames_ids
+    if "video" not in decodable_modalities(engine_media_io_kwargs(model_config)):
+        raise MediaDecodeError("video decoding is not available")
+    if get_tokenizer is None:
+        raise ValueError("serving video as frames needs the model's tokenizer")
+    images = prompt["multi_modal_data"].get("image", [])
+    images = images if isinstance(images, list) else [images]
+
+    def count(num_items: int) -> None:
+        try:
+            info.validate_num_items("image", num_items)
+        except VLLMValidationError as error:
+            raise MediaDecodeError(str(error)) from None
+
+    if images:
+        count(len(images))
+    tokenizer = get_tokenizer()
+    served = await asyncio.to_thread(
+        lambda: video_as_frames(
+            prompt,
+            engine_media_io_kwargs(model_config),
+            video_token_id=video_id,
+            image_token_id=image_id,
+            tokenizer=tokenizer,
+        )
+    )
+    count(len(served["multi_modal_data"]["image"]))
+    return served
 
 
 def add_media_result(result: dict[str, Any], final_output: Any, request_id: str) -> None:
@@ -388,15 +565,24 @@ def media_modalities(model_config: Any) -> dict[str, int]:
     (``limit_mm_per_prompt``; none in ``language_model_only`` mode). The ids come from the engine's HF config
     through the model type's media spec. ``{}`` when the model takes no media or its model type has no media
     spec: a placeholder id is only advertised where the spec says which token the model's processor expands.
-    A modality whose placeholder id the config lacks is left out.
+    A modality whose placeholder id the config lacks is left out. A spec that serves video as frames
+    (``video_frames_token_id``) advertises video with that id when video decodes here and the engine takes
+    images: such a video reaches the engine as images.
     """
     mm_config = model_config.multimodal_config
     if mm_config is None:
         return {}
     ids = _placeholder_ids(model_config.hf_config)
+    frames_ids = _video_frames_ids(model_config.hf_config)
     media_io_kwargs = engine_media_io_kwargs(model_config)
     found = {}
     for modality in sorted(decodable_modalities(media_io_kwargs)):
+        if modality == "video" and frames_ids is not None:
+            # Served as frames: video is the images the engine takes, so it goes with the image limit.
+            if mm_config.get_limit_per_prompt("image") == 0 or _video_probe_failure(media_io_kwargs) is not None:
+                continue
+            found[modality] = frames_ids[0]
+            continue
         if modality not in ids or mm_config.get_limit_per_prompt(modality) == 0:
             continue
         if modality == "video" and _video_probe_failure(media_io_kwargs) is not None:
@@ -408,8 +594,10 @@ def media_modalities(model_config: Any) -> dict[str, int]:
 def _placeholder_ids(hf_config: Any) -> dict[str, int]:
     """``{modality: placeholder token id}`` from a loaded HF config, through its ``model_type``'s media spec.
 
-    ``{}`` for a model type without one. A config's ``image_token_id`` is not always the token the client has
-    to send: Gemma 3's processor expands its begin-of-image token, not ``image_token_id``.
+    ``{}`` for a model type without one. These are the ids a sampling prompt sends, the ones the engine's
+    processor expands (``sampling_placeholder_ids``). A config's ``image_token_id`` is not always the token the
+    client has to send: Gemma 3's processor expands its begin-of-image token, and Inkling 2's its
+    ``<|content_image|>`` marker (200005), not the 200054 pad.
     """
     # Imported here, not at module level: this keeps ``common.packing`` (and
     # the ``torch.nn.functional`` it imports) off the import path of this
@@ -417,4 +605,4 @@ def _placeholder_ids(hf_config: Any) -> dict[str, int]:
     from arctic_platform.common.packing.media_spec import media_spec_for
 
     spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
-    return spec.placeholder_ids(hf_config) if spec is not None else {}
+    return spec.sampling_placeholder_ids(hf_config) if spec is not None else {}

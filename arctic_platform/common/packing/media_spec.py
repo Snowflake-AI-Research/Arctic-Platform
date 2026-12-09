@@ -30,7 +30,32 @@ The Qwen-VL entry: placeholder ids from the config's ``image_token_id`` / ``vide
 ``image_grid_thw`` reach the engine as sent (no M-RoPE positions, no row ids; the model builds its own positions), and
 any other media key is refused for it.
 
-Only ``qwen4_exp`` is registered: its Arctic modeling takes ``[4, 1, T]`` M-RoPE ``position_ids`` and both
+The Inkling 2 entry (``inkling2``): images only, cut by its processor into 40x40 tiles with no resize, one token per
+tile, so its grid ``[1, ceil(H / 40), ceil(W / 40)]`` counts tokens (``t * h * w``, no merge) and each token's pixel
+row is ``40 * 40 * 3`` values; one pad per token (the config's ``image_token_id``, top level or under
+``text_config``, else the processor's 200054); ``"1d"`` positions, an arange per packed row in which image tokens
+take ordinary sequential positions. Its images are tiled on CPU (``tiles.py``). Inkling 2 takes no video, but the
+inference server serves a video to it as timestamped frames: per frame picked by the engine's video loader,
+``<{t:.1f} seconds>`` (``frame_timestamp_text``) then the frame as an image. A prompt marks such a video with
+``video_frames_token_id`` (200055).
+
+Inkling 2's ids per image, the one layout every path keeps:
+
+* In a training batch (what the model's forward sees), each image is its marker ``<|content_image|>`` (200005,
+  ``INKLING2_IMAGE_MARKER_ID``) then one pad (200054) per tile: ``200005, 200054 x t*h*w``. These are the ids
+  Hugging Face's processor gives for the same chat: the checkpoint's chat template renders an image part as
+  ``<|content_image|><|unused_200054|>`` between the message's role token and ``<|end_message|>``, as it renders a
+  text part as ``<|content_text|>`` then the text, and ``Inkling2Processor`` repeats the one 200054 once per tile.
+  Only the pads are the image's tokens (``placeholder_ids``, typed as image in ``mm_token_type_ids``); the marker
+  is an ordinary token with its own position, as the role token and ``<|end_message|>`` around it are.
+* In a sampling prompt sent to the engine (vLLM 0.35.0), each image is the marker alone: one 200005, no pad
+  (``prompt_placeholder_ids``). vLLM's Inkling 2 processor replaces each 200005 with ``200005, 200054 x t*h*w``, so
+  the prompt ids the engine returns are the training layout above. A prompt that already carries the pads would get
+  them twice, and one with bare 200054 runs and no marker is refused for having fewer placeholders than images.
+* A video served as frames is, per frame, the timestamp text then one image in the same layout: unexpanded
+  ``<{t:.1f} seconds>`` then 200005 in the prompt, ``<{t:.1f} seconds>``, 200005, 200054 x tiles once expanded.
+
+Of the Qwen-VL family, only ``qwen4_exp`` is registered: its Arctic modeling takes ``[4, 1, T]`` M-RoPE ``position_ids`` and both
 ``pixel_values`` and ``pixel_values_videos``. Other Qwen vision-language model types are left out until their Arctic
 code path does the same: Arctic's own ``qwen3_5_moe`` modeling flattens ``position_ids.view(-1)`` to find its packed
 rows and has no ``pixel_values_videos`` parameter, and ``qwen3_vl``, ``qwen3_vl_moe`` and ``qwen3_5`` have no Arctic
@@ -74,6 +99,13 @@ IMAGE_MEDIA = MediaKind("image", "pixel_values", "image_grid_thw", "image_row_id
 VIDEO_MEDIA = MediaKind("video", "pixel_values_videos", "video_grid_thw", "video_row_ids", VIDEO_TOKEN_TYPE)
 
 
+# ``MediaSpec.position_kind``: ``[4, 1, T]`` M-RoPE positions (Qwen-VL), or plain ``[1, T]`` positions that restart
+# at 0 in each packed row, media tokens taking ordinary sequential positions as text does.
+MROPE_POSITIONS = "mrope"
+ONE_D_POSITIONS = "1d"
+POSITION_KINDS = (MROPE_POSITIONS, ONE_D_POSITIONS)
+
+
 def merged_item_tokens(grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:
     """``[items]`` token count of each ``[t, h, w]`` grid: its patches over ``spatial_merge_size**2``."""
     return grid_thw.to(torch.long).prod(dim=1) // (spatial_merge_size**2)
@@ -87,6 +119,9 @@ class MediaSpec:
       its ``mm_token_type_ids`` value; ``modalities`` are their names, in order, and ``keys`` all their leaves.
     * ``placeholder_ids(config)`` -- ``{modality: token id}`` of the placeholder token each item's tokens use,
       read from the model's config (a ``PretrainedConfig`` or its ``config.json`` dict).
+    * ``prompt_placeholder_ids(config)`` -- ``{modality: token id}`` a sampling prompt marks each item with, the
+      token the engine's processor expands; None: the same as ``placeholder_ids``. Inkling 2's is its image marker
+      200005, which the engine keeps before the item's 200054 pads.
     * ``spatial_merge_size(config)`` -- the vision tower's spatial merge factor, read from the model's config.
     * ``position_ids(media, mm_token_type_ids, cu_seqlens, spatial_merge_size)`` -- the position ids of a packed
       call carrying ``media`` (its media leaves, by this spec's keys).
@@ -95,6 +130,19 @@ class MediaSpec:
     * ``processor_layout(kind, data)`` -- one item's ``(values, grid)`` in the batch layout from vLLM's processor
       output ``data`` (``MediaPreprocessor``), for a model whose processor returns another layout. ``None`` reads
       the batch's own leaf names, as vLLM's Qwen-VL processors return them.
+    * ``position_kind`` -- ``"mrope"`` (``[4, 1, T]`` positions, the default) or ``"1d"`` (``[1, T]`` positions,
+      an arange per packed row). The RL processor path, packing and windowing branch on it.
+    * ``pixel_row_width`` -- values per pixel row (``values.shape[1:]`` multiplied out) when the model fixes it, as
+      a tiling processor does; None leaves the width unchecked.
+    * ``name`` -- the model type the spec was written for, named in its error messages.
+    * ``bytes_processor(model_path, kind, data, index)`` -- one encoded item's ``(values, grid)`` in the batch
+      layout, built without vLLM (``MediaPreprocessor``); None runs vLLM's processor for the model.
+    * ``grid_counts_tokens`` -- the grids count language-model tokens, with no spatial merge: the merge size is 1,
+      and a caller may leave it out (None); any other merge size is refused (``checked_merge_size``).
+    * ``video_frames_token_id`` -- for a model that takes images only, the placeholder id a prompt marks a video
+      with when the server serves that video as timestamped frames (``frames_prompt_ids``): each frame its
+      ``frame_timestamp_text`` then one image's prompt placeholder (``sampling_placeholder_ids``). It never
+      reaches the engine. None: no video.
     """
 
     kinds: Tuple[MediaKind, ...]
@@ -103,11 +151,49 @@ class MediaSpec:
     position_ids: Callable[[Mapping[str, Any], torch.Tensor, torch.Tensor, int], torch.Tensor]
     item_tokens: Callable[[torch.Tensor, int], torch.Tensor] = merged_item_tokens
     processor_layout: Optional[Callable[[MediaKind, Any], Tuple[Any, Any]]] = None
+    position_kind: str = MROPE_POSITIONS
+    pixel_row_width: Optional[int] = None
+    name: str = ""
+    bytes_processor: Optional[Callable[[str, MediaKind, bytes, int], Tuple[Any, Any]]] = None
+    grid_counts_tokens: bool = False
+    video_frames_token_id: Optional[int] = None
+    prompt_placeholder_ids: Optional[Callable[[Any], Dict[str, int]]] = None
+
+    def sampling_placeholder_ids(self, config: Any) -> Dict[str, int]:
+        """``{modality: token id}`` a sampling prompt marks each item with (``prompt_placeholder_ids``, else
+        ``placeholder_ids``)."""
+        ids = self.prompt_placeholder_ids if self.prompt_placeholder_ids is not None else self.placeholder_ids
+        return ids(config)
 
     def __post_init__(self) -> None:
         names = [kind.name for kind in self.kinds]
         if not names or len(set(names)) != len(names):
             raise ValueError(f"a media spec needs one or more distinct media kinds, got {names}")
+        if self.position_kind not in POSITION_KINDS:
+            raise ValueError(
+                f"a media spec's position_kind must be one of {list(POSITION_KINDS)}, got {self.position_kind!r}"
+            )
+        if self.pixel_row_width is not None and int(self.pixel_row_width) < 1:
+            raise ValueError(f"a media spec's pixel_row_width must be at least 1, got {self.pixel_row_width}")
+        if self.video_frames_token_id is not None and (VIDEO_MEDIA.name in names or IMAGE_MEDIA.name not in names):
+            raise ValueError("only a media spec that takes images and no video can take video as frames")
+
+    def checked_merge_size(self, spatial_merge_size: Optional[int]) -> Optional[int]:
+        """The merge size to check this spec's grids at: ``spatial_merge_size`` as given, or 1 for a spec whose grids
+        count tokens, which refuses any other."""
+        if not self.grid_counts_tokens:
+            return spatial_merge_size
+        if spatial_merge_size not in (None, 1):
+            raise ValueError(
+                f"{self.label} grids count tokens with no spatial merge, so its spatial_merge_size is 1, not"
+                f" {spatial_merge_size}"
+            )
+        return 1
+
+    @property
+    def label(self) -> str:
+        """The model this spec describes, for error messages."""
+        return self.name or "this model"
 
     @property
     def modalities(self) -> Tuple[str, ...]:
@@ -178,6 +264,108 @@ QWEN_VL_MEDIA_SPEC = MediaSpec(
     position_ids=_qwen_vl_position_ids,
 )
 
+
+def row_position_ids(
+    media: Mapping[str, Any],
+    mm_token_type_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    spatial_merge_size: int,
+) -> torch.Tensor:
+    """``[1, T]`` positions of a packed call: an arange restarting at 0 in each row (``cu_seqlens``), media tokens
+    included; tokens past the last row continue its arange."""
+    del media, spatial_merge_size
+    tokens = int(mm_token_type_ids.shape[-1])
+    boundaries = [int(cut) for cut in cu_seqlens.reshape(-1).tolist()]
+    starts = torch.zeros(tokens, dtype=torch.long)
+    for start in boundaries[:-1]:
+        if 0 <= start < tokens:
+            starts[start:] = start
+    return (torch.arange(tokens, dtype=torch.long) - starts).unsqueeze(0).to(mm_token_type_ids.device)
+
+
+def tile_item_tokens(grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:
+    """``[items]`` token count of each ``[t, h, w]`` grid counted in language-model tokens: ``t * h * w``."""
+    del spatial_merge_size
+    return grid_thw.to(torch.long).prod(dim=1)
+
+
+# Inkling 2: no resize; each image is padded to a multiple of 40 px and cut into 40x40 tiles, one token per tile, in
+# raster order. ``image_grid_thw`` is ``[1, ceil(H / 40), ceil(W / 40)]`` in tokens, each token's pixel row is
+# 40 * 40 * 3 values, the pad repeats once per token after the image's marker, and positions are 1-D.
+INKLING2_TILE_SIZE = 40
+INKLING2_PIXEL_ROW_WIDTH = INKLING2_TILE_SIZE * INKLING2_TILE_SIZE * 3
+# The placeholder the Inkling 2 processor names (``<|unused_200054|>``), for a config that does not carry it.
+INKLING2_IMAGE_TOKEN_ID = 200054
+# ``<|content_image|>``: the marker before each image's pads, and the one token a sampling prompt sends per image
+# (vLLM 0.35.0's Inkling 2 processor expands it to the marker then the pads).
+INKLING2_IMAGE_MARKER_ID = 200005
+
+
+# The placeholder a prompt marks an Inkling 2 video with (``<|unused_200055|>``): the server turns each into the
+# video's timestamped frames, so the engine never sees it. Not the image's 200054, so that a prompt's images and videos
+# keep their order.
+INKLING2_VIDEO_FRAMES_TOKEN_ID = 200055
+
+
+def frame_timestamp_text(frame_index: int, fps: float) -> str:
+    """The text before a video frame served as an image: ``<{t:.1f} seconds>``, t = the frame's index / the fps."""
+    if not fps or fps <= 0:
+        raise ValueError(f"a video served as frames needs a positive fps, got {fps}")
+    return f"<{frame_index / fps:.1f} seconds>"
+
+
+def frames_prompt_ids(frame_indices: Any, fps: float, image_token_id: int, encode: Callable[[str], Any]) -> list:
+    """A video's prompt ids as timestamped frames, one image placeholder per frame (unexpanded).
+
+    Per frame, in order: ``encode(frame_timestamp_text(index, fps))`` (the model's tokenizer, no special tokens),
+    then ``image_token_id``, the image's prompt placeholder (Inkling 2: its marker 200005); the engine expands each
+    placeholder to the frame's tokens (Inkling 2: the marker then the frame's pads).
+    """
+    ids: list = []
+    for index in frame_indices:
+        ids.extend(int(token) for token in encode(frame_timestamp_text(int(index), fps)))
+        ids.append(int(image_token_id))
+    return ids
+
+
+def _inkling2_placeholder_ids(config: Any) -> Dict[str, int]:
+    ids = config_placeholder_ids(config)
+    return {"image": ids.get("image", INKLING2_IMAGE_TOKEN_ID)}
+
+
+def _inkling2_prompt_placeholder_ids(config: Any) -> Dict[str, int]:
+    del config
+    return {"image": INKLING2_IMAGE_MARKER_ID}
+
+
+def inkling2_image_ids(tiles: int, pad_id: int = INKLING2_IMAGE_TOKEN_ID) -> list:
+    """One Inkling 2 image's ids in a training batch, as the engine expands it: the marker, then ``tiles`` pads."""
+    if int(tiles) < 1:
+        raise ValueError(f"an Inkling 2 image has at least one tile, got {tiles}")
+    return [INKLING2_IMAGE_MARKER_ID] + [int(pad_id)] * int(tiles)
+
+
+def _inkling2_bytes_processor(model_path: str, kind: MediaKind, data: bytes, index: int) -> Tuple[Any, Any]:
+    from .tiles import tiled_image_item
+
+    return tiled_image_item(model_path, data, index)
+
+
+INKLING2_MEDIA_SPEC = MediaSpec(
+    kinds=(IMAGE_MEDIA,),
+    placeholder_ids=_inkling2_placeholder_ids,
+    spatial_merge_size=lambda config: 1,
+    position_ids=row_position_ids,
+    item_tokens=tile_item_tokens,
+    position_kind=ONE_D_POSITIONS,
+    pixel_row_width=INKLING2_PIXEL_ROW_WIDTH,
+    name="inkling2",
+    bytes_processor=_inkling2_bytes_processor,
+    grid_counts_tokens=True,
+    video_frames_token_id=INKLING2_VIDEO_FRAMES_TOKEN_ID,
+    prompt_placeholder_ids=_inkling2_prompt_placeholder_ids,
+)
+
 # Model types whose Arctic modeling takes the Qwen-VL layout and [4, 1, T] positions; see the module docstring.
 QWEN_VL_MODEL_TYPES = ("qwen4_exp",)
 
@@ -217,3 +405,4 @@ def registered_media_kinds() -> Tuple[MediaKind, ...]:
 for _model_type in QWEN_VL_MODEL_TYPES:
     register_media_spec(_model_type, QWEN_VL_MEDIA_SPEC)
 del _model_type
+register_media_spec("inkling2", INKLING2_MEDIA_SPEC)
