@@ -143,6 +143,21 @@ def test_bf16_expert_lora_still_applies_pefts_fused_parametrization():
     assert not torch.allclose(out_lora, out_base, atol=1e-3)
 
 
+def test_grouped_fp8_mm_refuses_counts_past_the_rows_on_cpu():
+    """Counts that overstate the rows would make ``torch._grouped_mm`` read past ``x``."""
+    codes, scales = zip(*(quantize_to_fp8_blockwise(torch.randn(256, 128)) for _ in range(2)))
+    weight, scale = torch.stack(codes), torch.stack(scales)
+    counts = torch.tensor([1, 3], dtype=torch.int32)
+
+    out = fp8_mod.grouped_fp8_mm(torch.randn(4, 128, dtype=torch.bfloat16), weight, scale, counts, 128)
+    assert out.shape == (4, 256)
+    with pytest.raises(ValueError, match="1 past its end"):
+        fp8_mod.grouped_fp8_mm(torch.randn(3, 128, dtype=torch.bfloat16), weight, scale, counts, 128)
+    # The DeepGEMM branch pads tokens with this helper before its GEMM.
+    with pytest.raises(ValueError, match="1 past its end"):
+        fp8_mod._pad_tokens_for_deepgemm(torch.zeros(3, 8), counts, align=2)
+
+
 def test_deepgemm_token_pad_unpad_roundtrip_and_tail():
     """Pad/unpad is the grouped CUDA path; CPU grouped_mm skips it."""
     torch.manual_seed(3)
