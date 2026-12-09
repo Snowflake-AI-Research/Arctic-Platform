@@ -290,6 +290,10 @@ class CortexConfig(BaseConfig):
         return f"http://{self.host}:{self.port}/v1"
 
 
+TRAINING_FINISHED = "cortex_training.finished"
+"""Marker the Cortex worker writes to the run directory once it has trained (and checkpointed) the last step."""
+
+
 class CortexWorkerConfig(BaseConfig):
     """The Cortex worker stands in for the trainer and the inference server: it trains on the
     orchestrator's batches through the Cortex training sub-job and serves the policy from the
