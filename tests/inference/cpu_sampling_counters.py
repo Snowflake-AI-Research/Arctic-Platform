@@ -91,13 +91,14 @@ class SamplingCounterContract(unittest.TestCase):
         self.assertLess(memory['node_available_bytes'], psutil.virtual_memory().total)
 
     def test_container_memory_is_read_from_cgroup_v2_else_v1_and_an_unlimited_limit_is_left_out(self):
-        limit = psutil.virtual_memory().total // 2
+        limit = psutil.virtual_memory().total
         both = dict(container_memory_limit_bytes=limit, container_memory_usage_bytes=4096)
         usage_only = dict(container_memory_usage_bytes=4096)
         v1 = 'memory/memory.limit_in_bytes', 'memory/memory.usage_in_bytes'
         layouts = {
             'v2': ({'memory.max': f'{limit}\n', 'memory.current': '4096\n'}, both),
             'v2 max': ({'memory.max': 'max\n', 'memory.current': '4096\n'}, usage_only),
+            'v2 zero': ({'memory.max': '0\n', 'memory.current': '4096\n'}, usage_only),
             'v1': ({v1[0]: f'{limit}\n', v1[1]: '4096\n'}, both),
             'v1 unlimited': ({v1[0]: '9223372036854771712\n', v1[1]: '4096\n'}, usage_only),
             'neither': ({}, {}),

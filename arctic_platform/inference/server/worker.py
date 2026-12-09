@@ -656,20 +656,19 @@ _CGROUP_ROOT = "/sys/fs/cgroup"
 
 
 def _cgroup_memory(v2_name: str, v1_name: str) -> int | None:
-    """A cgroup v2 memory file's value, else its cgroup v1 counterpart's; None when neither exists or it is ``max``."""
+    """Read the v2 or fallback v1 value. Return None for missing files or ``max``."""
     for name in (v2_name, os.path.join("memory", v1_name)):
         try:
             with open(os.path.join(_CGROUP_ROOT, name)) as f:
                 text = f.read().strip()
-        except OSError:
+        except FileNotFoundError:
             continue
         return None if text == "max" else int(text)
     return None
 
 
 def _host_memory() -> dict[str, int]:
-    """RSS summed over this worker and its child processes (engine core, local TP workers), the node's available
-    memory, and this container's cgroup memory usage and limit when readable (no limit key when unlimited)."""
+    """Report process-tree RSS, available node memory, and optional container usage and limit."""
     try:
         import psutil
 
@@ -679,9 +678,9 @@ def _host_memory() -> dict[str, int]:
             with contextlib.suppress(psutil.NoSuchProcess):  # exited since it was listed
                 rss += child.memory_info().rss
         node = psutil.virtual_memory()
-        memory = {"process_tree_rss_bytes": rss, "node_available_bytes": node.available}
+        memory = dict(process_tree_rss_bytes=rss, node_available_bytes=node.available)
         limit = _cgroup_memory("memory.max", "memory.limit_in_bytes")
-        if limit is not None and limit <= node.total:  # cgroup v1 writes "unlimited" as a huge number
+        if limit is not None and 0 < limit <= node.total:  # cgroup v1 writes "unlimited" as a huge number
             memory["container_memory_limit_bytes"] = limit
         usage = _cgroup_memory("memory.current", "memory.usage_in_bytes")
         if usage is not None:
