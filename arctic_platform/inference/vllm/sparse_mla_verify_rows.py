@@ -20,6 +20,7 @@ from functools import wraps
 
 def ensure_sparse_mla_verify_rows_skip_mha() -> None:
     from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonMetadataBuilder
+    from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
     original = SparseMLACommonMetadataBuilder.build
     if getattr(original, "_arctic_verify_rows", False):
@@ -34,7 +35,7 @@ def ensure_sparse_mla_verify_rows_skip_mha() -> None:
             rows = slice(metadata.num_decodes, metadata.num_decodes + metadata.num_prefills)
             if not is_prefilling[rows].all():
                 # Host context lengths can include rejected drafts under async scheduling.
-                prefill.use_dense_mha = False
+                prefill.route = SparseMLAPrefillRoute.SPARSE_MQA
                 prefill.topk_mask_workspace = None
         return metadata
 

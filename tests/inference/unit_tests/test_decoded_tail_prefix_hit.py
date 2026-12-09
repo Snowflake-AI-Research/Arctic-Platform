@@ -24,7 +24,11 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig, KVCacheGroup, MambaSpec, MLAAttentionSpec, get_reusable_prefix_length,
+)
 from vllm.v1.request import Request, RequestStatus
 
 from arctic_platform.inference.vllm.required_patches import apply_required_vllm_patches
@@ -44,18 +48,17 @@ def _request(request_id, tokens):
     )
 
 
-def _cache(dcp, retention=None):
+def _cache(dcp, retention=None, lookahead=0):
     config = KVCacheConfig(
         num_blocks=128,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["mla"], MLAAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32)
-            ),
-            KVCacheGroupSpec(
-                ["mamba"],
-                MambaSpec(block_size=BLOCK, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
-            ),
+            KVCacheGroup.from_layers({"mla": FullAttentionManager.layer_config(
+                MLAAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32)
+            )}),
+            KVCacheGroup.from_layers({"mamba": MambaManager.layer_config(
+                MambaSpec(block_size=BLOCK, shapes=((1,),), dtypes=(torch.float32,)), enable_prefix_caching=True
+            )}),
         ],
         prefix_cache_retention_interval=retention,
     )
@@ -66,6 +69,7 @@ def _cache(dcp, retention=None):
         hash_block_size=BLOCK,
         scheduler_block_size=BLOCK * dcp,
         dcp_world_size=dcp,
+        num_hash_lookahead_tokens=lookahead,
     )
 
 
@@ -75,7 +79,7 @@ def _apply_patches():
     init_none_hash(sha256)
 
 
-def _scheduler(manager, dcp):
+def _scheduler(manager, dcp, lookahead=0):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.kv_cache_manager = manager
     scheduler.cache_config = SimpleNamespace(block_size=BLOCK)
@@ -85,15 +89,15 @@ def _scheduler(manager, dcp):
     scheduler.mamba_partial_cache_hit = manager.coordinator.enable_partial_hash_hits
     scheduler.mamba_has_prefill_checkpoint_blocks = False
     scheduler.mamba_shared_prefix_checkpoint = False
-    scheduler.num_hash_lookahead_tokens = 0
+    scheduler.num_hash_lookahead_tokens = lookahead
     return scheduler
 
 
-def _finish(dcp, prompt_len, output_len, capture=False, retention=None):
-    manager = _cache(dcp, retention)
-    scheduler = _scheduler(manager, dcp)
+def _finish(dcp, prompt_len, output_len, capture=False, retention=None, lookahead=0):
+    manager = _cache(dcp, retention, lookahead)
+    scheduler = _scheduler(manager, dcp, lookahead)
     scheduler.connector = None
-    scheduler.aux_output_connector = AuxOutputSchedulerConnector(manager) if capture else None
+    scheduler.aux_output_connector = AuxOutputSchedulerConnector(manager, manager.kv_cache_config.num_blocks) if capture else None
     first = _request("first", list(range(prompt_len)))
     first.status = RequestStatus.RUNNING
     while first.num_computed_tokens < prompt_len:
@@ -181,11 +185,29 @@ def test_routed_prompt_and_continuation_reuse(output_len, expected):
         assert manager.block_pool.get_cached_block(first.block_hashes[hit // BLOCK - 1], [0]) is None
 
 
-def test_sparse_retention_limits_the_hybrid_hit():
+def test_sparse_retention_keeps_the_decode_resume_hit():
+    # vLLM 0.35's Mamba manager caches the latest decode-crossed state on free under sparse
+    # retention (keep_decode_resume_state), so every retention reaches the dense hit.
     hits = []
     for retention in (0, BLOCK * 8, None):
         scheduler, parent = _finish(8, 300, 37, retention=retention)
         manager = scheduler.kv_cache_manager
         assert manager.block_pool.get_cached_block(parent.block_hashes[336 // BLOCK - 1], [0])
         hits.append(manager.get_computed_blocks(_request("follow_up", list(parent.all_token_ids)))[1])
-    assert max(hits[:2]) < hits[2] == 336
+    assert hits == [336, 336, 336]
+
+
+def test_routed_prompt_route_ends_at_the_reusable_prefix_under_lookahead():
+    # With hash lookahead (EAGLE), a resend reuses at most get_reusable_prefix_length(prompt, lookahead)
+    # tokens, so the prompt's partial route is kept there, not one token before the prompt end.
+    prompt_len, lookahead = 289, 2
+    scheduler, first = _finish(dcp=8, prompt_len=prompt_len, output_len=37, capture=True, lookahead=lookahead)
+    routes = scheduler.aux_output_connector
+    reusable = get_reusable_prefix_length(prompt_len, lookahead) // BLOCK
+    assert reusable != (prompt_len - 1) // BLOCK
+
+    def kept(end):
+        return maybe_convert_block_hash(first.block_hashes[end - 1]) in routes._kv_cached
+
+    assert kept(reusable)
+    assert not kept((prompt_len - 1) // BLOCK)

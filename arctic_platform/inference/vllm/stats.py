@@ -25,26 +25,19 @@ logger = init_logger(__name__)
 class SpecDecodingStatsPatch(ArcticPatch[SpecDecodingStats]):
     """Patch for SpecDecodingStats to handle additional metrics."""
 
-    _orig_observe_draft = SpecDecodingStats.observe_draft
+    _orig_observe_draft = SpecDecodingStats.observe_draft_stats_per_req
 
-    def observe_draft(self, num_draft_tokens: int, num_accepted_tokens: int):
-        if num_draft_tokens > self.num_spec_tokens:
-            self.num_accepted_tokens_per_pos.extend(
-                [0] *
-                (num_draft_tokens - len(self.num_accepted_tokens_per_pos)))
-            self.num_spec_tokens = num_draft_tokens
-
-        if num_accepted_tokens > self.num_spec_tokens:
-            self.num_accepted_tokens_per_pos.extend(
-                [0] *
-                (num_accepted_tokens - len(self.num_accepted_tokens_per_pos)))
-            self.num_spec_tokens = num_accepted_tokens
-
-        self.num_drafts += 1
-        self.num_draft_tokens += num_draft_tokens
-        self.num_accepted_tokens += num_accepted_tokens
-        for i in range(num_accepted_tokens):
-            self.num_accepted_tokens_per_pos[i] += 1
+    def observe_draft_stats_per_req(self, num_draft_tokens: int, num_accepted_tokens: int,
+                                    num_verified_tokens: int):
+        # Arctic's speculators can draft past num_spec_tokens: grow the per-position lists
+        # (vLLM 0.35 renamed observe_draft and added the verified counts).
+        width = max(num_draft_tokens, num_accepted_tokens, num_verified_tokens)
+        if width > self.num_spec_tokens:
+            for per_pos in (self.num_accepted_tokens_per_pos, self.num_draft_tokens_per_pos,
+                            self.num_verified_tokens_per_pos):
+                per_pos.extend([0] * (width - len(per_pos)))
+            self.num_spec_tokens = width
+        self._orig_observe_draft(num_draft_tokens, num_accepted_tokens, num_verified_tokens)
 
 
 class SpecDecodingLoggingPatch(ArcticPatch[SpecDecodingLogging]):

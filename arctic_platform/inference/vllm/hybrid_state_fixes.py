@@ -23,9 +23,10 @@ vLLM release:
 * https://github.com/vllm-project/vllm/pull/56524: reallocated Mamba state
   blocks are not zeroed
 
-Until https://github.com/vllm-project/vllm/pull/67717 (a prefill resumed inside
-a Mamba state block is cached as that block's end state) is included, engines
-whose prefix-cache hits can land inside a checkpointed Mamba block are refused.
+The refusal of prefix-cache hits inside a checkpointed Mamba block is gone:
+vLLM 0.35 includes the fix (https://github.com/vllm-project/vllm/pull/67717),
+recording mid-block states so they never get the full-block hash
+(MambaManager._record_mid_block_states).
 """
 
 from itertools import product as iprod
@@ -36,7 +37,6 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SingleTypeKVCacheManager,
@@ -74,31 +74,13 @@ class SingleTypeKVCacheManagerPatch(
 
     _orig_init = SingleTypeKVCacheManager.__init__
 
-    def __init__(
-        self,
-        kv_cache_spec,
-        block_pool,
-        enable_caching,
-        kv_cache_group_id,
-        scheduler_block_size,
-        dcp_world_size=1,
-        pcp_world_size=1,
-        needs_kv_cache_zeroing=False,
-        max_admission_blocks_per_request=None,
-    ):
-        self._orig_init(
-            kv_cache_spec,
-            block_pool,
-            enable_caching,
-            kv_cache_group_id,
-            scheduler_block_size,
-            dcp_world_size,
-            pcp_world_size,
-            needs_kv_cache_zeroing,
-            max_admission_blocks_per_request,
-        )
-        if isinstance(kv_cache_spec, MambaSpec):
-            self._record_new_block_ids = needs_kv_cache_zeroing
+    def __init__(self, kv_cache_group, *args, **kwargs):
+        # vLLM 0.35 passes a KVCacheGroup and keyword arguments (incl. retention_interval).
+        self._orig_init(kv_cache_group, *args, **kwargs)
+        if isinstance(self, MambaManager):
+            # Upstream opts Mamba out (zeroes_new_blocks = False); keep zeroing
+            # reallocated state blocks until PR 56524 is confirmed in the pin.
+            self._record_new_block_ids = kwargs.get("needs_kv_cache_zeroing", False)
 
 
 class MambaManagerPatch(ArcticPatch[MambaManager]):
@@ -111,7 +93,8 @@ class MambaManagerPatch(ArcticPatch[MambaManager]):
         num_tokens: int,
         num_tokens_main_model: int,
     ):
-        if (self.mamba_cache_mode != "align"
+        # 0.35's prefix-caching path (0.34's "align" mode) bypasses the recorder.
+        if (not self.prefix_caching
                 or not self._record_new_block_ids):
             return self._orig_allocate_new_blocks(
                 request_id, num_tokens, num_tokens_main_model)
@@ -144,30 +127,6 @@ class MambaManagerPatch(ArcticPatch[MambaManager]):
         self.new_block_ids.extend(block.block_id
                                   for block in allocated_blocks)
         return result
-
-
-class KVCacheManagerPatch(ArcticPatch[KVCacheManager]):
-
-    _orig_init = KVCacheManager.__init__
-
-    def __init__(self, *args, **kwargs):
-        self._orig_init(*args, **kwargs)
-        mamba = [m for m in self.coordinator.single_type_managers
-                 if isinstance(m, MambaManager)]
-        # Prefill checkpoints let a chunk resumed inside a state block run past
-        # its end, and the slot still holding the resumed state is then cached.
-        if not (self.enable_caching
-                and all(m.has_prefill_checkpoint_blocks for m in mamba)):
-            return
-        for m in mamba:
-            # An internal checkpoint must fit strictly between the resume and running columns.
-            if (m.cache_hit_alignment_tokens < m.block_size
-                    and self.max_model_len > 2 * m.block_size):
-                raise ValueError(
-                    f"Prefix hits aligned to {m.cache_hit_alignment_tokens} tokens "
-                    f"can key a partial Mamba state as a full {m.block_size}-token block. "
-                    f"Use prefix_match_unit={m.block_size} if all groups support "
-                    "that state-block alignment, or disable prefix caching.")
 
 
 class KVBlockZeroerPatch(ArcticPatch[KVBlockZeroer]):
@@ -298,6 +257,5 @@ def apply_hybrid_state_fixes() -> None:
     GDNAttentionMetadataBuilderPatch.apply_patch()
     SingleTypeKVCacheManagerPatch.apply_patch()
     MambaManagerPatch.apply_patch()
-    KVCacheManagerPatch.apply_patch()
     KVBlockZeroerPatch.apply_patch()
     _PATCHED = True

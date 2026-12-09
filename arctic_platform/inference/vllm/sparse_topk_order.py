@@ -51,15 +51,15 @@ def apply_sparse_topk_order_fix() -> None:
     class KpoolCompressPatch(ArcticPatch[kpool_compress]):
         # GLM-5.3-Flash prefill and decode both expand their selected pools here; the tail stays after any padding.
         @staticmethod
-        def expand_pools_and_append_tail(pool_ids, seq_lens, pool_size):
-            return expand_pools_and_append_tail(sort_topk_ids(pool_ids), seq_lens, pool_size)
+        def expand_pools_and_append_tail(pool_ids, seq_lens, pool_size, **kwargs):
+            return expand_pools_and_append_tail(sort_topk_ids(pool_ids), seq_lens, pool_size, **kwargs)
 
     class QsaIndexerPatch(ArcticPatch[qsa_indexer]):
         # Qwen3.8-Flash-Next decode and prefill selection both write block ids here.
         # expand_qsa_block_indices reads the first min(visible, block_topk) entries as valid.
         @staticmethod
-        def _topk(logits, visible_blocks, token_topk, compress_ratio, block_indices, topk_workspace):
-            topk(logits, visible_blocks, token_topk, compress_ratio, block_indices, topk_workspace)
+        def _topk(logits, visible_blocks, token_topk, compress_ratio, block_indices, topk_workspace, *args, **kwargs):
+            topk(logits, visible_blocks, token_topk, compress_ratio, block_indices, topk_workspace, *args, **kwargs)
             block_indices.copy_(sort_topk_ids(block_indices))
 
     KpoolCompressPatch.apply_patch()
