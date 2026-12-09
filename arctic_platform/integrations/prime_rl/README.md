@@ -56,8 +56,8 @@ python -m arctic_platform.integrations.prime_rl.rl \
 python -m arctic_platform.integrations.prime_rl.rl @ <recipe>.toml --dry-run
 ```
 
-A math recipe runs the same way (`--env-package math-env`); the one for the current
-math experiment is added here once its dataset is published.
+A recipe's env packages must be installed in the launcher's venv (prime-rl's
+`uv sync --all-packages` installs every env package); the launcher has no flag that installs them.
 
 Cortex credentials come from `ARCTIC_CORTEX_*` (host, database, schema, PAT), read by
 `CortexConnectionConfig`. The shipped SWE recipe serves `Qwen/Qwen3.5-4B` from the Cortex
@@ -111,12 +111,11 @@ install.
 ```bash
 # One teacher (Qwen3.8-27B) on i3_math:
 python -m arctic_platform.integrations.prime_rl.rl \
-  @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-i3-opd.toml --env-package i3-math
+  @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-i3-opd.toml
 
 # Two envs, two teachers (per-env algo):
 python -m arctic_platform.integrations.prime_rl.rl \
-  @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-logic-i3-mopd.toml \
-  --env-package i3-math --env-package i3-logic
+  @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-logic-i3-mopd.toml
 ```
 
 Both examples use `group_size = 1` and no difficulty filter: OPD needs no group baseline,
