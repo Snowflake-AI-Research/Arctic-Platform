@@ -158,8 +158,13 @@ def _with_debug(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
     return body
 
 
-def job_body(config: CortexRLConfig) -> dict[str, Any]:
-    return _with_debug({"sub_job_configs": [training_sub_job(config), sampling_sub_job(config)]}, config)
+def job_body(config: CortexRLConfig, *, load_optimizer_states: bool = True) -> dict[str, Any]:
+    """``load_optimizer_states=False`` makes a load of a resumable checkpoint restore the weights only,
+    which a checkpoint of another training GPU count needs; Cortex fixes it at creation."""
+    training = training_sub_job(config)
+    if not load_optimizer_states:
+        training["training_config"]["load_optimizer_states"] = False
+    return _with_debug({"sub_job_configs": [training, sampling_sub_job(config)]}, config)
 
 
 def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
