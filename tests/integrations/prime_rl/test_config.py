@@ -241,6 +241,28 @@ def test_moe_training_sub_job(load_config, example_dict, provider):
     assert training["prime_rl"]["seq_len"] == config.trainer.model.seq_len
 
 
+def test_moe_mopd_example(load_config):
+    """The Qwen3.6-35B-A3B example: the catalog's H200 training shape and one checkpoint teacher per env."""
+    pytest.importorskip("triviaqa")
+    config = load_config("qwen3.6-35b-a3b/math-logic-trivia-mopd.toml")
+    training = training_sub_job(config)["training_config"]
+    assert (training["model_provider"], training["n_gpus"], training["sp_size"], training["ep_size"]) == (
+        "arctic",
+        8,
+        4,
+        8,
+    )
+    assert training["ds_config"]["zero_optimization"]["stage"] == 2
+    assert training["attn_implementation"] == "flash_attention_3"
+    assert training["ac_config"] == {"mode": "full", "freq": 1}
+    teachers = {teacher.name: teacher for teacher in config.cortex.teachers}
+    for source in config.orchestrator.train.source:
+        teacher = teachers[source.algo.teacher.name]
+        [sub_job] = teacher_job_body(config, teacher)["sub_job_configs"]
+        assert sub_job["source_checkpoint_info"]["checkpoint_id"] == teacher.checkpoint_id
+    assert config.orchestrator.max_off_policy_steps == 4
+
+
 MOE_INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "ep does not divide the gpus": (lambda d: d["trainer"]["model"].update(ep=3), "must divide cortex.training"),
     "bf16 reduce": (lambda d: d["trainer"]["model"].update(reduce_dtype="bfloat16"), "reduces gradients in fp32"),
