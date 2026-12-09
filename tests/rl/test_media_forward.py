@@ -361,8 +361,8 @@ def test_media_of_a_many_row_batch_needs_row_ids(model, pack):
 
 
 def _unspecced_vlm_model():
-    """A tiny Hugging Face Qwen3.5 vision-language model: it has a vision_config, but no media spec."""
-    config = transformers.Qwen3_5Config(
+    """A tiny Hugging Face Qwen3-VL vision-language model: it has a vision_config, but no media spec."""
+    config = transformers.Qwen3VLConfig(
         text_config=dict(
             vocab_size=64,
             hidden_size=16,
@@ -371,13 +371,12 @@ def _unspecced_vlm_model():
             num_key_value_heads=1,
             head_dim=8,
             intermediate_size=16,
-            layer_types=["full_attention"],
         ),
         vision_config=dict(
             depth=1, hidden_size=16, intermediate_size=16, num_heads=2, out_hidden_size=16, spatial_merge_size=1
         ),
     )
-    return transformers.Qwen3_5ForConditionalGeneration(config).eval()
+    return transformers.Qwen3VLForConditionalGeneration(config).eval()
 
 
 class _Stop(Exception):
@@ -446,7 +445,7 @@ def test_media_main_did_not_forward_is_refused_for_a_model_type_with_no_media_sp
         batch.pop(key, None)
     calls, handle = _record_model_calls(other)
     try:
-        with pytest.raises(ValueError, match=f"model_type 'qwen3_5' has no media spec.*{keys[0]}"):
+        with pytest.raises(ValueError, match=f"model_type 'qwen3_vl' has no media spec.*{keys[0]}"):
             _run(other, batch, pack=pack)
     finally:
         handle.remove()
@@ -681,7 +680,7 @@ def test_prepacked_video_is_refused_for_a_model_type_with_no_media_spec(model):
     rows = _with_pixels(model, _rows())
     batch, meta = _prepacked(model, [rows[0]], "text")
     batch.update(pixel_values_videos=torch.zeros(4, batch["pixel_values"].shape[-1]), video_grid_thw=VIDEO_GRIDS)
-    with pytest.raises(ValueError, match="model_type 'qwen3_5' has no media spec.*pixel_values_videos"):
+    with pytest.raises(ValueError, match="model_type 'qwen3_vl' has no media spec.*pixel_values_videos"):
         _run_prepacked(other, batch, meta)
 
 
