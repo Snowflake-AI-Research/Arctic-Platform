@@ -30,11 +30,15 @@ The Qwen-VL entry: placeholder ids from the config's ``image_token_id`` / ``vide
 ``image_grid_thw`` reach the engine as sent (no M-RoPE positions, no row ids; the model builds its own positions), and
 any other media key is refused for it.
 
-Only ``qwen4_exp`` is registered: its Arctic modeling takes ``[4, 1, T]`` M-RoPE ``position_ids`` and both
-``pixel_values`` and ``pixel_values_videos``. Other Qwen vision-language model types are left out until their Arctic
-code path does the same: Arctic's own ``qwen3_5_moe`` modeling flattens ``position_ids.view(-1)`` to find its packed
-rows and has no ``pixel_values_videos`` parameter, and ``qwen3_vl``, ``qwen3_vl_moe`` and ``qwen3_5`` have no Arctic
-modeling that reads ``[4, 1, T]`` positions. Spec'd media for them would reach a forward that misreads it.
+Two model types are registered, each on a forward that reads ``[4, B, T]`` M-RoPE ``position_ids`` and takes both
+``pixel_values`` and ``pixel_values_videos``. ``qwen4_exp`` is registered on its Arctic modeling. ``cosmos3_omni``
+has no Arctic modeling: it is registered on transformers' own forward, for the Cosmos3 reasoner checkpoint.
+transformers' ``Cosmos3OmniForConditionalGeneration`` is a ``Qwen3VLForConditionalGeneration`` with nothing added,
+and its language model, ``Qwen3VLTextModel``, reads ``[4, B, T]`` positions as a text row over three M-RoPE rows.
+The same holds for ``qwen3_vl``, so that is not why it is left out: ``qwen3_vl``, ``qwen3_vl_moe``, ``qwen3_5`` and
+``qwen3_5_moe`` are left for their own change, each with a check of the forward it runs on. Arctic's own
+``qwen3_5_moe`` modeling, for one, flattens ``position_ids.view(-1)`` to find its packed rows and has no
+``pixel_values_videos`` parameter, so spec'd media for it would reach a forward that misreads it.
 """
 
 from __future__ import annotations
@@ -178,8 +182,10 @@ QWEN_VL_MEDIA_SPEC = MediaSpec(
     position_ids=_qwen_vl_position_ids,
 )
 
-# Model types whose Arctic modeling takes the Qwen-VL layout and [4, 1, T] positions; see the module docstring.
-QWEN_VL_MODEL_TYPES = ("qwen4_exp",)
+# Model types with the Qwen-VL config layout whose forward takes images and videos and reads [4, B, T] M-RoPE
+# positions: qwen4_exp on its Arctic modeling, cosmos3_omni on transformers' Qwen3-VL forward (Qwen3VLTextModel).
+# See the module docstring.
+QWEN_VL_MODEL_TYPES = ("qwen4_exp", "cosmos3_omni")
 
 _MEDIA_SPECS: Dict[str, MediaSpec] = {}
 

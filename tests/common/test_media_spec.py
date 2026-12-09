@@ -42,13 +42,71 @@ def registry(monkeypatch):
     return specs
 
 
+# The media fields of nvidia/Cosmos3-Nano's config.json (revision 45666784803b3a7ad577e0def405f9afcc3bddb2).
+COSMOS3_NANO_CONFIG = {
+    "model_type": "cosmos3_omni",
+    "image_token_id": 151655,
+    "video_token_id": 151656,
+    "vision_start_token_id": 151652,
+    "vision_end_token_id": 151653,
+    "vision_config": {"depth": 27, "hidden_size": 1152, "patch_size": 16, "spatial_merge_size": 2},
+}
+
+
+def _cosmos3_nano_config():
+    """transformers' Cosmos3OmniConfig built from ``COSMOS3_NANO_CONFIG``."""
+    transformers = pytest.importorskip("transformers")
+    fields = {key: value for key, value in COSMOS3_NANO_CONFIG.items() if key != "model_type"}
+    try:
+        return transformers.AutoConfig.for_model("cosmos3_omni", **fields)
+    except ValueError:
+        pytest.skip("this transformers has no cosmos3_omni config")
+
+
 def test_qwen4_exp_gets_the_qwen_vl_spec():
     assert media_spec_for("qwen4_exp") is QWEN_VL_MEDIA_SPEC
 
 
+def test_cosmos3_omni_gets_the_qwen_vl_spec():
+    # Registered on transformers' own forward for the Cosmos3 reasoner: Qwen3VLTextModel reads [4, B, T] positions.
+    spec = media_spec_for("cosmos3_omni")
+    assert spec is QWEN_VL_MEDIA_SPEC
+    assert spec.modalities == ("image", "video")
+    assert spec.kind("image") is IMAGE_MEDIA
+    assert spec.kind("video") is VIDEO_MEDIA
+
+
+def test_only_the_qwen_vl_model_types_have_a_spec():
+    assert set(media_spec_module._MEDIA_SPECS) == {"qwen4_exp", "cosmos3_omni"}
+
+
+def test_cosmos3_omni_ids_and_merge_from_its_config_json():
+    spec = media_spec_for("cosmos3_omni")
+    assert spec.placeholder_ids(COSMOS3_NANO_CONFIG) == {"image": 151655, "video": 151656}
+    assert spec.spatial_merge_size(COSMOS3_NANO_CONFIG) == 2
+
+
+def test_cosmos3_omni_ids_are_read_from_the_config_not_constants():
+    spec = media_spec_for("cosmos3_omni")
+    config = dict(COSMOS3_NANO_CONFIG, image_token_id=29, video_token_id=30, vision_config={"spatial_merge_size": 3})
+    assert spec.placeholder_ids(config) == {"image": 29, "video": 30}
+    assert spec.spatial_merge_size(config) == 3
+
+
+def test_cosmos3_omni_ids_and_merge_from_its_transformers_config():
+    config = _cosmos3_nano_config()
+    assert config.model_type == "cosmos3_omni"
+    spec = media_spec_for(config.model_type)
+    assert spec.placeholder_ids(config) == {"image": 151655, "video": 151656}
+    assert spec.spatial_merge_size(config) == 2
+    # The same config as config.json gives the same ids and merge.
+    assert spec.placeholder_ids(config.to_dict()) == {"image": 151655, "video": 151656}
+    assert spec.spatial_merge_size(config.to_dict()) == 2
+
+
 @pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"])
 def test_qwen_vl_model_types_without_an_mrope_media_forward_have_no_spec(model_type):
-    # Their Arctic modeling does not read [4, 1, T] positions and video (qwen3_5_moe flattens position_ids).
+    # Left for their own change, each with a check of its forward (Arctic's qwen3_5_moe flattens position_ids).
     assert media_spec_for(model_type) is None
 
 
