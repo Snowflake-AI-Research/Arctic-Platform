@@ -140,9 +140,11 @@ def manager_methods(monkeypatch):
         ("sparse_topk_order", "apply_sparse_topk_order_fix"),
         ("kv_group_size", "ensure_kv_group_size_patch"),
         ("packed_kv_pages", "ensure_packed_kv_pages_patch"),
+        ("window_prefix_hits", "ensure_window_prefix_hits_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
         ("glm5next_lora", "ensure_glm5next_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
+        ("kda_spec_single_state", "ensure_kda_spec_single_state_patch"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")
         setattr(stub, entry, lambda: None)

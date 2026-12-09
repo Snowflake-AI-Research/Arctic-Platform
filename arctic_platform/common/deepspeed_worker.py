@@ -47,6 +47,7 @@ from arctic_platform.common.utils import split_dict
 from arctic_platform.common.utils import unpack_batch
 from arctic_platform.common.utils.bf16_zero_norm import is_bf16_zero_norm_assert
 from arctic_platform.common.utils.debug import enable_full_determinism
+from arctic_platform.common.utils.debug import legacy_determinism_worker_env
 from arctic_platform.common.utils.debug import pr0
 from arctic_platform.common.utils.debug import see_memory_usage
 from arctic_platform.common.weight_checksum import tensor_l2_sq
@@ -61,6 +62,13 @@ from arctic_platform.model import build_model
 from arctic_platform.model import ds_worker_dense_model_spec
 from arctic_platform.model import ds_worker_moe_model_spec
 from arctic_platform.model import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.debug import configure_fp32_precision
+from arctic_platform.model.debug import configure_full_determinism
+from arctic_platform.model.debug import configure_matmul_precision
+from arctic_platform.model.debug import determinism_worker_env
+from arctic_platform.model.debug import full_determinism_enabled
+from arctic_platform.model.debug import maybe_partial_determinism_support
+from arctic_platform.model.debug import resolve_seed
 from arctic_platform.model.implementations.debug.gpu_memory import gpu_memory_debug_config
 from arctic_platform.model.implementations.gpu.sp.utils import run_sequence_parallel_grpo
 from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_microbatches
@@ -94,16 +102,43 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
     ``actor_options(rank)`` is the kwargs for ``DeepSpeedWorker.options``. Rank 0's host is the
     distributed rendezvous master so off-node ranks do not hang on their own localhost.
     """
+    training_config = config_dict.get("training_config") or {}
+    if config_dict.get("full_determinism", False):
+        worker_env = legacy_determinism_worker_env(config_dict.get("seed", 42))
+    elif full_determinism_enabled(training_config):
+        worker_env = determinism_worker_env(training_config, resolve_seed(config_dict.get("seed"), training_config))
+    else:
+        worker_env = {}
     workers = []
     try:
         for rank in range(gpus):
-            workers.append(DeepSpeedWorker.options(**actor_options(rank)).remote(rank, gpus, master_port))
+            options = actor_options(rank)
+            if worker_env:
+                options = deepcopy(options)
+                options.setdefault("runtime_env", {}).setdefault("env_vars", {}).update(worker_env)
+            workers.append(DeepSpeedWorker.options(**options).remote(rank, gpus, master_port))
         master_addr = await workers[0].get_ip.remote()
         await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
     except Exception:
         await asyncio.gather(*[w.destroy.remote() for w in workers], return_exceptions=True)
         raise
     return workers
+
+
+def _configure_training_debug(job_config: dict, rank: int) -> dict:
+    training_config = job_config.get("training_config") or {}
+    if job_config.get("full_determinism", False):
+        enable_full_determinism(seed=job_config.get("seed", 42))
+    elif full_determinism_enabled(training_config):
+        from transformers.trainer_utils import set_seed
+
+        configure_full_determinism(training_config)
+        seed = resolve_seed(job_config.get("seed"), training_config)
+        assert seed is not None
+        set_seed(seed + rank)
+    configure_matmul_precision(training_config)
+    configure_fp32_precision(training_config)
+    return training_config
 
 
 @ray.remote
@@ -142,8 +177,7 @@ class DeepSpeedWorker:
             }
         )
 
-        if job_config.get("full_determinism", False):
-            enable_full_determinism(seed=job_config.get("seed", 42))
+        training_config = _configure_training_debug(job_config, self.rank)
 
         # aws-ofi-nccl generates a per-process topology and hands it to NCCL by setting NCCL_TOPO_FILE to a
         # /proc/self/fd/<N> path (an in-memory fd). That handle is only valid in the process that created it: once
@@ -214,6 +248,8 @@ class DeepSpeedWorker:
             )
         if spec.parallelism.sequence_parallel != self.sp_size:
             raise ValueError("worker sp_size disagrees with the resolved ModelSpec")
+        if not job_config.get("full_determinism", False) and full_determinism_enabled(training_config):
+            maybe_partial_determinism_support(model_name, spec.attn_implementation, training_config)
         parallel_groups = self._setup_model_parallel_groups(spec, ds_config, ds_worker_config)
         loaded = (
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)

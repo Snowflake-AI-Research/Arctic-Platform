@@ -16,6 +16,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils import logging
 
+from arctic_platform.model.implementations.debug.determinism import flash_attention_determinism_must_comply
 from arctic_platform.model.implementations.debug.determinism import resolve_flash_attention_determinism
 from arctic_platform.model.implementations.fp8 import fp8_weight_block_size
 from arctic_platform.model.implementations.fp8 import make_linear
@@ -521,12 +522,12 @@ class Qwen3_5MoeGatedFlashAttention(Qwen3_5MoeGatedAttentionBase):
                 "v4 -> flash_attn.cute)."
             )
         self._flash_attn_call = self.func
-        # This model calls the varlen entry point directly rather than through the attention integration that
-        # consumes FLASH_ATTENTION_DETERMINISTIC, so a determinism request has no reader on this path unless it is
-        # read here. Resolving it at construction means a request the installed kernel cannot honour at this head
-        # dimension refuses before any training runs.
+        # This direct kernel call must resolve the worker's determinism request at construction.
         self._deterministic = resolve_flash_attention_determinism(
-            self.func, config.head_dim, f"flash_attention_{flash_attn_version}"
+            self.func,
+            config.head_dim,
+            f"flash_attention_{flash_attn_version}",
+            must_comply=flash_attention_determinism_must_comply(),
         )
 
     def _compute_attention(self, q, k, v, cu_seqlens, max_seqlen):
