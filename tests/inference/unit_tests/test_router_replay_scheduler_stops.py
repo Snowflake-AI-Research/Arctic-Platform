@@ -23,6 +23,7 @@ class _SamplingParams:
         self.min_tokens = min_tokens
         self.eos_token_id = eos_token_id
         self.stop_token_ids = stop_token_ids
+        self.stop_token_ids_set = frozenset(stop_token_ids or ())  # read by vLLM 0.35's check_stop
         self.extra_args = extra_args or {}
         self.repetition_detection = repetition_detection
 
