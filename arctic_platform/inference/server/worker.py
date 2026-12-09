@@ -200,6 +200,21 @@ def _tokenizer_runs_reasoner(vllm_config: Any, reasoning_parser: str) -> bool:
     return True
 
 
+def _validate_muse_spark_sampling(vllm_config: Any) -> None:
+    if (
+        vllm_config.model_config.architecture == "MuseSparkForConditionalGeneration"
+        and getattr(vllm_config.parallel_config, "enable_batch_sharded_sampling", False)
+    ):
+        from vllm.platforms import current_platform
+
+        if current_platform.is_cuda():
+            # vLLM 0.34 omits the output multiplier and softcap in local logits.
+            raise ValueError(
+                "Muse Spark does not support enable_batch_sharded_sampling on NVIDIA with vLLM 0.34; "
+                "disable it to preserve the sampling distribution"
+            )
+
+
 def _resolve_chat_mode(
     vllm_config: Any, chat_reasoning_parser: str | None, tool_call_parser: str | None
 ) -> tuple[ChatModel | None, bool]:
@@ -1116,6 +1131,7 @@ class InferenceWorker(StreamingWorkerMixin):
                         enable_arctic_patches=arctic_enabled,
                     )
                     vllm_config = engine_args.create_engine_config()
+                _validate_muse_spark_sampling(vllm_config)
                 _validate_mla_lora_targets(vllm_config.model_config, lora_peft_config)
                 _validate_mla_lora_targets(vllm_config.model_config, checkpoint_peft_config)
                 self._chat_model, self._chat_only_reasoner = _resolve_chat_mode(
