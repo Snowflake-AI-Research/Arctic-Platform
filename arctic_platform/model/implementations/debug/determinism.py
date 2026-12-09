@@ -173,7 +173,9 @@ def determinism_worker_env(training_config: Mapping[str, Any], seed: Optional[in
     }
 
 
-def configure_full_determinism(training_config: Mapping[str, Any]) -> None:
+def configure_full_determinism(
+    training_config: Mapping[str, Any], *, warn_only: bool = False, disable_cudnn: bool = False
+) -> None:
     """Make a run reproduce itself: same inputs, same kernels, same result.
 
     This is determinism only, deliberately. It does not change which arithmetic runs, so it does not make results
@@ -185,9 +187,14 @@ def configure_full_determinism(training_config: Mapping[str, Any]) -> None:
 
     import torch
 
-    torch.use_deterministic_algorithms(True)
+    if warn_only:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    else:
+        torch.use_deterministic_algorithms(True)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+    if disable_cudnn:
+        torch.backends.cudnn.enabled = False
 
 
 def flash_attention_determinism_requested() -> bool:

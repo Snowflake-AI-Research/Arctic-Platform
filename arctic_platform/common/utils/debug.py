@@ -452,16 +452,23 @@ def _is_npu_available() -> bool:
     return hasattr(torch, "npu") and torch.npu.is_available()
 
 
+def legacy_determinism_worker_env(seed: int) -> dict[str, str]:
+    from arctic_platform.model.debug import determinism_worker_env
+
+    env = determinism_worker_env({"debug": {"full_determinism": True}}, seed)
+    env.pop("FLASH_ATTENTION_DETERMINISTIC_MUST_COMPLY")
+    return env
+
+
 def enable_full_determinism(seed: int):
     """
     Helper function for reproducibility in distributed training.
     See https://pytorch.org/docs/stable/notes/randomness.html for details.
     """
 
-    os.environ["PYTHONHASHSEED"] = str(seed)
-    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
-    os.environ["NCCL_DETERMINISTIC"] = "1"
-    os.environ["FLASH_ATTENTION_DETERMINISTIC"] = "1"
+    from arctic_platform.model.debug import configure_full_determinism
+
+    os.environ.update(legacy_determinism_worker_env(seed))
     is_npu_available = _is_npu_available()
     if is_npu_available:
         # The environment variable required to enable deterministic mode on Ascend NPUs.
@@ -473,11 +480,7 @@ def enable_full_determinism(seed: int):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.use_deterministic_algorithms(True, warn_only=True)
-    # Enable CUDNN deterministic mode
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.enabled = False
+    configure_full_determinism({"debug": {"full_determinism": True}}, warn_only=True, disable_cudnn=True)
     if is_npu_available:
         torch.npu.manual_seed(seed)
         torch.npu.manual_seed_all(seed)

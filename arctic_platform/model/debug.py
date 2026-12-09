@@ -34,12 +34,32 @@ from arctic_platform.model.implementations.debug.determinism import maybe_partia
 from arctic_platform.model.implementations.debug.determinism import resolve_flash_attention_determinism
 from arctic_platform.model.implementations.debug.determinism import resolve_seed
 from arctic_platform.model.implementations.debug.determinism import withdraw_unsupported_flash_attention_determinism
+from arctic_platform.model.implementations.debug.gradients import gradient_sample_metrics
+from arctic_platform.model.implementations.debug.gradients import per_parameter_gradient_norm_metrics
+from arctic_platform.model.implementations.debug.memory import current_host_rss_bytes
+from arctic_platform.model.implementations.debug.memory import local_peak_memory
+from arctic_platform.model.implementations.debug.memory import peak_memory_across_ranks
+from arctic_platform.model.implementations.debug.memory import step_peak_memory_enabled
+from arctic_platform.model.implementations.debug.memory import training_memory_telemetry_enabled
 from arctic_platform.model.implementations.debug.precision import MATMUL_PRECISIONS
 from arctic_platform.model.implementations.debug.precision import configure_fp32_precision
 from arctic_platform.model.implementations.debug.precision import configure_matmul_precision
 from arctic_platform.model.implementations.debug.precision import fp32_precision_enabled
+from arctic_platform.model.implementations.debug.step_diagnostics import StepSkip
+from arctic_platform.model.implementations.debug.step_diagnostics import StepSkipDiagnostics
+from arctic_platform.model.implementations.debug.step_diagnostics import step_skip_metrics
 
 __all__ = [
+    "gradient_sample_metrics",
+    "per_parameter_gradient_norm_metrics",
+    "current_host_rss_bytes",
+    "local_peak_memory",
+    "peak_memory_across_ranks",
+    "step_peak_memory_enabled",
+    "training_memory_telemetry_enabled",
+    "StepSkip",
+    "StepSkipDiagnostics",
+    "step_skip_metrics",
     "CHECKPOINT_PRESERVE_RNG_STATE",
     "CUBLAS_WORKSPACE",
     "DEFAULT_SEED",
