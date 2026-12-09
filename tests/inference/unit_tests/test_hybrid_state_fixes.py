@@ -2,10 +2,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+pytest.importorskip("vllm")
+
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+try:  # vLLM 0.35 replaced KVCacheGroupSpec with KVCacheGroup and per-manager Params.
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+except ImportError:
+    KVCacheGroupSpec = None
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
@@ -35,64 +42,37 @@ def test_stale_gdn_rows_are_nulled_and_clamped():
     )
 
 
-def test_mamba_managers_record_blocks_when_zeroing_is_enabled():
-    manager = SimpleNamespace()
+def _mamba_manager():
+    manager = MambaManager.__new__(MambaManager)
 
-    def original_init(*args):
+    def original_init(*args, **kwargs):
         manager._record_new_block_ids = False
 
     manager._orig_init = original_init
-    spec = MambaSpec(
-        block_size=4,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-    )
+    return manager
 
-    SingleTypeKVCacheManagerPatch.__init__(
-        manager,
-        spec,
-        object(),
-        False,
-        0,
-        4,
-        needs_kv_cache_zeroing=True,
-    )
+
+def test_mamba_managers_record_blocks_when_zeroing_is_enabled():
+    manager = _mamba_manager()
+
+    SingleTypeKVCacheManagerPatch.__init__(manager, object(), object(), needs_kv_cache_zeroing=True)
 
     assert manager._record_new_block_ids
 
 
-def test_align_mode_without_zeroing_delegates_without_recording():
-    manager = SimpleNamespace(mamba_cache_mode="align")
-
-    def original_init(*args):
-        manager._record_new_block_ids = False
-
-    manager._orig_init = original_init
+def test_prefix_caching_without_zeroing_delegates_without_recording():
+    manager = _mamba_manager()
+    manager.prefix_caching = True
     manager._orig_allocate_new_blocks = lambda request_id, num_tokens, num_tokens_main_model: ["delegated"]
-    spec = MambaSpec(
-        block_size=4,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-    )
 
-    SingleTypeKVCacheManagerPatch.__init__(
-        manager,
-        spec,
-        object(),
-        False,
-        0,
-        4,
-        needs_kv_cache_zeroing=False,
-    )
+    SingleTypeKVCacheManagerPatch.__init__(manager, object(), object(), needs_kv_cache_zeroing=False)
     result = MambaManagerPatch.allocate_new_blocks(manager, "request", 8, 8)
 
     assert not manager._record_new_block_ids
     assert result == ["delegated"]
 
 
-def test_align_mode_records_only_physical_allocations():
+def test_prefix_caching_records_only_physical_allocations():
 
     class BlockPool:
 
@@ -106,7 +86,7 @@ def test_align_mode_records_only_physical_allocations():
 
     pool = BlockPool()
     manager = SimpleNamespace(
-        mamba_cache_mode="align",
+        prefix_caching=True,
         _record_new_block_ids=True,
         block_pool=pool,
         new_block_ids=[],
@@ -132,7 +112,6 @@ def test_mamba_state_tensors_are_included_in_zeroing_metadata():
         block_size=2,
         shapes=((3, 2), (2, 2)),
         dtypes=(torch.float32, torch.float32),
-        mamba_cache_mode="align",
     )
     layer_name = "model.layers.0.linear_attn"
     group = SimpleNamespace(
@@ -225,6 +204,12 @@ def test_packed_attention_zeroes_only_selected_manager_block():
     torch.testing.assert_close(packed, expected, rtol=0, atol=0)
 
 
+_needs_034_kv_config = pytest.mark.skipif(
+    KVCacheGroupSpec is None,
+    reason="builds a 0.34 KVCacheConfig; vLLM 0.35 moved checkpoint blocks into MambaManager.Params",
+)
+
+
 def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks, max_model_len=1 << 16):
     apply_hybrid_state_fixes()
     mamba = MambaSpec(
@@ -253,16 +238,19 @@ def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks, max_model_
     )
 
 
+@_needs_034_kv_config
 @pytest.mark.parametrize("dcp", [1, 8])
 def test_hits_inside_a_checkpointed_mamba_block_are_refused(dcp):
     with pytest.raises(ValueError, match="prefix_match_unit=640"):
         _hybrid_kv_cache_manager(hash_block_size=64, dcp=dcp, checkpoint_blocks=1)
 
 
+@_needs_034_kv_config
 def test_short_context_cannot_run_past_an_internal_checkpoint():
     _hybrid_kv_cache_manager(64, 1, 1, max_model_len=1280)
 
 
+@_needs_034_kv_config
 @pytest.mark.parametrize("hash_block_size, dcp, checkpoint_blocks",
                          [(640, 1, 1), (640, 8, 1), (64, 1, 0)])
 def test_block_aligned_hits_or_no_checkpoints_are_accepted(

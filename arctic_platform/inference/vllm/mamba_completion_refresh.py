@@ -8,7 +8,8 @@ the Mamba state there and every sliding-window group's tail ending there; the
 last two retire into the free queue during the run. Each request now keeps
 referencing the newest such blocks per group and returns them through the
 normal, fenced, tail-first completion free; older retired Mamba checkpoints
-are still refreshed there when resident. CPU tested, not GPU validated.
+are still refreshed there when resident. CPU tested on vLLM 0.34, not GPU validated; the
+vLLM 0.35 port (prefix_caching for the align mode, Params' sliding_window) is not yet tested.
 """
 
 from __future__ import annotations
@@ -39,6 +40,18 @@ def _hold_newest(manager, request_id: str, retiring: list[tuple[int, KVCacheBloc
         manager.block_pool.free_blocks([held.pop(idx) for idx in reversed(stale)])
 
 
+def _return_holds(manager, request_id: str, blocks: list[KVCacheBlock]) -> None:
+    """Hand each held block back to the request's table; drop the extra reference if the table still holds it."""
+    still_referenced = []
+    for idx, block in manager._held_boundary_blocks.pop(request_id, {}).items():
+        if idx < len(blocks) and blocks[idx].is_null:
+            blocks[idx] = block  # the hold becomes the table's reference
+        else:
+            still_referenced.append(block)
+    if still_referenced:
+        manager.block_pool.free_blocks(still_referenced)
+
+
 def ensure_mamba_completion_refresh() -> None:
     global _APPLIED
     if _APPLIED:
@@ -48,8 +61,12 @@ def ensure_mamba_completion_refresh() -> None:
 
     require_supported_vllm_version("Mamba completion checkpoint refresh")
 
+    from vllm.utils.math_utils import cdiv
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    def window_hit_blocks(manager_config, block_size: int) -> int:
+        # Contiguous tail blocks a sliding-window prefix hit needs (SlidingWindowManager.find_longest_cache_hit).
+        return cdiv(manager_config.params.sliding_window - 1, block_size)
 
     original_init = MambaManager.__init__
     original_remove = MambaManager._remove_blocks_in_range
@@ -63,7 +80,7 @@ def ensure_mamba_completion_refresh() -> None:
             self._held_boundary_blocks: dict[str, dict[int, KVCacheBlock]] = defaultdict(dict)
 
         def _remove_blocks_in_range(self, request_id: str, first_block: int, last_block: int) -> None:
-            if self.mamba_cache_mode == "align":
+            if self.prefix_caching:
                 blocks = self.req_to_blocks.get(request_id, [])
                 first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
                 retiring = [(idx, blocks[idx]) for idx in range(first_block, min(last_block, len(blocks)))]
@@ -76,7 +93,7 @@ def ensure_mamba_completion_refresh() -> None:
         def remove_skipped_blocks(
             self, request_id: str, processed_computed_tokens: int, num_prompt_tokens: int | None = None
         ) -> None:
-            if self.mamba_cache_mode == "align":
+            if self.prefix_caching:
                 idx = self.last_state_block_idx.get(request_id)
                 if idx is not None and idx < (processed_computed_tokens - 1) // self.block_size:
                     block = self.req_to_blocks[request_id][idx]
@@ -86,10 +103,9 @@ def ensure_mamba_completion_refresh() -> None:
             return original_skipped(self, request_id, processed_computed_tokens, num_prompt_tokens)
 
         def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-            if self.mamba_cache_mode == "align":
+            if self.prefix_caching:
                 blocks = self.req_to_blocks.get(request_id, [])
-                for idx, block in self._held_boundary_blocks.pop(request_id, {}).items():
-                    blocks[idx] = block  # the hold becomes the table's reference
+                _return_holds(self, request_id, blocks)
                 retired = self._retired_checkpoint_hashes.pop(request_id, {})
                 for idx, block_hash in sorted(retired.items(), reverse=True):
                     block = self.block_pool.cached_block_hash_to_block.get_one_block(block_hash)
@@ -104,7 +120,7 @@ def ensure_mamba_completion_refresh() -> None:
     original_window_init = SlidingWindowManager.__init__
     original_window_remove = SlidingWindowManager._remove_blocks_in_range
     original_window_pop = SlidingWindowManager.pop_blocks_for_free
-    original_window_cap = SlidingWindowSpec.max_admission_blocks_per_request
+    original_window_cap = SlidingWindowManager.max_admission_blocks.__func__
 
     class SlidingWindowCompletionHoldPatch(ArcticPatch[SlidingWindowManager]):
         def __init__(self, *args, **kwargs) -> None:
@@ -118,23 +134,19 @@ def ensure_mamba_completion_refresh() -> None:
                 if blocks[idx].is_null:
                     break
                 retiring.append((idx, blocks[idx]))
-            keep = self._contiguous_blocks_for_hit(self.sliding_window, self.block_size, self.use_eagle)
-            _hold_newest(self, request_id, retiring, keep)
+            _hold_newest(self, request_id, retiring, window_hit_blocks(self.manager_config, self.block_size))
             return original_window_remove(self, request_id, first_block, last_block)
 
         def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-            blocks = self.req_to_blocks.get(request_id, [])
-            for idx, block in self._held_boundary_blocks.pop(request_id, {}).items():
-                blocks[idx] = block
+            _return_holds(self, request_id, self.req_to_blocks.get(request_id, []))
             return original_window_pop(self, request_id)
 
-    class SlidingWindowAdmissionPatch(ArcticPatch[SlidingWindowSpec]):
-        def max_admission_blocks_per_request(self, max_in_flight_tokens: int, max_model_len: int) -> int:
-            # Real-held blocks now include the held tail (EAGLE's widest).
-            held = SlidingWindowManager._contiguous_blocks_for_hit(self.sliding_window, self.block_size, True)
-            return original_window_cap(self, max_in_flight_tokens, max_model_len) + held
+        @classmethod
+        def max_admission_blocks(cls, config, block_size: int, max_in_flight_tokens: int, max_model_len: int):
+            cap = original_window_cap(cls, config, block_size, max_in_flight_tokens, max_model_len)
+            # Real-held blocks now include the held tail (+1 as 0.34's widest, EAGLE, case).
+            return None if cap is None else cap + window_hit_blocks(config, block_size) + 1
 
     MambaCompletionRefreshPatch.apply_patch()
     SlidingWindowCompletionHoldPatch.apply_patch()
-    SlidingWindowAdmissionPatch.apply_patch()
     _APPLIED = True

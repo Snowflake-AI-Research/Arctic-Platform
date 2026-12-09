@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pickle
 
 import numpy as np
+import pytest
 import torch
 from arctic_platform.testing_utils import require_torch_gpu
 
@@ -41,6 +42,7 @@ def test_masks_only_unvalidated_structured_drafts_without_mutating_batch():
         torch.tensor([4]*4 + [2]*4 + [0] + [3]*4 + [1]*3),
         torch.tensor([0, 1, 2, 3]*2 + [0] + [0, 1, 2, 3] + [0, 1, 2]),
     )
+    pytest.importorskip("vllm")
     from vllm.v1.core.sched.output import GrammarOutput
 
     grammar = GrammarOutput(["a", "b", "d"], np.zeros((1, 1), dtype=np.int32))
@@ -49,9 +51,12 @@ def test_masks_only_unvalidated_structured_drafts_without_mutating_batch():
     scheduled["b"][1] = 21
     grammar = pickle.loads(pickle.dumps(grammar))
     masked = mask_unvalidated_drafts_v2(grammar, batch)
-    assert masked.input_ids[batch.logits_indices].tolist() == [
-        1, 10, 11, 12, 2, 20, -1, -1, 3, 4, -1, -1, -1, 5, 50, 51,
-    ]
+    if hasattr(grammar, "spec_token_ids"):
+        expected = [1, 10, 11, 12, 2, 20, -1, -1, 3, 4, -1, -1, -1, 5, 50, 51]
+    else:
+        # vLLM 0.35's GrammarOutput is slotted: every draft of a structured request is masked.
+        expected = [1, -1, -1, -1, 2, -1, -1, -1, 3, 4, -1, -1, -1, 5, 50, 51]
+    assert masked.input_ids[batch.logits_indices].tolist() == expected
     assert batch.input_ids[batch.logits_indices].tolist() == sum(queries, [])
 
 

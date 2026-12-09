@@ -44,8 +44,8 @@ class SchedulerDecodedTailPatch(ArcticPatch[Scheduler]):
         if finished and coordinator.enable_partial_hash_hits:
             for manager in coordinator.single_type_managers:
                 # R-SWA recycles decode gaps and HiSparse publishes only after host writeback.
-                if type(manager) is FullAttentionManager and manager.kv_cache_spec.prefix_cacheable:
-                    cacheable = coordinator.get_num_cacheable_tokens(settled, manager.kv_cache_group_id)
+                if type(manager) is FullAttentionManager and manager.prefix_cacheable(manager.manager_config):
+                    cacheable = coordinator.get_num_cacheable_tokens(settled)
                     _cache_computed_tail(manager, request, cacheable)
                     routes = self.aux_output_connector
                     if routes is not None and routes._manager is manager:
@@ -75,7 +75,8 @@ def _cache_computed_tail(manager: FullAttentionManager, request: Request, cachea
 def _retain_partial_routes(routes: AuxOutputSchedulerConnector, request: Request, cacheable: int) -> None:
     grain = routes._hash_block_size
     per_block = routes._block_size // grain
-    prompt_limit = request.num_prompt_tokens - int(not routes._manager.use_eagle)
+    # vLLM 0.35 dropped the managers' EAGLE flag (no last-block drop on a hit).
+    prompt_limit = request.num_prompt_tokens - int(not getattr(routes._manager, "use_eagle", False))
     for limit in (min(prompt_limit, cacheable), cacheable):
         end = min(limit // grain, len(request.block_hashes))
         count = end % per_block

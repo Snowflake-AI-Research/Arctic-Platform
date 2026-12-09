@@ -74,31 +74,13 @@ class SingleTypeKVCacheManagerPatch(
 
     _orig_init = SingleTypeKVCacheManager.__init__
 
-    def __init__(
-        self,
-        kv_cache_spec,
-        block_pool,
-        enable_caching,
-        kv_cache_group_id,
-        scheduler_block_size,
-        dcp_world_size=1,
-        pcp_world_size=1,
-        needs_kv_cache_zeroing=False,
-        max_admission_blocks_per_request=None,
-    ):
-        self._orig_init(
-            kv_cache_spec,
-            block_pool,
-            enable_caching,
-            kv_cache_group_id,
-            scheduler_block_size,
-            dcp_world_size,
-            pcp_world_size,
-            needs_kv_cache_zeroing,
-            max_admission_blocks_per_request,
-        )
-        if isinstance(kv_cache_spec, MambaSpec):
-            self._record_new_block_ids = needs_kv_cache_zeroing
+    def __init__(self, kv_cache_group, *args, **kwargs):
+        # vLLM 0.35 passes a KVCacheGroup and keyword arguments (incl. retention_interval).
+        self._orig_init(kv_cache_group, *args, **kwargs)
+        if isinstance(self, MambaManager):
+            # Upstream opts Mamba out (zeroes_new_blocks = False); keep zeroing
+            # reallocated state blocks until PR 56524 is confirmed in the pin.
+            self._record_new_block_ids = kwargs.get("needs_kv_cache_zeroing", False)
 
 
 class MambaManagerPatch(ArcticPatch[MambaManager]):
@@ -111,7 +93,8 @@ class MambaManagerPatch(ArcticPatch[MambaManager]):
         num_tokens: int,
         num_tokens_main_model: int,
     ):
-        if (self.mamba_cache_mode != "align"
+        # 0.35's prefix-caching path (0.34's "align" mode) bypasses the recorder.
+        if (not self.prefix_caching
                 or not self._record_new_block_ids):
             return self._orig_allocate_new_blocks(
                 request_id, num_tokens, num_tokens_main_model)

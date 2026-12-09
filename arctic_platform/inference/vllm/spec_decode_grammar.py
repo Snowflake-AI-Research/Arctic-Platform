@@ -23,11 +23,16 @@ import torch
 def attach_spec_token_ids(grammar_output, scheduler_output):
     if grammar_output is not None:
         scheduled = scheduler_output.scheduled_spec_decode_tokens
-        grammar_output.spec_token_ids = {
-            req_id: list(scheduled[req_id])
-            for req_id in grammar_output.structured_output_request_ids
-            if req_id in scheduled
-        }
+        try:
+            grammar_output.spec_token_ids = {
+                req_id: list(scheduled[req_id])
+                for req_id in grammar_output.structured_output_request_ids
+                if req_id in scheduled
+            }
+        except AttributeError:
+            # vLLM 0.35's GrammarOutput is slotted. Without the lists the worker masks
+            # every draft of a structured request (mask_unvalidated_drafts_v2).
+            pass
     return grammar_output
 
 

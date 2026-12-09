@@ -104,10 +104,18 @@ def uniform_page_size_groups(
 
     from vllm.v1.core import kv_cache_planning
 
-    grouped = split_buckets(layer_buckets(kv_cache_spec), group_size)
+    # vLLM 0.35 passes KVCacheLayerConfigs, buckets them itself and builds KVCacheGroups.
+    bucket_layers = getattr(kv_cache_planning, "_bucket_layers", None)
+    buckets = ([list(bucket) for bucket in bucket_layers(kv_cache_spec)] if bucket_layers is not None
+               else layer_buckets(kv_cache_spec))
+    grouped = split_buckets(buckets, group_size)
     kv_cache_planning.logger.info(
         "additional_config[%r]=%d: %d hybrid KV cache groups of up to %d layers",
         KV_GROUP_SIZE_KEY, group_size, len(grouped), max(map(len, grouped)))
+    if bucket_layers is not None:
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        return [KVCacheGroup.from_layers({name: kv_cache_spec[name] for name in names}) for names in grouped]
     return kv_cache_planning.create_kv_cache_group_specs(kv_cache_spec, grouped)
 
 
