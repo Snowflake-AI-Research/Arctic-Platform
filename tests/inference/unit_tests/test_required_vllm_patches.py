@@ -17,6 +17,7 @@ from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import packed_kv_pages
+from arctic_platform.inference.vllm import qwen4_exp_hc_padding
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
@@ -112,6 +113,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_kda_spec_single_state_patch",
         lambda: calls.append("kda_spec_single_state"),
     )
+    monkeypatch.setattr(
+        qwen4_exp_hc_padding,
+        "ensure_qwen4_exp_hc_padding_patch",
+        lambda: calls.append("qwen4_exp_hc_padding"),
+    )
 
     required_patches.apply_required_vllm_patches()
 
@@ -134,6 +140,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "mrope_yarn",
         "mamba_completion_refresh",
         "kda_spec_single_state",
+        "qwen4_exp_hc_padding",
     ]
 
 

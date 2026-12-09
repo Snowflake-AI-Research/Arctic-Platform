@@ -49,6 +49,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
     from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch
+    from arctic_platform.inference.vllm.qwen4_exp_hc_padding import ensure_qwen4_exp_hc_padding_patch
     from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
     from arctic_platform.inference.vllm.sparse_mla_verify_rows import ensure_sparse_mla_verify_rows_skip_mha
     from arctic_platform.inference.vllm.sparse_topk_order import apply_sparse_topk_order_fix
@@ -76,6 +77,7 @@ def apply_required_vllm_patches() -> None:
         ensure_mrope_yarn_fix,
         ensure_mamba_completion_refresh,
         ensure_kda_spec_single_state_patch,
+        ensure_qwen4_exp_hc_padding_patch,
     )
     for patch in patches:
         patch()
