@@ -71,7 +71,7 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             "train_batch_size": dp_size,
             "gradient_accumulation_steps": 1,
             "bf16": {"enabled": True},
-            "zero_optimization": {"stage": 1, "reduce_scatter": True},
+            "zero_optimization": {"stage": training.zero_stage, "reduce_scatter": True},
         },
     }
     if model.attn != "auto":
@@ -79,17 +79,17 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     if optim.max_norm is not None:
         training_config["gradient_clipping"] = optim.max_norm
 
-    if training.model_provider == "prime_rl":
+    if training.moe:
         # MoE provider: expert parallelism, grouped MoE matmul, DeepEP, and the chunked LM head
         # (the fused cross-entropy head returns only a loss, never the logprobs GRPO needs; the
         # chunked head computes them token chunk by token chunk, as the native trainer does).
-        training_config["model_provider"] = "prime_rl"
+        # Cortex rejects a reduce_dtype here: it always reduces gradients in fp32.
+        training_config["model_provider"] = "arctic"
         training_config["ep_size"] = model.ep
         training_config["prime_rl"] = {
             "seq_len": model.seq_len,
             "ep_comm_backend": "deepep",
             "optimization_dtype": model.optimization_dtype,
-            "reduce_dtype": model.reduce_dtype,
             "moe_use_grouped_mm": True,
             "fused_lm_head_token_chunk_size": model.fused_lm_head_token_chunk_size,
             "fp32_lm_head": False,

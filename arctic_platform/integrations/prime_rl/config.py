@@ -91,10 +91,15 @@ class CortexTrainingConfig(BaseConfig):
     sp_size: int = Field(1, ge=1)
     """Ulysses sequence-parallel degree of the training sub-job (the Cortex counterpart of the trainer's cp)."""
 
-    model_provider: str | None = "prime_rl"
-    """Cortex training model provider. ``prime_rl`` runs the MoE provider (expert parallelism, grouped
-    MoE matmul, DeepEP, chunked LM head). Anything else — ``None`` for the plain default provider, or e.g.
-    ``liger`` — runs a dense model through the default provider, with no MoE/ep/sp block."""
+    model_provider: str | None = "arctic"
+    """Cortex training model provider. ``arctic`` runs the MoE provider (expert parallelism, grouped
+    MoE matmul, DeepEP, chunked LM head); ``prime_rl`` is its deprecated name, which Cortex reads as
+    ``arctic``. Anything else — ``None`` for the plain default provider, or e.g. ``liger`` — runs a dense
+    model through the default provider, with no MoE/ep/sp block."""
+
+    zero_stage: Literal[1, 2] = 1
+    """DeepSpeed ZeRO stage of the training sub-job. Stage 2 also shards the gradients (the Cortex
+    catalog's MoE training shapes use it); Cortex rejects stage 3."""
 
     max_tokens_per_mb: int | None = Field(None, ge=1)
     """Token budget of one packed training micro batch. Defaults to ``seq_len``."""
@@ -107,6 +112,16 @@ class CortexTrainingConfig(BaseConfig):
 
     ref_kl: CortexRefKLConfig = CortexRefKLConfig()
     """The ref_kl (on-policy distillation) loss mapping. Read only when a train env runs ``opd``."""
+
+    @field_validator("model_provider")
+    @classmethod
+    def validate_model_provider(cls, model_provider: str | None) -> str | None:
+        return "arctic" if model_provider == "prime_rl" else model_provider
+
+    @property
+    def moe(self) -> bool:
+        """Whether the training sub-job runs the MoE (``arctic``) provider."""
+        return self.model_provider == "arctic"
 
     @model_validator(mode="after")
     def validate_sp_size(self):
@@ -366,12 +381,22 @@ class CortexRLConfig(RLConfig):
             raise ValueError("Use cortex.training.sp_size for sequence parallelism; trainer.model.cp must be 1.")
         if not isinstance(model.ep, int):
             raise ValueError("Set trainer.model.ep explicitly: it becomes the Cortex training sub-job's ep_size.")
-        if self.cortex.training.model_provider != "prime_rl":
+        if not self.cortex.training.moe:
             # Dense model on Cortex's default provider: no MoE expert/sequence parallelism.
             if model.ep != 1:
                 raise ValueError("The default provider has no expert parallelism: set trainer.model.ep = 1.")
             if self.cortex.training.sp_size != 1:
                 raise ValueError("The default provider has no sequence parallelism: set cortex.training.sp_size = 1.")
+        else:
+            if self.cortex.training.num_gpus % model.ep != 0:
+                raise ValueError(
+                    f"trainer.model.ep ({model.ep}) must divide cortex.training.num_gpus "
+                    f"({self.cortex.training.num_gpus})."
+                )
+            if model.reduce_dtype != "float32":
+                raise ValueError(
+                    "Cortex always reduces gradients in fp32: set trainer.model.reduce_dtype = 'float32'."
+                )
         if self.trainer.enable_router_replay:
             raise ValueError("Router replay is not wired to Cortex.")
 

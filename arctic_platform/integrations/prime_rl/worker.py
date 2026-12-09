@@ -466,7 +466,7 @@ class CortexWorker:
         processing = grpo_processing(self.trainer.loss, components=components, ref_kl=self.cortex.training.ref_kl)
         min_rows = self.cortex.training.num_gpus // self.cortex.training.sp_size
         # Only the MoE provider's chunked LM head takes a per-token temperature kwarg.
-        include_temperature = self.cortex.training.model_provider == "prime_rl"
+        include_temperature = self.cortex.training.moe
         startup_version = self.start_step - 1
         # Like the native trainer: stale broadcasts of a longer crashed run would steer the orchestrator.
         prune_broadcasts_beyond(self.output_dir, startup_version)
