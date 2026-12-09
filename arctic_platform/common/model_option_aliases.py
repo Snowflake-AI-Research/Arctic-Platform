@@ -61,8 +61,8 @@ _LOCATION_BY_SIDE = {"trainer": TRAINING, "sampler": INFERENCE}
 NOT_ACCEPTED: dict[str, str] = {
     "peft": "LoRA is a training mode, not a model option; set {location}.peft_config instead",
     "zorro_train": (
-        "ZoRRo Train is a training mode, not a model option; on-prem it is ds_worker_config.zorro_train_enable, "
-        "and Cortex has no setting for it"
+        "ZoRRo Train is a training mode, not a model option, and DSS does not apply its model patch; "
+        "a step is ZoRRo when it sends zorro_train_enable; on-prem uses ds_worker_config.zorro_train_enable"
     ),
     "numerics.reduce_dtype": (
         "gradient reduction always runs in fp32 (DeepSpeed communication_data_type), so it is not a job setting"
