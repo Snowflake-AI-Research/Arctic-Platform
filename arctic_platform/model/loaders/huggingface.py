@@ -12,7 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Default loader: HuggingFace ``AutoModelForCausalLM.from_pretrained``."""
+"""Default loader: HuggingFace ``AutoModelForCausalLM.from_pretrained``.
+
+A local checkpoint whose ``model_type`` is in ``IMAGE_TEXT_TO_TEXT_MODEL_TYPES`` loads with
+``AutoModelForImageTextToText`` instead: transformers maps those types to an image-text-to-text class only, not to
+``AutoModelForCausalLM``.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ from pydantic import Field
 from pydantic import model_validator
 from transformers import AutoConfig
 from transformers import AutoModelForCausalLM
+from transformers import AutoModelForImageTextToText
 
 from arctic_platform.common.text_config_overrides import apply_text_config_overrides
 from arctic_platform.model.loader import LoadedModel
@@ -70,21 +76,34 @@ class HuggingfaceOptions(BaseModel):
         return self
 
 
+# Model types transformers maps only to its image-text-to-text auto class, whose whole model (vision tower and
+# language model, as ``moe.vlm.VLM_REGISTRY`` names them) this loader builds with ``AutoModelForImageTextToText``.
+# cosmos3_omni: the Cosmos3 reasoner, transformers' ``Cosmos3OmniForConditionalGeneration`` (a Qwen3-VL model).
+IMAGE_TEXT_TO_TEXT_MODEL_TYPES = ("cosmos3_omni",)
+
+
+def _local_config(model_path_or_name: str) -> dict | None:
+    """The config.json of a local checkpoint, or None for a hub name (never fetched here)."""
+    import json
+    import os
+
+    config_path = os.path.join(model_path_or_name, "config.json")
+    if not os.path.isfile(config_path):
+        return None
+    with open(config_path) as config_file:
+        return json.load(config_file)
+
+
 def _is_local_qwen3_5_dense(model_path_or_name: str) -> bool:
     """Whether ``model_path_or_name`` is a local checkpoint of the dense Qwen3.5 family, judged by its config.json.
 
     Reads only a local file, so a hub name is never fetched here; the patch checks again after loading either way.
     """
-    import json
-    import os
-
     from arctic_platform.model.implementations.gpu.qwen3_5_dense_parity import QWEN3_5_DENSE_MODEL_TYPES
 
-    config_path = os.path.join(model_path_or_name, "config.json")
-    if not os.path.isfile(config_path):
+    config = _local_config(model_path_or_name)
+    if config is None:
         return False
-    with open(config_path) as config_file:
-        config = json.load(config_file)
     text_config = config.get("text_config")
     if not isinstance(text_config, dict):
         text_config = {}
@@ -92,6 +111,14 @@ def _is_local_qwen3_5_dense(model_path_or_name: str) -> bool:
         config.get("model_type") in QWEN3_5_DENSE_MODEL_TYPES
         or text_config.get("model_type") in QWEN3_5_DENSE_MODEL_TYPES
     )
+
+
+def _model_type(model_path_or_name, config) -> str | None:
+    """The checkpoint's ``model_type``: from ``config`` when the loader built one, else from a local config.json."""
+    if config is not None:
+        return config.model_type
+    local = _local_config(str(model_path_or_name))
+    return local.get("model_type") if local is not None else None
 
 
 def apply_loader_numerics(model, options: HuggingfaceOptions, *, sequence_parallel: bool) -> None:
@@ -134,7 +161,10 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
 
         # Fail before the weights load when the installed transformers is not the one the patch is verified for.
         check_stock_classes()
-    model = AutoModelForCausalLM.from_pretrained(
+    model_cls = AutoModelForCausalLM
+    if _model_type(ctx.spec.model_path_or_name, kwargs.get("config")) in IMAGE_TEXT_TO_TEXT_MODEL_TYPES:
+        model_cls = AutoModelForImageTextToText
+    model = model_cls.from_pretrained(
         ctx.spec.model_path_or_name,
         attn_implementation=ctx.spec.attn_implementation,
         dtype=ctx.spec.dtype,
