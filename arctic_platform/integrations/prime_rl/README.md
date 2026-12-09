@@ -90,6 +90,8 @@ name = "math-teacher"
 port = 8001
 model = "Qwen/Qwen3.8-27B"     # Cortex catalog model of the created sampling job
 # external_stage_path = "@DB.SCHEMA.STAGE/path"   # start it from imported weights of `model`'s architecture
+# checkpoint_id = "cp_..."     # or from a weights-only Cortex checkpoint of a fine-tune of `model`,
+# source_job_id = "..."        #   saved by this training job (which may be cancelled since)
 # job_id = "..."               # or attach to a running sampling job (never cancelled)
 num_gpus = 8
 vllm_config = { tensor_parallel_size = 2 }

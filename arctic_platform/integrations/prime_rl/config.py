@@ -166,6 +166,14 @@ class CortexTeacherConfig(BaseConfig):
     """Start the created job from these weights (``source_checkpoint_info.external_stage_path``, a fully
     qualified ``@DB.SCHEMA.STAGE/path`` of a safetensors model of ``model``'s architecture)."""
 
+    checkpoint_id: str | None = None
+    """Start the created job from this Cortex checkpoint (``cp_<uuid>``) of the training job
+    ``source_job_id``, e.g. a fine-tune of ``model`` into a domain specialist. Cortex starts a sampling
+    job only from a ``weights-only`` checkpoint. Excludes ``external_stage_path``."""
+
+    source_job_id: str | None = None
+    """Cortex job whose checkpoint store holds ``checkpoint_id``. It may have been cancelled since."""
+
     num_gpus: int = Field(8, ge=1)
     """GPUs of the created sampling job."""
 
@@ -193,6 +201,18 @@ class CortexTeacherConfig(BaseConfig):
                 raise ValueError(
                     f"Teacher {self.name!r}: external_stage_path must be a fully qualified stage path starting "
                     f"with '@', got {self.external_stage_path!r}."
+                )
+        if (self.checkpoint_id is None) != (self.source_job_id is None):
+            raise ValueError(f"Teacher {self.name!r}: set checkpoint_id and source_job_id together.")
+        if self.checkpoint_id is not None:
+            if self.model is None:
+                raise ValueError(f"Teacher {self.name!r}: checkpoint_id needs model (the created job's model).")
+            if self.external_stage_path is not None:
+                raise ValueError(f"Teacher {self.name!r}: set at most one of checkpoint_id and external_stage_path.")
+            if CHECKPOINT_ID.fullmatch(self.checkpoint_id) is None:
+                raise ValueError(
+                    f"Teacher {self.name!r}: checkpoint_id must be a cp_<uuid> Cortex checkpoint id, "
+                    f"got {self.checkpoint_id!r}."
                 )
         return self
 

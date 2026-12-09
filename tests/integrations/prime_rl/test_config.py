@@ -62,6 +62,23 @@ def test_per_env_teachers_example(load_config):
     assert sub_job["source_checkpoint_info"] == {"external_stage_path": "@MY_DB.MY_SCHEMA.MY_STAGE/qwen3.8-27b-logic"}
 
 
+CHECKPOINT = {"checkpoint_id": "cp_0123abcd-4567-89ef-0123-456789abcdef", "source_job_id": "TEACHER-TRAINING-JOB"}
+
+
+def test_teacher_from_a_cortex_checkpoint(load_config, example_dict):
+    data = example_dict(MOPD)
+    logic = _teachers(data)[1]
+    del logic["external_stage_path"]
+    logic.update(CHECKPOINT)
+    config = load_config(data)
+    teacher = config.cortex.teachers[1]
+    [sub_job] = teacher_job_body(config, teacher)["sub_job_configs"]
+    assert sub_job["model_name"] == "Qwen/Qwen3.8-27B"
+    assert sub_job["source_checkpoint_info"] == CHECKPOINT
+    [sub_job] = teacher_job_body(config, config.cortex.teachers[0])["sub_job_configs"]
+    assert "source_checkpoint_info" not in sub_job
+
+
 def test_the_rl_example_is_unchanged(load_config):
     config = load_config("qwen3.5-4b/math-i3.toml")
     assert config.loss_components == ["rl"]
@@ -99,6 +116,11 @@ def _sources(data):
     return data["orchestrator"]["train"]["source"]
 
 
+def _attach_from_checkpoint(teacher):
+    del teacher["model"]
+    teacher.update(CHECKPOINT, job_id="JOB")
+
+
 INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "unknown teacher url": (
         lambda d: _sources(d)[0]["algo"].update(teacher={"name": "math-teacher", "base_url": "http://localhost:9/v1"}),
@@ -131,6 +153,22 @@ INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "relative stage path": (
         lambda d: _teachers(d)[1].update(external_stage_path="MY_STAGE/weights"),
         "fully qualified stage path",
+    ),
+    "checkpoint and stage path": (
+        lambda d: _teachers(d)[1].update(CHECKPOINT),
+        "at most one of checkpoint_id and external_stage_path",
+    ),
+    "checkpoint without its job": (
+        lambda d: _teachers(d)[0].update(checkpoint_id=CHECKPOINT["checkpoint_id"]),
+        "checkpoint_id and source_job_id together",
+    ),
+    "checkpoint name": (
+        lambda d: _teachers(d)[0].update(checkpoint_id="global_step_40", source_job_id="JOB"),
+        "must be a cp_<uuid>",
+    ),
+    "checkpoint of an attached teacher": (
+        lambda d: _attach_from_checkpoint(_teachers(d)[0]),
+        "checkpoint_id needs model",
     ),
     "short teacher context": (
         lambda d: _teachers(d)[0].update(max_seq_len=d["seq_len"]),

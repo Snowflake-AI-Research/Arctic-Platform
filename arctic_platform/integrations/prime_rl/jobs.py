@@ -168,7 +168,8 @@ def job_body(config: CortexRLConfig, *, load_optimizer_states: bool = True) -> d
 
 
 def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
-    """A sampling-only job serving a frozen teacher, from the catalog model or imported weights."""
+    """A sampling-only job serving a frozen teacher, from the catalog model, a Cortex checkpoint or
+    imported weights."""
     assert teacher.model is not None, "an attached teacher has no job body"
     sub_job = _sampling_sub_job(
         teacher.model,
@@ -179,6 +180,11 @@ def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> di
     )
     if teacher.external_stage_path is not None:
         sub_job["source_checkpoint_info"] = {"external_stage_path": teacher.external_stage_path}
+    if teacher.checkpoint_id is not None:
+        sub_job["source_checkpoint_info"] = {
+            "checkpoint_id": teacher.checkpoint_id,
+            "source_job_id": teacher.source_job_id,
+        }
     return _with_debug({"sub_job_configs": [sub_job]}, config)
 
 
