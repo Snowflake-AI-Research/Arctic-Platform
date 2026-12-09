@@ -203,6 +203,34 @@ def test_moe_sp_stashes_global_boundaries(monkeypatch, call, rank):
     assert mamba._sp_cu_seqlens.tolist() == call.cu_seqlens
 
 
+@pytest.mark.parametrize("rank", range(WORLD_SIZE))
+def test_qwen35_sp_stashes_global_boundaries(monkeypatch, call, rank):
+    from types import SimpleNamespace
+
+    from arctic_platform.model.implementations.qwen35 import sequence_parallel
+
+    group = _install_fake_group(monkeypatch, call.full, rank)
+    seen = _spy_on_boundary_reads(monkeypatch, sequence_parallel)
+
+    def original_forward(input_ids=None, position_ids=None, inputs_embeds=None, routed_experts=None):
+        return position_ids
+
+    full_attention = nn.Module()
+    linear_attention = nn.Module()
+    forward = sequence_parallel._make_backbone_sp_forward(
+        original_forward, group, [full_attention], [linear_attention]
+    )
+    backbone = SimpleNamespace(config=SimpleNamespace(_attn_implementation="flash_attention_3"))
+    local = _window(call.full, rank)
+
+    assert forward(backbone, position_ids=local) is local
+    assert len(seen) == 1
+    torch_assert_equal(seen[0], call.text)
+    assert full_attention._sp_cu_seqlens.tolist() == call.cu_seqlens
+    assert full_attention._sp_max_seqlen == call.max_seqlen
+    assert linear_attention._dss_sp_global_cu_seqlens.tolist() == call.cu_seqlens
+
+
 def _row_spans_seen_by_qsa_indexer(monkeypatch, call, rank) -> list[tuple[int, int]]:
     pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
     from arctic_platform.model.implementations.qwen38 import qsa_flex

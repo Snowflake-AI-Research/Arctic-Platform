@@ -42,13 +42,14 @@ def registry(monkeypatch):
     return specs
 
 
-def test_qwen4_exp_gets_the_qwen_vl_spec():
-    assert media_spec_for("qwen4_exp") is QWEN_VL_MEDIA_SPEC
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen3_5_moe"])
+def test_supported_qwen_vl_models_get_the_qwen_vl_spec(model_type):
+    assert media_spec_for(model_type) is QWEN_VL_MEDIA_SPEC
 
 
-@pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen3_vl_moe", "qwen3_5"])
 def test_qwen_vl_model_types_without_an_mrope_media_forward_have_no_spec(model_type):
-    # Their Arctic modeling does not read [4, 1, T] positions and video (qwen3_5_moe flattens position_ids).
+    # Their Arctic modeling does not read [4, 1, T] positions and video.
     assert media_spec_for(model_type) is None
 
 

@@ -360,9 +360,9 @@ def test_media_of_a_many_row_batch_needs_row_ids(model, pack):
         _run(model, batch, pack=pack)
 
 
-def _qwen3_5_moe_model():
-    """A tiny Hugging Face Qwen3.5-MoE vision-language model: it has a vision_config, but no media spec."""
-    config = transformers.Qwen3_5MoeConfig(
+def _unspecced_vlm_model():
+    """A tiny Hugging Face Qwen3.5 vision-language model: it has a vision_config, but no media spec."""
+    config = transformers.Qwen3_5Config(
         text_config=dict(
             vocab_size=64,
             hidden_size=16,
@@ -370,17 +370,14 @@ def _qwen3_5_moe_model():
             num_attention_heads=2,
             num_key_value_heads=1,
             head_dim=8,
-            num_experts=2,
-            num_experts_per_tok=1,
-            moe_intermediate_size=8,
-            shared_expert_intermediate_size=8,
+            intermediate_size=16,
             layer_types=["full_attention"],
         ),
         vision_config=dict(
             depth=1, hidden_size=16, intermediate_size=16, num_heads=2, out_hidden_size=16, spatial_merge_size=1
         ),
     )
-    return transformers.Qwen3_5MoeForConditionalGeneration(config).eval()
+    return transformers.Qwen3_5ForConditionalGeneration(config).eval()
 
 
 class _Stop(Exception):
@@ -410,7 +407,7 @@ def test_images_for_a_model_type_with_no_media_spec_pass_through_as_on_main(mode
     """As before media specs: ``pixel_values`` and ``image_grid_thw`` reach the model as sent, with the token
     inputs and positions a text batch gets; no M-RoPE positions or row ids are added, and the batch's token types
     are not forwarded: main never forwarded ``mm_token_type_ids``; run_pipeline reads it to build positions."""
-    other = _qwen3_5_moe_model()
+    other = _unspecced_vlm_model()
     rows = _with_pixels(model, _rows())
     batch = _padded_batch([rows[index] for index in row_indices])
     del batch["image_row_ids"]
@@ -441,7 +438,7 @@ def test_images_for_a_model_type_with_no_media_spec_pass_through_as_on_main(mode
     ids=["video", "image-row-ids"],
 )
 def test_media_main_did_not_forward_is_refused_for_a_model_type_with_no_media_spec(model, pack, keys):
-    other = _qwen3_5_moe_model()
+    other = _unspecced_vlm_model()
     rows = _with_pixels(model, _rows())
     batch = _padded_batch([rows[0], rows[1]])
     del batch["mm_token_type_ids"]
@@ -449,7 +446,7 @@ def test_media_main_did_not_forward_is_refused_for_a_model_type_with_no_media_sp
         batch.pop(key, None)
     calls, handle = _record_model_calls(other)
     try:
-        with pytest.raises(ValueError, match=f"model_type 'qwen3_5_moe' has no media spec.*{keys[0]}"):
+        with pytest.raises(ValueError, match=f"model_type 'qwen3_5' has no media spec.*{keys[0]}"):
             _run(other, batch, pack=pack)
     finally:
         handle.remove()
@@ -496,7 +493,7 @@ def test_unpacked_media_batch_rows_match_a_direct_forward(model):
 
 
 def test_text_only_batch_needs_no_media_spec():
-    other = _qwen3_5_moe_model()
+    other = _unspecced_vlm_model()
     set_seed(2)
     batch = _padded_batch([dict(tokens=[2, 3, 4, 5, 6, 7]), dict(tokens=[8, 9, 10, 11])])
     del batch["mm_token_type_ids"]
@@ -680,11 +677,11 @@ def test_prepacked_media_with_mrope_positions_reaches_the_model_as_sent(model):
 
 
 def test_prepacked_video_is_refused_for_a_model_type_with_no_media_spec(model):
-    other = _qwen3_5_moe_model()
+    other = _unspecced_vlm_model()
     rows = _with_pixels(model, _rows())
     batch, meta = _prepacked(model, [rows[0]], "text")
     batch.update(pixel_values_videos=torch.zeros(4, batch["pixel_values"].shape[-1]), video_grid_thw=VIDEO_GRIDS)
-    with pytest.raises(ValueError, match="model_type 'qwen3_5_moe' has no media spec.*pixel_values_videos"):
+    with pytest.raises(ValueError, match="model_type 'qwen3_5' has no media spec.*pixel_values_videos"):
         _run_prepacked(other, batch, meta)
 
 
