@@ -77,6 +77,19 @@ def test_mixed_rl_and_opd(load_config, example_dict):
     assert config.loss_components == ["rl", "ref_kl"]
 
 
+def test_resume_surface(load_config, example_dict):
+    assert load_config(OPD).cortex.checkpoint.checkpoint_type == "resumable"
+    data = example_dict(OPD)
+    data["cortex"]["resume"] = {}
+    resume = load_config(data).cortex.resume
+    assert (resume.checkpoint, resume.job, resume.allow_weights_only) == ("latest", "new", False)
+    assert load_config(OPD, "--cortex.resume.checkpoint", "120").cortex.resume.checkpoint == 120
+    checkpoint_id = "cp_0123abcd-4567-89ef-0123-456789abcdef"
+    assert load_config(OPD, "--cortex.resume.checkpoint", checkpoint_id).cortex.resume.checkpoint == checkpoint_id
+    resume = load_config(OPD, "--cortex.job-id", "JOB", "--cortex.resume.job", "attach").cortex.resume
+    assert resume.job == "attach"
+
+
 def _teachers(data):
     return data["cortex"]["teachers"]
 
@@ -124,7 +137,23 @@ INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     ),
     "ckpt": (
         lambda d: d.update(ckpt={"interval": 10}),
-        "cannot resume",
+        r"remove \[ckpt\] and \[resume\]",
+    ),
+    "native resume": (
+        lambda d: d.update(resume={"step": 10}),
+        r"remove \[ckpt\] and \[resume\]",
+    ),
+    "resume into a new job with job_id": (
+        lambda d: d["cortex"].update(job_id="JOB", resume={"job": "new"}),
+        "unset cortex.job_id, or attach",
+    ),
+    "resume checkpoint name": (
+        lambda d: d["cortex"].update(resume={"checkpoint": "global_step_10"}),
+        "a step, or a cp_<uuid> checkpoint id",
+    ),
+    "resume step 0": (
+        lambda d: d["cortex"].update(resume={"checkpoint": 0}),
+        "must be >= 1",
     ),
     "opsd": (
         lambda d: _sources(d)[1].update(algo={"type": "opsd"}),

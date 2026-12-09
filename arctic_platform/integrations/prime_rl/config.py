@@ -26,8 +26,11 @@ from prime_rl.configs.trainer import IPOLossConfig
 from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.utils.config import BaseConfig
 from pydantic import Field
+from pydantic import field_validator
 from pydantic import model_validator
 from renderers import RendererConfig
+
+from .checkpoint import CHECKPOINT_ID
 
 
 class CortexConnectionConfig(BaseConfig):
@@ -185,12 +188,56 @@ class CortexTeacherConfig(BaseConfig):
 
 class CortexCheckpointConfig(BaseConfig):
     interval: int | None = Field(None, ge=1)
-    """Save a checkpoint of the training sub-job every this many steps, and after the last step.
-    None saves none."""
+    """Save a checkpoint of the training sub-job, with the orchestrator's state, every this many
+    steps and after the last step. None saves none."""
 
-    checkpoint_type: Literal["weights-only", "resumable"] = "weights-only"
-    """``weights-only`` saves Hugging Face model files that a Cortex sampling job can start from;
-    ``resumable`` adds the optimizer and training state."""
+    checkpoint_type: Literal["weights-only", "resumable"] = "resumable"
+    """``resumable`` saves the weights with the optimizer and training state, which a run resumes
+    from. ``weights-only`` saves Hugging Face model files that a Cortex sampling job can start from;
+    a run resumes from one only with ``cortex.resume.allow_weights_only``."""
+
+
+class CortexResumeConfig(BaseConfig):
+    """Resume the run (same ``run.name``) from a checkpoint in its ``cortex_checkpoints.jsonl``."""
+
+    checkpoint: int | str = "latest"
+    """``latest``, the step of a checkpoint, or its Cortex checkpoint id (``cp_<uuid>``)."""
+
+    job: Literal["new", "attach"] = "new"
+    """``new`` creates a Cortex job and loads the checkpoint from the job that saved it (``source_job_id``).
+    ``attach`` loads it into ``cortex.job_id``, else into the previous launch's job, which must still run."""
+
+    allow_weights_only: bool = False
+    """Resume without the optimizer state: from a ``weights-only`` checkpoint, or from a ``resumable`` one
+    into a training sub-job of another GPU count (a ``new`` job). AdamW restarts from zero moments, so the
+    run departs from the trajectory it would have taken."""
+
+    @field_validator("checkpoint")
+    @classmethod
+    def validate_checkpoint(cls, checkpoint: int | str) -> int | str:
+        if isinstance(checkpoint, str) and checkpoint.isdigit():
+            checkpoint = int(checkpoint)
+        if isinstance(checkpoint, int):
+            if checkpoint < 1:
+                raise ValueError(f"cortex.resume.checkpoint step must be >= 1, got {checkpoint}.")
+            return checkpoint
+        if checkpoint != "latest" and CHECKPOINT_ID.fullmatch(checkpoint) is None:
+            raise ValueError(
+                f"cortex.resume.checkpoint must be 'latest', a step, or a cp_<uuid> checkpoint id, got {checkpoint!r}."
+            )
+        return checkpoint
+
+
+class CortexWorkerResume(BaseConfig):
+    """The checkpoint the worker loads before it serves, resolved by the launcher."""
+
+    step: int = Field(ge=1)
+    """Step of the checkpoint: the worker offers policy v{step} and trains from step + 1."""
+
+    checkpoint_id: str
+
+    source_job_id: str | None = None
+    """Job whose checkpoint store holds the checkpoint, when it is not the worker's job."""
 
 
 class CortexConfig(BaseConfig):
@@ -205,6 +252,9 @@ class CortexConfig(BaseConfig):
 
     checkpoint: CortexCheckpointConfig = CortexCheckpointConfig()
     """Periodic checkpoints of the training sub-job, kept in the Cortex job's checkpoint store."""
+
+    resume: CortexResumeConfig | None = None
+    """Resume the run from one of its checkpoints. None starts from scratch."""
 
     job_id: str | None = None
     """Attach to this running Cortex job instead of creating one. An attached job is never cancelled."""
@@ -261,6 +311,9 @@ class CortexWorkerConfig(BaseConfig):
     loss_components: list[LossComponent] = ["rl"]
     """Loss components the train envs' algorithms route tokens to."""
 
+    resume: CortexWorkerResume | None = None
+    """Load this checkpoint and sync it to the sampler before serving. None serves the job's initial policy."""
+
 
 class CortexTeacherProxyConfig(BaseConfig):
     """One teacher proxy: prime-rl's prefill-scoring route in front of a Cortex sampling job."""
@@ -293,9 +346,12 @@ class CortexRLConfig(RLConfig):
             raise ValueError("Cortex runs hand weights over through the filesystem broadcast handshake.")
         if self.ckpt is not None or self.resume is not None:
             raise ValueError(
-                "Cortex runs keep their checkpoints on Cortex and cannot resume: remove [ckpt] and [resume], "
-                "and set cortex.checkpoint.interval to save the training sub-job periodically."
+                "Cortex runs checkpoint with [cortex.checkpoint] and resume with [cortex.resume], which also "
+                "checkpoint and resume the orchestrator: remove [ckpt] and [resume]."
             )
+        resume = self.cortex.resume
+        if resume is not None and resume.job == "new" and self.cortex.job_id is not None:
+            raise ValueError("cortex.resume.job = 'new' creates the Cortex job: unset cortex.job_id, or attach.")
 
         model = self.trainer.model
         if model.lora is not None:
