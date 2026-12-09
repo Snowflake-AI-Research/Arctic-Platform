@@ -65,6 +65,31 @@ def load_config(cortex_env, tmp_path):
     return load
 
 
+@pytest.fixture(scope="session")
+def worker_module():
+    """``worker.py``. It needs only the broadcast markers of ``prime_rl.transports.weights``, whose
+    package init imports the trainer's weight transports and, through them, the GPU stack. Where that
+    stack does not import, the package is entered without its init for the rest of the session."""
+    try:
+        from arctic_platform.integrations.prime_rl import worker
+
+        return worker
+    except Exception as error:
+        native_error = error
+    import prime_rl.transports
+
+    name = "prime_rl.transports.weights"
+    package = types.ModuleType(name)
+    package.__spec__ = importlib.machinery.ModuleSpec(name, None, is_package=True)
+    package.__path__ = [str(Path(next(iter(prime_rl.transports.__path__))) / "weights")]
+    sys.modules[name] = package
+    try:
+        from arctic_platform.integrations.prime_rl import worker
+    except Exception as error:
+        pytest.skip(f"worker.py does not import here ({native_error!r}; without the weights init: {error!r})")
+    return worker
+
+
 @pytest.fixture
 def example_dict():
     """An example TOML as a dict, to edit before loading."""

@@ -45,6 +45,7 @@ from prime_rl.transports.weights.base import FINISHED_MARKER
 from prime_rl.transports.weights.base import RECEIVER_READY_MARKER
 from prime_rl.transports.weights.base import SENDER_READY_MARKER
 from prime_rl.transports.weights.base import STARTED_MARKER
+from prime_rl.transports.weights.base import prune_broadcasts_beyond
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps
@@ -61,9 +62,12 @@ from arctic_platform.client import ArcticRLClient
 from arctic_platform.client import AsyncArcticRLClient
 from arctic_platform.client.requests import sync_weights_request
 
-from .checkpoint import CHECKPOINTS_FILE
+from .checkpoint import append_record
 from .checkpoint import checkpoint_due
 from .checkpoint import checkpoint_record
+from .checkpoint import orchestrator_state_path
+from .checkpoint import snapshot_orchestrator_state
+from .checkpoint import training_shape
 from .config import CortexWorkerConfig
 from .loss import check_teacher_term
 from .loss import grpo_processing
@@ -74,6 +78,9 @@ from .serving import arctic_client_config
 
 SESSION_ID_HEADER = "X-Session-ID"
 WEIGHT_DIR_PATTERN = re.compile(r"^step_(\d+)$")
+# The orchestrator saves its state of a step right after shipping the batch, long before the
+# worker has trained it, except after the last step, which it saves once the final policy is applied.
+ORCHESTRATOR_STATE_TIMEOUT = 600.0
 # Sampling-param keys of vLLM's token generate route that are request options, not
 # SamplingParams fields; Cortex forwards sampling params to SamplingParams verbatim.
 DROPPED_SAMPLING_KEYS = frozenset(
@@ -154,6 +161,8 @@ class CortexWorker:
         self.output_dir = self.trainer.output_dir
         self.logger = setup_logger(self.trainer.log.level, json_logging=self.trainer.log.json_logging)
 
+        # The first step this worker trains: a resumed worker serves the checkpoint's policy from the start.
+        self.start_step = config.resume.step + 1 if config.resume is not None else 1
         self.training_lock = asyncio.Lock()
         self.synced = asyncio.Condition()
         self.last_synced_step = 0
@@ -402,15 +411,53 @@ class CortexWorker:
         return await asyncio.to_thread(self.receiver.receive)
 
     async def save_checkpoint(self, step: int) -> dict[str, float]:
-        """Save the training sub-job after policy v{step}. Caller holds the training lock."""
+        """Save the training sub-job after policy v{step}, and record it with the orchestrator's state
+        of the step. Caller holds the training lock."""
         start = time.perf_counter()
         checkpoint_type = self.cortex.checkpoint.checkpoint_type
         result = await self.training_op(self.training.save_checkpoint, checkpoint_type=checkpoint_type)
-        record = checkpoint_record(step, checkpoint_type, result)
-        with open(self.output_dir / CHECKPOINTS_FILE, "ab") as file:
-            file.write(orjson.dumps(record) + b"\n")
+        orchestrator = await self.snapshot_orchestrator(step)
+        record = checkpoint_record(
+            step,
+            checkpoint_type,
+            result,
+            job_id=self.config.job_id,
+            shape=training_shape(self.cortex, self.trainer),
+            orchestrator=orchestrator,
+        )
+        append_record(self.output_dir, record)
         self.logger.info(f"Saved a {checkpoint_type} Cortex checkpoint of step {step}: {record['checkpoint_id']}")
         return {"time/save_checkpoint": time.perf_counter() - start}
+
+    async def snapshot_orchestrator(self, step: int) -> dict[str, str] | None:
+        """Copy the orchestrator's state of ``step``. Without it the record cannot resume the run."""
+        state = orchestrator_state_path(self.output_dir, step)
+        deadline = time.monotonic() + ORCHESTRATOR_STATE_TIMEOUT
+        while not state.exists():
+            if time.monotonic() > deadline:
+                self.logger.warning(
+                    f"The orchestrator saved no state of step {step} within {ORCHESTRATOR_STATE_TIMEOUT:.0f}s "
+                    f"({state}): its Cortex checkpoint cannot resume the run"
+                )
+                return None
+            await asyncio.sleep(0.5)
+        return await asyncio.to_thread(snapshot_orchestrator_state, self.output_dir, step)
+
+    async def restore(self) -> None:
+        """Load the resume checkpoint into the training sub-job and sync it to the sampler, so the
+        first generation served already samples policy v{step}."""
+        resume = self.config.resume
+        assert resume is not None
+        source = f" of job {resume.source_job_id}" if resume.source_job_id else ""
+        self.logger.info(f"Loading Cortex checkpoint {resume.checkpoint_id}{source} (step {resume.step})")
+        async with self.training_lock:
+            await self.training_op(
+                self.training.load_checkpoint, checkpoint_id=resume.checkpoint_id, source_job_id=resume.source_job_id
+            )
+            await self.sync_weights()
+        async with self.synced:
+            self.last_synced_step = resume.step
+            self.synced.notify_all()
 
     async def train(self) -> None:
         components = self.config.loss_components
@@ -419,10 +466,13 @@ class CortexWorker:
         min_rows = self.cortex.training.num_gpus // self.cortex.training.sp_size
         # Only the MoE provider's chunked LM head takes a per-token temperature kwarg.
         include_temperature = self.cortex.training.model_provider == "prime_rl"
-        self.logger.info("Offering the startup policy (v0), which the sampler already serves")
-        await self.offer(0, sync=False)
+        startup_version = self.start_step - 1
+        # Like the native trainer: stale broadcasts of a longer crashed run would steer the orchestrator.
+        prune_broadcasts_beyond(self.output_dir, startup_version)
+        self.logger.info(f"Offering the startup policy (v{startup_version}), which the sampler already serves")
+        await self.offer(startup_version, sync=False)
 
-        step = 1
+        step = self.start_step
         while self.trainer.max_steps is None or step <= self.trainer.max_steps:
             step_start = time.perf_counter()
             micro_batches = await self.receive_batch()
@@ -505,7 +555,9 @@ class CortexWorker:
         self.tokenizer = await asyncio.to_thread(load_tokenizer, self.model_name)
         self.renderers: dict[bytes, Renderer] = {}
         self.renderer_for(None)
-        self.receiver = setup_batch_receiver(self.output_dir, 0, 1, self.trainer.rollout_transport)
+        self.receiver = setup_batch_receiver(self.output_dir, 0, self.start_step, self.trainer.rollout_transport)
+        if self.config.resume is not None:
+            await self.restore()
         await monitors.setup(
             producer="trainer",
             wandb=self.trainer.monitors.wandb,
