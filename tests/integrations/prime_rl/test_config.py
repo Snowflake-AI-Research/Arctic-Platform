@@ -24,6 +24,7 @@ import pytest
 from pydantic_config.cli import ConfigFileError
 
 from arctic_platform.integrations.prime_rl.jobs import teacher_job_body
+from arctic_platform.integrations.prime_rl.jobs import training_sub_job
 
 # Loading an example builds its envs' configs, which imports their tasksets.
 pytest.importorskip("i3_math")
@@ -175,6 +176,44 @@ INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
 @pytest.mark.parametrize("edit, match", INVALID.values(), ids=INVALID.keys())
 def test_invalid_opd_configs(load_config, example_dict, edit, match):
     data = example_dict(MOPD)
+    edit(data)
+    with pytest.raises(ConfigFileError, match=match):
+        load_config(data)
+
+
+def _moe(data, provider="arctic"):
+    data["model"] = {"name": "Qwen/Qwen3.6-35B-A3B"}
+    data["trainer"]["model"].update(ep=8, attn="flash_attention_3")
+    data["cortex"]["training"].update(model_provider=provider, num_gpus=8, sp_size=4, zero_stage=2)
+
+
+@pytest.mark.parametrize("provider", ["arctic", "prime_rl"])
+def test_moe_training_sub_job(load_config, example_dict, provider):
+    """The MoE shape of the Cortex catalog: arctic provider, ep 8, sp 4, ZeRO-2; prime_rl is its old name."""
+    data = example_dict(OPD)
+    _moe(data, provider)
+    config = load_config(data)
+    assert config.cortex.training.model_provider == "arctic"
+    training = training_sub_job(config)["training_config"]
+    assert training["model_provider"] == "arctic"
+    assert (training["ep_size"], training["sp_size"], training["n_gpus"], training["train_batch_size"]) == (8, 4, 8, 2)
+    assert training["ds_config"]["zero_optimization"]["stage"] == 2
+    assert training["attn_impl"] == training["attn_implementation"] == "flash_attention_3"
+    assert "reduce_dtype" not in training["prime_rl"]
+    assert training["prime_rl"]["seq_len"] == config.trainer.model.seq_len
+
+
+MOE_INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
+    "ep does not divide the gpus": (lambda d: d["trainer"]["model"].update(ep=3), "must divide cortex.training"),
+    "bf16 reduce": (lambda d: d["trainer"]["model"].update(reduce_dtype="bfloat16"), "reduces gradients in fp32"),
+    "zero 3": (lambda d: d["cortex"]["training"].update(zero_stage=3), "should be 1 or 2"),
+}
+
+
+@pytest.mark.parametrize("edit, match", MOE_INVALID.values(), ids=MOE_INVALID.keys())
+def test_invalid_moe_configs(load_config, example_dict, edit, match):
+    data = example_dict(OPD)
+    _moe(data)
     edit(data)
     with pytest.raises(ConfigFileError, match=match):
         load_config(data)
