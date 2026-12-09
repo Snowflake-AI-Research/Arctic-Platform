@@ -42,6 +42,8 @@ def test_model_loader_filters_worker_debug_options():
             "full_determinism_must_comply": False,
             "gradient_norms_per_param": True,
             "gradient_sample_max_numel": 64,
+            "router_stats_call_stride": 2,
+            "router_stats_sample_stride": 4,
             "fp32_precision": True,
             "router_tokens_per_expert": True,
         }
