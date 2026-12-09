@@ -3,11 +3,11 @@
 # (i3_logic) distills from a logic specialist imported from a Snowflake stage — replace the placeholder
 # external_stage_path with a safetensors checkpoint of a Qwen3.8-27B fine-tune. Every teacher must share the
 # policy's tokenizer. group_size 1 and no difficulty filter, as in math-i3-opd.toml. One 8-GPU training
-# sub-job, one 8-GPU policy sampling sub-job and two 8-GPU teacher sampling jobs.
+# sub-job, one 8-GPU policy sampling sub-job and two 8-GPU teacher sampling jobs. Needs the i3_math and
+# i3_logic env packages in the venv (prime-rl's `uv sync --all-packages` installs every env package).
 #
 #   python -m arctic_platform.integrations.prime_rl.rl \
-#     @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-logic-i3-mopd.toml \
-#     --env-package i3-math --env-package i3-logic
+#     @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-logic-i3-mopd.toml
 
 seq_len = 49152
 max_steps = 400
@@ -78,7 +78,6 @@ adv_clip = 5.0
 
 [cortex.sampling.vllm_config]
 tensor_parallel_size = 1
-language_model_only = true
 
 [[cortex.teachers]]
 name = "math-teacher"

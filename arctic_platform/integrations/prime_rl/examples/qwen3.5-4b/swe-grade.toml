@@ -69,4 +69,3 @@ model_provider = "default"
 
 [cortex.sampling.vllm_config]
 tensor_parallel_size = 1
-language_model_only = true
