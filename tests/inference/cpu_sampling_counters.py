@@ -4,6 +4,7 @@ import importlib
 import json
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -88,6 +89,28 @@ class SamplingCounterContract(unittest.TestCase):
         self.assertGreater(memory['process_tree_rss_bytes'], own + (64 << 20))
         self.assertLess(0, memory['node_available_bytes'])
         self.assertLess(memory['node_available_bytes'], psutil.virtual_memory().total)
+
+    def test_container_memory_is_read_from_cgroup_v2_else_v1_and_an_unlimited_limit_is_left_out(self):
+        limit = psutil.virtual_memory().total // 2
+        both = dict(container_memory_limit_bytes=limit, container_memory_usage_bytes=4096)
+        usage_only = dict(container_memory_usage_bytes=4096)
+        v1 = 'memory/memory.limit_in_bytes', 'memory/memory.usage_in_bytes'
+        layouts = {
+            'v2': ({'memory.max': f'{limit}\n', 'memory.current': '4096\n'}, both),
+            'v2 max': ({'memory.max': 'max\n', 'memory.current': '4096\n'}, usage_only),
+            'v1': ({v1[0]: f'{limit}\n', v1[1]: '4096\n'}, both),
+            'v1 unlimited': ({v1[0]: '9223372036854771712\n', v1[1]: '4096\n'}, usage_only),
+            'neither': ({}, {}),
+        }
+        for name, (files, expected) in layouts.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                for rel, text in files.items():
+                    Path(root, rel).parent.mkdir(exist_ok=True)
+                    Path(root, rel).write_text(text)
+                with patch.object(worker, '_CGROUP_ROOT', root):
+                    memory = worker._host_memory()
+                self.assertEqual({k: v for k, v in memory.items() if k.startswith('container_')}, expected)
+                self.assertEqual(set(memory) - set(expected), {'process_tree_rss_bytes', 'node_available_bytes'})
 
     def test_request_metrics_are_serialized_only_when_vllm_supplies_them(self):
         detail = dict(num_draft_tokens=6, num_accepted_draft_tokens=3,
