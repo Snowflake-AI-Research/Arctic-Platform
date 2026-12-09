@@ -195,24 +195,87 @@ Differences from prime-rl's `ref_kl` loss at the pin:
   Size `num_gpus` and `tensor_parallel_size` for prompt-plus-completion prefills of up to
   `seq_len` tokens.
 
+## Checkpoints and resume
+
+prime-rl's `[ckpt]` / `[resume]` stay rejected: they configure the trainer's checkpoints
+too, and here the trainer is the Cortex job. Use `[cortex.checkpoint]` and `[cortex.resume]`
+instead. They apply to rl and opd runs alike.
+
 ### Checkpoints
 
-prime-rl's `[ckpt]` / `[resume]` stay rejected. They configure both the trainer's and the
-orchestrator's checkpoints, and here the trainer is the Cortex job. Instead,
-`cortex.checkpoint.interval = N` saves the training sub-job every `N` steps and after the
-last one, right after that step's weight sync. Each save is a Cortex `save` of
-`checkpoint_type` `weights-only` (Hugging Face weights that a sampling job can start from)
-or `resumable` (with the optimizer state). The save records its `cp_<uuid>` id, tag and
-stage path in `cortex_checkpoints.jsonl` in the run's output dir.
+`cortex.checkpoint.interval = N` saves every `N` steps and after the last step:
 
-Resuming a run is not implemented. It would need four things:
+- **Cortex.** Right after a step's weight sync, the worker saves the training sub-job.
+  `checkpoint_type` is `resumable` by default (weights plus optimizer and training state).
+  `weights-only` saves Hugging Face weights, which a sampling job can start from.
+- **Orchestrator.** The orchestrator checkpoints itself on the same interval, from
+  `[ckpt]` on the orchestrator alone. It saves after shipping the step's batch:
+  its progress counters and the train source's sampling state (rng and curricula).
+  The worker copies this state to `cortex_checkpoints/step_N/orchestrator/`. The copy is
+  needed because the orchestrator rewrites its latest checkpoint when it exits, by then
+  from a sampling state that has moved on.
+- **Record.** The worker then appends one line to `cortex_checkpoints.jsonl`: the step,
+  the `cp_<uuid>` id, the job holding it, the training shape (model, GPUs, `sp_size`,
+  `ep`, provider) and the sha256 of the orchestrator copy.
 
-- a launcher that starts or attaches the training job from a `resumable` checkpoint
-  (`load_checkpoint`);
-- a weight sync to the sampler before serving;
-- a worker that offers the resumed step's policy version instead of v0;
-- the orchestrator's own state restored from a prime-rl orchestrator checkpoint, which in
-  turn needs `[ckpt]` on the orchestrator side alone.
+A record whose orchestrator state did not appear within 10 minutes is written without it,
+with a warning. It cannot resume the run.
+
+### Resume
+
+Relaunch with the interrupted run's `run.name`, plus `[cortex.resume]`:
+
+```bash
+python -m arctic_platform.integrations.prime_rl.rl @ <recipe>.toml --run.name <name> \
+  --cortex.resume.checkpoint latest          # or a step (120), or a cp_<uuid> id
+# --cortex.resume.job attach                 # load into the previous launch's job, still running
+# --cortex.resume.allow-weights-only         # accept losing the optimizer state
+```
+
+The launcher picks the record and checks it against the config. It rejects:
+
+- another model, `sp_size`, `ep` or provider;
+- a record without its orchestrator state, or whose state copy changed since the save;
+- a step at or past `max_steps`;
+- a resume that would lose the optimizer state, without `allow_weights_only`. That is a
+  `weights-only` checkpoint, or a training GPU count other than the record's (Cortex
+  cannot re-shard the DP-sharded optimizer).
+
+Then:
+
+- **State past step N is dropped.** That covers rollouts and broadcasts (prime-rl's
+  `clean_future_steps`) and orchestrator checkpoints the interrupted run had run ahead to.
+  Records past N move to `cortex_checkpoints.superseded.jsonl`; their Cortex checkpoints
+  stay in their job's store.
+- **The Cortex job.** `job = "new"` (the default) creates a job and loads from the record's
+  job with `source_job_id`. That job need not still run. A GPU-count change creates it with
+  `load_optimizer_states = false`. `job = "attach"` loads into `cortex.job_id`, or into the
+  previous launch's job if it was not cancelled (`cortex_job.json` records cancellations).
+  An attached job that the previous launch created is cancelled on exit, like a new one.
+- **The worker** loads the checkpoint into the training sub-job and syncs it to the sampler
+  before it serves anything. It offers v_N as its startup broadcast, reads batches from
+  N+1 and logs from step N+1.
+- **The orchestrator** resumes from the record's copy (`resume.dir`): step N+1, its
+  counters and sampling state, `policy.version = N`. It waits up to `cortex.poll_timeout`
+  for v_N, because the worker offers it only after the load.
+- **Teachers** are frozen and keep no state. They are re-created, or attached as configured;
+  `job = "attach"` also reattaches teacher jobs of the previous launch that are still running.
+- **W&B.** The launch reuses the run id from `cortex_job.json`, so W&B resumes the same run.
+
+Limitations:
+
+- **The trajectory.** It matches the uninterrupted run up to rollout nondeterminism. The
+  rollouts in flight at the interruption are regenerated. The orchestrator copy is taken
+  after the step's batch is shipped, as in prime-rl. Async rollouts already drawn for later
+  steps are therefore not in it.
+- **W&B history.** W&B drops the logged steps N+1..K the interrupted run had already
+  written, as under prime-rl's resume (no rewind).
+- **Weights-only resumes.** Cortex documents starting training only from a `resumable`
+  checkpoint. Loading a `weights-only` one into a training sub-job (`allow_weights_only`) is
+  unverified. Either way AdamW restarts from zero moments.
+- **Unverified on Cortex.** Runtime `/load`, including from a cancelled job's store, is
+  implemented from the REST reference. It is tested only against a fake Cortex.
+- **No pruning.** Neither the Cortex checkpoints nor the orchestrator copies are pruned.
 
 ## Sandboxes
 
