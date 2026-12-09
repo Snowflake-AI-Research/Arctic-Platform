@@ -44,6 +44,15 @@ The reused prime-rl surface (`entrypoints.rl` config plumbing, `transports.batch
 `transports.weights.base` markers, `utils.pathing`) is internal to prime-rl; bump the pin
 deliberately and re-run the dry run below after any bump.
 
+The launcher host needs no GPU, but at this pin it needs a Linux install of prime-rl: two of
+prime-rl's own import paths, which the unmodified orchestrator takes, are Linux/CUDA-only. The
+`opd` scoring client imports vLLM's `GenerateResponse` (vLLM installs on Linux only), and
+`prime_rl.transports.weights`' package `__init__` imports the GPU trainer stack (`flash_attn` via
+`ring_flash_attn`). On macOS, put a module mirroring vLLM 0.31's
+`vllm.entrypoints.scale_out.token_in_token_out.protocol.GenerateResponse` on the path, and stub
+`prime_rl.trainer.lora` and `prime_rl.trainer.models` (e.g. from a `sitecustomize`); none of that
+code runs on the launcher host. The `subprocess` env runtime also needs `uv` on `PATH`.
+
 ## Run
 
 ```bash
