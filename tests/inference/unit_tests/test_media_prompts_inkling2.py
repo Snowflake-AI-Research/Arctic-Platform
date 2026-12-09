@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The sampler advertises Inkling 2's image placeholder, from its media spec, and no video."""
+"""The sampler advertises Inkling 2's image placeholder, from its media spec, and video only as frames."""
 
 from types import SimpleNamespace
 
@@ -48,8 +48,15 @@ def every_codec(monkeypatch):
     ],
     ids=["top_level", "text_config", "processor_default"],
 )
-def test_inkling2_advertises_its_image_placeholder_and_no_video(every_codec, hf_config, image_id):
-    assert media_prompts.media_modalities(_model_config(hf_config)) == {"image": image_id}
+def test_inkling2_advertises_its_image_placeholder_and_video_as_frames(every_codec, hf_config, image_id):
+    # Video is no video kind of the model: it is served as frames, marked by the spec's frames placeholder.
+    assert media_prompts.media_modalities(_model_config(hf_config)) == {"image": image_id, "video": 200055}
+
+
+def test_inkling2_advertises_no_video_when_video_does_not_decode(every_codec, monkeypatch):
+    monkeypatch.setattr(media_prompts, "_video_probe_failure", lambda media_io_kwargs: "RuntimeError: no codec")
+    hf_config = SimpleNamespace(model_type="inkling2", eos_token_id=200006)
+    assert media_prompts.media_modalities(_model_config(hf_config)) == {"image": 200054}
 
 
 def test_qwen_still_advertises_video(every_codec):
