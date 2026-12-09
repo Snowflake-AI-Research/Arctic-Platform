@@ -52,6 +52,7 @@ first use.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from numbers import Real
 from typing import Any
 
@@ -230,6 +231,209 @@ def _engine_forward_kwargs(batch: dict, meta: dict) -> dict:
     kwargs = {key: batch[key] for key in _ENGINE_FWD_KEYS if key in batch}
     kwargs.update({key: meta[key] for key in META_FWD_SCALAR_KEYS if key in meta})
     return kwargs
+
+
+_LOAD_CHUNKED_HEAD = (
+    "load the model with the chunked LM head, set in the job's ds_worker_config: fused_lm_head_token_chunk_size with "
+    "fused_lm_head_vocab_chunk_size for a dense model, or model_options.lm_head.token_chunk_size with "
+    "model_options.lm_head.cross_entropy=False for an expert-parallel MoE model"
+)
+_MASKS_ON_META = (
+    "action_masks are a model input: send them next to input_ids (kwargs), not on meta/context, so they reach the "
+    "model and are split with their rows"
+)
+
+
+def check_request_action_masks(
+    request: dict, *, loss_object: object | None, applies_action_masks: bool, sequence_parallel: bool = False
+) -> None:
+    """Refuse a request's vocabulary ``action_masks`` before the server splits it across workers.
+
+    Each worker call sees only its rank's microbatch, so a refusal there can come after another rank or an earlier
+    microbatch has run its forward and backward, and a list of the wrong length is cut onto the wrong rows. For
+    direct ``run_pipeline`` callers the worker repeats the placement, flag, labels, row-count, ``seq_len`` and
+    ``vocab_size`` checks, and the head refuses a rejected label; a loss that refuses masks does so only when it
+    runs, after the forward, so this check asks the loss up front.
+
+    A request whose masks constrain no position has them removed, so no worker or loss sees them; a masked request
+    keeps every microbatch's list. A ``loss_object`` with the ``REFUSES_ACTION_MASKS`` capability refuses them, as
+    the SFT losses do; ``applies_action_masks`` says the job's model has a chunked LM head, the only head that
+    applies them. ``sequence_parallel`` says the job runs sequence-parallel (``sp_size > 1``), whose token-partitioned
+    route does not take them.
+    """
+    from arctic_platform.common.utils.batch import unpack_batch
+    from arctic_platform.model.implementations.gpu.action_masks import normalized_masks_constrain
+    from arctic_platform.rl.processors.base_loss import REFUSES_ACTION_MASKS
+
+    # Normalize every mask once, here: plain Python lists, so the checks below, the split, and each worker's packing
+    # read tensor contents into Python once per row on the server, not several times per row. Checks run on staged
+    # copies of the bags, and the request itself is rewritten only once they pass, so a refusal leaves it untouched.
+    staged_request = dict(request)
+    bags = []
+    for name in ("kwargs", "batch", "context", "meta"):
+        if name not in request:
+            continue
+        value = request[name]
+        staged = []
+        for bag in value if isinstance(value, list) else [value]:
+            if isinstance(bag, dict) and "action_masks" in bag:
+                copy = dict(bag)
+                _normalize_bag_action_masks(copy)
+                bags.append((name, bag, copy, normalized_masks_constrain(copy["action_masks"])))
+                bag = copy
+            staged.append(bag)
+        staged_request[name] = staged if isinstance(value, list) else staged[0]
+    if not any(constrains for _, _, _, constrains in bags):
+        for _, bag, _, _ in bags:
+            bag.pop("action_masks", None)
+        return
+    if not any(constrains for name, _, _, constrains in bags if name in ("kwargs", "batch")):
+        raise ValueError(_MASKS_ON_META)
+    if loss_object is not None and loss_object.has_capability(REFUSES_ACTION_MASKS):
+        raise ValueError(f"{loss_object.name} does not support vocabulary action_masks")
+    if sequence_parallel:
+        raise ValueError(
+            "vocabulary action_masks are not supported with sequence parallelism (sp_size > 1): its token-partitioned "
+            "route does not apply them"
+        )
+    if not applies_action_masks:
+        raise ValueError(
+            "the job's model has no chunked LM head, so nothing would apply the vocabulary action_masks; "
+            f"{_LOAD_CHUNKED_HEAD}"
+        )
+    _, batch, meta, _ = unpack_batch(staged_request)
+    for part in batch if isinstance(batch, list) else [batch]:
+        part = dict(part)
+        # Unconstrained microbatches too: each call of a masked request runs the chunked head.
+        _check_action_masks(part, meta, pack=False, masked_request=True)
+        masks = part.get("action_masks")
+        if isinstance(masks, list) and "attention_mask" in part:
+            _check_row_action_masks(masks, torch.as_tensor(part["attention_mask"]).bool(), labels=part.get("labels"))
+    for _, bag, staged_bag, _ in bags:
+        bag["action_masks"] = staged_bag["action_masks"]
+
+
+def _normalize_bag_action_masks(bag: dict) -> None:
+    """Replace a bag's ``action_masks`` with their normalized form, in place; the one place masks are normalized."""
+    from arctic_platform.model.implementations.gpu.action_masks import normalize_row_action_masks
+
+    if bag.get("action_masks") is not None:
+        bag["action_masks"] = normalize_row_action_masks(bag["action_masks"])
+
+
+def _check_action_masks(batch: dict, meta: dict, *, pack: bool, masked_request: bool = False) -> None:
+    """Refuse vocabulary ``action_masks`` that the forward would drop or misplace.
+
+    Only the chunked LM head applies them, when ``dss_compute_logprobs`` asks it for log-probs of the ``labels``;
+    :func:`run_pipeline` refuses a forward that returns none. The flag is the request's, so every call of a masked
+    request runs the same head: ``masked_request`` says another call of this request carries constraints, so this
+    call needs the flag and labels even when its own rows are all unconstrained. A padded batch carries the masks
+    as the request's row-aligned list, which the unpadded path packs into its call (:func:`_pack_row_action_masks`);
+    an already packed call carries one mapping over its tokens. Masks that constrain no position are dropped from
+    ``batch``. Masks on ``meta`` alone would reach the loss but not the model.
+
+    ``batch`` and ``meta`` hold normalized masks (:func:`_normalize_bag_action_masks`).
+    """
+    from arctic_platform.model.implementations.gpu.action_masks import normalized_masks_constrain
+
+    masks = batch.get("action_masks")
+    constrains = normalized_masks_constrain(masks)
+    if not constrains:
+        if normalized_masks_constrain(meta.get("action_masks")):
+            raise ValueError(_MASKS_ON_META)
+        batch.pop("action_masks", None)
+        if not masked_request:
+            return
+    if not batch.get("dss_compute_logprobs"):
+        raise ValueError(
+            "vocabulary action_masks are applied only by the chunked LM head; send dss_compute_logprobs=True on "
+            f"every microbatch of the request, and {_LOAD_CHUNKED_HEAD}"
+        )
+    if batch.get("labels") is None:
+        raise ValueError(
+            "vocabulary action_masks need labels on every microbatch of the request: the chunked LM head scores "
+            "each next-token label"
+        )
+    if not constrains:
+        return
+    if meta.get("zorro_train_enable", False):
+        raise ValueError("vocabulary action_masks are not supported with zorro_train_enable")
+    if "cu_seqlens" in meta:
+        if not isinstance(masks, Mapping):
+            raise ValueError(
+                "an already packed call (cu_seqlens on meta) needs action_masks as one mapping over its tokens, "
+                f"not a {type(masks).__name__}"
+            )
+    elif pack:
+        raise ValueError("run_pipeline(pack=True) does not split action_masks by microbatch; use pack=False")
+    elif not isinstance(masks, list):
+        raise ValueError(f"action_masks must be a row-aligned list on a padded batch, got {type(masks).__name__}")
+
+
+def _check_row_action_masks(
+    row_masks: list, attention_mask_2d_bool: torch.Tensor, *, labels: object | None = None
+) -> list[int]:
+    """Refuse a row-aligned ``action_masks`` list that does not match the batch's rows; return their valid lengths.
+
+    ``row_masks`` holds normalized masks (:func:`_normalize_bag_action_masks`). A row's mask indexes the row's
+    unpadded sequence, so its ``seq_len`` is the row's valid-token count. Given the batch's ``labels``, also refuse a
+    label its mask rejects, which the chunked LM head refuses mid-forward.
+    """
+    lengths = [int(length) for length in attention_mask_2d_bool.sum(dim=-1).tolist()]
+    if labels is not None:
+        labels = torch.as_tensor(labels)
+        # The head flattens labels to the hidden states' [B, S], so a [B, S, 1] label tensor is scored as [B, S].
+        if labels.numel() != attention_mask_2d_bool.numel():
+            raise ValueError(
+                f"labels of shape {tuple(labels.shape)} do not cover the batch's "
+                f"{tuple(attention_mask_2d_bool.shape)} positions, so the chunked LM head cannot score them"
+            )
+        labels = labels.reshape(attention_mask_2d_bool.shape)
+    if len(row_masks) != len(lengths):
+        raise ValueError(f"action_masks has {len(row_masks)} entries for {len(lengths)} rows")
+    vocab_sizes = set()
+    for row, (normalized, length) in enumerate(zip(row_masks, lengths, strict=True)):
+        if normalized is None:
+            continue
+        if normalized["seq_len"] != length:
+            raise ValueError(
+                f"action_masks[{row}] has seq_len {normalized['seq_len']} for a row of {length} valid tokens; "
+                "positions index the row's unpadded sequence"
+            )
+        vocab_sizes.add(normalized["vocab_size"])
+        if labels is not None:
+            _check_row_action_mask_labels(row, normalized, labels[row][attention_mask_2d_bool[row]])
+    if len(vocab_sizes) > 1:
+        raise ValueError(f"action_masks rows disagree on vocab_size: {sorted(vocab_sizes)}")
+    return lengths
+
+
+def _check_row_action_mask_labels(row: int, masks: dict, row_labels: torch.Tensor) -> None:
+    """Refuse a label that row ``row``'s mask rejects; position ``p`` constrains the label scored at ``p - 1``."""
+    labels = row_labels.tolist()
+    offsets = masks["set_offsets"]
+    token_sets: dict[int, set[int]] = {}
+    for position, set_index in zip(masks["positions"], masks["set_indices"], strict=True):
+        if position == 0 or labels[position - 1] == -100:
+            continue
+        if set_index not in token_sets:
+            token_sets[set_index] = set(masks["token_ids"][offsets[set_index] : offsets[set_index + 1]])
+        label = labels[position - 1]
+        # The head also rejects, at a constrained position, every token at or past the mask's vocab_size.
+        if label >= masks["vocab_size"] or (label in token_sets[set_index]) != masks["set_modes_allow"][set_index]:
+            raise ValueError(f"action_masks[{row}] rejects label {label} at position {position}")
+
+
+def _pack_row_action_masks(row_masks: list, attention_mask_2d_bool: torch.Tensor) -> dict | None:
+    """One mask over the unpadded ``[1, T]`` call, from the request's row-aligned list of normalized masks.
+
+    A row's positions index its own valid tokens, which unpadding lays out back to back in row order. A row's
+    position 0 has no source logit in that row and is dropped, as the head drops it on an unpacked row.
+    """
+    from arctic_platform.model.implementations.gpu.action_masks import pack_window_row_action_masks
+
+    lengths = _check_row_action_masks(row_masks, attention_mask_2d_bool)
+    return pack_window_row_action_masks(row_masks, [torch.arange(length) for length in lengths], normalized=True)
 
 
 def _require_loss_fn(processing: dict, *, backward: bool | str) -> str | None:
@@ -493,6 +697,12 @@ def run_pipeline(
     # Normalize before packing. A 0-d temperature whose numel equals B*S is
     # otherwise treated as a token row and packed into a tensor.
     meta = _normalize_meta_fwd_scalars(batch, meta)
+    # The one normalization of this call's masks; a request the server already checked arrives as plain lists.
+    _normalize_bag_action_masks(batch)
+    # ``meta`` is already this call's own copy.
+    _normalize_bag_action_masks(meta)
+    carries_action_masks = batch.get("action_masks") is not None
+    _check_action_masks(batch, meta, pack=pack)
 
     loss_fn_name = _require_loss_fn(processing, backward=backward)
     if loss_object is None and loss_fn_name is not None:
@@ -583,6 +793,8 @@ def run_pipeline(
             )
         pad_token = meta["pad_token_id"]
         attention_mask_2d_bool = batch["attention_mask"].bool()
+        if batch.get("action_masks") is not None:
+            batch["action_masks"] = _pack_row_action_masks(batch["action_masks"], attention_mask_2d_bool)
         # Media leaves count patches and items, not tokens: keep them out of the shape-based flatten. With no media,
         # or a model with no media spec, media rides with the batch as before media specs.
         batch, media, media_spec = split_engine_media(engine, batch)
@@ -640,6 +852,11 @@ def run_pipeline(
         value = outputs.get(key) if isinstance(outputs, dict) else getattr(outputs, key, None)
         if value is not None:
             model_outputs[key] = value
+    # A call whose rows are all unconstrained still checks: another call of the request applies masks.
+    if carries_action_masks and fwd_kwargs.get("dss_compute_logprobs") and "logprobs" not in model_outputs:
+        raise ValueError(
+            f"the forward returned no log-probs, so nothing applied the vocabulary action_masks; {_LOAD_CHUNKED_HEAD}"
+        )
 
     # --- post-forward ---
     prof_post_fwd = ProfilerContext(type=PROFILER_TYPE, name="POST-FWD")

@@ -472,6 +472,65 @@ On both, the summed metric `weighted_cross_entropy_objective_sum` is
 `L_surrogate`, and `weighted_cross_entropy_weighted_token_count` counts the
 nonzero weights.
 
+## Vocabulary action masks
+
+`action_masks` constrain which tokens the policy may emit at chosen positions; the format
+is the DSS spec's (section 10.5). Send them next to `input_ids`, as a list with one entry
+per batch row, each a mask mapping or `None`. A row's `positions` index its unpadded
+sequence, so its `seq_len` is the row's valid-token count; position `p` constrains the
+label scored at `p - 1`, and position 0 is dropped.
+
+Only the chunked LM head applies them, to the log-probabilities of the `labels`. Unlike
+DSS, which sets both for its clients, the on-prem server takes them from the request, so a
+masked request carries:
+
+```python
+{
+    "kwargs": {
+        "input_ids": ..., "attention_mask": ...,
+        "labels": ...,                 # next-token targets, -100 where ignored; on every microbatch
+        "dss_compute_logprobs": True,  # on every microbatch of the request
+        "action_masks": [mask_or_None, ...],
+    },
+    "processing": {"loss_fn": "grpo", "post": ["compute_logprobs"]},
+}
+```
+
+and the job's model must load the chunked LM head: in a dense job's `ds_worker_config`,
+`fused_lm_head_token_chunk_size` with `fused_lm_head_vocab_chunk_size`; in an
+expert-parallel MoE job, `model_options.lm_head.token_chunk_size` with
+`model_options.lm_head.cross_entropy: false`, since the MoE head defaults to fused
+cross-entropy. Each job records at
+`initialize` whether its model has one.
+
+The server refuses a masked request before splitting it across workers when the job has no
+chunked LM head; when the flag or `labels` is missing on any microbatch; when the masks are on `meta` or
+`context`; when a list's length is not the row count, a mask's `seq_len` is not its row's
+valid-token count, or rows disagree on `vocab_size`; when a label is one its mask rejects
+(including any label at or past the mask's `vocab_size`); with `zorro_train_enable`; on a sequence-parallel job (`sp_size > 1`); and
+when its loss refuses masks (`causal_cross_entropy`, `sft`, `sft_ce`). Masks that constrain
+nothing (`None` entries, and masks with no position past 0) are dropped from a request in
+which nothing constrains.
+
+The server reads every mask into plain Python lists once per request and sends the
+normalized lists to the workers, which pack them without reading tensor contents again;
+workers leave `action_masks` on the host rather than copying them to the device.
+
+A mask set with no tokens still constrains here: at a constrained position an empty deny
+set masks every token at or past the mask's `vocab_size`, and an empty allow set rejects
+every label. Structured-output replay keeps them too: where the grammar allows every token
+below the tokenizer's vocabulary, the sampler still masked the model's padded tokens past
+it, so replay emits an empty deny set at that position. A DSS server whose
+`action_masks_from_entries` drops empty sets trains such a request differently.
+
+Which copy decides, until DSS moves to a release containing this change: the on-prem
+server uses this repository's `action_masks_from_entries`, with empty sets kept. The DSS
+server packs masks with its own copy in dss-platform and applies them with the head from
+the `arctic-platform` tag it pins; a tag before this change still drops empty sets in its
+own `action_masks_from_entries`, which only runs when the masks are rebuilt (for
+example when the logits are cut with `logits_to_keep`). Until the pin moves, the same
+request can train differently on the two servers.
+
 ## Prompt-deduplicated packets
 
 A prompt-deduplicated packet is a dense GRPO batch in which every row of a

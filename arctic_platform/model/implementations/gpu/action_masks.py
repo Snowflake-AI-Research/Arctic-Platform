@@ -77,6 +77,50 @@ def _require_1d_array(value: object | None, *, name: str) -> list[object]:
     return values
 
 
+def model_applies_action_masks(model: torch.nn.Module) -> bool:
+    """Whether ``model``'s forward applies vocabulary action masks, which only the chunked LM heads do.
+
+    The dense and Inkling heads mark the model; the MoE head is a ``FusedOutputLinear`` module.
+    """
+    from arctic_platform.model.implementations.moe.layers.lm_head import FusedOutputLinear
+
+    if getattr(model, "_dss_chunked_lm_head_logprobs", False) is True:
+        return True
+    return any(isinstance(module, FusedOutputLinear) for module in model.modules())
+
+
+def normalize_row_action_masks(
+    raw: object | None, *, context: str = "action_masks"
+) -> ActionMasks | list[ActionMasks | None] | None:
+    """Normalize ``raw`` once: a row-aligned list becomes a list of normalized masks, anything else one mask.
+
+    The result holds plain Python lists, so a caller that writes it back reads tensor contents into Python once per
+    request and never again. A malformed row raises with its index in the message.
+    """
+    if isinstance(raw, list):
+        return [normalize_action_masks(masks, context=f"{context}[{row}]") for row, masks in enumerate(raw)]
+    return normalize_action_masks(raw, context=context)
+
+
+def normalized_masks_constrain(normalized: ActionMasks | list[ActionMasks | None] | None) -> bool:
+    """Whether already normalized masks (:func:`normalize_row_action_masks`) constrain any position past 0.
+
+    ``None`` and a mask with no position past 0 constrain none: position 0 has no source logit, so the head drops it.
+    """
+    for masks in normalized if isinstance(normalized, list) else [normalized]:
+        if masks is not None and any(position > 0 for position in masks["positions"]):
+            return True
+    return False
+
+
+def constrains_any_row(action_masks: object | None) -> bool:
+    """Whether raw ``action_masks`` constrain any position past 0; see :func:`normalized_masks_constrain`.
+
+    Takes a request's row-aligned list or one mask. A malformed mask raises, as in :func:`normalize_action_masks`.
+    """
+    return normalized_masks_constrain(normalize_row_action_masks(action_masks))
+
+
 def normalize_action_masks(raw: object | None, *, context: str = "action_masks") -> ActionMasks | None:
     if raw is None:
         return None
@@ -115,8 +159,14 @@ def normalize_action_masks(raw: object | None, *, context: str = "action_masks")
         raise ValueError(f"{context}.set_offsets must start at 0")
     if set_offsets and set_offsets[-1] != len(token_ids):
         raise ValueError(f"{context}.set_offsets last value must equal len(token_ids)")
+    if any(start > end for start, end in zip(set_offsets, set_offsets[1:])):
+        raise ValueError(f"{context}.set_offsets must not decrease")
+    if set_indices and (min(set_indices) < 0 or max(set_indices) >= len(set_modes_allow)):
+        raise ValueError(f"{context}.set_indices must be in [0, len(set_modes_allow))")
     if positions != sorted(set(positions)):
         raise ValueError(f"{context}.positions must be sorted and unique")
+    if positions and positions[0] < 0:
+        raise ValueError(f"{context}.positions must not be negative")
     if positions and positions[-1] >= seq_len:
         raise ValueError(f"{context}.positions exceed seq_len")
     if token_ids and (min(token_ids) < 0 or max(token_ids) >= vocab_size):
@@ -138,8 +188,9 @@ def _interned_token_id_sets(masks: ActionMasks) -> list[tuple[int, ...]]:
     return [tuple(token_ids[start:end]) for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
 
 
-def action_mask_entries(action_masks: ActionMasks | None) -> list[ActionMaskEntry]:
-    masks = normalize_action_masks(action_masks)
+def action_mask_entries(action_masks: ActionMasks | None, *, normalized: bool = False) -> list[ActionMaskEntry]:
+    """Entries of ``action_masks``; ``normalized=True`` says :func:`normalize_action_masks` already validated it."""
+    masks = action_masks if normalized else normalize_action_masks(action_masks)
     if masks is None:
         return []
     token_id_sets = _interned_token_id_sets(masks)
@@ -168,9 +219,8 @@ def action_masks_from_entries(
             positions.append(int(position))
             set_indices.append(set_index)
             continue
+        # A set with no tokens still constrains: the head masks every token at or past the mask's vocab_size.
         ids = tuple(sorted(int(token_id) for token_id in raw_ids))
-        if not ids:
-            continue
         key = (bool(mode_allow), ids)
         set_index = set_keys.get(key)
         if set_index is None:
@@ -236,8 +286,13 @@ def pack_sp_row_action_masks(
 def pack_window_row_action_masks(
     row_masks: Sequence[ActionMasks | None],
     position_pieces: Sequence[torch.Tensor],
+    *,
+    normalized: bool = False,
 ) -> ActionMasks | None:
     """Project full-sequence action masks onto one packed window, given each row's position piece.
+
+    ``normalized=True`` says every row mask already went through :func:`normalize_action_masks`, so it is not
+    validated, and its tensors not read, a second time.
 
     ``position_pieces[i]`` holds the positions of row ``i`` that live in this window, in packed order. Packed SP
     windows hold uneven pieces -- a whole row, the head or tail of a row split mid-sequence, or nothing -- so
@@ -248,11 +303,11 @@ def pack_window_row_action_masks(
     entries: list[ActionMaskEntry] = []
     for masks, row_positions in zip(row_masks, position_pieces, strict=True):
         row_width = int(row_positions.numel())
-        normalized = normalize_action_masks(masks)
-        if normalized is not None:
+        row_masks_normalized = masks if normalized else normalize_action_masks(masks)
+        if row_masks_normalized is not None:
             if vocab_size is None:
-                vocab_size = normalized["vocab_size"]
-            elif vocab_size != normalized["vocab_size"]:
+                vocab_size = row_masks_normalized["vocab_size"]
+            elif vocab_size != row_masks_normalized["vocab_size"]:
                 raise ValueError("Cannot pack action masks with different vocab_size")
 
             if row_width:
@@ -260,7 +315,7 @@ def pack_window_row_action_masks(
                 global_end = global_last + 1
                 if global_end - global_start != row_width:
                     raise ValueError("SP action-mask projection requires contiguous position_ids")
-                for target_position, mode, ids in action_mask_entries(normalized):
+                for target_position, mode, ids in action_mask_entries(row_masks_normalized, normalized=True):
                     local_source = target_position - 1 - global_start
                     if 0 <= local_source < row_width:
                         entries.append((packed_offset + local_source + 1, mode, ids))

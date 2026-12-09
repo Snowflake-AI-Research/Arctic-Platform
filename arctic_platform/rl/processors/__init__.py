@@ -23,6 +23,7 @@ LOSS_FNS).
 # The job's media flag, for a caller that builds its engine itself
 from arctic_platform.model.implementations.moe.vlm import set_media_job
 
+from .base_loss import REFUSES_ACTION_MASKS
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
 from .base_loss import REQUIRES_TOKEN_LOGPROBS
 from .base_loss import BaseLoss
@@ -149,6 +150,7 @@ __all__ = [
     "prepare_request_loss",
     "REQUIRES_ALIGNED_TOKEN_LOGPROBS",
     "REQUIRES_TOKEN_LOGPROBS",
+    "REFUSES_ACTION_MASKS",
     "resolve_loss",
     "register_post_processor",
     "register_loss_fn",

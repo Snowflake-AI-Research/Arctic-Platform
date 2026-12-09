@@ -92,7 +92,8 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
     """Create DeepSpeed ranks and initialize them. Destroy every spawned actor if any step fails.
 
     ``actor_options(rank)`` is the kwargs for ``DeepSpeedWorker.options``. Rank 0's host is the
-    distributed rendezvous master so off-node ranks do not hang on their own localhost.
+    distributed rendezvous master so off-node ranks do not hang on their own localhost. Returns the
+    workers and whether their model applies vocabulary action masks; every rank loads the same model.
     """
     workers = []
     try:
@@ -100,10 +101,15 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
             workers.append(DeepSpeedWorker.options(**actor_options(rank)).remote(rank, gpus, master_port))
         master_addr = await workers[0].get_ip.remote()
         await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
+        applies_action_masks = await workers[0].applies_action_masks.remote()
     except Exception:
         await asyncio.gather(*[w.destroy.remote() for w in workers], return_exceptions=True)
         raise
-    return workers
+    return workers, applies_action_masks
+
+
+# Batch keys the worker reads on the host, so ``_move_batch_to_device`` leaves them there.
+_HOST_BATCH_KEYS = frozenset({"action_masks"})
 
 
 @ray.remote
@@ -456,7 +462,6 @@ class DeepSpeedWorker:
         cfg["bf16"] = {"enabled": True}
         return cfg
 
-    # move batch to device
     def _split_for_gradient_accumulation(self, batch_data: dict, steps: int) -> list[dict]:
         """``batch_data`` as ``steps`` microbatches of its rows, each with its own rows' images and videos.
 
@@ -482,11 +487,19 @@ class DeepSpeedWorker:
             )
         return split_media_batch(batch_data, steps, spec, spec.spatial_merge_size(config))
 
-    def _move_batch_to_device(self, batch: Any, device: torch.device):
+    # move batch to device
+    def _move_batch_to_device(self, batch: Any, device: torch.device, host_keys: frozenset = frozenset()):
+        """Copy a batch's tensors to ``device``; values under ``host_keys`` stay where they are.
+
+        ``action_masks`` stay on the host: the worker reads them into Python once per call to pack them, and a
+        device copy would make that read one device-to-host sync per tensor field per row.
+        """
         if isinstance(batch, dict):
-            return {k: self._move_batch_to_device(v, device) for k, v in batch.items()}
+            return {
+                k: v if k in host_keys else self._move_batch_to_device(v, device, host_keys) for k, v in batch.items()
+            }
         elif isinstance(batch, (list, tuple)):
-            return [self._move_batch_to_device(v, device) for v in batch]
+            return [self._move_batch_to_device(v, device, host_keys) for v in batch]
         elif isinstance(batch, torch.Tensor):
             # Pin + non_blocking H2D: copy overlaps with subsequent CPU work on the
             # default stream; the next CUDA kernel that consumes the tensor waits.
@@ -561,9 +574,9 @@ class DeepSpeedWorker:
                 meta_data, processing = request_meta, request_processing
             with sft_profile.timed("h2d"):
                 if isinstance(batch_data, list):
-                    batch_data = [self._move_batch_to_device(mb, self._device) for mb in batch_data]
+                    batch_data = [self._move_batch_to_device(mb, self._device, _HOST_BATCH_KEYS) for mb in batch_data]
                 else:
-                    batch_data = self._move_batch_to_device(batch_data, self._device)
+                    batch_data = self._move_batch_to_device(batch_data, self._device, _HOST_BATCH_KEYS)
                 if sft_profile.enabled() and torch.cuda.is_available():
                     torch.cuda.synchronize()
 
@@ -963,6 +976,11 @@ class DeepSpeedWorker:
         shifted_ids = kwargs["input_ids"][:, 1:]
         token_log_probs = log_probs[:, :-1].gather(-1, shifted_ids.unsqueeze(-1)).squeeze(-1)
         return token_log_probs.cpu()
+
+    def applies_action_masks(self) -> bool:
+        from arctic_platform.model.implementations.gpu.action_masks import model_applies_action_masks
+
+        return model_applies_action_masks(self.engine.module)
 
     def max_param_bytes(self) -> int:
         max_bytes = 0
