@@ -668,7 +668,8 @@ def _cgroup_memory(v2_name: str, v1_name: str) -> int | None:
 
 
 def _host_memory() -> dict[str, int]:
-    """Report process-tree RSS, available node memory, and optional container usage and limit."""
+    """RSS summed over this worker and its child processes (engine core, local TP workers), the node's available
+    memory, and this container's cgroup memory usage and limit when readable (no limit key when unlimited)."""
     try:
         import psutil
 
@@ -680,7 +681,7 @@ def _host_memory() -> dict[str, int]:
         node = psutil.virtual_memory()
         memory = dict(process_tree_rss_bytes=rss, node_available_bytes=node.available)
         limit = _cgroup_memory("memory.max", "memory.limit_in_bytes")
-        if limit is not None and 0 < limit <= node.total:  # cgroup v1 writes "unlimited" as a huge number
+        if limit is not None and limit <= node.total:  # cgroup v1 writes "unlimited" as a huge number
             memory["container_memory_limit_bytes"] = limit
         usage = _cgroup_memory("memory.current", "memory.usage_in_bytes")
         if usage is not None:

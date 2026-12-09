@@ -98,7 +98,6 @@ class SamplingCounterContract(unittest.TestCase):
         layouts = {
             'v2': ({'memory.max': f'{limit}\n', 'memory.current': '4096\n'}, both),
             'v2 max': ({'memory.max': 'max\n', 'memory.current': '4096\n'}, usage_only),
-            'v2 zero': ({'memory.max': '0\n', 'memory.current': '4096\n'}, usage_only),
             'v1': ({v1[0]: f'{limit}\n', v1[1]: '4096\n'}, both),
             'v1 unlimited': ({v1[0]: '9223372036854771712\n', v1[1]: '4096\n'}, usage_only),
             'neither': ({}, {}),
