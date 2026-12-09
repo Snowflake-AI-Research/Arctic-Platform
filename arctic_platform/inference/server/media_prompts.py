@@ -106,10 +106,19 @@ def engine_media_io_kwargs(model_config: Any) -> dict[str, dict[str, Any]]:
 
     media_io_kwargs = dict(model_config.multimodal_config.media_io_kwargs or {})
     video = media_io_kwargs.get("video") or {}
-    if "video_backend" not in video and (
-        loader := get_video_loader_backend_for_processor(get_video_processor_cls_name(model_config))
-    ):
-        media_io_kwargs["video"] = {**video, "video_backend": loader}
+    if "video_backend" not in video:
+        processor = get_video_processor_cls_name(model_config)
+        if (
+            getattr(getattr(model_config, "hf_config", None), "model_type", None) == "muse_spark"
+            and processor in (None, "MuseGlimmerVideoProcessor", "MuseSparkVideoProcessor")
+        ):
+            # vLLM registers Muse Spark's loader under a different processor name.
+            import vllm.models.muse_spark.common.processor  # noqa: F401
+
+            processor = "MuseSparkVideoProcessor"
+        loader = get_video_loader_backend_for_processor(processor)
+        if loader:
+            media_io_kwargs["video"] = {**video, "video_backend": loader}
     return media_io_kwargs
 
 
@@ -354,6 +363,7 @@ async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> An
     """
     from vllm.exceptions import VLLMValidationError
     from vllm.inputs import TokensPrompt
+    from vllm.multimodal.media import MediaWithBytes
 
     if model_config.multimodal_config is None:
         raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
@@ -367,6 +377,12 @@ async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any) -> An
                 raise MediaDecodeError(str(error)) from None
     # Decoding is CPU work over every media byte: off the event loop.
     decoded = await asyncio.to_thread(lambda: decode_media(prompt, engine_media_io_kwargs(model_config)))
+    if _is_bytes(prompt["multi_modal_data"].get("video")) or isinstance(
+        decoded["multi_modal_data"].get("video"), MediaWithBytes
+    ):
+        # vLLM treats a bare MediaWithBytes video as an iterable of frames and metadata.
+        media = decoded["multi_modal_data"]
+        decoded = {**decoded, "multi_modal_data": {**media, "video": [media["video"]]}}
     return TokensPrompt(**decoded)
 
 
@@ -386,8 +402,8 @@ def media_modalities(model_config: Any) -> dict[str, int]:
     environment and libraries; video only when that loader decodes a probe clip here
     (``_video_probe_failure``). The engine has to allow at least one item of a modality per prompt
     (``limit_mm_per_prompt``; none in ``language_model_only`` mode). The ids come from the engine's HF config
-    through the model type's media spec. ``{}`` when the model takes no media or its model type has no media
-    spec: a placeholder id is only advertised where the spec says which token the model's processor expands.
+    through a supported model's media layout. ``{}`` when the model takes no media or its model type has no
+    known layout: a placeholder id is only advertised when its processor expands that token.
     A modality whose placeholder id the config lacks is left out.
     """
     mm_config = model_config.multimodal_config
@@ -406,15 +422,19 @@ def media_modalities(model_config: Any) -> dict[str, int]:
 
 
 def _placeholder_ids(hf_config: Any) -> dict[str, int]:
-    """``{modality: placeholder token id}`` from a loaded HF config, through its ``model_type``'s media spec.
+    """``{modality: placeholder token id}`` from a loaded HF config and its ``model_type``.
 
-    ``{}`` for a model type without one. A config's ``image_token_id`` is not always the token the client has
+    ``{}`` for an unknown model type. A config's ``image_token_id`` is not always the token the client has
     to send: Gemma 3's processor expands its begin-of-image token, not ``image_token_id``.
     """
     # Imported here, not at module level: this keeps ``common.packing`` (and
     # the ``torch.nn.functional`` it imports) off the import path of this
     # module and of worker.py.
-    from arctic_platform.common.packing.media_spec import media_spec_for
+    from arctic_platform.common.packing.media_spec import config_placeholder_ids, media_spec_for
 
-    spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
+    model_type = getattr(hf_config, "model_type", None) or ""
+    if model_type == "muse_spark":
+        # vLLM expands <|patch|> and <|video|>, named by these config fields.
+        return config_placeholder_ids(hf_config)
+    spec = media_spec_for(model_type)
     return spec.placeholder_ids(hf_config) if spec is not None else {}
