@@ -27,6 +27,7 @@ import pytest
 import torch
 
 from arctic_platform.common.packing.media_spec import INKLING2_PIXEL_ROW_WIDTH
+from arctic_platform.common.packing.media_spec import inkling2_image_ids
 from arctic_platform.rl.processors.pipeline import run_pipeline
 
 IMAGE_TOKEN_ID = 200054
@@ -53,7 +54,8 @@ class _Inkling2Stub(torch.nn.Module):
 def _row(text_before: int, grids: list, text_after: int) -> dict:
     tokens = [5] * text_before
     for grid in grids:
-        tokens += [IMAGE_TOKEN_ID] * (grid[0] * grid[1] * grid[2]) + [6]
+        # The training layout: <|content_image|> (200005), then one pad per tile.
+        tokens += inkling2_image_ids(grid[0] * grid[1] * grid[2], IMAGE_TOKEN_ID) + [6]
     tokens += [7] * text_after
     return {"tokens": tokens, "grids": grids}
 

@@ -85,7 +85,7 @@ def test_image_bytes_become_raster_tiles_without_vllm(model_path, size, monkeypa
     grid = [1, math.ceil(size[0] / 40), math.ceil(size[1] / 40)]
     tokens = math.prod(grid)
     batch = {
-        "input_ids": torch.tensor([[1] + [200054] * tokens + [2]]),
+        "input_ids": torch.tensor([[1, 200005] + [200054] * tokens + [2]]),
         "image_bytes": [data],
         "image_row_ids": torch.tensor([0]),
     }
