@@ -86,7 +86,8 @@ def test_onprem_engine_adapter_keeps_the_worker_accumulation_dtype():
     assert resolved["data_types"] == {"grad_accum_dtype": "fp32"}
 
 
-def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(monkeypatch, tmp_path):
+@pytest.mark.parametrize("media_job", [False, True])
+def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(monkeypatch, tmp_path, media_job):
     pytest.importorskip("ray")
     pytest.importorskip("deepspeed")
     from arctic_platform.common import deepspeed_worker as mod
@@ -143,6 +144,7 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
                 "attn_implementation": "sparse_mla",
                 "ep_size": 8,
                 "sp_size": 1,
+                **({"media_job": True} if media_job else {}),
             },
         },
     )
@@ -152,7 +154,62 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     assert observed["spec"].parallelism.sequence_parallel == 1
     assert observed["engine"]["ep_size"] == 8
     assert observed["engine"]["mpu"] is None
+    assert observed["engine"]["media_job"] is media_job
     assert observed["ds_config"]["train_batch_size"] == 8
+
+
+class _Tower(torch.nn.Module):
+    def forward(self, hidden_states):
+        return hidden_states
+
+
+class _MediaModel(torch.nn.Module):
+    """Holds a DummyVisionForwardMixin module, and another module with a ``media_job`` attribute of its own."""
+
+    def __init__(self):
+        from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
+
+        super().__init__()
+        self.vlm = type("VLM", (DummyVisionForwardMixin, torch.nn.Module), {})()
+        self.vlm.visual = _Tower()
+        self.other = torch.nn.Linear(1, 1)
+        self.other.media_job = "not a mixin"
+
+
+@pytest.mark.parametrize("media_job", [False, True])
+def test_initialize_training_engine_sets_the_jobs_media_flag(monkeypatch, media_job):
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_engine
+
+    model = _MediaModel()
+    model.vlm.media_job = not media_job
+    monkeypatch.setattr(deepspeed_engine, "preserve_fp8_params_through_ds_cast", lambda model: (0, 0))
+    monkeypatch.setattr(
+        "deepspeed.initialize", lambda model, **kwargs: (SimpleNamespace(module=model), None, None, None)
+    )
+
+    deepspeed_engine.initialize_training_engine(
+        model, {}, optimizer=None, ep_size=1, mpu=None, model_path="vlm", rank=0, media_job=media_job
+    )
+
+    assert model.vlm.media_job is media_job
+    assert model.other.media_job == "not a mixin"
+
+
+def test_set_media_job_finds_the_media_modules_once(monkeypatch):
+    from arctic_platform.model.implementations.moe.vlm import set_media_job
+
+    model = _MediaModel()
+    walks = []
+    modules = model.modules
+    monkeypatch.setattr(model, "modules", lambda: walks.append(None) or modules())
+
+    for media_job in (True, False, True):
+        set_media_job(SimpleNamespace(module=model), media_job)
+        assert model.vlm.media_job is media_job
+
+    assert len(walks) == 1
+    assert model.other.media_job == "not a mixin"
 
 
 def test_forward_only_worker_skips_training_engine_initialization(monkeypatch):

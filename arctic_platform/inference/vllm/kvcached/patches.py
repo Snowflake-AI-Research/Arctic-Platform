@@ -60,6 +60,7 @@ def _patch_coordinator_setup() -> None:
             num_layers=num_layers,
             enable_caching=enable_caching,
             hash_block_size=hash_block_size,
+            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
         for manager in self.single_type_managers:
             manager.block_pool = self.block_pool
