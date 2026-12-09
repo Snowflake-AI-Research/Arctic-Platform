@@ -1,0 +1,161 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Launcher config validation for opd runs, on the shipped examples."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from pydantic_config.cli import ConfigFileError
+
+from arctic_platform.integrations.prime_rl.jobs import teacher_job_body
+
+# Loading an example builds its envs' configs, which imports their tasksets.
+pytest.importorskip("i3_math")
+pytest.importorskip("i3_logic")
+
+OPD = "qwen3.5-4b/math-i3-opd.toml"
+MOPD = "qwen3.5-4b/math-logic-i3-mopd.toml"
+
+
+def test_single_teacher_example(load_config):
+    config = load_config(OPD)
+    assert config.loss_components == ["ref_kl"]
+    [teacher] = config.cortex.teachers
+    [source] = config.orchestrator.train.source
+    assert source.algo.type == "opd"
+    assert source.algo.teacher.base_url == teacher.base_url == "http://localhost:8001/v1"
+    assert config.orchestrator.train.group_size == 1
+    assert source.env.taskset.filter is None or not source.env.taskset.filter.model_fields_set
+    [sub_job] = teacher_job_body(config, teacher)["sub_job_configs"]
+    assert sub_job["job_type"] == "sampling"
+    assert sub_job["model_name"] == "Qwen/Qwen3.8-27B"
+    assert sub_job["inference_config"]["max_seq_len"] == config.orchestrator.seq_len + 1
+    assert sub_job["inference_config"]["vllm_config"]["max_model_len"] == config.orchestrator.seq_len + 1
+    assert "source_checkpoint_info" not in sub_job
+
+
+def test_per_env_teachers_example(load_config):
+    config = load_config(MOPD)
+    assert config.loss_components == ["ref_kl"]
+    teachers = {teacher.name: teacher for teacher in config.cortex.teachers}
+    for source in config.orchestrator.train.source:
+        assert source.algo.type == "opd"
+        assert teachers[source.algo.teacher.name].base_url == source.algo.teacher.base_url
+    [sub_job] = teacher_job_body(config, teachers["logic-teacher"])["sub_job_configs"]
+    assert sub_job["source_checkpoint_info"] == {"external_stage_path": "@MY_DB.MY_SCHEMA.MY_STAGE/qwen3.8-27b-logic"}
+
+
+def test_the_rl_example_is_unchanged(load_config):
+    config = load_config("qwen3.5-4b/math-i3.toml")
+    assert config.loss_components == ["rl"]
+    assert config.cortex.teachers == []
+    assert config.cortex.checkpoint.interval is None
+
+
+def test_mixed_rl_and_opd(load_config, example_dict):
+    data = example_dict(MOPD)
+    logic = data["orchestrator"]["train"]["source"][1]
+    del logic["algo"]
+    data["cortex"]["teachers"] = data["cortex"]["teachers"][:1]
+    config = load_config(data)
+    assert config.loss_components == ["rl", "ref_kl"]
+
+
+def _teachers(data):
+    return data["cortex"]["teachers"]
+
+
+def _sources(data):
+    return data["orchestrator"]["train"]["source"]
+
+
+INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
+    "unknown teacher url": (
+        lambda d: _sources(d)[0]["algo"].update(teacher={"name": "math-teacher", "base_url": "http://localhost:9/v1"}),
+        "is not a Cortex teacher proxy",
+    ),
+    "teacher name mismatch": (
+        lambda d: _sources(d)[0]["algo"]["teacher"].update(name="other"),
+        "must be the name of the proxy",
+    ),
+    "unused teacher": (
+        lambda d: _teachers(d).append({"name": "idle", "model": "Qwen/Qwen3.8-27B", "port": 8003}),
+        "score no train env",
+    ),
+    "duplicate teacher name": (
+        lambda d: _teachers(d)[1].update(name="math-teacher"),
+        "names must be unique",
+    ),
+    "teacher on the worker port": (
+        lambda d: _teachers(d)[1].update(port=8000),
+        "must be unique and differ from the Cortex worker",
+    ),
+    "job_id and model": (
+        lambda d: _teachers(d)[0].update(job_id="JOB"),
+        "exactly one of job_id",
+    ),
+    "neither job_id nor model": (
+        lambda d: _teachers(d)[0].pop("model"),
+        "exactly one of job_id",
+    ),
+    "relative stage path": (
+        lambda d: _teachers(d)[1].update(external_stage_path="MY_STAGE/weights"),
+        "fully qualified stage path",
+    ),
+    "short teacher context": (
+        lambda d: _teachers(d)[0].update(max_seq_len=d["seq_len"]),
+        "must exceed the orchestrator's seq_len",
+    ),
+    "ckpt": (
+        lambda d: d.update(ckpt={"interval": 10}),
+        "cannot resume",
+    ),
+    "opsd": (
+        lambda d: _sources(d)[1].update(algo={"type": "opsd"}),
+        "runs opsd",
+    ),
+    "sft": (
+        lambda d: _sources(d)[1].update(
+            algo={"type": "sft", "sampling": {"source": {"name": "x", "base_url": "http://localhost:9000/v1"}}}
+        ),
+        "no ce term",
+    ),
+    "checkpoint interval": (
+        lambda d: d["cortex"]["checkpoint"].update(interval=0),
+        "greater than or equal to 1",
+    ),
+}
+
+
+@pytest.mark.parametrize("edit, match", INVALID.values(), ids=INVALID.keys())
+def test_invalid_opd_configs(load_config, example_dict, edit, match):
+    data = example_dict(MOPD)
+    edit(data)
+    with pytest.raises(ConfigFileError, match=match):
+        load_config(data)
+
+
+def test_trust_region_conflicts_with_ipo_in_a_mixed_run(load_config, example_dict):
+    data = example_dict(MOPD)
+    del _sources(data)[1]["algo"]
+    data["cortex"]["teachers"] = data["cortex"]["teachers"][:1]
+    data["trainer"]["loss"] = {"type": "ipo"}
+    data["cortex"]["training"]["ref_kl"]["trust_region"] = True
+    with pytest.raises(ConfigFileError, match="use the cispo loss or drop trust_region"):
+        load_config(data)
