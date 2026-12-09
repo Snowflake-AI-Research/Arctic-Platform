@@ -29,13 +29,10 @@ does. The orchestrator's own pause/update/resume sequence is only a barrier here
 """
 
 import asyncio
-import os
 import re
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -62,13 +59,18 @@ from renderers.base import load_tokenizer
 from arctic_platform.client import ArcticClientConfig
 from arctic_platform.client import ArcticRLClient
 from arctic_platform.client import AsyncArcticRLClient
-from arctic_platform.client import CortexConfig as ArcticCortexConfig
 from arctic_platform.client.requests import sync_weights_request
 
+from .checkpoint import CHECKPOINTS_FILE
+from .checkpoint import checkpoint_due
+from .checkpoint import checkpoint_record
 from .config import CortexWorkerConfig
-from .jobs import sub_job_id
+from .loss import check_teacher_term
 from .loss import grpo_processing
+from .loss import with_teacher_tau
 from .payload import build_fwd_bwd_payload
+from .serving import CortexActivity
+from .serving import arctic_client_config
 
 SESSION_ID_HEADER = "X-Session-ID"
 WEIGHT_DIR_PATTERN = re.compile(r"^step_(\d+)$")
@@ -90,8 +92,6 @@ CHAT_SAMPLING_KEYS = (
     "max_tokens",
     "max_completion_tokens",
 )
-KEEPALIVE_MAX_FAILURES = 3
-KEEPALIVE_RETRY_S = 60.0
 
 
 def completion_token_ids(result: dict[str, Any]) -> list[int]:
@@ -157,41 +157,21 @@ class CortexWorker:
         self.training_lock = asyncio.Lock()
         self.synced = asyncio.Condition()
         self.last_synced_step = 0
-        self.requests_in_flight = 0
-        self.last_request = time.monotonic()
+        self.activity = CortexActivity()
         self.renderer_lock = asyncio.Lock()
 
     def client_config(self) -> ArcticClientConfig:
-        connection = self.cortex.connection
-        return ArcticClientConfig(
+        return arctic_client_config(
+            self.cortex,
+            job_id=self.config.job_id,
             model_name=self.model_name,
             max_seq_len=self.config.max_model_len,
             training_gpus=self.cortex.training.num_gpus,
             sampling_gpus=self.cortex.sampling.num_gpus,
-            backend=ArcticCortexConfig(
-                host=connection.host,
-                database=connection.database,
-                schema_=connection.schema_name,
-                endpoint=connection.endpoint,
-                pat=os.environ[connection.pat_env_var],
-                max_retries=connection.max_retries,
-                # The per-request / poll / job-ready timeouts live on the backend config.
-                request_timeout=self.cortex.request_timeout,
-                poll_timeout=self.cortex.poll_timeout,
-                job_ready_timeout=self.cortex.job_ready_timeout,
-            ),
-            training_job_id=sub_job_id(self.config.job_id, "training"),
-            sampling_job_id=sub_job_id(self.config.job_id, "sampling"),
         )
 
-    @asynccontextmanager
-    async def cortex_request(self) -> AsyncIterator[None]:
-        self.requests_in_flight += 1
-        try:
-            yield
-        finally:
-            self.requests_in_flight -= 1
-            self.last_request = time.monotonic()
+    def cortex_request(self):
+        return self.activity.request()
 
     # ── sampling ─────────────────────────────────────────────────────────
 
@@ -421,8 +401,21 @@ class CortexWorker:
             await asyncio.sleep(0.2)
         return await asyncio.to_thread(self.receiver.receive)
 
+    async def save_checkpoint(self, step: int) -> dict[str, float]:
+        """Save the training sub-job after policy v{step}. Caller holds the training lock."""
+        start = time.perf_counter()
+        checkpoint_type = self.cortex.checkpoint.checkpoint_type
+        result = await self.training_op(self.training.save_checkpoint, checkpoint_type=checkpoint_type)
+        record = checkpoint_record(step, checkpoint_type, result)
+        with open(self.output_dir / CHECKPOINTS_FILE, "ab") as file:
+            file.write(orjson.dumps(record) + b"\n")
+        self.logger.info(f"Saved a {checkpoint_type} Cortex checkpoint of step {step}: {record['checkpoint_id']}")
+        return {"time/save_checkpoint": time.perf_counter() - start}
+
     async def train(self) -> None:
-        processing = grpo_processing(self.trainer.loss)
+        components = self.config.loss_components
+        teacher_term = "ref_kl" in components
+        processing = grpo_processing(self.trainer.loss, components=components, ref_kl=self.cortex.training.ref_kl)
         min_rows = self.cortex.training.num_gpus // self.cortex.training.sp_size
         # Only the MoE provider's chunked LM head takes a per-token temperature kwarg.
         include_temperature = self.cortex.training.model_provider == "prime_rl"
@@ -442,22 +435,34 @@ class CortexWorker:
                 adv_tau=self.trainer.loss.adv_tau,
                 min_rows=min_rows,
                 include_temperature=include_temperature,
+                teacher_term=teacher_term,
             )
             payload_time = time.perf_counter() - t0
+            step_processing = (
+                with_teacher_tau(processing, batch_stats["loss/teacher_tau"]) if teacher_term else processing
+            )
 
             async with self.training_lock:
                 t0 = time.perf_counter()
-                fwd_bwd = await self.training_op(self.training.fwd_bwd, payload, processing=processing)
+                fwd_bwd = await self.training_op(self.training.fwd_bwd, payload, processing=step_processing)
                 fwd_bwd_time = time.perf_counter() - t0
                 del payload
+                teacher_metrics = (
+                    check_teacher_term(fwd_bwd.get("metrics") or {}, int(batch_stats["batch/num_ref_kl_tokens"]))
+                    if teacher_term
+                    else {}
+                )
                 t0 = time.perf_counter()
                 optim_step = await self.training_op(self.training.step)
                 optim_step_time = time.perf_counter() - t0
                 t0 = time.perf_counter()
                 sync_timings = await self.offer(step, sync=True)
                 broadcast_time = time.perf_counter() - t0
+                if checkpoint_due(step, self.cortex.checkpoint.interval, self.trainer.max_steps):
+                    sync_timings.update(await self.save_checkpoint(step))
 
             metrics = step_metrics(fwd_bwd, optim_step)
+            metrics.update(teacher_metrics)
             metrics.update(batch_stats)
             metrics.update(sync_timings)
             metrics.update(
@@ -482,30 +487,13 @@ class CortexWorker:
 
     # ── keepalive ────────────────────────────────────────────────────────
 
-    def idle_seconds(self) -> float:
-        return 0.0 if self.requests_in_flight else time.monotonic() - self.last_request
-
     async def keepalive(self, interval: float) -> None:
-        """Cortex reaps a job that sees no request on any of its sub-jobs (polling an in-flight one
-        counts) for its idle timeout. Rollouts and training steps keep the job busy; when both pause,
-        a one-token generation does. Repeated failures end the run instead of letting it stall."""
-        failures = 0
-        while True:
-            await asyncio.sleep(max(1.0, interval - self.idle_seconds()))
-            idle = self.idle_seconds()
-            if idle < interval:
-                continue
-            try:
-                await self.generate([0], {"max_tokens": 1, "temperature": 0.0}, routing_key=None)
-            except Exception as error:
-                failures += 1
-                self.logger.warning(f"Cortex keepalive failed ({failures}/{KEEPALIVE_MAX_FAILURES}): {error!r}")
-                if failures >= KEEPALIVE_MAX_FAILURES:
-                    raise
-                await asyncio.sleep(KEEPALIVE_RETRY_S)
-                continue
-            failures = 0
-            self.logger.info(f"Cortex keepalive after {idle:.0f}s without a request")
+        """Rollouts and training steps keep the job busy; when both pause, a one-token generation does."""
+        await self.activity.keepalive(
+            interval,
+            lambda: self.generate([0], {"max_tokens": 1, "temperature": 0.0}, routing_key=None),
+            self.logger,
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────
 
