@@ -283,8 +283,9 @@ Limitations:
 - **Weights-only resumes.** Cortex documents starting training only from a `resumable`
   checkpoint. Loading a `weights-only` one into a training sub-job (`allow_weights_only`) is
   unverified. Either way AdamW restarts from zero moments.
-- **Unverified on Cortex.** Runtime `/load`, including from a cancelled job's store, is
-  implemented from the REST reference. It is tested only against a fake Cortex.
+- **Live coverage.** Resuming into a new job (loading from a cancelled job's store) and
+  into an attached job (runtime `/load`) were both run on Cortex. Weights-only resumes
+  were not.
 - **No pruning.** Neither the Cortex checkpoints nor the orchestrator copies are pruned.
 
 ## Sandboxes
