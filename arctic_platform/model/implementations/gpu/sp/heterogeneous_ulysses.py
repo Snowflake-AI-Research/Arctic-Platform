@@ -155,7 +155,7 @@ def _flex_attention_forward(
 
 def _flex_kernel_options(device: torch.device) -> dict:
     # q_len under 128 would otherwise select the decode kernel.
-    options = {"BACKEND": "TRITON"}
+    options: dict[str, str | int] = {"BACKEND": "TRITON"}
     if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10:
         options.update(_SM10X_FLEX_KERNEL_OPTIONS)
     return options
