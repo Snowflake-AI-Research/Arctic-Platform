@@ -68,6 +68,7 @@ from .checkpoint import checkpoint_record
 from .checkpoint import orchestrator_state_path
 from .checkpoint import snapshot_orchestrator_state
 from .checkpoint import training_shape
+from .config import TRAINING_FINISHED
 from .config import CortexWorkerConfig
 from .loss import check_teacher_term
 from .loss import grpo_processing
@@ -582,6 +583,7 @@ class CortexWorker:
                     task.result()
                 if train not in done:
                     raise RuntimeError(f"Cortex worker task {next(iter(done)).get_name()} exited")
+                (self.output_dir / TRAINING_FINISHED).touch()
                 self.logger.success("Training finished!")
             finally:
                 for task in [train, *background]:

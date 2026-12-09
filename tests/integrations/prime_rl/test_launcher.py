@@ -278,12 +278,12 @@ def test_a_resume_dry_run_drops_nothing(load_config, resume_launch):
 
 
 class FakeProcesses:
-    def __init__(self, exited: bool) -> None:
+    def __init__(self, exited: bool, name: str = "teacher t") -> None:
         self.error_queue: list[Exception] = []
         event = Event()
         if exited:
             event.set()
-        self.stop_events = {"teacher t": event}
+        self.stop_events = {name: event}
 
 
 def test_wait_for_teachers_fails_when_a_proxy_exits():
@@ -296,3 +296,19 @@ def test_wait_for_teachers_times_out():
     teacher = CortexTeacherConfig(name="t", model="m", port=1)
     with pytest.raises(TimeoutError, match=r"\['t'\] did not become healthy"):
         rl.wait_for_teachers(FakeProcesses(exited=False), [teacher], timeout=0.0)
+
+
+def test_wait_for_training_returns_once_the_worker_marks_the_last_step(tmp_path):
+    marker = tmp_path / rl.TRAINING_FINISHED
+    marker.touch()
+    rl.wait_for_training(FakeProcesses(exited=False, name="cortex"), marker, timeout=0.0)
+
+
+def test_wait_for_training_fails_when_the_worker_exits(tmp_path):
+    with pytest.raises(RuntimeError, match="exited before training the last step"):
+        rl.wait_for_training(FakeProcesses(exited=True, name="cortex"), tmp_path / rl.TRAINING_FINISHED, timeout=5.0)
+
+
+def test_wait_for_training_times_out(tmp_path):
+    with pytest.raises(TimeoutError, match="did not train the last step"):
+        rl.wait_for_training(FakeProcesses(exited=False, name="cortex"), tmp_path / rl.TRAINING_FINISHED, timeout=0.0)

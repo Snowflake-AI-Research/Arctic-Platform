@@ -70,6 +70,7 @@ from .checkpoint import select_record
 from .checkpoint import snapshot_dir
 from .checkpoint import supersede_records
 from .checkpoint import training_shape
+from .config import TRAINING_FINISHED
 from .config import CortexRLConfig
 from .config import CortexTeacherConfig
 from .config import CortexTeacherProxyConfig
@@ -222,6 +223,19 @@ def wait_for_teachers(processes: ProcessGroup, teachers: list[CortexTeacherConfi
             raise TimeoutError(f"Teacher proxies {sorted(pending)} did not become healthy within {timeout:.0f}s")
         if pending:
             time.sleep(2.0)
+
+
+def wait_for_training(processes: ProcessGroup, marker: Path, timeout: float) -> None:
+    """Block until the worker marks the last step trained, which follows its final checkpoint."""
+    deadline = time.monotonic() + timeout
+    while not marker.exists():
+        if processes.error_queue:
+            raise processes.error_queue[0]
+        if processes.stop_events["cortex"].is_set():
+            raise RuntimeError("The Cortex worker exited before training the last step")
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"The Cortex worker did not train the last step within {timeout:.0f}s")
+        time.sleep(1.0)
 
 
 def cortex_rl(config: CortexRLConfig) -> None:
@@ -402,6 +416,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
                 )
 
             logger.info(f"Starting the Cortex worker at {config.cortex.base_url}")
+            (config.run_dir / TRAINING_FINISHED).unlink(missing_ok=True)
             processes.start(
                 "cortex",
                 [sys.executable, "-m", WORKER_MODULE, "@", worker_config.as_posix()],
@@ -449,6 +464,8 @@ def cortex_rl(config: CortexRLConfig) -> None:
             log_dashboard_url(logger, dashboard_url)
             # The worker serves the policy until the orchestrator is done; its failure still ends the run.
             processes.wait("orchestrator")
+            # The orchestrator exits once it ships the last batch, which the worker may still be training.
+            wait_for_training(processes, config.run_dir / TRAINING_FINISHED, config.cortex.poll_timeout)
             logger.success("Training finished!")
     finally:
         if not config.cortex.keep_job:
