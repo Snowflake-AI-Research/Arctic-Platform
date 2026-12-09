@@ -144,6 +144,7 @@ class TeacherProxy:
             raise web.HTTPBadRequest(text="A teacher proxy only prefill-scores: set sampling_params.prompt_logprobs.")
         token_ids = [int(token_id) for token_id in body["token_ids"]]
         result, logprobs = await self.score(token_ids)
+        self.logger.debug(f"Teacher {self.teacher.name} scored {len(token_ids)} tokens")
         response = generate_response(self.teacher.name, token_ids, logprobs, result)
         return web.Response(body=orjson.dumps(response), content_type="application/json")
 
