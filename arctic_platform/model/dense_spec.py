@@ -26,7 +26,13 @@ from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.config import ParallelismConfig
 from arctic_platform.model.config import Patches
 
-_LOADER_OPTION_KEYS_IN_TRAINING = ("fp32_parity", "fp32_residual")
+_LOADER_OPTION_KEYS_IN_TRAINING = (
+    "fp32_parity",
+    "fp32_residual",
+    "vllm_aligned",
+    "vllm_aligned_tensor_parallel",
+    "vllm_aligned_prefill_chunk",
+)
 _ZORRO_TRAIN_KEYS = (
     "response_len",
     "max_token_len",
@@ -39,6 +45,20 @@ _ZORRO_TRAIN_KEYS = (
     "logits_compute_from_fp32_inputs",
     "logits_compute_in_fp32",
 )
+
+
+def _gradient_checkpointing(training_options: dict):
+    """``activation_checkpointing``, or with it on, the explicit layer list ``ac_config.layers`` when one is given."""
+    value = training_options.get("activation_checkpointing", False)
+    layers = (training_options.get("ac_config") or {}).get("layers")
+    if layers is None:
+        return value
+    if value is not True:
+        raise ValueError(
+            "ac_config.layers on the dense route lists the checkpointed layers; set activation_checkpointing to true "
+            f"with it, got {value!r}"
+        )
+    return list(layers)
 
 
 def dense_model_spec(
@@ -97,12 +117,16 @@ def dense_model_spec(
         parallelism=ParallelismConfig(sequence_parallel=sequence_parallel),
         patches=Patches(
             liger=liger,
-            gradient_checkpointing=training_options.get("activation_checkpointing", False),
+            fused_qk_norm_rope=training_options.get("fused_qk_norm_rope", False),
+            gradient_checkpointing=_gradient_checkpointing(training_options),
+            checkpoint_keep_attention=training_options.get("checkpoint_keep_attention", False),
             activation_offload=activation_offload,
             compile=training_options.get("compile"),
             tiled_mlp=tiled_mlp,
             lm_head=lm_head,
             peft=training_options.get("peft_config"),
+            fused_lora_linear=training_options.get("fused_lora_linear", False),
+            dense_shard=training_options.get("shard_dense", False),
             **({"zorro_train": zorro_train} if zorro_train is not None else {}),
         ),
         **({"loader_options": loader_options} if loader_options else {}),

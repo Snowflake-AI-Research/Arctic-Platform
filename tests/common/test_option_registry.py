@@ -63,6 +63,7 @@ EXPECTED_KEYS = {
     "numerics.reduce_dtype": ("trainer", "parity"),
     "numerics.fp32_parity": ("trainer", "parity"),
     "numerics.fp32_residual": ("trainer", "parity"),
+    "numerics.vllm_aligned": ("trainer", "parity"),
     "numerics.fp32_routed_weighting": ("trainer", "parity"),
     "numerics.fp32_kda": ("trainer", "parity"),
     "numerics.fp8_indexer": ("trainer", "parity"),
@@ -71,6 +72,14 @@ EXPECTED_KEYS = {
     "compile.fullgraph": ("trainer", "speed"),
     "peft": ("trainer", "mode"),
     "zorro_train": ("trainer", "mode"),
+    "moe.frozen_expert_offload": ("trainer", "memory"),
+    "moe.shard_frozen_dense": ("trainer", "memory"),
+    "moe.ultraep_spares": ("trainer", "speed"),
+    "moe.ultraep_ipc_symm": ("trainer", "robustness"),
+    "moe.expert_replicas": ("trainer", "speed"),
+    "moe.expert_placement": ("trainer", "speed"),
+    "moe.w8a8_experts": ("trainer", "speed"),
+    "shard_dense": ("trainer", "memory"),
 }
 EXPECTED_PROFILES = {
     "huggingface",

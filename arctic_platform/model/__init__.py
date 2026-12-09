@@ -44,6 +44,8 @@ from arctic_platform.model.implementations.moe.conversion_cache import conversio
 from arctic_platform.model.implementations.moe.conversion_cache import conversion_cache_ready
 from arctic_platform.model.implementations.moe.conversion_cache import resolve_conversion_cache_path
 from arctic_platform.model.implementations.moe.layers.moe import ROUTED_EXPERTS_DTYPE
+from arctic_platform.model.implementations.moe.dense_shard import full_state_dict
+from arctic_platform.model.implementations.moe.dense_shard import is_dense_shard
 from arctic_platform.model.implementations.moe.layers.moe import ROUTER_REPLAY_FRESH
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
@@ -70,8 +72,10 @@ from arctic_platform.model.weight_export import WeightExportContract
 from arctic_platform.model.weight_export import checkpoint_peft_adapter_dir
 from arctic_platform.model.weight_export import gather_peft_adapter_state_dict
 from arctic_platform.model.weight_export import hf_checkpoint_name_map
+from arctic_platform.model.weight_export import hf_export_config
 from arctic_platform.model.weight_export import hf_export_parameter_name
 from arctic_platform.model.weight_export import hf_sync_name_map
+from arctic_platform.model.weight_export import iter_hf_source_tensors
 from arctic_platform.model.weight_export import iter_lora_weights
 from arctic_platform.model.weight_export import iter_model_weights
 from arctic_platform.model.weight_export import pretrained_config_of
@@ -105,6 +109,7 @@ __all__ = [
     "ds_worker_moe_model_spec",
     "effective_fused_cross_entropy",
     "freeze_fp8_weights_and_scales",
+    "full_state_dict",
     "gather_peft_adapter_state_dict",
     "get_language_model",
     "hf_text_model_type",
@@ -113,6 +118,7 @@ __all__ = [
     "hf_export_parameter_name",
     "hf_sync_name_map",
     "iter_lora_weights",
+    "is_dense_shard",
     "is_glm_moe_model",
     "iter_model_weights",
     "keeps_fp32",
@@ -148,6 +154,8 @@ __all__ = [
     "ROUTED_EXPERTS_DTYPE",
     "ROUTER_REPLAY_FRESH",
     "save_exported_state_dict",
+    "hf_export_config",
+    "iter_hf_source_tensors",
     "select_loader",
     "validate_lora_sync_trainable_parameters",
     "validate_expert_parallel",

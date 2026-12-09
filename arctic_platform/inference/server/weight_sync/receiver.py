@@ -49,6 +49,14 @@ from arctic_platform.inference.utils import require_supported_vllm_version
 logger = logging.getLogger(__name__)
 
 
+def _as_view_shape(tensor: torch.Tensor, view: torch.Tensor) -> torch.Tensor:
+    """``tensor`` in ``view``'s shape when the two differ only by size-1 dimensions (a checkpoint's 1-D ``A_log``
+    against GLM-5.3-Flash's ``[1, 1, heads, 1]`` parameter, which vLLM's weight loader reshapes the same way)."""
+    if tensor.shape != view.shape and [d for d in tensor.shape if d != 1] == [d for d in view.shape if d != 1]:
+        return tensor.reshape(view.shape)
+    return tensor
+
+
 def _weight_sync_names_are_strict() -> bool:
     return os.environ.get("ARCTIC_WEIGHT_SYNC_STRICT_NAMES", "1") != "0"
 
@@ -409,6 +417,15 @@ def _refresh_cached_weight_copies(model) -> int:
             if head_gate is not None:
                 head_gate.copy_(module.wk_weights_proj.weight[module.head_dim :].t())
                 refreshed += 1
+            w_uk_t, w_uv = getattr(module, "W_UK_T", None), getattr(module, "W_UV", None)
+            if w_uk_t is not None and w_uv is not None and getattr(module, "kv_b_proj", None) is not None:
+                from vllm.model_executor.layers.attention.mla_attention import split_kv_b_proj
+
+                w_uk, w_uv_new = split_kv_b_proj(module.kv_b_proj, w_uk_t.dtype, module.kv_lora_rank,
+                                                 module.num_heads, module.qk_nope_head_dim, module.v_head_dim)  # fmt: skip
+                w_uv.copy_(w_uv_new.transpose(0, 1))
+                w_uk_t.copy_(w_uk.permute(1, 2, 0))
+                refreshed += 1
     return refreshed
 
 
@@ -718,8 +735,9 @@ class WeightSyncExtension:
             view = writer.get_view(name)
             destination = writer.get_destination(name)
             if view is not None and destination is not None:
-                with maybe_observe_broadcast_tensor(verifier, lambda _, value: view.copy_(value), name, tensor):
-                    view.copy_(tensor)
+                value = _as_view_shape(tensor, view)
+                with maybe_observe_broadcast_tensor(verifier, lambda _, value: view.copy_(value), name, value):
+                    view.copy_(value)
                 source_to_destinations[name] = [destination]
             else:
                 orphans.append(name)
@@ -771,6 +789,8 @@ class WeightSyncExtension:
         Returns the received count, all-byte and applied-source squared-L2
         norms, canonical destination mapping, and skipped source names.
         """
+        from vllm.model_executor.models.utils import is_pp_missing_parameter
+
         from arctic_platform.inference.server.weight_sync.utils import (
             _ShardAwareFusedWriter,
         )
@@ -781,6 +801,7 @@ class WeightSyncExtension:
         duplicating_mappers = _shard_duplicating_mappers(model)
         source_to_destinations: dict[str, list[str]] = {}
         skipped_source_names: list[str] = []
+        other_stage_sources = 0
         param_names = {pname for pname, _ in model.named_parameters()}
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         applied_source_l2_sq = torch.zeros(
@@ -807,13 +828,30 @@ class WeightSyncExtension:
                 else:
                     destinations = sorted(set(loaded_names or ()))
             destinations = _canonicalize_destinations(destinations, param_names)
-            if destinations:
-                source_to_destinations[name] = destinations
+            # Under pipeline parallelism every rank receives every tensor. A tensor whose destinations all lie in
+            # another stage's layers (vLLM's PPMissingLayer here, though load_weights may still name them) is
+            # that stage's to apply: neither applied nor skipped on this rank.
+            here = [
+                destination
+                for destination in destinations
+                if destination in param_names or not is_pp_missing_parameter(destination, model)
+            ]
+            if destinations and not here:
+                other_stage_sources += 1
+            elif here:
+                source_to_destinations[name] = here
                 applied_source_l2_sq.add_(source_l2_sq * copies)
             else:
                 skipped_source_names.append(name)
             del tensor  # a rebuilt oversized tensor must not outlive its load
-        loaded = len(source_to_destinations) + len(skipped_source_names)
+        # sources: a fused MoE tensor larger than a bucket arrives in chunks; another stage's sources count as received
+        loaded = len(source_to_destinations) + len(skipped_source_names) + other_stage_sources
+        if other_stage_sources:
+            logger.info(
+                "Weight sync left %d/%d received source tensor(s) to the other pipeline stage(s)",
+                other_stage_sources,
+                loaded,
+            )
         if skipped_source_names:
             logger.warning(
                 "Weight sync skipped %d/%d received source tensor(s) because "

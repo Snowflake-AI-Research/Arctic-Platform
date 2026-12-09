@@ -6,22 +6,30 @@ import textwrap
 
 import pytest
 
+from arctic_platform.inference.vllm import aligned_prefill_chunks
 from arctic_platform.inference.vllm import config
 from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import dense_sample_logprobs
 from arctic_platform.inference.vllm import flashmla_sparse_dcp
+from arctic_platform.inference.vllm import gdn_batch_invariance
+from arctic_platform.inference.vllm import glm5_batch_invariance
 from arctic_platform.inference.vllm import glm5next_lora
 from arctic_platform.inference.vllm import glm5next_mhc_post_pre
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
+from arctic_platform.inference.vllm import layer_digest
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import packed_kv_pages
+from arctic_platform.inference.vllm import pp_kv_cache_groups
+from arctic_platform.inference.vllm import pp_routed_experts
+from arctic_platform.inference.vllm import prefill_chunk_report
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
+from arctic_platform.inference.vllm import sampler_profile
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
 from arctic_platform.inference.vllm import sparse_topk_order
 from arctic_platform.inference.vllm import spec_decode_grammar
@@ -36,6 +44,16 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         router_replay,
         "ensure_router_replay_vllm_patches",
         lambda: calls.append("router"),
+    )
+    monkeypatch.setattr(
+        pp_routed_experts,
+        "ensure_pp_routed_experts",
+        lambda: calls.append("pp_routed_experts"),
+    )
+    monkeypatch.setattr(
+        pp_kv_cache_groups,
+        "ensure_pp_kv_cache_groups_fix",
+        lambda: calls.append("pp_kv_cache_groups"),
     )
     monkeypatch.setattr(
         decoded_tail_prefix_hit,
@@ -136,10 +154,38 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("glm5next_mhc_post_pre"),
     )
 
+    monkeypatch.setattr(
+        glm5_batch_invariance,
+        "ensure_glm5_batch_invariance",
+        lambda: calls.append("glm5_batch_invariance"),
+    )
+    monkeypatch.setattr(
+        gdn_batch_invariance,
+        "ensure_gdn_batch_invariance",
+        lambda: calls.append("gdn_batch_invariance"),
+    )
+
+    monkeypatch.setattr(
+        aligned_prefill_chunks,
+        "ensure_aligned_prefill_chunks",
+        lambda: calls.append("aligned_prefill_chunks"),
+    )
+
+    monkeypatch.setattr(
+        prefill_chunk_report,
+        "ensure_prefill_chunk_report",
+        lambda: calls.append("prefill_chunk_report"),
+    )
+
+    monkeypatch.setattr(layer_digest, "ensure_layer_digest", lambda: calls.append("layer_digest"))
+    monkeypatch.setattr(sampler_profile, "ensure_sampler_profile", lambda: calls.append("sampler_profile"))
+
     required_patches.apply_required_vllm_patches()
 
     assert calls == [
         "router",
+        "pp_routed_experts",
+        "pp_kv_cache_groups",
         "decoded_tail_prefix_hit",
         "xgrammar",
         "dense_prompt_logprobs",
@@ -160,6 +206,12 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "sparse_mla_verify_rows",
         "kda_spec_single_state",
         "glm5next_mhc_post_pre",
+        "glm5_batch_invariance",
+        "gdn_batch_invariance",
+        "aligned_prefill_chunks",
+        "prefill_chunk_report",
+        "layer_digest",
+        "sampler_profile",
     ]
 
 

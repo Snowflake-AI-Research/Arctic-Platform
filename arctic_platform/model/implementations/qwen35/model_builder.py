@@ -69,10 +69,16 @@ from arctic_platform.model.implementations.moe.layers.checkpointing import (
     set_selective_activation_checkpointing,
     supports_selective_activation_checkpointing,
 )
+from arctic_platform.model.implementations.gpu.core_replay import install_core_replay
 from arctic_platform.model.implementations.moe.layers.moe import LatentMoE, MoE, install_combine_replay
 from arctic_platform.model.implementations.moe.parallel_dims import ParallelDims
 from arctic_platform.model.implementations.moe.vlm import get_language_model, is_vlm_architecture
-from arctic_platform.model.implementations.moe.weights import load_state_dict, load_state_dict_keys, save_state_dict
+from arctic_platform.model.implementations.moe.weights import (
+    dcp_planning_group,
+    load_state_dict,
+    load_state_dict_keys,
+    save_state_dict,
+)
 from arctic_platform.model.implementations.moe.world import get_world
 
 
@@ -623,6 +629,7 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
         dcp_load(
             state_dict,
             storage_reader=HuggingFaceStorageReader(path=snapshot_path.as_posix()),
+            process_group=dcp_planning_group(),
         )
     # Restore weight tying broken by to_empty() for HF models
     if not isinstance(model, PreTrainedModelPrimeRL) and model.config.tie_word_embeddings:
@@ -684,11 +691,13 @@ def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
     selective_layers = 0
     full_layers = 0
     replay_wrapped_routers = 0
+    core_replays = 0
     fallback_layer_types: set[str] = set()
     model_supported_targets: set[str] = set()
 
+    offload_manager = None
     if ac_config.offload_config.enabled:
-        install_activation_offload(model, config=ac_config.offload_config)
+        offload_manager = install_activation_offload(model, config=ac_config.offload_config)
         logger.info(
             "Activation CPU offload enabled (saved-tensor hooks, "
             f"keep_last_n={ac_config.offload_config.keep_last_n}, "
@@ -702,6 +711,9 @@ def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
     ac_config.check_layers_exist(len(language_model.layers))
     for layer_id, (layer_name, transformer_block) in enumerate(language_model.layers.named_children()):
         if not ac_config.checkpoints(layer_id):
+            if offload_manager is not None:
+                # Not recomputed: its saved intermediates stay on the GPU (the memory spent instead).
+                offload_manager.keep_on_gpu(transformer_block)
             continue
 
         if ac_config.mode == "selective" and supports_selective_activation_checkpointing(transformer_block):
@@ -722,6 +734,8 @@ def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
             # all-to-all again and drops the saved tensor.
             if ac_config.combine_replay:
                 install_combine_replay(transformer_block)
+            if ac_config.core_replay:
+                core_replays += install_core_replay(transformer_block, scans=ac_config.core_replay is True)
             transformer_block = checkpoint_wrapper(
                 transformer_block, preserve_rng_state=CHECKPOINT_PRESERVE_RNG_STATE, early_stop=False
             )
@@ -751,6 +765,6 @@ def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
     logger.info(
         f"Applied activation checkpointing (freq={ac_config.freq}, layers={ac_config.layers}, full_layers={full_layers}, "
         f"router_replay_recompute={ac_config.router_replay_recompute}, "
-        f"combine_replay={ac_config.combine_replay}, "
+        f"combine_replay={ac_config.combine_replay}, core_replay={ac_config.core_replay} ({core_replays} modules), "
         f"replay_wrapped_routers={replay_wrapped_routers})"
     )

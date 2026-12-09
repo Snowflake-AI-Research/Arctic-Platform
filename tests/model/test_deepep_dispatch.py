@@ -117,6 +117,38 @@ def dispatched(monkeypatch, ep):
     return SimpleNamespace(output=output, event_calls=event_calls, handle=handle, args=args, finalizers=finalizers)
 
 
+def test_a_new_buffer_first_hands_pytorchs_cached_blocks_back(ep, monkeypatch):
+    # The buffer is allocated outside PyTorch's caching allocator (GLM-5.3's first RL step: out of memory in DeepEP).
+    journal = []
+
+    class Config:
+        def get_nvl_buffer_size_hint(self, hidden_bytes, num_ranks):
+            return hidden_bytes
+
+        def get_rdma_buffer_size_hint(self, hidden_bytes, num_ranks):
+            return 0
+
+    class Buffer:
+        get_dispatch_config = staticmethod(lambda num_ranks: Config())
+        get_combine_config = staticmethod(lambda num_ranks: Config())
+
+        def __init__(self, group, num_nvl_bytes, num_rdma_bytes):
+            journal.append(("buffer", num_nvl_bytes))
+            self.group, self.num_nvl_bytes, self.num_rdma_bytes = group, num_nvl_bytes, num_rdma_bytes
+
+    monkeypatch.setattr(ep, "Buffer", Buffer)
+    monkeypatch.setattr(ep, "_buffer", None)
+    monkeypatch.setattr(ep, "_configure_backward_barrier", lambda group: None, raising=False)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: journal.append("empty_cache"))
+    group = SimpleNamespace(size=lambda: 8)
+
+    first = ep.get_buffer(group, 1024)
+    assert ep.get_buffer(group, 512) is first
+    ep.get_buffer(group, 2048)
+
+    assert journal == ["empty_cache", ("buffer", 1024), "empty_cache", ("buffer", 2048)]
+
+
 def test_live_dispatch_does_not_finalize_during_interpreter_shutdown(dispatched):
     assert len(dispatched.finalizers) == 1
     assert dispatched.finalizers[0].alive
@@ -188,3 +220,34 @@ def test_abandoned_dispatch_through_registered_cuda_op(monkeypatch):
         assert key not in deepep._handle_cache
         assert key not in deepep._pending_dispatch_events
     assert events == ["wait", "wait"]
+
+
+def test_the_dispatch_layout_is_allocated_on_the_comm_stream_and_awaited(monkeypatch):
+    # Allocated on the current stream, the layout's deterministic-mode fill raced DeepEP's layout kernel.
+    ep = _load_ep(monkeypatch, "deepep")
+    calls = []
+    event = SimpleNamespace(current_stream_wait=lambda: calls.append("wait"))
+
+    def layout(**kwargs):
+        calls.append(kwargs)
+        return (*[torch.zeros(1)] * 4, event)
+
+    monkeypatch.setattr(ep, "get_buffer", lambda group, hidden_bytes: SimpleNamespace(get_dispatch_layout=layout))
+    monkeypatch.setattr(ep, "_new_event_overlap", lambda: "previous")
+
+    class _Stop(Exception):
+        pass
+
+    def stop(*args):
+        calls.append("dispatch")
+        raise _Stop
+
+    monkeypatch.setattr(torch.ops, "ap_deepep", SimpleNamespace(dispatch=stop), raising=False)
+    with pytest.raises(_Stop):
+        ep.dispatch_tokens_async(torch.ones(2, 4), torch.zeros(2, 1, dtype=torch.int64), torch.ones(2, 1), 4, None)
+    assert {k: calls[0][k] for k in ("previous_event", "async_finish", "allocate_on_comm_stream")} == {
+        "previous_event": "previous",
+        "async_finish": True,
+        "allocate_on_comm_stream": True,
+    }
+    assert calls[1:] == ["wait", "dispatch"]

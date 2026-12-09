@@ -154,6 +154,95 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "moe.frozen_expert_offload",
+        runs_in="trainer",
+        goal="memory",
+        why=(
+            "Frozen routed experts in pinned host memory, copied into two GPU buffers per experts call with the next"
+            " layer prefetched (LoRA)."
+        ),
+        source="`loader_options.frozen_expert_offload`",
+        registry=registry,
+    )
+    register_option(
+        "moe.shard_frozen_dense",
+        runs_in="trainer",
+        goal="memory",
+        why="Each recomputed layer's frozen replicated weights sharded over the ranks, all-gathered per call (LoRA).",
+        source="`loader_options.shard_frozen_dense`",
+        registry=registry,
+    )
+    register_option(
+        "moe.ultraep_spares",
+        runs_in="trainer",
+        goal="speed",
+        why=(
+            "Spare expert slots per GPU that UltraEP fills, in every MoE call, with copies of that call's hottest"
+            " experts inside the owner's NVLink domain: trained BF16 experts (full fine-tuning), or frozen block-FP8"
+            " or MXFP4 experts with their LoRA. 0 turns it off."
+        ),
+        source="`loader_options.ultraep_spares`",
+        registry=registry,
+    )
+    register_option(
+        "moe.ultraep_ipc_symm",
+        runs_in="trainer",
+        goal="robustness",
+        why=(
+            "Map UltraEP's peer buffers through CUDA IPC handles: torch symmetric memory refuses ranks that each see"
+            " only their own GPU, as DSS runs them."
+        ),
+        source="`loader_options.ultraep_ipc_symm`; `ULTRA_EP_IPC_SYMM` when unset",
+        registry=registry,
+    )
+    register_option(
+        "moe.expert_replicas",
+        runs_in="trainer",
+        goal="speed",
+        why=(
+            "Spare expert slots per GPU for online replicas of the hottest BF16 experts, replanned every micro-batch"
+            " from the routed counts. 0 turns them off."
+        ),
+        source="`loader_options.expert_replicas`",
+        registry=registry,
+    )
+    register_option(
+        "moe.expert_placement",
+        runs_in="trainer",
+        goal="speed",
+        why=(
+            "A static placement of each MoE layer's experts over the EP ranks, fitted offline from router histograms"
+            " so that every node and GPU receives about the same routed load: a JSON file path, the JSON, or its"
+            " object."
+        ),
+        source="`loader_options.expert_placement`",
+        registry=registry,
+    )
+    register_option(
+        "moe.w8a8_experts",
+        runs_in="trainer",
+        goal="speed",
+        why=(
+            "Frozen block-FP8 routed experts' forward GEMMs as W8A8 through DeepGEMM on Hopper (activations quantized"
+            " per token per 128 inputs, the FP8 release's activation_scheme), instead of decoding the weights to BF16;"
+            " input gradients stay BF16 GEMMs on the decoded weights."
+        ),
+        source="`loader_options.w8a8_experts`",
+        registry=registry,
+    )
+    register_option(
+        "shard_dense",
+        runs_in="trainer",
+        goal="memory",
+        why=(
+            "Full fine-tuning of a Hugging Face model: the decoder layers' and the input embedding's trainable weights"
+            " sharded over the GPUs of each node, gathered around each layer call and reduce-scattered in its"
+            " backward; the LM head stays whole."
+        ),
+        source="`patches.dense_shard`",
+        registry=registry,
+    )
+    register_option(
         "attention.backend",
         runs_in="trainer",
         goal="speed",
@@ -208,6 +297,21 @@ def register(registry: Registry) -> None:
         ),
         remove_when="GPU runs show it does not bring training closer to vLLM, or it becomes part of fp32_parity",
         source="`loader_options.fp32_residual`",
+        registry=registry,
+    )
+    register_option(
+        "numerics.vllm_aligned",
+        runs_in="trainer",
+        goal="parity",
+        why=(
+            "Experimental. For the dense Qwen3 family, run a training forward whose operators call the kernels a"
+            " batch-invariant vLLM sampler runs, so trainer and sampler logprobs are bitwise equal at the same"
+            " weights. The sampler must run with VLLM_BATCH_INVARIANT=1, enforce_eager, tensor parallelism 1, the"
+            " FLASH_ATTN backend, Model Runner V2 and KV-cache page size 16. Requires lm_head.token_chunk_size and"
+            " rejects liger, compile, tiled_mlp, activation offload, PEFT, ZoRRo Train and sequence parallelism."
+        ),
+        remove_when="trainer-sampler bitwise parity is the default forward, or GPU runs show it brings no benefit",
+        source="`loader_options.vllm_aligned`",
         registry=registry,
     )
     register_option(

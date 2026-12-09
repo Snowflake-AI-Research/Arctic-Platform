@@ -36,6 +36,7 @@ def register(registry: Registry) -> None:
             "numerics.optimization_dtype",
         ],
         unsupported={
+            "shard_dense": "the dflash2 loader trains only its draft; dense_shard is the huggingface loader's",
             "numerics.row_invariant_projections": "this loader does not install the projection pad",
             "checkpointing.mode": (
                 "the loader has no activation checkpointing; it rejects `patches.gradient_checkpointing`"
@@ -55,6 +56,7 @@ def register(registry: Registry) -> None:
             "numerics.reduce_dtype": "no equivalent option",
             "numerics.fp32_parity": "this loader has no fp32_parity option",
             "numerics.fp32_residual": "this loader has no fp32_residual option; only huggingface has one",
+            "numerics.vllm_aligned": "this loader has no vllm_aligned option; only huggingface has one",
             "numerics.fp32_routed_weighting": "the draft has no routed experts",
             "numerics.fp32_kda": "the draft has no KDA layers",
             "numerics.fp8_indexer": "the draft has no sparse-attention indexer",

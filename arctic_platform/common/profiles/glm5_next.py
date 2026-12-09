@@ -41,6 +41,7 @@ def register(registry: Registry) -> None:
             "numerics.fp32_routed_weighting",
             "numerics.fp32_kda",
             "numerics.fp8_indexer",
+            "numerics.vllm_aligned",
         ],
         registry=registry,
     )

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 from copy import copy
 from typing import TYPE_CHECKING, Any
 
@@ -161,6 +162,9 @@ def bind_router(router: Any, layer_id: int, forced: ForcedRoutes) -> None:
     score = _SCORES[router.scoring_func]
     softmax = router.scoring_func == "softmax"
     compute = type(router)._compute_routing.__get__(router)
+    # The batch-invariant router renormalizes by the selection-order sum; a forced row must weigh its experts the
+    # same way, or the re-prefilled positions of a continuation differ from the trainer's replay of them.
+    ordered = os.environ.get("ARCTIC_GLM5_BATCH_INVARIANT") == "1"
 
     def _compute_routing(hidden_states, router_logits, indices_type, *, input_ids=None):
         weights, ids = compute(hidden_states, router_logits, indices_type, input_ids=input_ids)
@@ -172,7 +176,11 @@ def bind_router(router: Any, layer_id: int, forced: ForcedRoutes) -> None:
             stored_weights = score(router_logits.float()).gather(1, indices)
         else:
             stored_weights = score(router_logits.gather(1, indices).float())
-        if router.renormalize:
+        if router.renormalize and ordered:
+            from arctic_platform.inference.vllm.glm5_batch_invariance import _ordered_sum
+
+            stored_weights = stored_weights / _ordered_sum(stored_weights)
+        elif router.renormalize:
             stored_weights = stored_weights / (stored_weights.sum(dim=-1, keepdim=True) + 1e-20)
         if scale != 1.0:
             stored_weights = stored_weights * scale

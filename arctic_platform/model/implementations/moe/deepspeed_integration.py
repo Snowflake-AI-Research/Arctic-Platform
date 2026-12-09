@@ -21,6 +21,9 @@ from .config import DISPATCH_EP_BACKENDS
 from .distributed.ep_backend import uses_dispatch_ep
 from .distributed.expert_parallel import DeepEPExpertParallel
 from .distributed.expert_parallel import DeepEPShardParallel
+from .expert_placement import apply_expert_placement
+from .expert_placement import expert_export_rows
+from .expert_placement import tag_expert_adapter
 from .layers.moe import LatentMoE
 from .layers.moe import MoE
 from .logging_utils import get_logger
@@ -74,6 +77,12 @@ def patch_deepspeed_moe_detection() -> None:
                 num_experts = getattr(experts, "num_experts", None)
             if num_experts is not None:
                 self.num_experts.append(num_experts)
+        from .dense_shard import is_dense_shard
+
+        # Node shards of replicated weights (dense_shard.py) are reduced over their expert-data-parallel group, which
+        # ZeRO does only for a model it knows to have MoE layers.
+        if not self.has_moe_layers and any(is_dense_shard(parameter) for parameter in self.module.parameters()):
+            self.has_moe_layers = True
 
     ds_engine.DeepSpeedEngine._configure_distributed_model = patched
     ds_engine.DeepSpeedEngine._ap_moe_patched = True
@@ -152,6 +161,7 @@ def tag_expert_lora_adapters_for_deepspeed(model: nn.Module, ep_group_name: str)
             if parameter.requires_grad and getattr(parameter, "group_name", None) is None:
                 parameter.allreduce = False
                 parameter.group_name = ep_group_name
+                tag_expert_adapter(parameter, module)
                 count += 1
     return count
 
@@ -167,6 +177,7 @@ def build_iter_full_hf_weights(model: nn.Module):
     import torch.distributed as dist
 
     from arctic_platform.model.implementations.moe.weights import hf_export_param_name
+    from arctic_platform.model.weight_export import materialized_parameters
     from arctic_platform.model.weight_export import wait_for_export_collective
 
     def layer_index(name: str) -> int:
@@ -179,21 +190,39 @@ def build_iter_full_hf_weights(model: nn.Module):
             return -1
         return int(index) if index.isdigit() else -1
 
+    def _shard_rows(local: torch.Tensor, world: int, ep_group, device: torch.device) -> list[int]:
+        """Rows of every EP rank's shard of ``local``. DTensor's ``Shard(0)`` uses ceil chunks, so a table whose rows
+        the group does not divide (DeepSeek-V4.1's Engram tables) has a short last shard."""
+        mine = torch.tensor([local.shape[0]], dtype=torch.long, device=device)
+        counts = [torch.empty_like(mine) for _ in range(world)]
+        dist.all_gather(counts, mine, group=ep_group)
+        return [int(count) for count in counts]
+
     def _gather_to_master(local: torch.Tensor, world: int, ep_group, is_master: bool):
-        """Gather checkpoint-only shards into host memory without an all-gather copy on every rank."""
+        """Gather checkpoint-only shards into host memory without an all-gather copy on every rank.
+
+        Shards shorter than the longest (``_shard_rows``) are padded for the collectives and the padding is dropped
+        on the master. A shard in pinned host memory is gathered through this rank's GPU, a slice at a time; any other
+        shard is gathered where it lives (the CPU tests' gloo groups).
+        """
+        # Gathered as bytes: NCCL has no type for some export dtypes (e8m0 block scales, packed fp4).
         if local.dtype != torch.uint8:
             full = _gather_to_master(local.view(torch.uint8), world, ep_group, is_master)
             return None if full is None else full.view(local.dtype)
-        rows = local.shape[0]
+        device = torch.device("cuda", torch.cuda.current_device()) if local.is_pinned() else local.device
+        counts = _shard_rows(local, world, ep_group, device)
+        rows, total = max(counts), sum(counts)
+        offsets = [sum(counts[:rank]) for rank in range(world)]
+        if local.shape[0] < rows:
+            local = torch.cat([local, local.new_zeros((rows - local.shape[0], *local.shape[1:]))])
         row_bytes = (local.numel() // max(rows, 1)) * local.element_size()
         step = max(1, _EXPORT_GATHER_BYTES // max(row_bytes * world, 1))
         step = min(step, max(rows, 1))
-        full = (
-            torch.empty((world * rows, *local.shape[1:]), dtype=local.dtype, device="cpu") if is_master else None
-        )
+        full = torch.empty((total, *local.shape[1:]), dtype=local.dtype, device="cpu") if is_master else None
+        # Host shards of equal length are gathered straight into the output; others go through a bounded buffer.
         buffer = (
-            torch.empty((world, step, *local.shape[1:]), dtype=local.dtype, device=local.device)
-            if is_master and local.device.type != "cpu"
+            torch.empty((world, step, *local.shape[1:]), dtype=local.dtype, device=device)
+            if is_master and (device.type != "cpu" or total != world * rows)
             else None
         )
         for start in range(0, rows, step):
@@ -206,67 +235,70 @@ def build_iter_full_hf_weights(model: nn.Module):
                 ]
             else:
                 outputs = None
-            chunk = local[start : start + count].contiguous()
+            chunk = local[start : start + count].to(device).contiguous()
             dist.gather(chunk, outputs, dst=0, group=ep_group)
             if not is_master:
                 wait_for_export_collective(chunk)
             if full is not None and buffer is not None:
                 for rank in range(world):
-                    full[rank * rows + start : rank * rows + start + count].copy_(buffer[rank, :count])
+                    valid = min(count, counts[rank] - start)
+                    if valid > 0:
+                        full[offsets[rank] + start : offsets[rank] + start + valid].copy_(buffer[rank, :valid])
         return full
 
     def iterator(*, include_skipped: bool = False):
         is_master = dist.get_rank() == 0
         from arctic_platform.model.implementations.moe.vllm_weights import named_weight_sync_tensors
+        from arctic_platform.model.implementations.moe.vllm_weights import weight_sync_skip_rule
 
-        skipped_parameter_ids = {
-            id(parameter)
-            for module in model.modules()
-            if getattr(module, "_dss_skip_weight_sync", False)
-            for parameter in module.parameters(recurse=False)
-        }
+        skipped = weight_sync_skip_rule(model)
         by_layer: dict[int, list[tuple[str, torch.Tensor]]] = {}
         for name, tensor in named_weight_sync_tensors(model, include_export_buffers=include_skipped):
-            if not include_skipped and (
-                getattr(tensor, "_dss_skip_weight_sync", False)
-                or id(tensor) in skipped_parameter_ids
-            ):
+            if not include_skipped and skipped(tensor):
                 continue
             hf_name = hf_export_param_name(name)
             if hf_name is not None:
                 by_layer.setdefault(layer_index(hf_name), []).append((hf_name, tensor))
 
-        ordered_layers = ([-1] if -1 in by_layer else []) + sorted(index for index in by_layer if index >= 0)
-        for index in ordered_layers:
+        def export_layer(index: int, tensors: list[tuple[str, torch.Tensor]]):
             layer_state: dict[str, torch.Tensor] = {}
-            for name, tensor in by_layer[index]:
+            for name, tensor in tensors:
                 if hasattr(tensor, "group_name") and getattr(tensor, "allreduce", True) is False:
                     ep_group = ds_groups._get_expert_parallel_group(tensor.group_name)
                     # Only the master's EP replica participates; gather its shards into bounded CPU output.
                     if 0 not in dist.get_process_group_ranks(ep_group):
                         continue
-                    if getattr(tensor, "_dss_skip_weight_sync", False) or id(tensor) in skipped_parameter_ids:
+                    if skipped(tensor):
                         local = tensor.data.contiguous()
-                        full = _gather_to_master(local, dist.get_world_size(group=ep_group), ep_group, is_master)
-                        if is_master:
-                            layer_state[name] = full
-                        del full
-                        continue
-                    full = _gather_ep_weight_to_cpu(
-                        tensor, ep_group, is_master=is_master, max_gather_bytes=_EXPORT_GATHER_BYTES
-                    )
+                        world = dist.get_world_size(group=ep_group)
+                        full = _gather_to_master(local, world, ep_group, is_master)
+                    else:
+                        full = _gather_ep_weight_to_cpu(
+                            tensor, ep_group, is_master=is_master, max_gather_bytes=_EXPORT_GATHER_BYTES
+                        )
                     if is_master:
+                        # A static expert placement holds the experts in slot order; export them in logical order.
+                        dest = expert_export_rows(tensor, full.shape[0])
+                        if dest is not None:
+                            full = torch.empty_like(full).index_copy_(0, dest.to(full.device), full)
                         layer_state[name] = full
                 elif is_master:
                     layer_state[name] = tensor.data
 
             if not is_master:
-                continue
+                return
             layer_state = {
                 name.replace("._checkpoint_wrapped_module", ""): tensor for name, tensor in layer_state.items()
             }
             convert_layer_to_hf(layer_state, index)
             yield from layer_state.items()
+
+        ordered_layers = ([-1] if -1 in by_layer else []) + sorted(index for index in by_layer if index >= 0)
+        for index in ordered_layers:
+            # Parameters the model holds elsewhere (moe/dense_shard.py's node shards) are whole only for this layer;
+            # its tensors live in export_layer's frame, which ends before the next layer is materialized.
+            with materialized_parameters(model, [tensor for _, tensor in by_layer[index]]):
+                yield from export_layer(index, by_layer[index])
 
     return iterator
 
@@ -310,6 +342,8 @@ def setup_model_local_no_train(
     adapter.reset_runtime_moe_buffers(model)
     count = convert_dtensors_to_local(model)
     logger.info(f"Unwrapped {count} DTensor parameters into local tensors")
+    # Before DeepSpeed partitions the experts: their rows, gradients and optimizer state are in placement slot order.
+    apply_expert_placement(model, logger)
     enable_tiled_mlp(
         model,
         is_target=lambda module: isinstance(module, adapter.shared_expert_type),
@@ -375,6 +409,11 @@ def load_moe_model(
     import deepspeed.utils.groups as ds_groups
     import torch.distributed as dist
 
+    from .runtime_options import apply_moe_runtime_options
+
+    # Before the model is built: offload, sharding, W4A8, UltraEP, the online replicas and the expert placement read
+    # these settings while it is built and run, so every module reads this load's settings.
+    apply_moe_runtime_options(options)
     world_size = dist.get_world_size()
     if world_size % ep_size:
         raise ValueError(f"world_size={world_size} must be divisible by ep_size={ep_size}")

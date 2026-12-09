@@ -119,6 +119,25 @@ if "vllm" not in sys.modules:
         "vllm.distributed.aux_output_connector", "vllm.v1.worker", "vllm.v1.worker.gpu",
     ):
         sys.modules[name].__path__ = []
+    # The batched receiver asks vLLM which destinations lie in another pipeline stage's layers.
+    models_utils = types.ModuleType("vllm.model_executor.models.utils")
+
+    class PPMissingLayer(nn.Identity):
+        pass
+
+    def is_pp_missing_parameter(name, model):  # vLLM's rule: under a missing layer's prefix
+        return any(
+            name.startswith(prefix + ".")
+            for prefix, module in model.named_modules()
+            if isinstance(module, PPMissingLayer)
+        )
+
+    models_utils.PPMissingLayer = PPMissingLayer
+    models_utils.is_pp_missing_parameter = is_pp_missing_parameter
+    for name in ("vllm.model_executor", "vllm.model_executor.models"):
+        sys.modules[name] = types.ModuleType(name)
+        sys.modules[name].__path__ = []
+    sys.modules["vllm.model_executor.models.utils"] = models_utils
 
 from arctic_platform.inference.server.weight_sync.receiver import (
     WeightSyncExtension,
@@ -1370,6 +1389,34 @@ def test_load_batched_holds_one_rebuilt_oversized_tensor_at_a_time(monkeypatch):
     assert peaks == [8, 6, 6]
 
 
+def test_load_batched_leaves_another_pipeline_stages_tensors_to_that_stage():
+    """A destination in a layer this stage holds as a PPMissingLayer is neither applied nor skipped (TP8 x PP2)."""
+    from vllm.model_executor.models.utils import PPMissingLayer
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(1, 1, bias=False), PPMissingLayer()])
+
+        def load_weights(self, weights):
+            name, tensor = next(iter(weights))
+            if name == "layers.0.weight":
+                self.layers[0].weight.data.copy_(tensor.view(1, 1))
+            return {name.replace(".weight", ".experts.w13_weight") if name.startswith("layers.1.") else name}
+
+    loaded, recv_l2_sq, applied_l2_sq, mappings, skipped = WeightSyncExtension._load_batched(
+        SimpleNamespace(device=torch.device("cpu")),
+        Model(),
+        _FakeEngine([("layers.0.weight", torch.tensor([2.0])), ("layers.1.weight", torch.tensor([3.0]))]),
+    )
+
+    assert loaded == 2
+    assert recv_l2_sq == 13.0
+    assert applied_l2_sq == 4.0
+    assert mappings == {"layers.0.weight": ["layers.0.weight"]}
+    assert skipped == []
+
+
 class _TensorParallelExperts(nn.Module):
     """One tensor-parallel rank of a fused MoE layer whose ``weight_loader`` does what vLLM's per-expert loader does:
     narrow this rank's slice of one expert's w1, w3 or w2 and copy it into that expert's slot."""
@@ -1539,3 +1586,15 @@ def test_shadow_verifier_receives_fused_experts_whole(monkeypatch):
     assert verifier.finish()["received"] == {
         name: {**evidence.tensor_manifest(value), "destinations": [name]} for name, value in weights
     }
+
+
+def test_direct_load_reshapes_a_tensor_that_differs_only_by_size_one_dims():
+    import torch
+
+    from arctic_platform.inference.server.weight_sync.receiver import _as_view_shape
+
+    view = torch.empty(1, 1, 4, 1)
+    a_log = torch.arange(4.0)
+    assert torch.equal(_as_view_shape(a_log, view), a_log.view(1, 1, 4, 1))
+    other = torch.arange(8.0).reshape(2, 4)
+    assert _as_view_shape(other, torch.empty(4, 2)) is other  # a different layout is left to fail loudly
