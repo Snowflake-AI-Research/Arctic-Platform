@@ -9,7 +9,8 @@
 # The training sub-job takes the Cortex catalog's H200 shape of the model (8 GPUs, sp 4, ep 8, the arctic
 # provider, ZeRO-2, FlashAttention-3, full activation checkpointing, no activation offloading). The policy
 # samples on 2 GPUs and each teacher on 1 (TP 1): 13 GPUs. Needs the i3_math, i3_logic and triviaqa env
-# packages in the venv (prime-rl's `uv sync --all-packages` installs every env package).
+# packages in the venv (prime-rl's `uv sync --all-packages` installs every env package) and Docker on the
+# launcher host.
 #
 #   python -m arctic_platform.integrations.prime_rl.rl \
 #     @ arctic_platform/integrations/prime_rl/examples/qwen3.6-35b-a3b/math-logic-trivia-mopd.toml
@@ -78,7 +79,9 @@ name = "trivia"
 env.taskset.id = "triviaqa"
 env.taskset.shots = 0
 env.agent.harness.id = "null"
-env.agent.runtime.type = "subprocess"
+# triviaqa denies its tasks all network access, a policy only a container runtime (docker, podman, prime)
+# enforces: the subprocess runtime fails every episode with "task N requires a network policy".
+env.agent.runtime.type = "docker"
 curriculum.sampler = { type = "standard" }
 algo.type = "opd"
 algo.teacher.name = "teacher-wiki"
