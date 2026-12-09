@@ -46,6 +46,7 @@ so that the item starts in the window it ends in.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 from typing import Dict
 from typing import List
@@ -132,6 +133,7 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spati
     kinds = _present_kinds(media, spec)
     if not kinds:
         return
+    spatial_merge_size = spec.checked_merge_size(spatial_merge_size)
     if spatial_merge_size is None:
         raise ValueError("checking media needs the model's spatial_merge_size to check its grids")
     for kind in kinds:
@@ -162,7 +164,19 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spati
             raise MediaBatchError(
                 f"{kind.values_key} has {int(values.shape[0]) if values.ndim else 0} patches but "
                 f"{kind.grid_key} describes {patches}"
+                + _for_model(spec)
             )
+        if spec.pixel_row_width is not None:
+            width = math.prod(int(size) for size in values.shape[1:])
+            if values.ndim < 2 or width != spec.pixel_row_width:
+                raise MediaBatchError(
+                    f"{spec.label} expects {kind.values_key} rows of {spec.pixel_row_width} values (one per "
+                    f"{kind.name} token), got shape {tuple(values.shape)}"
+                )
+
+
+def _for_model(spec: MediaSpec) -> str:
+    return f" ({spec.name})" if spec.name else ""
 
 
 def select_media_rows(
@@ -219,6 +233,7 @@ def media_token_spans(
     """
     if kind not in spec.kinds:
         raise ValueError(f"{kind.name} media is not one of the spec's kinds {list(spec.modalities)}")
+    spatial_merge_size = spec.checked_merge_size(spatial_merge_size)
     check_media(media, int(cu_seqlens.numel()) - 1, spec=spec, spatial_merge_size=spatial_merge_size)
     return _token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec)
 
@@ -240,6 +255,7 @@ def _token_spans(
         raise MediaBatchError(
             f"the packed call has {int(positions.numel())} {kind.name} tokens but {kind.grid_key} expands to "
             f"{int(token_counts.sum())} at spatial_merge_size {spatial_merge_size}"
+            + _for_model(spec)
         )
     spans = torch.zeros(int(grid.shape[0]), 2, dtype=torch.long)
     offset = 0
@@ -326,6 +342,7 @@ def window_media(
     kinds = _present_kinds(media, spec)
     if not kinds:
         return dict(media)
+    spatial_merge_size = spec.checked_merge_size(spatial_merge_size)
     if spatial_merge_size is None:
         raise ValueError("splitting a call that carries media needs spatial_merge_size to locate media tokens")
     if mm_token_type_ids is None:

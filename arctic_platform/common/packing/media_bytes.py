@@ -28,6 +28,7 @@ processor's output for one item into the batch layout; the result replaces the b
 and grid leaves. Token counts are checked where they always are, against the grids (``media_token_spans``).
 
 vLLM is imported only when the first item is processed, so a process that never sees media bytes never loads it.
+A spec with a ``bytes_processor`` (Inkling 2's tiling) builds its items with it instead, on CPU, without vLLM.
 """
 
 from __future__ import annotations
@@ -140,7 +141,10 @@ class MediaPreprocessor:
         spec_kinds = {kind.name for kind in self.spec.kinds}
         for name, key in MEDIA_BYTES_KEYS.items():
             if out.get(key) is not None and name not in spec_kinds:
-                raise MediaBatchError(f"this model takes {sorted(spec_kinds)} media, not {key}")
+                raise MediaBatchError(
+                    f"{self.spec.label} takes {sorted(spec_kinds)} media, not {key}"
+                    + (f" (it takes no {name})" if self.spec.name else "")
+                )
         for kind in self.spec.kinds:
             key = MEDIA_BYTES_KEYS[kind.name]
             items = out.pop(key, None)
@@ -154,8 +158,12 @@ class MediaPreprocessor:
                 raise MediaBatchError(f"{key} must be a list with one encoded {kind.name} per item")
             values, grids = [], []
             for index, item in enumerate(items):
-                data = self.process_item(kind.name, item_bytes(item, f"{key}[{index}]"), index)
-                item_values, grid = (self.spec.processor_layout or hf_processor_layout)(kind, data)
+                encoded = item_bytes(item, f"{key}[{index}]")
+                if self.spec.bytes_processor is not None:
+                    item_values, grid = self.spec.bytes_processor(self.model_path, kind, encoded, index)
+                else:
+                    data = self.process_item(kind.name, encoded, index)
+                    item_values, grid = (self.spec.processor_layout or hf_processor_layout)(kind, data)
                 values.append(item_values.to(self.dtype))
                 grids.append(torch.as_tensor(grid, dtype=torch.long).reshape(1, 3))
             if not values:

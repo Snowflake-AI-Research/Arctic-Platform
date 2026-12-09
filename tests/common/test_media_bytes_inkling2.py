@@ -1,0 +1,124 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Inkling 2 images sent as bytes become 40x40 tiles on CPU, without vLLM."""
+
+import io
+import json
+import math
+import os
+import sys
+
+import pytest
+import torch
+from PIL import Image
+
+from arctic_platform.common.packing import MediaBatchError
+from arctic_platform.common.packing import MediaPreprocessor
+from arctic_platform.common.packing import check_media
+from arctic_platform.common.packing import media_spec_for
+
+SPEC = media_spec_for("inkling2")
+SIZES = [(80, 120), (41, 79), (400, 40), (40, 400), (1, 97), (40, 40), (1024, 768)]
+
+
+@pytest.fixture
+def model_path(tmp_path):
+    (tmp_path / "processor_config.json").write_text(
+        json.dumps(
+            {
+                "image_processor": {
+                    "do_convert_rgb": True,
+                    "do_normalize": True,
+                    "do_rescale": True,
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_processor_type": "Inkling2ImageProcessor",
+                    "image_std": [0.5, 0.5, 0.5],
+                    "rescale_factor": 1 / 255,
+                    "size": {"height": 40, "width": 40},
+                },
+                "image_token": "<|unused_200054|>",
+            }
+        )
+    )
+    return str(tmp_path)
+
+
+def _png(height, width, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    pixels = torch.randint(0, 256, (height, width, 3), dtype=torch.uint8, generator=generator)
+    buffer = io.BytesIO()
+    Image.fromarray(pixels.numpy()).save(buffer, format="PNG")
+    return pixels, torch.frombuffer(bytearray(buffer.getvalue()), dtype=torch.uint8)
+
+
+def _expected_tiles(pixels):
+    """Tile (r, c) holds pixels [40r, 40r + 40) x [40c, 40c + 40), normalized to [-1, 1]; past the image, the
+    processor's -1 fill rescaled and normalized too: -1 - 2 / 255."""
+    height, width, _ = pixels.shape
+    rows, cols = math.ceil(height / 40), math.ceil(width / 40)
+    tiles = torch.full((rows * cols, 40, 40, 3), (-1.0 / 255 - 0.5) / 0.5)
+    normalized = pixels.float() / 255 * 2 - 1
+    for r in range(rows):
+        for c in range(cols):
+            block = normalized[40 * r : 40 * r + 40, 40 * c : 40 * c + 40]
+            tiles[r * cols + c, : block.shape[0], : block.shape[1]] = block
+    return tiles
+
+
+@pytest.mark.parametrize("size", SIZES, ids=[f"{h}x{w}" for h, w in SIZES])
+def test_image_bytes_become_raster_tiles_without_vllm(model_path, size, monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm", None)  # importing vLLM would fail
+    pixels, data = _png(*size)
+    grid = [1, math.ceil(size[0] / 40), math.ceil(size[1] / 40)]
+    tokens = math.prod(grid)
+    batch = {
+        "input_ids": torch.tensor([[1] + [200054] * tokens + [2]]),
+        "image_bytes": [data],
+        "image_row_ids": torch.tensor([0]),
+    }
+    out = MediaPreprocessor(model_path, SPEC, dtype=torch.float32)(batch)
+    assert "image_bytes" not in out
+    assert out["image_grid_thw"].tolist() == [grid]
+    assert tuple(out["pixel_values"].shape) == (tokens, 40, 40, 3)
+    torch.testing.assert_close(out["pixel_values"], _expected_tiles(pixels), atol=1e-6, rtol=0)
+    check_media(out, 1, spec=SPEC, spatial_merge_size=1)
+
+
+def test_several_images_and_the_real_processor_config():
+    model_path = os.environ.get("INKLING2_CHECKPOINT_DIR", "")
+    if not os.path.isfile(os.path.join(model_path, "processor_config.json")):
+        pytest.skip("set INKLING2_CHECKPOINT_DIR to a checkpoint's non-weight files to run this")
+    (p1, d1), (p2, d2) = _png(41, 79, 1), _png(40, 40, 2)
+    out = MediaPreprocessor(model_path, SPEC, dtype=torch.bfloat16)(
+        {"image_bytes": [d1, d2], "image_row_ids": torch.tensor([0, 0])}
+    )
+    assert out["image_grid_thw"].tolist() == [[1, 2, 2], [1, 1, 1]]
+    assert out["pixel_values"].dtype == torch.bfloat16
+    torch.testing.assert_close(
+        out["pixel_values"].float(), torch.cat([_expected_tiles(p1), _expected_tiles(p2)]), atol=1e-2, rtol=0
+    )
+
+
+def test_video_bytes_to_inkling2_are_refused_by_name(model_path):
+    with pytest.raises(
+        MediaBatchError, match=r"inkling2 takes \['image'\] media, not video_bytes \(it takes no video"
+    ):
+        MediaPreprocessor(model_path, SPEC)({"video_bytes": [b"x"], "video_row_ids": torch.tensor([0])})
+
+
+def test_undecodable_image_bytes_are_refused(model_path):
+    with pytest.raises(MediaBatchError, match=r"could not decode image 0"):
+        MediaPreprocessor(model_path, SPEC)({"image_bytes": [b"not a png"], "image_row_ids": torch.tensor([0])})
