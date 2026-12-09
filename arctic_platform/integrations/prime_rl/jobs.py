@@ -33,6 +33,7 @@ from tenacity import wait_exponential_jitter
 
 from .config import CortexConnectionConfig
 from .config import CortexRLConfig
+from .config import CortexTeacherConfig
 
 JOB_TERMINAL_STATES = ("failed", "done", "cancelled", "canceled")
 SUB_JOB_TYPES = ("training", "sampling")
@@ -120,31 +121,60 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     }
 
 
-def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
-    sampling = config.cortex.sampling
-    seq_len = config.orchestrator.seq_len
+def _sampling_sub_job(
+    model_name: str, seq_len: int, num_gpus: int, gpu_memory_utilization: float, vllm_config: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "job_type": "sampling",
-        "model_name": config.orchestrator.model.name,
+        "model_name": model_name,
         "dtype": "bfloat16",
         "inference_config": {
             "max_seq_len": seq_len,
-            "n_gpus": sampling.num_gpus,
-            "gpu_memory_utilization": sampling.gpu_memory_utilization,
+            "n_gpus": num_gpus,
+            "gpu_memory_utilization": gpu_memory_utilization,
             "vllm_config": {
                 "max_model_len": seq_len,
-                "gpu_memory_utilization": sampling.gpu_memory_utilization,
-                **sampling.vllm_config,
+                "gpu_memory_utilization": gpu_memory_utilization,
+                **vllm_config,
             },
         },
     }
 
 
-def job_body(config: CortexRLConfig) -> dict[str, Any]:
-    body: dict[str, Any] = {"sub_job_configs": [training_sub_job(config), sampling_sub_job(config)]}
+def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
+    sampling = config.cortex.sampling
+    return _sampling_sub_job(
+        config.orchestrator.model.name,
+        config.orchestrator.seq_len,
+        sampling.num_gpus,
+        sampling.gpu_memory_utilization,
+        sampling.vllm_config,
+    )
+
+
+def _with_debug(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
     if config.cortex.image_tag is not None:
         body["debug"] = {"job": {"image_tag": config.cortex.image_tag}}
     return body
+
+
+def job_body(config: CortexRLConfig) -> dict[str, Any]:
+    return _with_debug({"sub_job_configs": [training_sub_job(config), sampling_sub_job(config)]}, config)
+
+
+def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
+    """A sampling-only job serving a frozen teacher, from the catalog model or imported weights."""
+    assert teacher.model is not None, "an attached teacher has no job body"
+    sub_job = _sampling_sub_job(
+        teacher.model,
+        config.teacher_max_seq_len(teacher),
+        teacher.num_gpus,
+        teacher.gpu_memory_utilization,
+        teacher.vllm_config,
+    )
+    if teacher.external_stage_path is not None:
+        sub_job["source_checkpoint_info"] = {"external_stage_path": teacher.external_stage_path}
+    return _with_debug({"sub_job_configs": [sub_job]}, config)
 
 
 def _is_transient(error: BaseException) -> bool:
