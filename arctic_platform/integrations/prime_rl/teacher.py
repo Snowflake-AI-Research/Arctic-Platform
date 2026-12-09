@@ -29,6 +29,7 @@ teacher only scores.
 """
 
 import asyncio
+import hashlib
 import math
 import time
 import uuid
@@ -74,6 +75,11 @@ def prompt_logprobs(result: dict[str, Any], token_ids: list[int]) -> list[float 
             raise RuntimeError(f"Cortex returned log-prob {logprob} for prompt token {token_id} at position {index}")
         out.append(logprob)
     return out
+
+
+def sequence_fingerprint(token_ids: list[int]) -> str:
+    """A short id of a token sequence, to match a scored sequence to its rollout."""
+    return hashlib.sha1(",".join(map(str, token_ids)).encode()).hexdigest()[:12]
 
 
 def generate_response(model: str, token_ids: list[int], logprobs: list[float | None], result: dict) -> dict:
@@ -144,7 +150,10 @@ class TeacherProxy:
             raise web.HTTPBadRequest(text="A teacher proxy only prefill-scores: set sampling_params.prompt_logprobs.")
         token_ids = [int(token_id) for token_id in body["token_ids"]]
         result, logprobs = await self.score(token_ids)
-        self.logger.debug(f"Teacher {self.teacher.name} scored {len(token_ids)} tokens")
+        self.logger.debug(
+            f"Teacher {self.teacher.name} scored {len(token_ids)} tokens (sequence {sequence_fingerprint(token_ids)},"
+            f" mean log-prob {sum(logprobs[1:]) / (len(logprobs) - 1):.4f})"
+        )
         response = generate_response(self.teacher.name, token_ids, logprobs, result)
         return web.Response(body=orjson.dumps(response), content_type="application/json")
 
