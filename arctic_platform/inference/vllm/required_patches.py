@@ -44,6 +44,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
+    from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
@@ -74,6 +75,7 @@ def apply_required_vllm_patches() -> None:
         ensure_dflash_max_position_patch,
         ensure_mrope_yarn_fix,
         ensure_mamba_completion_refresh,
+        ensure_kda_spec_single_state_patch,
     )
     for patch in patches:
         patch()
