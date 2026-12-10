@@ -338,6 +338,13 @@ class CortexConfig(BaseConfig):
     """Pin the job's zones to this Cortex backend build (the create body's ``debug.job.image_tag``).
     None runs the endpoint's default build."""
 
+    mamba_cache_dtype: Literal["auto", "float32", "float16", "bfloat16"] = "auto"
+    """Recurrent-state cache dtype of the policy's sampling sub-job and of every created teacher job, for
+    hybrid models (e.g. the Gated DeltaNet layers of Qwen3.5/3.6): prime-rl's ``inference.mamba_cache_dtype``,
+    sent as vLLM's ``mamba_cache_dtype`` engine argument (``vllm_config.extra_engine_kwargs``). ``auto``
+    sends nothing, so the state follows the model dtype; ``float32`` keeps it in fp32 between decode steps,
+    as the trainer's chunked kernel does within a sequence."""
+
     engine_options: list[EngineOption] = []
     """Training-engine options the Cortex build accepts, which older builds reject. ``moe.freeze_router``
     reproduces ``trainer.model.freeze_moe_router`` (the training sub-job's ``model_options.moe.freeze_router``);
@@ -660,6 +667,44 @@ class CortexRLConfig(RLConfig):
                 f"mixed rl + ref_kl run: {alternative}drop trust_region (set it to false)."
             )
         return self
+
+    @model_validator(mode="after")
+    def validate_cortex_numerics(self):
+        """``trainer.model.fp32_lm_head`` and ``cortex.mamba_cache_dtype`` set the LM head and the recurrent-state
+        cache of every sub-job the launcher creates: a sub-job setting of its own must agree."""
+        lm_head = {
+            "cortex.training.prime_rl.fp32_lm_head": self.cortex.training.prime_rl.get("fp32_lm_head"),
+            "cortex.training.extra.fp32_lm_head": self.cortex.training.extra.get("fp32_lm_head"),
+        }
+        vllm_configs = {"cortex.sampling": self.cortex.sampling.vllm_config}
+        vllm_configs.update(
+            {f"cortex.teachers {t.name!r}": t.vllm_config for t in self.cortex.teachers if t.model is not None}
+        )
+        for owner, vllm_config in vllm_configs.items():
+            lm_head[f"{owner} vllm_config.fp32_lm_head"] = vllm_config.get("fp32_lm_head")
+            if "mamba_cache_dtype" in vllm_config:
+                raise ValueError(
+                    f"{owner} vllm_config.mamba_cache_dtype is not a Cortex sampling key (other vLLM engine "
+                    "arguments go in vllm_config.extra_engine_kwargs): set cortex.mamba_cache_dtype."
+                )
+            dtype = (vllm_config.get("extra_engine_kwargs") or {}).get("mamba_cache_dtype")
+            if self.cortex.mamba_cache_dtype != "auto" and dtype not in (None, self.cortex.mamba_cache_dtype):
+                raise ValueError(
+                    f"{owner} vllm_config.extra_engine_kwargs.mamba_cache_dtype ({dtype!r}) differs from "
+                    f"cortex.mamba_cache_dtype ({self.cortex.mamba_cache_dtype!r}): set one."
+                )
+        for name, value in lm_head.items():
+            if value is not None and value != self.fp32_lm_head:
+                raise ValueError(
+                    f"{name} ({value!r}) differs from trainer.model.fp32_lm_head ({self.fp32_lm_head}), which sets "
+                    "the LM head of the training sub-job, the policy's sampling sub-job and every created teacher job."
+                )
+        return self
+
+    @property
+    def fp32_lm_head(self) -> bool:
+        """Whether every created sub-job computes the LM head in fp32 (``model_options.lm_head.fp32``)."""
+        return getattr(self.trainer.model, "fp32_lm_head", False) is True
 
     @property
     def loss_components(self) -> list[LossComponent]:

@@ -237,9 +237,24 @@ Differences from prime-rl's `ref_kl` loss at the pin:
 
 - **Optimizer.** AdamW only, at a constant learning rate. `lr`, `betas1/2`, `weight_decay`
   and, where prime-rl has it, `eps` (else 1e-8) go to the training sub-job.
-- **LM head.** `trainer.model.fp32_lm_head` and `fused_lm_head_token_chunk_size` go to the
-  MoE provider's block, and also to the top level of the training config with `ep = 1`, where
-  Cortex reads them.
+- **LM head.** `fused_lm_head_token_chunk_size` goes to the MoE provider's block, and also to
+  the top level of the training config with `ep = 1`, where Cortex reads it.
+  `trainer.model.fp32_lm_head` computes the LM head in fp32 on every sub-job the launcher
+  creates, since Cortex copies nothing between sub-jobs: it sets `model_options.lm_head.fp32` on
+  the training sub-job, the policy's sampling sub-job and each created teacher job (prime-rl's
+  own launcher gives the teachers the policy's inference settings). Each sub-job also gets the
+  spelling of Cortex builds without `model_options`: `fp32_lm_head` in the MoE provider's block
+  (and at the top level with `ep = 1` or the default provider), `vllm_config.fp32_lm_head` on a
+  sampler. An `fp32_lm_head` of its own in `cortex.training.prime_rl`, `cortex.training.extra`,
+  `cortex.sampling.vllm_config` or a teacher's `vllm_config` must agree with it. An attached
+  teacher (`job_id`) keeps the head it was created with.
+- **Recurrent-state cache.** prime-rl's `inference.mamba_cache_dtype` (the `[inference]` block
+  is removed on Cortex) becomes `cortex.mamba_cache_dtype`. Set to anything but `auto`, it is
+  sent as vLLM's `mamba_cache_dtype` engine argument (`vllm_config.extra_engine_kwargs`) to the
+  policy's sampling sub-job and each created teacher job, so `float32` keeps the recurrent state
+  of hybrid models (the Gated DeltaNet layers of Qwen3.5/3.6) in fp32 between decode steps. The
+  training sub-job has no such cache: its chunked kernel runs each sequence from a zero state.
+  A sampler's own `extra_engine_kwargs.mamba_cache_dtype` must agree with it.
 - **Frozen parameters.** Cortex trains every parameter by default, so `freeze_attention` is
   rejected, and so is `freeze_moe_router` unless the `moe.freeze_router` engine option is on
   (see [Engine options](#engine-options)). At the pin, `freeze_moe_router` defaults to frozen in
