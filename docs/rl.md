@@ -230,21 +230,34 @@ its `echo_observation_token_counts` batch column supplies the full observation
 denominator when sequence parallelism splits observation tokens, and the
 response then carries `echo_full_observation_denominator=1`. Both losses
 support CISPO-only ratio gates (`ratio_mask_bounds_pos` / `_neg`,
-`prob_diff_mask_max_pos` / `_neg`, `seq_mask_stat`, `seq_mask_bounds_pos` /
-`_neg`, `ratio_m2_threshold`), the independent `log_ratio_sq_coef` penalty and
+`prob_diff_mask_max_pos` / `_neg`, `prob_fall_mask_max`, `seq_mask_stat`,
+`seq_mask_bounds_pos` / `_neg`, `ratio_m2_threshold`), the independent
+`log_ratio_sq_coef` penalty and
 `ratio_mask_rebalance`, which rescales the kept advantages (below);
 `ratio_stats=True` enables additive per-bin telemetry without changing the
 objective. An explicit `false` of `ratio_stats` or of `ratio_mask_rebalance`
 with no other ratio control is inert: no echo, no metrics and no
 `use_cispo_loss` requirement.
 
+`prob_diff_mask_max_neg` drops the `A < 0` tokens whose probability fell by
+more than the limit from the sampler to the trainer, that is
+`exp(old_log_probs_shifted) - exp(log_prob) > limit`, and
+`prob_diff_mask_max_pos` the `A >= 0` tokens whose probability rose by more
+than its limit. `prob_fall_mask_max` (finite, non-negative) applies the falling
+test to every loss-mask token, whatever the sign of its advantage, and reports
+the tokens it drops as `prob_fall_mask_drop_count`. It is the one-sided trust
+region of prime-rl's on-policy distillation (`ref_kl`) loss, which drops tokens
+whose probability fell by more than 0.2 and keeps every rise. With both set,
+`prob_fall_mask_max` and `prob_diff_mask_max_neg` each drop by their own limit
+and a token either drops counts once in `ratio_mask_dropped_token_count`.
+
 Whenever ratio controls are active (any ratio-control key, or
 `ratio_stats=True`, or `ratio_mask_rebalance=True`), the loss also reports four
 additive signed-mass metrics,
 `ratio_mask_{pos,neg}_{pre,kept}_mass_sum`. `pre` is the sum of `|A|` over the
 policy tokens the loss trains; `kept` is the same sum over those that survive
-every active ratio-control drop (ratio band, probability gap, sequence gate and
-`ratio_m2_threshold`). The legacy `m2_threshold` shrinks the loss mask before
+every active ratio-control drop (ratio band, probability gap, probability fall,
+sequence gate and `ratio_m2_threshold`). The legacy `m2_threshold` shrinks the loss mask before
 the ratio controls act, so a token it removes is not a trained token: it is in
 neither `pre` nor `kept`, whereas a `ratio_m2_threshold` drop stays in `pre` and
 leaves `kept`. `pos` covers the tokens whose advantage `A` is `>= 0` and `neg`
