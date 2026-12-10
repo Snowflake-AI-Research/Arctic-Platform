@@ -48,6 +48,7 @@ class GenericMoeOptions(BaseModel):
     reduce_dtype: Literal["bfloat16", "float32"] = "float32"
     moe_use_grouped_mm: bool = True
     moe_use_sonicmoe: bool = False
+    freeze_moe_router: bool = Field(False, description="Freeze every MoE layer's router (top-k gate).")
     fused_cross_entropy: bool | Literal["liger"] = False
     fused_lm_head_token_chunk_size: int | Literal["auto", "disabled"] = "disabled"
     fp32_lm_head: bool = False

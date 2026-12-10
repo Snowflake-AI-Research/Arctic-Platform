@@ -51,6 +51,7 @@ from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import ModelParallelismMetadata
 from arctic_platform.model.loader import canonical_parameter_name
 from arctic_platform.model.loader import freeze_fp8_weights_and_scales
+from arctic_platform.model.loader import freeze_moe_router
 from arctic_platform.model.loader import model_parallelism_metadata_from_config
 from arctic_platform.model.loader import register_loader
 from arctic_platform.model.loader import select_loader
@@ -104,6 +105,7 @@ __all__ = [
     "ds_worker_moe_model_spec",
     "effective_fused_cross_entropy",
     "freeze_fp8_weights_and_scales",
+    "freeze_moe_router",
     "gather_peft_adapter_state_dict",
     "get_language_model",
     "hf_text_model_type",
