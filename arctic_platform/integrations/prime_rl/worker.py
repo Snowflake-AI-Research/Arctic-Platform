@@ -83,6 +83,7 @@ from .loss import with_teacher_tau
 from .payload import build_fwd_bwd_payload
 from .payload import split_batch
 from .payload import trainable
+from .proof import WorkerProof
 from .replay import REPLAY_ID_PREFIX
 from .replay import REPLAY_MARKER_KEY
 from .replay import RouterReplayLedger
@@ -245,6 +246,7 @@ class CortexWorker:
         self.reported_clear_cache = False
         self.activity = CortexActivity()
         self.renderer_lock = asyncio.Lock()
+        self.proof = WorkerProof(self.cortex.proof_dir) if self.cortex.proof_dir is not None else None
 
     def client_config(self) -> ArcticClientConfig:
         return arctic_client_config(
@@ -262,9 +264,17 @@ class CortexWorker:
     # ── sampling ─────────────────────────────────────────────────────────
 
     async def generate(
-        self, prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None, *, replay: bool = False
+        self,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        routing_key: str | None,
+        *,
+        replay: bool = False,
+        route: str | None = None,
     ) -> dict:
-        """One generation. ``replay`` captures its routing for router replay, when the run replays."""
+        """One generation. ``replay`` captures its routing for router replay, when the run replays.
+        A run with a proof directory records it under ``route``, unless that is None."""
+        session, version_start = routing_key, self.last_synced_step
         if len(prompt_ids) >= self.config.max_model_len:
             raise web.HTTPBadRequest(
                 text=(
@@ -297,17 +307,61 @@ class CortexWorker:
                 )
             if len(results) != 1:
                 raise RuntimeError(f"Cortex generate returned {len(results)} results for one prompt")
-        except BaseException:
+        except BaseException as error:
             if turn is not None:
                 self.replay.forget(turn)
+            if self.proof is not None and route is not None:
+                self.proof.call(
+                    route=route,
+                    session=session,
+                    prompt_ids=prompt_ids,
+                    params=params,
+                    version_start=version_start,
+                    version_end=self.last_synced_step,
+                    turn=turn,
+                    error=type(error).__name__,
+                )
             raise
-        if turn is not None:
-            self.record_capture(turn, prompt_ids, results[0])
+        meta = self.record_capture(turn, prompt_ids, results[0]) if turn is not None else None
+        if self.proof is not None and route is not None:
+            self.record_call(route, session, prompt_ids, params, version_start, results[0], turn, meta)
         return results[0]
 
-    def record_capture(self, turn: Turn, prompt_ids: list[int], result: dict[str, Any]) -> None:
-        """Keep the sampler's capture of a generation for the row that will replay it. A result without
-        a valid capture record leaves its row without routing (see ``match_replay``)."""
+    def record_call(
+        self,
+        route: str,
+        session: str | None,
+        prompt_ids: list[int],
+        params: dict[str, Any],
+        version_start: int,
+        result: dict[str, Any],
+        turn: Turn | None,
+        meta: dict[str, Any] | None,
+    ) -> None:
+        assert self.proof is not None
+        completion = completion_token_ids(result)
+        try:
+            logprobs = sampled_logprobs(result, completion)
+        except RuntimeError:
+            logprobs = None
+        self.proof.call(
+            route=route,
+            session=session,
+            prompt_ids=prompt_ids,
+            params=params,
+            version_start=version_start,
+            version_end=self.last_synced_step,
+            result=result,
+            completion=completion,
+            logprobs=logprobs,
+            turn=turn,
+            replay_meta=meta,
+        )
+
+    def record_capture(self, turn: Turn, prompt_ids: list[int], result: dict[str, Any]) -> dict[str, Any] | None:
+        """Keep the sampler's capture of a generation for the row that will replay it, and return the
+        sampler's record of it. A result without a valid capture record leaves its row without routing
+        (see ``match_replay``)."""
         assert self.replay is not None
         completion = completion_token_ids(result)
         try:
@@ -317,11 +371,12 @@ class CortexWorker:
                 self.logger.warning(f"Router replay cannot replay a generation: {error}")
             self.replay.missing_records += 1
             self.replay.forget(turn)
-            return
+            return None
         prefix_len = result[REPLAY_MARKER_KEY].get("prefix_len")
         self.replay.record(turn, prompt_ids, completion, meta, step=self.last_synced_step, prefix_len=prefix_len)
         if len(self.replay.discarded) >= DISCARD_EAGERLY and self.discarding is None:
             self.discarding = asyncio.create_task(self.discard_pending(), name="router-replay-discard")
+        return meta
 
     async def handle_generate(self, request: web.Request) -> web.Response:
         body = await request.json(loads=orjson.loads)
@@ -329,7 +384,11 @@ class CortexWorker:
             raise web.HTTPBadRequest(text="Cortex sampling serves text-only prompts.")
         prompt_ids = [int(token_id) for token_id in body["token_ids"]]
         result = await self.generate(
-            prompt_ids, body.get("sampling_params") or {}, request.headers.get(SESSION_ID_HEADER), replay=True
+            prompt_ids,
+            body.get("sampling_params") or {},
+            request.headers.get(SESSION_ID_HEADER),
+            replay=True,
+            route="token",
         )
         token_ids = completion_token_ids(result)
         logprobs = sampled_logprobs(result, token_ids)
@@ -373,7 +432,7 @@ class CortexWorker:
             rendered = await asyncio.to_thread(renderer.render, messages, tools=tools, add_generation_prompt=True)
         prompt_ids = list(rendered.token_ids)
         sampling_params.update(stop_token_ids=renderer.get_stop_token_ids(), skip_special_tokens=False)
-        result = await self.generate(prompt_ids, sampling_params, request.headers.get(SESSION_ID_HEADER))
+        result = await self.generate(prompt_ids, sampling_params, request.headers.get(SESSION_ID_HEADER), route="chat")
         token_ids = completion_token_ids(result)
         async with self.renderer_lock:
             parsed = await asyncio.to_thread(renderer.parse_response, token_ids, prompt_ids=prompt_ids, tools=tools)
@@ -658,6 +717,11 @@ class CortexWorker:
                 teacher_term=teacher_term,
                 router_replay=self.replay is not None,
             )
+            proof_rows = (
+                await asyncio.to_thread(self.proof.rows, payload, [row.env_name for row in rows])
+                if self.proof is not None
+                else None
+            )
             del rows
             payload_time = time.perf_counter() - t0
             step_processing = (
@@ -703,6 +767,18 @@ class CortexWorker:
                     "step": step,
                 }
             )
+            if self.proof is not None:
+                self.proof.step(
+                    step,
+                    proof_rows,
+                    {
+                        "trained_on": step - 1,
+                        "metrics": metrics,
+                        "optim_step": {key: optim_step.get(key) for key in ("grad_norm", "last_lr")},
+                        "router_replay": router_replay,
+                        "processing": step_processing,
+                    },
+                )
             await self.monitors.log(metrics, step=step)
             self.logger.success(
                 f"Step {step} | {metrics['time/step']:.1f}s | Loss {metrics.get('loss/mean', float('nan')):.4f} | Grad"
@@ -753,11 +829,27 @@ class CortexWorker:
         finally:
             self.discarding = None
 
-    async def discard_replay(self, sample_ids: list[str]) -> None:
+    async def discard_remaining(self) -> None:
+        """Discard every capture the sampler may still hold: the run is done."""
+        assert self.replay is not None
+        if self.discarding is not None:
+            self.discarding.cancel()
+        try:
+            await self.discard_replay(self.replay.take_all(), final=True)
+        except Exception as error:
+            self.logger.warning(f"Could not discard the remaining router-replay routing: {error!r}")
+            return
+        if self.proof is not None:
+            self.proof.discard([], version=self.last_synced_step, final=True)
+
+    async def discard_replay(self, sample_ids: list[str], *, final: bool = False) -> None:
         async with self.discard_lock:
             for start in range(0, len(sample_ids), DISCARD_CHUNK):
+                chunk = sample_ids[start : start + DISCARD_CHUNK]
                 async with self.cortex_request():
-                    await self.sampler.router_replay_discard(sample_ids[start : start + DISCARD_CHUNK])
+                    await self.sampler.router_replay_discard(chunk)
+                if self.proof is not None:
+                    self.proof.discard(chunk, version=self.last_synced_step, final=final)
 
     # ── keepalive ────────────────────────────────────────────────────────
 
@@ -770,6 +862,25 @@ class CortexWorker:
         )
 
     # ── lifecycle ────────────────────────────────────────────────────────
+
+    async def record_job(self) -> None:
+        """The proof's copy of the job's optimizer and router-replay settings, as Cortex reports them."""
+        assert self.proof is not None
+        try:
+            job, error = await self.training_op(self.training.get_job), None
+        except Exception as caught:
+            job, error = None, type(caught).__name__
+            self.logger.warning(f"Could not read the Cortex job's settings back for the proof: {caught!r}")
+        self.proof.job(
+            job,
+            error=error,
+            job_id=self.config.job_id,
+            sampling_job_id=self.training.jobs.sampling,
+            start_step=self.start_step,
+            max_model_len=self.config.max_model_len,
+            router_replay_horizon=self.config.router_replay_horizon if self.replay is not None else None,
+            think_token_ids=[special_token_id(self.tokenizer, token) for token in ("<think>", "</think>")],
+        )
 
     async def run(self) -> None:
         client_config = self.client_config()
@@ -789,6 +900,8 @@ class CortexWorker:
             )
         if self.config.resume is not None:
             await self.restore()
+        if self.proof is not None:
+            await self.record_job()
         await self.monitors.setup(self.trainer, output_dir=self.output_dir, run_config=self.config)
 
         runner = web.AppRunner(self.app(), access_log=None)
@@ -819,12 +932,7 @@ class CortexWorker:
         finally:
             await runner.cleanup()
             if self.replay is not None:
-                if self.discarding is not None:
-                    self.discarding.cancel()
-                try:
-                    await self.discard_replay(self.replay.take_all())
-                except Exception as error:
-                    self.logger.warning(f"Could not discard the remaining router-replay routing: {error!r}")
+                await self.discard_remaining()
             # Close the HTTP sessions only: the clients' shutdown() cancels the Cortex job,
             # which belongs to the launcher.
             await self.sampler.transport.aclose()
@@ -838,6 +946,15 @@ def read_chat_template(chat_template: str) -> str:
         return path.read_text() if path.is_file() else chat_template
     except OSError:
         return chat_template
+
+
+def special_token_id(tokenizer: Any, token: str) -> int | None:
+    """The id of a single-token special like ``</think>``, else None."""
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    token_id = convert(token) if convert is not None else None
+    if not isinstance(token_id, int) or token_id == getattr(tokenizer, "unk_token_id", None):
+        return None
+    return token_id
 
 
 def step_metrics(fwd_bwd: dict[str, Any], optim_step: dict[str, Any]) -> dict[str, float]:

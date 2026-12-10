@@ -387,6 +387,16 @@ class CortexConfig(BaseConfig):
     port: int = 8000
     """Port the Cortex worker serves the policy inference API on."""
 
+    proof_dir: Path | None = None
+    """Record every generation, teacher score and training row of the run in this new directory, for
+    offline checks of the training data (see ``proof.py``). It writes every token: for test runs.
+    None records nothing."""
+
+    @field_validator("proof_dir")
+    @classmethod
+    def validate_proof_dir(cls, proof_dir: Path | None) -> Path | None:
+        return None if proof_dir is None else proof_dir.expanduser().absolute()
+
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}/v1"
