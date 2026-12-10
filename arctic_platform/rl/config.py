@@ -24,8 +24,6 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 
-from arctic_platform.common import packed_rows
-
 
 class ArcticRLClientConfig(BaseModel):
     checkpoint_path: Optional[str] = None
@@ -86,11 +84,12 @@ class ArcticRLClientConfig(BaseModel):
         ),
     )
 
-    packed_requests: bool = Field(
-        default_factory=packed_rows.requested_by_env,
+    packed_requests: Optional[bool] = Field(
+        default=None,
         description=(
             "Send forward and forward-backward rows as a packed-rows frame (real tokens only, shared prompts once). "
-            "Same setting as ArcticClientConfig.packed_requests; ARCTIC_PACKED_REQUESTS=1 turns it on."
+            "Same setting as ArcticClientConfig.packed_requests. Unset: ARCTIC_PACKED_REQUESTS (1/0) if set, else off "
+            "for the on-prem client and on when the config is handed to Cortex."
         ),
     )
 

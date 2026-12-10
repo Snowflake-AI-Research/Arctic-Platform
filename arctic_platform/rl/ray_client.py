@@ -117,8 +117,10 @@ class ArcticRLRayClient:
 
     def _request_body(self, batch: dict) -> dict:
         """``batch`` as the server is sent it: one packed-rows frame when ``config.packed_requests`` is on, as the
-        unified client does for every backend (the server decodes either)."""
-        return packed_rows.pack_request(batch) if self.config.packed_requests else batch
+        unified client does for every backend (the server decodes either). Unset, it is off here: the server is in
+        this process, so packing saves no transfer."""
+        packed = packed_rows.resolve_requested(self.config.packed_requests, default=False)
+        return packed_rows.pack_request(batch) if packed else batch
 
     def reconnect_config(self) -> ArcticRLClientConfig:
         """Return a serializable config that reconnects to the same pre-existing jobs.

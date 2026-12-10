@@ -265,13 +265,14 @@ class ArcticClientConfig(BaseModel):
         default_factory=SamplingConfig, description="Sampling / log-prob engine settings."
     )
 
-    # Every backend's server decodes a packed frame, so this is one setting for all of them.
-    packed_requests: bool = Field(
-        default_factory=packed_rows.requested_by_env,
+    # Every backend's server decodes a packed frame, so this is one setting for all of them; only its default differs.
+    packed_requests: bool | None = Field(
+        default=None,
         description=(
             "Send forward and forward-backward rows as a packed-rows frame (real tokens only, shared prompts once)"
-            " instead of dense [B, S] tensors. Same on every backend. Default off; ARCTIC_PACKED_REQUESTS=1 turns"
-            " it on."
+            " instead of dense [B, S] tensors. Unset: ARCTIC_PACKED_REQUESTS (1/0) if set, else on for Cortex, where"
+            " the request crosses a network, and off on-prem, where the server shares the client's process. Always a"
+            " bool once the config is built."
         ),
     )
 
@@ -284,6 +285,13 @@ class ArcticClientConfig(BaseModel):
     training_job_id: JobId | None = None
     sampling_job_id: JobId | None = None
     log_prob_job_id: JobId | None = None
+
+    @model_validator(mode="after")
+    def _resolve_packed_requests(self) -> Self:
+        self.packed_requests = packed_rows.resolve_requested(
+            self.packed_requests, default=isinstance(self.backend, CortexConfig)
+        )
+        return self
 
     @model_validator(mode="after")
     def _check_backend_supports_peft(self) -> Self:

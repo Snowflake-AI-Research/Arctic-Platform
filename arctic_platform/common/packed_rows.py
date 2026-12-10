@@ -442,10 +442,24 @@ def unpack_request(body: Mapping[str, Any]) -> dict:
 ENV_REQUESTED = "ARCTIC_PACKED_REQUESTS"
 
 
-def requested_by_env() -> bool:
-    """The default of every client's ``packed_requests`` setting: on when ``ARCTIC_PACKED_REQUESTS`` is 1, true,
-    yes or on. Off otherwise, so a client sends dense rows unless asked."""
-    return os.environ.get(ENV_REQUESTED, "").strip().lower() in {"1", "true", "yes", "on"}
+def requested_by_env() -> bool | None:
+    """``ARCTIC_PACKED_REQUESTS`` as a switch: True for 1, true, yes or on; False for 0, false, no or off; None when it
+    is unset or anything else."""
+    value = os.environ.get(ENV_REQUESTED, "").strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
+def resolve_requested(setting: bool | None, *, default: bool) -> bool:
+    """Whether a client sends packed requests: its ``packed_requests`` setting when given, else
+    ``ARCTIC_PACKED_REQUESTS``, else ``default`` (the backend's: on for Cortex, off for on-prem)."""
+    if setting is not None:
+        return setting
+    from_env = requested_by_env()
+    return default if from_env is None else from_env
 
 
 def unpack_if_packed(body: Any) -> Any:

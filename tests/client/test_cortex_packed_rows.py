@@ -88,14 +88,32 @@ def _client(cls, backend, packed):
     return client
 
 
-def test_packed_requests_is_off_unless_asked_for(monkeypatch):
+def test_packed_requests_defaults_on_for_cortex_and_off_for_on_prem(monkeypatch):
     monkeypatch.delenv("ARCTIC_PACKED_REQUESTS", raising=False)
-    assert ArcticClientConfig(model_name="m", training_gpus=1).packed_requests is False
-    assert ArcticRLClientConfig(model_name="m", training_gpus=1).packed_requests is False
-    monkeypatch.setenv("ARCTIC_PACKED_REQUESTS", "1")
-    assert ArcticClientConfig(model_name="m", training_gpus=1).packed_requests is True
-    assert ArcticRLClientConfig(model_name="m", training_gpus=1).packed_requests is True
-    assert ArcticClientConfig(model_name="m", training_gpus=1, packed_requests=False).packed_requests is False
+    for backend, default in (("onprem", False), ("cortex", True)):
+
+        def make(**kw):
+            return ArcticClientConfig(model_name="m", training_gpus=1, backend=BACKENDS[backend](), **kw)
+
+        assert make().packed_requests is default
+        assert make(packed_requests=not default).packed_requests is not default
+        monkeypatch.setenv("ARCTIC_PACKED_REQUESTS", "1")
+        assert make().packed_requests is True
+        monkeypatch.setenv("ARCTIC_PACKED_REQUESTS", "0")
+        assert make().packed_requests is False
+        assert make(packed_requests=True).packed_requests is True
+        monkeypatch.delenv("ARCTIC_PACKED_REQUESTS")
+
+
+def test_the_legacy_config_leaves_the_backend_default_to_the_client(monkeypatch):
+    from arctic_platform.integrations._cortex_dispatch import _to_unified_config
+
+    monkeypatch.delenv("ARCTIC_PACKED_REQUESTS", raising=False)
+    monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://gs.test")
+    legacy = ArcticRLClientConfig(model_name="m", training_gpus=1)
+    assert legacy.packed_requests is None
+    assert _to_unified_config(legacy).packed_requests is True
+    assert _to_unified_config(legacy.model_copy(update={"packed_requests": False})).packed_requests is False
 
 
 def test_the_legacy_config_setting_reaches_the_unified_client(monkeypatch):
@@ -220,3 +238,13 @@ def test_the_legacy_on_prem_client_honors_the_same_setting(packed):
     for sent in server.bodies:
         assert packed_rows.is_packed(sent) is packed
         _assert_same(packed_rows.unpack_if_packed(sent), body)
+
+
+def test_the_legacy_on_prem_client_sends_dense_rows_unless_asked(monkeypatch):
+    monkeypatch.delenv("ARCTIC_PACKED_REQUESTS", raising=False)
+    client = object.__new__(ArcticRLRayClient)
+    client.config = ArcticRLClientConfig(model_name="m", training_gpus=1)
+    body = _body("batch")
+    assert client._request_body(body) is body
+    monkeypatch.setenv("ARCTIC_PACKED_REQUESTS", "1")
+    assert packed_rows.is_packed(client._request_body(body))

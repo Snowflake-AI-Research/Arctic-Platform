@@ -468,9 +468,25 @@ def test_unpack_if_packed_decodes_a_packed_body_and_passes_any_other_body_throug
     assert packed_rows.unpack_if_packed(b"raw") == b"raw"
 
 
-@pytest.mark.parametrize("value, expected", [("1", True), ("true", True), (" Yes ", True), ("0", False), ("", False)])
+@pytest.mark.parametrize(
+    "value, expected",
+    [("1", True), ("true", True), (" Yes ", True), ("0", False), ("Off", False), ("", None), ("maybe", None)],
+)
 def test_requested_by_env_reads_the_shared_switch(monkeypatch, value, expected):
     monkeypatch.setenv(packed_rows.ENV_REQUESTED, value)
     assert packed_rows.requested_by_env() is expected
     monkeypatch.delenv(packed_rows.ENV_REQUESTED)
-    assert packed_rows.requested_by_env() is False
+    assert packed_rows.requested_by_env() is None
+
+
+@pytest.mark.parametrize("default", [True, False])
+def test_resolve_requested_prefers_the_setting_then_the_env_then_the_backend_default(monkeypatch, default):
+    monkeypatch.delenv(packed_rows.ENV_REQUESTED, raising=False)
+    assert packed_rows.resolve_requested(None, default=default) is default
+    monkeypatch.setenv(packed_rows.ENV_REQUESTED, "1")
+    assert packed_rows.resolve_requested(None, default=default) is True
+    monkeypatch.setenv(packed_rows.ENV_REQUESTED, "0")
+    assert packed_rows.resolve_requested(None, default=default) is False
+    assert packed_rows.resolve_requested(True, default=default) is True
+    monkeypatch.setenv(packed_rows.ENV_REQUESTED, "1")
+    assert packed_rows.resolve_requested(False, default=default) is False
