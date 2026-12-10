@@ -281,6 +281,26 @@ def test_start_raises_the_first_failure_it_does_not_retry(monkeypatch, error, re
     assert failed == [True]
 
 
+def test_start_refuses_muse_spark_batch_sharded_sampling_on_cuda(monkeypatch):
+    # main's #726 check, run where the engine config is built, so build_engine applies it too.
+    platforms = types.ModuleType("vllm.platforms")
+    platforms.current_platform = SimpleNamespace(is_cuda=lambda: True)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            skip_tokenizer_init=True, use_mla=False, architecture="MuseSparkForConditionalGeneration",
+        ),
+        parallel_config=SimpleNamespace(enable_batch_sharded_sampling=True),
+        structured_outputs_config=SimpleNamespace(reasoning_parser=None, enable_in_reasoning=False),
+    )
+    engine_args = SimpleNamespace(create_engine_config=lambda **_: config)
+    monkeypatch.setattr(engine_builder, "_create_async_engine_args", lambda kwargs, **_: engine_args)
+    prepared = engine_builder._PreparedEngine(engine_kwargs={"model": "m"}, arctic_enabled=False)
+
+    with pytest.raises(ValueError, match="enable_batch_sharded_sampling"):
+        asyncio.run(engine_builder._start(prepared, start=lambda vllm_config: pytest.fail("engine started")))
+
+
 def test_start_awaits_an_async_start_and_runs_before_start_first(monkeypatch):
     order = []
     monkeypatch.setattr(engine_builder, "_create_async_engine_args", lambda kwargs, **_: _FakeEngineArgs())

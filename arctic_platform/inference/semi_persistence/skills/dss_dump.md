@@ -614,7 +614,7 @@ following hit, with coherent output and clean teardown every time. `qwen_35b`
 Three things only running it could have found, all fixed here:
 
 1. **`fp32_lm_head` aborted the first attempt.** It is a `ModelConfig` field
-   (`server/config.py:50`, default `False`) that dss serializes into
+   (`arctic_platform/inference/config.py`, default `False`) that dss serializes into
    `engine_kwargs`, not something any job JSON sets. The cold path absorbs it by
    routing to `Fp32LmHeadAsyncEngineArgs`, and pops `forest_cascade_attn_configs`
    separately -- both *after* the semi_p early return, so semi-p had never met
