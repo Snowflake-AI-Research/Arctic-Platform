@@ -151,14 +151,30 @@ def worth_checking_for_expiry(provider: CredentialProvider, status: int, size: i
     return provider.can_refresh and (status >= 400 or size <= EXPIRY_CHECK_MAX_BYTES)
 
 
+def _top_level_codes(body: Any) -> list[Any]:
+    """``code`` / ``error_code`` of the body itself, and of a top-level ``error`` object."""
+    if not isinstance(body, dict):
+        return []
+    codes = [body.get("code") or body.get("error_code")]
+    error = body.get("error")
+    if isinstance(error, dict):
+        codes.append(error.get("code") or error.get("error_code"))
+    return [code for code in codes if code is not None]
+
+
 def is_auth_expired(status: int, body: Any) -> bool:
     """Whether a response says the sent token expired, so one refresh may help.
 
-    An expired code (``code`` or ``error_code``, also inside a service-wrapped
-    body) anywhere in the JSON body, whatever the status; or a bare 401 with no
-    error code. A 401 with another code is a real rejection, never a refresh.
-    Mirrors cortex-training's rule. ``body`` is the decoded JSON, or None.
+    For an error status (400 and up): an expired code (``code`` or ``error_code``,
+    also inside a service-wrapped body) anywhere in the JSON body, or a bare 401
+    with no error code; a 401 with another code is a real rejection, never a
+    refresh. For a success, only a top-level code (or a top-level ``error``
+    object's code) counts: a normal reply whose text or data merely quotes an
+    expired code must not trigger a refresh and a duplicate request. Mirrors
+    cortex-training's rule. ``body`` is the decoded JSON, or None.
     """
+    if status < 400:
+        return any(str(code) in SESSION_EXPIRED_CODES for code in _top_level_codes(body))
     code_seen = False
     for candidate in iter_error_dicts(body):
         code = candidate.get("code") or candidate.get("error_code")

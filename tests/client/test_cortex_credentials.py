@@ -553,3 +553,38 @@ def test_cortex_jobs_skips_the_check_for_a_pat_and_for_large_successes(jobs_modu
     jobs.credentials = RefreshingProvider()
     assert jobs.get("job-1") == big  # can refresh, but the success is too large to read
     assert calls == []
+
+
+QUOTED = '{"code": "390112", "message": "Your session has expired."}'
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"text": f"The API answered {QUOTED} when the token expired."},  # generated text
+        {"choices": [{"message": {"content": QUOTED}}]},
+        {"data": {"code": "390112"}},  # nested data, not the reply's own code
+        {"message": QUOTED},
+    ],
+)
+def test_a_success_that_only_quotes_an_expired_code_is_not_expiry(body):
+    assert not is_auth_expired(200, body)
+
+
+@pytest.mark.parametrize("body", [{"code": "390112"}, {"error_code": "390114"}, {"error": {"code": "390111"}}])
+def test_a_success_with_a_top_level_expired_code_is_expiry(body):
+    assert is_auth_expired(200, body)
+
+
+def test_a_service_wrapped_401_is_still_read_deeply():
+    assert is_auth_expired(401, {"message": QUOTED})
+    assert is_auth_expired(403, {"detail": {"inner": QUOTED}})
+
+
+def test_a_reply_quoting_the_code_is_returned_without_a_refresh(scripted):
+    transport, url, script, seen = scripted
+    transport._credentials = provider = RefreshingProvider()
+    reply = {"text": f"The API answered {QUOTED}."}
+    script.append((200, reply))
+    assert _get(transport, url) == reply
+    assert provider.refreshed_with == [] and len(seen) == 1
