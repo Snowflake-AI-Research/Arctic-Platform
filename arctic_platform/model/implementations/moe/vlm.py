@@ -191,6 +191,45 @@ def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
     vision_encoder.register_forward_pre_hook(drop_text_boundaries, with_kwargs=True)
 
 
+# Set on every module of a vision tower whose attention must stay local: each rank runs its own images whole.
+_LOCAL_ATTENTION_ATTR = "_arctic_local_attention"
+
+
+def _keep_attention_local_in(vision_encoder: nn.Module) -> None:
+    """Route the attention calls of ``vision_encoder``'s modules to Transformers' stock kernel.
+
+    DeepSpeed's Ulysses registration replaces the core implementation's entry in ``ALL_ATTENTION_FUNCTIONS`` (its
+    instance mapping), so every module that names that implementation, a composite model's vision tower included,
+    would gather heads across the sequence-parallel group and ask for text ``position_ids``. Before each call of the
+    vision tower, the entry its config names becomes a dispatcher that sends that tower's modules to the stock kernel
+    (the class mapping) and every other module to whatever the entry held.
+    """
+    for module in vision_encoder.modules():
+        setattr(module, _LOCAL_ATTENTION_ATTR, True)
+    name = getattr(getattr(vision_encoder, "config", None), "_attn_implementation", None)
+    if not isinstance(name, str):
+        return
+
+    def install(_module, _args, _kwargs):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from transformers.modeling_utils import AttentionInterface
+
+        stock = AttentionInterface._global_mapping.get(name)
+        current = ALL_ATTENTION_FUNCTIONS[name] if name in ALL_ATTENTION_FUNCTIONS else None
+        if stock is None or current is None or current is stock or getattr(current, _LOCAL_ATTENTION_ATTR, False):
+            return None
+
+        def dispatch(module, *args, **kwargs):
+            attention = stock if getattr(module, _LOCAL_ATTENTION_ATTR, False) else current
+            return attention(module, *args, **kwargs)
+
+        setattr(dispatch, _LOCAL_ATTENTION_ATTR, True)
+        ALL_ATTENTION_FUNCTIONS[name] = dispatch
+        return None
+
+    vision_encoder.register_forward_pre_hook(install, with_kwargs=True)
+
+
 def _qwen_vl_dummy_vision_input(self) -> dict[str, Any]:
     """A Qwen-VL vision tower's smallest valid input: one frame of one spatial-merge window of patches."""
     vision: Any = self.config.vision_config
@@ -205,8 +244,9 @@ def _qwen_vl_dummy_vision_input(self) -> dict[str, Any]:
 def prepare_vision_language_model(model: nn.Module, *, freeze_vision: bool = False) -> None:
     """Ready a stock Transformers vision-language model to train on images and video.
 
-    Its vision tower (``get_vision_encoder``) is frozen with ``freeze_vision``, and is kept out of the text call's
-    row boundaries (``keep_text_varlen_kwargs_out_of``). The module holding the vision tower and the language model
+    Its vision tower (``get_vision_encoder``) is frozen with ``freeze_vision``, is kept out of the text call's row
+    boundaries (``keep_text_varlen_kwargs_out_of``), and keeps its attention local under sequence parallelism
+    (``_keep_attention_local_in``). The module holding the vision tower and the language model
     becomes a ``DummyVisionForwardMixin`` when its vision tower takes Qwen-VL patches, so a trainable tower takes
     part in every microbatch's backward of a media job (``set_media_job``).
 
@@ -220,6 +260,7 @@ def prepare_vision_language_model(model: nn.Module, *, freeze_vision: bool = Fal
     if freeze_vision:
         vision.requires_grad_(False)
     keep_text_varlen_kwargs_out_of(vision)
+    _keep_attention_local_in(vision)
     holder = next(
         (
             module

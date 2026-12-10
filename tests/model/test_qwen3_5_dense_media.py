@@ -200,6 +200,37 @@ def test_packed_media_rows_with_arctic_positions_match_each_row_alone(checkpoint
     torch.testing.assert_close(packed, alone, rtol=1e-5, atol=1e-5)
 
 
+def test_the_vision_tower_keeps_its_attention_local_when_ulysses_replaces_the_kernel(checkpoint):
+    # DeepSpeed's Ulysses registration overrides the core implementation's ALL_ATTENTION_FUNCTIONS entry, and its
+    # wrapper asks every call for text position_ids, which the vision tower does not pass.
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    from transformers.modeling_utils import AttentionInterface
+
+    stock = AttentionInterface._global_mapping["sdpa"]
+    calls = []
+
+    def ulysses_stand_in(module, *args, **kwargs):
+        assert "position_ids" in kwargs, "Ulysses SP requires position_ids in every forward() call"
+        calls.append(type(module).__name__)
+        return stock(module, *args, **kwargs)
+
+    model = _load(checkpoint, modality="vision_language").eval()
+    ALL_ATTENTION_FUNCTIONS["sdpa"] = ulysses_stand_in
+    try:
+        ids, types, values, grid = _row(model.config, 3, (1, 4, 4), 2)
+        with torch.no_grad():
+            model(
+                input_ids=ids[None],
+                mm_token_type_ids=types[None],
+                pixel_values=values,
+                image_grid_thw=torch.tensor([grid]),
+            )
+    finally:
+        del ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+    assert calls and all("Vision" not in name for name in calls)
+
+
 def test_a_text_only_microbatch_of_a_media_job_gives_the_vision_tower_zero_gradients(checkpoint):
     model = _load(checkpoint, modality="vision_language").train()
     set_media_job(model, True)
