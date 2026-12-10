@@ -89,6 +89,8 @@ A recipe's env packages must be installed in the launcher's venv (prime-rl's
 Cortex credentials come from `ARCTIC_CORTEX_*` (host, database, schema, PAT), read by
 `CortexConnectionConfig`. The shipped SWE recipe serves `Qwen/Qwen3.5-4B` from the Cortex
 model catalog (one 8-GPU training sub-job + one 8-GPU sampling sub-job).
+`cortex.hardware` (e.g. `"B300"`) puts every job the launcher creates, the policy's and each
+teacher's, on that GPU type; unset, Cortex uses its default.
 
 ## On-policy distillation
 

@@ -338,6 +338,10 @@ class CortexConfig(BaseConfig):
     """Pin the job's zones to this Cortex backend build (the create body's ``debug.job.image_tag``).
     None runs the endpoint's default build."""
 
+    hardware: str | None = None
+    """GPU type of every job the launcher creates, the policy's and each teacher's (the create body's
+    ``hardware``, e.g. ``"B300"``). None uses the endpoint's default."""
+
     mamba_cache_dtype: Literal["auto", "float32", "float16", "bfloat16"] = "auto"
     """Recurrent-state cache dtype of the policy's sampling sub-job and of every created teacher job, for
     hybrid models (e.g. the Gated DeltaNet layers of Qwen3.5/3.6): prime-rl's ``inference.mamba_cache_dtype``,

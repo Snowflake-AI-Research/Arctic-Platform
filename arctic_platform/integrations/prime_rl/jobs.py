@@ -204,8 +204,10 @@ def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     return sub_job
 
 
-def _with_debug(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
+def _with_job_settings(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
     body["idle_timeout_seconds"] = config.cortex.job_idle_timeout()
+    if config.cortex.hardware is not None:
+        body["hardware"] = config.cortex.hardware
     if config.cortex.image_tag is not None:
         body["debug"] = {"job": {"image_tag": config.cortex.image_tag}}
     return body
@@ -217,7 +219,7 @@ def job_body(config: CortexRLConfig, *, load_optimizer_states: bool = True) -> d
     training = training_sub_job(config)
     if not load_optimizer_states:
         training["training_config"]["load_optimizer_states"] = False
-    return _with_debug({"sub_job_configs": [training, sampling_sub_job(config)]}, config)
+    return _with_job_settings({"sub_job_configs": [training, sampling_sub_job(config)]}, config)
 
 
 def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
@@ -239,7 +241,7 @@ def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> di
             "checkpoint_id": teacher.checkpoint_id,
             "source_job_id": teacher.source_job_id,
         }
-    return _with_debug({"sub_job_configs": [sub_job]}, config)
+    return _with_job_settings({"sub_job_configs": [sub_job]}, config)
 
 
 def _is_transient(error: BaseException) -> bool:

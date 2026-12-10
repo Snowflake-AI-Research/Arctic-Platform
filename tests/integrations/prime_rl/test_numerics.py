@@ -14,7 +14,8 @@
 # limitations under the License.
 
 """The LM head and the recurrent-state cache of every sub-job the launcher creates: the policy's
-training and sampling sub-jobs and each teacher's job. Nothing reaches Cortex."""
+training and sampling sub-jobs and each teacher's job, and the hardware and build every created job
+asks for. Nothing reaches Cortex."""
 
 from __future__ import annotations
 
@@ -187,3 +188,22 @@ def test_a_matching_sub_job_setting_is_accepted(load_config, numerics_dict):
     _teacher_vllm_config(numerics_dict)["extra_engine_kwargs"] = {"mamba_cache_dtype": "float32"}
     config = load_config(numerics_dict)
     assert all(inference["model_options"] == {"lm_head": {"fp32": True}} for inference in _samplers(config).values())
+
+
+def _job_bodies(config) -> list[dict[str, Any]]:
+    return [job_body(config), *(teacher_job_body(config, teacher) for teacher in config.cortex.teachers)]
+
+
+def test_the_hardware_and_image_reach_every_created_job(load_config, numerics_dict):
+    numerics_dict["cortex"].update(hardware="B300", image_tag="build-1")
+    config = load_config(numerics_dict)
+    bodies = _job_bodies(config)
+    assert len(bodies) == 1 + len(config.cortex.teachers)
+    for body in bodies:
+        assert body["hardware"] == "B300"
+        assert body["debug"] == {"job": {"image_tag": "build-1"}}
+
+
+def test_without_a_hardware_cortex_picks_it(load_config, numerics_dict):
+    numerics_dict["cortex"].pop("hardware", None)
+    assert all("hardware" not in body for body in _job_bodies(load_config(numerics_dict)))
