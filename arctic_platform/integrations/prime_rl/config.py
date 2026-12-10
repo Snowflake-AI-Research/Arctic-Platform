@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -345,6 +346,23 @@ class CortexConfig(BaseConfig):
 
     job_ready_timeout: float = Field(3600.0, gt=0)
     """Seconds to wait for the Cortex job to reach RUNNING."""
+
+    idle_timeout_seconds: int | None = None
+    """Seconds a created Cortex job may see no request before Cortex reclaims it (0 never reclaims it, else
+    300-604800). Nothing sends requests until every job is running, so a job placed early sits idle while the
+    others queue. None uses ``job_ready_timeout`` plus 30 minutes; ``keepalive`` covers the run after that."""
+
+    @field_validator("idle_timeout_seconds")
+    @classmethod
+    def _idle_timeout_range(cls, value: int | None) -> int | None:
+        if value is not None and value != 0 and not 300 <= value <= 604_800:
+            raise ValueError("idle_timeout_seconds must be 0 or between 300 and 604800")
+        return value
+
+    def job_idle_timeout(self) -> int:
+        if self.idle_timeout_seconds is not None:
+            return self.idle_timeout_seconds
+        return min(604_800, math.ceil(self.job_ready_timeout) + 1800)
 
     request_timeout: float = Field(600.0, gt=0)
     """Seconds one SnowAPI HTTP call may take."""

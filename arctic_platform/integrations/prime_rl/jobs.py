@@ -179,6 +179,7 @@ def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
 
 
 def _with_debug(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
+    body["idle_timeout_seconds"] = config.cortex.job_idle_timeout()
     if config.cortex.image_tag is not None:
         body["debug"] = {"job": {"image_tag": config.cortex.image_tag}}
     return body
