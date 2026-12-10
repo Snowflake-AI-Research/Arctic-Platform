@@ -254,6 +254,182 @@ def test_head512_attention_matches_causal_sdpa_forward_and_backward(seq_len, ful
         torch_assert_close(gradient, reference_gradient, rtol=0, atol=tolerance)
 
 
+def _heterogeneous_ulysses():
+    from arctic_platform.model.implementations.gpu.sp import heterogeneous_ulysses
+
+    return heterogeneous_ulysses
+
+
+# (BLOCK_M, BLOCK_N, num_stages, num_warps) and
+# (BLOCK_M1, BLOCK_N1, BLOCK_M2, BLOCK_N2, num_stages, num_warps).
+_SM10X_FORWARD_TILE = (32, 32, 2, 4)
+_SM10X_BACKWARD_TILE = (16, 16, 16, 16, 1, 4)
+_FORWARD_TILE_KEYS = ("BLOCK_M", "BLOCK_N", "num_stages", "num_warps")
+_BACKWARD_TILE_KEYS = ("BLOCK_M1", "BLOCK_N1", "BLOCK_M2", "BLOCK_N2", "num_stages", "num_warps")
+
+
+@require_deepspeed
+@pytest.mark.parametrize(
+    ("capability", "pins_tiles"),
+    [((10, 0), True), ((10, 3), True), ((9, 0), False), ((12, 0), False)],
+)
+def test_flex_kernel_options_pin_forward_and_backward_tiles_on_sm10x(monkeypatch, capability, pins_tiles):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    options = _heterogeneous_ulysses()._flex_kernel_options(torch.device("cuda", 0))
+    expected = {"BACKEND": "TRITON"}
+    if pins_tiles:
+        expected.update({f"fwd_{key}": value for key, value in zip(_FORWARD_TILE_KEYS, _SM10X_FORWARD_TILE)})
+        expected.update({f"bwd_{key}": value for key, value in zip(_BACKWARD_TILE_KEYS, _SM10X_BACKWARD_TILE)})
+    assert options == expected
+
+
+def _tile_after_kernel_options(config, options: dict, prefix: str, keys: tuple[str, ...]) -> tuple[int, ...]:
+    """The tile torch's flex lowering builds from one autotune candidate.
+
+    It strips ``prefix`` from the matching kernel_options and fills in the
+    candidate's value only for a key those options leave unset.
+    """
+    pinned = {key[len(prefix) :]: value for key, value in options.items() if key.startswith(prefix)}
+    return tuple(pinned.get(key, getattr(config, key.lower())) for key in keys)
+
+
+@require_deepspeed
+@pytest.mark.parametrize("search_space", ["DEFAULT", "EXHAUSTIVE"])
+def test_sm10x_kernel_options_leave_max_autotune_only_safe_tiles(monkeypatch, search_space):
+    from torch._inductor import config as inductor_config
+    from torch._inductor.choices import InductorChoices
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    choices = InductorChoices()
+    with inductor_config.patch(max_autotune=True, max_autotune_flex_search_space=search_space):
+        forward_configs = choices.get_flex_attention_fwd_configs(512, 4096, torch.bfloat16, "cuda")
+        backward_configs = choices.get_flex_attention_bwd_configs(512, torch.bfloat16, "cuda")
+    assert len(forward_configs) > 1 and len(backward_configs) > 1
+
+    options = _heterogeneous_ulysses()._flex_kernel_options(torch.device("cuda", 0))
+    forward_tiles = {_tile_after_kernel_options(c, options, "fwd_", _FORWARD_TILE_KEYS) for c in forward_configs}
+    backward_tiles = {_tile_after_kernel_options(c, options, "bwd_", _BACKWARD_TILE_KEYS) for c in backward_configs}
+    assert forward_tiles == {_SM10X_FORWARD_TILE}
+    assert backward_tiles == {_SM10X_BACKWARD_TILE}
+
+
+@require_deepspeed
+def test_flex_kernel_options_leave_cpu_on_defaults(monkeypatch):
+    def fail(device=None):
+        raise AssertionError("a CPU tensor must not query a CUDA capability")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", fail)
+    assert _heterogeneous_ulysses()._flex_kernel_options(torch.device("cpu")) == {"BACKEND": "TRITON"}
+
+
+@require_deepspeed
+def test_flex_forward_passes_kernel_options(monkeypatch):
+    heterogeneous_ulysses = _heterogeneous_ulysses()
+    seen = {}
+
+    def fake_flex_attention(query, key, value, **kwargs):
+        seen.update(kwargs)
+        return torch.zeros_like(query)
+
+    monkeypatch.setattr(heterogeneous_ulysses, "_compiled_flex_attention", fake_flex_attention)
+    monkeypatch.setattr(heterogeneous_ulysses, "_causal_block_mask", lambda batch, seq_len, device: "mask")
+    monkeypatch.setattr(heterogeneous_ulysses, "_flex_block_masks", {})
+    monkeypatch.setattr(
+        heterogeneous_ulysses, "_flex_kernel_options", lambda device: {"BACKEND": "TRITON", "fwd_BLOCK_M": 32}
+    )
+    query = torch.zeros(1, 4, 64, 512)
+    key = torch.zeros(1, 1, 64, 512)
+    output, _ = heterogeneous_ulysses._flex_attention_forward(query, key, key, scaling=1.0)
+
+    assert output.shape == (1, 64, 4, 512)
+    assert seen["block_mask"] == "mask"
+    assert seen["enable_gqa"] is True
+    assert seen["kernel_options"] == {"BACKEND": "TRITON", "fwd_BLOCK_M": 32}
+
+
+def _attention_and_grads(attention, query, key, value, grad_output) -> dict[str, torch.Tensor]:
+    query, key, value = (t.detach().clone().requires_grad_() for t in (query, key, value))
+    output = attention(query, key, value)
+    output.backward(grad_output.to(output.dtype))
+    return {"output": output.detach(), "query": query.grad, "key": key.grad, "value": value.grad}
+
+
+def _flex_attention(query, key, value):
+    return _heterogeneous_ulysses()._flex_attention_forward(query, key, value, scaling=512**-0.5)[0]
+
+
+def _math_sdpa_attention(query, key, value):
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+        return torch.nn.functional.scaled_dot_product_attention(
+            query, key, value, is_causal=True, scale=512**-0.5, enable_gqa=True
+        ).transpose(1, 2)
+
+
+def _head512_flex_errors() -> dict[str, float]:
+    """Flex's output and Q/K/V gradient errors against float32 math SDPA.
+
+    Each error is the largest absolute difference divided by the largest
+    reference magnitude. Two 128-token causal blocks cover the diagonal and the
+    full-block paths; GQA sums each K/V gradient over four query heads.
+    """
+    torch.manual_seed(0)
+    query = torch.randn(1, 4, 256, 512, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(1, 1, 256, 512, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn(1, 1, 256, 512, device="cuda", dtype=torch.bfloat16)
+    grad_output = torch.randn(1, 256, 4, 512, device="cuda", dtype=torch.bfloat16)
+    flex = _attention_and_grads(_flex_attention, query, key, value, grad_output)
+    reference = _attention_and_grads(
+        _math_sdpa_attention, query.float(), key.float(), value.float(), grad_output.float()
+    )
+    torch.cuda.synchronize()
+    errors = {}
+    for name, expected in reference.items():
+        difference = torch.max(torch.abs(flex[name].float() - expected))
+        errors[name] = (difference / torch.max(torch.abs(expected))).item()
+    return errors
+
+
+@require_deepspeed
+@require_torch_gpu
+def test_head512_bf16_flex_attention_matches_math_sdpa_values_and_gradients():
+    errors = _head512_flex_errors()
+    assert max(errors.values()) < 2e-2, errors
+
+
+@require_deepspeed
+@require_torch_gpu
+def test_head512_flex_max_autotune_only_compiles_safe_tiles_on_sm10x(monkeypatch):
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the sm_10x flex tiles need a B200 or B300")
+    from torch._inductor import config as inductor_config
+    from torch._inductor.kernel.flex import flex_attention as flex_lowering
+    from torch._inductor.utils import fresh_cache
+
+    tiles = {"forward": set(), "backward": set()}
+
+    def record(template, direction: str, keys: tuple[str, ...]) -> None:
+        append_choice = template.maybe_append_choice
+
+        def recording_append_choice(*args, **kwargs):
+            tiles[direction].add(tuple(kwargs[key] for key in keys))
+            return append_choice(*args, **kwargs)
+
+        monkeypatch.setattr(template, "maybe_append_choice", recording_append_choice)
+
+    record(flex_lowering.flex_attention_template, "forward", _FORWARD_TILE_KEYS)
+    record(flex_lowering.flex_attention_backward_template, "backward", _BACKWARD_TILE_KEYS)
+    monkeypatch.setattr(_heterogeneous_ulysses(), "_compiled_flex_attention", None)
+    torch._dynamo.reset()
+    try:
+        with fresh_cache(), inductor_config.patch(max_autotune=True):
+            errors = _head512_flex_errors()
+    finally:
+        torch._dynamo.reset()
+
+    assert tiles == {"forward": {_SM10X_FORWARD_TILE}, "backward": {_SM10X_BACKWARD_TILE}}
+    assert max(errors.values()) < 2e-2, errors
+
+
 @require_deepspeed
 def test_heterogeneous_ulysses_roundtrips_both_head_layouts():
     port = reserve_free_port(get_unique_port_number() + 1, span=7)

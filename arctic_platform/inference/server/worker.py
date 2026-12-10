@@ -38,6 +38,7 @@ from arctic_platform.inference.server.engine_builder import (
     _is_address_in_use_error,
     _pop_router_replay_engine_kwargs,
     _resolve_chat_mode,
+    _validate_muse_spark_sampling,
     _validate_mla_lora_targets,
 )
 from arctic_platform.inference.server.metrics import RingStatLogger, get_collector
@@ -714,6 +715,7 @@ class InferenceWorker(StreamingWorkerMixin):
                         enable_arctic_patches=arctic_enabled,
                     )
                     vllm_config = engine_args.create_engine_config()
+                _validate_muse_spark_sampling(vllm_config)
                 _validate_mla_lora_targets(vllm_config.model_config, lora_peft_config)
                 _validate_mla_lora_targets(vllm_config.model_config, checkpoint_peft_config)
                 self._chat_model, self._chat_only_reasoner = _resolve_chat_mode(

@@ -161,10 +161,7 @@ def _checkpoint_worker(rank, rendezvous, directory, family, fault):
                 published[name] = tensor
         except RuntimeError as error:
             assert fault in ("capture", "export", "finish"), str(error)
-            if fault == "finish":
-                assert set(published) == {live_name}
-            else:
-                assert published == {}, "invalid sidecar published live tensors before validation"
+            assert published == {}, "a failed sidecar published live tensors"
             message = str(error)
             if fault == "capture":
                 assert missing in message

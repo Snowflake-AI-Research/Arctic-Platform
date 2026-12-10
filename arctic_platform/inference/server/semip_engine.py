@@ -601,7 +601,7 @@ def _strip_kwargs_vllm_rejects(vllm_config: dict[str, Any]) -> dict[str, Any]:
     module scope: a restore never needs vLLM in this process (the engine lives
     out-of-process in the Instance child), and that stays true.
 
-    ``engine_kwargs`` is a serialized ``server/config.py:ModelConfig``, and
+    ``engine_kwargs`` is a serialized ``arctic_platform/inference/config.py:ModelConfig``, and
     several of its fields are not vLLM engine args at all -- ``fp32_lm_head``,
     ``forest_cascade_attn_configs``, and whatever gets added next. The cold path
     copes by routing to an Arctic-aware ``EngineArgs`` subclass

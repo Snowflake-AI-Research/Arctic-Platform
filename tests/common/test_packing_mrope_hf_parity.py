@@ -37,6 +37,7 @@ from arctic_platform.common.packing import mrope_position_ids
 
 MODELS = [
     pytest.param("qwen3_5", "Qwen3_5Model", "Qwen3_5Config", id="qwen3_5"),
+    pytest.param("qwen3_5_moe", "Qwen3_5MoeModel", "Qwen3_5MoeConfig", id="qwen3_5_moe"),
     pytest.param("qwen4_exp", "Qwen4ExpModel", "Qwen4ExpConfig", id="qwen4_exp"),
 ]
 
