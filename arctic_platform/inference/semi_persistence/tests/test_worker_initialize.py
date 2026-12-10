@@ -161,9 +161,9 @@ def env(monkeypatch):
     spec = importlib.util.spec_from_file_location("worker_under_test", _WORKER)
     worker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker)
-    monkeypatch.setattr(worker, "_create_async_engine_args", env.engine_args)
-    monkeypatch.setattr(worker, "_resolve_chat_mode", lambda *a: (None, False))
-    monkeypatch.setattr(worker, "_ensure_router_replay_vllm_patches", noop)
+    monkeypatch.setattr(builder, "_create_async_engine_args", env.engine_args)
+    monkeypatch.setattr(builder, "_resolve_chat_mode", lambda *a: (None, False))
+    monkeypatch.setattr(builder, "_ensure_router_replay_vllm_patches", noop)
     monkeypatch.setattr(
         worker.InferenceWorker.__ray_metadata__.modified_class,
         "_register_router_replay_shm",
@@ -174,6 +174,7 @@ def env(monkeypatch):
         lambda self, kwargs, rr_kwargs=None: env.record(
             "router_replay_tx", bool(kwargs.get("enable_return_routed_experts"))))
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
+    env.builder = builder
     env.worker = worker
     return env
 
@@ -258,16 +259,18 @@ def test_semi_p_dumps_without_a_dropped_reasoning_parser(env):
 
 
 def test_semi_p_loads_the_checkpoint_adapter_into_the_restored_engine(
-        env, monkeypatch):
-    async def load(self, lora_path):
-        env.record("load_checkpoint_lora_adapter", self.llm, lora_path)
+        env, monkeypatch, tmp_path):
+    async def load(llm, lora_path):
+        env.record("load_checkpoint_lora_adapter", llm, lora_path)
+        return env.builder.CheckpointLora(int_id=1, name="default", is_3d=False)
 
-    monkeypatch.setattr(env.worker.InferenceWorker.__ray_metadata__.modified_class,
-                        "_load_checkpoint_lora_adapter", load)
-    _initialize(env, semi_p=True, lora_adapter_path="/lora")
+    monkeypatch.setattr(env.builder, "_load_checkpoint_lora", load)
+    (tmp_path / "adapter_config.json").write_text("{}")
+    worker = _initialize(env, semi_p=True, lora_adapter_path=str(tmp_path))
     [(kwargs, _, _)] = env.called("restore_and_attach")
     assert "lora_adapter_path" not in kwargs
-    assert env.called("load_checkpoint_lora_adapter") == [(env.attached, "/lora")]
+    assert env.called("load_checkpoint_lora_adapter") == [(env.attached, str(tmp_path))]
+    assert worker._active_lora_int_id == 1
 
 
 def test_semi_p_serves_router_replay(env):

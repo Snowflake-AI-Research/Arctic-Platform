@@ -5,8 +5,6 @@ import contextlib
 import logging
 import math
 import os
-import random
-import shutil
 import sys
 import tempfile
 import time
@@ -19,29 +17,20 @@ import ray
 
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
 
-from arctic_platform.inference.envs import arctic_inference_effective_enabled
 from arctic_platform.inference.server.chat import ChatModel
 from arctic_platform.inference.server.engine_builder import (
     _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
     _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
     _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
-    _begin_engine_startup_capture,
-    _console_tail,
-    _create_async_engine_args,
-    _end_engine_startup_capture,
-    _engine_startup_error,
-    _ensure_arctic_vllm_patches,
-    _ensure_router_replay_vllm_patches,
-    _env_float,
-    _env_int,
-    _grammar_stop_token_ids,
-    _is_address_in_use_error,
-    _pop_router_replay_engine_kwargs,
-    _resolve_chat_mode,
-    _validate_muse_spark_sampling,
-    _validate_mla_lora_targets,
+    _finish,
+    _pop_semi_p_options,
+    _prepare,
+    _start,
+    _start_async_llm,
 )
-from arctic_platform.inference.server.metrics import RingStatLogger, get_collector
+# Re-exported for callers that import it from here; patch it on engine_builder, where the build calls it.
+from arctic_platform.inference.server.engine_builder import _create_async_engine_args  # noqa: F401
+from arctic_platform.inference.server.metrics import get_collector
 from arctic_platform.inference.server.streaming import (
     StreamingWorkerMixin,
     stream_lifecycle_change,
@@ -59,11 +48,7 @@ from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     stage_sampling_params as _stage_dense_prompt_logprobs,
     take_dense as _take_dense_prompt_logprobs,
 )
-from arctic_platform.inference.vllm.required_patches import log_required_vllm_patches
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
-from arctic_platform.inference.vllm.xgrammar_stop_mask import (
-    ensure_xgrammar_stop_mask_fix,
-)
 
 logger = logging.getLogger("arctic_platform.inference.server")
 
@@ -625,35 +610,9 @@ class InferenceWorker(StreamingWorkerMixin):
                 "Cleared empty CUDA_VISIBLE_DEVICES before vLLM engine init"
             )
 
-        # `reasoning_parser` is used by vLLM structured outputs to avoid
-        # constraining reasoning tokens.
-        reasoning_parser_name = engine_kwargs.get("reasoning_parser")
-        # Chat-mode overrides of CHAT_MODELS (see ModelConfig), not engine args.
-        # chat_reasoning_parser leaves /generate (think prefill, reasoning
-        # split, action masks) on the job's own parser.
-        tool_call_parser = engine_kwargs.pop("tool_call_parser", None)
-        chat_reasoning_parser = engine_kwargs.pop("chat_reasoning_parser", None)
-        self._return_reasoning_content = bool(engine_kwargs.pop("return_reasoning_content", False))
-        lora_adapter_path = engine_kwargs.pop("lora_adapter_path", None)
-        lora_peft_config = engine_kwargs.pop("lora_peft_config", None)
-        checkpoint_peft_config = None
-        if lora_adapter_path:
-            import json
-            with open(os.path.join(lora_adapter_path, "adapter_config.json")) as adapter_file:
-                checkpoint_peft_config = json.load(adapter_file)
-
         # Semi-persistence: restore a pre-warmed CRIU image instead of a cold
-        # vLLM load. Pop the flags before AsyncEngineArgs (which rejects unknown
-        # kwargs); if set, the loop below restores where it would build.
-        semi_p = bool(engine_kwargs.pop("semi_p", False))
-        # Popped unconditionally even though it is no longer a config field: a
-        # dss that predates the derived image cache still sends it, and
-        # BaseConfig's extra="allow" would carry it into AsyncEngineArgs.
-        engine_kwargs.pop("semi_p_model_dir", None)
-        # The other node-partitions of an engine whose TP group spans pods. Popped the
-        # same way and for the same reason: AsyncEngineArgs rejects what it
-        # does not know, and Ray actor handles are certainly that.
-        semi_p_agents = engine_kwargs.pop("semi_p_agents", None)
+        # vLLM load; if set, _start restores where it would build.
+        semi_p, semi_p_agents = _pop_semi_p_options(engine_kwargs)
 
         from arctic_platform.inference.semi_persistence import matched_baseline
         if not semi_p and matched_baseline.requested():
@@ -661,188 +620,43 @@ class InferenceWorker(StreamingWorkerMixin):
             logger.info("%s=1: plain engine matched to semi_p's collective setup: %s",
                         matched_baseline.MATCH_ENV, ", ".join(changed) or "nothing to change below TP 2")
 
-        # Force-load vLLM general_plugins before constructing AsyncEngineArgs.
-        # vLLM normally calls load_general_plugins() in
-        # AsyncEngineArgs.__post_init__, which runs *after* __init__ has
-        # already validated kwargs against the un-patched field set.
-        import vllm.plugins
-        vllm.plugins.load_general_plugins()
+        prepared = _prepare(engine_kwargs)
+        if semi_p:
+            from arctic_platform.inference.server.semip_frontend import restore_and_attach
 
-        arctic_enabled = arctic_inference_effective_enabled()
-        if arctic_enabled:
-            # Some PrimeRL uv envs import arctic_platform.inference from PYTHONPATH
-            # without installed entrypoint metadata, so load_general_plugins()
-            # cannot discover the Arctic plugin. Apply the same patches
-            # directly when ArcticInference is explicitly enabled.
-            _ensure_arctic_vllm_patches()
+            def start(vllm_config):
+                return restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
         else:
-            engine_kwargs.pop("forest_cascade_attn_configs", None)
-
-        _ensure_router_replay_vllm_patches()
-        ensure_xgrammar_stop_mask_fix()
-
-        from vllm.v1.engine.async_llm import AsyncLLM
-
-        router_replay_engine_kwargs = _pop_router_replay_engine_kwargs(engine_kwargs)
-        engine_kwargs.setdefault(
-            "worker_extension_cls",
-            "arctic_platform.inference.server.weight_sync.WeightSyncExtension",
+            start = _start_async_llm
+        started = await _start(
+            prepared,
+            start=start,
+            before_start=lambda attempt_kwargs, vllm_config: self._register_router_replay_shm(
+                attempt_kwargs, vllm_config, model_id),
+            after_failed_attempt=self._cleanup_registered_router_replay_shm,
+            # The restore retries its own ports, so another attempt would only repeat a whole restore.
+            retry=not semi_p,
         )
-        max_attempts = _env_int("ARCTIC_VLLM_ENGINE_STARTUP_ATTEMPTS", 5)
-        retry_base_s = _env_float("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", 1.0)
-        for attempt in range(1, max_attempts + 1):
-            startup_error_dir = _begin_engine_startup_capture()
-            try:
-                attempt_kwargs = dict(engine_kwargs)
-                engine_args = _create_async_engine_args(
-                    attempt_kwargs,
-                    enable_arctic_patches=arctic_enabled,
-                )
-                try:
-                    vllm_config = engine_args.create_engine_config()
-                except RuntimeError as exc:
-                    if "think start/end tokens" not in str(exc):
-                        raise
-                    dropped = attempt_kwargs.pop("reasoning_parser", None)
-                    engine_kwargs.pop("reasoning_parser", None)
-                    logger.warning(
-                        "Tokenizer lacks think tokens; dropping reasoning_parser=%r",
-                        dropped,
-                    )
-                    reasoning_parser_name = None
-                    engine_args = _create_async_engine_args(
-                        attempt_kwargs,
-                        enable_arctic_patches=arctic_enabled,
-                    )
-                    vllm_config = engine_args.create_engine_config()
-                _validate_muse_spark_sampling(vllm_config)
-                _validate_mla_lora_targets(vllm_config.model_config, lora_peft_config)
-                _validate_mla_lora_targets(vllm_config.model_config, checkpoint_peft_config)
-                self._chat_model, self._chat_only_reasoner = _resolve_chat_mode(
-                    vllm_config, chat_reasoning_parser, tool_call_parser
-                )
-                self._structured_outputs_enabled_in_reasoning = bool(
-                    vllm_config.structured_outputs_config.enable_in_reasoning
-                )
-                self._register_router_replay_shm(attempt_kwargs, vllm_config, model_id)
-                if semi_p:
-                    from arctic_platform.inference.server.semip_frontend import restore_and_attach
-                    self.llm = await restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
-                else:
-                    self.llm = AsyncLLM.from_vllm_config(
-                        vllm_config,
-                        stat_loggers=[RingStatLogger],
-                    )
-                break
-            except BaseException as exc:
-                self._cleanup_registered_router_replay_shm()
-                # semi_p is not retried here: the restore retries its own
-                # ports, so another attempt would only repeat a whole restore.
-                if semi_p or attempt >= max_attempts or not _is_address_in_use_error(exc):
-                    tail = _console_tail()
-                    startup_exc = _engine_startup_error(exc, startup_error_dir)
-                    target = startup_exc if startup_exc is not None else exc
-                    if len(tail) > 0:
-                        target.add_note(f"Engine console tail (stdout, stderr):\n{tail}")
-                    if startup_exc is not None:
-                        raise startup_exc from exc
-                    raise
-                delay_s = retry_base_s * attempt + random.uniform(0.0, retry_base_s)
-                logger.warning(
-                    "vLLM engine startup hit address-in-use on attempt %d/%d; "
-                    "retrying in %.2fs",
-                    attempt,
-                    max_attempts,
-                    delay_s,
-                    exc_info=True,
-                )
-                await asyncio.sleep(delay_s)
-            finally:
-                _end_engine_startup_capture(startup_error_dir)
-        self._maybe_init_router_replay_tx(engine_kwargs, router_replay_engine_kwargs)
+        self.llm = started.llm
+        self._maybe_init_router_replay_tx(engine_kwargs, prepared.router_replay_engine_kwargs)
         if engine_kwargs.get("enable_return_routed_experts"):
             # The engine forces only the decoder layers' routing rows, which lead every capture row.
-            self._route_layers = vllm_config.model_config.get_total_num_hidden_layers()
+            self._route_layers = started.vllm_config.model_config.get_total_num_hidden_layers()
             await self._init_forced_routes()
-        # The live grammar now always masks the sampler's stop set, so replay
-        # mirrors it unconditionally. get_tokenizer() raises under
-        # skip_tokenizer_init, and such an engine cannot compile a grammar to
-        # replay in the first place.
-        if not vllm_config.model_config.skip_tokenizer_init:
-            self._grammar_stop_token_ids = _grammar_stop_token_ids(
-                vllm_config, self.llm.get_tokenizer())
-        self._maybe_init_reasoning_parser(reasoning_parser_name)
-        if lora_adapter_path:
-            await self._load_checkpoint_lora_adapter(lora_adapter_path)
+        built = await _finish(started)
+        self._chat_model = built.chat_model
+        self._chat_only_reasoner = built.chat_only_reasoner
+        self._reasoning_parser = built.reasoning_parser
+        self._grammar_stop_token_ids = built.grammar_stop_token_ids
+        self._return_reasoning_content = built.return_reasoning_content
+        self._structured_outputs_enabled_in_reasoning = built.structured_outputs_enabled_in_reasoning
+        if built.checkpoint_lora is not None:
+            self._active_lora_int_id = built.checkpoint_lora.int_id
+            self._active_lora_name = built.checkpoint_lora.name
+            self._active_lora_is_3d = built.checkpoint_lora.is_3d
+            self._served_checkpoint_lora_dir = built.checkpoint_lora.served_dir
         self.state = WorkerLifecycleState.READY
-        log_required_vllm_patches()
         logger.info("Worker %d initialized: model=%s", os.getpid(), engine_kwargs.get("model"))
-
-    async def _load_checkpoint_lora_adapter(self, lora_path: str) -> None:
-        import json
-
-        from vllm.lora.request import LoRARequest
-
-        cfg_path = os.path.join(lora_path, "adapter_config.json")
-        is_3d = False
-        if os.path.isfile(cfg_path):
-            with open(cfg_path) as f:
-                adapter_cfg = json.load(f)
-            is_3d = bool(isinstance(adapter_cfg, dict) and adapter_cfg.get("target_parameters"))
-        request = LoRARequest(
-            lora_name="default",
-            lora_int_id=1,
-            lora_path=await self._served_checkpoint_lora_path(lora_path),
-            load_inplace=True,
-            is_3d_lora_weight=is_3d,
-        )
-        added = await self.llm.add_lora(request)
-        if not added:
-            raise RuntimeError(f"vLLM failed to load LoRA adapter from {lora_path}")
-        # vLLM only checks leaf names on load; a module that matches no served layer is silently dropped.
-        unbound_per_rank = await self.llm.collective_rpc("unbound_lora_modules", args=(1,))
-        never_bound = set.intersection(*(set(names) for names in unbound_per_rank)) if unbound_per_rank else set()
-        if never_bound:
-            raise RuntimeError(
-                f"LoRA adapter {lora_path} has {len(never_bound)} module(s) that match no served module, "
-                f"e.g. {sorted(never_bound)[:3]}"
-            )
-        self._active_lora_int_id = 1
-        self._active_lora_name = "default"
-        self._active_lora_is_3d = is_3d
-        logger.info("Loaded checkpoint LoRA adapter from %s (3d=%s)", lora_path, is_3d)
-
-    async def _served_checkpoint_lora_path(self, lora_path: str) -> str:
-        """``lora_path``, or a copy whose tensor names use the served module tree (as LoRA weight sync remaps them)."""
-        from safetensors import safe_open
-        from safetensors.torch import save_file
-
-        weights_path = os.path.join(lora_path, "adapter_model.safetensors")
-        if not os.path.isfile(weights_path):
-            return lora_path
-        with safe_open(weights_path, framework="pt") as handle:
-            names = list(handle.keys())
-            served = (await self.llm.collective_rpc("served_lora_names", args=(names,)))[0]
-            if served == names:
-                return lora_path
-            tensors = {served_name: handle.get_tensor(name) for name, served_name in zip(names, served)}
-            metadata = handle.metadata()
-        # vLLM may reload the adapter from this path after an LRU eviction, so it lives as long as the worker.
-        self._served_checkpoint_lora_dir = tempfile.TemporaryDirectory(prefix="arctic-checkpoint-lora-")
-        served_dir = self._served_checkpoint_lora_dir.name
-        shutil.copy(os.path.join(lora_path, "adapter_config.json"), served_dir)
-        save_file(tensors, os.path.join(served_dir, "adapter_model.safetensors"), metadata=metadata)
-        logger.info("Remapped checkpoint LoRA adapter %s to served module names under %s", lora_path, served_dir)
-        return served_dir
-
-    def _maybe_init_reasoning_parser(self, reasoning_parser_name: str | None) -> None:
-        if not reasoning_parser_name:
-            return
-        from vllm.reasoning import ReasoningParserManager
-
-        parser_cls = ReasoningParserManager.get_reasoning_parser(reasoning_parser_name)
-        self._reasoning_parser = parser_cls(self.llm.get_tokenizer())
-        logger.info("Worker %d reasoning parser enabled: %s", os.getpid(), reasoning_parser_name)
 
     def _is_reasoning_open(self, prompt_ids: Any) -> bool:
         """Whether the last think-start token comes after the last think-end token."""

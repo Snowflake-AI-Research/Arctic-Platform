@@ -110,8 +110,8 @@ def test_initialize_rejects_kv_b_lora_on_mla_before_engine_start(monkeypatch, tm
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
     for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches",
                  "ensure_xgrammar_stop_mask_fix"):
-        monkeypatch.setattr(worker_mod, name, lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
     kwargs = {"model": "test-model", "lora_peft_config": {"target_modules": synced}}
     if checkpoint:
         (tmp_path / "adapter_config.json").write_text(json.dumps({"target_modules": checkpoint}))
@@ -181,11 +181,11 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch, c
             return cls()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
     monkeypatch.setattr(
-        worker_mod,
+        builder_mod,
         "_create_async_engine_args",
         lambda kwargs, **_ignored: FakeEngineArgs(),
     )
@@ -194,13 +194,52 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch, c
 
     worker_cls = InferenceWorker.__ray_metadata__.modified_class
     worker = worker_cls()
+    cleanups = []
+    worker._cleanup_registered_router_replay_shm = lambda: cleanups.append(True)
 
     asyncio.run(worker.initialize({"model": "test-model"}, model_id="job-1"))
 
     assert len(calls) == 2
+    assert cleanups == [True], "router-replay shm is released after each failed attempt"
     assert sum("ran required vLLM patches:" in rec.getMessage() for rec in caplog.records) == 1
     assert worker.state == WorkerLifecycleState.READY
     assert isinstance(worker.llm, FakeAsyncLLM)
+
+
+def test_initialize_keeps_the_remapped_checkpoint_lora_dir(monkeypatch, tmp_path):
+    import tempfile
+
+    class FakeEngineArgs:
+        def create_engine_config(self):
+            return types.SimpleNamespace(
+                structured_outputs_config=types.SimpleNamespace(enable_in_reasoning=False),
+                model_config=types.SimpleNamespace(skip_tokenizer_init=True, architecture="LlamaForCausalLM"),
+            )
+
+    class FakeAsyncLLM:
+        @classmethod
+        def from_vllm_config(cls, vllm_config, stat_loggers):
+            return cls()
+
+    served_dir = tempfile.TemporaryDirectory(prefix="arctic-checkpoint-lora-")
+
+    async def load_lora(llm, lora_path):
+        return builder_mod.CheckpointLora(int_id=1, name="default", is_3d=False, served_dir=served_dir)
+
+    _install_fake_vllm(monkeypatch, FakeAsyncLLM)
+    for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches", "ensure_xgrammar_stop_mask_fix"):
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
+    monkeypatch.setattr(builder_mod, "_load_checkpoint_lora", load_lora)
+    (tmp_path / "adapter_config.json").write_text("{}")
+    worker = InferenceWorker.__ray_metadata__.modified_class()
+
+    asyncio.run(worker.initialize({"model": "test-model", "lora_adapter_path": str(tmp_path)}, model_id="job-1"))
+
+    # vLLM reloads an evicted adapter from this directory, so the worker must hold it.
+    assert worker._served_checkpoint_lora_dir is served_dir
+    assert os.path.isdir(served_dir.name)
+    assert worker._active_lora_int_id == 1
 
 
 @pytest.mark.parametrize(
@@ -233,10 +272,9 @@ def test_initialize_starts_engine_on_ascending_visible_devices(monkeypatch, assi
             return cls()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches",
-                 "ensure_xgrammar_stop_mask_fix", "ensure_spec_decode_grammar_fix"):
-        monkeypatch.setattr(worker_mod, name, lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
+    for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches", "ensure_xgrammar_stop_mask_fix"):
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
     if assigned is None:
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     else:
@@ -278,11 +316,11 @@ def test_initialize_drops_reasoning_parser_when_tokenizer_lacks_think_tokens(
             return cls()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
     monkeypatch.setattr(
-        worker_mod,
+        builder_mod,
         "_create_async_engine_args",
         lambda kwargs, **_ignored: FakeEngineArgs(kwargs),
     )
@@ -320,10 +358,10 @@ def _initialize_with_failing_engine_core(monkeypatch, tmp_path):
             raise RuntimeError("Engine core initialization failed. See root cause above. Failed core proc(s): {}")
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
     worker = InferenceWorker.__ray_metadata__.modified_class()
 
     # A Ray worker's stdout/stderr are files under the session's logs/ directory.
@@ -396,10 +434,10 @@ def _initialize_with_engine_attempts(monkeypatch, tmp_path, attempts):
             attempts[len(seen_dirs) - 1]()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_ATTEMPTS", str(len(attempts)))
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
     worker = InferenceWorker.__ray_metadata__.modified_class()
