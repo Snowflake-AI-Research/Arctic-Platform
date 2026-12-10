@@ -156,6 +156,35 @@ def freeze_fp8_weights_and_scales(model: nn.Module) -> int:
     return frozen
 
 
+def freeze_moe_router(model: nn.Module) -> int:
+    """Freeze the router of every MoE block, so training leaves routing as the checkpoint has it.
+
+    An MoE block is a module with an ``experts`` submodule. Its router is its ``router`` submodule (the custom
+    implementations, and Hugging Face models such as GPT-OSS) or else its ``gate`` submodule (Hugging Face models
+    such as Qwen3.5-MoE, and Inkling). Every parameter of the router is frozen, including any adapter PEFT added to
+    it. Other gates in the block, such as Qwen3.5-MoE's ``shared_expert_gate``, keep training. Returns the number of
+    parameters frozen; raises when the model has no MoE block or a block whose router this cannot find.
+    """
+    routers = 0
+    seen: set[int] = set()
+    for name, module in model.named_modules():
+        if not isinstance(getattr(module, "experts", None), nn.Module):
+            continue
+        router = getattr(module, "router", None)
+        if not isinstance(router, nn.Module):
+            router = getattr(module, "gate", None)
+        if not isinstance(router, nn.Module):
+            raise ValueError(f"moe.freeze_router: MoE block {name!r} has no router or gate submodule to freeze")
+        routers += 1
+        for parameter in router.parameters():
+            if id(parameter) not in seen:
+                seen.add(id(parameter))
+                parameter.requires_grad_(False)
+    if routers == 0:
+        raise ValueError("moe.freeze_router: the model has no MoE router to freeze; is it a MoE model?")
+    return len(seen)
+
+
 @functools.lru_cache(maxsize=None)
 def _load_hf_config(model_path_or_name: str) -> PretrainedConfig | None:
     """Load the HuggingFace config, or None when no config file exists.
