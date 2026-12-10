@@ -37,6 +37,7 @@ import time
 from collections.abc import AsyncIterator
 from collections.abc import Iterable
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 from typing_extensions import Self
@@ -75,6 +76,7 @@ from arctic_platform.client.transport import Request
 from arctic_platform.client.transport import Transport
 from arctic_platform.client.transport import initialize_or_cleanup
 from arctic_platform.client.transport import wait_or_cleanup
+from arctic_platform.common import packed_rows
 
 
 def make_transport(client_config: ArcticClientConfig, server_state: Any = None) -> Transport:
@@ -89,6 +91,20 @@ def make_transport(client_config: ArcticClientConfig, server_state: Any = None) 
     from arctic_platform.client.transports.onprem import OnPremTransport
 
     return OnPremTransport(backend_config, server_state=server_state)
+
+
+_PACKED_ROW_OPS = frozenset({"forward", "forward-backward"})
+
+
+def _packed(config: ArcticClientConfig, request: Request) -> Request:
+    """``request`` with its row tensors as one packed frame when ``config.packed_requests`` asks for it.
+
+    Done here, above the transport, so every backend is sent the same body and its server decodes it
+    (``packed_rows.unpack_if_packed`` on-prem, the Cortex job's own decode there).
+    """
+    if config.packed_requests and request.op in _PACKED_ROW_OPS:
+        return replace(request, body=packed_rows.pack_request(request.body))
+    return request
 
 
 def _check_weight_format(config: ArcticClientConfig, weight_format: str | None) -> None:
@@ -215,7 +231,7 @@ class ArcticClient(_ArcticClientCore):
     """The blocking frontend: every op shared by SFT and RL."""
 
     def _call(self, request: Request) -> dict | list[dict]:
-        out = self.transport.call(request)
+        out = self.transport.call(_packed(self.config, request))
         _maybe_print_server_profile(request.op, out)
         return out
 
@@ -443,7 +459,7 @@ class AsyncArcticClient(_ArcticClientCore):
     """The awaitable frontend; the async twin of `ArcticClient`."""
 
     async def _acall(self, request: Request) -> dict | list[dict]:
-        out = await self.transport.acall(request)
+        out = await self.transport.acall(_packed(self.config, request))
         _maybe_print_server_profile(request.op, out)
         return out
 

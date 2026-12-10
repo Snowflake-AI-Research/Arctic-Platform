@@ -171,6 +171,24 @@ def test_sp_execution_ray_collects_logical_callbacks_and_rows_once(monkeypatch, 
     assert len([event for event in events if isinstance(event, tuple) and event[0] == "worker"]) == 4
 
 
+@pytest.mark.parametrize("backward", [True, False])
+def test_the_on_prem_server_accepts_a_packed_request_as_it_does_a_dense_one(monkeypatch, backward):
+    from arctic_platform.common import packed_rows
+
+    results = []
+    for packed in (False, True):
+        with monkeypatch.context() as scoped:  # each run wraps the real loss, not the previous run's wrapper
+            server, _, request, events = _sp_execution_server(scoped)
+            body = packed_rows.pack_request(request) if packed else request
+            assert packed_rows.is_packed(body) is packed
+            method = server.forward_backward if backward else server.forward
+            results.append((asyncio.run(method(1, body)), events))
+    (dense, dense_events), (packed, packed_events) = results
+    assert packed["avg_loss"] == dense["avg_loss"] and packed["metrics"] == dense["metrics"]
+    assert torch.equal(packed["batch"]["output"], dense["batch"]["output"])
+    assert packed_events == dense_events
+
+
 def test_sp_execution_ray_rejects_returned_membership_drift(monkeypatch):
     server, _, request, events = _sp_execution_server(monkeypatch)
     model = server.training_workers[0].forward_backward

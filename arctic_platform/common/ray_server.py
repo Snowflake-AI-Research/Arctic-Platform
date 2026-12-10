@@ -39,6 +39,7 @@ from arctic_platform._dependency_groups import require_any_dep_group
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
 from arctic_platform.common.deepspeed_worker import spawn_and_initialize_workers
 from arctic_platform.common.packed_rows import pack_shard
+from arctic_platform.common.packed_rows import unpack_if_packed
 from arctic_platform.common.ray_cluster import init_ray_cluster
 from arctic_platform.common.server import ArcticRLServerState
 from arctic_platform.common.utils import finalize_fwd_bwd_metrics
@@ -1081,6 +1082,7 @@ class ArcticRLRayServer:
         # body = zlib.decompress(body)
         # timers.stop_and_print_elapsed(tname)
 
+        batch = unpack_if_packed(batch)  # a client may send the request as a packed-rows frame
         loss_object = prepare_request_loss(batch)
         _check_request_action_masks(batch, loss_object, self.jobs[job_id])
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
@@ -1171,6 +1173,7 @@ class ArcticRLRayServer:
         if not workers:
             raise ValueError(f"Job {job_id} ({job_type}) has no DeepSpeed workers")
 
+        batch = unpack_if_packed(batch)  # a client may send the request as a packed-rows frame
         loss_object = prepare_request_loss(batch)
         _check_request_action_masks(batch, loss_object, info)
         sp_size = resolve_parallelism_degree(info.get("sp_size"), "sp_size")

@@ -459,3 +459,18 @@ def test_a_request_with_nothing_to_pack_is_returned_unchanged():
     body = {"prompts": [[1, 2]], "sampling_params": {"max_tokens": 4}}
     assert pack_request(body) == body
     assert unpack_request(body) == body
+
+
+def test_unpack_if_packed_decodes_a_packed_body_and_passes_any_other_body_through():
+    body = {"batch": verl_batch(2, 3, 12, 8), "meta": {"max_prompt_len": 4}}
+    assert_same(packed_rows.unpack_if_packed(pack_request(body))["batch"], body["batch"])
+    assert packed_rows.unpack_if_packed(body) is body
+    assert packed_rows.unpack_if_packed(b"raw") == b"raw"
+
+
+@pytest.mark.parametrize("value, expected", [("1", True), ("true", True), (" Yes ", True), ("0", False), ("", False)])
+def test_requested_by_env_reads_the_shared_switch(monkeypatch, value, expected):
+    monkeypatch.setenv(packed_rows.ENV_REQUESTED, value)
+    assert packed_rows.requested_by_env() is expected
+    monkeypatch.delenv(packed_rows.ENV_REQUESTED)
+    assert packed_rows.requested_by_env() is False

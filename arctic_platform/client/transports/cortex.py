@@ -56,7 +56,6 @@ from arctic_platform.client.transport import JOB_TYPES
 from arctic_platform.client.transport import JobHandles
 from arctic_platform.client.transport import Request
 from arctic_platform.client.transport import Transport
-from arctic_platform.common import packed_rows
 
 logger = logging.getLogger(__name__)
 
@@ -135,9 +134,6 @@ def check_zorro_advertised(job: dict) -> None:
                 "ds_worker_config.prefix_sharing needs a server that supports training_config.zorro, but the job "
                 f"reports zorro={training_config.get('zorro')!r} (config_status={status!r}): {reason}"
             )
-
-
-_PACKED_ROW_OPS = frozenset({"forward", "forward-backward"})
 
 
 def requests_zorro(sub_jobs: list[dict]) -> bool:
@@ -723,8 +719,6 @@ class CortexTransport(Transport):
     def _submit(self, request: Request, route: _Route | None = None) -> tuple[_Route, Future]:
         route = route or _route(request.op)
         request = self._router_replay_request(request)
-        if self.config.packed_requests and request.op in _PACKED_ROW_OPS:
-            request = replace(request, body=packed_rows.pack_request(request.body))
         url, sends = route.prepare(self._prefix, request)
         return route, self._on_loop(self._deliver(route, request, url, sends))
 

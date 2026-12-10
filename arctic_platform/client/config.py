@@ -44,6 +44,7 @@ from pydantic_settings import BaseSettings
 from pydantic_settings import SettingsConfigDict
 from typing_extensions import Self
 
+from arctic_platform.common import packed_rows
 from arctic_platform.common.config import validate_peft_config
 
 JobId = int | str
@@ -135,13 +136,6 @@ class CortexConfig(BaseSettings):
         ge=300,
         le=604_800,
         description="cortex: seconds a job may wait for capacity before the server fails it (default 24h).",
-    )
-    packed_requests: bool = Field(
-        False,
-        description=(
-            "cortex: send forward and forward-backward rows as a packed-rows frame (real tokens only, shared prompts "
-            "once). The server must decode the frame; off sends dense rows. Also ARCTIC_CORTEX_PACKED_REQUESTS."
-        ),
     )
 
     @model_validator(mode="after")
@@ -269,6 +263,16 @@ class ArcticClientConfig(BaseModel):
     training: TrainingConfig = Field(default_factory=TrainingConfig, description="Training job settings.")
     sampling: SamplingConfig = Field(
         default_factory=SamplingConfig, description="Sampling / log-prob engine settings."
+    )
+
+    # Every backend's server decodes a packed frame, so this is one setting for all of them.
+    packed_requests: bool = Field(
+        default_factory=packed_rows.requested_by_env,
+        description=(
+            "Send forward and forward-backward rows as a packed-rows frame (real tokens only, shared prompts once)"
+            " instead of dense [B, S] tensors. Same on every backend. Default off; ARCTIC_PACKED_REQUESTS=1 turns"
+            " it on."
+        ),
     )
 
     # Backend-specific settings; the concrete type selects the deployment target.

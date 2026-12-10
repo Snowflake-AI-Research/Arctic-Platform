@@ -28,11 +28,13 @@ can restore, and the rows of one prompt group repeat the same prompt. :func:`pac
 :func:`unpack_rows` returns the dense tensors, bit for bit (the sign of a zero in the padding aside). A tensor whose
 padding is mostly not one value, whose mask is not 0/1, or that is not derived as expected falls back to being sent
 dense, so the frame is lossless for any input.
-Nothing here depends on a backend: the Cortex client and the on-prem server use the same frame.
+Nothing here depends on a backend: a client packs the same way for either, and the on-prem server and the Cortex job
+each decode it.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from typing import Any
 from typing import Optional
@@ -435,6 +437,21 @@ def unpack_request(body: Mapping[str, Any]) -> dict:
         section, _, key = name.partition(".")
         request[section][key] = tensor
     return {key: request[key] for key in frame["request_order"]}
+
+
+ENV_REQUESTED = "ARCTIC_PACKED_REQUESTS"
+
+
+def requested_by_env() -> bool:
+    """The default of every client's ``packed_requests`` setting: on when ``ARCTIC_PACKED_REQUESTS`` is 1, true,
+    yes or on. Off otherwise, so a client sends dense rows unless asked."""
+    return os.environ.get(ENV_REQUESTED, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def unpack_if_packed(body: Any) -> Any:
+    """The dense request ``body`` carries when it is a packed frame, else ``body`` itself: what a server calls on a
+    request body so a client may send either."""
+    return unpack_request(body) if is_packed(body) else body
 
 
 # ── server -> worker shards ────────────────────────────────────────────────────────────────────────────────────────

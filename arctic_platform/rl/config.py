@@ -24,6 +24,8 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 
+from arctic_platform.common import packed_rows
+
 
 class ArcticRLClientConfig(BaseModel):
     checkpoint_path: Optional[str] = None
@@ -81,6 +83,14 @@ class ArcticRLClientConfig(BaseModel):
         description=(
             "With cuda_ipc, stream one gathered param at a time to bound peak extra GPU memory to one param/GPU "
             "instead of the whole model. Optional override on sync_weights()."
+        ),
+    )
+
+    packed_requests: bool = Field(
+        default_factory=packed_rows.requested_by_env,
+        description=(
+            "Send forward and forward-backward rows as a packed-rows frame (real tokens only, shared prompts once). "
+            "Same setting as ArcticClientConfig.packed_requests; ARCTIC_PACKED_REQUESTS=1 turns it on."
         ),
     )
 

@@ -12,27 +12,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""``packed_requests`` is one client setting for every backend: the same packed body goes to either transport."""
 
+import asyncio
 import base64
 
 import pytest
 import torch
 
 from arctic_platform import wire
+from arctic_platform.client.base import ArcticClient
+from arctic_platform.client.base import AsyncArcticClient
+from arctic_platform.client.config import ArcticClientConfig
 from arctic_platform.client.config import CortexConfig
+from arctic_platform.client.config import OnPremConfig
+from arctic_platform.client.transport import JobHandles
 from arctic_platform.client.transport import Request
 from arctic_platform.client.transports import cortex as cortex_module
 from arctic_platform.client.transports.cortex import CortexTransport
 from arctic_platform.common import packed_rows
+from arctic_platform.rl.config import ArcticRLClientConfig
+from arctic_platform.rl.ray_client import ArcticRLRayClient
 
 ROWS, COLUMNS = 4, 64
-
-
-def _transport(packed_requests):
-    result = object.__new__(CortexTransport)
-    result.config = CortexConfig(base_url="http://gs.test", packed_requests=packed_requests)
-    result._router_replay_sampling_ids = {}
-    return result
+BACKENDS = {"onprem": lambda: OnPremConfig(), "cortex": lambda: CortexConfig(base_url="http://gs.test")}
 
 
 def _rows():
@@ -43,23 +46,12 @@ def _rows():
     return {"input_ids": input_ids, "attention_mask": mask, "position_ids": position_ids, "loss_mask": mask.clone()}
 
 
-def _body(operation):
+def _body(shape):
+    """The two request layouts: on-prem's ``{batch, meta, processing}`` and Cortex's ``{args, kwargs, context}``."""
     rows = _rows()
-    if operation == "forward-backward":
-        return {"batch": rows}
+    if shape == "batch":
+        return {"batch": rows, "meta": {"max_prompt_len": 8}, "processing": {"loss_fn": "grpo"}}
     return {"args": (), "kwargs": rows, "context": {"input_ids": rows["input_ids"].clone()}}
-
-
-def _sent_frame(transport, monkeypatch, operation, body):
-    captured = []
-    monkeypatch.setattr(transport, "_deliver", lambda route, request, url, sends: captured.extend(sends))
-    monkeypatch.setattr(transport, "_on_loop", lambda result: result)
-    transport._submit(Request(op=operation, body=body, job_id="training"), cortex_module._route(operation))
-    frames = [
-        send["data"] if operation == "forward-backward" else base64.b64decode(send["json"]["payload"]["payload_b64"])
-        for send in captured
-    ]
-    return wire.decode_byte_chunks(frames, kind="request") if operation == "forward-backward" else frames[0]
 
 
 def _assert_same(actual, expected):
@@ -74,41 +66,157 @@ def _assert_same(actual, expected):
         assert actual == expected
 
 
+class _Recorder:
+    def __init__(self):
+        self.requests = []
+
+    def call(self, request):
+        self.requests.append(request)
+        return {}
+
+    async def acall(self, request):
+        return self.call(request)
+
+
+def _client(cls, backend, packed):
+    client = object.__new__(cls)
+    client.config = ArcticClientConfig(
+        model_name="m", training_gpus=1, log_prob_gpus=1, packed_requests=packed, backend=BACKENDS[backend]()
+    )
+    client.transport = _Recorder()
+    client.jobs = JobHandles(training=1, log_prob=2)
+    return client
+
+
 def test_packed_requests_is_off_unless_asked_for(monkeypatch):
-    assert CortexConfig(base_url="http://gs.test").packed_requests is False
-    monkeypatch.setenv("ARCTIC_CORTEX_PACKED_REQUESTS", "1")
-    assert CortexConfig(base_url="http://gs.test").packed_requests is True
+    monkeypatch.delenv("ARCTIC_PACKED_REQUESTS", raising=False)
+    assert ArcticClientConfig(model_name="m", training_gpus=1).packed_requests is False
+    assert ArcticRLClientConfig(model_name="m", training_gpus=1).packed_requests is False
+    monkeypatch.setenv("ARCTIC_PACKED_REQUESTS", "1")
+    assert ArcticClientConfig(model_name="m", training_gpus=1).packed_requests is True
+    assert ArcticRLClientConfig(model_name="m", training_gpus=1).packed_requests is True
+    assert ArcticClientConfig(model_name="m", training_gpus=1, packed_requests=False).packed_requests is False
+
+
+def test_the_legacy_config_setting_reaches_the_unified_client(monkeypatch):
+    from arctic_platform.integrations._cortex_dispatch import _to_unified_config
+
+    monkeypatch.delenv("ARCTIC_PACKED_REQUESTS", raising=False)
+    monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "http://gs.test")
+    for packed in (True, False):
+        legacy = ArcticRLClientConfig(model_name="m", training_gpus=1, packed_requests=packed)
+        assert _to_unified_config(legacy).packed_requests is packed
+
+
+@pytest.mark.parametrize("op", ["forward-backward", "forward"])
+@pytest.mark.parametrize("shape", ["batch", "kwargs"])
+def test_both_backends_are_sent_the_same_packed_body(op, shape):
+    body = _body(shape)
+    sent = {}
+    for backend in BACKENDS:
+        client = _client(ArcticClient, backend, packed=True)
+        call = client.fwd_bwd if op == "forward-backward" else client.fwd_no_grad
+        call(dict(body))
+        (request,) = client.transport.requests
+        assert request.op == op and packed_rows.is_packed(request.body)
+        _assert_same(packed_rows.unpack_request(request.body), body)
+        sent[backend] = request.body
+    _assert_same(sent["onprem"], sent["cortex"])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_the_async_client_packs_the_same_way(backend):
+    client = _client(AsyncArcticClient, backend, packed=True)
+    body = _body("batch")
+    asyncio.run(client.fwd_bwd(dict(body)))
+    (request,) = client.transport.requests
+    assert packed_rows.is_packed(request.body)
+    _assert_same(packed_rows.unpack_request(request.body), body)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_without_the_setting_rows_are_sent_dense(backend):
+    client = _client(ArcticClient, backend, packed=False)
+    body = _body("batch")
+    client.fwd_bwd(dict(body))
+    (request,) = client.transport.requests
+    assert not packed_rows.is_packed(request.body)
+    _assert_same(request.body, body)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_other_operations_are_never_packed(backend):
+    client = _client(ArcticClient, backend, packed=True)
+    body = {"batch": _rows()}
+    client._call(Request(op="generate", job_id=1, body=body))
+    assert client.transport.requests[0].body is body
+
+
+def _transport():
+    result = object.__new__(CortexTransport)
+    result.config = CortexConfig(base_url="http://gs.test")
+    result._router_replay_sampling_ids = {}
+    return result
+
+
+def _cortex_frame(monkeypatch, operation, body):
+    """The bytes the Cortex transport puts on the wire for ``body``, which the client has already packed."""
+    captured = []
+    transport = _transport()
+    monkeypatch.setattr(transport, "_deliver", lambda route, request, url, sends: captured.extend(sends))
+    monkeypatch.setattr(transport, "_on_loop", lambda result: result)
+    transport._submit(Request(op=operation, body=body, job_id="training"), cortex_module._route(operation))
+    frames = [
+        send["data"] if operation == "forward-backward" else base64.b64decode(send["json"]["payload"]["payload_b64"])
+        for send in captured
+    ]
+    return wire.decode_byte_chunks(frames, kind="request") if operation == "forward-backward" else frames[0]
 
 
 @pytest.mark.parametrize("operation", ["forward", "forward-backward"])
-def test_packed_requests_sends_packed_rows_that_decode_to_the_dense_body(monkeypatch, operation):
-    body = _body(operation)
-    decoded = wire.loads(_sent_frame(_transport(True), monkeypatch, operation, body))
+def test_cortex_puts_the_packed_body_on_the_wire_as_it_is(monkeypatch, operation):
+    body = _body("batch" if operation == "forward-backward" else "kwargs")
+    client = _client(ArcticClient, "cortex", packed=True)
+    (client.fwd_bwd if operation == "forward-backward" else client.fwd_no_grad)(dict(body))
+    packed = client.transport.requests[0].body
+    decoded = wire.loads(_cortex_frame(monkeypatch, operation, packed))
     assert packed_rows.is_packed(decoded)
     _assert_same(packed_rows.unpack_request(decoded), body)
 
 
-@pytest.mark.parametrize("operation", ["forward", "forward-backward"])
-def test_by_default_rows_are_sent_dense(monkeypatch, operation):
-    body = _body(operation)
-    decoded = wire.loads(_sent_frame(_transport(False), monkeypatch, operation, body))
-    assert not packed_rows.is_packed(decoded)
-    _assert_same(decoded, body)
-
-
-def test_other_operations_are_never_packed(monkeypatch):
-    captured = []
-    transport = _transport(True)
-    monkeypatch.setattr(transport, "_deliver", lambda route, request, url, sends: captured.append(request.body))
-    monkeypatch.setattr(transport, "_on_loop", lambda result: result)
-    body = {"batch": _rows()}
-    transport._submit(Request(op="step", body=body, job_id="training"), cortex_module._route("step"))
-    assert captured == [body]
-
-
 def test_router_replay_stays_in_the_frame_metadata_when_packed(monkeypatch):
-    body = {**_body("forward-backward"), "router_replay": {"sampling_job_id": "sampling", "identity_version": 1}}
-    frame = _sent_frame(_transport(True), monkeypatch, "forward-backward", body)
+    body = {**_body("batch"), "router_replay": {"sampling_job_id": "sampling", "identity_version": 1}}
+    client = _client(ArcticClient, "cortex", packed=True)
+    client.fwd_bwd(dict(body))
+    frame = _cortex_frame(monkeypatch, "forward-backward", client.transport.requests[0].body)
     assert wire.read_metadata(frame)["router_replay"] == {"sampling_job_id": "sampling", "identity_version": 1}
     decoded = wire.loads(frame)
     assert "router_replay" not in decoded and packed_rows.is_packed(decoded)
+
+
+class _RecordingServer:
+    def __init__(self):
+        self.bodies = []
+
+    async def forward_backward(self, job_id, body):
+        self.bodies.append(body)
+        return {}
+
+    async def forward(self, job_id, body):
+        self.bodies.append(body)
+        return {}
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_the_legacy_on_prem_client_honors_the_same_setting(packed):
+    client = object.__new__(ArcticRLRayClient)
+    client.config = ArcticRLClientConfig(model_name="m", training_gpus=1, packed_requests=packed)
+    client._training_job_id = 1
+    client._arctic_rl_ray_server = server = _RecordingServer()
+    body = _body("batch")
+    asyncio.run(client.fwd_bwd(dict(body)))
+    asyncio.run(client.fwd_no_grad(dict(body), reference_model=False))
+    assert len(server.bodies) == 2
+    for sent in server.bodies:
+        assert packed_rows.is_packed(sent) is packed
+        _assert_same(packed_rows.unpack_if_packed(sent), body)

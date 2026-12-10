@@ -29,6 +29,7 @@ from typing import Any
 import ray
 from ray.util.placement_group import remove_placement_group
 
+from arctic_platform.common import packed_rows
 from arctic_platform.rl.config import ArcticRLClientConfig
 from arctic_platform.rl.ray_server import ArcticRLRayServer
 from arctic_platform.rl.ray_server import ArcticRLRayServerState
@@ -113,6 +114,11 @@ class ArcticRLRayClient:
             "[ArcticRLRayClient] exit: created arctic_rl_ray_server:"
             f" {self._arctic_rl_ray_server=} {self._arctic_rl_ray_server_state=}"
         )
+
+    def _request_body(self, batch: dict) -> dict:
+        """``batch`` as the server is sent it: one packed-rows frame when ``config.packed_requests`` is on, as the
+        unified client does for every backend (the server decodes either)."""
+        return packed_rows.pack_request(batch) if self.config.packed_requests else batch
 
     def reconnect_config(self) -> ArcticRLClientConfig:
         """Return a serializable config that reconnects to the same pre-existing jobs.
@@ -301,8 +307,9 @@ class ArcticRLRayClient:
             batch = {**batch, "processing": processing}
         timers.stop_and_print_elapsed(tname)
         started = time.monotonic()
-        response = await self._arctic_rl_ray_server.forward_backward(self.training_job_id, batch)
-        _trace_call("forward-backward", batch, started)
+        sent = self._request_body(batch)
+        response = await self._arctic_rl_ray_server.forward_backward(self.training_job_id, sent)
+        _trace_call("forward-backward", sent, started)
         # tname = timers.start("xyz arctic_rl.ray_client outgoing processing 2")
         # response["batch"] = tensorize(response["batch"])
         # timers.stop_and_print_elapsed(tname)
@@ -315,8 +322,9 @@ class ArcticRLRayClient:
         job_id = self.log_prob_job_id if reference_model else self.training_job_id
         pr0(f"[ArcticRLRayClient] fwd_no_grad INPUT: {batch.keys()=} {reference_model=} {job_id=}")
         started = time.monotonic()
-        response = await self._arctic_rl_ray_server.forward(job_id, batch)
-        _trace_call("forward", batch, started)
+        sent = self._request_body(batch)
+        response = await self._arctic_rl_ray_server.forward(job_id, sent)
+        _trace_call("forward", sent, started)
         pr0(f"[ArcticRLRayClient] fwd_no_grad OUTPUT: {response.keys()=}")
         # response["batch"] = tensorize(response["batch"])
         return response
