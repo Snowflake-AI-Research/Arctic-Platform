@@ -907,6 +907,7 @@ RATIO_MASK_CONFIG_KEYS = frozenset(
         "ratio_mask_bounds_neg",
         "prob_diff_mask_max_pos",
         "prob_diff_mask_max_neg",
+        "prob_fall_mask_max",
         "seq_mask_stat",
         "seq_mask_bounds_pos",
         "seq_mask_bounds_neg",
@@ -963,6 +964,7 @@ class RatioMasks:
     ratio_bounds_neg: tuple[float, float] | None = None
     prob_diff_max_pos: float | None = None
     prob_diff_max_neg: float | None = None
+    prob_fall_max: float | None = None
     seq_stat: str = "mean_log_ratio"
     seq_bounds_pos: tuple[float, float] | None = None
     seq_bounds_neg: tuple[float, float] | None = None
@@ -991,6 +993,7 @@ class RatioMasks:
             ratio_bounds_neg=_config_bounds(config, "ratio_mask_bounds_neg", nonnegative=True),
             prob_diff_max_pos=_config_nonnegative(config, "prob_diff_mask_max_pos"),
             prob_diff_max_neg=_config_nonnegative(config, "prob_diff_mask_max_neg"),
+            prob_fall_max=_config_nonnegative(config, "prob_fall_mask_max"),
             seq_stat=seq_stat,
             seq_bounds_pos=seq_bounds_pos,
             seq_bounds_neg=seq_bounds_neg,
@@ -1014,6 +1017,7 @@ class RatioMasks:
         for name, value in (
             ("prob_diff_mask_max_pos", self.prob_diff_max_pos),
             ("prob_diff_mask_max_neg", self.prob_diff_max_neg),
+            ("prob_fall_mask_max", self.prob_fall_max),
             ("ratio_m2_threshold", self.m2_threshold),
         ):
             if value is not None:
@@ -1050,6 +1054,8 @@ def _ratio_mask_keep(
         ):
             if limit is not None:
                 drops[f"prob_diff_mask_{sign}_drop"] = sides[sign] & (gap > limit)
+    if masks.prob_fall_max is not None:
+        drops["prob_fall_mask_drop"] = loss_mask & (old_logprobs.exp() - logprobs.detach().exp() > masks.prob_fall_max)
     values = [log_ratio, sides["pos"].float(), sides["neg"].float()]
     if masks.seq_stat == "mean_k3":
         values.append(log_ratio.expm1() - log_ratio)
