@@ -105,6 +105,23 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
     return workers
 
 
+PIN_MEMORY_BACKENDS = ("torch", "framework")
+
+
+def apply_pin_memory_backend(backend: str) -> None:
+    """Select the host-memory pinning used by the training framework in this worker process.
+
+    ``"torch"`` keeps PyTorch's caching host allocator, which rounds each pinned buffer up to a power of two.
+    ``"framework"`` selects the training framework's own pinning: for DeepSpeed, its native backend
+    (``DS_PIN_MEMORY_BACKEND=native``), page-locked buffers of exact size, used by everything DeepSpeed pins through
+    its accelerator (the CPU optimizer and the ``framework`` activation-offload engine). Arctic Platform's own
+    ``arctic`` offload engine pins through PyTorch and is unaffected. Must run before the framework pins anything.
+    """
+    if backend not in PIN_MEMORY_BACKENDS:
+        raise ValueError(f"pin_memory_backend must be one of {PIN_MEMORY_BACKENDS}, got {backend!r}")
+    os.environ["DS_PIN_MEMORY_BACKEND"] = "native" if backend == "framework" else "torch"
+
+
 @ray.remote
 class DeepSpeedWorker:
     """Single-GPU worker for DeepSpeed training."""
@@ -143,6 +160,8 @@ class DeepSpeedWorker:
 
         if job_config.get("full_determinism", False):
             enable_full_determinism(seed=job_config.get("seed", 42))
+
+        apply_pin_memory_backend(job_config.get("pin_memory_backend", "torch"))
 
         # aws-ofi-nccl generates a per-process topology and hands it to NCCL by setting NCCL_TOPO_FILE to a
         # /proc/self/fd/<N> path (an in-memory fd). That handle is only valid in the process that created it: once

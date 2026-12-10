@@ -28,8 +28,8 @@ def apply_activation_offload(model: nn.Module, ctx: LoaderContext) -> None:
     if config is None or not config.enabled:
         raise ValueError("activation_offload patch requires an enabled patches.activation_offload config")
 
-    if config.engine == "deepspeed":
-        _enable_deepspeed_offload(model)
+    if config.engine == "framework":
+        _enable_framework_offload(model)
         return
 
     from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
@@ -44,8 +44,10 @@ def apply_activation_offload(model: nn.Module, ctx: LoaderContext) -> None:
         )
 
 
-def _enable_deepspeed_offload(model: nn.Module) -> None:
-    """Switch every layer's gradient checkpointing to DeepSpeed's native non-reentrant CPU-offload checkpoint.
+def _enable_framework_offload(model: nn.Module) -> None:
+    """Switch every layer's gradient checkpointing to the training framework's own CPU-offload checkpoint.
+
+    The training framework is DeepSpeed: its native non-reentrant CPU-offload checkpoint.
 
     Runs after the gradient_checkpointing patch (PATCH_ORDER), which set each Hugging Face
     ``GradientCheckpointingLayer``'s checkpoint function; DeepSpeed's helper replaces that function on every such layer
@@ -57,7 +59,7 @@ def _enable_deepspeed_offload(model: nn.Module) -> None:
         )
     except ImportError as exc:
         raise ImportError(
-            "activation_offload.engine='deepspeed' needs a DeepSpeed that provides "
+            "activation_offload.engine='framework' needs a DeepSpeed that provides "
             "deepspeed.runtime.activation_checkpointing.hf_tiled_rematerialization."
             "enable_native_activation_checkpoint_offload"
         ) from exc

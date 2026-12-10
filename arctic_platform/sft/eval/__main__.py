@@ -59,6 +59,28 @@ def _reset_stats(_self) -> None:
     # Runs inside the DeepSpeedWorker actor via __ray_call__, so the counters are the worker's own.
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
+    _reset_host_peak_rss()
+
+
+def _reset_host_peak_rss() -> None:
+    """Reset this process's peak RSS (VmHWM). Linux only; a no-op where /proc/self/clear_refs is not writable."""
+    try:
+        with open("/proc/self/clear_refs", "w") as f:
+            f.write("5")
+    except OSError:
+        pass
+
+
+def _host_peak_rss_gib() -> float | None:
+    """Peak RSS since the last reset, from /proc/self/status (VmHWM, kB); None where unavailable."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) / 2**20
+    except OSError:
+        return None
+    return None
 
 
 def _worker_stats(_self) -> dict:
@@ -67,6 +89,7 @@ def _worker_stats(_self) -> dict:
     return {
         "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20,
         "host_rss_gib": psutil.Process().memory_info().rss / 2**30,
+        "host_peak_rss_gib": _host_peak_rss_gib(),
     }
 
 
@@ -178,9 +201,18 @@ def main() -> None:
     )
     parser.add_argument(
         "--offload-engine",
-        choices=["arctic", "deepspeed"],
+        choices=["arctic", "framework"],
         default="arctic",
-        help="offload arms: activation_offload.engine (Arctic Platform hooks or DeepSpeed's native checkpoint)",
+        help=(
+            "offload arms: activation_offload.engine (Arctic Platform hooks or the training framework's own"
+            " checkpoint)"
+        ),
+    )
+    parser.add_argument(
+        "--pin-memory-backend",
+        choices=["torch", "framework"],
+        default="torch",
+        help="job pin_memory_backend: PyTorch's caching host allocator or the training framework's own pinning",
     )
     parser.add_argument(
         "--tile-forward",
@@ -196,6 +228,7 @@ def main() -> None:
 
     start = args.start_length if args.start_length is not None else at_wall(args.model, args.arm)
     eval_arms.OFFLOAD_ENGINE = args.offload_engine
+    eval_arms.PIN_MEMORY_BACKEND = args.pin_memory_backend
     if args.tile_forward:
         eval_arms.TILED_REMAT_TILE_FORWARD = True  # job_config reads it when it builds the worker config
     print(
@@ -232,12 +265,14 @@ def main() -> None:
             step_s=times,
             peak_gpu_mib=stats["peak_gpu_mib"] if stats else None,
             host_rss_gib=stats["host_rss_gib"] if stats else None,
+            host_peak_rss_gib=stats.get("host_peak_rss_gib") if stats else None,
         )
         finite = _all_finite(losses)
         # Printed before any restart so a failure is logged even if the restart fails.
         print(
             f"probe_end length={length} passed={result.passed} failure={result.failure} "
             f"peak_gpu_mib={result.peak_gpu_mib} host_rss_gib={result.host_rss_gib} "
+            f"host_peak_rss_gib={result.host_peak_rss_gib} "
             f"step_s={[round(t, 1) for t in times]} losses={losses} finite={finite}",
             flush=True,
         )
@@ -251,6 +286,7 @@ def main() -> None:
         "max_probes": args.max_probes,
         "tile_forward": eval_arms.TILED_REMAT_TILE_FORWARD,
         "offload_engine": eval_arms.OFFLOAD_ENGINE,
+        "pin_memory_backend": eval_arms.PIN_MEMORY_BACKEND,
         "tiled_remat_token_budget": eval_arms.TILED_REMAT_TOKEN_BUDGET,
     }
     write_history(args.out, args.model, args.arm, wall, history, settings=settings)

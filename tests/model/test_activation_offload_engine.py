@@ -29,37 +29,42 @@ _DS_HF = "deepspeed.runtime.activation_checkpointing.hf_tiled_rematerialization"
 
 def test_engine_defaults_to_arctic():
     assert ActivationOffloadPatch().engine == "arctic"
-    assert ActivationOffloadPatch(engine="deepspeed").engine == "deepspeed"
+    assert ActivationOffloadPatch(engine="framework").engine == "framework"
     with pytest.raises(ValidationError):
         ActivationOffloadPatch(engine="torch")
 
 
+def test_old_deepspeed_engine_value_is_rejected():
+    with pytest.raises(ValidationError):
+        ActivationOffloadPatch(engine="deepspeed")
+
+
 @pytest.mark.parametrize("gradient_checkpointing", [True, 1])
-def test_deepspeed_engine_accepts_per_layer_checkpointing(gradient_checkpointing):
-    patches = Patches(gradient_checkpointing=gradient_checkpointing, activation_offload={"engine": "deepspeed"})
-    assert patches.activation_offload.engine == "deepspeed"
+def test_framework_engine_accepts_per_layer_checkpointing(gradient_checkpointing):
+    patches = Patches(gradient_checkpointing=gradient_checkpointing, activation_offload={"engine": "framework"})
+    assert patches.activation_offload.engine == "framework"
 
 
-def test_deepspeed_engine_rejects_periodic_checkpointing():
+def test_framework_engine_rejects_periodic_checkpointing():
     with pytest.raises(ValidationError, match="every layer"):
-        Patches(gradient_checkpointing=2, activation_offload={"engine": "deepspeed"})
+        Patches(gradient_checkpointing=2, activation_offload={"engine": "framework"})
     # The Arctic Platform engine keeps working with periodic checkpointing.
     assert Patches(gradient_checkpointing=2, activation_offload={}).activation_offload.engine == "arctic"
 
 
 def test_patch_dispatches_on_engine(monkeypatch):
     calls = []
-    monkeypatch.setattr(offload_patch, "_enable_deepspeed_offload", lambda model: calls.append("deepspeed"))
+    monkeypatch.setattr(offload_patch, "_enable_framework_offload", lambda model: calls.append("framework"))
     from arctic_platform.model.implementations.gpu import activation_offload as arctic_impl
 
     monkeypatch.setattr(arctic_impl, "install_activation_offload", lambda *a, **k: calls.append("arctic"))
     model = types.SimpleNamespace(base_model=None)
-    for engine in ("deepspeed", "arctic"):
+    for engine in ("framework", "arctic"):
         spec = types.SimpleNamespace(
             patches=types.SimpleNamespace(activation_offload=ActivationOffloadPatch(engine=engine))
         )
         offload_patch.apply_activation_offload(model, types.SimpleNamespace(spec=spec))
-    assert calls == ["deepspeed", "arctic"]
+    assert calls == ["framework", "arctic"]
 
 
 def test_deepspeed_engine_replaces_every_layer_checkpoint_function(monkeypatch):
@@ -85,7 +90,7 @@ def test_deepspeed_engine_replaces_every_layer_checkpoint_function(monkeypatch):
     )
     model = Qwen3ForCausalLM(config)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    offload_patch._enable_deepspeed_offload(model)
+    offload_patch._enable_framework_offload(model)
     layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
     assert len(layers) == 2
     assert all(

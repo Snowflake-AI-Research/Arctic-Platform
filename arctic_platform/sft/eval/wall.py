@@ -38,6 +38,9 @@ class ProbeResult:
     step_s: list[float]
     peak_gpu_mib: float | None
     host_rss_gib: float | None
+    # Peak host RSS over the probe (VmHWM after a reset at probe start). host_rss_gib is sampled after the steps, which
+    # under-reports allocators that free pinned buffers once backward restores them.
+    host_peak_rss_gib: float | None = None
 
 
 def climb_then_bisect(

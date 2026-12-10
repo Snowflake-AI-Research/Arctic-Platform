@@ -41,19 +41,20 @@ class ActivationOffloadConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
     enabled: bool = Field(False, description="Stream checkpointed block boundaries to CPU.")
-    engine: Literal["arctic", "deepspeed"] = Field(
+    engine: Literal["arctic", "framework"] = Field(
         "arctic",
         description=(
             'Offload implementation. "arctic": Arctic Platform\'s saved-tensor hooks, tuned by the fields below. '
-            '"deepspeed": DeepSpeed\'s native non-reentrant CPU-offload checkpoint '
-            "(enable_native_activation_checkpoint_offload), which needs gradient checkpointing on every layer and "
-            "ignores the tuning fields below."
+            '"framework": the training framework\'s own checkpoint offload (DeepSpeed: its native non-reentrant '
+            "CPU-offload checkpoint, enable_native_activation_checkpoint_offload), which needs gradient checkpointing "
+            "on every layer and ignores the tuning fields below."
         ),
     )
     keep_last_n: int = Field(1, ge=0, description="Boundaries to leave resident on GPU.")
     use_streams: bool = Field(True, description="Overlap offload copies on side streams.")
     tensor_size_threshold: int = Field(1 << 20, ge=0, description="Minimum saved-tensor size in bytes to offload.")
     pin_memory_enabled: bool = Field(True, description="Use pinned host memory for activation offload.")
+
     pin_memory_max_size_gib: PinMemoryMaxSize = Field(
         "auto", description='Retained pinned-memory cache cap in GiB; "auto" sizes it from observed usage.'
     )
@@ -245,9 +246,11 @@ class Patches(BaseModel):
         if self.activation_offload is not None:
             if self.gradient_checkpointing is False:
                 raise ValueError("activation_offload requires gradient_checkpointing")
-            if self.activation_offload.engine == "deepspeed" and self.gradient_checkpointing != 1:  # True == 1 in Python
+            if (
+                self.activation_offload.engine == "framework" and self.gradient_checkpointing != 1
+            ):  # True == 1 in Python
                 raise ValueError(
-                    "activation_offload.engine='deepspeed' requires gradient_checkpointing on every layer "
+                    "activation_offload.engine='framework' requires gradient_checkpointing on every layer "
                     f"(true or 1), got {self.gradient_checkpointing!r}"
                 )
         if self.tiled_mlp is not None and self.compile is not None and self.compile.fullgraph:

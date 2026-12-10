@@ -282,8 +282,8 @@ def test_tiled_remat_maps_tile_forward():
 def test_activation_offload_maps_engine():
     options = {
         "activation_checkpointing": True,
-        "ac_config": {"offload_config": {"enabled": True, "engine": "deepspeed"}},
+        "ac_config": {"offload_config": {"enabled": True, "engine": "framework"}},
     }
-    assert _spec(training_options=options).patches.activation_offload.engine == "deepspeed"
+    assert _spec(training_options=options).patches.activation_offload.engine == "framework"
     options["ac_config"]["offload_config"].pop("engine")
     assert _spec(training_options=options).patches.activation_offload.engine == "arctic"
