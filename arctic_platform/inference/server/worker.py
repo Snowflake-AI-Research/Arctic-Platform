@@ -1441,8 +1441,9 @@ class InferenceWorker(StreamingWorkerMixin):
         rendezvous.
 
         Every rank stages the adapter before any rank installs it, and one with a module no rank serves is dropped, so
-        a rejected update leaves the previous adapter serving. ``evict_first`` removes that adapter before receiving;
-        if the update then fails, or fails while ranks install it, the replica refuses requests until a sync succeeds.
+        a rejected update leaves the previous adapter serving. ``evict_first`` removes that adapter before receiving.
+        If the update fails with no previous adapter left to serve (none was active, ``evict_first`` removed it, or ranks
+        failed while installing), the replica refuses requests until a sync succeeds rather than serve the base model.
         """
         args = (master_addr, master_port, rank_offset, world_size,
                 lora_int_id, lora_name, lora_config, bucket_size,
@@ -1467,7 +1468,7 @@ class InferenceWorker(StreamingWorkerMixin):
                 await self.llm.collective_rpc("discard_staged_lora_adapter")
             except Exception:
                 logger.exception("Could not drop the staged LoRA adapter %r", lora_name)
-            if installing or evicts_active:
+            if installing or evicts_active or self._active_lora_int_id is None:
                 self._active_lora_int_id = None
                 self._active_lora_name = None
                 self._lora_sync_error = f"LoRA adapter {lora_name!r} is unavailable after a failed sync: {exc}"

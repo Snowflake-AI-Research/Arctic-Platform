@@ -289,11 +289,26 @@ LORA_CONFIG = {"peft_type": "Lora", "r": 8, "lora_alpha": 16, "target_modules": 
 EVICT_FIRST = {"hotswap": False, "pause": True}
 
 
-class _Manager:
-    """vLLM's LoRA manager as weight sync drives it: the served LoRA layers, registered adapters and active ones."""
+EXPERTS = "model.layers.0.mlp.experts"
+EXPERTS_2D = [f"{EXPERTS}.0.{proj}" for proj in ("w1", "w2", "w3")]
 
-    def __init__(self, modules, fail_add=False):
-        self.modules = dict.fromkeys(modules)
+
+class _Weights:
+    def __init__(self, value):
+        self.value = value
+
+
+class _Manager:
+    """vLLM's LoRA manager as weight sync drives it: the served LoRA layers, registered adapters and active ones.
+
+    ``packed`` maps a served layer to the adapter modules it packs; ``experts_3d`` lists served expert layers that take
+    fused 3D adapters. Adding an adapter converts it as vLLM 0.34 does, through the same layer lookup.
+    """
+
+    def __init__(self, modules, fail_add=False, packed=None, experts_3d=()):
+        self.modules = dict.fromkeys([*modules, *experts_3d])
+        self.packed_modules = packed or {}
+        self.experts_3d = experts_3d
         self.registered = {}
         self.active = set()
         self.fail_add = fail_add
@@ -301,12 +316,32 @@ class _Manager:
     def _get_lora_layer_weights(self, lora_model, module_name):
         return lora_model.loras.get(module_name)
 
+    def _validate_moe_lora_format(self, lora_model):
+        pass
+
+    def _create_merged_loras_inplace(self, lora_model):
+        for module_name, packed_names in self.packed_modules.items():
+            parts = [self._get_lora_layer_weights(lora_model, name) for name in packed_names]
+            if any(parts):
+                lora_model.loras[module_name] = _Weights([part and part.value for part in parts])
+                for name in packed_names:
+                    lora_model.loras.pop(name, None)
+        # _stack_moe_lora_weights: ``experts`` holds the down half and ``experts.base_layer`` the gate/up half.
+        for module_name in self.experts_3d:
+            down = self._get_lora_layer_weights(lora_model, module_name)
+            if down is not None:
+                gate_up = self._get_lora_layer_weights(lora_model, module_name + ".base_layer")
+                down.value = [gate_up.value, down.value]
+                lora_model.loras.pop(module_name + ".base_layer", None)
+
     def get_adapter(self, lora_int_id):
         return self.registered.get(lora_int_id)
 
     def add_adapter(self, lora_model):
         if self.fail_add or lora_model.id in self.registered:
             return False
+        self._validate_moe_lora_format(lora_model)
+        self._create_merged_loras_inplace(lora_model)
         self.registered[lora_model.id] = lora_model
         return True
 
@@ -324,7 +359,7 @@ class _Manager:
         """The weights requests for ``lora_int_id`` read on this rank, by module, or None if none would."""
         if lora_int_id not in self.active:
             return None
-        return {name: float(weights) for name, weights in self.registered[lora_int_id].loras.items()}
+        return {name: weights.value for name, weights in self.registered[lora_int_id].loras.items()}
 
 
 class _Trainer:
@@ -363,7 +398,10 @@ def replica(monkeypatch):
     def build(lora_int_id, tensors, lora_config, device, dtype, model=None):
         if trainer.fail_build_on_rank is not None and model is models[trainer.fail_build_on_rank]:
             raise RuntimeError("adapter build failed")
-        loras = {name.removeprefix("base_model.model.").removesuffix(".lora_A.weight"): t for name, t in tensors.items()}
+        loras = {
+            name.removeprefix("base_model.model.").removesuffix(".lora_A.weight"): _Weights(float(tensor))
+            for name, tensor in tensors.items()
+        }
         return SimpleNamespace(id=lora_int_id, loras=loras, is_3d_lora_weight=False)
 
     monkeypatch.setattr(receiver_module, "_build_lora_model", build)
@@ -372,6 +410,8 @@ def replica(monkeypatch):
         sys.modules, "vllm.distributed.parallel_state", ModuleType("vllm.distributed.parallel_state")
     )
     sys.modules["vllm.distributed.parallel_state"].get_world_group = lambda: SimpleNamespace(rank=0)
+    monkeypatch.setitem(sys.modules, "vllm.utils.platform_utils", ModuleType("vllm.utils.platform_utils"))
+    sys.modules["vllm.utils.platform_utils"].is_pin_memory_available = lambda: False
     ranks = []
     for model, manager in zip(models, managers):
         rank = _extension(model, manager)
@@ -418,8 +458,62 @@ def test_lora_sync_rejects_an_adapter_with_a_module_no_rank_serves(replica):
         _sync(replica, {QKV: 1.0, UNSERVED: 3.0})
 
     assert replica.engine.rpcs == ["sync_lora_weights_broadcast", "discard_staged_lora_adapter"]
-    assert _served(replica) is None
     assert all(not manager.registered for manager in replica.managers)
+
+
+def _use_manager(replica, rank, manager):
+    replica.managers[rank] = manager
+    replica.engine.ranks[rank].model_runner.lora_manager._adapter_manager = manager
+
+
+def test_lora_sync_activates_a_fused_3d_expert_adapter(replica):
+    _use_manager(replica, 0, _Manager([QKV], experts_3d=[EXPERTS]))
+
+    result = _sync(replica, {QKV: 1.0, O_PROJ: 2.0, EXPERTS: 3.0, f"{EXPERTS}.base_layer": 4.0})
+
+    assert result["lora_activated"]
+    # Converted once, while staged: converting the stacked adapter again would find no gate/up half.
+    assert replica.managers[0].served(1) == {QKV: 1.0, O_PROJ: 2.0, EXPERTS: [4.0, 3.0]}
+    assert not {"_get_lora_layer_weights", "_create_merged_loras_inplace"} & set(vars(replica.managers[0]))
+
+
+def test_lora_sync_rejects_a_fused_3d_gate_up_half_without_its_down_half(replica):
+    _use_manager(replica, 0, _Manager([QKV], experts_3d=[EXPERTS]))
+
+    with pytest.raises(RuntimeError, match=r"1 module\(s\) that match no served module, e.g. \['model.layers.0.mlp"):
+        _sync(replica, {QKV: 1.0, O_PROJ: 2.0, f"{EXPERTS}.base_layer": 4.0})
+
+    assert all(not manager.registered for manager in replica.managers)
+
+
+def test_lora_sync_activates_a_per_expert_adapter_the_experts_layer_packs(replica):
+    _use_manager(replica, 0, _Manager([QKV, EXPERTS], packed={EXPERTS: EXPERTS_2D}))
+
+    result = _sync(replica, {QKV: 1.0, O_PROJ: 2.0, **dict(zip(EXPERTS_2D, (5.0, 6.0, 7.0)))})
+
+    assert result["lora_activated"]
+    assert replica.managers[0].served(1) == {QKV: 1.0, O_PROJ: 2.0, EXPERTS: [5.0, 6.0, 7.0]}
+
+
+@pytest.mark.parametrize("strategy", ["hotswap", "pause"])
+def test_failed_first_sync_refuses_requests_until_a_sync_succeeds(replica, strategy):
+    with pytest.raises(RuntimeError, match="match no served"):
+        _sync(replica, {QKV: 1.0, UNSERVED: 3.0}, strategy)
+
+    with pytest.raises(RuntimeError, match="LoRA adapter 'policy' is unavailable after a failed sync"):
+        _served(replica)
+    _sync(replica, {QKV: 7.0, O_PROJ: 8.0}, strategy)
+    assert _served(replica) == [{QKV: 7.0, O_PROJ: 8.0}] * 2
+
+
+def test_first_hotswap_that_fails_on_one_rank_refuses_requests(replica):
+    replica.trainer.fail_build_on_rank = 1
+
+    with pytest.raises(RuntimeError, match="adapter build failed"):
+        _sync(replica, {QKV: 1.0, O_PROJ: 2.0})
+
+    with pytest.raises(RuntimeError, match="unavailable after a failed sync"):
+        _served(replica)
 
 
 def test_rejected_hotswap_keeps_serving_the_previous_adapter(replica):

@@ -371,11 +371,11 @@ def _build_lora_model(
 
 
 def _unbound_lora_modules(adapter_manager, lora_model) -> list[str]:
-    """Modules of ``lora_model`` that no served LoRA layer will read, registered or not.
+    """Modules of a registered ``lora_model`` that no served LoRA layer will read.
 
     Each layer is looked up as activation does, which also accepts text-only names under a multimodal wrapper. A
     module the manager packs (``q_proj`` into ``qkv_proj``, per-expert projections into ``experts``) counts as read
-    when its packed layer is served, so the answer is the same before and after ``add_adapter`` merges it.
+    when its packed layer is served.
     """
     packed_modules = getattr(adapter_manager, "packed_modules", {})
     readers = [*adapter_manager.modules]
@@ -388,9 +388,57 @@ def _unbound_lora_modules(adapter_manager, lora_model) -> list[str]:
     return sorted(name for name, weights in lora_model.loras.items() if id(weights) not in read)
 
 
+def _shadow_attribute(obj, name: str, value):
+    """Set ``obj.<name>`` to ``value``; the returned callable restores what ``obj`` itself held before."""
+    own = vars(obj)
+    had, previous = name in own, own.get(name)
+    setattr(obj, name, value)
+
+    def restore():
+        if had:
+            setattr(obj, name, previous)
+        else:
+            delattr(obj, name)
+
+    return restore
+
+
+def _convert_lora_model(adapter_manager, lora_model) -> list[str]:
+    """Convert ``lora_model`` in place as vLLM's ``add_adapter`` does, and list the received modules vLLM never reads.
+
+    vLLM reaches an adapter's weights only through its layer lookup: while adding it (packing q/k/v into ``qkv_proj``
+    and per-expert weights into ``experts``, taking a fused 3D adapter's ``experts.base_layer`` as the experts'
+    gate/up half) and while activating it (one lookup per served layer). A received module no lookup returns binds
+    nothing on this rank. Register the converted adapter with ``_install_lora_adapter``, which does not convert again.
+    """
+    received = dict(lora_model.loras)
+    lookup = adapter_manager._get_lora_layer_weights
+    read = set()
+
+    def recording_lookup(model, module_name):
+        weights = lookup(model, module_name)
+        if weights is not None:
+            read.add(id(weights))
+        return weights
+
+    restore = _shadow_attribute(adapter_manager, "_get_lora_layer_weights", recording_lookup)
+    try:
+        adapter_manager._validate_moe_lora_format(lora_model)
+        adapter_manager._create_merged_loras_inplace(lora_model)
+        for module_name in adapter_manager.modules:
+            recording_lookup(lora_model, module_name)
+    finally:
+        restore()
+    return sorted(name for name, weights in received.items() if id(weights) not in read)
+
+
 def _install_lora_adapter(adapter_manager, lora_model, lora_int_id: int) -> tuple[bool, bool]:
-    """Register and activate one adapter, failing if vLLM rejects either step."""
-    added = bool(adapter_manager.add_adapter(lora_model))
+    """Register and activate an adapter ``_convert_lora_model`` converted, failing if vLLM rejects either step."""
+    restore = _shadow_attribute(adapter_manager, "_create_merged_loras_inplace", lambda lora_model: None)
+    try:
+        added = bool(adapter_manager.add_adapter(lora_model))
+    finally:
+        restore()
     if not added:
         raise RuntimeError(
             f"vLLM failed to add synced LoRA adapter id {lora_int_id}"
@@ -1145,9 +1193,9 @@ class WeightSyncExtension:
         evict_first: bool = True,
     ) -> dict:
         """Receive adapter tensors and build a ``LoRAModel`` under ``lora_int_id``, staged beside the resident LoRA
-        manager (no disk round-trip). ``lora_unbound_modules`` in the result lists the modules no LoRA layer on this
-        rank reads; the caller then installs the adapter with ``activate_staged_lora_adapter`` or drops it with
-        ``discard_staged_lora_adapter``. Serving still needs a matching ``LoRARequest`` (see ``_active_lora_request``).
+        manager (no disk round-trip) and converted as vLLM's ``add_adapter`` would. ``lora_unbound_modules`` in the
+        result lists the received modules no LoRA layer on this rank reads; the caller then installs the adapter with
+        ``activate_staged_lora_adapter`` or drops it with ``discard_staged_lora_adapter``. Serving still needs a matching ``LoRARequest`` (see ``_active_lora_request``).
 
         The stable adapter id is removed and repopulated on every sync, matching
         vLLM's in-place LoRA reload semantics without loading from disk.
@@ -1221,7 +1269,7 @@ class WeightSyncExtension:
                 model=getattr(self.model_runner, "model", None),
             )
         del tensors
-        unbound = _unbound_lora_modules(adapter_manager, lora_model)
+        unbound = _convert_lora_model(adapter_manager, lora_model)
         self._staged_lora_adapter = {
             "lora_int_id": lora_int_id,
             "lora_model": lora_model,

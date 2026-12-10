@@ -329,6 +329,8 @@ def test_native_lora_sync_survives_removing_observations(receiver, monkeypatch, 
         activate_adapter=activate,
         modules={},
         _get_lora_layer_weights=lambda lora_model, module_name: None,
+        _validate_moe_lora_format=lambda lora_model: None,
+        _create_merged_loras_inplace=lambda lora_model: events.append("convert"),
     )
     worker._build_result = lambda *args: {"status": "done", "path": args[2], "loaded": args[3]}
     monkeypatch.setitem(worker.sync_lora_weights_broadcast.__func__.__globals__, "_build_lora_model", build)
@@ -342,11 +344,11 @@ def test_native_lora_sync_survives_removing_observations(receiver, monkeypatch, 
         "bias": "none",
         "target_modules": ["q_proj"],
     }
-    received = ["remove", "build", "release"] if evict_first else ["build", "release"]
+    received = ["remove", "build", "convert", "release"] if evict_first else ["build", "convert", "release"]
     if failure == "build":
         with pytest.raises(ValueError, match="native adapter build failed"):
             worker.sync_lora_weights_broadcast("localhost", 12345, 1, 2, 7, "adapter", config, evict_first=evict_first)
-        assert events == received[:-1]
+        assert events == received[:-2]
         return
     staged = worker.sync_lora_weights_broadcast(
         "localhost", 12345, 1, 2, 7, "adapter", config, evict_first=evict_first
