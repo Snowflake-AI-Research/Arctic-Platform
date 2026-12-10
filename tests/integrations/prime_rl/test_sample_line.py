@@ -147,13 +147,16 @@ def test_a_chat_template_reaches_the_worker(load_config, example_dict, tmp_path)
 def test_recompute_kv_on_update_is_accepted(load_config, example_dict, tmp_path):
     """A Cortex weight sync clears the sampler's prefix cache, so in-flight generations re-prefill
     under the new weights; the worker checks that the sampler reports it."""
+
+    def worker(config) -> CortexWorkerConfig:
+        return CortexWorkerConfig.model_validate(
+            json.loads(rl.write_worker_config(config, "JOB", tmp_path).read_text())
+        )
+
+    assert worker(load_config(MOPD)).recompute_kv_on_update is True
     data = example_dict(MOPD)
-    data["orchestrator"]["recompute_kv_on_update"] = True
-    config = load_config(data)
-    worker = CortexWorkerConfig.model_validate(json.loads(rl.write_worker_config(config, "JOB", tmp_path).read_text()))
-    assert worker.recompute_kv_on_update is True
-    worker = rl.write_worker_config(load_config(MOPD), "JOB", tmp_path)
-    assert CortexWorkerConfig.model_validate(json.loads(worker.read_text())).recompute_kv_on_update is False
+    data["orchestrator"]["recompute_kv_on_update"] = False
+    assert worker(load_config(data)).recompute_kv_on_update is False
 
 
 def test_without_the_engine_options_the_router_freeze_and_fall_mask_stay_off(load_config):

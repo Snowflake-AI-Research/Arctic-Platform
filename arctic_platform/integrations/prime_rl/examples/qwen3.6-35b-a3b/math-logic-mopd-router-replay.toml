@@ -9,8 +9,10 @@
 # term, clip(log pi_teacher - log pi, -5, 5) with the one-sided trust region and the 1e-3 squared-log-ratio
 # term; AdamW at a constant 2e-6 with beta2 0.98, eps 1e-15 and no weight decay; an fp32 LM head; router
 # replay (the training forward reuses the experts the sampler routed each token to); the qwen3.5 renderer
-# with thinking on and every turn's reasoning kept in the prompt. The recipe also freezes the MoE routers,
-# which Cortex cannot (it trains every parameter), so freeze_moe_router is off here.
+# with thinking on and every turn's reasoning kept in the prompt; orchestrator.recompute_kv_on_update (a
+# Cortex weight sync re-prefills in-flight generations). The recipe also freezes the MoE routers and masks the
+# ref_kl trust region with prime-rl's own mask, which need the "moe.freeze_router" and "prob_fall_mask_max"
+# engine options of a Cortex build that has them (see the README); both are off here.
 #
 # Each teacher starts from a weights-only Cortex checkpoint: replace the placeholder checkpoint_id /
 # source_job_id with the checkpoint and the training job that saved it. The training sub-job takes the Cortex
@@ -67,6 +69,7 @@ seq_len = 32768
 batch_size = 512
 group_size = 1
 max_off_policy_steps = 4
+recompute_kv_on_update = true
 
 [orchestrator.renderer]
 name = "qwen3.5"
