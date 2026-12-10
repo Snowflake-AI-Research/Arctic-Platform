@@ -46,7 +46,9 @@ from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.common.utils.batch import promote_batch_dim_to_batch
 from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors.functional import RATIO_MASK_CONFIG_KEYS
+from arctic_platform.rl.processors.functional import RatioMasks
 from arctic_platform.rl.processors.functional import _compute_sequence_level_ratio_and_advantages
+from arctic_platform.rl.processors.functional import _ratio_mask_keep
 from arctic_platform.rl.processors.functional import _resolve_dp_size
 from arctic_platform.rl.processors.functional import agg_loss
 from arctic_platform.rl.processors.functional import echo_env_prediction_loss_fn
@@ -748,6 +750,98 @@ class TestMigratedGrpo(TestCasePlus):
         self.assertEqual(metrics["ratio_mask_dropped_token_count"], 1.0)
         # k3(ln2) + k3(-ln2) = (1 - ln2) + (ln2 - 1/2)
         self.assertAlmostEqual(metrics["ratio_mask_kept_k3_sum"], 0.5, places=6)
+
+    def test_prob_fall_mask_drops_falls_of_either_sign_and_keeps_rises(self):
+        # Trainer probability exp(-1) = 0.368 everywhere. The sampler gave 0.607 (a fall of 0.239), 0.223 (a rise),
+        # 0.607 again, and 0.350 (a fall of 0.018): with a 0.2 limit the two large falls drop, on A > 0 and A < 0 alike.
+        old = torch.tensor([[-0.5, -1.5, -0.5, -1.05]])
+        advantages = torch.tensor([[1.0, 1.0, -1.0, -1.0]])
+        base = {"use_cispo_loss": True, "is_weight_clip_max": 10.0, "batch_num_tokens": 4, "dp_size": 1}
+
+        def run(config, loss_mask):
+            values = torch.full((1, 4), -1.0, requires_grad=True)
+            context = {"old_log_probs_shifted": old, "advantages": advantages, "loss_mask": loss_mask}
+            loss, metrics = grpo_loss({"logprobs": values}, context, {}, {**base, **config}, "cpu")
+            loss.backward()
+            return loss, values.grad, metrics
+
+        loss, grad, metrics = run({"prob_fall_mask_max": 0.2}, torch.ones((1, 4), dtype=torch.bool))
+        self.assertEqual(metrics["prob_fall_mask_drop_count"], 2.0)
+        self.assertEqual(metrics["ratio_mask_dropped_token_count"], 2.0)
+        self.assertEqual(metrics["ratio_trainable_token_count"], 4.0)
+        self.assertEqual(metrics["prob_fall_mask_max"], 0.2)
+        self.assertNotIn("prob_diff_mask_neg_drop_count", metrics)
+        # The dropped tokens stay in the token-mean denominator: the loss is the unmasked one over the kept tokens.
+        expected_loss, expected_grad, _ = run({}, torch.tensor([[False, True, False, True]]))
+        torch_assert_close(loss, expected_loss, rtol=0, atol=0)
+        torch_assert_close(grad, expected_grad, rtol=0, atol=0)
+        self.assertEqual(grad[0, 0].item(), 0.0)
+        self.assertEqual(grad[0, 2].item(), 0.0)
+        # The sign-split gate with the same limit drops only the negative-advantage fall.
+        _, _, signed = run({"prob_diff_mask_max_neg": 0.2}, torch.ones((1, 4), dtype=torch.bool))
+        self.assertEqual(signed["prob_diff_mask_neg_drop_count"], 1.0)
+        # Tokens outside the loss mask are never counted.
+        _, _, outside = run({"prob_fall_mask_max": 0.2}, torch.tensor([[False, True, True, True]]))
+        self.assertEqual(outside["prob_fall_mask_drop_count"], 1.0)
+
+    def test_prob_fall_mask_counts_the_same_on_a_packed_request(self):
+        values = torch.full((4,), -1.0)
+        context = {
+            "old_log_probs_shifted": torch.tensor([-0.5, -1.5, -0.5, -1.05]),
+            "advantages": torch.tensor([1.0, 1.0, -1.0, -1.0]),
+            "loss_mask": torch.ones(4, dtype=torch.bool),
+            "cu_seqlens": torch.tensor([0, 1, 4], dtype=torch.int32),
+        }
+        config = {"use_cispo_loss": True, "is_weight_clip_max": 10.0, "prob_fall_mask_max": 0.2}
+        _, metrics = grpo_loss({"logprobs": values}, context, {}, config, "cpu")
+        self.assertEqual(metrics["prob_fall_mask_drop_count"], 2.0)
+
+    def test_prob_fall_mask_matches_a_direct_reimplementation_of_the_ref_kl_trust_region(self):
+        # prime-rl's on-policy distillation loss (ref_kl) keeps loss_mask & ~(exp(trainer) - exp(inference) < -0.2).
+        def reference_keep(trainer_logprobs, inference_logprobs, loss_mask, threshold):
+            probs_diff = torch.exp(trainer_logprobs) - torch.exp(inference_logprobs)
+            is_masked = probs_diff < -threshold
+            return loss_mask & ~is_masked, (loss_mask & is_masked).sum()
+
+        set_seed(0)
+        for trial, threshold in enumerate((0.2, 0.0, 0.05, 0.5)):
+            with self.subTest(trial=trial, threshold=threshold):
+                shape = (8, 257)
+                logprobs = -torch.rand(shape) * 6.0
+                old_logprobs = (logprobs + torch.randn(shape) * 0.7).clamp(max=0.0)
+                old_logprobs[0, :4] = logprobs[0, :4]  # ties: no move at all is kept
+                advantages = torch.randn(shape)
+                loss_mask = torch.rand(shape) < 0.8
+                keep, counts = _ratio_mask_keep(
+                    RatioMasks(prob_fall_max=threshold), logprobs, old_logprobs, advantages, loss_mask, None, None
+                )
+                expected_keep, expected_drops = reference_keep(logprobs, old_logprobs, loss_mask, threshold)
+                self.assertTrue(torch.equal(keep, expected_keep))
+                self.assertEqual(counts["prob_fall_mask_drop_count"].item(), expected_drops.item())
+                self.assertEqual(counts["ratio_mask_dropped_token_count"].item(), expected_drops.item())
+                self.assertGreater(expected_drops.item(), 0)
+
+    def test_prob_fall_mask_config_and_echo(self):
+        self.assertIn("prob_fall_mask_max", RATIO_MASK_CONFIG_KEYS)
+        masks = RatioMasks.from_config({"prob_fall_mask_max": 0.2})
+        self.assertEqual(masks.prob_fall_max, 0.2)
+        self.assertEqual(masks.echo()["prob_fall_mask_max"], 0.2)
+        self.assertEqual(RatioMasks.from_config({"prob_fall_mask_max": 0}).prob_fall_max, 0.0)
+        self.assertNotIn("prob_fall_mask_max", RatioMasks.from_config({"ratio_stats": True}).echo())
+        for invalid in (-0.1, True, float("inf"), float("nan"), "0.2", None):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "prob_fall_mask_max must be a finite non-negative number"),
+            ):
+                RatioMasks.from_config({"prob_fall_mask_max": invalid})
+        values = torch.tensor([[-1.0]])
+        context = {
+            "old_log_probs_shifted": values,
+            "advantages": torch.ones_like(values),
+            "loss_mask": torch.ones_like(values, dtype=torch.bool),
+        }
+        with self.assertRaisesRegex(ValueError, "use_cispo_loss"):
+            grpo_loss({"logprobs": values}, context, {}, {"prob_fall_mask_max": 0.2}, "cpu")
 
     def test_packed_ratio_sequence_gate_uses_per_sequence_totals(self):
         values = torch.tensor([-0.5, -1.0, -1.0], requires_grad=True)
