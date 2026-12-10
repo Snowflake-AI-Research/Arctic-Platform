@@ -272,9 +272,21 @@ MOE_INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "ep does not divide the gpus": (lambda d: d["trainer"]["model"].update(ep=3), "must divide cortex.training"),
     "bf16 reduce": (lambda d: d["trainer"]["model"].update(reduce_dtype="bfloat16"), "reduces gradients in fp32"),
     "zero 3": (lambda d: d["cortex"]["training"].update(zero_stage=3), "should be 1 or 2"),
-    # prime-rl's RL default freezes the routers, which Cortex training cannot.
-    "default frozen router": (lambda d: d["trainer"]["model"].pop("freeze_moe_router"), "freeze_moe_router"),
+    # prime-rl's RL default freezes the routers, which the Cortex build must opt into.
+    "default frozen router": (
+        lambda d: d["trainer"]["model"].pop("freeze_moe_router"),
+        'freeze_moe_router needs a Cortex build .* "moe.freeze_router"',
+    ),
 }
+
+
+def test_the_router_freeze_option_freezes_the_router(load_config, example_dict):
+    data = example_dict(OPD)
+    _moe(data)
+    data["trainer"]["model"]["freeze_moe_router"] = True
+    data["cortex"]["engine_options"] = ["moe.freeze_router"]
+    training = training_sub_job(load_config(data))["training_config"]
+    assert training["model_options"] == {"moe": {"freeze_router": True}}
 
 
 @pytest.mark.parametrize("edit, match", MOE_INVALID.values(), ids=MOE_INVALID.keys())

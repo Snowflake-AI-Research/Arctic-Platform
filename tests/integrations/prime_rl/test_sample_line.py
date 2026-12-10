@@ -144,6 +144,52 @@ def test_a_chat_template_reaches_the_worker(load_config, example_dict, tmp_path)
     assert worker.router_replay_horizon == config.router_replay_horizon
 
 
+def test_recompute_kv_on_update_is_accepted(load_config, example_dict, tmp_path):
+    """A Cortex weight sync clears the sampler's prefix cache, so in-flight generations re-prefill
+    under the new weights; the worker checks that the sampler reports it."""
+    data = example_dict(MOPD)
+    data["orchestrator"]["recompute_kv_on_update"] = True
+    config = load_config(data)
+    worker = CortexWorkerConfig.model_validate(json.loads(rl.write_worker_config(config, "JOB", tmp_path).read_text()))
+    assert worker.recompute_kv_on_update is True
+    worker = rl.write_worker_config(load_config(MOPD), "JOB", tmp_path)
+    assert CortexWorkerConfig.model_validate(json.loads(worker.read_text())).recompute_kv_on_update is False
+
+
+def test_without_the_engine_options_the_router_freeze_and_fall_mask_stay_off(load_config):
+    config = load_config(MOPD)
+    assert config.cortex.engine_options == [] and not config.freeze_router
+    assert "model_options" not in training_sub_job(config)["training_config"]
+    processing = grpo_processing(
+        config.trainer.loss,
+        components=["ref_kl"],
+        ref_kl=config.cortex.training.ref_kl,
+        engine_options=config.cortex.engine_options,
+    )["config"]
+    assert processing["prob_diff_mask_max_neg"] == 0.2 and "prob_fall_mask_max" not in processing
+
+
+def test_the_engine_options_freeze_the_router_and_mask_probability_falls(load_config, example_dict):
+    data = example_dict(MOPD)
+    data["trainer"]["model"]["freeze_moe_router"] = True
+    data["cortex"]["engine_options"] = ["moe.freeze_router", "prob_fall_mask_max"]
+    config = load_config(data)
+    assert config.freeze_router
+    assert training_sub_job(config)["training_config"]["model_options"] == {"moe": {"freeze_router": True}}
+    processing = grpo_processing(
+        config.trainer.loss,
+        components=["ref_kl"],
+        ref_kl=config.cortex.training.ref_kl,
+        engine_options=config.cortex.engine_options,
+    )["config"]
+    assert processing["prob_fall_mask_max"] == 0.2 and "prob_diff_mask_max_neg" not in processing
+    assert processing["log_ratio_sq_coef"] == 1e-3
+    # The option alone freezes nothing: the model setting decides.
+    data["trainer"]["model"]["freeze_moe_router"] = False
+    config = load_config(data)
+    assert not config.freeze_router and "model_options" not in training_sub_job(config)["training_config"]
+
+
 def _rl_env(data: dict) -> None:
     del _envs(data)[1]["algo"]
     data["cortex"]["teachers"] = data["cortex"]["teachers"][:1]
@@ -179,7 +225,18 @@ INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     ),
     "frozen moe router": (
         lambda d: d["trainer"]["model"].update(freeze_moe_router=True),
-        "cannot reproduce trainer.model.freeze_moe_router",
+        'freeze_moe_router needs a Cortex build .* add "moe.freeze_router" to cortex.engine_options',
+    ),
+    "frozen attention with the router freeze": (
+        lambda d: (
+            d["trainer"]["model"].update(freeze_moe_router=True, freeze_attention=True),
+            d["cortex"].update(engine_options=["moe.freeze_router"]),
+        ),
+        "cannot reproduce trainer.model.freeze_attention: set",
+    ),
+    "unknown engine option": (
+        lambda d: d["cortex"].update(engine_options=["moe.freeze_attention"]),
+        "(?s)engine-options.*'moe.freeze_router' or 'prob_fall_mask_max'",
     ),
     "frozen attention": (
         lambda d: d["trainer"]["model"].update(freeze_attention=True),
@@ -188,10 +245,6 @@ INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "kv admission": (
         lambda d: d["orchestrator"].update(kv_admission={"high": 0.65, "low": 0.55}),
         "kv_admission polls the inference server's KV-cache metrics",
-    ),
-    "recompute kv on update": (
-        lambda d: d["orchestrator"].update(recompute_kv_on_update=True),
-        "a Cortex weight sync keeps them as they are",
     ),
     "zmq rollouts": (lambda d: d.update(rollout_transport={"type": "zmq"}), "through the filesystem transport"),
     "nccl weights": (lambda d: d.update(weight_broadcast={"type": "nccl"}), "filesystem broadcast handshake"),

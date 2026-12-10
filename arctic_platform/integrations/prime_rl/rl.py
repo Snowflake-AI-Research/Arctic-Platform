@@ -196,6 +196,7 @@ def write_worker_config(
         loss_components=config.loss_components,
         run_dir=_prime_rl.run_dir(config),
         router_replay_horizon=config.router_replay_horizon,
+        recompute_kv_on_update=getattr(config.orchestrator, "recompute_kv_on_update", False),
         resume=resume,
     )
     path = config_dir / CORTEX_WORKER_CONFIG

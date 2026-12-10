@@ -32,7 +32,9 @@ from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.config import CortexWorkerConfig
 from arctic_platform.integrations.prime_rl.jobs import job_body
 from arctic_platform.integrations.prime_rl.jobs import training_sub_job
-from arctic_platform.integrations.prime_rl.replay import SAMPLE_ID_PREFIX
+from arctic_platform.integrations.prime_rl.replay import REPLAY_ID_PREFIX
+from arctic_platform.integrations.prime_rl.replay import REPLAY_META_FIELDS
+from arctic_platform.integrations.prime_rl.replay import TRAJECTORY_ID_PREFIX
 
 from .test_payload import micro_batches
 from .test_payload import opd_sample
@@ -89,23 +91,48 @@ def test_the_horizon_covers_the_off_policy_window(load_config, replay_dict):
 
 
 class FakeSampler:
-    """The sampling sub-job: completes every prompt with the next queued completion."""
+    """The sampling sub-job: completes every prompt with the next queued completion, and records the
+    capture of a request with a replay id the way the inference server does."""
 
     def __init__(self) -> None:
         self.completions: list[list[int]] = []
         self.params: list[dict] = []
+        self.routing_keys: list[str | None] = []
         self.discarded: list[list[str]] = []
+        self.captures: dict[str, int] = {}
         self.fail = False
+        self.marker = True
 
     async def generate(self, prompts, *, sampling_params, routing_key) -> list[dict]:
-        self.params.append(sampling_params[0])
+        [prompt], [params] = prompts, sampling_params
+        self.params.append(params)
+        self.routing_keys.extend(routing_key)
         if self.fail:
             raise ConnectionError("the sampler died")
         completion = self.completions.pop(0)
-        return [{"token_ids": completion, "logprobs": [-0.5] * len(completion), "finish_reason": "stop"}]
+        result = {"token_ids": completion, "logprobs": [-0.5] * len(completion), "finish_reason": "stop"}
+        replay_id = params.get("dss_router_replay_id")
+        if replay_id is not None and self.marker:
+            prefix_id = (params.get("extra_args") or {}).get("dss_router_replay_prefix_id")
+            capture_len = len(prompt) + len(completion) - 1
+            self.captures[replay_id] = capture_len
+            result["router_replay"] = {
+                "sample_id": replay_id,
+                "replay_id": replay_id,
+                "trajectory_id": params["dss_sample_id"],
+                "request_id": f"req-{len(self.params)}",
+                "replica": "replica-0",
+                "prompt_len": len(prompt),
+                "generation_len": len(completion),
+                "capture_len": capture_len,
+                "prefix_len": self.captures.get(prefix_id, 0) if prefix_id else 0,
+            }
+        return [result]
 
     async def router_replay_discard(self, sample_ids: list[str]) -> None:
         self.discarded.append(list(sample_ids))
+        for sample_id in sample_ids:
+            self.captures.pop(sample_id, None)
 
 
 class FakeTraining:
@@ -113,6 +140,7 @@ class FakeTraining:
         self.jobs = SimpleNamespace(sampling="JOB:sampling:0", require=lambda kind: f"JOB:{kind}:0")
         self.transport = self
         self.fwd_bwd_calls: list[tuple[dict, dict | None]] = []
+        self.sync_result: dict = {}
 
     def fwd_bwd(self, payload: dict, processing: dict, router_replay: dict | None = None) -> dict:
         self.fwd_bwd_calls.append((payload, router_replay))
@@ -127,7 +155,7 @@ class FakeTraining:
         return {"grad_norm": 1.0, "last_lr": [2e-6]}
 
     def call(self, request) -> dict:
-        return {}
+        return self.sync_result
 
 
 class Batches:
@@ -141,7 +169,7 @@ class Batches:
         return self.batches.pop(0)
 
 
-def make_worker(w, monkeypatch, config) -> Any:
+def make_worker(w, monkeypatch, config, **overrides) -> Any:
     worker = w.CortexWorker(
         CortexWorkerConfig(
             cortex=config.cortex,
@@ -152,15 +180,18 @@ def make_worker(w, monkeypatch, config) -> Any:
             loss_components=config.loss_components,
             run_dir=Path(config.output_dir) / "run",
             router_replay_horizon=config.router_replay_horizon,
+            **overrides,
         )
     )
     worker.output_dir.mkdir(parents=True, exist_ok=True)
     worker.tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: [ord(char) for char in text])
     worker.sampler = FakeSampler()
     worker.training = FakeTraining()
+    worker.logged_steps = []
 
     async def log(metrics: dict, step: int) -> None:
         worker.logged = metrics
+        worker.logged_steps.append(metrics)
 
     monkeypatch.setattr(worker.monitors, "log", log)
     return worker
@@ -192,17 +223,73 @@ async def sample(worker, row, prompt_len: int, *, session: str | None = None, **
     return await worker.generate(row.token_ids[:prompt_len], params, session, replay=True)
 
 
-def test_generations_carry_a_sample_id_and_token_stops(worker_module, load_config, replay_dict, monkeypatch):
+def test_generations_carry_replay_ids_and_token_stops(worker_module, load_config, replay_dict, monkeypatch):
     worker = make_worker(worker_module, monkeypatch, load_config(replay_dict))
     row = opd_sample(4, 3)
-    asyncio.run(sample(worker, row, 4, stop=["</s>", 7], max_tokens=8))
+    asyncio.run(sample(worker, row, 4, session="rollout-1", stop=["</s>", 7], max_tokens=8))
     [params] = worker.sampler.params
-    assert params["dss_sample_id"].startswith(SAMPLE_ID_PREFIX)
+    assert params["dss_sample_id"].startswith(TRAJECTORY_ID_PREFIX)
+    assert params["dss_router_replay_id"].startswith(REPLAY_ID_PREFIX)
+    assert "extra_args" not in params  # a first turn continues no capture
     assert params["dss_stop_token_sequences"] == [[ord(char) for char in "</s>"]]
+    # The sampler is picked by the trajectory, so later turns find this capture on it.
+    assert worker.sampler.routing_keys == [params["dss_sample_id"]]
     # A generation outside the token route (chat completions, keepalive) captures no routing.
     worker.sampler.completions.append([5])
-    asyncio.run(worker.generate([1, 2], {}, None))
-    assert "dss_sample_id" not in worker.sampler.params[1]
+    asyncio.run(worker.generate([1, 2], {}, "rollout-1"))
+    assert not {"dss_sample_id", "dss_router_replay_id"} & set(worker.sampler.params[1])
+    assert worker.sampler.routing_keys[1] == "rollout-1"
+
+
+def test_later_turns_continue_the_previous_capture(worker_module, load_config, replay_dict, monkeypatch):
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict))
+    full = opd_sample(5, 6, seed=1)
+    for prompt_len, end in ((5, 7), (8, 9), (10, 11)):
+        worker.sampler.completions.append(full.token_ids[prompt_len:end])
+        asyncio.run(worker.generate(full.token_ids[:prompt_len], {}, "rollout-1", replay=True))
+    turn1, turn2, turn3 = worker.sampler.params
+    assert len({turn1["dss_sample_id"], turn2["dss_sample_id"], turn3["dss_sample_id"]}) == 1
+    assert len({turn1["dss_router_replay_id"], turn2["dss_router_replay_id"], turn3["dss_router_replay_id"]}) == 3
+    assert turn2["extra_args"] == {"dss_router_replay_prefix_id": turn1["dss_router_replay_id"]}
+    assert turn3["extra_args"] == {"dss_router_replay_prefix_id": turn2["dss_router_replay_id"]}
+    assert set(worker.sampler.routing_keys) == {turn1["dss_sample_id"]}
+    # The superseded captures wait for the next discard; the last turn's covers the row.
+    assert worker.replay.take_discards() == [turn1["dss_router_replay_id"], turn2["dss_router_replay_id"]]
+    [capture] = worker.replay.match([np.asarray(full.token_ids[:11])])
+    assert capture.replay_id == turn3["dss_router_replay_id"]
+    assert capture.meta["capture_len"] == 10 and capture.meta["trajectory_id"] == turn1["dss_sample_id"]
+    assert worker.replay.prefix_misses == 0
+
+
+def test_a_prompt_that_rewrites_the_context_starts_a_new_trajectory(
+    worker_module, load_config, replay_dict, monkeypatch
+):
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict))
+    first, second = opd_sample(5, 2, seed=1), opd_sample(6, 2, seed=2)
+    asyncio.run(sample(worker, first, 5, session="rollout-1"))
+    asyncio.run(sample(worker, second, 6, session="rollout-1"))
+    turn1, turn2 = worker.sampler.params
+    assert turn2["dss_sample_id"] != turn1["dss_sample_id"] and "extra_args" not in turn2
+    assert worker.replay.take_discards() == []
+    matched = worker.replay.match([np.asarray(first.token_ids), np.asarray(second.token_ids)])
+    assert [capture.replay_id for capture in matched] == [turn1["dss_router_replay_id"], turn2["dss_router_replay_id"]]
+
+
+def test_superseded_captures_are_discarded_eagerly(worker_module, load_config, replay_dict, monkeypatch):
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict))
+    monkeypatch.setattr(worker_module, "DISCARD_EAGERLY", 2)
+    full = opd_sample(3, 6, seed=1)
+
+    async def turns() -> None:
+        for prompt_len in (3, 5, 7):
+            worker.sampler.completions.append(full.token_ids[prompt_len : prompt_len + 2])
+            await worker.generate(full.token_ids[:prompt_len], {}, "rollout-1", replay=True)
+        await worker.discarding
+
+    asyncio.run(turns())
+    ids = [params["dss_router_replay_id"] for params in worker.sampler.params]
+    assert worker.sampler.discarded == [ids[:2]]
+    assert list(worker.sampler.captures) == ids[2:]
 
 
 def test_a_failed_generation_is_discarded(worker_module, load_config, replay_dict, monkeypatch):
@@ -210,35 +297,101 @@ def test_a_failed_generation_is_discarded(worker_module, load_config, replay_dic
     worker.sampler.fail = True
     with pytest.raises(ConnectionError):
         asyncio.run(sample(worker, opd_sample(4, 3), 4))
-    assert worker.replay.take_discards(0) == [worker.sampler.params[0]["dss_sample_id"]]
+    assert worker.replay.take_discards(0) == [worker.sampler.params[0]["dss_router_replay_id"]]
 
 
-def test_training_rows_replay_their_generations(worker_module, load_config, replay_dict, monkeypatch):
+def test_a_generation_without_a_capture_record_is_not_replayed(worker_module, load_config, replay_dict, monkeypatch):
     replay_dict["max_steps"] = 1
     w = worker_module
     worker = make_worker(w, monkeypatch, load_config(replay_dict))
+    worker.sampler.marker = False
+    rows = opd_sample(5, 4, seed=1), opd_sample(3, 3, seed=2)
+    for row, prompt_len in zip(rows, (5, 3)):
+        asyncio.run(sample(worker, row, prompt_len))
+    assert worker.replay.missing_records == 2
+    worker.receiver = Batches(micro_batches(*rows))
+    with pytest.raises(RuntimeError, match="2 generation\\(s\\) came back without a valid router-replay record"):
+        asyncio.run(train(w, worker))
+
+
+def multi_turn_rows(worker) -> tuple[Any, Any, list[str]]:
+    """Two rollouts through the worker: a two-turn one and a one-turn one; their capture ids."""
     first, second = opd_sample(5, 4, seed=1), opd_sample(3, 3, seed=2)
-    # A two-turn branch: the first turn's generation is superseded by the second's, which the row replays.
     turn1 = opd_sample(5, 2, seed=1)
-    asyncio.run(sample(worker, turn1, 5, session="branch-1"))
-    turn1_id = worker.sampler.params[0]["dss_sample_id"]
+    asyncio.run(sample(worker, turn1, 5, session="rollout-1"))
     first.token_ids[:7] = turn1.token_ids
-    asyncio.run(sample(worker, first, 7, session="branch-1"))
-    asyncio.run(sample(worker, second, 3, session="branch-2"))
-    first_id, second_id = (params["dss_sample_id"] for params in worker.sampler.params[1:])
+    asyncio.run(sample(worker, first, 7, session="rollout-1"))
+    asyncio.run(sample(worker, second, 3, session="rollout-2"))
+    return first, second, [params["dss_router_replay_id"] for params in worker.sampler.params]
+
+
+def test_training_rows_replay_the_capture_of_their_last_turn(worker_module, load_config, replay_dict, monkeypatch):
+    replay_dict["max_steps"] = 1
+    w = worker_module
+    worker = make_worker(w, monkeypatch, load_config(replay_dict))
+    first, second, (turn1_id, first_id, second_id) = multi_turn_rows(worker)
     worker.receiver = Batches(micro_batches(first, second))
 
     asyncio.run(train(w, worker))
 
     [(payload, router_replay)] = worker.training.fwd_bwd_calls
-    assert router_replay == {"sampling_job_id": "JOB:sampling:0"}
+    assert router_replay == {"sampling_job_id": "JOB:sampling:0", "identity_version": 1}
     rows = payload["context"]["input_ids"].numpy()
     lengths = [int((row != 0).sum()) for row in rows]
-    by_length = dict(zip(lengths, payload["rr_sample_ids"]))
-    assert by_length == {len(first.token_ids): first_id, len(second.token_ids): second_id}
+    assert dict(zip(lengths, payload["rr_sample_ids"])) == {
+        len(first.token_ids): first_id,
+        len(second.token_ids): second_id,
+    }
+    # Each row sends the sampler's record of its capture, which covers the row but its last token.
+    for length, sample_id, meta in zip(lengths, payload["rr_sample_ids"], payload["rr_replay_meta"]):
+        assert set(meta) == set(REPLAY_META_FIELDS)
+        assert meta["replay_id"] == meta["sample_id"] == sample_id and meta["capture_len"] == length - 1
     assert payload["rr_discard"] is True
     assert worker.sampler.discarded == [[turn1_id]]
     assert worker.logged["router_replay/unmatched_samples"] == 0.0
+    assert worker.logged["router_replay/prefix_misses"] == 0.0
+
+
+def test_an_off_policy_row_trains_steps_after_its_generation(worker_module, load_config, replay_dict, monkeypatch):
+    replay_dict["max_steps"] = 3
+    w = worker_module
+    worker = make_worker(w, monkeypatch, load_config(replay_dict))
+    assert worker.replay.horizon >= 3
+    first, second, (_, first_id, second_id) = multi_turn_rows(worker)
+    late, other = opd_sample(4, 4, seed=5), opd_sample(6, 2, seed=6)
+    for row, prompt_len in ((late, 4), (other, 6)):
+        asyncio.run(sample(worker, row, prompt_len))
+    late_id = worker.sampler.params[-2]["dss_router_replay_id"]
+    # Policy v0's rollout of `late` trains at step 3, two policies later.
+    filler = [opd_sample(5, 3, seed=10 + index) for index in range(4)]
+    for row in filler:
+        asyncio.run(sample(worker, row, 5))
+    worker.receiver = Batches(
+        micro_batches(first, second), micro_batches(filler[0], filler[1]), micro_batches(late, other)
+    )
+
+    asyncio.run(train(w, worker))
+
+    assert late_id in worker.training.fwd_bwd_calls[2][0]["rr_sample_ids"]
+    # The two filler captures no row trained are still held within the horizon.
+    assert [len(ids) for ids in worker.replay.by_tokens.values()] == [1, 1]
+
+
+def test_a_capture_no_row_trains_expires(worker_module, load_config, replay_dict, monkeypatch):
+    """A filtered rollout never reaches the worker: its capture is discarded after the horizon."""
+    replay_dict["max_steps"] = 1
+    w = worker_module
+    worker = make_worker(w, monkeypatch, load_config(replay_dict))
+    first, second, _ = multi_turn_rows(worker)
+    filtered = opd_sample(4, 4, seed=7)
+    asyncio.run(sample(worker, filtered, 4, session="rollout-3"))
+    filtered_id = worker.sampler.params[-1]["dss_router_replay_id"]
+    worker.receiver = Batches(micro_batches(first, second))
+    asyncio.run(train(w, worker))
+    assert filtered_id in worker.replay.captures
+    worker.replay.horizon = 1
+    assert worker.replay.take_discards(1) == [filtered_id]
+    assert "rollout-3" not in worker.replay.sessions
 
 
 def test_a_strict_run_fails_on_a_row_without_routing(worker_module, load_config, replay_dict, monkeypatch):
@@ -246,8 +399,9 @@ def test_a_strict_run_fails_on_a_row_without_routing(worker_module, load_config,
     w = worker_module
     worker = make_worker(w, monkeypatch, load_config(replay_dict))
     worker.receiver = Batches(micro_batches(opd_sample(5, 4, seed=1), opd_sample(3, 3, seed=2)))
-    with pytest.raises(RuntimeError, match="match no generation of the sampler"):
+    with pytest.raises(RuntimeError, match="match no capture of the sampler"):
         asyncio.run(train(w, worker))
+    assert worker.training.fwd_bwd_calls == []
 
 
 def test_a_best_effort_run_routes_a_row_without_routing_with_the_gate(
@@ -259,14 +413,35 @@ def test_a_best_effort_run_routes_a_row_without_routing_with_the_gate(
     worker = make_worker(w, monkeypatch, load_config(replay_dict))
     known, unknown = opd_sample(5, 4, seed=1), opd_sample(3, 3, seed=2)
     asyncio.run(sample(worker, known, 5))
-    known_id = worker.sampler.params[0]["dss_sample_id"]
+    known_id = worker.sampler.params[0]["dss_router_replay_id"]
     worker.receiver = Batches(micro_batches(known, unknown))
 
     asyncio.run(train(w, worker))
 
     [(payload, _)] = worker.training.fwd_bwd_calls
-    ids = set(payload["rr_sample_ids"])
+    ids = payload["rr_sample_ids"]
     assert known_id in ids
-    [placeholder] = ids - {known_id}
-    assert placeholder.endswith("-unmatched")
+    [placeholder] = set(ids) - {known_id}
+    # Cortex takes only exact ids in an exact batch: the placeholder is one, with a record of the row.
+    assert placeholder.startswith(REPLAY_ID_PREFIX) and placeholder.endswith("-unmatched")
+    meta = payload["rr_replay_meta"][ids.index(placeholder)]
+    assert meta["replay_id"] == placeholder and meta["capture_len"] == len(unknown.token_ids) - 1
+    assert meta["prompt_len"] + meta["generation_len"] - 1 == meta["capture_len"]
     assert worker.logged["router_replay/unmatched_samples"] == 1.0
+
+
+def test_the_weight_sync_reports_whether_it_cleared_the_cache(worker_module, load_config, replay_dict, monkeypatch):
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict), recompute_kv_on_update=True)
+    worker.training.sync_result = {
+        "targets": [{"recv": {"strategy": "pause", "pause_mode": "keep", "clear_cache": True}}]
+    }
+    assert asyncio.run(worker.sync_weights())["weight_sync/clear_cache"] == 1.0
+    worker.training.sync_result = {"status": "ok"}
+    assert "weight_sync/clear_cache" not in asyncio.run(worker.sync_weights())
+    worker.training.sync_result = {"targets": [{"recv": {"clear_cache": False}}]}
+    with pytest.raises(RuntimeError, match="kept its prefix cache"):
+        asyncio.run(worker.sync_weights())
+    # Without recompute_kv_on_update a sync that keeps the cache is only reported.
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict))
+    worker.training.sync_result = {"targets": [{"recv": {"clear_cache": False}}]}
+    assert asyncio.run(worker.sync_weights())["weight_sync/clear_cache"] == 0.0

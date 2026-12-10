@@ -47,7 +47,9 @@ class Sample:
     inference_logprobs: np.ndarray
     ref_logprobs: np.ndarray | None
     replay_id: str | None = None
-    """The router-replay id of the generation the row's tokens are, when the run replays routing."""
+    """The router-replay id of the capture the row's tokens are, when the run replays routing."""
+    replay_meta: dict[str, Any] | None = None
+    """The sampler's record of that capture (``rr_replay_meta``)."""
 
     @property
     def loss_mask(self) -> np.ndarray:
@@ -181,9 +183,10 @@ def build_fwd_bwd_payload(
     Cortex hands every data-parallel rank at least one row, so short batches are
     padded to ``min_rows`` with one-token rows that carry no loss.
 
-    ``router_replay`` adds each row's replay id (``rr_sample_ids``), which every row must carry,
-    and has Cortex discard the routing once it is used (``rr_discard``). A padded row has no
-    captured routing, so a replaying batch must fill ``min_rows`` itself.
+    ``router_replay`` adds each row's replay id (``rr_sample_ids``) and the sampler's record of its
+    capture (``rr_replay_meta``), which every row must carry, and has Cortex discard the routing once
+    it is used (``rr_discard``). A padded row has no captured routing, so a replaying batch must fill
+    ``min_rows`` itself.
 
     ``include_temperature`` adds the per-token temperature tensor the MoE provider's chunked
     LM head requires; the default (dense) provider's forward takes no such kwarg, so pass False.
@@ -199,8 +202,8 @@ def build_fwd_bwd_payload(
     if not samples:
         raise ValueError("The training batch has no trainable tokens.")
     if router_replay:
-        if any(sample.replay_id is None for sample in samples):
-            raise ValueError("Router replay needs the replay id of every row.")
+        if any(sample.replay_id is None or sample.replay_meta is None for sample in samples):
+            raise ValueError("Router replay needs the replay id and capture record of every row.")
         if len(samples) < min_rows:
             raise ValueError(
                 f"A router-replay step needs at least {min_rows} trainable samples, one per data-parallel rank "
@@ -256,6 +259,7 @@ def build_fwd_bwd_payload(
     payload: dict[str, Any] = {"args": (), "kwargs": kwargs, "context": context}
     if router_replay:
         payload["rr_sample_ids"] = [sample.replay_id for sample in samples]
+        payload["rr_replay_meta"] = [dict(sample.replay_meta) for sample in samples]
         payload["rr_discard"] = True
     stats = {
         "batch/num_samples": float(len(samples)),

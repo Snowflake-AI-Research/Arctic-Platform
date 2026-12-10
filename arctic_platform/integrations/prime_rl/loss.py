@@ -46,7 +46,9 @@ uncapped) instead of the rl loss's cap, and runs none of the rl loss's trust reg
 - prime-rl drops ref_kl tokens whose probability fell by more than 0.2 below the
   sampler's. ``trust_region`` maps this to ``prob_diff_mask_max_neg``, which drops only the
   tokens whose advantage (teacher term included) is negative: a token the teacher prefers
-  is kept even when its probability fell. It is on by default on the sample line, whose
+  is kept even when its probability fell. With the ``prob_fall_mask_max`` engine option
+  (``cortex.engine_options``) it maps to ``prob_fall_mask_max``, which drops them whatever
+  the advantage's sign, as prime-rl does. It is on by default on the sample line, whose
   ref_kl loss also has the drift term below, and off on the micro-batch line.
 - ``trust_region`` also adds ``log_ratio_sq_coef = 1e-3``, MOPD's squared-log-ratio drift
   term (the sample line's ref_kl loss has it; the pinned release's does not). Cortex applies
@@ -68,6 +70,7 @@ from typing import Any
 from ._prime_rl import CISPOLossConfig
 from ._prime_rl import IPOLossConfig
 from .config import DEFAULT_REF_KL_ADV_CLIP
+from .config import PROB_FALL_MASK_OPTION
 from .config import CortexRefKLConfig
 from .config import LossComponent
 
@@ -81,6 +84,7 @@ def grpo_processing(
     *,
     components: Sequence[LossComponent] = ("rl",),
     ref_kl: CortexRefKLConfig | None = None,
+    engine_options: Sequence[str] = (),
 ) -> dict[str, Any]:
     config: dict[str, Any] = {"use_cispo_loss": True, "loss_agg_mode": "token-mean"}
     if "rl" not in components:
@@ -112,7 +116,10 @@ def grpo_processing(
                 raise ValueError("The ipo trust region already sets prob_diff_mask_max_neg; drop ref_kl.trust_region.")
             if config.get("log_ratio_sq_coef", REF_KL_LOG_RATIO_SQ_COEF) != REF_KL_LOG_RATIO_SQ_COEF:
                 raise ValueError("The ipo kl_tau already sets log_ratio_sq_coef; drop ref_kl.trust_region.")
-            config["prob_diff_mask_max_neg"] = REF_KL_PROB_DIFF_MAX
+            if PROB_FALL_MASK_OPTION in engine_options:
+                config["prob_fall_mask_max"] = REF_KL_PROB_DIFF_MAX
+            else:
+                config["prob_diff_mask_max_neg"] = REF_KL_PROB_DIFF_MAX
             config["log_ratio_sq_coef"] = REF_KL_LOG_RATIO_SQ_COEF
     return {"post": ["compute_logprobs"], "loss_fn": "grpo", "config": config}
 

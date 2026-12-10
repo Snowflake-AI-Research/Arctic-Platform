@@ -117,6 +117,8 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             if model.ac_offloading is not None:
                 ac_config["offload_config"] = {"enabled": True}
             training_config["ac_config"] = ac_config
+        if config.freeze_router:
+            training_config["model_options"] = {"moe": {"freeze_router": True}}
     else:
         # Dense model on Cortex's default provider: the model forward returns logits, so GRPO's
         # compute_logprobs needs no MoE/ep/sp block, no chunked LM head, and no per-token temperature.

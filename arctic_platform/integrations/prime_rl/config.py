@@ -41,6 +41,10 @@ ROUTER_REPLAY_TRAINING_CACHE_BYTES = 5 * 1024**3
 ROUTER_REPLAY_SAMPLING_CACHE_BYTES = 20 * 1024**3
 # Model settings whose native meaning Cortex training cannot reproduce.
 FROZEN_MODEL_PARTS = ("freeze_moe_router", "freeze_attention")
+# Training-engine options that only newer Cortex builds accept; a run opts in with cortex.engine_options.
+FREEZE_ROUTER_OPTION = "moe.freeze_router"
+PROB_FALL_MASK_OPTION = "prob_fall_mask_max"
+EngineOption = Literal["moe.freeze_router", "prob_fall_mask_max"]
 
 
 class CortexConnectionConfig(BaseConfig):
@@ -333,6 +337,12 @@ class CortexConfig(BaseConfig):
     """Pin the job's zones to this Cortex backend build (the create body's ``debug.job.image_tag``).
     None runs the endpoint's default build."""
 
+    engine_options: list[EngineOption] = []
+    """Training-engine options the Cortex build accepts, which older builds reject. ``moe.freeze_router``
+    reproduces ``trainer.model.freeze_moe_router`` (the training sub-job's ``model_options.moe.freeze_router``);
+    ``prob_fall_mask_max`` maps the ref_kl trust region exactly (``prob_fall_mask_max``, see ``loss.py``).
+    Without them, ``freeze_moe_router`` is rejected and the trust region is approximated."""
+
     job_ready_timeout: float = Field(3600.0, gt=0)
     """Seconds to wait for the Cortex job to reach RUNNING."""
 
@@ -394,6 +404,9 @@ class CortexWorkerConfig(BaseConfig):
     """With router replay, discard the routing of a generation no row has trained this many steps
     after it was sampled: the orchestrator has dropped its rollout as too off-policy, or never
     trains it (evals, filtered or failed rollouts)."""
+
+    recompute_kv_on_update: bool = False
+    """The orchestrator's ``recompute_kv_on_update``: fail on a weight sync that keeps the sampler's prefix cache."""
 
     resume: CortexWorkerResume | None = None
     """Load this checkpoint and sync it to the sampler before serving. None serves the job's initial policy."""
@@ -461,12 +474,6 @@ class CortexRLConfig(RLConfig):
                 "orchestrator.kv_admission polls the inference server's KV-cache metrics, which the Cortex worker "
                 "does not serve: remove it."
             )
-        if getattr(self.orchestrator, "recompute_kv_on_update", False):
-            raise ValueError(
-                "orchestrator.recompute_kv_on_update recomputes the KV caches of in-flight requests under the new "
-                "policy; a Cortex weight sync keeps them as they are, so it cannot: unset it."
-            )
-
         model = self.trainer.model
         if model.lora is not None:
             raise ValueError("LoRA is not supported on Cortex.")
@@ -478,15 +485,23 @@ class CortexRLConfig(RLConfig):
         frozen = [
             name
             for name in FROZEN_MODEL_PARTS
-            if getattr(model, name, False) is True and (name != "freeze_moe_router" or self.cortex.training.moe)
-        ]
-        if frozen:
-            default = (
-                " (some prime-rl versions freeze them in RL by default)" if frozen[0] == "freeze_moe_router" else ""
+            if getattr(model, name, False) is True
+            and (
+                name != "freeze_moe_router"
+                or (self.cortex.training.moe and FREEZE_ROUTER_OPTION not in self.cortex.engine_options)
             )
+        ]
+        if frozen == ["freeze_moe_router"]:
             raise ValueError(
-                f"Cortex training updates every parameter, so it cannot reproduce trainer.model.{frozen[0]}"
-                f"{default}: set trainer.model.{frozen[0]} = false."
+                "trainer.model.freeze_moe_router needs a Cortex build whose training engine can freeze the MoE "
+                f'router: add "{FREEZE_ROUTER_OPTION}" to cortex.engine_options where it can, else set '
+                "trainer.model.freeze_moe_router = false (some prime-rl versions freeze it in RL by default)."
+            )
+        if frozen:
+            name = next(name for name in frozen if name != "freeze_moe_router")
+            raise ValueError(
+                f"Cortex training updates every parameter, so it cannot reproduce trainer.model.{name}: "
+                f"set trainer.model.{name} = false."
             )
         if not isinstance(model.ep, int):
             raise ValueError("Set trainer.model.ep explicitly: it becomes the Cortex training sub-job's ep_size.")
@@ -633,6 +648,15 @@ class CortexRLConfig(RLConfig):
         """The loss components the train envs route their action tokens to."""
         components = {env.algo.action_loss_type for env in _prime_rl.train_envs(self.orchestrator)}
         return [component for component in ("rl", "ref_kl") if component in components]
+
+    @property
+    def freeze_router(self) -> bool:
+        """Whether the training sub-job freezes the MoE router (``model_options.moe.freeze_router``)."""
+        return (
+            getattr(self.trainer.model, "freeze_moe_router", False) is True
+            and self.cortex.training.moe
+            and FREEZE_ROUTER_OPTION in self.cortex.engine_options
+        )
 
     @property
     def router_replay_horizon(self) -> int:

@@ -96,6 +96,25 @@ def test_ref_kl_trust_region():
     assert config["teacher_clip"] == config["teacher_clip_negative"] == 2.0
 
 
+def test_the_fall_mask_option_maps_the_trust_region_exactly():
+    """prime-rl drops a ref_kl token whose probability fell by more than 0.2 whatever its advantage's sign."""
+    ref_kl = CortexRefKLConfig(adv_clip=2.0, trust_region=True)
+    config = grpo_processing(LOSSES[-1], components=["ref_kl"], ref_kl=ref_kl, engine_options=["prob_fall_mask_max"])[
+        "config"
+    ]
+    assert config["prob_fall_mask_max"] == 0.2
+    assert "prob_diff_mask_max_neg" not in config
+    assert config["log_ratio_sq_coef"] == 1e-3
+    # Without a trust region the option adds nothing.
+    config = grpo_processing(
+        LOSSES[-1],
+        components=["ref_kl"],
+        ref_kl=CortexRefKLConfig(adv_clip=2.0, trust_region=False),
+        engine_options=["prob_fall_mask_max"],
+    )["config"]
+    assert not {"prob_fall_mask_max", "prob_diff_mask_max_neg"} & set(config)
+
+
 def test_an_unresolved_ref_kl_mapping_clips_at_five_without_a_trust_region():
     config = grpo_processing(LOSSES[-1], components=["ref_kl"], ref_kl=CortexRefKLConfig())["config"]
     assert config["teacher_clip"] == config["teacher_clip_negative"] == 5.0

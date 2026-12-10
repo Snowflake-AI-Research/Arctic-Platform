@@ -231,7 +231,8 @@ def test_teacher_term_check_fails_the_step_on_a_count_mismatch():
 def replay_rows(*samples: TrainingSample):
     rows = trainable(split_batch(micro_batches(*samples)))
     for index, row in enumerate(rows):
-        row.replay_id = f"id-{len(row.input_ids)}-{index}"
+        row.replay_id = f"rr1:id-{len(row.input_ids)}-{index}"
+        row.replay_meta = {"replay_id": row.replay_id, "capture_len": len(row.input_ids) - 1}
     return rows
 
 
@@ -241,6 +242,7 @@ def test_router_replay_names_every_row():
     lengths = [len(row.input_ids) for row in rows]
     assert payload["rr_discard"] is True
     assert payload["rr_sample_ids"] == [row.replay_id for row in rows]
+    assert payload["rr_replay_meta"] == [row.replay_meta for row in rows]
     # Row i of the payload is the sample whose replay id is the i-th.
     assert [int(n) for n in (context["input_ids"] != 0).sum(axis=1)] == lengths
     assert "rr_sample_ids" not in payload["kwargs"]
@@ -250,11 +252,14 @@ def test_router_replay_needs_every_id_and_no_padding():
     rows = replay_rows(opd_sample(6, 9, seed=3))
     with pytest.raises(ValueError, match="at least 2 trainable samples"):
         build(batch=rows, router_replay=True, min_rows=2)
+    rows[0].replay_meta = None
+    with pytest.raises(ValueError, match="replay id and capture record of every row"):
+        build(batch=rows, router_replay=True)
     rows[0].replay_id = None
-    with pytest.raises(ValueError, match="replay id of every row"):
+    with pytest.raises(ValueError, match="replay id and capture record of every row"):
         build(batch=rows, router_replay=True)
 
 
 def test_without_router_replay_the_payload_has_no_replay_ids():
     payload, _, _ = build(batch=replay_rows(opd_sample(6, 9, seed=3)))
-    assert "rr_sample_ids" not in payload and "rr_discard" not in payload
+    assert not {"rr_sample_ids", "rr_replay_meta", "rr_discard"} & set(payload)
