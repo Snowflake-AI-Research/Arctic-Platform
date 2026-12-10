@@ -40,6 +40,7 @@ def register(registry: Registry) -> None:
             "lm_head.cross_entropy",
             "moe.grouped_mm",
             "moe.sonicmoe",
+            "moe.freeze_router",
             "moe.comm_backend",
             "moe.comm_sms",
             "moe.comm_token_chunk",

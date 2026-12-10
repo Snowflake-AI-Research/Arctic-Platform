@@ -88,6 +88,7 @@ def _validate_spec(spec: ModelSpec) -> None:
         spec.patches.tiled_mlp,
         spec.patches.lm_head,
         spec.patches.zorro_train,
+        spec.patches.freeze_moe_router,
     )
     if any(unsupported):
         raise ValueError("the dflash2 loader does not support generic model patches; use loader_options instead")

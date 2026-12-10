@@ -55,6 +55,7 @@ EXPECTED_KEYS = {
     "liger": ("trainer", "speed"),
     "moe.grouped_mm": ("trainer", "speed"),
     "moe.sonicmoe": ("trainer", "speed"),
+    "moe.freeze_router": ("trainer", "parity"),
     "moe.comm_backend": ("trainer", "speed"),
     "moe.comm_sms": ("trainer", "speed"),
     "moe.comm_token_chunk": ("trainer", "speed"),

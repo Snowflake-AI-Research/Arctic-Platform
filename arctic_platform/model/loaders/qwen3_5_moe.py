@@ -61,6 +61,7 @@ class Qwen3_5MoeOptions(BaseModel):
         False,
         description="Run BF16 routed experts through SonicMoE on the EP receive buffer when that kernel applies.",
     )
+    freeze_moe_router: bool = Field(False, description="Freeze every MoE layer's router (top-k gate).")
     fused_cross_entropy: bool | Literal["liger"] = Field("liger", description="LM-head fused CE backend.")
     fused_lm_head_token_chunk_size: int | Literal["auto", "disabled"] = Field(
         "disabled", description="Chunked LM-head logprobs token size."

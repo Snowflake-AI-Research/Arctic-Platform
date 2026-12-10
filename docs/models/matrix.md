@@ -25,6 +25,7 @@ each loader's own validation. The reasons follow the table.
 | `moe.comm_backend` | trainer | speed | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | yes | yes |
 | `moe.comm_sms` | trainer | speed | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | yes | yes |
 | `moe.comm_token_chunk` | trainer | speed | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | yes | yes |
+| `moe.freeze_router` | trainer | parity | yes | yes | n/a | yes | yes | yes | yes | yes | yes | yes | yes |
 | `moe.grouped_mm` | trainer | speed | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | yes | yes |
 | `moe.sonicmoe` | trainer | speed | yes | yes | n/a | yes | yes | yes | n/a | no | no | yes | yes |
 | `numerics.fp32_kda` | trainer | parity | no | no | no | no | yes | no | no | no | no | no | no |
@@ -55,6 +56,7 @@ each loader's own validation. The reasons follow the table.
 - `moe.comm_backend`: The expert-parallel all-to-all backend. Today: `loader_options.ep_comm_backend`.
 - `moe.comm_sms`: Streaming multiprocessors reserved for expert-parallel communication. Today: `loader_options.deepep_num_sms`.
 - `moe.comm_token_chunk`: Token chunk size of the expert-parallel dispatch. Today: `loader_options.deepep_token_chunk_size`.
+- `moe.freeze_router`: Freeze every MoE layer's router (the top-k gate) before the optimizer is built, so training leaves routing as the checkpoint has it. Other gates, such as a shared-expert gate, keep training. A model without a MoE router fails to load. Today: `patches.freeze_moe_router`; `loader_options.freeze_moe_router`.
 - `moe.grouped_mm`: Run the experts as one grouped matmul. Today: `loader_options.moe_use_grouped_mm`.
 - `moe.sonicmoe`: Run BF16 routed experts through SonicMoE on the expert-parallel receive buffer when that kernel applies. Off keeps the grouped GEMM path. Today: `loader_options.moe_use_sonicmoe`.
 - `numerics.fp32_kda`: GLM-5.3-Flash normalizes q and k in fp32 as in vLLM's KDA decode, passes fp32 q, k and v to FLA, and casts the chunk output back to v's dtype. For BF16 inputs, the saved q, k, v and chunk matrices each take twice the bytes per element. Eligible fp32 matrix products can use TF32 on NVIDIA GPUs. Today: `loader_options.fp32_kda`. Remove when: GPU runs show it does not bring training closer to vLLM, or it is cheap enough for fp32_parity.
@@ -72,7 +74,7 @@ each loader's own validation. The reasons follow the table.
 
 Extends `generic_moe`.
 
-9 of 27 options unsupported.
+9 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): DeepSeek V4 runs its own fused sparse attention kernel, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -89,7 +91,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-9 of 27 options unsupported.
+9 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): DeepSeek V4.1 runs its own fused sparse attention kernel, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -104,7 +106,7 @@ Extends `generic_moe`.
 
 ## `dflash2`
 
-19 of 27 options unsupported.
+19 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): neither the DFlash2 draft nor the target it reads uses sparse MLA attention
 - `checkpointing.freq` (no): the loader rejects `patches.gradient_checkpointing`
@@ -117,11 +119,12 @@ Extends `generic_moe`.
 - `lm_head.fp32` (no): the draft objective reads the target's own LM head; the loader rejects `patches.lm_head`
 - `lm_head.token_chunk_size` (no): the loader rejects `patches.lm_head`; `loader_options.objective_chunk_blocks` bounds memory
 - `lm_head.vocab_chunk_size` (no): the loader rejects `patches.lm_head`; `loader_options.objective_chunk_blocks` bounds memory
-- `moe.comm_backend` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.comm_sms` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.comm_token_chunk` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.grouped_mm` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.sonicmoe` (n/a): the loader rejects expert parallelism and has no expert options
+- `moe.comm_backend` (n/a): the loader rejects expert parallelism and has no expert options; the draft it trains is dense and the target is frozen whole
+- `moe.comm_sms` (n/a): the loader rejects expert parallelism and has no expert options; the draft it trains is dense and the target is frozen whole
+- `moe.comm_token_chunk` (n/a): the loader rejects expert parallelism and has no expert options; the draft it trains is dense and the target is frozen whole
+- `moe.freeze_router` (n/a): the loader rejects expert parallelism and has no expert options; the draft it trains is dense and the target is frozen whole
+- `moe.grouped_mm` (n/a): the loader rejects expert parallelism and has no expert options; the draft it trains is dense and the target is frozen whole
+- `moe.sonicmoe` (n/a): the loader rejects expert parallelism and has no expert options; the draft it trains is dense and the target is frozen whole
 - `numerics.fp32_kda` (no): the draft has no KDA layers
 - `numerics.fp32_parity` (no): this loader has no fp32_parity option
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
@@ -134,7 +137,7 @@ Extends `generic_moe`.
 
 ## `generic_moe`
 
-9 of 27 options unsupported.
+9 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -151,7 +154,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-6 of 27 options unsupported.
+6 of 28 options unsupported.
 
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
@@ -162,7 +165,7 @@ Extends `generic_moe`.
 
 ## `glm_moe_dsa`
 
-10 of 27 options unsupported.
+10 of 28 options unsupported.
 
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
@@ -177,17 +180,17 @@ Extends `generic_moe`.
 
 ## `huggingface`
 
-9 of 27 options unsupported.
+9 of 28 options unsupported.
 
 - `attention.sparse_mla` (no): no equivalent option; sparse MLA is used only by the GLM loaders glm_moe_dsa and glm5_next
 - `checkpointing.mode` (no): no equivalent option; `patches.gradient_checkpointing` always recomputes whole layers
 - `checkpointing.targets` (no): no equivalent option; selective checkpointing exists only in the custom loaders
 - `lm_head.cross_entropy` (no): no equivalent option; the fused cross-entropy comes only with `patches.liger`
-- `moe.comm_backend` (n/a): the huggingface loader rejects expert parallelism and has no expert options
-- `moe.comm_sms` (n/a): the huggingface loader rejects expert parallelism and has no expert options
-- `moe.comm_token_chunk` (n/a): the huggingface loader rejects expert parallelism and has no expert options
-- `moe.grouped_mm` (n/a): the huggingface loader rejects expert parallelism and has no expert options
-- `moe.sonicmoe` (n/a): the huggingface loader rejects expert parallelism and has no expert options
+- `moe.comm_backend` (n/a): the huggingface loader rejects expert parallelism
+- `moe.comm_sms` (n/a): the huggingface loader rejects expert parallelism
+- `moe.comm_token_chunk` (n/a): the huggingface loader rejects expert parallelism
+- `moe.grouped_mm` (n/a): the huggingface loader runs the model's own expert modules and has no expert options
+- `moe.sonicmoe` (n/a): the huggingface loader runs the model's own expert modules and has no expert options
 - `numerics.fp32_kda` (no): no equivalent option; only glm5_next has one
 - `numerics.fp32_routed_weighting` (no): no equivalent option; only glm5_next and qwen4_exp have one
 - `numerics.optimization_dtype` (no): the key has no effect on this route: the job sets the model dtype, not this key
@@ -198,7 +201,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-11 of 27 options unsupported.
+11 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `checkpointing.targets` (no): only full activation checkpointing is supported
@@ -217,7 +220,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-12 of 27 options unsupported.
+12 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `checkpointing.targets` (no): only full activation checkpointing is supported
@@ -235,7 +238,7 @@ Extends `generic_moe`.
 
 ## `qwen3_5_moe`
 
-8 of 27 options unsupported.
+8 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): Qwen3.5-MoE has no sparse MLA attention
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
@@ -251,7 +254,7 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-7 of 27 options unsupported.
+7 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): Qwen3.8-Flash-Next uses QSA attention, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
