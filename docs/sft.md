@@ -296,6 +296,12 @@ with a sampling allocation or sampling job ID is rejected. A separate log-prob
 job uses the unadapted base model. The custom Qwen3.5 MoE loader also rejects
 this PEFT patch pending its expert-adapter integration.
 
+LoRA weight sync installs routed-expert adapters (`target_parameters` naming
+`experts.w1`, `experts.w2` and `experts.w3`) only for gated experts. Nemotron-H's
+routed experts are not gated and have no `w3`, so a Nemotron-H sampler refuses
+those targets at startup; its attention, Mamba, shared-expert and latent
+projections take synced adapters.
+
 ## GPU visibility
 
 On-prem runs the Ray server in the client process, so the client must see the

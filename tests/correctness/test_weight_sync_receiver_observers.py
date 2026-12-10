@@ -277,6 +277,16 @@ def test_native_lora_builder_and_pack_survive_removing_observations(receiver, mo
     assert len(calls) == 2 and calls[0]["lora_model_id"] == 7 and calls[1] == "pack"
 
 
+def test_lora_on_non_gated_routed_experts_fails_with_the_reason(receiver, monkeypatch):
+    # Nemotron-H's routed experts have w1 and w2 only, as the trainer exports them under target_parameters.
+    _module(monkeypatch, "vllm.lora.lora_weights", PackedLoRALayerWeights=None)
+    experts = "model.layers.1.mixer.experts"
+    adapter = SimpleNamespace(loras={f"{experts}.w1": object(), f"{experts}.w2": object()})
+
+    with pytest.raises(RuntimeError, match=r"has w1 and w2 but no w3.*non-gated experts"):
+        receiver._pack_fused_expert_loras(adapter)
+
+
 @pytest.mark.parametrize("evict_first", [False, True])
 @pytest.mark.parametrize("failure", [None, "build", "activate"])
 def test_native_lora_sync_survives_removing_observations(receiver, monkeypatch, evict_first, failure):
@@ -314,7 +324,11 @@ def test_native_lora_sync_survives_removing_observations(receiver, monkeypatch, 
     engine.release_staging_buffers = lambda: events.append("release")
     worker._get_or_create_broadcast_engine = lambda *args: engine
     worker._lora_adapter_manager = lambda: SimpleNamespace(
-        remove_adapter=remove, add_adapter=add, activate_adapter=activate
+        remove_adapter=remove,
+        add_adapter=add,
+        activate_adapter=activate,
+        modules={},
+        _get_lora_layer_weights=lambda lora_model, module_name: None,
     )
     worker._build_result = lambda *args: {"status": "done", "path": args[2], "loaded": args[3]}
     monkeypatch.setitem(worker.sync_lora_weights_broadcast.__func__.__globals__, "_build_lora_model", build)
@@ -328,19 +342,28 @@ def test_native_lora_sync_survives_removing_observations(receiver, monkeypatch, 
         "bias": "none",
         "target_modules": ["q_proj"],
     }
-    if failure:
-        error = ValueError if failure == "build" else RuntimeError
-        with pytest.raises(error, match="native adapter build failed|failed to activate synced LoRA"):
+    received = ["remove", "build", "release"] if evict_first else ["build", "release"]
+    if failure == "build":
+        with pytest.raises(ValueError, match="native adapter build failed"):
             worker.sync_lora_weights_broadcast("localhost", 12345, 1, 2, 7, "adapter", config, evict_first=evict_first)
-        assert "release" not in events
+        assert events == received[:-1]
+        return
+    staged = worker.sync_lora_weights_broadcast(
+        "localhost", 12345, 1, 2, 7, "adapter", config, evict_first=evict_first
+    )
+    assert staged["status"] == "done" and staged["loaded"] == 1 and staged["recv_l2_sq"] == 25.0
+    assert staged["lora_unbound_modules"] == [] and "lora_activated" not in staged
+    assert events == received
+    if failure == "activate":
+        with pytest.raises(RuntimeError, match="failed to activate synced LoRA"):
+            worker.activate_staged_lora_adapter(7)
     else:
-        result = worker.sync_lora_weights_broadcast(
-            "localhost", 12345, 1, 2, 7, "adapter", config, evict_first=evict_first
-        )
-        assert result["status"] == "done" and result["loaded"] == 1 and result["recv_l2_sq"] == 25.0
+        result = worker.activate_staged_lora_adapter(7)
         assert result["lora_added"] and result["lora_activated"] and result["lora_replaced"]
         assert "weight_sync_verification" not in result
-        assert events == (["remove", "build"] if evict_first else ["build", "remove"]) + ["add", "activate", "release"]
+    assert events == received + ["remove", "add", "activate"]
+    with pytest.raises(RuntimeError, match="No synced LoRA adapter id 7 is staged"):
+        worker.activate_staged_lora_adapter(7)
 
 
 @pytest.mark.parametrize("failure", [False, True])

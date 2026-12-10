@@ -16,6 +16,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.utils import auto_docstring, logging
 
+from arctic_platform.common.peft import nemotron_h_served_lora_name
 from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeRL
 from arctic_platform.model.implementations.layers.attn import ATTN_IMPL2CLASS, AttentionConfig
 from arctic_platform.model.implementations.layers.cp_mamba import mamba_cp_forward
@@ -542,6 +543,7 @@ class NemotronHModel(NemotronHPreTrainedModel):
 @auto_docstring
 class NemotronHForCausalLM(NemotronHPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+    vllm_lora_name = staticmethod(nemotron_h_served_lora_name)
 
     def __init__(self, config: NemotronHConfig):
         super().__init__(config)
