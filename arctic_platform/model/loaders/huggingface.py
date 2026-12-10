@@ -142,6 +142,7 @@ def _attach_vlm_media_support(model) -> None:
     """Attach media runtime hooks (varlen boundary stripping, dummy vision forward) to a loaded HF VLM."""
     from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
     from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+    from arctic_platform.model.implementations.moe.vlm import keep_attention_local_in
     from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
 
     config = getattr(model, "config", None)
@@ -152,6 +153,7 @@ def _attach_vlm_media_support(model) -> None:
     vision = get_vision_encoder(model)
     if vision is not None:
         keep_text_varlen_kwargs_out_of(vision)
+        keep_attention_local_in(vision)
 
     if model_type == "qwen3_5":
         inner = getattr(model, "model", None)
