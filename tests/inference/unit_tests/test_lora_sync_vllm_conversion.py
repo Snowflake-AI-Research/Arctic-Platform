@@ -66,9 +66,13 @@ def _experts(cls):
     return module
 
 
-def _manager(experts_cls, packed_experts=None):
-    """A vLLM 0.34 LRU LoRA manager over a layer's attention and routed experts, without a model behind it."""
+def _manager(experts_cls, packed_experts=None, mixed=False):
+    """A vLLM 0.34 LRU LoRA manager over a layer's attention and routed experts, without a model behind it.
+
+    ``mixed`` is ``enable_mixed_moe_lora_format``: a 2D experts wrapper that also takes fused 3D adapters.
+    """
     manager = object.__new__(model_manager.LRUCacheLoRAModelManager)
+    manager.model = SimpleNamespace(config=SimpleNamespace(architectures=["Qwen3MoeForCausalLM"]))
     manager.modules = {QKV: object(), O_PROJ: object(), EXPERTS: _experts(experts_cls)}
     manager.packed_modules = {QKV: [f"model.layers.0.self_attn.{name}" for name in ("q_proj", "k_proj", "v_proj")]}
     if packed_experts:
@@ -76,7 +80,7 @@ def _manager(experts_cls, packed_experts=None):
     manager.is_pooling_model = False
     manager.supports_mm = False
     manager._is_3d_moe_model = experts_cls is FusedMoE3DWithLoRA
-    manager._enable_mixed_moe_lora_format = False
+    manager._enable_mixed_moe_lora_format = mixed
     manager._enable_moe_shared_loras = False
     manager._is_non_gated_moe = False
     return manager
@@ -131,6 +135,17 @@ def test_a_fused_3d_expert_adapter_binds_once_vllm_converts_it():
     gate_up, down = lora_model.loras[EXPERTS].lora_a
     assert gate_up.shape == (NUM_EXPERTS, RANK, HIDDEN) and down.shape == (NUM_EXPERTS, RANK, INTERMEDIATE)
     assert not {"_get_lora_layer_weights", "_create_merged_loras_inplace"} & set(vars(manager))
+
+
+def test_a_fused_3d_expert_adapter_binds_once_vllm_converts_it_for_a_2d_experts_layer():
+    manager = _manager(FusedMoEWithLoRA, mixed=True)
+    lora_model = _build({**_attention(), **_fused_3d_experts()})
+    assert receiver._unbound_lora_modules(manager, lora_model) == [f"{EXPERTS}.base_layer"]
+
+    assert receiver._convert_lora_model(manager, lora_model) == []
+    assert receiver._unbound_lora_modules(manager, lora_model) == []
+    w1, w2, w3 = lora_model.loras[EXPERTS].lora_b
+    assert w1.shape == w3.shape == (NUM_EXPERTS, INTERMEDIATE, RANK) and w2.shape == (NUM_EXPERTS, HIDDEN, RANK)
 
 
 def test_a_per_expert_adapter_binds_through_the_experts_packing():
