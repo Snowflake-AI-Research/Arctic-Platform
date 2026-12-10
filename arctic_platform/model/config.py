@@ -203,6 +203,9 @@ class Patches(BaseModel):
     lm_head: LmHeadPatch | None = Field(None, description="LM-head precision and chunking.")
     zorro_train: ZorroTrainPatch | None = Field(None, description="ZoRRo Train patch (None disables).")
     peft: dict | None = Field(None, description="PEFT config; wrap after other patches, before the optimizer.")
+    freeze_moe_router: bool = Field(
+        False, description="Freeze every MoE router (top-k gate); raises on a model without one. Runs after peft."
+    )
 
     _validate_peft = field_validator("peft")(validate_peft_config)
 

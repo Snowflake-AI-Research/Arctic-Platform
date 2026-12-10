@@ -130,6 +130,18 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "moe.freeze_router",
+        runs_in="trainer",
+        goal="parity",
+        why=(
+            "Freeze every MoE layer's router (the top-k gate) before the optimizer is built, so training leaves"
+            " routing as the checkpoint has it. Other gates, such as a shared-expert gate, keep training. A model"
+            " without a MoE router fails to load."
+        ),
+        source="`patches.freeze_moe_router`; `loader_options.freeze_moe_router`",
+        registry=registry,
+    )
+    register_option(
         "moe.comm_backend",
         runs_in="trainer",
         goal="speed",
