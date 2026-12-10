@@ -15,7 +15,8 @@
 
 """Launch an RL run whose trainer and policy inference run on Snowflake Cortex.
 
-The orchestrator and env servers run locally exactly as under ``rl``; the Cortex worker
+The orchestrator and env servers run locally exactly as under ``rl`` (the launcher starts the
+env servers where ``rl`` does, the orchestrator starts them on the sample line); the Cortex worker
 (``arctic_platform.integrations.prime_rl.worker``) stands in for the trainer and the
 inference server, and one teacher proxy (``arctic_platform.integrations.prime_rl.teacher``)
 per ``[[cortex.teachers]]`` serves the frozen teacher of the ``opd`` envs. The launcher owns
@@ -39,28 +40,15 @@ from typing import Any
 import httpx
 from huggingface_hub import snapshot_download
 from prime_rl.configs.orchestrator import CheckpointConfig as OrchestratorCheckpointConfig
-from prime_rl.configs.shared import ResumeConfig
-from prime_rl.entrypoints.dashboard import ensure_dashboard
-from prime_rl.entrypoints.dashboard import log_dashboard_url
-from prime_rl.entrypoints.rl import ENVS_DIR
-from prime_rl.entrypoints.rl import ORCHESTRATOR_CONFIG
-from prime_rl.entrypoints.rl import env_server_names
-from prime_rl.entrypoints.rl import env_servers
-from prime_rl.entrypoints.rl import rl_config_components
-from prime_rl.entrypoints.rl import write_subconfigs
 from prime_rl.utils.config import cli
-from prime_rl.utils.config import dump_resolved_config
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import clean_future_steps
-from prime_rl.utils.pathing import format_config_message
-from prime_rl.utils.pathing import format_log_message
-from prime_rl.utils.pathing import prepare_attempt_dirs
-from prime_rl.utils.pathing import validate_run_dir
-from prime_rl.utils.pathing import write_launch_artifacts
 from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS
-from prime_rl.utils.process import ProcessGroup
 from prime_rl.utils.process import set_proc_title
 
+from . import _prime_rl
+from ._prime_rl import SAMPLE_LINE
+from ._prime_rl import ProcessGroup
 from .checkpoint import CHECKPOINTS_FILE
 from .checkpoint import CheckpointRecordError
 from .checkpoint import check_record
@@ -86,6 +74,30 @@ CORTEX_WORKER_CONFIG = "cortex.json"
 CORTEX_JOB_BODY = "cortex_job_body.json"
 CORTEX_JOB = "cortex_job.json"
 TEACHERS_DIR = "teachers"
+
+if SAMPLE_LINE:
+    import tomli_w
+    from prime_rl.utils.config import to_toml_dict
+    from prime_rl.utils.pathing import get_log_dir
+    from prime_rl.utils.pathing import validate_output_dir
+
+    ORCHESTRATOR_CONFIG = "orchestrator.toml"
+else:
+    from prime_rl.configs.shared import ResumeConfig
+    from prime_rl.entrypoints.dashboard import ensure_dashboard
+    from prime_rl.entrypoints.dashboard import log_dashboard_url
+    from prime_rl.entrypoints.rl import ENVS_DIR
+    from prime_rl.entrypoints.rl import ORCHESTRATOR_CONFIG
+    from prime_rl.entrypoints.rl import env_server_names
+    from prime_rl.entrypoints.rl import env_servers
+    from prime_rl.entrypoints.rl import rl_config_components
+    from prime_rl.entrypoints.rl import write_subconfigs
+    from prime_rl.utils.config import dump_resolved_config
+    from prime_rl.utils.pathing import format_config_message
+    from prime_rl.utils.pathing import format_log_message
+    from prime_rl.utils.pathing import prepare_attempt_dirs
+    from prime_rl.utils.pathing import validate_run_dir
+    from prime_rl.utils.pathing import write_launch_artifacts
 
 
 @dataclass(frozen=True)
@@ -165,20 +177,29 @@ def configure_orchestrator(config: CortexRLConfig, plan: ResumePlan | None) -> N
             orchestrator.ckpt = OrchestratorCheckpointConfig(wait_for_weights_timeout=int(config.cortex.poll_timeout))
 
 
+def resolved(config: Any) -> dict[str, Any]:
+    """A config as JSON its CLI parses back to the same config."""
+    return config.model_dump(mode="json") if SAMPLE_LINE else dump_resolved_config(config)
+
+
 def write_worker_config(
     config: CortexRLConfig, job_id: str, config_dir: Path, resume: CortexWorkerResume | None = None
 ) -> Path:
+    tokenizer = getattr(config.orchestrator, "tokenizer", None)
     worker = CortexWorkerConfig(
         cortex=config.cortex,
         job_id=job_id,
         trainer=config.trainer,
         max_model_len=config.orchestrator.seq_len,
         renderer=config.orchestrator.renderer,
+        chat_template=getattr(tokenizer, "chat_template", None),
         loss_components=config.loss_components,
+        run_dir=_prime_rl.run_dir(config),
+        router_replay_horizon=config.router_replay_horizon,
         resume=resume,
     )
     path = config_dir / CORTEX_WORKER_CONFIG
-    path.write_text(json.dumps(dump_resolved_config(worker), indent=2))
+    path.write_text(json.dumps(resolved(worker), indent=2))
     return path
 
 
@@ -200,11 +221,11 @@ def write_teacher_config(config: CortexRLConfig, teacher: CortexTeacherConfig, j
     )
     path = config_dir / TEACHERS_DIR / teacher_file(teacher, ".json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dump_resolved_config(proxy), indent=2))
+    path.write_text(json.dumps(resolved(proxy), indent=2))
     return path
 
 
-def wait_for_teachers(processes: ProcessGroup, teachers: list[CortexTeacherConfig], timeout: float) -> None:
+def wait_for_teachers(processes: Any, teachers: list[CortexTeacherConfig], timeout: float) -> None:
     """Block until every teacher proxy reports healthy, which it does after its first score."""
     pending = {teacher.name: f"http://{teacher.host}:{teacher.port}/health" for teacher in teachers}
     deadline = time.monotonic() + timeout
@@ -225,7 +246,7 @@ def wait_for_teachers(processes: ProcessGroup, teachers: list[CortexTeacherConfi
             time.sleep(2.0)
 
 
-def wait_for_training(processes: ProcessGroup, marker: Path, timeout: float) -> None:
+def wait_for_training(processes: Any, marker: Path, timeout: float) -> None:
     """Block until the worker marks the last step trained, which follows its final checkpoint."""
     deadline = time.monotonic() + timeout
     while not marker.exists():
@@ -238,26 +259,84 @@ def wait_for_training(processes: ProcessGroup, marker: Path, timeout: float) -> 
         time.sleep(1.0)
 
 
+def prepare_launch(config: CortexRLConfig, plan: ResumePlan | None, logger) -> tuple[Path, Path]:
+    """Check and clean the run directory and write the run's configs. Returns the config and log dirs."""
+    run_dir = _prime_rl.run_dir(config)
+    if SAMPLE_LINE:
+        clean = config.clean_output_dir and not os.environ.get("NEVER_CLEAN")
+        validate_output_dir(config.output_dir, resuming=False, clean=clean)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        clean_future_steps(run_dir, -1)
+        configure_orchestrator(config, plan)
+        config_dir, log_dir = config.output_dir / "configs", get_log_dir(config.output_dir)
+        config_dir.mkdir(parents=True, exist_ok=True)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(config_dir / ORCHESTRATOR_CONFIG, "wb") as file:
+            tomli_w.dump(to_toml_dict(config.orchestrator), file)
+        return config_dir, log_dir
+
+    clean = config.clean and not os.environ.get("NEVER_CLEAN")
+    validate_run_dir(run_dir, output_dir=config.output_dir, resuming=plan is not None, clean=clean)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if plan is None:
+        clean_future_steps(run_dir, -1)
+    configure_orchestrator(config, plan)
+    config_dir, log_dir = prepare_attempt_dirs(run_dir)
+    write_launch_artifacts(config_dir, "cortex-rl")
+    write_subconfigs(config, config_dir)
+    return config_dir, log_dir
+
+
+def config_message(config: CortexRLConfig, config_dir: Path, components: list[tuple[str, Path | str]]) -> str:
+    if SAMPLE_LINE:
+        components = [("Orchestrator", config_dir / ORCHESTRATOR_CONFIG), *components]
+        return "\n".join(f"  {label + ':':<18}{path}" for label, path in components)
+    return format_config_message(config_dir, "cortex-rl", [*rl_config_components(config, config_dir), *components])
+
+
+def log_message(config: CortexRLConfig, log_dir: Path) -> str:
+    if SAMPLE_LINE:
+        message = f"  {'Orchestrator:':<18}tail -F {log_dir / 'orchestrator.log'}"
+    else:
+        message = format_log_message(
+            log_dir=log_dir,
+            trainer=False,
+            orchestrator=True,
+            inference=False,
+            env_names={split: env_server_names(config, split) for split in ("train", "eval")},
+        )
+    message += f"\n  {'Cortex worker:':<18}tail -F {log_dir / 'cortex.log'}"
+    if config.cortex.teachers:
+        message += f"\n  {'Teacher proxies:':<18}tail -F {log_dir / TEACHERS_DIR}/*.log"
+    return message
+
+
+def shared_wandb_env(config: CortexRLConfig) -> dict[str, str]:
+    """Shared W&B mode, as under ``rl``: the worker logs the trainer side of one run."""
+    if SAMPLE_LINE:
+        if config.wandb is None:
+            return {}
+        return {"WANDB_SHARED_MODE": "1", "WANDB_SHARED_RUN_ID": os.environ["PRL_RUN_ID"]}
+    return {"WANDB_SHARED_MODE": "1", "WANDB_RUN_ID": os.environ["PRL_RUN_ID"]}
+
+
 def cortex_rl(config: CortexRLConfig) -> None:
     logger = setup_logger(
         config.log.level or os.environ.get("PRIME_LOG_LEVEL", "info"),
         json_logging=config.log.json_logging,
     )
+    run_dir = _prime_rl.run_dir(config)
     plan = plan_resume(config)
-    previous = read_job_record(config.run_dir) if plan is not None else None
+    previous = read_job_record(run_dir) if plan is not None else None
     if previous is not None and previous.get("run_id"):
         # The same W&B run: the worker and the orchestrator log under $PRL_RUN_ID.
         os.environ.setdefault("PRL_RUN_ID", previous["run_id"])
     os.environ.setdefault("PRL_RUN_ID", uuid.uuid4().hex)
-    assert config.run.name is not None  # resolved at construction
-    os.environ["PRL_RUN_NAME"] = config.run.name
+    if not SAMPLE_LINE:
+        assert config.run.name is not None  # resolved at construction
+        os.environ["PRL_RUN_NAME"] = config.run.name
 
-    clean = config.clean and not os.environ.get("NEVER_CLEAN")
-    validate_run_dir(config.run_dir, output_dir=config.output_dir, resuming=plan is not None, clean=clean)
-    config.run_dir.mkdir(parents=True, exist_ok=True)
-    if plan is None:
-        clean_future_steps(config.run_dir, -1)
-    else:
+    if plan is not None:
         record = plan.record
         logger.info(
             f"Resuming from the {record['checkpoint_type']} Cortex checkpoint {record['checkpoint_id']} of step "
@@ -274,11 +353,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
                     else ""
                 )
             )
-
-    configure_orchestrator(config, plan)
-    config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
-    write_launch_artifacts(config_dir, "cortex-rl")
-    write_subconfigs(config, config_dir)
+    config_dir, log_dir = prepare_launch(config, plan, logger)
 
     # Jobs a previous launch of this run created and an attaching resume takes over, cancelling them on exit.
     inherited: list[str] = []
@@ -289,7 +364,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
         if policy_job is None:
             raise ValueError(
                 "cortex.resume.job = 'attach' found no job of a previous launch left running in "
-                f"{config.run_dir / CORTEX_JOB}: set cortex.job_id, or resume with job = 'new'."
+                f"{run_dir / CORTEX_JOB}: set cortex.job_id, or resume with job = 'new'."
             )
         if owned:
             inherited.append(policy_job)
@@ -313,7 +388,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
 
     body = job_body(config, load_optimizer_states=plan is None or plan.restores_optimizer)
     (config_dir / CORTEX_JOB_BODY).write_text(json.dumps(body, indent=2))
-    components = [*rl_config_components(config, config_dir), ("Cortex job", config_dir / CORTEX_JOB_BODY)]
+    components: list[tuple[str, Path | str]] = [("Cortex job", config_dir / CORTEX_JOB_BODY)]
     teacher_bodies = {}
     for teacher in config.cortex.teachers:
         if teacher_job_ids[teacher.name] is None:
@@ -323,13 +398,13 @@ def cortex_rl(config: CortexRLConfig) -> None:
             path.write_text(json.dumps(teacher_bodies[teacher.name], indent=2))
     if teacher_bodies:
         components.append(("Teacher jobs", config_dir / TEACHERS_DIR / "*_job_body.json"))
-    logger.info(f"Configs:\n{format_config_message(config_dir, 'cortex-rl', components)}")
+    logger.info(f"Configs:\n{config_message(config, config_dir, components)}")
     if config.dry_run:
         logger.success("Dry run complete. To start the run, remove --dry-run from your command.")
         return
 
     if plan is not None:
-        orphaned, superseded = drop_state_past(config.run_dir, plan.step)
+        orphaned, superseded = drop_state_past(run_dir, plan.step)
         if orphaned or superseded:
             logger.info(
                 f"Dropped the orchestrator checkpoints of steps {orphaned} and the Cortex checkpoint records of steps "
@@ -380,7 +455,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
                 None if plan is None else {"step": plan.step, "checkpoint_id": plan.record["checkpoint_id"]}
             ),
         }
-        (config.run_dir / CORTEX_JOB).write_text(json.dumps(record, indent=2))
+        (run_dir / CORTEX_JOB).write_text(json.dumps(record, indent=2))
         for each_job in [job_id, *teacher_jobs.values()]:
             jobs.wait_running(each_job, config.cortex.job_ready_timeout)
         worker_resume = plan.worker_resume(job_id) if plan is not None else None
@@ -389,23 +464,12 @@ def cortex_rl(config: CortexRLConfig) -> None:
             teacher.name: write_teacher_config(config, teacher, teacher_jobs[teacher.name], config_dir)
             for teacher in config.cortex.teachers
         }
-        logger.info(
-            format_log_message(
-                log_dir=log_dir,
-                trainer=False,
-                orchestrator=True,
-                inference=False,
-                env_names={split: env_server_names(config, split) for split in ("train", "eval")},
-            )
-            + f"\n  {'Cortex worker:':<18}tail -F {log_dir / 'cortex.log'}"
-            + (f"\n  {'Teacher proxies:':<18}tail -F {log_dir / TEACHERS_DIR}/*.log" if config.cortex.teachers else "")
-        )
-        dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
+        logger.info(log_message(config, log_dir))
+        dashboard_url = ensure_dashboard(config.output_dir, logger) if not SAMPLE_LINE and config.dashboard else None
 
-        # Shared W&B mode, as under `rl`: the worker logs the trainer side of one run.
-        wandb_shared_env = {"WANDB_SHARED_MODE": "1", "WANDB_RUN_ID": os.environ["PRL_RUN_ID"]}
+        wandb_shared_env = shared_wandb_env(config)
         with ProcessGroup() as processes:
-            for split, source in env_servers(config):
+            for split, source in [] if SAMPLE_LINE else env_servers(config):
                 name = source.resolved_name
                 logger.info(f"Starting {name} server")
                 processes.start(
@@ -416,7 +480,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
                 )
 
             logger.info(f"Starting the Cortex worker at {config.cortex.base_url}")
-            (config.run_dir / TRAINING_FINISHED).unlink(missing_ok=True)
+            (run_dir / TRAINING_FINISHED).unlink(missing_ok=True)
             processes.start(
                 "cortex",
                 [sys.executable, "-m", WORKER_MODULE, "@", worker_config.as_posix()],
@@ -445,7 +509,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
             logger.info("Starting orchestrator")
             processes.start(
                 "orchestrator",
-                ["orchestrator", "@", (config_dir / ORCHESTRATOR_CONFIG).as_posix()],
+                [*orchestrator_command(), "@", (config_dir / ORCHESTRATOR_CONFIG).as_posix()],
                 env={
                     **os.environ,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -461,11 +525,12 @@ def cortex_rl(config: CortexRLConfig) -> None:
             )
 
             logger.success("Launcher complete")
-            log_dashboard_url(logger, dashboard_url)
+            if dashboard_url is not None:
+                log_dashboard_url(logger, dashboard_url)
             # The worker serves the policy until the orchestrator is done; its failure still ends the run.
             processes.wait("orchestrator")
             # The orchestrator exits once it ships the last batch, which the worker may still be training.
-            wait_for_training(processes, config.run_dir / TRAINING_FINISHED, config.cortex.poll_timeout)
+            wait_for_training(processes, run_dir / TRAINING_FINISHED, config.cortex.poll_timeout)
             logger.success("Training finished!")
     finally:
         if not config.cortex.keep_job:
@@ -483,8 +548,12 @@ def cortex_rl(config: CortexRLConfig) -> None:
                         entry["cancelled"] = True
             if record:
                 # A later attaching resume must not pick a cancelled job.
-                (config.run_dir / CORTEX_JOB).write_text(json.dumps(record, indent=2))
+                (run_dir / CORTEX_JOB).write_text(json.dumps(record, indent=2))
         jobs.close()
+
+
+def orchestrator_command() -> list[str]:
+    return [sys.executable, "-m", "prime_rl.orchestrator.orchestrator"] if SAMPLE_LINE else ["orchestrator"]
 
 
 def main():

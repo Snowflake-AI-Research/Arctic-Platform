@@ -23,10 +23,15 @@ from typing import Any
 import pytest
 from pydantic_config.cli import ConfigFileError
 
+from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.jobs import teacher_job_body
 from arctic_platform.integrations.prime_rl.jobs import training_sub_job
 
 # Loading an example builds its envs' configs, which imports their tasksets.
+pytestmark = pytest.mark.skipif(
+    SAMPLE_LINE, reason="its examples use the pinned prime-rl's config schema; test_sample_line.py covers this one"
+)
+
 pytest.importorskip("i3_math")
 pytest.importorskip("i3_logic")
 
@@ -221,7 +226,7 @@ def test_invalid_opd_configs(load_config, example_dict, edit, match):
 
 def _moe(data, provider="arctic"):
     data["model"] = {"name": "Qwen/Qwen3.6-35B-A3B"}
-    data["trainer"]["model"].update(ep=8, attn="flash_attention_3")
+    data["trainer"]["model"].update(ep=8, attn="flash_attention_3", freeze_moe_router=False)
     data["cortex"]["training"].update(model_provider=provider, num_gpus=8, sp_size=4, zero_stage=2)
 
 
@@ -267,6 +272,8 @@ MOE_INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "ep does not divide the gpus": (lambda d: d["trainer"]["model"].update(ep=3), "must divide cortex.training"),
     "bf16 reduce": (lambda d: d["trainer"]["model"].update(reduce_dtype="bfloat16"), "reduces gradients in fp32"),
     "zero 3": (lambda d: d["cortex"]["training"].update(zero_stage=3), "should be 1 or 2"),
+    # prime-rl's RL default freezes the routers, which Cortex training cannot.
+    "default frozen router": (lambda d: d["trainer"]["model"].pop("freeze_moe_router"), "freeze_moe_router"),
 }
 
 

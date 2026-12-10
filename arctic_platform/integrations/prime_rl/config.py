@@ -14,15 +14,14 @@
 # limitations under the License.
 
 import os
+from pathlib import Path
 from typing import Any
 from typing import Literal
 
 from prime_rl.configs.algorithm import OPDAlgoConfig
 from prime_rl.configs.rl import RLConfig
 from prime_rl.configs.trainer import AdamWConfig
-from prime_rl.configs.trainer import CISPOLossConfig
 from prime_rl.configs.trainer import ConstantSchedulerConfig
-from prime_rl.configs.trainer import IPOLossConfig
 from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.utils.config import BaseConfig
 from pydantic import Field
@@ -30,7 +29,18 @@ from pydantic import field_validator
 from pydantic import model_validator
 from renderers import RendererConfig
 
+from . import _prime_rl
+from ._prime_rl import CISPOLossConfig
+from ._prime_rl import CustomLossConfig
+from ._prime_rl import IPOLossConfig
 from .checkpoint import CHECKPOINT_ID
+
+DEFAULT_REF_KL_ADV_CLIP = 5.0  # MOPD's A_max (arXiv:2606.30406)
+# Default router-replay cache sizes, per worker.
+ROUTER_REPLAY_TRAINING_CACHE_BYTES = 5 * 1024**3
+ROUTER_REPLAY_SAMPLING_CACHE_BYTES = 20 * 1024**3
+# Model settings whose native meaning Cortex training cannot reproduce.
+FROZEN_MODEL_PARTS = ("freeze_moe_router", "freeze_attention")
 
 
 class CortexConnectionConfig(BaseConfig):
@@ -74,14 +84,33 @@ class CortexRefKLConfig(BaseConfig):
     """How the ``ref_kl`` loss component (the ``opd`` algorithm) maps onto the teacher term of
     Cortex's ``grpo`` loss. See ``loss.py`` for the mapping and how it differs from prime-rl's."""
 
-    adv_clip: float = Field(5.0, gt=0, allow_inf_nan=False)
+    adv_clip: float | None = Field(None, gt=0, allow_inf_nan=False)
     """Two-sided clip on the per-token advantage ``log pi_teacher - log pi`` (``teacher_clip`` and
-    ``teacher_clip_negative``). Cortex requires a finite clip; the pinned prime-rl ref_kl loss has none,
-    and 5 is MOPD's ``A_max`` (arXiv:2606.30406)."""
+    ``teacher_clip_negative``). Defaults to ``trainer.ref_kl.adv_clip`` where prime-rl has it, else 5,
+    MOPD's ``A_max`` (arXiv:2606.30406): Cortex requires a finite clip, and the pinned prime-rl ref_kl
+    loss has none."""
 
-    trust_region: bool = False
+    trust_region: bool | None = None
     """Approximate prime-rl's ref_kl trust region and MOPD's drift regularizer with Cortex's CISPO ratio
-    controls: ``prob_diff_mask_max_neg = 0.2`` and ``log_ratio_sq_coef = 1e-3``."""
+    controls: ``prob_diff_mask_max_neg = 0.2`` and ``log_ratio_sq_coef = 1e-3``. Defaults to on where
+    prime-rl's ref_kl loss has both (``trainer.ref_kl``), else off."""
+
+
+class CortexRouterReplayConfig(BaseConfig):
+    """Router replay (``trainer.enable_router_replay``): the training forward routes every token
+    through the experts the sampler chose for it. See ``replay.py`` for the protocol."""
+
+    mode: Literal["strict", "best_effort"] = "strict"
+    """``strict`` fails a step whose rows lack captured routing; ``best_effort`` routes those rows with
+    the trainer's own gate (Cortex reports the split in its ``router_replay/rows_*`` metrics)."""
+
+    training_cache_bytes: int = Field(ROUTER_REPLAY_TRAINING_CACHE_BYTES, ge=1)
+    """Per-worker routing cache of the training sub-job."""
+
+    sampling_cache_bytes: int = Field(ROUTER_REPLAY_SAMPLING_CACHE_BYTES, ge=1)
+    """Per-worker routing cache of the sampling sub-job. It holds the routing of every generation
+    until its row trains or is discarded: size it for the in-flight rollouts plus the ones waiting
+    to train, at full length."""
 
 
 class CortexTrainingConfig(BaseConfig):
@@ -288,6 +317,9 @@ class CortexConfig(BaseConfig):
     checkpoint: CortexCheckpointConfig = CortexCheckpointConfig()
     """Periodic checkpoints of the training sub-job, kept in the Cortex job's checkpoint store."""
 
+    router_replay: CortexRouterReplayConfig = CortexRouterReplayConfig()
+    """The router-replay caches and mode. Read only with ``trainer.enable_router_replay``."""
+
     resume: CortexResumeConfig | None = None
     """Resume the run from one of its checkpoints. None starts from scratch."""
 
@@ -347,8 +379,21 @@ class CortexWorkerConfig(BaseConfig):
     renderer: RendererConfig
     """Renderer for the chat-completions route (evals), matching the orchestrator's."""
 
+    chat_template: str | None = None
+    """The orchestrator's ``tokenizer.chat_template`` (a template, or the path of one), which the
+    renderer of the chat-completions route renders with, as the orchestrator's does."""
+
     loss_components: list[LossComponent] = ["rl"]
     """Loss components the train envs' algorithms route tokens to."""
+
+    run_dir: Path | None = None
+    """The orchestrator's output directory, where the batches and broadcasts live. Defaults to the
+    trainer's output directory."""
+
+    router_replay_horizon: int = Field(8, ge=1)
+    """With router replay, discard the routing of a generation no row has trained this many steps
+    after it was sampled: the orchestrator has dropped its rollout as too off-policy, or never
+    trains it (evals, filtered or failed rollouts)."""
 
     resume: CortexWorkerResume | None = None
     """Load this checkpoint and sync it to the sampler before serving. None serves the job's initial policy."""
@@ -373,24 +418,54 @@ class CortexTeacherProxyConfig(BaseConfig):
 class CortexRLConfig(RLConfig):
     cortex: CortexConfig = Field(default_factory=CortexConfig)
 
+    @model_validator(mode="before")
+    @classmethod
+    def default_to_the_filesystem_transport(cls, data: Any) -> Any:
+        """prime-rl versions with ``prime_rl.transport`` default to zmq rollouts; the worker reads them
+        from the filesystem, so a config that picks no transport gets that one."""
+        if not _prime_rl.SAMPLE_LINE or not isinstance(data, dict) or data.get("rollout_transport") is not None:
+            return data
+        if any("rollout_transport" in (data.get(part) or {}) for part in ("trainer", "orchestrator")):
+            return data
+        return {**data, "rollout_transport": {"type": "filesystem"}}
+
     @model_validator(mode="after")
     def validate_cortex(self):
         if self.inference is not None:
             raise ValueError("Cortex serves the policy: remove the [inference] block.")
         if self.deployment.type != "single_node" or self.slurm is not None:
             raise ValueError("Cortex runs launch locally: use the single_node deployment without [slurm].")
+        if getattr(self, "remote", None) is not None:
+            raise ValueError("Cortex runs launch locally: remove the [remote] block.")
         if self.orchestrator.num_train_workers != 1:
             raise ValueError("Cortex trains from one batch stream: orchestrator.num_train_workers must be 1.")
-        if self.weight_broadcast.type != "filesystem":
+        if self.trainer.weight_broadcast.type != "filesystem":
             raise ValueError("Cortex runs hand weights over through the filesystem broadcast handshake.")
-        if self.ckpt is not None or self.resume is not None:
+        if _prime_rl.SAMPLE_LINE and self.trainer.rollout_transport.type != "filesystem":
+            raise ValueError(
+                "The Cortex worker receives rollouts through the filesystem transport: drop rollout_transport "
+                'or set its type to "filesystem".'
+            )
+        if self.ckpt is not None or getattr(self, "resume", None) is not None:
             raise ValueError(
                 "Cortex runs checkpoint with [cortex.checkpoint] and resume with [cortex.resume], which also "
                 "checkpoint and resume the orchestrator: remove [ckpt] and [resume]."
             )
         resume = self.cortex.resume
+        if resume is not None and _prime_rl.SAMPLE_LINE:
+            raise ValueError("cortex.resume is not supported on this prime-rl version: start the run from scratch.")
         if resume is not None and resume.job == "new" and self.cortex.job_id is not None:
             raise ValueError("cortex.resume.job = 'new' creates the Cortex job: unset cortex.job_id, or attach.")
+        if getattr(self.orchestrator, "kv_admission", None) is not None:
+            raise ValueError(
+                "orchestrator.kv_admission polls the inference server's KV-cache metrics, which the Cortex worker "
+                "does not serve: remove it."
+            )
+        if getattr(self.orchestrator, "recompute_kv_on_update", False):
+            raise ValueError(
+                "orchestrator.recompute_kv_on_update recomputes the KV caches of in-flight requests under the new "
+                "policy; a Cortex weight sync keeps them as they are, so it cannot: unset it."
+            )
 
         model = self.trainer.model
         if model.lora is not None:
@@ -399,6 +474,20 @@ class CortexRLConfig(RLConfig):
             raise ValueError("Multimodal training is not supported on Cortex.")
         if model.cp != 1:
             raise ValueError("Use cortex.training.sp_size for sequence parallelism; trainer.model.cp must be 1.")
+        # The router freeze is a no-op on a dense model, which the default provider trains.
+        frozen = [
+            name
+            for name in FROZEN_MODEL_PARTS
+            if getattr(model, name, False) is True and (name != "freeze_moe_router" or self.cortex.training.moe)
+        ]
+        if frozen:
+            default = (
+                " (some prime-rl versions freeze them in RL by default)" if frozen[0] == "freeze_moe_router" else ""
+            )
+            raise ValueError(
+                f"Cortex training updates every parameter, so it cannot reproduce trainer.model.{frozen[0]}"
+                f"{default}: set trainer.model.{frozen[0]} = false."
+            )
         if not isinstance(model.ep, int):
             raise ValueError("Set trainer.model.ep explicitly: it becomes the Cortex training sub-job's ep_size.")
         if not self.cortex.training.moe:
@@ -407,6 +496,8 @@ class CortexRLConfig(RLConfig):
                 raise ValueError("The default provider has no expert parallelism: set trainer.model.ep = 1.")
             if self.cortex.training.sp_size != 1:
                 raise ValueError("The default provider has no sequence parallelism: set cortex.training.sp_size = 1.")
+            if self.trainer.enable_router_replay:
+                raise ValueError("Router replay replays MoE routing: it needs the MoE (arctic) model provider.")
         else:
             if self.cortex.training.num_gpus % model.ep != 0:
                 raise ValueError(
@@ -417,13 +508,19 @@ class CortexRLConfig(RLConfig):
                 raise ValueError(
                     "Cortex always reduces gradients in fp32: set trainer.model.reduce_dtype = 'float32'."
                 )
-        if self.trainer.enable_router_replay:
-            raise ValueError("Router replay is not wired to Cortex.")
 
         loss = self.trainer.loss
-        if not isinstance(loss, IPOLossConfig | CISPOLossConfig):
-            raise ValueError(f"The {loss.type} loss has no Cortex equivalent; use the ipo or cispo loss.")
-        if isinstance(loss, CISPOLossConfig) and loss.ratio_low > 0:
+        rl_losses = tuple(cls for cls in (IPOLossConfig, CISPOLossConfig) if cls is not None)
+        if CustomLossConfig is not None and isinstance(loss, CustomLossConfig):
+            if "rl" in self.loss_components:
+                raise ValueError(
+                    "The custom loss is an imported function Cortex cannot run, and a train env trains the rl "
+                    "component with it: use the ipo loss, or train only opd envs (ref_kl), which do not call it."
+                )
+        elif not isinstance(loss, rl_losses):
+            names = " or ".join(cls.model_fields["type"].default for cls in rl_losses)
+            raise ValueError(f"The {loss.type} loss has no Cortex equivalent; use the {names} loss.")
+        if CISPOLossConfig is not None and isinstance(loss, CISPOLossConfig) and loss.ratio_low > 0:
             raise ValueError("Cortex CISPO caps the importance weight from above only: set ratio_low = 0.")
         if not isinstance(self.trainer.optim, AdamWConfig):
             raise ValueError("Cortex trains with AdamW only.")
@@ -437,14 +534,18 @@ class CortexRLConfig(RLConfig):
             )
 
         client = self.orchestrator.model.client
-        if "base_url" in client.model_fields_set and client.base_url != self.cortex.base_url:
+        if "base_url" in client.model_fields_set and _prime_rl.base_urls(client.base_url) != [self.cortex.base_url]:
             raise ValueError(
                 f"orchestrator.model.client.base_url ({client.base_url}) must be the Cortex worker "
                 f"({self.cortex.base_url})."
             )
         if client.admin_base_url is not None:
             raise ValueError("The Cortex worker serves the admin routes itself: unset admin_base_url.")
-        client.base_url = self.cortex.base_url
+        if getattr(client, "dp_rank_count", 1) != 1 or getattr(client, "router_url", None) is not None:
+            raise ValueError("The Cortex worker is one endpoint: unset dp_rank_count and router_url.")
+        if getattr(client, "elastic", None) is not None:
+            raise ValueError("The Cortex worker is one fixed endpoint: unset elastic.")
+        _prime_rl.set_base_url(client, self.cortex.base_url)
         return self
 
     @model_validator(mode="after")
@@ -469,12 +570,12 @@ class CortexRLConfig(RLConfig):
                 )
 
         used = set()
-        for env in self.orchestrator.train.source:
+        for env in _prime_rl.train_envs(self.orchestrator):
             algo = env.algo
-            if algo.action_loss_type == "ce" or algo.type == "echo":
+            if algo.action_loss_type not in ("rl", "ref_kl") or algo.type == "echo":
                 raise ValueError(
-                    f"Train env {env.resolved_name!r} runs {algo.type}, which trains with the ce loss component: "
-                    "Cortex's grpo loss has no ce term."
+                    f"Train env {env.resolved_name!r} runs {algo.type}, which trains with the "
+                    f"{algo.action_loss_type} loss component: Cortex's grpo loss has no {algo.action_loss_type} term."
                 )
             if algo.type == "opsd":
                 raise ValueError(
@@ -483,12 +584,15 @@ class CortexRLConfig(RLConfig):
                 )
             if not isinstance(algo, OPDAlgoConfig):
                 continue
-            teacher = teachers.get(algo.teacher.base_url.rstrip("/"))
-            if teacher is None:
+            urls = _prime_rl.base_urls(algo.teacher.base_url)
+            matched = {teachers[url].name for url in urls if url in teachers}
+            if len(matched) != 1 or any(url not in teachers for url in urls):
                 raise ValueError(
                     f"Train env {env.resolved_name!r}: algo.teacher.base_url ({algo.teacher.base_url}) is not a Cortex"
-                    f" teacher proxy; configured proxies: {sorted(teachers) or 'none (set [[cortex.teachers]])'}."
+                    " teacher proxy (every URL must be the base_url of the same proxy); configured proxies: "
+                    f"{sorted(teachers) or 'none (set [[cortex.teachers]])'}."
                 )
+            teacher = teachers[urls[0]]
             if algo.teacher.name != teacher.name:
                 raise ValueError(
                     f"Train env {env.resolved_name!r}: algo.teacher.name ({algo.teacher.name!r}) must be the name "
@@ -499,23 +603,43 @@ class CortexRLConfig(RLConfig):
         if unused:
             raise ValueError(f"cortex.teachers {unused} score no train env: remove them or point an opd env at them.")
 
+        ref_kl = self.cortex.training.ref_kl
+        trainer_clip = _prime_rl.ref_kl_adv_clip(self.trainer)
+        if trainer_clip is not None and ref_kl.adv_clip is not None and ref_kl.adv_clip != trainer_clip:
+            raise ValueError(
+                f"cortex.training.ref_kl.adv_clip ({ref_kl.adv_clip}) differs from trainer.ref_kl.adv_clip "
+                f"({trainer_clip}): set one."
+            )
+        if ref_kl.adv_clip is None:
+            ref_kl.adv_clip = trainer_clip if trainer_clip is not None else DEFAULT_REF_KL_ADV_CLIP
+        if ref_kl.trust_region is None:
+            ref_kl.trust_region = getattr(self.trainer, "ref_kl", None) is not None
         if (
             "ref_kl" in self.loss_components
             and "rl" in self.loss_components
-            and self.cortex.training.ref_kl.trust_region
+            and ref_kl.trust_region
             and isinstance(self.trainer.loss, IPOLossConfig)
         ):
+            alternative = "use the cispo loss or " if CISPOLossConfig is not None else ""
             raise ValueError(
-                "cortex.training.ref_kl.trust_region sets prob_diff_mask_max_neg, which the ipo loss's trust region "
-                "already sets for every token of a mixed rl + ref_kl run: use the cispo loss or drop trust_region."
+                "cortex.training.ref_kl.trust_region (on by default where prime-rl's ref_kl loss has a trust region) "
+                "sets prob_diff_mask_max_neg, which the ipo loss's trust region already sets for every token of a "
+                f"mixed rl + ref_kl run: {alternative}drop trust_region (set it to false)."
             )
         return self
 
     @property
     def loss_components(self) -> list[LossComponent]:
         """The loss components the train envs route their action tokens to."""
-        components = {env.algo.action_loss_type for env in self.orchestrator.train.source}
+        components = {env.algo.action_loss_type for env in _prime_rl.train_envs(self.orchestrator)}
         return [component for component in ("rl", "ref_kl") if component in components]
+
+    @property
+    def router_replay_horizon(self) -> int:
+        """Steps after which no row can still train a generation (see ``CortexWorkerConfig``)."""
+        orchestrator = self.orchestrator
+        lag = getattr(orchestrator, "max_async_level", None) or getattr(self, "max_async_level", None) or 1
+        return orchestrator.max_off_policy_steps + lag + 2
 
     def teacher_max_seq_len(self, teacher: CortexTeacherConfig) -> int:
         return teacher.max_seq_len or self.orchestrator.seq_len + 1
