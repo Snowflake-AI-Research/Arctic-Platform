@@ -28,6 +28,9 @@ from ..routing_weights import weighted_down_projection
 # (such as a trainer replaying sampler routing) sets it, and an opted-in router selects that token's experts with
 # its own gate instead of gathering.
 ROUTER_REPLAY_FRESH = -1
+# dtype a trainer builds replayed ``routed_experts`` in: it holds every captured entry (uint8 or uint16) and
+# ``ROUTER_REPLAY_FRESH`` in half int64's bytes. Routers widen each layer's routing to int64 as they read it.
+ROUTED_EXPERTS_DTYPE = torch.int32
 
 
 def _maybe_to_local(t: torch.Tensor) -> torch.Tensor:
@@ -721,6 +724,8 @@ class TokenChoiceTopKRouter(nn.Module):
         assert (
             routed_experts is None or routed_experts.shape[-1] == self.top_k
         ), f"routed_experts shape: {routed_experts.shape}, top_k: {self.top_k}"
+        if routed_experts is not None:
+            routed_experts = routed_experts.long()  # the gather and every expert path index with int64
         scores = self.gate_logits(x)
 
         # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
