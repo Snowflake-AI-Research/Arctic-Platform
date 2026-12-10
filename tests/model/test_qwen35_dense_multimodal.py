@@ -286,6 +286,40 @@ def test_load_huggingface_loads_qwen3_5_vlm_with_media_support(tmp_path):
     assert getattr(model.model.language_model, "_arctic_fp32_parity", False) is True
 
 
+def test_vision_attention_stays_local_when_ulysses_replaces_the_core_kernel(tmp_path):
+    # DeepSpeed's Ulysses registration overrides the core implementation's ALL_ATTENTION_FUNCTIONS entry, and its
+    # wrapper asks every call for text position_ids, which the vision tower never passes.
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    from transformers.modeling_utils import AttentionInterface
+
+    _save_tiny_vlm(tmp_path)
+    spec = ModelSpec(
+        model_path_or_name=str(tmp_path),
+        loader="huggingface",
+        dtype="float32",
+        attn_implementation="sdpa",
+        loader_options={"fp32_parity": False},
+    )
+    model = build_model(spec).model.eval()
+    stock = AttentionInterface._global_mapping["sdpa"]
+    calls = []
+
+    def ulysses_stand_in(module, *args, **kwargs):
+        assert "position_ids" in kwargs, "Ulysses SP requires position_ids in every forward() call"
+        calls.append(type(module).__name__)
+        return stock(module, *args, **kwargs)
+
+    ALL_ATTENTION_FUNCTIONS["sdpa"] = ulysses_stand_in
+    try:
+        for row in _rows(model)[:2]:
+            _direct_logprobs(model, row)
+    finally:
+        del ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+    assert calls
+    assert all("Vision" not in name for name in calls)
+
+
 def test_load_huggingface_keeps_text_only_qwen3_5_text_on_causal_lm(tmp_path):
     cfg = Qwen3_5TextConfig(
         vocab_size=64,
