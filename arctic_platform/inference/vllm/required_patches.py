@@ -39,6 +39,7 @@ def _package_identity() -> str:
 def apply_required_vllm_patches() -> None:
     global _ran_patch_helpers
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
+    from arctic_platform.inference.vllm.cosmos3_lora import ensure_cosmos3_lora
     from arctic_platform.inference.vllm.cosmos3_video_wrapper import ensure_cosmos3_video_wrapper_fix
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
@@ -67,6 +68,7 @@ def apply_required_vllm_patches() -> None:
         ensure_sparse_mla_verify_rows_skip_mha,
         apply_sparse_topk_order_fix,
         ensure_glm5next_lora,
+        ensure_cosmos3_lora,
         ensure_kv_group_size_patch,
         ensure_dflash_max_position_patch,
         ensure_mrope_yarn_fix,

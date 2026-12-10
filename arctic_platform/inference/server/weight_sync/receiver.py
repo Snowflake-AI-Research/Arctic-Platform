@@ -43,6 +43,8 @@ from arctic_platform.debug.weight_sync import maybe_observe_fused_expert_loras
 from arctic_platform.debug.weight_sync import maybe_observe_lora_build
 from arctic_platform.debug.weight_sync import maybe_record_built_lora_factors
 from arctic_platform.debug.weight_sync import maybe_record_lora_remapping
+from arctic_platform.inference.lora_keys import _remap_lora_key
+from arctic_platform.inference.lora_keys import _served_lm_module_prefix
 from arctic_platform.inference.utils import require_supported_vllm_version
 
 logger = logging.getLogger(__name__)
@@ -191,48 +193,6 @@ def _loaded_destination_names(
         for destinations in source_to_destinations.values()
         for destination in destinations
     }
-
-
-def _served_lm_module_prefix(model) -> str:
-    """Prefix under which ``model`` registers its decoder layers: ``model.`` for
-    dense LMs, ``language_model.model.`` for multimodal wrappers (e.g.
-    ``Qwen3_5MoeForConditionalGeneration``)."""
-    if model is None:
-        return "model."
-    try:
-        for name, _ in model.named_modules():
-            i = name.find("layers.")
-            if i > 0 and name[:i].endswith("model."):
-                return name[:i]
-    except Exception:
-        pass
-    return "model."
-
-
-def _remap_lora_key(name: str, served_prefix: str) -> str:
-    """Normalize one synced LoRA key to the served model's modules: strip
-    DeepSpeed AC wraps, then remap the trainer LM root to ``served_prefix``.
-
-    Dense PEFT emits ``base_model.model.model.layers.…``. Multimodal / MoE
-    trainers (e.g. Qwen3.6) often wrap a nest and emit
-    ``base_model.model.model.language_model.layers.…``. Served wrappers use
-    ``language_model.model.layers.…``, so both trainer roots must map onto
-    ``served_prefix``; matching ``model.`` before ``model.language_model.``
-    would double the nest and bind the adapter to zero modules (silent no-op).
-    No-op for dense LMs (``served_prefix`` is ``model.``).
-    """
-    name = name.replace("._checkpoint_wrapped_module", "")
-    if served_prefix == "model.":
-        return name
-    head = "base_model.model." if name.startswith("base_model.model.") else ""
-    body = name[len(head):]
-    # Longer trainer root first so ``model.language_model.`` is not
-    # partially rewritten via the ``model.`` branch.
-    for trainer_root in ("model.language_model.", "model."):
-        if body.startswith(trainer_root):
-            body = served_prefix + body[len(trainer_root):]
-            break
-    return head + body
 
 
 _FUSED_EXPERT_PROJS = ("w1", "w2", "w3")
