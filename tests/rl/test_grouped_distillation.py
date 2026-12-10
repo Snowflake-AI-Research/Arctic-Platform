@@ -1044,6 +1044,31 @@ def test_native_unpad_round_trips_token_outputs_with_trailing_dimensions():
     assert torch.equal(restored_response, expected_response)
 
 
+def test_native_unpad_pads_the_pad_token_id_only_into_integer_tensors():
+    from arctic_platform.rl.processors.pipeline import unpadded_tensor_1d_to_padded_tensor_2d
+
+    attention_mask = torch.tensor([[1, 1, 0], [1, 0, 0]], dtype=torch.bool)
+    pad_token_id = 151643
+
+    ids = torch.tensor([5, 6, 7], dtype=torch.long)
+    assert unpadded_tensor_1d_to_padded_tensor_2d(ids, attention_mask, pad_token_id).tolist() == [
+        [5, 6, pad_token_id],
+        [7, pad_token_id, pad_token_id],
+    ]
+
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+        log_probs = torch.tensor([-0.5, -1.5, -2.5], dtype=dtype)
+        restored = unpadded_tensor_1d_to_padded_tensor_2d(log_probs, attention_mask, pad_token_id)
+        assert restored.dtype == dtype
+        assert restored.tolist() == [[-0.5, -1.5, 0.0], [-2.5, 0.0, 0.0]]
+
+    flags = torch.tensor([True, True, True])
+    assert unpadded_tensor_1d_to_padded_tensor_2d(flags, attention_mask, pad_token_id).tolist() == [
+        [True, True, False],
+        [True, False, False],
+    ]
+
+
 @pytest.mark.parametrize("beta", [0.0, 1.0])
 @pytest.mark.parametrize("kind", ["dense", "moe"])
 def test_kd_gradient_vanishes_when_a_near_certain_student_matches_its_teacher(beta, kind):

@@ -510,6 +510,11 @@ def padded_tensor_2d_dict_to_unpadded_tensor_1d_dict(tensor_dict, attention_mask
 
 
 def unpadded_tensor_1d_to_padded_tensor_2d(tensor_1d, attention_mask_2d_bool, pad_value):
+    """``tensor_1d`` scattered back to the 2D mask's real positions, ``pad_value`` elsewhere. ``pad_value`` is a token
+    id, so only an integer tensor gets it; a float or bool tensor (log-probs, values) is padded with 0, as a model
+    leaves it, and not with the id cast to a float."""
+    if tensor_1d.is_floating_point() or tensor_1d.dtype == torch.bool:
+        pad_value = 0
     num_tokens = int(attention_mask_2d_bool.sum().item())
     if tensor_1d.ndim >= 2 and tensor_1d.shape[:2] == (1, num_tokens):
         token_values = tensor_1d.squeeze(0)
