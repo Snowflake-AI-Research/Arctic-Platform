@@ -36,6 +36,14 @@ def register(registry: Registry) -> None:
             "numerics.optimization_dtype",
         ],
         unsupported={
+            "vision.modality": (
+                "this loader has no option for it; only huggingface does: a custom loader builds the vision tower"
+                " whenever it models one"
+            ),
+            "vision.freeze": (
+                "this loader has no option for it; only huggingface does: a custom loader builds the vision tower"
+                " whenever it models one"
+            ),
             "numerics.row_invariant_projections": "this loader does not install the projection pad",
             "checkpointing.mode": (
                 "the loader has no activation checkpointing; it rejects `patches.gradient_checkpointing`"

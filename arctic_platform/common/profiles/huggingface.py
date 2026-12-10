@@ -32,6 +32,10 @@ beta gate.
 ``numerics.fp32_residual`` maps to ``loader_options.fp32_residual``, which is off by default, experimental, and
 accepted only with ``fp32_parity`` on. It keeps the residual stream of the patched dense forward in fp32 between
 decoder layers, so under full activation checkpointing each boundary after the first holds an fp32 residual.
+
+``vision.modality`` maps to ``loader_options.modality`` and ``vision.freeze`` to ``loader_options.freeze_vision``.
+``modality="vision_language"`` loads ``AutoModelForImageTextToText``, keeping the vision tower of a vision-language
+checkpoint, which is how a dense Qwen3.5 job trains on images and video.
 """
 
 from __future__ import annotations
@@ -53,6 +57,8 @@ def register(registry: Registry) -> None:
             "lm_head.vocab_chunk_size",
             "numerics.fp32_parity",
             "numerics.fp32_residual",
+            "vision.modality",
+            "vision.freeze",
             "liger",
             "attention.backend",
             "compile.fullgraph",

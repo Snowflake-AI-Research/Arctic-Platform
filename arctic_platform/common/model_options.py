@@ -211,6 +211,28 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "vision.modality",
+        runs_in="trainer",
+        goal="mode",
+        why=(
+            "'vision_language' loads a vision-language checkpoint with its vision tower (Transformers'"
+            " AutoModelForImageTextToText), so the job can train on images and video of a model type with a media spec"
+            " (the dense Qwen3.5 family). 'text', the default, loads the text decoder alone, as before. LoRA keeps its"
+            " adapters off the vision tower either way; full-weight training also trains it unless vision.freeze is"
+            " set."
+        ),
+        source="`loader_options.modality`",
+        registry=registry,
+    )
+    register_option(
+        "vision.freeze",
+        runs_in="trainer",
+        goal="mode",
+        why="With vision.modality 'vision_language', keep every vision-tower parameter out of training.",
+        source="`loader_options.freeze_vision`",
+        registry=registry,
+    )
+    register_option(
         "numerics.fp32_routed_weighting",
         runs_in="trainer",
         goal="parity",

@@ -134,8 +134,18 @@ def test_loader_options_are_validated_by_the_huggingface_schema():
     parity_off = _spec(loader_options={"fp32_parity": False})
     residual_on = _spec(loader_options={"fp32_residual": True})
 
-    assert parity_off.loader_options == {"fp32_parity": False, "fp32_residual": False}
-    assert residual_on.loader_options == {"fp32_parity": True, "fp32_residual": True}
+    assert parity_off.loader_options == {
+        "fp32_parity": False,
+        "fp32_residual": False,
+        "modality": "text",
+        "freeze_vision": False,
+    }
+    assert residual_on.loader_options == {
+        "fp32_parity": True,
+        "fp32_residual": True,
+        "modality": "text",
+        "freeze_vision": False,
+    }
     with pytest.raises(ValidationError, match="fp32_residual requires fp32_parity"):
         _spec(loader_options={"fp32_parity": False, "fp32_residual": True})
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
@@ -185,7 +195,12 @@ def test_ds_worker_config_defaults_gradient_checkpointing_on():
     assert spec.patches.liger is False
     assert spec.patches.lm_head is None
     assert spec.patches.zorro_train is None
-    assert spec.loader_options == {"fp32_parity": True, "fp32_residual": False}
+    assert spec.loader_options == {
+        "fp32_parity": True,
+        "fp32_residual": False,
+        "modality": "text",
+        "freeze_vision": False,
+    }
     assert spec.debug == {}
 
 

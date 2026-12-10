@@ -12,9 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Default loader: HuggingFace ``AutoModelForCausalLM.from_pretrained``."""
+"""Default loader: HuggingFace ``AutoModelForCausalLM.from_pretrained``, or ``AutoModelForImageTextToText`` for
+``modality="vision_language"``."""
 
 from __future__ import annotations
+
+from typing import Literal
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -62,11 +65,30 @@ class HuggingfaceOptions(BaseModel):
             " unaffected."
         ),
     )
+    modality: Literal["text", "vision_language"] = Field(
+        "text",
+        description=(
+            "'text' loads AutoModelForCausalLM, which for a vision-language checkpoint is its text decoder alone."
+            " 'vision_language' loads AutoModelForImageTextToText, which keeps the vision tower, so the job can train"
+            " on images and video of a model type with a media spec. LoRA keeps its adapters off the vision tower"
+            " either way; full-weight training also trains it unless freeze_vision is set."
+        ),
+    )
+    freeze_vision: bool = Field(
+        False,
+        description="With modality='vision_language', keep every vision-tower parameter out of training.",
+    )
 
     @model_validator(mode="after")
     def _fp32_residual_needs_fp32_parity(self) -> HuggingfaceOptions:
         if self.fp32_residual and not self.fp32_parity:
             raise ValueError("fp32_residual requires fp32_parity: only the fp32 parity forward carries the residual")
+        return self
+
+    @model_validator(mode="after")
+    def _freeze_vision_needs_a_vision_tower(self) -> HuggingfaceOptions:
+        if self.freeze_vision and self.modality != "vision_language":
+            raise ValueError("freeze_vision requires modality='vision_language': a text load has no vision tower")
         return self
 
 
@@ -134,12 +156,22 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
 
         # Fail before the weights load when the installed transformers is not the one the patch is verified for.
         check_stock_classes()
-    model = AutoModelForCausalLM.from_pretrained(
+    if options.modality == "vision_language":
+        from transformers import AutoModelForImageTextToText
+
+        model_class = AutoModelForImageTextToText
+    else:
+        model_class = AutoModelForCausalLM
+    model = model_class.from_pretrained(
         ctx.spec.model_path_or_name,
         attn_implementation=ctx.spec.attn_implementation,
         dtype=ctx.spec.dtype,
         **kwargs,
     )
+    if options.modality == "vision_language":
+        from arctic_platform.model.implementations.moe.vlm import prepare_vision_language_model
+
+        prepare_vision_language_model(model, freeze_vision=options.freeze_vision)
     if model.config.model_type == "qwen3":
         from transformers.loss.loss_utils import ForCausalLMLoss
 

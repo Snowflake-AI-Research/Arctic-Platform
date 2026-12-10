@@ -191,6 +191,56 @@ def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
     vision_encoder.register_forward_pre_hook(drop_text_boundaries, with_kwargs=True)
 
 
+def _qwen_vl_dummy_vision_input(self) -> dict[str, Any]:
+    """A Qwen-VL vision tower's smallest valid input: one frame of one spatial-merge window of patches."""
+    vision: Any = self.config.vision_config
+    merge = vision.spatial_merge_size
+    patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+    reference = next(self.visual.parameters())
+    pixel_values = torch.zeros(merge * merge, patch_dim, device=reference.device, dtype=reference.dtype)
+    grid_thw = torch.tensor([[1, merge, merge]], device=reference.device)
+    return {"hidden_states": pixel_values, "grid_thw": grid_thw}
+
+
+def prepare_vision_language_model(model: nn.Module, *, freeze_vision: bool = False) -> None:
+    """Ready a stock Transformers vision-language model to train on images and video.
+
+    Its vision tower (``get_vision_encoder``) is frozen with ``freeze_vision``, and is kept out of the text call's
+    row boundaries (``keep_text_varlen_kwargs_out_of``). The module holding the vision tower and the language model
+    becomes a ``DummyVisionForwardMixin`` when its vision tower takes Qwen-VL patches, so a trainable tower takes
+    part in every microbatch's backward of a media job (``set_media_job``).
+
+    Raises:
+        ValueError: If the model has no vision tower this registry knows.
+    """
+    vision = get_vision_encoder(model)
+    if vision is None:
+        model_type = getattr(getattr(model, "config", None), "model_type", None)
+        raise ValueError(f"model_type {model_type!r} has no vision tower in VLM_REGISTRY to train on images or video")
+    if freeze_vision:
+        vision.requires_grad_(False)
+    keep_text_varlen_kwargs_out_of(vision)
+    holder = next(
+        (
+            module
+            for module in model.modules()
+            if getattr(module, "visual", None) is vision and hasattr(module, "language_model")
+        ),
+        None,
+    )
+    vision_config = getattr(getattr(holder, "config", None), "vision_config", None)
+    if holder is None or isinstance(holder, DummyVisionForwardMixin):
+        return
+    if not all(hasattr(vision_config, name) for name in ("spatial_merge_size", "temporal_patch_size", "patch_size")):
+        return
+    cls = type(holder)
+    holder.__class__ = type(
+        f"{cls.__name__}WithDummyVision",
+        (DummyVisionForwardMixin, cls),
+        {"dummy_vision_input": _qwen_vl_dummy_vision_input},
+    )
+
+
 # Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.
 _MEDIA_MODULES: "weakref.WeakKeyDictionary[nn.Module, tuple[DummyVisionForwardMixin, ...]]" = (
     weakref.WeakKeyDictionary()

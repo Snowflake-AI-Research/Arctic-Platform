@@ -49,6 +49,14 @@ def register(registry: Registry) -> None:
             "numerics.optimization_dtype",
         ],
         unsupported={
+            "vision.modality": (
+                "this loader has no option for it; only huggingface does: a custom loader builds the vision tower"
+                " whenever it models one"
+            ),
+            "vision.freeze": (
+                "this loader has no option for it; only huggingface does: a custom loader builds the vision tower"
+                " whenever it models one"
+            ),
             "numerics.row_invariant_projections": "this loader does not install the projection pad",
             "numerics.fp32_parity": "no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp",
             "numerics.fp32_residual": "this loader has no fp32_residual option; only huggingface has one",
