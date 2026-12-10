@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import threading
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -126,6 +129,110 @@ def test_decoded_fp8_linear_keeps_its_weight_when_another_stream_decodes_before_
     monkeypatch.setattr(fp8, "_decode_fp8_to_bf16", decode_then_interleave)
     out = fp8.fp8_linear(torch.ones(64, 128, device="cuda").bfloat16(), ones, ones_scale, 128)
     torch.testing.assert_close(out, torch.full_like(out, 128.0))
+
+
+def _in_threads(*targets) -> None:
+    errors = []
+
+    def run(target):
+        try:
+            target()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the test's thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(t,)) for t in targets]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    torch.cuda.synchronize()
+    if errors:
+        raise errors[0]
+
+
+def test_decoded_fp8_linear_keeps_its_weight_when_another_thread_decodes_before_its_gemm(monkeypatch):
+    monkeypatch.setattr(fp8, "_disable_ue8m0_cast", lambda: False)
+    monkeypatch.setattr(fp8, "_deep_gemm", _no_deep_gemm)
+    x = torch.ones(64, 128, device="cuda").bfloat16()
+    weights = {v: fp8.quantize_to_fp8_blockwise(torch.full((256, 128), v, device="cuda"), 128) for v in (1.0, 2.0)}
+    decoded = {v: threading.Event() for v in weights}
+    decode = fp8._decode_fp8_to_bf16
+
+    def decode_then_wait(weight, scale, block_size):
+        mine = next(v for v, (w, _) in weights.items() if w.data_ptr() == weight.data_ptr())
+        out = decode(weight, scale, block_size)
+        decoded[mine].set()
+        # Both threads use the default stream. Unless decodes are serialized through their GEMMs, the other
+        # thread's decode is enqueued here, after this decode and before this GEMM.
+        decoded[3.0 - mine].wait(timeout=2.0)
+        return out
+
+    # Both threads use the default stream's workspace; create it first, or each thread may grow its own.
+    fp8.fp8_linear(x, *weights[1.0], 128)
+    monkeypatch.setattr(fp8, "_decode_fp8_to_bf16", decode_then_wait)
+    outs = {}
+
+    def forward(v):
+        outs[v] = fp8.fp8_linear(x, *weights[v], 128)
+
+    _in_threads(lambda: forward(1.0), lambda: forward(2.0))
+    torch.testing.assert_close(outs[1.0], torch.full_like(outs[1.0], 128.0))
+    torch.testing.assert_close(outs[2.0], torch.full_like(outs[2.0], 256.0))
+
+
+def test_host_threads_on_one_stream_each_multiply_by_their_own_weight(monkeypatch):
+    monkeypatch.setattr(fp8, "_disable_ue8m0_cast", lambda: False)
+    monkeypatch.setattr(fp8, "_deep_gemm", _no_deep_gemm)
+    x = torch.ones(64, 128, device="cuda").bfloat16()
+    weights = {v: fp8.quantize_to_fp8_blockwise(torch.full((256, 128), v, device="cuda"), 128) for v in (1.0, 2.0)}
+    fp8.fp8_linear(x, *weights[1.0], 128)
+    outs = {v: [] for v in weights}
+    start = threading.Barrier(len(weights))
+
+    def forwards(v):
+        start.wait()
+        for _ in range(200):
+            outs[v].append(fp8.fp8_linear(x, *weights[v], 128))
+
+    _in_threads(lambda: forwards(1.0), lambda: forwards(2.0))
+    wrong = {v: sum(not torch.equal(o, torch.full_like(o, 128.0 * v)) for o in outs[v]) for v in outs}
+    assert wrong == {1.0: 0, 2.0: 0}
+
+
+def test_every_decoded_gemm_holds_the_decode_lock_until_it_is_enqueued(monkeypatch):
+    from arctic_platform.model.implementations.kernels.scored_swiglu_down import scored_swiglu_down
+
+    monkeypatch.setattr(fp8, "_disable_ue8m0_cast", lambda: False)
+    monkeypatch.setattr(fp8, "_deep_gemm", _no_deep_gemm)
+    decode = fp8._decode_fp8_to_bf16
+    held = []
+
+    def decode_under_lock(weight, scale, block_size):
+        held.append(fp8._DECODE_LOCK.locked())
+        return decode(weight, scale, block_size)
+
+    monkeypatch.setattr(fp8, "_decode_fp8_to_bf16", decode_under_lock)
+    torch.manual_seed(0)
+    dense, dense_scale = _quantized(512, 768)
+    experts, experts_scale = _quantized(4, 512, 768)
+    down, down_scale = _quantized(4, 768, 256)
+    counts = torch.tensor([100, 0, 37, 255], device="cuda")
+    offsets = torch.cumsum(counts, 0, dtype=torch.int32)
+    rows = int(counts.sum())
+
+    x = torch.randn(rows, 768, device="cuda").bfloat16().requires_grad_(True)
+    fp8.fp8_linear(x, dense, dense_scale, 128).sum().backward()
+    fp8.grouped_fp8_mm(x, experts, experts_scale, counts, 128).sum().backward()
+    gate_up = torch.randn(rows, 512, device="cuda").bfloat16().requires_grad_(True)
+    scores = torch.rand(rows, device="cuda").requires_grad_(True)
+    scored_swiglu_down(gate_up, scores, down, down_scale, offsets, rows, 128).sum().backward()
+    # The DeepGEMM grouped path's backward decodes too; its forward needs Hopper.
+    ctx = SimpleNamespace(counts=counts.tolist(), block_size=128, x_shape=(rows, 768))
+    grad = torch.randn(rows, 512, device="cuda").bfloat16()
+    fp8._GroupedBlockFp8MmFn._backward_decoded(ctx, grad, experts, experts_scale, counts)
+
+    # Forward and backward of the dense, grouped and scored down GEMMs, then the DeepGEMM path's backward.
+    assert held == [True] * 7
 
 
 @pytest.mark.parametrize("forced_decode", [True, False], ids=["decoded", "deep_gemm"])

@@ -22,7 +22,9 @@ activation-quant kernel is imported lazily from the shared kernels package.
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any
+from typing import Callable
 
 import torch
 import torch.nn.functional as F
@@ -280,7 +282,8 @@ def _fp8_linear_fwd(x: Tensor, weight: Tensor, scale: Tensor, block_size: int) -
     if not _disable_ue8m0_cast():
         # DeepGEMM packs FP32 scales into UE8M0 on Blackwell and traps unless each is a power of two, which
         # checkpoint block scales and the activation scales above are not.
-        out = x.to(torch.bfloat16) @ _decode_fp8_to_bf16(weight, scale, block_size).t()
+        x16 = x.to(torch.bfloat16)
+        out = _decoded_fp8_mm(weight, scale, block_size, lambda w: x16 @ w.t())
         return out if x.dtype == torch.bfloat16 else out.to(dtype=x.dtype)
     dg = _require_deep_gemm()
     act, act_scale = _quantize_act_fp8_1x128(x)
@@ -327,6 +330,7 @@ def _fp8_linear_bwd_input(
 
 
 _DECODE_WORKSPACES: dict[tuple[torch.device, torch.cuda.Stream], Tensor] = {}
+_DECODE_LOCK = threading.Lock()
 
 
 def _decode_workspace(shape: tuple[int, ...], device: torch.device) -> Tensor:
@@ -342,7 +346,8 @@ def _decode_workspace(shape: tuple[int, ...], device: torch.device) -> Tensor:
     earlier GEMM on that stream has yet to read, but a decode on another stream can. Forward and backward run on
     one stream, so training keeps a single buffer per device; a second decoding stream adds one buffer the size
     of its largest decode. A buffer is allocated on the stream that uses it, so dropping it when it grows is
-    ordered after that stream's queued GEMMs.
+    ordered after that stream's queued GEMMs. Several host threads can share a stream, so decodes go through
+    ``_decoded_fp8_mm``, which holds ``_DECODE_LOCK`` until the GEMM is enqueued.
     """
     numel = math.prod(shape)
     key = (device, torch.cuda.current_stream(device))
@@ -360,8 +365,7 @@ def _decode_fp8_to_bf16(
     """BF16 copy of a CUDA block-FP8 matrix or expert stack, for one GEMM on the current stream.
 
     Tuples of stacks (e.g. gate and up) are decoded side by side along the output rows into one stack. CUDA
-    decodes land in the current stream's decode workspace: use the result for one GEMM on that stream and do not
-    keep it.
+    decodes land in the current stream's decode workspace: call this through ``_decoded_fp8_mm``.
     """
     from arctic_platform.model.implementations.kernels.fp8_block_dequant import dequantize_fp8_blocks
 
@@ -375,6 +379,22 @@ def _decode_fp8_to_bf16(
         dequantize_fp8_blocks(w, sc, block_size, out=out, out_row=row)
         row += w.shape[-2]
     return out
+
+
+def _decoded_fp8_mm(
+    weight: Tensor | tuple[Tensor, ...],
+    scale: Tensor | tuple[Tensor, ...],
+    block_size: int,
+    gemm: Callable[[Tensor], Tensor],
+) -> Tensor:
+    """``gemm(W)`` for ``W`` the BF16 decode of a CUDA block-FP8 matrix or expert stack (see ``_decode_fp8_to_bf16``).
+
+    ``gemm`` must enqueue its reads of ``W`` on the current stream and not keep ``W``. The lock spans the decode
+    and ``gemm``, so another host thread on the same stream (autograd's device thread, or a caller's own threads)
+    enqueues its decode after this GEMM, and stream order makes that decode wait for the GEMM to read ``W``.
+    """
+    with _DECODE_LOCK:
+        return gemm(_decode_fp8_to_bf16(weight, scale, block_size))
 
 
 class _BlockFp8LinearFn(torch.autograd.Function):
@@ -398,7 +418,8 @@ class _BlockFp8LinearFn(torch.autograd.Function):
         weight, scale = ctx.saved_tensors
         go = grad_output.reshape(-1, grad_output.shape[-1])
         if go.is_cuda:
-            dx = go.bfloat16() @ _decode_fp8_to_bf16(weight, scale, ctx.block_size)
+            go16 = go.bfloat16()
+            dx = _decoded_fp8_mm(weight, scale, ctx.block_size, lambda w: go16 @ w)
         else:
             dx = _fp8_linear_bwd_input(go.float(), weight, scale, ctx.block_size)
         return dx.to(dtype=grad_output.dtype).view(*ctx.x_shape), None, None, None
@@ -626,8 +647,8 @@ class _GroupedBlockFp8MmFn(torch.autograd.Function):
         """
         n_real = int(sum(ctx.counts))
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
-        decoded = _decode_fp8_to_bf16(weight, scale, ctx.block_size)
-        dx = torch._grouped_mm(grad_output.contiguous().bfloat16(), decoded, offs=offsets)
+        go = grad_output.contiguous().bfloat16()
+        dx = _decoded_fp8_mm(weight, scale, ctx.block_size, lambda w: torch._grouped_mm(go, w, offs=offsets))
         if n_real < dx.shape[0]:
             dx[n_real:].zero_()
         return dx.to(dtype=grad_output.dtype).view(*ctx.x_shape), None, None, None, None
@@ -648,8 +669,10 @@ class _GroupedDecodedFp8MmFn(torch.autograd.Function):
         ctx.rows = rows
         ctx.block_size = block_size
         ctx.save_for_backward(offsets)
-        decoded = _decode_fp8_to_bf16(weight, scale, block_size)
-        out = torch._grouped_mm(x.bfloat16(), decoded.transpose(-2, -1), offs=offsets)
+        x16 = x.bfloat16()
+        out = _decoded_fp8_mm(
+            weight, scale, block_size, lambda w: torch._grouped_mm(x16, w.transpose(-2, -1), offs=offsets)
+        )
         if rows < out.shape[0]:
             out[rows:].zero_()
         return out.type_as(x)
@@ -658,8 +681,8 @@ class _GroupedDecodedFp8MmFn(torch.autograd.Function):
     def backward(ctx, grad_output: Tensor):
         (offsets,) = ctx.saved_tensors
         weight, scale = ctx.weights
-        decoded = _decode_fp8_to_bf16(weight, scale, ctx.block_size)
-        dx = torch._grouped_mm(grad_output.contiguous().bfloat16(), decoded, offs=offsets)
+        go = grad_output.contiguous().bfloat16()
+        dx = _decoded_fp8_mm(weight, scale, ctx.block_size, lambda w: torch._grouped_mm(go, w, offs=offsets))
         if ctx.rows < dx.shape[0]:
             dx[ctx.rows :].zero_()
         return dx.type_as(grad_output), None, None, None, None, None
