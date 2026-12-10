@@ -156,6 +156,9 @@ def _unpadded_segment_indices(
             sampler = replay[start:stop, : chosen.shape[-1]]
             chosen = _replay_pools(chosen, valid, sampler.masked_fill(sampler >= visible[:, None], -1))
             valid = chosen >= 0
+        # The sampler's order (``sort_topk_ids`` before it expands pools): ascending pool ids, unused last.
+        chosen = chosen.masked_fill(~valid, pools).sort(-1).values
+        valid = chosen < pools
         tokens = chosen[..., None] * kpool + pool_offsets
         tokens = tokens.masked_fill(~valid[..., None], -1).flatten(1)
         pieces = [F.pad(tokens, (0, select_k * kpool - tokens.shape[1]), value=-1)]
@@ -270,10 +273,13 @@ def _select_sparse_indices(
                 safe = sampler.clamp(0, valid_candidates.shape[-1] - 1).long()
                 usable = (sampler < valid_candidates.shape[-1]) & valid_candidates[0].gather(-1, safe)
                 usable &= attention_mask[0, query_slice, None]
-                selected = _replay_pools(selected[0], selected_valid[0], sampler.masked_fill(~usable, -1))
-                selected_valid = (selected >= 0)[None]
-                selected = selected.clamp_min(0)[None]
-            selected_indices = pool_indices[batch_idx, selected]
+                selected = _replay_pools(selected[0], selected_valid[0], sampler.masked_fill(~usable, -1))[None]
+                selected_valid = selected >= 0
+            # The sampler's order, as in the fused path: ascending pool ids, unused last.
+            unused = valid_candidates.shape[-1]
+            selected = selected.masked_fill(~selected_valid, unused).sort(-1).values
+            selected_valid = selected < unused
+            selected_indices = pool_indices[batch_idx, selected.clamp(max=unused - 1)]
             selected_indices.masked_fill_(
                 ~selected_valid[..., None].expand_as(selected_indices),
                 -1,
