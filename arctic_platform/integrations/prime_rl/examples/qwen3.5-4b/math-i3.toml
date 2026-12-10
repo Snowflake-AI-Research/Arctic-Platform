@@ -3,11 +3,11 @@
 # (Cortex-safe, no PRIME_API_KEY) and no sandbox. The taskset's difficulty filter keeps a learnable mid-band
 # (drop the ~impossible and the ~trivial on the 4B-instruct solve-rate column) so GRPO groups carry reward
 # variance and the curve climbs. The fixed `standard` sampler cycles that band so improvement shows up as a
-# rising reward. Qwen3.5-4B is a VLM, so `language_model_only` selects its language tower. One 8-GPU training
-# sub-job + one 8-GPU sampling sub-job.
+# rising reward. One 8-GPU training sub-job + one 8-GPU sampling sub-job. Needs the i3_math env package in
+# the venv (prime-rl's `uv sync --all-packages` installs every env package).
 #
 #   python -m arctic_platform.integrations.prime_rl.rl \
-#     @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-i3.toml --env-package i3-math
+#     @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-i3.toml
 
 seq_len = 49152
 max_steps = 400
@@ -64,4 +64,3 @@ model_provider = "default"
 
 [cortex.sampling.vllm_config]
 tensor_parallel_size = 1
-language_model_only = true

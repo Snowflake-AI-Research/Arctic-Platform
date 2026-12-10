@@ -36,6 +36,7 @@ from arctic_platform.client.credentials import StaticPatProvider
 
 from .config import CortexConnectionConfig
 from .config import CortexRLConfig
+from .config import CortexTeacherConfig
 
 JOB_TERMINAL_STATES = ("failed", "done", "cancelled", "canceled")
 SUB_JOB_TYPES = ("training", "sampling")
@@ -73,7 +74,7 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             "train_batch_size": dp_size,
             "gradient_accumulation_steps": 1,
             "bf16": {"enabled": True},
-            "zero_optimization": {"stage": 1, "reduce_scatter": True},
+            "zero_optimization": {"stage": training.zero_stage, "reduce_scatter": True},
         },
     }
     if model.attn != "auto":
@@ -81,17 +82,17 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     if optim.max_norm is not None:
         training_config["gradient_clipping"] = optim.max_norm
 
-    if training.model_provider == "prime_rl":
+    if training.moe:
         # MoE provider: expert parallelism, grouped MoE matmul, DeepEP, and the chunked LM head
         # (the fused cross-entropy head returns only a loss, never the logprobs GRPO needs; the
         # chunked head computes them token chunk by token chunk, as the native trainer does).
-        training_config["model_provider"] = "prime_rl"
+        # Cortex rejects a reduce_dtype here: it always reduces gradients in fp32.
+        training_config["model_provider"] = "arctic"
         training_config["ep_size"] = model.ep
         training_config["prime_rl"] = {
             "seq_len": model.seq_len,
             "ep_comm_backend": "deepep",
             "optimization_dtype": model.optimization_dtype,
-            "reduce_dtype": model.reduce_dtype,
             "moe_use_grouped_mm": True,
             "fused_lm_head_token_chunk_size": model.fused_lm_head_token_chunk_size,
             "fp32_lm_head": False,
@@ -123,31 +124,71 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     }
 
 
-def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
-    sampling = config.cortex.sampling
-    seq_len = config.orchestrator.seq_len
+def _sampling_sub_job(
+    model_name: str, seq_len: int, num_gpus: int, gpu_memory_utilization: float, vllm_config: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "job_type": "sampling",
-        "model_name": config.orchestrator.model.name,
+        "model_name": model_name,
         "dtype": "bfloat16",
         "inference_config": {
             "max_seq_len": seq_len,
-            "n_gpus": sampling.num_gpus,
-            "gpu_memory_utilization": sampling.gpu_memory_utilization,
+            "n_gpus": num_gpus,
+            "gpu_memory_utilization": gpu_memory_utilization,
             "vllm_config": {
                 "max_model_len": seq_len,
-                "gpu_memory_utilization": sampling.gpu_memory_utilization,
-                **sampling.vllm_config,
+                "gpu_memory_utilization": gpu_memory_utilization,
+                **vllm_config,
             },
         },
     }
 
 
-def job_body(config: CortexRLConfig) -> dict[str, Any]:
-    body: dict[str, Any] = {"sub_job_configs": [training_sub_job(config), sampling_sub_job(config)]}
+def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
+    sampling = config.cortex.sampling
+    return _sampling_sub_job(
+        config.orchestrator.model.name,
+        config.orchestrator.seq_len,
+        sampling.num_gpus,
+        sampling.gpu_memory_utilization,
+        sampling.vllm_config,
+    )
+
+
+def _with_debug(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
     if config.cortex.image_tag is not None:
         body["debug"] = {"job": {"image_tag": config.cortex.image_tag}}
     return body
+
+
+def job_body(config: CortexRLConfig, *, load_optimizer_states: bool = True) -> dict[str, Any]:
+    """``load_optimizer_states=False`` makes a load of a resumable checkpoint restore the weights only,
+    which a checkpoint of another training GPU count needs; Cortex fixes it at creation."""
+    training = training_sub_job(config)
+    if not load_optimizer_states:
+        training["training_config"]["load_optimizer_states"] = False
+    return _with_debug({"sub_job_configs": [training, sampling_sub_job(config)]}, config)
+
+
+def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
+    """A sampling-only job serving a frozen teacher, from the catalog model, a Cortex checkpoint or
+    imported weights."""
+    assert teacher.model is not None, "an attached teacher has no job body"
+    sub_job = _sampling_sub_job(
+        teacher.model,
+        config.teacher_max_seq_len(teacher),
+        teacher.num_gpus,
+        teacher.gpu_memory_utilization,
+        teacher.vllm_config,
+    )
+    if teacher.external_stage_path is not None:
+        sub_job["source_checkpoint_info"] = {"external_stage_path": teacher.external_stage_path}
+    if teacher.checkpoint_id is not None:
+        sub_job["source_checkpoint_info"] = {
+            "checkpoint_id": teacher.checkpoint_id,
+            "source_job_id": teacher.source_job_id,
+        }
+    return _with_debug({"sub_job_configs": [sub_job]}, config)
 
 
 def _is_transient(error: BaseException) -> bool:
