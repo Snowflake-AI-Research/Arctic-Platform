@@ -22,6 +22,8 @@ construction time.
 from __future__ import annotations
 
 import logging
+import os
+import time
 from typing import Any
 
 import ray
@@ -44,6 +46,16 @@ else:
     timers = SynchronizedWallClockTimerSimpleDummy(wall_clock_breakdown=True)
 
 logger = logging.getLogger(__name__)
+
+
+def _trace_call(op: str, batch: dict, started: float) -> None:
+    """``ARCTIC_TRACE=1``: one ``arctic-trace`` line per call, same fields as the transports print, so the on-prem and
+    Cortex clients can be compared. The call here hands the batch to the Ray server, so there is no upload or poll."""
+    if os.environ.get("ARCTIC_TRACE", "").lower() not in {"1", "true", "yes"}:
+        return
+    from arctic_platform.client import trace
+
+    trace.emit(f"call op={op} total={time.monotonic() - started:.1f}s {trace.describe(batch)}")
 
 
 class ArcticRLRayClient:
@@ -288,7 +300,9 @@ class ArcticRLRayClient:
         if processing is not None:
             batch = {**batch, "processing": processing}
         timers.stop_and_print_elapsed(tname)
+        started = time.monotonic()
         response = await self._arctic_rl_ray_server.forward_backward(self.training_job_id, batch)
+        _trace_call("forward-backward", batch, started)
         # tname = timers.start("xyz arctic_rl.ray_client outgoing processing 2")
         # response["batch"] = tensorize(response["batch"])
         # timers.stop_and_print_elapsed(tname)
@@ -300,7 +314,9 @@ class ArcticRLRayClient:
         """Forward-only pass (no gradient) on the training engine."""
         job_id = self.log_prob_job_id if reference_model else self.training_job_id
         pr0(f"[ArcticRLRayClient] fwd_no_grad INPUT: {batch.keys()=} {reference_model=} {job_id=}")
+        started = time.monotonic()
         response = await self._arctic_rl_ray_server.forward(job_id, batch)
+        _trace_call("forward", batch, started)
         pr0(f"[ArcticRLRayClient] fwd_no_grad OUTPUT: {response.keys()=}")
         # response["batch"] = tensorize(response["batch"])
         return response

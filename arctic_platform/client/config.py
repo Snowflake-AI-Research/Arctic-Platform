@@ -120,6 +120,10 @@ class CortexConfig(BaseSettings):
         validation_alias=AliasChoices("job_comment", "ARCTIC_CORTEX_JOB_COMMENT", "CORTEX_JOB_COMMENT"),
         description="cortex: comment stored on the job at create time.",
     )
+    image_tag: str | None = Field(
+        None,
+        description="Internal testing only; sent as debug.job.image_tag. Also ARCTIC_CORTEX_IMAGE_TAG.",
+    )
     # The server reclaims a job nobody is using, so a client that is killed
     # outright still releases its GPUs. None keeps the server default (30 min).
     idle_timeout_seconds: int | None = Field(
@@ -392,8 +396,12 @@ class ArcticClientConfig(BaseModel):
         for key in ("ep_size", "mb_spec", "router_replay"):
             if key in worker:
                 training[key] = deepcopy(worker[key])
-        if ds:
-            training["ds_config"] = _without_noop_offload(ds)
+        # The server owns the micro-batch shape: the three batch keys must agree with the
+        # data-parallel size, which only the server knows, and it refuses any that differ
+        # from its own. The global batch is already sent as train_batch_size above.
+        ds_overrides = _without_batch_shape(_without_noop_offload(ds)) if ds else {}
+        if ds_overrides:
+            training["ds_config"] = ds_overrides
         if self.training.peft:
             training["peft_config"] = self.training.peft
         return self._cortex_sub_job("training", {"training_config": training})
@@ -429,6 +437,14 @@ def _neutrino_optimizer(ds_optimizer: Any) -> dict[str, Any] | None:
         return None
     params = ds_optimizer.get("params") or {}
     return {"name": ds_optimizer.get("type", "AdamW"), **params}
+
+
+_BATCH_SHAPE_KEYS = ("train_batch_size", "train_micro_batch_size_per_gpu", "gradient_accumulation_steps")
+
+
+def _without_batch_shape(ds_config: dict[str, Any]) -> dict[str, Any]:
+    """Drop the DeepSpeed batch-shape keys, which the Cortex server derives from the data-parallel size."""
+    return {key: value for key, value in ds_config.items() if key not in _BATCH_SHAPE_KEYS}
 
 
 def _without_noop_offload(ds_config: dict[str, Any]) -> dict[str, Any]:

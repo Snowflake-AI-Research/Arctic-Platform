@@ -46,6 +46,7 @@ from tenacity import stop_after_attempt
 from tenacity import wait_exponential_jitter
 
 from arctic_platform import wire
+from arctic_platform.client import trace
 from arctic_platform.client.config import ArcticClientConfig
 from arctic_platform.client.config import CortexConfig
 from arctic_platform.client.config import JobId
@@ -96,7 +97,8 @@ def check_zorro_advertised(job: dict) -> None:
     would validate the job without it and train every row's prompt in full, with no error. The server's config report
     (``effective_config``) is the one place that says what the job runs with, so the client reads it and refuses
     anything but an explicit ``True``: a missing report, an unresolved one, and a ``False`` are all refused.
-    The report is looked up on each training sub-job, then on the job.
+    The report is looked up on each training sub-job, then on the job, then in the training sub-job's echoed
+    ``training_config`` (for a server with no config report).
     """
     reports = [
         sub.get("config_report")
@@ -105,6 +107,14 @@ def check_zorro_advertised(job: dict) -> None:
     ]
     if not reports and job.get("config_report") is not None:
         reports = [job["config_report"]]
+    if not reports:
+        # A server that reports no config still echoes each sub-job's resolved ``training_config``; one that
+        # carries ``zorro`` there knows the field, and the same explicit-True test below applies to it.
+        reports = [
+            {"effective_config": {"training_config": sub["training_config"]}}
+            for sub in job.get("sub_jobs") or []
+            if _short(sub.get("job_type"), "job_type_") == "training" and "zorro" in (sub.get("training_config") or {})
+        ]
     if not reports:
         raise RuntimeError(
             "the Cortex job reports no config, so training_config.zorro cannot be confirmed; "
@@ -196,6 +206,25 @@ def _status_query(request: Request, body: dict) -> list[Send]:
 
 def _operation_chunk_max_bytes(max_json_bytes: int) -> int:
     return max(1, (max_json_bytes - _OPERATION_ENVELOPE_OVERHEAD_BYTES) * 3 // 4)
+
+
+def _send_bytes(send: Send) -> int:
+    """Wire bytes of one send's body, for the trace; control bodies without a payload count as zero."""
+    if "data" in send:
+        return len(send["data"])
+    body = send.get("json")
+    if isinstance(body, dict) and isinstance(body.get("payload"), dict):
+        return _operation_body_json_bytes(body)
+    return 0
+
+
+def _trace_retry(method: str, url: str) -> Callable[[Any], None]:
+    def log(state: Any) -> None:
+        outcome = state.outcome.exception() if state.outcome is not None else None
+        wait = state.next_action.sleep if state.next_action is not None else 0.0
+        trace.emit(f"retry {method} ...{url[-48:]} attempt={state.attempt_number} sleep={wait:.1f}s error={outcome!r}")
+
+    return log
 
 
 def _operation_body_json_bytes(body: dict) -> int:
@@ -589,6 +618,9 @@ def job_create_payload(sub_job_configs: list[dict], config: CortexConfig) -> dic
         value = getattr(config, key)
         if value is not None:
             payload[key] = value
+    tag = (config.image_tag or "").strip()
+    if tag:
+        payload["debug"] = {"job": {"image_tag": tag}}
     return payload
 
 
@@ -691,23 +723,63 @@ class CortexTransport(Transport):
         return route, self._on_loop(self._deliver(route, request, url, sends))
 
     async def _deliver(self, route: _Route, request: Request, url: str, sends: list[Send]) -> tuple[list[bytes], dict]:
+        if not trace.enabled():
+            return await self._deliver_steps(route, request, url, sends, None)
+        stats: dict[str, Any] = {
+            "posts": len(sends),
+            "bytes": sum(_send_bytes(send) for send in sends),
+            "upload": 0.0,
+            "gets": 0,
+            "poll": 0.0,
+            "restarts": 0,
+            "result_bytes": 0,
+        }
+        started = time.monotonic()
         try:
-            reply = await self._send_group(route, url, sends)
+            return await self._deliver_steps(route, request, url, sends, stats)
+        finally:
+            total = time.monotonic() - started
+            if trace.should_log_call(stats["bytes"], total):
+                trace.emit(
+                    f"call op={request.op} total={total:.1f}s upload={stats['upload']:.1f}s posts={stats['posts']} "
+                    f"sent={stats['bytes'] / 2**20:.0f}MiB restarts={stats['restarts']} poll={stats['poll']:.1f}s "
+                    f"gets={stats['gets']} result={stats['result_bytes'] / 2**20:.1f}MiB {trace.describe(request.body)}"
+                )
+
+    async def _deliver_steps(
+        self, route: _Route, request: Request, url: str, sends: list[Send], stats: dict[str, Any] | None
+    ) -> tuple[list[bytes], dict]:
+        try:
+            started = time.monotonic()
+            reply = await self._send_group(route, url, sends, stats)
+            if stats is not None:
+                stats["upload"] = time.monotonic() - started
             if not route.poll:
                 return [], reply
-            return await self._poll(route.submitted(request, reply))
+            started = time.monotonic()
+            result = await self._poll(route.submitted(request, reply), stats)
+            if stats is not None:
+                stats["poll"] = time.monotonic() - started
+                stats["result_bytes"] = sum(len(chunk) for chunk in result[0])
+            return result
         except Exception as exc:
             recovered = route.recover(request, exc) if route.recover is not None else None
             if recovered is None:
                 raise
             return [], recovered
 
-    async def _send_group(self, route: _Route, url: str, sends: list[Send]) -> dict:
+    async def _send_group(
+        self, route: _Route, url: str, sends: list[Send], stats: dict[str, Any] | None = None
+    ) -> dict:
+        started = time.monotonic()
         try:
             return await self._send_each(route, url, sends)
         except _ChunkGroupError as exc:
             if not (route.restartable and exc.restart_required):
                 raise
+        if stats is not None:
+            stats["restarts"] += 1
+            trace.emit(f"chunk-group restart after {time.monotonic() - started:.1f}s of upload ({len(sends)} posts)")
         return await self._send_each(route, url, sends)
 
     async def _send_each(self, route: _Route, url: str, sends: list[Send]) -> dict:
@@ -723,7 +795,7 @@ class CortexTransport(Transport):
         url = f"{self._prefix}/{self.job_id}/requests/{request_id}"
         return url, ({"cursor": cursor} if cursor else None)
 
-    async def _poll(self, submitted: str | dict) -> tuple[list[bytes], dict]:
+    async def _poll(self, submitted: str | dict, stats: dict[str, Any] | None = None) -> tuple[list[bytes], dict]:
         """The finished request's result chunks and inline result, left for the caller to decode."""
         # Inline types (`_Route.inline_types`) return their body from POST.
         if isinstance(submitted, dict):
@@ -735,6 +807,8 @@ class CortexTransport(Transport):
         cursor: str | None = None
         while time.monotonic() < deadline:
             url, params = self._request_url(request_id, cursor)
+            if stats is not None:
+                stats["gets"] += 1
             action, value = _poll_progress(await self._send("GET", url, params=params), chunks, request_id)
             if action == "done":
                 return chunks, value
@@ -846,6 +920,7 @@ class CortexTransport(Transport):
             stop=stop_after_attempt(1 + retries),
             wait=wait_exponential_jitter(initial=0.5, max=10.0),
             reraise=True,
+            **({"before_sleep": _trace_retry(method, url)} if trace.enabled() else {}),
         )
         return await retryer(attempt)
 

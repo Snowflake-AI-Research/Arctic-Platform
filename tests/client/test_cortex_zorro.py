@@ -62,6 +62,29 @@ def test_anything_but_an_explicit_true_is_refused(job, match):
         check_zorro_advertised(job)
 
 
+def _echoed(zorro) -> dict:
+    job = _job()
+    job["sub_jobs"][0]["training_config"] = {"n_gpus": 1, "zorro": zorro}
+    return job
+
+
+def test_a_server_with_no_report_is_accepted_when_it_echoes_zorro_true():
+    check_zorro_advertised(_echoed(True))
+
+
+@pytest.mark.parametrize("zorro", [False, "true", None])
+def test_an_echoed_zorro_other_than_true_is_refused(zorro):
+    with pytest.raises(RuntimeError, match="reports zorro="):
+        check_zorro_advertised(_echoed(zorro))
+
+
+def test_an_echoed_training_config_without_zorro_is_refused():
+    job = _job()
+    job["sub_jobs"][0]["training_config"] = {"n_gpus": 1}
+    with pytest.raises(RuntimeError, match="reports no config"):
+        check_zorro_advertised(job)
+
+
 def test_another_sub_jobs_report_does_not_count():
     job = _job()
     job["sub_jobs"].append(

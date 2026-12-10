@@ -20,7 +20,9 @@ import asyncio
 import concurrent.futures
 import logging
 import threading
+import time
 
+from arctic_platform.client import trace
 from arctic_platform.client.config import ArcticClientConfig
 from arctic_platform.client.config import JobId
 from arctic_platform.client.config import OnPremConfig
@@ -189,11 +191,29 @@ class OnPremTransport(Transport):
 
     def call(self, request: Request) -> dict:
         method, args = self._resolve(request)
-        return self._submit(method(*args)).result()
+        started = time.monotonic()
+        try:
+            return self._submit(method(*args)).result()
+        finally:
+            self._trace_call(request, started)
 
     async def acall(self, request: Request) -> dict:
         method, args = self._resolve(request)
-        return await asyncio.wrap_future(self._submit(method(*args)))
+        started = time.monotonic()
+        try:
+            return await asyncio.wrap_future(self._submit(method(*args)))
+        finally:
+            self._trace_call(request, started)
+
+    @staticmethod
+    def _trace_call(request: Request, started: float) -> None:
+        if not trace.enabled():
+            return
+        total = time.monotonic() - started
+        description = trace.describe(request.body)
+        # The on-prem call has no upload to size, so log the ones that carry tensors or take long.
+        if "tensors=none" not in description or trace.should_log_call(0, total):
+            trace.emit(f"call op={request.op} total={total:.1f}s {description}")
 
     def shutdown(self) -> None:
         # In reconnect mode the jobs/server are owned by the driver process;
