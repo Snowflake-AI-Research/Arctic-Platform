@@ -57,6 +57,7 @@ def register(registry: Registry) -> None:
             "numerics.fp32_residual": "this loader has no fp32_residual option; only huggingface has one",
             "numerics.fp32_routed_weighting": "the draft has no routed experts",
             "numerics.fp32_kda": "the draft has no KDA layers",
+            "numerics.fp8_indexer": "the draft has no sparse-attention indexer",
             "liger": "the loader rejects `patches.liger`",
             "compile.fullgraph": "the loader rejects `patches.compile`",
             "peft": "the loader rejects `patches.peft`: the draft is trained in full",
