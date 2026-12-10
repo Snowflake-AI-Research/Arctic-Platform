@@ -103,6 +103,7 @@ def dense_model_spec(
             tiled_mlp=tiled_mlp,
             lm_head=lm_head,
             peft=training_options.get("peft_config"),
+            freeze_moe_router=training_options.get("freeze_moe_router") or False,
             **({"zorro_train": zorro_train} if zorro_train is not None else {}),
         ),
         **({"loader_options": loader_options} if loader_options else {}),
