@@ -27,6 +27,7 @@ from types import SimpleNamespace
 
 import torch
 
+from arctic_platform.common.packed_rows import unpack_shard
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import PUBLIC_LOSS_FNS
 from arctic_platform.common.utils.batch import finalize_fwd_bwd_metrics
@@ -223,7 +224,7 @@ class TestNativeServer(TestCasePlus):
 
         class Remote:
             def remote(self, shard):
-                _, batch, meta, processing = unpack_batch(shard)
+                _, batch, meta, processing = unpack_batch(unpack_shard(shard))
                 engine = _TableEngine(token_logprobs.clone().requires_grad_(True))
                 out = run_token_budget_calls(engine, batch, meta, processing)
                 return _awaitable({"avg_loss": out["avg_loss"], "metrics": out["metrics"]})

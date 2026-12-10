@@ -136,6 +136,13 @@ class CortexConfig(BaseSettings):
         le=604_800,
         description="cortex: seconds a job may wait for capacity before the server fails it (default 24h).",
     )
+    packed_requests: bool = Field(
+        False,
+        description=(
+            "cortex: send forward and forward-backward rows as a packed-rows frame (real tokens only, shared prompts "
+            "once). The server must decode the frame; off sends dense rows. Also ARCTIC_CORTEX_PACKED_REQUESTS."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check(self) -> Self:

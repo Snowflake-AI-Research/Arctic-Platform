@@ -23,6 +23,7 @@ import pickle
 import pytest
 import torch
 
+from arctic_platform.common.packed_rows import unpack_shard
 from arctic_platform.rl.processors import BaseLoss
 
 
@@ -120,6 +121,7 @@ def _sp_execution_server(monkeypatch):
             self.rank = rank
 
         def remote(self, shard):
+            shard = unpack_shard(shard)
             events.append(("worker", self.rank))
             assert sum(isinstance(event, tuple) and event[0] == "membership" for event in events) == 4
             assert shard["meta"]["dp_size"] == 2
@@ -248,6 +250,7 @@ def _worker_result(index, shard):
 
 
 def _assert_shard(shard, index, events):
+    shard = unpack_shard(shard)
     events.append(f"worker-{index}")
     assert shard["processing"]["config"]["kd_batch_num_tokens"] == 4.0
     assert shard["batch"]["kd_mask"].shape == (2, 2)

@@ -38,6 +38,7 @@ from transformers import AutoTokenizer
 from arctic_platform._dependency_groups import require_any_dep_group
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
 from arctic_platform.common.deepspeed_worker import spawn_and_initialize_workers
+from arctic_platform.common.packed_rows import pack_shard
 from arctic_platform.common.ray_cluster import init_ray_cluster
 from arctic_platform.common.server import ArcticRLServerState
 from arctic_platform.common.utils import finalize_fwd_bwd_metrics
@@ -126,6 +127,12 @@ _WEIGHT_SYNC_BASE_PORT = int(os.environ.get("ARL_WEIGHT_SYNC_PORT", 29600))
 _WEIGHT_SYNC_BUCKET_SIZE = 256 * 1024 * 1024
 # Debug-only comparison of the two engines' live-parameter norms. The transport checksum is what proves a sync.
 _WEIGHT_NORM_RTOL = 1e-3
+
+
+def _packed_shards(shards: list[dict]) -> list[dict]:
+    """The shards as they travel to the workers, their row tensors packed; the worker unpacks them.
+    Dense row shards are views of the request's tensors, so Ray would otherwise send each worker the whole request."""
+    return [pack_shard(shard) for shard in shards]
 
 
 def _weight_norms_agree(training: float, sampling: float) -> bool:
@@ -1101,11 +1108,15 @@ class ArcticRLRayServer:
             _, shard_batch, shard_meta, _ = unpack_batch(shard)
             log_dp_shard_tokens(shard_rank, "ray_split_batch", shard_batch, shard_meta)
 
+        tname = timers.start("xyz fwd_bwd: pack shards")
+        wire_shards = _packed_shards(shards)
+        timers.stop_and_print_elapsed(tname)
+
         tname = timers.start("xyz fwd_bwd: gather + forward_backward")
         prof = ProfilerContext(type=PROFILER_TYPE, name="GATHER")
         with prof():
             results = await self._gather_training_refs(
-                lambda: [w.forward_backward.remote(s) for w, s in zip(workers, shards)],
+                lambda: [w.forward_backward.remote(s) for w, s in zip(workers, wire_shards)],
                 abort_on_failure=sp_size > 1,
                 job_id=job_id,
             )
@@ -1172,9 +1183,10 @@ class ArcticRLRayServer:
         )
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True
+        wire_shards = _packed_shards(shards)
 
         def _submit_forward():
-            return [w.forward_no_grad.remote(s) for w, s in zip(workers, shards)]
+            return [w.forward_no_grad.remote(s) for w, s in zip(workers, wire_shards)]
 
         if job_type == "training":
             results = await self._gather_training_refs(_submit_forward, abort_on_failure=sp_size > 1, job_id=job_id)

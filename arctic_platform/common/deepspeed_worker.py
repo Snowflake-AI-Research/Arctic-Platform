@@ -41,6 +41,7 @@ from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
 from arctic_platform.common.deepspeed_engine import apply_default_grad_accum_dtype
 from arctic_platform.common.deepspeed_engine import build_deepspeed_config
 from arctic_platform.common.deepspeed_engine import initialize_training_engine
+from arctic_platform.common.packed_rows import unpack_shard
 from arctic_platform.common.packing import prefix_sharing_alignment
 from arctic_platform.common.packing import require_bottom_right_causal_flash
 from arctic_platform.common.packing import require_prefix_continuation
@@ -550,6 +551,7 @@ class DeepSpeedWorker:
     def _forward_maybe_backward(self, batch: dict, backward: bool) -> dict:
         # torch.autograd.set_detect_anomaly(True)
 
+        batch = unpack_shard(batch)  # the server packs each shard's rows for the hop (ray_server._packed_shards)
         if self.sp_size > 1:
             return self._forward_sequence_parallel(batch, backward)
         pr0(f"_forward_maybe_backward mode: {backward=}")
