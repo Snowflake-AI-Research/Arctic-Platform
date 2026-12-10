@@ -43,7 +43,7 @@ from .config import CortexConnectionConfig
 from .config import CortexRLConfig
 from .config import CortexTeacherConfig
 
-JOB_TERMINAL_STATES = ("failed", "done", "cancelled", "canceled")
+JOB_TERMINAL_STATES = ("failed", "done", "completed", "terminated", "cancelled", "canceled")
 SUB_JOB_TYPES = ("training", "sampling")
 
 

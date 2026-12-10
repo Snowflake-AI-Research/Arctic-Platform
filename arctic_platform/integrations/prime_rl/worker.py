@@ -242,6 +242,7 @@ class CortexWorker:
         self.training_lock = asyncio.Lock()
         self.synced = asyncio.Condition()
         self.last_synced_step = 0
+        self.reported_clear_cache = False
         self.activity = CortexActivity()
         self.renderer_lock = asyncio.Lock()
 
@@ -501,6 +502,15 @@ class CortexWorker:
         cleared = cleared_cache(result)
         if cleared is not None:
             metrics["weight_sync/clear_cache"] = float(cleared)
+        if not self.reported_clear_cache:
+            self.reported_clear_cache = True
+            if cleared is not None:
+                self.logger.info(f"The weight sync {'cleared' if cleared else 'kept'} the sampler's prefix cache")
+            elif self.config.recompute_kv_on_update:
+                self.logger.warning(
+                    "The weight sync does not report whether it cleared the sampler's prefix cache, so "
+                    "orchestrator.recompute_kv_on_update cannot be checked"
+                )
         if cleared is False and self.config.recompute_kv_on_update:
             raise RuntimeError(
                 "orchestrator.recompute_kv_on_update is set, but the sampler kept its prefix cache across the "

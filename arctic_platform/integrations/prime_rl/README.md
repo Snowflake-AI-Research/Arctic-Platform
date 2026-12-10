@@ -255,9 +255,10 @@ Differences from prime-rl's `ref_kl` loss at the pin:
   them under the new weights before it continues, so the KV of every continued generation is
   recomputed under the new policy. That is what `orchestrator.recompute_kv_on_update` asks of
   prime-rl's own inference server (pause in `keep` mode with `clear_cache`), so the setting is
-  accepted. The worker logs the sampler's answer as `weight_sync/clear_cache`, and with
-  `recompute_kv_on_update` it fails the run when a sync kept the cache (a sampler build that
-  does not clear it on a `keep` pause).
+  accepted. The worker logs the sampler's answer as `weight_sync/clear_cache` (and once, at the
+  first sync, in its log), and with `recompute_kv_on_update` it fails the run when a sync kept
+  the cache (a sampler build that does not clear it on a `keep` pause) and warns when the sync
+  does not say.
 - **Rejected orchestrator settings.** `kv_admission` reads the inference server's KV-cache
   metrics, which the worker does not serve. `dp_rank_count`, `router_url`, `elastic` and
   `admin_base_url` also stay unset: the worker is one endpoint.
