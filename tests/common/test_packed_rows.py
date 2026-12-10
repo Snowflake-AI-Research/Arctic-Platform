@@ -490,3 +490,86 @@ def test_resolve_requested_prefers_the_setting_then_the_env_then_the_backend_def
     assert packed_rows.resolve_requested(True, default=default) is True
     monkeypatch.setenv(packed_rows.ENV_REQUESTED, "1")
     assert packed_rows.resolve_requested(False, default=default) is False
+
+
+# ── a shard in the Cortex head's layout: tensors at the top level and in ``context`` ───────────────────────────────
+
+FLAT_ROWS, FLAT_COLUMNS = 3, 48
+
+
+def _flat_rows() -> dict:
+    lengths = torch.tensor([5, 48, 20])
+    mask = (torch.arange(FLAT_COLUMNS) < lengths[:, None]).long()
+    input_ids = torch.randint(1, 1000, (FLAT_ROWS, FLAT_COLUMNS)).masked_fill(mask == 0, 0)
+    position_ids = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)
+    return {"input_ids": input_ids, "attention_mask": mask, "position_ids": position_ids, "loss_mask": mask.clone()}
+
+
+def _assert_flat_same(actual, expected):
+    assert type(actual) is type(expected)
+    if isinstance(expected, dict):
+        assert list(actual) == list(expected)
+        for key in expected:
+            _assert_flat_same(actual[key], expected[key])
+    elif isinstance(expected, torch.Tensor):
+        assert actual.dtype == expected.dtype and torch.equal(actual, expected)
+    else:
+        assert actual == expected
+
+
+def _flat_shard() -> dict:
+    rows = _flat_rows()
+    advantages = torch.randn(FLAT_ROWS, FLAT_COLUMNS) * rows["loss_mask"]
+    return {
+        "input_ids": rows["input_ids"],
+        "dss_call_plan": [("call", 0, [0, 1])],
+        "attention_mask": rows["attention_mask"],
+        "prompt_group_ids": torch.tensor([7, 7, 9]),
+        "context": {
+            "input_ids": rows["input_ids"].clone(),
+            "temperature": torch.tensor(1.0),
+            "advantages": advantages,
+            "loss_mask": rows["loss_mask"],
+            "tag": "rl",
+        },
+        "processing": {"loss_fn": "ppo", "scale": torch.tensor([0.5])},
+        "position_ids": rows["position_ids"],
+        "dss_shard_rows": FLAT_ROWS,
+        "rr_sample_ids": ["a", "b", "c"],
+    }
+
+
+def test_a_flat_shard_crosses_to_its_worker_packed_and_arrives_as_it_left():
+    shard = _flat_shard()
+    packed = packed_rows.pack_flat_shard(shard)
+    assert not any(torch.is_tensor(value) for value in packed.values())
+    assert set(packed["context"]) == {"tag"}
+    assert packed["processing"] is shard["processing"]
+    assert len(pickle.dumps(packed)) < len(pickle.dumps(shard))
+    _assert_flat_same(packed_rows.unpack_flat_shard(pickle.loads(pickle.dumps(packed))), shard)
+
+
+def test_a_flat_shard_of_views_stops_carrying_the_whole_request():
+    whole = {key: torch.cat([value] * 50) for key, value in _flat_rows().items()}
+    shard = {key: value[:FLAT_ROWS] for key, value in whole.items()}
+    packed = packed_rows.pack_flat_shard(shard)
+    assert len(pickle.dumps(packed)) * 20 < len(pickle.dumps(shard))
+    _assert_flat_same(packed_rows.unpack_flat_shard(packed), shard)
+
+
+@pytest.mark.parametrize(
+    "shard",
+    [
+        {"packed_microbatches": [torch.arange(10)], "dss_shard_rows": 2},
+        {"input_ids": torch.ones(2, 4, dtype=torch.long), "context": None},
+    ],
+    ids=["dispatch-packed", "no-attention-mask"],
+)
+def test_a_flat_shard_without_rows_to_pack_crosses_as_it_is(shard):
+    assert packed_rows.pack_flat_shard(shard) is shard
+    assert packed_rows.unpack_flat_shard(shard) is shard
+
+
+def test_a_flat_shard_without_context_keeps_none():
+    shard = {**_flat_rows(), "context": None}
+    _assert_flat_same(packed_rows.unpack_flat_shard(packed_rows.pack_flat_shard(shard)), shard)

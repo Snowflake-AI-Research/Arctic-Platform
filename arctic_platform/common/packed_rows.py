@@ -501,6 +501,45 @@ def unpack_shard(shard: dict) -> dict:
     return shard if unpacked is rows else {**shard, "batch": unpacked}
 
 
+_FLAT_SHARD_ROWS = "__packed_shard_rows__"
+_FLAT_CONTEXT = "context."
+
+
+def pack_flat_shard(shard: dict) -> dict:
+    """A DP shard whose tensors sit at its top level and in its ``context`` dict (the Cortex head's layout) as it should
+    cross to a worker: those tensors as one packed frame. A shard without ``[B, S]`` ``input_ids`` and
+    ``attention_mask`` is returned as it is."""
+    context = shard.get("context") if isinstance(shard.get("context"), dict) else {}
+    tensors = {key: value for key, value in shard.items() if torch.is_tensor(value)}
+    tensors.update({_FLAT_CONTEXT + key: value for key, value in context.items() if torch.is_tensor(value)})
+    try:
+        frame = pack_rows(tensors)
+    except ValueError:
+        return shard
+    packed = {key: value for key, value in shard.items() if key not in tensors}
+    if context:
+        packed["context"] = {key: value for key, value in context.items() if _FLAT_CONTEXT + key not in tensors}
+    packed[_FLAT_SHARD_ROWS] = {"frame": frame, "order": list(shard), "context_order": list(context)}
+    return packed
+
+
+def unpack_flat_shard(shard: dict) -> dict:
+    """The shard :func:`pack_flat_shard` was given, its keys in their order; any other shard as it is."""
+    if _FLAT_SHARD_ROWS not in shard:
+        return shard
+    shard = dict(shard)
+    spec = shard.pop(_FLAT_SHARD_ROWS)
+    context = dict(shard.get("context") or {}) if spec["context_order"] else None
+    for name, tensor in unpack_rows(spec["frame"]).items():
+        if name.startswith(_FLAT_CONTEXT):
+            context[name.removeprefix(_FLAT_CONTEXT)] = tensor
+        else:
+            shard[name] = tensor
+    if context is not None:
+        shard["context"] = {key: context[key] for key in spec["context_order"]}
+    return {key: shard[key] for key in spec["order"]}
+
+
 def tensor_nbytes(obj: Any) -> int:
     """Bytes of every tensor in a nested dict/list: what a frame costs on the wire, headers aside."""
     if torch.is_tensor(obj):
