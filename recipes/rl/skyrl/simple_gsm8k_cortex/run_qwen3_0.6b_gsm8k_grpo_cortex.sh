@@ -323,7 +323,7 @@ uv run --isolated --extra skyrl-train \
     trainer.override_entrypoint=arctic_platform.integrations.skyrl.entrypoint \
     trainer.arctic_rl.colocate=false \
     trainer.arctic_rl.attn_implementation=flash_attention_3 \
-    trainer.arctic_rl.use_liger=false \
+    trainer.arctic_rl.use_liger=${USE_LIGER:-false} \
     trainer.arctic_rl.max_tokens_per_mb=${MAX_TOKENS_PER_MB} \
     trainer.algorithm.advantage_estimator=grpo \
     trainer.policy.model.path="${MODEL}" \
