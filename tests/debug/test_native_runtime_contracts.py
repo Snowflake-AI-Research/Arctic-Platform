@@ -166,6 +166,7 @@ def test_fp8_replay_receives_the_live_source_config_and_keeps_native_failure(mon
         "maybe_current_broadcast_verifier": lambda: verifier,
         "maybe_bind_fp8_updater": bind,
         "maybe_observe_fp8_tensor": lambda *args: __import__("contextlib").nullcontext(),
+        "_ExpertKernelLayouts": lambda *args: __import__("contextlib").nullcontext(),
     }
     load = _method(
         "arctic_platform/inference/server/weight_sync/receiver.py", "WeightSyncExtension", "_load_fp8", namespace
