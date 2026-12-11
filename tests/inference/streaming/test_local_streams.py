@@ -302,7 +302,7 @@ def test_an_abort_before_the_first_read_never_starts_the_engine():
         return llm, await host.abort("req-1")
 
     llm, status = asyncio.run(run())
-    assert status == {"status": "not_started"}
+    assert status == {"status": "aborted"}
     assert llm.calls == []
 
 
@@ -377,9 +377,9 @@ def test_a_finished_generation_whose_close_fails_stays_unconfirmed():
     host, events, retired, unknown = asyncio.run(run())
     assert [e["type"] for e in events][-1] == "terminal_error"
     assert events[-1]["code"] == "cleanup_unconfirmed"
-    # As a worker: an abort after the end, or of a stream it no longer knows, isn't confirmed.
+    # An abort after the end isn't confirmed; one of a stream it never had is not_found, as the scheduler's.
     assert retired == {"status": "cleanup_unconfirmed"}
-    assert unknown == {"status": "cleanup_unconfirmed"}
+    assert unknown == {"status": "not_found"}
     assert host.streaming_status()["cleanup_failed"] is True
 
 
@@ -434,3 +434,48 @@ def test_streaming_status_reports_the_engine_state():
     before, after = asyncio.run(run())
     assert before == {"active_sessions": 0, "cleanup_failed": False, "engine_dead": False}
     assert after == {"active_sessions": 0, "cleanup_failed": False, "engine_dead": True}
+
+
+def test_an_event_read_while_the_stream_was_aborted_is_not_delivered():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2])
+        await stream.__anext__()
+        llm.release.set()
+        # The abort lands after the engine step finished but before the reader takes its event.
+        real_accept = stream._accept
+
+        async def accept_after_abort(event):
+            await stream.abort("deadline_exceeded")
+            return await real_accept(event)
+
+        stream._accept = accept_after_abort
+        with pytest.raises(StreamError) as ended:
+            await stream.__anext__()
+        return ended.value
+
+    assert asyncio.run(run()).code == "deadline_exceeded"
+
+
+class BadIndexOutputs(FailingCloseOutputs):
+    """One output naming a choice that doesn't exist, then a close that fails."""
+
+    async def __anext__(self):
+        return SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            outputs=[SimpleNamespace(index=5, text="a", token_ids=[1], finish_reason=None, logprobs=None)],
+        )
+
+
+def test_a_worker_whose_engine_output_fails_to_close_after_an_error_is_quarantined():
+    async def run():
+        worker = make_worker()
+        worker.llm.generate = lambda prompt, params, request_id, **kwargs: BadIndexOutputs([])
+        events = await run_stream(worker, [1, 2], {"max_tokens": 4})
+        return worker, events, await worker.abort_stream("attempt")
+
+    worker, events, status = asyncio.run(run())
+    assert events[-1]["type"] == "terminal_error"
+    assert worker.streaming_status()["cleanup_failed"] is True
+    assert status == {"status": "cleanup_unconfirmed"}

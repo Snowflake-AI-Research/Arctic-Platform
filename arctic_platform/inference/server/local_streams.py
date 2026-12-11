@@ -99,8 +99,7 @@ class LocalStreams:
         if request_id in self._retired:
             _, unconfirmed = self._retired[request_id]
             return {"status": "cleanup_unconfirmed" if unconfirmed else "already_terminal"}
-        # As a worker's abort_stream: an unknown stream on a failed engine may still be running.
-        return {"status": "cleanup_unconfirmed" if self._stream_cleanup_failed else "not_found"}
+        return {"status": "not_found"}
 
     async def abort_all(self):
         streams = list(self._streams.values())
@@ -137,8 +136,10 @@ class LocalStream:
     ``terminal_error`` event. The deadline (``limits.timeout_s``), a reader that
     stops reading for ``limits.stall_timeout_s``, an event over
     ``limits.max_event_bytes``, a reader's ``StreamError`` and closing end the
-    stream and abort its engine request. Nothing is buffered between reads
-    (vLLM holds the request's unread output), so the buffer limits don't apply.
+    stream and abort its engine request. Nothing is buffered between reads:
+    vLLM holds the request's unread output and merges it into one event, so the
+    buffer limits don't apply, and a backlog over ``max_event_bytes`` ends the
+    stream where a worker's buffer would have split it across events.
 
     The deadline, stall and abort-once handling follows ``ClientStream``'s,
     which drives a remote worker through the scheduler and cannot run on an
@@ -259,7 +260,9 @@ class LocalStream:
         )
 
     async def _accept(self, event):
-        # As the worker's buffer checks each event: here vLLM merges an unread backlog into one.
+        # As ClientStream: an abort that landed while this event was read wins.
+        if self.error:
+            raise StreamError(self.error)
         if event_size(event) > self.limits.max_event_bytes:
             raise StreamError("event_too_large")
         event = {**event, "version": 1, "sequence": self.sequence, "request_id": self.request_id}
@@ -281,8 +284,8 @@ class LocalStream:
                 }
                 event["code"] = "cleanup_unconfirmed"
         elif kind == "completed":
-            if not await self.events.aclose():
-                self._unconfirmed()
+            # The generation closed the engine's output before sending completed.
+            await self.events.aclose()
             self._finish()
         return event
 
@@ -295,7 +298,8 @@ class LocalStream:
         return await asyncio.shield(self.cleanup)
 
     async def _abort(self):
-        status = "not_started"
+        # As ClientStream, a stream aborted before any engine request reports aborted.
+        status = "aborted"
         if self.events is not None:
             confirmed = True
             task = self.read_task
