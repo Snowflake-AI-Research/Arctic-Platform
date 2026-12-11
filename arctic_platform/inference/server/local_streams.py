@@ -71,7 +71,6 @@ class LocalStreams(EngineHost):
         """As ``ReplicaPool.stream_generate``: read the stream, then close it."""
         if self._stopped:
             raise RuntimeError("Streams are stopped")
-        self._retired.prune()
         prompt, params, limits = admit_stream(
             request_id, prompt, sampling_params, limits, (self._streams, self._retired)
         )
@@ -210,24 +209,13 @@ class LocalStream(StreamReader):
         # A stream aborted before any engine request reports aborted.
         status = "aborted"
         if self.events is not None:
-            confirmed = True
-            task = self.read_task
-            if task is not None and not task.done():
-                task.cancel()
-                await asyncio.wait({task}, timeout=self.limits.cleanup_timeout_s)
-            if task is not None and not task.done():
-                # The generation won't stop: release the reader waiting on it.
-                confirmed = False
-                if not self.abandoned.done():
-                    self.abandoned.set_result(None)
-            else:
-                confirmed = await self.events.aclose()
-            try:
-                await bounded_cleanup(
-                    self.host.llm.abort(self.attempt_id), self.limits.cleanup_timeout_s
-                )
-            except BaseException:
-                confirmed = False
+            # One deadline for every step, 2 x cleanup_timeout_s as on a worker's
+            # stream, which callers size their own cleanup bounds by. Steps still
+            # running then keep going, but the abort is unconfirmed.
+            stopping = asyncio.ensure_future(self._stop_engine_request())
+            stopping.add_done_callback(lambda t: t.cancelled() or t.exception())
+            done, _ = await asyncio.wait({stopping}, timeout=2 * self.limits.cleanup_timeout_s)
+            confirmed = bool(done) and not stopping.cancelled() and stopping.exception() is None and stopping.result()
             # Once any cleanup on the engine failed (this generation's own final
             # close included), no abort on it is confirmed.
             if not confirmed or self.host._stream_cleanup_failed:
@@ -235,6 +223,26 @@ class LocalStream(StreamReader):
             status = "cleanup_unconfirmed" if self.cleanup_unconfirmed else "aborted"
         await self.finish()
         return {"status": status}
+
+    async def _stop_engine_request(self):
+        """Stop the generation and the engine request; whether both are confirmed stopped."""
+        confirmed = True
+        task = self.read_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=self.limits.cleanup_timeout_s)
+        if task is not None and not task.done():
+            # The generation won't stop: release the reader waiting on it.
+            confirmed = False
+            if not self.abandoned.done():
+                self.abandoned.set_result(None)
+        else:
+            confirmed = await self.events.aclose()
+        try:
+            await bounded_cleanup(self.host.llm.abort(self.attempt_id), self.limits.cleanup_timeout_s)
+        except Exception:
+            confirmed = False
+        return confirmed
 
     def _unconfirmed(self):
         self.cleanup_unconfirmed = True

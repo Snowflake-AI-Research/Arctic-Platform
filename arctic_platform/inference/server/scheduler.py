@@ -228,7 +228,6 @@ class Scheduler:
     def stream_generate(self, request_id, prompt, sampling_params=None, *, limits=None, routing_key=None, strict=False):
         if self._stopped:
             raise RuntimeError("Scheduler is stopped")
-        self._stream_retired.prune()
         prompt, params, limits = admit_stream(
             request_id, prompt, sampling_params, limits, (self._streams, self._stream_retired)
         )

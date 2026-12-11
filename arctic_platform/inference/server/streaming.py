@@ -231,6 +231,7 @@ class RetiredStreams:
         self._ended = OrderedDict()
 
     def __contains__(self, request_id):
+        self.prune()
         return request_id in self._ended
 
     def __len__(self):

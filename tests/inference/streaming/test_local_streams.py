@@ -3,6 +3,7 @@
 import asyncio
 import os
 import sys
+import time
 import types
 from types import SimpleNamespace
 
@@ -525,6 +526,54 @@ class UnstoppableEngine(BlockingEngine):
                 await self.release.wait()
             except asyncio.CancelledError:
                 continue
+
+
+def test_an_abort_whose_steps_are_each_slow_ends_within_twice_the_cleanup_timeout(monkeypatch):
+    # Callers bound an abort by 2 x cleanup_timeout_s, as on a worker's stream.
+    timeout = 0.3
+    step = 0.9 * timeout
+
+    class SlowToStopEngine(BlockingEngine):
+        async def generate(self, prompt, params, request_id, **kwargs):
+            self.calls.append((prompt, params, kwargs))
+            yield SimpleNamespace(
+                prompt_token_ids=[1, 2],
+                outputs=[SimpleNamespace(index=0, text="a", token_ids=[1], finish_reason=None, logprobs=None)],
+            )
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(step)
+                raise
+
+        async def abort(self, request_id):
+            await asyncio.sleep(step)
+
+    real_aclose = streaming.EngineEvents.aclose
+
+    async def slow_aclose(self):
+        await asyncio.sleep(step)
+        return await real_aclose(self)
+
+    monkeypatch.setattr(streaming.EngineEvents, "aclose", slow_aclose)
+
+    async def run():
+        host = make_host(SlowToStopEngine())
+        stream = host.stream_generate("req-1", [1, 2], limits=StreamLimits(cleanup_timeout_s=timeout))
+        await stream.__anext__()
+        reader = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        status = await host.abort("req-1")
+        took = time.monotonic() - started
+        with pytest.raises(StreamError):
+            await asyncio.wait_for(reader, 2)
+        return status, took, host
+
+    status, took, host = asyncio.run(run())
+    assert took < 2 * timeout + 0.1
+    assert status == {"status": "cleanup_unconfirmed"}
+    assert host.streaming_status()["cleanup_failed"] is True
 
 
 def test_a_reader_waiting_on_a_generation_that_wont_stop_is_released_when_the_abort_gives_up():
