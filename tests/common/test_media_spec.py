@@ -42,7 +42,7 @@ def registry(monkeypatch):
     return specs
 
 
-@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe"])
 def test_supported_qwen_vl_models_get_the_qwen_vl_spec(model_type):
     assert media_spec_for(model_type) is QWEN_VL_MEDIA_SPEC
 

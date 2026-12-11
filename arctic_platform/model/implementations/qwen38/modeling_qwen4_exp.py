@@ -366,7 +366,7 @@ class Qwen4ExpTextDecoderLayerPrimeRL(Qwen4ExpTextDecoderLayer):
 
 class Qwen4ExpModelPrimeRL(DummyVisionForwardMixin, Qwen4ExpModel):
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, *args, **kwargs):
-        if position_ids is not None:
+        if position_ids is not None and (position_ids.ndim == 2 or position_ids.shape[0] in (1, 4)):
             kwargs["ple_position_ids"] = position_ids if position_ids.ndim == 2 else position_ids[0]
         return super().forward(input_ids, attention_mask, position_ids, *args, **kwargs)
 
@@ -389,6 +389,13 @@ class Qwen4ExpForConditionalGenerationPrimeRL(
     Qwen4ExpForConditionalGeneration,
     PreTrainedModelPrimeRL,
 ):
+    _residual_type = Qwen4ExpTextGatedResidual
+    _residual_prime_type = Qwen4ExpTextGatedResidualPrimeRL
+    _decoder_prime_type = Qwen4ExpTextDecoderLayerPrimeRL
+    _moe_type = Qwen4ExpTextSparseMoeBlock
+    _ple_prime_type = Qwen4ExpTextPLELayerPrimeRL
+    _ngram_prime_type = Qwen4ExpTextNGramEmbeddingPrimeRL
+
     def __init__(self, config, **_kwargs):
         if getattr(config, "quantization_config", None):
             raise NotImplementedError(
@@ -401,10 +408,10 @@ class Qwen4ExpForConditionalGenerationPrimeRL(
         use_grouped_mm = getattr(config, "use_grouped_mm", True)
         if getattr(config, "fp32_parity", True):
             for module in self.model.language_model.modules():
-                if type(module) is Qwen4ExpTextGatedResidual:
-                    module.__class__ = Qwen4ExpTextGatedResidualPrimeRL
+                if type(module) is self._residual_type:
+                    module.__class__ = self._residual_prime_type
         for layer_idx, layer in enumerate(self.model.language_model.layers):
-            layer.__class__ = Qwen4ExpTextDecoderLayerPrimeRL
+            layer.__class__ = self._decoder_prime_type
             layer._replay_layer_idx = layer_idx
             if layer.layer_type == "linear_attention":
                 round_gated_norm_once(layer.linear_attn.norm)
@@ -412,15 +419,15 @@ class Qwen4ExpForConditionalGenerationPrimeRL(
                     # vLLM sigmoids the GatedDeltaNet beta gate in fp32; both the stock (sp 1) and the
                     # context-parallel forwards sigmoid this projection's output.
                     layer.linear_attn.in_proj_b.register_forward_hook(_fp32_output)
-            if isinstance(layer.mlp, Qwen4ExpTextSparseMoeBlock):
+            if isinstance(layer.mlp, self._moe_type):
                 layer.mlp = Qwen4ExpSparseMoePrimeRL(
                     text_config,
                     use_grouped_mm=use_grouped_mm,
                     fp32_routed_weighting=getattr(config, "fp32_routed_weighting", False),
                 )
             if layer.ple is not None:
-                layer.ple.__class__ = Qwen4ExpTextPLELayerPrimeRL
-                layer.ple.ple_embedding.__class__ = Qwen4ExpTextNGramEmbeddingPrimeRL
+                layer.ple.__class__ = self._ple_prime_type
+                layer.ple.ple_embedding.__class__ = self._ngram_prime_type
                 embedding = layer.ple.ple_embedding.ngram_embedding
                 sharded_embedding = EPShardedEmbedding(
                     embedding.num_embeddings,
