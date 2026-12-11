@@ -151,3 +151,20 @@ def test_describe_counts_real_tokens_from_the_attention_mask():
 
     assert "real_tokens=3" in text
     assert trace.describe({"prompts": [[1, 2]]}) == "tensors=none"
+
+
+def test_a_packed_body_is_described_by_its_frame():
+    from arctic_platform.common.packed_rows import pack_request
+
+    rows, cols = 4, 20_000
+    body = _batch(rows, cols)
+    body["batch"]["input_ids"] = body["batch"]["input_ids"] * body["batch"]["attention_mask"]  # padding is one value
+    body["batch"]["prompts"] = torch.randint(5, 9, (rows, 8_000))  # not the ids' left slice: stays dense
+    described = trace.describe(pack_request(body))
+
+    assert described.startswith("packed_bytes=")
+    assert f"rows={rows} width={cols} real_tokens={rows * cols // 2}" in described
+    assert "batch.input_ids:ids:" in described
+    assert "batch.prompts:dense:0.2MiB" in described  # the field that stayed dense is named
+    assert "batch.attention_mask" not in described  # runs of ones cost nothing worth listing
+    assert trace.describe(body).startswith("tensor_bytes=")

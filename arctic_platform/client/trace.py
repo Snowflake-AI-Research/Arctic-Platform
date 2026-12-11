@@ -59,12 +59,40 @@ def _walk(value: Any, path: str, depth: int, out: list[tuple[str, Any]]) -> None
             _walk(item, f"{path}.{key}" if path else str(key), depth + 1, out)
 
 
+_MIN_FIELD_BYTES = 1 << 17
+
+
+def _describe_packed(body: Any) -> str:
+    """A packed-rows body: the bytes it carries, its rows and real tokens, and each field that costs 128 KiB or more
+    as ``name:kind:MiB``, largest first. A field that stayed ``dense`` is the one to look at when a request is big."""
+    from arctic_platform.common import packed_rows
+
+    frame = body["frame"]
+    fields = frame["fields"]
+    mask = fields.get(frame["mask_key"])
+    real = int(mask["lens"].sum()) if isinstance(mask, dict) and mask.get("kind") == "mask" else 0
+    sizes = sorted(
+        ((packed_rows.tensor_nbytes(spec), key, spec["kind"]) for key, spec in fields.items()), reverse=True
+    )
+    parts = [f"{key}:{kind}:{size / 2**20:.1f}MiB" for size, key, kind in sizes if size >= _MIN_FIELD_BYTES]
+    carried = [f"{key}:{packed_rows.tensor_nbytes(value) / 2**20:.1f}MiB" for key, value in frame["carried"].items()]
+    return (
+        f"packed_bytes={packed_rows.tensor_nbytes(body) / 2**20:.0f}MiB rows={frame['rows']} width={frame['width']}"
+        f" real_tokens={real} fields=[{' '.join(parts)}] carried=[{' '.join(carried)}]"
+    )
+
+
 def describe(body: Any) -> str:
     """Shape of every tensor in a request body, its tensor bytes, and the real token count when a mask is present.
 
     Real tokens are the sum of the first ``attention_mask`` found, or ``0`` when none is. Tensor bytes are what the
-    request carries before any framing, so the same figure is comparable across transports.
+    request carries before any framing, so the same figure is comparable across transports. A packed-rows body is
+    described by its frame instead (see :func:`_describe_packed`).
     """
+    from arctic_platform.common.packed_rows import is_packed
+
+    if is_packed(body) and isinstance(body.get("frame"), dict):
+        return _describe_packed(body)
     tensors: list[tuple[str, Any]] = []
     _walk(body, "", 0, tensors)
     if not tensors:
