@@ -106,7 +106,7 @@ class ExpertLoadCallback(MetricsCallback):
         self._valid_mask = None
         if is_padding:
             return
-        mask = getattr(trainer, "moe_expert_load_mask", _MISSING)
+        mask: Any = getattr(trainer, "moe_expert_load_mask", _MISSING)
         if mask is _MISSING:
             raise ValueError("trainer.moe_expert_load_mask must be set for every non-padding microbatch")
         if mask is not None:
