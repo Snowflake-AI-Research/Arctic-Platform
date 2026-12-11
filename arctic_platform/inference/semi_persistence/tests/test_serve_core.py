@@ -139,6 +139,7 @@ def _vllm_config(**over):
         structured_outputs_config=ns(reasoning_parser="qwen3", backend="auto"),
         speculative_config=None,
         lora_config=None,
+        kv_transfer_config=None,
     )
     for k, v in over.items():
         setattr(cfg, k, v)
@@ -221,6 +222,7 @@ def test_serve_core_swaps_class_and_sets_proc_state(child, fake_vllm):
     assert core.process_input_queue_block is False
     assert core.enable_fault_tolerance is False
     assert core.reject_new_requests is False
+    assert core._startup_kv_engine_id is None
     assert core.addresses == _ZmqAddresses(inputs=["ipc:///tmp/in"],
                                            outputs=["ipc:///tmp/out"])
     assert summary == dict(child["_semip_core_summary"](core.vllm_config), forced_route_support_rpc=True)
@@ -263,6 +265,13 @@ def test_serve_core_sets_every_field_the_installed_engine_core_proc_does():
     assert not missing, (
         f"EngineCoreProc.__init__ sets {sorted(missing)}, which _semip_serve_core "
         "does not; the restored core raises AttributeError when vLLM reads them")
+
+
+def test_serve_core_keeps_the_startup_kv_engine_id(child, fake_vllm):
+    core = _FakeEngineCore()
+    core.vllm_config.kv_transfer_config = types.SimpleNamespace(engine_id="kv-0")
+    child["_semip_serve_core"](core, "ipc:///tmp/in", "ipc:///tmp/out")
+    assert core._startup_kv_engine_id == "kv-0"
 
 
 def test_executor_failure_reaches_the_input_queue(child, fake_vllm):

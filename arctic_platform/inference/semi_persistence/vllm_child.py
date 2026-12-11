@@ -3872,6 +3872,10 @@ def _semip_serve_core(core, input_address, output_address):
     core.enable_fault_tolerance = False
     # vLLM 0.33 reads it for every ADD (pause_generation/resume_scheduler set it).
     core.reject_new_requests = False
+    # vLLM 0.35's checkpoint_restore suffixes the KV-transfer engine id kept here.
+    kv_transfer_config = core.vllm_config.kv_transfer_config
+    core._startup_kv_engine_id = (
+        kv_transfer_config.engine_id if kv_transfer_config is not None else None)
     core.model_executor.register_failure_callback(
         lambda: core.input_queue.put_nowait(
             (EngineCoreRequestType.EXECUTOR_FAILED, b"")))
