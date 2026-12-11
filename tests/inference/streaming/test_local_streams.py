@@ -1,3 +1,18 @@
+# Copyright 2026 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """``LocalStreams``: the worker's generation, read in-process with ``ClientStream``'s contract."""
 
 import asyncio
@@ -383,13 +398,16 @@ class FailingCloseEngine(ScriptedEngine):
         return FailingCloseOutputs(["a", "b"])
 
 
-def test_a_finished_generation_whose_close_fails_stays_unconfirmed():
+def test_a_finished_generation_whose_close_fails_stays_unconfirmed(caplog):
     async def run():
         host = make_host(FailingCloseEngine())
-        events = await read_all(host.stream_generate("req-1", [1, 2]))
+        with caplog.at_level("ERROR"):
+            events = await read_all(host.stream_generate("req-1", [1, 2]))
         return host, events, await host.abort("req-1"), await host.abort("other")
 
     host, events, retired, unknown = asyncio.run(run())
+    # The log names the engine request that may still run.
+    assert "may still be running" in caplog.text
     assert [e["type"] for e in events][-1] == "terminal_error"
     assert events[-1]["code"] == "cleanup_unconfirmed"
     # An abort after the end isn't confirmed; one of a stream it never had is not_found, as the scheduler's.

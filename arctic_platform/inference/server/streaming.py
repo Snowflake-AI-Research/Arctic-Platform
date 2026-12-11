@@ -723,6 +723,8 @@ class EngineEvents:
         self.cleanup_timeout_s = cleanup_timeout_s
         self.failed = failed
         self.outputs = None
+        # This generation's own output close failed (it also marks the host).
+        self.cleanup_failed = False
         self._events = self._produce()
 
     def __aiter__(self):
@@ -739,7 +741,7 @@ class EngineEvents:
         try:
             await bounded_cleanup(outputs.aclose(), self.cleanup_timeout_s)
         except BaseException:
-            self.host._stream_cleanup_failed = True
+            self.cleanup_failed = self.host._stream_cleanup_failed = True
             return False
         return True
 
@@ -844,7 +846,7 @@ class EngineEvents:
         try:
             await bounded_cleanup(closing.aclose(), self.cleanup_timeout_s)
         except BaseException:
-            self.host._stream_cleanup_failed = True
+            self.cleanup_failed = self.host._stream_cleanup_failed = True
             raise StreamError("cleanup_unconfirmed") from None
         if self.failed is not None and (error := self.failed()) is not None:
             raise error
