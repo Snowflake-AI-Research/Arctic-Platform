@@ -209,7 +209,7 @@ def test_engine_startup_root_reaches_the_raised_error():
 
     ray.init(include_dashboard=False)
     try:
-        worker = InferenceWorker.options(num_gpus=1).remote()
+        worker = ray.remote(InferenceWorker).options(num_gpus=1).remote()
         engine_kwargs = {
             "model": "Qwen/Qwen3-0.6B",
             "gpu_memory_utilization": 0.01,
