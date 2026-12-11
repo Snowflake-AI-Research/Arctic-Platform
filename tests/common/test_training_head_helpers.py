@@ -50,6 +50,36 @@ def test_weighted_counts_follow_worker_tensor_precedence_and_preserve_explicit_c
     torch.testing.assert_close(batch["context"]["prompt_token_counts"], torch.tensor([2.5, 2.5, 2.0]), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("loss_fn", ["ap_grpo", "grpo"])
+def test_reconcile_null_context_mask_before_grpo_callback(loss_fn):
+    mask = torch.ones(2, 4)
+    batch = {
+        "input_ids": torch.arange(8).reshape(2, 4),
+        "attention_mask": mask,
+        "loss_mask": mask,
+        "context": {"loss_mask": None, "advantages": mask, "old_log_probs": torch.zeros_like(mask)},
+        "processing": {"loss_fn": loss_fn, "config": {}},
+    }
+
+    reconcile_duplicate_request_keys(batch)
+    resolve_loss(loss_fn).batching_callback(batch)
+
+    assert batch["context"]["loss_mask"] is mask
+
+
+def test_reconcile_preserves_null_and_missing_flat_values():
+    batch = {
+        "flat_null": None,
+        "false_value": False,
+        "context": {"flat_null": None, "missing": None, "false_value": None, "context": None},
+    }
+
+    reconcile_duplicate_request_keys(batch)
+
+    assert batch["context"] == {"flat_null": None, "missing": None, "false_value": False, "context": None}
+    assert "missing" not in batch
+
+
 def test_context_wins_losses_reject_conflicting_client_count():
     batch = {"loss_mask": torch.ones(2, 3), "batch_num_tokens": 5, "processing": {"loss_fn": "grpo"}}
     assert loss_scale_context_wins(resolve_loss("grpo"))
