@@ -32,6 +32,10 @@ class ModelConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model: str = Field(description="Model name, HuggingFace ID, or local path")
+    # Which engine serves the model: "vllm" (InferenceWorker) or "vllm_omni"
+    # (OmniInferenceWorker, text-to-image). Picks the worker class; never an
+    # engine argument, so to_engine_kwargs() leaves it out.
+    engine: Literal["vllm", "vllm_omni"] = Field(default="vllm", exclude=True)
     tensor_parallel_size: int = 1
     # Pipeline-parallel stages. world_size = tensor_parallel_size *
     # pipeline_parallel_size ranks; the pool sizes its GPU reservation / PG and
