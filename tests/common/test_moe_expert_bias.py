@@ -54,7 +54,7 @@ def _model(layers=2, top_k=TOP_K, biased=True):
 
 
 def _installed(model, rate=RATE):
-    trainer = SimpleNamespace(model=model, rank=0)
+    trainer = SimpleNamespace(model=model, rank=0, moe_expert_load_mask=None)
     runner = CallbackRunner((ExpertLoadCallback,), {"moe_expert_bias_update_rate": rate}, rank=0)
     runner.run("post_init", trainer)
     return runner, trainer
@@ -127,6 +127,77 @@ def test_a_request_counts_routed_tokens_once_without_pad_rows_padding_calls_reco
     runner.run("post_fwd_only", trainer, {})
     reduce, load = runner.flush()["moe_expert_load"]
     assert reduce is Reduce.SUM and not load["moe0"].any(), "a forward-only request reports zeros"
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_token_mask_excludes_padding_with_and_without_replay(replay):
+    model = _model(layers=1)
+    runner, trainer = _installed(model)
+    router, bias = model["moe0"].router, model["moe0"].expert_bias
+    with torch.no_grad():
+        bias.zero_()
+        router.gate.weight.zero_()
+        router.gate.weight[:, 0] = torch.tensor([2.0, 2.0, -2.0, -2.0])
+    x = torch.zeros(8, DIM)
+    x[:3, 0] = 1
+    x[3:, 0] = -1
+    routed = torch.tensor([[0, 1]] * 3 + [[2, 3]] * 4 + [[0, 0]]) if replay else None
+    trainer.moe_expert_load_mask = torch.tensor([[True] * 3 + [False] * 5])
+
+    runner.run("pre_fwd_bwd", trainer)
+    runner.run("pre_fwd_bwd_microbatch", trainer, False)
+    _, selected, _ = router(x, bias, routed_experts=routed)
+    runner.run("post_fwd_bwd_microbatch", trainer, False)
+    load = _load(runner, trainer)
+
+    assert selected[:3].sort(dim=-1).values.tolist() == [[0, 1]] * 3
+    assert load["moe0"].tolist() == [3, 3, 0, 0]
+    update_expert_bias(model, load, RATE)
+    assert torch.equal(bias, torch.tensor([-RATE, -RATE, RATE, RATE]))
+
+
+@pytest.mark.parametrize("reentrant", [False, True])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_checkpoint_recompute_does_not_change_mixed_microbatch_load(reentrant, use_mask):
+    model = _model(layers=1)
+    runner, trainer = _installed(model)
+    router, bias = model["moe0"].router, model["moe0"].expert_bias
+    bias.zero_()
+    runner.run("pre_fwd_bwd", trainer)
+
+    for picks, checkpointed in [([[0, 1]] * 2, True), ([[2, 3]] * 3, False)]:
+        if use_mask:
+            picks = picks + [[0, 1]]
+        x = torch.randn(len(picks), DIM, requires_grad=True)
+        selected = torch.tensor(picks)
+        trainer.moe_expert_load_mask = torch.tensor([True] * (len(picks) - 1) + [False]) if use_mask else None
+        runner.run("pre_fwd_bwd_microbatch", trainer, False)
+        forward = lambda t: router(t, bias, routed_experts=selected)[0] * t[:, :TOP_K].exp()  # noqa: E731
+        output = torch.utils.checkpoint.checkpoint(forward, x, use_reentrant=reentrant) if checkpointed else forward(x)
+        output.sum().backward()
+        runner.run("post_fwd_bwd_microbatch", trainer, False)
+
+    load = _load(runner, trainer)
+    assert load["moe0"].tolist() == [2, 2, 3, 3]
+    update_expert_bias(model, load, RATE)
+    assert torch.equal(bias, torch.tensor([RATE, RATE, -RATE, -RATE]))
+
+
+def test_missing_invalid_and_mismatched_token_masks_are_rejected():
+    model = _model(layers=1)
+    runner, trainer = _installed(model)
+    runner.run("pre_fwd_bwd", trainer)
+    del trainer.moe_expert_load_mask
+    runner.run("pre_fwd_bwd_microbatch", trainer, True)
+    with pytest.raises(ValueError, match="must be set"):
+        runner.run("pre_fwd_bwd_microbatch", trainer, False)
+    trainer.moe_expert_load_mask = torch.ones(3, dtype=torch.int64)
+    with pytest.raises(ValueError, match="boolean tensor"):
+        runner.run("pre_fwd_bwd_microbatch", trainer, False)
+    trainer.moe_expert_load_mask = torch.ones(2, dtype=torch.bool)
+    runner.run("pre_fwd_bwd_microbatch", trainer, False)
+    with pytest.raises(ValueError, match="token count"):
+        model["moe0"].router(torch.randn(3, DIM), model["moe0"].expert_bias)
 
 
 def test_a_request_starts_from_zero_whatever_a_failed_one_left():

@@ -18,11 +18,12 @@
 
 - ``ExpertLoadCallback`` counts, per forward-backward request and per ``MoE`` layer that owns an ``expert_bias``, the
   experts its router used for each token: under router replay the replayed experts, otherwise the router's own top-k.
-  It follows ``RouterStatsCallback``'s counting rules: scheduled padding microbatches, activation-checkpoint reruns
-  and replay pad rows (zero-filled, so ``top_k`` picks of expert 0) are not counted. Each request starts from zero
-  and, once it returns on this rank, logs ``moe_expert_load`` with ``Reduce.SUM``; a forward-only request logs
-  zeros, so every request reports the same keys and a caller can sum a step's requests whatever their kinds. The
-  caller sums a request's reports over the ranks only once it succeeded on all of them.
+  The caller sets ``trainer.moe_expert_load_mask`` before each non-padding microbatch to a rank-local boolean tensor
+  in router token order (True for a real token), or None only when every token is real. Scheduled padding
+  microbatches, activation-checkpoint reruns and replay pad rows (zero-filled, so ``top_k`` picks of expert 0) are
+  not counted. Each request starts from zero and logs ``moe_expert_load`` with ``Reduce.SUM`` on return; a
+  forward-only request logs zeros. The caller sums a request's reports over the ranks only once it succeeded on all
+  of them.
 - ``update_expert_bias`` applies, once per optimizer step that was applied, given the step's load ``c`` summed over
   every rank: ``expert_bias += d - mean(d)`` with ``d = u * sign(mean(c) - c)``. Every rank gets the same ``c``, so
   every rank computes the same bias; no collective runs. The bias only selects experts, never weights them. The
@@ -49,6 +50,7 @@ from arctic_platform.model.recompute import in_recompute
 from arctic_platform.model.recompute import install_recompute_detector
 
 RATE_KEY = "moe_expert_bias_update_rate"
+_MISSING = object()
 
 
 def expert_bias_update_rate(training_config: Mapping[str, Any]) -> float:
@@ -74,6 +76,7 @@ class ExpertLoadCallback(MetricsCallback):
         super().__init__(training_config)
         self._counting = False
         self._layers: list[tuple[str, torch.Tensor]] = []
+        self._valid_mask: torch.Tensor | None = None
 
     @classmethod
     def enabled(cls, training_config: Mapping[str, Any]) -> bool:
@@ -99,10 +102,22 @@ class ExpertLoadCallback(MetricsCallback):
         self._start()
 
     def pre_fwd_bwd_microbatch(self, trainer: Trainer, is_padding: bool) -> None:
-        self._counting = not is_padding
+        self._counting = False
+        self._valid_mask = None
+        if is_padding:
+            return
+        mask = getattr(trainer, "moe_expert_load_mask", _MISSING)
+        if mask is _MISSING:
+            raise ValueError("trainer.moe_expert_load_mask must be set for every non-padding microbatch")
+        if mask is not None:
+            if not torch.is_tensor(mask) or mask.dtype != torch.bool:
+                raise ValueError("trainer.moe_expert_load_mask must be a boolean tensor or None")
+            self._valid_mask = mask.reshape(-1).to(device=self._layers[0][1].device)
+        self._counting = True
 
     def post_fwd_bwd_microbatch(self, trainer: Trainer, is_padding: bool) -> None:
         self._counting = False
+        self._valid_mask = None
 
     def post_fwd_bwd(self, trainer: Trainer, result: dict) -> None:
         self._report()
@@ -113,6 +128,7 @@ class ExpertLoadCallback(MetricsCallback):
     def _start(self) -> None:
         """Start from zero, whatever a request that failed on this rank left behind."""
         self._counting = False
+        self._valid_mask = None
         for _, counts in self._layers:
             counts.zero_()
 
@@ -123,14 +139,22 @@ class ExpertLoadCallback(MetricsCallback):
     def _hook(self, counts: torch.Tensor):
         @torch.compiler.disable
         def accumulate(router, args, output) -> None:
-            if not self._counting or in_recompute():
+            # Reentrant checkpointing reruns under an autograd graph task, outside in_recompute().
+            if not self._counting or in_recompute() or torch._C._current_graph_task_id() != -1:
                 return
             selected, histogram = output[1], output[2]
             with torch.no_grad():
                 # RouterStatsCallback's pad-row rule (a real top-k never repeats an expert), without a host sync.
-                pad_rows = (selected[:, 0] == selected[:, 1]).sum()
-                counts.add_(histogram.to(torch.int64))
-                counts[0].sub_(pad_rows * router.top_k)
+                real = selected[:, 0] != selected[:, 1]
+                if self._valid_mask is None:
+                    counts.add_(histogram.to(torch.int64))
+                    counts[0].sub_((~real).sum() * router.top_k)
+                else:
+                    if self._valid_mask.numel() != selected.shape[0] or self._valid_mask.device != selected.device:
+                        raise ValueError("trainer.moe_expert_load_mask must match the router's token count and device")
+                    real &= self._valid_mask
+                    weights = real.unsqueeze(-1).expand_as(selected).reshape(-1).to(torch.int64)
+                    counts.scatter_add_(0, selected.reshape(-1), weights)
 
         return accumulate
 
