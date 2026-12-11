@@ -293,7 +293,13 @@ def test_qwen38_gated_delta_net_beta_is_the_same_at_every_sequence_parallel_size
     conv.causal_conv1d = lambda x, **_kwargs: (x, None)
     rule.chunk_gated_delta_rule = chunk_gated_delta_rule
     fla.modules, modules.conv, fla.ops, ops.gated_delta_rule = modules, conv, ops, rule
-    fakes = {"fla": fla, "fla.modules": modules, "fla.modules.conv": conv, "fla.ops": ops}
+    fakes = {
+        "fla": fla,
+        "fla.modules": modules,
+        "fla.modules.conv": conv,
+        "fla.modules.causal_conv1d": conv,
+        "fla.ops": ops,
+    }
     hidden_states = torch.randn(1, 8, config.text_config.hidden_size).to(torch.bfloat16)
     with patch.dict(sys.modules, {**fakes, "fla.ops.gated_delta_rule": rule}), torch.no_grad(), _autocast(autocast):
         module(hidden_states)  # sp 1: transformers' stock forward
