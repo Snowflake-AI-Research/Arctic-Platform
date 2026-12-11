@@ -265,3 +265,10 @@ def test_legacy_load_balancer_false_warns_and_balances(verl_stub, caplog) -> Non
     with caplog.at_level("WARNING", logger=adapter.logger.name):
         assert adapter._balance_batch_setting({"balance_batch": False}) is False
     assert caplog.text == ""
+
+
+@pytest.mark.parametrize("value", [0, 1, "false"])
+def test_non_boolean_balance_batch_config_raises(verl_stub, value) -> None:
+    adapter = _adapter(verl_stub)
+    with pytest.raises(ValueError, match="remote_backend.train.balance_batch must be a boolean or null"):
+        adapter._balance_batch_setting({"balance_batch": value})

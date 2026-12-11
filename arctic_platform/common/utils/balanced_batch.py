@@ -101,13 +101,24 @@ def _id_groups(prompt_group_ids, num_rows: int) -> Optional[list[list[int]]]:
     return list(grouped.values())
 
 
+def check_balance_batch(value, where: str = "balance_batch"):
+    """Return ``value`` when it is a boolean or None, and raise otherwise.
+
+    A non-boolean such as ``0``, ``"false"``, or a tensor would otherwise be
+    read as "not false" and silently balance a caller that meant to opt out.
+    """
+    if value is not None and not isinstance(value, bool):
+        raise ValueError(f"{where} must be a boolean or null, got {type(value).__name__} {value!r}")
+    return value
+
+
 def _balance_disabled(meta: dict) -> bool:
     """True when this request opted out of balancing.
 
     ``balance_batch`` false keeps arrival order. A missing key balances.
-    Legacy balancer keys are not an opt-out.
+    Legacy balancer keys are not an opt-out. Any other type raises.
     """
-    return meta.get("balance_batch") is False
+    return check_balance_batch(meta.get("balance_batch")) is False
 
 
 def _mask_lengths(attention_mask) -> Optional[list[int]]:
