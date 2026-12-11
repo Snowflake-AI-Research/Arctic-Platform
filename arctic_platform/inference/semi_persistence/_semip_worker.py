@@ -33,6 +33,9 @@ for rebind instead of dropping them for a recapture.
 
 ``load_model`` moves large pinned host parameters into mappings semi_p can
 empty at the dump (``host_weights``), before anything captures their address.
+That step is ``thin_pinned_params``, and it is the one piece TP1 shares: TP1
+keeps vLLM's own ``Worker``, and ``install_tp1_rehome`` appends the step to its
+``load_model`` while ``vllm_child`` builds the engine.
 Before the model is built it refuses Inkling2's multicast all-reduce workspace
 (``SEMIP_SUPPRESS_INKLING2_AR_WORKSPACE``, defaulted on by ``vllm_child``).
 
@@ -40,6 +43,7 @@ Both hooks return whatever the base class returns, so this stays agnostic to
 the ``compile_or_warm_up_model`` return type (a float on older vLLM, a
 ``CompilationTimes`` on newer).
 """
+import functools
 import os
 import sys
 
@@ -54,6 +58,67 @@ def _multinode():
     module fresh and never sees the child's state.
     """
     return int(os.environ.get("SEMIP_NNODES", "1") or 1) > 1
+
+
+def thin_pinned_params(worker):
+    """Rehome ``worker``'s large pinned host parameters (``host_weights``) into
+    ``worker._semip_host`` and say what moved.  Before
+    ``determine_available_memory``'s profiling capture, the first thing to
+    bake a parameter's address into a graph.  A failure costs the thinning,
+    not the load: whatever moved before it stays tracked in ``_semip_host``.
+    A worker that already has ``_semip_host`` is left as it is."""
+    if getattr(worker, "_semip_host", None) is not None:
+        return
+    try:
+        import host_weights
+    except Exception as exc:  # noqa: BLE001
+        print(f"[semip-host] rank={worker.rank} host_weights unavailable: "
+              f"{type(exc).__name__}: {exc}", flush=True)
+        return
+    if not host_weights.enabled():
+        print(f"[semip-host] rank={worker.rank} off ({host_weights.FLAG_ENV}=0)",
+              flush=True)
+        return
+    worker._semip_host = host_weights.HostWeights()
+    try:
+        host_weights.rehome(worker, worker._semip_host)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[semip-host] rank={worker.rank} rehome failed after "
+              f"{len(worker._semip_host)} param(s): {type(exc).__name__}: {exc}",
+              flush=True)
+    print(f"[semip-host] rank={worker.rank} "
+          f"{host_weights.describe(worker._semip_host)}", flush=True)
+
+
+_TP1_LOAD_MODEL = None
+
+
+def install_tp1_rehome():
+    """Run ``thin_pinned_params`` at the end of the stock ``Worker.load_model``.
+
+    For TP1, whose worker is vLLM's own ``Worker`` built in ``vllm_child``'s
+    process (UniProcExecutor), so patching the class here reaches it.
+    ``restore_tp1_rehome`` puts the original back. Idempotent."""
+    global _TP1_LOAD_MODEL
+    if _TP1_LOAD_MODEL is not None:
+        return
+    original = Worker.load_model
+
+    @functools.wraps(original)
+    def load_then_rehome(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        thin_pinned_params(self)
+        return result
+
+    _TP1_LOAD_MODEL = original
+    Worker.load_model = load_then_rehome
+
+
+def restore_tp1_rehome():
+    global _TP1_LOAD_MODEL
+    if _TP1_LOAD_MODEL is not None:
+        Worker.load_model = _TP1_LOAD_MODEL
+        _TP1_LOAD_MODEL = None
 
 
 class SemipGPUWorker(Worker):
@@ -107,7 +172,7 @@ class SemipGPUWorker(Worker):
             state = ca_graph_rebind.inkling2_ar_refusal_state()
             print(f"[inkling2-ar] rank={self.rank} refused={state['refused']}",
                   flush=True)
-        self._semip_thin_pinned_params()
+        thin_pinned_params(self)
         return result
 
     def _semip_refuse_inkling2_ar(self):
@@ -125,32 +190,6 @@ class SemipGPUWorker(Worker):
         print(f"[inkling2-ar] rank={self.rank} active={info['active']} "
               f"suppress={info['suppress']} err={info['err']}", flush=True)
         return info["active"]
-
-    def _semip_thin_pinned_params(self):
-        """Rehome the large pinned host parameters (``host_weights``) and say
-        what moved.  Before ``determine_available_memory``'s profiling
-        capture, the first thing to bake a parameter's address into a graph.
-        A failure costs the thinning, not the load: whatever moved before it
-        stays tracked in ``_semip_host``."""
-        try:
-            import host_weights
-        except Exception as exc:  # noqa: BLE001
-            print(f"[semip-host] rank={self.rank} host_weights unavailable: "
-                  f"{type(exc).__name__}: {exc}", flush=True)
-            return
-        if not host_weights.enabled():
-            print(f"[semip-host] rank={self.rank} off ({host_weights.FLAG_ENV}=0)",
-                  flush=True)
-            return
-        self._semip_host = host_weights.HostWeights()
-        try:
-            host_weights.rehome(self, self._semip_host)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[semip-host] rank={self.rank} rehome failed after "
-                  f"{len(self._semip_host)} param(s): {type(exc).__name__}: {exc}",
-                  flush=True)
-        print(f"[semip-host] rank={self.rank} "
-              f"{host_weights.describe(self._semip_host)}", flush=True)
 
     def _semip_install_custom_all_gather(self, where):
         """Route TP all-gathers through CustomAllreduce and say what stuck.

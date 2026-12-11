@@ -396,7 +396,8 @@ class Instance:
         # For TP>1: place the group on these physical GPUs via a custom worker
         # (all GPUs visible + SEMIP_GPU_MAP).  tensor_parallel_size already
         # comes from the user's vllm_config; we only inject the worker class.
-        # TP1 keeps the vanilla single-GPU path untouched.
+        # TP1 keeps the vanilla single-GPU worker; vllm_child only appends
+        # the host_weights rehome to its load_model.
         vllm_config = dict(self.vllm_config)
         if tp > 1:
             vllm_config.setdefault("worker_cls", "_semip_worker.SemipGPUWorker")

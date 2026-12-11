@@ -4877,7 +4877,24 @@ def vllm_child_loop(pipe_conn, instance_id, gpus, model_dir=None,
                     apply_required_vllm_patches)
                 apply_required_vllm_patches()
                 from vllm import LLM
-                llm = LLM(**vllm_config)
+                # TP1 has no SemipGPUWorker, so its stock Worker gets the
+                # host_weights rehome patched onto load_model for the build:
+                # it has to run before the profiling capture inside LLM().
+                _tp1_rehome = None
+                if _tp <= 1:
+                    try:
+                        import _semip_worker as _tp1_rehome
+                        _tp1_rehome.install_tp1_rehome()
+                    except Exception as exc:  # noqa: BLE001
+                        _tp1_rehome = None
+                        log.warning("  [semip-host] TP1 rehome not installed, "
+                                    "pinned host parameters stay in the image: "
+                                    "%s: %s", type(exc).__name__, exc)
+                try:
+                    llm = LLM(**vllm_config)
+                finally:
+                    if _tp1_rehome is not None:
+                        _tp1_rehome.restore_tp1_rehome()
                 engine = llm.llm_engine
                 info["pid"] = os.getpid()
 
