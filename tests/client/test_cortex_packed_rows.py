@@ -248,3 +248,39 @@ def test_the_legacy_on_prem_client_sends_dense_rows_unless_asked(monkeypatch):
     assert client._request_body(body) is body
     monkeypatch.setenv("ARCTIC_PACKED_REQUESTS", "1")
     assert packed_rows.is_packed(client._request_body(body))
+
+
+def test_a_cortex_forward_body_packs_its_left_aligned_prompts_to_a_length_per_row():
+    """``to_cortex_fwd_payload`` left-aligns the rows, so ``prompts`` is no longer a slice of ``input_ids``: it must
+    still cost a length per row, not its tokens."""
+    from arctic_platform.integrations._cortex_shared import to_cortex_fwd_payload
+
+    groups, samples, prompt_width, response_width, pad = 4, 4, 40, 12, 151643
+    rows = groups * samples
+    ids = torch.full((rows, prompt_width + response_width), pad)
+    mask = torch.zeros_like(ids)
+    prompts = torch.full((rows, prompt_width), pad)
+    generator = torch.Generator().manual_seed(0)
+    for group in range(groups):
+        prompt = torch.randint(0, 1000, (int(torch.randint(10, prompt_width + 1, (1,), generator=generator)),))
+        for row in range(group * samples, (group + 1) * samples):  # left-padded prompt, right-padded response
+            response = torch.randint(0, 1000, (int(torch.randint(1, response_width + 1, (1,), generator=generator)),))
+            ids[row, prompt_width - len(prompt) : prompt_width] = prompt
+            ids[row, prompt_width : prompt_width + len(response)] = response
+            mask[row, prompt_width - len(prompt) : prompt_width + len(response)] = 1
+            prompts[row, prompt_width - len(prompt) :] = prompt
+    position_ids = (mask.cumsum(1) - 1).masked_fill(mask == 0, 1)
+    body = {
+        "batch": {"input_ids": ids, "attention_mask": mask, "prompts": prompts, "position_ids": position_ids},
+        "meta": {"max_prompt_len": prompt_width},
+    }
+    payload = to_cortex_fwd_payload(body)
+    assert not torch.equal(payload["kwargs"]["prompts"], payload["kwargs"]["input_ids"][:, :prompt_width])
+
+    packed = packed_rows.pack_request(payload)
+    assert packed["frame"]["fields"]["kwargs.prompts"]["kind"] == "tail"
+    restored = packed_rows.unpack_request(packed)
+    for section in ("kwargs", "context"):
+        for key, value in payload[section].items():
+            if torch.is_tensor(value):
+                assert torch.equal(restored[section][key], value), (section, key)

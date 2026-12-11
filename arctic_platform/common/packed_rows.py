@@ -20,7 +20,9 @@ can restore, and the rows of one prompt group repeat the same prompt. :func:`pac
 * each mask (``attention_mask``, ``loss_mask``, ``response_mask``) as its runs of ones,
 * ``input_ids`` as the tokens of each row's valid columns, with the leading columns that every row of a prompt group
   shares stored once (the group's *prefix*; found by comparing the rows, so it is correct for any layout),
-* ``position_ids``, ``prompts`` and ``responses`` as nothing at all when they are derived from the above,
+* ``position_ids``, ``prompts`` and ``responses`` as nothing at all when they are derived from the above (``prompts``
+  also when the rows were left-aligned in ``input_ids`` but not in ``prompts``: it is then padding followed by the
+  first ``n`` ``input_ids`` columns, and only the per-row ``n`` is stored),
 * every other ``[B, S]`` tensor (``advantages``, ``old_log_probs``, ...) over the columns of the mask that covers it
   most cheaply: one fill value for the cells outside, and the few outside cells that differ from it stored exactly,
 * integer tokens as int32 when they fit.
@@ -270,6 +272,8 @@ def pack_rows(tensors: Mapping[str, Any]) -> dict:
             view = ids[:, : value.shape[1]] if SLICE_ROLES[role] == "left" else ids[:, width - value.shape[1] :]
             if value.dtype == ids.dtype and torch.equal(value, view):
                 spec = {"kind": "slice", "of": ids_key, "side": SLICE_ROLES[role], "width": int(value.shape[1])}
+            elif SLICE_ROLES[role] == "left":
+                spec = _encode_tail(value, ids, ids_key)
         if spec is None and value.shape == (rows, width):
             spec = _encode_over_support(value, supports, masks)
         fields[key] = spec if spec is not None else {"kind": "dense", "data": _own(value)}
@@ -300,6 +304,24 @@ def _common_outside(value: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
     if value.dtype.is_floating_point and bool((fill == 0).all()):
         fill = torch.zeros(1, dtype=value.dtype)
     return fill
+
+
+def _encode_tail(value: torch.Tensor, ids: torch.Tensor, ids_key: str) -> Optional[dict]:
+    """``value`` (a ``prompts`` tensor) as one fill and then the first ``lens[r]`` columns of ``ids[r]``, ending at the
+    last column: a prompt block whose rows were left-aligned in ``input_ids`` (the Cortex adapter does that) but not in
+    ``prompts``, which keeps its padding on the left. ``None`` unless that reproduces ``value`` exactly."""
+    rows, width = value.shape
+    if value.dtype != ids.dtype or rows == 0:
+        return None
+    candidates, counts = torch.unique(value[:, 0], return_counts=True)
+    fill = candidates[counts.argmax()].reshape(1).clone()
+    real = value != fill
+    lens = torch.where(real.any(1), width - real.to(torch.uint8).argmax(1), 0)
+    offset = torch.arange(width)[None, :] - (width - lens)[:, None]
+    keep = offset >= 0
+    if not torch.equal(value[keep], ids[:, :width].gather(1, offset.clamp(min=0))[keep]):
+        return None
+    return {"kind": "tail", "of": ids_key, "width": int(width), "lens": lens.to(torch.int32), "fill": fill}
 
 
 def _encode_over_support(
@@ -381,6 +403,14 @@ def unpack_rows(packed: Mapping[str, Any]) -> dict:
             out[key] = (
                 ids_of[:, : spec["width"]] if spec["side"] == "left" else ids_of[:, width - spec["width"] :]
             ).clone()
+        elif kind == "tail":
+            ids_of = out[spec["of"]]
+            tail_width = spec["width"]
+            tensor = spec["fill"].to(ids_of.dtype).expand(rows, tail_width).clone()
+            offset = torch.arange(tail_width)[None, :] - (tail_width - spec["lens"].long())[:, None]
+            keep = offset >= 0
+            tensor[keep] = ids_of[:, :tail_width].gather(1, offset.clamp(min=0))[keep]
+            out[key] = tensor
         elif kind == "positions":
             dtype = _dtype(spec["dtype"])
             tensor = spec["fill"].to(dtype).expand(rows, width).clone()

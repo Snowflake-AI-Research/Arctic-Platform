@@ -573,3 +573,47 @@ def test_a_flat_shard_without_rows_to_pack_crosses_as_it_is(shard):
 def test_a_flat_shard_without_context_keeps_none():
     shard = {**_flat_rows(), "context": None}
     _assert_flat_same(packed_rows.unpack_flat_shard(packed_rows.pack_flat_shard(shard)), shard)
+
+
+# ── prompts of left-aligned rows ───────────────────────────────────────────────────────────────────────────────────
+
+
+def left_aligned_with_prompts(groups: int, samples: int, prompt_width: int, response_width: int) -> dict:
+    """``verl_batch`` rows moved to the start of their columns, as the Cortex adapter sends a request that does not
+    use ZoRRo layout: ``input_ids`` and the mask are left-aligned (padded with 0), ``prompts`` is left as it was, so it
+    is no longer the left slice of ``input_ids``."""
+    batch = verl_batch(groups, samples, prompt_width, response_width)
+    ids, mask, old_prompts = batch["input_ids"], batch["attention_mask"], batch["prompts"]
+    new_ids = torch.zeros_like(ids)
+    new_mask = torch.zeros_like(mask)
+    for row in range(ids.shape[0]):
+        real = ids[row][mask[row] != 0]
+        new_ids[row, : real.numel()] = real
+        new_mask[row, : real.numel()] = 1
+    position_ids = (new_mask.cumsum(1) - 1).masked_fill(new_mask == 0, 1)
+    return {"input_ids": new_ids, "attention_mask": new_mask, "prompts": old_prompts, "position_ids": position_ids}
+
+
+def test_right_aligned_prompts_of_left_aligned_rows_pack_to_their_lengths_and_round_trip():
+    tensors = left_aligned_with_prompts(5, 4, 48, 16)
+    assert not torch.equal(tensors["prompts"], tensors["input_ids"][:, :48])
+    frame = pack_rows(tensors)
+    assert frame["fields"]["prompts"]["kind"] == "tail"
+    assert tensor_nbytes(frame["fields"]["prompts"]) < 20 * 4 + 16  # a length per row, not the 20 x 48 tokens
+    assert_same(unpack_rows(pickle.loads(pickle.dumps(frame))), tensors)
+
+
+def test_prompts_that_are_not_the_leading_ids_stay_dense_and_exact():
+    tensors = left_aligned_with_prompts(3, 4, 32, 8)
+    tensors["prompts"] = torch.randint(0, VOCAB, tensors["prompts"].shape)
+    frame = pack_rows(tensors)
+    assert frame["fields"]["prompts"]["kind"] == "dense"
+    assert_same(unpack_rows(frame), tensors)
+
+
+def test_right_aligned_prompts_with_a_full_width_row_round_trip():
+    tensors = left_aligned_with_prompts(2, 3, 24, 6)
+    tensors["prompts"][0] = tensors["input_ids"][0, :24]  # one row's prompt fills every column
+    frame = pack_rows(tensors)
+    assert frame["fields"]["prompts"]["kind"] in {"tail", "dense"}
+    assert_same(unpack_rows(frame), tensors)
