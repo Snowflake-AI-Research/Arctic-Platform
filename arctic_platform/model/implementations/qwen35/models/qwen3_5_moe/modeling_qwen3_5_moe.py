@@ -1,5 +1,6 @@
 import functools
 from dataclasses import dataclass
+from typing import Any
 from typing import Optional
 from typing import Union
 
@@ -12,10 +13,15 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.generation import GenerationMixin
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import MoeModelOutputWithPast
+from transformers.modeling_rope_utils import dynamic_rope_update
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils import logging
 
+from arctic_platform.common.packing.mrope import IMAGE_TOKEN_TYPE
+from arctic_platform.common.packing.mrope import VIDEO_TOKEN_TYPE
+from arctic_platform.common.packing.mrope import mrope_position_ids
+from arctic_platform.model.implementations.debug.determinism import flash_attention_determinism_must_comply
 from arctic_platform.model.implementations.debug.determinism import resolve_flash_attention_determinism
 from arctic_platform.model.implementations.fp8 import fp8_weight_block_size
 from arctic_platform.model.implementations.fp8 import make_linear
@@ -30,6 +36,8 @@ from arctic_platform.model.implementations.moe.layers.lm_head import PrimeLmOutp
 from arctic_platform.model.implementations.moe.layers.moe import FeedForward
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
+from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
+from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
 
 from ..base import PreTrainedModelPrimeRL
 from ..layers.rotary_emb import RotaryEmbedding
@@ -148,8 +156,33 @@ def torch_chunk_gated_delta_rule(
     initial_state=None,
     output_final_state=False,
     use_qk_l2norm_in_kernel=False,
+    cu_seqlens=None,
 ):
     """Pure-PyTorch fallback for chunk_gated_delta_rule."""
+    if cu_seqlens is not None:
+        if output_final_state:
+            raise NotImplementedError("torch_chunk_gated_delta_rule does not support output_final_state with cu_seqlens")
+        cu = cu_seqlens.tolist()
+        outputs = []
+        for start, stop in zip(cu[:-1], cu[1:], strict=True):
+            if start == stop:
+                continue
+            seg_out, _ = torch_chunk_gated_delta_rule(
+                query[:, start:stop],
+                key[:, start:stop],
+                value[:, start:stop],
+                g[:, start:stop],
+                beta[:, start:stop],
+                chunk_size=chunk_size,
+                initial_state=initial_state,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            outputs.append(seg_out)
+        if not outputs:
+            return query.new_empty(query.shape[:-1] + (value.shape[-1],)), None
+        return torch.cat(outputs, dim=1), None
+
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
         query = l2norm(query, dim=-1, eps=1e-6)
@@ -479,9 +512,27 @@ class Qwen3_5MoeGatedSDPAAttention(Qwen3_5MoeGatedAttentionBase):
         query_states: torch.Tensor,
         key_states: torch.Tensor,
         value_states: torch.Tensor,
+        cu_seqlens: torch.LongTensor | None = None,
     ) -> torch.Tensor:
         key_states = _repeat_kv(key_states, self.num_key_value_groups)
         value_states = _repeat_kv(value_states, self.num_key_value_groups)
+        if cu_seqlens is not None and cu_seqlens.numel() > 2:
+            seq_len = query_states.shape[2]
+            seg_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(device=query_states.device)
+            doc_ids = torch.repeat_interleave(
+                torch.arange(seg_lens.numel(), device=query_states.device),
+                seg_lens,
+            )
+            q_pos = torch.arange(seq_len, device=query_states.device)
+            attn_mask = (doc_ids[:, None] == doc_ids[None, :]) & (q_pos[:, None] >= q_pos[None, :])
+            return F.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                attn_mask=attn_mask[None, None, :, :],
+                is_causal=False,
+                scale=self.scaling,
+            )
         return F.scaled_dot_product_attention(
             query_states,
             key_states,
@@ -498,7 +549,7 @@ class Qwen3_5MoeGatedSDPAAttention(Qwen3_5MoeGatedAttentionBase):
         max_seqlen: int | None = None,
     ) -> tuple[torch.Tensor, None]:
         query_states, key_states, value_states, gate = self.attn_projections(hidden_states, position_embeddings)
-        attn_output = self._attention_core(query_states, key_states, value_states)
+        attn_output = self._attention_core(query_states, key_states, value_states, cu_seqlens=cu_seqlens)
         return self.output_proj(attn_output, gate), None
 
 
@@ -521,12 +572,12 @@ class Qwen3_5MoeGatedFlashAttention(Qwen3_5MoeGatedAttentionBase):
                 "v4 -> flash_attn.cute)."
             )
         self._flash_attn_call = self.func
-        # This model calls the varlen entry point directly rather than through the attention integration that
-        # consumes FLASH_ATTENTION_DETERMINISTIC, so a determinism request has no reader on this path unless it is
-        # read here. Resolving it at construction means a request the installed kernel cannot honour at this head
-        # dimension refuses before any training runs.
+        # This direct kernel call must resolve the worker's determinism request at construction.
         self._deterministic = resolve_flash_attention_determinism(
-            self.func, config.head_dim, f"flash_attention_{flash_attn_version}"
+            self.func,
+            config.head_dim,
+            f"flash_attention_{flash_attn_version}",
+            must_comply=flash_attention_determinism_must_comply(),
         )
 
     def _compute_attention(self, q, k, v, cu_seqlens, max_seqlen):
@@ -782,8 +833,56 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
 # ---------------------------------------------------------------------------
 
 
-def _create_rotary_emb(config: Qwen3_5MoeConfig) -> RotaryEmbedding:
-    if hasattr(config, "rope_scaling") and isinstance(config.rope_scaling, dict):
+class Qwen3_5MoeRotaryEmbedding(RotaryEmbedding):
+    """Rotary embedding supporting 2-D ``[B, S]`` text positions and 3-D ``[3, B, S]`` interleaved M-RoPE."""
+
+    def __init__(self, config: RotaryEmbeddingConfig, device=None):
+        super().__init__(config, device=device)
+        rope_params = getattr(self.config, "rope_parameters", None) or getattr(self.config, "rope_scaling", None)
+        if isinstance(rope_params, dict) and rope_params.get("mrope_section") is not None:
+            self.mrope_section = list(rope_params["mrope_section"])
+        else:
+            self.mrope_section = [11, 11, 10]
+
+    def _apply_interleaved_mrope(self, freqs: torch.Tensor) -> torch.Tensor:
+        """Interleave ``[3, B, S, half_dim]`` T/H/W frequencies into ``[B, S, half_dim]``."""
+        freqs_t = freqs[0].clone()
+        for dim, offset in enumerate((1, 2), start=1):  # H, W
+            length = self.mrope_section[dim] * 3
+            idx = slice(offset, length, 3)
+            freqs_t[..., idx] = freqs[dim, ..., idx]
+        return freqs_t
+
+    @torch.no_grad()
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+    def forward(self, x, position_ids):
+        if position_ids.ndim == 2:
+            return super().forward(x, position_ids)
+        if position_ids.ndim != 3 or position_ids.shape[0] != 3:
+            raise ValueError(
+                f"Qwen3_5MoeRotaryEmbedding expects [B, S] or [3, B, S] position_ids, got {tuple(position_ids.shape)}"
+            )
+        inv_freq_expanded = (
+            self.inv_freq[None, None, :, None].float().expand(3, position_ids.shape[1], -1, 1).to(x.device)
+        )
+        position_ids_expanded = position_ids[:, :, None, :].float()
+
+        device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
+        with torch.autocast(device_type=device_type, enabled=False):  # Force float32
+            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(2, 3)
+            freqs = self._apply_interleaved_mrope(freqs)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos() * self.attention_scaling
+            sin = emb.sin() * self.attention_scaling
+
+        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+
+def _create_rotary_emb(config: Qwen3_5MoeConfig) -> Qwen3_5MoeRotaryEmbedding:
+    rope_params = getattr(config, "rope_parameters", None)
+    if isinstance(rope_params, dict):
+        rope_type = rope_params.get("rope_type", rope_params.get("type", "default"))
+    elif hasattr(config, "rope_scaling") and isinstance(config.rope_scaling, dict):
         rope_type = config.rope_scaling.get("rope_type", config.rope_scaling.get("type", "default"))
     else:
         rope_type = "default"
@@ -793,7 +892,41 @@ def _create_rotary_emb(config: Qwen3_5MoeConfig) -> RotaryEmbedding:
         rope_type=rope_type,
         model_config=config,
     )
-    return RotaryEmbedding(rotary_config)
+    return Qwen3_5MoeRotaryEmbedding(rotary_config)
+
+
+def _split_position_ids(
+    position_ids: torch.LongTensor,
+) -> tuple[torch.LongTensor | None, torch.LongTensor]:
+    """Return ``(text_position_ids, rotary_position_ids)`` from 2-D, 3-channel, or 4-channel ``position_ids``."""
+    if position_ids.ndim == 2:
+        return position_ids, position_ids
+    if position_ids.ndim == 3 and position_ids.shape[0] == 4:
+        return position_ids[0], position_ids[1:]
+    if position_ids.ndim == 3 and position_ids.shape[0] == 3:
+        return None, position_ids
+    raise ValueError(
+        f"position_ids must have shape [B, S], [3, B, S], or [4, B, S], got {tuple(position_ids.shape)}"
+    )
+
+
+def _cu_seqlens_from_text_positions(text_position_ids: torch.LongTensor) -> tuple[torch.Tensor, int]:
+    """Compute varlen ``(cu_seqlens, max_seqlen)`` from 2-D text positions with row restarts at 0.
+
+    Segment lengths come from boundary indices (where ``position_ids`` resets to 0), not position values, so an SP
+    shard carrying global-offset positions still yields local ``cu_seqlens``.
+    """
+    flat_position_ids = text_position_ids.reshape(-1)
+    is_segment_start = flat_position_ids == 0
+    is_segment_start[0] = True
+    start_indices = torch.nonzero(is_segment_start, as_tuple=False).flatten()
+    total_length = flat_position_ids.shape[0]
+    boundaries = torch.cat([start_indices, start_indices.new_tensor([total_length])])
+    segment_lengths = (boundaries[1:] - boundaries[:-1]).to(torch.int32)
+    max_seqlen = int(segment_lengths.max().item())
+    cu_seqlens = torch.cat([segment_lengths.new_zeros(1), segment_lengths.cumsum(dim=0, dtype=torch.int32)])
+    torch._dynamo.mark_dynamic(cu_seqlens, 0)
+    return cu_seqlens, max_seqlen
 
 
 class Qwen3_5MoePreTrainedModel(PreTrainedModelPrimeRL):
@@ -874,26 +1007,34 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "flash_attention_4"):
-            flat_position_ids = position_ids.view(-1)
-            # Segment lengths from boundary indices (where position_ids resets to 0), not position values, so
-            # an SP shard carrying global-offset positions still yields local cu_seqlens. Same as the
-            # value-based form when each sample starts at position 0 (non-SP).
-            is_segment_start = flat_position_ids == 0
-            is_segment_start[0] = True
-            start_indices = torch.nonzero(is_segment_start, as_tuple=False).flatten()
-            total_length = flat_position_ids.shape[0]
-            boundaries = torch.cat([start_indices, start_indices.new_tensor([total_length])])
-            segment_lengths = (boundaries[1:] - boundaries[:-1]).to(torch.int32)
-            max_seqlen = int(segment_lengths.max().item())
-            cu_seqlens = torch.cat([segment_lengths.new_zeros(1), segment_lengths.cumsum(dim=0, dtype=torch.int32)])
-            torch._dynamo.mark_dynamic(cu_seqlens, 0)
+        if position_ids is None:
+            batch_size, seq_len = inputs_embeds.shape[:2]
+            position_ids = torch.arange(seq_len, device=inputs_embeds.device).unsqueeze(0).expand(batch_size, -1)
+
+        text_position_ids, rotary_position_ids = _split_position_ids(position_ids)
+
+        use_varlen = self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
+        if use_varlen:
+            if text_position_ids is None:
+                raise ValueError(
+                    "Varlen flash attention requires 2-D text position_ids ([B, S]) or 4-channel M-RoPE "
+                    "position_ids ([4, B, S]) with channel 0 carrying per-row text positions; "
+                    f"got {tuple(position_ids.shape)}"
+                )
+            cu_seqlens, max_seqlen = _cu_seqlens_from_text_positions(text_position_ids)
+        elif (
+            text_position_ids is not None
+            and text_position_ids.shape[0] == 1
+            and text_position_ids.shape[1] > 1
+            and bool((text_position_ids[0, 1:] == 0).any())
+        ):
+            cu_seqlens, max_seqlen = _cu_seqlens_from_text_positions(text_position_ids)
         else:
             max_seqlen = None
             cu_seqlens = None
 
         hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, rotary_position_ids)
 
         # With fp32_parity the residual is threaded between layers so that every residual add, including the last
         # one, happens in fp32 inside a norm. Without it every layer returns a residual of None.
@@ -935,7 +1076,7 @@ def _build_text_config(composite_config: PretrainedConfig) -> Qwen3_5MoeConfig:
     return text_config
 
 
-class Qwen3_5MoeVLMModel(nn.Module):
+class _Qwen3_5MoeVLMModelBase(nn.Module):
     """Composite VLM body: HF vision encoder + custom PrimeRL text model."""
 
     def __init__(self, config: PretrainedConfig):
@@ -955,13 +1096,98 @@ class Qwen3_5MoeVLMModel(nn.Module):
     def set_input_embeddings(self, value):
         self.language_model.embed_tokens = value
 
+    def _scatter_media_embeds(
+        self,
+        inputs_embeds: torch.Tensor,
+        input_ids: torch.LongTensor | None,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.LongTensor | None,
+        *,
+        token_id: int,
+        modality: str,
+    ) -> torch.Tensor:
+        if input_ids is None:
+            raise ValueError(f"{modality} pixel values require input_ids to locate placeholder tokens")
+        if grid_thw is None:
+            raise ValueError(f"{modality} pixel values require {modality}_grid_thw")
+        pixel_values = pixel_values.type(self.visual.dtype)
+        vision_output = self.visual(pixel_values, grid_thw=grid_thw, return_dict=True)
+        media_embeds = vision_output.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+
+        media_mask = input_ids == token_id
+        num_tokens = int(media_mask.sum().item())
+        num_features = int(media_embeds.shape[0])
+        if num_tokens != num_features:
+            label = modality.capitalize()
+            raise ValueError(
+                f"{label} features and {modality} tokens do not match, "
+                f"tokens: {num_tokens}, features: {num_features}"
+            )
+        expanded_mask = media_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+        return inputs_embeds.masked_scatter(expanded_mask, media_embeds)
+
+    def _compute_mrope_position_ids(
+        self,
+        input_ids: torch.LongTensor | None,
+        attention_mask: torch.Tensor | None,
+        mm_token_type_ids: torch.LongTensor | None,
+        image_grid_thw: torch.LongTensor | None,
+        video_grid_thw: torch.LongTensor | None,
+        device: torch.device,
+    ) -> torch.LongTensor:
+        if mm_token_type_ids is None:
+            if input_ids is None:
+                raise ValueError("M-RoPE position_ids require mm_token_type_ids or input_ids when grids are provided")
+            mm_token_type_ids = torch.zeros_like(input_ids, dtype=torch.int32)
+            image_token_id = getattr(self.config, "image_token_id", None)
+            video_token_id = getattr(self.config, "video_token_id", None)
+            if image_token_id is not None:
+                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == image_token_id, IMAGE_TOKEN_TYPE)
+            if video_token_id is not None:
+                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == video_token_id, VIDEO_TOKEN_TYPE)
+
+        batch_size, seq_len = mm_token_type_ids.shape
+        spatial_merge_size = int(self.config.vision_config.spatial_merge_size)
+        if attention_mask is None:
+            flat_types = mm_token_type_ids.reshape(1, -1)
+            cu_seqlens = torch.arange(
+                0, (batch_size + 1) * seq_len, seq_len, dtype=torch.int32, device=mm_token_type_ids.device
+            )
+            positions = mrope_position_ids(
+                flat_types,
+                cu_seqlens,
+                spatial_merge_size=spatial_merge_size,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+            )
+            return positions.view(4, batch_size, seq_len).to(device=device)
+
+        mask = attention_mask.bool()
+        valid_lens = mask.sum(dim=1, dtype=torch.int32)
+        cu_seqlens = F.pad(valid_lens.cumsum(dim=0, dtype=torch.int32), (1, 0))
+        flat_types = mm_token_type_ids[mask].unsqueeze(0)
+        packed_positions = mrope_position_ids(
+            flat_types,
+            cu_seqlens,
+            spatial_merge_size=spatial_merge_size,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+        ).to(device=device)
+        positions = torch.zeros((4, batch_size, seq_len), dtype=packed_positions.dtype, device=device)
+        positions[:, mask.to(device=device)] = packed_positions[:, 0, :]
+        return positions
+
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        mm_token_type_ids: torch.LongTensor | None = None,
         routed_experts: torch.LongTensor | None = None,
         **kwargs,
     ) -> MoeModelOutputWithPast:
@@ -969,22 +1195,58 @@ class Qwen3_5MoeVLMModel(nn.Module):
             inputs_embeds = self.language_model.embed_tokens(input_ids)
 
         if pixel_values is not None:
-            pixel_values = pixel_values.type(self.visual.dtype)
-            vision_output = self.visual(pixel_values, grid_thw=image_grid_thw, return_dict=True)
-            image_embeds = vision_output.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            inputs_embeds = self._scatter_media_embeds(
+                inputs_embeds,
+                input_ids,
+                pixel_values,
+                image_grid_thw,
+                token_id=self.config.image_token_id,
+                modality="image",
+            )
 
-            image_mask = input_ids == self.config.image_token_id
-            image_mask = image_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+        if pixel_values_videos is not None:
+            inputs_embeds = self._scatter_media_embeds(
+                inputs_embeds,
+                input_ids,
+                pixel_values_videos,
+                video_grid_thw,
+                token_id=self.config.video_token_id,
+                modality="video",
+            )
 
         if position_ids is None:
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            if image_grid_thw is not None or video_grid_thw is not None:
+                position_ids = self._compute_mrope_position_ids(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    mm_token_type_ids=mm_token_type_ids,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                    device=inputs_embeds.device,
+                )
+            else:
+                batch_size, seq_len = inputs_embeds.shape[:2]
+                position_ids = torch.arange(seq_len, device=inputs_embeds.device).unsqueeze(0).expand(batch_size, -1)
 
         return self.language_model(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             routed_experts=routed_experts,
         )
+
+
+class Qwen3_5MoeVLMModel(DummyVisionForwardMixin, _Qwen3_5MoeVLMModelBase):
+    """Composite VLM body with dummy vision forwards on text-only microbatches of media jobs."""
+
+    def dummy_vision_input(self) -> dict[str, Any]:
+        """The vision tower's smallest valid input: one frame of one spatial-merge window of patches."""
+        vision: Any = self.config.vision_config
+        merge = vision.spatial_merge_size
+        patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        reference = next(self.visual.parameters())
+        pixel_values = torch.zeros(merge * merge, patch_dim, device=reference.device, dtype=reference.dtype)
+        grid_thw = torch.tensor([[1, merge, merge]], device=reference.device)
+        return {"hidden_states": pixel_values, "grid_thw": grid_thw, "return_dict": True}
 
 
 # ---------------------------------------------------------------------------
@@ -1034,6 +1296,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
 
         if self._is_vlm:
             self.model = Qwen3_5MoeVLMModel(config)
+            keep_text_varlen_kwargs_out_of(self.model.visual)
             text_config = config.text_config
             self._tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
         else:
@@ -1137,27 +1400,34 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
         routed_experts: Optional[torch.LongTensor] = None,
         pixel_values: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.LongTensor] = None,
+        pixel_values_videos: Optional[torch.Tensor] = None,
+        video_grid_thw: Optional[torch.LongTensor] = None,
+        mm_token_type_ids: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PrimeLmOutput:
-        assert use_cache is None, "use_cache is not supported for custom qwen3_5_moe for now"
-        assert past_key_values is None, "past_key_values is not supported for custom qwen3_5_moe for now"
-
-        if position_ids is None:
-            if inputs_embeds is not None:
-                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-            elif input_ids is not None:
-                position_ids = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
+        if use_cache:
+            raise ValueError("use_cache=True is not supported for custom qwen3_5_moe for now")
+        if past_key_values is not None:
+            raise ValueError("past_key_values is not supported for custom qwen3_5_moe for now")
 
         if self._is_vlm:
             outputs: MoeModelOutputWithPast = self.model(
                 input_ids=input_ids,
+                attention_mask=attention_mask,
                 position_ids=position_ids,
                 inputs_embeds=inputs_embeds,
                 pixel_values=pixel_values,
                 image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                mm_token_type_ids=mm_token_type_ids,
                 routed_experts=routed_experts,
             )
         else:
+            if position_ids is None:
+                ref = inputs_embeds if inputs_embeds is not None else input_ids
+                if ref is not None:
+                    position_ids = torch.arange(ref.shape[1], device=ref.device).unsqueeze(0).expand(ref.shape[0], -1)
             outputs = self.model(
                 input_ids=input_ids,
                 position_ids=position_ids,
@@ -1200,8 +1470,10 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
             lm_rope.inv_freq.copy_(inv_freq)
 
         if self._is_vlm:
-            vis_rope = self.model.visual.rotary_pos_emb
-            if hasattr(vis_rope, "inv_freq"):
+            vis_rope = getattr(self.model.visual, "rotary_pos_emb", None) or getattr(
+                self.model.visual, "rotary_emb", None
+            )
+            if vis_rope is not None and hasattr(vis_rope, "inv_freq"):
                 dim = vis_rope.inv_freq.shape[0]
                 inv_freq = 1.0 / (
                     10000.0

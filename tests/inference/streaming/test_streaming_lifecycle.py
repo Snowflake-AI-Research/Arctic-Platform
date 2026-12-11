@@ -505,11 +505,12 @@ def test_unconfirmed_retirement_is_pruned_with_its_record():
     async def scenario():
         pool, _ = make_pool()
         scheduler = pool._scheduler
-        scheduler._retire_stream("old", cleanup_unconfirmed=True)
-        scheduler._stream_retired["old"] = time.monotonic() - 3601
+        scheduler._stream_retired.add("old", cleanup_unconfirmed=True)
         try:
+            assert (await scheduler.abort("old"))["status"] == "cleanup_unconfirmed"
+            scheduler._stream_retired._ended["old"] = (time.monotonic() - 3601, True)
             assert (await scheduler.abort("old"))["status"] == "not_found"
-            assert "old" not in scheduler._stream_retired_unconfirmed
+            assert "old" not in scheduler._stream_retired
         finally:
             await scheduler.shutdown()
 
@@ -692,5 +693,20 @@ def test_pool_sleeps_a_half_woken_pool():
         assert (await pool.sleep())["status"] == "already_sleeping"
         handle.sleep.remote.assert_not_awaited()
         await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_pool_refuses_a_media_stream_before_any_worker():
+    async def scenario():
+        pool, handle = make_pool()
+        prompt = {"prompt_token_ids": [1, 2, 3], "multi_modal_data": {"image": b"\x89PNG\r\n\x1a\n"}}
+        try:
+            with pytest.raises(ValueError, match="media prompts go through generate"):
+                pool.stream_generate("media", prompt, {"max_tokens": 1})
+            assert pool._scheduler._streams == {}
+            handle.start_stream.remote.assert_not_called()
+        finally:
+            await pool._scheduler.shutdown()
 
     asyncio.run(scenario())

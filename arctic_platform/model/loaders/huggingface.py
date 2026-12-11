@@ -16,13 +16,20 @@
 
 from __future__ import annotations
 
+import functools
+import json
+import os
+from typing import Any
+
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import model_validator
 from transformers import AutoConfig
 from transformers import AutoModelForCausalLM
+from transformers import AutoModelForImageTextToText
 
+from arctic_platform.common.packing.media_spec import media_spec_for
 from arctic_platform.common.text_config_overrides import apply_text_config_overrides
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
@@ -75,9 +82,6 @@ def _is_local_qwen3_5_dense(model_path_or_name: str) -> bool:
 
     Reads only a local file, so a hub name is never fetched here; the patch checks again after loading either way.
     """
-    import json
-    import os
-
     from arctic_platform.model.implementations.gpu.qwen3_5_dense_parity import QWEN3_5_DENSE_MODEL_TYPES
 
     config_path = os.path.join(model_path_or_name, "config.json")
@@ -92,6 +96,77 @@ def _is_local_qwen3_5_dense(model_path_or_name: str) -> bool:
         config.get("model_type") in QWEN3_5_DENSE_MODEL_TYPES
         or text_config.get("model_type") in QWEN3_5_DENSE_MODEL_TYPES
     )
+
+
+def _hf_model_type_for_load(ctx: LoaderContext, config=None) -> str:
+    """Resolve ``model_type`` before ``from_pretrained`` without fetching non-checkpoint test stubs."""
+    if config is not None:
+        return str(getattr(config, "model_type", "") or "")
+    path = str(ctx.spec.model_path_or_name)
+    config_path = os.path.join(path, "config.json")
+    if os.path.isfile(config_path):
+        with open(config_path) as config_file:
+            return str(json.load(config_file).get("model_type") or "")
+    if "/" not in path:
+        return ""
+    return ctx.hf_model_type
+
+
+@functools.lru_cache(maxsize=1)
+def _get_qwen3_5_vlm_model_class():
+    """Stock ``Qwen3_5Model`` mixed with ``DummyVisionForwardMixin`` for ZeRO media-job lockstep."""
+    import torch
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
+
+    from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
+
+    class Qwen3_5VLMModel(DummyVisionForwardMixin, Qwen3_5Model):
+        def dummy_vision_input(self) -> dict[str, Any]:
+            """The vision tower's smallest valid input: one frame of one spatial-merge window of patches."""
+            vision: Any = self.config.vision_config
+            merge = vision.spatial_merge_size
+            patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+            reference = next(self.visual.parameters())
+            pixel_values = torch.zeros(merge * merge, patch_dim, device=reference.device, dtype=reference.dtype)
+            grid_thw = torch.tensor([[1, merge, merge]], device=reference.device)
+            return {
+                "hidden_states": pixel_values,
+                "grid_thw": grid_thw,
+                "return_dict": True,
+            }
+
+    return Qwen3_5VLMModel
+
+
+def _attach_vlm_media_support(model) -> None:
+    """Attach media runtime hooks (varlen boundary stripping, dummy vision forward) to a loaded HF VLM."""
+    from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
+    from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+    from arctic_platform.model.implementations.moe.vlm import keep_attention_local_in
+    from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
+
+    config = getattr(model, "config", None)
+    model_type = getattr(config, "model_type", None) or ""
+    if media_spec_for(model_type) is None:
+        return
+
+    vision = get_vision_encoder(model)
+    if vision is not None:
+        keep_text_varlen_kwargs_out_of(vision)
+        keep_attention_local_in(vision)
+
+    if model_type == "qwen3_5":
+        inner = getattr(model, "model", None)
+        if inner is not None and vision is not None and not isinstance(inner, DummyVisionForwardMixin):
+            from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
+
+            if type(inner) is Qwen3_5Model:
+                inner.__class__ = _get_qwen3_5_vlm_model_class()
+        get_text_config = getattr(config, "get_text_config", None)
+        text_config = get_text_config() if callable(get_text_config) else config
+        if "linear_attention" in (getattr(text_config, "layer_types", None) or ()):
+            # GatedDeltaNet isolates packed rows via cu_seq_lens_q / seq_idx; vision stays shielded above.
+            model._takes_packed_row_boundaries = True
 
 
 def apply_loader_numerics(model, options: HuggingfaceOptions, *, sequence_parallel: bool) -> None:
@@ -134,12 +209,17 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
 
         # Fail before the weights load when the installed transformers is not the one the patch is verified for.
         check_stock_classes()
-    model = AutoModelForCausalLM.from_pretrained(
+    model_type = _hf_model_type_for_load(ctx, kwargs.get("config"))
+    model_cls = (
+        AutoModelForImageTextToText if model_type and media_spec_for(model_type) is not None else AutoModelForCausalLM
+    )
+    model = model_cls.from_pretrained(
         ctx.spec.model_path_or_name,
         attn_implementation=ctx.spec.attn_implementation,
         dtype=ctx.spec.dtype,
         **kwargs,
     )
+    _attach_vlm_media_support(model)
     if model.config.model_type == "qwen3":
         from transformers.loss.loss_utils import ForCausalLMLoss
 

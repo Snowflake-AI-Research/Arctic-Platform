@@ -138,6 +138,12 @@ CHAT_MODELS = MappingProxyType(
         "NemotronHForCausalLM": ChatModel("nemotron_v3", "qwen3_coder", thinking_optional=True),
         "InklingForCausalLM": ChatModel("inkling", "inkling", thinking_optional=True),
         "InklingForConditionalGeneration": ChatModel("inkling", "inkling", thinking_optional=True),
+        "Inkling2ForConditionalGeneration": ChatModel("inkling", "inkling", thinking_optional=True),
+        "MuseSparkForConditionalGeneration": ChatModel(
+            "musespark",
+            "musespark",
+            reasoning_efforts=MappingProxyType({"minimal": "low", "max": "xhigh"}),
+        ),
     }
 )
 
@@ -628,6 +634,17 @@ class ChatEngine:
         from vllm.renderers.inputs.preprocess import extract_prompt_len
 
         check_chat_input(prompt, structured_outputs)
+        # vLLM's Muse reasoner stays in reasoning at the user-channel header,
+        # so a JSON grammar would never be applied to the answer.
+        if structured_outputs is not None and self.chat_model.reasoning_parser in ("muse", "musespark"):
+            raise ChatInputError("invalid_chat_request", "structured_outputs")
+        # The Muse tool parser does not constrain required or named calls.
+        if (
+            self.chat_model.tool_call_parser in ("muse", "musespark")
+            and prompt.tools
+            and (prompt.tool_choice == "required" or isinstance(prompt.tool_choice, dict))
+        ):
+            raise ChatInputError("invalid_chat_request", "tool_choice")
         await self.probe()
         self.guard.check(prompt)
         fields = {
