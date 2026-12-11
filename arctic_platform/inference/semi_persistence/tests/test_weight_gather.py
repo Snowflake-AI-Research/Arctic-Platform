@@ -415,3 +415,45 @@ def test_engine_cold_starts_when_the_gather_misses(tmp_path, monkeypatch, daemon
     weight_root, model_dir, _ = _engine_env(tmp_path, monkeypatch, daemons)
     monkeypatch.setenv(wg.MODE_ENV, "peers")
     assert se._weights_dir_for_restore(model_dir, weight_root, WEIGHT_HASH) is None
+
+
+def _sliced_mirror(tmp_path, monkeypatch, daemons):
+    """A mirror holding one quarter of the set, and three daemons holding the rest."""
+    files = _weight_set()
+    quarters = _quarters(files)
+    digest = wg.parse_manifest(_manifest(files))[1]
+    for held in quarters[1:]:
+        daemons.append(FakeDaemon(tmp_path, f"n{len(daemons)}", files, held))
+    weight_root, model_dir, cache = _engine_env(tmp_path, monkeypatch, daemons)
+    _write_dir(os.path.join(weight_root, WEIGHT_HASH), files,
+               lambda p: p in quarters[0], "slice", digest)
+    return files, weight_root, model_dir, cache
+
+
+def test_a_skeleton_over_a_sliced_set_is_restorable_by_gathering(
+        tmp_path, monkeypatch, daemons):
+    """The materialize gate, before the skeleton copy, gathers; the restore reuses it."""
+    files, weight_root, model_dir, cache = _sliced_mirror(tmp_path, monkeypatch, daemons)
+    monkeypatch.setenv(wg.MODE_ENV, "peers")
+    assert se._weights_restorable("<skeleton>", weight_root, WEIGHT_HASH)
+    fetched = sum(len(d.file_requests()) for d in daemons)
+    assert fetched
+    got = se._weights_dir_for_restore(model_dir, weight_root, WEIGHT_HASH)
+    assert got == os.path.join(cache, se._GATHERED_WEIGHTS_DIR, REL)
+    assert sum(len(d.file_requests()) for d in daemons) == fetched
+    _check(got, files)
+
+
+def test_a_skeleton_over_a_sliced_set_is_a_miss_without_the_knob(
+        tmp_path, monkeypatch, daemons):
+    _, weight_root, _, _ = _sliced_mirror(tmp_path, monkeypatch, daemons)
+    assert not se._weights_restorable("<skeleton>", weight_root, WEIGHT_HASH)
+    assert not any(d.requests for d in daemons)
+
+
+def test_a_skeleton_whose_set_cannot_be_gathered_is_a_miss(
+        tmp_path, monkeypatch, daemons):
+    _, weight_root, _, _ = _sliced_mirror(tmp_path, monkeypatch, daemons)
+    daemons.pop().close()
+    monkeypatch.setenv(wg.MODE_ENV, "peers")
+    assert not se._weights_restorable("<skeleton>", weight_root, WEIGHT_HASH)

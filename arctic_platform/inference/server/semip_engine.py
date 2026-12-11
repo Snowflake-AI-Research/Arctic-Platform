@@ -1478,6 +1478,30 @@ def _weights_dir_for_restore(model_dir: str, weight_root: str | None,
     return None
 
 
+def _weights_restorable(source_dir: str, weight_root: str | None,
+                        weight_hash: str | None) -> bool:
+    """Whether the weights the skeleton at *source_dir* names can be read here.
+
+    Read in place from the mirror, or, with ``SEMIP_WEIGHT_GATHER=peers`` and
+    a mirror that holds only a slice of them, gathered into this pod's cache
+    now, so that a set the daemons cannot assemble is a miss before the
+    skeleton is copied. ``_weights_dir_for_restore`` then reuses the gather.
+    """
+    if _weight_gather_wanted(weight_root, weight_hash):
+        return _gathered_weights_dir(weight_root, weight_hash) is not None
+    if _published_weights_dir(weight_root, weight_hash):
+        return True
+    logger.warning(
+        "semi_p: %s names weight hash %s, but %s holds no %s (nor rank0/), "
+        "so its shards cannot be read in place; cold-starting. The weights "
+        "were unpublished while this skeleton still referenced them, or "
+        "have not finished syncing.",
+        source_dir, weight_hash,
+        os.path.join(weight_root or "<no mirror>", weight_hash or "?"),
+        _WEIGHTS_MANIFEST)
+    return False
+
+
 def _weight_gather_wanted(weight_root: str | None,
                           weight_hash: str | None) -> bool:
     """Whether the job asked to gather weights and the mirror cannot serve them in place."""
@@ -1765,15 +1789,7 @@ def _materialize_from_source(source_dir: str | None, model_dir: str,
     # We do not copy weights, by design -- so a skeleton whose weights are not
     # on this node cannot be restored from. Checked before the copy rather than
     # after, since the copy is the expensive half and this is a filesystem test.
-    if not _published_weights_dir(weight_root, weight_hash):
-        logger.warning(
-            "semi_p: %s names weight hash %s, but %s holds no %s (nor rank0/), "
-            "so its shards cannot be read in place; cold-starting. The weights "
-            "were unpublished while this skeleton still referenced them, or "
-            "have not finished syncing.",
-            source_dir, weight_hash,
-            os.path.join(weight_root or "<no mirror>", weight_hash or "?"),
-            _WEIGHTS_MANIFEST)
+    if not _weights_restorable(source_dir, weight_root, weight_hash):
         return False
 
     if _check_env_files(meta, model_dir, under_model_dir=False):
