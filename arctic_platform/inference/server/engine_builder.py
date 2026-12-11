@@ -522,6 +522,23 @@ class CheckpointLora:
     served_dir: tempfile.TemporaryDirectory | None = None
 
 
+def resident_lora_request(int_id: int, name: str, is_3d: bool) -> Any:
+    """LoRARequest for an adapter already resident in the engine under ``int_id``.
+
+    ``load_inplace`` stays false so vLLM does not try to load the placeholder
+    ``lora_path`` from disk.
+    """
+    from vllm.lora.request import LoRARequest
+
+    return LoRARequest(
+        lora_name=name,
+        lora_int_id=int_id,
+        lora_path=f"arctic-nccl://{name}",
+        load_inplace=False,
+        is_3d_lora_weight=is_3d,
+    )
+
+
 @dataclass
 class BuiltEngine:
     """A started vLLM engine and the serving state Arctic keeps beside it."""
