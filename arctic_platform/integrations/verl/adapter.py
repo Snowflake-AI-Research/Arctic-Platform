@@ -47,6 +47,7 @@ from arctic_platform.client import SamplingConfig
 from arctic_platform.client import TrainingConfig
 from arctic_platform.common.balance_metadata import prompt_rows_for_balance
 from arctic_platform.common.balance_metadata import stamp_client_balance
+from arctic_platform.common.utils.balanced_batch import check_balance_batch
 from arctic_platform.rl.ray_server import ArcticRLRayServerState
 
 logger = logging.getLogger(__name__)
@@ -139,16 +140,17 @@ def _balance_batch_setting(train_cfg) -> bool:
     ``balance_batch`` false keeps arrival order. A missing key balances.
     ``load_balancer`` is ignored. A config that still sets it is warned,
     because that key used to opt out and a silent ignore would reorder the run.
+    A value that is neither a boolean nor null raises.
     """
     if "load_balancer" in train_cfg:
         logger.warning(
             "remote_backend.train.load_balancer is ignored. "
             "Set remote_backend.train.balance_batch false to keep arrival order."
         )
-    setting = train_cfg.get("balance_batch", None)
+    setting = check_balance_batch(train_cfg.get("balance_batch", None), "remote_backend.train.balance_batch")
     if setting is None:
         return True
-    return bool(setting)
+    return setting
 
 
 @RemoteBackendRegistry.register("arctic")

@@ -358,6 +358,20 @@ def test_zorro_load_balancer_off_allows_ragged_groups():
     assert adapter.client.last_payload["meta"]["balance_batch"] is False
 
 
+@pytest.mark.parametrize("value", [None, 0, 1, "false"])
+def test_zorro_load_balancer_must_be_boolean(value):
+    # It is sent as balance_batch; a non-boolean would make the server balance instead of keeping arrival order.
+    with pytest.raises(ValueError, match="zorro_load_balancer must be a boolean"):
+        ArcticTrainingClient(
+            client=_RecordingClient(torch.zeros(3, 6), torch.zeros(3, 6), 0.0),
+            server_side_loss=True,
+            zorro_train_enable=True,
+            response_len=RESPONSE_LEN,
+            zorro_load_balancer=value,
+            rollout_n=2,
+        )
+
+
 def test_zorro_requires_server_side_loss_and_response_len():
     with pytest.raises(ValueError, match="server_side_loss"):
         ArcticTrainingClient(client=object(), zorro_train_enable=True, response_len=4)

@@ -131,7 +131,13 @@ class ArcticTrainingClient:
         # Off by default. The server ignores load_balancer and balances unless
         # balance_batch is false. TRL microbatches are not guaranteed to divide
         # into equal rank bins, so the default keeps arrival order. Opt in only
-        # when every prompt group fits a rank.
+        # when every prompt group fits a rank. It is sent as balance_batch, so
+        # it must be a real boolean: None would balance on the server.
+        if not isinstance(zorro_load_balancer, bool):
+            raise ValueError(
+                f"zorro_load_balancer must be a boolean, got {type(zorro_load_balancer).__name__} "
+                f"{zorro_load_balancer!r}"
+            )
         self.zorro_load_balancer = zorro_load_balancer
         if zorro_train_enable:
             if not server_side_loss:

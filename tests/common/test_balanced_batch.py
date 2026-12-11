@@ -352,6 +352,29 @@ def test_legacy_balancer_keys_are_ignored():
     assert assign_balanced_batch(2, {"balance_batch": False, "load_balancer": True}, attention_mask=mask) is None
 
 
+@pytest.mark.parametrize("value", [0, 1, "false", torch.tensor(False)])
+def test_non_boolean_balance_batch_raises(value):
+    from arctic_platform.common.balance_metadata import apply_balance_metadata
+    from arctic_platform.common.balance_metadata import stamp_balance_meta
+    from arctic_platform.common.utils.balanced_batch import assign_balanced_batch
+
+    # Each would otherwise read as "not false" and balance a caller that meant to opt out.
+    mask = torch.tensor([[1, 1, 1, 1], [1, 0, 0, 0], [1, 1, 0, 0], [1, 0, 0, 0]])
+    with pytest.raises(ValueError, match="balance_batch must be a boolean or null"):
+        assign_balanced_batch(2, {"balance_batch": value}, attention_mask=mask)
+    with pytest.raises(ValueError, match="balance_batch must be a boolean or null"):
+        apply_balance_metadata({}, {"balance_batch": value}, None, None)
+    with pytest.raises(ValueError, match="balance_batch must be a boolean"):
+        stamp_balance_meta({}, balance_batch=value, zorro_train_enable=False, prompts=None, rollout_n=2)
+
+
+def test_stamp_balance_meta_rejects_none():
+    from arctic_platform.common.balance_metadata import stamp_balance_meta
+
+    with pytest.raises(ValueError, match="balance_batch must be a boolean, got None"):
+        stamp_balance_meta({}, balance_batch=None, zorro_train_enable=False, prompts=None, rollout_n=2)
+
+
 def test_reordered_prompt_blocks_omit_group_ids():
     from arctic_platform.common.balance_metadata import stamp_balance_meta
 
