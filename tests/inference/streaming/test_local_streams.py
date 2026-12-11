@@ -479,3 +479,19 @@ def test_a_worker_whose_engine_output_fails_to_close_after_an_error_is_quarantin
     assert events[-1]["type"] == "terminal_error"
     assert worker.streaming_status()["cleanup_failed"] is True
     assert status == {"status": "cleanup_unconfirmed"}
+
+
+def test_the_engine_helpers_run_on_a_real_local_streams_without_a_chat_model():
+    # Nothing stubbed: EngineHost's _chat_engine and get_chat_support on LocalStreams' own attributes.
+    built = SimpleNamespace(
+        llm=SimpleNamespace(model_config=SimpleNamespace(architecture="UnknownForCausalLM")),
+        chat_model=None,
+        chat_only_reasoner=False,
+        checkpoint_lora=None,
+    )
+    host = LocalStreams(built)
+
+    assert asyncio.run(host.get_chat_support()) == {"chat_prompt": False, "thinking_optional": False}
+    with pytest.raises(StreamError) as refused:
+        host._chat_engine()
+    assert refused.value.code == "chat_unsupported"

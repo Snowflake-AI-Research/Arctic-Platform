@@ -452,6 +452,8 @@ cut-offs, and the abort statuses. It differs from a worker's stream in that:
   over `max_event_bytes` ends the stream instead of being split.
 - Admission (the 128-stream cap) happens on the first read, as a worker's does
   on registration.
+- No `RequestRecord` is pushed per stream (the scheduler's request metrics belong
+  to the replica pool); the server's own metrics count its requests.
 - There is no pause, sleep or weight-sync lifecycle, so no lifecycle gate. After
   an unconfirmed cleanup or an engine death every later stream is refused with
   `engine_error`; `streaming_status()` reports both, for the server's health check.

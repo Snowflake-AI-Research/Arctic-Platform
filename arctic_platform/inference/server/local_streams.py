@@ -14,8 +14,8 @@ from arctic_platform.inference.server.streaming import (
     RETIRED_STREAM_TTL_S,
     EngineEvents,
     StreamError,
+    EngineHost,
     StreamReader,
-    StreamingWorkerMixin,
     StreamLimits,
     bounded_cleanup,
     event_size,
@@ -26,7 +26,7 @@ from arctic_platform.inference.server.streaming import (
 logger = logging.getLogger(__name__)
 
 
-class LocalStreams:
+class LocalStreams(EngineHost):
     """``stream_generate`` and ``abort`` for an engine from ``build_engine``, without Ray.
 
     The sampling zone's workers run each generation as ``EngineEvents`` and a
@@ -43,11 +43,6 @@ class LocalStreams:
     has quarantined; ``streaming_status()`` reports it so the server can leave
     service.
     """
-
-    # The worker's own helpers, which read only the attributes set in __init__.
-    _chat_engine = StreamingWorkerMixin._chat_engine
-    _stream_sampling_params = StreamingWorkerMixin._stream_sampling_params
-    get_chat_support = StreamingWorkerMixin.get_chat_support
 
     def __init__(self, built):
         self.llm = built.llm
@@ -70,6 +65,7 @@ class LocalStreams:
         return resident_lora_request(lora.int_id, lora.name, lora.is_3d)
 
     def streaming_status(self):
+        """Not the worker's shape (it has no buffer): sessions, and the two states that refuse every stream."""
         return {
             "active_sessions": len(self._streams),
             "cleanup_failed": self._stream_cleanup_failed,
@@ -221,20 +217,11 @@ class LocalStream(StreamReader):
                 self.host.engine_dead = True
                 logger.error("The engine died; streams on it are refused from now on")
                 event["code"] = "engine_error"
-            result = await self.abort(event["code"])
-            self.error_delivered = True
-            if result["status"] == "cleanup_unconfirmed":
-                # The engine may still be running this request, so the caller
-                # must not treat it as a clean request error.
-                event = {
-                    key: value for key, value in event.items()
-                    if key not in ("context_limit_source", "param")
-                }
-                event["code"] = "cleanup_unconfirmed"
+            event = await self._end_with(event)
         elif kind == "completed":
             # The generation closed the engine's output before sending completed.
             await self.events.aclose()
-            self._finish()
+            self.finish()
         return event
 
     async def _abort(self):
@@ -261,7 +248,7 @@ class LocalStream(StreamReader):
             if not confirmed or self.host._stream_cleanup_failed:
                 self._unconfirmed()
             status = "cleanup_unconfirmed" if self.cleanup_unconfirmed else "aborted"
-        self._finish()
+        self.finish()
         return {"status": status}
 
     def _unconfirmed(self):
@@ -273,7 +260,7 @@ class LocalStream(StreamReader):
             self.attempt_id,
         )
 
-    def _finish(self):
+    def finish(self):
         if self.closed:
             return
         self.closed = True

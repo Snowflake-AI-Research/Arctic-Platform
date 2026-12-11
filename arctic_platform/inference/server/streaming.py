@@ -963,16 +963,14 @@ class EngineStream:
             pass
 
 
-class StreamingWorkerMixin:
-    def streaming_status(self):
-        sessions = list(getattr(self, "_engine_streams", {}).values())
-        return {
-            "active_sessions": len(sessions),
-            "buffered_bytes": sum(session.buffer.bytes for session in sessions),
-            "buffered_events": sum(len(session.buffer.events) for session in sessions),
-            "cleanup_failed": getattr(self, "_stream_cleanup_failed", False),
-            "engine_unfinished_requests": self.llm.get_num_unfinished_requests(),
-        }
+class EngineHost:
+    """The engine-side helpers a stream's generation (``EngineEvents``) calls on its host.
+
+    The worker (through ``StreamingWorkerMixin``) and ``LocalStreams`` inherit
+    them. A host sets ``llm``, ``_chat_model`` and ``_chat_only_reasoner`` and
+    provides ``_active_lora_request()``; the generation also sets
+    ``_stream_cleanup_failed`` (and ``_stream_chat_template_logged``) on it.
+    """
 
     def _stream_sampling_params(self, params):
         from vllm import SamplingParams
@@ -1034,6 +1032,18 @@ class StreamingWorkerMixin:
         # The template decides whether thinking turns off, whatever CHAT_MODELS says.
         await engine.probe()
         return {"chat_prompt": True, "thinking_optional": engine.chat_model.thinking_optional}
+
+
+class StreamingWorkerMixin(EngineHost):
+    def streaming_status(self):
+        sessions = list(getattr(self, "_engine_streams", {}).values())
+        return {
+            "active_sessions": len(sessions),
+            "buffered_bytes": sum(session.buffer.bytes for session in sessions),
+            "buffered_events": sum(len(session.buffer.events) for session in sessions),
+            "cleanup_failed": getattr(self, "_stream_cleanup_failed", False),
+            "engine_unfinished_requests": self.llm.get_num_unfinished_requests(),
+        }
 
     def start_stream(self, attempt_id, prompt, sampling_params, remaining_s, limits):
         if (
@@ -1245,6 +1255,26 @@ class StreamReader(AsyncIterator):
             self.cleanup = asyncio.create_task(self._abort())
         return await asyncio.shield(self.cleanup)
 
+    async def _end_with(self, event):
+        """End the stream for a ``terminal_error`` event; return the event to hand over."""
+        result = await self.abort(event["code"])
+        self.error_delivered = True
+        if result["status"] == "cleanup_unconfirmed":
+            # The engine may still be running this request, so the caller
+            # must not treat it as a clean request error.
+            event = {
+                key: value for key, value in event.items()
+                if key not in ("context_limit_source", "param")
+            }
+            event["code"] = "cleanup_unconfirmed"
+        return event
+
+    async def read_event(self):
+        raise NotImplementedError
+
+    async def _abort(self):
+        raise NotImplementedError
+
     async def aclose(self):
         await self.abort()
 
@@ -1395,16 +1425,7 @@ class ClientStream(StreamReader):
 
                 self.worker.quarantine(EngineDeadError)
                 event = {**event, "code": "engine_error"}
-            result = await self.abort(event["code"])
-            self.error_delivered = True
-            if result["status"] == "cleanup_unconfirmed":
-                # The engine may still be running this request, so the caller
-                # must not treat it as a clean request error.
-                event = {
-                    key: value for key, value in event.items()
-                    if key not in ("context_limit_source", "param")
-                }
-                event["code"] = "cleanup_unconfirmed"
+            event = await self._end_with(event)
         elif kind in DELTA_TYPES or kind == "choice_finished":
             index = event.get("choice_index")
             if (
