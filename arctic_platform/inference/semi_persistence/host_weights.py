@@ -7,8 +7,9 @@ Like every parameter they are already in the weight set, so the 33 GiB per rank
 CRIU stores for them (torch's pinned allocator rounds each up to a power of
 two) is a second copy.
 
-``rehome`` runs at the end of ``SemipGPUWorker.load_model``, before any graph is
-captured.  It moves each qualifying parameter into a private anonymous mapping
+``rehome`` runs at the end of the worker's ``load_model`` (``SemipGPUWorker``,
+or vLLM's own ``Worker`` at TP1, see ``_semip_worker.install_tp1_rehome``),
+before any graph is captured.  It moves each qualifying parameter into a private anonymous mapping
 owned here and registers it with ``cudaHostRegister``, so the device pointer
 that FULL graphs bake in is the mapping's own host address.  ``release`` runs at
 the dump, after ``save_weights``: a parameter unchanged since ``rehome`` is

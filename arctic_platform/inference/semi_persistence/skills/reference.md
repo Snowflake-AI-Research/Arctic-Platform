@@ -89,7 +89,7 @@ restoring job sets is visible there.
 | `stage()` | Snapshot main + drafter params GPU -> that worker's CPU buffer |
 | `save_weights()` | Write each worker's buffer to `<model_dir>/weights` as shards + `weights_meta.json`. Call after `stage()`, before `detach()`, so the image stays small. The manifest records canonical names (a LoRA wrapper's `.base_layer.` dropped), so a LoRA config writes its full config's weight set; see [IMAGE_CACHE.md](IMAGE_CACHE.md) §1 |
 | `load_weights()` | Read those shards back into the buffer. Requires a prior `attach()` on the restore side. Checks size, and names (canonical on both sides), offsets, sizes and dtypes against the attached model |
-| `release_host_weights()` | After `save_weights()`: unregister the large pinned host parameters `SemipGPUWorker.load_model` moved into their own mappings (`host_weights.py`; DeepSeek-V4.1's Engram tables), drop their pages and make them PROT_NONE, so the image keeps an empty mapping at each address. One changed since load stays in the image, with a warning. No-op without such parameters or with `SEMIP_THIN_PINNED_PARAMS=0` |
+| `release_host_weights()` | After `save_weights()`: unregister the large pinned host parameters the worker's `load_model` moved into their own mappings (`host_weights.py`; DeepSeek-V4.1's Engram tables), drop their pages and make them PROT_NONE, so the image keeps an empty mapping at each address. One changed since load stays in the image, with a warning. No-op without such parameters or with `SEMIP_THIN_PINNED_PARAMS=0` |
 | `refill_host_weights()` | After `load_weights()`: read those parameters' shard ranges back into their mappings, re-register them and check their checksums. Until then the child refuses `generate`, `wake_up_kv_cache`, `rebind_graphs`, `recapture_graphs`, `serve_core` and `resume` |
 | `plan_restore_weights()` | Build and cache a chunk plan under a computed byte budget; if the buffer is pageable, also form a small pinned double buffer (`SEMIP_PINNED_BUFFER_*`) |
 | `restore_weights()` | Execute the cached plan: buffer -> (pinned double buffer, if formed) -> one reused GPU staging buffer -> scatter |
@@ -119,7 +119,7 @@ log shows, per rank unless noted:
 
 | When | Line |
 |---|---|
-| load (`SemipGPUWorker.load_model`) | `[semip-host] rank=R rehomed N param(s) X GiB in Ts (torch pinned A -> B GiB) skipped K [(name, reason), ...] uva_identity=ok` (the last field only when N > 0); `[semip-host] rank=R off (SEMIP_THIN_PINNED_PARAMS=0)` when disabled |
+| load (`SemipGPUWorker.load_model`; TP1: the stock `Worker.load_model`) | `[semip-host] rank=R rehomed N param(s) X GiB in Ts (torch pinned A -> B GiB) skipped K [(name, reason), ...] uva_identity=ok` (the last field only when N > 0); `[semip-host] rank=R off (SEMIP_THIN_PINNED_PARAMS=0)` when disabled |
 | ... old blocks still allocated | the load line ends with `WARNING: torch pinned memory dropped by only Y of X GiB; an old storage is still referenced, so its pinned block stays in host memory and in the image` (drop < 90% of the rehomed bytes) |
 | end of `init`, once | `N host-resident parameter(s), X GiB across W worker(s), leave the image at the dump: [names]` |
 | `attach`, once | `besides it X GiB in N host-resident parameter(s), read and written in place` |

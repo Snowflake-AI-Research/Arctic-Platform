@@ -524,7 +524,7 @@ def test_without_host_resident_parameters_the_commands_do_nothing(child):
 # The switch, the worker hook and the wiring
 # --------------------------------------------------------------------------
 
-def _worker_class(monkeypatch):
+def _worker_module(monkeypatch):
     loaded = []
 
     class Worker:
@@ -541,17 +541,53 @@ def _worker_class(monkeypatch):
     spec = importlib.util.spec_from_file_location("_semip_worker_t", _WORKER)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod, gpu_worker.Worker, loaded
+
+
+def _worker_class(monkeypatch):
+    mod, _, loaded = _worker_module(monkeypatch)
     return mod.SemipGPUWorker, loaded
 
 
-@pytest.mark.parametrize("flag,moved", [(None, 2), ("1", 2), ("0", 0)])
-def test_load_model_rehomes_unless_switched_off(hw, monkeypatch, capsys, flag, moved):
+def _switch(monkeypatch, flag):
     if flag is None:
         monkeypatch.delenv(host_weights.FLAG_ENV, raising=False)
     else:
         monkeypatch.setenv(host_weights.FLAG_ENV, flag)
     monkeypatch.setattr(host_weights, "MIN_BYTES", MIN)
     monkeypatch.setattr(host_weights.rehome, "__defaults__", (MIN,))
+
+
+class _Driver:
+    """UniProcExecutor's ``driver_worker`` at TP1: a WorkerWrapperBase whose
+    attribute reads fall through to the real Worker."""
+
+    def __init__(self, worker):
+        self.worker = worker
+
+    def __getattr__(self, attr):
+        return getattr(self.worker, attr)
+
+
+def _tp1_driver(hw, monkeypatch):
+    """The stock Worker behind its driver, loaded with the TP1 hook in place."""
+    mod, stock, loaded = _worker_module(monkeypatch)
+    worker = stock.__new__(stock)
+    fake = _engram_worker(hw.reg)
+    worker.model_runner, worker.rank = fake.model_runner, 0
+    worker.vllm_config = {"tensor_parallel_size": 1}
+    driver = _Driver(worker)
+    mod.install_tp1_rehome()
+    try:
+        assert driver.load_model() == "loaded" and len(loaded) == 1
+    finally:
+        mod.restore_tp1_rehome()
+    return mod, stock, worker, driver
+
+
+@pytest.mark.parametrize("flag,moved", [(None, 2), ("1", 2), ("0", 0)])
+def test_load_model_rehomes_unless_switched_off(hw, monkeypatch, capsys, flag, moved):
+    _switch(monkeypatch, flag)
     cls, loaded = _worker_class(monkeypatch)
     worker = cls.__new__(cls)
     fake = _engram_worker(hw.reg)
@@ -567,6 +603,91 @@ def test_load_model_rehomes_unless_switched_off(hw, monkeypatch, capsys, flag, m
     else:
         assert getattr(worker, "_semip_host", None) is None and weight.data_ptr() == ptr
         assert "[semip-host] rank=3 off (SEMIP_THIN_PINNED_PARAMS=0)" in out
+
+
+@pytest.mark.parametrize("flag,moved", [(None, 2), ("0", 0)])
+def test_tp1_stock_worker_rehomes_onto_the_real_worker(hw, monkeypatch, capsys, child,
+                                                       flag, moved):
+    _switch(monkeypatch, flag)
+    _, stock, worker, driver = _tp1_driver(hw, monkeypatch)
+    out = capsys.readouterr().out
+    assert child._semip_tp_size(driver) == 1
+    if not moved:
+        assert getattr(driver, "_semip_host", None) is None
+        assert "[semip-host] rank=0 off (SEMIP_THIN_PINNED_PARAMS=0)" in out
+        return
+    assert "_semip_host" in vars(worker) and "_semip_host" not in vars(driver)
+    assert driver._semip_host is worker._semip_host and len(worker._semip_host) == moved
+    assert out.count("[semip-host] rank=0 rehomed 2 param(s)") == 1
+    assert child._semip_host_census(driver)["n"] == moved
+    assert stock.load_model.__name__ == "load_model"
+    assert not hasattr(stock.load_model, "__wrapped__")
+
+
+def test_tp1_hook_is_withdrawn_and_never_rehomes_twice(hw, monkeypatch, capsys):
+    _switch(monkeypatch, None)
+    mod, stock, loaded = _worker_module(monkeypatch)
+    original = stock.load_model
+    mod.install_tp1_rehome()
+    mod.install_tp1_rehome()
+    assert stock.load_model.__wrapped__ is original
+    try:
+        worker = mod.SemipGPUWorker.__new__(mod.SemipGPUWorker)
+        fake = _engram_worker(hw.reg)
+        worker.model_runner, worker.rank = fake.model_runner, 1
+        worker.load_model()
+        host = worker._semip_host
+        stock.load_model(worker)
+        assert worker._semip_host is host and len(host) == 2
+    finally:
+        mod.restore_tp1_rehome()
+    assert stock.load_model is original
+    assert capsys.readouterr().out.count("[semip-host] rank=1 rehomed") == 1
+
+
+def test_a_failed_tp1_rehome_keeps_the_load(hw, monkeypatch, capsys):
+    _switch(monkeypatch, None)
+
+    def boom(worker, host, min_bytes=MIN):
+        raise RuntimeError("no memlock")
+
+    monkeypatch.setattr(host_weights, "rehome", boom)
+    _, _, worker, driver = _tp1_driver(hw, monkeypatch)
+    assert driver._semip_host == {}
+    assert ("[semip-host] rank=0 rehome failed after 0 param(s): RuntimeError: no memlock"
+            in capsys.readouterr().out)
+
+
+def test_tp1_dump_releases_and_restore_refills_through_the_driver(hw, monkeypatch, child,
+                                                                  tmp_path):
+    _switch(monkeypatch, None)
+    _, _, worker, driver = _tp1_driver(hw, monkeypatch)
+    model = worker.model_runner.model
+    expected = {n: _bytes(p) for n, p in model.named_parameters()}
+    child._semip_attach(driver)
+    child._semip_stage(driver)
+    child._semip_save_weights(driver, str(tmp_path), shard_bytes=4096)
+    assert (tmp_path / "weights_meta.json").exists() and not (tmp_path / "rank0").exists()
+    out = child._semip_release_host_weights(driver)
+    assert len(out["released"]) == 2 and out["down"] and not hw.reg.registered
+    child._semip_detach(driver)
+    child._semip_attach(driver)
+    child._semip_load_weights(driver, str(tmp_path))
+    out = child._semip_refill_host_weights(driver, str(tmp_path))
+    assert (out["refilled"], out["registered"], out["down"]) == (2, 2, False)
+    for name, param in model.named_parameters():
+        assert torch.equal(_bytes(param), expected[name]), name
+
+
+def test_vllm_child_hooks_tp1_around_the_engine_build_only():
+    src = _source(_CHILD, "_handle_command")
+    start = src.index("_tp1_rehome.install_tp1_rehome()")
+    gate = src.rindex("if _tp <= 1:", 0, start)
+    pos = [start]
+    for s in ("llm = LLM(**vllm_config)", "finally:", "_tp1_rehome.restore_tp1_rehome()",
+              "llm.collective_rpc(_semip_host_census)"):
+        pos.append(src.index(s, pos[-1]))
+    assert "worker_cls" not in src[gate:pos[3]]
 
 
 def _source(path, name):
