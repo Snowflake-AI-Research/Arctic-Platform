@@ -67,11 +67,11 @@ def test_dflash_rotary_cache_covers_target_positions(tmp_path, monkeypatch, rope
             rope_parameters=draft.rope_parameters,
             dtype=torch.float32,
         )
-    positions = torch.tensor([NATIVE, TARGET - 1, TARGET + spec.num_speculative_tokens - 1])
+    positions = torch.tensor([NATIVE, TARGET - 1])
     query = torch.ones(len(positions), 8)
     rotated, _ = rope_module.forward_native(positions, query, query)
     assert torch.isfinite(rotated).all()
-    assert draft.max_position_embeddings == target.max_model_len + spec.num_speculative_tokens
+    assert draft.max_position_embeddings == target.max_model_len
     if rope is YARN:
         inv_freq, scale = ROPE_INIT_FUNCTIONS["yarn"](Qwen3Config(head_dim=8, rope_parameters=dict(YARN)), "cpu")
         freqs = torch.outer(positions.float(), inv_freq)

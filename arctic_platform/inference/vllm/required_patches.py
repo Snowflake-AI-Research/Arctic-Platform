@@ -42,7 +42,6 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
-    from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
@@ -68,7 +67,6 @@ def apply_required_vllm_patches() -> None:
         ensure_tp_spec_decode_sync,
         ensure_sparse_mla_verify_rows_skip_mha,
         apply_sparse_topk_order_fix,
-        ensure_glm5next_lora,
         ensure_kv_group_size_patch,
         ensure_packed_kv_pages_patch,
         ensure_window_prefix_hits_patch,

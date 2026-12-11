@@ -16,19 +16,30 @@
 """Reject drafts whose structured-output mask rows were not validated."""
 
 from copy import copy
+from dataclasses import dataclass
 
 import torch
+from vllm.v1.core.sched.output import GrammarOutput
+
+
+@dataclass(slots=True)
+class GrammarOutputWithDrafts(GrammarOutput):
+    spec_token_ids: dict[str, list[int]]
 
 
 def attach_spec_token_ids(grammar_output, scheduler_output):
-    if grammar_output is not None:
-        scheduled = scheduler_output.scheduled_spec_decode_tokens
-        grammar_output.spec_token_ids = {
+    if grammar_output is None:
+        return None
+    scheduled = scheduler_output.scheduled_spec_decode_tokens
+    return GrammarOutputWithDrafts(
+        grammar_output.structured_output_request_ids,
+        grammar_output.grammar_bitmask,
+        {
             req_id: list(scheduled[req_id])
             for req_id in grammar_output.structured_output_request_ids
             if req_id in scheduled
-        }
-    return grammar_output
+        },
+    )
 
 
 def mask_unvalidated_drafts_v2(grammar_output, input_batch):

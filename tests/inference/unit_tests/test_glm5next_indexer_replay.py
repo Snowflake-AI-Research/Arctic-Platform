@@ -17,7 +17,28 @@ from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vl
 GLM53_LAYERS, GLM53_SPARSE, GLM53_POOLS = 45, list(range(3, 45, 4)), 512
 
 
+def test_captured_indexer_materializes_specialized_decode(monkeypatch):
+    from vllm.models.glm5next.nvidia.specialized_decode.kpool import KpoolStage
+    from vllm.platforms import current_platform
+    from arctic_platform.inference.vllm import glm5next_indexer_replay as replay
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    ensure_router_replay_vllm_patches()
+    stage = KpoolStage.__new__(KpoolStage)
+    stage.layers = {"layer"}
+    stage.max_rows = 1
+    stage.pool_buffer = torch.empty(1, 512, dtype=torch.int32)
+    assert stage.defers("layer", 1, 2048, 4, 2051)
+    monkeypatch.setattr(replay, "_CAPTURED_KPOOL_PREFIXES", {"layer"})
+    assert not stage.defers("layer", 1, 2048, 4, 2051)
+    monkeypatch.setattr(replay, "_CAPTURED_KPOOL_PREFIXES", set())
+    assert stage.defers("layer", 1, 2048, 4, 2051)
+
+
 def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monkeypatch):
+    from arctic_platform.inference.vllm import glm5next_indexer_replay as replay
+
+    monkeypatch.setattr(replay, "_CAPTURED_KPOOL_PREFIXES", set())
     text = types.SimpleNamespace(
         model_type="glm5_next_text",
         layer_types=["linear_attention", "deepseek_sparse_attention"] * 2,
@@ -41,8 +62,9 @@ def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monke
     selected = torch.tensor([[0, 1, 2, 3, 4, -1, -1, -1, -1], [2, 3, 8, 9, 6, 7, 0, 1, -1]], dtype=torch.int32)
 
     class Op(torch.nn.Module):  # a CustomOp calls the forward method it bound at construction
-        def __init__(self):
+        def __init__(self, layer):
             super().__init__()
+            self.k_cache = types.SimpleNamespace(prefix=f"layer.{layer}")
             self._forward_method = lambda hidden_states, *args, **kwargs: selected
 
         def forward(self, *args, **kwargs):
@@ -51,7 +73,7 @@ def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monke
     class Indexer(torch.nn.Module):  # the attributes of vLLM's glm5next Indexer the glue reads
         def __init__(self, layer):
             super().__init__()
-            self.vllm_config, self.config, self.indexer_op = vllm_config, text, Op()
+            self.vllm_config, self.config, self.indexer_op = vllm_config, text, Op(layer)
             self.prefix = f"language_model.model.layers.{layer}.self_attn.indexer"
             self.topk_tokens, self.index_kpool = text.index_topk, text.index_kpool
 
@@ -84,6 +106,7 @@ def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monke
     monkeypatch.setattr(routed_experts_capturer, "get_forward_context", forward_context)
     capturer = routed_experts_capturer.RoutedExpertsCapturer(4, vllm_config)
     aux_worker.bind_routed_experts_capturer(model, capturer)
+    assert replay._CAPTURED_KPOOL_PREFIXES == {"layer.1", "layer.3"}
     for indexer in model:
         torch.testing.assert_close(indexer.indexer_op(torch.zeros(2, 4)), selected)
 

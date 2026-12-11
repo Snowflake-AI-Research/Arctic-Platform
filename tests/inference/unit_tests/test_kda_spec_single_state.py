@@ -34,7 +34,8 @@ from vllm.utils.math_utils import cdiv  # noqa: E402
 from vllm.utils.torch_utils import set_default_torch_dtype  # noqa: E402
 from vllm.v1.attention.backend import CommonAttentionMetadata  # noqa: E402
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder  # noqa: E402
-from vllm.v1.kv_cache_interface import HiSparseHotSpec, KVCacheConfig, KVCacheGroupSpec  # noqa: E402
+from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager  # noqa: E402
+from vllm.v1.kv_cache_interface import HiSparseHotPageSpec, KVCacheConfig, KVCacheGroup, KVCacheLayerConfig  # noqa: E402
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers  # noqa: E402
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState  # noqa: E402
 
@@ -64,8 +65,10 @@ def _interpreter_safe_exp():
 
 @pytest.fixture(scope="module", autouse=True)
 def distributed():
+    patch = pytest.MonkeyPatch()
     if os.environ.get("TRITON_INTERPRET") == "1":
         _interpreter_safe_exp()
+        patch.setattr(current_platform, "is_arch_support_pdl", lambda: False)
     if not torch.cuda.is_available():  # no driver: host buffers cannot be pinned
         import vllm.utils.torch_utils
         from vllm.v1.utils import CpuGpuBuffer
@@ -81,6 +84,8 @@ def distributed():
             world_size=1, rank=0, distributed_init_method=f"tcp://127.0.0.1:{port}", local_rank=0, backend="gloo"
         )
         parallel_state.initialize_model_parallel(1, 1)
+    yield
+    patch.undo()
 
 
 class _ModelConfig:
@@ -90,6 +95,7 @@ class _ModelConfig:
     max_model_len = BLOCK * COLUMNS
     uses_mrope = False
     enable_prompt_embeds = False
+    supports_multimodal_inputs = False
     enforce_eager = True
 
     def get_inputs_embeds_size(self):
@@ -111,13 +117,8 @@ class _Speculative:
     disable_eagle_block_drop = False
     disable_lookahead_block_hashes = False
     parallel_drafting = False
-    use_eagle = SpeculativeConfig.use_eagle
-    use_dflash = SpeculativeConfig.use_dflash
     use_dspark = SpeculativeConfig.use_dspark
-    uses_draft_model = SpeculativeConfig.uses_draft_model
     use_multi_module_mtp = SpeculativeConfig.use_multi_module_mtp
-    needs_eagle_block_drop = SpeculativeConfig.needs_eagle_block_drop
-    use_eagle_block_drop = SpeculativeConfig.use_eagle_block_drop
 
 
 class _Model(torch.nn.Module):
@@ -155,7 +156,7 @@ def _config(key, mode="align", cudagraph=CUDAGraphMode.NONE, **cache):
     )
     config.model_config = _ModelConfig()
     config.speculative_config = _Speculative()
-    config.cache_config.mamba_cache_mode = mode
+    config.cache_config.enable_prefix_caching = mode == "align"
     config.cache_config.mamba_block_size = BLOCK
     for name, value in cache.items():
         setattr(config.cache_config, name, value)
@@ -190,7 +191,8 @@ class Engine:
         with torch.no_grad():
             for _, param in sorted(self.layer.named_parameters()):
                 param.copy_(torch.randn(param.shape, generator=generator) * 0.2)
-        self.spec = self.layer.get_kv_cache_spec(self.config)
+        self.layer_config = self.layer.get_kv_cache_config(self.config)
+        self.spec = self.layer_config.spec
         pages = torch.zeros(NUM_BLOCKS, 1, 1, self.spec.page_size_bytes, dtype=torch.int8)
         self.layer.bind_kv_cache(pages)
         conv, ssm = self.layer.kv_cache
@@ -200,7 +202,7 @@ class Engine:
         ssm[POISON] = float("nan")
         self.builder = GDNAttentionMetadataBuilder(self.spec, [PREFIX], self.config, torch.device("cpu"))
         self.kv_cache_config = KVCacheConfig(
-            num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec([PREFIX], self.spec)]
+            num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroup.from_layers({PREFIX: self.layer_config})]
         )
         self.state = MambaHybridModelState(self.config, _Model(), None, torch.device("cpu"))
         # Request slot s owns blocks 1 + s * COLUMNS + c for column c.
@@ -371,8 +373,8 @@ def _weight_sync(native, keyed, alive, starts):
 def test_align_mode_decode_is_exact(cudagraph):
     native, keyed = Engine(None, "align", cudagraph), Engine(True, "align", cudagraph)
     assert keyed.builder.use_full_cuda_graph == (cudagraph == CUDAGraphMode.FULL_AND_PIECEWISE)
-    assert native.spec.num_speculative_blocks == NUM_SPEC
-    assert keyed.spec.num_speculative_blocks == 0
+    assert native.layer_config.manager_config.params.num_speculative_blocks == NUM_SPEC
+    assert keyed.layer_config.manager_config.params.num_speculative_blocks == 0
     events = {6: [_abort(1)], 8: [_resume_from(2, 4), _weight_sync], 12: [_resume_from(0, 5)]}
     _run(native, keyed, steps=18, seed=7, events=events)
 
@@ -413,10 +415,10 @@ def test_every_accepted_count_and_boundary_offset():
 @pytest.mark.parametrize("key", [None, False])
 def test_without_the_key_everything_is_native(key):
     engine = Engine(key)
-    native_spec = type(engine.layer).get_kv_cache_spec(engine.layer, engine.config)
-    assert engine.spec == native_spec and engine.spec.num_speculative_blocks == NUM_SPEC
+    native_config = type(engine.layer).get_kv_cache_config(engine.layer, engine.config)
+    assert engine.layer_config == native_config and native_config.manager_config.params.num_speculative_blocks == NUM_SPEC
     overrides = {
-        "get_kv_cache_spec",
+        "get_kv_cache_config",
         "_forward",
         "build",
         "update_block_table",
@@ -438,8 +440,10 @@ def test_profile_without_mamba_metadata():
 
 def test_cache_groups_without_layer_views():
     engine = Engine(True, "none")
-    hot = HiSparseHotSpec(block_size=16, page_size=64, blocks_per_request=1)
-    engine.kv_cache_config.kv_cache_groups.append(KVCacheGroupSpec(["mla.hisparse_hot"], hot))
+    hot = HiSparseHotPageSpec(block_size=16, page_size=64)
+    engine.kv_cache_config.kv_cache_groups.append(KVCacheGroup.from_layers({
+        "mla.hisparse_hot": KVCacheLayerConfig(HiSparseHotManager.config(blocks_per_request=1), hot)
+    }))
     tables = _BlockTables([_Gpu(engine.slot_table), _Gpu(engine.slot_table)], [engine.batch_table] * 2)
     engine.state.initialize_kv_cache(engine.kv_cache_config, tables)
     assert engine.state._arctic_kda_groups == {0: (engine.layer,)}
@@ -500,7 +504,7 @@ def test_replay_preserves_kernel_input_layout(monkeypatch, drafts, conv_dtype):
 
 @pytest.mark.parametrize(
     "change",
-    [dict(pipeline=2), dict(use_replayssm=True), dict(mamba_cache_mode="all"), dict(kv_transfer=True)],
+    [dict(pipeline=2), dict(use_replayssm=True), dict(kv_transfer=True)],
 )
 def test_unsupported_engines_are_refused_at_load(change):
     config = _config(True)
@@ -508,8 +512,6 @@ def test_unsupported_engines_are_refused_at_load(change):
         config.parallel_config.pipeline_parallel_size = change["pipeline"]
     if "use_replayssm" in change:
         config.cache_config.use_replayssm = True
-    if "mamba_cache_mode" in change:
-        config.cache_config.mamba_cache_mode = change["mamba_cache_mode"]
     if "kv_transfer" in change:
         config.kv_transfer_config = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both")
     with set_current_vllm_config(config), pytest.raises(NotImplementedError, match=single.KDA_SPEC_SINGLE_STATE_KEY):
@@ -538,6 +540,6 @@ def test_resumable_requests_are_refused():
 def test_planner_charges_one_state_block_per_group():
     native, keyed = Engine(None, "align"), Engine(True, "align")
     for engine, speculative in ((native, NUM_SPEC), (keyed, 0)):
-        spec = engine.spec
-        charge = cdiv(spec.max_memory_usage_bytes(engine.config), spec.page_size_bytes)
-        assert charge == 2 + speculative + spec.num_prefill_checkpoint_blocks
+        config = engine.layer_config
+        charge = cdiv(config.max_memory_usage_bytes(engine.config), config.spec.page_size_bytes)
+        assert charge == 2 + speculative + config.manager_config.params.num_prefill_checkpoint_blocks
