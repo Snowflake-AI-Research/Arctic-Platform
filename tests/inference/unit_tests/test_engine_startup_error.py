@@ -37,8 +37,6 @@ def test_handler_records_a_startup_failure(tmp_path, msg):
 @pytest.mark.parametrize(
     "record",
     [
-        # A worker that fails during an RPC: the EngineCore records the failure it raises.
-        _record("WorkerProc hit an exception.", RuntimeError("block_kv == 64")),
         _record("EngineCore encountered a fatal error.", RuntimeError("after startup")),
         _record("EngineCore failed to start."),
         _record({"msg": "not a string"}, RuntimeError("x")),
@@ -65,8 +63,36 @@ def test_handler_names_the_type_as_tracebacks_do(tmp_path):
     )
 
 
-def test_handler_write_failure_goes_to_handle_error(tmp_path):
+def test_worker_call_failure_keeps_its_type(tmp_path):
+    # vLLM hands the EngineCore only the message of a worker call's exception, a moment after the worker logs it.
+    worker = _record(
+        "WorkerProc hit an exception.", NotImplementedError("interleave splits a pool"), vllm_process_name="Worker_TP0"
+    )
+    startup_error.StartupErrorHandler(str(tmp_path)).handle(worker)
+    wrapped = "Worker failed with error 'interleave splits a pool', please check the stack trace above"
+    engine = dict(process="EngineCore", type="RuntimeError", message=wrapped, time=worker.created + 1)
+    _write(tmp_path, os.getpid() + 1, **engine)
+
+    assert startup_error.earliest_startup_error(str(tmp_path)) == (
+        "Root cause in Worker_TP0: NotImplementedError: interleave splits a pool"
+    )
+
+
+def test_handler_ignores_failures_after_startup(tmp_path):
+    # InferenceWorker has removed the directory; the worker processes it started keep the handler.
     handler = startup_error.StartupErrorHandler(str(tmp_path / "removed"))
+    reported = []
+    handler.handleError = reported.append
+
+    handler.handle(_record("WorkerProc hit an exception.", RuntimeError("CUDA error: an illegal memory access")))
+
+    assert reported == []
+    assert os.listdir(tmp_path) == []
+
+
+def test_handler_write_failure_goes_to_handle_error(tmp_path):
+    (tmp_path / f"{os.getpid()}.json.tmp").mkdir()
+    handler = startup_error.StartupErrorHandler(str(tmp_path))
     reported = []
     handler.handleError = reported.append
     record = _record("EngineCore failed to start.", RuntimeError("x"))

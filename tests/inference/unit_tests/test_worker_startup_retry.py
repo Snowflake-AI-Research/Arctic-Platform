@@ -12,7 +12,7 @@ import pytest
 if "vllm" not in sys.modules:
     vllm_module = types.ModuleType("vllm")
     vllm_module.__path__ = []
-    vllm_module.__version__ = "0.33.0"
+    vllm_module.__version__ = "0.34.0"
     scheduler_module = types.ModuleType("vllm.v1.core.sched.scheduler")
 
     def check_stop(*args, **kwargs):
@@ -40,6 +40,7 @@ if "vllm" not in sys.modules:
         module.__path__ = []
         sys.modules[name] = module
 
+from arctic_platform.inference.server import engine_builder as builder_mod
 from arctic_platform.inference.server import worker as worker_mod
 from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
@@ -47,7 +48,7 @@ from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifec
 def _install_fake_vllm(monkeypatch, async_llm_cls):
     vllm_mod = types.ModuleType("vllm")
     vllm_mod.__path__ = []
-    vllm_mod.__version__ = "0.33.0"
+    vllm_mod.__version__ = "0.34.0"
     plugins_mod = types.ModuleType("vllm.plugins")
     plugins_mod.load_general_plugins = lambda: None
     v1_mod = types.ModuleType("vllm.v1")
@@ -76,8 +77,18 @@ def test_is_address_in_use_error_walks_exception_chain():
     startup_error = RuntimeError("Engine core initialization failed")
     startup_error.__cause__ = bind_error
 
-    assert worker_mod._is_address_in_use_error(startup_error)
-    assert not worker_mod._is_address_in_use_error(RuntimeError("CUDA out of memory"))
+    assert builder_mod._is_address_in_use_error(startup_error)
+    assert not builder_mod._is_address_in_use_error(RuntimeError("CUDA out of memory"))
+
+
+def test_semi_p_restore_finds_an_address_in_use_cause():
+    from arctic_platform.inference.server import semip_engine
+
+    restore_error = RuntimeError("restore failed")
+    restore_error.__cause__ = OSError(98, "EADDRINUSE")
+
+    # Only the chain walk finds it: the message has no "address already in use" for the text fallback.
+    assert semip_engine._is_address_in_use(restore_error)
 
 
 @pytest.mark.parametrize("synced, checkpoint", [(["kv_b_proj"], None), (["q_b_proj"], ["q_b_proj", "kv_b_proj"])])
@@ -98,9 +109,9 @@ def test_initialize_rejects_kv_b_lora_on_mla_before_engine_start(monkeypatch, tm
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
     for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches",
-                 "ensure_xgrammar_stop_mask_fix", "ensure_spec_decode_grammar_fix"):
-        monkeypatch.setattr(worker_mod, name, lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
+                 "ensure_xgrammar_stop_mask_fix"):
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
     kwargs = {"model": "test-model", "lora_peft_config": {"target_modules": synced}}
     if checkpoint:
         (tmp_path / "adapter_config.json").write_text(json.dumps({"target_modules": checkpoint}))
@@ -113,8 +124,8 @@ def test_initialize_rejects_kv_b_lora_on_mla_before_engine_start(monkeypatch, tm
 @pytest.mark.parametrize("use_mla, targets", [(True, ["q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj"]), (False, ["kv_b_proj"])])
 def test_mla_lora_guard_allows_servable_targets(use_mla, targets):
     config = types.SimpleNamespace(use_mla=use_mla)
-    worker_mod._validate_mla_lora_targets(config, {"target_modules": targets})
-    worker_mod._validate_mla_lora_targets(config, None)
+    builder_mod._validate_mla_lora_targets(config, {"target_modules": targets})
+    builder_mod._validate_mla_lora_targets(config, None)
 
 
 def test_arctic_patch_fallback_stays_flag_independent(monkeypatch):
@@ -138,12 +149,13 @@ def test_arctic_patch_fallback_stays_flag_independent(monkeypatch):
         lambda: calls.append("arctic"),
     )
 
-    worker_mod._ensure_arctic_vllm_patches()
+    builder_mod._ensure_arctic_vllm_patches()
 
     assert calls == ["required", "arctic"]
 
 
-def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
+def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="arctic_platform.inference")
     calls = []
 
     class FakeEngineArgs:
@@ -169,12 +181,11 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
             return cls()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
     monkeypatch.setattr(
-        worker_mod,
+        builder_mod,
         "_create_async_engine_args",
         lambda kwargs, **_ignored: FakeEngineArgs(),
     )
@@ -183,12 +194,96 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
 
     worker_cls = InferenceWorker
     worker = worker_cls()
+    cleanups = []
+    worker._cleanup_registered_router_replay_shm = lambda: cleanups.append(True)
 
     asyncio.run(worker.initialize({"model": "test-model"}, model_id="job-1"))
 
     assert len(calls) == 2
+    assert cleanups == [True], "router-replay shm is released after each failed attempt"
+    assert sum("ran required vLLM patches:" in rec.getMessage() for rec in caplog.records) == 1
     assert worker.state == WorkerLifecycleState.READY
     assert isinstance(worker.llm, FakeAsyncLLM)
+
+
+def test_initialize_keeps_the_remapped_checkpoint_lora_dir(monkeypatch, tmp_path):
+    import tempfile
+
+    class FakeEngineArgs:
+        def create_engine_config(self):
+            return types.SimpleNamespace(
+                structured_outputs_config=types.SimpleNamespace(enable_in_reasoning=False),
+                model_config=types.SimpleNamespace(skip_tokenizer_init=True, architecture="LlamaForCausalLM"),
+            )
+
+    class FakeAsyncLLM:
+        @classmethod
+        def from_vllm_config(cls, vllm_config, stat_loggers):
+            return cls()
+
+    served_dir = tempfile.TemporaryDirectory(prefix="arctic-checkpoint-lora-")
+
+    async def load_lora(llm, lora_path):
+        return builder_mod.CheckpointLora(int_id=1, name="default", is_3d=False, served_dir=served_dir)
+
+    _install_fake_vllm(monkeypatch, FakeAsyncLLM)
+    for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches", "ensure_xgrammar_stop_mask_fix"):
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
+    monkeypatch.setattr(builder_mod, "_load_checkpoint_lora", load_lora)
+    (tmp_path / "adapter_config.json").write_text("{}")
+    worker = InferenceWorker()
+
+    asyncio.run(worker.initialize({"model": "test-model", "lora_adapter_path": str(tmp_path)}, model_id="job-1"))
+
+    # vLLM reloads an evicted adapter from this directory, so the worker must hold it.
+    assert worker._served_checkpoint_lora_dir is served_dir
+    assert os.path.isdir(served_dir.name)
+    assert worker._active_lora_int_id == 1
+
+
+@pytest.mark.parametrize(
+    "assigned, extra_env, at_engine_start",
+    [
+        ("5,0,4,3,7,6,1,2", None, "0,1,2,3,4,5,6,7"),
+        ("6,4,7,5", None, "4,5,6,7"),
+        ("10,2,9", None, "2,9,10"),
+        ("5,0,4,3", {"CUDA_VISIBLE_DEVICES": "3,0,4,5"}, "3,0,4,5"),
+        ("3", None, "3"),
+        ("GPU-b,GPU-a", None, "GPU-b,GPU-a"),
+        ("", None, None),
+        (None, None, None),
+    ],
+)
+def test_initialize_starts_engine_on_ascending_visible_devices(monkeypatch, assigned, extra_env, at_engine_start):
+    seen = []
+
+    class FakeEngineArgs:
+        def create_engine_config(self):
+            return types.SimpleNamespace(
+                structured_outputs_config=types.SimpleNamespace(enable_in_reasoning=False),
+                model_config=types.SimpleNamespace(skip_tokenizer_init=True, architecture="LlamaForCausalLM"),
+            )
+
+    class FakeAsyncLLM:
+        @classmethod
+        def from_vllm_config(cls, vllm_config, stat_loggers):
+            seen.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+            return cls()
+
+    _install_fake_vllm(monkeypatch, FakeAsyncLLM)
+    for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches", "ensure_xgrammar_stop_mask_fix"):
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda *args, **kwargs: FakeEngineArgs())
+    if assigned is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", assigned)
+
+    worker = InferenceWorker()
+    asyncio.run(worker.initialize({"model": "test-model"}, extra_env=extra_env))
+
+    assert seen == [at_engine_start]
 
 
 def test_initialize_drops_reasoning_parser_when_tokenizer_lacks_think_tokens(
@@ -221,12 +316,11 @@ def test_initialize_drops_reasoning_parser_when_tokenizer_lacks_think_tokens(
             return cls()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
     monkeypatch.setattr(
-        worker_mod,
+        builder_mod,
         "_create_async_engine_args",
         lambda kwargs, **_ignored: FakeEngineArgs(kwargs),
     )
@@ -264,11 +358,10 @@ def _initialize_with_failing_engine_core(monkeypatch, tmp_path):
             raise RuntimeError("Engine core initialization failed. See root cause above. Failed core proc(s): {}")
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
     worker = InferenceWorker()
 
     # A Ray worker's stdout/stderr are files under the session's logs/ directory.
@@ -296,7 +389,7 @@ def test_unreadable_console_keeps_original_startup_error(monkeypatch, tmp_path):
     def deny_open(path, *args, **kwargs):
         raise PermissionError(13, "Permission denied", str(path))
 
-    monkeypatch.setattr(worker_mod, "open", deny_open, raising=False)
+    monkeypatch.setattr(builder_mod, "open", deny_open, raising=False)
     exc = _initialize_with_failing_engine_core(monkeypatch, tmp_path)
     assert type(exc) is RuntimeError
     assert "See root cause above" in str(exc)
@@ -337,15 +430,14 @@ def _initialize_with_engine_attempts(monkeypatch, tmp_path, attempts):
     class FakeAsyncLLM:
         @classmethod
         def from_vllm_config(cls, vllm_config, stat_loggers):
-            seen_dirs.append(os.environ.get(worker_mod._STARTUP_ERROR_DIR_ENV))
+            seen_dirs.append(os.environ.get(builder_mod._STARTUP_ERROR_DIR_ENV))
             attempts[len(seen_dirs) - 1]()
 
     _install_fake_vllm(monkeypatch, FakeAsyncLLM)
-    monkeypatch.setattr(worker_mod, "_ensure_arctic_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "ensure_spec_decode_grammar_fix", lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
+    monkeypatch.setattr(builder_mod, "_ensure_arctic_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(builder_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_ATTEMPTS", str(len(attempts)))
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
     worker = InferenceWorker()
@@ -395,7 +487,7 @@ def test_initialize_failure_carries_the_engine_root_cause(monkeypatch, tmp_path)
     assert rendered.count("Engine console tail") == 1
     assert rendered.index("Root cause in") < rendered.index("Engine console tail")
     assert not os.path.exists(seen_dirs[0])
-    assert worker_mod._STARTUP_ERROR_DIR_ENV not in os.environ
+    assert builder_mod._STARTUP_ERROR_DIR_ENV not in os.environ
 
 
 def test_initialize_failure_without_a_record_is_raised_unchanged(monkeypatch, tmp_path, caplog):
@@ -415,7 +507,7 @@ def test_unreadable_record_keeps_the_original_error(monkeypatch, tmp_path, caplo
     def unreadable(directory):
         raise PermissionError(13, "Permission denied", directory)
 
-    monkeypatch.setattr(worker_mod, "earliest_startup_error", unreadable)
+    monkeypatch.setattr(builder_mod, "earliest_startup_error", unreadable)
     original = RuntimeError(_GENERIC_STARTUP_ERROR)
 
     exc, _ = _initialize_with_engine_attempts(
@@ -431,15 +523,15 @@ def test_unreadable_record_keeps_the_original_error(monkeypatch, tmp_path, caplo
 
 def test_capture_directory_failure_is_logged(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger=worker_mod.logger.name)
-    monkeypatch.delenv(worker_mod._STARTUP_ERROR_DIR_ENV, raising=False)
+    monkeypatch.delenv(builder_mod._STARTUP_ERROR_DIR_ENV, raising=False)
 
     def no_space(prefix):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(worker_mod.tempfile, "mkdtemp", no_space)
+    monkeypatch.setattr(builder_mod.tempfile, "mkdtemp", no_space)
 
-    assert worker_mod._begin_engine_startup_capture() is None
-    assert worker_mod._STARTUP_ERROR_DIR_ENV not in os.environ
+    assert builder_mod._begin_engine_startup_capture() is None
+    assert builder_mod._STARTUP_ERROR_DIR_ENV not in os.environ
     assert any("not recorded for this attempt" in record.getMessage() for record in caplog.records)
 
 
@@ -457,7 +549,7 @@ def test_record_from_a_previous_attempt_is_ignored(monkeypatch, tmp_path):
     assert "stale root" not in str(exc)
     assert len(set(seen_dirs)) == 2 and None not in seen_dirs
     assert not any(os.path.exists(directory) for directory in seen_dirs)
-    assert worker_mod._STARTUP_ERROR_DIR_ENV not in os.environ
+    assert builder_mod._STARTUP_ERROR_DIR_ENV not in os.environ
 
 
 class _OutOfMemoryError(RuntimeError):
@@ -483,7 +575,7 @@ def test_initialize_failure_of_another_type_keeps_its_type(monkeypatch, tmp_path
 def test_engine_startup_error_converts_only_a_plain_runtime_error(tmp_path, exc):
     (tmp_path / "1.json").write_text('{"process": "EngineCore", "type": "RuntimeError", "message": "x", "time": 1.0}')
 
-    assert worker_mod._engine_startup_error(exc, str(tmp_path)) is None
-    assert str(worker_mod._engine_startup_error(RuntimeError("generic"), str(tmp_path))) == (
+    assert builder_mod._engine_startup_error(exc, str(tmp_path)) is None
+    assert str(builder_mod._engine_startup_error(RuntimeError("generic"), str(tmp_path))) == (
         "generic\nRoot cause in EngineCore: RuntimeError: x"
     )

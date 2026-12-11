@@ -9,12 +9,12 @@ import torch
 import arctic_platform.inference.server.worker as worker_module
 from arctic_platform.inference.server import router_replay
 from arctic_platform.inference.server.router_replay import RouterReplayCacheTX
+from arctic_platform.inference.server.engine_builder import _pop_router_replay_engine_kwargs
 from arctic_platform.inference.server.worker import (
     InferenceWorker,
     WorkerLifecycleState,
     _has_string_stop,
     _normalize_stop_token_sequences,
-    _pop_router_replay_engine_kwargs,
     _result_from_output,
 )
 from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
@@ -242,7 +242,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
 @pytest.mark.parametrize("has_parent", [False, True], ids=["first-turn", "continuation"])
 def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent, width):
     ensure_router_replay_vllm_patches()
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state, worker._force_routes_enabled, worker._route_layers = WorkerLifecycleState.READY, True, 1
     cache = worker._router_replay_tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     parent = np.arange(2 * width * 2, dtype=np.uint16).reshape(2, width, 2) + 260

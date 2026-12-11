@@ -1006,6 +1006,25 @@ def test_render_checks_the_content_and_grammar_vllm_would_let_through(monkeypatc
 
 
 @pytest.mark.parametrize(
+    "tool_choice,structured_outputs,param",
+    [
+        (None, {"json_object": True}, "structured_outputs"),
+        ("required", None, "tool_choice"),
+        ({"type": "function", "function": {"name": "get_weather"}}, None, "tool_choice"),
+    ],
+)
+def test_muse_rejects_constraints_its_vllm_parsers_do_not_enforce(monkeypatch, tool_choice, structured_outputs, param):
+    engine = _probed_engine(monkeypatch, QWEN3_TOKENS, _qwen3_template, "MuseSparkForConditionalGeneration")
+    fields = {"tools": [{"type": "function", "function": {"name": "get_weather"}}], "tool_choice": tool_choice}
+    if tool_choice is None:
+        fields = {}
+    with pytest.raises(ChatInputError) as raised:
+        asyncio.run(engine.render(chat("Hi", **fields), structured_outputs))
+    assert (raised.value.code, raised.value.param) == ("invalid_chat_request", param)
+    assert engine.probes == 0
+
+
+@pytest.mark.parametrize(
     "content,param",
     [
         ([{"type": "image_url", "image_url": {"url": "http://169.254.169.254/"}}], "messages[0].content"),
