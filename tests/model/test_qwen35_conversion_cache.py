@@ -943,7 +943,7 @@ def test_qwen_dcp_capture_uses_original_source_before_converted_cache(
 
     monkeypatch.setattr(
         model_builder,
-        "capture_mtp_weights",
+        "capture_prediction_weights",
         capture,
     )
     monkeypatch.setattr(
@@ -1174,14 +1174,14 @@ def test_preserved_sidecar_close_broadcasts_failure_to_peers(monkeypatch):
 
     monkeypatch.setattr(mtp_weights.dist, "broadcast_object_list", broadcast)
     preserved = mtp_weights._PreservedExport(iter([("mtp.weight", torch.ones(1))]), frozenset({"mtp.weight"}))
-    generator = mtp_weights.finish_preserved_weight_export(preserved, set(), description="Qwen MTP")
+    generator = mtp_weights.finish_preserved_weight_export(preserved, description="Qwen MTP")
     assert next(generator)[0] == "mtp.weight"
     generator.close()
-    assert len(messages) == 2
+    assert len(messages) == 1
     assert "GeneratorExit" in messages[-1]
     rank[0] = 1
     with pytest.raises(RuntimeError, match="GeneratorExit"):
-        list(mtp_weights.finish_preserved_weight_export(preserved, set(), description="Qwen MTP"))
+        list(mtp_weights.finish_preserved_weight_export(preserved, description="Qwen MTP"))
     assert messages == []
 
 

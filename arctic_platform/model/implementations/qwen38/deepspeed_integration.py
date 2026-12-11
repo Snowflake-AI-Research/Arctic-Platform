@@ -86,7 +86,7 @@ def _build_iter_full_hf_weights(model: nn.Module):
         for name, tensor in ordinary(include_skipped=include_skipped):
             if include_skipped and parts > 1 and name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
                 prefix = name.removesuffix(".weight")
-                for index, shard in enumerate(tensor.tensor_split(parts, dim=0)):
+                for index, shard in enumerate(tensor.chunk(parts, dim=0)):
                     # HF sizes shards by backing storage, so split views need independent storage.
                     yield f"{prefix}.shard_{index}.weight", shard.clone()
                     del shard

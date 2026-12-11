@@ -66,6 +66,25 @@ def pack_sequences(data: dict[str, Any]) -> dict[str, Any]:
     return packed
 
 
+def packed_row_boundaries(cu_seqlens: torch.Tensor, device: torch.device | str) -> dict[str, Any]:
+    """The varlen model inputs that tell a packed ``[1, T]`` call's layers where its rows (``cu_seqlens``) start.
+
+    ``cu_seq_lens_*`` / ``max_length_*`` for attention and GatedDeltaNet's chunked rule, ``seq_idx`` (each token's
+    row) for its convolution: without them a linear-attention layer carries state from one row into the next.
+    """
+    cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32)
+    lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.long)
+    max_seqlen = int(lens.max().item())
+    seq_idx = torch.repeat_interleave(torch.arange(lens.numel(), device=cu_seqlens.device, dtype=torch.int32), lens)
+    return {
+        "cu_seq_lens_q": cu_seqlens,
+        "cu_seq_lens_k": cu_seqlens,
+        "max_length_q": max_seqlen,
+        "max_length_k": max_seqlen,
+        "seq_idx": seq_idx.unsqueeze(0),
+    }
+
+
 def pad_packed_for_model(packed: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """Pad a packed [1, T] dict to the next 256-token boundary for model forward."""
     cu_seqlens = packed["cu_seqlens"]
