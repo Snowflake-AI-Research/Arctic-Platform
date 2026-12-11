@@ -1,0 +1,335 @@
+"""``LocalStreams``: the worker's generation, read in-process with ``ClientStream``'s contract."""
+
+import asyncio
+import os
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+
+from cpu_support import load_library
+
+if os.environ.get("ARCTIC_RUN_GPU_TESTS") == "1":
+    pytest.skip(
+        "CPU fake-engine harness must run separately from GPU tests",
+        allow_module_level=True,
+    )
+
+load_library()
+from arctic_platform.inference.server import local_streams
+from arctic_platform.inference.server.engine_builder import CheckpointLora
+from arctic_platform.inference.server.local_streams import LocalStreams
+from arctic_platform.inference.server.streaming import StreamError, StreamLimits
+
+from test_chat_mode import (
+    THINK_THEN_ANSWER,
+    TOOL_CALL,
+    FakeChatEngine,
+    ScriptedEngine,
+    chat,
+    make_worker,
+    run_stream,
+)
+
+WIRE_FIELDS = ("version", "sequence", "request_id")
+
+
+class BlockingEngine(ScriptedEngine):
+    """Yields one delta, then waits until aborted or released."""
+
+    def __init__(self):
+        super().__init__(["a", "b"], 131072)
+        self.release = asyncio.Event()
+        self.active = set()
+        self.aborted = []
+
+    async def generate(self, prompt, params, request_id, **kwargs):
+        self.calls.append((prompt, params, kwargs))
+        self.active.add(request_id)
+        try:
+            yield SimpleNamespace(
+                prompt_token_ids=[1, 2],
+                outputs=[SimpleNamespace(index=0, text="a", token_ids=[1], finish_reason=None, logprobs=None)],
+            )
+            await self.release.wait()
+            yield SimpleNamespace(
+                prompt_token_ids=[1, 2],
+                outputs=[SimpleNamespace(index=0, text="b", token_ids=[2], finish_reason="stop", logprobs=None)],
+            )
+        finally:
+            self.active.discard(request_id)
+
+    async def abort(self, request_id):
+        self.aborted.append(request_id)
+
+
+class FailingEngine(ScriptedEngine):
+    def __init__(self, exc):
+        super().__init__(["a"], 131072)
+        self.exc = exc
+        self.aborted = []
+
+    async def generate(self, prompt, params, request_id, **kwargs):
+        raise self.exc
+        yield  # pragma: no cover
+
+    async def abort(self, request_id):
+        self.aborted.append(request_id)
+
+
+def make_host(llm=None, *, script=THINK_THEN_ANSWER, chat_engine=None, checkpoint_lora=None):
+    built = SimpleNamespace(
+        llm=llm or ScriptedEngine(script, 131072),
+        chat_model=None,
+        chat_only_reasoner=False,
+        checkpoint_lora=checkpoint_lora,
+    )
+    host = LocalStreams(built)
+    host._stream_sampling_params = lambda params: params
+    host._stream_chat_engine = chat_engine or FakeChatEngine()
+    return host
+
+
+async def read_all(stream):
+    events = []
+    async with stream:
+        async for event in stream:
+            events.append(event)
+            if event["type"] in ("completed", "terminal_error"):
+                break
+    return events
+
+
+def without_wire(events):
+    return [{k: v for k, v in event.items() if k not in WIRE_FIELDS} for event in events]
+
+
+@pytest.mark.parametrize(
+    "script, prompt, params",
+    [
+        (THINK_THEN_ANSWER, chat("What is 2+2?"), {}),
+        (TOOL_CALL, chat("Weather in Paris?"), {}),
+        (THINK_THEN_ANSWER, chat("Twice"), {"n": 2}),
+        (THINK_THEN_ANSWER, [5, 6, 7], {"max_tokens": 3}),
+    ],
+)
+def test_events_match_the_workers_stream(script, prompt, params):
+    async def run():
+        worker_events = await run_stream(make_worker(script=script), prompt, params)
+        host = make_host(script=script)
+        local_events = await read_all(host.stream_generate("req-1", prompt, params))
+        return worker_events, local_events
+
+    worker_events, local_events = asyncio.run(run())
+    assert without_wire(local_events) == without_wire(worker_events)
+    assert [e["sequence"] for e in local_events] == list(range(len(local_events)))
+    assert all(e["version"] == 1 and e["request_id"] == "req-1" for e in local_events)
+
+
+def test_completed_stream_is_retired_and_its_abort_is_confirmed():
+    async def run():
+        host = make_host()
+        events = await read_all(host.stream_generate("req-1", chat("Hi")))
+        return host, events, await host.abort("req-1"), await host.abort("other")
+
+    host, events, retired, unknown = asyncio.run(run())
+    assert events[-1]["type"] == "completed"
+    assert host._streams == {}
+    assert retired == {"status": "already_terminal"}
+    assert unknown == {"status": "not_found"}
+
+
+def test_a_retired_request_id_is_refused():
+    async def run():
+        host = make_host()
+        await read_all(host.stream_generate("req-1", chat("Hi")))
+        host.stream_generate("req-1", chat("Hi"))
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        asyncio.run(run())
+
+
+def test_engine_failure_ends_with_a_terminal_error_and_aborts_the_engine_request():
+    from vllm.exceptions import VLLMValidationError
+
+    async def run():
+        llm = FailingEngine(VLLMValidationError("too long", parameter="input_tokens", value=9))
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2])
+        events = await read_all(stream)
+        return llm, stream, events
+
+    llm, stream, events = asyncio.run(run())
+    [event] = events
+    assert event["type"] == "terminal_error"
+    assert event["code"] == "context_length_exceeded"
+    assert event["context_limit_source"] == "prompt"
+    assert llm.aborted == [stream.attempt_id]
+
+
+def test_engine_death_is_reported_as_an_engine_error_and_refuses_later_streams():
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    async def run():
+        host = make_host(FailingEngine(EngineDeadError()))
+        first = await read_all(host.stream_generate("req-1", [1, 2]))
+        with pytest.raises(StreamError) as later:
+            await read_all(host.stream_generate("req-2", [1, 2]))
+        return host, first, later.value
+
+    host, first, later = asyncio.run(run())
+    assert first[0]["code"] == "engine_error"
+    assert host.engine_dead
+    assert later.code == "engine_error"
+
+
+def test_closing_mid_stream_aborts_the_engine_request():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2])
+        first = await stream.__anext__()
+        reader = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.01)
+        status = await host.abort("req-1")
+        with pytest.raises(StreamError) as ended:
+            await reader
+        return llm, stream, first, status, ended.value
+
+    llm, stream, first, status, ended = asyncio.run(run())
+    assert first["type"] == "delta"
+    assert status == {"status": "aborted"}
+    assert ended.code == "cancelled"
+    assert llm.aborted == [stream.attempt_id]
+    assert llm.active == set()
+    assert stream.closed
+
+
+def test_a_cancelled_read_aborts_the_engine_request():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2])
+        await stream.__anext__()
+        reader = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.01)
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+        return llm, stream, await host.abort("req-1")
+
+    llm, stream, status = asyncio.run(run())
+    assert stream.error == "stream_interrupted"
+    assert llm.aborted == [stream.attempt_id]
+    assert llm.active == set()
+    assert status == {"status": "already_terminal"}
+
+
+def test_the_deadline_ends_a_read_and_aborts_the_engine_request():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2], limits=StreamLimits(timeout_s=0.2))
+        await stream.__anext__()
+        with pytest.raises(StreamError) as ended:
+            await stream.__anext__()
+        return llm, stream, ended.value
+
+    llm, stream, ended = asyncio.run(run())
+    assert ended.code == "deadline_exceeded"
+    assert llm.aborted == [stream.attempt_id]
+
+
+def test_a_reader_that_stops_reading_is_cut_off():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2], limits=StreamLimits(stall_timeout_s=0.2))
+        await stream.__anext__()
+        await asyncio.sleep(0.5)
+        return llm, stream
+
+    llm, stream = asyncio.run(run())
+    assert stream.error == "consumer_stalled"
+    assert llm.aborted == [stream.attempt_id]
+
+
+def test_an_unconfirmed_abort_withholds_the_engine_from_later_streams():
+    async def run():
+        llm = BlockingEngine()
+
+        async def failing_abort(request_id):
+            raise RuntimeError("engine abort failed")
+
+        llm.abort = failing_abort
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2])
+        await stream.__anext__()
+        status = await host.abort("req-1")
+        again = await host.abort("req-1")
+        with pytest.raises(StreamError) as later:
+            await read_all(host.stream_generate("req-2", [1, 2]))
+        return status, again, later.value
+
+    status, again, later = asyncio.run(run())
+    assert status == {"status": "cleanup_unconfirmed"}
+    assert again == {"status": "cleanup_unconfirmed"}
+    assert later.code == "engine_error"
+
+
+def test_streams_past_the_workers_cap_are_refused(monkeypatch):
+    monkeypatch.setattr(local_streams, "MAX_WORKER_STREAMS", 1)
+
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        first = host.stream_generate("req-1", [1, 2])
+        await first.__anext__()
+        with pytest.raises(StreamError) as refused:
+            await read_all(host.stream_generate("req-2", [1, 2]))
+        await host.abort_all()
+        return refused.value
+
+    assert asyncio.run(run()).code == "stream_capacity_exceeded"
+
+
+def test_an_abort_before_the_first_read_never_starts_the_engine():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        host.stream_generate("req-1", [1, 2])
+        return llm, await host.abort("req-1")
+
+    llm, status = asyncio.run(run())
+    assert status == {"status": "not_started"}
+    assert llm.calls == []
+
+
+def test_the_checkpoint_adapter_serves_every_stream(monkeypatch):
+    # The CPU harness's vLLM has no LoRA module; the request is only recorded here.
+    request_module = types.ModuleType("vllm.lora.request")
+    request_module.LoRARequest = lambda **fields: SimpleNamespace(**fields)
+    monkeypatch.setitem(sys.modules, "vllm.lora", types.ModuleType("vllm.lora"))
+    monkeypatch.setitem(sys.modules, "vllm.lora.request", request_module)
+
+    async def run():
+        llm = ScriptedEngine(THINK_THEN_ANSWER, 131072)
+        host = make_host(llm, checkpoint_lora=CheckpointLora(int_id=7, name="ckpt", is_3d=True))
+        await read_all(host.stream_generate("req-1", chat("Hi")))
+        return llm
+
+    [(_, _, kwargs)] = asyncio.run(run()).calls
+    adapter = kwargs["lora_request"]
+    assert (adapter.lora_name, adapter.lora_int_id, adapter.lora_path) == ("ckpt", 7, "arctic-nccl://ckpt")
+    assert adapter.is_3d_lora_weight is True
+    assert adapter.load_inplace is False
+
+
+def test_invalid_requests_are_refused_before_a_stream_exists():
+    host = make_host()
+    with pytest.raises(ValueError):
+        host.stream_generate("", [1, 2])
+    with pytest.raises(TypeError):
+        host.stream_generate("req-1", [1, 2], limits={"timeout_s": 1})
+    assert host._streams == {}
