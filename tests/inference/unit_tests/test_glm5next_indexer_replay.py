@@ -1,5 +1,6 @@
 """GLM-5.3 sampler capture in vLLM."""
 
+import threading
 import types
 
 import pytest
@@ -91,7 +92,7 @@ def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monke
     pools = torch.tensor([[1, 2, 0, 0], [2, 5, 4, 1]], dtype=torch.int32)
     torch.testing.assert_close(writes[1:3, layers:].flatten(1), pools.repeat(1, 2))
     assert writes[[0, 3]].eq(0).all() and writes[:, :layers].eq(0).all()
-    assert len(calls) == 2  # restore the local token batch once per main-model indexer
+    assert len(calls) == 1  # restore the local token batch once for both main-model indexers
 
     # Four pools fill two routing rows, but their high bits cannot fill a row.
     model_config.max_model_len = text.index_kpool * 2**16 + 1
@@ -99,8 +100,10 @@ def test_sampler_captures_each_sparse_layers_pools_past_the_decoder_layers(monke
         routed_experts_capturer._get_routed_experts_shape(vllm_config)
 
 
-def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
-    """One step of GLM-5.3 routes and pool codes through the real wrappers and vLLM capturer, as vLLM returns it."""
+def _glm53(monkeypatch, max_model_len, max_tokens, switch=True, dp_rank=0):
+    """GLM-5.3's capture bound through the real wrappers to vLLM's capturer. Each sparse layer's indexer op, as vLLM's,
+    writes its selection into the top-k buffer all layers share and returns that buffer; a test passes the selected
+    token indices as the op's hidden states. ``captures`` holds the shape of each vLLM capture call's ids."""
     text = types.SimpleNamespace(
         model_type="glm5_next_text",
         layer_types=["deepseek_sparse_attention" if i in GLM53_SPARSE else "linear_attention" for i in range(45)],
@@ -118,16 +121,18 @@ def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
     vllm_config = types.SimpleNamespace(
         model_config=model_config,
         additional_config={"arctic_router_replay_indexer": True} if switch else {},
-        parallel_config=types.SimpleNamespace(data_parallel_rank=0, tensor_parallel_size=1),
+        parallel_config=types.SimpleNamespace(data_parallel_rank=dp_rank, tensor_parallel_size=1),
     )
-    # The indexer returns token indices; a pool code is (last token of the pool) // 4 + 1, and 0 an unused slot.
-    tokens = 4 * (codes - 1)[..., None] + torch.arange(4)
-    selected = torch.where(codes[..., None] > 0, tokens, -1).flatten(-2).to(torch.int32)
+    topk = torch.full((max_tokens, text.index_topk), -1, dtype=torch.int32)
+
+    def select(hidden_states):
+        topk[: len(hidden_states)] = hidden_states
+        return topk
 
     class Op(torch.nn.Module):
-        def __init__(self, layer):
+        def __init__(self):
             super().__init__()
-            self._forward_method = lambda hidden_states, *args, **kwargs: selected[:, GLM53_SPARSE.index(layer)]
+            self._forward_method = select
 
         def forward(self, *args, **kwargs):
             return self._forward_method(*args, **kwargs)
@@ -135,7 +140,7 @@ def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
     class Indexer(torch.nn.Module):
         def __init__(self, layer):
             super().__init__()
-            self.vllm_config, self.config, self.indexer_op = vllm_config, text, Op(layer)
+            self.vllm_config, self.config, self.indexer_op = vllm_config, text, Op()
             self.prefix = f"language_model.model.layers.{layer}.self_attn.indexer"
             self.topk_tokens, self.index_kpool = text.index_topk, text.index_kpool
 
@@ -153,19 +158,54 @@ def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
     ):
         monkeypatch.setattr(owner, name, getattr(owner, name))
     ensure_router_replay_vllm_patches()
+    capture, captures = routed_experts_capturer.RoutedExpertsCapturer.capture, []
+
+    def counted_capture(self, layer_id, topk_ids):
+        captures.append(topk_ids.shape)
+        capture(self, layer_id, topk_ids)
+
+    monkeypatch.setattr(routed_experts_capturer.RoutedExpertsCapturer, "capture", counted_capture)
     monkeypatch.setattr(routed_experts_capturer, "current_platform", types.SimpleNamespace(device_type="cpu"))
     monkeypatch.setattr(routed_experts_capturer, "dbo_current_ubatch_token_offset", lambda: 0)
-    ctx = types.SimpleNamespace(dp_metadata=None, batch_descriptor=types.SimpleNamespace(num_tokens=len(codes)))
+    ctx = types.SimpleNamespace(dp_metadata=None, batch_descriptor=None)
     monkeypatch.setattr(routed_experts_capturer, "get_forward_context", lambda: ctx)
-    model = torch.nn.ModuleList([Indexer(i) for i in GLM53_SPARSE] + [Router(i) for i in range(GLM53_LAYERS)])
-    capturer = routed_experts_capturer.RoutedExpertsCapturer(len(codes), vllm_config)
-    aux_worker.bind_routed_experts_capturer(model, capturer)
-    for module in model:
-        if isinstance(module, Indexer):
-            module.indexer_op(torch.zeros(len(codes), 4))
-        else:
-            module.capture_fn(routes[:, module.layer_id])
-    return capturer.snapshot_routing_data(len(codes))
+    indexers, routers = [Indexer(i) for i in GLM53_SPARSE], [Router(i) for i in range(GLM53_LAYERS)]
+    capturer = routed_experts_capturer.RoutedExpertsCapturer(max_tokens, vllm_config)
+    aux_worker.bind_routed_experts_capturer(torch.nn.ModuleList(indexers + routers), capturer)
+    ops = [indexer.indexer_op for indexer in indexers]
+    return types.SimpleNamespace(capturer=capturer, ops=ops, routers=routers, topk=topk, captures=captures)
+
+
+def _selections(codes):
+    """Each sparse layer's selected token indices for pool codes [tokens, sparse layers, pools]."""
+    # The indexer returns token indices; a pool code is (last token of the pool) // 4 + 1, and 0 an unused slot.
+    tokens = 4 * (codes - 1)[..., None] + torch.arange(4)
+    return torch.where(codes[..., None] > 0, tokens, -1).flatten(-2).to(torch.int32).unbind(1)
+
+
+def _codes(tokens, max_model_len, seed):
+    """Pool codes [tokens, sparse layers, pools] up to the window's largest, the last slots unused."""
+    max_code = (max_model_len - 1) // 4
+    gen = torch.Generator().manual_seed(seed)
+    codes = torch.randint(1, max_code + 1, (tokens, len(GLM53_SPARSE), GLM53_POOLS), generator=gen)
+    codes[:, :, 0], codes[:, :, -3:] = max_code, 0
+    return codes
+
+
+def _recorded(capturer):
+    """Every buffer row's pool codes [rows, sparse layers, pools], decoded from vLLM's snapshot as the trainer does."""
+    record = capturer.snapshot_routing_data(capturer.device_buffer.shape[0]).long()[:, GLM53_LAYERS:]
+    return record_layout.pool_codes(record.unflatten(1, (len(GLM53_SPARSE), -1)).flatten(2), GLM53_POOLS)
+
+
+def _glm53_capture(monkeypatch, max_model_len, switch, codes, routes):
+    """One step of GLM-5.3 routes and pool codes through the real wrappers and vLLM capturer, as vLLM returns it."""
+    glm = _glm53(monkeypatch, max_model_len, len(codes), switch)
+    for op, selected in zip(glm.ops, _selections(codes)):
+        op(selected)
+    for router in glm.routers:
+        router.capture_fn(routes[:, router.layer_id])
+    return glm.capturer.snapshot_routing_data(len(codes))
 
 
 @pytest.mark.parametrize(
@@ -213,3 +253,73 @@ def test_switch_off_captures_only_the_routing_rows(monkeypatch):
     record = _glm53_capture(monkeypatch, 524288, False, codes, routes)
     assert record.dtype == torch.uint16 and record.shape == (3, GLM53_LAYERS, 8)
     torch.testing.assert_close(record.long(), routes)
+
+
+def test_one_capture_records_every_sparse_layers_pools_of_a_small_forward(monkeypatch):
+    glm = _glm53(monkeypatch, 524289, max_tokens=33)  # 3 tokens x 11 sparse layers fill one layer's full batch
+    codes = _codes(3, 524289, seed=1)
+    for op, selected in zip(glm.ops, _selections(codes)):
+        returned = op(selected)
+        assert returned is glm.topk and torch.equal(returned[:3], selected)
+        returned.fill_(0)  # the caller reuses the top-k buffer in place
+    assert glm.captures == [(3, len(GLM53_SPARSE) * (64 + 4 * 2) * 8)]  # two bit planes
+    recorded = _recorded(glm.capturer)
+    assert torch.equal(recorded[:3], codes) and recorded[3:].eq(0).all()
+
+
+@pytest.mark.parametrize("max_model_len", [262144, 262145, 524289], ids=["16-bit", "one-plane", "two-planes"])
+@pytest.mark.parametrize(("max_tokens", "captures"), [(66, 1), (65, 11)], ids=["one-capture", "per-layer"])
+def test_each_layers_pools_reach_this_dp_ranks_rows_at_the_microbatch_offset(
+    monkeypatch, max_model_len, max_tokens, captures
+):
+    # DP rank 1 owns tokens 2-4 of the 6 the indexers see; its microbatch starts at buffer row 5.
+    glm = _glm53(monkeypatch, max_model_len, max_tokens, dp_rank=1)
+    dp = types.SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([2, 3, 1]))
+    ctx = types.SimpleNamespace(dp_metadata=dp, batch_descriptor=None)
+    monkeypatch.setattr(routed_experts_capturer, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(routed_experts_capturer, "dbo_current_ubatch_token_offset", lambda: 5)
+    codes = _codes(6, max_model_len, seed=2)
+    for op, selected in zip(glm.ops, _selections(codes)):
+        op(selected)
+    assert len(glm.captures) == captures
+    recorded = _recorded(glm.capturer)
+    assert torch.equal(recorded[5:8], codes[2:5])
+    assert recorded[:5].eq(0).all() and recorded[8:].eq(0).all()
+
+
+def test_microbatch_threads_interleaving_their_layers_capture_their_own_rows(monkeypatch):
+    glm = _glm53(monkeypatch, 524289, max_tokens=64)
+    ubatch = threading.local()
+    monkeypatch.setattr(routed_experts_capturer, "dbo_current_ubatch_token_offset", lambda: ubatch.offset)
+    codes = {0: _codes(2, 524289, seed=3), 2: _codes(3, 524289, seed=4)}  # by microbatch token offset
+    turn = {0: threading.Event(), 2: threading.Event()}
+
+    def run(offset, other):  # as vLLM's microbatch threads, one runs at a time and they alternate layers
+        ubatch.offset = offset
+        for op, selected in zip(glm.ops, _selections(codes[offset])):
+            assert turn[offset].wait(10)
+            turn[offset].clear()
+            op(selected)
+            turn[other].set()
+
+    threads = [threading.Thread(target=run, args=(0, 2)), threading.Thread(target=run, args=(2, 0))]
+    for thread in threads:
+        thread.start()
+    turn[0].set()
+    for thread in threads:
+        thread.join(30)
+    assert len(glm.captures) == 2
+    recorded = _recorded(glm.capturer)
+    assert torch.equal(recorded[:2], codes[0]) and torch.equal(recorded[2:5], codes[2])
+
+
+def test_a_forward_cut_short_records_nothing_and_leaves_nothing_for_the_next(monkeypatch):
+    glm = _glm53(monkeypatch, 262145, max_tokens=33)
+    for op, selected in zip(glm.ops[:6], _selections(_codes(2, 262145, seed=5))):
+        op(selected)
+    assert not glm.captures and glm.capturer.device_buffer.eq(0).all()
+    codes = _codes(3, 262145, seed=6)
+    for op, selected in zip(glm.ops, _selections(codes)):
+        op(selected)
+    assert torch.equal(_recorded(glm.capturer)[:3], codes)
+

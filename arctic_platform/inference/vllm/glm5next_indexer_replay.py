@@ -21,6 +21,7 @@ layout of ``arctic_platform.common.glm5next_indexer_replay``.
 """
 
 import sys
+import threading
 from copy import copy
 from functools import partial
 
@@ -70,17 +71,26 @@ def ensure_glm5next_indexer_replay() -> None:
         rows, _, max_pool_code = layout
         return num_layers + sparse * rows, max(num_experts, min(max_pool_code, UINT16_MAX) + 1), top_k
 
-    def capture_pools(op, module, capture, planes, hidden_states, *args, **kwargs):
+    def capture_pools(op, module, capture, planes, index, sparse, all_capture, pending, hidden_states,
+                      *args, **kwargs):
         topk_indices = op(hidden_states, *args, **kwargs)
-        k = module.index_kpool
+        k, n = module.index_kpool, hidden_states.shape[0]
         # The last token distinguishes complete pools from a short prefill's partial tail.
-        last = topk_indices[: hidden_states.shape[0], k - 1 : module.topk_tokens : k]
-        codes = torch.div(last, k, rounding_mode="floor") + 1
-        capture(0, pool_entries(codes, planes))
+        last = topk_indices[:n, k - 1 : module.topk_tokens : k]
+        pools = torch.div(last, k, rounding_mode="floor")
+        # All layers' pools wait for one capture at the last sparse layer while they fit one layer's at a full batch.
+        if n * sparse > all_capture.device_buffer.shape[0]:
+            capture(0, pool_entries(pools + 1, planes))
+            return topk_indices
+        pending.pools = [*pending.pools, pools] if index else [pools]
+        if index == sparse - 1:
+            codes, pending.pools = torch.stack(pending.pools, 1).add_(1), None
+            all_capture.capture(0, pool_entries(codes, planes).flatten(1))
         return topk_indices
 
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
+        pending = threading.local()  # vLLM runs microbatches in threads, each capturing at its own token offset
         for module in model.modules():
             vllm_config = getattr(module, "vllm_config", None)
             if getattr(module, "indexer_op", None) is None or vllm_config is None:
@@ -94,16 +104,21 @@ def ensure_glm5next_indexer_replay() -> None:
                 continue
             op = module.indexer_op
             rows, planes, _ = layout
-            first_row = num_layers + sparse_layers(module.config).index(layer) * rows
+            sparse = sparse_layers(module.config)
+            index = sparse.index(layer)
+            first_row = num_layers + index * rows
 
             # The same vLLM capture operation restores DP/TP rows and offsets microbatches for the whole pool list.
-            pool_capture = copy(capturer)
+            pool_capture, all_capture = copy(capturer), copy(capturer)
             width = rows * module.config.num_experts_per_tok
             pool_capture.shape_per_token = (1, width)
             pool_capture.device_buffer = capturer.device_buffer[:, first_row : first_row + rows].view(-1, 1, width)
+            all_rows = capturer.device_buffer[:, num_layers : num_layers + len(sparse) * rows]
+            all_capture.device_buffer = all_rows.view(-1, 1, len(sparse) * width)
 
             # CustomOp dispatches through the method it bound at construction.
-            op._forward_method = partial(capture_pools, op._forward_method, module, pool_capture.capture, planes)
+            op._forward_method = partial(capture_pools, op._forward_method, module, pool_capture.capture, planes,
+                                          index, len(sparse), all_capture, pending)
 
     bind_with_indexers._arctic_indexer_replay = True  # type: ignore[attr-defined]
     routed_experts_capturer._get_routed_experts_shape = widened_shape
