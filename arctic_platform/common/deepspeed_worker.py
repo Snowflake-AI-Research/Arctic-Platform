@@ -560,7 +560,9 @@ class DeepSpeedWorker:
             tok = torch.tensor([local_tokens], device=self._device, dtype=torch.long)
             torch.distributed.all_reduce(tok, op=torch.distributed.ReduceOp.SUM)
             global_tokens = int(tok.item())
-        meta_data["global_num_tokens"] = global_tokens
+        # meta["loss_token_normalizer"]: constant denominator instead of this step's token count (sft_ce only).
+        fixed = meta_data.get("loss_token_normalizer")
+        meta_data["global_num_tokens"] = float(fixed) if fixed else global_tokens
         dp_sp_world_size(self.world_size, self.sp_size)
         meta_data["dp_size"] = self.world_size
 

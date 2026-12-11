@@ -274,7 +274,8 @@ def _split_value(val, num_chunks: int):
                 f"{num_chunks}. The client must send at least one sample per "
                 "DP worker."
             )
-        return list(torch.tensor_split(val, num_chunks, dim=0))
+        # clone: a tensor_split view pickles its whole parent storage, i.e. every shard would carry the full batch
+        return [chunk.clone() for chunk in torch.tensor_split(val, num_chunks, dim=0)]
     if isinstance(val, list):
         if len(val) < num_chunks:
             raise ValueError(
@@ -367,20 +368,45 @@ def _refuse_media_split(batch_data) -> None:
     The cutter slices every tensor by its first dimension, but media leaves count patches (``pixel_values``) or
     items (grids, row ids) rather than rows, and row ids are global to the batch: a cut would hand each worker
     pixels and grids of other rows. A caller that splits a media batch by its rows first (``select_rows`` and
-    ``select_media_rows`` in ``common.packing``, as a service's dispatch does) sends each worker its own batch.
+    ``select_media_rows`` in ``common.packing``, as a service's dispatch does) sends each worker its own batch,
+    or sends a list of microbatches that ``_media_row_split`` lets this server cut by rows.
     """
     from arctic_platform.common.packing import MediaBatchError
+
+    keys = _media_keys_sent(batch_data)
+    if keys:
+        raise MediaBatchError(
+            f"this server splits a batch across DP workers by its first dimension, which media leaves {keys} do not"
+            " share: split a media batch by its rows before sending it (select_rows and select_media_rows), send"
+            " a list of microbatches with meta['spatial_merge_size'], or use one worker"
+        )
+
+
+def _media_keys_sent(batch_data) -> list[str]:
     from arctic_platform.common.packing import registered_media_keys
 
     media_keys = registered_media_keys()
     microbatches = batch_data if isinstance(batch_data, list) else [batch_data]
-    keys = sorted({key for mb in microbatches if isinstance(mb, dict) for key in mb if key in media_keys})
-    if keys:
-        raise MediaBatchError(
-            f"this server splits a batch across DP workers by its first dimension, which media leaves {keys} do not"
-            " share: split a media batch by its rows before sending it (select_rows and select_media_rows), or use"
-            " one worker"
-        )
+    sent = {key for mb in microbatches if isinstance(mb, dict) for key, val in mb.items() if val is not None}
+    return sorted(sent & media_keys)
+
+
+def _media_row_split(batch_data, meta_data: dict):
+    """``(spec, spatial_merge_size)`` to cut each microbatch's media with its rows, or ``None`` for a batch without.
+
+    The server holds no model config, so a list of microbatches carrying media names its vision tower's merge
+    factor in ``meta["spatial_merge_size"]``, and its leaves follow ``QWEN_VL_MEDIA_SPEC``. Any other batch with
+    media is refused (``_refuse_media_split``).
+    """
+    from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
+
+    keys = _media_keys_sent(batch_data)
+    if not keys:
+        return None
+    merge = meta_data.get("spatial_merge_size")
+    if not isinstance(batch_data, list) or merge is None or not set(keys) <= QWEN_VL_MEDIA_SPEC.keys:
+        _refuse_media_split(batch_data)
+    return QWEN_VL_MEDIA_SPEC, int(merge)
 
 
 def sequence_parallel_worker_groups(worker_info: list[dict] | None, num_workers: int, sp_size: int) -> list[list[int]]:
@@ -466,8 +492,7 @@ def _split_batch(
 
     reorder_indices = None
     meta_data = dict(meta_data)
-    if dp_size > 1:
-        _refuse_media_split(batch_data)
+    media_split = _media_row_split(batch_data, meta_data) if dp_size > 1 else None
     meta_data.update(dp_size=dp_size)
 
     if isinstance(batch_data, list):
@@ -480,7 +505,7 @@ def _split_batch(
             mb = dict(mb)  # shallow copy before optional in-place reconstruct
             if meta_data.get("drop_position_ids", False) and "position_ids" not in mb:
                 reconstruct_position_ids_(mb)
-            mb_shards = split_dict(mb, dp_size)
+            mb_shards = split_media_batch(mb, dp_size, *media_split) if media_split else split_dict(mb, dp_size)
             for group, shard in zip(groups, mb_shards):
                 for index in group:
                     per_worker[index].append(dict(shard))

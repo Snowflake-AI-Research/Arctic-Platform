@@ -101,6 +101,33 @@ def lm_head_weight_is_tied_to_input_embedding(model: Any) -> bool:
     return _same_tensor_storage(head_weight, input_weight)
 
 
+def uniform_tile_shards(n_rows: int, chunk_rows: int, device) -> int:
+    """``TiledLogProbEntropy`` shard count agreed by every rank (the max of the local counts).
+
+    Under ZeRO-3 each tile's ``lm_head`` call gathers the weight collectively, so ranks with different tile counts
+    (e.g. different supervised-token counts) deadlock. Pair with :func:`pad_rows_for_shards`.
+    """
+    shards = max(1, -(int(n_rows) // -int(chunk_rows)))
+    if (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        t = torch.tensor([shards], device=device, dtype=torch.long)
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX)
+        shards = int(t.item())
+    return shards
+
+
+def pad_rows_for_shards(x: torch.Tensor, shards: int) -> torch.Tensor:
+    """Zero-pad dim 0 to a positive multiple of ``shards`` so ``torch.chunk`` yields exactly ``shards`` tiles."""
+    n = x.shape[0]
+    target = shards * max(1, -(n // -shards))
+    if target == n:
+        return x
+    return torch.cat([x, x.new_zeros((target - n,) + tuple(x.shape[1:]))], dim=0)
+
+
 def deepspeed_lm_head_compute_params(model: Any) -> tuple[list[torch.nn.Parameter], bool]:
     """LM-head params and whether their reduction is owned by the tied embedding path."""
     head = getattr(model, "lm_head", None)
