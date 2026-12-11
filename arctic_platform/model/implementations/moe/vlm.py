@@ -191,6 +191,19 @@ def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
     vision_encoder.register_forward_pre_hook(drop_text_boundaries, with_kwargs=True)
 
 
+def keep_vision_attention_off_flash_attention_4(vision_encoder: nn.Module) -> None:
+    """Run ``vision_encoder``'s attention with SDPA when its config names FlashAttention 4.
+
+    FlashAttention 4's backward fails to compile for the head size of Qwen3.5's vision towers (72, 1152 over 16
+    heads), so a job that trains the tower fails at its first backward. The tower attends within each image, which
+    SDPA runs one image at a time; the text model keeps FlashAttention 4. Call it before ``keep_attention_local_in``,
+    which reads the implementation the tower's config names.
+    """
+    config = getattr(vision_encoder, "config", None)
+    if getattr(config, "_attn_implementation", None) == "flash_attention_4":
+        config._attn_implementation = "sdpa"
+
+
 # Set on every module of a vision tower whose attention stays local: each rank runs its own images whole.
 _LOCAL_ATTENTION_ATTR = "_arctic_local_attention"
 

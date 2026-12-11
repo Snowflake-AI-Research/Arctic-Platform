@@ -144,6 +144,7 @@ def _attach_vlm_media_support(model) -> None:
     from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
     from arctic_platform.model.implementations.moe.vlm import keep_attention_local_in
     from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
+    from arctic_platform.model.implementations.moe.vlm import keep_vision_attention_off_flash_attention_4
 
     config = getattr(model, "config", None)
     model_type = getattr(config, "model_type", None) or ""
@@ -153,6 +154,7 @@ def _attach_vlm_media_support(model) -> None:
     vision = get_vision_encoder(model)
     if vision is not None:
         keep_text_varlen_kwargs_out_of(vision)
+        keep_vision_attention_off_flash_attention_4(vision)
         keep_attention_local_in(vision)
 
     if model_type == "qwen3_5":
