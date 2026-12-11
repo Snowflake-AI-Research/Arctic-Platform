@@ -457,9 +457,7 @@ cut-offs, and the abort statuses. It differs from a worker's stream in that:
 - No `RequestRecord` is pushed per stream (the scheduler's request metrics belong
   to the replica pool); the server's own metrics count its requests.
 - As on a worker, a stop that interrupts the final close of the engine's output
-  counts as an unconfirmed cleanup. A worker is then quarantined; here every
-  later stream is refused, so the server should leave service; `streaming_status()`
-  reports it.
+  counts as an unconfirmed cleanup (a worker is then quarantined).
 - There is no pause, sleep or weight-sync lifecycle, so no lifecycle gate. After
   an unconfirmed cleanup or an engine death every later stream is refused with
   `engine_error`; `streaming_status()` reports both, for the server's health check.

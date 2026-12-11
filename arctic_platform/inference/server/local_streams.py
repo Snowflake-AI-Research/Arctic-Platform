@@ -6,6 +6,7 @@ import asyncio
 import logging
 from uuid import uuid4
 
+from arctic_platform.inference.server.engine_builder import resident_lora_request
 from arctic_platform.inference.server.streaming import (
     MAX_WORKER_STREAMS,
     EngineEvents,
@@ -54,8 +55,6 @@ class LocalStreams(EngineHost):
     def _active_lora_request(self):
         if self._checkpoint_lora is None:
             return None
-        from arctic_platform.inference.server.engine_builder import resident_lora_request
-
         lora = self._checkpoint_lora
         return resident_lora_request(lora.int_id, lora.name, lora.is_3d)
 
@@ -216,10 +215,12 @@ class LocalStream(StreamReader):
             stopping.add_done_callback(lambda t: t.cancelled() or t.exception())
             done, _ = await asyncio.wait({stopping}, timeout=2 * self.limits.cleanup_timeout_s)
             confirmed = bool(done) and not stopping.cancelled() and stopping.exception() is None and stopping.result()
-            # Once any cleanup on the engine failed (this generation's own final
-            # close included), no abort on it is confirmed.
-            if not confirmed or self.host._stream_cleanup_failed:
+            if not confirmed:
                 self._unconfirmed()
+            elif self.host._stream_cleanup_failed:
+                # Once any cleanup on the engine failed (this generation's own
+                # final close included), no abort on it is confirmed.
+                self.cleanup_unconfirmed = True
             status = "cleanup_unconfirmed" if self.cleanup_unconfirmed else "aborted"
         await self.finish()
         return {"status": status}

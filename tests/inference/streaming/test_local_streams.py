@@ -528,6 +528,20 @@ class UnstoppableEngine(BlockingEngine):
                 continue
 
 
+def test_an_abort_after_an_earlier_failure_is_unconfirmed_without_blaming_its_request(caplog):
+    async def run():
+        host = make_host(BlockingEngine())
+        stream = host.stream_generate("req-1", [1, 2])
+        await stream.__anext__()
+        # Another stream's cleanup fails while this one runs.
+        host._stream_cleanup_failed = True
+        with caplog.at_level("ERROR"):
+            return await host.abort("req-1")
+
+    assert asyncio.run(run()) == {"status": "cleanup_unconfirmed"}
+    assert "may still be running" not in caplog.text
+
+
 def test_an_abort_whose_steps_are_each_slow_ends_within_twice_the_cleanup_timeout(monkeypatch):
     # Callers bound an abort by 2 x cleanup_timeout_s, as on a worker's stream.
     timeout = 0.3
