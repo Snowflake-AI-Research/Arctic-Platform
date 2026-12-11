@@ -266,6 +266,48 @@ def test_a_sleep_that_discards_the_experts_is_undone_by_restore(child):
     assert all(torch.equal(a, b) for a, b in zip(before, [*unregistered, *params]))
 
 
+class _ExtensibleKVCache:
+    """Records the torch caps vLLM's extensible KV cache is asked to set."""
+
+    def __init__(self, cap):
+        self.torch_memory_limit = cap
+        self.caps = []
+
+    def set_torch_memory_limit(self, num_bytes):
+        self.torch_memory_limit = num_bytes
+        self.caps.append(num_bytes)
+
+
+def test_restore_lifts_the_torch_cap_for_the_copy_and_puts_it_back(child):
+    worker, _ = _gpt_oss(child.allocator)
+    kv_cache = worker.model_runner.extensible_kv_cache = _ExtensibleKVCache(125 * GiB)
+    child._semip_attach(worker)
+    child._semip_stage(worker)
+    child._semip_restore_weights(worker)
+    assert kv_cache.caps == [None, 125 * GiB]
+
+
+def test_a_failed_copy_still_puts_the_torch_cap_back(child):
+    worker, _ = _gpt_oss(child.allocator)
+    kv_cache = worker.model_runner.extensible_kv_cache = _ExtensibleKVCache(125 * GiB)
+    child._semip_attach(worker)
+    child._semip_stage(worker)
+    worker._semip_chunk_plan = [(0, 1, [("missing", 0, 1, torch.uint8, (1,))])]
+    worker._semip_chunk_size = 1
+    with pytest.raises(KeyError):
+        child._semip_restore_weights(worker)
+    assert kv_cache.caps == [None, 125 * GiB]
+
+
+def test_no_cap_is_set_where_vllm_set_none(child):
+    worker, _ = _gpt_oss(child.allocator)
+    kv_cache = worker.model_runner.extensible_kv_cache = _ExtensibleKVCache(None)
+    child._semip_attach(worker)
+    child._semip_stage(worker)
+    child._semip_restore_weights(worker)
+    assert kv_cache.caps == []
+
+
 def _with_scratch(allocator, tokens):
     """A dense model plus the kind of config-sized scratch a sparse-attention
     model keeps in the weight pool (GLM-5.3's topk_indices_buffer)."""
