@@ -41,7 +41,10 @@ def reconcile_duplicate_request_keys(batch: dict) -> None:
     if not isinstance(context, dict):
         return
     for key in list(context):
-        if key == "context" or batch.get(key) is None or context[key] is None:
+        if key == "context" or batch.get(key) is None:
+            continue
+        if context[key] is None:
+            context[key] = batch[key]
             continue
         value, _ = effective_request_tensor(batch, key)
         batch[key] = value
