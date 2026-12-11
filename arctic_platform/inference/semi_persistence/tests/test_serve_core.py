@@ -18,6 +18,7 @@ Run from the package directory::
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import enum
 import os
@@ -207,6 +208,8 @@ def test_serve_core_swaps_class_and_sets_proc_state(child, fake_vllm):
     assert type(core) is _FakeEngineCoreProc
     assert isinstance(core.input_queue, queue.Queue)
     assert isinstance(core.output_queue, queue.Queue)
+    assert isinstance(core._deferred_inputs, collections.deque)
+    assert not core._deferred_inputs
     assert core.engine_index == 0
     assert core.engines_running is False
     assert core.shutdown_state is _ShutdownState.RUNNING
