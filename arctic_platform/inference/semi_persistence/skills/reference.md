@@ -119,7 +119,7 @@ log shows, per rank unless noted:
 
 | When | Line |
 |---|---|
-| load (`SemipGPUWorker.load_model`; TP1: the stock `Worker.load_model`) | `[semip-host] rank=R rehomed N param(s) X GiB in Ts (torch pinned A -> B GiB) skipped K [(name, reason), ...] uva_identity=ok` (the last field only when N > 0); `[semip-host] rank=R off (SEMIP_THIN_PINNED_PARAMS=0)` when disabled |
+| load (`SemipGPUWorker.load_model`; TP1: the stock `Worker.load_model`) | `[semip-host] rank=R rehomed N param(s) X GiB in Ts (torch pinned A -> B GiB) skipped K [(name, reason), ...] repointed M [(name, path), ...] uva_identity=ok` (the last field only when N > 0; `repointed` lists the cached UVA views, such as Qwen4's `_uva_weight`, moved onto the new mappings); `[semip-host] rank=R off (SEMIP_THIN_PINNED_PARAMS=0)` when disabled |
 | ... old blocks still allocated | the load line ends with `WARNING: torch pinned memory dropped by only Y of X GiB; an old storage is still referenced, so its pinned block stays in host memory and in the image` (drop < 90% of the rehomed bytes) |
 | end of `init`, once | `N host-resident parameter(s), X GiB across W worker(s), leave the image at the dump: [names]` |
 | `attach`, once | `besides it X GiB in N host-resident parameter(s), read and written in place` |
