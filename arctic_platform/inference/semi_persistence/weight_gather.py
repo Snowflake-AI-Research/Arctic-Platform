@@ -547,7 +547,12 @@ def gather_weights(mirror_dir: str, rel: str, dest: str,
                     except _PeerFailed as exc:
                         last = f"{addr}: {exc}"
                         with lock:
+                            first = addr not in failed_peers
                             failed_peers.setdefault(addr, str(exc))
+                        if first:
+                            logger.warning("semi_p: weight-gather peer %s failed %s [%d, %d): "
+                                           "%s; trying other holders", addr, r.file.path,
+                                           r.start, r.end, exc)
                 time.sleep(_RETRY_S * (attempt + 1))
             raise Unavailable(f"no holder delivered {r.file.path} "
                               f"[{r.start}, {r.end}) of {rel} (last {last})")
