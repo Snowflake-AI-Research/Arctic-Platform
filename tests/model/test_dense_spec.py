@@ -111,6 +111,8 @@ def test_loader_fields_in_training_options_are_rejected():
         _spec(training_options={"fp32_parity": False})
     with pytest.raises(ValueError, match="not in training_options; move fp32_parity, fp32_residual"):
         _spec(training_options={"fp32_parity": False, "fp32_residual": True})
+    with pytest.raises(ValueError, match="not in training_options; move untie_word_embeddings"):
+        _spec(training_options={"untie_word_embeddings": True})
 
 
 def test_loader_options_are_forwarded_whole(monkeypatch):
@@ -133,9 +135,11 @@ def test_loader_options_are_forwarded_whole(monkeypatch):
 def test_loader_options_are_validated_by_the_huggingface_schema():
     parity_off = _spec(loader_options={"fp32_parity": False})
     residual_on = _spec(loader_options={"fp32_residual": True})
+    untied_on = _spec(loader_options={"untie_word_embeddings": True})
 
-    assert parity_off.loader_options == {"fp32_parity": False, "fp32_residual": False}
-    assert residual_on.loader_options == {"fp32_parity": True, "fp32_residual": True}
+    assert parity_off.loader_options == {"fp32_parity": False, "fp32_residual": False, "untie_word_embeddings": False}
+    assert residual_on.loader_options == {"fp32_parity": True, "fp32_residual": True, "untie_word_embeddings": False}
+    assert untied_on.loader_options == {"fp32_parity": True, "fp32_residual": False, "untie_word_embeddings": True}
     with pytest.raises(ValidationError, match="fp32_residual requires fp32_parity"):
         _spec(loader_options={"fp32_parity": False, "fp32_residual": True})
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
@@ -160,6 +164,7 @@ def test_ds_worker_config_translates_like_dense_training_options():
         "use_liger": True,
         "fp32_parity": True,
         "fp32_residual": True,
+        "untie_word_embeddings": True,
     }
 
     onprem = ds_worker_dense_model_spec("Qwen/Qwen3-8B", flat, dtype="bfloat16", sequence_parallel=1)
@@ -170,7 +175,7 @@ def test_ds_worker_config_translates_like_dense_training_options():
         sequence_parallel=1,
         liger=True,
         training_options=shared,
-        loader_options={"fp32_parity": True, "fp32_residual": True},
+        loader_options={"fp32_parity": True, "fp32_residual": True, "untie_word_embeddings": True},
     )
 
     assert onprem == dense
@@ -185,7 +190,7 @@ def test_ds_worker_config_defaults_gradient_checkpointing_on():
     assert spec.patches.liger is False
     assert spec.patches.lm_head is None
     assert spec.patches.zorro_train is None
-    assert spec.loader_options == {"fp32_parity": True, "fp32_residual": False}
+    assert spec.loader_options == {"fp32_parity": True, "fp32_residual": False, "untie_word_embeddings": False}
     assert spec.debug == {}
 
 

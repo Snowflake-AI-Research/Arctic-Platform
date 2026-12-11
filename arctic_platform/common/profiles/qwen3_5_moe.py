@@ -54,6 +54,7 @@ def register(registry: Registry) -> None:
             "numerics.fp32_routed_weighting": "no fp32_routed_weighting option; see glm5_next, qwen4_exp",
             "numerics.fp32_kda": "no fp32_kda option; only glm5_next has one",
             "lm_head.vocab_chunk_size": "no equivalent option",
+            "lm_head.untied": "this loader has no untie_word_embeddings option; only huggingface has one",
             "liger": "the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead",
             "compile.fullgraph": "the loader rejects `patches.compile`",
             "peft": "the loader rejects `patches.peft`: expert adapter integration is not yet supported",

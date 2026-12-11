@@ -52,6 +52,7 @@ EXPECTED_KEYS = {
     "lm_head.token_chunk_size": ("trainer", "memory"),
     "lm_head.vocab_chunk_size": ("trainer", "memory"),
     "lm_head.cross_entropy": ("trainer", "memory"),
+    "lm_head.untied": ("trainer", "mode"),
     "liger": ("trainer", "speed"),
     "moe.grouped_mm": ("trainer", "speed"),
     "moe.sonicmoe": ("trainer", "speed"),

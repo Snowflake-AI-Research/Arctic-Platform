@@ -52,6 +52,7 @@ def register(registry: Registry) -> None:
             "lm_head.vocab_chunk_size": (
                 "the loader rejects `patches.lm_head`; `loader_options.objective_chunk_blocks` bounds memory"
             ),
+            "lm_head.untied": "the draft reads the frozen target's LM head; only huggingface supports untying",
             "numerics.reduce_dtype": "no equivalent option",
             "numerics.fp32_parity": "this loader has no fp32_parity option",
             "numerics.fp32_residual": "this loader has no fp32_residual option; only huggingface has one",
