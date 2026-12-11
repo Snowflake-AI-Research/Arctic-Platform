@@ -9,14 +9,21 @@ two) is a second copy.
 
 ``rehome`` runs at the end of the worker's ``load_model`` (``SemipGPUWorker``,
 or vLLM's own ``Worker`` at TP1, see ``_semip_worker.install_tp1_rehome``),
-before any graph is captured.  It moves each qualifying parameter into a private anonymous mapping
-owned here and registers it with ``cudaHostRegister``, so the device pointer
-that FULL graphs bake in is the mapping's own host address.  ``release`` runs at
+before any graph is captured.  It moves each qualifying parameter into a
+private anonymous mapping owned here and registers it with ``cudaHostRegister``,
+so the device pointer that FULL graphs bake in is the mapping's own host
+address.  ``release`` runs at
 the dump, after ``save_weights``: a parameter unchanged since ``rehome`` is
 unregistered, its pages are dropped and the mapping is made PROT_NONE, so CRIU
 keeps an empty mapping at the same address.  At the restore ``vllm_child`` reads
 the parameter's shard ranges back into the mapping, and ``finish_refill``
 registers it again and checks its checksum.  The weight set does not change.
+
+Qwen4's pinned PLE table differs in one way: its module caches the UVA view
+(``_uva_weight``, and the FP8/NVFP4 method a ``_uva_weight_scale``) at load,
+and that view would go on reading the parameter's old address.  ``rehome``
+replaces each such view with one of the mapping, on the same owner.  The mapping
+keeps its address across the release and the refill, so the view stays valid.
 
 ``SEMIP_THIN_PINNED_PARAMS=0`` leaves every parameter where vLLM put it.
 """
@@ -114,6 +121,17 @@ def _uva_view(tensor):
     vLLM silently returns a view of a private pinned copy."""
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
     return get_accelerator_view_from_cpu_tensor(tensor)
+
+
+def _on_device(tensor):
+    return tensor.device.type not in ("cpu", "meta")
+
+
+def _uva_identity(tensor, span):
+    """Whether ``tensor`` is a device view of exactly the host storage ``span``,
+    what ``_uva_view`` returns for it: same address, every byte."""
+    return (_on_device(tensor) and tensor.data_ptr() == span[0]
+            and tensor.nbytes == span[1] - span[0] and _span(tensor) == span)
 
 
 def _mappings():
@@ -216,26 +234,47 @@ def _disqualified(param, min_bytes, maps):
     return "address not in /proc/self/maps"
 
 
+class _View:
+    """A cached UVA view of a candidate: where it hangs and what it looked
+    like, but not the tensor, which would keep the old storage alive."""
+
+    def __init__(self, path, owner, attr, tensor):
+        self.path, self.owner, self.attr = path, owner, attr
+        self.dtype, self.shape = tensor.dtype, tuple(tensor.shape)
+        self.stride = tensor.stride()
+
+
 def _aliases(models, candidates, max_depth=8):
-    """``{name: path}`` of the candidates some other tensor overlaps.
+    """``{name: (blocking, views)}`` for the candidates some other tensor overlaps.
 
     Every parameter and buffer, and every tensor a module reaches through its
     attributes -- containers, dataclasses and plain objects too, breadth first
     -- is compared by storage address, so a UVA view (whose device address is
     the host address), a packed parent or a second CPU tensor over the same
     memory all count.  Only the parameter object itself does not: ``rehome``
-    swaps its data, which no other reference would follow."""
+    swaps its data, which no other reference would follow.
+
+    ``views`` are the overlaps ``rehome`` can follow: a UVA view of the whole
+    storage (``_uva_identity``) held as an attribute of a module or of an
+    object one reaches, such as Qwen4's ``_uva_weight`` and its embedding
+    method's ``_uva_weight_scale``.  ``blocking`` is the path of the first
+    other overlap, or None."""
     spans = [(span, name, param) for name, param in candidates
              for span in [_span(param.data)]]
     found = {}
 
-    def check(path, tensor):
+    def check(path, tensor, owner=None, attr=None):
         own = _span(tensor)
         if own is None:
             return
-        for (lo, hi), name, param in spans:
-            if tensor is not param and name not in found and own[0] < hi and lo < own[1]:
-                found[name] = path
+        for span, name, param in spans:
+            if tensor is param or not (own[0] < span[1] and span[0] < own[1]):
+                continue
+            blocking, views = found.setdefault(name, [None, []])
+            if owner is not None and _uva_identity(tensor, span):
+                views.append(_View(path, owner, attr, tensor))
+            elif blocking is None:
+                found[name][0] = path
 
     queue = collections.deque()
     for ns, model in models:
@@ -245,28 +284,29 @@ def _aliases(models, candidates, max_depth=8):
             for attr, value in vars(mod).items():
                 if attr not in ("_parameters", "_buffers", "_modules"):
                     path = f"{mod_name}.{attr}" if mod_name else attr
-                    queue.append((f"{ns}:{path}", value, 1))
+                    queue.append((f"{ns}:{path}", value, 1, mod, attr))
     visited = set()
     while queue:
-        path, value, depth = queue.popleft()
+        path, value, depth, owner, attr = queue.popleft()
         if isinstance(value, torch.Tensor):
-            check(path, value)
+            check(path, value, owner, attr)
             continue
         if (depth >= max_depth or id(value) in visited
                 or isinstance(value, (torch.nn.Module, type, str, bytes))
                 or inspect.ismodule(value) or inspect.isroutine(value)):
             continue
         if isinstance(value, dict):
-            items = [(str(k), v) for k, v in value.items()]
+            items = [(str(k), v, None) for k, v in value.items()]
         elif isinstance(value, (list, tuple, set, frozenset)):
-            items = list(enumerate(value))
+            items = [(k, v, None) for k, v in enumerate(value)]
         elif hasattr(value, "__dict__"):
-            items = list(vars(value).items())
+            items = [(k, v, value) for k, v in vars(value).items()]
         else:
             continue
         visited.add(id(value))
-        queue.extend((f"{path}.{key}", item, depth + 1) for key, item in items)
-    return found
+        queue.extend((f"{path}.{key}", item, depth + 1, held_by, key)
+                     for key, item, held_by in items)
+    return {name: tuple(entry) for name, entry in found.items()}
 
 
 def _copy(dst, src, threads=_COPY_THREADS):
@@ -350,11 +390,15 @@ class HostEntry:
         _protect(self.ptr, self.nbytes, mmap.PROT_READ | mmap.PROT_WRITE)
 
 
-def _rehome_one(name, param):
+def _rehome_one(name, param, views=()):
+    """Move ``param`` into a registered mapping and point each of its cached
+    UVA ``views`` at it.  The new views exist before ``param`` changes, so a
+    failure leaves the parameter and its old views as they were."""
     old = param.data
     n = old.nbytes
     mapping = mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | _MAP_NORESERVE)
     flat = torch.from_numpy(np.frombuffer(mapping, dtype=np.uint8))
+    fresh = []
     try:
         _copy(flat, old.reshape(-1).view(torch.uint8))
         rc = _register(flat.data_ptr(), n)
@@ -365,14 +409,27 @@ def _rehome_one(name, param):
             _unregister(flat.data_ptr())
             raise _Skip(f"device pointer {dptr if dptr is None else hex(dptr)} != "
                         f"host 0x{flat.data_ptr():x} (pinned={_pinned(flat)})")
+        for v in views:
+            try:
+                fresh.append(_uva_view(flat.view(v.dtype).as_strided(v.shape, v.stride)))
+                ok = _uva_identity(fresh[-1], (flat.data_ptr(), flat.data_ptr() + n))
+            except Exception as exc:  # noqa: BLE001
+                ok, why = False, f"{type(exc).__name__}: {exc}"
+            else:
+                why = f"it is not at host 0x{flat.data_ptr():x}"
+            if not ok:
+                _unregister(flat.data_ptr())
+                raise _Skip(f"cannot re-point the UVA view {v.path}: {why}")
     except BaseException:
-        flat = None
+        flat = fresh = None
         try:
             mapping.close()
         except BufferError:
             pass
         raise
     param.data = flat.view(old.dtype).view(old.shape)
+    for v, view in zip(views, fresh):
+        setattr(v.owner, v.attr, view)
     entry = HostEntry(name, param, mapping, flat)
     entry.expected = entry.checksum()
     param._semip_verify_unchanged = entry.verify_unchanged
@@ -385,6 +442,7 @@ class HostWeights(dict):
     def __init__(self):
         super().__init__()
         self.skipped = []
+        self.repointed = []
         self.torch_reserved = (None, None)
         self.seconds = 0.0
 
@@ -396,7 +454,8 @@ class HostWeights(dict):
 
     def census(self):
         return {"n": len(self), "bytes": self.nbytes(), "names": sorted(self),
-                "skipped": [list(s) for s in self.skipped], "down": self.down()}
+                "skipped": [list(s) for s in self.skipped],
+                "repointed": [list(r) for r in self.repointed], "down": self.down()}
 
     def unpin(self):
         for e in self.values():
@@ -470,10 +529,11 @@ def rehome(worker, host, min_bytes=MIN_BYTES):
 
     Qualifying: on the CPU, pinned, at least ``min_bytes``, the whole of its
     storage, not backed by a named file, and overlapped by no other tensor
-    (``_aliases``).  A parameter that fails a check, or whose mapping cannot be
-    registered at its own address, stays where it is and is listed in
-    ``host.skipped`` with the reason.  One at a time, so the transient cost is
-    one parameter's size."""
+    but cached UVA views of it, which are pointed at the mapping and listed
+    in ``host.repointed`` (``_aliases``).  A parameter that fails a check, or
+    whose mapping cannot be registered at its own address, stays where it is
+    and is listed in ``host.skipped`` with the reason.  One at a time, so the
+    transient cost is one parameter's size."""
     t0 = time.perf_counter()
     models = _models(worker)
     maps = _mappings()
@@ -488,14 +548,16 @@ def rehome(worker, host, min_bytes=MIN_BYTES):
     aliased = _aliases(models, candidates)
     before = _host_reserved_bytes()
     for name, param in candidates:
-        if name in aliased:
-            host.skipped.append((name, f"aliased by {aliased[name]}"))
+        blocking, views = aliased.pop(name, (None, []))
+        if blocking is not None:
+            host.skipped.append((name, f"aliased by {blocking}"))
             continue
         try:
-            host[name] = _rehome_one(name, param)
+            host[name] = _rehome_one(name, param, views)
         except _Skip as exc:
             host.skipped.append((name, str(exc)))
             continue
+        host.repointed.extend((name, v.path) for v in views)
         _host_empty_cache()
     if host:
         torch.cuda.empty_cache()
@@ -525,6 +587,7 @@ def describe(host):
     line = (f"rehomed {len(host)} param(s) {_gib(host.nbytes())} GiB in "
             f"{host.seconds:.1f}s (torch pinned {_gib(before)} -> "
             f"{_gib(after)} GiB) skipped {len(host.skipped)} {host.skipped}"
+            f" repointed {len(host.repointed)} {host.repointed}"
             + (" uva_identity=ok" if host else ""))
     left = unfreed_bytes(host)
     if left is not None and left > 0.1 * host.nbytes():
