@@ -21,33 +21,34 @@ layout of ``arctic_platform.common.glm5next_indexer_replay``.
 """
 
 import sys
+import threading
 from copy import copy
+from functools import partial
 
 import torch
 
+from arctic_platform.common.glm5next_indexer_replay import code_planes
 from arctic_platform.common.glm5next_indexer_replay import pool_entries
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
 
 INDEXER_REPLAY_KEY = "arctic_router_replay_indexer"
 UINT16_MAX = 65535
-MAX_POOL_CODE = 2**17 - 1  # the bit-16 plane
 
 
-def _layout(vllm_config) -> tuple[int, int] | None:
+def _layout(vllm_config) -> tuple[int, int, int] | None:
     if not (vllm_config.additional_config or {}).get(INDEXER_REPLAY_KEY):
         return None
     config = vllm_config.model_config.hf_text_config
     kpool = getattr(config, "index_kpool", None)
     # The final token has no returned capture.
     max_pool_code = (vllm_config.model_config.max_model_len - 1) // kpool if kpool else 0
-    if max_pool_code > MAX_POOL_CODE:
-        raise ValueError(f"{INDEXER_REPLAY_KEY} requires (max_model_len - 1) // index_kpool <= {MAX_POOL_CODE}")
-    # Codes past 16 bits add the bit-16 plane; shorter windows keep the narrow record.
-    rows = pool_rows(config, wide=max_pool_code > UINT16_MAX) if kpool else None
+    # Each code bit past 16 adds a plane; shorter windows keep the narrow record.
+    planes = code_planes(max_pool_code)
+    rows = pool_rows(config, planes) if kpool else None
     if rows is None:
         raise ValueError(f"{INDEXER_REPLAY_KEY} requires a glm5next indexer whose pools fill whole routed-expert rows")
-    return rows, max_pool_code
+    return rows, planes, max_pool_code
 
 
 def ensure_glm5next_indexer_replay() -> None:
@@ -67,11 +68,31 @@ def ensure_glm5next_indexer_replay() -> None:
         if layout is None:
             return num_layers, num_experts, top_k
         sparse = len(sparse_layers(vllm_config.model_config.hf_text_config))
-        rows, max_pool_code = layout
+        rows, _, max_pool_code = layout
         return num_layers + sparse * rows, max(num_experts, min(max_pool_code, UINT16_MAX) + 1), top_k
+
+    def capture_pools(pending, capturer, capture, capture_all, planes, sparse, op, module, index,
+                      hidden_states, *args, **kwargs):
+        if index == 0:
+            pending.pools = []
+        topk_indices = op(hidden_states, *args, **kwargs)
+        k, n = module.index_kpool, hidden_states.shape[0]
+        # The last token distinguishes complete pools from a short prefill's partial tail.
+        last = topk_indices[:n, k - 1 : module.topk_tokens : k]
+        pools = torch.div(last, k, rounding_mode="floor")
+        # All layers' pools wait for one capture at the last sparse layer while they fit one layer's at a full batch.
+        if n * sparse > capturer.device_buffer.shape[0]:
+            capture(index, pool_entries(pools.add_(1), planes))
+            return topk_indices
+        pending.pools.append(pools)
+        if index == sparse - 1:
+            codes, pending.pools = torch.stack(pending.pools, 1).add_(1), None
+            capture_all(0, pool_entries(codes, planes).flatten(1))
+        return topk_indices
 
     def bind_with_indexers(model, capturer):
         bind(model, capturer)
+        capture_for_model = None
         for module in model.modules():
             vllm_config = getattr(module, "vllm_config", None)
             if getattr(module, "indexer_op", None) is None or vllm_config is None:
@@ -84,25 +105,22 @@ def ensure_glm5next_indexer_replay() -> None:
             if layer >= num_layers:  # MTP layers sit past the capture
                 continue
             op = module.indexer_op
-            rows, _ = layout
-            first_row = num_layers + sparse_layers(module.config).index(layer) * rows
+            rows, planes, _ = layout
+            sparse = sparse_layers(module.config)
+            index = sparse.index(layer)
 
             # The same vLLM capture operation restores DP/TP rows and offsets microbatches for the whole pool list.
-            pool_capture = copy(capturer)
-            width = rows * module.config.num_experts_per_tok
-            pool_capture.shape_per_token = (1, width)
-            pool_capture.device_buffer = capturer.device_buffer[:, first_row : first_row + rows].view(-1, 1, width)
+            if capture_for_model is None:
+                pool_capture, all_capture = copy(capturer), copy(capturer)
+                width = rows * module.config.num_experts_per_tok
+                all_rows = capturer.device_buffer[:, num_layers : num_layers + len(sparse) * rows]
+                pool_capture.device_buffer = all_rows.view(-1, len(sparse), width)
+                all_capture.device_buffer = all_rows.view(-1, 1, len(sparse) * width)
+                capture_for_model = partial(capture_pools, threading.local(), capturer, pool_capture.capture,
+                                            all_capture.capture, planes, len(sparse))
 
-            def forward(hidden_states, *args, _op=op._forward_method, _capture=pool_capture, _module=module, **kwargs):
-                topk_indices = _op(hidden_states, *args, **kwargs)
-                k = _module.index_kpool
-                # The last token distinguishes complete pools from a short prefill's partial tail.
-                last = topk_indices[: hidden_states.shape[0], k - 1 : _module.topk_tokens : k]
-                codes = torch.div(last, k, rounding_mode="floor") + 1
-                _capture.capture(0, pool_entries(codes, _capture.shape_per_token[1]))
-                return topk_indices
-
-            op._forward_method = forward  # CustomOp dispatches through the method it bound at construction
+            # CustomOp dispatches through the method it bound at construction.
+            op._forward_method = partial(capture_for_model, op._forward_method, module, index)
 
     bind_with_indexers._arctic_indexer_replay = True  # type: ignore[attr-defined]
     routed_experts_capturer._get_routed_experts_shape = widened_shape
