@@ -451,7 +451,9 @@ cut-offs, and the abort statuses. It differs from a worker's stream in that:
   engine's next event, and vLLM merges an unread backlog into one, so a backlog
   over `max_event_bytes` ends the stream instead of being split.
 - Admission (the 128-stream cap) happens on the first read, as a worker's does
-  on registration.
+  on registration. A stream past the cap is refused with
+  `stream_capacity_exceeded`, not queued as the scheduler queues it; the server
+  bounds its own streams below the cap.
 - No `RequestRecord` is pushed per stream (the scheduler's request metrics belong
   to the replica pool); the server's own metrics count its requests.
 - As on a worker, a stop that interrupts the final close of the engine's output

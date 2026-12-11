@@ -1202,12 +1202,23 @@ class StreamReader(AsyncIterator):
     """A stream's reader side: deadline and stall cut-offs, reads, and one shared abort.
 
     ``ClientStream`` (a worker's stream read over Ray) and ``LocalStream`` (an
-    in-process engine's) subclass it. A subclass sets ``limits``, ``expires_at``,
-    ``last_read``, ``reading``, ``closed``, ``error``, ``error_delivered``,
-    ``cleanup`` and ``cleanup_unconfirmed`` and starts ``watch()``, and provides
-    ``read_event()`` (the next event) and ``_abort()`` (stop the engine request,
-    finish, and return ``{"status": ...}``).
+    in-process engine's) subclass it, and provide ``read_event()`` (the next
+    event) and ``_abort()`` (stop the engine request, finish, and return
+    ``{"status": ...}``).
     """
+
+    def __init__(self, limits):
+        self.limits = limits
+        self.expires_at = time.monotonic() + limits.timeout_s
+        self.last_read = time.monotonic()
+        self.reading = False
+        self.closed = False
+        self.error = None
+        self.error_delivered = False
+        self.cleanup = None
+        self.cleanup_unconfirmed = False
+        # Runs only once the caller yields, after the subclass has set its own state.
+        self.watchdog = asyncio.create_task(self.watch())
 
     def __aiter__(self):
         return self
@@ -1298,33 +1309,24 @@ class StreamReader(AsyncIterator):
 
 class ClientStream(StreamReader):
     def __init__(self, scheduler, request_id, request, params, limits):
+        super().__init__(limits)
         self.scheduler = scheduler
         self.request_id = request_id
         self.request = request
         self.params = params
-        self.limits = limits
         self.attempt_id = uuid4().hex
-        self.expires_at = time.monotonic() + limits.timeout_s
-        self.last_read = time.monotonic()
         self.worker = None
         self.registration = None
         self.registration_rejected = False
         self.submitted_at = None
         self.remote_stream = None
         self.previous_sequence = None
-        self.reading = False
-        self.closed = False
-        self.error = None
-        self.cleanup = None
-        self.cleanup_unconfirmed = False
-        self.error_delivered = False
         self.usage = None
         self.first_delta_time = None
         self.finished_choices = set()
         self.next_sequence = 0
         # Events received in the current batch, not yet handed to the reader.
         self.pending_events = deque()
-        self.watchdog = asyncio.create_task(self.watch())
 
     async def read_buffered(self, limit):
         """Return up to ``limit`` more events already received, with no round trip.

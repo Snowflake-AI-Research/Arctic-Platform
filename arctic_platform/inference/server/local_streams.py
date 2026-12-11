@@ -135,7 +135,10 @@ class LocalStream(StreamReader):
     stream and abort its engine request. Nothing is buffered between reads:
     vLLM holds the request's unread output and merges it into one event, so the
     buffer limits don't apply, and a backlog over ``max_event_bytes`` ends the
-    stream where a worker's buffer would have split it across events.
+    stream where a worker's buffer would have split it across events. Past
+    ``MAX_WORKER_STREAMS`` running streams a stream is refused with
+    ``stream_capacity_exceeded`` on its first read, not queued as the
+    scheduler queues it.
 
     The deadline, stall and abort-once handling is ``StreamReader``'s, shared
     with ``ClientStream``; reading, stopping the engine request and finishing are
@@ -143,26 +146,17 @@ class LocalStream(StreamReader):
     """
 
     def __init__(self, host, request_id, prompt, params, limits):
+        super().__init__(limits)
         self.host = host
         self.request_id = request_id
         self.prompt = prompt
         self.params = params
-        self.limits = limits
         self.attempt_id = uuid4().hex
-        self.expires_at = time.monotonic() + limits.timeout_s
-        self.last_read = time.monotonic()
         self.events = None
         self.read_task = None
         self.sequence = 0
-        self.reading = False
-        self.closed = False
-        self.error = None
-        self.error_delivered = False
-        self.cleanup = None
-        self.cleanup_unconfirmed = False
         # Resolved by abort() when it gives up on a generation that won't stop.
         self.abandoned = asyncio.get_running_loop().create_future()
-        self.watchdog = asyncio.create_task(self.watch())
 
     async def read_buffered(self, limit):
         """Nothing is ever buffered here: each read takes the engine's next event."""
