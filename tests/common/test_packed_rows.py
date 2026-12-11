@@ -617,3 +617,42 @@ def test_right_aligned_prompts_with_a_full_width_row_round_trip():
     frame = pack_rows(tensors)
     assert frame["fields"]["prompts"]["kind"] in {"tail", "dense"}
     assert_same(unpack_rows(frame), tensors)
+
+
+# ── ARCTIC_PACKED_VERIFY ───────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_pack_for_wire_packs_like_pack_request_and_verifies_when_asked(monkeypatch):
+    body = {"batch": verl_batch(2, 3, 12, 8), "meta": {"max_prompt_len": 12}}
+    monkeypatch.delenv(packed_rows.ENV_VERIFY, raising=False)
+    assert is_packed(packed_rows.pack_for_wire(body))
+    monkeypatch.setenv(packed_rows.ENV_VERIFY, "1")
+    assert is_packed(packed_rows.pack_for_wire(body))
+    left_aligned = {"kwargs": left_aligned_with_prompts(3, 4, 24, 6), "context": {}}
+    assert is_packed(packed_rows.pack_for_wire(left_aligned))
+
+
+def test_verification_stops_a_run_whose_decode_differs(monkeypatch):
+    body = {"batch": verl_batch(2, 3, 12, 8)}
+    monkeypatch.setenv(packed_rows.ENV_VERIFY, "1")
+    real_unpack = packed_rows.unpack_request
+
+    def corrupt(packed):
+        out = real_unpack(packed)
+        out["batch"]["advantages"] = out["batch"]["advantages"] + 1
+        return out
+
+    monkeypatch.setattr(packed_rows, "unpack_request", corrupt)
+    with pytest.raises(RuntimeError, match="batch.advantages"):
+        packed_rows.pack_for_wire(body)
+
+
+def test_differences_names_what_does_not_match():
+    a = {"x": torch.tensor([0.0, 1.0]), "y": [torch.tensor([1]), 2], "z": "s"}
+    assert packed_rows.differences(dict(a), a) == []
+    assert (
+        packed_rows.differences({**a, "x": torch.tensor([-0.0, 1.0])}, a) == []
+    )  # a zero of either sign is one value
+    assert packed_rows.differences({**a, "x": torch.tensor([0.0, 2.0])}, a) == ["x"]
+    assert packed_rows.differences({**a, "y": [torch.tensor([1]), 3]}, a) == ["y[1]"]
+    assert packed_rows.differences({**a, "x": torch.tensor([0, 1])}, a) == ["x"]  # dtype

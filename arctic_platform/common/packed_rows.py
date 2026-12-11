@@ -492,6 +492,57 @@ def resolve_requested(setting: bool | None, *, default: bool) -> bool:
     return default if from_env is None else from_env
 
 
+ENV_VERIFY = "ARCTIC_PACKED_VERIFY"
+
+
+def _same_tensor(actual: torch.Tensor, expected: torch.Tensor) -> bool:
+    """Equal in dtype, shape and bits; a zero of either sign is one value, as the frame's fill is."""
+    if actual.dtype != expected.dtype or actual.shape != expected.shape:
+        return False
+    if expected.dtype.is_floating_point:
+        bits = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[expected.element_size()]
+        actual = torch.where(actual == 0, torch.zeros_like(actual), actual).contiguous().view(bits)
+        expected = torch.where(expected == 0, torch.zeros_like(expected), expected).contiguous().view(bits)
+    return torch.equal(actual, expected)
+
+
+def differences(actual: Any, expected: Any, path: str = "") -> list[str]:
+    """Where ``actual`` is not ``expected``: tensors by :func:`_same_tensor`, dicts, lists and tuples by element."""
+    if torch.is_tensor(expected):
+        return [] if torch.is_tensor(actual) and _same_tensor(actual, expected) else [path or "<root>"]
+    if isinstance(expected, Mapping):
+        if not isinstance(actual, Mapping) or list(actual) != list(expected):
+            return [f"{path or '<root>'} (keys)"]
+        return [
+            d
+            for key in expected
+            for d in differences(actual[key], expected[key], f"{path}.{key}" if path else str(key))
+        ]
+    if isinstance(expected, (list, tuple)):
+        if type(actual) is not type(expected) or len(actual) != len(expected):
+            return [f"{path or '<root>'} (length)"]
+        return [d for i, (a, e) in enumerate(zip(actual, expected)) for d in differences(a, e, f"{path}[{i}]")]
+    return [] if actual == expected else [path or "<root>"]
+
+
+def verify_enabled() -> bool:
+    return os.environ.get(ENV_VERIFY, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def pack_for_wire(body: Mapping[str, Any]) -> dict:
+    """:func:`pack_request`, and with ``ARCTIC_PACKED_VERIFY=1`` a check that what a server decodes is exactly ``body``:
+    the packed body goes through the wire encoder and :func:`unpack_request` and must match tensor for tensor. A
+    mismatch raises, so a run that would have sent the server different rows stops instead."""
+    packed = pack_request(body)
+    if verify_enabled() and is_packed(packed):
+        from arctic_platform import wire
+
+        problems = differences(unpack_request(wire.loads(wire.dumps(packed))), body)
+        if problems:
+            raise RuntimeError(f"packed request does not decode to the request it was packed from: {problems[:8]}")
+    return packed
+
+
 def unpack_if_packed(body: Any) -> Any:
     """The dense request ``body`` carries when it is a packed frame, else ``body`` itself: what a server calls on a
     request body so a client may send either."""

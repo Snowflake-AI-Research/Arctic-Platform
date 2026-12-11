@@ -103,7 +103,7 @@ def _packed(config: ArcticClientConfig, request: Request) -> Request:
     (``packed_rows.unpack_if_packed`` on-prem, the Cortex job's own decode there).
     """
     if config.packed_requests and request.op in _PACKED_ROW_OPS:
-        return replace(request, body=packed_rows.pack_request(request.body))
+        return replace(request, body=packed_rows.pack_for_wire(request.body))
     return request
 
 

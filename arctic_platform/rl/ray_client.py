@@ -120,7 +120,7 @@ class ArcticRLRayClient:
         unified client does for every backend (the server decodes either). Unset, it is off here: the server is in
         this process, so packing saves no transfer."""
         packed = packed_rows.resolve_requested(self.config.packed_requests, default=False)
-        return packed_rows.pack_request(batch) if packed else batch
+        return packed_rows.pack_for_wire(batch) if packed else batch
 
     def reconnect_config(self) -> ArcticRLClientConfig:
         """Return a serializable config that reconnects to the same pre-existing jobs.
