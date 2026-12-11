@@ -6,15 +6,16 @@ moves them into mappings of its own at load, empties those at the dump, and the
 restore reads them back from the shards.
 
 Here registration is a fake that records which addresses are registered (and
-``is_pinned`` reads it), a UVA view is the CPU tensor itself, and
-/proc/self/maps is a stand-in.  The mappings, their PROT_NONE and the shard I/O
-are real.  ``vllm_child``'s attach/save/load/refill are lifted out of its source,
+``is_pinned`` reads it), a UVA view is a CPU view of the same storage that the
+registry counts as on the device, and /proc/self/maps is a stand-in.  The
+mappings, their PROT_NONE and the shard I/O are real.  ``vllm_child``'s attach/save/load/refill are lifted out of its source,
 as ``test_unregistered_weights`` lifts its staging functions.
 """
 from __future__ import annotations
 
 import ast
 import ctypes
+import gc
 import importlib.util
 import json
 import os
@@ -24,6 +25,7 @@ import signal
 import sys
 import time
 import types
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -64,6 +66,15 @@ class _Registry:
         self.pinned_ptrs = set()
         self.files = {}
         self.device_offset = 0
+        self.views = []
+
+    def uva_view(self, tensor):
+        view = tensor.view(tensor.dtype)
+        self.views.append(weakref.ref(view))
+        return view
+
+    def on_device(self, tensor):
+        return any(r() is tensor for r in self.views)
 
     def register(self, ptr, nbytes):
         if ptr in self.registered:
@@ -98,7 +109,8 @@ def hw(monkeypatch):
     monkeypatch.setattr(host_weights, "_unregister", reg.unregister)
     monkeypatch.setattr(host_weights, "_device_pointer", reg.device_pointer)
     monkeypatch.setattr(host_weights, "_pinned", reg.pinned)
-    monkeypatch.setattr(host_weights, "_uva_view", lambda tensor: tensor)
+    monkeypatch.setattr(host_weights, "_uva_view", reg.uva_view)
+    monkeypatch.setattr(host_weights, "_on_device", reg.on_device)
     monkeypatch.setattr(host_weights, "_mappings", reg.maps)
     monkeypatch.setattr(host_weights, "_host_empty_cache", lambda: None)
     monkeypatch.setattr(host_weights, "_drop_pages",
@@ -172,7 +184,7 @@ def test_large_pinned_whole_storage_parameters_qualify_and_the_rest_say_why(hw):
     hw.reg.files[model.shm.data_ptr()] = "/dev/shm/vllm_engram_0"
     model.ple = torch.nn.Module()
     model.ple.weight = _pinned_param(hw.reg, 64, 128)
-    model.ple._uva_weight = model.ple.weight.data.view(torch.int32)
+    model.ple._cpu_alias = model.ple.weight.data.view(torch.int32)
     host = host_weights.rehome(worker, host_weights.HostWeights(), min_bytes=MIN)
 
     assert sorted(host) == sorted([_WEIGHT, _SCALE])
@@ -180,7 +192,7 @@ def test_large_pinned_whole_storage_parameters_qualify_and_the_rest_say_why(hw):
         "main:p:pageable": "not pinned",
         "main:p:view": "a view of a larger storage",
         "main:p:shm": "file-backed (/dev/shm/vllm_engram_0)",
-        "main:p:ple.weight": "aliased by main:ple._uva_weight",
+        "main:p:ple.weight": "aliased by main:ple._cpu_alias",
     }
     assert "uva_identity=ok" in host_weights.describe(host)
 
@@ -193,15 +205,116 @@ def test_a_driver_memfd_is_not_a_named_file(hw):
     assert _WEIGHT in host
 
 
-def test_a_uva_view_cached_by_the_module_keeps_its_parameter(hw):
+def test_uva_views_cached_in_a_container_keep_their_parameter(hw):
     worker = _engram_worker(hw.reg)
     emb = worker.model_runner.model.layers[1].engram.embed_tokens
-    emb._views = (emb.weight.data.view(torch.uint8), emb.weight_scale_inv.data)
+    emb._views = (host_weights._uva_view(emb.weight.data.view(torch.uint8)),
+                  host_weights._uva_view(emb.weight_scale_inv.data))
     host = host_weights.rehome(worker, host_weights.HostWeights(), min_bytes=MIN)
-    assert not host
+    assert not host and not host.repointed
     assert dict(host.skipped) == {
         _WEIGHT: "aliased by main:layers.1.engram.embed_tokens._views.0",
         _SCALE: "aliased by main:layers.1.engram.embed_tokens._views.1"}
+
+
+class _Method:
+    """Qwen4's FP8/NVFP4 PLE method: holds a UVA view, off the layer."""
+
+
+_PLE_W = "main:p:ple.weight"
+_PLE_S = "main:p:ple.weight_scale"
+
+
+def _ple_worker(reg):
+    """The Engram model plus a Qwen4-shaped PLE layer that caches its UVA views
+    at load: one on the module, one on its method object, the first typed
+    differently from its parameter."""
+    worker = _engram_worker(reg)
+    ple = torch.nn.Module()
+    ple.weight = _pinned_param(reg, 256, 64)
+    ple.weight_scale = _pinned_param(reg, 256, 32)
+    ple._uva_weight = host_weights._uva_view(ple.weight.data.view(torch.int32))
+    ple.quant_method = _Method()
+    ple.quant_method._uva_weight_scale = host_weights._uva_view(ple.weight_scale.data)
+    worker.model_runner.model.ple = ple
+    return worker
+
+
+def _layout(t):
+    return t.dtype, tuple(t.shape), t.stride()
+
+
+@pytest.mark.parametrize("stray", [False, True])
+def test_cached_uva_views_follow_their_parameter_into_the_mapping(hw, monkeypatch, stray):
+    worker = _ple_worker(hw.reg)
+    model = worker.model_runner.model
+    ple = model.ple
+    pinned = [p for _, p in model.named_parameters() if hw.reg.pinned(p.data)]
+    pool = [weakref.ref(p.data.untyped_storage()) for p in pinned]
+    monkeypatch.setattr(host_weights, "_host_reserved_bytes", lambda: (
+        gc.collect(), sum(r().nbytes() for r in pool if r() is not None))[1])
+    contents = {_PLE_W: _bytes(ple.weight), _PLE_S: _bytes(ple.weight_scale)}
+    layouts = (_layout(ple._uva_weight), _layout(ple.quant_method._uva_weight_scale))
+    keep = ple._uva_weight if stray else None
+
+    host = host_weights.rehome(worker, host_weights.HostWeights(), min_bytes=MIN)
+
+    assert sorted(host) == sorted([_WEIGHT, _SCALE, _PLE_W, _PLE_S]) and not host.skipped
+    assert host.repointed == [(_PLE_W, "main:ple._uva_weight"),
+                              (_PLE_S, "main:ple.quant_method._uva_weight_scale")]
+    views = {_PLE_W: ple._uva_weight, _PLE_S: ple.quant_method._uva_weight_scale}
+    for name, view in views.items():
+        assert host_weights._on_device(view)
+        assert view.data_ptr() == host[name].ptr and view.nbytes == host[name].nbytes
+        assert torch.equal(_bytes(view), contents[name])
+    assert (_layout(views[_PLE_W]), _layout(views[_PLE_S])) == layouts
+    line = host_weights.describe(host)
+    assert f"repointed 2 [('{_PLE_W}', 'main:ple._uva_weight')" in line
+    if stray:
+        assert keep is not ple._uva_weight and host_weights.unfreed_bytes(host) > 0
+        assert "WARNING: torch pinned memory dropped by only" in line
+    else:
+        assert all(r() is None for r in pool)
+        assert host_weights.unfreed_bytes(host) == 0 and "WARNING" not in line
+
+
+@pytest.mark.parametrize("attr,make,path", [
+    ("_cpu_alias", lambda w: w.data.view(torch.int32), "main:ple._cpu_alias"),
+    ("_part", lambda w: host_weights._uva_view(w.data[1:]), "main:ple._part"),
+    ("_listed", lambda w: [host_weights._uva_view(w.data)], "main:ple._listed.0"),
+])
+def test_any_other_alias_still_keeps_the_parameter_and_its_view(hw, attr, make, path):
+    worker = _ple_worker(hw.reg)
+    ple = worker.model_runner.model.ple
+    setattr(ple, attr, make(ple.weight))
+    view, ptr = ple._uva_weight, ple.weight.data_ptr()
+
+    host = host_weights.rehome(worker, host_weights.HostWeights(), min_bytes=MIN)
+
+    assert dict(host.skipped) == {_PLE_W: f"aliased by {path}"}
+    assert ple.weight.data_ptr() == ptr and ple._uva_weight is view
+    assert _PLE_S in host and host.repointed == [
+        (_PLE_S, "main:ple.quant_method._uva_weight_scale")]
+
+
+def test_a_view_that_cannot_be_repointed_leaves_the_parameter(hw, monkeypatch):
+    worker = _ple_worker(hw.reg)
+    ple = worker.model_runner.model.ple
+    view, ptr = ple._uva_weight, ple.weight.data_ptr()
+    real = host_weights._uva_view
+
+    def flaky(tensor):
+        if tensor.dtype == torch.int32:
+            raise RuntimeError("cudaHostGetDevicePointer failed")
+        return real(tensor)
+
+    monkeypatch.setattr(host_weights, "_uva_view", flaky)
+    host = host_weights.rehome(worker, host_weights.HostWeights(), min_bytes=MIN)
+    assert dict(host.skipped) == {_PLE_W: (
+        "cannot re-point the UVA view main:ple._uva_weight: "
+        "RuntimeError: cudaHostGetDevicePointer failed")}
+    assert ple.weight.data_ptr() == ptr and ple._uva_weight is view
+    assert ptr not in hw.reg.registered and len(hw.reg.registered) == 3
 
 
 def test_a_model_on_the_device_has_nothing_to_move(hw):
@@ -569,11 +682,11 @@ class _Driver:
         return getattr(self.worker, attr)
 
 
-def _tp1_driver(hw, monkeypatch):
+def _tp1_driver(hw, monkeypatch, make=_engram_worker):
     """The stock Worker behind its driver, loaded with the TP1 hook in place."""
     mod, stock, loaded = _worker_module(monkeypatch)
     worker = stock.__new__(stock)
-    fake = _engram_worker(hw.reg)
+    fake = make(hw.reg)
     worker.model_runner, worker.rank = fake.model_runner, 0
     worker.vllm_config = {"tensor_parallel_size": 1}
     driver = _Driver(worker)
@@ -677,6 +790,39 @@ def test_tp1_dump_releases_and_restore_refills_through_the_driver(hw, monkeypatc
     assert (out["refilled"], out["registered"], out["down"]) == (2, 2, False)
     for name, param in model.named_parameters():
         assert torch.equal(_bytes(param), expected[name]), name
+
+
+@pytest.mark.parametrize("path", ["tp1", "semip_worker"])
+def test_both_worker_paths_repoint_cached_views(hw, monkeypatch, capsys, path):
+    _switch(monkeypatch, None)
+    if path == "tp1":
+        _, _, worker, _ = _tp1_driver(hw, monkeypatch, make=_ple_worker)
+    else:
+        cls, _ = _worker_class(monkeypatch)
+        worker = cls.__new__(cls)
+        worker.model_runner, worker.rank = _ple_worker(hw.reg).model_runner, 0
+        worker.load_model()
+    ple = worker.model_runner.model.ple
+    assert ple._uva_weight.data_ptr() == worker._semip_host[_PLE_W].ptr
+    assert len(worker._semip_host.repointed) == 2
+    assert "[semip-host] rank=0 rehomed 4 param(s)" in capsys.readouterr().out
+
+
+def test_a_repointed_view_survives_release_and_refill(hw, child, tmp_path):
+    worker = _ple_worker(hw.reg)
+    worker._semip_host = host_weights.rehome(worker, host_weights.HostWeights(),
+                                             min_bytes=MIN)
+    ple = worker.model_runner.model.ple
+    view, expected = ple._uva_weight, _bytes(ple._uva_weight)
+    _save(child, worker, tmp_path)
+    assert child._semip_release_host_weights(worker)["down"]
+    child._semip_detach(worker)
+    child._semip_attach(worker)
+    child._semip_load_weights(worker, str(tmp_path))
+    out = child._semip_refill_host_weights(worker, str(tmp_path))
+    assert (out["refilled"], out["down"]) == (4, False)
+    assert ple._uva_weight is view and view.data_ptr() == worker._semip_host[_PLE_W].ptr
+    assert torch.equal(_bytes(view), expected)
 
 
 def test_vllm_child_hooks_tp1_around_the_engine_build_only():
