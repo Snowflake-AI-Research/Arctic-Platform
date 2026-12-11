@@ -29,6 +29,10 @@ def ensure_deepseek_v41_lora() -> None:
     global _REGISTERED
     if _REGISTERED:
         return
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return
     from vllm import ModelRegistry
 
     if ARCHITECTURE in ModelRegistry.get_supported_archs():

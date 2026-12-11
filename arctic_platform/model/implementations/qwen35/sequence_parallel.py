@@ -23,6 +23,7 @@ import torch.distributed as dist
 from torch import nn
 
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
+from arctic_platform.model.implementations.gpu.sp.collectives import gather_packed_positions
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
 
 from arctic_platform.model.implementations.moe.logging_utils import get_logger
@@ -98,7 +99,6 @@ def _make_backbone_sp_forward(original_forward, sp_group, full_attn_modules, lin
     Full attention needs it for the varlen kernel after the all-to-all gather. GatedDeltaNet needs it for a
     different reason: both the full recurrence and the convolution left-pad must reset at each packed sequence
     boundary, and a shard-local boundary list cannot say whether a sequence continues on the next rank."""
-    sp_world_size = dist.get_world_size(sp_group)
 
     def forward(self, input_ids=None, position_ids=None, inputs_embeds=None, routed_experts=None):
         if (
@@ -106,10 +106,7 @@ def _make_backbone_sp_forward(original_forward, sp_group, full_attn_modules, lin
             and self.config._attn_implementation in _FA_IMPLS
             and (full_attn_modules or linear_attn_modules)
         ):
-            gathered_position_ids = [torch.empty_like(position_ids) for _ in range(sp_world_size)]
-            dist.all_gather(gathered_position_ids, position_ids.contiguous(), group=sp_group)
-            # SP shards are contiguous in sp_rank order, so concatenation rebuilds global order.
-            global_position_ids = torch.cat(gathered_position_ids, dim=1)
+            global_position_ids = gather_packed_positions(position_ids, sp_group)
             cu_seqlens = cu_seqlens_from_position_ids(global_position_ids)
             max_seqlen = int(cu_seqlens.diff().max().item())
             for module in full_attn_modules:
