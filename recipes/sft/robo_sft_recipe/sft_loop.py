@@ -21,7 +21,7 @@ Reproduces the CaPtain SFT recipe (HF Trainer + DeepSpeed ZeRO-3) through
 
 Data handling (chat template, assistant-only labels, prefix-pack ``supervise_turns``, the text-hint mask,
 per-row ``loss_weight``) is *not* re-implemented: it is imported unchanged from a CaPtain checkout
-(``--captain-repo``), so the tokens and labels are the original trainer's.
+(``--captain-repo``), so the tokens and labels are byte-identical to the original trainer.
 
 Loss: ``sft_ce`` with ``logits_optimization=memory`` (supervised positions only, never the full
 ``[T, 248k]`` logits) and ``meta["loss_token_normalizer"] = C``, i.e. ``sum(token NLL) / C`` on every step,
@@ -45,6 +45,7 @@ import torch
 from arctic_platform.client import ArcticSFTClientConfig
 from arctic_platform.client import OnPremConfig
 from arctic_platform.client import TrainingConfig
+from arctic_platform.common.utils.vision import pack_vision_inputs
 from arctic_platform.sft import ArcticSFTClient
 
 IGNORE_INDEX = -100
@@ -61,7 +62,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--data", type=Path, nargs="+", required=True, help="CaPtain SFT jsonl file(s)")
     ap.add_argument("--image-root", type=Path, required=True, help="dir the row image paths are relative to")
     ap.add_argument("--checkpoint-dir", type=Path, required=True, help="output dir (DeepSpeed state + hf/ export)")
-    ap.add_argument("--training-gpus", type=int, default=8, help="data-parallel world size (all GPUs)")
+    ap.add_argument("--training-gpus", type=int, default=8, help="data-parallel world size on this node")
     ap.add_argument("--rows-per-step", type=int, default=16, help="global batch: rows per optimizer step")
     ap.add_argument("--epochs", type=float, default=15.0)
     ap.add_argument("--lr", type=float, default=1e-5)
@@ -91,6 +92,7 @@ def parse_args() -> argparse.Namespace:
         help="block (instead of failing) while a step's images are still being downloaded",
     )
     ap.add_argument("--max-steps", type=int, default=0, help="stop early after N steps (smoke test)")
+    ap.add_argument("--skip-steps", type=int, default=0, help="debug: start fresh weights at step N of the schedule")
     ap.add_argument("--save-every", type=int, default=0, help="also save a resumable checkpoint every N steps")
     ap.add_argument("--metrics-file", type=Path, default=None)
     return ap.parse_args()
@@ -113,11 +115,7 @@ def _pad_rows(rows: list[torch.Tensor], pad_value, length: int) -> torch.Tensor:
 
 
 def make_microbatch(items: list[dict], pad_id: int) -> dict:
-    """One wire microbatch with a leading row per sample, so the server can split it over DP ranks.
-
-    Images ride as Arctic's media leaves (docs/packing.md): every image's patches concatenated in ``pixel_values``,
-    one ``image_grid_thw`` row and one ``image_row_ids`` entry (its sample's row) per image, in row order.
-    """
+    """One wire microbatch with a leading row per sample, so the server can split it over DP ranks."""
     length = max(it["input_ids"].shape[0] for it in items)
     mb = {
         "input_ids": _pad_rows([it["input_ids"] for it in items], pad_id, length),
@@ -130,19 +128,14 @@ def make_microbatch(items: list[dict], pad_id: int) -> dict:
         )
     if all("mm_token_type_ids" in it for it in items):
         mb["mm_token_type_ids"] = _pad_rows([it["mm_token_type_ids"] for it in items], 0, length)
-    with_images = [row for row, it in enumerate(items) if it.get("pixel_values") is not None]
-    if 0 < len(with_images) < len(items):
-        # one row per DP rank: ZeRO-3 gathers the vision tower collectively, so a rank without images would hang
-        raise ValueError(f"microbatch mixes rows with and without images ({len(with_images)}/{len(items)})")
-    if with_images:
-        grids = [items[row]["image_grid_thw"].to(torch.long) for row in with_images]
-        mb["pixel_values"] = torch.cat([items[row]["pixel_values"] for row in with_images]).to(torch.bfloat16)
-        mb["image_grid_thw"] = torch.cat(grids)
-        mb["image_row_ids"] = torch.cat([torch.full((len(grid),), row) for row, grid in zip(with_images, grids)])
+    if any("pixel_values" in it for it in items):
+        mb["pixel_values"], mb["image_grid_thw"] = pack_vision_inputs(
+            [it.get("pixel_values") for it in items], [it.get("image_grid_thw") for it in items]
+        )
     return mb
 
 
-def make_step_batch(items: list[dict], dp: int, pad_id: int, normalizer: float, spatial_merge_size: int) -> dict:
+def make_step_batch(items: list[dict], dp: int, pad_id: int, normalizer: float) -> dict:
     """One optimizer step -> ``gas`` microbatches of ``dp`` rows each.
 
     Rows are ordered by length before slicing so a microbatch pads little (every rank waits for the longest row of
@@ -153,12 +146,7 @@ def make_step_batch(items: list[dict], dp: int, pad_id: int, normalizer: float, 
     items = sorted(items, key=lambda it: it["input_ids"].shape[0])
     return {
         "batch": [make_microbatch(items[i : i + dp], pad_id) for i in range(0, len(items), dp)],
-        "meta": {
-            "pad_token_id": pad_id,
-            "loss_token_normalizer": float(normalizer),
-            # lets the server cut each microbatch's images with their rows across DP ranks
-            "spatial_merge_size": int(spatial_merge_size),
-        },
+        "meta": {"pad_token_id": pad_id, "loss_token_normalizer": float(normalizer)},
         "processing": {
             "loss_fn": "sft_ce",
             "config": {"logits_optimization": "memory", "logits_optimization_peak_mem_size_in_gib": 4},
@@ -272,7 +260,6 @@ def main() -> None:
     )
     tok = processor.tokenizer
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-    merge_size = processor.image_processor.merge_size
     total_steps = math.ceil(args.epochs * len(ds) / args.rows_per_step)
     total_steps_run = min(total_steps, args.max_steps) if args.max_steps else total_steps
     order = step_order(len(ds), args.rows_per_step, total_steps, args.seed, args.sequential)
@@ -281,7 +268,7 @@ def main() -> None:
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.metrics_file or (args.checkpoint_dir / "metrics.jsonl")
     client = ArcticSFTClient(client_config(args, total_steps))
-    start = 0
+    start = args.skip_steps
     if args.resume_step:
         res = client.load_checkpoint(path=str(args.checkpoint_dir), step=args.resume_step)
         start = int(res.get("global_step") or args.resume_step)
@@ -300,7 +287,7 @@ def main() -> None:
         if args.wait_for_images:
             wait_for_images(step)
         items = list(item_pool.map(lambda i: ds[i], order[step]))
-        return make_step_batch(items, args.training_gpus, pad_id, args.loss_tokens_per_step, merge_size)
+        return make_step_batch(items, args.training_gpus, pad_id, args.loss_tokens_per_step)
 
     try:
         pending = {
