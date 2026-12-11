@@ -333,3 +333,104 @@ def test_invalid_requests_are_refused_before_a_stream_exists():
     with pytest.raises(TypeError):
         host.stream_generate("req-1", [1, 2], limits={"timeout_s": 1})
     assert host._streams == {}
+
+
+class FailingCloseOutputs:
+    """An engine output that streams a full answer, then fails to close."""
+
+    def __init__(self, script):
+        self.script = list(script)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.script:
+            raise StopAsyncIteration
+        text = self.script.pop(0)
+        return SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            outputs=[SimpleNamespace(
+                index=0, text=text, token_ids=[1], finish_reason=None if self.script else "stop", logprobs=None,
+            )],
+        )
+
+    async def aclose(self):
+        raise RuntimeError("engine output close failed")
+
+
+class FailingCloseEngine(ScriptedEngine):
+    def __init__(self):
+        super().__init__(["a", "b"], 131072)
+
+    def generate(self, prompt, params, request_id, **kwargs):
+        self.calls.append((prompt, params, kwargs))
+        return FailingCloseOutputs(["a", "b"])
+
+
+def test_a_finished_generation_whose_close_fails_stays_unconfirmed():
+    async def run():
+        host = make_host(FailingCloseEngine())
+        events = await read_all(host.stream_generate("req-1", [1, 2]))
+        return host, events, await host.abort("req-1"), await host.abort("other")
+
+    host, events, retired, unknown = asyncio.run(run())
+    assert [e["type"] for e in events][-1] == "terminal_error"
+    assert events[-1]["code"] == "cleanup_unconfirmed"
+    # As a worker: an abort after the end, or of a stream it no longer knows, isn't confirmed.
+    assert retired == {"status": "cleanup_unconfirmed"}
+    assert unknown == {"status": "cleanup_unconfirmed"}
+    assert host.streaming_status()["cleanup_failed"] is True
+
+
+def test_abort_all_raises_once_any_cleanup_went_unconfirmed():
+    async def run():
+        host = make_host(FailingCloseEngine())
+        await read_all(host.stream_generate("req-1", [1, 2]))
+        await host.abort_all()
+
+    with pytest.raises(RuntimeError, match="cleanup unconfirmed"):
+        asyncio.run(run())
+
+
+def test_an_event_over_max_event_bytes_ends_the_stream():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2], limits=StreamLimits(max_event_bytes=16))
+        with pytest.raises(StreamError) as ended:
+            await stream.__anext__()
+        return llm, stream, ended.value
+
+    llm, stream, ended = asyncio.run(run())
+    assert ended.code == "event_too_large"
+    assert llm.aborted == [stream.attempt_id]
+
+
+@pytest.mark.parametrize("bound", ["RETIRED_STREAM_TTL_S", "MAX_RETIRED_STREAMS"])
+def test_retired_ids_are_forgotten_past_the_schedulers_bounds(monkeypatch, bound):
+    monkeypatch.setattr(local_streams, bound, 0)
+
+    async def run():
+        host = make_host()
+        await read_all(host.stream_generate("req-1", chat("Hi")))
+        # Forgotten: the ID may be used again, and an abort no longer knows it.
+        return await host.abort("req-1"), await read_all(host.stream_generate("req-1", chat("Hi")))
+
+    status, events = asyncio.run(run())
+    assert status == {"status": "not_found"}
+    assert events[-1]["type"] == "completed"
+
+
+def test_streaming_status_reports_the_engine_state():
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    async def run():
+        host = make_host(FailingEngine(EngineDeadError()))
+        before = host.streaming_status()
+        await read_all(host.stream_generate("req-1", [1, 2]))
+        return before, host.streaming_status()
+
+    before, after = asyncio.run(run())
+    assert before == {"active_sessions": 0, "cleanup_failed": False, "engine_dead": False}
+    assert after == {"active_sessions": 0, "cleanup_failed": False, "engine_dead": True}

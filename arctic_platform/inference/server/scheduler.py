@@ -14,7 +14,14 @@ from typing import Any, Hashable
 import ray
 from arctic_platform.inference.server.chat import ChatPrompt
 from arctic_platform.inference.server.media_prompts import is_media_prompt
-from arctic_platform.inference.server.streaming import ClientStream, MAX_WORKER_STREAMS, StreamLimits, validate_request
+from arctic_platform.inference.server.streaming import (
+    MAX_RETIRED_STREAMS,
+    MAX_WORKER_STREAMS,
+    RETIRED_STREAM_TTL_S,
+    ClientStream,
+    StreamLimits,
+    validate_request,
+)
 from arctic_platform.inference.server.token_prompts import is_token_tensor
 
 from arctic_platform.inference.server.metrics import RequestRecord, _BoundedDeque
@@ -241,10 +248,10 @@ class Scheduler:
         return stream
 
     def _prune_retired_streams(self):
-        cutoff = time.monotonic() - 3600
+        cutoff = time.monotonic() - RETIRED_STREAM_TTL_S
         while self._stream_retired:
             oldest = next(iter(self._stream_retired.values()))
-            if oldest > cutoff and len(self._stream_retired) <= 100000:
+            if oldest > cutoff and len(self._stream_retired) <= MAX_RETIRED_STREAMS:
                 break
             request_id, _ = self._stream_retired.popitem(last=False)
             self._stream_retired_unconfirmed.discard(request_id)

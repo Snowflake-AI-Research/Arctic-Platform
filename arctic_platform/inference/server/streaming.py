@@ -25,6 +25,10 @@ from arctic_platform.inference.server.media_prompts import is_media_prompt, vali
 logger = logging.getLogger(__name__)
 
 MAX_WORKER_STREAMS = 128
+# How long, and how many, ended stream IDs are remembered: a reused ID is
+# refused, and an abort after the end still reports its cleanup.
+RETIRED_STREAM_TTL_S = 3600
+MAX_RETIRED_STREAMS = 100000
 CONTEXT_LIMIT_SOURCES = frozenset({"prompt", "completion_budget"})
 # Output budget when the client omits max_tokens, capped so a default request
 # finishes inside the stream timeout. A chat prompt's is also capped by the
@@ -639,10 +643,14 @@ class EngineEvents:
     contract: ``EngineStream`` puts each event in its buffer, and
     ``LocalStreams`` hands them to a reader in the same process. Iterate until
     it ends or raises, then await ``aclose()``, which closes the engine's output
-    and returns whether that was confirmed. ``host`` is the worker, or the
-    in-process host, whose engine runs the generation. ``failed`` returns the
-    reader's error, if any, so a stream its reader already ended reports that
-    error instead of usage.
+    and returns whether that was confirmed. ``failed`` returns the reader's
+    error, if any, so a stream its reader already ended reports that error
+    instead of usage.
+
+    ``host`` is the worker, or ``LocalStreams``, whose engine runs it. It reads
+    ``llm``, ``_chat_only_reasoner``, ``_active_lora_request()``,
+    ``_stream_sampling_params()`` and ``_chat_engine()``, and sets
+    ``_stream_cleanup_failed`` (and ``_stream_chat_template_logged``).
     """
 
     def __init__(self, host, attempt_id, prompt, params, cleanup_timeout_s, failed=None):
