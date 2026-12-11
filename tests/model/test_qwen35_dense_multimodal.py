@@ -286,6 +286,23 @@ def test_load_huggingface_loads_qwen3_5_vlm_with_media_support(tmp_path):
     assert getattr(model.model.language_model, "_arctic_fp32_parity", False) is True
 
 
+def test_a_vision_tower_named_for_flash_attention_4_attends_with_sdpa(tmp_path):
+    from arctic_platform.model.loaders.huggingface import _attach_vlm_media_support
+
+    _save_tiny_vlm(tmp_path)
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(
+        str(tmp_path), attn_implementation="eager", dtype=torch.float32
+    ).eval()
+    vision, text = model.model.visual.config, model.model.language_model.config
+    vision._attn_implementation = "flash_attention_4"
+
+    _attach_vlm_media_support(model)
+
+    assert (vision._attn_implementation, text._attn_implementation) == ("sdpa", "eager")
+    for row in _rows(model)[:2]:
+        assert torch.isfinite(_direct_logprobs(model, row)).all()
+
+
 def test_vision_attention_stays_local_when_ulysses_replaces_the_core_kernel(tmp_path):
     # DeepSpeed's Ulysses registration overrides the core implementation's ALL_ATTENTION_FUNCTIONS entry, and its
     # wrapper asks every call for text position_ids, which the vision tower never passes.
