@@ -210,6 +210,9 @@ inference = [
     "tqdm",
     "uvicorn",
     "vllm==0.34.0",
+    # OmniInferenceWorker (inference/server/omni_worker.py) serves text-to-image through vLLM-Omni.
+    # Keep it on the release that matches the vLLM pin above.
+    "vllm-omni==0.34.0",
     "xgrammar==0.2.8",
 ]
 
