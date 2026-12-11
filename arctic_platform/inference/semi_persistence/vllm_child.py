@@ -3844,6 +3844,7 @@ def _semip_serve_core(core, input_address, output_address):
     output socket threads.  The front end binds both addresses; the input
     thread connects and sends the ready message the front end waits for.
     """
+    import collections
     import queue
     import threading
 
@@ -3869,6 +3870,8 @@ def _semip_serve_core(core, input_address, output_address):
     core.enable_fault_tolerance = False
     # vLLM 0.33 reads it for every ADD (pause_generation/resume_scheduler set it).
     core.reject_new_requests = False
+    # vLLM 0.34's busy loop drains it before it polls the input queue.
+    core._deferred_inputs = collections.deque()
     core.model_executor.register_failure_callback(
         lambda: core.input_queue.put_nowait(
             (EngineCoreRequestType.EXECUTOR_FAILED, b"")))
