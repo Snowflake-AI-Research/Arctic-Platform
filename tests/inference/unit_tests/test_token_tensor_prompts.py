@@ -22,6 +22,7 @@ def _new_worker(parser=None):
     worker._active_lora_int_id = None
     worker._active_lora_name = None
     worker._active_lora_is_3d = False
+    worker._lora_sync_error = None
     worker._grammar_stop_token_ids = ()
     worker._stream_cleanup_failed = False
     worker._engine_streams = {}

@@ -19,6 +19,8 @@ def worker(monkeypatch):
 
 def _worker_load(worker, method, rank_results, *args, **kwargs):
     async def collective_rpc(name, args=()):
+        if name == "activate_staged_lora_adapter":
+            return [{"lora_activated": True} for _ in rank_results]
         assert name == method
         return rank_results
 

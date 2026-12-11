@@ -28,6 +28,7 @@ import time
 
 import torch
 
+from arctic_platform.common.peft import TRAINER_TO_SERVED_LORA_NAME
 from arctic_platform.common.peft import normalize_lora_peft_config
 from arctic_platform.common.weight_checksum import tensor_l2_sq as _tensor_l2_sq
 from arctic_platform.debug.weight_sync import maybe_admit_broadcast_receiver
@@ -35,6 +36,7 @@ from arctic_platform.debug.weight_sync import maybe_bind_broadcast_loader
 from arctic_platform.debug.weight_sync import maybe_bind_fp8_updater
 from arctic_platform.debug.weight_sync import maybe_broadcast_receiver_result
 from arctic_platform.debug.weight_sync import maybe_current_broadcast_verifier
+from arctic_platform.debug.weight_sync import maybe_keep_staged_lora_evidence
 from arctic_platform.debug.weight_sync import maybe_lora_built_receiver_result
 from arctic_platform.debug.weight_sync import maybe_observe_broadcast_load
 from arctic_platform.debug.weight_sync import maybe_observe_broadcast_tensor
@@ -263,6 +265,12 @@ def _pack_fused_expert_loras(lora_model) -> int:
     packed = 0
     for experts_mod, parts in grouped.items():
         missing = [p for p in _FUSED_EXPERT_PROJS if p not in parts]
+        if missing == ["w3"]:
+            raise RuntimeError(
+                f"Fused expert LoRA for {experts_mod!r} has w1 and w2 but no w3. Synced routed-expert LoRA needs "
+                "all three projections, so non-gated experts (Nemotron-H's have no w3) cannot take it yet; drop "
+                "experts.w1/experts.w2 from target_parameters"
+            )
         if missing:
             have = sorted(parts)
             raise RuntimeError(
@@ -362,9 +370,75 @@ def _build_lora_model(
     return lora_model
 
 
+def _unbound_lora_modules(adapter_manager, lora_model) -> list[str]:
+    """Modules of a registered ``lora_model`` that no served LoRA layer will read.
+
+    Each layer is looked up as activation does, which also accepts text-only names under a multimodal wrapper. A
+    module the manager packs (``q_proj`` into ``qkv_proj``, per-expert projections into ``experts``) counts as read
+    when its packed layer is served.
+    """
+    packed_modules = getattr(adapter_manager, "packed_modules", {})
+    readers = [*adapter_manager.modules]
+    readers += [name for module_name in adapter_manager.modules for name in packed_modules.get(module_name, ())]
+    read = {
+        id(weights)
+        for module_name in readers
+        if (weights := adapter_manager._get_lora_layer_weights(lora_model, module_name)) is not None
+    }
+    return sorted(name for name, weights in lora_model.loras.items() if id(weights) not in read)
+
+
+def _shadow_attribute(obj, name: str, value):
+    """Set ``obj.<name>`` to ``value``; the returned callable restores what ``obj`` itself held before."""
+    own = vars(obj)
+    had, previous = name in own, own.get(name)
+    setattr(obj, name, value)
+
+    def restore():
+        if had:
+            setattr(obj, name, previous)
+        else:
+            delattr(obj, name)
+
+    return restore
+
+
+def _convert_lora_model(adapter_manager, lora_model) -> list[str]:
+    """Convert ``lora_model`` in place as vLLM's ``add_adapter`` does, and list the received modules vLLM never reads.
+
+    vLLM reaches an adapter's weights only through its layer lookup: while adding it (packing q/k/v into ``qkv_proj``
+    and per-expert weights into ``experts``, taking a fused 3D adapter's ``experts.base_layer`` as the experts'
+    gate/up half) and while activating it (one lookup per served layer). A received module no lookup returns binds
+    nothing on this rank. Register the converted adapter with ``_install_lora_adapter``, which does not convert again.
+    """
+    received = dict(lora_model.loras)
+    lookup = adapter_manager._get_lora_layer_weights
+    read = set()
+
+    def recording_lookup(model, module_name):
+        weights = lookup(model, module_name)
+        if weights is not None:
+            read.add(id(weights))
+        return weights
+
+    restore = _shadow_attribute(adapter_manager, "_get_lora_layer_weights", recording_lookup)
+    try:
+        adapter_manager._validate_moe_lora_format(lora_model)
+        adapter_manager._create_merged_loras_inplace(lora_model)
+        for module_name in adapter_manager.modules:
+            recording_lookup(lora_model, module_name)
+    finally:
+        restore()
+    return sorted(name for name, weights in received.items() if id(weights) not in read)
+
+
 def _install_lora_adapter(adapter_manager, lora_model, lora_int_id: int) -> tuple[bool, bool]:
-    """Register and activate one adapter, failing if vLLM rejects either step."""
-    added = bool(adapter_manager.add_adapter(lora_model))
+    """Register and activate an adapter ``_convert_lora_model`` converted, failing if vLLM rejects either step."""
+    restore = _shadow_attribute(adapter_manager, "_create_merged_loras_inplace", lambda lora_model: None)
+    try:
+        added = bool(adapter_manager.add_adapter(lora_model))
+    finally:
+        restore()
     if not added:
         raise RuntimeError(
             f"vLLM failed to add synced LoRA adapter id {lora_int_id}"
@@ -1085,9 +1159,16 @@ class WeightSyncExtension:
         return adapter_manager
 
     def served_lora_names(self, names: list[str]) -> list[str]:
-        """Rename trainer adapter tensors the way LoRA weight sync does before building a ``LoRAModel``."""
-        prefix = _served_lm_module_prefix(getattr(self.model_runner, "model", None))
-        return [_remap_lora_key(name, prefix) for name in names]
+        """Rename checkpoint adapter tensors the way LoRA weight sync does before building a ``LoRAModel``.
+
+        Packs saved before their family renamed adapters on save still carry trainer module names; those are
+        renamed to the served modules too.
+        """
+        model = getattr(self.model_runner, "model", None)
+        prefix = _served_lm_module_prefix(model)
+        model_type = getattr(getattr(model, "config", None), "model_type", None)
+        served_name = TRAINER_TO_SERVED_LORA_NAME.get(model_type, lambda name: name)
+        return [_remap_lora_key(served_name(name), prefix) for name in names]
 
     def unbound_lora_modules(self, lora_int_id: int) -> list[str]:
         """Modules of a registered adapter that no served LoRA layer will read."""
@@ -1095,7 +1176,7 @@ class WeightSyncExtension:
         lora_model = adapter_manager.get_adapter(lora_int_id)
         if lora_model is None:
             raise RuntimeError(f"LoRA adapter id {lora_int_id} is not registered")
-        return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+        return _unbound_lora_modules(adapter_manager, lora_model)
 
     def sync_lora_weights_broadcast(
         self,
@@ -1111,13 +1192,15 @@ class WeightSyncExtension:
         staging: str = "cpu",
         evict_first: bool = True,
     ) -> dict:
-        """Receive adapter tensors, build a ``LoRAModel`` under ``lora_int_id``,
-        and inject it into the resident LoRA manager (no disk round-trip).
-        Serving still needs a matching ``LoRARequest`` (see ``_active_lora_request``).
+        """Receive adapter tensors and build a ``LoRAModel`` under ``lora_int_id``, staged beside the resident LoRA
+        manager (no disk round-trip) and converted as vLLM's ``add_adapter`` would. ``lora_unbound_modules`` in the
+        result lists the received modules no LoRA layer on this rank reads; the caller then installs the adapter with
+        ``activate_staged_lora_adapter`` or drops it with ``discard_staged_lora_adapter``. Serving still needs a matching ``LoRARequest`` (see ``_active_lora_request``).
 
         The stable adapter id is removed and repopulated on every sync, matching
         vLLM's in-place LoRA reload semantics without loading from disk.
-        ``evict_first=False`` (hotswap) replaces the adapter after receive.
+        ``evict_first=True`` removes the resident adapter before receiving; ``evict_first=False`` (hotswap) keeps it
+        until activation.
         """
         from vllm.distributed.parallel_state import get_world_group
 
@@ -1186,21 +1269,21 @@ class WeightSyncExtension:
                 model=getattr(self.model_runner, "model", None),
             )
         del tensors
-
-        if not evict_first:
-            replaced = bool(adapter_manager.remove_adapter(lora_int_id))
-        added, activated = _install_lora_adapter(
-            adapter_manager, lora_model, lora_int_id,
-        )
+        unbound = _convert_lora_model(adapter_manager, lora_model)
+        self._staged_lora_adapter = {
+            "lora_int_id": lora_int_id,
+            "lora_model": lora_model,
+            "evicted": replaced,
+            "rank": rank,
+            "world_size": world_size,
+        }
+        maybe_keep_staged_lora_evidence(self._staged_lora_adapter, build_evidence)
 
         result = self._build_result(start, mem_before, "lora", n_tensors)
         result["weight_format"] = "lora"
         result["lora_int_id"] = lora_int_id
         result["lora_name"] = lora_name
-        result["lora_added"] = bool(added)
-        result["lora_activated"] = bool(activated)
-        result["lora_replaced"] = replaced
-        result["lora_removed_int_ids"] = [lora_int_id] if replaced else []
+        result["lora_unbound_modules"] = unbound
         result["lora_sync_staging"] = staging
         result["lora_evict_first"] = evict_first
         result["is_3d_lora_weight"] = bool(getattr(lora_model, "is_3d_lora_weight", False))
@@ -1208,8 +1291,36 @@ class WeightSyncExtension:
 
         # Free 2×bucket staging; keep the NCCL communicator for the next sync.
         engine.release_staging_buffers()
-        maybe_lora_built_receiver_result(result, build_evidence, manager=adapter_manager, lora_int_id=lora_int_id, rank=rank, world_size=world_size)
         return result
+
+    def activate_staged_lora_adapter(self, lora_int_id: int) -> dict:
+        """Replace the resident adapter under ``lora_int_id`` with the one ``sync_lora_weights_broadcast`` staged."""
+        staged = getattr(self, "_staged_lora_adapter", None)
+        self._staged_lora_adapter = None
+        if staged is None or staged["lora_int_id"] != lora_int_id:
+            raise RuntimeError(f"No synced LoRA adapter id {lora_int_id} is staged")
+        adapter_manager = self._lora_adapter_manager()
+        replaced = bool(adapter_manager.remove_adapter(lora_int_id)) or staged["evicted"]
+        added, activated = _install_lora_adapter(adapter_manager, staged["lora_model"], lora_int_id)
+        result = {
+            "lora_added": added,
+            "lora_activated": activated,
+            "lora_replaced": replaced,
+            "lora_removed_int_ids": [lora_int_id] if replaced else [],
+        }
+        maybe_lora_built_receiver_result(
+            result,
+            staged.get("build_evidence"),
+            manager=adapter_manager,
+            lora_int_id=lora_int_id,
+            rank=staged["rank"],
+            world_size=staged["world_size"],
+        )
+        return result
+
+    def discard_staged_lora_adapter(self) -> None:
+        """Drop an adapter ``sync_lora_weights_broadcast`` staged, leaving the resident one in place."""
+        self._staged_lora_adapter = None
 
     # ------------------------------------------------------------------
     # Spec (drafter) model weight sync

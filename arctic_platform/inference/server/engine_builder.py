@@ -456,6 +456,34 @@ def _validate_mla_lora_targets(model_config: Any, peft_config: dict[str, Any] | 
         )
 
 
+def _validate_expert_lora_targets(model_config: Any, peft_config: dict[str, Any] | None) -> None:
+    # LoRA weight sync packs routed-expert adapters as gated w1/w2/w3 triplets; Nemotron-H's experts have no w3.
+    targets = (peft_config or {}).get("target_parameters") or []
+    expert_targets = [
+        name for name in targets if name in ("w1", "w2", "w3") or re.search(r"(?:^|\.)experts\.w[123]$", name)
+    ]
+    if expert_targets and model_config.hf_config.model_type == "nemotron_h":
+        raise ValueError(
+            f"LoRA target_parameters {expert_targets} name Nemotron-H's routed experts, which are not gated; LoRA "
+            "weight sync cannot install their adapters yet. Target the attention, Mamba, shared-expert or latent "
+            "projections instead."
+        )
+
+
+def _require_some_rank_binds(unbound_per_rank: list[list[str]], adapter: str) -> None:
+    """Fail if an adapter module binds no served layer on any rank, given each rank's unbound modules.
+
+    vLLM only checks leaf names when it builds an adapter; a module that matches no served layer is silently
+    dropped, and requests for the adapter sample from the base model there. A rank may serve only some layers
+    (pipeline parallelism), so a module counts as unbound only when no rank binds it.
+    """
+    never_bound = set.intersection(*(set(names) for names in unbound_per_rank)) if unbound_per_rank else set()
+    if never_bound:
+        raise RuntimeError(
+            f"{adapter} has {len(never_bound)} module(s) that match no served module, e.g. {sorted(never_bound)[:3]}"
+        )
+
+
 def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in (
@@ -715,6 +743,7 @@ async def _start(
             _validate_muse_spark_sampling(vllm_config)
             _validate_mla_lora_targets(vllm_config.model_config, prepared.lora_peft_config)
             _validate_mla_lora_targets(vllm_config.model_config, prepared.checkpoint_peft_config)
+            _validate_expert_lora_targets(vllm_config.model_config, prepared.lora_peft_config)
             chat_model, chat_only_reasoner = _resolve_chat_mode(
                 vllm_config, prepared.chat_reasoning_parser, prepared.tool_call_parser
             )
@@ -820,13 +849,9 @@ async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
     if not added:
         raise RuntimeError(f"vLLM failed to load LoRA adapter from {lora_path}")
     # vLLM only checks leaf names on load; a module that matches no served layer is silently dropped.
-    unbound_per_rank = await llm.collective_rpc("unbound_lora_modules", args=(1,))
-    never_bound = set.intersection(*(set(names) for names in unbound_per_rank)) if unbound_per_rank else set()
-    if never_bound:
-        raise RuntimeError(
-            f"LoRA adapter {lora_path} has {len(never_bound)} module(s) that match no served module, "
-            f"e.g. {sorted(never_bound)[:3]}"
-        )
+    _require_some_rank_binds(
+        await llm.collective_rpc("unbound_lora_modules", args=(1,)), f"LoRA adapter {lora_path}"
+    )
     if served_dir is not None:
         # vLLM may reload the adapter from here after an LRU eviction, so it lives as long as the engine.
         weakref.finalize(llm, served_dir.cleanup)

@@ -12,11 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Validation for the LoRA config subset accepted by weight sync."""
+"""Validation for the LoRA config subset accepted by weight sync, and served adapter names."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from typing import Callable
 
 PEFT_LORA_DEFAULT_R = 8
 PEFT_LORA_DEFAULT_ALPHA = 8
@@ -107,3 +109,20 @@ def normalize_lora_peft_config(
         "target_modules": target_modules,
         "target_parameters": target_parameters,
     }
+
+
+# The trainer splits each Nemotron-H layer into ``self_attn``, ``mamba`` or ``mlp``; the checkpoint and vLLM use one
+# ``mixer`` per layer, and name the MoE shared expert ``shared_experts``.
+_NEMOTRON_H_TRAINER_LAYER_MODULE = re.compile(r"(\.layers\.\d+)\.(?:self_attn|mamba|mlp)\.(shared_expert\.)?")
+
+
+def nemotron_h_served_lora_name(name: str) -> str:
+    """Rename a Nemotron-H LoRA tensor from the trainer's module tree to the served one."""
+    return _NEMOTRON_H_TRAINER_LAYER_MODULE.sub(
+        lambda m: f"{m.group(1)}.mixer.{'shared_experts.' if m.group(2) else ''}", name
+    )
+
+
+# Families whose adapter packs were once saved under trainer module names, by ``config.model_type``. The trainer now
+# saves served names; the sampler renames older packs with these when it loads them.
+TRAINER_TO_SERVED_LORA_NAME: dict[str, Callable[[str], str]] = {"nemotron_h": nemotron_h_served_lora_name}

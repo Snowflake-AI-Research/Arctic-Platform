@@ -1668,3 +1668,9 @@ def maybe_lora_built_receiver_result(result, evidence, **kwargs):
         return result
     result.update(maybe_lora_receiver_result(result, evidence.received, evidence.factors, **kwargs))
     return result
+
+
+def maybe_keep_staged_lora_evidence(staged, evidence):
+    """Keep a staged adapter's build evidence until the adapter is installed and its destinations exist."""
+    if evidence is not None:
+        staged["build_evidence"] = evidence

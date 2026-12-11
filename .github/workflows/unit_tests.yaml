@@ -76,3 +76,4 @@ jobs:
         run: |
           python tests/inference/cpu_sampling_counters.py
           python -m pytest -q tests/inference/unit_tests/test_weight_sync_rank_receipts.py
+          python -m pytest -q tests/inference/unit_tests/test_checkpoint_lora_restore.py

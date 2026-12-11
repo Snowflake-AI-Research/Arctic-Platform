@@ -25,6 +25,7 @@ from arctic_platform.inference.server.engine_builder import (
     _finish,
     _pop_semi_p_options,
     _prepare,
+    _require_some_rank_binds,
     _start,
     _start_async_llm,
 )
@@ -540,6 +541,7 @@ class InferenceWorker(StreamingWorkerMixin):
         self._active_lora_int_id: int | None = None
         self._active_lora_name: str | None = None
         self._active_lora_is_3d: bool = False
+        self._lora_sync_error: str | None = None
         self._served_checkpoint_lora_dir: tempfile.TemporaryDirectory | None = None
 
     def _active_lora_request(self) -> Any | None:
@@ -547,8 +549,11 @@ class InferenceWorker(StreamingWorkerMixin):
 
         Weight sync already replaced the resident stable id through the adapter
         manager. ``load_inplace`` stays false so vLLM does not try to load the
-        placeholder ``lora_path`` from disk.
+        placeholder ``lora_path`` from disk. Raises while a failed sync has left
+        no adapter to serve, rather than sampling from the base model.
         """
+        if self._lora_sync_error is not None:
+            raise RuntimeError(self._lora_sync_error)
         if self._active_lora_int_id is None:
             return None
         from vllm.lora.request import LoRARequest
@@ -1431,25 +1436,48 @@ class InferenceWorker(StreamingWorkerMixin):
         staging: str = "cpu",
         evict_first: bool = True,
     ) -> dict[str, Any]:
-        """Install a LoRA adapter on all TP workers via NCCL broadcast, then make
+        """Receive a LoRA adapter on all TP workers via NCCL broadcast, then make
         it this replica's active adapter. ``engine_only`` does just the NCCL
         rendezvous.
+
+        Every rank stages the adapter before any rank installs it, and one with a module no rank serves is dropped, so
+        a rejected update leaves the previous adapter serving. ``evict_first`` removes that adapter before receiving.
+        If the update fails with no previous adapter left to serve (none was active, ``evict_first`` removed it, or ranks
+        failed while installing), the replica refuses requests until a sync succeeds rather than serve the base model.
         """
-        results = await self.llm.collective_rpc(
-            "sync_lora_weights_broadcast",
-            args=(master_addr, master_port, rank_offset, world_size,
-                  lora_int_id, lora_name, lora_config, bucket_size,
-                  engine_only, staging, evict_first),
-        )
-        results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
-        if not engine_only:
-            self._active_lora_int_id = lora_int_id
-            self._active_lora_name = lora_name
-            self._active_lora_is_3d = bool(
-                results[0].get("is_3d_lora_weight", False) if results else False
+        args = (master_addr, master_port, rank_offset, world_size,
+                lora_int_id, lora_name, lora_config, bucket_size,
+                engine_only, staging, evict_first)
+        if engine_only:
+            results = await self.llm.collective_rpc("sync_lora_weights_broadcast", args=args)
+            results = maybe_collect_broadcast_verification(results, engine_only=True, llm=self.llm, rank_offset=rank_offset)
+            return results[0] if results else {}
+        evicts_active = evict_first and self._active_lora_int_id == lora_int_id
+        installing = False
+        try:
+            staged = await self.llm.collective_rpc("sync_lora_weights_broadcast", args=args)
+            _require_some_rank_binds(
+                [result.get("lora_unbound_modules", []) for result in staged], f"Synced LoRA adapter {lora_name!r}"
             )
-            return _with_rank_recv_l2_sq(results)
-        return results[0] if results else {}
+            installing = True
+            installed = await self.llm.collective_rpc("activate_staged_lora_adapter", args=(lora_int_id,))
+            results = [{**rank_staged, **rank_installed} for rank_staged, rank_installed in zip(staged, installed)]
+            results = maybe_collect_broadcast_verification(results, engine_only=False, llm=self.llm, rank_offset=rank_offset)
+        except Exception as exc:
+            try:
+                await self.llm.collective_rpc("discard_staged_lora_adapter")
+            except Exception:
+                logger.exception("Could not drop the staged LoRA adapter %r", lora_name)
+            if installing or evicts_active or self._active_lora_int_id is None:
+                self._active_lora_int_id = None
+                self._active_lora_name = None
+                self._lora_sync_error = f"LoRA adapter {lora_name!r} is unavailable after a failed sync: {exc}"
+            raise
+        self._lora_sync_error = None
+        self._active_lora_int_id = lora_int_id
+        self._active_lora_name = lora_name
+        self._active_lora_is_3d = bool(results[0].get("is_3d_lora_weight", False) if results else False)
+        return _with_rank_recv_l2_sq(results)
 
     @stream_lifecycle_change
     async def sync_spec_weights(
