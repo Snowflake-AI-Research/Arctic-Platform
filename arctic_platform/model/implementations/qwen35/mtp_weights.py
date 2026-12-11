@@ -96,7 +96,7 @@ def _configured_names(model: nn.Module, inventory: set[str] | None = None) -> se
     model_type = getattr(text_config, "model_type", None)
     if model_type == "qwen3_5_moe_text":
         base_names, layer_names = _BASE_NAMES, _LAYER_NAMES
-    elif model_type == "qwen4_exp_text":
+    elif model_type in ("qwen4_exp_text", "qwen4_moe_text"):
         base_names, layer_names = _QWEN4_BASE_NAMES, _QWEN4_LAYER_NAMES
     else:
         return set()

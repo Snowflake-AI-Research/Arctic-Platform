@@ -43,6 +43,7 @@ _STOCK_GATED_NORMS = (
     ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", "Qwen3_5MoeRMSNormGated"),
     ("transformers.models.qwen3_next.modeling_qwen3_next", "Qwen3NextRMSNormGated"),
     ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpTextRMSNormGated"),
+    ("transformers.models.qwen4_moe.modeling_qwen4_moe", "Qwen4MoeTextRMSNormGated"),
 )
 _STOCK_GATED_DELTA_NETS = (
     ("transformers.models.qwen3_5.modeling_qwen3_5", "Qwen3_5GatedDeltaNet"),

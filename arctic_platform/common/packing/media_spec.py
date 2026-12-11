@@ -181,7 +181,7 @@ QWEN_VL_MEDIA_SPEC = MediaSpec(
 
 # Model types with the Qwen-VL layout whose forward takes images and videos and reads [4, B, T] M-RoPE positions;
 # see the module docstring.
-QWEN_VL_MODEL_TYPES = ("qwen4_exp", "qwen3_5", "qwen3_5_moe")
+QWEN_VL_MODEL_TYPES = ("qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe")
 
 _MEDIA_SPECS: Dict[str, MediaSpec] = {}
 
