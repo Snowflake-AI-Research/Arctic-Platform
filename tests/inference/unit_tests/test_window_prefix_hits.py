@@ -10,6 +10,7 @@ checked against the KV it would serve.
 import itertools
 import os
 from collections import defaultdict
+from dataclasses import replace
 
 import pytest
 import torch
@@ -30,19 +31,16 @@ from vllm.v1.core import kv_cache_planning as planning  # noqa: E402
 from vllm.v1.core import kv_cache_utils  # noqa: E402
 from vllm.v1.core.block_pool import BlockPool  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager  # noqa: E402
+from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
+    CircularBufferManager, FullAttentionManager, MambaManager, SlidingWindowManager,
+)
 from vllm.v1.core.sched.scheduler import Scheduler  # noqa: E402
 from vllm.v1.engine.core import EngineCore  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
     AttentionSpec,
-    CircularBufferSpec,
-    FullAttentionSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
     SparseCacheRole,
-    iter_layer_specs,
 )
 from vllm.v1.request import Request  # noqa: E402
 
@@ -51,7 +49,6 @@ from arctic_platform.inference.vllm.packed_kv_pages import PACKED_KV_PAGES_KEY  
 from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import WINDOW_PREFIX_HITS_KEY  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import HashGrainSlidingWindowManager  # noqa: E402
-from arctic_platform.inference.vllm.window_prefix_hits import HashGrainSlidingWindowSpec  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import _cache_window_prefix  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import ensure_window_prefix_hits_patch  # noqa: E402
 
@@ -86,17 +83,13 @@ class _Spec:
     draft_model_config = None
     disable_eagle_block_drop = False
     disable_lookahead_block_hashes = False
-    use_eagle = SpeculativeConfig.use_eagle
-    use_dflash = SpeculativeConfig.use_dflash
     use_dspark = SpeculativeConfig.use_dspark
-    uses_draft_model = SpeculativeConfig.uses_draft_model
     use_multi_module_mtp = SpeculativeConfig.use_multi_module_mtp
-    needs_eagle_block_drop = SpeculativeConfig.needs_eagle_block_drop
-    use_eagle_block_drop = SpeculativeConfig.use_eagle_block_drop
 
     def __init__(self):
         prefill = NUM_SPEC if self.method == "mtp" else 1
-        self.speculator_config = _Ns(num_lookahead_tokens=NUM_SPEC + 1, num_prefill_lookahead_tokens=prefill)
+        self.speculator_config = _Ns(num_lookahead_tokens=NUM_SPEC + 1, num_prefill_lookahead_tokens=prefill,
+                                     num_hash_lookahead_tokens=prefill if self.method == "mtp" else 0)
 
 
 class _Config:
@@ -107,6 +100,7 @@ class _Config:
     num_speculative_tokens = VllmConfig.num_speculative_tokens
     num_lookahead_tokens = VllmConfig.num_lookahead_tokens
     num_prefill_lookahead_tokens = VllmConfig.num_prefill_lookahead_tokens
+    num_reprefillable_tokens = VllmConfig.num_reprefillable_tokens
     _resolve_num_hash_lookahead_tokens = VllmConfig._resolve_num_hash_lookahead_tokens
     use_v2_model_runner = True
     diffusion_config = None
@@ -134,6 +128,7 @@ class _Config:
             policy="fcfs",
             max_num_batched_tokens=BATCH_TOKENS,
             async_scheduling=True,
+            async_scheduling_depth=2,
             disable_hybrid_kv_cache_manager=False,
         )
         self.attention_config = _Ns(hisparse_config=None)
@@ -169,32 +164,33 @@ def layer_specs(dcp, draft, window=WINDOW):
                 block_stride_alignment=4224,
             )
             ring = 4 * (1 << (cdiv(4 + num_spec, 4) - 1).bit_length())
-            tail = CircularBufferSpec(
+            tail = AttentionSpec(
                 block_size=ring, num_kv_heads=2, head_size=128, head_size_v=0, dtype=BF16, dcp_sharded=False
             )
-            specs |= {f"{name}.attn": latent, f"{name}.index": index, f"{name}.tail": tail}
+            specs |= {f"{name}.attn": FullAttentionManager.layer_config(latent),
+                      f"{name}.index": FullAttentionManager.layer_config(index),
+                      f"{name}.tail": CircularBufferManager.layer_config(tail)}
         else:
-            specs[f"{name}.mamba"] = MambaSpec(
+            state = MambaSpec(
                 shapes=((3 + num_spec, 3072), (8, 128, 128)),
                 dtypes=(BF16, torch.float32),
                 block_size=BLOCK,
                 page_size_padded=MAMBA_PADDED_PAGE,
-                mamba_cache_mode="align",
-                num_speculative_blocks=num_spec,
-                num_prefill_checkpoint_blocks=1,
-                prefill_checkpoint_alignment=16,
             )
+            specs[f"{name}.mamba"] = MambaManager.layer_config(
+                state, enable_prefix_caching=True, num_speculative_blocks=num_spec,
+                num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16)
     if draft is not None:
         for j in range(5):
-            specs[f"draft.layers.{j}.attn"] = SlidingWindowSpec(
+            spec = AttentionSpec(
                 block_size=BLOCK,
                 num_kv_heads=1,
                 head_size=128,
                 dtype=draft,
-                sliding_window=window,
-                is_draft=True,
                 dcp_sharded=dcp == 1,
             )
+            specs[f"draft.layers.{j}.attn"] = replace(
+                SlidingWindowManager.layer_config(spec, sliding_window=window), is_draft=True)
     return specs
 
 
@@ -208,13 +204,13 @@ def plan(dcp, draft, key, packed=True, num_blocks=2_080, window=WINDOW):
 
 
 def window_groups(config):
-    return [g for g in config.kv_cache_groups if isinstance(g.kv_cache_spec.first_spec, SlidingWindowSpec)]
+    return [g for g in config.kv_cache_groups if issubclass(g.manager_cls, SlidingWindowManager)]
 
 
 def charge(cfg, config):
     """Blocks per request at max_model_len, summed over groups, as the planner charges them."""
     return sum(
-        cdiv(g.kv_cache_spec.max_memory_usage_bytes(cfg), g.kv_cache_spec.page_size_bytes)
+        g.max_allocated_blocks_per_request(cfg)
         for g in config.kv_cache_groups
     )
 
@@ -230,7 +226,7 @@ def test_without_the_key_the_plan_and_managers_are_native(dcp, draft, key, packe
     specs = layer_specs(dcp, draft)
     groups = planning.get_kv_cache_groups(cfg, dict(specs))
     assert groups == planning.get_kv_cache_groups._orig(cfg, dict(specs))
-    assert not any(isinstance(s, HashGrainSlidingWindowSpec) for g in groups for s in iter_layer_specs(g.kv_cache_spec))
+    assert not any(g.manager_cls is HashGrainSlidingWindowManager for g in groups)
     engine = Engine(dcp, draft, key, packed)
     assert all(type(m) is not HashGrainSlidingWindowManager for m in engine.managers)
     assert [type(m) for m in engine.windows] == ([] if draft is None else [SlidingWindowManager])
@@ -257,9 +253,9 @@ def test_window_blocks_fill_the_slab(dcp, draft, packed):
     (native,) = window_groups(off)
     factor = {(1, BF16): 1, (1, FP8): 1, (8, BF16): 4, (8, FP8): 8}[dcp, draft]
     assert window.layer_names == native.layer_names
-    assert window.kv_cache_spec.block_size == BLOCK * factor
-    assert window.kv_cache_spec.page_size_bytes == native.kv_cache_spec.page_size_bytes * factor <= on_stride
-    assert all(type(s) is HashGrainSlidingWindowSpec for s in iter_layer_specs(window.kv_cache_spec))
+    assert window.block_size == BLOCK * factor
+    assert window.page_size_bytes == native.page_size_bytes * factor <= on_stride
+    assert window.manager_cls is HashGrainSlidingWindowManager
     # Window plus in-flight tokens, plus the blocks held for a hit at completion, in the grown block.
     block = BLOCK * factor
     held = cdiv(WINDOW - 1, block) + 1
@@ -297,23 +293,22 @@ def test_window_growth_respects_the_worker_layout_and_kernel(constraint, monkeyp
     monkeypatch.setattr(envs, "VLLM_TRITON_USE_TD", constraint == "td")
     page = dict(block_size=block_size, num_kv_heads=1, head_size=64, dtype=BF16)
     fixed = MultipleOf(64) if constraint == "fixed_kernel" else None
-    specs = {f"target.{i}": FullAttentionSpec(**page) for i in range(2)}
+    specs = {f"target.{i}": FullAttentionManager.layer_config(AttentionSpec(**page)) for i in range(2)}
     specs.update(
         {
-            f"draft.{i}": SlidingWindowSpec(**page, sliding_window=128, dcp_sharded=False, block_stride_alignment=fixed)
+            f"draft.{i}": SlidingWindowManager.layer_config(
+                AttentionSpec(**page, dcp_sharded=False, block_stride_alignment=fixed), sliding_window=128)
             for i in range(3)
         }
     )
     groups = planning.get_kv_cache_groups(cfg, specs)
     planning.validate_kv_cache_layout(cfg.cache_config.get_resolved_kv_cache_layout(), groups)
-    windows = [
-        g for g in groups if all(isinstance(s, HashGrainSlidingWindowSpec) for s in iter_layer_specs(g.kv_cache_spec))
-    ]
+    windows = [g for g in groups if g.manager_cls is HashGrainSlidingWindowManager]
     if constraint == "pipeline":
         local = planning._project_kv_cache_groups_to_worker(groups, {"draft.1": specs["draft.1"]})
-        assert planning._pool_bytes_per_block(cfg, local) == specs["draft.1"].page_size_bytes
+        assert planning._pool_bytes_per_block(cfg, local) == specs["draft.1"].spec.page_size_bytes
     # The single-layer window can grow into the second layer's unused space in a compact block-outer slab.
-    assert sorted(g.kv_cache_spec.block_size for g in windows) == [
+    assert sorted(g.block_size for g in windows) == [
         block_size,
         block_size * (2 if constraint == "none" else 1),
     ]
@@ -324,25 +319,27 @@ def test_window_growth_preserves_the_native_hash_grain(prefix_match_unit, expect
     cfg = _Config(1, BF16, True)
     cfg.cache_config.prefix_match_unit = prefix_match_unit
     specs = {
-        "target": FullAttentionSpec(block_size=32, num_kv_heads=4, head_size=64, dtype=BF16),
-        "draft": SlidingWindowSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=BF16, sliding_window=128),
+        "target": FullAttentionManager.layer_config(AttentionSpec(block_size=32, num_kv_heads=4, head_size=64, dtype=BF16)),
+        "draft": SlidingWindowManager.layer_config(AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=BF16), sliding_window=128),
     }
+    if prefix_match_unit is not None:
+        # vLLM 0.35 only enables fine-grained hits with a Mamba group.
+        with pytest.raises(ValueError, match="prefix_match_unit"):
+            planning.get_kv_cache_groups(cfg, specs)
+        return
     groups = planning.get_kv_cache_groups(cfg, specs)
     window = next(g for g in groups if g.layer_names == ["draft"])
-    assert window.kv_cache_spec.block_size == expected_size
+    assert window.block_size == expected_size
 
 
-@pytest.mark.parametrize("unsupported", ["eagle_drop", "kv_transfer", "priority"])
+@pytest.mark.parametrize("unsupported", ["kv_transfer", "priority"])
 def test_refused_window_prefix_configurations(unsupported):
     cfg = _Config(8, BF16, True)
     cfg.speculative_config.method = "eagle"
     cfg.num_hash_lookahead_tokens = cfg._resolve_num_hash_lookahead_tokens()
     # Lookahead hashes prove the boundary token, so EAGLE drops nothing with them.
     assert len(planning.get_kv_cache_groups(cfg, layer_specs(8, BF16))) > 1
-    if unsupported == "eagle_drop":
-        cfg.speculative_config.disable_lookahead_block_hashes = True
-        cfg.num_hash_lookahead_tokens = cfg._resolve_num_hash_lookahead_tokens()
-    elif unsupported == "kv_transfer":
+    if unsupported == "kv_transfer":
         cfg.kv_transfer_config = _Ns(kv_connector="NixlConnector")
     else:
         cfg.scheduler_config.policy = "priority"
@@ -373,7 +370,6 @@ class Engine:
             hash_block_size=hash_block,
             max_in_flight_tokens=cfg.max_in_flight_tokens,
             enable_caching=True,
-            num_prefill_lookahead=cfg.num_prefill_lookahead_tokens,
             num_hash_lookahead_tokens=cfg.num_hash_lookahead_tokens,
             dcp_world_size=dcp,
         )
@@ -381,9 +377,9 @@ class Engine:
         self.hasher = kv_cache_utils.get_request_block_hasher(hash_block, sha256, cfg.num_hash_lookahead_tokens)
         self.managers = self.manager.coordinator.single_type_managers
         self.attention = [
-            m for m in self.managers if isinstance(m.kv_cache_spec, AttentionSpec) and m.kv_cache_spec.prefix_cacheable
+            m for m in self.managers if isinstance(m, (FullAttentionManager, SlidingWindowManager))
         ]
-        self.windows = [m for m in self.managers if isinstance(m.kv_cache_spec, SlidingWindowSpec)]
+        self.windows = [m for m in self.managers if isinstance(m, SlidingWindowManager)]
         self.kv = defaultdict(dict)  # block id -> {slot: fingerprint of the token prefix it holds}
         self.prefixes = {}
         self.peak = [0] * len(self.windows)
@@ -411,7 +407,7 @@ class Engine:
         model's query rows past it hold other values."""
         for manager in self.attention:
             table = manager.req_to_blocks[request.request_id]
-            last = end + (draft_rows if isinstance(manager.kv_cache_spec, SlidingWindowSpec) else 0)
+            last = end + (draft_rows if isinstance(manager, SlidingWindowManager) else 0)
             for pos in range(start, min(last, len(table) * manager.block_size)):
                 block = table[pos // manager.block_size]
                 assert not block.is_null
@@ -421,8 +417,7 @@ class Engine:
     def _check(self, request, hit):
         """Every slot a hit serves holds the KV of the request's own prefix."""
         for manager in self.attention:
-            spec = manager.kv_cache_spec
-            lo = max(hit - spec.num_retained_tokens, 0) if isinstance(spec, SlidingWindowSpec) else 0
+            lo = max(hit - manager.sliding_window_reach(manager.manager_config), 0) if isinstance(manager, SlidingWindowManager) else 0
             table = manager.req_to_blocks[request.request_id]
             for pos in range(lo, hit):
                 block = table[pos // manager.block_size]
@@ -439,7 +434,7 @@ class Engine:
         self.manager.new_step_starts()
         for i, window in enumerate(self.windows):
             live = {b.block_id for b in window.req_to_blocks[request.request_id] if not b.is_null}
-            live |= {b.block_id for b in window._held_boundary_blocks[request.request_id].values()}
+            live |= {b.block_id for b in window._resume_window_holds[request.request_id].values()}
             live |= {c.src_block_id for c in copies if c.dst_block_id in live}
             self.peak[i] = max(self.peak[i], len(live))
         for copy in copies:
@@ -753,7 +748,7 @@ def test_window_hit_requires_lookahead_and_the_extra_retained_rows(monkeypatch):
     engine.start("producer", prompt)
     engine.finish("producer")
     (window,) = engine.windows
-    assert window.extra_retained_tokens == NUM_SPEC - 1
+    assert window.manager_config.params.extra_retained_tokens == NUM_SPEC - 1
 
     def lookup(tokens):
         probe = engine.request("probe", tokens)

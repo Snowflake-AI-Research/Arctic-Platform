@@ -10,7 +10,6 @@ from arctic_platform.inference.vllm import config
 from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
-from arctic_platform.inference.vllm import glm5next_lora
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
@@ -80,7 +79,6 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_dflash_max_position_patch",
         lambda: calls.append("dflash_max_position"),
     )
-    monkeypatch.setattr(glm5next_lora, "ensure_glm5next_lora", lambda: calls.append("glm5next_lora"))
     monkeypatch.setattr(
         kv_group_size,
         "ensure_kv_group_size_patch",
@@ -126,7 +124,6 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "tp_spec_decode_sync",
         "sparse_mla_verify_rows",
         "sparse_topk_order",
-        "glm5next_lora",
         "kv_group_size",
         "packed_kv_pages",
         "window_prefix_hits",

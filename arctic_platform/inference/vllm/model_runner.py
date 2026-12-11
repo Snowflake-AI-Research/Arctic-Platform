@@ -16,7 +16,7 @@
 import contextlib
 import copy
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, fields, replace
 from typing import Optional
 
 import torch
@@ -28,6 +28,8 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.worker.gpu import model_runner as runner_module
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.outputs import ModelRunnerOutput
 
 from arctic_platform.inference.patching import ArcticPatch
 
@@ -35,6 +37,20 @@ logger = init_logger(__name__)
 
 SP_TP_MODE = None
 _RUNNER_SP_SIZE = ContextVar("arctic_runner_sp_size", default=1)
+
+
+@dataclass(slots=True, kw_only=True)
+class ArcticInputBatch(InputBatch):
+    _arctic_invalid_draft_inputs: torch.Tensor
+
+
+@dataclass(slots=True, kw_only=True)
+class ArcticModelRunnerOutput(ModelRunnerOutput):
+    _arctic_draft_lengths: dict[str, int]
+
+
+def _extend_dataclass(cls, value, **extra):
+    return cls(**{f.name: getattr(value, f.name) for f in fields(value) if f.init}, **extra)
 
 
 @contextlib.contextmanager
@@ -303,7 +319,9 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
         ):
             # -1 marks absent drafts for verification, but embedding lookup needs
             # valid ids. Keep the mask with this batch, including async steps.
-            batch._arctic_invalid_draft_inputs = batch.input_ids < 0
+            batch = _extend_dataclass(
+                ArcticInputBatch, batch, _arctic_invalid_draft_inputs=batch.input_ids < 0
+            )
             batch.input_ids.clamp_(min=0)
         return batch
 
@@ -332,7 +350,13 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
         lengths = getattr(self.speculator, "last_draft_lengths", None)
         if output is not None and lengths is not None:
             model_output = getattr(output, "model_runner_output", output)
-            model_output._arctic_draft_lengths = dict(lengths)
+            model_output = _extend_dataclass(
+                ArcticModelRunnerOutput, model_output, _arctic_draft_lengths=dict(lengths)
+            )
+            if hasattr(output, "model_runner_output"):
+                output.model_runner_output = model_output
+            else:
+                output = model_output
         return output
 
     def profile_run(self, *args, **kwargs):

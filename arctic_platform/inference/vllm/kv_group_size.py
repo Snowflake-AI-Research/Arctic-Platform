@@ -32,7 +32,6 @@ For the Arctic inference server, put ``additional_config`` in
 
 from __future__ import annotations
 
-from collections import defaultdict
 from contextvars import ContextVar
 from typing import Any, Callable
 
@@ -59,26 +58,9 @@ def configured_group_size(vllm_config: Any) -> int | None:
 
 
 def layer_buckets(kv_cache_spec: dict[str, Any]) -> list[list[str]]:
-    """Layers whose specs merge share a bucket, as in vLLM 0.31."""
-    same_type_layers: dict[Any, list[str]] = defaultdict(list)
-    for layer_name, layer_spec in kv_cache_spec.items():
-        same_type_layers[layer_spec].append(layer_name)
+    from vllm.v1.core import kv_cache_planning
 
-    buckets: list[list[str]] = []
-    spec_buckets: list[list[Any]] = []
-    for layer_spec, layer_names in same_type_layers.items():
-        for names, specs in zip(buckets, spec_buckets):
-            try:
-                type(specs[0]).merge([*specs, layer_spec])
-            except (AssertionError, ValueError):
-                continue
-            names.extend(layer_names)
-            specs.append(layer_spec)
-            break
-        else:
-            buckets.append(list(layer_names))
-            spec_buckets.append([layer_spec])
-    return buckets
+    return [list(bucket) for bucket in kv_cache_planning._bucket_layers(kv_cache_spec)]
 
 
 def split_buckets(buckets: list[list[str]], group_size: int) -> list[list[str]]:
@@ -108,7 +90,9 @@ def uniform_page_size_groups(
     kv_cache_planning.logger.info(
         "additional_config[%r]=%d: %d hybrid KV cache groups of up to %d layers",
         KV_GROUP_SIZE_KEY, group_size, len(grouped), max(map(len, grouped)))
-    return kv_cache_planning.create_kv_cache_group_specs(kv_cache_spec, grouped)
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    return [KVCacheGroup.from_layers({name: kv_cache_spec[name] for name in group}) for group in grouped]
 
 
 def ensure_kv_group_size_patch() -> None:
