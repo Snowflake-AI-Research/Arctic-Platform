@@ -15,10 +15,9 @@ import ray
 from arctic_platform.inference.server.chat import ChatPrompt
 from arctic_platform.inference.server.media_prompts import is_media_prompt
 from arctic_platform.inference.server.streaming import (
-    MAX_RETIRED_STREAMS,
     MAX_WORKER_STREAMS,
-    RETIRED_STREAM_TTL_S,
     ClientStream,
+    RetiredStreams,
     admit_stream,
 )
 from arctic_platform.inference.server.token_prompts import is_token_tensor
@@ -172,9 +171,7 @@ class Scheduler:
         self._waiting: deque[_Request] = deque()
         self._next_id = 0
         self._streams = {}
-        self._stream_retired = OrderedDict()
-        # Retired streams whose engine cleanup never confirmed; pruned with _stream_retired.
-        self._stream_retired_unconfirmed = set()
+        self._stream_retired = RetiredStreams()
         self._paused = False
         self._stopped = False
         self._wake = asyncio.Event()
@@ -231,7 +228,7 @@ class Scheduler:
     def stream_generate(self, request_id, prompt, sampling_params=None, *, limits=None, routing_key=None, strict=False):
         if self._stopped:
             raise RuntimeError("Scheduler is stopped")
-        self._prune_retired_streams()
+        self._stream_retired.prune()
         prompt, params, limits = admit_stream(
             request_id, prompt, sampling_params, limits, (self._streams, self._stream_retired)
         )
@@ -241,30 +238,11 @@ class Scheduler:
         self._streams[request_id] = stream
         return stream
 
-    def _prune_retired_streams(self):
-        cutoff = time.monotonic() - RETIRED_STREAM_TTL_S
-        while self._stream_retired:
-            oldest = next(iter(self._stream_retired.values()))
-            if oldest > cutoff and len(self._stream_retired) <= MAX_RETIRED_STREAMS:
-                break
-            request_id, _ = self._stream_retired.popitem(last=False)
-            self._stream_retired_unconfirmed.discard(request_id)
-
-    def _retire_stream(self, request_id, cleanup_unconfirmed=False):
-        self._stream_retired[request_id] = time.monotonic()
-        if cleanup_unconfirmed:
-            self._stream_retired_unconfirmed.add(request_id)
-        self._stream_retired.move_to_end(request_id)
-        self._prune_retired_streams()
-
     async def abort(self, request_id):
-        self._prune_retired_streams()
         stream = self._streams.get(request_id)
         if stream is not None:
             return await stream.abort()
-        if request_id in self._stream_retired_unconfirmed:
-            return {"status": "cleanup_unconfirmed"}
-        return {"status": "already_terminal" if request_id in self._stream_retired else "not_found"}
+        return self._stream_retired.abort_status(request_id)
 
     async def abort_streams(self, worker_idx=None):
         worker = self._workers[worker_idx] if worker_idx is not None else None

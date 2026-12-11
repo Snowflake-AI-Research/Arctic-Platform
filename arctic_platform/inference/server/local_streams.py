@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
-from collections import OrderedDict
 from uuid import uuid4
 
 from arctic_platform.inference.server.streaming import (
-    MAX_RETIRED_STREAMS,
     MAX_WORKER_STREAMS,
-    RETIRED_STREAM_TTL_S,
     EngineEvents,
     EngineHost,
+    RetiredStreams,
     StreamError,
     StreamReader,
     admit_stream,
@@ -49,9 +46,7 @@ class LocalStreams(EngineHost):
         self._chat_only_reasoner = built.chat_only_reasoner
         self._checkpoint_lora = built.checkpoint_lora
         self._streams = {}
-        # Ended streams by request ID -> (when, whether cleanup went unconfirmed), so an
-        # abort after the end still answers.
-        self._retired = OrderedDict()
+        self._retired = RetiredStreams()
         self._stream_cleanup_failed = False
         self.engine_dead = False
         self._stopped = False
@@ -76,7 +71,7 @@ class LocalStreams(EngineHost):
         """As ``ReplicaPool.stream_generate``: read the stream, then close it."""
         if self._stopped:
             raise RuntimeError("Streams are stopped")
-        self._prune_retired()
+        self._retired.prune()
         prompt, params, limits = admit_stream(
             request_id, prompt, sampling_params, limits, (self._streams, self._retired)
         )
@@ -86,14 +81,10 @@ class LocalStreams(EngineHost):
 
     async def abort(self, request_id):
         """As ``ReplicaPool.abort``: end one stream and say whether its engine request stopped."""
-        self._prune_retired()
         stream = self._streams.get(request_id)
         if stream is not None:
             return await stream.abort()
-        if request_id in self._retired:
-            _, unconfirmed = self._retired[request_id]
-            return {"status": "cleanup_unconfirmed" if unconfirmed else "already_terminal"}
-        return {"status": "not_found"}
+        return self._retired.abort_status(request_id)
 
     async def abort_all(self):
         """End every stream; none opens after this."""
@@ -111,17 +102,7 @@ class LocalStreams(EngineHost):
 
     def _retire(self, stream):
         self._streams.pop(stream.request_id, None)
-        self._retired[stream.request_id] = (time.monotonic(), stream.cleanup_unconfirmed)
-        self._retired.move_to_end(stream.request_id)
-        self._prune_retired()
-
-    def _prune_retired(self):
-        cutoff = time.monotonic() - RETIRED_STREAM_TTL_S
-        while self._retired:
-            retired_at, _ = next(iter(self._retired.values()))
-            if retired_at > cutoff and len(self._retired) <= MAX_RETIRED_STREAMS:
-                break
-            self._retired.popitem(last=False)
+        self._retired.add(stream.request_id, stream.cleanup_unconfirmed)
 
 
 class LocalStream(StreamReader):

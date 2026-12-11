@@ -17,7 +17,7 @@ if os.environ.get("ARCTIC_RUN_GPU_TESTS") == "1":
     )
 
 load_library()
-from arctic_platform.inference.server import local_streams
+from arctic_platform.inference.server import local_streams, streaming
 from arctic_platform.inference.server.engine_builder import CheckpointLora
 from arctic_platform.inference.server.local_streams import LocalStreams
 from arctic_platform.inference.server.streaming import StreamError, StreamLimits
@@ -423,7 +423,7 @@ def test_an_event_over_max_event_bytes_ends_the_stream():
 
 @pytest.mark.parametrize("bound", ["RETIRED_STREAM_TTL_S", "MAX_RETIRED_STREAMS"])
 def test_retired_ids_are_forgotten_past_the_schedulers_bounds(monkeypatch, bound):
-    monkeypatch.setattr(local_streams, bound, 0)
+    monkeypatch.setattr(streaming, bound, 0)
 
     async def run():
         host = make_host()

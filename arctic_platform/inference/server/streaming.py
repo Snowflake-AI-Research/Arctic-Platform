@@ -9,7 +9,7 @@ import json
 import time
 import traceback
 from functools import wraps
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass
 from typing import AsyncIterator
 from uuid import uuid4
@@ -217,6 +217,45 @@ def schema_depth(value) -> int:
         deepest = max(deepest, depth)
         pending.extend((child, depth + 1) for child in value)
     return deepest
+
+
+class RetiredStreams:
+    """Recently ended streams by request ID, so an abort after the end still answers.
+
+    Each is kept for ``RETIRED_STREAM_TTL_S``, and at most ``MAX_RETIRED_STREAMS``
+    are kept, oldest dropped first.
+    """
+
+    def __init__(self):
+        # Request ID -> (when it ended, whether its engine cleanup went unconfirmed).
+        self._ended = OrderedDict()
+
+    def __contains__(self, request_id):
+        return request_id in self._ended
+
+    def __len__(self):
+        return len(self._ended)
+
+    def add(self, request_id, cleanup_unconfirmed=False):
+        self._ended[request_id] = (time.monotonic(), cleanup_unconfirmed)
+        self._ended.move_to_end(request_id)
+        self.prune()
+
+    def prune(self):
+        cutoff = time.monotonic() - RETIRED_STREAM_TTL_S
+        while self._ended:
+            ended_at, _ = next(iter(self._ended.values()))
+            if ended_at > cutoff and len(self._ended) <= MAX_RETIRED_STREAMS:
+                break
+            self._ended.popitem(last=False)
+
+    def abort_status(self, request_id):
+        """What an abort answers for a stream that is no longer live."""
+        self.prune()
+        if request_id not in self._ended:
+            return {"status": "not_found"}
+        _, unconfirmed = self._ended[request_id]
+        return {"status": "cleanup_unconfirmed" if unconfirmed else "already_terminal"}
 
 
 def admit_stream(request_id, prompt, sampling_params, limits, ids_in_use):
@@ -1566,9 +1605,7 @@ class ClientStream(StreamReader):
                 )
             )
         self.scheduler._streams.pop(self.request_id, None)
-        self.scheduler._retire_stream(
-            self.request_id, cleanup_unconfirmed=self.cleanup_unconfirmed
-        )
+        self.scheduler._stream_retired.add(self.request_id, self.cleanup_unconfirmed)
         # Frees a stream slot, and wakes this stream if it is still waiting for one.
         self.scheduler._notify()
         if asyncio.current_task() is not self.watchdog:
