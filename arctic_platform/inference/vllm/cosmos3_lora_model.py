@@ -25,11 +25,15 @@ weight-sync receiver (which reads the same instance mapper).
 
 import logging
 import re
+from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.cosmos3 import Cosmos3ForConditionalGeneration
 from vllm.model_executor.models.utils import WeightsMapper
 
 from arctic_platform.inference.lora_keys import _served_lm_module_prefix
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +82,10 @@ def cosmos3_hf_lora_mapper(
 
 
 class Cosmos3LoRAForConditionalGeneration(Cosmos3ForConditionalGeneration):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    # vLLM's initialize_model passes ``vllm_config`` and ``prefix`` only to a class whose
+    # ``__init__`` names both, as its in-tree models do.
+    def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
         base = getattr(Cosmos3ForConditionalGeneration, "hf_to_vllm_mapper", None)
         names = {name for name, _ in self.named_modules()}
         try:
@@ -87,7 +93,7 @@ class Cosmos3LoRAForConditionalGeneration(Cosmos3ForConditionalGeneration):
         except RuntimeError as e:
             # Only an engine that serves LoRA needs the adapter rule; without one,
             # base weights load through the upstream mapper as before.
-            if getattr(kwargs.get("vllm_config"), "lora_config", None) is not None:
+            if getattr(vllm_config, "lora_config", None) is not None:
                 raise
             logger.warning("%s; LoRA is not enabled, keeping the base mapper", e)
             return

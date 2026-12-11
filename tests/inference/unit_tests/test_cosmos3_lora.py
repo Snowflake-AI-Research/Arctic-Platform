@@ -15,6 +15,7 @@
 
 import dataclasses
 import importlib
+import inspect
 import sys
 from types import ModuleType
 from types import SimpleNamespace
@@ -73,8 +74,10 @@ def _load_cosmos3(monkeypatch, lm_prefix="language_model.model."):
         # The checkpoint's flat layout.
         hf_to_vllm_mapper = FakeWeightsMapper({"layers.": lm_prefix + "layers.", "blocks.": "visual.blocks."})
 
-        def __init__(self, names, *, vllm_config=None):
-            self._names = names
+        # vLLM's in-tree signature; the fake reads its served module names off the config.
+        def __init__(self, *, vllm_config, prefix=""):
+            self._names = vllm_config.served_names
+            self.prefix = prefix
 
         def named_modules(self):
             return ((n, None) for n in sorted(self._names))
@@ -87,8 +90,12 @@ def _load_cosmos3(monkeypatch, lm_prefix="language_model.model."):
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
     monkeypatch.delitem(sys.modules, MODEL_MODULE, raising=False)
     module = importlib.import_module(MODEL_MODULE)
-    model = module.Cosmos3LoRAForConditionalGeneration(_served_names(lm_prefix))
+    model = module.Cosmos3LoRAForConditionalGeneration(vllm_config=_config(_served_names(lm_prefix)))
     return module, model, Cosmos3ForConditionalGeneration
+
+
+def _config(served_names, **kwargs):
+    return SimpleNamespace(served_names=served_names, **kwargs)
 
 
 def _hf_adapter_modules():
@@ -100,6 +107,18 @@ def _module(mapper, peft_key):
     assert peft_key.startswith("base_model.model.")
     mapped = mapper._map_name(peft_key[len("base_model.model.") :])
     return mapped.rsplit(".", 2)[0]
+
+
+def test_cosmos3_init_names_vllm_config_and_prefix_as_vllm_initialize_model_needs(monkeypatch):
+    # vLLM's initialize_model calls ``model_class(vllm_config=..., prefix=...)`` only when ``__init__`` names
+    # both; ``*args, **kwargs`` makes it guess old-style arguments and pass neither.
+    module, _, _ = _load_cosmos3(monkeypatch)
+    cls = module.Cosmos3LoRAForConditionalGeneration
+    params = inspect.signature(cls.__init__).parameters
+    assert "vllm_config" in params
+    assert "prefix" in params
+    model = cls(vllm_config=_config(_served_names("language_model.model.")), prefix="model")
+    assert model.prefix == "model"
 
 
 def test_cosmos3_registration_points_vllm_at_the_lora_model(monkeypatch):
@@ -145,17 +164,17 @@ def test_cosmos3_mapper_refuses_when_no_target_binds(monkeypatch):
 
 def test_cosmos3_with_lora_enabled_refuses_when_no_target_binds(monkeypatch):
     module, _, _ = _load_cosmos3(monkeypatch)
-    vllm_config = SimpleNamespace(lora_config=object())
+    vllm_config = _config({"visual.blocks.0.attn.proj"}, lora_config=object())
     with pytest.raises(RuntimeError, match="model.language_model."):
-        module.Cosmos3LoRAForConditionalGeneration({"visual.blocks.0.attn.proj"}, vllm_config=vllm_config)
+        module.Cosmos3LoRAForConditionalGeneration(vllm_config=vllm_config)
 
 
-@pytest.mark.parametrize("vllm_config", [SimpleNamespace(lora_config=None), None])
-def test_cosmos3_without_lora_warns_and_keeps_the_base_mapper(monkeypatch, vllm_config):
+@pytest.mark.parametrize("extra", [{"lora_config": None}, {}])
+def test_cosmos3_without_lora_warns_and_keeps_the_base_mapper(monkeypatch, extra):
     module, _, base = _load_cosmos3(monkeypatch)
     logger = Mock()
     monkeypatch.setattr(module, "logger", logger)
-    model = module.Cosmos3LoRAForConditionalGeneration({"visual.blocks.0.attn.proj"}, vllm_config=vllm_config)
+    model = module.Cosmos3LoRAForConditionalGeneration(vllm_config=_config({"visual.blocks.0.attn.proj"}, **extra))
     assert model.hf_to_vllm_mapper is base.hf_to_vllm_mapper
     logger.warning.assert_called_once()
     assert "LoRA is not enabled" in logger.warning.call_args.args[0]
