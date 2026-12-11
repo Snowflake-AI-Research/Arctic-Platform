@@ -495,3 +495,42 @@ def test_the_engine_helpers_run_on_a_real_local_streams_without_a_chat_model():
     with pytest.raises(StreamError) as refused:
         host._chat_engine()
     assert refused.value.code == "chat_unsupported"
+
+
+class UnstoppableEngine(BlockingEngine):
+    """Yields one delta, then ignores cancellation until released."""
+
+    async def generate(self, prompt, params, request_id, **kwargs):
+        self.calls.append((prompt, params, kwargs))
+        yield SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            outputs=[SimpleNamespace(index=0, text="a", token_ids=[1], finish_reason=None, logprobs=None)],
+        )
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                continue
+
+
+def test_a_reader_waiting_on_a_generation_that_wont_stop_is_released_when_the_abort_gives_up():
+    async def run():
+        llm = UnstoppableEngine()
+        host = make_host(llm)
+        stream = host.stream_generate("req-1", [1, 2], limits=StreamLimits(cleanup_timeout_s=0.2))
+        await stream.__anext__()
+        reader = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.05)
+        status = await host.abort("req-1")
+        try:
+            # Without the release the reader would wait until the stream's deadline (300 s).
+            with pytest.raises(StreamError) as ended:
+                await asyncio.wait_for(reader, 2)
+        finally:
+            llm.release.set()
+        return status, ended.value, host
+
+    status, ended, host = asyncio.run(run())
+    assert status == {"status": "cleanup_unconfirmed"}
+    assert ended.code == "cancelled"
+    assert host.streaming_status()["cleanup_failed"] is True

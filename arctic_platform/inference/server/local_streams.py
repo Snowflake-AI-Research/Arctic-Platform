@@ -161,6 +161,8 @@ class LocalStream(StreamReader):
         self.error_delivered = False
         self.cleanup = None
         self.cleanup_unconfirmed = False
+        # Resolved by abort() when it gives up on a generation that won't stop.
+        self.abandoned = asyncio.get_running_loop().create_future()
         self.watchdog = asyncio.create_task(self.watch())
 
     async def read_buffered(self, limit):
@@ -170,14 +172,22 @@ class LocalStream(StreamReader):
     async def read_event(self):
         if self.events is None:
             self._start()
-        # A task of its own, so abort() can stop the generation while a read waits on it.
+        # A task of its own, so abort() can stop the generation while a read waits on it. The
+        # read also ends when abort() gives up on a generation that won't stop (abandoned).
         task = self.read_task = asyncio.ensure_future(self.events.__anext__())
         try:
-            event = await asyncio.shield(task)
+            # Like shield(): cancelling the reader leaves the task for abort() to stop.
+            await asyncio.wait({task, self.abandoned}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if self.read_task is task and task.done():
+                self.read_task = None
+        if not task.done():
+            raise StreamError(self.error or "cleanup_unconfirmed")
+        try:
+            event = task.result()
         except asyncio.CancelledError:
-            if task.cancelled() and self.error is not None and not asyncio.current_task().cancelling():
-                raise StreamError(self.error) from None
-            raise
+            # Cancelled by abort(), which set the error.
+            raise StreamError(self.error or "cancelled") from None
         except StopAsyncIteration:
             raise StreamError("incomplete_stream") from None
         except Exception as exc:
@@ -187,10 +197,6 @@ class LocalStream(StreamReader):
                 event["context_limit_source"] = error.context_limit_source
             if error.param is not None:
                 event["param"] = error.param
-        finally:
-            # A read cancelled while the engine runs leaves the task for abort() to stop.
-            if self.read_task is task and task.done():
-                self.read_task = None
         return await self._accept(event)
 
     def _start(self):
@@ -221,7 +227,7 @@ class LocalStream(StreamReader):
         elif kind == "completed":
             # The generation closed the engine's output before sending completed.
             await self.events.aclose()
-            self.finish()
+            await self.finish()
         return event
 
     async def _abort(self):
@@ -234,7 +240,10 @@ class LocalStream(StreamReader):
                 task.cancel()
                 await asyncio.wait({task}, timeout=self.limits.cleanup_timeout_s)
             if task is not None and not task.done():
+                # The generation won't stop: release the reader waiting on it.
                 confirmed = False
+                if not self.abandoned.done():
+                    self.abandoned.set_result(None)
             else:
                 confirmed = await self.events.aclose()
             try:
@@ -248,7 +257,7 @@ class LocalStream(StreamReader):
             if not confirmed or self.host._stream_cleanup_failed:
                 self._unconfirmed()
             status = "cleanup_unconfirmed" if self.cleanup_unconfirmed else "aborted"
-        self.finish()
+        await self.finish()
         return {"status": status}
 
     def _unconfirmed(self):
@@ -260,7 +269,7 @@ class LocalStream(StreamReader):
             self.attempt_id,
         )
 
-    def finish(self):
+    async def finish(self):
         if self.closed:
             return
         self.closed = True

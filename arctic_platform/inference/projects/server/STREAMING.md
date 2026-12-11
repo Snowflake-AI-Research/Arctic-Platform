@@ -441,7 +441,7 @@ same multi-failure shutdown contract. Python 3.11 and later use the built-in typ
 ## In-process streams (`LocalStreams`)
 
 A server that holds one engine from `engine_builder.build_engine` in its own
-process, with no Ray (dss-engine on an llm-d replica), streams through
+process, with no Ray, streams through
 `local_streams.LocalStreams`. Each stream runs the worker's own generation,
 `streaming.EngineEvents`, and is read with `ClientStream`'s contract: version-one
 events with `sequence` and `request_id`, `terminal_error`, the deadline and stall
@@ -454,6 +454,9 @@ cut-offs, and the abort statuses. It differs from a worker's stream in that:
   on registration.
 - No `RequestRecord` is pushed per stream (the scheduler's request metrics belong
   to the replica pool); the server's own metrics count its requests.
+- As on a worker, a stop that interrupts the final close of the engine's output
+  counts as an unconfirmed cleanup. A worker is then quarantined; here every
+  later stream is refused, so the server leaves service.
 - There is no pause, sleep or weight-sync lifecycle, so no lifecycle gate. After
   an unconfirmed cleanup or an engine death every later stream is refused with
   `engine_error`; `streaming_status()` reports both, for the server's health check.

@@ -647,10 +647,8 @@ class EngineEvents:
     error, if any, so a stream its reader already ended reports that error
     instead of usage.
 
-    ``host`` is the worker, or ``LocalStreams``, whose engine runs it. It reads
-    ``llm``, ``_chat_only_reasoner``, ``_active_lora_request()``,
-    ``_stream_sampling_params()`` and ``_chat_engine()``, and sets
-    ``_stream_cleanup_failed`` (and ``_stream_chat_template_logged``).
+    ``host`` is an ``EngineHost`` (the worker, or ``LocalStreams``) whose engine
+    runs it; ``EngineHost`` states what it must provide.
     """
 
     def __init__(self, host, attempt_id, prompt, params, cleanup_timeout_s, failed=None):
