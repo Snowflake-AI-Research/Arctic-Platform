@@ -19,8 +19,7 @@ from arctic_platform.inference.server.streaming import (
     MAX_WORKER_STREAMS,
     RETIRED_STREAM_TTL_S,
     ClientStream,
-    StreamLimits,
-    validate_request,
+    admit_stream,
 )
 from arctic_platform.inference.server.token_prompts import is_token_tensor
 
@@ -232,15 +231,10 @@ class Scheduler:
     def stream_generate(self, request_id, prompt, sampling_params=None, *, limits=None, routing_key=None, strict=False):
         if self._stopped:
             raise RuntimeError("Scheduler is stopped")
-        if not isinstance(request_id, str) or not 0 < len(request_id) <= 128:
-            raise ValueError("request_id must contain 1..128 characters")
         self._prune_retired_streams()
-        if request_id in self._streams or request_id in self._stream_retired:
-            raise ValueError("Duplicate or recently retired request_id")
-        prompt, params = validate_request(prompt, sampling_params)
-        limits = limits or StreamLimits()
-        if not isinstance(limits, StreamLimits):
-            raise TypeError("limits must be StreamLimits")
+        prompt, params, limits = admit_stream(
+            request_id, prompt, sampling_params, limits, (self._streams, self._stream_retired)
+        )
         future = asyncio.get_running_loop().create_future()
         request = self._request(prompt, params, future, routing_key, strict)
         stream = ClientStream(self, request_id, request, params, limits)

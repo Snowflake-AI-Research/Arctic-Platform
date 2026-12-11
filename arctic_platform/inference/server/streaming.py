@@ -219,6 +219,22 @@ def schema_depth(value) -> int:
     return deepest
 
 
+def admit_stream(request_id, prompt, sampling_params, limits, ids_in_use):
+    """Check a new stream's request; return its prompt, sampling parameters and limits.
+
+    ``ids_in_use`` holds the containers of live and recently retired request IDs.
+    """
+    if not isinstance(request_id, str) or not 0 < len(request_id) <= 128:
+        raise ValueError("request_id must contain 1..128 characters")
+    if any(request_id in ids for ids in ids_in_use):
+        raise ValueError("Duplicate or recently retired request_id")
+    prompt, params = validate_request(prompt, sampling_params)
+    limits = limits or StreamLimits()
+    if not isinstance(limits, StreamLimits):
+        raise TypeError("limits must be StreamLimits")
+    return prompt, params, limits
+
+
 def validate_request(prompt, sampling_params):
     """Check a stream's prompt and sampling parameters; return copies of both.
 
@@ -970,6 +986,9 @@ class EngineHost:
     ``_stream_cleanup_failed`` (and ``_stream_chat_template_logged``) on it.
     """
 
+    def _active_lora_request(self):
+        raise NotImplementedError
+
     def _stream_sampling_params(self, params):
         from vllm import SamplingParams
         from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
@@ -1012,7 +1031,7 @@ class EngineHost:
                 except Exception:
                     # E.g. skip_tokenizer_init or a vLLM API change (a missing
                     # chat template only shows at render).
-                    logger.exception("Chat mode is unavailable on this worker")
+                    logger.exception("Chat mode is unavailable on this engine")
                     engine = False
             self._stream_chat_engine = engine
         if engine is False:

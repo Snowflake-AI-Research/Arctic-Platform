@@ -13,14 +13,13 @@ from arctic_platform.inference.server.streaming import (
     MAX_WORKER_STREAMS,
     RETIRED_STREAM_TTL_S,
     EngineEvents,
-    StreamError,
     EngineHost,
+    StreamError,
     StreamReader,
-    StreamLimits,
+    admit_stream,
     bounded_cleanup,
     event_size,
     stream_error,
-    validate_request,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,7 +40,7 @@ class LocalStreams(EngineHost):
     keeps no lifecycle gate. Once an engine request's cleanup goes unconfirmed,
     or the engine dies, every later stream is refused, as on a worker the pool
     has quarantined; ``streaming_status()`` reports it so the server can leave
-    service.
+    service. After ``abort_all()`` no stream opens.
     """
 
     def __init__(self, built):
@@ -50,11 +49,12 @@ class LocalStreams(EngineHost):
         self._chat_only_reasoner = built.chat_only_reasoner
         self._checkpoint_lora = built.checkpoint_lora
         self._streams = {}
-        # Ended streams by request ID -> (when, whether cleanup went unconfirmed), as
-        # the scheduler keeps them, so an abort after the end still answers.
+        # Ended streams by request ID -> (when, whether cleanup went unconfirmed), so an
+        # abort after the end still answers.
         self._retired = OrderedDict()
         self._stream_cleanup_failed = False
         self.engine_dead = False
+        self._stopped = False
 
     def _active_lora_request(self):
         if self._checkpoint_lora is None:
@@ -74,15 +74,12 @@ class LocalStreams(EngineHost):
 
     def stream_generate(self, request_id, prompt, sampling_params=None, *, limits=None):
         """As ``ReplicaPool.stream_generate``: read the stream, then close it."""
-        if not isinstance(request_id, str) or not 0 < len(request_id) <= 128:
-            raise ValueError("request_id must contain 1..128 characters")
+        if self._stopped:
+            raise RuntimeError("Streams are stopped")
         self._prune_retired()
-        if request_id in self._streams or request_id in self._retired:
-            raise ValueError("Duplicate or recently retired request_id")
-        prompt, params = validate_request(prompt, sampling_params)
-        limits = limits or StreamLimits()
-        if not isinstance(limits, StreamLimits):
-            raise TypeError("limits must be StreamLimits")
+        prompt, params, limits = admit_stream(
+            request_id, prompt, sampling_params, limits, (self._streams, self._retired)
+        )
         stream = LocalStream(self, request_id, prompt, params, limits)
         self._streams[request_id] = stream
         return stream
@@ -99,6 +96,8 @@ class LocalStreams(EngineHost):
         return {"status": "not_found"}
 
     async def abort_all(self):
+        """End every stream; none opens after this."""
+        self._stopped = True
         streams = list(self._streams.values())
         results = await asyncio.gather(
             *(stream.abort("worker_lifecycle_change") for stream in streams),
@@ -175,6 +174,8 @@ class LocalStream(StreamReader):
         # A task of its own, so abort() can stop the generation while a read waits on it. The
         # read also ends when abort() gives up on a generation that won't stop (abandoned).
         task = self.read_task = asyncio.ensure_future(self.events.__anext__())
+        # Retrieved so a read that fails after nobody waits on it isn't logged as unretrieved.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
         try:
             # Like shield(): cancelling the reader leaves the task for abort() to stop.
             await asyncio.wait({task, self.abandoned}, return_when=asyncio.FIRST_COMPLETED)
@@ -210,7 +211,7 @@ class LocalStream(StreamReader):
         )
 
     async def _accept(self, event):
-        # As ClientStream: an abort that landed while this event was read wins.
+        # An abort that landed while this event was read wins.
         if self.error:
             raise StreamError(self.error)
         if event_size(event) > self.limits.max_event_bytes:
@@ -231,7 +232,7 @@ class LocalStream(StreamReader):
         return event
 
     async def _abort(self):
-        # As ClientStream, a stream aborted before any engine request reports aborted.
+        # A stream aborted before any engine request reports aborted.
         status = "aborted"
         if self.events is not None:
             confirmed = True
@@ -252,8 +253,8 @@ class LocalStream(StreamReader):
                 )
             except BaseException:
                 confirmed = False
-            # As a worker's stream: once any cleanup failed (this generation's
-            # own final close included), no abort on the engine is confirmed.
+            # Once any cleanup on the engine failed (this generation's own final
+            # close included), no abort on it is confirmed.
             if not confirmed or self.host._stream_cleanup_failed:
                 self._unconfirmed()
             status = "cleanup_unconfirmed" if self.cleanup_unconfirmed else "aborted"

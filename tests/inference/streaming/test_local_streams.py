@@ -294,6 +294,20 @@ def test_streams_past_the_workers_cap_are_refused(monkeypatch):
     assert asyncio.run(run()).code == "stream_capacity_exceeded"
 
 
+def test_no_stream_opens_after_abort_all():
+    async def run():
+        llm = BlockingEngine()
+        host = make_host(llm)
+        first = host.stream_generate("req-1", [1, 2])
+        await first.__anext__()
+        await host.abort_all()
+        with pytest.raises(RuntimeError, match="stopped"):
+            host.stream_generate("req-2", [1, 2])
+        return host
+
+    assert asyncio.run(run())._streams == {}
+
+
 def test_an_abort_before_the_first_read_never_starts_the_engine():
     async def run():
         llm = BlockingEngine()
