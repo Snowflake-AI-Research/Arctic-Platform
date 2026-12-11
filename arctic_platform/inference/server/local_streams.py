@@ -14,6 +14,7 @@ from arctic_platform.inference.server.streaming import (
     RETIRED_STREAM_TTL_S,
     EngineEvents,
     StreamError,
+    StreamReader,
     StreamingWorkerMixin,
     StreamLimits,
     bounded_cleanup,
@@ -128,7 +129,7 @@ class LocalStreams:
             self._retired.popitem(last=False)
 
 
-class LocalStream:
+class LocalStream(StreamReader):
     """One stream on ``LocalStreams``, read as a ``ClientStream`` is.
 
     The generation starts on the first read. Events carry ``version``,
@@ -141,9 +142,9 @@ class LocalStream:
     buffer limits don't apply, and a backlog over ``max_event_bytes`` ends the
     stream where a worker's buffer would have split it across events.
 
-    The deadline, stall and abort-once handling follows ``ClientStream``'s,
-    which drives a remote worker through the scheduler and cannot run on an
-    in-process engine.
+    The deadline, stall and abort-once handling is ``StreamReader``'s, shared
+    with ``ClientStream``; reading, stopping the engine request and finishing are
+    this engine's.
     """
 
     def __init__(self, host, request_id, prompt, params, limits):
@@ -166,64 +167,11 @@ class LocalStream:
         self.cleanup_unconfirmed = False
         self.watchdog = asyncio.create_task(self.watch())
 
-    def __aiter__(self):
-        return self
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        await self.aclose()
-
-    async def watch(self):
-        try:
-            while not self.closed:
-                if time.monotonic() >= self.expires_at:
-                    await self.abort("deadline_exceeded")
-                    return
-                if (
-                    not self.reading
-                    and time.monotonic() - self.last_read >= self.limits.stall_timeout_s
-                ):
-                    await self.abort("consumer_stalled")
-                    return
-                await asyncio.sleep(0.1)
-        except asyncio.CancelledError:
-            pass
-
-    async def __anext__(self):
-        if self.reading:
-            raise RuntimeError("Concurrent stream reads are not supported")
-        if self.error_delivered:
-            raise StopAsyncIteration
-        if self.error:
-            raise StreamError(self.error)
-        if self.closed:
-            raise StopAsyncIteration
-        self.reading = True
-        self.last_read = time.monotonic()
-        try:
-            return await asyncio.wait_for(
-                self._read(), max(0.001, self.expires_at - time.monotonic())
-            )
-        except asyncio.TimeoutError:
-            await self.abort("deadline_exceeded")
-            raise StreamError("deadline_exceeded") from None
-        except BaseException as exc:
-            if not isinstance(exc, StopAsyncIteration):
-                await self.abort(
-                    exc.code if isinstance(exc, StreamError) else "stream_interrupted"
-                )
-            raise
-        finally:
-            self.reading = False
-            self.last_read = time.monotonic()
-
     async def read_buffered(self, limit):
         """Nothing is ever buffered here: each read takes the engine's next event."""
         return []
 
-    async def _read(self):
+    async def read_event(self):
         if self.events is None:
             self._start()
         # A task of its own, so abort() can stop the generation while a read waits on it.
@@ -289,14 +237,6 @@ class LocalStream:
             self._finish()
         return event
 
-    async def abort(self, code="cancelled"):
-        if self.closed:
-            return {"status": "cleanup_unconfirmed" if self.cleanup_unconfirmed else "already_terminal"}
-        if self.cleanup is None:
-            self.error = code
-            self.cleanup = asyncio.create_task(self._abort())
-        return await asyncio.shield(self.cleanup)
-
     async def _abort(self):
         # As ClientStream, a stream aborted before any engine request reports aborted.
         status = "aborted"
@@ -340,6 +280,3 @@ class LocalStream:
         self.host._retire(self)
         if asyncio.current_task() is not self.watchdog:
             self.watchdog.cancel()
-
-    async def aclose(self):
-        await self.abort()

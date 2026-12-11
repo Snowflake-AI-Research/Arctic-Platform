@@ -1171,35 +1171,16 @@ class StreamingWorkerMixin:
             raise RuntimeError("Streaming engine cleanup unconfirmed")
 
 
-class ClientStream(AsyncIterator):
-    def __init__(self, scheduler, request_id, request, params, limits):
-        self.scheduler = scheduler
-        self.request_id = request_id
-        self.request = request
-        self.params = params
-        self.limits = limits
-        self.attempt_id = uuid4().hex
-        self.expires_at = time.monotonic() + limits.timeout_s
-        self.last_read = time.monotonic()
-        self.worker = None
-        self.registration = None
-        self.registration_rejected = False
-        self.submitted_at = None
-        self.remote_stream = None
-        self.previous_sequence = None
-        self.reading = False
-        self.closed = False
-        self.error = None
-        self.cleanup = None
-        self.cleanup_unconfirmed = False
-        self.error_delivered = False
-        self.usage = None
-        self.first_delta_time = None
-        self.finished_choices = set()
-        self.next_sequence = 0
-        # Events received in the current batch, not yet handed to the reader.
-        self.pending_events = deque()
-        self.watchdog = asyncio.create_task(self.watch())
+class StreamReader(AsyncIterator):
+    """A stream's reader side: deadline and stall cut-offs, reads, and one shared abort.
+
+    ``ClientStream`` (a worker's stream read over Ray) and ``LocalStream`` (an
+    in-process engine's) subclass it. A subclass sets ``limits``, ``expires_at``,
+    ``last_read``, ``reading``, ``closed``, ``error``, ``error_delivered``,
+    ``cleanup`` and ``cleanup_unconfirmed`` and starts ``watch()``, and provides
+    ``read_event()`` (the next event) and ``_abort()`` (stop the engine request,
+    finish, and return ``{"status": ...}``).
+    """
 
     def __aiter__(self):
         return self
@@ -1253,6 +1234,50 @@ class ClientStream(AsyncIterator):
         finally:
             self.reading = False
             self.last_read = time.monotonic()
+
+    async def abort(self, code="cancelled"):
+        if self.closed:
+            if self.cleanup_unconfirmed:
+                return {"status": "cleanup_unconfirmed"}
+            return {"status": "already_terminal"}
+        if self.cleanup is None:
+            self.error = code
+            self.cleanup = asyncio.create_task(self._abort())
+        return await asyncio.shield(self.cleanup)
+
+    async def aclose(self):
+        await self.abort()
+
+
+class ClientStream(StreamReader):
+    def __init__(self, scheduler, request_id, request, params, limits):
+        self.scheduler = scheduler
+        self.request_id = request_id
+        self.request = request
+        self.params = params
+        self.limits = limits
+        self.attempt_id = uuid4().hex
+        self.expires_at = time.monotonic() + limits.timeout_s
+        self.last_read = time.monotonic()
+        self.worker = None
+        self.registration = None
+        self.registration_rejected = False
+        self.submitted_at = None
+        self.remote_stream = None
+        self.previous_sequence = None
+        self.reading = False
+        self.closed = False
+        self.error = None
+        self.cleanup = None
+        self.cleanup_unconfirmed = False
+        self.error_delivered = False
+        self.usage = None
+        self.first_delta_time = None
+        self.finished_choices = set()
+        self.next_sequence = 0
+        # Events received in the current batch, not yet handed to the reader.
+        self.pending_events = deque()
+        self.watchdog = asyncio.create_task(self.watch())
 
     async def read_buffered(self, limit):
         """Return up to ``limit`` more events already received, with no round trip.
@@ -1433,16 +1458,6 @@ class ClientStream(AsyncIterator):
             raise StreamError("unknown_event")
         return {**event, "request_id": self.request_id}
 
-    async def abort(self, code="cancelled"):
-        if self.closed:
-            if self.cleanup_unconfirmed:
-                return {"status": "cleanup_unconfirmed"}
-            return {"status": "already_terminal"}
-        if self.cleanup is None:
-            self.error = code
-            self.cleanup = asyncio.create_task(self._abort())
-        return await asyncio.shield(self.cleanup)
-
     async def _abort(self):
         status = "aborted"
         if self.worker is not None:
@@ -1518,6 +1533,3 @@ class ClientStream(AsyncIterator):
         self.scheduler._notify()
         if asyncio.current_task() is not self.watchdog:
             self.watchdog.cancel()
-
-    async def aclose(self):
-        await self.abort()
