@@ -193,6 +193,95 @@ def test_driver_picks_the_omni_worker_only_for_vllm_omni():
     assert driver._worker_cls_for(ModelConfig(model="m")) is InferenceWorker
 
 
+# ---------------------------------------------------------------- guardrails
+
+
+def _initialize(config: ModelConfig):
+    worker = OmniWorkerClass()
+    _run(worker.initialize(config.to_engine_kwargs(), None, "m0"))
+    return worker
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_guardrails_reaches_the_engine_as_model_config(fake_omni, value):
+    _initialize(ModelConfig(model="org/t2i-model", engine="vllm_omni", guardrails=value))
+    (engine,) = fake_omni.instances
+    assert engine.kwargs["model_config"] == {"guardrails": value}
+    assert "guardrails" not in engine.kwargs
+
+
+def test_guardrails_merges_into_a_model_config_already_passed(fake_omni):
+    passed = {"offload_guardrail_models": True}
+    config = ModelConfig(
+        model="org/t2i-model", engine="vllm_omni", guardrails=False,
+        extra_engine_kwargs={"model_config": passed},
+    )
+    _initialize(config)
+    (engine,) = fake_omni.instances
+    assert engine.kwargs["model_config"] == {"offload_guardrail_models": True, "guardrails": False}
+    assert passed == {"offload_guardrail_models": True}
+
+
+def test_absent_guardrails_passes_no_model_config(fake_omni):
+    config = ModelConfig(model="org/t2i-model", engine="vllm_omni")
+    assert config.guardrails is None
+    assert "guardrails" not in config.to_engine_kwargs()
+    _initialize(config)
+    (engine,) = fake_omni.instances
+    assert "model_config" not in engine.kwargs
+    assert "guardrails" not in engine.kwargs
+
+
+def test_absent_guardrails_leaves_a_passed_model_config_as_is(fake_omni):
+    config = ModelConfig(
+        model="org/t2i-model", engine="vllm_omni",
+        extra_engine_kwargs={"model_config": {"offload_guardrail_models": True}},
+    )
+    _initialize(config)
+    assert fake_omni.instances[0].kwargs["model_config"] == {"offload_guardrail_models": True}
+
+
+@pytest.mark.parametrize("engine", [None, "vllm"])
+@pytest.mark.parametrize("value", [True, False])
+def test_guardrails_is_refused_for_the_vllm_engine(engine, value):
+    kwargs = {} if engine is None else {"engine": engine}
+    with pytest.raises(ValueError, match="guardrails applies only to engine 'vllm_omni'"):
+        ModelConfig(model="m", guardrails=value, **kwargs)
+
+
+@pytest.mark.parametrize("value", ["false", 0, 1, "yes"])
+def test_guardrails_must_be_a_boolean(value):
+    with pytest.raises(ValueError):
+        ModelConfig(model="m", engine="vllm_omni", guardrails=value)
+
+
+@pytest.mark.parametrize("extra", [
+    {"model_config": {"guardrails": True}},
+    {"model_config": "guardrails=false"},
+    {"guardrails": False},
+])
+def test_guardrails_refuses_a_conflicting_or_duplicate_engine_kwarg(extra):
+    with pytest.raises(ValueError):
+        ModelConfig(model="m", engine="vllm_omni", guardrails=False, extra_engine_kwargs=extra)
+
+
+def test_guardrails_agreeing_with_a_passed_model_config_is_accepted(fake_omni):
+    config = ModelConfig(
+        model="m", engine="vllm_omni", guardrails=False,
+        extra_engine_kwargs={"model_config": {"guardrails": False}},
+    )
+    _initialize(config)
+    assert fake_omni.instances[0].kwargs["model_config"] == {"guardrails": False}
+
+
+def test_guardrails_does_not_change_readiness_or_requests(fake_omni):
+    worker = _initialize(ModelConfig(model="org/t2i-model", engine="vllm_omni", guardrails=False))
+    assert worker.get_state() == "ready"
+    assert _run(worker.is_healthy()) is True
+    result = _run(worker.generate("a red fox", {"output_modality": "image", "size": "32x16", "seed": 7}))
+    assert result["settings"]["size"] == "32x16"
+
+
 # ---------------------------------------------------------------- worker
 
 

@@ -5,7 +5,9 @@ makes it like :class:`InferenceWorker` (one GPU per replica). Only
 vLLM-Omni's public API is used: ``vllm_omni.AsyncOmni`` to build and call the
 engine, its ``default_sampling_params_list`` (``OmniDiffusionSamplingParams``)
 for the request's params, and an ``OmniTextPrompt``-shaped prompt. vLLM-Omni is
-imported in ``initialize``, so this module imports without it.
+imported in ``initialize``, so this module imports without it. A job's
+``ModelConfig.guardrails``, when set, reaches the engine as
+``model_config={"guardrails": <value>}``; unset, vLLM-Omni's default applies.
 
 A request is one text prompt and ``sampling_params`` with
 ``output_modality: "image"`` plus any of ``size`` (``"WxH"``),
@@ -166,6 +168,15 @@ class OmniInferenceWorker:
         self._model_id = model_id
         model = engine_kwargs["model"]
         omni_kwargs = {k: v for k, v in engine_kwargs.items() if k not in _MODEL_CONFIG_FIELDS}
+        guardrails = engine_kwargs.get("guardrails")
+        if guardrails is not None:
+            # The job's guardrail gate, merged into any model_config the job passed.
+            if not isinstance(guardrails, bool):
+                raise ValueError(f"guardrails must be true or false, got {guardrails!r}")
+            model_config = omni_kwargs.get("model_config") or {}
+            if not isinstance(model_config, dict):
+                raise ValueError("model_config must be a mapping when guardrails is set")
+            omni_kwargs["model_config"] = {**model_config, "guardrails": guardrails}
         from vllm_omni import AsyncOmni
 
         logger.info("OmniInferenceWorker: building vLLM-Omni engine for %s", model)

@@ -4,7 +4,7 @@ import re
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 
@@ -36,6 +36,11 @@ class ModelConfig(BaseModel):
     # (OmniInferenceWorker, text-to-image). Picks the worker class; never an
     # engine argument, so to_engine_kwargs() leaves it out.
     engine: Literal["vllm", "vllm_omni"] = Field(default="vllm", exclude=True)
+    # vLLM-Omni only: the engine's server-level guardrail gate, given to it as
+    # model_config={"guardrails": <value>}. None passes nothing, so vLLM-Omni's
+    # own default applies. Not a vLLM engine argument: to_engine_kwargs() adds
+    # it only when set, and OmniInferenceWorker turns it into model_config.
+    guardrails: StrictBool | None = Field(default=None, exclude=True)
     tensor_parallel_size: int = 1
     # Pipeline-parallel stages. world_size = tensor_parallel_size *
     # pipeline_parallel_size ranks; the pool sizes its GPU reservation / PG and
@@ -152,6 +157,26 @@ class ModelConfig(BaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def validate_guardrails(self) -> ModelConfig:
+        if self.engine == "vllm_omni" and "guardrails" in self.extra_engine_kwargs:
+            raise ValueError("set guardrails, not extra_engine_kwargs.guardrails")
+        if self.guardrails is None:
+            return self
+        if self.engine != "vllm_omni":
+            raise ValueError(f"guardrails applies only to engine 'vllm_omni', not {self.engine!r}")
+        model_config = self.extra_engine_kwargs.get("model_config")
+        if model_config is None:
+            return self
+        if not isinstance(model_config, dict):
+            raise ValueError("extra_engine_kwargs.model_config must be a mapping when guardrails is set")
+        if "guardrails" in model_config and model_config["guardrails"] is not self.guardrails:
+            raise ValueError(
+                f"guardrails={self.guardrails} conflicts with "
+                f"extra_engine_kwargs.model_config.guardrails={model_config['guardrails']!r}"
+            )
+        return self
+
     def to_engine_kwargs(self) -> dict[str, Any]:
         kwargs = {k: v for k, v in self.model_dump().items() if v is not None}
         kwargs.update(self.extra_engine_kwargs)
@@ -160,6 +185,8 @@ class ModelConfig(BaseModel):
                 raise ValueError("text_config_overrides cannot be combined with extra_engine_kwargs.hf_overrides")
             # Resolved in the worker: the coordinator calling this may not have the model files.
             kwargs["text_config_overrides"] = self.text_config_overrides
+        if self.guardrails is not None:
+            kwargs["guardrails"] = self.guardrails
         if not arctic_inference_effective_enabled(self.extra_env):
             kwargs.pop("forest_cascade_attn_configs", None)
         return kwargs
