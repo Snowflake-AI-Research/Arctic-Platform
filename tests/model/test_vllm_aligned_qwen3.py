@@ -137,28 +137,36 @@ def fake_vllm(monkeypatch):
     _FakeFaUtils.calls.clear()
 
 
-def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_embeddings=False):
+def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_embeddings=False, arch="qwen3"):
+    """A tiny Qwen3, or with ``arch="qwen2"`` a tiny Qwen2: q/k/v biases (made nonzero here) and no q/k norms."""
+    from transformers import Qwen2Config
+    from transformers import Qwen2ForCausalLM
     from transformers import Qwen3Config
     from transformers import Qwen3ForCausalLM
 
     torch.manual_seed(0)
-    config = Qwen3Config(
+    dims = dict(
         vocab_size=vocab_size,
         hidden_size=32,
         intermediate_size=48,
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=8,
         max_position_embeddings=64,
         tie_word_embeddings=tie_word_embeddings,
     )
+    if arch == "qwen2":
+        config, model_class = Qwen2Config(**dims), Qwen2ForCausalLM
+    else:
+        config, model_class = Qwen3Config(head_dim=8, **dims), Qwen3ForCausalLM
     config._attn_implementation = "eager"
-    model = Qwen3ForCausalLM(config).to(dtype=dtype, device=device)
+    model = model_class(config).to(dtype=dtype, device=device)
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             if name.endswith("norm.weight"):
                 parameter.add_(0.1 * torch.randn_like(parameter))
+            elif name.endswith("proj.bias"):
+                parameter.copy_(0.1 * torch.randn_like(parameter))
     return model
 
 
@@ -193,11 +201,11 @@ def _relative_error(actual, expected):
     return float((actual - expected).abs().max() / expected.abs().max().clamp_min(1e-12))
 
 
-@pytest.mark.parametrize("vocab_size, tie", [(100, False), (128, True)])
-def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm, vocab_size, tie):
+@pytest.mark.parametrize("vocab_size, tie, arch", [(100, False, "qwen3"), (128, True, "qwen3"), (100, False, "qwen2")])
+def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm, vocab_size, tie, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
-    stock = _tiny_qwen3(vocab_size=vocab_size, tie_word_embeddings=tie)
+    stock = _tiny_qwen3(vocab_size=vocab_size, tie_word_embeddings=tie, arch=arch)
     aligned = copy.deepcopy(stock)
     apply_vllm_aligned(aligned, kv_block_size=4, token_chunk_size=7)
     sequences = _sequences(vocab_size)
@@ -212,10 +220,11 @@ def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm,
     assert all(call["scheduler_metadata"] is None for call in _FakeFaUtils.calls)
 
 
-def test_aligned_backward_is_the_gradient_of_the_stock_model(fake_vllm):
+@pytest.mark.parametrize("arch", ["qwen3", "qwen2"])
+def test_aligned_backward_is_the_gradient_of_the_stock_model(fake_vllm, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
-    stock = _tiny_qwen3()
+    stock = _tiny_qwen3(arch=arch)
     aligned = copy.deepcopy(stock)
     apply_vllm_aligned(aligned, kv_block_size=4, token_chunk_size=5)
     sequences = _sequences(stock.config.vocab_size)

@@ -25,6 +25,8 @@ What the sampler does, and what is reproduced here:
 * the first decoder layer's input norm is a norm of one tensor; every later norm, and the final one, is the norm of
   ``fused_add_rms_norm``, whose residual sum is an add rounded to the model dtype, which a plain add reproduces;
 * q and k are normalized per head, then rotated with a cos/sin cache built as vLLM builds it;
+* Qwen2 (``model_type="qwen2"``) is the same sequence without the q/k norms, with the q/k/v biases added inside the
+  matmul's fp32 accumulator, as vLLM's batch-invariant ``aten::linear`` does;
 * attention reads a paged KV cache through the sampler's FlashAttention entry point with ``num_splits=1``;
 * the log-probability of each label comes from the LM-head matmul over vLLM's padded vocabulary and Model Runner
   V2's token-logprob kernel.
@@ -41,7 +43,7 @@ import torch.nn as nn
 
 from arctic_platform.model.implementations.vllm_aligned import ops
 
-SUPPORTED_MODEL_TYPES = frozenset({"qwen3"})
+SUPPORTED_MODEL_TYPES = frozenset({"qwen2", "qwen3"})
 
 
 def _text_config(model: nn.Module):
@@ -93,6 +95,7 @@ def check_supported_config(config) -> None:
 
 class _Geometry:
     def __init__(self, config, *, kv_block_size: int, tensor_parallel: int = 1):
+        self.qk_norm = config.model_type != "qwen2"
         self.num_heads = int(config.num_attention_heads)
         self.num_kv_heads = int(config.num_key_value_heads)
         self.head_dim = int(getattr(config, "head_dim", None) or config.hidden_size // self.num_heads)
@@ -153,12 +156,13 @@ def _decoder_layer_forward(
         _concatenated(attn.q_proj.bias, attn.k_proj.bias, attn.v_proj.bias),
     )
     q, k, v = qkv.split((geometry.q_size, geometry.kv_size, geometry.kv_size), dim=-1)
-    q = ops.rms_norm(
-        q.view(num_tokens, geometry.num_heads, geometry.head_dim), attn.q_norm.weight, geometry.eps, fused=False
-    ).view(num_tokens, geometry.q_size)
-    k = ops.rms_norm(
-        k.view(num_tokens, geometry.num_kv_heads, geometry.head_dim), attn.k_norm.weight, geometry.eps, fused=False
-    ).view(num_tokens, geometry.kv_size)
+    if geometry.qk_norm:
+        q = ops.rms_norm(
+            q.view(num_tokens, geometry.num_heads, geometry.head_dim), attn.q_norm.weight, geometry.eps, fused=False
+        ).view(num_tokens, geometry.q_size)
+        k = ops.rms_norm(
+            k.view(num_tokens, geometry.num_kv_heads, geometry.head_dim), attn.k_norm.weight, geometry.eps, fused=False
+        ).view(num_tokens, geometry.kv_size)
     q, k = ops.rotary(
         aligned_layout.positions,
         q,
