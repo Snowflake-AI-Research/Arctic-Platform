@@ -176,6 +176,47 @@ class DummyVisionForwardMixin:
         return any(parameter.requires_grad for parameter in self.visual.parameters())
 
 
+def has_dummy_vision_forward(model: nn.Module) -> bool:
+    """Whether ``model`` holds a ``DummyVisionForwardMixin`` module, which runs its vision tower on every microbatch."""
+    return any(isinstance(module, DummyVisionForwardMixin) for module in _unwrap_peft_model(model).modules())
+
+
+def freeze_vision_encoder_without_dummy_forward(model: nn.Module) -> int:
+    """Freeze the vision tower of a media model whose forward has no dummy vision pass; return the count frozen.
+
+    A model type with a media spec (``common.packing.media_spec``) trains on images and video. When its forward runs
+    the vision tower only on a microbatch that carries media (transformers' own forward, as for ``cosmos3_omni``), a
+    trainable vision tower gets no gradient on a rank whose microbatch is text-only while the towers of other ranks
+    do, and ZeRO's bucketed gradient reduction falls out of step across the ranks. Such a model trains its language
+    model only: every vision-tower parameter is frozen, so the optimizer built after this holds none of them. The
+    weights stay in the model, and so in its checkpoints and weight syncs.
+
+    A model with ``DummyVisionForwardMixin`` runs its vision tower on every microbatch of a media job and keeps it
+    trainable: ``qwen4_exp`` and ``qwen3_5_moe`` from their expert-parallel loaders (Arctic modeling), and ``qwen3_5``
+    from the ``huggingface`` loader. Built through the ``huggingface`` loader (expert parallelism 1), ``qwen4_exp`` and
+    ``qwen3_5_moe`` are transformers' own classes with no mixin, so their tower is frozen in a full job, as for
+    ``cosmos3_omni``. Text-only models, and vision models with no media spec, are left as they are. A LoRA model's
+    vision tower is frozen already (``exclude_vision_encoder``), so this changes nothing there.
+    """
+    from arctic_platform.common.packing.media_spec import media_spec_for
+
+    if not isinstance(model, nn.Module):
+        return 0
+    base = _unwrap_peft_model(model)
+    model_type = getattr(getattr(base, "config", None), "model_type", None)
+    if not model_type or media_spec_for(model_type) is None or has_dummy_vision_forward(base):
+        return 0
+    vision = get_vision_encoder(base)
+    if vision is None:
+        return 0
+    frozen = 0
+    for parameter in vision.parameters():
+        if parameter.requires_grad:
+            parameter.requires_grad_(False)
+            frozen += 1
+    return frozen
+
+
 # A packed text call's row boundaries, as varlen model inputs. A VLM forwards its keyword inputs to the vision tower
 # too, which builds its own boundaries per image and is given them by keyword under flash attention.
 TEXT_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx"})

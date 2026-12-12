@@ -20,6 +20,7 @@ from typing import Any
 
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.implementations.debug.gpu_memory import allocate_gpu_mem_preallocation
+from arctic_platform.model.implementations.moe.vlm import freeze_vision_encoder_without_dummy_forward
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import freeze_fp8_weights_and_scales
@@ -28,12 +29,17 @@ from arctic_platform.model.patch import apply_patches
 
 
 def build_model(spec: ModelSpec, parallel_groups: Any | None = None) -> LoadedModel:
-    """Run the spec's resolved loader, apply its patches, and return the result."""
+    """Run the spec's resolved loader, apply its patches, and return the result.
+
+    A media model with no dummy vision forward trains its language model only: its vision tower is frozen here
+    (``freeze_vision_encoder_without_dummy_forward``), after the patches and PEFT, before any optimizer is built.
+    """
     allocation = allocate_gpu_mem_preallocation(spec.debug)
     ctx = LoaderContext(spec=spec, parallel_groups=parallel_groups)
     loaded = select_loader(ctx)(ctx)
     apply_patches(loaded, ctx)
     freeze_fp8_weights_and_scales(loaded.model)
+    freeze_vision_encoder_without_dummy_forward(loaded.model)
     if allocation is not None:
         # An ordinary attribute stays live but is neither checkpointed nor moved by model.to().
         loaded.model._arctic_gpu_mem_preallocation = allocation
