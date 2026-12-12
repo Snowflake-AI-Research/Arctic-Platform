@@ -37,7 +37,6 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from dataclasses import replace
 from typing import Any
-from typing import Iterator
 from urllib.parse import quote
 
 from tenacity import AsyncRetrying
@@ -50,7 +49,12 @@ from arctic_platform.client.config import ArcticClientConfig
 from arctic_platform.client.config import CortexConfig
 from arctic_platform.client.config import JobId
 from arctic_platform.client.credentials import CredentialProvider
+from arctic_platform.client.credentials import CredentialRefreshError
+from arctic_platform.client.credentials import is_auth_expired
+from arctic_platform.client.credentials import iter_error_dicts as _iter_error_dicts
+from arctic_platform.client.credentials import json_body
 from arctic_platform.client.credentials import provider_for
+from arctic_platform.client.credentials import worth_checking_for_expiry
 from arctic_platform.client.requests import cancel_job_request
 from arctic_platform.client.requests import get_job_request
 from arctic_platform.client.transport import JOB_TYPES
@@ -459,28 +463,6 @@ class _ChunkGroupError(Exception):
         return self.detail["code"] == _CHUNK_GROUP_RESTART_REQUIRED
 
 
-def _iter_error_dicts(value: Any, *, depth: int = 0) -> Iterator[dict]:
-    """Yield error dicts from direct or GS-wrapped (JSON-in-string) error bodies."""
-    if depth > 8:
-        return
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _iter_error_dicts(child, depth=depth + 1)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _iter_error_dicts(child, depth=depth + 1)
-    elif isinstance(value, str):
-        decoder = json.JSONDecoder()
-        for index, char in enumerate(value):
-            if char in "[{":
-                try:
-                    decoded, _ = decoder.raw_decode(value[index:])
-                except ValueError:
-                    continue
-                yield from _iter_error_dicts(decoded, depth=depth + 1)
-
-
 def _chunk_group_detail(body: Any) -> dict | None:
     """The chunk-group error dict in an error body, else None."""
     for candidate in _iter_error_dicts(body):
@@ -791,15 +773,53 @@ class CortexTransport(Transport):
         timeout = min(self.config.request_timeout, policy.timeout or self.config.request_timeout)
         kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
 
-        async def attempt() -> dict:
-            headers = {**(kwargs.get("headers") or {}), **self._auth_headers()}
+        # An expired token is a sign-in rejection before the request reaches the
+        # training service, so the server did no work and one auth retry is safe on
+        # every route, polls, generate-stream and the _NO_REPLAY ones included.
+        # It is separate from the transient retries below and happens at most once
+        # per request, so it can never loop.
+        refreshed = False
+
+        async def exchange(auth: dict[str, str]) -> tuple[bool, Any]:
+            """Send once; return whether the answer is an expired token, and today's
+            outcome for it: the decoded reply, or the error to raise."""
+            headers = {**(kwargs.get("headers") or {}), **auth}
             async with session.request(method, url, **{**kwargs, "headers": headers}) as resp:
-                if resp.status >= 400:
-                    await _raise_for_status(resp)
                 body = await resp.read()
+                decoded = None
+                expired = False
+                if not refreshed and worth_checking_for_expiry(self.credentials, resp.status, len(body)):
+                    decoded = json_body(getattr(resp, "content_type", None), body)
+                    expired = is_auth_expired(resp.status, decoded)
+                if resp.status >= 400:
+                    try:
+                        await _raise_for_status(resp)
+                    except Exception as error:
+                        return expired, error
                 # `:cancel` answers 200 with an empty body. Decoding that as JSON
                 # would report an already-completed release as a failure.
-                return json.loads(body) if body.strip() else {}
+                if decoded is not None:
+                    return expired, decoded
+                return expired, json.loads(body) if body.strip() else {}
+
+        def settle(outcome: Any) -> dict:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        async def attempt() -> dict:
+            nonlocal refreshed
+            sent = self._auth_headers()
+            expired, outcome = await exchange(sent)
+            if not expired:
+                return settle(outcome)
+            refreshed = True
+            try:
+                # A real provider signs in again here, so keep it off the loop.
+                fresh = await asyncio.to_thread(self.credentials.refresh, sent)
+            except CredentialRefreshError:
+                return settle(outcome)  # nothing else to try: the original answer stands
+            return settle((await exchange(fresh))[1])
 
         retryer = AsyncRetrying(
             retry=retry_if_exception(policy.retry_on),
