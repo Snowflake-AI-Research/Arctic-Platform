@@ -143,6 +143,7 @@ def manager_methods(monkeypatch):
         ("window_prefix_hits", "ensure_window_prefix_hits_patch"),
         ("mrope_yarn", "ensure_mrope_yarn_fix"),
         ("glm5next_lora", "ensure_glm5next_lora"),
+        ("cosmos3_lora", "ensure_cosmos3_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
         ("kda_spec_single_state", "ensure_kda_spec_single_state_patch"),
         ("cosmos3_video_wrapper", "ensure_cosmos3_video_wrapper_fix"),

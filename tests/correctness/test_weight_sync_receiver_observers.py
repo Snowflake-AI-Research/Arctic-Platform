@@ -33,6 +33,14 @@ from arctic_platform.debug import weight_sync as evidence
 from arctic_platform.testing_utils import torch_assert_equal
 
 _SOURCE = Path(__file__).resolve().parents[2] / "arctic_platform/inference/server/weight_sync/receiver.py"
+# Modules whose imports the receiver keeps when compiled here: importing them pulls in no vLLM/NCCL package.
+_KEPT_IMPORTS = ("arctic_platform.inference.lora_keys",)
+
+
+def _kept(node):
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+        return True
+    return isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in _KEPT_IMPORTS
 
 
 def _optional_call(node):
@@ -57,8 +65,9 @@ class _RemoveObservations(ast.NodeTransformer):
 def receiver(request, monkeypatch):
     monkeypatch.delenv(evidence.VERIFY_ENV, raising=False)
     source = ast.parse(_SOURCE.read_text())
-    # Compile the real receiver definitions without importing the optional vLLM/NCCL package.
-    source.body = [node for node in source.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
+    # Compile the real receiver definitions, and its imports of the LoRA key helpers it shares with the vLLM model
+    # class, without importing the optional vLLM/NCCL package.
+    source.body = [node for node in source.body if _kept(node)]
     source.body.insert(0, ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0))
     if request.param:
         source = _RemoveObservations().visit(source)

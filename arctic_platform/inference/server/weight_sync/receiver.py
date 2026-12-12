@@ -43,6 +43,8 @@ from arctic_platform.debug.weight_sync import maybe_observe_fused_expert_loras
 from arctic_platform.debug.weight_sync import maybe_observe_lora_build
 from arctic_platform.debug.weight_sync import maybe_record_built_lora_factors
 from arctic_platform.debug.weight_sync import maybe_record_lora_remapping
+from arctic_platform.inference.lora_keys import remap_lora_key
+from arctic_platform.inference.lora_keys import served_lm_module_prefix
 from arctic_platform.inference.utils import require_supported_vllm_version
 
 logger = logging.getLogger(__name__)
@@ -193,48 +195,6 @@ def _loaded_destination_names(
     }
 
 
-def _served_lm_module_prefix(model) -> str:
-    """Prefix under which ``model`` registers its decoder layers: ``model.`` for
-    dense LMs, ``language_model.model.`` for multimodal wrappers (e.g.
-    ``Qwen3_5MoeForConditionalGeneration``)."""
-    if model is None:
-        return "model."
-    try:
-        for name, _ in model.named_modules():
-            i = name.find("layers.")
-            if i > 0 and name[:i].endswith("model."):
-                return name[:i]
-    except Exception:
-        pass
-    return "model."
-
-
-def _remap_lora_key(name: str, served_prefix: str) -> str:
-    """Normalize one synced LoRA key to the served model's modules: strip
-    DeepSpeed AC wraps, then remap the trainer LM root to ``served_prefix``.
-
-    Dense PEFT emits ``base_model.model.model.layers.…``. Multimodal / MoE
-    trainers (e.g. Qwen3.6) often wrap a nest and emit
-    ``base_model.model.model.language_model.layers.…``. Served wrappers use
-    ``language_model.model.layers.…``, so both trainer roots must map onto
-    ``served_prefix``; matching ``model.`` before ``model.language_model.``
-    would double the nest and bind the adapter to zero modules (silent no-op).
-    No-op for dense LMs (``served_prefix`` is ``model.``).
-    """
-    name = name.replace("._checkpoint_wrapped_module", "")
-    if served_prefix == "model.":
-        return name
-    head = "base_model.model." if name.startswith("base_model.model.") else ""
-    body = name[len(head):]
-    # Longer trainer root first so ``model.language_model.`` is not
-    # partially rewritten via the ``model.`` branch.
-    for trainer_root in ("model.language_model.", "model."):
-        if body.startswith(trainer_root):
-            body = served_prefix + body[len(trainer_root):]
-            break
-    return head + body
-
-
 _FUSED_EXPERT_PROJS = ("w1", "w2", "w3")
 
 
@@ -299,11 +259,11 @@ def _build_lora_model(
     from vllm.lora.peft_helper import PEFTHelper
 
     # Central point for all LoRA key rewriting: strip AC wraps and remap the LM
-    # root to the served model's namespace (see ``_remap_lora_key``).
-    prefix = _served_lm_module_prefix(model)
-    maybe_record_lora_remapping(tensors, prefix, _remap_lora_key)
+    # root to the served model's namespace (see ``remap_lora_key``).
+    prefix = served_lm_module_prefix(model)
+    maybe_record_lora_remapping(tensors, prefix, remap_lora_key)
     tensors = {
-        _remap_lora_key(name, prefix): tensor for name, tensor in tensors.items()
+        remap_lora_key(name, prefix): tensor for name, tensor in tensors.items()
     }
 
     # Dropout affects training only. target_parameters is represented by the
@@ -1086,8 +1046,8 @@ class WeightSyncExtension:
 
     def served_lora_names(self, names: list[str]) -> list[str]:
         """Rename trainer adapter tensors the way LoRA weight sync does before building a ``LoRAModel``."""
-        prefix = _served_lm_module_prefix(getattr(self.model_runner, "model", None))
-        return [_remap_lora_key(name, prefix) for name in names]
+        prefix = served_lm_module_prefix(getattr(self.model_runner, "model", None))
+        return [remap_lora_key(name, prefix) for name in names]
 
     def unbound_lora_modules(self, lora_int_id: int) -> list[str]:
         """Modules of a registered adapter that no served LoRA layer will read."""
