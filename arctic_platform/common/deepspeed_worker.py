@@ -694,17 +694,26 @@ class DeepSpeedWorker:
             "global_step": int(self.engine.global_steps),
         }
 
-    def load_checkpoint(self, path: str, universal_checkpoint_resize: bool = False) -> int:
+    def load_checkpoint(
+        self,
+        path: str,
+        universal_checkpoint_resize: bool = False,
+        extract_workers: int | None = None,
+        merge_workers: int | None = None,
+    ) -> int:
         """Restore DeepSpeed state. Returns restored ``global_steps``, or 0 if none found.
 
         With ``universal_checkpoint_resize``, a ZeRO-1/2 checkpoint saved at another DP size is converted to a
-        DeepSpeed universal checkpoint under ``path`` and loaded from there.
+        DeepSpeed universal checkpoint under ``path`` and loaded from there. ``extract_workers`` and
+        ``merge_workers`` fix the worker counts of that conversion (``None``: sized per node).
         """
         from arctic_platform.common.utils.expert_parallel_checkpoint import load_deepspeed_checkpoint
         from arctic_platform.common.utils.universal_checkpoint import load_checkpoint_with_dp_resize
 
         if universal_checkpoint_resize:
-            load_path, _ = load_checkpoint_with_dp_resize(self.engine, path)
+            load_path, _ = load_checkpoint_with_dp_resize(
+                self.engine, path, extract_workers=extract_workers, merge_workers=merge_workers
+            )
         else:
             load_path, _ = load_deepspeed_checkpoint(self.engine, path)
         if load_path is None:

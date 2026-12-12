@@ -159,6 +159,7 @@ def load_checkpoint_request(
     checkpoint_id: str | None = None,
     source_job_id: JobId | None = None,
     universal_checkpoint_resize: bool = False,
+    universal_conversion: dict[str, int] | None = None,
 ) -> Request:
     # Cortex: checkpoint_id, optionally from source_job_id's store. On-prem SFT: path/step.
     body = {"path": path, "step": step, "checkpoint_id": checkpoint_id, "source_job_id": source_job_id}
@@ -169,6 +170,8 @@ def load_checkpoint_request(
                 "training_config.universal_checkpoint_resize when creating the training job"
             )
         body["universal_checkpoint_resize"] = True
+        if universal_conversion:
+            body["universal_checkpoint_conversion"] = dict(universal_conversion)
     return Request("load-checkpoint", jobs.require("training"), body)
 
 

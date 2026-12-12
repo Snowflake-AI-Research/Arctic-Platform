@@ -475,11 +475,14 @@ def _largest_merged_numel(input_dir: str) -> int | None:
     return largest or None
 
 
-def _converter_parallelism(input_dir: str) -> tuple[int, int, int]:
+def _converter_parallelism(
+    input_dir: str, extract_workers: int | None = None, merge_workers: int | None = None
+) -> tuple[int, int, int]:
     """``ds_to_universal`` extract workers, merge workers and threads per worker for converting ``input_dir``.
 
     Each extract worker takes one optimizer shard, so more workers than shards, CPUs or host memory allow do not help.
-    Each merge worker merges one parameter at a time, so host memory bounds them by the largest one.
+    Each merge worker merges one parameter at a time, so host memory bounds them by the largest one. A count passed
+    as ``extract_workers`` or ``merge_workers`` is used as given, without that bound; the other is sized as above.
     """
     shards = [os.path.join(input_dir, name) for name in os.listdir(input_dir) if _OPTIM_SHARD_RE.search(name)]
     cpus = _usable_cpus()
@@ -492,6 +495,10 @@ def _converter_parallelism(input_dir: str) -> tuple[int, int, int]:
     largest_numel = _largest_merged_numel(input_dir)
     if memory is not None and largest_numel:
         merge = max(1, min(merge, memory // (_MERGE_BYTES_PER_ELEMENT * largest_numel)))
+    if extract_workers is not None:
+        extract = extract_workers
+    if merge_workers is not None:
+        merge = merge_workers
     threads = max(1, cpus // max(extract, merge))
     return extract, merge, threads
 
@@ -504,6 +511,8 @@ def convert_to_universal(
     aio_block_size: int | None = None,
     aio_queue_depth: int | None = None,
     aio_intra_op_parallelism: int | None = None,
+    extract_workers: int | None = None,
+    merge_workers: int | None = None,
 ) -> None:
     """Convert one checkpoint tag with ``ds_to_universal`` into ``out_tag_dir``, replacing anything there.
 
@@ -515,6 +524,9 @@ def convert_to_universal(
     ``stage_autoep_input``); the staged input is removed afterwards. ``aio_*`` are the block size, queue depth and
     threads per handle of the DeepNVMe handles of staging and of ``ds_to_universal`` (``None``: their defaults); they
     depend on the machine converting, and an older DeepSpeed's ``ds_to_universal`` does not take them.
+    ``extract_workers`` and ``merge_workers`` fix the converter's worker counts (``None``: sized from this node's CPUs
+    and free host memory, which can differ from node to node and from run to run); the threads per worker follow from
+    them.
     """
     aio = {
         "block_size": aio_block_size,
@@ -543,7 +555,7 @@ def convert_to_universal(
         cmd += ["--input_folder", input_dir, "--output_folder", out_tag_dir]
         if not _has_model_parallelism(_saved_model_state(src_tag_dir)):
             cmd.append("--inject_missing_state")
-        extract, merge, threads = _converter_parallelism(input_dir)
+        extract, merge, threads = _converter_parallelism(input_dir, extract_workers, merge_workers)
         cmd += ["--num_extract_workers", str(extract), "--num_merge_workers", str(merge)]
         for name, value in aio.items():
             if value is not None:
@@ -871,6 +883,8 @@ def load_checkpoint_with_dp_resize(
     load_fn: Callable[..., Any] | None = None,
     peer_error: Callable[[str], BaseException] = CheckpointPeerFailed,
     conversion_timeout_s: float = DEFAULT_CONVERSION_TIMEOUT_S,
+    extract_workers: int | None = None,
+    merge_workers: int | None = None,
     **load_kwargs,
 ):
     """Load a checkpoint, converting a ZeRO-1/2 checkpoint saved at another DP size. Collective.
@@ -889,6 +903,7 @@ def load_checkpoint_with_dp_resize(
       converts through its per-EP-rank expert files and keeps the EP size, and its recorded expert-data-parallel
       layout must be the one the converter reads (see ``require_resizable_expert_layout``). Another ``load_fn`` must
       load a universal copy as ``load_deepspeed_checkpoint(universal=True)`` does.
+    - ``extract_workers`` and ``merge_workers`` fix the converter's worker counts (see ``convert_to_universal``).
     - A rank whose conversion or load fails raises its own error; the others raise ``peer_error(message)``. Ranks wait
       for each other up to ``conversion_timeout_s``.
 
@@ -943,7 +958,9 @@ def load_checkpoint_with_dp_resize(
                         "resizing %s from DP %d to DP %d via %s", src, saved, engine.seq_dp_world_size, out_tag
                     )
                     remove_stale_universal_copies(out_root, source, conversion_timeout_s)
-                    convert_to_universal(src, copy, expert_shards=shards)
+                    convert_to_universal(
+                        src, copy, expert_shards=shards, extract_workers=extract_workers, merge_workers=merge_workers
+                    )
                 except Exception as exc:
                     error = exc
             _raise_if_any_failed(error, "universal checkpoint conversion", group, peer_error)

@@ -129,9 +129,9 @@ def _checkpoint_worker(monkeypatch, *, expert_parallel):
     calls = []
 
     def record(name, result=None):
-        def call(engine, path):
+        def call(engine, path, **kwargs):
             assert engine is worker.engine
-            calls.append((name, path))
+            calls.append((name, path, *([kwargs] if kwargs else [])))
             return result
 
         return call
@@ -157,4 +157,9 @@ def test_worker_loads_through_the_resize_path_only_when_asked(monkeypatch):
     worker, calls = _checkpoint_worker(monkeypatch, expert_parallel=True)
     assert worker.load_checkpoint("/ckpt") == 7
     assert worker.load_checkpoint("/ckpt", universal_checkpoint_resize=True) == 7
-    assert calls == [("load", "/ckpt"), ("resize load", "/ckpt")]
+    assert worker.load_checkpoint("/ckpt", universal_checkpoint_resize=True, merge_workers=4) == 7
+    assert calls == [
+        ("load", "/ckpt"),
+        ("resize load", "/ckpt", {"extract_workers": None, "merge_workers": None}),
+        ("resize load", "/ckpt", {"extract_workers": None, "merge_workers": 4}),
+    ]
