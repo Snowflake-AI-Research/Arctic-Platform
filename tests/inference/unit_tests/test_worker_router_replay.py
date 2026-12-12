@@ -159,7 +159,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
     # Turn 1: prompt 3 ids, decodes 2 (capture rows 0-3, decode routes 12, 13 at 2-3). Turn 2 re-prefills rows 2-3,
     # whose block turn 1 never completed, so its engine capture holds its own prefill routes 22, 23 there.
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
     worker._force_routes_enabled, worker._route_layers = True, 1
     engine_params = []
@@ -242,7 +242,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
 @pytest.mark.parametrize("has_parent", [False, True], ids=["first-turn", "continuation"])
 def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent, width):
     ensure_router_replay_vllm_patches()
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state, worker._force_routes_enabled, worker._route_layers = WorkerLifecycleState.READY, True, 1
     cache = worker._router_replay_tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     parent = np.arange(2 * width * 2, dtype=np.uint16).reshape(2, width, 2) + 260
@@ -328,7 +328,7 @@ def test_router_replay_staging_bytes_must_be_a_positive_integer(staging_bytes):
 @pytest.mark.parametrize("cache_device,expected", [(None, "cuda:0"), ("cuda", "cuda:0"), ("cpu", "cpu")])
 def test_tx_cache_is_placed_on_the_configured_device(monkeypatch, cache_device, expected):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     router_kwargs = {"router_replay_max_cache_bytes": 1 << 20}
     if cache_device is not None:
         router_kwargs["router_replay_cache_device"] = cache_device
@@ -349,7 +349,7 @@ def test_nccl_init_keeps_a_host_tx_cache_and_its_entries(monkeypatch):
     monkeypatch.setattr(router_replay, "init_router_replay_group", lambda **kw: groups.append(kw) or "group")
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     tx.put("rr1:a", torch.ones(4, 2, 2, dtype=torch.uint8))
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker._router_replay_tx = tx
     worker._router_replay_tx_on_host = True
     worker._router_replay_staging_bytes = 1 << 23

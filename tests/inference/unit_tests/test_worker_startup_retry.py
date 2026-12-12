@@ -105,7 +105,7 @@ def test_initialize_rejects_kv_b_lora_on_mla_before_engine_start(monkeypatch, tm
     if checkpoint:
         (tmp_path / "adapter_config.json").write_text(json.dumps({"target_modules": checkpoint}))
         kwargs["lora_adapter_path"] = str(tmp_path)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     with pytest.raises(ValueError, match="kv_b_proj.*absorbed"):
         asyncio.run(worker.initialize(kwargs))
 
@@ -180,7 +180,7 @@ def test_initialize_retries_vllm_engine_startup_on_address_in_use(monkeypatch):
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_ATTEMPTS", "2")
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
 
-    worker_cls = InferenceWorker.__ray_metadata__.modified_class
+    worker_cls = InferenceWorker
     worker = worker_cls()
 
     asyncio.run(worker.initialize({"model": "test-model"}, model_id="job-1"))
@@ -229,7 +229,7 @@ def test_initialize_drops_reasoning_parser_when_tokenizer_lacks_think_tokens(
         lambda kwargs, **_ignored: FakeEngineArgs(kwargs),
     )
 
-    worker_cls = InferenceWorker.__ray_metadata__.modified_class
+    worker_cls = InferenceWorker
     worker = worker_cls()
     asyncio.run(
         worker.initialize(
@@ -266,7 +266,7 @@ def _initialize_with_failing_engine_core(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_mod, "_ensure_router_replay_vllm_patches", lambda: None)
     monkeypatch.setattr(worker_mod, "ensure_xgrammar_stop_mask_fix", lambda: None)
     monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
 
     # A Ray worker's stdout/stderr are files under the session's logs/ directory.
     saved = os.dup(1), os.dup(2)
@@ -344,7 +344,7 @@ def _initialize_with_engine_attempts(monkeypatch, tmp_path, attempts):
     monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_ignored: FakeEngineArgs())
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_ATTEMPTS", str(len(attempts)))
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
 
     saved = os.dup(1), os.dup(2)
     with open(tmp_path / "worker.out", "wb") as out, open(tmp_path / "worker.err", "wb") as err:

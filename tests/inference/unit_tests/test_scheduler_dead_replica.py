@@ -89,7 +89,7 @@ async def test_late_death_does_not_quarantine_a_replacement():
 
 
 async def test_health_monitor_removes_a_dead_engine_before_generate(monkeypatch):
-    replica = InferenceWorker.__ray_metadata__.modified_class()
+    replica = InferenceWorker()
     replica.state = WorkerLifecycleState.READY
     replica.llm = MagicMock()
     replica.llm.check_health = AsyncMock(side_effect=EngineDeadError)
