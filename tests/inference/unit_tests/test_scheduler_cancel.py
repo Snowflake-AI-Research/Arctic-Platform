@@ -62,7 +62,7 @@ class _Engine:
         )
 
 
-class _EngineWorker(InferenceWorker.__ray_metadata__.modified_class):
+class _EngineWorker(InferenceWorker):
     def __init__(self):
         super().__init__()
         self.state = WorkerLifecycleState.READY

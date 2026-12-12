@@ -34,11 +34,6 @@ _RING = object()
 _ADDRESS_IN_USE = RuntimeError("DistNetworkError: EADDRINUSE address already in use")
 
 
-def _remote(cls):
-    cls.__ray_metadata__ = types.SimpleNamespace(modified_class=cls)
-    return cls
-
-
 def _module(name, **attrs):
     module = types.ModuleType(name)
     module.__dict__.update(attrs)
@@ -112,7 +107,7 @@ def env(monkeypatch):
     env = _Env()
     noop = lambda *a, **k: None  # noqa: E731
     stubs = {
-        "ray": _module("ray", remote=_remote),
+        "ray": _module("ray"),
         "arctic_platform.inference.envs": _module(
             "envs", arctic_inference_effective_enabled=lambda *a: False),
         "arctic_platform.inference.server.chat": _module(
@@ -165,11 +160,11 @@ def env(monkeypatch):
     monkeypatch.setattr(builder, "_resolve_chat_mode", lambda *a: (None, False))
     monkeypatch.setattr(builder, "_ensure_router_replay_vllm_patches", noop)
     monkeypatch.setattr(
-        worker.InferenceWorker.__ray_metadata__.modified_class,
+        worker.InferenceWorker,
         "_register_router_replay_shm",
         lambda self, kwargs, vllm_config, model_id: env.record("router_replay_shm", model_id))
     monkeypatch.setattr(
-        worker.InferenceWorker.__ray_metadata__.modified_class,
+        worker.InferenceWorker,
         "_maybe_init_router_replay_tx",
         lambda self, kwargs, rr_kwargs=None: env.record(
             "router_replay_tx", bool(kwargs.get("enable_return_routed_experts"))))
@@ -180,7 +175,7 @@ def env(monkeypatch):
 
 
 def _initialize(env, **engine_kwargs):
-    worker = env.worker.InferenceWorker.__ray_metadata__.modified_class()
+    worker = env.worker.InferenceWorker()
     asyncio.run(worker.initialize({"model": "/models/qwen", **engine_kwargs},
                                   model_id="job-1"))
     return worker

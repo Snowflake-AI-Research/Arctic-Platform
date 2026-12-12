@@ -468,7 +468,7 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
     """Give the ``arctic_platform.inference`` logger somewhere to go inside this actor.
 
     DSS installs its structured root pipeline in zone and driver processes, but
-    ``InferenceWorker`` is a plain ``@ray.remote`` actor and nothing configures
+    ``InferenceWorker`` runs as a plain Ray actor and nothing configures
     logging there.  The root logger keeps its default state, so
     ``logging.lastResort`` takes over: WARNING and above, unformatted, and
     everything at INFO discarded.  That is why no ``logger.info`` from
@@ -509,9 +509,8 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
         return f"failed: {exc!r}"
 
 
-@ray.remote
 class InferenceWorker(StreamingWorkerMixin):
-    """Ray actor that hosts an in-process vLLM AsyncLLM engine."""
+    """Hosts an in-process vLLM AsyncLLM engine. ``ReplicaPool`` runs it as a Ray actor."""
 
     _force_routes_enabled = False
 
