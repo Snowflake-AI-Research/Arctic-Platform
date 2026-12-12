@@ -196,6 +196,30 @@ def test_cosmos3_synced_adapter_binds_like_the_disk_adapter(monkeypatch, lm_pref
             assert disk == lm_prefix + hf[len(HF_LM_PREFIX) :]
 
 
+@pytest.mark.parametrize(
+    "files, overrides",
+    [
+        # The checkpoint's own folders: the class patterns stay.
+        (["transformer/model.safetensors", "vision_encoder/model.safetensors"], ["[tv]*er/*.safetensors"]),
+        # Root shards only, with stray root files: no override, so vLLM's own patterns and index filtering apply.
+        (["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "adapter_model.safetensors"], None),
+        # No weights anywhere the fallback looks: the class patterns stay (vLLM reports the missing weights).
+        (["default/adapter_model.safetensors"], ["[tv]*er/*.safetensors"]),
+    ],
+    ids=["own-folders", "root-shards", "no-root-weights"],
+)
+def test_cosmos3_root_shard_fallback_keeps_vllm_default_patterns(monkeypatch, tmp_path, files, overrides):
+    module, _, base = _load_cosmos3(monkeypatch)
+    monkeypatch.setattr(base, "allow_patterns_overrides", ["[tv]*er/*.safetensors"], raising=False)
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"")
+    config = _config(_served_names("language_model.model."), model_config=SimpleNamespace(model=str(tmp_path)))
+    model = module.Cosmos3LoRAForConditionalGeneration(vllm_config=config)
+    assert model.allow_patterns_overrides == overrides
+    assert base.allow_patterns_overrides == ["[tv]*er/*.safetensors"]
+
+
 def test_cosmos3_real_vllm_mapper_binds_nano_adapter_names(monkeypatch):
     # vLLM's own Cosmos3 class mapper and WeightsMapper, no fakes.
     pytest.importorskip("vllm")

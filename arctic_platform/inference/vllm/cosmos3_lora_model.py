@@ -21,9 +21,19 @@ names its modules ``model.language_model.layers.N...``, which that mapper leaves
 unbound. This class adds the ``model.language_model.`` rule, aimed at the served
 decoder layers, for adapters loaded from disk and for adapters synced by Arctic's
 weight-sync receiver (which reads the same instance mapper).
+
+vLLM's Cosmos3 reads weight files only from the checkpoint's own folders (its
+``allow_patterns_overrides``). A checkpoint written by ``save_pretrained`` keeps the
+same flat tensor names in shards at its root, so when the folders hold no weights this
+class drops the override and lets vLLM's loader pick the root files with its default
+patterns. That keeps the loader's index filtering, which it skips under an override:
+root files the index does not name (a single-file copy of the shards, an adapter file)
+are not read as base weights.
 """
 
+import glob
 import logging
+import os
 import re
 from typing import TYPE_CHECKING
 
@@ -40,6 +50,19 @@ logger = logging.getLogger(__name__)
 HF_LM_PREFIX = "model.language_model."
 _PROBE = "layers.{}.self_attn.o_proj"
 _LAYER_RE = re.compile(r"^(.*?)layers\.(\d+)\.self_attn\.o_proj$")
+
+
+# Root files that make a checkpoint root-sharded. Only detection: vLLM's own patterns choose the files read.
+_ROOT_WEIGHT_GLOB = "*.safetensors"
+
+
+def reads_root_weights(model_dir: str, patterns: list[str] | None) -> bool:
+    """Whether a local checkpoint keeps its weights at its root, matching none of ``patterns``."""
+    if not patterns or not os.path.isdir(model_dir):
+        return False
+    if any(glob.glob(os.path.join(model_dir, pattern)) for pattern in patterns):
+        return False
+    return bool(glob.glob(os.path.join(model_dir, _ROOT_WEIGHT_GLOB)))
 
 
 def _maps_every_layer(mapper: WeightsMapper, module_names: set[str], layer_ids: list[int]) -> bool:
@@ -91,6 +114,13 @@ class Cosmos3LoRAForConditionalGeneration(Cosmos3ForConditionalGeneration):
     # ``__init__`` names both, as its in-tree models do.
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        model_config = getattr(vllm_config, "model_config", None)
+        model_dir = getattr(model_config, "model", None)
+        if isinstance(model_dir, str):
+            if reads_root_weights(model_dir, getattr(self, "allow_patterns_overrides", None)):
+                logger.info("Cosmos3: no weights in its folders under %s; reading its root weights", model_dir)
+                # None: vLLM's default patterns, and its index filtering, which it skips under an override.
+                self.allow_patterns_overrides = None
         base = getattr(Cosmos3ForConditionalGeneration, "hf_to_vllm_mapper", None)
         names = {name for name, _ in self.named_modules()}
         try:
