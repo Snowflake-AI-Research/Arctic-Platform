@@ -589,7 +589,7 @@ def test_worker_staged_wake_calls_the_engine_twice():
 
 
 def _staged_worker(state=WorkerLifecycleState.SLEEPING):
-    worker_cls = InferenceWorker.__ray_metadata__.modified_class
+    worker_cls = InferenceWorker
     worker = worker_cls.__new__(worker_cls)
     worker.state = state
     worker.llm = SimpleNamespace(collective_rpc=AsyncMock())

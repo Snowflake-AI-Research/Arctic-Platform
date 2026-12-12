@@ -254,7 +254,7 @@ def test_action_mask_cache_stats_reach_scheduler_metrics(monkeypatch):
         spec_decoding_totals=lambda: {},
     )
     monkeypatch.setattr(worker_module, "get_collector", lambda: collector)
-    WorkerClass = worker_module.InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = worker_module.InferenceWorker
     worker = _new_worker(WorkerClass)
     worker_metrics = worker.drain_metrics()
     assert worker_metrics["action_mask_replay_cache"] == expected
@@ -362,7 +362,7 @@ def test_worker_coerces_guided_json_for_vllm():
 def test_worker_prefills_think_for_thinking_request():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     async def fake_generate_once(
@@ -405,7 +405,7 @@ def test_worker_prefills_think_for_thinking_request():
 def test_worker_prefills_think_without_structured_outputs():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     async def fake_generate_once(
@@ -434,7 +434,7 @@ def test_worker_prefills_think_without_structured_outputs():
 def test_worker_preserves_renderer_prefilled_think_for_thinking_request():
     from arctic_platform.inference.server.worker import InferenceWorker
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     worker_instance = _new_worker(WorkerClass)
     worker_instance._reasoning_parser = SimpleNamespace(
         start_token_id=10,
@@ -455,7 +455,7 @@ def test_worker_preserves_renderer_prefilled_think_for_thinking_request():
 def test_worker_disables_reasoning_for_structured_nothink_request():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     async def fake_generate_once(
@@ -493,7 +493,7 @@ def test_worker_disables_reasoning_for_structured_nothink_request():
 def test_worker_uses_parser_without_returning_reasoning_or_masks():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
 
     async def fake_generate_once(*args, **kwargs):
         choice = SimpleNamespace(text="<think>r</think>{}", token_ids=[1], finish_reason="stop", logprobs=None)
@@ -526,7 +526,7 @@ def test_worker_replays_action_masks_with_raw_completion_token_ids(monkeypatch):
     from arctic_platform.inference.server import action_mask_replay
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     def fake_build_action_masks_for_output(**kwargs):
@@ -1086,7 +1086,7 @@ def test_worker_returns_action_masks_from_server_replay(monkeypatch):
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
     _install_fake_replay(monkeypatch)
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
     expected_masks = {
         "seq_len": 3,
@@ -1137,7 +1137,7 @@ def test_worker_returns_action_masks_from_server_replay(monkeypatch):
 def test_worker_can_return_reasoning_fields_when_enabled():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
 
     async def fake_generate_once(*args, **kwargs):
         choice = SimpleNamespace(text="<think>r</think>{}", token_ids=[1], finish_reason="stop", logprobs=None)
@@ -1168,7 +1168,7 @@ def test_worker_can_return_reasoning_fields_when_enabled():
 def test_worker_returns_reasoning_and_content_token_ids_when_enabled():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
 
     async def fake_generate_once(*args, **kwargs):
         choice = SimpleNamespace(text="<think>r</think>{}", token_ids=[10, 12, 11, 5, 6], finish_reason="stop", logprobs=None)
@@ -1244,7 +1244,7 @@ def test_reasoning_parser_reaches_vllm_structured_outputs_config():
 def test_worker_does_not_inject_resolve_reasoning_parser_plugin(monkeypatch):
     from arctic_platform.inference.server.worker import InferenceWorker
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     worker_instance = _new_worker(WorkerClass)
     worker_instance._return_reasoning_content = False
     worker_instance._cleanup_registered_router_replay_shm = lambda: None
