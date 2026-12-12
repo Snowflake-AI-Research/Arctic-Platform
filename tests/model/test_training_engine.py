@@ -101,6 +101,23 @@ def test_batch_shape_and_zero_stage_are_typed_engine_inputs():
     assert ds_config["zero_optimization"] == {"stage": 1}
 
 
+@pytest.mark.parametrize("micro_batch, expected_gas", [(1, 8), (2, 4), (4, 2)])
+def test_existing_batch_config_derives_accumulation_from_data_parallel_size(micro_batch, expected_gas):
+    source = {"train_batch_size": 32, "train_micro_batch_size_per_gpu": micro_batch}
+    spec = TrainingEngineSpec.from_deepspeed_config(source, dtype="float32", world_size=8, sequence_parallel=2)
+    config = build_deepspeed_config(spec)
+    assert config["train_micro_batch_size_per_gpu"] == micro_batch
+    assert config["gradient_accumulation_steps"] == expected_gas
+    assert config["train_batch_size"] == 32
+    assert source == {"train_batch_size": 32, "train_micro_batch_size_per_gpu": micro_batch}
+
+
+def test_existing_batch_config_rejects_zero_micro_batch():
+    source = {"train_batch_size": 32, "train_micro_batch_size_per_gpu": 0}
+    with pytest.raises(ValueError, match="train_micro_batch_size_per_gpu"):
+        TrainingEngineSpec.from_deepspeed_config(source, dtype="float32", world_size=4)
+
+
 def test_existing_deepspeed_config_translates_optimizer_and_preserves_scheduler():
     source = {
         "train_micro_batch_size_per_gpu": 2,

@@ -34,6 +34,7 @@ from pydantic import ConfigDict
 from pydantic import Field
 
 from arctic_platform.common.optimizer import OptimizerSettings
+from arctic_platform.common.training_settings import TrainingEngineSettings
 from arctic_platform.debug.deepspeed_zero_initialization import maybe_trace_zero_initialization
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_configure_router_replay_trace
@@ -113,12 +114,18 @@ class TrainingEngineSpec(BaseModel):
         zero_stage = int(zero.get("stage", 0)) if isinstance(zero, dict) else None
         optimizer_config = source.pop("optimizer", None)
         optimizer = _optimizer_settings_from_deepspeed(optimizer_config)
+        micro_batch = int(source.get("train_micro_batch_size_per_gpu", 1))
+        accumulation = source.get("gradient_accumulation_steps")
+        if accumulation is None and source.get("train_batch_size") is not None and micro_batch > 0:
+            accumulation = int(source["train_batch_size"]) // (
+                micro_batch * _data_parallel_size(world_size, sequence_parallel)
+            )
         return cls(
             dtype=dtype,
             world_size=world_size,
             sequence_parallel=sequence_parallel,
-            train_micro_batch_size_per_gpu=int(source.get("train_micro_batch_size_per_gpu", 1)),
-            gradient_accumulation_steps=int(source.get("gradient_accumulation_steps", 1)),
+            train_micro_batch_size_per_gpu=micro_batch,
+            gradient_accumulation_steps=int(accumulation if accumulation is not None else 1),
             train_batch_size=source.get("train_batch_size"),
             zero_stage=zero_stage,
             gradient_clipping=(
@@ -129,6 +136,28 @@ class TrainingEngineSpec(BaseModel):
             optimizer=optimizer,
             adam_w_mode=_adam_w_mode_from_deepspeed(optimizer_config),
         )
+
+
+def training_engine_spec(
+    settings: TrainingEngineSettings,
+    *,
+    dtype: str,
+    world_size: int,
+    sequence_parallel: int = 1,
+    seed: int | None = None,
+) -> TrainingEngineSpec:
+    """Translate service-owned typed settings without changing DeepSpeed batch behavior."""
+    return TrainingEngineSpec(
+        dtype=dtype,
+        world_size=world_size,
+        sequence_parallel=sequence_parallel,
+        gradient_clipping=settings.gradient_clipping,
+        seed=seed,
+        ds_overrides=settings.ds_config or None,
+        fp32_masters=settings.fp32_masters,
+        zero_bucket_size=settings.zero_bucket_size,
+        optimizer=settings.optimizer,
+    )
 
 
 def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
