@@ -304,6 +304,64 @@ def linear_kernel(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | No
     return _bi_linear(x, weight, bias)
 
 
+def _fused_topk():
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+
+    return fused_topk
+
+
+def moe_topk(x: torch.Tensor, logits: torch.Tensor, top_k: int, renormalize: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """vLLM's softmax top-k router on ``[tokens, experts]`` logits: fp32 weights and int32 expert ids, each token on
+    its own (``topk_softmax``), the order its fused experts sum the slots in. No autograd."""
+    weights, ids, _ = _fused_topk()(x, logits, top_k, renormalize)
+    return weights, ids
+
+
+def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediate: int, device: torch.device):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
+    from vllm.v1.worker.workspace import init_workspace_manager
+    from vllm.v1.worker.workspace import is_workspace_manager_initialized
+
+    if not is_workspace_manager_initialized():  # the fused-MoE kernels take their scratch from vLLM's workspace
+        init_workspace_manager(device)
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=intermediate,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device=device,
+        routing_method=RoutingMethodType.Renormalize,
+    )
+    quant_config = FusedMoEQuantConfig.make()
+    prepare = maybe_make_prepare_finalize(
+        moe=moe_config, quant_config=quant_config, allow_new_interface=True, use_monolithic=False
+    )
+    return FusedMoEKernel(prepare, TritonExperts(moe_config, quant_config)), MoEActivation.SILU
+
+
+def moe_experts(x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor,
+                top_k: int) -> torch.Tensor:  # fmt: skip
+    """vLLM's unquantized routed experts at TP 1: its Triton fused-MoE kernel (``gate``/``up`` rows of ``w13``
+    ``[E, 2I, H]``, ``w2 [E, H, I]``) with the routing weights applied on the output, then ``moe_sum`` over each
+    token's ``top_k`` slots, in bf16. Batch-invariant mode fixes the kernel's tile config. No autograd."""
+    num_experts, intermediate2, hidden = w13.shape
+    kernel, activation = _triton_fused_experts(num_experts, top_k, hidden, intermediate2 // 2, x.device)
+    return kernel.apply(x.contiguous(), w13, w2, weights, ids, activation=activation, global_num_experts=num_experts,
+                        expert_map=None, apply_router_weight_on_input=False)  # fmt: skip
+
+
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, fused: bool) -> torch.Tensor:
     """RMSNorm of ``x`` over its last dimension with the kernel the sampler runs at this position.
 

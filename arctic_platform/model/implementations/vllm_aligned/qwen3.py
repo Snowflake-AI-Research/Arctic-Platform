@@ -43,7 +43,7 @@ import torch.nn as nn
 
 from arctic_platform.model.implementations.vllm_aligned import ops
 
-SUPPORTED_MODEL_TYPES = frozenset({"qwen2", "qwen3"})
+SUPPORTED_MODEL_TYPES = frozenset({"qwen2", "qwen3", "qwen3_moe"})
 
 
 def _text_config(model: nn.Module):
@@ -107,7 +107,11 @@ class _Geometry:
         self.max_position = int(config.max_position_embeddings)
         self.kv_block_size = int(kv_block_size)
         self.tensor_parallel = int(tensor_parallel)
+        self.top_k = int(getattr(config, "num_experts_per_tok", 0) or 0)
+        self.norm_topk_prob = bool(getattr(config, "norm_topk_prob", False))
         _check_tensor_parallel(config, self.tensor_parallel)
+        if self.top_k and self.tensor_parallel != 1:
+            raise ValueError("the vLLM-aligned Qwen3-MoE forward covers a sampler at tensor parallelism 1")
         self._cos_sin_cache: torch.Tensor | None = None
         self._fa_version: int | None = None
 
@@ -185,9 +189,33 @@ def _decoder_layer_forward(
     residual = hidden_states + attn_out
 
     x = ops.rms_norm(residual, self.post_attention_layernorm.weight, geometry.eps, fused=True)
+    if hasattr(mlp, "experts"):
+        return residual + _sparse_moe(mlp, x, geometry)
     gate_up = ops.linear(x, torch.cat((mlp.gate_proj.weight, mlp.up_proj.weight), dim=0))
     mlp_out = ops.row_parallel_linear(ops.silu_and_mul(gate_up), mlp.down_proj.weight, geometry.tensor_parallel)
     return residual + mlp_out
+
+
+def _sparse_moe(mlp, x: torch.Tensor, geometry: _Geometry) -> torch.Tensor:
+    """vLLM's ``Qwen3MoeSparseMoeBlock`` at TP 1 on the stock ``Qwen3MoeSparseMoeBlock``.
+
+    The router logits are the bf16 gate linear (vLLM's ``GateLinear`` takes its plain linear tier for this model),
+    the experts and their weights vLLM's softmax top-k, the output its Triton fused experts. The gradient is the stock
+    block's at the experts vLLM chose: its routed experts with the gate weights of those experts, renormalized as the
+    stock router does, take the place of the kernel's value in the backward.
+    """
+    logits = ops.linear(x, mlp.gate.weight)
+    with torch.no_grad():
+        weights, ids = ops.moe_topk(x, logits, geometry.top_k, geometry.norm_topk_prob)
+        value = ops.moe_experts(x, weights, ids, mlp.experts.gate_up_proj, mlp.experts.down_proj, geometry.top_k)
+    if not torch.is_grad_enabled():
+        return value
+    ids = ids.long()
+    scores = torch.softmax(logits, dim=-1, dtype=torch.float32).gather(1, ids)
+    if geometry.norm_topk_prob:
+        scores = scores / scores.sum(dim=-1, keepdim=True)
+    reference = mlp.experts(x, ids, scores.to(logits.dtype))
+    return value + (reference - reference.detach())
 
 
 def _model_forward(

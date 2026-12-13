@@ -132,10 +132,31 @@ def _restore_cublaslt_env(monkeypatch):
     monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
 
 
+def _fake_moe_topk(x, logits, top_k, renormalize):
+    """vLLM's softmax top-k router, exactly."""
+    weights, ids = torch.topk(torch.softmax(logits.double(), dim=-1), top_k, dim=-1)
+    if renormalize:
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+    return weights, ids.to(torch.int32)
+
+
+def _fake_moe_experts(x, weights, ids, w13, w2, top_k):
+    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots."""
+    out = torch.zeros_like(x)
+    for slot in range(top_k):
+        expert = ids[:, slot].long()
+        gate, up = torch.einsum("th,tih->ti", x, w13[expert]).chunk(2, dim=-1)
+        down = torch.einsum("ti,thi->th", torch.nn.functional.silu(gate) * up, w2[expert])
+        out = out + weights[:, slot : slot + 1].to(x.dtype) * down
+    return out
+
+
 @pytest.fixture
 def fake_vllm(monkeypatch):
     monkeypatch.setattr(ops, "_batch_invariant", lambda: _FakeBatchInvariant)
     monkeypatch.setattr(ops, "_custom_ops", lambda: _FakeCustomOps)
+    monkeypatch.setattr(ops, "moe_topk", _fake_moe_topk)
+    monkeypatch.setattr(ops, "moe_experts", _fake_moe_experts)
     monkeypatch.setattr(ops, "_fa_utils", lambda: _FakeFaUtils)
     monkeypatch.setattr(ops, "_silu_and_mul_kernel", _fake_silu_and_mul)
     monkeypatch.setattr(ops, "_token_logprobs_kernel", _fake_token_logprobs)
@@ -145,11 +166,14 @@ def fake_vllm(monkeypatch):
 
 
 def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_embeddings=False, arch="qwen3"):
-    """A tiny Qwen3, or with ``arch="qwen2"`` a tiny Qwen2: q/k/v biases (made nonzero here) and no q/k norms."""
+    """A tiny Qwen3; with ``arch="qwen2"`` a tiny Qwen2 (q/k/v biases, made nonzero here, and no q/k norms); with
+    ``arch="qwen3_moe"`` a tiny Qwen3-MoE (4 experts, 2 per token, the router made nonzero here)."""
     from transformers import Qwen2Config
     from transformers import Qwen2ForCausalLM
     from transformers import Qwen3Config
     from transformers import Qwen3ForCausalLM
+    from transformers import Qwen3MoeConfig
+    from transformers import Qwen3MoeForCausalLM
 
     torch.manual_seed(0)
     dims = dict(
@@ -164,15 +188,19 @@ def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_e
     )
     if arch == "qwen2":
         config, model_class = Qwen2Config(**dims), Qwen2ForCausalLM
+    elif arch == "qwen3_moe":
+        moe = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, norm_topk_prob=True)
+        config, model_class = Qwen3MoeConfig(head_dim=8, **moe, **dims), Qwen3MoeForCausalLM
     else:
         config, model_class = Qwen3Config(head_dim=8, **dims), Qwen3ForCausalLM
     config._attn_implementation = "eager"
+    config._experts_implementation = "eager"  # the grouped-mm experts take no float64
     model = model_class(config).to(dtype=dtype, device=device)
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             if name.endswith("norm.weight"):
                 parameter.add_(0.1 * torch.randn_like(parameter))
-            elif name.endswith("proj.bias"):
+            elif name.endswith("proj.bias") or name.endswith("mlp.gate.weight"):
                 parameter.copy_(0.1 * torch.randn_like(parameter))
     return model
 
@@ -208,7 +236,9 @@ def _relative_error(actual, expected):
     return float((actual - expected).abs().max() / expected.abs().max().clamp_min(1e-12))
 
 
-@pytest.mark.parametrize("vocab_size, tie, arch", [(100, False, "qwen3"), (128, True, "qwen3"), (100, False, "qwen2")])
+@pytest.mark.parametrize(
+    "vocab_size, tie, arch", [(100, False, "qwen3"), (128, True, "qwen3"), (100, False, "qwen2"), (100, False, "qwen3_moe")]
+)
 def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm, vocab_size, tie, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
@@ -227,7 +257,7 @@ def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm,
     assert all(call["scheduler_metadata"] is None for call in _FakeFaUtils.calls)
 
 
-@pytest.mark.parametrize("arch", ["qwen3", "qwen2"])
+@pytest.mark.parametrize("arch", ["qwen3", "qwen2", "qwen3_moe"])
 def test_aligned_backward_is_the_gradient_of_the_stock_model(fake_vllm, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
