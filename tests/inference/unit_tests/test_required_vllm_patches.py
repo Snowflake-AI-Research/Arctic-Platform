@@ -7,6 +7,7 @@ import textwrap
 import pytest
 
 from arctic_platform.inference.vllm import config
+from arctic_platform.inference.vllm import cross_node_symm_mem
 from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
@@ -112,6 +113,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_kda_spec_single_state_patch",
         lambda: calls.append("kda_spec_single_state"),
     )
+    monkeypatch.setattr(
+        cross_node_symm_mem,
+        "ensure_cross_node_symm_mem_guard",
+        lambda: calls.append("cross_node_symm_mem"),
+    )
 
     required_patches.apply_required_vllm_patches()
 
@@ -134,6 +140,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "mrope_yarn",
         "mamba_completion_refresh",
         "kda_spec_single_state",
+        "cross_node_symm_mem",
     ]
 
 
