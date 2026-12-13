@@ -40,6 +40,7 @@ from arctic_platform.debug.training import maybe_configure_router_replay_trace
 from arctic_platform.debug.weight_sync import maybe_configure_broadcast_training
 from arctic_platform.model.implementations.fp8 import keeps_fp32
 from arctic_platform.model.implementations.fp8 import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.implementations.moe.vlm import refuse_media_training_with_trainable_vision_encoder
 from arctic_platform.model.implementations.moe.vlm import set_media_job
 
 logger = logging.getLogger(__name__)
@@ -269,7 +270,12 @@ def initialize_training_engine(
     ``mpu`` is forwarded only when it is set, so ZeRO reduces sequence-parallel
     gradients over the sequence-data-parallel group. ``media_job`` says whether
     the job takes media, alike on every rank (``set_media_job``).
+
+    A media job of a ``cosmos3_omni`` model with a trainable vision tower (a full-parameter one) is refused
+    before anything is built (``refuse_media_training_with_trainable_vision_encoder``); its LoRA jobs pass.
     """
+    if media_job:
+        refuse_media_training_with_trainable_vision_encoder(model)
     ds_config = maybe_configure_broadcast_training(ds_config)
     ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
     built = None
