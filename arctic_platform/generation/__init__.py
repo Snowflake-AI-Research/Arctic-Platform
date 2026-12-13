@@ -25,6 +25,7 @@ from typing import Any
 
 _EXPORTS = {
     "attach_generation_tower": "arctic_platform.generation.tower",
+    "check_model_dir": "arctic_platform.generation.model_dir",
     "checkpoint_to_parameter_name": "arctic_platform.generation.names",
     "checkpoint_to_training_name": "arctic_platform.generation.names",
     "export_diffusers": "arctic_platform.generation.export",
@@ -43,6 +44,7 @@ _EXPORTS = {
     "training_to_checkpoint_name": "arctic_platform.generation.names",
     "training_to_parameter_name": "arctic_platform.generation.names",
     "two_tower_attention": "arctic_platform.generation.attention",
+    "write_model_dir": "arctic_platform.generation.model_dir",
 }
 
 __all__ = sorted(_EXPORTS)
