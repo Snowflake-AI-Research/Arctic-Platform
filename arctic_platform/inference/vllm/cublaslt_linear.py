@@ -29,17 +29,28 @@ ENV = "ARCTIC_VLLM_CUBLASLT_LINEAR"
 _APPLIED = False
 
 
+def cublaslt_linear(x, weight, bias=None):
+    """``x @ weight.T + bias``: cuBLASLt, except vLLM's Triton matmul for a one-column output (e.g. Qwen3.5-MoE's
+    shared-expert gate), where cuBLASLt's kernel gives a row different bits at different row counts."""
+    import torch.nn.functional as F
+
+    if weight.shape[0] == 1:
+        from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
+
+        return linear_batch_invariant(x, weight, bias)
+    return F.linear(x, weight, bias)
+
+
 def apply_cublaslt_linear() -> None:
     import torch
-    import torch.nn.functional as F
     from vllm.model_executor.layers import linear
     from vllm.model_executor.layers import vocab_parallel_embedding
 
     global _APPLIED
     torch.backends.cuda.preferred_blas_library(backend="cublaslt")
-    linear.UnquantizedLinearMethod.apply = lambda self, layer, x, bias=None: F.linear(x, layer.weight, bias)
+    linear.UnquantizedLinearMethod.apply = lambda self, layer, x, bias=None: cublaslt_linear(x, layer.weight, bias)
     vocab_parallel_embedding.UnquantizedEmbeddingMethod.apply = (
-        lambda self, layer, x, bias=None: F.linear(x, layer.weight, bias)
+        lambda self, layer, x, bias=None: cublaslt_linear(x, layer.weight, bias)
     )
     _APPLIED = True
 
