@@ -63,7 +63,7 @@ EXPECTED_KEYS = {
     "numerics.reduce_dtype": ("trainer", "parity"),
     "numerics.fp32_parity": ("trainer", "parity"),
     "numerics.fp32_residual": ("trainer", "parity"),
-    "numerics.vllm_aligned": ("trainer", "parity"),
+    "numerics.vllm_aligned": ("both", "parity"),
     "numerics.fp32_routed_weighting": ("trainer", "parity"),
     "numerics.optimization_dtype": ("trainer", "parity"),
     "compile.fullgraph": ("trainer", "speed"),

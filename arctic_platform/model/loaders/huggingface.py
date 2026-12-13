@@ -66,15 +66,13 @@ class HuggingfaceOptions(BaseModel):
     vllm_aligned: bool = Field(
         False,
         description=(
-            "Experimental. For the dense Qwen3 family, replace the training forward with one that calls the kernels a"
-            " batch-invariant vLLM sampler runs (VLLM_BATCH_INVARIANT=1, enforce_eager, tensor parallelism 1, the"
-            " FLASH_ATTN backend, Model Runner V2, KV-cache page size 16, the trainer's vLLM version), so the"
-            " trainer's logprobs equal the sampler's bitwise at the same weights. The backward is the ordinary math"
-            " and is not bitwise. patches.lm_head.fp32 computes fp32 logits as a batch-invariant sampler with"
-            " vllm_config.fp32_lm_head does, and takes their gradient in fp32. The dense Qwen3.5 family (GatedDeltaNet"
-            " hybrids) is covered too; its sampler also needs ARCTIC_GDN_BATCH_INVARIANT=1, the Triton GDN prefill"
-            " backend and VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE=0 (see"
-            " arctic_platform.model.implementations.vllm_aligned.qwen3_5). Requires patches.lm_head.token_chunk_size,"
+            "Experimental. For the dense Qwen2 and Qwen3 families, replace the training forward with one that calls"
+            " the kernels a batch-invariant vLLM sampler runs (the engine arctic_platform.common.vllm_aligned_sampler"
+            " sets up, KV-cache page size 16, the trainer's vLLM version), so the trainer's logprobs equal the"
+            " sampler's bitwise at the same weights. The backward is the ordinary math and is not bitwise."
+            " patches.lm_head.fp32 computes fp32 logits as a batch-invariant sampler with vllm_config.fp32_lm_head"
+            " does, and takes their gradient in fp32. The dense Qwen3.5 family (GatedDeltaNet hybrids) is covered too"
+            " (see arctic_platform.model.implementations.vllm_aligned.qwen3_5). Requires patches.lm_head.token_chunk_size,"
             " which bounds the LM-head rows held at once, and rejects the other kernel patches and sequence"
             " parallelism."
         ),
