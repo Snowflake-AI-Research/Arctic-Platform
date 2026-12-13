@@ -115,6 +115,14 @@ class Driver:
     # Lifecycle  (same interface as ReplicaPool)
     # ------------------------------------------------------------------
 
+    def _worker_cls_for(self, config: ModelConfig) -> Any:
+        """The worker class for ``config``: vLLM-Omni's when it asks for that engine, the driver's own otherwise."""
+        if getattr(config, "engine", "vllm") == "vllm_omni":
+            from arctic_platform.inference.server.omni_worker import OmniInferenceWorker
+
+            return OmniInferenceWorker
+        return self._worker_cls
+
     async def initialize(
         self,
         config: ModelConfig,
@@ -162,7 +170,7 @@ class Driver:
 
             num_replicas = plan[model_id]
 
-        pool = ReplicaPool(worker_cls=self._worker_cls)
+        pool = ReplicaPool(worker_cls=self._worker_cls_for(config))
         actual_replicas = await pool.initialize(
             config, num_replicas=num_replicas, placement_group=placement_group
         )
