@@ -399,7 +399,7 @@ def _split_mixed_kda_steps() -> None:
     Glm5NextLinearAttention._forward = _forward
 
 
-def _batch_invariant_router_gate() -> None:
+def ensure_batch_invariant_router_gate() -> None:
     """Compute the MoE router's fp32 logits with the batch-invariant matmul.
 
     ``GateLinear`` picks a kernel by token count (a CuteDSL kernel up to 16 tokens, a specialized one up to 32, then
@@ -411,6 +411,8 @@ def _batch_invariant_router_gate() -> None:
     from arctic_platform.inference.vllm.batch_invariant_fp32_logits import linear_fp32_out
 
     original = GateLinear.forward
+    if getattr(original, "_arctic_batch_invariant", False):
+        return
 
     def forward(self, x):
         if self.out_dtype != torch.float32 or getattr(self, "bias", None) is not None:
@@ -421,6 +423,7 @@ def _batch_invariant_router_gate() -> None:
             output = linear_fp32_out(x.to(self.weight.dtype), self.weight)
         return self._return(output)
 
+    forward._arctic_batch_invariant = True
     GateLinear.forward = forward
 
 
@@ -573,7 +576,7 @@ def ensure_glm5_batch_invariance() -> None:
         # for any.
         tilelang_kernels.mhc_fused_post_pre_split_config = lambda *args, **kwargs: None
         tilelang_kernels.MhcFusedTileLangKernel.get_warmup_keys = lambda self, *args, **kwargs: []
-    for name, apply in (("router_gate", _batch_invariant_router_gate), ("mla_mqa", _sparse_mla_always_mqa),
+    for name, apply in (("router_gate", ensure_batch_invariant_router_gate), ("mla_mqa", _sparse_mla_always_mqa),
                         ("fp8_linear", _batch_invariant_fp8_block_linear), ("kda_mixed", _split_mixed_kda_steps),
                         ("indexer_topk", _deterministic_indexer_topk), ("causal_rows", _causal_indices_per_token),
                         ("indexer_knorm", _eager_indexer_k_norm),

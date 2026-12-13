@@ -13,18 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The sampler side of ``numerics.vllm_aligned``: the vLLM engine settings whose logprobs the aligned trainer forward
-reproduces bitwise, for the dense Qwen2/Qwen3 and Qwen3.5 families.
+reproduces bitwise, for the dense Qwen2/Qwen3 and Qwen3.5 families, Qwen MoE and Nemotron-H.
 
 ``apply_vllm_aligned_sampler`` merges them into a sub-job's ``vllm_config`` and refuses settings that would break the
-match. It does not read the model: the Qwen3.5 GatedDeltaNet switches have no effect on a model without those layers,
-so one set serves every family. No torch or vLLM import, so the job server can call it before a GPU worker exists.
+match. It does not read the model: the Qwen3.5 GatedDeltaNet and Mamba-2 switches have no effect on a model without
+those layers, so one set serves every family. No torch or vLLM import, so the job server can call it before a GPU
+worker exists.
 
 * ``VLLM_BATCH_INVARIANT=1``: vLLM's batch-invariant normalization and attention split (``num_splits=1``), with the
   bf16 linears on cuBLASLt without split-K rather than its Triton persistent matmul;
 * decode-only full CUDA graphs without torch.compile: a graph replays the eager kernels, while compilation would fuse
   operators and change the arithmetic; prefill and mixed steps run eagerly;
 * no prefix caching: a cached prefix changes where a GatedDeltaNet state is resumed;
-* the Triton GatedDeltaNet prefill with its batch-invariant patches, and no packed recurrent decode.
+* the Triton GatedDeltaNet prefill with its batch-invariant patches, and no packed recurrent decode;
+* Mamba-2 under batch invariance with its SSD prefill kernels pinned
+  (:mod:`arctic_platform.inference.vllm.mamba_batch_invariance`);
+* no speculative decoding: draft tokens verified in one step change how a Mamba or GatedDeltaNet state is updated.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ SAMPLER_ENV = {
     "VLLM_BATCH_INVARIANT": "1",
     "ARCTIC_INFERENCE_ENABLED": "0",
     "ARCTIC_GDN_BATCH_INVARIANT": "1",
+    "ARCTIC_MAMBA_BATCH_INVARIANT": "1",
     "VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE": "0",
     "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
     # bf16 linears on cuBLASLt without split-K (arctic_platform.inference.vllm.cublaslt_linear); the trainer matches.
@@ -61,6 +66,8 @@ def apply_vllm_aligned_sampler(vllm_config: dict[str, Any]) -> dict[str, Any]:
     config["extra_env"] = env
     if config.get("enable_prefix_caching"):
         raise ValueError("numerics.vllm_aligned needs vllm_config.enable_prefix_caching false")
+    if config.get("speculative_config"):
+        raise ValueError("numerics.vllm_aligned needs vllm_config.speculative_config unset")
     config["enable_prefix_caching"] = False
     backend = config.get("gdn_prefill_backend")
     if backend not in (None, "triton"):

@@ -38,6 +38,8 @@ def test_compatible_caller_settings_are_kept_and_the_input_is_not_mutated():
         ({"extra_env": {"VLLM_BATCH_INVARIANT": "0"}}, "extra_env.VLLM_BATCH_INVARIANT"),
         ({"extra_env": {"ARCTIC_INFERENCE_ENABLED": "1"}}, "extra_env.ARCTIC_INFERENCE_ENABLED"),
         ({"enable_prefix_caching": True}, "enable_prefix_caching"),
+        ({"extra_env": {"ARCTIC_MAMBA_BATCH_INVARIANT": "0"}}, "extra_env.ARCTIC_MAMBA_BATCH_INVARIANT"),
+        ({"speculative_config": {"method": "mtp", "num_speculative_tokens": 1}}, "speculative_config"),
         ({"gdn_prefill_backend": "flashinfer"}, "gdn_prefill_backend"),
         ({"extra_engine_kwargs": {"compilation_config": {"mode": "VLLM_COMPILE"}}}, "compilation_config.mode"),
         ({"extra_engine_kwargs": {"compilation_config": {"cudagraph_mode": "PIECEWISE"}}}, "compilation_config.cudagraph_mode"),

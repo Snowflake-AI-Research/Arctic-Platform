@@ -317,7 +317,8 @@ def moe_topk(x: torch.Tensor, logits: torch.Tensor, top_k: int, renormalize: boo
     return weights, ids
 
 
-def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediate: int, device: torch.device):
+def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediate: int, device: torch.device,
+                          activation: str = "silu"):  # fmt: skip
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
@@ -331,6 +332,7 @@ def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediat
 
     if not is_workspace_manager_initialized():  # the fused-MoE kernels take their scratch from vLLM's workspace
         init_workspace_manager(device)
+    moe_activation = MoEActivation(activation)
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
         experts_per_token=top_k,
@@ -339,7 +341,7 @@ def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediat
         num_local_experts=num_experts,
         num_logical_experts=num_experts,
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
-        activation=MoEActivation.SILU,
+        activation=moe_activation,
         in_dtype=torch.bfloat16,
         device=device,
         routing_method=RoutingMethodType.Renormalize,
@@ -348,18 +350,24 @@ def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediat
     prepare = maybe_make_prepare_finalize(
         moe=moe_config, quant_config=quant_config, allow_new_interface=True, use_monolithic=False
     )
-    return FusedMoEKernel(prepare, TritonExperts(moe_config, quant_config)), MoEActivation.SILU
+    return FusedMoEKernel(prepare, TritonExperts(moe_config, quant_config)), moe_activation
 
 
 def moe_experts(x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor,
-                top_k: int) -> torch.Tensor:  # fmt: skip
+                top_k: int, activation: str = "silu") -> torch.Tensor:  # fmt: skip
     """vLLM's unquantized routed experts at TP 1: its Triton fused-MoE kernel (``gate``/``up`` rows of ``w13``
     ``[E, 2I, H]``, ``w2 [E, H, I]``) with the routing weights applied on the output, then ``moe_sum`` over each
-    token's ``top_k`` slots, in bf16. Batch-invariant mode fixes the kernel's tile config. No autograd."""
-    num_experts, intermediate2, hidden = w13.shape
-    kernel, activation = _triton_fused_experts(num_experts, top_k, hidden, intermediate2 // 2, x.device)
-    return kernel.apply(x.contiguous(), w13, w2, weights, ids, activation=activation, global_num_experts=num_experts,
-                        expert_map=None, apply_router_weight_on_input=False)  # fmt: skip
+    token's ``top_k`` slots, in bf16. Batch-invariant mode fixes the kernel's tile config. No autograd.
+
+    ``activation`` is vLLM's ``MoEActivation`` value; a non-gated one (``"relu2_no_mul"``, Nemotron-H) takes ``w13``
+    as the up projection alone, ``[E, I, H]``."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    num_experts, rows, hidden = w13.shape
+    intermediate = rows // 2 if MoEActivation(activation).is_gated else rows
+    kernel, moe_activation = _triton_fused_experts(num_experts, top_k, hidden, intermediate, x.device, activation)
+    return kernel.apply(x.contiguous(), w13, w2, weights, ids, activation=moe_activation,
+                        global_num_experts=num_experts, expert_map=None, apply_router_weight_on_input=False)  # fmt: skip
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, fused: bool) -> torch.Tensor:
@@ -443,6 +451,32 @@ class _SiluAndMul(torch.autograd.Function):
         grad_gate = grad * up * sigmoid * (1.0 + gate * (1.0 - sigmoid))
         grad_up = grad * gate * sigmoid
         return torch.cat((grad_gate, grad_up), dim=-1).to(x.dtype)
+
+
+class _ReluSquared(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        out = torch.empty_like(x)
+        _custom_ops()  # loads vllm._C, which registers torch.ops._C
+        torch.ops._C.relu_squared(out, x.contiguous())
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (x,) = ctx.saved_tensors
+        return (grad_out.float() * 2.0 * torch.relu(x.float())).to(x.dtype)
+
+
+def relu_squared(x: torch.Tensor) -> torch.Tensor:
+    """``relu(x)**2`` with vLLM's ``ReLUSquaredActivation`` CUDA kernel (Nemotron-H's MLPs)."""
+    return _ReluSquared.apply(x)
+
+
+def mean_last_dim_kernel(x: torch.Tensor) -> torch.Tensor:
+    """``x.mean(-1, keepdim=True)`` as a batch-invariant sampler evaluates it: vLLM's Triton mean, which replaces
+    ``aten::mean.dim`` there. No autograd."""
+    return _batch_invariant().mean_batch_invariant(x, [-1], True)
 
 
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:

@@ -74,7 +74,9 @@ class HuggingfaceOptions(BaseModel):
             " sampler's bitwise at the same weights. The backward is the ordinary math and is not bitwise."
             " patches.lm_head.fp32 computes fp32 logits as a batch-invariant sampler with vllm_config.fp32_lm_head"
             " does, and takes their gradient in fp32. The dense Qwen3.5 family (GatedDeltaNet hybrids) is covered too"
-            " (see arctic_platform.model.implementations.vllm_aligned.qwen3_5). Requires patches.lm_head.token_chunk_size,"
+            " (see arctic_platform.model.implementations.vllm_aligned.qwen3_5), and Nemotron-H at TP 1 (Mamba-2/MoE"
+            " hybrids, see arctic_platform.model.implementations.vllm_aligned.nemotron_h). Requires"
+            " patches.lm_head.token_chunk_size,"
             " which bounds the LM-head rows held at once, and rejects the other kernel patches and sequence"
             " parallelism."
         ),
@@ -117,9 +119,10 @@ class HuggingfaceOptions(BaseModel):
 def _check_vllm_aligned_spec(ctx: LoaderContext) -> tuple[str, int, bool]:
     """Fail before the weights load when a job asks for the vLLM-aligned forward with something it cannot honour.
 
-    Returns the aligned model family, ``"qwen3"`` or ``"qwen3_5"``, the LM-head token chunk size, and whether the
-    LM head computes fp32 logits (``patches.lm_head.fp32``; the sampler then needs ``fp32_lm_head``).
+    Returns the aligned model family, ``"qwen3"``, ``"qwen3_5"`` or ``"nemotron_h"``, the LM-head token chunk size,
+    and whether the LM head computes fp32 logits (``patches.lm_head.fp32``; the sampler then needs ``fp32_lm_head``).
     """
+    from arctic_platform.model.implementations.vllm_aligned import nemotron_h
     from arctic_platform.model.implementations.vllm_aligned import qwen3
     from arctic_platform.model.implementations.vllm_aligned import qwen3_5
 
@@ -130,6 +133,9 @@ def _check_vllm_aligned_spec(ctx: LoaderContext) -> tuple[str, int, bool]:
     if getattr(text_config, "model_type", None) in qwen3_5.SUPPORTED_MODEL_TYPES:
         family = "qwen3_5"
         qwen3_5.check_supported_config(text_config)
+    elif getattr(text_config, "model_type", None) in nemotron_h.SUPPORTED_MODEL_TYPES:
+        family = "nemotron_h"
+        nemotron_h.check_supported_config(text_config)
     else:
         family = "qwen3"
         qwen3.check_supported_config(text_config)
@@ -241,7 +247,18 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         # vLLM's Triton matmul, for a sampler set up by hand without ARCTIC_VLLM_CUBLASLT_LINEAR.
         os.environ.setdefault(ops.CUBLASLT_ENV, "1")
         family, token_chunk_size, lm_head_fp32 = vllm_aligned
-        if family == "qwen3_5":
+        if family == "nemotron_h":
+            from arctic_platform.model.implementations.vllm_aligned.nemotron_h import apply_vllm_aligned_nemotron_h
+
+            if options.vllm_aligned_prefill_chunk:
+                raise ValueError("vllm_aligned_prefill_chunk is not covered for Nemotron-H")
+            apply_vllm_aligned_nemotron_h(
+                model,
+                token_chunk_size=token_chunk_size,
+                lm_head_fp32=lm_head_fp32,
+                tensor_parallel=options.vllm_aligned_tensor_parallel,
+            )
+        elif family == "qwen3_5":
             from arctic_platform.model.implementations.vllm_aligned.qwen3_5 import apply_vllm_aligned_qwen3_5
 
             apply_vllm_aligned_qwen3_5(

@@ -8,6 +8,7 @@ from arctic_platform.inference.vllm import glm5next_lora
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import layer_digest
+from arctic_platform.inference.vllm import mamba_batch_invariance
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import prefill_chunk_report
@@ -88,6 +89,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_gdn_batch_invariance",
         lambda: calls.append("gdn_batch_invariance"),
     )
+    monkeypatch.setattr(
+        mamba_batch_invariance,
+        "ensure_mamba_batch_invariance",
+        lambda: calls.append("mamba_batch_invariance"),
+    )
 
     monkeypatch.setattr(
         aligned_prefill_chunks,
@@ -120,6 +126,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "deepseek_v41_lora",
         "glm5_batch_invariance",
         "gdn_batch_invariance",
+        "mamba_batch_invariance",
         "aligned_prefill_chunks",
         "prefill_chunk_report",
         "layer_digest",
