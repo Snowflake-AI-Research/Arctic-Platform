@@ -12,36 +12,48 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cosmos3 generation tower: its modules, their names, and the pieces built on them."""
+"""Cosmos3 generation tower: its modules, their names, and the pieces built on them.
 
-from arctic_platform.generation.attention import two_tower_attention
-from arctic_platform.generation.export import export_diffusers
-from arctic_platform.generation.forward import GenerationForwardConfig
-from arctic_platform.generation.forward import generation_forward
-from arctic_platform.generation.names import checkpoint_to_parameter_name
-from arctic_platform.generation.names import checkpoint_to_training_name
-from arctic_platform.generation.names import training_to_checkpoint_name
-from arctic_platform.generation.names import training_to_parameter_name
-from arctic_platform.generation.schedule import train_noise_level
-from arctic_platform.generation.schedule import train_shift
-from arctic_platform.generation.tower import GenerationTowerConfig
-from arctic_platform.generation.tower import attach_generation_tower
-from arctic_platform.generation.tower import generation_parameters
-from arctic_platform.generation.tower import load_generation_tensors
+The names below are imported on first use, so importing this package (or one of its modules, as the loss registry
+does for ``flow_matching``) does not load the export, the policy sync or the attention kernels.
+"""
 
-__all__ = [
-    "GenerationForwardConfig",
-    "GenerationTowerConfig",
-    "attach_generation_tower",
-    "checkpoint_to_parameter_name",
-    "checkpoint_to_training_name",
-    "export_diffusers",
-    "generation_forward",
-    "generation_parameters",
-    "load_generation_tensors",
-    "train_noise_level",
-    "train_shift",
-    "training_to_checkpoint_name",
-    "training_to_parameter_name",
-    "two_tower_attention",
-]
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_EXPORTS = {
+    "attach_generation_tower": "arctic_platform.generation.tower",
+    "checkpoint_to_parameter_name": "arctic_platform.generation.names",
+    "checkpoint_to_training_name": "arctic_platform.generation.names",
+    "export_diffusers": "arctic_platform.generation.export",
+    "flow_matching_loss": "arctic_platform.generation.flow",
+    "flow_matching_step": "arctic_platform.generation.flow",
+    "FlowMatchingConfig": "arctic_platform.generation.flow",
+    "generation_forward": "arctic_platform.generation.forward",
+    "generation_parameters": "arctic_platform.generation.tower",
+    "GenerationForwardConfig": "arctic_platform.generation.forward",
+    "GenerationTowerConfig": "arctic_platform.generation.tower",
+    "load_generation_tensors": "arctic_platform.generation.tower",
+    "train_noise_level": "arctic_platform.generation.schedule",
+    "train_shift": "arctic_platform.generation.schedule",
+    "training_to_checkpoint_name": "arctic_platform.generation.names",
+    "training_to_parameter_name": "arctic_platform.generation.names",
+    "two_tower_attention": "arctic_platform.generation.attention",
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(module), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_EXPORTS))

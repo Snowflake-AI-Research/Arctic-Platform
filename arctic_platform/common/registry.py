@@ -61,6 +61,10 @@ PUBLIC_LOSS_FNS = frozenset(
         "weighted_cross_entropy",
     }
 )
+# Losses registered under a public name that Arctic's loss pipeline cannot run: their inputs come from a driver that
+# runs its own forward and calls the loss itself (``flow_matching``: the velocity of
+# ``arctic_platform.generation.flow_matching_step``). ``run_pipeline`` and the coordinator refuse a request for one.
+DRIVER_LOSS_FNS = frozenset({"flow_matching"})
 PUBLIC_POST_PROCESSORS = frozenset(
     {
         "identity",
