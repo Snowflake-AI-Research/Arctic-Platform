@@ -40,6 +40,7 @@ from arctic_platform.debug.training import maybe_configure_router_replay_trace
 from arctic_platform.debug.weight_sync import maybe_configure_broadcast_training
 from arctic_platform.model.implementations.fp8 import keeps_fp32
 from arctic_platform.model.implementations.fp8 import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.implementations.moe.vlm import freeze_vision_encoder_without_dummy_forward
 from arctic_platform.model.implementations.moe.vlm import set_media_job
 
 logger = logging.getLogger(__name__)
@@ -269,7 +270,22 @@ def initialize_training_engine(
     ``mpu`` is forwarded only when it is set, so ZeRO reduces sequence-parallel
     gradients over the sequence-data-parallel group. ``media_job`` says whether
     the job takes media, alike on every rank (``set_media_job``).
+
+    The vision tower of a ``cosmos3_omni`` model is frozen first
+    (``freeze_vision_encoder_without_dummy_forward``; ``build_model`` already
+    does it for the models it builds), so the optimizer holds exactly the
+    parameters that require grad and ZeRO's gradient reduction stays in step
+    on ranks whose microbatches are text-only. Other models keep their tower
+    as it is.
     """
+    frozen_vision = freeze_vision_encoder_without_dummy_forward(model)
+    if frozen_vision:
+        logger.info(
+            "rank=%d froze %d vision-tower parameters: this model's forward runs its vision tower only on "
+            "microbatches with media, so the job trains its language model",
+            rank,
+            frozen_vision,
+        )
     ds_config = maybe_configure_broadcast_training(ds_config)
     ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
     built = None
