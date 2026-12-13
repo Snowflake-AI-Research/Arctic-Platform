@@ -17,6 +17,7 @@ import importlib.abc
 import importlib.machinery
 import io
 import struct
+import os
 import sys
 import types
 import zlib
@@ -179,6 +180,34 @@ class FakeAsyncOmni:
 
     def shutdown(self):
         self.shut_down = True
+
+    # The control surface a weight sync uses (``AsyncOmni.pause_generation`` / ``resume_generation`` /
+    # ``collective_rpc``); ``rpc_results`` is what the stage's workers return, nested per stage as AsyncOmni does.
+    rpc_results = None
+
+    async def pause_generation(self, *, mode="abort", clear_cache=True, **kwargs):
+        self.calls.append(("pause", {"mode": mode, "clear_cache": clear_cache}))
+
+    async def resume_generation(self, **kwargs):
+        self.calls.append(("resume", {}))
+
+    async def collective_rpc(self, method, timeout=None, args=(), kwargs=None, stage_ids=None):
+        self.calls.append(("rpc", {"method": method, "args": args}))
+        return self.rpc_results(method, args) if callable(self.rpc_results) else self.rpc_results
+
+    # The runtime diffusion LoRA surface (``AsyncOmni.add_lora`` / ``remove_lora``): ids the engine holds.
+    add_lora_result = True
+
+    async def add_lora(self, lora_request):
+        self.calls.append(("add_lora", lora_request))
+        if self.add_lora_result:
+            self.loras = {**getattr(self, "loras", {}), lora_request.lora_int_id: lora_request}
+        return self.add_lora_result
+
+    async def remove_lora(self, adapter_id):
+        self.calls.append(("remove_lora", adapter_id))
+        loras = getattr(self, "loras", {})
+        return loras.pop(adapter_id, None) is not None
 
 
 @pytest.fixture
@@ -1454,3 +1483,440 @@ def test_the_default_frame_count_of_a_request_without_num_frames_is_capped_too(f
     with pytest.raises(ValueError, match="num_frames 189 is over this job's cap of 188"):
         _run(worker.generate("p", request))
     assert fake_omni.instances[0].calls == []
+
+
+# ---------------------------------------------------------------- policy sync (weight_format='lora')
+
+
+_EXTENSION = "arctic_platform.generation.sampler_sync.Cosmos3PolicySyncExtension"
+_LORA = {"peft_type": "Lora", "r": 32, "lora_alpha": 64, "target_modules": ["q_proj_moe_gen"]}
+
+
+def _sync_worker(model="/models/cosmos3", **extra):
+    worker = OmniWorkerClass()
+    _run(worker.initialize({"model": str(model), "tensor_parallel_size": 1, **extra}, None, "m0"))
+    return worker
+
+
+def _model(tmp_path, name, **files):
+    """A local model directory holding ``files`` (file name -> JSON content)."""
+    import json
+
+    path = tmp_path / name
+    path.mkdir()
+    for file_name, content in files.items():
+        (path / file_name).write_text(json.dumps(content))
+    return path
+
+
+@pytest.fixture
+def cosmos3_model(tmp_path):
+    return _model(tmp_path, "cosmos3", **{"config.json": {"model_type": "cosmos3_omni"}})
+
+
+def _sync(worker, engine_only=False):
+    return _run(worker.sync_lora_weights_broadcast(
+        "10.0.0.1", 29500, rank_offset=1, world_size=3, lora_int_id=7, lora_name="policy", lora_config=_LORA,
+        bucket_size=1024, engine_only=engine_only, staging="cpu", evict_first=True,
+    ))
+
+
+def test_the_policy_sync_names_match_the_extension():
+    from arctic_platform.generation import sampler_sync
+    from arctic_platform.inference.server import omni_worker
+
+    assert omni_worker._POLICY_SYNC_EXTENSION == sampler_sync.EXTENSION_QUALNAME == _EXTENSION
+    assert omni_worker._POLICY_SYNC_METHOD == sampler_sync.SYNC_METHOD
+
+
+class _LoRARequest:
+    """``vllm.lora.request.LoRARequest`` (re-exported by ``vllm_omni.lora.request``): name, id, path."""
+
+    def __init__(self, lora_name, lora_int_id, lora_path):
+        self.lora_name, self.lora_int_id, self.lora_path = lora_name, lora_int_id, lora_path
+
+
+@pytest.fixture
+def fake_lora(fake_omni, monkeypatch):
+    lora = types.ModuleType("vllm_omni.lora")
+    lora.__path__ = []
+    request = types.ModuleType("vllm_omni.lora.request")
+    request.LoRARequest = _LoRARequest
+    monkeypatch.setitem(sys.modules, "vllm_omni.lora", lora)
+    monkeypatch.setitem(sys.modules, "vllm_omni.lora.request", request)
+    return fake_omni
+
+
+def _writing_rpc(engine, **result):
+    """The diffusion worker's side: write the adapter into the directory the call names, return its result."""
+    def rpc(method, args):
+        adapter_dir = args[7]
+        if adapter_dir is not None:
+            os.makedirs(adapter_dir, exist_ok=True)
+            with open(os.path.join(adapter_dir, "adapter_config.json"), "w") as handle:
+                handle.write("{}")
+        return [[{"status": "ok", "rank": 1, "weight_format": "lora", "adapter_path": adapter_dir, **result}]]
+    engine.rpc_results = rpc
+
+
+def test_a_sync_receives_on_the_diffusion_worker_and_loads_a_runtime_lora(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    assert engine.kwargs["worker_extension_cls"] == _EXTENSION
+    _writing_rpc(engine, recv_l2_sq=2.5, num_modules=7)
+
+    result = _sync(worker)
+
+    rpc, add = engine.calls
+    assert rpc[0] == "rpc" and rpc[1]["method"] == "sync_cosmos3_lora_broadcast"
+    adapter_dir = rpc[1]["args"][7]
+    assert rpc[1]["args"] == ("10.0.0.1", 29500, 1, 3, _LORA, 1024, False, adapter_dir)
+    assert add[0] == "add_lora"
+    request = add[1]
+    assert (request.lora_name, request.lora_int_id, request.lora_path) == ("policy-1", 1, adapter_dir)
+    assert result["status"] == "ok" and result["recv_l2_sq"] == 2.5 and result["num_modules"] == 7
+    assert (result["lora_int_id"], result["lora_name"], result["served_lora_int_id"]) == (7, "policy", 1)
+    assert result["lora_added"] is True and result["previous_lora_removed"] is None
+
+
+def test_generate_calls_carry_the_synced_policy_and_none_before_it(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _run(worker.generate("a cat", {"output_modality": "image"}))
+    assert getattr(engine.calls[-1][1][0], "lora_request", None) is None
+    _writing_rpc(engine)
+    _sync(worker)
+    _run(worker.generate("a cat", {"output_modality": "image"}))
+    params = engine.calls[-1][1][0]
+    assert params.lora_request.lora_int_id == 1 and params.lora_scale == 1.0
+    assert getattr(engine.default_sampling_params_list[0], "lora_request", None) is None, "defaults unchanged"
+
+
+def test_each_sync_loads_a_fresh_adapter_id_and_removes_the_previous_one(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _writing_rpc(engine)
+    _sync(worker)
+    first_dir = engine.loras[1].lora_path
+    engine.calls.clear()
+    result = _sync(worker)
+
+    assert [call[0] for call in engine.calls] == ["rpc", "add_lora", "remove_lora"]
+    assert engine.calls[2][1] == 1 and sorted(engine.loras) == [2]
+    assert result["served_lora_int_id"] == 2 and result["previous_lora_removed"] is True
+    assert not os.path.exists(first_dir), "the replaced adapter directory is deleted"
+    assert os.path.exists(engine.loras[2].lora_path)
+    worker.shutdown()
+    assert not os.path.exists(engine.loras[2].lora_path), "shutdown deletes the served adapter directory"
+
+
+def test_both_replicas_of_a_two_gpu_job_take_the_sync_into_their_own_engine(fake_lora):
+    """n_gpus 2 with TP 1 is two replicas; ReplicaPool calls each one's worker with rank_offset 1 + i
+    (replica_pool.py, ``build_tasks``): each joins the group at its own rank and serves its own adapter copy."""
+    workers = [_sync_worker(worker_extension_cls=_EXTENSION) for _ in range(2)]
+    for engine in fake_lora.instances:
+        _writing_rpc(engine)
+    results = [
+        _run(worker.sync_lora_weights_broadcast(
+            "10.0.0.1", 29500, rank_offset=1 + i, world_size=3, lora_int_id=7, lora_name="policy", lora_config=_LORA,
+        ))
+        for i, worker in enumerate(workers)
+    ]
+    rpc_args = [engine.calls[0][1]["args"] for engine in fake_lora.instances]
+    assert [args[2] for args in rpc_args] == [1, 2] and all(args[3] == 3 for args in rpc_args)
+    assert rpc_args[0][7] != rpc_args[1][7], "each replica writes its own adapter directory"
+    assert all(result["status"] == "ok" and result["lora_added"] for result in results)
+    for worker, engine in zip(workers, fake_lora.instances):
+        _run(worker.generate("a cat", {"output_modality": "image"}))
+        assert engine.calls[-1][1][0].lora_request.lora_path == engine.loras[1].lora_path
+
+
+def test_an_adapter_the_engine_does_not_load_fails_the_sync_and_keeps_the_previous_policy(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _writing_rpc(engine)
+    _sync(worker)
+    engine.add_lora_result = False
+    with pytest.raises(RuntimeError, match="add_lora returned False"):
+        _sync(worker)
+    assert sorted(engine.loras) == [1]
+    adapter_dir = engine.calls[-1][1].lora_path
+    assert not os.path.exists(adapter_dir), "the refused adapter directory is deleted"
+    _run(worker.generate("a cat", {"output_modality": "image"}))
+    assert engine.calls[-1][1][0].lora_request.lora_int_id == 1
+
+
+def test_an_engine_only_sync_joins_the_group_and_installs_nothing(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    engine.rpc_results = [{"status": "engine_ready", "rank": 1, "world_size": 3}]
+    result = _sync(worker, engine_only=True)
+    assert result == {"status": "engine_ready", "rank": 1, "world_size": 3}
+    assert engine.calls == [("rpc", {"method": "sync_cosmos3_lora_broadcast",
+                                     "args": ("10.0.0.1", 29500, 1, 3, _LORA, 1024, True, None)})]
+
+
+def test_an_engine_without_the_extension_refuses_a_sync(fake_lora):
+    worker = _sync_worker()
+    with pytest.raises(RuntimeError, match="takes no LoRA weight sync"):
+        _sync(worker)
+    assert fake_lora.instances[0].calls == []
+
+
+@pytest.mark.parametrize("results", [
+    [[{"todo": True}]],
+    [[{"status": "error"}]],
+    [[{"status": "engine_ready"}]],
+    [[{"status": "ok"}, {"status": "ok"}]],
+    [],
+])
+def test_a_sync_the_diffusion_worker_did_not_finish_is_refused_and_loads_nothing(fake_lora, results):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    engine.rpc_results = results
+    with pytest.raises(RuntimeError, match="policy sync"):
+        _sync(worker)
+    assert [call[0] for call in engine.calls] == ["rpc"]
+    assert not os.path.exists(engine.calls[0][1]["args"][7])
+
+
+def test_pause_resume_and_prefix_reset_around_a_sync(fake_omni):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_omni.instances[0]
+    assert _run(worker.pause_generation(mode="keep", clear_cache=False)) == {"status": "paused", "mode": "keep"}
+    assert _run(worker.reset_prefix_cache(30.0, 0.1))["reset_ok"] is True
+    assert _run(worker.resume_generation()) == {"status": "resumed"}
+    assert engine.calls == [("pause", {"mode": "keep", "clear_cache": False}), ("resume", {})]
+
+
+@pytest.mark.parametrize("job", [{"lora_peft_config": _LORA}, {"enable_lora": True}])
+def test_a_lora_job_starts_the_engine_with_the_policy_sync_extension_and_syncs(fake_lora, cosmos3_model, job):
+    worker = _sync_worker(cosmos3_model, **job)
+    engine = fake_lora.instances[0]
+    assert engine.kwargs["worker_extension_cls"] == _EXTENSION
+    assert "lora_peft_config" not in engine.kwargs, "a job setting, not an engine arg"
+    _writing_rpc(engine)
+    assert _sync(worker)["status"] == "ok"
+    assert sorted(engine.loras) == [1]
+
+
+def test_a_cosmos3_model_directory_also_gets_the_extension(fake_lora, tmp_path):
+    model = _model(tmp_path, "model-dir", **{"model_index.json": {"_class_name": "Cosmos3OmniPipeline"}})
+    _sync_worker(model, lora_peft_config=_LORA)
+    assert fake_lora.instances[0].kwargs["worker_extension_cls"] == _EXTENSION
+
+
+@pytest.mark.parametrize("job", [{"lora_peft_config": _LORA}, {"enable_lora": True}])
+@pytest.mark.parametrize("files", [
+    {"model_index.json": {"_class_name": "QwenImagePipeline"}},
+    {"config.json": {"model_type": "qwen3_vl"}},
+    {},
+])
+def test_a_lora_job_on_another_local_model_without_the_extension_is_refused_at_initialize(
+    fake_lora, tmp_path, files, job
+):
+    model = _model(tmp_path, "other", **files)
+    worker = OmniWorkerClass()
+    with pytest.raises(ValueError, match=f"worker_extension_cls='{_EXTENSION}'.*is not one") as raised:
+        _run(worker.initialize({"model": str(model), "tensor_parallel_size": 1, **job}, None, "m0"))
+    assert repr(str(model)) in str(raised.value)
+    assert fake_lora.instances == [] and worker.engine is None
+
+
+@pytest.mark.parametrize("job", [{"lora_peft_config": _LORA}, {"enable_lora": True}])
+def test_a_lora_job_on_a_hub_name_without_the_extension_is_refused_at_initialize(fake_lora, job):
+    worker = OmniWorkerClass()
+    with pytest.raises(ValueError, match=(
+        r"serves a LoRA policy \(inference peft_config or enable_lora\), so its weight syncs need "
+        f"extra_engine_kwargs.worker_extension_cls='{_EXTENSION}'.*'org/cosmos3-model' is not one"
+    )):
+        _run(worker.initialize({"model": "org/cosmos3-model", "tensor_parallel_size": 1, **job}, None, "m0"))
+    assert fake_lora.instances == [] and worker.engine is None
+
+
+def test_a_lora_job_on_a_hub_name_that_sets_the_extension_starts_and_syncs(fake_lora):
+    worker = _sync_worker("org/cosmos3-model", lora_peft_config=_LORA, worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    assert engine.kwargs["worker_extension_cls"] == _EXTENSION
+    _writing_rpc(engine)
+    assert _sync(worker)["status"] == "ok"
+
+
+def test_a_lora_job_with_another_extension_is_refused_at_initialize(fake_lora, cosmos3_model):
+    other = "some.other.Extension"
+    worker = OmniWorkerClass()
+    with pytest.raises(ValueError, match=f"worker_extension_cls='{other}'.*worker_extension_cls='{_EXTENSION}'"):
+        _run(worker.initialize(
+            {"model": str(cosmos3_model), "tensor_parallel_size": 1, "lora_peft_config": _LORA,
+             "worker_extension_cls": other},
+            None,
+            "m0",
+        ))
+    assert fake_lora.instances == []
+
+
+def test_another_extension_without_lora_starts_and_the_sync_refusal_names_the_kwarg(fake_lora, cosmos3_model):
+    other = "some.other.Extension"
+    worker = _sync_worker(cosmos3_model, worker_extension_cls=other)
+    engine = fake_lora.instances[0]
+    assert engine.kwargs["worker_extension_cls"] == other
+    with pytest.raises(
+        RuntimeError,
+        match=f"worker_extension_cls='{other}'.*'{_EXTENSION}' \\(the default for a local Cosmos3 checkpoint",
+    ):
+        _sync(worker)
+    assert engine.calls == []
+
+
+def test_a_job_without_lora_starts_no_extension_and_the_refusal_says_so(fake_lora):
+    worker = _sync_worker()
+    assert "worker_extension_cls" not in fake_lora.instances[0].kwargs
+    with pytest.raises(RuntimeError, match="without the engine kwarg worker_extension_cls"):
+        _sync(worker)
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait"])
+def test_pause_refuses_every_mode_but_keep(fake_omni, mode):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    with pytest.raises(ValueError, match="only with mode='keep'"):
+        _run(worker.pause_generation(mode=mode))
+    assert fake_omni.instances[0].calls == []
+
+
+def test_a_failed_sync_never_hands_its_id_to_the_next_one(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _writing_rpc(engine)
+    assert _sync(worker)["served_lora_int_id"] == 1
+    engine.add_lora_result = False
+    with pytest.raises(RuntimeError, match="add_lora returned False"):
+        _sync(worker)
+    refused = engine.calls[-1][1]
+    assert refused.lora_int_id == 2
+    engine.add_lora_result = True
+    result = _sync(worker)
+    assert result["served_lora_int_id"] == 3 and sorted(engine.loras) == [3]
+
+
+@pytest.mark.parametrize("modality", ["image", pytest.param("video", marks=needs_av)])
+def test_a_request_queued_across_a_sync_keeps_its_adapter_until_it_ends(fake_lora, modality):
+    """Pause (keep), sync, resume with a request already in the engine: the request still carries the old adapter
+    when it runs, so that adapter is removed, and its directory deleted, only once the request has finished."""
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _writing_rpc(engine)
+    _sync(worker)
+    first_dir = engine.loras[1].lora_path
+
+    async def scenario():
+        gate, _ = _gated_engine(engine)
+        if modality == "image":
+            request = asyncio.ensure_future(worker.generate("a cat", {"output_modality": "image"}))
+        else:
+            request = asyncio.ensure_future(worker.generate(_i2v_request(engine), dict(VIDEO_PARAMS)))
+        await _until(lambda: any(isinstance(call[0], dict) and "prompt" in call[0] for call in engine.calls))
+        carried = next(call for call in engine.calls if isinstance(call[0], dict) and "prompt" in call[0])[1][0]
+        assert carried.lora_request.lora_int_id == 1
+        assert (await worker.pause_generation(mode="keep"))["status"] == "paused"
+        result = await worker.sync_lora_weights_broadcast(
+            "10.0.0.1", 29500, rank_offset=1, world_size=3, lora_int_id=7, lora_name="policy", lora_config=_LORA,
+        )
+        await worker.resume_generation()
+        assert result["served_lora_int_id"] == 2 and result["previous_lora_in_flight"] == 1
+        assert result["previous_lora_removed"] is None
+        assert sorted(engine.loras) == [1, 2] and os.path.exists(first_dir), "kept while the request holds it"
+        gate.set()
+        await request
+        assert sorted(engine.loras) == [2] and not os.path.exists(first_dir), "removed once the request ended"
+        assert ("remove_lora", 1) in engine.calls
+        engine.calls.clear()
+        await worker.generate("a cat", {"output_modality": "image"})
+        return engine.calls[-1][1][0].lora_request.lora_int_id
+
+    assert _run(scenario()) == 2
+    assert worker._lora_inflight == {} and worker._lora_retired == {}
+
+
+def test_a_request_that_fails_or_is_cancelled_still_releases_its_adapter(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _writing_rpc(engine)
+    _sync(worker)
+    first_dir = engine.loras[1].lora_path
+
+    async def scenario():
+        _gated_engine(engine)
+        request = asyncio.ensure_future(worker.generate("a cat", {"output_modality": "image"}))
+        await _until(lambda: worker._lora_inflight.get(1) == 1)
+        await worker.sync_lora_weights_broadcast(
+            "10.0.0.1", 29500, rank_offset=1, world_size=3, lora_int_id=7, lora_name="policy", lora_config=_LORA,
+        )
+        assert os.path.exists(first_dir)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    _run(scenario())
+    assert sorted(engine.loras) == [2] and not os.path.exists(first_dir)
+    assert worker._lora_inflight == {} and worker._lora_retired == {}
+
+
+def test_shutdown_deletes_an_adapter_directory_a_request_still_held(fake_lora):
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _writing_rpc(engine)
+    _sync(worker)
+    first_dir = engine.loras[1].lora_path
+
+    async def scenario():
+        _gated_engine(engine)
+        request = asyncio.ensure_future(worker.generate("a cat", {"output_modality": "image"}))
+        await _until(lambda: worker._lora_inflight.get(1) == 1)
+        await worker.sync_lora_weights_broadcast(
+            "10.0.0.1", 29500, rank_offset=1, world_size=3, lora_int_id=7, lora_name="policy", lora_config=_LORA,
+        )
+        second_dir = engine.loras[2].lora_path
+        worker.shutdown()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        return second_dir
+
+    second_dir = _run(scenario())
+    assert not os.path.exists(first_dir) and not os.path.exists(second_dir)
+
+
+@pytest.mark.parametrize("outcome", ["finishes", "fails"])
+def test_a_failing_adapter_removal_does_not_change_the_requests_outcome(fake_lora, outcome, caplog):
+    """The last request holding a replaced adapter removes it on its way out; a remove_lora that raises is logged,
+    the directory is still deleted, and the request returns (or raises its own error) as it would have."""
+    worker = _sync_worker(worker_extension_cls=_EXTENSION)
+    engine = fake_lora.instances[0]
+    _writing_rpc(engine)
+    _sync(worker)
+    first_dir = engine.loras[1].lora_path
+
+    async def remove_lora(adapter_id):
+        raise RuntimeError("remove_lora broke")
+
+    async def scenario():
+        gate, _ = _gated_engine(engine)
+        request = asyncio.ensure_future(worker.generate("a cat", {"output_modality": "image"}))
+        await _until(lambda: worker._lora_inflight.get(1) == 1)
+        await worker.sync_lora_weights_broadcast(
+            "10.0.0.1", 29500, rank_offset=1, world_size=3, lora_int_id=7, lora_name="policy", lora_config=_LORA,
+        )
+        engine.remove_lora = remove_lora
+        if outcome == "fails":
+            engine.dead = True
+        gate.set()
+        return await asyncio.gather(request, return_exceptions=True)
+
+    with caplog.at_level("WARNING"):
+        (result,) = _run(scenario())
+    if outcome == "finishes":
+        assert isinstance(result, dict) and not isinstance(result, BaseException)
+    else:
+        assert isinstance(result, RuntimeError) and "EngineDeadError" in str(result)
+    assert not os.path.exists(first_dir)
+    assert "removing the replaced LoRA adapter 1 failed" in caplog.text
+    assert worker._lora_inflight == {} and worker._lora_retired == {}

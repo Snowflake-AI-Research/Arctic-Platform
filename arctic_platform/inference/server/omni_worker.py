@@ -45,11 +45,14 @@ import copy
 import hashlib
 import inspect
 import io
+import json
 import logging
 import math
 import os
 import random
+import shutil
 import struct
+import tempfile
 import zlib
 from fractions import Fraction
 from typing import Any
@@ -69,7 +72,60 @@ IMAGE_REQUEST_KEYS = frozenset({"output_modality", "size", "num_inference_steps"
 # ModelConfig fields are vLLM engine args or serving options; AsyncOmni is not
 # built from them. Engine kwargs outside these (extra_engine_kwargs) pass through.
 _MODEL_CONFIG_FIELDS = frozenset(ModelConfig.model_fields) | {"text_config_overrides"}
+# arctic_platform.generation.sampler_sync.EXTENSION_QUALNAME and SYNC_METHOD, kept here so this module imports
+# without torch; tests/inference/unit_tests/test_omni_worker.py checks they agree.
+_POLICY_SYNC_EXTENSION = "arctic_platform.generation.sampler_sync.Cosmos3PolicySyncExtension"
+_POLICY_SYNC_METHOD = "sync_cosmos3_lora_broadcast"
 _SEED_LIMIT = 2**31 - 1
+# The Cosmos3 checkpoints a policy sync serves: a root config.json of this model_type, or a Diffusers model directory
+# whose model_index.json names a pipeline class with this prefix (arctic_platform.generation.model_dir writes one).
+_COSMOS3_MODEL_TYPE = "cosmos3_omni"
+_COSMOS3_PIPELINE_PREFIX = "Cosmos3"
+
+
+def _read_json(path: str) -> Any:
+    try:
+        with open(path) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def _check_policy_sync_extension(model: str, extension: Any) -> None:
+    """``ValueError`` unless a job serving a LoRA policy starts its engine with the policy-sync extension.
+
+    Without it the engine would start and sample, and its first sync would be refused; this refuses the job at
+    ``initialize`` instead. The extension is the default only for a local Cosmos3 checkpoint or model directory
+    (:func:`_is_cosmos3_model`): a hub name, or another model, sets it itself.
+    """
+    if extension == _POLICY_SYNC_EXTENSION:
+        return
+    job = "this vLLM-Omni sampling job serves a LoRA policy (inference peft_config or enable_lora)"
+    if extension is None:
+        raise ValueError(
+            f"{job}, so its weight syncs need extra_engine_kwargs.worker_extension_cls={_POLICY_SYNC_EXTENSION!r}. "
+            f"That is the default only for a local Cosmos3 checkpoint or model directory, and {model!r} is not "
+            "one: set worker_extension_cls to it"
+        )
+    raise ValueError(
+        f"{job} with worker_extension_cls={extension!r}, but its weight syncs need "
+        f"worker_extension_cls={_POLICY_SYNC_EXTENSION!r}: set worker_extension_cls to that, or leave it unset for "
+        "a local Cosmos3 checkpoint or model directory"
+    )
+
+
+def _is_cosmos3_model(model: str) -> bool:
+    """Whether ``model`` is a local Cosmos3 checkpoint or Cosmos3 model directory. A hub name is not read, so it gets
+    no default extension (the job passes ``worker_extension_cls`` itself)."""
+    if not os.path.isdir(model):
+        return False
+    config = _read_json(os.path.join(model, "config.json"))
+    if isinstance(config, dict) and config.get("model_type") == _COSMOS3_MODEL_TYPE:
+        return True
+    index = _read_json(os.path.join(model, "model_index.json"))
+    class_name = index.get("_class_name") if isinstance(index, dict) else None
+    return isinstance(class_name, str) and class_name.startswith(_COSMOS3_PIPELINE_PREFIX)
+
 
 VIDEO_OUTPUT_MODALITY = "video"
 # The request keys a video request may carry.
@@ -545,6 +601,20 @@ def _release_after_decode(done: Any, slots: asyncio.Semaphore) -> None:
     slots.release()
 
 
+def _runtime_lora_request(lora_name: str, lora_int_id: int, lora_path: str) -> Any:
+    """A vLLM-Omni runtime LoRA request for the adapter directory ``lora_path`` (``vllm_omni.lora.request``)."""
+    from vllm_omni.lora.request import LoRARequest
+
+    return LoRARequest(lora_name=lora_name, lora_int_id=lora_int_id, lora_path=lora_path)
+
+
+def _flatten_results(results: Any) -> list[Any]:
+    """The per-worker results of ``AsyncOmni.collective_rpc``, which nests them per stage (and per replica)."""
+    if isinstance(results, (list, tuple)):
+        return [item for result in results for item in _flatten_results(result)]
+    return [results]
+
+
 @ray.remote
 class OmniInferenceWorker:
     """Ray actor that hosts an in-process vLLM-Omni engine for text-to-image and video."""
@@ -556,6 +626,18 @@ class OmniInferenceWorker:
         self._replica_id: int | None = None
         self._waiting = 0
         self._limits = OmniGenerationLimits()
+        # Whether the engine was started with the Cosmos3 policy-sync worker extension (weight_format='lora' syncs).
+        self._policy_sync = False
+        self._worker_extension_cls: str | None = None
+        # The runtime LoRA of the latest policy sync and its adapter directory, attached to every generate call.
+        # Each sync loads under a fresh adapter id: add_lora skips an id the LoRA manager already holds.
+        self._lora_request: Any = None
+        self._lora_dir: str | None = None
+        self._lora_seq = 0
+        # Generate calls in flight per served adapter id, and the adapters a sync replaced while calls still held
+        # them (id -> directory): such an adapter is removed, and its directory deleted, when its last call ends.
+        self._lora_inflight: dict[int, int] = {}
+        self._lora_retired: dict[int, str | None] = {}
         self._tokenizer: Any = None
         self._media_slots: asyncio.Semaphore | None = None
         self._media_slots_loop: Any = None
@@ -583,10 +665,22 @@ class OmniInferenceWorker:
             if not isinstance(model_config, dict):
                 raise ValueError("model_config must be a mapping when guardrails is set")
             omni_kwargs["model_config"] = {**model_config, "guardrails": guardrails}
+        # The job's inference peft_config: a job setting, not an engine arg (the text engine pops it too,
+        # engine_builder.py). The adapter a sync writes carries its own config.
+        lora_peft_config = omni_kwargs.pop("lora_peft_config", None)
+        if lora_peft_config or omni_kwargs.get("enable_lora"):
+            if _is_cosmos3_model(model):
+                # A local Cosmos3 checkpoint or model directory that serves a LoRA policy takes its syncs through the
+                # Cosmos3 policy-sync extension, as the text engine sets its weight-sync extension by default
+                # (engine_builder.py). An explicit value is kept.
+                omni_kwargs.setdefault("worker_extension_cls", _POLICY_SYNC_EXTENSION)
+            _check_policy_sync_extension(model, omni_kwargs.get("worker_extension_cls"))
         from vllm_omni import AsyncOmni
 
         logger.info("OmniInferenceWorker: building vLLM-Omni engine for %s", model)
         self.engine = AsyncOmni(model=model, **omni_kwargs)
+        self._worker_extension_cls = omni_kwargs.get("worker_extension_cls")
+        self._policy_sync = self._worker_extension_cls == _POLICY_SYNC_EXTENSION
         self.state = WorkerLifecycleState.READY
 
     def _diffusion_params(self, request: dict[str, Any]) -> tuple[Any, list[Any]]:
@@ -604,6 +698,53 @@ class OmniInferenceWorker:
             params.seed = random.randint(0, _SEED_LIMIT)
         params.num_outputs_per_prompt = 1
         return params, list(defaults[1:])
+
+    def _hold_lora(self, params: Any) -> int | None:
+        """Attach the current synced policy to ``params`` and count the call as holding it until
+        :meth:`_release_lora`. Called right before the engine takes the request (no await between), so a sync that
+        lands while the request waits cannot remove the adapter it carries."""
+        request = self._lora_request
+        if request is None:
+            return None
+        # OmniDiffusionSamplingParams.lora_request / lora_scale; the adapter's own lora_alpha / r scale is applied
+        # by its LoRA layers.
+        params.lora_request = request
+        params.lora_scale = 1.0
+        held = request.lora_int_id
+        self._lora_inflight[held] = self._lora_inflight.get(held, 0) + 1
+        return held
+
+    async def _release_lora(self, held: int | None) -> None:
+        """End a call's hold on adapter ``held``; the last call holding an adapter a sync replaced removes it."""
+        if held is None:
+            return
+        left = self._lora_inflight.get(held, 0) - 1
+        if left > 0:
+            self._lora_inflight[held] = left
+            return
+        self._lora_inflight.pop(held, None)
+        if held in self._lora_retired:
+            adapter_dir = self._lora_retired.pop(held)
+            try:
+                await self._remove_adapter(held, adapter_dir)
+            except Exception:
+                # The request has finished (or failed on its own); a failed clean-up must not change its outcome.
+                logger.warning(
+                    "OmniInferenceWorker: removing the replaced LoRA adapter %s failed; its directory %s is deleted",
+                    held,
+                    adapter_dir,
+                    exc_info=True,
+                )
+
+    async def _remove_adapter(self, adapter_id: int, adapter_dir: str | None) -> bool | None:
+        removed = None
+        try:
+            if self.engine is not None:
+                removed = bool(await self.engine.remove_lora(adapter_id))
+        finally:
+            if adapter_dir:
+                shutil.rmtree(adapter_dir, ignore_errors=True)
+        return removed
 
     def _video_params(self, request: dict[str, Any]) -> tuple[Any, list[Any]]:
         """A copy of the engine's default diffusion params with the video request's settings.
@@ -748,6 +889,7 @@ class OmniInferenceWorker:
                 del media
                 kind = "i2v" if modality == "image" else "v2v"
             final = None
+            held = self._hold_lora(params)
             try:
                 async for output in self.engine.generate(
                     omni_prompt,
@@ -761,6 +903,7 @@ class OmniInferenceWorker:
                 if slots is not None:
                     slots.release()
                     slots = None
+                await self._release_lora(held)
             mp4, num_frames, size = await asyncio.to_thread(_finish_video, final, num_frames, width, height, fps)
         finally:
             if slots is not None:
@@ -801,6 +944,7 @@ class OmniInferenceWorker:
         # OmniTextPrompt is a TypedDict: the engine takes the same keys as a plain dict.
         omni_prompt = {"prompt": prompt, "modalities": [IMAGE_OUTPUT_MODALITY]}
         self._waiting += 1
+        held = self._hold_lora(params)
         try:
             final = None
             async for output in self.engine.generate(
@@ -811,6 +955,7 @@ class OmniInferenceWorker:
                 final = output
         finally:
             self._waiting -= 1
+            await self._release_lora(held)
         images = _output_images(final)
         if not images:
             raise RuntimeError("vLLM-Omni engine returned no image")
@@ -870,10 +1015,135 @@ class OmniInferenceWorker:
         """The Ray node (pod) this actor runs on, which ReplicaPool numbers slots by."""
         return ray.get_runtime_context().get_node_id()
 
+    async def pause_generation(self, mode: str = "keep", clear_cache: bool = False) -> dict[str, Any]:
+        """Pause the engine around a weight sync (``AsyncOmni.pause_generation``; ``keep`` returns once the batch
+        that was running has finished). ``keep`` is the only mode that pauses the diffusion scheduler in vLLM-Omni
+        0.34, so ``abort`` and ``wait`` are refused. A diffusion stage holds no prefix cache, so ``clear_cache``
+        changes nothing."""
+        if mode != "keep":
+            raise ValueError(f"a vLLM-Omni sampler pauses only with mode='keep', got mode={mode!r}")
+        if self.engine is None:
+            raise RuntimeError("OmniInferenceWorker is not initialized")
+        await self.engine.pause_generation(mode=mode, clear_cache=clear_cache)
+        return {"status": "paused", "mode": mode}
+
+    async def resume_generation(self) -> dict[str, Any]:
+        if self.engine is None:
+            raise RuntimeError("OmniInferenceWorker is not initialized")
+        await self.engine.resume_generation()
+        return {"status": "resumed"}
+
+    async def reset_prefix_cache(self, timeout_s: float = 0.0, retry_interval_s: float = 0.1) -> dict[str, Any]:
+        """A diffusion stage has no prefix cache: nothing to reset after a weight sync."""
+        del timeout_s, retry_interval_s
+        return {"reset_ok": True, "status": "not_applicable"}
+
+    def _policy_sync_result(self, results: Any, status: str) -> dict[str, Any]:
+        workers = _flatten_results(results)
+        if len(workers) != 1 or not isinstance(workers[0], dict):
+            raise RuntimeError(f"policy sync expected one diffusion worker result, got {results!r}")
+        result = dict(workers[0])
+        if result.get("todo") or result.get("status") != status:
+            raise RuntimeError(f"policy sync failed in the diffusion worker: {result!r}")
+        return result
+
+    async def sync_lora_weights_broadcast(
+        self,
+        master_addr: str,
+        master_port: int,
+        rank_offset: int,
+        world_size: int,
+        lora_int_id: int,
+        lora_name: str,
+        lora_config: dict[str, Any],
+        bucket_size: int = 256 * 1024 * 1024,
+        engine_only: bool = False,
+        staging: str = "cpu",
+        evict_first: bool = True,
+    ) -> dict[str, Any]:
+        """Receive the trainer's LoRA broadcast and serve it as the sampler's runtime LoRA.
+
+        The diffusion worker receives it through the policy-sync extension the engine was started with
+        (``worker_extension_cls``, see ``arctic_platform.generation.sampler_sync``) and writes it as an adapter
+        directory in the pipeline's module names; it is then loaded with ``AsyncOmni.add_lora`` under a fresh id
+        (a failed sync never reuses its id) and attached to every generate call that starts after it. The previous
+        sync's adapter is removed (``remove_lora``) and its directory deleted once no call that carries it is in
+        flight: at once when none is, else when the last such call ends. An engine started without the extension
+        (no inference ``peft_config``, or serving a checkpoint whose adapter is already merged) refuses.
+        ``staging`` and ``evict_first`` belong to the text engine's adapter manager and change nothing here."""
+        del staging, evict_first
+        if self.engine is None:
+            raise RuntimeError("OmniInferenceWorker is not initialized")
+        if not self._policy_sync:
+            started = (
+                "without the engine kwarg worker_extension_cls"
+                if self._worker_extension_cls is None
+                else f"with worker_extension_cls={self._worker_extension_cls!r}"
+            )
+            raise RuntimeError(
+                f"This vLLM-Omni sampler takes no LoRA weight sync: it was started {started}, and a sync needs "
+                f"worker_extension_cls={_POLICY_SYNC_EXTENSION!r} (the default for a local Cosmos3 checkpoint or "
+                "model directory whose sampling job sets inference_config.peft_config or enable_lora; a job that "
+                "sets either on another model id must set it itself; a job serving a generator checkpoint's merged "
+                "model directory cannot take one)"
+            )
+        if engine_only:
+            results = await self.engine.collective_rpc(
+                _POLICY_SYNC_METHOD,
+                args=(master_addr, master_port, rank_offset, world_size, dict(lora_config), bucket_size, True, None),
+            )
+            return self._policy_sync_result(results, "engine_ready")
+        # The id advances before the attempt: a failed sync never hands its id to the next one.
+        self._lora_seq += 1
+        served_id = self._lora_seq
+        adapter_dir = tempfile.mkdtemp(prefix=f"cosmos3-policy-{served_id}-")
+        try:
+            results = await self.engine.collective_rpc(
+                _POLICY_SYNC_METHOD,
+                args=(master_addr, master_port, rank_offset, world_size, dict(lora_config), bucket_size, False,
+                      adapter_dir),
+            )
+            result = self._policy_sync_result(results, "ok")
+            request = _runtime_lora_request(f"{lora_name}-{served_id}", served_id, adapter_dir)
+            if await self.engine.add_lora(request) is not True:
+                raise RuntimeError(
+                    f"vLLM-Omni did not load the synced policy adapter {adapter_dir} (AsyncOmni.add_lora returned False)"
+                )
+        except BaseException:
+            shutil.rmtree(adapter_dir, ignore_errors=True)
+            raise
+        previous, previous_dir = self._lora_request, self._lora_dir
+        self._lora_request, self._lora_dir = request, adapter_dir
+        previous_removed = None
+        previous_in_flight = 0
+        if previous is not None:
+            previous_in_flight = self._lora_inflight.get(previous.lora_int_id, 0)
+            if previous_in_flight:
+                # Requests that captured it are still queued or running: the last of them removes it.
+                self._lora_retired[previous.lora_int_id] = previous_dir
+            else:
+                previous_removed = await self._remove_adapter(previous.lora_int_id, previous_dir)
+        result.update(
+            lora_int_id=lora_int_id,
+            lora_name=lora_name,
+            served_lora_int_id=served_id,
+            previous_lora_removed=previous_removed,
+            previous_lora_in_flight=previous_in_flight,
+            lora_added=True,
+            lora_activated=True,
+        )
+        return result
+
     def shutdown(self) -> None:
         engine, self.engine = self.engine, None
         if engine is not None:
             stop = getattr(engine, "shutdown", None) or getattr(engine, "close", None)
             if callable(stop):
                 stop()
+        for adapter_dir in (self._lora_dir, *self._lora_retired.values()):
+            if adapter_dir:
+                shutil.rmtree(adapter_dir, ignore_errors=True)
+        self._lora_request, self._lora_dir = None, None
+        self._lora_retired.clear()
+        self._lora_inflight.clear()
         self.state = WorkerLifecycleState.UNINITIALIZED

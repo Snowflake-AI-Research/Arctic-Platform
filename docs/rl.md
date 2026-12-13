@@ -144,7 +144,7 @@ vLLM-Omni `AsyncOmni` engine per replica. Every other job keeps the vLLM
 |-------|---------|-------|
 | `engine` | `"vllm"` | `"vllm"` or `"vllm_omni"`. Picks the worker; never passed to the engine |
 | `model` | the job's `model_name` | The engine's model |
-| `extra_engine_kwargs` | `{}` | Passed to `AsyncOmni` as they are. Names of `ModelConfig` fields are refused here |
+| `extra_engine_kwargs` | `{}` | Passed to `AsyncOmni`, but for `lora_peft_config` (the job's inference `peft_config`, a job setting the worker removes first; see [LoRA policy sync](#lora-policy-sync)). Names of `ModelConfig` fields are refused here |
 | `extra_engine_kwargs.num_gpus` | product of the parallel degrees | GPUs one replica's engine spans. The pool reserves this many GPUs per replica and always gives the engine `num_gpus`. Must be a positive integer and a multiple of the degrees' product |
 | `extra_engine_kwargs.parallel_config` | none | A mapping of vLLM-Omni `DiffusionParallelConfig` fields (`tensor_parallel_size`, `cfg_parallel_size`, `ulysses_degree`, `ring_degree`, ...). The flat stage keys (`cfg_parallel_size`, `ulysses_degree`, ...) work too when it is absent. With `use_hsdp`, `num_gpus` is required |
 | `generation_limits.max_pixels_per_frame` | `1048576` (1024 x 1024) | Largest `width * height` a request may run with |
@@ -160,8 +160,8 @@ config is refused with the field's name. `generation_limits` is refused on
 engine `"vllm"`. The limits' defaults come from vLLM-Omni's Cosmos3 pipeline.
 
 The server also refuses `colocate` with `engine: "vllm_omni"` (the worker has
-no sleep, wake-up or weight sync to share GPUs with) and a log-prob job on any
-engine but `"vllm"`. A vLLM-Omni pool takes no placement group or fractional
+no sleep or wake-up to share GPUs with; its only weight sync is the LoRA policy
+sync below) and a log-prob job on any engine but `"vllm"`. A vLLM-Omni pool takes no placement group or fractional
 GPU.
 
 ### Requests
@@ -255,6 +255,30 @@ One result per prompt:
 
 The video has the frames asked for, the first ones when the engine returns
 more; fewer, or frames of another size, are an error.
+
+### LoRA policy sync
+
+A vLLM-Omni sampler serves a generation-tower LoRA policy when its job sets an
+inference `peft_config` (it reaches the worker as `lora_peft_config`, which is
+removed before the engine is built) or `extra_engine_kwargs.enable_lora`. The
+trainer's LoRA broadcast then reaches it through `sync_lora_weights_broadcast`:
+the diffusion worker writes the weights as an adapter in the served pipeline's
+module names, the worker loads it under a fresh adapter id, and every generate
+call that starts after the sync samples with it. The previous adapter is removed
+when the last call holding it ends.
+
+The diffusion worker receives the broadcast through
+`extra_engine_kwargs.worker_extension_cls`, an import path string:
+`"arctic_platform.generation.sampler_sync.Cosmos3PolicySyncExtension"`.
+
+- It is the default for a local Cosmos3 checkpoint or model directory (a
+  `config.json` with `model_type` `cosmos3_omni`, or a `model_index.json` naming
+  a `Cosmos3*` pipeline). An explicit value is kept.
+- Any other LoRA job (a Hub model id, another model) must set it. Without it, or
+  with another extension, the worker refuses at `initialize`, before the engine
+  is built, with a message naming `worker_extension_cls` and the import path.
+- A sampler started without the extension (no LoRA policy, or a generator
+  checkpoint's merged model directory) refuses every sync.
 
 ## GRPO wire batch (sketch)
 
