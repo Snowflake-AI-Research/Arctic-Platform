@@ -20,6 +20,9 @@ functions are registered in the global registries (POST_PROCESSORS,
 LOSS_FNS).
 """
 
+# Registers the generation tower's flow-matching loss
+from arctic_platform.generation.flow import flow_matching_loss
+
 # The job's media flag, for a caller that builds its engine itself
 from arctic_platform.model.implementations.moe.vlm import set_media_job
 
@@ -167,6 +170,7 @@ __all__ = [
     "local_mean_packed_loss_reduction",
     "causal_cross_entropy_loss",
     "weighted_cross_entropy_loss",
+    "flow_matching_loss",
     "GroupedDistillationLoss",
     "GRPOGroupedDistillationLoss",
     "grouped_divergence",
