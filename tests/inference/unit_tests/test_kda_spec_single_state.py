@@ -34,7 +34,8 @@ from vllm.utils.math_utils import cdiv  # noqa: E402
 from vllm.utils.torch_utils import set_default_torch_dtype  # noqa: E402
 from vllm.v1.attention.backend import CommonAttentionMetadata  # noqa: E402
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder  # noqa: E402
-from vllm.v1.kv_cache_interface import HiSparseHotSpec, KVCacheConfig, KVCacheGroupSpec  # noqa: E402
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
+from vllm.v1.kv_cache_interface import HiSparseHotPageSpec, KVCacheConfig, KVCacheGroup  # noqa: E402
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers  # noqa: E402
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState  # noqa: E402
 
@@ -91,6 +92,8 @@ class _ModelConfig:
     uses_mrope = False
     enable_prompt_embeds = False
     enforce_eager = True
+    supports_multimodal_inputs = False
+    is_mm_prefix_lm = False
 
     def get_inputs_embeds_size(self):
         return HIDDEN
@@ -111,13 +114,17 @@ class _Speculative:
     disable_eagle_block_drop = False
     disable_lookahead_block_hashes = False
     parallel_drafting = False
-    use_eagle = SpeculativeConfig.use_eagle
-    use_dflash = SpeculativeConfig.use_dflash
-    use_dspark = SpeculativeConfig.use_dspark
-    uses_draft_model = SpeculativeConfig.uses_draft_model
-    use_multi_module_mtp = SpeculativeConfig.use_multi_module_mtp
-    needs_eagle_block_drop = SpeculativeConfig.needs_eagle_block_drop
-    use_eagle_block_drop = SpeculativeConfig.use_eagle_block_drop
+    num_speculative_tokens_per_batch_size = None
+    index_share_for_mtp_iteration = None
+
+
+# vLLM 0.35.0 derives the speculator's traits through ``speculator_config`` and its shortcuts: borrow every public
+# property and method SpeculativeConfig defines, so they read the fields above.
+for _name, _attr in vars(SpeculativeConfig).items():
+    if not _name.startswith("_") and _name not in vars(_Speculative) and (
+        isinstance(_attr, property) or callable(_attr) and not isinstance(_attr, (staticmethod, classmethod, type))
+    ):
+        setattr(_Speculative, _name, _attr)
 
 
 class _Model(torch.nn.Module):
@@ -202,7 +209,9 @@ class Engine:
         ssm[POISON] = float("nan")
         self.builder = GDNAttentionMetadataBuilder(self.spec, [PREFIX], self.config, torch.device("cpu"))
         self.kv_cache_config = KVCacheConfig(
-            num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec([PREFIX], self.spec)]
+            num_blocks=NUM_BLOCKS,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroup.from_layers({PREFIX: self.layer_config})],
         )
         self.state = MambaHybridModelState(self.config, _Model(), None, torch.device("cpu"))
         # Request slot s owns blocks 1 + s * COLUMNS + c for column c.
@@ -441,8 +450,8 @@ def test_profile_without_mamba_metadata():
 
 def test_cache_groups_without_layer_views():
     engine = Engine(True, "none")
-    hot = HiSparseHotSpec(block_size=16, page_size=64, blocks_per_request=1)
-    engine.kv_cache_config.kv_cache_groups.append(KVCacheGroupSpec(["mla.hisparse_hot"], hot))
+    hot = FullAttentionManager.layer_config(HiSparseHotPageSpec(block_size=16, page_size=64))
+    engine.kv_cache_config.kv_cache_groups.append(KVCacheGroup.from_layers({"mla.hisparse_hot": hot}))
     tables = _BlockTables([_Gpu(engine.slot_table), _Gpu(engine.slot_table)], [engine.batch_table] * 2)
     engine.state.initialize_kv_cache(engine.kv_cache_config, tables)
     assert engine.state._arctic_kda_groups == {0: (engine.layer,)}
@@ -539,6 +548,7 @@ def test_resumable_requests_are_refused():
 def test_planner_charges_one_state_block_per_group():
     native, keyed = Engine(None, "align"), Engine(True, "align")
     for engine, speculative in ((native, NUM_SPEC), (keyed, 0)):
-        spec = engine.spec
-        charge = cdiv(spec.max_memory_usage_bytes(engine.config), spec.page_size_bytes)
-        assert charge == 2 + speculative + spec.num_prefill_checkpoint_blocks
+        # vLLM 0.35.0 charges per layer config: the manager's params hold the speculative and checkpoint blocks.
+        layer_config = engine.layer_config
+        charge = cdiv(layer_config.max_memory_usage_bytes(engine.config), layer_config.spec.page_size_bytes)
+        assert charge == 2 + speculative + layer_config.manager_config.params.num_prefill_checkpoint_blocks
