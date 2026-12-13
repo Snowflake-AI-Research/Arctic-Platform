@@ -623,6 +623,82 @@ def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, mo
     assert max(worst.values()) < 1e-4, sorted(worst.items(), key=lambda kv: -kv[1])[:5]
 
 
+def _fake_moe_topk(x, logits, top_k, renormalize):
+    """vLLM's softmax top-k router, exactly."""
+    weights, ids = torch.topk(torch.softmax(logits.float(), dim=-1), top_k, dim=-1)
+    if renormalize:
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+    return weights, ids.to(torch.int32)
+
+
+def _fake_moe_experts(x, weights, ids, w13, w2, top_k):
+    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots."""
+    out = torch.zeros_like(x)
+    for slot in range(top_k):
+        expert = ids[:, slot].long()
+        gate, up = torch.einsum("th,tih->ti", x, w13[expert]).chunk(2, dim=-1)
+        down = torch.einsum("ti,thi->th", torch.nn.functional.silu(gate) * up, w2[expert])
+        out = out + weights[:, slot : slot + 1].to(x.dtype) * down
+    return out
+
+
+def _moe_model(seed=0):
+    """A tiny Qwen3.5-MoE: the dense test config's mixers, 4 experts (2 per token) and a gated shared expert."""
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+    values = _config().to_dict()
+    for key in ("model_type", "architectures", "transformers_version", "intermediate_size"):
+        values.pop(key, None)
+    values.update(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, shared_expert_intermediate_size=24,
+                  norm_topk_prob=True)  # fmt: skip
+    torch.manual_seed(seed)
+    config = Qwen3_5MoeTextConfig(**values)
+    config._experts_implementation = "eager"
+    model = Qwen3_5MoeForCausalLM(config).float().eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight") and "linear_attn" not in name:
+                param.normal_(0.0, 0.2)
+            elif name.endswith("mlp.gate.weight") or name.endswith("shared_expert_gate.weight"):
+                param.normal_(0.0, 0.3)
+    model.config._attn_implementation = "eager"
+    return model
+
+
+def test_moe_logprobs_and_gradient_are_the_stock_models(fake_vllm, monkeypatch):
+    import transformers.models.qwen3_5_moe.modeling_qwen3_5_moe as modeling
+
+    monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", modeling.torch_recurrent_gated_delta_rule)
+    monkeypatch.setattr(ops, "moe_topk", _fake_moe_topk)
+    monkeypatch.setattr(ops, "moe_experts", _fake_moe_experts)
+    stock = _moe_model()
+    aligned = _moe_model()
+    _enable_aligned(aligned, monkeypatch)
+    torch.manual_seed(3)
+    sequences = [torch.randint(0, 97, (n,)) for n in (11, 7, 9)]
+    weights = [torch.linspace(0.5, 1.5, seq.numel()) for seq in sequences]
+    input_ids, labels, positions, cu_seqlens, loss_mask = _packed(sequences, [0, 0, 0])
+
+    stock_loss = _stock_weighted_loss(stock, sequences, weights)
+    out = aligned(input_ids=input_ids, position_ids=positions, labels=labels, dss_compute_logprobs=True,
+                  cu_seq_lens_q=cu_seqlens, vllm_aligned_loss_mask=loss_mask)["logprobs"][0]  # fmt: skip
+    aligned_loss = (out * torch.cat(weights)).sum()
+    assert abs(float(aligned_loss - stock_loss)) < 1e-4 * abs(float(stock_loss))
+    stock_loss.backward()
+    aligned_loss.backward()
+
+    stock_grads = {name: p.grad for name, p in stock.named_parameters() if p.grad is not None}
+    aligned_grads = {name: p.grad for name, p in aligned.named_parameters() if p.grad is not None}
+    assert aligned_grads.keys() == stock_grads.keys()
+    assert any("shared_expert_gate" in name for name in aligned_grads) and any("experts" in n for n in aligned_grads)
+    worst = {
+        name: float((aligned_grads[name] - grad).abs().max() / grad.abs().max().clamp_min(1e-12))
+        for name, grad in stock_grads.items()
+    }
+    assert max(worst.values()) < 1e-4, sorted(worst.items(), key=lambda kv: -kv[1])[:5]
+
+
 def test_no_grad_forward_builds_no_graph(fake_vllm, monkeypatch):
     model = _model()
     _enable_aligned(model, monkeypatch)

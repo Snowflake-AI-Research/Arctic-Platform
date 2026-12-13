@@ -58,11 +58,12 @@ import torch
 
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
+from arctic_platform.model.implementations.vllm_aligned import moe
 from arctic_platform.model.implementations.vllm_aligned import ops
 from arctic_platform.model.implementations.vllm_aligned.turn_plan import PLAN_KWARG
 from arctic_platform.model.implementations.vllm_aligned.turn_plan import build_turn_layout
 
-SUPPORTED_MODEL_TYPES = frozenset({"qwen3_5_text"})
+SUPPORTED_MODEL_TYPES = frozenset({"qwen3_5_text", "qwen3_5_moe_text"})
 LOSS_MASK_KWARG = "vllm_aligned_loss_mask"
 # A checkpoint boundary holds both the hidden stream and the residual, so layers are checkpointed in pairs to keep the
 # saved activations at the size of a stock per-layer checkpoint.
@@ -96,8 +97,10 @@ def _check_tensor_parallel(config, tensor_parallel: int) -> None:
     """Refuse a tensor-parallel size the sampler could not shard this config into."""
     if tensor_parallel < 1:
         raise ValueError("tensor_parallel must be positive")
+    if getattr(config, "num_experts", None) and tensor_parallel != 1:
+        raise ValueError("the vLLM-aligned Qwen3.5-MoE forward covers a sampler at tensor parallelism 1")
     names = ("num_attention_heads", "intermediate_size", "linear_num_key_heads", "linear_num_value_heads")
-    for name in names:
+    for name in names if tensor_parallel > 1 else ():
         if getattr(config, name) % tensor_parallel:
             raise ValueError(f"config.{name}={getattr(config, name)} does not split across {tensor_parallel} ranks")
 
@@ -146,6 +149,8 @@ class _Geometry:
     tensor_parallel: int = 1
     prefill_chunk: int = 0
     conv_width: int = 4
+    top_k: int = 0
+    norm_topk_prob: bool = True
 
     @classmethod
     def from_config(cls, config, *, kv_block_size: int, tensor_parallel: int = 1, prefill_chunk: int = 0) -> _Geometry:
@@ -166,6 +171,8 @@ class _Geometry:
             tensor_parallel=int(tensor_parallel),
             prefill_chunk=int(prefill_chunk),
             conv_width=int(config.linear_conv_kernel_dim),
+            top_k=int(getattr(config, "num_experts_per_tok", 0) or 0),
+            norm_topk_prob=bool(getattr(config, "norm_topk_prob", True)),
         )
 
 
@@ -826,7 +833,11 @@ def _decoder_layer(layer: Any, hidden: torch.Tensor, residual: torch.Tensor | No
     else:
         mixer_out = _full_attention(layer.self_attn, hidden, ctx)
     hidden, residual = ops.gemma_rms_norm(mixer_out, layer.post_attention_layernorm.weight, eps, residual)
-    return _mlp(layer.mlp, hidden, ctx.geometry.tensor_parallel), residual
+    geometry = ctx.geometry
+    if hasattr(layer.mlp, "experts"):  # Qwen3.5-MoE: arctic_platform.model.implementations.vllm_aligned.moe
+        dense = lambda mlp, x: _mlp(mlp, x, geometry.tensor_parallel)  # noqa: E731
+        return moe.sparse_moe_block(layer.mlp, hidden, geometry.top_k, geometry.norm_topk_prob, dense), residual
+    return _mlp(layer.mlp, hidden, geometry.tensor_parallel), residual
 
 
 def _decoder_layers(layers: list, hidden: torch.Tensor, residual: torch.Tensor, ctx: _ForwardContext):

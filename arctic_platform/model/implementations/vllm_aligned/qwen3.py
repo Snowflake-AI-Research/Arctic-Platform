@@ -41,6 +41,7 @@ import types
 import torch
 import torch.nn as nn
 
+from arctic_platform.model.implementations.vllm_aligned import moe
 from arctic_platform.model.implementations.vllm_aligned import ops
 
 SUPPORTED_MODEL_TYPES = frozenset({"qwen2", "qwen3", "qwen3_moe"})
@@ -189,33 +190,14 @@ def _decoder_layer_forward(
     residual = hidden_states + attn_out
 
     x = ops.rms_norm(residual, self.post_attention_layernorm.weight, geometry.eps, fused=True)
-    if hasattr(mlp, "experts"):
-        return residual + _sparse_moe(mlp, x, geometry)
+    if hasattr(mlp, "experts"):  # Qwen3-MoE: arctic_platform.model.implementations.vllm_aligned.moe
+        return residual + moe.sparse_moe_block(mlp, x, geometry.top_k, geometry.norm_topk_prob, _dense_mlp)
+    return residual + _dense_mlp(mlp, x, geometry.tensor_parallel)
+
+
+def _dense_mlp(mlp, x: torch.Tensor, tensor_parallel: int = 1) -> torch.Tensor:
     gate_up = ops.linear(x, torch.cat((mlp.gate_proj.weight, mlp.up_proj.weight), dim=0))
-    mlp_out = ops.row_parallel_linear(ops.silu_and_mul(gate_up), mlp.down_proj.weight, geometry.tensor_parallel)
-    return residual + mlp_out
-
-
-def _sparse_moe(mlp, x: torch.Tensor, geometry: _Geometry) -> torch.Tensor:
-    """vLLM's ``Qwen3MoeSparseMoeBlock`` at TP 1 on the stock ``Qwen3MoeSparseMoeBlock``.
-
-    The router logits are the bf16 gate linear (vLLM's ``GateLinear`` takes its plain linear tier for this model),
-    the experts and their weights vLLM's softmax top-k, the output its Triton fused experts. The gradient is the stock
-    block's at the experts vLLM chose: its routed experts with the gate weights of those experts, renormalized as the
-    stock router does, take the place of the kernel's value in the backward.
-    """
-    logits = ops.linear(x, mlp.gate.weight)
-    with torch.no_grad():
-        weights, ids = ops.moe_topk(x, logits, geometry.top_k, geometry.norm_topk_prob)
-        value = ops.moe_experts(x, weights, ids, mlp.experts.gate_up_proj, mlp.experts.down_proj, geometry.top_k)
-    if not torch.is_grad_enabled():
-        return value
-    ids = ids.long()
-    scores = torch.softmax(logits, dim=-1, dtype=torch.float32).gather(1, ids)
-    if geometry.norm_topk_prob:
-        scores = scores / scores.sum(dim=-1, keepdim=True)
-    reference = mlp.experts(x, ids, scores.to(logits.dtype))
-    return value + (reference - reference.detach())
+    return ops.row_parallel_linear(ops.silu_and_mul(gate_up), mlp.down_proj.weight, tensor_parallel)
 
 
 def _model_forward(
