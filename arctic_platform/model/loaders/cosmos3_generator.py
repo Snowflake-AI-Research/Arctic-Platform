@@ -28,12 +28,17 @@ generation forward reads its constants from it (``timestep_scale``, ``unified_3d
 ``unified_3d_mrope_reset_spatial_ids``, ``base_fps``, ``enable_fps_modulation``; ``GenerationTowerConfig``), so
 training and serving use the checkpoint's own values.
 
+With ``loader_options.trainable_keys`` only the parameters whose name contains one of the keys train and the rest are
+frozen: ``["moe_gen", "time_embedder", "vae2llm", "llm2vae"]`` is full fine-tuning of the generation tower with the
+reasoner frozen. Without it every parameter trains, as before.
+
 The loader is selected only by name (``ModelSpec.loader="cosmos3_generator"``): a spec that does not name it builds
 exactly as before.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections import defaultdict
 from typing import Any
@@ -41,6 +46,8 @@ from typing import Any
 import torch
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import field_validator
+from pydantic import model_serializer
 
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.loader import LoadedModel
@@ -56,9 +63,32 @@ _TRANSFORMER_CONFIG = "transformer/config.json"
 
 
 class Cosmos3GeneratorOptions(BaseModel):
-    """Validated ``loader_options`` for the cosmos3_generator loader: it takes none yet."""
+    """Validated ``loader_options`` for the cosmos3_generator loader.
+
+    ``trainable_keys``: when set, only the parameters whose name contains one of these strings train; every other
+    parameter is frozen (``requires_grad`` off). ``["moe_gen", "time_embedder", "vae2llm", "llm2vae"]`` trains exactly
+    the generation tower, as the Cosmos3-Nano vision SFT recipe selects its trainable weights. Unset (the default),
+    every parameter of the built model trains. A key that matches no parameter is refused, and so is the option with
+    ``patches.peft``, which freezes everything but its adapters.
+    """
 
     model_config = ConfigDict(extra="forbid", validate_default=True)
+
+    trainable_keys: list[str] | None = None
+
+    @field_validator("trainable_keys")
+    @classmethod
+    def _check_trainable_keys(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value or any(not isinstance(key, str) or not key for key in value):
+            raise ValueError("trainable_keys must be a non-empty list of non-empty strings")
+        return list(value)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        # Unset options stay out of the spec's loader_options, so a spec without them reads as before ({}).
+        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 def _validate_spec(spec: ModelSpec) -> None:
@@ -83,6 +113,30 @@ def _validate_spec(spec: ModelSpec) -> None:
         raise ValueError(
             "the cosmos3_generator loader supports data parallelism only (sequence/expert parallel size must be 1)"
         )
+    options = Cosmos3GeneratorOptions.model_validate(spec.loader_options)
+    if options.trainable_keys is not None and spec.patches.peft is not None:
+        raise ValueError(
+            "the cosmos3_generator loader takes loader_options.trainable_keys or patches.peft, not both: "
+            "PEFT trains only its adapters"
+        )
+
+
+def select_trainable(model: torch.nn.Module, trainable_keys: list[str]) -> list[str]:
+    """Train only the parameters whose name contains one of ``trainable_keys``; freeze the rest.
+
+    Returns the trainable parameter names. A key that matches no parameter raises ``ValueError``.
+    """
+    names = [name for name, _ in model.named_parameters()]
+    unmatched = [key for key in trainable_keys if not any(key in name for name in names)]
+    if unmatched:
+        raise ValueError(f"loader_options.trainable_keys {unmatched} match no parameter of the model")
+    trainable = []
+    for name, parameter in model.named_parameters():
+        keep = any(key in name for key in trainable_keys)
+        parameter.requires_grad_(keep)
+        if keep:
+            trainable.append(name)
+    return trainable
 
 
 def _resolve(model_path_or_name: str, file_name: str, *, required: bool) -> str | None:
@@ -193,13 +247,29 @@ def _transformer_config(model_path_or_name: str) -> dict[str, Any]:
     return config
 
 
+def huggingface_context(ctx: LoaderContext) -> LoaderContext:
+    """``ctx`` as the ``huggingface`` loader takes it: its spec names that loader and keeps only the ``loader_options``
+    that loader declares.
+
+    The options this loader alone has (``trainable_keys``) are left out, since ``HuggingfaceOptions`` refuses them; an
+    option both loaders declare keeps its value. Every other ``ModelSpec`` field (dtype, attention, parallelism) and
+    the parallel groups are unchanged.
+    """
+    from arctic_platform.model.loaders.huggingface import HuggingfaceOptions
+
+    shared = {key: value for key, value in ctx.spec.loader_options.items() if key in HuggingfaceOptions.model_fields}
+    spec = ctx.spec.model_copy(update={"loader": "huggingface", "loader_options": shared})
+    return dataclasses.replace(ctx, spec=spec)
+
+
 def build_reasoner(ctx: LoaderContext):
     """The Hugging Face Cosmos3 reasoner, built as the ``huggingface`` loader builds a vision-language model.
 
     When this Arctic Platform registers a media spec for ``cosmos3_omni``, the ``huggingface`` loader builds the
-    reasoner itself and this calls it. Otherwise that loader would ask ``AutoModelForCausalLM``, which has no
-    Cosmos3 class, so this takes the loader's vision-language route: ``AutoModelForImageTextToText`` with the same
-    arguments, then the same media hooks and numerics.
+    reasoner itself and this calls it with the spec as that loader takes it (``huggingface_context``). Otherwise
+    that loader would ask ``AutoModelForCausalLM``, which has no Cosmos3 class, so this takes the loader's
+    vision-language route: ``AutoModelForImageTextToText`` with the same arguments, then the same media hooks and
+    numerics.
     """
     from transformers import AutoModelForImageTextToText
 
@@ -211,7 +281,7 @@ def build_reasoner(ctx: LoaderContext):
     if media_spec_for(COSMOS3_MODEL_TYPE) is not None:
         from arctic_platform.model.loaders.huggingface import load_huggingface
 
-        return load_huggingface(ctx).model
+        return load_huggingface(huggingface_context(ctx)).model
     model = AutoModelForImageTextToText.from_pretrained(
         ctx.spec.model_path_or_name,
         attn_implementation=ctx.spec.attn_implementation,
@@ -229,7 +299,7 @@ def load_cosmos3_generator(ctx: LoaderContext) -> LoadedModel:
     from arctic_platform.generation.tower import generation_tensor_targets
 
     _validate_spec(ctx.spec)
-    Cosmos3GeneratorOptions.model_validate(ctx.spec.loader_options)
+    options = Cosmos3GeneratorOptions.model_validate(ctx.spec.loader_options)
     if ctx.hf_model_type != COSMOS3_MODEL_TYPE:
         raise ValueError(
             f"the cosmos3_generator loader needs a {COSMOS3_MODEL_TYPE} checkpoint; "
@@ -245,4 +315,6 @@ def load_cosmos3_generator(ctx: LoaderContext) -> LoadedModel:
     # Names and shapes are checked against the tower from the headers before any tensor is read.
     targets = generation_tensor_targets(model, shapes)
     _copy_generation_tensors(path, files, targets)
+    if options.trainable_keys is not None:
+        select_trainable(model, options.trainable_keys)
     return LoadedModel(model=model)
