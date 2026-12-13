@@ -16,9 +16,10 @@
 """Profile of the ``cosmos3_generator`` loader (the Cosmos3 reasoner with its generation tower attached).
 
 The loader has no options of its own yet. It accepts ``ModelSpec.attn_implementation`` for ``attention.backend``
-(the reasoner's attention), ``ModelSpec.dtype`` for ``numerics.optimization_dtype`` and ``ModelSpec.patches.peft``
-for ``peft`` (adapters on reasoner or generation-tower modules, by module name). It rejects every other ``Patches``
-wrapper and allows data parallelism only.
+(the reasoner's own forward; the generation forward's two-tower attention runs flash-attention varlen for CUDA
+fp16/bf16 (required), dense otherwise), ``ModelSpec.dtype`` for ``numerics.optimization_dtype`` and
+``ModelSpec.patches.peft`` for ``peft`` (adapters on reasoner or generation-tower modules, by module name). It rejects
+every other ``Patches`` wrapper and allows data parallelism only.
 """
 
 from __future__ import annotations
