@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """prime-rl versions with per-sample rollout batches (``prime_rl.transport``): the MOPD example's
-config mapping, the rollouts the worker reads, its weight handshake, and a dry-run launch.
+config mapping, the rollouts the worker reads, its weight handshake, a dry-run launch, and a resume.
 
 Nothing reaches Cortex.
 """
@@ -31,6 +31,8 @@ from typing import Any
 import pytest
 from pydantic_config.cli import ConfigFileError
 
+from arctic_platform.integrations.prime_rl import _prime_rl
+from arctic_platform.integrations.prime_rl import checkpoint
 from arctic_platform.integrations.prime_rl import rl
 from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl._prime_rl import SampleBatchReceiver
@@ -263,10 +265,6 @@ INVALID: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
         lambda d: d["orchestrator"].update(model={"client": {"base_url": ["http://localhost:9000/v1"]}}),
         "must be the Cortex worker",
     ),
-    "resume": (
-        lambda d: d["cortex"].update(resume={"checkpoint": "latest"}),
-        "not supported on this prime-rl version",
-    ),
 }
 
 
@@ -384,3 +382,204 @@ def test_a_dry_run_writes_an_orchestrator_config_the_orchestrator_reads(load_con
         ["http://localhost:8001/v1"],
         ["http://localhost:8002/v1"],
     ]
+
+
+DONE = "DONE"
+RESUME_ARGS = ("--cortex.checkpoint.interval", "10")
+
+
+@pytest.fixture
+def done_marker(monkeypatch):
+    """An orchestrator that marks its complete step checkpoints, as resume needs."""
+    monkeypatch.setattr(_prime_rl, "ORCHESTRATOR_DONE_MARKER", DONE)
+    monkeypatch.setattr(rl, "ORCHESTRATOR_DONE_MARKER", DONE)
+
+
+def test_resume_needs_an_orchestrator_that_marks_its_checkpoints(load_config, example_dict, monkeypatch):
+    data = example_dict(MOPD)
+    data["cortex"]["resume"] = {"checkpoint": "latest"}
+    monkeypatch.setattr(_prime_rl, "ORCHESTRATOR_DONE_MARKER", None)
+    with pytest.raises(ConfigFileError, match="DONE_MARKER"):
+        load_config(data)
+    monkeypatch.setattr(_prime_rl, "ORCHESTRATOR_DONE_MARKER", DONE)
+    assert load_config(data).cortex.resume.checkpoint == "latest"
+    data["clean_output_dir"] = True
+    with pytest.raises(ConfigFileError, match="unset clean_output_dir"):
+        load_config(data)
+
+
+def orchestrator_saves(run_dir: Path, step: int, tag: str = "", *, done: bool = True) -> Path:
+    state_dir = checkpoint.orchestrator_state_dir(run_dir, step)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / DONE).unlink(missing_ok=True)
+    (state_dir / checkpoint.TRAIN_SOURCE_FILE).write_bytes(f"deck {step}{tag}".encode())
+    (state_dir / checkpoint.PROGRESS_FILE).write_bytes(f"progress {step}{tag}".encode())
+    if done:
+        (state_dir / DONE).touch()
+    return state_dir
+
+
+def previous_launch(config, steps=(10, 20, 30)) -> Path:
+    """The output dir an interrupted launch left: records of ``steps`` saved by job OLD, and what the
+    orchestrator and the worker had moved on to when it died."""
+    run_dir = _prime_rl.run_dir(config)
+    for step in steps:
+        orchestrator_saves(run_dir, step)
+        record = checkpoint.checkpoint_record(
+            step,
+            "resumable",
+            {"stage_path": f"@S/jobs/OLD/checkpoints/cp_{step:08x}-0000-0000-0000-000000000000/"},
+            job_id="OLD",
+            shape=checkpoint.training_shape(config.cortex, config.trainer),
+            orchestrator=checkpoint.snapshot_orchestrator_state(run_dir, step, DONE),
+            probe={"token_ids": [1, 2], "logprobs": [None, -0.5]},
+        )
+        checkpoint.append_record(run_dir, record)
+    # The orchestrator ran ahead to step 40 and, exiting, began rewriting step 20.
+    orchestrator_saves(run_dir, 40)
+    orchestrator_saves(run_dir, 20, " moved on", done=False)
+    # The worker died copying the state of step 40, after it copied and before it recorded step 35's.
+    (run_dir / checkpoint.SNAPSHOTS_DIR / ".tmp_step_40_x" / "orchestrator").mkdir(parents=True)
+    (run_dir / checkpoint.SNAPSHOTS_DIR / "step_35" / "orchestrator").mkdir(parents=True)
+    for directory, step in [("rollouts", 25), ("rollouts", 20), ("broadcasts", 19), ("broadcasts", 20)]:
+        (run_dir / directory / f"step_{step}").mkdir(parents=True, exist_ok=True)
+    logs = Path(config.output_dir) / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "orchestrator.log").write_text("previous launch")
+    (run_dir / rl.CORTEX_JOB).write_text(json.dumps({"job_id": "OLD", "created": True, "run_id": "RUN_OLD"}))
+    return run_dir
+
+
+class LaunchStopped(Exception):
+    pass
+
+
+class StopAtProcesses:
+    def __enter__(self):
+        raise LaunchStopped
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class FakeJobs:
+    instances: list["FakeJobs"] = []
+
+    def __init__(self, connection, request_timeout) -> None:
+        self.created: list[dict] = []
+        FakeJobs.instances.append(self)
+
+    def create(self, body: dict) -> str:
+        self.created.append(body)
+        return f"JOB_{len(self.created)}"
+
+    def wait_running(self, job_id: str, timeout: float) -> dict:
+        return {}
+
+    def cancel(self, job_id: str) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def launch(fake_cortex, monkeypatch):
+    FakeJobs.instances = []
+    monkeypatch.setattr(rl, "CortexJobs", FakeJobs)
+    monkeypatch.setattr(rl, "ProcessGroup", StopAtProcesses)
+    monkeypatch.setenv("PRL_RUN_ID", "unset")
+    monkeypatch.delenv("PRL_RUN_ID")
+
+
+def test_a_resume_restores_both_state_files_and_drops_what_lies_past_it(load_config, launch, done_marker):
+    run_dir = previous_launch(load_config(MOPD, *RESUME_ARGS))
+    config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.checkpoint", "20")
+    with pytest.raises(LaunchStopped):
+        rl.cortex_rl(config)
+
+    output_dir = Path(config.output_dir)
+    orchestrator = tomllib.loads((output_dir / "configs" / rl.ORCHESTRATOR_CONFIG).read_text())
+    assert orchestrator["ckpt"]["resume_step"] == 20
+    assert orchestrator["ckpt"]["interval"] == 10
+    worker = json.loads((output_dir / "configs" / rl.CORTEX_WORKER_CONFIG).read_text())
+    assert worker["resume"]["step"] == 20 and worker["resume"]["source_job_id"] == "OLD"
+    assert worker["resume"]["probe"] == {"token_ids": [1, 2], "logprobs": [None, -0.5]}
+
+    state_dir = checkpoint.orchestrator_state_dir(run_dir, 20)
+    assert (state_dir / checkpoint.TRAIN_SOURCE_FILE).read_bytes() == b"deck 20"
+    assert (state_dir / checkpoint.PROGRESS_FILE).read_bytes() == b"progress 20"
+    assert (state_dir / DONE).exists()
+    assert sorted(path.name for path in state_dir.parent.parent.iterdir()) == ["step_10", "step_20"]
+    assert [record["step"] for record in checkpoint.read_records(run_dir)] == [10, 20]
+    assert sorted(path.name for path in (run_dir / checkpoint.SNAPSHOTS_DIR).iterdir()) == ["step_10", "step_20"]
+    assert sorted(path.name for path in (run_dir / "rollouts").iterdir()) == ["step_20"]
+    assert sorted(path.name for path in (run_dir / "broadcasts").iterdir()) == ["step_19"]
+
+    assert (output_dir / "logs" / "attempt_1" / "orchestrator.log").read_text() == "previous launch"
+    assert json.loads((run_dir / rl.CORTEX_JOB).read_text())["run_id"] == "RUN_OLD"
+    [launched] = [json.loads(line) for line in (run_dir / rl.CORTEX_JOBS).read_text().splitlines()]
+    assert launched["resumed_from"]["step"] == 20 and launched["job_id"] == "JOB_1"
+
+
+def test_a_resume_dry_run_reads_the_orchestrator_config_and_leaves_the_run_alone(
+    load_config, fake_cortex, done_marker
+):
+    from prime_rl.configs.orchestrator import OrchestratorConfig
+    from prime_rl.utils.config import cli
+
+    run_dir = previous_launch(load_config(MOPD, *RESUME_ARGS))
+    before = sorted(str(path.relative_to(run_dir)) for path in run_dir.rglob("*"))
+    config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.checkpoint", "latest", "--dry-run")
+    rl.cortex_rl(config)
+    assert sorted(str(path.relative_to(run_dir)) for path in run_dir.rglob("*")) == before
+    orchestrator = cli(OrchestratorConfig, args=["@", str(Path(config.output_dir) / "configs" / "orchestrator.toml")])
+    assert orchestrator.ckpt.resume_step == 30
+    assert orchestrator.output_dir == run_dir
+
+
+def test_a_fresh_launch_refuses_a_run_with_checkpoint_records(load_config, launch, done_marker):
+    previous_launch(load_config(MOPD, *RESUME_ARGS))
+    with pytest.raises(FileExistsError, match="holds the Cortex checkpoint records of a previous launch"):
+        rl.cortex_rl(load_config(MOPD, *RESUME_ARGS))
+
+
+def test_the_worker_copies_the_state_of_a_step_once_it_is_marked_and_whole(
+    worker_module, load_config, monkeypatch, tmp_path
+):
+    w = worker_module
+    monkeypatch.setattr(w, "ORCHESTRATOR_DONE_MARKER", DONE)
+    config = load_config(MOPD)
+    worker = w.CortexWorker(
+        CortexWorkerConfig(
+            cortex=config.cortex,
+            job_id="JOB",
+            trainer=config.trainer,
+            max_model_len=config.orchestrator.seq_len,
+            renderer=config.orchestrator.renderer,
+            loss_components=config.loss_components,
+            run_dir=tmp_path / "run",
+        )
+    )
+    snapshot = w.snapshot_orchestrator_state
+    attempts: list[int] = []
+
+    def rewritten_once(output_dir, step, done_marker):
+        attempts.append(step)
+        if len(attempts) == 1:
+            raise checkpoint.OrchestratorStateChanged("rewritten while copied")
+        return snapshot(output_dir, step, done_marker)
+
+    monkeypatch.setattr(w, "snapshot_orchestrator_state", rewritten_once)
+
+    async def scenario() -> dict:
+        state_dir = orchestrator_saves(worker.output_dir, 10, done=False)
+        copy = asyncio.create_task(worker.snapshot_orchestrator(10))
+        await asyncio.sleep(1.0)
+        assert not copy.done() and not attempts, "a step without its marker is not copied"
+        (state_dir / DONE).touch()
+        return await asyncio.wait_for(copy, 10)
+
+    copied = asyncio.run(scenario())
+    assert attempts == [10, 10]
+    assert sorted(copied["files"]) == [checkpoint.PROGRESS_FILE, checkpoint.TRAIN_SOURCE_FILE]

@@ -56,8 +56,10 @@ version:
   launcher selects when the config picks none) and commits each policy with
   `broadcasts/step_N/STABLE` after syncing it to the sampler;
 - `ipo` (with `ipo_threshold` and `kl_tau`) is the rl loss; there is no `cispo`;
-- `[cortex.resume]` is rejected (checkpoints still save). The launcher resumes the
-  orchestrator through `resume.dir`, which these versions lack.
+- the orchestrator resumes from `ckpt.resume_step`, and saves a step as two files
+  (`progress.pt`, `train_source.pt`). `[cortex.resume]` needs a version that marks a complete
+  step checkpoint (`prime_rl.orchestrator.ckpt.DONE_MARKER`); on one without it resume is
+  rejected (checkpoints still save).
 
 `examples/qwen3.6-35b-a3b/math-logic-mopd-router-replay.toml` targets such a version. The other
 examples target the pin.
@@ -357,15 +359,27 @@ instead. They apply to rl and opd runs alike.
 - **Orchestrator.** The orchestrator checkpoints itself on the same interval, from
   `[ckpt]` on the orchestrator alone. It saves after shipping the step's batch:
   its progress counters and the train source's sampling state (rng and curricula).
-  The worker copies this state to `cortex_checkpoints/step_N/orchestrator/`. The copy is
-  needed because the orchestrator rewrites its latest checkpoint when it exits, by then
-  from a sampling state that has moved on.
-- **Record.** The worker then appends one line to `cortex_checkpoints.jsonl`: the step,
-  the `cp_<uuid>` id, the job holding it, the training shape (model, GPUs, `sp_size`,
-  `ep`, provider) and the sha256 of the orchestrator copy.
+  The worker copies this state to `cortex_checkpoints/step_N/orchestrator/`, with every
+  file of the step once its done marker stands, and copies again if the orchestrator
+  rewrote the step meanwhile. The copy is needed because the orchestrator rewrites its
+  latest checkpoint when it exits, by then from a sampling state that has moved on.
+- **Probe.** The worker scores a fixed 64-token text on the sampler (prompt log-probs). The
+  sampler holds the weights just synced from the training sub-job, so a resume can check
+  the weights it loads against this probe.
+- **Record.** The worker then appends one line to `cortex_checkpoints.jsonl` and fsyncs it:
+  the step, the `cp_<uuid>` id, the job holding it, the training shape (model, GPUs,
+  `sp_size`, `ep`, provider), the sha256 of each file of the orchestrator copy and the probe.
+  That line commits the checkpoint. A crash before it leaves no record (the launcher removes
+  the uncommitted copy); a torn last line is ignored, and dropped by the next append.
 
 A record whose orchestrator state did not appear within 10 minutes is written without it,
 with a warning. It cannot resume the run.
+
+`cortex.checkpoint.keep_last = K` keeps the latest `K` resumable checkpoints and, with
+`keep_interval = M`, every one at a multiple of `M`. After each save the worker deletes the
+others from their job's store, then moves their records to
+`cortex_checkpoints.superseded.jsonl` and removes their orchestrator state. A failed delete
+keeps the record and is retried after the next save. Without `keep_last` nothing is pruned.
 
 ### Resume
 
@@ -381,7 +395,8 @@ python -m arctic_platform.integrations.prime_rl.rl @ <recipe>.toml --run.name <n
 The launcher picks the record and checks it against the config. It rejects:
 
 - another model, `sp_size`, `ep` or provider;
-- a record without its orchestrator state, or whose state copy changed since the save;
+- a record without its orchestrator state, or whose state copy changed since the save (on
+  the version above, also one without `train_source.pt`);
 - a step at or past `max_steps`;
 - a resume that would lose the optimizer state, without `allow_weights_only`. That is a
   `weights-only` checkpoint, or a training GPU count other than the record's (Cortex
@@ -392,37 +407,51 @@ Then:
 - **State past step N is dropped.** That covers rollouts and broadcasts (prime-rl's
   `clean_future_steps`) and orchestrator checkpoints the interrupted run had run ahead to.
   Records past N move to `cortex_checkpoints.superseded.jsonl`; their Cortex checkpoints
-  stay in their job's store.
+  stay in their job's store. Orchestrator copies no record references are removed. A dry
+  run drops nothing.
 - **The Cortex job.** `job = "new"` (the default) creates a job and loads from the record's
   job with `source_job_id`. That job need not still run. A GPU-count change creates it with
   `load_optimizer_states = false`. `job = "attach"` loads into `cortex.job_id`, or into the
   previous launch's job if it was not cancelled (`cortex_job.json` records cancellations).
   An attached job that the previous launch created is cancelled on exit, like a new one.
 - **The worker** loads the checkpoint into the training sub-job and syncs it to the sampler
-  before it serves anything. It offers v_N as its startup broadcast, reads batches from
-  N+1 and logs from step N+1.
-- **The orchestrator** resumes from the record's copy (`resume.dir`): step N+1, its
-  counters and sampling state, `policy.version = N`. It waits up to `cortex.poll_timeout`
-  for v_N, because the worker offers it only after the load.
+  before it serves anything. It repeats the record's probe and fails if the mean absolute
+  log-prob difference exceeds `cortex.checkpoint.probe_tolerance` (default 0.02). It offers v_N as its startup broadcast, reads batches from N+1 and logs from step
+  N+1. When the resume restores the optimizer state, the first step must bring the training
+  sub-job to global step N+1.
+- **The orchestrator** resumes from the record's copy: step N+1, its counters and sampling
+  state, `policy.version = N`. On the pinned version it reads the copy as `resume.dir`; on
+  the version above the launcher puts the copy back in the orchestrator's
+  `checkpoints/step_N/` and sets `ckpt.resume_step = N`. It waits up to
+  `cortex.poll_timeout` for v_N, because the worker offers it only after the load.
 - **Teachers** are frozen and keep no state. They are re-created, or attached as configured;
   `job = "attach"` also reattaches teacher jobs of the previous launch that are still running.
 - **W&B.** The launch reuses the run id from `cortex_job.json`, so W&B resumes the same run.
+- **Launch history.** Each launch appends its jobs to `cortex_jobs.jsonl`. On the version above
+  the previous launch's logs move to `logs/attempt_K/`.
+
+A fresh launch into a run dir that holds checkpoint records is refused: resume it, or set
+`clean_output_dir`, which a resume refuses.
 
 Limitations:
 
 - **The trajectory.** It matches the uninterrupted run up to rollout nondeterminism. The
-  rollouts in flight at the interruption are regenerated. The orchestrator copy is taken
-  after the step's batch is shipped, as in prime-rl. Async rollouts already drawn for later
-  steps are therefore not in it.
-- **W&B history.** W&B drops the logged steps N+1..K the interrupted run had already
-  written, as under prime-rl's resume (no rewind).
+  orchestrator copy is taken after the step's batch is shipped, as in prime-rl, and a task
+  counts as drawn once it is dispatched. The tasks in flight at the interruption are
+  therefore not drawn again until the next epoch; as many new rollouts take their place.
+  The first resumed batch is all fresh v_N rollouts, until the async pipeline refills.
+- **W&B history.** W&B steps are monotonic: when the interrupted run had logged steps
+  N+1..K, W&B drops the resumed run's N+1..K and keeps the interrupted run's values in the
+  chart.
 - **Weights-only resumes.** Cortex documents starting training only from a `resumable`
   checkpoint. Loading a `weights-only` one into a training sub-job (`allow_weights_only`) is
   unverified. Either way AdamW restarts from zero moments.
 - **Live coverage.** Resuming into a new job (loading from a cancelled job's store) and
   into an attached job (runtime `/load`) were both run on Cortex. Weights-only resumes
   were not.
-- **No pruning.** Neither the Cortex checkpoints nor the orchestrator copies are pruned.
+- **The probe** checks the weights through the sampler; the optimizer and step state are
+  checked through the first step's global step, which a Cortex build may not report (then
+  the worker warns).
 
 ## Sandboxes
 

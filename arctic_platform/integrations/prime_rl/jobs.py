@@ -325,6 +325,14 @@ class CortexJobs:
             return
         self._send("POST", f"/{job_id}:cancel")
 
+    def delete_checkpoint(self, job_id: str, checkpoint_id: str) -> None:
+        """Delete a checkpoint from a job's store; the job may have ended. One already gone (404) is done."""
+        try:
+            self._send("DELETE", f"/{job_id}/checkpoints/{checkpoint_id}")
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+
     def wait_running(self, job_id: str, timeout: float) -> dict[str, Any]:
         logger = get_logger()
         deadline = time.monotonic() + timeout

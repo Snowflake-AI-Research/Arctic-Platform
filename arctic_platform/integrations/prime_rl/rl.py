@@ -24,11 +24,14 @@ the Cortex jobs: it creates them, waits for them to run, and cancels them on exi
 
 A resume (``[cortex.resume]``) picks a record of ``cortex_checkpoints.jsonl`` (see
 ``checkpoint.py``), drops the state past it, and hands the checkpoint to the worker, which loads
-it before serving, and the record's orchestrator state to the orchestrator.
+it before serving, and the record's orchestrator state to the orchestrator: as ``resume.dir`` on
+the micro-batch line, and restored into the orchestrator's checkpoint of the step for
+``ckpt.resume_step`` on the sample line.
 """
 
 import json
 import os
+import shutil
 import signal
 import sys
 import time
@@ -43,17 +46,24 @@ from prime_rl.configs.orchestrator import CheckpointConfig as OrchestratorCheckp
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import clean_future_steps
+from prime_rl.utils.pathing import get_all_ckpt_steps
+from prime_rl.utils.pathing import get_broadcast_dir
+from prime_rl.utils.pathing import get_step_path
 from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS
 from prime_rl.utils.process import set_proc_title
 
 from . import _prime_rl
+from ._prime_rl import ORCHESTRATOR_DONE_MARKER
 from ._prime_rl import SAMPLE_LINE
 from ._prime_rl import ProcessGroup
+from ._prime_rl import keep_previous_logs
 from .checkpoint import CHECKPOINTS_FILE
 from .checkpoint import CheckpointRecordError
 from .checkpoint import check_record
+from .checkpoint import clean_orphaned_snapshots
 from .checkpoint import clean_orphaned_state
 from .checkpoint import read_records
+from .checkpoint import restore_orchestrator_state
 from .checkpoint import select_record
 from .checkpoint import snapshot_dir
 from .checkpoint import supersede_records
@@ -77,12 +87,15 @@ TEACHER_MODULE = "arctic_platform.integrations.prime_rl.teacher"
 CORTEX_WORKER_CONFIG = "cortex.json"
 CORTEX_JOB_BODY = "cortex_job_body.json"
 CORTEX_JOB = "cortex_job.json"
+# Every launch's jobs, appended; CORTEX_JOB holds the latest launch's.
+CORTEX_JOBS = "cortex_jobs.jsonl"
 TEACHERS_DIR = "teachers"
 
 if SAMPLE_LINE:
     import tomli_w
     from prime_rl.utils.config import to_toml_dict
     from prime_rl.utils.pathing import get_log_dir
+    from prime_rl.utils.pathing import get_rollout_dir
     from prime_rl.utils.pathing import validate_output_dir
 
     ORCHESTRATOR_CONFIG = "orchestrator.toml"
@@ -119,6 +132,8 @@ class ResumePlan:
             step=self.step,
             checkpoint_id=self.record["checkpoint_id"],
             source_job_id=None if source_job_id == job_id else source_job_id,
+            restores_optimizer=self.restores_optimizer,
+            probe=self.record.get("probe"),
         )
 
 
@@ -127,29 +142,45 @@ def plan_resume(config: CortexRLConfig) -> ResumePlan | None:
     resume = config.cortex.resume
     if resume is None:
         return None
-    records = read_records(config.run_dir)
+    run_dir = _prime_rl.run_dir(config)
+    records = read_records(run_dir)
     if not records:
         raise CheckpointRecordError(
-            f"No Cortex checkpoint records in {config.run_dir / CHECKPOINTS_FILE}: resume with the run.name of a "
-            "run that saved checkpoints (cortex.checkpoint.interval)."
+            f"No Cortex checkpoint records in {run_dir / CHECKPOINTS_FILE}: resume a run (same output dir and "
+            "run.name) that saved checkpoints (cortex.checkpoint.interval)."
         )
     record = select_record(records, resume.checkpoint)
     restores_optimizer = check_record(
         record,
-        config.run_dir,
+        run_dir,
         shape=training_shape(config.cortex, config.trainer),
         max_steps=config.trainer.max_steps,
         allow_weights_only=resume.allow_weights_only,
         new_job=resume.job == "new",
+        require_train_source=SAMPLE_LINE,
     )
     return ResumePlan(record, restores_optimizer)
 
 
-def drop_state_past(run_dir: Path, step: int) -> tuple[list[int], list[int]]:
+def drop_steps_past(directory: Path, step: int) -> None:
+    for old_step in get_all_ckpt_steps(directory):
+        if old_step > step:
+            shutil.rmtree(get_step_path(directory, old_step), ignore_errors=True)
+
+
+def drop_state_past(run_dir: Path, step: int, output_dir: Path | None = None) -> tuple[list[int], list[int]]:
     """Drop what the interrupted run left past the resume point: its rollouts and broadcasts, the
     orchestrator checkpoints it ran ahead with, and the Cortex records the resumed run retrains.
-    Returns the steps of the dropped orchestrator checkpoints and Cortex records."""
-    clean_future_steps(run_dir, step)
+    Returns the steps of the dropped orchestrator checkpoints and Cortex records.
+
+    On the sample line the broadcast of the resume step goes too: the worker commits it anew once it
+    has loaded the checkpoint. ``output_dir`` is the run's ``output_dir``, by default the run dir's parent."""
+    if SAMPLE_LINE:
+        clean_future_steps(output_dir or run_dir.parent, step, clean_current_broadcast=True)
+        drop_steps_past(get_rollout_dir(run_dir), step)
+        drop_steps_past(get_broadcast_dir(run_dir), step - 1)
+    else:
+        clean_future_steps(run_dir, step)
     orphaned = clean_orphaned_state(run_dir, step)
     superseded = supersede_records(run_dir, step)
     return orphaned, [record["step"] for record in superseded]
@@ -175,7 +206,11 @@ def configure_orchestrator(config: CortexRLConfig, plan: ResumePlan | None) -> N
         orchestrator.ckpt = OrchestratorCheckpointConfig(
             interval=config.cortex.checkpoint.interval, wait_for_weights_timeout=int(config.cortex.poll_timeout)
         )
-    if plan is not None:
+    if plan is not None and SAMPLE_LINE:
+        if orchestrator.ckpt is None:
+            orchestrator.ckpt = OrchestratorCheckpointConfig(wait_for_weights_timeout=int(config.cortex.poll_timeout))
+        orchestrator.ckpt.resume_step = plan.step
+    elif plan is not None:
         orchestrator.resume = ResumeConfig(dir=snapshot_dir(config.run_dir, plan.step))
         if orchestrator.ckpt is None:
             orchestrator.ckpt = OrchestratorCheckpointConfig(wait_for_weights_timeout=int(config.cortex.poll_timeout))
@@ -269,9 +304,16 @@ def prepare_launch(config: CortexRLConfig, plan: ResumePlan | None, logger) -> t
     run_dir = _prime_rl.run_dir(config)
     if SAMPLE_LINE:
         clean = config.clean_output_dir and not os.environ.get("NEVER_CLEAN")
-        validate_output_dir(config.output_dir, resuming=False, clean=clean)
+        validate_output_dir(config.output_dir, resuming=plan is not None, clean=clean)
         run_dir.mkdir(parents=True, exist_ok=True)
-        clean_future_steps(run_dir, -1)
+        if plan is None:
+            if read_records(run_dir):
+                raise FileExistsError(
+                    f"{run_dir / CHECKPOINTS_FILE} holds the Cortex checkpoint records of a previous launch: resume "
+                    "it (--cortex.resume.checkpoint latest), set clean_output_dir to start over, or use another "
+                    "output_dir."
+                )
+            clean_future_steps(run_dir, -1)
         configure_orchestrator(config, plan)
         config_dir, log_dir = config.output_dir / "configs", get_log_dir(config.output_dir)
         config_dir.mkdir(parents=True, exist_ok=True)
@@ -414,13 +456,25 @@ def cortex_rl(config: CortexRLConfig) -> None:
         ProofRecorder(proof_dir).write_json(RUN_FILE, run_record(config))
         logger.info(f"Recording the run's generations, teacher scores and training rows in {proof_dir}")
 
+    if SAMPLE_LINE and (attempt_dir := keep_previous_logs(log_dir)) is not None:
+        logger.info(f"Moved the previous launch's logs to {attempt_dir}")
     if plan is not None:
-        orphaned, superseded = drop_state_past(run_dir, plan.step)
+        orphaned, superseded = drop_state_past(run_dir, plan.step, config.output_dir)
         if orphaned or superseded:
             logger.info(
                 f"Dropped the orchestrator checkpoints of steps {orphaned} and the Cortex checkpoint records of steps "
                 f"{superseded} past step {plan.step}"
             )
+        if SAMPLE_LINE:
+            restored = restore_orchestrator_state(run_dir, plan.record, ORCHESTRATOR_DONE_MARKER)
+            logger.info(f"Restored the orchestrator state of step {plan.step} to {restored}")
+    elif SAMPLE_LINE:
+        # No record references them (a fresh launch refuses a run dir with records), and the worker must
+        # not copy one in place of this run's state of the step.
+        clean_orphaned_state(run_dir, 0)
+    removed = clean_orphaned_snapshots(run_dir)
+    if removed:
+        logger.info(f"Removed orchestrator state copies no Cortex checkpoint record references: {removed}")
 
     # Config and tokenizer only: the weights live on Cortex.
     snapshot_download(
@@ -467,6 +521,8 @@ def cortex_rl(config: CortexRLConfig) -> None:
             ),
         }
         (run_dir / CORTEX_JOB).write_text(json.dumps(record, indent=2))
+        with open(run_dir / CORTEX_JOBS, "a") as file:
+            file.write(json.dumps({**record, "launched_at": time.time()}) + "\n")
         for each_job in [job_id, *teacher_jobs.values()]:
             jobs.wait_running(each_job, config.cortex.job_ready_timeout)
         worker_resume = plan.worker_resume(job_id) if plan is not None else None

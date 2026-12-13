@@ -265,6 +265,25 @@ class CortexCheckpointConfig(BaseConfig):
     from. ``weights-only`` saves Hugging Face model files that a Cortex sampling job can start from;
     a run resumes from one only with ``cortex.resume.allow_weights_only``."""
 
+    keep_last: int | None = Field(None, ge=1)
+    """Keep the Cortex checkpoints of the latest this many resumable records, and delete older ones from
+    their job's checkpoint store once a newer record is committed. None deletes nothing. A resumable
+    checkpoint holds the optimizer state, several times the size of the weights."""
+
+    keep_interval: int | None = Field(None, ge=1)
+    """With ``keep_last``, never delete the checkpoints of steps that are multiples of this."""
+
+    probe_tolerance: float | None = Field(0.02, gt=0)
+    """Each record keeps the sampler's log-probs of a fixed token sequence under the saved policy (a
+    probe). A resume repeats the probe after loading the checkpoint and syncing it to the sampler, and
+    fails when the mean absolute log-prob difference exceeds this. None skips the comparison."""
+
+    @model_validator(mode="after")
+    def validate_keep(self):
+        if self.keep_interval is not None and self.keep_last is None:
+            raise ValueError("cortex.checkpoint.keep_interval needs keep_last: without it nothing is deleted.")
+        return self
+
 
 class CortexResumeConfig(BaseConfig):
     """Resume the run (same ``run.name``) from a checkpoint in its ``cortex_checkpoints.jsonl``."""
@@ -307,6 +326,12 @@ class CortexWorkerResume(BaseConfig):
 
     source_job_id: str | None = None
     """Job whose checkpoint store holds the checkpoint, when it is not the worker's job."""
+
+    restores_optimizer: bool = True
+    """Whether the load restores the optimizer and step counter: the first step must then report step + 1."""
+
+    probe: dict[str, Any] | None = None
+    """The record's log-prob probe (``token_ids``, ``logprobs``), repeated after the load."""
 
 
 class CortexConfig(BaseConfig):
@@ -505,7 +530,14 @@ class CortexRLConfig(RLConfig):
             )
         resume = self.cortex.resume
         if resume is not None and _prime_rl.SAMPLE_LINE:
-            raise ValueError("cortex.resume is not supported on this prime-rl version: start the run from scratch.")
+            if _prime_rl.ORCHESTRATOR_DONE_MARKER is None:
+                raise ValueError(
+                    "cortex.resume needs a prime-rl version whose orchestrator marks a complete step checkpoint "
+                    "(prime_rl.orchestrator.ckpt.DONE_MARKER): this one writes its two state files without it, so "
+                    "the copy a resume loads may pair a torn or newer train source with the step."
+                )
+            if self.clean_output_dir:
+                raise ValueError("cortex.resume keeps the run's checkpoints: unset clean_output_dir.")
         if resume is not None and resume.job == "new" and self.cortex.job_id is not None:
             raise ValueError("cortex.resume.job = 'new' creates the Cortex job: unset cortex.job_id, or attach.")
         if getattr(self.orchestrator, "kv_admission", None) is not None:

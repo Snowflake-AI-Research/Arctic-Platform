@@ -36,6 +36,11 @@ With router replay (``trainer.enable_router_replay``) every generation of the to
 is captured under its own replay id, each turn of a rollout continuing the capture of the
 previous one, and each training row replays the capture of its last turn (see ``replay.py``).
 The chat-completions route serves evals and captures nothing.
+
+A checkpoint step pairs the Cortex save with the orchestrator's state of the step and a log-prob
+probe of the policy (see ``checkpoint.py``), then deletes the checkpoints the retention settings
+let go. A resumed worker loads the checkpoint, syncs it to the sampler and repeats the probe before
+it serves, and checks that its first step brings the training sub-job to the next global step.
 """
 
 import asyncio
@@ -64,19 +69,27 @@ from arctic_platform.client import ArcticRLClient
 from arctic_platform.client import AsyncArcticRLClient
 from arctic_platform.client.requests import sync_weights_request
 
+from ._prime_rl import ORCHESTRATOR_DONE_MARKER
 from ._prime_rl import SAMPLE_LINE
 from ._prime_rl import STABLE_MARKER
 from ._prime_rl import Monitors
 from ._prime_rl import adv_tau
 from ._prime_rl import batch_receiver
+from .checkpoint import OrchestratorStateChanged
 from .checkpoint import append_record
 from .checkpoint import checkpoint_due
 from .checkpoint import checkpoint_record
-from .checkpoint import orchestrator_state_path
+from .checkpoint import drop_pruned_record
+from .checkpoint import orchestrator_state_dir
+from .checkpoint import orchestrator_state_ready
+from .checkpoint import probe_drift
+from .checkpoint import prune_candidates
+from .checkpoint import read_records
 from .checkpoint import snapshot_orchestrator_state
 from .checkpoint import training_shape
 from .config import TRAINING_FINISHED
 from .config import CortexWorkerConfig
+from .jobs import CortexJobs
 from .loss import check_teacher_term
 from .loss import grpo_processing
 from .loss import with_teacher_tau
@@ -91,6 +104,8 @@ from .replay import Turn
 from .replay import replay_meta
 from .serving import CortexActivity
 from .serving import arctic_client_config
+from .teacher import CORTEX_SCORING_PARAMS
+from .teacher import prompt_logprobs
 
 if not SAMPLE_LINE:
     from prime_rl.transports.weights.base import FINISHED_MARKER
@@ -104,6 +119,13 @@ WEIGHT_DIR_PATTERN = re.compile(r"^step_(\d+)$")
 # The orchestrator saves its state of a step right after shipping the batch, long before the
 # worker has trained it, except after the last step, which it saves once the final policy is applied.
 ORCHESTRATOR_STATE_TIMEOUT = 600.0
+# The probe a checkpoint records: the sampler's log-probs of this text's first PROBE_TOKENS tokens.
+PROBE_TEXT = (
+    "The committee met on a cold morning to review the river survey. Each member read the measurements "
+    "aloud, compared them with last year's notes, and agreed that the northern bank had moved about two "
+    "meters since the spring floods. They asked the engineer to repeat the soundings before the bridge work."
+)
+PROBE_TOKENS = 64
 # Sampling-param keys of vLLM's token generate route that are request options, not
 # SamplingParams fields; Cortex forwards sampling params to SamplingParams verbatim.
 DROPPED_SAMPLING_KEYS = frozenset(
@@ -247,6 +269,7 @@ class CortexWorker:
         self.activity = CortexActivity()
         self.renderer_lock = asyncio.Lock()
         self.proof = WorkerProof(self.cortex.proof_dir) if self.cortex.proof_dir is not None else None
+        self.jobs: CortexJobs | None = None
 
     def client_config(self) -> ArcticClientConfig:
         return arctic_client_config(
@@ -624,10 +647,17 @@ class CortexWorker:
 
     async def save_checkpoint(self, step: int) -> dict[str, float]:
         """Save the training sub-job after policy v{step}, and record it with the orchestrator's state
-        of the step. Caller holds the training lock."""
+        of the step and the sampler's probe of the policy. Caller holds the training lock."""
         start = time.perf_counter()
         checkpoint_type = self.cortex.checkpoint.checkpoint_type
         result = await self.training_op(self.training.save_checkpoint, checkpoint_type=checkpoint_type)
+        try:
+            probe = await self.probe()
+        except Exception as error:
+            self.logger.warning(
+                f"Could not probe policy v{step} for its checkpoint, which a resume then cannot check: {error!r}"
+            )
+            probe = None
         orchestrator = await self.snapshot_orchestrator(step)
         record = checkpoint_record(
             step,
@@ -636,28 +666,108 @@ class CortexWorker:
             job_id=self.config.job_id,
             shape=training_shape(self.cortex, self.trainer),
             orchestrator=orchestrator,
+            probe=probe,
         )
-        append_record(self.output_dir, record)
+        await asyncio.to_thread(append_record, self.output_dir, record)
         self.logger.info(f"Saved a {checkpoint_type} Cortex checkpoint of step {step}: {record['checkpoint_id']}")
+        if self.cortex.checkpoint.keep_last is not None:
+            await self.prune_checkpoints()
         return {"time/save_checkpoint": time.perf_counter() - start}
 
-    async def snapshot_orchestrator(self, step: int) -> dict[str, str] | None:
-        """Copy the orchestrator's state of ``step``. Without it the record cannot resume the run."""
-        state = orchestrator_state_path(self.output_dir, step)
+    async def snapshot_orchestrator(self, step: int) -> dict[str, Any] | None:
+        """Copy the orchestrator's state of ``step`` once it is complete. Without it the record cannot
+        resume the run."""
         deadline = time.monotonic() + ORCHESTRATOR_STATE_TIMEOUT
-        while not state.exists():
+        while True:
+            if orchestrator_state_ready(self.output_dir, step, ORCHESTRATOR_DONE_MARKER):
+                try:
+                    return await asyncio.to_thread(
+                        snapshot_orchestrator_state, self.output_dir, step, ORCHESTRATOR_DONE_MARKER
+                    )
+                except OrchestratorStateChanged as error:
+                    self.logger.info(f"{error}: copying it again once it is complete")
             if time.monotonic() > deadline:
                 self.logger.warning(
-                    f"The orchestrator saved no state of step {step} within {ORCHESTRATOR_STATE_TIMEOUT:.0f}s "
-                    f"({state}): its Cortex checkpoint cannot resume the run"
+                    f"The orchestrator saved no complete state of step {step} within "
+                    f"{ORCHESTRATOR_STATE_TIMEOUT:.0f}s ({orchestrator_state_dir(self.output_dir, step)}): its Cortex "
+                    "checkpoint cannot resume the run"
                 )
                 return None
             await asyncio.sleep(0.5)
-        return await asyncio.to_thread(snapshot_orchestrator_state, self.output_dir, step)
+
+    async def probe(self, token_ids: list[int] | None = None) -> dict[str, Any]:
+        """The sampler's log-prob of each token of a fixed sequence under the policy it serves. The
+        sampler gets its weights from the training sub-job, so equal probes before a checkpoint is saved
+        and after it is loaded and synced show the training sub-job holds the saved weights."""
+        if token_ids is None:
+            token_ids = list(self.tokenizer.encode(PROBE_TEXT, add_special_tokens=False))[:PROBE_TOKENS]
+        async with self.cortex_request():
+            results = await self.sampler.generate(
+                [token_ids], sampling_params=[dict(CORTEX_SCORING_PARAMS)], routing_key=[None]
+            )
+        if len(results) != 1:
+            raise RuntimeError(f"Cortex generate returned {len(results)} results for one prompt")
+        return {"token_ids": token_ids, "logprobs": prompt_logprobs(results[0], token_ids)}
+
+    async def check_probe(self) -> None:
+        """Repeat the record's probe on the loaded policy and fail when it drifts past the tolerance."""
+        resume = self.config.resume
+        assert resume is not None
+        if resume.probe is None:
+            self.logger.warning(f"The checkpoint of step {resume.step} recorded no probe: its weights go unchecked")
+            return
+        current = await self.probe(resume.probe["token_ids"])
+        mean, worst = probe_drift(resume.probe["logprobs"], current["logprobs"])
+        drift = (
+            f"mean |log-prob difference| {mean:.3g} (max {worst:.3g}) over the {len(current['token_ids'])}-token "
+            f"probe of step {resume.step}"
+        )
+        tolerance = self.cortex.checkpoint.probe_tolerance
+        if tolerance is not None and mean > tolerance:
+            raise RuntimeError(
+                f"The sampler does not serve the checkpoint's policy after the load and weight sync: {drift} exceeds "
+                f"cortex.checkpoint.probe_tolerance ({tolerance})"
+            )
+        self.logger.info(f"The loaded policy matches its checkpoint's probe: {drift}")
+
+    def check_resumed_step(self, step: int, optim_step: dict[str, Any]) -> None:
+        """The first step after loading a checkpoint with its optimizer state must continue its step count."""
+        resume = self.config.resume
+        if resume is None or not resume.restores_optimizer or step != self.start_step:
+            return
+        global_steps = optim_step.get("global_steps")
+        if not isinstance(global_steps, int | float):
+            self.logger.warning("The Cortex step reports no global_steps, so the restored step counter goes unchecked")
+            return
+        if int(global_steps) != step:
+            raise RuntimeError(
+                f"The first step after resuming from step {resume.step} brought the training sub-job to global step "
+                f"{int(global_steps)}, not {step}: the checkpoint's optimizer and step state did not load"
+            )
+
+    async def prune_checkpoints(self) -> None:
+        """Delete the Cortex checkpoints ``keep_last`` / ``keep_interval`` let go, then retire their
+        records. A failed delete keeps its record, to retry after the next save."""
+        checkpoint = self.cortex.checkpoint
+        candidates = prune_candidates(read_records(self.output_dir), checkpoint.keep_last, checkpoint.keep_interval)
+        for record in candidates:
+            checkpoint_id, job_id = record.get("checkpoint_id"), record.get("job_id")
+            if checkpoint_id and job_id:
+                if self.jobs is None:
+                    self.jobs = CortexJobs(self.cortex.connection, self.cortex.request_timeout)
+                try:
+                    await asyncio.to_thread(self.jobs.delete_checkpoint, job_id, checkpoint_id)
+                except Exception as error:
+                    self.logger.warning(
+                        f"Could not delete the Cortex checkpoint {checkpoint_id} of job {job_id}: {error!r}"
+                    )
+                    continue
+            await asyncio.to_thread(drop_pruned_record, self.output_dir, record)
+            self.logger.info(f"Deleted the Cortex checkpoint {checkpoint_id} of step {record['step']} (job {job_id})")
 
     async def restore(self) -> None:
-        """Load the resume checkpoint into the training sub-job and sync it to the sampler, so the
-        first generation served already samples policy v{step}."""
+        """Load the resume checkpoint into the training sub-job, sync it to the sampler and check it
+        against the record's probe, so the first generation served already samples policy v{step}."""
         resume = self.config.resume
         assert resume is not None
         source = f" of job {resume.source_job_id}" if resume.source_job_id else ""
@@ -667,6 +777,7 @@ class CortexWorker:
                 self.training.load_checkpoint, checkpoint_id=resume.checkpoint_id, source_job_id=resume.source_job_id
             )
             await self.sync_weights()
+            await self.check_probe()
         async with self.synced:
             self.last_synced_step = resume.step
             self.synced.notify_all()
@@ -743,6 +854,7 @@ class CortexWorker:
                 t0 = time.perf_counter()
                 optim_step = await self.training_op(self.training.step)
                 optim_step_time = time.perf_counter() - t0
+                self.check_resumed_step(step, optim_step)
                 t0 = time.perf_counter()
                 sync_timings = await self.offer(step, sync=True)
                 broadcast_time = time.perf_counter() - t0
@@ -937,6 +1049,8 @@ class CortexWorker:
             # which belongs to the launcher.
             await self.sampler.transport.aclose()
             self.training.transport.session.close()
+            if self.jobs is not None:
+                self.jobs.close()
 
 
 def read_chat_template(chat_template: str) -> str:
