@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import os
 
 import pytest
 import torch
@@ -123,6 +124,12 @@ def _fake_token_logprobs(logits, token_ids):
 def _fake_silu_and_mul(out, x):
     half = x.shape[-1] // 2
     out.copy_(F.silu(x[..., :half]) * x[..., half:])
+
+
+@pytest.fixture(autouse=True)
+def _restore_cublaslt_env(monkeypatch):
+    """The loader sets ``ops.CUBLASLT_ENV`` for the process; restore it so later CPU tests keep the Triton matmul."""
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
 
 
 @pytest.fixture
@@ -354,9 +361,11 @@ def test_the_loader_installs_the_aligned_forward_and_owns_the_lm_head_patch(tmp_
     from arctic_platform.model.loaders.huggingface import load_huggingface
 
     monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)  # restored after the test: the loader sets it
     path = _saved_tiny_qwen3(tmp_path)
     loaded = load_huggingface(LoaderContext(spec=_spec(path)))
 
+    assert os.environ[ops.CUBLASLT_ENV] == "1"  # the matching sampler's cuBLASLt linears
     assert loaded.applied_patches == frozenset({"lm_head"})
     assert loaded.model._vllm_aligned is True
     assert loaded.model._vllm_aligned_token_chunk_size == 8

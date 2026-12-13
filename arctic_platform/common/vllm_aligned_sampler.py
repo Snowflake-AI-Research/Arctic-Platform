@@ -19,7 +19,8 @@ reproduces bitwise, for the dense Qwen2/Qwen3 and Qwen3.5 families.
 match. It does not read the model: the Qwen3.5 GatedDeltaNet switches have no effect on a model without those layers,
 so one set serves every family. No torch or vLLM import, so the job server can call it before a GPU worker exists.
 
-* ``VLLM_BATCH_INVARIANT=1``: vLLM's batch-invariant matmul, normalization and attention split (``num_splits=1``);
+* ``VLLM_BATCH_INVARIANT=1``: vLLM's batch-invariant normalization and attention split (``num_splits=1``), with the
+  bf16 linears on cuBLASLt without split-K rather than its Triton persistent matmul;
 * decode-only full CUDA graphs without torch.compile: a graph replays the eager kernels, while compilation would fuse
   operators and change the arithmetic; prefill and mixed steps run eagerly;
 * no prefix caching: a cached prefix changes where a GatedDeltaNet state is resumed;
@@ -36,6 +37,9 @@ SAMPLER_ENV = {
     "ARCTIC_GDN_BATCH_INVARIANT": "1",
     "VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE": "0",
     "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
+    # bf16 linears on cuBLASLt without split-K (arctic_platform.inference.vllm.cublaslt_linear); the trainer matches.
+    "ARCTIC_VLLM_CUBLASLT_LINEAR": "1",
+    "CUBLASLT_WORKSPACE_SIZE": "1",
 }
 COMPILATION_CONFIG = {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}
 # Graph modes that replay the eager kernels; "NONE" is the fully eager engine (exact too, slower).

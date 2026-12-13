@@ -36,8 +36,15 @@ from arctic_platform.common.option_registry import profiles
 from arctic_platform.common.option_registry import settle
 from arctic_platform.model import ModelSpec
 from arctic_platform.model import loader as loader_mod
+from arctic_platform.model.implementations.vllm_aligned import ops
 
 HUGGINGFACE = "huggingface"
+
+
+@pytest.fixture(autouse=True)
+def _restore_cublaslt_env(monkeypatch):
+    """Loading with vllm_aligned sets ``ops.CUBLASLT_ENV`` for the process; restore it for the CPU tests after."""
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
 
 # Field paths under ``ModelSpec``, or under the loader's options model for a ``loader_options.`` path. None: no option
 # of the loader takes the key. For numerics.optimization_dtype the

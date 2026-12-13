@@ -20,6 +20,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.aligned_prefill_chunks import ensure_aligned_prefill_chunks
     from arctic_platform.inference.vllm.prefill_chunk_report import ensure_prefill_chunk_report
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
+    from arctic_platform.inference.vllm.cublaslt_linear import ensure_cublaslt_linear
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.gdn_batch_invariance import ensure_gdn_batch_invariance
@@ -49,6 +50,7 @@ def apply_required_vllm_patches() -> None:
     ensure_deepseek_v41_lora()
     ensure_glm5_batch_invariance()
     ensure_gdn_batch_invariance()
+    ensure_cublaslt_linear()
     ensure_aligned_prefill_chunks()
     ensure_prefill_chunk_report()
     ensure_layer_digest()

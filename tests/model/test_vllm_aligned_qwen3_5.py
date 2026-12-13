@@ -306,6 +306,12 @@ def _fake_rmsnorm_fn(x, weight, bias, *, z, eps, group_size, norm_before_gate, a
     return (_rms(x.float(), weight.float(), eps) * F.silu(z.float())).to(x.dtype)
 
 
+@pytest.fixture(autouse=True)
+def _restore_cublaslt_env(monkeypatch):
+    """The loader sets ``ops.CUBLASLT_ENV`` for the process; restore it so later CPU tests keep the Triton matmul."""
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
+
+
 @pytest.fixture
 def fake_vllm(monkeypatch):
     monkeypatch.setattr(ops, "_batch_invariant", lambda: _FakeBatchInvariant)

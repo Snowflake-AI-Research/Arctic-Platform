@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import os
+
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
@@ -233,6 +235,11 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
 
         configure_transformers_sequence_parallel_model(model, groups["sp_group"], fp32_beta=options.fp32_parity)
     if vllm_aligned is not None:
+        from arctic_platform.model.implementations.vllm_aligned import ops
+
+        # The matching sampler's linears run on cuBLASLt (arctic_platform.common.vllm_aligned_sampler); "0" keeps
+        # vLLM's Triton matmul, for a sampler set up by hand without ARCTIC_VLLM_CUBLASLT_LINEAR.
+        os.environ.setdefault(ops.CUBLASLT_ENV, "1")
         family, token_chunk_size, lm_head_fp32 = vllm_aligned
         if family == "qwen3_5":
             from arctic_platform.model.implementations.vllm_aligned.qwen3_5 import apply_vllm_aligned_qwen3_5
