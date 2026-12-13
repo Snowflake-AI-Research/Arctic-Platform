@@ -268,29 +268,42 @@ def generation_parameters(model: nn.Module) -> dict[str, nn.Parameter]:
     return found
 
 
-@torch.no_grad()
-def load_generation_tensors(model: nn.Module, tensors: Mapping[str, torch.Tensor]) -> None:
-    """Copy generation-tower checkpoint tensors (checkpoint names) into the attached tower, exactly.
+def generation_tensor_targets(model: nn.Module, shapes: Mapping[str, tuple[int, ...]]) -> dict[str, nn.Parameter]:
+    """The tower parameter each generation-tower checkpoint tensor (checkpoint name -> shape) loads into.
 
     Every tower parameter must receive exactly one tensor of its shape and every tensor must land in a tower
-    parameter; anything else raises ``ValueError`` and nothing partial is reported as loaded.
+    parameter; anything else raises ``ValueError``. Only names and shapes are read, so a caller can check a
+    checkpoint from its safetensors headers before it reads any tensor data.
     """
     parameters = generation_parameters(model)
-    targets: dict[str, torch.Tensor] = {}
-    for checkpoint_name, tensor in tensors.items():
+    targets: dict[str, nn.Parameter] = {}
+    seen: set[str] = set()
+    for checkpoint_name, shape in shapes.items():
         training_name = names.checkpoint_to_training_name(checkpoint_name)
         if training_name is None:
             raise ValueError(f"{checkpoint_name!r} is not a generation-tower tensor")
         if training_name not in parameters:
             raise ValueError(f"the generation tower has no parameter for checkpoint tensor {checkpoint_name!r}")
-        if tuple(parameters[training_name].shape) != tuple(tensor.shape):
+        if tuple(parameters[training_name].shape) != tuple(shape):
             raise ValueError(
-                f"{checkpoint_name!r} has shape {tuple(tensor.shape)}, the tower parameter {training_name!r} "
+                f"{checkpoint_name!r} has shape {tuple(shape)}, the tower parameter {training_name!r} "
                 f"{tuple(parameters[training_name].shape)}"
             )
-        targets[training_name] = tensor
-    missing = sorted(set(parameters) - set(targets))
+        targets[checkpoint_name] = parameters[training_name]
+        seen.add(training_name)
+    missing = sorted(set(parameters) - seen)
     if missing:
         raise ValueError(f"the checkpoint has no tensor for generation-tower parameters {missing}")
-    for training_name, tensor in targets.items():
-        parameters[training_name].copy_(tensor)
+    return targets
+
+
+@torch.no_grad()
+def load_generation_tensors(model: nn.Module, tensors: Mapping[str, torch.Tensor]) -> None:
+    """Copy generation-tower checkpoint tensors (checkpoint names) into the attached tower, exactly.
+
+    The names and shapes are checked first (``generation_tensor_targets``); anything that does not fit raises
+    ``ValueError`` before any parameter is written.
+    """
+    targets = generation_tensor_targets(model, {name: tuple(tensor.shape) for name, tensor in tensors.items()})
+    for checkpoint_name, tensor in tensors.items():
+        targets[checkpoint_name].copy_(tensor)

@@ -47,6 +47,8 @@ LOADER_ARCHITECTURES = {
     "deepseek_v41": {"DeepseekV41ForCausalLM"},
     # The frozen target is any model the other loaders list; the loader trains the draft.
     "dflash2": {"DFlash2DraftModel"},
+    # The Cosmos3 reasoner with its generation tower attached; the loader trains the tower.
+    "cosmos3_generator": {"Cosmos3ForConditionalGeneration"},
 }
 # Trainable architectures deliberately left without chat mode, with the reason.
 TRAINED_WITHOUT_CHAT: dict[str, str] = {
@@ -56,6 +58,10 @@ TRAINED_WITHOUT_CHAT: dict[str, str] = {
     "DeepseekV41ForCausalLM": (
         "V4.1 spaces its DSML tool-call tags and takes a numeric reasoning budget; "
         "vLLM's deepseek_v4 parsers read neither"
+    ),
+    "Cosmos3ForConditionalGeneration": (
+        "the cosmos3_generator loader trains the image and video generation tower, which is sampled through "
+        "vLLM-Omni for media, not served as a chat model; no chat parser is chosen for the Cosmos3 reasoner yet"
     ),
 }
 
