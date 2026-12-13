@@ -155,19 +155,9 @@ def _is_set(value) -> bool:
     return True
 
 
-def read_lora_adapter(adapter_dir: str | os.PathLike) -> LoraAdapter:
-    """Read and validate a PEFT LoRA adapter directory; the tensors are loaded on CPU."""
-    adapter_dir = Path(adapter_dir)
-    config_path = adapter_dir / ADAPTER_CONFIG
-    weights_path = adapter_dir / ADAPTER_WEIGHTS
-    if not config_path.is_file():
-        _fail(f"{config_path} is missing")
-    if not weights_path.is_file():
-        _fail(f"{weights_path} is missing (only safetensors adapters are supported)")
-    config = json.loads(config_path.read_text())
-    if not isinstance(config, dict):
-        _fail(f"{config_path} is not a JSON object")
-
+def check_lora_config(config: Mapping) -> tuple[int, float, float]:
+    """Check a PEFT LoRA adapter config (``adapter_config.json`` as a mapping) for what the merge implements; return
+    its rank, alpha and scale (``lora_alpha / r``, or ``lora_alpha / sqrt(r)`` with rsLoRA)."""
     peft_type = config.get("peft_type")
     if peft_type != "LORA":
         _fail(f"peft_type is {peft_type!r}; only 'LORA' adapters can be merged")
@@ -204,6 +194,23 @@ def read_lora_adapter(adapter_dir: str | os.PathLike) -> LoraAdapter:
             _fail("target_modules='all-linear' does not name the targeted modules; list them explicitly")
     elif not isinstance(target_modules, list) or len(target_modules) == 0:
         _fail(f"target_modules must be a non-empty list or a regex string, got {target_modules!r}")
+    return rank, alpha, scale
+
+
+def read_lora_adapter(adapter_dir: str | os.PathLike) -> LoraAdapter:
+    """Read and validate a PEFT LoRA adapter directory; the tensors are loaded on CPU."""
+    adapter_dir = Path(adapter_dir)
+    config_path = adapter_dir / ADAPTER_CONFIG
+    weights_path = adapter_dir / ADAPTER_WEIGHTS
+    if not config_path.is_file():
+        _fail(f"{config_path} is missing")
+    if not weights_path.is_file():
+        _fail(f"{weights_path} is missing (only safetensors adapters are supported)")
+    config = json.loads(config_path.read_text())
+    if not isinstance(config, dict):
+        _fail(f"{config_path} is not a JSON object")
+    rank, alpha, scale = check_lora_config(config)
+    target_modules = config.get("target_modules")
 
     halves: dict[str, dict[str, torch.Tensor]] = {}
     with safe_open(str(weights_path), framework="pt", device="cpu") as handle:

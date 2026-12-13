@@ -320,3 +320,43 @@ def write_cosmos3_checkpoint(path: str | Path, *, seed: int = 0, transformer_sha
     )
     _write_tokenizer(root)
     return root
+
+
+# The Diffusers pipeline of the published checkpoint: model_index.json and its components. Not written by
+# write_cosmos3_checkpoint (whose layout the loader tests pin); write_pipeline_components adds it.
+MODEL_INDEX = {
+    "_class_name": "Cosmos3OmniPipeline",
+    "_diffusers_version": "0.37.1",
+    "scheduler": ["diffusers", "UniPCMultistepScheduler"],
+    "sound_tokenizer": [None, None],
+    "text_tokenizer": ["transformers", "Qwen2TokenizerFast"],
+    "transformer": ["diffusers", "Cosmos3OmniTransformer"],
+    "vae": ["diffusers", "AutoencoderKLWan"],
+}
+
+
+def write_pipeline_components(path: str | Path, *, seed: int = 7) -> Path:
+    """Add ``model_index.json`` and its non-transformer components (``scheduler/``, ``text_tokenizer/``, ``vae/``)
+    to the checkpoint at ``path`` and return it. The ``vae/`` weights are random."""
+    from safetensors.torch import save_file
+
+    root = Path(path)
+    (root / "model_index.json").write_text(json.dumps(MODEL_INDEX, indent=2) + "\n")
+    (root / "scheduler").mkdir(exist_ok=True)
+    (root / "scheduler" / "scheduler_config.json").write_text(
+        json.dumps({"_class_name": "UniPCMultistepScheduler", "num_train_timesteps": 1000, "shift": 1.0}, indent=2)
+    )
+    (root / "text_tokenizer").mkdir(exist_ok=True)
+    _write_tokenizer(root / "text_tokenizer")
+    (root / "text_tokenizer" / "chat_template.jinja").write_text("{{ messages }}\n")
+    (root / "vae").mkdir(exist_ok=True)
+    (root / "vae" / "config.json").write_text(
+        json.dumps({"_class_name": "AutoencoderKLWan", "z_dim": LATENT_CHANNEL, "scale_factor_temporal": 4}, indent=2)
+    )
+    generator = torch.Generator().manual_seed(seed)
+    save_file(
+        {"decoder.conv_in.weight": torch.randn(8, LATENT_CHANNEL, 3, 3, 3, generator=generator)},
+        str(root / "vae" / "diffusion_pytorch_model.safetensors"),
+        metadata={"format": "pt"},
+    )
+    return root
