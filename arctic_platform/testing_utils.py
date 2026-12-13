@@ -203,6 +203,20 @@ def require_deepspeed(test_case):
         return test_case
 
 
+def is_peft_available():
+    return importlib.util.find_spec("peft") is not None
+
+
+def require_peft(test_case):
+    """
+    Decorator marking a test that requires peft
+    """
+    if not is_peft_available():
+        return unittest.skip("test requires peft")(test_case)
+    else:
+        return test_case
+
+
 def require_flash_attn(test_case):
     """
     Decorator marking a test that requires Flash Attention.

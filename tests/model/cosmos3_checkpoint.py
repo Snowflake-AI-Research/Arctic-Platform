@@ -320,3 +320,30 @@ def write_cosmos3_checkpoint(path: str | Path, *, seed: int = 0, transformer_sha
     )
     _write_tokenizer(root)
     return root
+
+
+def write_loader_lora_adapter(
+    path: str | Path, src: str | Path, *, target_modules: list[str], rank: int = 2, alpha: float = 6, seed: int = 3
+) -> Path:
+    """Build the model the ``cosmos3_generator`` loader builds from ``src`` with a PEFT LoRA on ``target_modules``, give
+    every ``lora_B`` seeded non-zero values (so each merged weight moves), and save the adapter to ``path`` with
+    ``PeftModel.save_pretrained``: a loader-trained adapter, its modules named as the training model names them."""
+    from arctic_platform.model import ModelSpec
+    from arctic_platform.model import build_model
+
+    lora = {"peft_type": "LORA", "r": rank, "lora_alpha": alpha, "target_modules": list(target_modules)}
+    spec = ModelSpec(
+        model_path_or_name=str(src),
+        dtype="bfloat16",
+        attn_implementation="sdpa",
+        loader="cosmos3_generator",
+        patches={"peft": lora},
+    )
+    model = build_model(spec, parallel_groups={"sp_group": None}).model
+    generator = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if ".lora_B." in name:
+                parameter.copy_(torch.randn(parameter.shape, generator=generator))
+    model.save_pretrained(str(path))
+    return Path(path)
