@@ -160,13 +160,14 @@ Want another framework? Open an issue describing the integration points you need
 
 Requires Python 3.12 or later. On-prem training and sampling need Linux and
 NVIDIA GPUs with CUDA. On `main`, `[sft]` requires `torch>=2.9` and `[rl]` pins
-`vllm==0.34.0`; check `pyproject.toml` for the pins in a given release.
+`vllm==0.34.0` and `vllm-omni==0.34.0`; check `pyproject.toml` for the pins in a
+given release.
 
 | Extra | You get |
 |---|---|
 | `[cortex]` | The client only, for driving Cortex Training. Installs PyTorch but not DeepSpeed, Ray or vLLM. |
 | `[sft]` | The training engine and server, including the optional SonicMoE kernels for BF16 MoE experts |
-| `[rl]` | `[sft]` plus the Arctic Inference sampler and vLLM |
+| `[rl]` | `[sft]` plus the Arctic Inference sampler, vLLM and vLLM-Omni |
 | `[verl]`, `[trl]` | `[rl]` plus the adapter's dependencies. The framework itself is installed separately. |
 | `[tinker]`, `[prime-rl]` | `[cortex]` plus the adapter's dependencies |
 | `[harbor]` | Harbor and the Snowflake Cortex Sandboxes environment. Combine with `[cortex]`. |
