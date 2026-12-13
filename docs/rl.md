@@ -99,7 +99,7 @@ client2 = create_arctic_rl_client(rc)
 | `training_config` | `None` | Optimizer / scheduler / `training_horizon` |
 | `log_prob_ds_config` | `None` | Log-prob DeepSpeed engine |
 | `ds_worker_config` | `None` | Worker knobs, including **`zorro_train_enable`** |
-| `vllm_config` | `None` | Sampling / vLLM log-prob |
+| `vllm_config` | `None` | Sampling / vLLM log-prob; `engine: "vllm_omni"` samples images ([below](#image-sampling-vllm-omni)) |
 | `arctic_inference_config` | `None` | **`zorro_inference`**, speculative decoding |
 | `checkpoint_path` | `None` | Required for new training jobs |
 | `full_determinism` / `seed` | `False` / `42` | Reproducibility |
@@ -129,6 +129,71 @@ Async methods on the Ray client from `create_arctic_rl_client`:
 | `shutdown()` | all | Destroy jobs |
 
 `save_weights(path)` is a stub on-prem (not implemented for disk reload yet).
+
+## Image sampling (vLLM-Omni)
+
+A sampling job serves images instead of text when its `vllm_config` sets
+`engine: "vllm_omni"`. The sampling pool then runs `OmniInferenceWorker`
+(`arctic_platform/inference/server/omni_worker.py`), which builds one
+vLLM-Omni `AsyncOmni` engine per replica. Every other job keeps the vLLM
+`InferenceWorker`.
+
+### `vllm_config` fields
+
+| Field | Default | Notes |
+|-------|---------|-------|
+| `engine` | `"vllm"` | `"vllm"` or `"vllm_omni"`. Picks the worker; never passed to the engine |
+| `model` | the job's `model_name` | The engine's model |
+| `extra_engine_kwargs` | `{}` | Passed to `AsyncOmni` as they are. Names of `ModelConfig` fields are refused here |
+| `extra_engine_kwargs.num_gpus` | product of the parallel degrees | GPUs one replica's engine spans. The pool reserves this many GPUs per replica and always gives the engine `num_gpus`. Must be a positive integer and a multiple of the degrees' product |
+| `extra_engine_kwargs.parallel_config` | none | A mapping of vLLM-Omni `DiffusionParallelConfig` fields (`tensor_parallel_size`, `cfg_parallel_size`, `ulysses_degree`, `ring_degree`, ...). The flat stage keys (`cfg_parallel_size`, `ulysses_degree`, ...) work too when it is absent. With `use_hsdp`, `num_gpus` is required |
+| `generation_limits.max_pixels_per_frame` | `1048576` (1024 x 1024) | Largest `width * height` a request may run with |
+| `generation_limits.max_num_inference_steps` | `100` | Most denoising steps a request may run with |
+| `max_num_seqs`, `extra_env` | as for vLLM | Per-replica admission capacity; worker environment |
+
+`AsyncOmni` is built from `model` and `extra_engine_kwargs` only. Every other
+`ModelConfig` field (`tensor_parallel_size`, `max_model_len`,
+`gpu_memory_utilization`, `quantization`, ...) must stay at its default, or the
+config is refused with the field's name. `generation_limits` is refused on
+engine `"vllm"`. The limits' defaults come from vLLM-Omni's Cosmos3 pipeline.
+
+The server also refuses `colocate` with `engine: "vllm_omni"` (the worker has
+no sleep, wake-up or weight sync to share GPUs with) and a log-prob job on any
+engine but `"vllm"`. A vLLM-Omni pool takes no placement group or fractional
+GPU.
+
+### Requests
+
+`generate(prompts, sampling_params)` takes text prompts, and one
+`sampling_params` for all of them:
+
+| Key | Default | Notes |
+|-----|---------|-------|
+| `output_modality` | required | `"image"` |
+| `size` | the engine's | `"WxH"`, two positive integers |
+| `num_inference_steps` | the engine's | Positive integer |
+| `guidance_scale` | the engine's | Finite number |
+| `seed` | random | Integer |
+
+The engine gets a copy of its own default sampling params with these set, and
+one image per prompt. A request is refused before the engine is called when a
+key is unknown, a value is malformed, the prompt is empty or not text, or the
+size or step count it would run with (its own or the engine's default) is over
+`generation_limits`.
+
+### Results
+
+One result per prompt:
+
+```python
+{
+    "text": "", "token_ids": [], "finish_reason": "stop",
+    "media": [{"type": "image", "format": "png", "data": b"..."}],  # 8-bit RGB PNG
+    "settings": {"size": "1024x1024", "num_inference_steps": 50, "guidance_scale": 4.0, "seed": 1234},
+}
+```
+
+`settings` is what the engine was given, including the seed it picked.
 
 ## GRPO wire batch (sketch)
 

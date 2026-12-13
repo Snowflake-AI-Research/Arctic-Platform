@@ -141,6 +141,24 @@ def ensure_ray() -> int:
     return total
 
 
+def _actor_cls(worker_cls: Any) -> Any:
+    """*worker_cls* as a Ray actor class: a plain class wrapped with ``ray.remote``, anything else as it is."""
+    return ray.remote(worker_cls) if inspect.isclass(worker_cls) else worker_cls
+
+
+def worker_cls_for(config: ModelConfig, default: Any = InferenceWorker) -> Any:
+    """The worker class for ``config``: ``OmniInferenceWorker`` when it asks for engine ``vllm_omni``, else *default*.
+
+    A ``vllm_omni`` config always gets ``OmniInferenceWorker``, whatever worker class the caller passed as *default*
+    (a pool's ``worker_cls``): no other worker can serve that engine. *default* applies to every other engine.
+    """
+    if getattr(config, "engine", "vllm") == "vllm_omni":
+        from arctic_platform.inference.server.omni_worker import OmniInferenceWorker
+
+        return OmniInferenceWorker
+    return default
+
+
 class ReplicaPool:
     """Manages a set of worker replicas for a single model.
 
@@ -149,11 +167,14 @@ class ReplicaPool:
 
     Args:
         worker_cls: Inference worker class, run as a Ray actor. A plain class
-            is wrapped with ``ray.remote``; anything else is used as is.
+            is wrapped with ``ray.remote``; anything else is used as is. A
+            config with ``engine="vllm_omni"`` gets ``OmniInferenceWorker``
+            instead (``worker_cls_for``), whoever builds the pool.
     """
 
     def __init__(self, worker_cls=InferenceWorker) -> None:
-        self._worker_cls = ray.remote(worker_cls) if inspect.isclass(worker_cls) else worker_cls
+        self._default_worker_cls = worker_cls
+        self._worker_cls = _actor_cls(worker_cls)
         self._prefix_routing = os.environ.get(
             "ARCTIC_PREFIX_ROUTING_DISABLED", ""
         ).lower() not in ("1", "true", "yes")
@@ -233,7 +254,9 @@ class ReplicaPool:
 
     @property
     def world_size(self) -> int:
-        """GPUs one engine occupies = TP ranks * PP stages."""
+        """GPUs one engine occupies = TP ranks * PP stages (a vLLM-Omni engine: ``ModelConfig.replica_gpus``)."""
+        if getattr(self.config, "engine", "vllm") == "vllm_omni":
+            return int(self.config.replica_gpus)
         return self.tp_size * self.pp_size
 
     @property
@@ -545,6 +568,7 @@ class ReplicaPool:
         self._colocate_bundles = None
         self._config = None
         self._model_id = None
+        self._worker_cls = _actor_cls(self._default_worker_cls)
         self._cached_weights_info = None
         self._cached_spec_weights_info = None
         self._sleeping = False
@@ -791,6 +815,13 @@ class ReplicaPool:
 
         if placement_groups is not None and placement_group is not None:
             raise ValueError("pass placement_group or placement_groups, not both")
+        if getattr(config, "engine", "vllm") == "vllm_omni" and (
+            placement_group is not None or placement_groups is not None or ray_num_gpus is not None
+        ):
+            # Its worker reserves replica_gpus whole GPUs and has no sleep or weight sync to share them with training.
+            raise ValueError(
+                "a vllm_omni pool takes no placement group, colocated placement groups or ray_num_gpus"
+            )
         if ray_num_gpus is not None:
             if placement_group is not None:
                 raise ValueError(
@@ -821,6 +852,7 @@ class ReplicaPool:
 
         self._config = config
         self._model_id = model_id
+        self._worker_cls = _actor_cls(worker_cls_for(config, self._default_worker_cls))
         self._engine_pg = placement_group
         self._colocate_pgs = placement_groups
         self._colocate_bundles = bundle_indices
