@@ -83,6 +83,7 @@ EXPECTED_PROFILES = {
     "deepseek_v4",
     "deepseek_v41",
     "dflash2",
+    "cosmos3_generator",
 }
 
 SYNTHETIC_KEYS = ("lm_head.fp32", "moe.grouped_mm", "moe.comm_backend", "liger")
