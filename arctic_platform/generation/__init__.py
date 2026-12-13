@@ -14,6 +14,7 @@
 # limitations under the License.
 """Cosmos3 generation tower: its modules, their names, and the pieces built on them."""
 
+from arctic_platform.generation.attention import two_tower_attention
 from arctic_platform.generation.names import checkpoint_to_parameter_name
 from arctic_platform.generation.names import checkpoint_to_training_name
 from arctic_platform.generation.names import training_to_checkpoint_name
@@ -32,4 +33,5 @@ __all__ = [
     "load_generation_tensors",
     "training_to_checkpoint_name",
     "training_to_parameter_name",
+    "two_tower_attention",
 ]
