@@ -1,8 +1,9 @@
-"""Text-to-image through vLLM-Omni: ``ModelConfig.engine`` picks ``OmniInferenceWorker``, which builds one engine
-and returns the engine's image as PNG bytes with the settings the engine was given.
+"""Text-to-image and video through vLLM-Omni: ``ModelConfig.engine`` picks ``OmniInferenceWorker``, which builds
+one engine and returns the engine's image as PNG bytes, or its video as an H.264 MP4, with the settings the engine
+was given.
 
 vLLM-Omni's engine is replaced by a small fake of its public API (``vllm_omni.AsyncOmni``: the constructor,
-``default_sampling_params_list``, ``generate``, ``check_health``, ``shutdown``).
+``default_sampling_params_list``, ``generate``, ``get_tokenizer``, ``check_health``, ``shutdown``).
 """
 from __future__ import annotations
 
@@ -10,9 +11,11 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import hashlib
 import importlib
 import importlib.abc
 import importlib.machinery
+import io
 import struct
 import sys
 import types
@@ -87,7 +90,13 @@ with _vllm_stand_in():
 
     from arctic_platform.inference.server.config import ModelConfig
     from arctic_platform.inference.server.multi_model import Driver
-    from arctic_platform.inference.server.omni_worker import OmniInferenceWorker, encode_png
+    from arctic_platform.inference.server.omni_worker import (
+        COSMOS3_T2V_DEFAULT_NUM_FRAMES,
+        MEDIA_PLACEHOLDER_IDS,
+        OmniInferenceWorker,
+        encode_mp4,
+        encode_png,
+    )
     from arctic_platform.inference.server.replica_pool import ReplicaPool
     from arctic_platform.inference.server.worker import InferenceWorker
 
@@ -104,6 +113,32 @@ class FakeDiffusionParams:
     guidance_scale: float | None = 3.5
     seed: int | None = None
     num_outputs_per_prompt: int = 2
+    num_frames: int = 1  # OmniDiffusionSamplingParams' own default (one image)
+    fps: float | None = 16
+    frame_rate: float | None = None
+    extra_args: dict = dataclasses.field(default_factory=dict)
+
+
+class FakeTokenizer:
+    """Token id ``1000 + b`` per UTF-8 byte ``b``; special token 7 decodes to ``<s>`` unless skipped."""
+
+    def encode(self, text: str) -> list[int]:
+        return [7] + [1000 + b for b in text.encode()]
+
+    def decode(self, ids, skip_special_tokens=False):
+        head = "" if skip_special_tokens else "".join("<s>" for i in ids if i == 7)
+        return head + bytes(i - 1000 for i in ids if i != 7).decode()
+
+
+def fake_video(seed: int, frames: int, height: int, width: int) -> np.ndarray:
+    """Smooth float frames in [0, 1], shaped (1, T, H, W, 3) like the engine's video output."""
+    rng = np.random.default_rng(seed)
+    phase = rng.uniform(0, 2 * np.pi, size=3)
+    t = np.arange(frames)[:, None, None, None]
+    y = np.arange(height)[None, :, None, None] / max(height, 1)
+    x = np.arange(width)[None, None, :, None] / max(width, 1)
+    video = 0.5 + 0.4 * np.sin(2 * np.pi * (x + 0.5 * y) + phase + 0.3 * t)
+    return video[None].astype(np.float32)
 
 
 class FakeAsyncOmni:
@@ -118,13 +153,22 @@ class FakeAsyncOmni:
         self.calls: list[tuple[dict, list]] = []
         self.dead = False
         self.shut_down = False
+        self.extra_frames = 0
+        self.tokenizer = FakeTokenizer()
         FakeAsyncOmni.instances.append(self)
+
+    async def get_tokenizer(self):
+        return self.tokenizer
 
     async def generate(self, prompt, sampling_params=None, request_id="", *, sampling_params_list=None, **kwargs):
         if self.dead:
             raise RuntimeError("EngineDeadError")
         self.calls.append((prompt, copy.deepcopy(sampling_params_list)))
         params = sampling_params_list[0]
+        if prompt.get("modalities") == ["video"]:
+            frames = params.num_frames + self.extra_frames
+            yield SimpleNamespace(images=[fake_video(params.seed, frames, params.height, params.width)], finished=True)
+            return
         rng = np.random.default_rng(params.seed)
         image = rng.integers(0, 256, size=(params.height, params.width, 3), dtype=np.uint8)
         yield SimpleNamespace(images=[image], finished=True)
@@ -323,7 +367,7 @@ _DROPPED_FIELD_VALUES = {
 }
 # ulysses_sequence_parallel_size is refused at anything but 1 for every engine (validate_sequence_parallelism).
 _ALWAYS_DEFAULT = {"ulysses_sequence_parallel_size"}
-_OMNI_KEPT = {"model", "engine", "generation_limits", "extra_engine_kwargs", "extra_env", "max_num_seqs"}
+_OMNI_KEPT = {"model", "engine", "generation_limits", "guardrails", "extra_engine_kwargs", "extra_env", "max_num_seqs"}
 
 
 def test_every_dropped_field_has_a_refusal_case():
@@ -427,6 +471,95 @@ def test_a_vllm_config_keeps_its_engine_kwargs():
         ModelConfig(model="m", generation_limits={})
 
 
+# ---------------------------------------------------------------- guardrails
+
+
+def _initialize(config: ModelConfig):
+    worker = OmniWorkerClass()
+    _run(worker.initialize(config.to_engine_kwargs(), None, "m0"))
+    return worker
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_guardrails_reaches_the_engine_as_model_config(fake_omni, value):
+    _initialize(ModelConfig(model="org/t2i-model", engine="vllm_omni", guardrails=value))
+    (engine,) = fake_omni.instances
+    assert engine.kwargs["model_config"] == {"guardrails": value}
+    assert "guardrails" not in engine.kwargs
+
+
+def test_guardrails_merges_into_a_model_config_already_passed(fake_omni):
+    passed = {"offload_guardrail_models": True}
+    config = ModelConfig(
+        model="org/t2i-model", engine="vllm_omni", guardrails=False,
+        extra_engine_kwargs={"model_config": passed},
+    )
+    _initialize(config)
+    (engine,) = fake_omni.instances
+    assert engine.kwargs["model_config"] == {"offload_guardrail_models": True, "guardrails": False}
+    assert passed == {"offload_guardrail_models": True}
+
+
+def test_absent_guardrails_passes_no_model_config(fake_omni):
+    config = ModelConfig(model="org/t2i-model", engine="vllm_omni")
+    assert config.guardrails is None
+    assert "guardrails" not in config.to_engine_kwargs()
+    _initialize(config)
+    (engine,) = fake_omni.instances
+    assert "model_config" not in engine.kwargs
+    assert "guardrails" not in engine.kwargs
+
+
+def test_absent_guardrails_leaves_a_passed_model_config_as_is(fake_omni):
+    config = ModelConfig(
+        model="org/t2i-model", engine="vllm_omni",
+        extra_engine_kwargs={"model_config": {"offload_guardrail_models": True}},
+    )
+    _initialize(config)
+    assert fake_omni.instances[0].kwargs["model_config"] == {"offload_guardrail_models": True}
+
+
+@pytest.mark.parametrize("engine", [None, "vllm"])
+@pytest.mark.parametrize("value", [True, False])
+def test_guardrails_is_refused_for_the_vllm_engine(engine, value):
+    kwargs = {} if engine is None else {"engine": engine}
+    with pytest.raises(ValueError, match="guardrails applies only to engine 'vllm_omni'"):
+        ModelConfig(model="m", guardrails=value, **kwargs)
+
+
+@pytest.mark.parametrize("value", ["false", 0, 1, "yes"])
+def test_guardrails_must_be_a_boolean(value):
+    with pytest.raises(ValueError):
+        ModelConfig(model="m", engine="vllm_omni", guardrails=value)
+
+
+@pytest.mark.parametrize("extra", [
+    {"model_config": {"guardrails": True}},
+    {"model_config": "guardrails=false"},
+    {"guardrails": False},
+])
+def test_guardrails_refuses_a_conflicting_or_duplicate_engine_kwarg(extra):
+    with pytest.raises(ValueError):
+        ModelConfig(model="m", engine="vllm_omni", guardrails=False, extra_engine_kwargs=extra)
+
+
+def test_guardrails_agreeing_with_a_passed_model_config_is_accepted(fake_omni):
+    config = ModelConfig(
+        model="m", engine="vllm_omni", guardrails=False,
+        extra_engine_kwargs={"model_config": {"guardrails": False}},
+    )
+    _initialize(config)
+    assert fake_omni.instances[0].kwargs["model_config"] == {"guardrails": False}
+
+
+def test_guardrails_does_not_change_readiness_or_requests(fake_omni):
+    worker = _initialize(ModelConfig(model="org/t2i-model", engine="vllm_omni", guardrails=False))
+    assert worker.get_state() == "ready"
+    assert _run(worker.is_healthy()) is True
+    result = _run(worker.generate("a red fox", {"output_modality": "image", "size": "32x16", "seed": 7}))
+    assert result["settings"]["size"] == "32x16"
+
+
 # ---------------------------------------------------------------- worker
 
 
@@ -437,7 +570,7 @@ def test_initialize_builds_one_engine_for_the_model_path(fake_omni):
     assert engine.model == "org/t2i-model"
     assert "max_num_seqs" not in engine.kwargs
     assert worker.get_state() == "ready"
-    assert worker.media_modalities() == {}
+    assert worker.media_modalities() == MEDIA_PLACEHOLDER_IDS
 
 
 def test_generate_passes_request_settings_and_returns_engine_png(fake_omni):
@@ -488,7 +621,7 @@ def test_malformed_size_is_refused_before_the_engine(fake_omni, size):
 @pytest.mark.parametrize("params", [
     {"max_tokens": 16},
     {},
-    {"output_modality": "video"},
+    {"output_modality": "audio"},
     {"output_modality": "image", "temperature": 0.5},
 ])
 def test_non_image_requests_are_refused_before_the_engine(fake_omni, params):
@@ -542,6 +675,7 @@ def _limited_worker(**limits):
 def test_the_default_limits_come_from_the_cosmos3_pipeline():
     limits = ModelConfig(model="m", engine="vllm_omni").to_engine_kwargs()["generation_limits"]
     assert limits["max_pixels_per_frame"] == 1024 * 1024
+    assert limits["max_num_frames"] == 253
     assert limits["max_num_inference_steps"] == 100
 
 
@@ -595,7 +729,728 @@ def test_a_non_finite_image_guidance_scale_is_refused(fake_omni, guidance):
     assert fake_omni.instances[0].calls == []
 
 
-@pytest.mark.parametrize("limits", [{"max_pixels_per_frame": 0}, {"max_num_inference_steps": -1}, {"other": 1}])
+@pytest.mark.parametrize(
+    "limits", [{"max_pixels_per_frame": 0}, {"max_num_frames": 0}, {"max_num_inference_steps": -1}, {"other": 1}]
+)
 def test_bad_limits_are_refused(limits):
     with pytest.raises(ValueError):
         ModelConfig(model="m", engine="vllm_omni", generation_limits=limits)
+
+
+# ---------------------------------------------------------------- video
+
+# PyAV and Pillow are only needed by the video tests: the image tests above run without them.
+try:
+    import av
+    from PIL import Image as PIL_Image
+except ImportError:  # pragma: no cover - exercised where PyAV or Pillow is missing
+    av = PIL_Image = None
+needs_av = pytest.mark.skipif(av is None or PIL_Image is None, reason="the video tests need PyAV and Pillow")
+
+VIDEO_PARAMS = {"output_modality": "video", "size": "48x32", "num_frames": 9, "fps": 12,
+                "num_inference_steps": 5, "guidance_scale": 4.5, "flow_shift": 7.0, "seed": 99}
+
+
+def _open_mp4(data: bytes):
+    """``(codec, width, height, fps, frames as (T, H, W, 3) uint8)`` of an MP4 with one video stream."""
+    with av.open(io.BytesIO(data)) as container:
+        assert container.format.name.split(",")[0] in ("mov", "mp4")
+        assert len(container.streams) == 1 and len(container.streams.video) == 1
+        stream = container.streams.video[0]
+        frames = np.stack([frame.to_ndarray(format="rgb24") for frame in container.decode(stream)])
+        return stream.codec_context.name, stream.width, stream.height, stream.average_rate, frames
+
+
+def _reference_mp4(frames_u8: np.ndarray, fps) -> bytes:
+    """vLLM-Omni's ``mux_video_audio_bytes`` (no audio), restated: H.264, yuv420p, crf 18."""
+    from fractions import Fraction
+
+    buf = io.BytesIO()
+    container = av.open(buf, mode="w", format="mp4")
+    stream = container.add_stream("h264", rate=Fraction(fps).limit_denominator(10000))
+    stream.width, stream.height, stream.pix_fmt = frames_u8.shape[2], frames_u8.shape[1], "yuv420p"
+    stream.options = {"crf": "18"}
+    for frame in frames_u8:
+        for packet in stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+    return buf.getvalue()
+
+
+def _engine_u8(video: np.ndarray) -> np.ndarray:
+    return np.rint(np.clip(video[0], 0, 1) * 255).astype(np.uint8)
+
+
+def _assert_frames_match(decoded: np.ndarray, engine_video: np.ndarray, fps) -> None:
+    want = _engine_u8(engine_video)
+    assert decoded.shape == want.shape
+    _, _, _, _, ref = _open_mp4(_reference_mp4(want, fps))
+    for index in range(len(want)):
+        ours = np.abs(decoded[index].astype(int) - want[index]).mean()
+        theirs = np.abs(ref[index].astype(int) - want[index]).mean()
+        assert ours <= 2 * theirs + 0.5, (index, ours, theirs)
+
+
+def _png(pixels: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    PIL_Image.fromarray(pixels).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _media_prompt(text_ids, modality, data):
+    return {"prompt_token_ids": [*text_ids, MEDIA_PLACEHOLDER_IDS[modality]], "multi_modal_data": {modality: [data]}}
+
+
+def test_media_modalities_are_empty_before_the_engine_is_built():
+    assert OmniWorkerClass().media_modalities() == {}
+
+
+@needs_av
+def test_text_to_video_passes_every_setting_and_returns_the_engine_frames_as_mp4(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    result = _run(worker.generate("a red fox runs", dict(VIDEO_PARAMS)))
+
+    (prompt, given), = engine.calls
+    assert prompt == {"prompt": "a red fox runs", "modalities": ["video"]}
+    sent = given[0]
+    assert (sent.width, sent.height, sent.num_frames, sent.fps, sent.frame_rate) == (48, 32, 9, 12, 12.0)
+    assert (sent.num_inference_steps, sent.guidance_scale, sent.seed) == (5, 4.5, 99)
+    assert sent.extra_args == {"flow_shift": 7.0}
+    assert sent.num_outputs_per_prompt == 1
+    assert engine.default_sampling_params_list == [FakeDiffusionParams()]
+
+    (media,) = result["media"]
+    assert (media["type"], media["format"]) == ("video", "mp4")
+    codec, width, height, rate, frames = _open_mp4(media["data"])
+    assert (codec, width, height, rate, len(frames)) == ("h264", 48, 32, 12, 9)
+    _assert_frames_match(frames, fake_video(99, 9, 32, 48), 12)
+    assert result["settings"] == {"size": "48x32", "num_frames": 9, "fps": 12, "num_inference_steps": 5,
+                                  "guidance_scale": 4.5, "flow_shift": 7.0, "seed": 99}
+
+
+@needs_av
+def test_video_settings_left_out_are_the_engine_defaults_and_a_seed_is_picked(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    engine.default_sampling_params_list = [FakeDiffusionParams(width=64, height=48, extra_args={"flow_shift": 3.0})]
+    result = _run(worker.generate("a lighthouse", {"output_modality": "video", "num_frames": 9}))
+    sent = engine.calls[0][1][0]
+    assert (sent.width, sent.height, sent.num_frames, sent.fps, sent.frame_rate) == (64, 48, 9, 16, None)
+    assert isinstance(sent.seed, int) and sent.extra_args == {"flow_shift": 3.0}
+    assert result["settings"] == {"size": "64x48", "num_frames": 9, "fps": 16, "num_inference_steps": 28,
+                                  "guidance_scale": 3.5, "flow_shift": 3.0, "seed": sent.seed}
+    _, width, height, rate, frames = _open_mp4(result["media"][0]["data"])
+    assert (width, height, rate, len(frames)) == (64, 48, 16, 9)
+    assert engine.default_sampling_params_list[0] == FakeDiffusionParams(
+        width=64, height=48, extra_args={"flow_shift": 3.0})
+
+
+def test_the_cosmos3_text_to_video_default_is_the_pipelines():
+    # vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py (v0.34.0): COSMOS3_T2V_DEFAULT_NUM_FRAMES = 189.
+    assert COSMOS3_T2V_DEFAULT_NUM_FRAMES == 189
+
+
+@needs_av
+@pytest.mark.parametrize("extra_args", [{}, {"num_frames": 1}])
+def test_a_video_request_without_num_frames_gets_cosmos3s_189_not_the_params_default_of_1(fake_omni, extra_args):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    defaults = FakeDiffusionParams(width=16, height=16, extra_args=dict(extra_args))
+    assert defaults.num_frames == 1  # as OmniDiffusionSamplingParams.num_frames
+    engine.default_sampling_params_list = [defaults]
+    result = _run(worker.generate("a lighthouse", {"output_modality": "video", "seed": 3}))
+    sent = engine.calls[0][1][0]
+    assert sent.num_frames == COSMOS3_T2V_DEFAULT_NUM_FRAMES == 189
+    assert sent.extra_args.get("num_frames", 189) == 189  # the engine reads extra_args first
+    assert defaults.num_frames == 1 and defaults.extra_args == extra_args
+    assert result["settings"]["num_frames"] == 189
+    _, _, _, _, frames = _open_mp4(result["media"][0]["data"])
+    assert len(frames) == 189
+
+
+@needs_av
+def test_request_settings_win_over_engine_default_extra_args(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    defaults = FakeDiffusionParams(extra_args={"flow_shift": 3.0, "num_frames": 5, "frame_rate": 30.0})
+    engine.default_sampling_params_list = [defaults]
+    result = _run(worker.generate("p", {**VIDEO_PARAMS, "num_frames": 13}))
+    sent = engine.calls[0][1][0]
+    assert sent.extra_args == {"flow_shift": 7.0, "num_frames": 13, "frame_rate": 12.0}
+    assert defaults.extra_args == {"flow_shift": 3.0, "num_frames": 5, "frame_rate": 30.0}
+    assert result["settings"]["num_frames"] == 13 and result["settings"]["flow_shift"] == 7.0
+
+
+@needs_av
+def test_frames_past_the_requested_count_are_dropped(fake_omni):
+    worker = _ready_worker()
+    fake_omni.instances[0].extra_frames = 3  # e.g. the engine rounding up to its VAE's frame grid
+    result = _run(worker.generate("p", dict(VIDEO_PARAMS)))
+    _, _, _, _, frames = _open_mp4(result["media"][0]["data"])
+    assert len(frames) == 9 and result["settings"]["num_frames"] == 9
+    _assert_frames_match(frames, fake_video(99, 12, 32, 48)[:, :9], 12)
+
+
+@needs_av
+def test_image_to_video_gives_the_engine_the_text_and_the_png_pixels(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    pixels = np.random.default_rng(3).integers(0, 256, size=(20, 30, 3), dtype=np.uint8)
+    png = _png(pixels)
+    text_ids = engine.tokenizer.encode("the fox turns its head")
+    result = _run(worker.generate(_media_prompt(text_ids, "image", png), dict(VIDEO_PARAMS)))
+
+    (prompt, _given), = engine.calls
+    assert prompt["prompt"] == "the fox turns its head" and prompt["modalities"] == ["video"]
+    image = prompt["multi_modal_data"]["image"]
+    assert image.mode == "RGB"
+    np.testing.assert_array_equal(np.asarray(image), pixels)
+    assert result["settings"]["condition_sha256"] == hashlib.sha256(png).hexdigest()
+    _, width, height, rate, frames = _open_mp4(result["media"][0]["data"])
+    assert (width, height, rate, len(frames)) == (48, 32, 12, 9)
+
+
+@needs_av
+@pytest.mark.parametrize("extra", [{}, {"condition_frame_indexes_vision": [0, 2], "condition_video_keep": "last"}])
+def test_video_to_video_gives_the_engine_every_frame_and_the_condition_fields(fake_omni, extra):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    source = _engine_u8(fake_video(5, 11, 16, 24))
+    mp4 = _reference_mp4(source, 8)
+    _, _, _, _, source_frames = _open_mp4(mp4)
+    text_ids = engine.tokenizer.encode("continue the shot")
+    result = _run(worker.generate(_media_prompt(text_ids, "video", mp4), {**VIDEO_PARAMS, **extra}))
+
+    (prompt, given), = engine.calls
+    assert prompt["prompt"] == "continue the shot"
+    frames = prompt["multi_modal_data"]["video"]
+    assert len(frames) == 11
+    for frame, want in zip(frames, source_frames):
+        np.testing.assert_array_equal(np.asarray(frame.convert("RGB")), want)
+    assert given[0].extra_args == {"flow_shift": 7.0, **extra}
+    assert result["settings"]["condition_sha256"] == hashlib.sha256(mp4).hexdigest()
+
+
+@needs_av
+def test_a_tensor_of_media_bytes_and_of_token_ids_is_taken(fake_omni):
+    torch = pytest.importorskip("torch")
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+    ids = [*engine.tokenizer.encode("x"), MEDIA_PLACEHOLDER_IDS["image"]]
+    prompt = {"prompt_token_ids": torch.tensor(ids),
+              "multi_modal_data": {"image": torch.frombuffer(bytearray(png), dtype=torch.uint8)}}
+    result = _run(worker.generate(prompt, {"output_modality": "video", "size": "16x16", "num_frames": 2}))
+    assert engine.calls[0][0]["prompt"] == "x"
+    assert result["settings"]["condition_sha256"] == hashlib.sha256(png).hexdigest()
+
+
+def _bad_video_cases():
+    if av is None or PIL_Image is None:
+        return [("p", {})]  # the test is skipped; the cases need PyAV and Pillow to build
+    png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+    mp4 = _reference_mp4(np.zeros((3, 16, 16, 3), dtype=np.uint8), 8)
+    ids = FakeTokenizer().encode("text")
+    image, video = MEDIA_PLACEHOLDER_IDS["image"], MEDIA_PLACEHOLDER_IDS["video"]
+    v = {"output_modality": "video"}
+    return [
+        ("p", {**v, "temperature": 1.0}),
+        ("p", {**v, "size": "33x16"}),
+        ("p", {**v, "size": "16"}),
+        ("p", {**v, "num_frames": 0}),
+        ("p", {**v, "num_frames": 2.0}),
+        ("p", {**v, "num_frames": True}),
+        ("p", {**v, "fps": 0}),
+        ("p", {**v, "fps": float("nan")}),
+        ("p", {**v, "fps": "24"}),
+        ("p", {**v, "num_inference_steps": 0}),
+        ("p", {**v, "guidance_scale": "4"}),
+        ("p", {**v, "flow_shift": float("inf")}),
+        ("p", {**v, "seed": 1.5}),
+        ("p", {**v, "condition_frame_indexes_vision": [0]}),
+        ("p", {**v, "condition_video_keep": "first"}),
+        (_media_prompt(ids, "image", png), {**v, "condition_video_keep": "last"}),
+        (_media_prompt(ids, "video", mp4), {**v, "condition_frame_indexes_vision": []}),
+        (_media_prompt(ids, "video", mp4), {**v, "condition_frame_indexes_vision": [-1]}),
+        (_media_prompt(ids, "video", mp4), {**v, "condition_frame_indexes_vision": [0, 0]}),
+        (_media_prompt(ids, "video", mp4), {**v, "condition_frame_indexes_vision": "0,1"}),
+        (_media_prompt(ids, "video", mp4), {**v, "condition_video_keep": "middle"}),
+        ({"prompt_token_ids": [*ids, image], "multi_modal_data": {"image": [png, png]}}, v),
+        ({"prompt_token_ids": [*ids, image, video], "multi_modal_data": {"image": [png], "video": [mp4]}}, v),
+        ({"prompt_token_ids": [*ids, image], "multi_modal_data": {"audio": [png]}}, v),
+        ({"prompt_token_ids": ids, "multi_modal_data": {"image": [png]}}, v),
+        ({"prompt_token_ids": [*ids, video], "multi_modal_data": {"image": [png]}}, v),
+        ({"prompt_token_ids": [image], "multi_modal_data": {"image": [png]}}, v),
+        ({"prompt_token_ids": [*ids, image], "multi_modal_data": {"image": [b"not an image"]}}, v),
+        ({"prompt_token_ids": [*ids, video], "multi_modal_data": {"video": [b"not a video"]}}, v),
+        ({"prompt_token_ids": [*ids, image], "multi_modal_data": {"image": [png]}, "extra": 1}, v),
+        ([1, 2, 3], v),
+        ("", v),
+        (None, v),
+    ]
+
+
+@needs_av
+@pytest.mark.parametrize("prompt,params", _bad_video_cases())
+def test_malformed_video_requests_are_refused_before_the_engine(fake_omni, prompt, params):
+    worker = _ready_worker()
+    with pytest.raises(ValueError):
+        _run(worker.generate(prompt, params))
+    assert fake_omni.instances[0].calls == []
+
+
+@needs_av
+def test_an_image_request_still_refuses_a_media_prompt(fake_omni):
+    worker = _ready_worker()
+    png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+    with pytest.raises(ValueError):
+        _run(worker.generate(_media_prompt([1001], "image", png), {"output_modality": "image"}))
+    assert fake_omni.instances[0].calls == []
+
+
+@needs_av
+def test_encode_mp4_writes_one_h264_stream_of_the_frames():
+    frames = _engine_u8(fake_video(1, 4, 16, 32))
+    codec, width, height, rate, decoded = _open_mp4(encode_mp4(frames, 24))
+    assert (codec, width, height, rate, len(decoded)) == ("h264", 32, 16, 24, 4)
+    _assert_frames_match(decoded, fake_video(1, 4, 16, 32), 24)
+
+
+@needs_av
+@pytest.mark.parametrize("shape", ["list", "bare", "frames", "tensor", "request_output"])
+def test_the_engine_video_is_read_in_each_output_shape(fake_omni, shape):
+    torch = pytest.importorskip("torch")
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    video = fake_video(4, 3, 16, 16)
+
+    async def generate(prompt, request_id="", *, sampling_params_list=None):
+        engine.calls.append((prompt, sampling_params_list))
+        images = {"list": [video], "bare": video, "frames": list(video[0]),
+                  "tensor": [torch.from_numpy(video)], "request_output": None}[shape]
+        if shape == "request_output":
+            yield SimpleNamespace(images=[], request_output=SimpleNamespace(images=[video]))
+        else:
+            yield SimpleNamespace(images=images)
+
+    engine.generate = generate
+    result = _run(worker.generate("p", {"output_modality": "video", "size": "16x16", "num_frames": 3, "fps": 8}))
+    _, width, height, rate, frames = _open_mp4(result["media"][0]["data"])
+    assert (width, height, rate, len(frames)) == (16, 16, 8, 3)
+    _assert_frames_match(frames, video, 8)
+
+
+# ---------------------------------------------------------------- video bounds and checks
+
+omni_module = sys.modules["arctic_platform.inference.server.omni_worker"]
+
+
+def _v2v_request(engine, frames=11, height=16, width=24):
+    mp4 = _reference_mp4(_engine_u8(fake_video(5, frames, height, width)), 8)
+    return _media_prompt(engine.tokenizer.encode("continue"), "video", mp4)
+
+
+def _count_decoded(monkeypatch):
+    decoded = []
+    original = omni_module._rgb_frame
+
+    def counting(frame):
+        decoded.append(1)
+        return original(frame)
+
+    monkeypatch.setattr(omni_module, "_rgb_frame", counting)
+    return decoded
+
+
+@needs_av
+def test_an_over_long_conditioning_video_is_refused_and_decoding_stops_at_the_frame_cap(fake_omni, monkeypatch):
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_VIDEO_FRAMES", 4)
+    decoded = _count_decoded(monkeypatch)
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    with pytest.raises(ValueError, match="too long"):
+        _run(worker.generate(_v2v_request(engine, frames=40), dict(VIDEO_PARAMS)))
+    assert engine.calls == [] and len(decoded) == 4
+    assert worker.num_waiting_reqs() == 0
+
+
+@needs_av
+def test_a_conditioning_video_over_the_byte_cap_is_refused_and_decoding_stops_there(fake_omni, monkeypatch):
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_VIDEO_BYTES", 3 * 16 * 24 * 3)
+    decoded = _count_decoded(monkeypatch)
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    with pytest.raises(ValueError, match="too long"):
+        _run(worker.generate(_v2v_request(engine, frames=30), dict(VIDEO_PARAMS)))
+    assert engine.calls == [] and len(decoded) == 3
+
+
+@needs_av
+def test_a_conditioning_video_at_the_caps_is_taken_whole(fake_omni, monkeypatch):
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_VIDEO_FRAMES", 11)
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_VIDEO_BYTES", 11 * 16 * 24 * 3)
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    _run(worker.generate(_v2v_request(engine, frames=11), dict(VIDEO_PARAMS)))
+    assert len(engine.calls[0][0]["multi_modal_data"]["video"]) == 11
+
+
+def _i2v_request(engine, size=8):
+    return _media_prompt(engine.tokenizer.encode("x"), "image", _png(np.zeros((size, size, 3), dtype=np.uint8)))
+
+
+def _free_slots(worker):
+    return worker._media_slots._value
+
+
+@needs_av
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_a_replica_holds_at_most_its_slots_of_conditioning_media_and_counts_every_request(
+    fake_omni, monkeypatch, modality
+):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    holding, peak, waiting = [0], [0], []
+    name = "_decode_image" if modality == "image" else "_decode_video"
+    original_decode = getattr(omni_module, name)
+
+    def decode(data):
+        holding[0] += 1
+        peak[0] = max(peak[0], holding[0])
+        return original_decode(data)
+
+    monkeypatch.setattr(omni_module, name, decode)
+    original_generate = engine.generate
+
+    async def generate(prompt, **kwargs):
+        waiting.append(worker.num_waiting_reqs())
+        await asyncio.sleep(0.05)
+        async for output in original_generate(prompt, **kwargs):
+            yield output
+        holding[0] -= 1
+
+    engine.generate = generate
+    request = _i2v_request if modality == "image" else _v2v_request
+
+    async def many():
+        results = await asyncio.gather(*[worker.generate(request(engine), dict(VIDEO_PARAMS)) for _ in range(5)])
+        return results, _free_slots(worker)
+
+    results, free = _run(many())
+    assert len(results) == 5 and all(r["media"][0]["type"] == "video" for r in results)
+    assert peak[0] == omni_module._CONDITION_MEDIA_SLOTS
+    assert max(waiting) == 5 and worker.num_waiting_reqs() == 0
+    assert free == omni_module._CONDITION_MEDIA_SLOTS
+
+
+def _gated_engine(engine):
+    """The fake engine, waiting on a gate before it answers; counts the calls inside it at once."""
+    gate, inside, peak = asyncio.Event(), [0], [0]
+    original_generate = engine.generate
+
+    async def generate(prompt, **kwargs):
+        engine.calls.append((prompt, kwargs.get("sampling_params_list")))
+        inside[0] += 1
+        peak[0] = max(peak[0], inside[0])
+        try:
+            await gate.wait()
+            async for output in original_generate(prompt, **kwargs):
+                yield output
+        finally:
+            inside[0] -= 1
+
+    engine.generate = generate
+    return gate, peak
+
+
+async def _until(condition, timeout=5.0):
+    for _ in range(int(timeout / 0.01)):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+@needs_av
+def test_requests_cancelled_while_waiting_for_a_slot_take_none_and_free_none(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    slots = omni_module._CONDITION_MEDIA_SLOTS
+
+    async def scenario():
+        gate, peak = _gated_engine(engine)
+        holders = [asyncio.ensure_future(worker.generate(_v2v_request(engine), dict(VIDEO_PARAMS)))
+                   for _ in range(slots)]
+        await _until(lambda: len(engine.calls) == slots)
+        waiters = [asyncio.ensure_future(worker.generate(_v2v_request(engine), dict(VIDEO_PARAMS))) for _ in range(3)]
+        await _until(lambda: worker.num_waiting_reqs() == slots + 3)
+        for waiter in waiters:
+            waiter.cancel()
+        assert all(isinstance(r, asyncio.CancelledError)
+                   for r in await asyncio.gather(*waiters, return_exceptions=True))
+        assert _free_slots(worker) == 0 and worker.num_waiting_reqs() == slots
+        gate.set()
+        await asyncio.gather(*holders)
+        assert _free_slots(worker) == slots and worker.num_waiting_reqs() == 0
+        # The limit still holds afterwards.
+        engine.calls.clear()
+        peak[0] = 0
+        await asyncio.gather(*[worker.generate(_v2v_request(engine), dict(VIDEO_PARAMS)) for _ in range(5)])
+        return peak[0], _free_slots(worker)
+
+    peak, free = _run(scenario())
+    assert 1 <= peak <= slots and free == slots and worker.num_waiting_reqs() == 0
+
+
+@needs_av
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_a_request_cancelled_while_decoding_keeps_its_slot_until_the_decode_finishes(fake_omni, monkeypatch, modality):
+    import threading
+
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    started, finish = threading.Event(), threading.Event()
+    name = "_decode_image" if modality == "image" else "_decode_video"
+    original_decode = getattr(omni_module, name)
+
+    def slow_decode(data):
+        started.set()
+        finish.wait(10)
+        return original_decode(data)
+
+    monkeypatch.setattr(omni_module, name, slow_decode)
+    request = _i2v_request if modality == "image" else _v2v_request
+    slots = omni_module._CONDITION_MEDIA_SLOTS
+
+    async def scenario():
+        task = asyncio.ensure_future(worker.generate(request(engine), dict(VIDEO_PARAMS)))
+        await _until(started.is_set)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        held = (_free_slots(worker), worker.num_waiting_reqs())
+        finish.set()
+        await _until(lambda: _free_slots(worker) == slots)
+        return held
+
+    held = _run(scenario())
+    assert held == (slots - 1, 0)
+    assert engine.calls == [] and _free_slots(worker) == slots and worker.num_waiting_reqs() == 0
+
+
+@needs_av
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_a_request_cancelled_during_the_engine_call_frees_its_slot(fake_omni, modality):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    request = _i2v_request if modality == "image" else _v2v_request
+
+    async def scenario():
+        _gated_engine(engine)  # never opened
+        task = asyncio.ensure_future(worker.generate(request(engine), dict(VIDEO_PARAMS)))
+        await _until(lambda: len(engine.calls) == 1)
+        assert _free_slots(worker) == omni_module._CONDITION_MEDIA_SLOTS - 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return _free_slots(worker), worker.num_waiting_reqs()
+
+    assert _run(scenario()) == (omni_module._CONDITION_MEDIA_SLOTS, 0)
+
+
+@needs_av
+@pytest.mark.parametrize("case", ["engine_error", "bad_video", "bad_image", "image_too_large", "video_too_long"])
+def test_an_engine_or_decode_error_frees_the_slot(fake_omni, monkeypatch, case):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_IMAGE_PIXELS", 63)
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_VIDEO_FRAMES", 4)
+    ids = engine.tokenizer.encode("x")
+    prompt = {
+        "engine_error": _v2v_request(engine, frames=3),
+        "bad_video": _media_prompt(ids, "video", b"not a video"),
+        "bad_image": _media_prompt(ids, "image", b"not an image"),
+        "image_too_large": _i2v_request(engine, size=8),
+        "video_too_long": _v2v_request(engine, frames=5),
+    }[case]
+    if case == "engine_error":
+        async def generate(prompt, **kwargs):
+            engine.calls.append(prompt)
+            raise RuntimeError("EngineDeadError")
+            yield  # pragma: no cover
+
+        engine.generate = generate
+
+    async def scenario():
+        with pytest.raises(RuntimeError if case == "engine_error" else ValueError):
+            await worker.generate(prompt, dict(VIDEO_PARAMS))
+        return _free_slots(worker), worker.num_waiting_reqs()
+
+    assert _run(scenario()) == (omni_module._CONDITION_MEDIA_SLOTS, 0)
+    assert len(engine.calls) == (1 if case == "engine_error" else 0)
+
+
+@needs_av
+def test_a_conditioning_image_over_the_pixel_cap_is_refused_from_its_header(fake_omni, monkeypatch):
+    from PIL import ImageFile
+
+    loads = []
+    original_load = ImageFile.ImageFile.load
+
+    def counting_load(self, *args, **kwargs):
+        loads.append(self.size)
+        return original_load(self, *args, **kwargs)
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", counting_load)
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_IMAGE_PIXELS", 8 * 8 - 1)
+    with pytest.raises(ValueError, match="too large"):
+        _run(worker.generate(_i2v_request(engine, size=8), dict(VIDEO_PARAMS)))
+    assert loads == [] and engine.calls == []
+    monkeypatch.setattr(omni_module, "_MAX_CONDITION_IMAGE_PIXELS", 8 * 8)
+    _run(worker.generate(_i2v_request(engine, size=8), dict(VIDEO_PARAMS)))
+    assert loads and set(loads) == {(8, 8)} and len(engine.calls) == 1
+
+
+@needs_av
+def test_decoding_and_encoding_run_off_the_event_loop_and_count_as_load(fake_omni, monkeypatch):
+    import threading
+
+    seen = {}
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    for name in ("_decode_image", "_finish_video"):
+        original = getattr(omni_module, name)
+
+        def wrapped(*args, _name=name, _original=original):
+            seen[_name] = (threading.current_thread() is threading.main_thread(), worker.num_waiting_reqs())
+            return _original(*args)
+
+        monkeypatch.setattr(omni_module, name, wrapped)
+    png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+    _run(worker.generate(_media_prompt(engine.tokenizer.encode("x"), "image", png), dict(VIDEO_PARAMS)))
+    assert seen == {"_decode_image": (False, 1), "_finish_video": (False, 1)}
+    assert worker.num_waiting_reqs() == 0
+
+
+@needs_av
+@pytest.mark.parametrize("defaults", [FakeDiffusionParams(width=63, height=48), FakeDiffusionParams(width=0),
+                                      FakeDiffusionParams(width=64, height=None)])
+def test_a_default_size_an_mp4_cannot_take_is_refused_before_the_engine(fake_omni, defaults):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    engine.default_sampling_params_list = [defaults]
+    with pytest.raises(ValueError, match="width and height"):
+        _run(worker.generate("p", {"output_modality": "video"}))
+    assert engine.calls == []
+    # The request's own size still wins over such a default.
+    result = _run(worker.generate("p", {"output_modality": "video", "size": "16x16", "num_frames": 2}))
+    assert result["settings"]["size"] == "16x16"
+
+
+@needs_av
+@pytest.mark.parametrize("returned", [(9, 32, 46), (9, 30, 48), (8, 32, 48)])
+def test_engine_frames_of_another_size_or_too_few_are_refused(fake_omni, returned):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+
+    async def generate(prompt, request_id="", *, sampling_params_list=None):
+        engine.calls.append((prompt, sampling_params_list))
+        yield SimpleNamespace(images=[fake_video(1, *returned)])
+
+    engine.generate = generate
+    with pytest.raises(RuntimeError, match="returned"):
+        _run(worker.generate("p", dict(VIDEO_PARAMS)))
+    assert worker.num_waiting_reqs() == 0
+
+
+@needs_av
+def test_the_echoed_size_is_the_generated_frames_when_the_engine_picks_it(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    engine.default_sampling_params_list = [FakeDiffusionParams(width=None, height=None)]
+
+    async def generate(prompt, request_id="", *, sampling_params_list=None):
+        engine.calls.append((prompt, sampling_params_list))
+        yield SimpleNamespace(images=[fake_video(1, 9, 24, 40)])
+
+    engine.generate = generate
+    result = _run(worker.generate("p", {"output_modality": "video", "num_frames": 9}))
+    assert result["settings"]["size"] == "40x24"
+    _, width, height, _, frames = _open_mp4(result["media"][0]["data"])
+    assert (width, height, len(frames)) == (40, 24, 9)
+
+
+# ---------------------------------------------------------------- video generation limits
+
+
+def _video_request(**settings):
+    return {**VIDEO_PARAMS, **settings}
+
+
+@needs_av
+@pytest.mark.parametrize("size, allowed", [("48x32", True), ("50x32", False), ("48x34", False)])
+def test_a_video_over_the_pixel_cap_is_refused_before_the_engine(fake_omni, size, allowed):
+    worker = _limited_worker(max_pixels_per_frame=48 * 32)
+    if allowed:
+        assert _run(worker.generate("p", _video_request(size=size)))["settings"]["size"] == size
+        return
+    with pytest.raises(ValueError, match="generation_limits.max_pixels_per_frame"):
+        _run(worker.generate("p", _video_request(size=size)))
+    assert fake_omni.instances[0].calls == []
+
+
+@needs_av
+@pytest.mark.parametrize("frames, allowed", [(253, True), (254, False)])
+def test_a_video_over_the_default_frame_cap_is_refused_before_the_engine(fake_omni, frames, allowed):
+    worker = _limited_worker()
+    request = _video_request(size="16x16", num_frames=frames, num_inference_steps=1)
+    if allowed:
+        assert _run(worker.generate("p", request))["settings"]["num_frames"] == frames
+        return
+    with pytest.raises(ValueError, match="num_frames 254 is over this job's cap of 253"):
+        _run(worker.generate("p", request))
+    assert fake_omni.instances[0].calls == []
+
+
+@needs_av
+@pytest.mark.parametrize("frames, allowed", [(9, True), (10, False)])
+def test_a_video_over_a_configured_frame_cap_is_refused_before_the_engine(fake_omni, frames, allowed):
+    worker = _limited_worker(max_num_frames=9)
+    if allowed:
+        assert _run(worker.generate("p", _video_request(num_frames=frames)))["settings"]["num_frames"] == frames
+        return
+    with pytest.raises(ValueError, match="generation_limits.max_num_frames"):
+        _run(worker.generate("p", _video_request(num_frames=frames)))
+    assert fake_omni.instances[0].calls == []
+
+
+@needs_av
+@pytest.mark.parametrize("steps, allowed", [(100, True), (101, False)])
+def test_a_video_over_the_step_cap_is_refused_before_the_engine(fake_omni, steps, allowed):
+    worker = _limited_worker()
+    if allowed:
+        result = _run(worker.generate("p", _video_request(num_inference_steps=steps)))
+        assert result["settings"]["num_inference_steps"] == steps
+        return
+    with pytest.raises(ValueError, match="generation_limits.max_num_inference_steps"):
+        _run(worker.generate("p", _video_request(num_inference_steps=steps)))
+    assert fake_omni.instances[0].calls == []
+
+
+@needs_av
+@pytest.mark.parametrize("cap, allowed", [(189, True), (188, False)])
+def test_the_default_frame_count_of_a_request_without_num_frames_is_capped_too(fake_omni, cap, allowed):
+    worker = _limited_worker(max_num_frames=cap)
+    fake_omni.instances[0].default_sampling_params_list = [FakeDiffusionParams(width=16, height=16)]
+    request = {"output_modality": "video", "seed": 1, "num_inference_steps": 1}
+    if allowed:
+        assert _run(worker.generate("p", request))["settings"]["num_frames"] == 189
+        return
+    with pytest.raises(ValueError, match="num_frames 189 is over this job's cap of 188"):
+        _run(worker.generate("p", request))
+    assert fake_omni.instances[0].calls == []

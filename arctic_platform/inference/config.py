@@ -11,7 +11,7 @@ import re
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 
@@ -36,6 +36,9 @@ class OmniGenerationLimits(BaseModel):
 
     - ``max_pixels_per_frame``: 1024 x 1024, its text-to-image default size and the largest size it names (its video
       sizes, ``VIDEO_RES_SIZE_INFO`` in ``cosmos3/utils.py``, top out at 1280 x 720).
+    - ``max_num_frames``: 253, the most frames Cosmos3 is trained on. A video request without ``num_frames`` gets the
+      pipeline's text-to-video default, 189 (``omni_worker.COSMOS3_T2V_DEFAULT_NUM_FRAMES``), and this cap applies to
+      it too.
     - ``max_num_inference_steps``: 100, twice its largest default step count (50, text-to-image; 35 for video). The
       pipeline publishes no maximum, so this is a bound on work, not a model limit.
     """
@@ -43,14 +46,18 @@ class OmniGenerationLimits(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_pixels_per_frame: int = Field(default=1024 * 1024, gt=0)
+    max_num_frames: int = Field(default=253, gt=0)
     max_num_inference_steps: int = Field(default=100, gt=0)
 
 
 # The ModelConfig fields a vllm_omni job may set: OmniInferenceWorker builds AsyncOmni from extra_engine_kwargs
 # alone and drops every other field, so those are refused at anything but their default (validate_omni_fields).
-# model is the engine's model; engine and generation_limits pick the worker and bound its requests; extra_env reaches
+# model is the engine's model; engine and generation_limits pick the worker and bound its requests; guardrails becomes
+# the engine's model_config.guardrails; extra_env reaches
 # the worker's environment; max_num_seqs is the pool's per-replica admission capacity.
-_OMNI_FIELDS = frozenset({"model", "engine", "generation_limits", "extra_engine_kwargs", "extra_env", "max_num_seqs"})
+_OMNI_FIELDS = frozenset(
+    {"model", "engine", "generation_limits", "guardrails", "extra_engine_kwargs", "extra_env", "max_num_seqs"}
+)
 # vLLM-Omni's DiffusionParallelConfig degrees whose product is the GPUs one engine spans when num_gpus is not given.
 _OMNI_PARALLEL_DEGREES = (
     "pipeline_parallel_size", "data_parallel_size", "tensor_parallel_size", "cfg_parallel_size",
@@ -122,12 +129,17 @@ class ModelConfig(BaseModel):
 
     model: str = Field(description="Model name, HuggingFace ID, or local path")
     # Which engine serves the model: "vllm" (InferenceWorker) or "vllm_omni"
-    # (OmniInferenceWorker, text-to-image). Picks the worker class; never an
+    # (OmniInferenceWorker, text-to-image and video). Picks the worker class; never an
     # engine argument, so to_engine_kwargs() leaves it out.
     engine: Literal["vllm", "vllm_omni"] = Field(default="vllm", exclude=True)
     # vLLM-Omni only: the worker's caps on one request (OmniGenerationLimits); None takes their defaults.
     # Reaches the worker in to_engine_kwargs(), never AsyncOmni.
     generation_limits: OmniGenerationLimits | None = Field(default=None, exclude=True)
+    # vLLM-Omni only: the engine's server-level guardrail gate, given to it as
+    # model_config={"guardrails": <value>}. None passes nothing, so vLLM-Omni's
+    # own default applies. Not a vLLM engine argument: to_engine_kwargs() adds
+    # it only when set, and OmniInferenceWorker turns it into model_config.
+    guardrails: StrictBool | None = Field(default=None, exclude=True)
     tensor_parallel_size: int = 1
     # Pipeline-parallel stages. world_size = tensor_parallel_size *
     # pipeline_parallel_size ranks; the pool sizes its GPU reservation / PG and
@@ -245,6 +257,26 @@ class ModelConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_guardrails(self) -> ModelConfig:
+        if self.engine == "vllm_omni" and "guardrails" in self.extra_engine_kwargs:
+            raise ValueError("set guardrails, not extra_engine_kwargs.guardrails")
+        if self.guardrails is None:
+            return self
+        if self.engine != "vllm_omni":
+            raise ValueError(f"guardrails applies only to engine 'vllm_omni', not {self.engine!r}")
+        model_config = self.extra_engine_kwargs.get("model_config")
+        if model_config is None:
+            return self
+        if not isinstance(model_config, dict):
+            raise ValueError("extra_engine_kwargs.model_config must be a mapping when guardrails is set")
+        if "guardrails" in model_config and model_config["guardrails"] is not self.guardrails:
+            raise ValueError(
+                f"guardrails={self.guardrails} conflicts with "
+                f"extra_engine_kwargs.model_config.guardrails={model_config['guardrails']!r}"
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_omni_fields(self) -> ModelConfig:
         if self.engine != "vllm_omni":
             if self.generation_limits is not None:
@@ -301,6 +333,8 @@ class ModelConfig(BaseModel):
                 raise ValueError("text_config_overrides cannot be combined with extra_engine_kwargs.hf_overrides")
             # Resolved in the worker: the coordinator calling this may not have the model files.
             kwargs["text_config_overrides"] = self.text_config_overrides
+        if self.guardrails is not None:
+            kwargs["guardrails"] = self.guardrails
         if not arctic_inference_effective_enabled(self.extra_env):
             kwargs.pop("forest_cascade_attn_configs", None)
         if self.engine == "vllm_omni":

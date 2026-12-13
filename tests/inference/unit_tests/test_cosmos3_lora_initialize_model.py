@@ -22,6 +22,7 @@ that takes ``*args, **kwargs`` gets neither and fails in the upstream constructo
 
 from __future__ import annotations
 
+import json
 import socket
 
 import pytest
@@ -33,16 +34,20 @@ transformers = pytest.importorskip("transformers")
 if "cosmos3_omni" not in transformers.models.auto.configuration_auto.CONFIG_MAPPING_NAMES:
     pytest.skip("this transformers has no cosmos3_omni", allow_module_level=True)
 
+from safetensors.torch import save_file  # noqa: E402
 from transformers import AutoConfig  # noqa: E402
 from vllm.config import DeviceConfig  # noqa: E402
+from vllm.config import LoadConfig  # noqa: E402
 from vllm.config import LoRAConfig  # noqa: E402
 from vllm.config import ModelConfig  # noqa: E402
 from vllm.config import VllmConfig  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader  # noqa: E402
 from vllm.model_executor.model_loader.utils import initialize_model  # noqa: E402
 
 from arctic_platform.inference.vllm.cosmos3_lora_model import HF_LM_PREFIX  # noqa: E402
+from arctic_platform.inference.vllm.cosmos3_lora_model import ROOT_WEIGHT_PATTERNS  # noqa: E402
 from arctic_platform.inference.vllm.cosmos3_lora_model import Cosmos3LoRAForConditionalGeneration  # noqa: E402
 
 LAYERS = 2
@@ -119,8 +124,8 @@ def single_rank():
     parallel_state.destroy_distributed_environment()
 
 
-def _build(model_dir, lora_config):
-    model_config = ModelConfig(
+def _model_config(model_dir):
+    return ModelConfig(
         model=model_dir,
         tokenizer=model_dir,
         skip_tokenizer_init=True,
@@ -128,6 +133,10 @@ def _build(model_dir, lora_config):
         max_model_len=128,
         enforce_eager=True,
     )
+
+
+def _build(model_dir, lora_config):
+    model_config = _model_config(model_dir)
     vllm_config = VllmConfig(
         model_config=model_config, device_config=DeviceConfig(device="cpu"), lora_config=lora_config
     )
@@ -166,3 +175,54 @@ def test_cosmos3_lora_model_builds_through_vllm_initialize_model_without_lora(mo
     modules = {name for name, _ in model.named_modules()}
     (mapped,) = model.hf_to_vllm_mapper.apply_list(["layers.0.self_attn.o_proj.weight"])
     assert mapped[: -len(".weight")] in modules
+
+
+# Flat tensor names, as the checkpoint's own shards and a ``save_pretrained`` export name them.
+_TEXT_TENSOR = "layers.0.self_attn.o_proj.weight"
+_VISION_TENSOR = "blocks.0.attn.proj.weight"
+
+
+def _write_shard(path, name):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file({name: torch.zeros(2, 2)}, str(path))
+
+
+def _weights_read(model_dir, model):
+    loader = DefaultModelLoader(LoadConfig())
+    return {name for name, _ in loader.get_all_weights(_model_config(model_dir), model)}
+
+
+def test_cosmos3_lora_model_reads_the_checkpoints_own_folders(tmp_path, single_rank):
+    _tiny_config().save_pretrained(tmp_path)
+    _write_shard(tmp_path / "transformer" / "model.safetensors", _TEXT_TENSOR)
+    _write_shard(tmp_path / "vision_encoder" / "model.safetensors", _VISION_TENSOR)
+    index = {"transformer/model.safetensors": _TEXT_TENSOR, "vision_encoder/model.safetensors": _VISION_TENSOR}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {name: shard for shard, name in index.items()}})
+    )
+    model = _build(str(tmp_path), LoRAConfig(max_lora_rank=8, max_loras=1))
+    assert model.allow_patterns_overrides == Cosmos3LoRAForConditionalGeneration.allow_patterns_overrides
+    assert model.allow_patterns_overrides != ROOT_WEIGHT_PATTERNS
+    assert _weights_read(str(tmp_path), model) == {_TEXT_TENSOR, _VISION_TENSOR}
+
+
+def test_cosmos3_lora_model_reads_a_root_sharded_checkpoint(tmp_path, single_rank):
+    # A save_pretrained export: the same flat names, sharded at the root, an adapter in a subfolder.
+    _tiny_config().save_pretrained(tmp_path)
+    _write_shard(tmp_path / "model-00001-of-00002.safetensors", _TEXT_TENSOR)
+    _write_shard(tmp_path / "model-00002-of-00002.safetensors", _VISION_TENSOR)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    _TEXT_TENSOR: "model-00001-of-00002.safetensors",
+                    _VISION_TENSOR: "model-00002-of-00002.safetensors",
+                },
+            }
+        )
+    )
+    _write_shard(tmp_path / "default" / "adapter_model.safetensors", "lora_A.weight")
+    model = _build(str(tmp_path), LoRAConfig(max_lora_rank=8, max_loras=1))
+    assert model.allow_patterns_overrides == ROOT_WEIGHT_PATTERNS
+    assert _weights_read(str(tmp_path), model) == {_TEXT_TENSOR, _VISION_TENSOR}

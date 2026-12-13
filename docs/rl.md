@@ -99,7 +99,7 @@ client2 = create_arctic_rl_client(rc)
 | `training_config` | `None` | Optimizer / scheduler / `training_horizon` |
 | `log_prob_ds_config` | `None` | Log-prob DeepSpeed engine |
 | `ds_worker_config` | `None` | Worker knobs, including **`zorro_train_enable`** |
-| `vllm_config` | `None` | Sampling / vLLM log-prob; `engine: "vllm_omni"` samples images ([below](#image-sampling-vllm-omni)) |
+| `vllm_config` | `None` | Sampling / vLLM log-prob; `engine: "vllm_omni"` samples images and video ([below](#image-and-video-sampling-vllm-omni)) |
 | `arctic_inference_config` | `None` | **`zorro_inference`**, speculative decoding |
 | `checkpoint_path` | `None` | Required for new training jobs |
 | `full_determinism` / `seed` | `False` / `42` | Reproducibility |
@@ -130,9 +130,9 @@ Async methods on the Ray client from `create_arctic_rl_client`:
 
 `save_weights(path)` is a stub on-prem (not implemented for disk reload yet).
 
-## Image sampling (vLLM-Omni)
+## Image and video sampling (vLLM-Omni)
 
-A sampling job serves images instead of text when its `vllm_config` sets
+A sampling job serves images and video instead of text when its `vllm_config` sets
 `engine: "vllm_omni"`. The sampling pool then runs `OmniInferenceWorker`
 (`arctic_platform/inference/server/omni_worker.py`), which builds one
 vLLM-Omni `AsyncOmni` engine per replica. Every other job keeps the vLLM
@@ -148,7 +148,9 @@ vLLM-Omni `AsyncOmni` engine per replica. Every other job keeps the vLLM
 | `extra_engine_kwargs.num_gpus` | product of the parallel degrees | GPUs one replica's engine spans. The pool reserves this many GPUs per replica and always gives the engine `num_gpus`. Must be a positive integer and a multiple of the degrees' product |
 | `extra_engine_kwargs.parallel_config` | none | A mapping of vLLM-Omni `DiffusionParallelConfig` fields (`tensor_parallel_size`, `cfg_parallel_size`, `ulysses_degree`, `ring_degree`, ...). The flat stage keys (`cfg_parallel_size`, `ulysses_degree`, ...) work too when it is absent. With `use_hsdp`, `num_gpus` is required |
 | `generation_limits.max_pixels_per_frame` | `1048576` (1024 x 1024) | Largest `width * height` a request may run with |
+| `generation_limits.max_num_frames` | `253` | Most frames a video request may run with: the most Cosmos3 is trained on |
 | `generation_limits.max_num_inference_steps` | `100` | Most denoising steps a request may run with |
+| `guardrails` | `None` | `true` or `false`: reaches the engine as `model_config={"guardrails": ...}`, merged into any `extra_engine_kwargs.model_config`. `None` passes nothing, so vLLM-Omni's default applies. Refused on engine `"vllm"`, as `extra_engine_kwargs.guardrails`, and when it disagrees with `extra_engine_kwargs.model_config.guardrails` |
 | `max_num_seqs`, `extra_env` | as for vLLM | Per-replica admission capacity; worker environment |
 
 `AsyncOmni` is built from `model` and `extra_engine_kwargs` only. Every other
@@ -194,6 +196,65 @@ One result per prompt:
 ```
 
 `settings` is what the engine was given, including the seed it picked.
+
+### Video requests
+
+`sampling_params` with `output_modality: "video"`:
+
+| Key | Default | Notes |
+|-----|---------|-------|
+| `size` | the engine's | `"WxH"`, even width and height (H.264 yuv420p) |
+| `num_frames` | `189` | Positive integer. Without it the request gets Cosmos3's text-to-video length, not the one frame of the engine's default params |
+| `fps` | the engine's frame rate, else `24` | Positive number. Also sets the params' `frame_rate` |
+| `num_inference_steps` | the engine's | Positive integer |
+| `guidance_scale`, `flow_shift` | the engine's | Finite numbers |
+| `seed` | random | Integer |
+| `condition_frame_indexes_vision` | none | Video-to-video only: a non-empty list of distinct non-negative latent frame indexes |
+| `condition_video_keep` | none | Video-to-video only: `"first"` or `"last"` |
+
+A text prompt is text-to-video. A media prompt is image- or video-to-video.
+The RL client's `generate` takes text and token-id prompts only; a media
+prompt goes to the sampling pool's `generate` (`ReplicaPool.generate`, which
+takes media prompt dicts), with the placeholder ids the pool's workers report:
+
+```python
+ids = await pool.media_modalities()  # {"image": 2**31 - 2, "video": 2**31 - 1}
+prompt = {
+    "prompt_token_ids": [*text_token_ids, ids["image"]],  # the text plus exactly one placeholder
+    "multi_modal_data": {"image": [png_or_jpeg_bytes]},   # or {"video": [mp4_bytes]} with ids["video"]
+}
+```
+
+The text is the token ids without the placeholder, decoded with the engine's
+tokenizer. Exactly one image or video is taken, as the encoded file's bytes;
+the engine gets the image as a PIL image and the video as its decoded frames.
+
+Refused before the engine is called: an unknown key or a malformed value; a
+condition key without a conditioning video; a media prompt with other keys,
+another modality, more or fewer than one item or placeholder, the wrong
+placeholder or no text; media that does not decode; a conditioning video over
+1024 frames or 1 GiB decoded, or an image over 2**26 pixels; and a size, frame
+count or step count over `generation_limits` (the size and step count the
+request runs with, its own or the engine's default; the frame count, its own
+or 189). At most two conditioning images or videos per replica are decoded or
+held at once.
+
+### Video results
+
+One result per prompt:
+
+```python
+{
+    "text": "", "token_ids": [], "finish_reason": "stop",
+    "media": [{"type": "video", "format": "mp4", "data": b"..."}],  # one H.264 (yuv420p) stream
+    "settings": {"size": "1280x720", "num_frames": 189, "fps": 24.0, "num_inference_steps": 35,
+                 "guidance_scale": 6.0, "flow_shift": 10.0, "seed": 1234,
+                 "condition_sha256": "..."},  # condition_sha256 only for image- or video-to-video
+}
+```
+
+The video has the frames asked for, the first ones when the engine returns
+more; fewer, or frames of another size, are an error.
 
 ## GRPO wire batch (sketch)
 
