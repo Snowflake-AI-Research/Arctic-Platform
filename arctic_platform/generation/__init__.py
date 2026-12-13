@@ -36,6 +36,8 @@ _EXPORTS = {
     "GenerationForwardConfig": "arctic_platform.generation.forward",
     "GenerationTowerConfig": "arctic_platform.generation.tower",
     "load_generation_tensors": "arctic_platform.generation.tower",
+    "publish_policy": "arctic_platform.generation.sync",
+    "reload_policy": "arctic_platform.generation.sync",
     "train_noise_level": "arctic_platform.generation.schedule",
     "train_shift": "arctic_platform.generation.schedule",
     "training_to_checkpoint_name": "arctic_platform.generation.names",
