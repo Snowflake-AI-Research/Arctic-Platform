@@ -15,8 +15,8 @@
 """The ``cosmos3_generator`` loader when a media spec is registered for ``cosmos3_omni``. CPU only.
 
 With such a spec the loader hands the reasoner build to the ``huggingface`` loader. These tests register the Qwen-VL
-media spec for ``cosmos3_omni`` for their own duration (``media_spec`` fixture) and build the generator: the build
-succeeds, the ``huggingface`` loader sees only the options it declares, the settings both
+media spec for ``cosmos3_omni`` for their own duration (``media_spec`` fixture) and build the generator with its own
+options set: the build succeeds, the ``huggingface`` loader sees only the options it declares, the settings both
 loaders share reach the reasoner, and the reasoner equals the one the ``huggingface`` loader and the no-spec path
 build. They assume nothing about which specs this Arctic Platform registers: the spec half sets the entry, the no-spec
 half removes it, each for one test. Built on the tiny random checkpoint in the published Cosmos3 Omni layout
@@ -39,6 +39,7 @@ from arctic_platform.model.loaders import huggingface
 from tests.model import cosmos3_checkpoint as ckpt
 
 LOADER = "cosmos3_generator"
+GENERATION_KEYS = ["moe_gen", "time_embedder", "vae2llm", "llm2vae"]
 GROUPS = {"sp_group": None}
 
 
@@ -75,6 +76,7 @@ def _spec(path, *, loader=LOADER, dtype="bfloat16", attn="sdpa", **kwargs) -> Mo
 
 
 def _generator(path, **kwargs):
+    kwargs.setdefault("loader_options", {"trainable_keys": GENERATION_KEYS})
     return build_model(_spec(path, **kwargs), parallel_groups=GROUPS).model
 
 
@@ -97,18 +99,18 @@ def _assert_same_reasoner(generator, reasoner) -> None:
         assert torch.equal(generator(**_inputs()).logits, reasoner(**_inputs()).logits)
 
 
-# ---- the hand-off ----------------------------------------------------------------------------------------------
+# ---- the hand-off with generator options set -------------------------------------------------------------------
 
 
-def test_the_generator_builds_with_a_registered_media_spec(checkpoint, media_spec, huggingface_calls):
+def test_generator_options_build_with_a_registered_media_spec(checkpoint, media_spec, huggingface_calls):
     model = _generator(checkpoint)
     assert len(huggingface_calls) == 1
-    assert _tower(model)
-    assert all(parameter.requires_grad for parameter in model.parameters())
+    trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+    assert trainable == _tower(model)
 
 
 def test_the_huggingface_loader_sees_only_its_own_options(checkpoint, media_spec, huggingface_calls):
-    spec = _spec(checkpoint)
+    spec = _spec(checkpoint, loader_options={"trainable_keys": GENERATION_KEYS})
     build_model(spec, parallel_groups=GROUPS)
     (ctx,) = huggingface_calls
     assert ctx.spec.loader == "huggingface"
@@ -118,14 +120,13 @@ def test_the_huggingface_loader_sees_only_its_own_options(checkpoint, media_spec
         exclude={"loader", "loader_options"}
     )
     # the generator's own spec is not changed by the hand-off
-    assert spec.loader == LOADER
+    assert spec.loader == LOADER and spec.loader_options == {"trainable_keys": GENERATION_KEYS}
 
 
 def test_an_option_both_loaders_declare_keeps_its_value(checkpoint):
-    # The generator declares no option yet: "generator_only" stands in for one only it declares, and the huggingface
-    # options for a future shared option.
+    # The generator declares no huggingface option today; a spec carrying one stands in for a future shared option.
     spec = _spec(checkpoint).model_copy(
-        update={"loader_options": {"generator_only": 1, "fp32_parity": False, "fp32_residual": False}}
+        update={"loader_options": {"trainable_keys": GENERATION_KEYS, "fp32_parity": False, "fp32_residual": False}}
     )
     ctx = cosmos3_generator.huggingface_context(LoaderContext(spec=spec, parallel_groups=GROUPS))
     assert ctx.spec.loader_options == {"fp32_parity": False, "fp32_residual": False}
