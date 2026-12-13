@@ -15,7 +15,9 @@
 
 """Profile of the ``cosmos3_generator`` loader (the Cosmos3 reasoner with its generation tower attached).
 
-The loader has no options of its own yet. It accepts ``ModelSpec.attn_implementation`` for ``attention.backend``
+The loader's one option, ``loader_options.trainable_keys``, trains only the parameters whose name contains one of its
+keys (the generation tower, for the vision SFT recipe's keys) and freezes the rest; it is not a registry option. It
+accepts ``ModelSpec.attn_implementation`` for ``attention.backend``
 (the reasoner's attention), ``ModelSpec.dtype`` for ``numerics.optimization_dtype`` and ``ModelSpec.patches.peft``
 for ``peft`` (adapters on reasoner or generation-tower modules, by module name). It rejects every other ``Patches``
 wrapper and allows data parallelism only.

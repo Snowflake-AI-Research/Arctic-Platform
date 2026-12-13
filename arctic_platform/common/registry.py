@@ -59,6 +59,7 @@ PUBLIC_LOSS_FNS = frozenset(
         "weighted_logprob_sum",
         "causal_cross_entropy",
         "weighted_cross_entropy",
+        "flow_matching",
     }
 )
 PUBLIC_POST_PROCESSORS = frozenset(

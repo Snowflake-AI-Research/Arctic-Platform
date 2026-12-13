@@ -16,6 +16,9 @@
 
 from arctic_platform.generation.attention import two_tower_attention
 from arctic_platform.generation.export import export_diffusers
+from arctic_platform.generation.flow import FlowMatchingConfig
+from arctic_platform.generation.flow import flow_matching_loss
+from arctic_platform.generation.flow import flow_matching_step
 from arctic_platform.generation.forward import GenerationForwardConfig
 from arctic_platform.generation.forward import generation_forward
 from arctic_platform.generation.names import checkpoint_to_parameter_name
@@ -30,12 +33,15 @@ from arctic_platform.generation.tower import generation_parameters
 from arctic_platform.generation.tower import load_generation_tensors
 
 __all__ = [
+    "FlowMatchingConfig",
     "GenerationForwardConfig",
     "GenerationTowerConfig",
     "attach_generation_tower",
     "checkpoint_to_parameter_name",
     "checkpoint_to_training_name",
     "export_diffusers",
+    "flow_matching_loss",
+    "flow_matching_step",
     "generation_forward",
     "generation_parameters",
     "load_generation_tensors",
