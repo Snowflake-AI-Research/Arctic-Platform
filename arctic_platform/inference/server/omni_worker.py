@@ -42,7 +42,9 @@ import logging
 import math
 import os
 import random
+import shutil
 import struct
+import tempfile
 import zlib
 from fractions import Fraction
 from typing import Any
@@ -61,6 +63,10 @@ IMAGE_REQUEST_KEYS = frozenset({"output_modality", "size", "num_inference_steps"
 # ModelConfig fields are vLLM engine args or serving options; AsyncOmni is not
 # built from them. Engine kwargs outside these (extra_engine_kwargs) pass through.
 _MODEL_CONFIG_FIELDS = frozenset(ModelConfig.model_fields) | {"text_config_overrides"}
+# arctic_platform.generation.sampler_sync.EXTENSION_QUALNAME and SYNC_METHOD, kept here so this module imports
+# without torch; tests/inference/unit_tests/test_omni_worker.py checks they agree.
+_POLICY_SYNC_EXTENSION = "arctic_platform.generation.sampler_sync.Cosmos3PolicySyncExtension"
+_POLICY_SYNC_METHOD = "sync_cosmos3_lora_broadcast"
 _SEED_LIMIT = 2**31 - 1
 
 VIDEO_OUTPUT_MODALITY = "video"
@@ -508,6 +514,20 @@ def _release_after_decode(done: Any, slots: asyncio.Semaphore) -> None:
     slots.release()
 
 
+def _runtime_lora_request(lora_name: str, lora_int_id: int, lora_path: str) -> Any:
+    """A vLLM-Omni runtime LoRA request for the adapter directory ``lora_path`` (``vllm_omni.lora.request``)."""
+    from vllm_omni.lora.request import LoRARequest
+
+    return LoRARequest(lora_name=lora_name, lora_int_id=lora_int_id, lora_path=lora_path)
+
+
+def _flatten_results(results: Any) -> list[Any]:
+    """The per-worker results of ``AsyncOmni.collective_rpc``, which nests them per stage (and per replica)."""
+    if isinstance(results, (list, tuple)):
+        return [item for result in results for item in _flatten_results(result)]
+    return [results]
+
+
 @ray.remote
 class OmniInferenceWorker:
     """Ray actor that hosts an in-process vLLM-Omni engine for text-to-image and video."""
@@ -518,6 +538,13 @@ class OmniInferenceWorker:
         self._model_id: str | None = None
         self._replica_id: int | None = None
         self._waiting = 0
+        # Whether the engine was started with the Cosmos3 policy-sync worker extension (weight_format='lora' syncs).
+        self._policy_sync = False
+        # The runtime LoRA of the latest policy sync and its adapter directory, attached to every generate call.
+        # Each sync loads under a fresh adapter id: add_lora skips an id the LoRA manager already holds.
+        self._lora_request: Any = None
+        self._lora_dir: str | None = None
+        self._lora_seq = 0
         self._tokenizer: Any = None
         self._media_slots: asyncio.Semaphore | None = None
         self._media_slots_loop: Any = None
@@ -548,6 +575,7 @@ class OmniInferenceWorker:
 
         logger.info("OmniInferenceWorker: building vLLM-Omni engine for %s", model)
         self.engine = AsyncOmni(model=model, **omni_kwargs)
+        self._policy_sync = omni_kwargs.get("worker_extension_cls") == _POLICY_SYNC_EXTENSION
         self.state = WorkerLifecycleState.READY
 
     def _diffusion_params(self, request: dict[str, Any]) -> tuple[Any, list[Any]]:
@@ -564,6 +592,11 @@ class OmniInferenceWorker:
         if getattr(params, "seed", None) is None:
             params.seed = random.randint(0, _SEED_LIMIT)
         params.num_outputs_per_prompt = 1
+        if self._lora_request is not None:
+            # The latest synced policy (OmniDiffusionSamplingParams.lora_request / lora_scale); the adapter's own
+            # lora_alpha / r scale is applied by its LoRA layers.
+            params.lora_request = self._lora_request
+            params.lora_scale = 1.0
         return params, list(defaults[1:])
 
     def _video_params(self, request: dict[str, Any]) -> tuple[Any, list[Any]]:
@@ -824,10 +857,114 @@ class OmniInferenceWorker:
         """The Ray node (pod) this actor runs on, which ReplicaPool numbers slots by."""
         return ray.get_runtime_context().get_node_id()
 
+    async def pause_generation(self, mode: str = "keep", clear_cache: bool = False) -> dict[str, Any]:
+        """Pause the engine around a weight sync (``AsyncOmni.pause_generation``; ``keep`` returns once the batch
+        that was running has finished). A diffusion stage holds no prefix cache, so ``clear_cache`` changes nothing."""
+        if self.engine is None:
+            raise RuntimeError("OmniInferenceWorker is not initialized")
+        await self.engine.pause_generation(mode=mode, clear_cache=clear_cache)
+        return {"status": "paused", "mode": mode}
+
+    async def resume_generation(self) -> dict[str, Any]:
+        if self.engine is None:
+            raise RuntimeError("OmniInferenceWorker is not initialized")
+        await self.engine.resume_generation()
+        return {"status": "resumed"}
+
+    async def reset_prefix_cache(self, timeout_s: float = 0.0, retry_interval_s: float = 0.1) -> dict[str, Any]:
+        """A diffusion stage has no prefix cache: nothing to reset after a weight sync."""
+        del timeout_s, retry_interval_s
+        return {"reset_ok": True, "status": "not_applicable"}
+
+    def _policy_sync_result(self, results: Any, status: str) -> dict[str, Any]:
+        workers = _flatten_results(results)
+        if len(workers) != 1 or not isinstance(workers[0], dict):
+            raise RuntimeError(f"policy sync expected one diffusion worker result, got {results!r}")
+        result = dict(workers[0])
+        if result.get("todo") or result.get("status") != status:
+            raise RuntimeError(f"policy sync failed in the diffusion worker: {result!r}")
+        return result
+
+    async def sync_lora_weights_broadcast(
+        self,
+        master_addr: str,
+        master_port: int,
+        rank_offset: int,
+        world_size: int,
+        lora_int_id: int,
+        lora_name: str,
+        lora_config: dict[str, Any],
+        bucket_size: int = 256 * 1024 * 1024,
+        engine_only: bool = False,
+        staging: str = "cpu",
+        evict_first: bool = True,
+    ) -> dict[str, Any]:
+        """Receive the trainer's LoRA broadcast and serve it as the sampler's runtime LoRA.
+
+        The diffusion worker receives it through the policy-sync extension the engine was started with
+        (``worker_extension_cls``, see ``arctic_platform.generation.sampler_sync``) and writes it as an adapter
+        directory in the pipeline's module names; it is then loaded with ``AsyncOmni.add_lora`` under a fresh id,
+        attached to every later generate call, and the previous sync's adapter is removed (``remove_lora``). An
+        engine started without the extension (no inference ``peft_config``, or serving a checkpoint whose adapter
+        is already merged) refuses. ``staging`` and ``evict_first`` belong to the text engine's adapter manager and
+        change nothing here."""
+        del staging, evict_first
+        if self.engine is None:
+            raise RuntimeError("OmniInferenceWorker is not initialized")
+        if not self._policy_sync:
+            raise RuntimeError(
+                "This vLLM-Omni sampler takes no LoRA weight sync: it was started without the policy-sync worker "
+                f"extension {_POLICY_SYNC_EXTENSION} (the sampling job needs inference_config.peft_config, and "
+                "a job serving a generator checkpoint's merged model directory cannot take one)"
+            )
+        if engine_only:
+            results = await self.engine.collective_rpc(
+                _POLICY_SYNC_METHOD,
+                args=(master_addr, master_port, rank_offset, world_size, dict(lora_config), bucket_size, True, None),
+            )
+            return self._policy_sync_result(results, "engine_ready")
+        served_id = self._lora_seq + 1
+        adapter_dir = tempfile.mkdtemp(prefix=f"cosmos3-policy-{served_id}-")
+        try:
+            results = await self.engine.collective_rpc(
+                _POLICY_SYNC_METHOD,
+                args=(master_addr, master_port, rank_offset, world_size, dict(lora_config), bucket_size, False,
+                      adapter_dir),
+            )
+            result = self._policy_sync_result(results, "ok")
+            request = _runtime_lora_request(f"{lora_name}-{served_id}", served_id, adapter_dir)
+            if await self.engine.add_lora(request) is not True:
+                raise RuntimeError(
+                    f"vLLM-Omni did not load the synced policy adapter {adapter_dir} (AsyncOmni.add_lora returned False)"
+                )
+        except BaseException:
+            shutil.rmtree(adapter_dir, ignore_errors=True)
+            raise
+        self._lora_seq = served_id
+        previous, previous_dir = self._lora_request, self._lora_dir
+        self._lora_request, self._lora_dir = request, adapter_dir
+        previous_removed = None
+        if previous is not None:
+            previous_removed = bool(await self.engine.remove_lora(previous.lora_int_id))
+            if previous_dir:
+                shutil.rmtree(previous_dir, ignore_errors=True)
+        result.update(
+            lora_int_id=lora_int_id,
+            lora_name=lora_name,
+            served_lora_int_id=served_id,
+            previous_lora_removed=previous_removed,
+            lora_added=True,
+            lora_activated=True,
+        )
+        return result
+
     def shutdown(self) -> None:
         engine, self.engine = self.engine, None
         if engine is not None:
             stop = getattr(engine, "shutdown", None) or getattr(engine, "close", None)
             if callable(stop):
                 stop()
+        if self._lora_dir:
+            shutil.rmtree(self._lora_dir, ignore_errors=True)
+        self._lora_request, self._lora_dir = None, None
         self.state = WorkerLifecycleState.UNINITIALIZED
