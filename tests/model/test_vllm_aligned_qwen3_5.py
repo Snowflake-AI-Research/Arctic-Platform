@@ -577,7 +577,8 @@ def _stock_weighted_loss(model, sequences, weights):
     return total
 
 
-def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, monkeypatch):
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, monkeypatch, checkpoint):
     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
 
     # The stock chunked rule's fp32 algorithm moves the tiny A_log/dt_bias gradients by ~0.2%; its recurrent form
@@ -585,6 +586,9 @@ def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, mo
     monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", modeling.torch_recurrent_gated_delta_rule)
     stock = _model()
     aligned = _model()
+    if checkpoint:
+        aligned.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    assert aligned.model.gradient_checkpointing is checkpoint
     _enable_aligned(aligned, monkeypatch)
     torch.manual_seed(3)
     sequences = [torch.randint(0, 97, (n,)) for n in (11, 7, 9)]

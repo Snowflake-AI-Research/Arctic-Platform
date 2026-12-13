@@ -864,8 +864,8 @@ def aligned_logprobs(
 
     ``plan`` is a :mod:`~arctic_platform.model.implementations.vllm_aligned.turn_plan` plan, ``[..., tokens, K,
     3]``: each row is then replayed request by request, and ``trained`` is not used. With gradients enabled the
-    decoder layers after the first are checkpointed in pairs; a recompute reruns the same kernels, so it
-    reproduces the forward exactly.
+    decoder layers after the first are checkpointed in pairs when the backbone has gradient checkpointing on (the
+    job's ``activation_checkpointing``); a recompute reruns the same kernels, so it reproduces the forward exactly.
     """
     backbone = model.model
     geometry: _Geometry = model._vllm_aligned_geometry
@@ -917,9 +917,10 @@ def aligned_logprobs(
     )
     layers = list(backbone.layers)
     hidden, residual = _decoder_layer(layers[0], hidden, None, ctx)
+    checkpoint = torch.is_grad_enabled() and getattr(backbone, "gradient_checkpointing", True)
     for start in range(1, len(layers), _LAYERS_PER_CHECKPOINT):
         group = layers[start : start + _LAYERS_PER_CHECKPOINT]
-        if torch.is_grad_enabled():
+        if checkpoint:
             hidden, residual = torch.utils.checkpoint.checkpoint(
                 _decoder_layers, group, hidden, residual, ctx, use_reentrant=False
             )
