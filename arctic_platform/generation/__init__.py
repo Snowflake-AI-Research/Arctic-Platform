@@ -27,6 +27,8 @@ from arctic_platform.generation.names import training_to_checkpoint_name
 from arctic_platform.generation.names import training_to_parameter_name
 from arctic_platform.generation.schedule import train_noise_level
 from arctic_platform.generation.schedule import train_shift
+from arctic_platform.generation.sync import publish_policy
+from arctic_platform.generation.sync import reload_policy
 from arctic_platform.generation.tower import GenerationTowerConfig
 from arctic_platform.generation.tower import attach_generation_tower
 from arctic_platform.generation.tower import generation_parameters
@@ -45,6 +47,8 @@ __all__ = [
     "generation_forward",
     "generation_parameters",
     "load_generation_tensors",
+    "publish_policy",
+    "reload_policy",
     "train_noise_level",
     "train_shift",
     "training_to_checkpoint_name",
