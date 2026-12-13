@@ -32,6 +32,7 @@ from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
 from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.common.utils.batch import metric_is_summed
+from arctic_platform.rl.processors.base_loss import CONTEXT_WINS_LOSS_SCALE
 
 from .base_loss import PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
@@ -919,7 +920,9 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
 
     name = "grpo"
     grpo_variant = _CORTEX_GRPO_VARIANT
-    capabilities = frozenset({REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG})
+    capabilities = frozenset(
+        {REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG, CONTEXT_WINS_LOSS_SCALE}
+    )
     metric_names = _GRPO_DISTILLATION_METRICS
 
     def requires_loss_mask_normalization(self) -> bool:

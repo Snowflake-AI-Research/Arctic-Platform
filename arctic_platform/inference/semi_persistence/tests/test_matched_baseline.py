@@ -126,7 +126,7 @@ def test_worker_class_matches_instance():
 def test_plain_worker_applies_it_before_building_engine_args():
     src = open(_WORKER).read()
     applied = src.find("matched_baseline.apply(engine_kwargs)")
-    built = src.find("_create_async_engine_args(", applied)
+    built = src.find("_prepare(engine_kwargs)", applied)
     assert applied != -1 and built > applied
     assert "if not semi_p and matched_baseline.requested():" in src, "plain engines only"
 

@@ -57,9 +57,17 @@ def _is_vllm(name):
 # The ``video_processor_type`` a test checkpoint's preprocessor config names, what vLLM's
 # ``get_video_processor_cls_name(model_config)`` reads for ``model_config.model``
 # (vllm/transformers_utils/processor.py v0.33.0, lines 166-205).
-_VIDEO_PROCESSOR_TYPES = {"qwen3-vl": "Qwen3VLVideoProcessor", "qwen2.5-vl": "Qwen2VLVideoProcessor"}
+_VIDEO_PROCESSOR_TYPES = {
+    "qwen3-vl": "Qwen3VLVideoProcessor",
+    "qwen2.5-vl": "Qwen2VLVideoProcessor",
+    "muse-spark": "MuseGlimmerVideoProcessor",
+}
 # The loaders vLLM 0.33.0 registers for those processors (vllm/multimodal/video.py lines 362-365, 602-605).
-_VIDEO_LOADERS = {"Qwen3VLVideoProcessor": "qwen3_vl", "Qwen2VLVideoProcessor": "qwen2_vl"}
+_VIDEO_LOADERS = {
+    "Qwen3VLVideoProcessor": "qwen3_vl",
+    "Qwen2VLVideoProcessor": "qwen2_vl",
+    "MuseSparkVideoProcessor": "muse_spark",
+}
 
 
 @contextlib.contextmanager
@@ -675,6 +683,15 @@ def test_image_bytes_are_decoded_and_keep_their_bytes(fake_loaders):
     assert prompt["multi_modal_data"]["image"] == [_image(b"one"), JPEG]
 
 
+def test_single_encoded_video_reaches_vllm_as_one_item(fake_loaders):
+    prompt = _media_prompt(multi_modal_data={"video": MP4})
+    _result, calls = _generate(_new_worker(), prompt)
+    (sent, _params, _kwargs), = calls
+    [video] = sent["multi_modal_data"]["video"]
+    assert video.original_bytes == MP4
+    assert prompt["multi_modal_data"]["video"] == MP4
+
+
 def test_decode_uses_engine_media_io_kwargs(fake_loaders):
     config = _model_config(media_io_kwargs={"image": {"image_mode": "L"}, "video": {"num_frames": 8}})
     _generate(_new_worker(), _media_prompt(multi_modal_data={"image": [PNG], "video": [MP4]}), model_config=config)
@@ -1178,6 +1195,25 @@ def test_worker_media_modalities_are_empty_without_a_media_spec(monkeypatch):
     nested = SimpleNamespace(image_token_id=78, video_token_id=79)
     worker = _media_worker(hf_config=SimpleNamespace(model_type="other_vl", image_token_id=77, text_config=nested))
     assert worker.media_modalities() == {}
+
+
+def test_muse_spark_media_modalities_use_its_processor_placeholders(monkeypatch):
+    _video_libraries(monkeypatch, "torchcodec")
+    config = SimpleNamespace(model_type="muse_spark", image_token_id=200092, video_token_id=200091)
+    worker = _media_worker(hf_config=config)
+    assert worker.media_modalities() == {"image": 200092, "video": 200091}
+    worker.llm.model_config.multimodal_config = _model_config(
+        media_io_kwargs=_ENGINE_VIDEO_KWARGS, limits={"video": 0}
+    ).multimodal_config
+    assert worker.media_modalities() == {"image": 200092}
+
+
+def test_muse_spark_video_uses_its_model_specific_loader():
+    config = _model_config(model="muse-spark")
+    config.hf_config = SimpleNamespace(model_type="muse_spark")
+    assert media_prompts_module.engine_media_io_kwargs(config) == {"video": {"video_backend": "muse_spark"}}
+    config.multimodal_config.media_io_kwargs = {"video": {"video_backend": "opencv"}}
+    assert media_prompts_module.engine_media_io_kwargs(config) == {"video": {"video_backend": "opencv"}}
 
 
 @pytest.mark.parametrize(

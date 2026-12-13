@@ -116,7 +116,7 @@ def test_gather_packed_positions_rebuilds_the_call_on_the_token_axis(monkeypatch
     torch_assert_equal(gathered, call.text)
 
 
-@pytest.mark.parametrize("shape", [(8,), (2, 4, 1, 4), (4, 1, 4, 1)])
+@pytest.mark.parametrize("shape", [(8,), (3, 1, 4), (2, 1, 4), (2, 4, 1, 4), (4, 1, 4, 1)])
 def test_gather_packed_positions_refuses_other_shapes(monkeypatch, shape):
     from arctic_platform.model.implementations.gpu.sp.collectives import gather_packed_positions
 
@@ -201,6 +201,34 @@ def test_moe_sp_stashes_global_boundaries(monkeypatch, call, rank):
     assert softmax_attention._sp_max_seqlen == call.max_seqlen
     assert linear_attention._dss_sp_global_cu_seqlens.tolist() == call.cu_seqlens
     assert mamba._sp_cu_seqlens.tolist() == call.cu_seqlens
+
+
+@pytest.mark.parametrize("rank", range(WORLD_SIZE))
+def test_qwen35_sp_stashes_global_boundaries(monkeypatch, call, rank):
+    from types import SimpleNamespace
+
+    from arctic_platform.model.implementations.qwen35 import sequence_parallel
+
+    group = _install_fake_group(monkeypatch, call.full, rank)
+    seen = _spy_on_boundary_reads(monkeypatch, sequence_parallel)
+
+    def original_forward(input_ids=None, position_ids=None, inputs_embeds=None, routed_experts=None):
+        return position_ids
+
+    full_attention = nn.Module()
+    linear_attention = nn.Module()
+    forward = sequence_parallel._make_backbone_sp_forward(
+        original_forward, group, [full_attention], [linear_attention]
+    )
+    backbone = SimpleNamespace(config=SimpleNamespace(_attn_implementation="flash_attention_3"))
+    local = _window(call.full, rank)
+
+    assert forward(backbone, position_ids=local) is local
+    assert len(seen) == 1
+    torch_assert_equal(seen[0], call.text)
+    assert full_attention._sp_cu_seqlens.tolist() == call.cu_seqlens
+    assert full_attention._sp_max_seqlen == call.max_seqlen
+    assert linear_attention._dss_sp_global_cu_seqlens.tolist() == call.cu_seqlens
 
 
 def _row_spans_seen_by_qsa_indexer(monkeypatch, call, rank) -> list[tuple[int, int]]:

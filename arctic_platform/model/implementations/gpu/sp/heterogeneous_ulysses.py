@@ -36,6 +36,29 @@ _FLEX_HEAD_DIM_LIMIT = 256
 # is not a multiple of that tile, including a short GRPO completion, cannot
 # use the kernel. The decode kernel has no head-512 template either.
 _FLEX_BLOCK_SIZE = 64
+# On sm_10x (B200, B300), Triton miscompiles flex attention for a head size
+# above 256 when the forward BLOCK_M or the backward BLOCK_N1 or BLOCK_M2 is 64
+# or more, and the first training step faults with "misaligned address"
+# (triton-lang/triton#10309). torch 2.14 defaults that forward to a 64 x 32
+# tile; later torch prunes it to this 32 x 32, two-stage tile and keeps the
+# 16-wide backward default (pytorch/pytorch#200725).
+#
+# Every tile value is pinned, not only the unsafe ones: torch applies
+# kernel_options over each candidate it would autotune, so with all six values
+# per direction set, TORCHINDUCTOR_MAX_AUTOTUNE (including the exhaustive flex
+# search) has only these tiles to choose from.
+_SM10X_FLEX_KERNEL_OPTIONS = {
+    "fwd_BLOCK_M": 32,
+    "fwd_BLOCK_N": 32,
+    "fwd_num_stages": 2,
+    "fwd_num_warps": 4,
+    "bwd_BLOCK_M1": 16,
+    "bwd_BLOCK_N1": 16,
+    "bwd_BLOCK_M2": 16,
+    "bwd_BLOCK_N2": 16,
+    "bwd_num_stages": 1,
+    "bwd_num_warps": 4,
+}
 _compiled_flex_attention = None
 _flex_block_masks: dict[tuple, object] = {}
 
@@ -125,10 +148,17 @@ def _flex_attention_forward(
         block_mask=block_mask,
         scale=kwargs.get("scaling"),
         enable_gqa=int(query.shape[1]) != int(key.shape[1]),
-        # q_len under 128 would otherwise select the decode kernel.
-        kernel_options={"BACKEND": "TRITON"},
+        kernel_options=_flex_kernel_options(query.device),
     )
     return output.transpose(1, 2).contiguous(), None
+
+
+def _flex_kernel_options(device: torch.device) -> dict:
+    # q_len under 128 would otherwise select the decode kernel.
+    options: dict[str, str | int] = {"BACKEND": "TRITON"}
+    if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10:
+        options.update(_SM10X_FLEX_KERNEL_OPTIONS)
+    return options
 
 
 def _math_sdpa_forward(

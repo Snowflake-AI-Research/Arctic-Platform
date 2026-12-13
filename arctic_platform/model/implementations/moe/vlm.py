@@ -191,6 +191,45 @@ def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
     vision_encoder.register_forward_pre_hook(drop_text_boundaries, with_kwargs=True)
 
 
+# Set on every module of a vision tower whose attention stays local: each rank runs its own images whole.
+_LOCAL_ATTENTION_ATTR = "_arctic_local_attention"
+
+
+def keep_attention_local_in(vision_encoder: nn.Module) -> None:
+    """Route the attention calls of ``vision_encoder``'s modules to Transformers' stock kernel.
+
+    DeepSpeed's Ulysses registration replaces the core implementation's entry in ``ALL_ATTENTION_FUNCTIONS`` (its
+    instance mapping) rather than registering a name of its own, so every module that names that implementation, a
+    composite model's vision tower included, would gather heads across the sequence-parallel group and ask for text
+    ``position_ids``. Before each call of the vision tower, the entry its config names becomes a dispatcher that sends
+    that tower's modules to the stock kernel (the class mapping) and every other module to whatever the entry held.
+    """
+    for module in vision_encoder.modules():
+        setattr(module, _LOCAL_ATTENTION_ATTR, True)
+    name = getattr(getattr(vision_encoder, "config", None), "_attn_implementation", None)
+    if not isinstance(name, str):
+        return
+
+    def install(_module, _args, _kwargs):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from transformers.modeling_utils import AttentionInterface
+
+        stock = AttentionInterface._global_mapping.get(name)
+        current = ALL_ATTENTION_FUNCTIONS[name] if name in ALL_ATTENTION_FUNCTIONS else None
+        if stock is None or current is None or current is stock or getattr(current, _LOCAL_ATTENTION_ATTR, False):
+            return None
+
+        def dispatch(module, *args, **kwargs):
+            attention = stock if getattr(module, _LOCAL_ATTENTION_ATTR, False) else current
+            return attention(module, *args, **kwargs)
+
+        setattr(dispatch, _LOCAL_ATTENTION_ATTR, True)
+        ALL_ATTENTION_FUNCTIONS[name] = dispatch
+        return None
+
+    vision_encoder.register_forward_pre_hook(install, with_kwargs=True)
+
+
 # Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.
 _MEDIA_MODULES: "weakref.WeakKeyDictionary[nn.Module, tuple[DummyVisionForwardMixin, ...]]" = (
     weakref.WeakKeyDictionary()
