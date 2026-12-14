@@ -33,9 +33,9 @@ then, a vLLM that has it (it adds ``nvlink_fabric``) is left alone.
 
 from __future__ import annotations
 
-import functools
 import importlib.util
 import logging
+import weakref
 
 logger = logging.getLogger(__name__)
 
@@ -87,13 +87,21 @@ def ensure_cross_node_symm_mem_guard() -> None:
 
     if not getattr(cp_common._symm_mem_spans_group, _MARKER, False):
         original_probe = cp_common._symm_mem_spans_group
+        # Cached per group, as the original is, but weakly: a cached group would
+        # keep its Gloo group and store sockets open after vLLM destroys it,
+        # which semi-persistence must not dump.
+        cross_node_groups = weakref.WeakSet()
+        single_node_groups = weakref.WeakSet()
 
-        # Cached per group, as the original is.
-        @functools.cache
         def _symm_mem_spans_group(group) -> bool:
-            if spans_nodes(group.cpu_group):
-                logger.warning("Cross-node TP group: direct context-parallel exchanges use NCCL")
+            if group in cross_node_groups:
                 return False
+            if group not in single_node_groups:
+                if spans_nodes(group.cpu_group):
+                    logger.warning("Cross-node TP group: direct context-parallel exchanges use NCCL")
+                    cross_node_groups.add(group)
+                    return False
+                single_node_groups.add(group)
             return original_probe(group)
 
         setattr(_symm_mem_spans_group, _MARKER, True)

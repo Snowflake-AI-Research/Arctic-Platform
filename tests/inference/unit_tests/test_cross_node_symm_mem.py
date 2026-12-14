@@ -1,4 +1,6 @@
+import gc
 import importlib.util
+import weakref
 
 import pytest
 import torch
@@ -83,15 +85,34 @@ def test_single_node_group_keeps_symmetric_memory(monkeypatch, unguarded, world_
     assert unguarded == [("symm_mem", "tp"), ("direct_cp", "tp")]
 
 
-def test_direct_cp_probe_stays_cached_per_group(monkeypatch, unguarded):
+@pytest.mark.parametrize("world_size, same_node", [CROSS_NODE, SINGLE_NODE[0]])
+def test_direct_cp_placement_checked_once_per_group(monkeypatch, unguarded, world_size, same_node):
     cross_node_symm_mem.ensure_cross_node_symm_mem_guard()
-    _place(monkeypatch, *SINGLE_NODE[0])
+    _place(monkeypatch, world_size, same_node)
+    checks = []
+    monkeypatch.setattr(
+        parallel_state, "in_the_same_node_as", lambda group, source_rank=0: checks.append(group) or same_node
+    )
     group = _Coordinator(cpu_group="tp")
 
-    cp_common._symm_mem_spans_group(group)
-    cp_common._symm_mem_spans_group(group)
+    first = cp_common._symm_mem_spans_group(group)
 
-    assert unguarded == [("direct_cp", "tp")]
+    assert cp_common._symm_mem_spans_group(group) is first
+    assert checks == ["tp"]
+
+
+@pytest.mark.parametrize("world_size, same_node", [CROSS_NODE, SINGLE_NODE[0]])
+def test_direct_cp_probe_does_not_keep_group_alive(monkeypatch, unguarded, world_size, same_node):
+    cross_node_symm_mem.ensure_cross_node_symm_mem_guard()
+    _place(monkeypatch, world_size, same_node)
+    group = _Coordinator(cpu_group="tp")
+    cp_common._symm_mem_spans_group(group)
+    alive = weakref.ref(group)
+
+    del group
+    gc.collect()
+
+    assert alive() is None
 
 
 def test_guard_installs_once(monkeypatch, unguarded):
