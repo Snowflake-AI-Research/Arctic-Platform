@@ -145,6 +145,7 @@ def manager_methods(monkeypatch):
         ("glm5next_lora", "ensure_glm5next_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
         ("kda_spec_single_state", "ensure_kda_spec_single_state_patch"),
+        ("qwen_vl_video_wrapper", "ensure_qwen_vl_video_wrapper_fix"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")
         setattr(stub, entry, lambda: None)
