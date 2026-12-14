@@ -206,7 +206,9 @@ class MambaLayout:
             return torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
 
         positions = torch.arange(num_tokens)
-        seq_start = torch.repeat_interleave(torch.tensor(bounds[:-1]), torch.tensor(bounds[1:]) - torch.tensor(bounds[:-1]))
+        seq_start = torch.repeat_interleave(
+            torch.tensor(bounds[:-1]), torch.tensor(bounds[1:]) - torch.tensor(bounds[:-1])
+        )
         prev = torch.stack([positions - shift for shift in range(conv_width - 1, 0, -1)], dim=1)
         prev = torch.where(prev >= seq_start[:, None], prev, torch.full_like(prev, -1))
         return cls(
@@ -508,7 +510,9 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
                                                 position_ids=position_ids, inputs_embeds=inputs_embeds, labels=labels,
                                                 use_cache=use_cache, logits_to_keep=logits_to_keep, **kwargs)  # fmt: skip
     if inputs_embeds is not None or action_masks is not None or group_token_ids is not None:
-        raise ValueError("the vLLM-aligned Nemotron-H logprobs take input_ids, without action_masks or group_token_ids")
+        raise ValueError(
+            "the vLLM-aligned Nemotron-H logprobs take input_ids, without action_masks or group_token_ids"
+        )
     if not (isinstance(logits_to_keep, int) and logits_to_keep == 0):
         raise ValueError("the vLLM-aligned Nemotron-H logprobs score every position; logits_to_keep is not supported")
     if labels is None or input_ids is None:

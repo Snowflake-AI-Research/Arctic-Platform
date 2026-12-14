@@ -311,7 +311,9 @@ def _fused_topk():
     return fused_topk
 
 
-def moe_topk(x: torch.Tensor, logits: torch.Tensor, top_k: int, renormalize: bool) -> tuple[torch.Tensor, torch.Tensor]:
+def moe_topk(
+    x: torch.Tensor, logits: torch.Tensor, top_k: int, renormalize: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
     """vLLM's softmax top-k router on ``[tokens, experts]`` logits: fp32 weights and int32 expert ids, each token on
     its own (``topk_softmax``), the order its fused experts sum the slots in. No autograd."""
     weights, ids, _ = _fused_topk()(x, logits, top_k, renormalize)

@@ -46,6 +46,7 @@ def _restore_cublaslt_env(monkeypatch):
     """Loading with vllm_aligned sets ``ops.CUBLASLT_ENV`` for the process; restore it for the CPU tests after."""
     monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
 
+
 # Field paths under ``ModelSpec``, or under the loader's options model for a ``loader_options.`` path. None: no option
 # of the loader takes the key. For numerics.optimization_dtype the
 # loader reads ``ModelSpec.dtype``, but the job sets it, not the key.

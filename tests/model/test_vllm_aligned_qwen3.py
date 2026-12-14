@@ -237,7 +237,8 @@ def _relative_error(actual, expected):
 
 
 @pytest.mark.parametrize(
-    "vocab_size, tie, arch", [(100, False, "qwen3"), (128, True, "qwen3"), (100, False, "qwen2"), (100, False, "qwen3_moe")]
+    "vocab_size, tie, arch",
+    [(100, False, "qwen3"), (128, True, "qwen3"), (100, False, "qwen2"), (100, False, "qwen3_moe")],
 )
 def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm, vocab_size, tie, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned

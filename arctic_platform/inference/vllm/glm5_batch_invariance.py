@@ -448,7 +448,7 @@ def ensure_batch_invariant_router_gate() -> None:
             output = linear_fp32_out(x.to(self.weight.dtype), self.weight)
         return self._return(output)
 
-    forward._arctic_batch_invariant = True
+    setattr(forward, "_arctic_batch_invariant", True)
     GateLinear.__init__ = __init__
     GateLinear.forward = forward
 

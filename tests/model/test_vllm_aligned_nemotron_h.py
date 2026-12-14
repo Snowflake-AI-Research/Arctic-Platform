@@ -58,7 +58,9 @@ def _scan(x, dt, A, B, C, D, state):
     B, C = (t.repeat_interleave(heads // t.shape[1], dim=1) for t in (B, C))
     outputs = []
     for t in range(x.shape[0]):
-        state = state * torch.exp(dt[t] * A)[:, None, None] + dt[t][:, None, None] * B[t][:, None, :] * x[t][:, :, None]
+        state = (
+            state * torch.exp(dt[t] * A)[:, None, None] + dt[t][:, None, None] * B[t][:, None, :] * x[t][:, :, None]
+        )
         outputs.append((state * C[t][:, None, :]).sum(-1) + D[:, None] * x[t])
     return (torch.stack(outputs) if outputs else x.new_zeros((0,) + x.shape[1:])), state
 

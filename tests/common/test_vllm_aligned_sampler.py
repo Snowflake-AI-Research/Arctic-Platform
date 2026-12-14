@@ -1,3 +1,18 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 
 from arctic_platform.common.vllm_aligned_sampler import COMPILATION_CONFIG
@@ -29,7 +44,10 @@ def test_compatible_caller_settings_are_kept_and_the_input_is_not_mutated():
     assert config["extra_engine_kwargs"]["max_num_seqs"] == 64
     assert config["extra_engine_kwargs"]["compilation_config"] == {"cudagraph_mode": "NONE", "mode": "NONE"}
     assert given["extra_env"] == {"VLLM_BATCH_INVARIANT": "1", "OTHER": "x"}
-    assert "compilation_config" in given["extra_engine_kwargs"] and "mode" not in given["extra_engine_kwargs"]["compilation_config"]
+    assert (
+        "compilation_config" in given["extra_engine_kwargs"]
+        and "mode" not in given["extra_engine_kwargs"]["compilation_config"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -42,7 +60,10 @@ def test_compatible_caller_settings_are_kept_and_the_input_is_not_mutated():
         ({"speculative_config": {"method": "mtp", "num_speculative_tokens": 1}}, "speculative_config"),
         ({"gdn_prefill_backend": "flashinfer"}, "gdn_prefill_backend"),
         ({"extra_engine_kwargs": {"compilation_config": {"mode": "VLLM_COMPILE"}}}, "compilation_config.mode"),
-        ({"extra_engine_kwargs": {"compilation_config": {"cudagraph_mode": "PIECEWISE"}}}, "compilation_config.cudagraph_mode"),
+        (
+            {"extra_engine_kwargs": {"compilation_config": {"cudagraph_mode": "PIECEWISE"}}},
+            "compilation_config.cudagraph_mode",
+        ),
     ],
 )
 def test_a_setting_that_breaks_the_match_is_refused(given, field):
