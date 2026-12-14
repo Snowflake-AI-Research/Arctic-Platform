@@ -64,6 +64,24 @@ def _rank_holds_part_of_the_model(extension) -> bool:
     return expert_parallel or getattr(parallel, "pipeline_parallel_size", 1) > 1
 
 
+def _absent_vision_sources(model, names: list[str]) -> set[str]:
+    mapper = getattr(model, "hf_to_vllm_mapper", None)
+    map_name = getattr(mapper, "map_name", None)
+    if not callable(map_name):
+        return set()
+
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    prefixes = tuple(
+        f"{name}."
+        for name, module in model.named_modules()
+        if name and isinstance(module, StageMissingLayer) and module.stage_name == "vision_tower"
+    )
+    if not prefixes:
+        return set()
+    return {name for name in names if (mapped := map_name(name)) is not None and mapped.startswith(prefixes)}
+
+
 def _model_parameter_l2(
     model,
     device,
@@ -844,28 +862,32 @@ class WeightSyncExtension:
                 skipped_source_names.append(name)
             del tensor  # a rebuilt oversized tensor must not outlive its load
         loaded = len(source_to_destinations) + len(skipped_source_names)
-        if skipped_source_names and not _rank_holds_part_of_the_model(self):
-            sample = "\n".join(f"  - {n}" for n in skipped_source_names[:10])
-            more = f"\n  ... and {len(skipped_source_names) - 10} more" if len(skipped_source_names) > 10 else ""
-            message = (
-                f"Weight sync (_load_batched) received {len(skipped_source_names)}/{loaded} tensor(s) whose names "
-                "have no destination in the model loader -- they were dropped on the floor, which corrupts the "
-                f"inference model.\n\nSample orphan names:\n{sample}{more}"
-            )
-            adapters = [name for name in skipped_source_names if _is_lora_adapter_name(name)]
-            if adapters:
-                message += (
-                    f"\n\n{len(adapters)} of them are LoRA adapter tensors, which have no full-weight destination: "
-                    "vLLM serves adapters through its LoRA manager, which weight_format='lora' loads."
+        absent_vision_sources = _absent_vision_sources(model, skipped_source_names) if skipped_source_names else set()
+        orphans = [name for name in skipped_source_names if name not in absent_vision_sources]
+        if orphans:
+            if not _rank_holds_part_of_the_model(self):
+                sample = "\n".join(f"  - {n}" for n in orphans[:10])
+                more = f"\n  ... and {len(orphans) - 10} more" if len(orphans) > 10 else ""
+                message = (
+                    f"Weight sync (_load_batched) received {len(orphans)}/{loaded} tensor(s) whose names "
+                    "have no destination in the model loader -- they were dropped on the floor, which corrupts the "
+                    f"inference model.\n\nSample orphan names:\n{sample}{more}"
                 )
-            raise AssertionError(message)
-        if skipped_source_names:
+                adapters = [name for name in orphans if _is_lora_adapter_name(name)]
+                if adapters:
+                    message += (
+                        f"\n\n{len(adapters)} of them are LoRA adapter tensors, which have no full-weight destination: "
+                        "vLLM serves adapters through its LoRA manager, which weight_format='lora' loads."
+                    )
+                raise AssertionError(message)
             logger.warning(
                 "Weight sync skipped %d/%d received source tensor(s) because "
                 "model.load_weights reported no destination on this rank",
-                len(skipped_source_names),
+                len(orphans),
                 loaded,
             )
+        if absent_vision_sources:
+            logger.info("Weight sync skipped %d tensors for the absent vision tower", len(absent_vision_sources))
         return (
             loaded,
             recv_l2_sq.item(),
