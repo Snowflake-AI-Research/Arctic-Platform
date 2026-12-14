@@ -30,6 +30,7 @@ experts, so the EP size must not change.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import fcntl
 import logging
@@ -63,6 +64,9 @@ _OPTIM_SHARD_RE = re.compile(r"(?:^|/)((?:bf16_|fp16_)?zero_pp_rank_)(\d+)_mp_ra
 # ds_to_universal reads every ZeRO-1/2 optimizer shard with the first of these prefixes that it finds.
 _ZERO_SHARD_PREFIX_READ_ORDER = ("zero_pp_rank_", "fp16_zero_pp_rank_", "bf16_zero_pp_rank_")
 _OUTPUT_TAIL_CHARS = 4000
+_OUTPUT_TAIL_LINES = 400
+# ds_to_universal starts each of its phases with a line beginning with this.
+_PHASE_MARKER = "*** "
 # The fused expert weights DeepSpeed's AutoEP conversion consolidates: [local experts, ...] blocks along dim 0.
 _EXPERT_WEIGHT_RE = re.compile(r"^(.+\.experts)\.(w[123])$")
 _EXPERT_WEIGHTS = ("w1", "w2", "w3")
@@ -511,21 +515,65 @@ def convert_to_universal(
         cmd += ["--num_extract_workers", str(extract), "--num_merge_workers", str(merge)]
         env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
         started = time.monotonic()
-        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if result.returncode != 0:
+        returncode, output, phases = _run_converter(cmd, env)
+        elapsed = time.monotonic() - started
+    if returncode != 0:
         raise RuntimeError(
-            f"ds_to_universal failed on {src_tag_dir!r} (exit {result.returncode}):\n"
-            f"{result.stdout[-_OUTPUT_TAIL_CHARS:]}\n{result.stderr[-_OUTPUT_TAIL_CHARS:]}"
+            f"ds_to_universal failed on {src_tag_dir!r} (exit {returncode}):\n{output[-2 * _OUTPUT_TAIL_CHARS :]}"
         )
     logger.info(
         "converted %s to universal checkpoint %s in %.1fs (%d extract, %d merge workers, %d threads each)",
         src_tag_dir,
         out_tag_dir,
-        time.monotonic() - started,
+        elapsed,
         extract,
         merge,
         threads,
     )
+    if phases:
+        logger.info("ds_to_universal phases of %s: %s", src_tag_dir, _phase_durations(phases, elapsed))
+
+
+def _run_converter(cmd: list[str], env: dict[str, str]) -> tuple[int, str, list[tuple[str, float]]]:
+    """Run ``ds_to_universal``: its exit code, the tail of its merged stdout and stderr, and when each phase began.
+
+    A phase begins with a ``*** `` line; its time is seconds since the start, taken as the line arrives. The converter
+    runs unbuffered, or its unflushed prints would arrive in bursts and a forked worker could print them again.
+    """
+    tail: collections.deque[str] = collections.deque(maxlen=_OUTPUT_TAIL_LINES)
+    phases = []
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        env={**env, "PYTHONUNBUFFERED": "1"},
+    )
+    try:
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            tail.append(line)
+            if line.startswith(_PHASE_MARKER):
+                phases.append((line[len(_PHASE_MARKER) :].rstrip(" ."), time.monotonic() - started))
+        returncode = proc.wait()
+    except BaseException:
+        # The caller removes the converter's input when this returns: stop the converter reading it first.
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+    return returncode, "\n".join(tail), phases
+
+
+def _phase_durations(phases: Sequence[tuple[str, float]], elapsed: float) -> str:
+    """``setup Ns | <phase> Ns | ...``: each phase lasts until the next one begins, the last one until the exit."""
+    spans = [("setup", phases[0][1])]
+    ends = [began for _, began in phases[1:]] + [elapsed]
+    spans += [(name, end - began) for (name, began), end in zip(phases, ends)]
+    return " | ".join(f"{name} {seconds:.1f}s" for name, seconds in spans)
 
 
 def _copy_lock_path(path: str) -> str:
