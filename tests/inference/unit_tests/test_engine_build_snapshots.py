@@ -256,13 +256,11 @@ def _capture_engine_start(monkeypatch):
 
     captured, calls = {}, []
 
-    class _CapturingAsyncLLM:
-        @classmethod
-        def from_vllm_config(cls, vllm_config, **kwargs):
-            captured.update(vllm_config=vllm_config, kwargs=kwargs)
-            return _FakeLLM(vllm_config, calls)
+    def from_vllm_config(cls, vllm_config, **kwargs):
+        captured.update(vllm_config=vllm_config, kwargs=kwargs)
+        return _FakeLLM(vllm_config, calls)
 
-    monkeypatch.setattr(async_llm_module, "AsyncLLM", _CapturingAsyncLLM)
+    monkeypatch.setattr(async_llm_module.AsyncLLM, "from_vllm_config", classmethod(from_vllm_config))
     return captured, calls
 
 
