@@ -157,6 +157,14 @@ def test_media_processing_reads_the_sampler_engine_arguments():
     assert MediaProcessing.from_engine_kwargs({}) == MediaProcessing()
 
 
+@pytest.mark.parametrize("rate", [0.1, 0.5, 1.0])
+def test_training_refuses_video_pruning(rate):
+    with pytest.raises(MediaBatchError, match="video pruning is not supported for training"):
+        MediaProcessing(video_pruning_rate=rate)
+    with pytest.raises(MediaBatchError, match="video_pruning_rate to 0"):
+        MediaProcessing.from_engine_kwargs({"video_pruning_rate": rate})
+
+
 def test_the_bytes_keys_name_every_kind():
     assert MEDIA_BYTES_KEYS == {"image": "image_bytes", "video": "video_bytes"}
 
