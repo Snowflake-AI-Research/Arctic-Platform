@@ -76,6 +76,42 @@ async def test_a_request_that_kills_every_engine_is_rerouted_only_once():
     assert sum(ws.quarantined for ws in scheduler._workers) == 2
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["death_recorded", "death_first_seen_by_freeze"])
+async def test_router_replay_send_after_a_death_fails_and_leaves_the_live_replicas_serving(recorded):
+    def replica(death: type[Exception] | None = None) -> MagicMock:
+        worker = _worker(death)
+        replies = dict(
+            freeze_generation={"status": "frozen"},
+            resume_generation={"status": "resumed"},
+            send_router_replay={"status": "ok"},
+            discard_router_replay={"status": "ok", "removed": 1},
+        )
+        for name, reply in replies.items():
+            getattr(worker, name).remote = RemoteMock(side_effect=death or (lambda *_, reply=reply: reply))
+        return worker
+
+    dead, live = replica(ray.exceptions.ActorDiedError), replica()
+    pool = ReplicaPool()
+    pool._workers = [dead, live]
+    pool._scheduler = Scheduler(pool._workers, capacity=1)
+    if recorded:
+        pool._scheduler.record_worker_error(dead, ray.exceptions.ActorDiedError())
+    with pytest.raises(RuntimeError, match=r"inference workers \[0\]"):
+        await asyncio.wait_for(pool.send_router_replay(), 1)
+    assert not pool._scheduler.paused
+    # The transfer's collectives need every rank, so no live rank may enter them without the dead one.
+    live.send_router_replay.remote.assert_not_called()
+    assert live.freeze_generation.remote.call_count == live.resume_generation.remote.call_count == int(not recorded)
+    assert pool._scheduler.dead_worker_indices() == [0]
+    pool._scheduler._keys["group"] = 0
+    assert [r["text"] for r in await asyncio.wait_for(pool.generate([1], {}, routing_key="group"), 1)] == [[1]]
+    dead.generate.remote.assert_not_called()
+    assert await pool.discard_router_replay(["s"]) == {
+        "requested": 1, "removed": 1, "workers": [{"status": "ok", "removed": 1}]
+    }
+    dead.discard_router_replay.remote.assert_not_called()
+
+
 async def test_late_death_does_not_quarantine_a_replacement():
     scheduler = Scheduler([_worker(EngineDeadError)], capacity=64)
     future = scheduler.submit("p", {})

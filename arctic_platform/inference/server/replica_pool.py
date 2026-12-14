@@ -952,7 +952,7 @@ class ReplicaPool:
 
     async def generate(
         self,
-        prompts: str | list[int] | list[str | list[int]],
+        prompts: str | list[int] | dict[str, Any] | list[str | list[int] | dict[str, Any]],
         sampling_params: dict[str, Any] | list[dict[str, Any] | None] | None = None,
         model_id: str | None = None,
         routing_key: str | list[str | None] | None = None,
@@ -962,9 +962,10 @@ class ReplicaPool:
 
         Args:
             prompts: A single prompt (``str``, token-id ``list[int]``, or a 1-D
-                integer CPU tensor of token ids) or a batch of prompts (a list
-                of those, or a 2-D integer tensor with one prompt per row).
-                Tensors reach the worker as tensors; see ``token_prompts``.
+                integer CPU tensor of token ids, or a media prompt dict of vLLM
+                ``TokensPrompt`` keys) or a batch of prompts (a list of those,
+                or a 2-D integer tensor with one prompt per row). Tensors reach
+                the worker as tensors; see ``token_prompts``.
             sampling_params: vLLM sampling parameters (dict or SamplingParams).
             model_id: Ignored in single-model mode.
             routing_key: Optional per-batch affinity key. A single string
@@ -984,7 +985,7 @@ class ReplicaPool:
 
     def submit_generate_futures(
         self,
-        prompts: str | list[int] | list[str | list[int]],
+        prompts: str | list[int] | dict[str, Any] | list[str | list[int] | dict[str, Any]],
         sampling_params: dict[str, Any] | list[dict[str, Any] | None] | None = None,
         routing_key: str | list[str | None] | None = None,
         strict: bool = False,
@@ -1026,9 +1027,12 @@ class ReplicaPool:
                     f"got shape {tuple(prompts.shape)}"
                 )
             prompts = list(prompts)
-        if isinstance(prompts, str):
+        # A dict is one prompt, never a batch of its keys: the worker takes a
+        # media prompt and refuses any other dict.
+        if isinstance(prompts, (str, dict)):
             return [self._scheduler.submit(
-                prompts, _single_params(), routing_key=_single_key(), strict=strict,
+                prompts, _single_params(),
+                routing_key=_single_key(), strict=strict,
             )]
         if prompts and isinstance(prompts[0], int):
             return [self._scheduler.submit(
@@ -1054,7 +1058,9 @@ class ReplicaPool:
         else:
             params_list = [params] * len(prompts)
         return [
-            self._scheduler.submit(prompt, param, routing_key=key, strict=strict)
+            self._scheduler.submit(
+                prompt, param, routing_key=key, strict=strict,
+            )
             for prompt, param, key in zip(prompts, params_list, keys)
         ]
 
@@ -1294,6 +1300,23 @@ class ReplicaPool:
         worker = await self._scheduler.wait_for_schedulable_worker(timeout)
         return await worker.get_chat_support.remote()
 
+    async def media_modalities(
+        self, model_id: str | None = None, *, timeout: float = 600.0
+    ) -> dict[str, int]:
+        """``{modality: placeholder token id}`` the loaded model's workers decode (see ``InferenceWorker.media_modalities``).
+
+        Asked of one worker the scheduler can route to, in its own process:
+        every replica runs the same image with the same engine kwargs and
+        model config. Waits up to ``timeout`` seconds for such a worker, as a
+        restarting worker is not initialized yet, and raises when none is ready
+        by then: ``{}`` means the model takes no media.
+        """
+        self._check_model_id(model_id)
+        if self._scheduler is None:
+            raise RuntimeError("ReplicaPool not initialized")
+        worker = await self._scheduler.wait_for_schedulable_worker(timeout)
+        return await worker.media_modalities.remote()
+
     # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
@@ -1382,7 +1405,9 @@ class ReplicaPool:
             )
         return clear_cache
 
-    async def _resume_workers(self, indices: list[int] | None = None) -> None:
+    async def _resume_workers(
+        self, indices: list[int] | None = None, *, exclude_failed_from: Scheduler | None = None
+    ) -> None:
         if indices is None:
             indices = list(range(len(self._workers)))
         resume_results = await asyncio.gather(
@@ -1390,6 +1415,12 @@ class ReplicaPool:
             return_exceptions=True,
         )
         failed_workers = _failed_worker_indices(resume_results)
+        if exclude_failed_from is not None:
+            for pos in failed_workers:
+                idx = indices[pos]
+                exclude_failed_from.mark_worker_unavailable(idx)
+                if isinstance(error := resume_results[pos], Exception):
+                    exclude_failed_from.record_worker_error(self._workers[idx], error)
         if failed_workers:
             raise RuntimeError(
                 f"Failed to resume inference workers {[indices[i] for i in failed_workers]}: "
@@ -1556,45 +1587,53 @@ class ReplicaPool:
         }
 
     async def _send_router_replay_frozen(self, scheduler: Scheduler) -> list[Any]:
+        # The exchange needs every actor rank, and a dead engine cannot confirm a freeze.
+        dead = scheduler.dead_worker_indices()
+        if dead:
+            raise RuntimeError(f"Failed to send router replay: inference workers {dead} died")
         # A scheduler or engine that was already paused stays paused: it
         # belongs to a sleeping pool or a failed weight sync, resume or sleep.
         owns_pause = not scheduler.paused
         scheduler.pause()
-        # Keep mode holds in-flight requests in place so no engine step runs
-        # on the sampling GPUs during the send.
-        freezes = await asyncio.gather(
-            *[worker.freeze_generation.remote() for worker in self._workers],
-            return_exceptions=True,
-        )
-        failed = _failed_worker_indices(freezes)
-        # A failed freeze may still have paused its engine.
-        frozen = [
-            i for i, result in enumerate(freezes)
-            if i in failed or result.get("status") == "frozen"
-        ]
         try:
-            if failed:
-                raise RuntimeError(
-                    f"Failed to freeze inference workers {failed}: "
-                    f"{_worker_error_messages(freezes, failed)}"
-                )
-            return await asyncio.gather(
-                *[worker.send_router_replay.remote() for worker in self._workers],
+            # Keep mode holds in-flight requests in place so no engine step runs
+            # on the sampling GPUs during the send.
+            freezes = await asyncio.gather(
+                *[worker.freeze_generation.remote() for worker in self._workers],
                 return_exceptions=True,
             )
+            failed = _failed_worker_indices(freezes)
+            # A failed freeze may still have paused its engine.
+            frozen = [
+                i for i, result in enumerate(freezes)
+                if i in failed or result.get("status") == "frozen"
+            ]
+            try:
+                if failed:
+                    raise RuntimeError(
+                        f"Failed to freeze inference workers {failed}: "
+                        f"{_worker_error_messages(freezes, failed)}"
+                    )
+                return await asyncio.gather(
+                    *[worker.send_router_replay.remote() for worker in self._workers],
+                    return_exceptions=True,
+                )
+            finally:
+                await self._resume_workers(frozen, exclude_failed_from=scheduler)
         finally:
-            # Scheduling reopens only once every frozen engine has resumed.
-            await self._resume_workers(frozen)
             if owns_pause:
                 scheduler.resume()
 
     async def discard_router_replay(self, sample_ids: list[str]) -> dict[str, Any]:
-        if self._workers is None:
+        if self._scheduler is None:
             raise RuntimeError("ReplicaPool not initialized")
+        # A dead replica never sends again, so its captures need no discard.
+        dead = self._scheduler.dead_worker_indices()
         results = await asyncio.gather(
             *[
                 worker.discard_router_replay.remote(sample_ids)
-                for worker in self._workers
+                for i, worker in enumerate(self._workers)
+                if i not in dead
             ],
             return_exceptions=True,
         )

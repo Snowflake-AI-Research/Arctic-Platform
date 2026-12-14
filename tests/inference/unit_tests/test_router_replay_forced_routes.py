@@ -122,6 +122,7 @@ class _V2Runner:
         self.vllm_config = SimpleNamespace(parallel_config=parallel, kv_transfer_config=kv_transfer_config,
                                            num_prefill_lookahead_tokens=num_prefill_lookahead_tokens)
         self.max_num_reqs, self.req_states, self.pooling_runner = 8, SimpleNamespace(req_id_to_index={}), None
+        self.speculator = None
 
     def initialize_kv_cache(self):
         capturer = SimpleNamespace(device_buffer=torch.zeros(64, self.capture_rows, K, dtype=torch.int32))

@@ -52,7 +52,7 @@ Issues = "https://github.com/Snowflake-AI-Research/Arctic-Platform/issues"
 
 [project]
 name = "arctic_platform"
-version = "0.2.2.dev0"
+version = "0.2.3.dev0"
 description = "Snowflake LLM training library w/ RL"
 authors = [
     {name = "Tunji Ruwase", email = "tunji.ruwase@snowflake.com"},
@@ -195,7 +195,7 @@ sft = [
     "safetensors",
     "tensordict",
     "torch>=2.9",  # checkpoint(early_stop=...) and CPU grouped matrix multiplication
-    # Keep training and sampling on the verified release allowed by vLLM 0.33.
+    # Keep training and sampling on the verified release allowed by vLLM 0.34.
     "transformers==5.20.2",
 ]
 
@@ -209,7 +209,7 @@ inference = [
     "ray",
     "tqdm",
     "uvicorn",
-    "vllm==0.33.0",
+    "vllm==0.34.0",
     "xgrammar==0.2.8",
 ]
 

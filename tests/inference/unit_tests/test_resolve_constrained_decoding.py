@@ -287,6 +287,7 @@ def test_vllm_qwen_parser_natively_ends_reasoning_at_tool_call():
     parser_engine._reasoning_start_token_id = 10
     parser_engine._reasoning_end_token_id = 11
     parser_engine._reasoning_end_token_ids = frozenset({11, 13})
+    parser_engine._reasoning_boundary_token_ids = frozenset({10, 11, 13})
     parser_engine._tool_call_token_id = 13
     parser_engine._tool_call_end_token_id = 14
     parser_engine._turn_boundary_token_ids = frozenset()
@@ -1220,7 +1221,7 @@ def test_reasoning_ended_forces_text_content_when_parser_returns_reasoning():
 
 
 def test_reasoning_parser_reaches_vllm_structured_outputs_config():
-    from arctic_platform.inference.server.worker import _create_async_engine_args
+    from arctic_platform.inference.server.engine_builder import _create_async_engine_args
 
     args = _create_async_engine_args(
         {
@@ -1249,7 +1250,6 @@ def test_worker_does_not_inject_resolve_reasoning_parser_plugin(monkeypatch):
     worker_instance._cleanup_registered_router_replay_shm = lambda: None
     worker_instance._register_router_replay_shm = lambda *_args, **_kwargs: None
     worker_instance._maybe_init_router_replay_tx = lambda *_args, **_kwargs: None
-    worker_instance._maybe_init_reasoning_parser = lambda *_args, **_kwargs: None
 
     class FakeEngineArgs:
         def __init__(self, kwargs):
@@ -1277,7 +1277,8 @@ def test_worker_does_not_inject_resolve_reasoning_parser_plugin(monkeypatch):
         def from_vllm_config(cls, *_args, **_kwargs):
             return object()
 
-    monkeypatch.setattr("arctic_platform.inference.server.worker._create_async_engine_args", fake_create_async_engine_args)
+    monkeypatch.setattr("arctic_platform.inference.server.engine_builder._create_async_engine_args", fake_create_async_engine_args)
+    monkeypatch.setattr("arctic_platform.inference.server.engine_builder._reasoning_parser", lambda *_args: None)
     monkeypatch.setattr("vllm.v1.engine.async_llm.AsyncLLM", FakeAsyncLLM)
 
     import asyncio

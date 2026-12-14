@@ -9,7 +9,7 @@ import json
 import time
 import traceback
 from functools import wraps
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass
 from typing import AsyncIterator
 from uuid import uuid4
@@ -20,10 +20,15 @@ from arctic_platform.inference.server.chat import (
     ChatPrompt,
     validate_chat_prompt,
 )
+from arctic_platform.inference.server.media_prompts import is_media_prompt, valid_token_ids
 
 logger = logging.getLogger(__name__)
 
 MAX_WORKER_STREAMS = 128
+# How long, and how many, ended stream IDs are remembered: a reused ID is
+# refused, and an abort after the end still reports its cleanup.
+RETIRED_STREAM_TTL_S = 3600
+MAX_RETIRED_STREAMS = 100000
 CONTEXT_LIMIT_SOURCES = frozenset({"prompt", "completion_budget"})
 # Output budget when the client omits max_tokens, capped so a default request
 # finishes inside the stream timeout. A chat prompt's is also capped by the
@@ -214,14 +219,76 @@ def schema_depth(value) -> int:
     return deepest
 
 
+class RetiredStreams:
+    """Recently ended streams by request ID, so an abort after the end still answers.
+
+    Each is kept for ``RETIRED_STREAM_TTL_S``, and at most ``MAX_RETIRED_STREAMS``
+    are kept, oldest dropped first.
+    """
+
+    def __init__(self):
+        # Request ID -> (when it ended, whether its engine cleanup went unconfirmed).
+        self._ended = OrderedDict()
+
+    def __contains__(self, request_id):
+        self.prune()
+        return request_id in self._ended
+
+    def __len__(self):
+        return len(self._ended)
+
+    def add(self, request_id, cleanup_unconfirmed=False):
+        self._ended[request_id] = (time.monotonic(), cleanup_unconfirmed)
+        self._ended.move_to_end(request_id)
+        self.prune()
+
+    def prune(self):
+        cutoff = time.monotonic() - RETIRED_STREAM_TTL_S
+        while self._ended:
+            ended_at, _ = next(iter(self._ended.values()))
+            if ended_at > cutoff and len(self._ended) <= MAX_RETIRED_STREAMS:
+                break
+            self._ended.popitem(last=False)
+
+    def abort_status(self, request_id):
+        """What an abort answers for a stream that is no longer live."""
+        self.prune()
+        if request_id not in self._ended:
+            return {"status": "not_found"}
+        _, unconfirmed = self._ended[request_id]
+        return {"status": "cleanup_unconfirmed" if unconfirmed else "already_terminal"}
+
+
+def admit_stream(request_id, prompt, sampling_params, limits, ids_in_use):
+    """Check a new stream's request; return its prompt, sampling parameters and limits.
+
+    ``ids_in_use`` holds the containers of live and recently retired request IDs.
+    """
+    if not isinstance(request_id, str) or not 0 < len(request_id) <= 128:
+        raise ValueError("request_id must contain 1..128 characters")
+    if any(request_id in ids for ids in ids_in_use):
+        raise ValueError("Duplicate or recently retired request_id")
+    prompt, params = validate_request(prompt, sampling_params)
+    limits = limits or StreamLimits()
+    if not isinstance(limits, StreamLimits):
+        raise TypeError("limits must be StreamLimits")
+    return prompt, params, limits
+
+
 def validate_request(prompt, sampling_params):
-    if isinstance(prompt, str):
+    """Check a stream's prompt and sampling parameters; return copies of both.
+
+    A stream takes no media: a prompt with ``multi_modal_data`` is refused, and
+    media prompts go through ``generate``. Streaming media can come with a caller
+    that needs it.
+    """
+    if is_media_prompt(prompt):
+        raise ValueError("Streams take no multi_modal_data; media prompts go through generate")
+    elif isinstance(prompt, str):
         if not prompt or len(prompt.encode("utf-8")) > 1024 * 1024:
             raise ValueError("Prompt must contain 1..1048576 UTF-8 bytes")
     elif isinstance(prompt, list):
-        if not 0 < len(prompt) <= 131072 or any(
-            type(token) is not int or not 0 <= token < 2**31 for token in prompt
-        ):
+        if not valid_token_ids(prompt):
             raise ValueError("Prompt must contain 1..131072 nonnegative token IDs")
         prompt = list(prompt)
     elif isinstance(prompt, ChatPrompt):
@@ -612,9 +679,36 @@ class EventBuffer:
             await self.ready.wait()
 
 
-class EngineStream:
-    def __init__(self, owner, attempt_id, prompt, params, expires_at, limits):
-        self.owner = owner
+def stream_error(exc):
+    """The ``StreamError`` a generation's exception ends its stream with."""
+    if isinstance(exc, StreamError):
+        return exc
+    # Imported here: clients load this module without vLLM.
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    if isinstance(exc, EngineDeadError):
+        return StreamError("engine_dead")
+    code, context_limit_source = classify_engine_error(exc)
+    return StreamError(code, context_limit_source=context_limit_source)
+
+
+class EngineEvents:
+    """One prepared generation's events, from rendering to ``completed``.
+
+    The part of a stream that runs the engine, without its buffer or wire
+    contract: ``EngineStream`` puts each event in its buffer, and
+    ``LocalStreams`` hands them to a reader in the same process. Iterate until
+    it ends or raises, then await ``aclose()``, which closes the engine's output
+    and returns whether that was confirmed. ``failed`` returns the reader's
+    error, if any, so a stream its reader already ended reports that error
+    instead of usage.
+
+    ``host`` is an ``EngineHost`` (the worker, or ``LocalStreams``) whose engine
+    runs it; ``EngineHost`` states what it must provide.
+    """
+
+    def __init__(self, host, attempt_id, prompt, params, cleanup_timeout_s, failed=None):
+        self.host = host
         self.attempt_id = attempt_id
         self.prompt = prompt
         # A defaulted budget may run past the context; generation then stops at
@@ -626,181 +720,156 @@ class EngineStream:
             if isinstance(prompt, ChatPrompt)
             else {"max_tokens": DEFAULT_MAX_TOKENS, **params}
         )
-        self.expires_at = expires_at
-        self.limits = limits
-        self.buffer = EventBuffer(limits)
-        self.ack = asyncio.Event()
-        self.pending_sequence = None
-        self.last_progress = time.monotonic()
-        self.reader_started = False
-        self.cleanup_confirmed = False
-        self.engine_cleanup_task = None
-        self.stop_task = None
-        self.pump = asyncio.create_task(self.produce())
-        self.watchdog = asyncio.create_task(self.watch())
+        self.cleanup_timeout_s = cleanup_timeout_s
+        self.failed = failed
+        self.outputs = None
+        # This generation's own output close failed (it also marks the host).
+        self.cleanup_failed = False
+        self._events = self._produce()
 
-    async def produce(self):
+    def __aiter__(self):
+        return self
+
+    def __anext__(self):
+        return self._events.__anext__()
+
+    async def aclose(self):
+        await self._events.aclose()
+        outputs, self.outputs = self.outputs, None
+        if outputs is None:
+            return True
+        try:
+            await bounded_cleanup(outputs.aclose(), self.cleanup_timeout_s)
+        except BaseException:
+            self.cleanup_failed = self.host._stream_cleanup_failed = True
+            return False
+        return True
+
+    async def _produce(self):
         counts = [0] * self.params["n"]
         finished = set()
         prompt_tokens = None
-        outputs = None
         chat = None
-        try:
-            kwargs = {"request_id": self.attempt_id}
-            if isinstance(self.prompt, ChatPrompt):
-                chat, prepared = await self._render_chat(kwargs)
-                params = {**self.params, **chat.rendered.detokenize_params}
-                # The request's grammar: the stream's format as the parsers fit it,
-                # tool calls' grammar, both, or neither.
-                params.pop("structured_outputs", None)
-                if chat.rendered.structured_outputs is not None:
-                    params["structured_outputs"] = chat.rendered.structured_outputs
-                params = self.owner._stream_sampling_params(params)
-            else:
-                params = self.owner._stream_sampling_params(self.params)
-                prepared = (
-                    {"prompt_token_ids": self.prompt}
-                    if isinstance(self.prompt, list)
-                    else self.prompt
-                )
-                if self.owner._chat_only_reasoner:
-                    # Grammar from the first token, as without chat's reasoner.
-                    kwargs["reasoning_ended"] = True
-            adapter = self.owner._active_lora_request()
-            if adapter is not None:
-                kwargs["lora_request"] = adapter
-            outputs = self.owner.llm.generate(prepared, params, **kwargs)
-            async for output in outputs:
-                if output.prompt_token_ids is not None:
-                    prompt_tokens = len(output.prompt_token_ids)
-                    max_model_len = self.owner.llm.model_config.max_model_len
-                    if (
-                        not self.max_tokens_omitted
-                        and prompt_tokens + self.params["max_tokens"] > max_model_len
-                    ):
-                        raise StreamError(
-                            "context_length_exceeded",
-                            context_limit_source="completion_budget",
-                        )
-                for choice in output.outputs:
-                    index = choice.index
-                    if not 0 <= index < len(counts) or index in finished:
-                        raise StreamError("invalid_engine_output")
-                    counts[index] += len(choice.token_ids)
-                    if counts[index] > self.params["max_tokens"]:
-                        raise StreamError("invalid_engine_output")
-                    if (
-                        choice.finish_reason is not None
-                        and choice.finish_reason not in {"stop", "length"}
-                    ):
-                        raise StreamError("engine_aborted")
-                    logprobs = (
-                        delta_logprobs(
-                            list(choice.token_ids), choice.logprobs, self.params["logprobs"]
-                        )
-                        if self.params.get("logprobs") is not None
-                        else None
-                    )
-                    if chat is not None:
-                        try:
-                            chat_events = chat.events(
-                                index,
-                                choice.text,
-                                list(choice.token_ids),
-                                choice.finish_reason is not None,
-                                logprobs,
-                            )
-                        except Exception as exc:
-                            _log_chat_failure("parsing", exc)
-                            raise
-                        for event in chat_events:
-                            self.buffer.put(event)
-                    elif choice.text or choice.token_ids:
-                        delta = {
-                            "type": "delta",
-                            "choice_index": index,
-                            "text": choice.text,
-                            "token_ids": list(choice.token_ids),
-                        }
-                        if logprobs is not None:
-                            delta["logprobs"] = logprobs
-                        self.buffer.put(delta)
-                    if choice.finish_reason is not None:
-                        finished.add(index)
-                        self.buffer.put(
-                            {
-                                "type": "choice_finished",
-                                "choice_index": index,
-                                "finish_reason": chat.finish_reason(
-                                    index, choice.finish_reason
-                                )
-                                if chat is not None
-                                else choice.finish_reason,
-                            }
-                        )
-            if len(finished) != len(counts) or prompt_tokens is None:
-                raise StreamError("incomplete_engine_output")
-            closing = outputs
-            outputs = None
-            try:
-                await bounded_cleanup(closing.aclose(), self.limits.cleanup_timeout_s)
-            except BaseException:
-                self.owner._stream_cleanup_failed = True
-                raise StreamError("cleanup_unconfirmed") from None
-            if self.buffer.error:
-                raise self.buffer.error
-            usage = {
-                "type": "usage",
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": sum(counts),
-                "total_tokens": prompt_tokens + sum(counts),
-            }
-            if chat is not None:
-                try:
-                    reasoning_tokens = chat.reasoning_tokens()
-                except Exception as exc:
-                    _log_chat_failure("parsing", exc)
-                    raise
-                usage["reasoning_tokens"] = min(reasoning_tokens, sum(counts))
-            self.buffer.put(usage)
-            self.buffer.put({"type": "completed"})
-            self.buffer.done = True
-            self.buffer.ready.set()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # Imported here: clients load this module without vLLM.
-            from vllm.v1.engine.exceptions import EngineDeadError
-
-            param = None
-            if isinstance(exc, StreamError):
-                code = exc.code
-                context_limit_source = exc.context_limit_source
-                param = exc.param
-            elif isinstance(exc, EngineDeadError):
-                code, context_limit_source = "engine_dead", None
-            else:
-                code, context_limit_source = classify_engine_error(exc)
-            self.buffer.fail(
-                code, context_limit_source=context_limit_source, param=param
+        kwargs = {"request_id": self.attempt_id}
+        if isinstance(self.prompt, ChatPrompt):
+            chat, prepared = await self._render_chat(kwargs)
+            params = {**self.params, **chat.rendered.detokenize_params}
+            # The request's grammar: the stream's format as the parsers fit it,
+            # tool calls' grammar, both, or neither.
+            params.pop("structured_outputs", None)
+            if chat.rendered.structured_outputs is not None:
+                params["structured_outputs"] = chat.rendered.structured_outputs
+            params = self.host._stream_sampling_params(params)
+        else:
+            params = self.host._stream_sampling_params(self.params)
+            prepared = (
+                {"prompt_token_ids": self.prompt}
+                if isinstance(self.prompt, list)
+                else self.prompt
             )
-            self.ack.set()
-        finally:
-            if outputs is not None:
-                try:
-                    await bounded_cleanup(
-                        outputs.aclose(), self.limits.cleanup_timeout_s
+            if self.host._chat_only_reasoner:
+                # Grammar from the first token, as without chat's reasoner.
+                kwargs["reasoning_ended"] = True
+        adapter = self.host._active_lora_request()
+        if adapter is not None:
+            kwargs["lora_request"] = adapter
+        self.outputs = self.host.llm.generate(prepared, params, **kwargs)
+        async for output in self.outputs:
+            if output.prompt_token_ids is not None:
+                prompt_tokens = len(output.prompt_token_ids)
+                max_model_len = self.host.llm.model_config.max_model_len
+                if (
+                    not self.max_tokens_omitted
+                    and prompt_tokens + self.params["max_tokens"] > max_model_len
+                ):
+                    raise StreamError(
+                        "context_length_exceeded",
+                        context_limit_source="completion_budget",
                     )
-                except BaseException:
-                    self.owner._stream_cleanup_failed = True
-                    self.buffer.fail("cleanup_unconfirmed")
-            if self.buffer.error:
-                await self.abort_engine()
+            for choice in output.outputs:
+                index = choice.index
+                if not 0 <= index < len(counts) or index in finished:
+                    raise StreamError("invalid_engine_output")
+                counts[index] += len(choice.token_ids)
+                if counts[index] > self.params["max_tokens"]:
+                    raise StreamError("invalid_engine_output")
+                if (
+                    choice.finish_reason is not None
+                    and choice.finish_reason not in {"stop", "length"}
+                ):
+                    raise StreamError("engine_aborted")
+                logprobs = (
+                    delta_logprobs(
+                        list(choice.token_ids), choice.logprobs, self.params["logprobs"]
+                    )
+                    if self.params.get("logprobs") is not None
+                    else None
+                )
+                if chat is not None:
+                    try:
+                        chat_events = chat.events(
+                            index,
+                            choice.text,
+                            list(choice.token_ids),
+                            choice.finish_reason is not None,
+                            logprobs,
+                        )
+                    except Exception as exc:
+                        _log_chat_failure("parsing", exc)
+                        raise
+                    for event in chat_events:
+                        yield event
+                elif choice.text or choice.token_ids:
+                    delta = {
+                        "type": "delta",
+                        "choice_index": index,
+                        "text": choice.text,
+                        "token_ids": list(choice.token_ids),
+                    }
+                    if logprobs is not None:
+                        delta["logprobs"] = logprobs
+                    yield delta
+                if choice.finish_reason is not None:
+                    finished.add(index)
+                    yield {
+                        "type": "choice_finished",
+                        "choice_index": index,
+                        "finish_reason": chat.finish_reason(
+                            index, choice.finish_reason
+                        )
+                        if chat is not None
+                        else choice.finish_reason,
+                    }
+        if len(finished) != len(counts) or prompt_tokens is None:
+            raise StreamError("incomplete_engine_output")
+        closing, self.outputs = self.outputs, None
+        try:
+            await bounded_cleanup(closing.aclose(), self.cleanup_timeout_s)
+        except BaseException:
+            self.cleanup_failed = self.host._stream_cleanup_failed = True
+            raise StreamError("cleanup_unconfirmed") from None
+        if self.failed is not None and (error := self.failed()) is not None:
+            raise error
+        usage = {
+            "type": "usage",
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": sum(counts),
+            "total_tokens": prompt_tokens + sum(counts),
+        }
+        if chat is not None:
+            try:
+                reasoning_tokens = chat.reasoning_tokens()
+            except Exception as exc:
+                _log_chat_failure("parsing", exc)
+                raise
+            usage["reasoning_tokens"] = min(reasoning_tokens, sum(counts))
+        yield usage
+        yield {"type": "completed"}
 
     async def _render_chat(self, generate_kwargs):
         """Render the chat prompt and fix the output budget from its length."""
         try:
-            rendered = await self.owner._chat_engine().render(
+            rendered = await self.host._chat_engine().render(
                 self.prompt, self.params.get("structured_outputs")
             )
         except ChatInputError as exc:
@@ -809,11 +878,11 @@ class EngineStream:
                     "context_length_exceeded", context_limit_source="prompt"
                 ) from None
             if exc.code == "chat_unsupported" and not getattr(
-                self.owner, "_stream_chat_template_logged", False
+                self.host, "_stream_chat_template_logged", False
             ):
                 # Not cached like a failed ChatEngine: a template can exist
                 # only for requests with tools.
-                self.owner._stream_chat_template_logged = True
+                self.host._stream_chat_template_logged = True
                 logger.error("Chat mode is unavailable: the model has no chat template")
             raise StreamError(exc.code, param=exc.param) from None
         except StreamError:
@@ -822,7 +891,7 @@ class EngineStream:
             # Not the client's input: a bug or a vLLM API change.
             _log_chat_failure("render", exc)
             raise
-        room = self.owner.llm.model_config.max_model_len - rendered.prompt_tokens
+        room = self.host.llm.model_config.max_model_len - rendered.prompt_tokens
         if room <= 0:
             raise StreamError("context_length_exceeded", context_limit_source="prompt")
         if "max_tokens" not in self.params:
@@ -836,6 +905,54 @@ class EngineStream:
             raise StreamError("invalid_chat_request", param="logprobs")
         generate_kwargs.update(rendered.generate_kwargs)
         return ChatOutput(rendered, self.params["n"]), rendered.engine_input
+
+
+class EngineStream:
+    def __init__(self, owner, attempt_id, prompt, params, expires_at, limits):
+        self.owner = owner
+        self.attempt_id = attempt_id
+        self.expires_at = expires_at
+        self.limits = limits
+        self.buffer = EventBuffer(limits)
+        self.events = EngineEvents(
+            owner,
+            attempt_id,
+            prompt,
+            params,
+            limits.cleanup_timeout_s,
+            failed=lambda: self.buffer.error,
+        )
+        self.ack = asyncio.Event()
+        self.pending_sequence = None
+        self.last_progress = time.monotonic()
+        self.reader_started = False
+        self.cleanup_confirmed = False
+        self.engine_cleanup_task = None
+        self.stop_task = None
+        self.pump = asyncio.create_task(self.produce())
+        self.watchdog = asyncio.create_task(self.watch())
+
+    async def produce(self):
+        try:
+            async for event in self.events:
+                self.buffer.put(event)
+            self.buffer.done = True
+            self.buffer.ready.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            error = stream_error(exc)
+            self.buffer.fail(
+                error.code,
+                context_limit_source=error.context_limit_source,
+                param=error.param,
+            )
+            self.ack.set()
+        finally:
+            if not await self.events.aclose():
+                self.buffer.fail("cleanup_unconfirmed")
+            if self.buffer.error:
+                await self.abort_engine()
 
     async def abort_engine(self):
         if self.engine_cleanup_task is None:
@@ -902,16 +1019,17 @@ class EngineStream:
             pass
 
 
-class StreamingWorkerMixin:
-    def streaming_status(self):
-        sessions = list(getattr(self, "_engine_streams", {}).values())
-        return {
-            "active_sessions": len(sessions),
-            "buffered_bytes": sum(session.buffer.bytes for session in sessions),
-            "buffered_events": sum(len(session.buffer.events) for session in sessions),
-            "cleanup_failed": getattr(self, "_stream_cleanup_failed", False),
-            "engine_unfinished_requests": self.llm.get_num_unfinished_requests(),
-        }
+class EngineHost:
+    """The engine-side helpers a stream's generation (``EngineEvents``) calls on its host.
+
+    The worker (through ``StreamingWorkerMixin``) and ``LocalStreams`` inherit
+    them. A host sets ``llm``, ``_chat_model`` and ``_chat_only_reasoner`` and
+    provides ``_active_lora_request()``; the generation also sets
+    ``_stream_cleanup_failed`` (and ``_stream_chat_template_logged``) on it.
+    """
+
+    def _active_lora_request(self):
+        raise NotImplementedError
 
     def _stream_sampling_params(self, params):
         from vllm import SamplingParams
@@ -955,7 +1073,7 @@ class StreamingWorkerMixin:
                 except Exception:
                     # E.g. skip_tokenizer_init or a vLLM API change (a missing
                     # chat template only shows at render).
-                    logger.exception("Chat mode is unavailable on this worker")
+                    logger.exception("Chat mode is unavailable on this engine")
                     engine = False
             self._stream_chat_engine = engine
         if engine is False:
@@ -973,6 +1091,18 @@ class StreamingWorkerMixin:
         # The template decides whether thinking turns off, whatever CHAT_MODELS says.
         await engine.probe()
         return {"chat_prompt": True, "thinking_optional": engine.chat_model.thinking_optional}
+
+
+class StreamingWorkerMixin(EngineHost):
+    def streaming_status(self):
+        sessions = list(getattr(self, "_engine_streams", {}).values())
+        return {
+            "active_sessions": len(sessions),
+            "buffered_bytes": sum(session.buffer.bytes for session in sessions),
+            "buffered_events": sum(len(session.buffer.events) for session in sessions),
+            "cleanup_failed": getattr(self, "_stream_cleanup_failed", False),
+            "engine_unfinished_requests": self.llm.get_num_unfinished_requests(),
+        }
 
     def start_stream(self, attempt_id, prompt, sampling_params, remaining_s, limits):
         if (
@@ -1110,34 +1240,26 @@ class StreamingWorkerMixin:
             raise RuntimeError("Streaming engine cleanup unconfirmed")
 
 
-class ClientStream(AsyncIterator):
-    def __init__(self, scheduler, request_id, request, params, limits):
-        self.scheduler = scheduler
-        self.request_id = request_id
-        self.request = request
-        self.params = params
+class StreamReader(AsyncIterator):
+    """A stream's reader side: deadline and stall cut-offs, reads, and one shared abort.
+
+    ``ClientStream`` (a worker's stream read over Ray) and ``LocalStream`` (an
+    in-process engine's) subclass it, and provide ``read_event()`` (the next
+    event) and ``_abort()`` (stop the engine request, finish, and return
+    ``{"status": ...}``).
+    """
+
+    def __init__(self, limits):
         self.limits = limits
-        self.attempt_id = uuid4().hex
         self.expires_at = time.monotonic() + limits.timeout_s
         self.last_read = time.monotonic()
-        self.worker = None
-        self.registration = None
-        self.registration_rejected = False
-        self.submitted_at = None
-        self.remote_stream = None
-        self.previous_sequence = None
         self.reading = False
         self.closed = False
         self.error = None
+        self.error_delivered = False
         self.cleanup = None
         self.cleanup_unconfirmed = False
-        self.error_delivered = False
-        self.usage = None
-        self.first_delta_time = None
-        self.finished_choices = set()
-        self.next_sequence = 0
-        # Events received in the current batch, not yet handed to the reader.
-        self.pending_events = deque()
+        # Runs only once the caller yields, after the subclass has set its own state.
         self.watchdog = asyncio.create_task(self.watch())
 
     def __aiter__(self):
@@ -1192,6 +1314,61 @@ class ClientStream(AsyncIterator):
         finally:
             self.reading = False
             self.last_read = time.monotonic()
+
+    async def abort(self, code="cancelled"):
+        if self.closed:
+            if self.cleanup_unconfirmed:
+                return {"status": "cleanup_unconfirmed"}
+            return {"status": "already_terminal"}
+        if self.cleanup is None:
+            self.error = code
+            self.cleanup = asyncio.create_task(self._abort())
+        return await asyncio.shield(self.cleanup)
+
+    async def _end_with(self, event):
+        """End the stream for a ``terminal_error`` event; return the event to hand over."""
+        result = await self.abort(event["code"])
+        self.error_delivered = True
+        if result["status"] == "cleanup_unconfirmed":
+            # The engine may still be running this request, so the caller
+            # must not treat it as a clean request error.
+            event = {
+                key: value for key, value in event.items()
+                if key not in ("context_limit_source", "param")
+            }
+            event["code"] = "cleanup_unconfirmed"
+        return event
+
+    async def read_event(self):
+        raise NotImplementedError
+
+    async def _abort(self):
+        raise NotImplementedError
+
+    async def aclose(self):
+        await self.abort()
+
+
+class ClientStream(StreamReader):
+    def __init__(self, scheduler, request_id, request, params, limits):
+        super().__init__(limits)
+        self.scheduler = scheduler
+        self.request_id = request_id
+        self.request = request
+        self.params = params
+        self.attempt_id = uuid4().hex
+        self.worker = None
+        self.registration = None
+        self.registration_rejected = False
+        self.submitted_at = None
+        self.remote_stream = None
+        self.previous_sequence = None
+        self.usage = None
+        self.first_delta_time = None
+        self.finished_choices = set()
+        self.next_sequence = 0
+        # Events received in the current batch, not yet handed to the reader.
+        self.pending_events = deque()
 
     async def read_buffered(self, limit):
         """Return up to ``limit`` more events already received, with no round trip.
@@ -1309,16 +1486,7 @@ class ClientStream(AsyncIterator):
 
                 self.worker.quarantine(EngineDeadError)
                 event = {**event, "code": "engine_error"}
-            result = await self.abort(event["code"])
-            self.error_delivered = True
-            if result["status"] == "cleanup_unconfirmed":
-                # The engine may still be running this request, so the caller
-                # must not treat it as a clean request error.
-                event = {
-                    key: value for key, value in event.items()
-                    if key not in ("context_limit_source", "param")
-                }
-                event["code"] = "cleanup_unconfirmed"
+            event = await self._end_with(event)
         elif kind in DELTA_TYPES or kind == "choice_finished":
             index = event.get("choice_index")
             if (
@@ -1371,16 +1539,6 @@ class ClientStream(AsyncIterator):
         else:
             raise StreamError("unknown_event")
         return {**event, "request_id": self.request_id}
-
-    async def abort(self, code="cancelled"):
-        if self.closed:
-            if self.cleanup_unconfirmed:
-                return {"status": "cleanup_unconfirmed"}
-            return {"status": "already_terminal"}
-        if self.cleanup is None:
-            self.error = code
-            self.cleanup = asyncio.create_task(self._abort())
-        return await asyncio.shield(self.cleanup)
 
     async def _abort(self):
         status = "aborted"
@@ -1450,13 +1608,8 @@ class ClientStream(AsyncIterator):
                 )
             )
         self.scheduler._streams.pop(self.request_id, None)
-        self.scheduler._retire_stream(
-            self.request_id, cleanup_unconfirmed=self.cleanup_unconfirmed
-        )
+        self.scheduler._stream_retired.add(self.request_id, self.cleanup_unconfirmed)
         # Frees a stream slot, and wakes this stream if it is still waiting for one.
         self.scheduler._notify()
         if asyncio.current_task() is not self.watchdog:
             self.watchdog.cancel()
-
-    async def aclose(self):
-        await self.abort()

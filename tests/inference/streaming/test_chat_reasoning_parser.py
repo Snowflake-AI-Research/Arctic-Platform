@@ -18,6 +18,7 @@ if os.environ.get("ARCTIC_RUN_GPU_TESTS") == "1":
     )
 
 load_library()
+from arctic_platform.inference.server import engine_builder
 from arctic_platform.inference.server import worker as worker_module
 from arctic_platform.inference.server.chat import ChatPrompt
 from arctic_platform.inference.server.streaming import StreamLimits
@@ -166,12 +167,11 @@ def fake_vllm(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(sys.modules["vllm"], "plugins", sys.modules["vllm.plugins"], raising=False)
     monkeypatch.setattr(sys.modules["vllm"], "SamplingParams", FakeSamplingParams, raising=False)
-    monkeypatch.setattr(worker_module, "arctic_inference_effective_enabled", lambda *a: False)
-    monkeypatch.setattr(worker_module, "_ensure_router_replay_vllm_patches", lambda: None)
-    monkeypatch.setattr(worker_module, "ensure_xgrammar_stop_mask_fix", lambda: None)
-    monkeypatch.setattr(worker_module, "ensure_spec_decode_grammar_fix", lambda: None)
+    monkeypatch.setattr(engine_builder, "arctic_inference_effective_enabled", lambda *a: False)
+    monkeypatch.setattr(engine_builder, "_ensure_router_replay_vllm_patches", lambda: None)
+    monkeypatch.setattr(engine_builder, "ensure_xgrammar_stop_mask_fix", lambda: None)
     monkeypatch.setattr(
-        worker_module,
+        engine_builder,
         "_create_async_engine_args",
         lambda kwargs, **_ignored: FakeEngineArgs(dict(kwargs)),
     )
@@ -182,6 +182,31 @@ def start_worker(**engine_kwargs):
     worker = worker_module.InferenceWorker.__ray_metadata__.modified_class()
     asyncio.run(worker.initialize({"model": "m", **engine_kwargs}))
     return worker
+
+
+@pytest.mark.parametrize("engine_kwargs", [
+    {},
+    {"chat_reasoning_parser": "qwen3", "tool_call_parser": "hermes"},
+    {"reasoning_parser": "qwen3", "return_reasoning_content": True},
+    {"semi_p": False, "semi_p_model_dir": "/images"},
+])
+def test_build_engine_builds_what_the_worker_builds(fake_vllm, engine_kwargs):
+    worker = start_worker(**engine_kwargs)
+    worker_engine_kwargs = fake_vllm["engine_kwargs"]
+
+    built = asyncio.run(engine_builder.build_engine({"model": "m", **engine_kwargs}))
+
+    assert fake_vllm["engine_kwargs"] == worker_engine_kwargs
+    assert built.chat_model == worker._chat_model
+    assert built.chat_only_reasoner == worker._chat_only_reasoner
+    assert type(built.reasoning_parser) is type(worker._reasoning_parser)
+    assert built.return_reasoning_content == worker._return_reasoning_content
+    assert built.structured_outputs_enabled_in_reasoning == worker._structured_outputs_enabled_in_reasoning
+
+
+def test_build_engine_refuses_semi_p(fake_vllm):
+    with pytest.raises(ValueError, match="semi_p"):
+        asyncio.run(engine_builder.build_engine({"model": "m", "semi_p": True}))
 
 
 def replayed_masks(monkeypatch):

@@ -1,7 +1,11 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
@@ -11,6 +15,7 @@ from arctic_platform.inference.vllm.hybrid_state_fixes import KVBlockZeroerPatch
 from arctic_platform.inference.vllm.hybrid_state_fixes import MambaManagerPatch
 from arctic_platform.inference.vllm.hybrid_state_fixes import SingleTypeKVCacheManagerPatch
 from arctic_platform.inference.vllm.hybrid_state_fixes import _sanitize_stale_gdn_metadata
+from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
 from arctic_platform.testing_utils import require_torch_gpu
 
 
@@ -218,3 +223,48 @@ def test_packed_attention_zeroes_only_selected_manager_block():
     expected = torch.ones_like(packed)
     expected[1, :1] = 0
     torch.testing.assert_close(packed, expected, rtol=0, atol=0)
+
+
+def _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks, max_model_len=1 << 16):
+    apply_hybrid_state_fixes()
+    mamba = MambaSpec(
+        block_size=640,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        num_prefill_checkpoint_blocks=checkpoint_blocks,
+        prefill_checkpoint_alignment=16 if checkpoint_blocks else None,
+    )
+    mla = MLAAttentionSpec(
+        block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["kda"], mamba),
+                         KVCacheGroupSpec(["mla"], mla)],
+    )
+    return KVCacheManager(
+        config,
+        max_model_len=max_model_len,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        scheduler_block_size=640 * dcp,
+        dcp_world_size=dcp,
+    )
+
+
+@pytest.mark.parametrize("dcp", [1, 8])
+def test_hits_inside_a_checkpointed_mamba_block_are_refused(dcp):
+    with pytest.raises(ValueError, match="prefix_match_unit=640"):
+        _hybrid_kv_cache_manager(hash_block_size=64, dcp=dcp, checkpoint_blocks=1)
+
+
+def test_short_context_cannot_run_past_an_internal_checkpoint():
+    _hybrid_kv_cache_manager(64, 1, 1, max_model_len=1280)
+
+
+@pytest.mark.parametrize("hash_block_size, dcp, checkpoint_blocks",
+                         [(640, 1, 1), (640, 8, 1), (64, 1, 0)])
+def test_block_aligned_hits_or_no_checkpoints_are_accepted(
+        hash_block_size, dcp, checkpoint_blocks):
+    _hybrid_kv_cache_manager(hash_block_size, dcp, checkpoint_blocks)
