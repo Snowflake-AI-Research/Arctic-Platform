@@ -1089,6 +1089,13 @@ def step_metrics(fwd_bwd: dict[str, Any], optim_step: dict[str, Any]) -> dict[st
         lr = lr[0]
     if isinstance(lr, int | float):
         metrics["optim/lr"] = float(lr)
+    # With training_config.step_peak_memory_log, the max over ranks, in bytes, of the allocator's high-water
+    # mark since the previous /step (gpu_peak) and of the host RSS when the step ends (cpu_peak, not a peak).
+    peak = optim_step.get("peak_memory")
+    if isinstance(peak, dict):
+        for name, metric in (("gpu_peak", "cortex/peak_memory/gpu_gib"), ("cpu_peak", "cortex/host_rss_gib")):
+            if isinstance(peak.get(name), int | float):
+                metrics[metric] = float(peak[name]) / 2**30
     return metrics
 
 

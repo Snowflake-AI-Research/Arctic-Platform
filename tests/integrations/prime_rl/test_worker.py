@@ -519,3 +519,14 @@ def test_keep_last_and_keep_interval_prune_cortex_checkpoints_after_each_save(
         assert not snapshot_dir(output_dir, step).exists()
         assert not orchestrator_state_path(output_dir, step).parent.exists()
     assert snapshot_dir(output_dir, 4).exists()
+
+
+def test_step_metrics_reports_peak_memory():
+    from arctic_platform.integrations.prime_rl.worker import step_metrics
+
+    gib = 2**30
+    optim_step = {"grad_norm": 0.5, "last_lr": [2e-6], "peak_memory": {"gpu_peak": 200 * gib, "cpu_peak": 50 * gib}}
+    metrics = step_metrics({"avg_loss": -0.1, "metrics": {}}, optim_step)
+    assert metrics["cortex/peak_memory/gpu_gib"] == 200.0
+    assert metrics["cortex/host_rss_gib"] == 50.0
+    assert "cortex/peak_memory/gpu_gib" not in step_metrics({"metrics": {}}, {"grad_norm": 0.5})
