@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import socket
 import subprocess
+import sys
+import textwrap
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -220,13 +223,12 @@ class TestConversion(TestCasePlus):
     def _run_capturing(self, returncode: int = 0, stderr: str = ""):
         calls = []
 
-        def fake_run(cmd, **kwargs):
+        def fake_run(cmd, env):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, returncode, stdout="out", stderr=stderr)
+            return returncode, f"out\n{stderr}", []
 
-        original = uc.subprocess.run
-        uc.subprocess.run = fake_run
-        self.addCleanup(setattr, uc.subprocess, "run", original)
+        self.addCleanup(setattr, uc, "_run_converter", uc._run_converter)
+        uc._run_converter = fake_run
         return calls
 
     def test_missing_info_injected_only_without_model_parallelism(self):
@@ -257,16 +259,15 @@ class TestConversion(TestCasePlus):
             shard.write_bytes(b"\0" * shard_bytes)
         runs = []
 
-        def fake_run(cmd, **kwargs):
-            runs.append((cmd, kwargs["env"]))
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        def fake_run(cmd, env):
+            runs.append((cmd, env))
+            return 0, "", []
 
         for name, value in (("_usable_cpus", lambda: cpus), ("_available_memory_bytes", lambda: memory)):
             self.addCleanup(setattr, uc, name, getattr(uc, name))
             setattr(uc, name, value)
-        original = uc.subprocess.run
-        uc.subprocess.run = fake_run
-        self.addCleanup(setattr, uc.subprocess, "run", original)
+        self.addCleanup(setattr, uc, "_run_converter", uc._run_converter)
+        uc._run_converter = fake_run
         with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "1"}):
             uc.convert_to_universal(str(root / TAG), str(root / "out"))
         ((cmd, env),) = runs
@@ -294,6 +295,84 @@ class TestConversion(TestCasePlus):
         self.assertEqual((merge, threads), (3, 16))
         _, merge, _ = self._convert_with(cpus=64, memory=100, param_shapes=param_shapes)
         self.assertEqual(merge, 1)
+
+    def _converter_script(self, script: str) -> list[str]:
+        return [sys.executable, "-c", textwrap.dedent(script)]
+
+    def test_converter_phases_are_timed_as_they_arrive(self):
+        # Unflushed prints: without unbuffered output they would all arrive at the exit, 0.6 s after the start.
+        cmd = self._converter_script(
+            """
+            import time
+            print("args")
+            time.sleep(0.2)
+            print("*** 1. Extracting ZeRO fragments")
+            time.sleep(0.4)
+            print("*** 2. Merging slices .....")
+            print("*** Done!")
+            """
+        )
+        returncode, output, phases = uc._run_converter(cmd, dict(os.environ))
+        self.assertEqual(returncode, 0)
+        self.assertEqual([name for name, _ in phases], ["1. Extracting ZeRO fragments", "2. Merging slices", "Done!"])
+        (_, extract), (_, merge), _ = phases
+        self.assertGreaterEqual(extract, 0.2)
+        self.assertLess(extract, 0.5)
+        self.assertGreaterEqual(merge - extract, 0.4)
+        self.assertIn("args", output)
+
+    def test_converter_with_a_full_stderr_finishes(self):
+        cmd = self._converter_script(
+            """
+            import sys
+            for _ in range(2000):
+                sys.stderr.write("x" * 1000 + "\\r")
+            print("*** Done!")
+            """
+        )
+        returncode, output, phases = uc._run_converter(cmd, dict(os.environ))
+        self.assertEqual((returncode, [name for name, _ in phases]), (0, ["Done!"]))
+        self.assertLessEqual(len(output.splitlines()), uc._OUTPUT_TAIL_LINES)
+
+    def test_converter_failure_carries_both_streams(self):
+        cmd = self._converter_script(
+            """
+            import sys
+            print("*** 1. Extracting ZeRO fragments")
+            sys.stderr.write("AssertionError: boom\\n")
+            sys.exit(3)
+            """
+        )
+        returncode, output, _ = uc._run_converter(cmd, dict(os.environ))
+        self.assertEqual(returncode, 3)
+        self.assertIn("*** 1. Extracting ZeRO fragments", output)
+        self.assertIn("AssertionError: boom", output)
+
+    def test_converter_phases_are_logged_apart_from_the_conversion_time(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        _write_checkpoint(root / TAG, dp=2)
+        phases = [("1. Extracting ZeRO fragments", 1.5), ("2. Merging slices", 4.0), ("Done!", 9.0)]
+        with mock.patch.object(uc, "_run_converter", return_value=(0, "", phases)), mock.patch.object(
+            uc.time, "monotonic", side_effect=[100.0, 110.0]
+        ):
+            with self.assertLogs(uc.logger, "INFO") as logs:
+                uc.convert_to_universal(str(root / TAG), str(root / "out"))
+        (phase_line,) = [m for m in logs.output if "ds_to_universal phases" in m]
+        self.assertIn(
+            "setup 1.5s | 1. Extracting ZeRO fragments 2.5s | 2. Merging slices 5.0s | Done! 1.0s", phase_line
+        )
+        # The qa6 timing scripts read the conversion time and worker counts from the "converted" line alone.
+        timed = [m for m in logs.output if re.search(r"in ([\d.]+)s \(([^)]*)\)", m)]
+        self.assertEqual(len(timed), 1)
+        self.assertRegex(timed[0], r"converted .* in 10\.0s \(\d+ extract, \d+ merge workers, \d+ threads each\)")
+
+    def test_converter_without_phase_markers_logs_no_phases(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        _write_checkpoint(root / TAG, dp=2)
+        with mock.patch.object(uc, "_run_converter", return_value=(0, "", [])):
+            with self.assertLogs(uc.logger, "INFO") as logs:
+                uc.convert_to_universal(str(root / TAG), str(root / "out"))
+        self.assertFalse(any("phases" in m for m in logs.output))
 
     def test_expert_weights_count_at_their_consolidated_size(self):
         root = Path(self.get_auto_remove_tmp_dir())
@@ -362,18 +441,17 @@ class TestConversion(TestCasePlus):
         out = root / "out" / TAG
         staged = []
 
-        def fake_run(cmd, **kwargs):
+        def fake_run(cmd, env):
             input_dir = Path(cmd[cmd.index("--input_folder") + 1])
             staged.append((input_dir, sorted(p.name for p in input_dir.iterdir())))
             # A concurrent sweep must not remove the staged input while the converter reads it, however old.
             an_hour_ago = time.time() - 3600
             os.utime(input_dir, (an_hour_ago, an_hour_ago))
             self.assertEqual(uc.remove_stale_universal_copies(str(out.parent), TAG, 60), [])
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return 0, "", []
 
-        original = uc.subprocess.run
-        uc.subprocess.run = fake_run
-        self.addCleanup(setattr, uc.subprocess, "run", original)
+        self.addCleanup(setattr, uc, "_run_converter", uc._run_converter)
+        uc._run_converter = fake_run
         uc.convert_to_universal(str(root / TAG), str(out), expert_shards=_expert_shard_paths(root / TAG))
         ((input_dir, names),) = staged
         self.assertEqual(input_dir, Path(str(out) + ".autoep-input"))
