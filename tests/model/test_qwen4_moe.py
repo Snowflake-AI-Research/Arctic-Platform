@@ -150,6 +150,8 @@ def test_qwen4_moe_qsa_forward_backward(layout):
     config.text_config.use_cache = False
     config.fp32_parity = False
     reference = Reference(copy.deepcopy(config)).bfloat16().cuda().train()
+    # QSA is text-only; compare both vision towers with the SDPA backend.
+    reference.model.visual.config._attn_implementation = "sdpa"
     register_qsa_flex_backend()
     config._attn_implementation = "qsa_flex"
     config.text_config._attn_implementation = "qsa_flex"
