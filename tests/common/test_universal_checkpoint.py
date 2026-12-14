@@ -315,6 +315,16 @@ class TestConversion(TestCasePlus):
         self.assertEqual(self._convert_with(extract_workers=1, merge_workers=4, **kwargs), (1, 4, 16))
         self.assertEqual(self._convert_with(extract_workers=1, **kwargs)[:2], (1, 3))
 
+    def test_fixed_extract_workers_are_capped_at_the_shard_count(self):
+        # One extract worker per optimizer shard: the other four would be idle and halve the threads.
+        with self.assertLogs(uc.logger, "INFO") as logs:
+            counts = self._convert_with(cpus=64, memory=None, dp=4, extract_workers=8, merge_workers=2)
+        self.assertEqual(counts, (4, 2, 16))
+        self.assertEqual(sum("extract_workers=8 is more than the 4 optimizer shard(s)" in m for m in logs.output), 1)
+        with self.assertLogs(uc.logger, "INFO") as logs:
+            self.assertEqual(self._convert_with(cpus=64, memory=None, dp=4, extract_workers=4)[0], 4)
+        self.assertFalse(any("is more than" in m for m in logs.output))
+
     def test_expert_weights_count_at_their_consolidated_size(self):
         root = Path(self.get_auto_remove_tmp_dir())
         _write_expert_parallel_checkpoint(root / TAG)

@@ -443,7 +443,8 @@ def _converter_parallelism(
 
     Each extract worker takes one optimizer shard, so more workers than shards, CPUs or host memory allow do not help.
     Each merge worker merges one parameter at a time, so host memory bounds them by the largest one. A count passed
-    as ``extract_workers`` or ``merge_workers`` is used as given, without that bound; the other is sized as above.
+    as ``extract_workers`` or ``merge_workers`` is used without the CPU and memory bounds; the other is sized as above.
+    ``extract_workers`` is still capped at the shard count, since the extra workers would only take CPUs from the rest.
     """
     shards = [os.path.join(input_dir, name) for name in os.listdir(input_dir) if _OPTIM_SHARD_RE.search(name)]
     cpus = _usable_cpus()
@@ -457,7 +458,15 @@ def _converter_parallelism(
     if memory is not None and largest_numel:
         merge = max(1, min(merge, memory // (_MERGE_BYTES_PER_ELEMENT * largest_numel)))
     if extract_workers is not None:
-        extract = extract_workers
+        extract = min(extract_workers, max(1, len(shards)))
+        if extract < extract_workers:
+            logger.info(
+                "extract_workers=%d is more than the %d optimizer shard(s) of %s; using %d",
+                extract_workers,
+                len(shards),
+                input_dir,
+                extract,
+            )
     if merge_workers is not None:
         merge = merge_workers
     threads = max(1, cpus // max(extract, merge))
