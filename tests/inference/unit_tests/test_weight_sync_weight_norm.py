@@ -17,7 +17,7 @@ from torch import nn
 if "vllm" not in sys.modules:
     vllm_module = types.ModuleType("vllm")
     vllm_module.__path__ = []
-    vllm_module.__version__ = "0.31.0"
+    vllm_module.__version__ = "0.32.0"
     config_module = types.ModuleType("vllm.config")
     scheduler_module = types.ModuleType("vllm.v1.core.sched.scheduler")
     loggers_module = types.ModuleType("vllm.v1.metrics.loggers")
@@ -365,6 +365,38 @@ def test_nccl_batched_sync_reports_a_skipped_source(tp_world_size, cpu_cuda):
     assert result["recv_l2_sq"] == 32.5
     assert result["applied_source_l2_sq"] == 30.0
     assert result["skipped_source_count"] == 1
+
+
+def test_batched_load_leaves_a_transformed_load_out_of_the_norm_check(cpu_cuda):
+    """vLLM's Mamba-2 loader stores ``A = -exp(A_log)``: the sent and loaded norms differ for a correct load, so
+    that source is left out of both sides of the post-load check (the applied sum and the loaded destinations)."""
+
+    class _MambaModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.A = nn.Parameter(torch.zeros(2))
+            self.proj = nn.Parameter(torch.zeros(2))
+
+        def load_weights(self, weights):
+            names = set()
+            for name, tensor in weights:
+                if name == "A_log":
+                    self.A.data.copy_(-torch.exp(tensor.float()))
+                    names.add("A")
+                else:
+                    self.proj.data.copy_(tensor)
+                    names.add("proj")
+            return names
+
+    model = _MambaModel()
+    weights = [("A_log", torch.tensor([1.0, 2.0])), ("proj.weight", torch.tensor([3.0, 4.0]))]
+    loaded, recv, applied, source_to_destinations, skipped = WeightSyncExtension._load_batched(
+        _extension(model), model, _Engine(weights)
+    )
+
+    assert (loaded, recv, applied) == (2, 30.0, 25.0)
+    assert source_to_destinations == {"proj.weight": ["proj"]}
+    assert skipped == []
 
 
 def test_nccl_batched_sync_counts_a_source_once_per_shard_it_is_loaded_into(tp_world_size, cpu_cuda):

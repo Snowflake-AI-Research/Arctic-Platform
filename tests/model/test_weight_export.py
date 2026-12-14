@@ -1176,3 +1176,27 @@ def test_hf_weight_sync_splits_fused_experts_into_the_checkpoints_per_expert_ten
     assert sent.keys() == {name for name in saved if not name.endswith("e_score_correction_bias")}
     for name, tensor in sent.items():
         assert torch.equal(tensor, saved[name]), name
+
+
+def test_hf_weight_sync_keeps_fused_names_when_not_every_fused_parameter_splits(tmp_path):
+    """Qwen3-MoE's checkpoint stores gate_proj and up_proj per expert, which no slice of the fused gate_up_proj
+    names, so its down_proj is not split either: both fused names go out as they always did."""
+    from transformers import Qwen3MoeConfig
+    from transformers import Qwen3MoeForCausalLM
+
+    from arctic_platform.model import iter_model_weights
+
+    config = Qwen3MoeConfig(
+        vocab_size=64, hidden_size=16, intermediate_size=32, moe_intermediate_size=8, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, num_experts=4, num_experts_per_tok=2,
+        tie_word_embeddings=False,
+    )  # fmt: skip
+    torch.manual_seed(0)
+    Qwen3MoeForCausalLM(config).save_pretrained(tmp_path)
+    model = Qwen3MoeForCausalLM.from_pretrained(tmp_path)
+
+    sent = dict(iter_model_weights(model, "hf", is_master=True, is_zero3=False, checkpoint_dir=str(tmp_path)))
+
+    assert "model.layers.0.mlp.experts.gate_up_proj" in sent
+    assert "model.layers.0.mlp.experts.down_proj" in sent
+    assert not any(".experts.0." in name for name in sent)

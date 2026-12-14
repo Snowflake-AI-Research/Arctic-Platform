@@ -233,7 +233,11 @@ def _hf_sync_maps(model: nn.Module, checkpoint_dir: str | None) -> tuple[dict[st
                     splits[export_name] = pattern
                 else:
                     unmapped.append(export_name)
-        if (renames or splits) and unmapped:
+        if unmapped:
+            # A split is only used when it covers every name the renames miss; otherwise the fused names go out
+            # as they are, as before (Qwen3-MoE's down_proj splits per expert, but its gate_up_proj cannot).
+            splits = {}
+        if renames and unmapped:
             raise RuntimeError(
                 f"weight_format='hf' name translation is incomplete: {len(renames)} parameter(s) map onto "
                 f"{checkpoint_dir} but {len(unmapped)} do not (e.g. {', '.join(unmapped[:10])}). Was the model "

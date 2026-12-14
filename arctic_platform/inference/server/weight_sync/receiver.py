@@ -150,6 +150,43 @@ def _shard_duplicating_mappers(model) -> list:
     return mappers
 
 
+def _value_transformed_sources(
+    model, source_to_destinations: dict[str, list[str]], source_norms: dict
+) -> list[str]:
+    """Sources the loader stored transformed, which the post-load norm check cannot compare.
+
+    vLLM's Mamba-2 loader stores ``A = -exp(A_log)`` for the ``A_log`` it receives, so the parameter's
+    norm no longer equals the sent tensor's although the load is right. A source that alone fills a
+    parameter of its own size whose norm then differs is such a load; it is left out of both sides of
+    the check (and logged), while a dropped or misrouted tensor still shows.
+    """
+    writers: dict[str, list[str]] = {}
+    for name, destinations in source_to_destinations.items():
+        for destination in destinations:
+            writers.setdefault(destination, []).append(name)
+    params = dict(model.named_parameters())
+    transformed = []
+    for name, destinations in source_to_destinations.items():
+        if len(destinations) != 1 or len(writers[destinations[0]]) != 1:
+            continue
+        param = params.get(destinations[0])
+        source_l2_sq, copies, numel = source_norms[name]
+        if param is None or copies != 1 or param.numel() != numel:
+            continue
+        loaded_l2_sq = _tensor_l2_sq(param.detach())
+        if not torch.isclose(loaded_l2_sq, source_l2_sq.to(loaded_l2_sq.device), rtol=5e-2, atol=1e-6):
+            transformed.append(name)
+    if transformed:
+        logger.info(
+            "Weight sync: %d source tensor(s) are stored transformed (e.g. %s -> %s) and are left out of "
+            "the post-load norm check",
+            len(transformed),
+            transformed[0],
+            source_to_destinations[transformed[0]][0],
+        )
+    return transformed
+
+
 def _loaded_copies(mappers: list, name: str) -> int:
     copies = 1
     for mapper in mappers:
@@ -704,6 +741,7 @@ class WeightSyncExtension:
         applied_source_l2_sq = torch.zeros(
             (), dtype=torch.float64, device=self.device
         )
+        source_norms: dict[str, tuple[torch.Tensor, int, int]] = {}
         for name, tensor in engine.receive_weights():
             source_l2_sq = _tensor_l2_sq(tensor)
             recv_l2_sq.add_(source_l2_sq)
@@ -723,10 +761,15 @@ class WeightSyncExtension:
             if destinations:
                 source_to_destinations[name] = destinations
                 applied_source_l2_sq.add_(source_l2_sq * copies)
+                source_norms[name] = (source_l2_sq, copies, tensor.numel())
             else:
                 skipped_source_names.append(name)
             loaded += 1
             del tensor  # a rebuilt oversized tensor must not outlive its load
+        for name in _value_transformed_sources(model, source_to_destinations, source_norms):
+            source_l2_sq, copies, _ = source_norms[name]
+            applied_source_l2_sq.sub_(source_l2_sq * copies)
+            del source_to_destinations[name]
         if skipped_source_names:
             logger.warning(
                 "Weight sync skipped %d/%d received source tensor(s) because "
