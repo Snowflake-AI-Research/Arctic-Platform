@@ -43,7 +43,7 @@ def bind_resume_prefill_checkpoint(scheduler: Any) -> None:
     if not value or scheduler.vllm_config.speculative_config is not None:
         return
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
     coordinator = scheduler.kv_cache_manager.coordinator
     grain = scheduler.hash_block_size if scheduler.mamba_partial_cache_hit else scheduler.block_size
@@ -62,7 +62,7 @@ def bind_resume_prefill_checkpoint(scheduler: Any) -> None:
         start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
         last = request.num_tokens - 1
         if request.num_tokens > request.num_prompt_tokens and start < last:
-            prompt = get_mamba_prefill_checkpoint_position(request.num_prompt_tokens, grain, False)
+            prompt = get_reusable_prefix_length(request.num_prompt_tokens) // grain * grain
             decoded = last // interval * interval if interval else 0
             stop = max(prompt, decoded) - start
             if 0 < stop < num_new_tokens:

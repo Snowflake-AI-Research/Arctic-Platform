@@ -43,7 +43,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MambaSpec,
-    get_mamba_prefill_checkpoint_position,
+    get_reusable_prefix_length,
 )
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
@@ -236,7 +236,9 @@ class KVBlockZeroerPatch(ArcticPatch[KVBlockZeroer]):
 
 class SchedulerPatch(ArcticPatch[Scheduler]):
 
-    _orig_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
+    _orig_mamba_block_aligned_split = getattr(
+        Scheduler, "_mamba_block_aligned_split", None
+    )
 
     def _mamba_block_aligned_split(
         self,
@@ -254,11 +256,13 @@ class SchedulerPatch(ArcticPatch[Scheduler]):
                  + num_external_computed_tokens)
         end = start + num_new_tokens
         # Final chunks spanning this boundary export it as an internal checkpoint.
-        replay_boundary = get_mamba_prefill_checkpoint_position(
-            request.num_tokens,
-            self.block_size,
-            self.use_eagle_block_drop,
-            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+        replay_boundary = (
+            get_reusable_prefix_length(
+                request.num_tokens,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+            )
+            // self.block_size
+            * self.block_size
         )
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
         if start < replay_boundary < end < prefill_end:
@@ -277,5 +281,6 @@ def apply_hybrid_state_fixes() -> None:
     GDNAttentionMetadataBuilderPatch.apply_patch()
     MambaManagerPatch.apply_patch()
     KVBlockZeroerPatch.apply_patch()
-    SchedulerPatch.apply_patch()
+    if SchedulerPatch._orig_mamba_block_aligned_split is not None:
+        SchedulerPatch.apply_patch()
     _PATCHED = True
