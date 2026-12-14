@@ -47,7 +47,6 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.gdn_batch_invariance import ensure_gdn_batch_invariance
     from arctic_platform.inference.vllm.glm5_batch_invariance import ensure_glm5_batch_invariance
-    from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.glm5next_mhc_post_pre import ensure_glm5next_mhc_post_pre
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
@@ -63,7 +62,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.sampler_profile import ensure_sampler_profile
     from arctic_platform.inference.vllm.sparse_topk_order import apply_sparse_topk_order_fix
     from arctic_platform.inference.vllm.spec_decode_grammar import ensure_spec_decode_grammar_fix
-    from arctic_platform.inference.vllm.sparse_mla_verify_rows import ensure_sparse_mla_verify_rows_skip_dense_mha
+    from arctic_platform.inference.vllm.sparse_mla_verify_rows import ensure_sparse_mla_verify_rows_skip_mha
     from arctic_platform.inference.vllm.tp_spec_decode_sync import ensure_tp_spec_decode_sync
     from arctic_platform.inference.vllm.window_prefix_hits import ensure_window_prefix_hits_patch
     from arctic_platform.inference.vllm.xgrammar_stop_mask import ensure_xgrammar_stop_mask_fix
@@ -80,7 +79,6 @@ def apply_required_vllm_patches() -> None:
         apply_hybrid_state_fixes,
         ensure_tp_spec_decode_sync,
         apply_sparse_topk_order_fix,
-        ensure_glm5next_lora,
         ensure_kv_group_size_patch,
         ensure_packed_kv_pages_patch,
         ensure_window_prefix_hits_patch,
@@ -89,7 +87,7 @@ def apply_required_vllm_patches() -> None:
         ensure_mamba_completion_refresh,
         ensure_resume_prefill_checkpoint,
         ensure_deepseek_v41_lora,
-        ensure_sparse_mla_verify_rows_skip_dense_mha,
+        ensure_sparse_mla_verify_rows_skip_mha,
         ensure_kda_spec_single_state_patch,
         ensure_glm5next_mhc_post_pre,
         ensure_glm5_batch_invariance,

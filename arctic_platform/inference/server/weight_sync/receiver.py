@@ -391,6 +391,36 @@ def _refuse_synced_host_resident_params(model) -> None:
             verify()
 
 
+def _prepare_glm53_opt_for_weight_sync(model) -> int:
+    """Optional hook for arctic-inference-opt GLM-5.3-Flash H200 weight sync.
+
+    Restores real backing tensors on any MoE layer whose BF16 weights were
+    freed after W12 encoding (``GLMOPT_MOE_W12_FREE=1``) before weight sync
+    writes updated parameters into ``model``. No-op when the plugin is absent
+    or inactive.
+    """
+    try:
+        from arctic_inference_opt.glm53_h200 import rl_sync
+    except ImportError:
+        return 0
+    fn = getattr(rl_sync, "prepare_for_weight_sync", None)
+    return int(fn(model) or 0) if fn is not None else 0
+
+
+def _refresh_glm53_opt_after_weight_sync(model) -> int:
+    """Optional hook for arctic-inference-opt GLM-5.3-Flash H200 weight sync.
+
+    Refreshes any active W12 / swizzled / replicated weight side-caches in place
+    at their CUDA-graph-captured GPU addresses after base weight sync.
+    """
+    try:
+        from arctic_inference_opt.glm53_h200 import rl_sync
+    except ImportError:
+        return 0
+    fn = getattr(rl_sync, "refresh_after_weight_sync", None)
+    return int(fn(model) or 0) if fn is not None else 0
+
+
 def _refresh_cached_weight_copies(model) -> int:
     """Rebuild the weight copies vLLM GLM-5.3 caches on its first forward from the synced parameters.
 
@@ -426,6 +456,7 @@ def _refresh_cached_weight_copies(model) -> int:
                 w_uv.copy_(w_uv_new.transpose(0, 1))
                 w_uk_t.copy_(w_uk.permute(1, 2, 0))
                 refreshed += 1
+    refreshed += _refresh_glm53_opt_after_weight_sync(model)
     return refreshed
 
 
@@ -609,6 +640,7 @@ class WeightSyncExtension:
 
         start = time.time()
         model = self.model_runner.model
+        _prepare_glm53_opt_for_weight_sync(model)
         mem_before = _memory_before(self.device)
 
         tp = get_tensor_model_parallel_world_size()
@@ -942,6 +974,7 @@ class WeightSyncExtension:
 
         start = time.time()
         model = self.model_runner.model
+        _prepare_glm53_opt_for_weight_sync(model)
         mem_before = _memory_before(self.device)
 
         # Opt-in weight-sync correctness diagnostic, env-gated (default off).

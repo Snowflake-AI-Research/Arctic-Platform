@@ -21,7 +21,7 @@ A partial final page must carry the hash at ``h``. Every other page must carry i
 The manager publishes interior hashes at scheduling and restores them on full-page promotion.
 This requires FCFS, which never withdraws a selected writer before dispatch. The group's block
 can grow into unused slab space while preserving the scheduler and hash blocks and the worker's
-page constraints. KV transfer and EAGLE's trailing-block drop are unsupported.
+page constraints. KV transfer is unsupported.
 
 Enable with ``--additional-config '{"arctic_window_prefix_hits": true}'`` or pass
 ``additional_config`` in the Arctic inference server's ``ModelConfig.extra_engine_kwargs``.
@@ -29,12 +29,14 @@ Enable with ``--additional-config '{"arctic_window_prefix_hits": true}'`` or pas
 
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from dataclasses import replace
+from functools import wraps
 from typing import Any
 
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id, maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import SlidingWindowSpec, UniformTypeKVCacheSpecs, iter_layer_specs
 
 WINDOW_PREFIX_HITS_KEY = "arctic_window_prefix_hits"
 
@@ -49,8 +51,45 @@ def window_prefix_hits_enabled(vllm_config: Any) -> bool:
     return value
 
 
-class HashGrainSlidingWindowSpec(SlidingWindowSpec):
-    """A sliding-window layer whose group takes prefix hits at the hash grain."""
+def _cache_window_prefix(pool, request, block, num_tokens, group_id):
+    """Add one hash without discarding the block's existing prefix keys."""
+    block_hash = pool._get_partial_block_hash(request, num_tokens)
+    key = make_block_hash_with_group_id(block_hash, group_id)
+    if block.block_hash == key or pool.cached_block_hash_to_block.contain(key, block.block_id):
+        return
+
+    previous_hash, previous_tokens = block.block_hash, block.block_hash_num_tokens
+    pool._insert_block_hash(key, block, num_tokens=num_tokens)
+    if previous_hash is not None and previous_tokens is not None and num_tokens > previous_tokens:
+        # Keep the longest key primary for vLLM's cache accounting.
+        aliases = pool.cached_block_hashes_by_block[block.block_id]
+        aliases.remove(key)
+        aliases.add(previous_hash)
+        block.block_hash, block.block_hash_num_tokens = key, num_tokens
+
+    if pool.enable_kv_cache_events:
+        parent_hash, start = pool._get_partial_block_parent_hash_and_start(request, num_tokens)
+        mm_idx = 0
+        features = request.mm_features
+        if start > 0 and features:
+            last_pos = features[-1].mm_position
+            if last_pos.offset + last_pos.length > start:
+                mm_idx, _ = get_mm_features_in_window(features, start, num_tokens)
+        extra_keys, _ = pool.generate_event_extra_keys(request, start, num_tokens, mm_idx)
+        pool.kv_event_queue.append(
+            pool._build_block_stored_event(
+                request,
+                block_hashes=[maybe_convert_block_hash(block_hash)],
+                parent_block_hash=maybe_convert_block_hash(parent_hash) if parent_hash is not None else None,
+                start_token_idx=start,
+                end_token_idx=num_tokens,
+                block_size=num_tokens - start,
+                kv_cache_group_id=group_id,
+                extra_keys_list=[extra_keys],
+                lookahead_token_ids=[pool.get_lookahead_token_ids(request, num_tokens)]
+                if pool.num_hash_lookahead_tokens else None,
+            )
+        )
 
 
 class HashGrainSlidingWindowManager(SlidingWindowManager):
@@ -87,14 +126,14 @@ class HashGrainSlidingWindowManager(SlidingWindowManager):
         max_length,
         kv_cache_group_ids,
         block_pool,
-        kv_cache_spec,
-        drop_eagle_block,
+        block_size,
+        manager_config,
         alignment_tokens,
         dcp_world_size=1,
-        pcp_world_size=1,
+        num_request_tokens=None,
     ):
+        assert dcp_world_size == 1
         unit = block_pool.hash_block_size
-        block_size = kv_cache_spec.block_size
         num_hashed = len(block_hashes) * unit
         full_blocks = {}
 
@@ -113,7 +152,7 @@ class HashGrainSlidingWindowManager(SlidingWindowManager):
             if tail is None:
                 continue
             # Even a self-only window must return its tail at the correct logical index.
-            first = min(last, max(hit - kv_cache_spec.num_retained_tokens, 0) // block_size)
+            first = min(last, max(hit - cls.sliding_window_reach(manager_config), 0) // block_size)
             window = [full_block(idx) for idx in range(first, last)]
             if any(blocks is None for blocks in window):
                 continue
@@ -136,33 +175,27 @@ class HashGrainSlidingWindowManager(SlidingWindowManager):
             block = blocks[idx]
             start = idx * self.block_size
             last = min(boundary, start + self.block_size - unit)
-            if block.is_null or block.block_hash_num_tokens == last:
+            if block.is_null:
+                continue
+            previous = block.block_hash_num_tokens
+            # Full-block promotion removes the aliases; restore them once.
+            next_boundary = (
+                start + unit if previous is None or previous >= start + self.block_size else previous + unit
+            )
+            if next_boundary > last:
                 continue
             self._rows_written.setdefault(block.block_id, max(request.num_computed_tokens - start, 0))
-            # A longer primary replaces all shorter keys. Install it first, then restore its interior aliases.
-            for end in range(last, start, -unit):
-                self.block_pool.cache_partial_block(
-                    request=request,
-                    block=block,
-                    num_tokens=end,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                    block_size=self.block_size,
-                )
+            for end in range(next_boundary, last + unit, unit):
+                _cache_window_prefix(self.block_pool, request, block, end, self.kv_cache_group_id)
 
 
 def _hash_grain_group(group, block_size):
-    def convert(spec):
-        values = {f.name: getattr(spec, f.name) for f in fields(spec)}
-        return HashGrainSlidingWindowSpec(**values | {"block_size": block_size})
-
-    spec = group.kv_cache_spec
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        spec = UniformTypeKVCacheSpecs(
-            block_size=block_size, kv_cache_specs={name: convert(s) for name, s in spec.kv_cache_specs.items()}
-        )
-    else:
-        spec = convert(spec)
-    return replace(group, kv_cache_spec=spec)
+    specs = {
+        name: replace(spec, block_size=block_size)
+        for name, spec in group.kv_cache_specs.items()
+    }
+    manager_config = replace(group.manager_config, manager_cls=HashGrainSlidingWindowManager)
+    return replace(group, manager_config=manager_config, kv_cache_specs=specs, block_size=block_size)
 
 
 def _hash_grain_groups(vllm_config, groups, window_indices):
@@ -175,6 +208,8 @@ def _hash_grain_groups(vllm_config, groups, window_indices):
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     groups = list(groups)
+    for i in window_indices:
+        groups[i] = _hash_grain_group(groups[i], groups[i].block_size)
     plan = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups)
     native_sizes = resolve_kv_cache_block_sizes(plan, vllm_config)
     bytes_per_block = kv_cache_planning._pool_bytes_per_block(vllm_config, groups)
@@ -190,9 +225,8 @@ def _hash_grain_groups(vllm_config, groups, window_indices):
         use_td = current_platform.is_xpu()
     for i in window_indices:
         group = groups[i]
-        specs = iter_layer_specs(group.kv_cache_spec)
-        block_size = group.kv_cache_spec.block_size
-        groups[i] = _hash_grain_group(group, block_size)
+        specs = group.kv_cache_specs.values()
+        block_size = group.block_size
         # A token cache cannot split packed pages for a fixed-size backend. TD clamps reduction tiles to the page.
         if (
             not can_grow
@@ -217,8 +251,29 @@ def ensure_window_prefix_hits_patch() -> None:
 
     require_supported_vllm_version("sliding-window prefix hits")
 
+    from vllm.config import VllmConfig
     from vllm.v1.core import kv_cache_planning
-    from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+    from vllm.v1.engine.core import EngineCore
+
+    post_init = VllmConfig.__post_init__
+    if not getattr(post_init, "_arctic_window_prefix_hits", False):
+        @wraps(post_init)
+        def validate_config(self, *args, **kwargs):
+            window_prefix_hits_enabled(self)
+            return post_init(self, *args, **kwargs)
+
+        validate_config._arctic_window_prefix_hits = True
+        VllmConfig.__post_init__ = validate_config
+
+    initialize_cache = EngineCore._initialize_kv_caches
+    if not getattr(initialize_cache, "_arctic_window_prefix_hits", False):
+        @wraps(initialize_cache)
+        def validate_before_cache(self, vllm_config):
+            window_prefix_hits_enabled(vllm_config)
+            return initialize_cache(self, vllm_config)
+
+        validate_before_cache._arctic_window_prefix_hits = True
+        EngineCore._initialize_kv_caches = validate_before_cache
 
     if getattr(kv_cache_planning.get_kv_cache_groups, "_arctic_window_prefix_hits", False):
         return
@@ -232,25 +287,16 @@ def ensure_window_prefix_hits_patch() -> None:
         window_indices = [
             i
             for i, group in enumerate(groups)
-            if all(type(s) is SlidingWindowSpec for s in iter_layer_specs(group.kv_cache_spec))
+            if group.manager_cls is SlidingWindowManager
         ]
         if not window_indices:
             return groups
         if vllm_config.scheduler_config.policy != "fcfs":
             raise NotImplementedError(f"{WINDOW_PREFIX_HITS_KEY} requires FCFS; unset it for priority scheduling.")
-        spec_config = vllm_config.speculative_config
-        if vllm_config.kv_transfer_config is not None or (
-            spec_config is not None and spec_config.use_eagle_block_drop() and not vllm_config.num_hash_lookahead_tokens
-        ):
+        if vllm_config.kv_transfer_config is not None:
             raise NotImplementedError(
-                f"additional_config[{WINDOW_PREFIX_HITS_KEY!r}] supports neither KV transfer nor EAGLE's "
-                "trailing-block drop; unset it for this engine."
+                f"additional_config[{WINDOW_PREFIX_HITS_KEY!r}] does not support KV transfer; unset it for this engine."
             )
-        # Registering into an empty registry would keep vLLM from registering its own specs.
-        KVCacheSpecRegistry._ensure_registered(vllm_config)
-        KVCacheSpecRegistry.register(
-            HashGrainSlidingWindowSpec, HashGrainSlidingWindowManager, uniform_type_base_spec=SlidingWindowSpec
-        )
         return _hash_grain_groups(vllm_config, groups, window_indices)
 
     get_kv_cache_groups._arctic_window_prefix_hits = True

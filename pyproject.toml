@@ -2,6 +2,9 @@
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv.extra-build-dependencies]
+kvcached = ["torch==2.14.0"]
+
 [tool.hatch.metadata]
 # this is needed when we want to point to a github branch in `dependencies` - leave it enabled
 allow-direct-references = true
@@ -195,7 +198,7 @@ sft = [
     "safetensors",
     "tensordict",
     "torch>=2.9",  # checkpoint(early_stop=...) and CPU grouped matrix multiplication
-    # Keep training and sampling on the verified release allowed by vLLM 0.34.
+    # Keep training and sampling on the verified release allowed by vLLM 0.35.
     "transformers==5.20.2",
 ]
 
@@ -204,13 +207,14 @@ sft = [
 inference = [
     "exceptiongroup>=1.0; python_version < '3.11'",
     "fastapi",
-    "kvcached==0.1.4",
+    # vLLM 0.35 adapter, pending kvcached 0.1.7. Pip source builds require torch and --no-build-isolation.
+    "kvcached @ git+https://github.com/ovg-project/kvcached.git@b674dc56fd0d8463e9a1814c520ec776e48f6cfc",
     "pydantic>=2.0",
     "ray",
     "tqdm",
     "uvicorn",
-    "vllm==0.34.0",
-    "xgrammar==0.2.8",
+    "vllm==0.35.0",
+    "xgrammar==0.2.9",
 ]
 
 # [sft] plus the in-tree Arctic Inference sampler. That extra pins vLLM.
