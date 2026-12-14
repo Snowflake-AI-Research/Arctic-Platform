@@ -31,6 +31,7 @@ VLM_REGISTRY: dict[str, VLMModelInfo] = {
     "qwen3_5": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
     "qwen3_5_moe": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
     "qwen3_vl_moe": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
+    "cosmos3_omni": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
 }
 
 # Text-only default
@@ -173,6 +174,49 @@ class DummyVisionForwardMixin:
         if any(kwargs.get(key) is not None for key in self.media_values_keys):
             return False
         return any(parameter.requires_grad for parameter in self.visual.parameters())
+
+
+def has_dummy_vision_forward(model: nn.Module) -> bool:
+    """Whether ``model`` holds a ``DummyVisionForwardMixin`` module, which runs its vision tower on every microbatch."""
+    return any(isinstance(module, DummyVisionForwardMixin) for module in _unwrap_peft_model(model).modules())
+
+
+# Model types whose full-parameter jobs train the language model only, with a frozen vision tower. The one place that
+# decides which models ``freeze_vision_encoder_without_dummy_forward`` freezes.
+_VISION_FROZEN_MODEL_TYPES = frozenset({"cosmos3_omni"})
+
+
+def freeze_vision_encoder_without_dummy_forward(model: nn.Module) -> int:
+    """Freeze the vision tower of a ``cosmos3_omni`` model for full-parameter training; return the count frozen.
+
+    ``cosmos3_omni`` (the only type in ``_VISION_FROZEN_MODEL_TYPES``) trains through transformers' own forward, which
+    runs the vision tower only on a microbatch that carries an image or a video. A trainable tower then gets no
+    gradient on a rank whose microbatch is text-only while the towers of other ranks do, and ZeRO's bucketed gradient
+    reduction falls out of step across the ranks. Such a model trains its language model only: every vision-tower
+    parameter is frozen, so the optimizer built after this holds none of them. The weights stay in the model, and so
+    in its checkpoints and weight syncs. A model of that type holding a ``DummyVisionForwardMixin`` module, which runs
+    its tower on every microbatch, would keep it trainable.
+
+    Every other model is left as it is: ``qwen4_exp`` and ``qwen3_5_moe`` full jobs keep a trainable vision tower
+    whichever loader builds them (their expert-parallel loaders, or the ``huggingface`` loader at expert parallelism
+    1), and so do ``qwen3_5`` and vision models with no media spec. A LoRA model's vision tower is frozen already
+    (``exclude_vision_encoder``), so this changes nothing there.
+    """
+    if not isinstance(model, nn.Module):
+        return 0
+    base = _unwrap_peft_model(model)
+    model_type = getattr(getattr(base, "config", None), "model_type", None)
+    if model_type not in _VISION_FROZEN_MODEL_TYPES or has_dummy_vision_forward(base):
+        return 0
+    vision = get_vision_encoder(base)
+    if vision is None:
+        return 0
+    frozen = 0
+    for parameter in vision.parameters():
+        if parameter.requires_grad:
+            parameter.requires_grad_(False)
+            frozen += 1
+    return frozen
 
 
 # A packed text call's row boundaries, as varlen model inputs. A VLM forwards its keyword inputs to the vision tower
