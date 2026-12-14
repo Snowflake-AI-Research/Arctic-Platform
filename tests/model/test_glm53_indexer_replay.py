@@ -182,7 +182,7 @@ def test_replay_on_a_rank_starting_inside_a_packed_row(monkeypatch):
         assert layer == [{2, 3}, {2, 3, 6}, {2, 3}, {2, 3, 8}, {2, 3}]
 
 
-def _glm53_layout_model():
+def _glm53_layout_model(kpool=4):
     """GLM-5.3's capture layout (45 layers, 11 sparse, 512 pools in rows of 8) at the tiny model's widths."""
     from arctic_platform.model.implementations.glm53.context_parallel import apply_context_parallelism
     from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
@@ -192,7 +192,7 @@ def _glm53_layout_model():
     text.num_hidden_layers = 45
     text.layer_types = ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in range(45)]
     text.indexer_types, text.mlp_layer_types = ["full"] * 45, ["sparse"] * 45
-    text.n_routed_experts, text.num_experts_per_tok, text.index_topk, text.index_kpool = 8, 8, 2048, 4
+    text.n_routed_experts, text.num_experts_per_tok, text.index_topk, text.index_kpool = 8, 8, 512 * kpool, kpool
     config.use_grouped_mm = False
     set_seed(0)
     model = Glm5NextForConditionalGenerationPrimeRL(config).to(torch.bfloat16).eval()
@@ -203,23 +203,26 @@ def _glm53_layout_model():
     return model
 
 
-@pytest.mark.parametrize("wide", [False, True])
-def test_record_width_names_its_pool_code_layout(wide):
-    model = _glm53_layout_model()
+@pytest.mark.parametrize(
+    ("kpool", "planes", "width"), [(4, 0, 749), (4, 1, 793), (4, 2, 837), (4, 4, 925), (1, 15, 1409)]
+)
+def test_record_width_names_its_pool_code_layout(kpool, planes, width):
+    model = _glm53_layout_model(kpool)
     moe_routes = _record_routes(model)
     torch.manual_seed(0)
-    codes = torch.randint(1, 2**17 if wide else 2**16, (3, 11, 512))
-    codes[0, :, :4] = torch.tensor([2**16, 2**17 - 1, 2**16 - 1, 1]) if wide else torch.tensor([65535, 1, 2, 3])
+    codes = torch.randint(1, 2 ** (16 + planes), (3, 11, 512))
+    codes[0, :, :4] = torch.tensor([2 ** (15 + planes), 2 ** (16 + planes) - 1, 2**16 - 1, 1])
     codes[1, :, -5:] = 0  # unused slots
-    # The sampler's record: 45 routing rows, then per sparse layer 64 rows of each code's low 16 bits and, in a wide
-    # record, 4 rows holding bit 16 of pool j in entry j // 16 at bit j % 16.
-    high = torch.zeros(3, 11, 32 if wide else 0, dtype=torch.long)
-    for j in range(512 if wide else 0):
-        high[:, :, j // 16] |= (codes[:, :, j] >> 16) << (j % 16)
-    pools = torch.cat([codes % 2**16, high], dim=-1).view(3, -1, 8)
+    # The sampler's record: 45 routing rows, then per sparse layer 64 rows of each code's low 16 bits and, per plane p,
+    # 4 rows holding bit 16 + p of pool j in entry j // 16 at bit j % 16.
+    high = torch.zeros(3, 11, planes, 32, dtype=torch.long)
+    for p in range(planes):
+        for bit in range(16):
+            high[:, :, p] |= ((codes[:, :, bit::16] >> (16 + p)) & 1) << bit
+    pools = torch.cat([codes % 2**16, high.flatten(2)], dim=-1).view(3, -1, 8)
     record = torch.cat([torch.randint(0, 8, (3, 45, 8)), pools], dim=1)[None].to(torch.uint16).long()
     record[0, 2] = -1  # a fresh position (no capture): the trainer keeps its own choice
-    assert record.shape[2] == (793 if wide else 749)
+    assert record.shape[2] == width
 
     replays, select = [], cp._select_sparse_indices
 
