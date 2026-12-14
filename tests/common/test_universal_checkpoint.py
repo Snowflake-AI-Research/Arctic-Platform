@@ -249,7 +249,17 @@ class TestConversion(TestCasePlus):
         with self.assertRaisesRegex(RuntimeError, r"(?s)exit 3.*AssertionError: boom"):
             uc.convert_to_universal(str(root / TAG), str(root / "out"))
 
-    def _convert_with(self, *, cpus: int, memory: int | None, dp: int = 4, shard_bytes: int = 0, **state):
+    def _convert_with(
+        self,
+        *,
+        cpus: int,
+        memory: int | None,
+        dp: int = 4,
+        shard_bytes: int = 0,
+        extract_workers: int | None = None,
+        merge_workers: int | None = None,
+        **state,
+    ):
         root = Path(self.get_auto_remove_tmp_dir())
         _write_checkpoint(root / TAG, dp=dp, **state)
         for shard in (root / TAG).glob("*_optim_states.pt"):
@@ -267,7 +277,9 @@ class TestConversion(TestCasePlus):
         uc.subprocess.run = fake_run
         self.addCleanup(setattr, uc.subprocess, "run", original)
         with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "1"}):
-            uc.convert_to_universal(str(root / TAG), str(root / "out"))
+            uc.convert_to_universal(
+                str(root / TAG), str(root / "out"), extract_workers=extract_workers, merge_workers=merge_workers
+            )
         ((cmd, env),) = runs
         extract = int(cmd[cmd.index("--num_extract_workers") + 1])
         merge = int(cmd[cmd.index("--num_merge_workers") + 1])
@@ -293,6 +305,25 @@ class TestConversion(TestCasePlus):
         self.assertEqual((merge, threads), (3, 16))
         _, merge, _ = self._convert_with(cpus=64, memory=100, param_shapes=param_shapes)
         self.assertEqual(merge, 1)
+
+    def test_converter_worker_counts_can_be_fixed(self):
+        param_shapes = [{"a": (10, 100), "b": (7,)}]
+        # Memory allows 3 merge workers and 2 extract workers; fixed counts ignore that bound and set the threads.
+        kwargs = dict(cpus=64, memory=3 * 16_000 + 1, shard_bytes=1000, param_shapes=param_shapes)
+        self.assertEqual(self._convert_with(**kwargs)[:2], (4, 3))
+        self.assertEqual(self._convert_with(merge_workers=8, **kwargs), (4, 8, 8))
+        self.assertEqual(self._convert_with(extract_workers=1, merge_workers=4, **kwargs), (1, 4, 16))
+        self.assertEqual(self._convert_with(extract_workers=1, **kwargs)[:2], (1, 3))
+
+    def test_fixed_extract_workers_are_capped_at_the_shard_count(self):
+        # One extract worker per optimizer shard: the other four would be idle and halve the threads.
+        with self.assertLogs(uc.logger, "INFO") as logs:
+            counts = self._convert_with(cpus=64, memory=None, dp=4, extract_workers=8, merge_workers=2)
+        self.assertEqual(counts, (4, 2, 16))
+        self.assertEqual(sum("extract_workers=8 is more than the 4 optimizer shard(s)" in m for m in logs.output), 1)
+        with self.assertLogs(uc.logger, "INFO") as logs:
+            self.assertEqual(self._convert_with(cpus=64, memory=None, dp=4, extract_workers=4)[0], 4)
+        self.assertFalse(any("is more than" in m for m in logs.output))
 
     def test_expert_weights_count_at_their_consolidated_size(self):
         root = Path(self.get_auto_remove_tmp_dir())
@@ -494,10 +525,12 @@ class TestLoadWithDpResize(TestCasePlus):
         self.root = Path(self.get_auto_remove_tmp_dir())
         self.converted = []
         self.expert_shards = []
+        self.worker_counts = []
 
-        def fake_convert(src, out, expert_shards=None):
+        def fake_convert(src, out, expert_shards=None, extract_workers=None, merge_workers=None):
             self.converted.append((src, out))
             self.expert_shards.append(expert_shards)
+            self.worker_counts.append((extract_workers, merge_workers))
             Path(out).mkdir(parents=True)
             (Path(out).parent / "latest_universal").write_text(Path(out).name, encoding="utf-8")
 
@@ -553,6 +586,12 @@ class TestLoadWithDpResize(TestCasePlus):
         with self.assertRaisesRegex(OSError, "unreadable universal file"):
             uc.load_checkpoint_with_dp_resize(engine, str(self.root))
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), [TAG, "latest"])
+
+    def test_converter_worker_counts_reach_the_conversion(self):
+        _write_checkpoint(self.root / TAG, dp=4)
+        uc.load_checkpoint_with_dp_resize(_FakeEngine(dp=2), str(self.root))
+        uc.load_checkpoint_with_dp_resize(_FakeEngine(dp=2), str(self.root), extract_workers=1, merge_workers=4)
+        self.assertEqual(self.worker_counts, [(None, None), (1, 4)])
 
     def test_a_failed_conversion_removes_its_partial_copy(self):
         _write_checkpoint(self.root / TAG, dp=4)
