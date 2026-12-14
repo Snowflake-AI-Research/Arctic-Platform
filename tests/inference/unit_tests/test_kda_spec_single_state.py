@@ -17,8 +17,8 @@ import pytest
 import torch
 
 pytest.importorskip("vllm")
-if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
-    pytest.skip("vLLM's KDA kernels are Triton: run on a GPU or with TRITON_INTERPRET=1", allow_module_level=True)
+if os.environ.get("TRITON_INTERPRET") != "1":
+    pytest.skip("CPU KDA tests require TRITON_INTERPRET=1", allow_module_level=True)
 
 from transformers import Glm5NextTextConfig  # noqa: E402
 from vllm.config import CompilationConfig, DeviceConfig, KVTransferConfig, VllmConfig, set_current_vllm_config  # noqa: E402

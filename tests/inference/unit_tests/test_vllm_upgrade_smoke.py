@@ -104,6 +104,7 @@ class TestVllmUpgradeSmoke(TestCasePlus):
         outputs = {}
         for mode in ("upstream", "cortex", "suffix"):
             env = self.get_env()
+            env.pop("ARCTIC_FP32_LM_HEAD", None)
             env["VLLM_PLUGINS"] = "" if mode == "upstream" else "arctic_inference"
             env["ARCTIC_INFERENCE_ENABLED"] = "1" if mode == "suffix" else "0"
             output = output_dir / f"{mode}.json"

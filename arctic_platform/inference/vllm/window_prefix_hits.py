@@ -36,7 +36,7 @@ from typing import Any
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id, maybe_convert_block_hash
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
 
 WINDOW_PREFIX_HITS_KEY = "arctic_window_prefix_hits"
 
@@ -189,12 +189,21 @@ class HashGrainSlidingWindowManager(SlidingWindowManager):
                 _cache_window_prefix(self.block_pool, request, block, end, self.kv_cache_group_id)
 
 
+class HashGrainDFlashSlidingWindowManager(HashGrainSlidingWindowManager, DFlashSlidingWindowManager):
+    """Use hash-grain hits with DFlash's tail-only allocation."""
+
+
 def _hash_grain_group(group, block_size):
     specs = {
         name: replace(spec, block_size=block_size)
         for name, spec in group.kv_cache_specs.items()
     }
-    manager_config = replace(group.manager_config, manager_cls=HashGrainSlidingWindowManager)
+    manager_cls = (
+        HashGrainDFlashSlidingWindowManager
+        if issubclass(group.manager_cls, DFlashSlidingWindowManager)
+        else HashGrainSlidingWindowManager
+    )
+    manager_config = replace(group.manager_config, manager_cls=manager_cls)
     return replace(group, manager_config=manager_config, kv_cache_specs=specs, block_size=block_size)
 
 
@@ -287,7 +296,7 @@ def ensure_window_prefix_hits_patch() -> None:
         window_indices = [
             i
             for i, group in enumerate(groups)
-            if group.manager_cls is SlidingWindowManager
+            if group.manager_cls in (SlidingWindowManager, DFlashSlidingWindowManager)
         ]
         if not window_indices:
             return groups

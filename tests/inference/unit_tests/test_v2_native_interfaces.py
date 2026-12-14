@@ -16,8 +16,12 @@ def test_ulysses_head_counts_use_per_layer_architecture():
     default = SimpleNamespace(total_num_attention_heads=32, total_num_kv_heads=16)
     layer = SimpleNamespace(total_num_attention_heads=16, total_num_kv_heads=8)
     model = SimpleNamespace(use_mla=False, model_arch_config=default)
-    model._orig_get_num_attention_heads = lambda p, a: vllm.config.ModelConfig.get_num_attention_heads(model, p, a)
-    model._orig_get_num_kv_heads = lambda p, a: vllm.config.ModelConfig.get_num_kv_heads(model, p, a)
+    model._orig_get_num_attention_heads = lambda p, a: (
+        ulysses.UlyssesModelConfig._orig_get_num_attention_heads(model, p, a)
+    )
+    model._orig_get_num_kv_heads = lambda p, a: (
+        ulysses.UlyssesModelConfig._orig_get_num_kv_heads(model, p, a)
+    )
 
     assert ulysses.UlyssesModelConfig.get_num_attention_heads(model, parallel, layer) == 8
     assert ulysses.UlyssesModelConfig.get_num_kv_heads(model, parallel, layer) == 4

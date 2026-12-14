@@ -32,7 +32,7 @@ from vllm.v1.core import kv_cache_utils  # noqa: E402
 from vllm.v1.core.block_pool import BlockPool  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
 from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
-    CircularBufferManager, FullAttentionManager, MambaManager, SlidingWindowManager,
+    CircularBufferManager, DFlashSlidingWindowManager, FullAttentionManager, MambaManager, SlidingWindowManager,
 )
 from vllm.v1.core.sched.scheduler import Scheduler  # noqa: E402
 from vllm.v1.engine.core import EngineCore  # noqa: E402
@@ -49,6 +49,7 @@ from arctic_platform.inference.vllm.packed_kv_pages import PACKED_KV_PAGES_KEY  
 from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import WINDOW_PREFIX_HITS_KEY  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import HashGrainSlidingWindowManager  # noqa: E402
+from arctic_platform.inference.vllm.window_prefix_hits import HashGrainDFlashSlidingWindowManager  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import _cache_window_prefix  # noqa: E402
 from arctic_platform.inference.vllm.window_prefix_hits import ensure_window_prefix_hits_patch  # noqa: E402
 
@@ -268,6 +269,30 @@ def test_window_blocks_fill_the_slab(dcp, draft, packed):
 
 def test_attention_free_model_has_no_cache_groups():
     assert planning.get_kv_cache_groups(_Config(1, None, True), {}) == []
+
+
+def test_dflash_window_keeps_its_allocation_policy_with_hash_grain_hits():
+    cfg = _Config(8, BF16, True)
+    specs = layer_specs(8, BF16)
+    params = DFlashSlidingWindowManager.config(
+        sliding_window=WINDOW, num_speculative_tokens=NUM_SPEC,
+        max_in_flight_steps=2, num_lookahead_tokens=NUM_SPEC + 1,
+    )
+    specs = {
+        name: replace(layer, manager_config=params) if layer.is_draft else layer
+        for name, layer in specs.items()
+    }
+    groups = planning.get_kv_cache_groups(cfg, specs)
+    window = next(group for group in groups if group.manager_cls is HashGrainDFlashSlidingWindowManager)
+    assert window.manager_config.params == params.params
+    assert window.block_size == BLOCK * 4
+    assert window.manager_cls.max_admission_blocks(
+        window.manager_config, window.block_size, BATCH_TOKENS, MAX_MODEL_LEN
+    ) == (
+        DFlashSlidingWindowManager.max_admission_blocks(
+            window.manager_config, window.block_size, BATCH_TOKENS, MAX_MODEL_LEN
+        )
+    )
 
 
 @pytest.mark.parametrize("value", ["true", 1, None, []])

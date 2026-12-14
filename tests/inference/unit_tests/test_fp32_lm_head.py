@@ -79,8 +79,14 @@ def _load_engine_builder(monkeypatch):
     return module
 
 
+def _clear_fp32_lm_head(monkeypatch):
+    # Record the original state even when the variable was initially absent.
+    monkeypatch.setenv("ARCTIC_FP32_LM_HEAD", "0")
+    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD")
+
+
 def test_create_async_engine_args_accepts_fp32_lm_head(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
     builder = _load_engine_builder(monkeypatch)
 
@@ -97,7 +103,7 @@ def test_create_async_engine_args_accepts_fp32_lm_head(monkeypatch):
 
 
 def test_create_async_engine_args_preserves_fp32_when_dropping_other_kwargs(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
     builder = _load_engine_builder(monkeypatch)
 
@@ -116,7 +122,7 @@ def test_create_async_engine_args_preserves_fp32_when_dropping_other_kwargs(monk
 
 
 def test_create_async_engine_args_accepts_fp32_lm_head_without_arctic(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
     builder = _load_engine_builder(monkeypatch)
 
@@ -142,7 +148,7 @@ def test_create_async_engine_args_accepts_fp32_lm_head_without_arctic(monkeypatc
 
 
 def test_create_async_engine_args_accepts_fp32_lm_head_false_without_arctic(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
     builder = _load_engine_builder(monkeypatch)
 
@@ -406,7 +412,7 @@ def test_tied_lm_head_qwen3_style(fp32_enabled, vllm_cfg):
 
 
 def test_create_async_engine_args_accepts_arctic_args_without_fp32(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
     builder = _load_engine_builder(monkeypatch)
 
