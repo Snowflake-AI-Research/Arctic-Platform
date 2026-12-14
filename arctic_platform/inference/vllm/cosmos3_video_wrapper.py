@@ -99,6 +99,9 @@ def _wrapper_replacing_processor_cls(processor_cls: type) -> type:
     """A subclass of *processor_cls* that replaces the whole video wrapper, not only the bare video token."""
 
     def __call__(self, *args, **kwargs):
+        videos = kwargs.get("videos", args[2] if len(args) > 2 else None)
+        if videos is None or (isinstance(videos, (list, tuple)) and not videos):
+            return processor_cls.__call__(self, *args, **kwargs)
         start = getattr(self, "vision_start_token", None) or VISION_START
         video = getattr(self, "video_token", None) or VIDEO_PAD
         end = getattr(self, "vision_end_token", None) or VISION_END
@@ -228,9 +231,14 @@ def _patch_get_prompt_updates(processor_cls: type, cosmos3_info: type) -> None:
 def _patch_apply_prompt_updates(processor_cls: type, cosmos3_info: type) -> None:
     orig = processor_cls._apply_prompt_updates
 
-    def _apply_prompt_updates(self, token_ids, *args, **kwargs):
-        if _is_cosmos3(self, cosmos3_info) and (ids := _video_ids(self.info)) is not None:
+    def _apply_prompt_updates(self, token_ids, mm_prompt_updates, *args, **kwargs):
+        if (
+            mm_prompt_updates
+            and any(mm_prompt_updates.get("video", ()))
+            and _is_cosmos3(self, cosmos3_info)
+            and (ids := _video_ids(self.info)) is not None
+        ):
             token_ids = wrap_bare_video_tokens(token_ids, *ids)
-        return orig(self, token_ids, *args, **kwargs)
+        return orig(self, token_ids, mm_prompt_updates, *args, **kwargs)
 
     processor_cls._apply_prompt_updates = _apply_prompt_updates

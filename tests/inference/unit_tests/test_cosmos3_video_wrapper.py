@@ -65,8 +65,10 @@ def test_the_processor_replaces_the_whole_wrapper_and_keeps_images():
     processor = _Processor()
     processor.__class__ = fix._wrapper_replacing_processor_cls(_Processor)
     image = "<|vision_start|><|image_pad|><|vision_end|>"
-    assert processor(text=f"x{WRAPPER}{image}") == f"x<|video_pad|>{image}"
-    assert processor(None, [WRAPPER, "<|video_pad|>"]) == ["<|video_pad|>", "<|video_pad|>"]
+    assert processor(text=f"x{WRAPPER}{image}", videos=[object()]) == f"x<|video_pad|>{image}"
+    assert processor(None, [WRAPPER, "<|video_pad|>"], [object()]) == ["<|video_pad|>", "<|video_pad|>"]
+    assert processor(images=[object()], text=WRAPPER) == WRAPPER
+    assert processor(text=WRAPPER, videos=[]) == WRAPPER
     assert isinstance(processor, _Processor)
     assert _Processor()(text=WRAPPER) == WRAPPER
 
@@ -97,7 +99,7 @@ def _multimodal_processor_cls():
         def _get_prompt_updates(self):
             return [_Replacement("image", "<|image_pad|>", "i"), _Replacement("video", "<|video_pad|>", "v")]
 
-        def _apply_prompt_updates(self, token_ids, updates):
+        def _apply_prompt_updates(self, token_ids, mm_prompt_updates):
             return token_ids
 
     fix._patch_get_prompt_updates(Processor, _Cosmos3Info)
@@ -110,13 +112,20 @@ def test_cosmos3_video_target_is_the_whole_wrapper():
     image, video = processor._get_prompt_updates()
     assert image == _Replacement("image", "<|image_pad|>", "i")
     assert video == _Replacement("video", [START, VIDEO, END], "v")
-    assert processor._apply_prompt_updates([1, VIDEO, 2], None) == [1, START, VIDEO, END, 2]
+    assert processor._apply_prompt_updates([1, VIDEO, 2], {"video": [[object()]]}) == [1, START, VIDEO, END, 2]
+
+
+@pytest.mark.parametrize("updates", [{}, {"image": [[object()]]}, {"video": []}, {"video": [[]]}])
+def test_cosmos3_without_video_updates_leaves_video_tokens_unchanged(updates):
+    processor = _multimodal_processor_cls()(_Cosmos3Info())
+    prompt = [1, VIDEO, 2, START, IMAGE, END]
+    assert processor._apply_prompt_updates(prompt, mm_prompt_updates=updates) == prompt
 
 
 def test_other_models_keep_their_targets_and_prompts():
     processor = _multimodal_processor_cls()(_Qwen4Info())
     assert [u.target for u in processor._get_prompt_updates()] == ["<|image_pad|>", "<|video_pad|>"]
-    assert processor._apply_prompt_updates([1, VIDEO, 2], None) == [1, VIDEO, 2]
+    assert processor._apply_prompt_updates([1, VIDEO, 2], {"video": [[object()]]}) == [1, VIDEO, 2]
 
 
 _MISSING = object()
@@ -223,18 +232,42 @@ def test_real_vllm_cosmos3_video_target_is_the_whole_wrapper(real_vllm):
     assert getattr(type(cosmos3.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
     processor = object.__new__(processor_cls)
     processor.info = cosmos3
-    processor._apply_prompt_updates([1, VIDEO, 2, START, VIDEO, END], {})
+    processor._apply_prompt_updates([1, VIDEO, 2, START, VIDEO, END], {"video": [[object()]]})
     assert seen[-1] == [1, START, VIDEO, END, 2, START, VIDEO, END]
+    processor._apply_prompt_updates([1, VIDEO, 2, START, IMAGE, END], {"image": [[object()]]})
+    assert seen[-1] == [1, VIDEO, 2, START, IMAGE, END]
 
     # Another model on the same multimodal processor (Qwen3-VL's own processing info) is unchanged.
     qwen3 = _real_info(qwen3_vl.Qwen3VLProcessingInfo, _hf_processor())
     assert _real_updates(processor_cls, qwen3)["video"].target == [VIDEO]
     other = object.__new__(processor_cls)
     other.info = qwen3
-    other._apply_prompt_updates([1, VIDEO, 2], {})
+    other._apply_prompt_updates([1, VIDEO, 2], {"video": [[object()]]})
     assert seen[-1] == [1, VIDEO, 2]
     assert vars(qwen3_vl.Qwen3VLProcessingInfo)["get_hf_processor"] is qwen3_vl_get_hf_processor
     assert not getattr(type(qwen3.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
+
+
+def test_real_vllm_applies_only_the_requested_modality(real_vllm):
+    from vllm.multimodal.processing.processor import PromptUpdateDetails, ResolvedPromptUpdate, UpdateMode
+
+    fix.ensure_cosmos3_video_wrapper_fix()
+    processor = object.__new__(real_vllm.qwen3_vl.Qwen3VLMultiModalProcessor)
+    processor.info = _real_info(real_vllm.cosmos3_info, _hf_processor())
+
+    image = ResolvedPromptUpdate(
+        "image", 0, UpdateMode.REPLACE, [IMAGE], PromptUpdateDetails.from_seq([IMAGE, IMAGE])
+    )
+    tokens, _ = processor._apply_prompt_updates([1, VIDEO, 2, START, IMAGE, END], {"image": [[image]]})
+    assert tokens == [1, VIDEO, 2, START, IMAGE, IMAGE, END]
+
+    video = ResolvedPromptUpdate(
+        "video", 0, UpdateMode.REPLACE, [START, VIDEO, END],
+        PromptUpdateDetails.from_seq([3, START, VIDEO, VIDEO, END]),
+    )
+    for prompt in ([1, VIDEO, 2], [1, START, VIDEO, END, 2]):
+        tokens, _ = processor._apply_prompt_updates(prompt, {"video": [[video]]})
+        assert tokens == [1, 3, START, VIDEO, VIDEO, END, 2]
 
 
 def _import_raising(errors):
