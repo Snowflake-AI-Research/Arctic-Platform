@@ -437,3 +437,27 @@ all pools have been attempted. Failed model-specific shutdown does not trigger
 automatic capacity rebalancing.
 On Python 3.10, the server extra installs the `exceptiongroup` backport for the
 same multi-failure shutdown contract. Python 3.11 and later use the built-in type.
+
+## In-process streams (`LocalStreams`)
+
+A server that holds one engine from `engine_builder.build_engine` in its own
+process, with no Ray, streams through
+`local_streams.LocalStreams`. Each stream runs the worker's own generation,
+`streaming.EngineEvents`, and is read with `ClientStream`'s contract: version-one
+events with `sequence` and `request_id`, `terminal_error`, the deadline and stall
+cut-offs, and the abort statuses. It differs from a worker's stream in that:
+
+- Nothing is buffered. `read_buffered` always returns `[]`; each read takes the
+  engine's next event, and vLLM merges an unread backlog into one, so a backlog
+  over `max_event_bytes` ends the stream instead of being split.
+- Admission (the 128-stream cap) happens on the first read, as a worker's does
+  on registration. A stream past the cap is refused with
+  `stream_capacity_exceeded`, not queued as the scheduler queues it; the server
+  bounds its own streams below the cap.
+- No `RequestRecord` is pushed per stream (the scheduler's request metrics belong
+  to the replica pool); the server's own metrics count its requests.
+- As on a worker, a stop that interrupts the final close of the engine's output
+  counts as an unconfirmed cleanup (a worker is then quarantined).
+- There is no pause, sleep or weight-sync lifecycle, so no lifecycle gate. After
+  an unconfirmed cleanup or an engine death every later stream is refused with
+  `engine_error`; `streaming_status()` reports both, for the server's health check.

@@ -32,7 +32,11 @@ from tenacity import stop_after_attempt
 from tenacity import wait_exponential_jitter
 
 from arctic_platform.client.credentials import CredentialProvider
+from arctic_platform.client.credentials import CredentialRefreshError
 from arctic_platform.client.credentials import StaticPatProvider
+from arctic_platform.client.credentials import is_auth_expired
+from arctic_platform.client.credentials import json_body
+from arctic_platform.client.credentials import worth_checking_for_expiry
 
 from .config import CortexConnectionConfig
 from .config import CortexRLConfig
@@ -172,9 +176,32 @@ class CortexJobs:
         self.client = httpx.Client(timeout=request_timeout)
 
     def _send(self, method: str, path: str, *, retry_on=_is_transient, **kwargs: Any) -> dict[str, Any]:
+        # An expired token is a sign-in rejection before the request reaches the
+        # training service, so the server did no work and one auth retry is safe on
+        # every call, create included. It is separate from the transient retries
+        # below and happens at most once per call, so it can never loop.
+        refreshed = False
+
+        def exchange(auth: dict[str, str]) -> httpx.Response:
+            headers = {**(kwargs.get("headers") or {}), **auth}
+            return self.client.request(method, f"{self.prefix}{path}", **{**kwargs, "headers": headers})
+
         def attempt() -> dict[str, Any]:
-            headers = {**(kwargs.get("headers") or {}), **self.credentials.headers()}
-            response = self.client.request(method, f"{self.prefix}{path}", **{**kwargs, "headers": headers})
+            nonlocal refreshed
+            sent = self.credentials.headers()
+            response = exchange(sent)
+            if (
+                not refreshed
+                and worth_checking_for_expiry(self.credentials, response.status_code, len(response.content))
+                and is_auth_expired(
+                    response.status_code, json_body(response.headers.get("content-type"), response.content)
+                )
+            ):
+                refreshed = True
+                try:
+                    response = exchange(self.credentials.refresh(sent))
+                except CredentialRefreshError:
+                    pass  # nothing else to try: the original answer stands
             if response.is_error:
                 # Carry the server's reason (e.g. a model-catalog rejection) into the error.
                 raise httpx.HTTPStatusError(
