@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Callable
 
 import torch
 
@@ -46,6 +47,50 @@ from arctic_platform.debug.weight_sync import maybe_record_lora_remapping
 from arctic_platform.inference.utils import require_supported_vllm_version
 
 logger = logging.getLogger(__name__)
+
+
+def _omitted_tower_matcher(model) -> Callable[[str], bool] | None:
+    if not isinstance(model, torch.nn.Module):
+        return None
+    try:
+        from vllm.model_executor.models.utils import StageMissingLayer
+    except ImportError:
+        return None
+
+    prefixes = tuple(
+        name + "."
+        for name, module in model.named_modules()
+        if name and isinstance(module, StageMissingLayer)
+        and module.stage_name.endswith("_tower")
+    )
+    if not prefixes:
+        return None
+
+    from arctic_platform.inference.server.weight_sync.utils import _is_lora_adapter_name
+
+    mapper = getattr(model, "hf_to_vllm_mapper", None)
+    map_name = getattr(mapper, "map_name", None) or getattr(mapper, "_map_name", None)
+
+    def is_omitted(name: str) -> bool:
+        if _is_lora_adapter_name(name):
+            return False
+        if name.startswith(prefixes):
+            return True
+        mapped = map_name(name) if callable(map_name) else None
+        return isinstance(mapped, str) and mapped.startswith(prefixes)
+
+    return is_omitted
+
+
+def _ignore_omitted_weight(name, tensor) -> None:
+    pass
+
+
+def maybe_record_omitted_weight(verifier, name, tensor) -> None:
+    with maybe_observe_broadcast_tensor(verifier, _ignore_omitted_weight, name, tensor):
+        pass
+    if verifier is not None:
+        verifier.received[name]["omitted_tower"] = True
 
 
 def _weight_sync_names_are_strict() -> bool:
@@ -658,8 +703,14 @@ class WeightSyncExtension:
         )
         loaded = 0
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
+        is_omitted = _omitted_tower_matcher(model)
         for name, tensor in engine.receive_weights():
             recv_l2_sq.add_(_tensor_l2_sq(tensor))
+            if is_omitted is not None and is_omitted(name):
+                maybe_record_omitted_weight(verifier, name, tensor)
+                loaded += 1
+                del tensor
+                continue
             try:
                 with maybe_observe_fp8_tensor(verifier, updater, replay, name, tensor):
                     updater.feed(name, tensor)
@@ -705,7 +756,11 @@ class WeightSyncExtension:
             if v is not None:
                 param_views[name] = v
 
-        result = engine.receive_weights_direct(param_views)
+        is_omitted = _omitted_tower_matcher(model)
+        result = (
+            engine.receive_weights_direct(param_views, is_omitted=is_omitted)
+            if is_omitted is not None else engine.receive_weights_direct(param_views)
+        )
         orphan_count = int(result.get("orphan", 0))
         if orphan_count:
             raise AssertionError(
@@ -737,16 +792,27 @@ class WeightSyncExtension:
         maybe_bind_broadcast_loader(verifier, writer)
         loaded = 0
         orphans: list[str] = []
+        skipped_source_names: list[str] = []
+        is_omitted = _omitted_tower_matcher(model)
         source_to_destinations: dict[str, list[str]] = {}
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
+        applied_source_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         for name, tensor in engine.receive_weights():
-            recv_l2_sq.add_(_tensor_l2_sq(tensor))
+            source_l2_sq = _tensor_l2_sq(tensor)
+            recv_l2_sq.add_(source_l2_sq)
+            if is_omitted is not None and is_omitted(name):
+                maybe_record_omitted_weight(verifier, name, tensor)
+                skipped_source_names.append(name)
+                loaded += 1
+                del tensor
+                continue
             view = writer.get_view(name)
             destination = writer.get_destination(name)
             if view is not None and destination is not None:
                 with maybe_observe_broadcast_tensor(verifier, lambda _, value: view.copy_(value), name, tensor):
                     view.copy_(tensor)
                 source_to_destinations[name] = [destination]
+                applied_source_l2_sq.add_(source_l2_sq)
             else:
                 orphans.append(name)
             loaded += 1
@@ -769,9 +835,9 @@ class WeightSyncExtension:
         return (
             loaded,
             received_value,
-            received_value,
+            applied_source_l2_sq.item(),
             source_to_destinations,
-            [],
+            skipped_source_names,
         )
 
     def _load_batched(
@@ -810,6 +876,7 @@ class WeightSyncExtension:
         duplicating_mappers = _shard_duplicating_mappers(model)
         source_to_destinations: dict[str, list[str]] = {}
         skipped_source_names: list[str] = []
+        is_omitted = _omitted_tower_matcher(model)
         param_names = {pname for pname, _ in model.named_parameters()}
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         applied_source_l2_sq = torch.zeros(
@@ -819,6 +886,11 @@ class WeightSyncExtension:
         for name, tensor in engine.receive_weights(writer.loads_row_blocks):
             source_l2_sq = _tensor_l2_sq(tensor)
             recv_l2_sq.add_(source_l2_sq)
+            if is_omitted is not None and is_omitted(name):
+                maybe_record_omitted_weight(verifier, name, tensor)
+                skipped_source_names.append(name)
+                del tensor
+                continue
             destination = writer.destination_name(name)
             copies = 1
             if destination is not None:
@@ -844,26 +916,27 @@ class WeightSyncExtension:
                 skipped_source_names.append(name)
             del tensor  # a rebuilt oversized tensor must not outlive its load
         loaded = len(source_to_destinations) + len(skipped_source_names)
-        if skipped_source_names and not _rank_holds_part_of_the_model(self):
-            sample = "\n".join(f"  - {n}" for n in skipped_source_names[:10])
-            more = f"\n  ... and {len(skipped_source_names) - 10} more" if len(skipped_source_names) > 10 else ""
+        unexpected = [name for name in skipped_source_names if is_omitted is None or not is_omitted(name)]
+        if unexpected and not _rank_holds_part_of_the_model(self):
+            sample = "\n".join(f"  - {n}" for n in unexpected[:10])
+            more = f"\n  ... and {len(unexpected) - 10} more" if len(unexpected) > 10 else ""
             message = (
-                f"Weight sync (_load_batched) received {len(skipped_source_names)}/{loaded} tensor(s) whose names "
+                f"Weight sync (_load_batched) received {len(unexpected)}/{loaded} tensor(s) whose names "
                 "have no destination in the model loader -- they were dropped on the floor, which corrupts the "
                 f"inference model.\n\nSample orphan names:\n{sample}{more}"
             )
-            adapters = [name for name in skipped_source_names if _is_lora_adapter_name(name)]
+            adapters = [name for name in unexpected if _is_lora_adapter_name(name)]
             if adapters:
                 message += (
                     f"\n\n{len(adapters)} of them are LoRA adapter tensors, which have no full-weight destination: "
                     "vLLM serves adapters through its LoRA manager, which weight_format='lora' loads."
                 )
             raise AssertionError(message)
-        if skipped_source_names:
+        if unexpected:
             logger.warning(
                 "Weight sync skipped %d/%d received source tensor(s) because "
                 "model.load_weights reported no destination on this rank",
-                len(skipped_source_names),
+                len(unexpected),
                 loaded,
             )
         return (
