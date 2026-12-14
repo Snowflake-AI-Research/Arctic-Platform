@@ -33,9 +33,13 @@ from functools import cache
 import numpy as np
 from vllm.distributed.aux_output_connector.connector import AuxRequestOutput
 from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBuffer
-from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
+from vllm.distributed.aux_output_connector import worker as worker_module
 
 from arctic_platform.inference.patching import ArcticPatch
+
+AuxOutputWorkerConnector = getattr(
+    worker_module, "InlineAuxOutputWorkerConnector", worker_module.AuxOutputWorkerConnector
+)
 
 
 class _OwnRows:

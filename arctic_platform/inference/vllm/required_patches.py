@@ -19,6 +19,8 @@ import importlib.metadata
 import json
 import logging
 
+from arctic_platform.inference.utils import VLLM_VERSION_QWEN4, get_runtime_vllm_version
+
 logger = logging.getLogger(__name__)
 _ran_patch_helpers = "(batch not invoked)"
 
@@ -54,8 +56,16 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.sparse_topk_order import apply_sparse_topk_order_fix
     from arctic_platform.inference.vllm.spec_decode_grammar import ensure_spec_decode_grammar_fix
     from arctic_platform.inference.vllm.tp_spec_decode_sync import ensure_tp_spec_decode_sync
-    from arctic_platform.inference.vllm.window_prefix_hits import ensure_window_prefix_hits_patch
     from arctic_platform.inference.vllm.xgrammar_stop_mask import ensure_xgrammar_stop_mask_fix
+
+    if get_runtime_vllm_version() == VLLM_VERSION_QWEN4:
+        from arctic_platform.inference.vllm.qwen4_cache_options import ensure_qwen4_cache_options_guard
+
+        cache_patches = (ensure_qwen4_cache_options_guard,)
+    else:
+        from arctic_platform.inference.vllm.window_prefix_hits import ensure_window_prefix_hits_patch
+
+        cache_patches = (ensure_packed_kv_pages_patch, ensure_window_prefix_hits_patch)
 
     patches = (
         ensure_router_replay_vllm_patches,
@@ -70,8 +80,7 @@ def apply_required_vllm_patches() -> None:
         apply_sparse_topk_order_fix,
         ensure_glm5next_lora,
         ensure_kv_group_size_patch,
-        ensure_packed_kv_pages_patch,
-        ensure_window_prefix_hits_patch,
+        *cache_patches,
         ensure_dflash_max_position_patch,
         ensure_mrope_yarn_fix,
         ensure_mamba_completion_refresh,
