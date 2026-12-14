@@ -20,6 +20,7 @@ from typing import Any
 import torch
 
 from arctic_platform.common.registry import is_declared_summed_metric
+from arctic_platform.common.training_metrics import fold_metric_pairs
 
 from .server_models import resolve_parallelism_degree
 
@@ -293,6 +294,30 @@ def split_dict(d: dict, num_chunks: int) -> list[dict]:
     return [{k: split_vals[k][i] for k in d} for i in range(num_chunks)]
 
 
+def split_media_batch(d: dict, num_chunks: int, spec, spatial_merge_size: int | None) -> list[dict]:
+    """``split_dict`` for a batch whose top-level media leaves follow its rows, by the model's media ``spec``.
+
+    Every other leaf is cut by its first dimension as ``split_dict`` cuts it. The media leaves count patches and
+    items, not rows, so each chunk instead gets the images and videos of its own rows, their row ids renumbered to
+    the chunk (``select_media_rows``).
+    """
+    from arctic_platform.common.packing import batch_num_rows
+    from arctic_platform.common.packing import select_media_rows
+    from arctic_platform.common.packing import split_media
+
+    rest, media = split_media(d, spec=spec)
+    chunks = split_dict(rest, num_chunks)
+    if not media:
+        return chunks
+    n_rows = batch_num_rows(rest)
+    if n_rows is None:
+        raise ValueError("splitting a batch with media needs 2D input_ids to count its rows")
+    for chunk, (start, end) in zip(chunks, _row_bounds(n_rows, num_chunks)):
+        rows = torch.arange(start, end, dtype=torch.long)
+        chunk.update(select_media_rows(media, rows, n_rows, spec=spec, spatial_merge_size=spatial_merge_size))
+    return chunks
+
+
 def _flatten_assignment(assignment: list[list[int]] | None) -> list[int] | None:
     if assignment is None:
         return None
@@ -336,13 +361,91 @@ def reconstruct_position_ids_(batch_data: dict) -> None:
     batch_data["position_ids"] = (attention_mask_long.cumsum(dim=-1) - 1).clamp_(min=0) * attention_mask_long
 
 
-def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
+def _refuse_media_split(batch_data) -> None:
+    """Refuse to cut a batch with media leaves across DP workers.
+
+    The cutter slices every tensor by its first dimension, but media leaves count patches (``pixel_values``) or
+    items (grids, row ids) rather than rows, and row ids are global to the batch: a cut would hand each worker
+    pixels and grids of other rows. A caller that splits a media batch by its rows first (``select_rows`` and
+    ``select_media_rows`` in ``common.packing``, as a service's dispatch does) sends each worker its own batch.
+    """
+    from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import registered_media_keys
+
+    media_keys = registered_media_keys()
+    microbatches = batch_data if isinstance(batch_data, list) else [batch_data]
+    keys = sorted({key for mb in microbatches if isinstance(mb, dict) for key in mb if key in media_keys})
+    if keys:
+        raise MediaBatchError(
+            f"this server splits a batch across DP workers by its first dimension, which media leaves {keys} do not"
+            " share: split a media batch by its rows before sending it (select_rows and select_media_rows), or use"
+            " one worker"
+        )
+
+
+def sequence_parallel_worker_groups(worker_info: list[dict] | None, num_workers: int, sp_size: int) -> list[list[int]]:
+    """Bind ordered SP rank memberships to worker-list indices, without assuming rank layout."""
+    num_workers = resolve_parallelism_degree(num_workers, "num_workers")
+    sp_size = resolve_parallelism_degree(sp_size, "sp_size")
+    dp_sp_world_size(num_workers, sp_size)
+    if worker_info is None:
+        if sp_size > 1:
+            raise ValueError(
+                "sequence-parallel data-plane is not implemented without actual worker SP membership; "
+                "supply get_sequence_parallel_info results for logical-DP preparation"
+            )
+        return [[index] for index in range(num_workers)]
+    if not isinstance(worker_info, list) or len(worker_info) != num_workers:
+        raise ValueError("SP membership requires one record per worker")
+    rank_indices: dict[int, int] = {}
+    for index, info in enumerate(worker_info):
+        if not isinstance(info, dict):
+            raise ValueError("SP membership record must be a dict")
+        rank, size, local_rank = info.get("rank"), info.get("sp_size"), info.get("sp_rank")
+        ranks = info.get("sp_ranks")
+        if (
+            type(rank) is not int
+            or not 0 <= rank < num_workers
+            or rank in rank_indices
+            or type(info.get("world_size")) is not int
+            or info["world_size"] != num_workers
+            or type(size) is not int
+            or size != sp_size
+            or type(local_rank) is not int
+            or not 0 <= local_rank < sp_size
+            or not isinstance(ranks, list)
+            or len(ranks) != sp_size
+            or any(type(peer) is not int or not 0 <= peer < num_workers for peer in ranks)
+            or len(set(ranks)) != sp_size
+            or ranks[local_rank] != rank
+        ):
+            raise ValueError("inconsistent worker SP membership")
+        rank_indices[rank] = index
+    groups: list[list[int]] = []
+    covered: set[int] = set()
+    for info in worker_info:
+        rank, ranks = info["rank"], info["sp_ranks"]
+        if rank in covered:
+            continue
+        if covered.intersection(ranks):
+            raise ValueError("worker SP groups overlap")
+        indices = [rank_indices[peer] for peer in ranks]
+        if any(worker_info[index]["sp_ranks"] != ranks for index in indices):
+            raise ValueError("workers disagree on ordered SP group membership")
+        groups.append(indices)
+        covered.update(ranks)
+    return groups
+
+
+def _split_batch(
+    batch: dict, num_workers: int, sp_size: int = 1, *, worker_sp_info: list[dict] | None = None
+) -> tuple[list[dict], list | None]:
     """Split a batch across workers and stamp the DP loss scale.
 
-    The cutter produces ``num_workers`` disjoint row shards and stamps
-    ``dp_size=num_workers``. Sequence-parallel replication (one logical DP
-    shard copied across an SP group, then token-sharded) is not implemented,
-    so ``sp_size > 1`` is rejected rather than silently mixing samples.
+    Without sequence parallelism (SP), cut one disjoint row shard per worker and
+    stamp ``dp_size = num_workers``. With SP, each group is one logical
+    data-parallel (DP) replica: split rows across groups, replicate within each
+    group, and stamp ``dp_size = num_workers // sp_size``.
     ``zip(workers, shards)`` stays 1:1.
 
     Supports two wire shapes for ``batch["batch"]``:
@@ -351,20 +454,21 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
       * **list** of microbatch dicts (Arctic SFT trainer, H3): each entry is one
         GAS microbatch already; DP-shard each microbatch independently so the
         worker skips concat→``split_dict`` and avoids cross-GAS re-padding.
+
+    With actual ``worker_sp_info``, split logical DP rows and replicate each shard
+    across its ordered SP group. This is preparation, not native token partition:
+    an SP consumer must still partition packed tokens, align causal targets and
+    assemble sequence-local results. Unbound native callers continue to reject.
     """
+    groups = sequence_parallel_worker_groups(worker_sp_info, num_workers, sp_size)
+    dp_size = len(groups)
     _, batch_data, meta_data, processing = unpack_batch(batch)
 
     reorder_indices = None
     meta_data = dict(meta_data)
-    sp_size = resolve_parallelism_degree(sp_size, "sp_size")
-    if sp_size > 1:
-        raise ValueError(
-            "sequence-parallel data-plane is not implemented: _split_batch still "
-            "cuts one disjoint shard per worker. Refuse sp_size>1 until shards "
-            f"are replicated across an SP group. Got sp_size={sp_size}."
-        )
-    dp_sp_world_size(num_workers, sp_size)
-    meta_data.update(dp_size=num_workers)
+    if dp_size > 1:
+        _refuse_media_split(batch_data)
+    meta_data.update(dp_size=dp_size)
 
     if isinstance(batch_data, list):
         if not batch_data:
@@ -376,9 +480,10 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
             mb = dict(mb)  # shallow copy before optional in-place reconstruct
             if meta_data.get("drop_position_ids", False) and "position_ids" not in mb:
                 reconstruct_position_ids_(mb)
-            mb_shards = split_dict(mb, num_workers)
-            for i, shard in enumerate(mb_shards):
-                per_worker[i].append(shard)
+            mb_shards = split_dict(mb, dp_size)
+            for group, shard in zip(groups, mb_shards):
+                for index in group:
+                    per_worker[index].append(dict(shard))
         shards = [dict(batch=per_worker[i], meta=meta_data, processing=processing) for i in range(num_workers)]
         return shards, reorder_indices
 
@@ -391,7 +496,7 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
     from arctic_platform.common.utils.balanced_batch import assign_balanced_batch
 
     assignment = assign_balanced_batch(
-        num_workers,
+        dp_size,
         meta_data,
         input_ids=batch_data.get("input_ids"),
         attention_mask=batch_data.get("attention_mask"),
@@ -401,11 +506,11 @@ def _split_batch(batch: dict, num_workers: int, sp_size: int = 1) -> list[dict]:
     if reorder_indices is not None:
         _reorder_rows(batch_data, reorder_indices)
 
-    batch_data_shards = split_dict(batch_data, num_workers)
-    shards = []
-    for i in range(num_workers):
-        shard = dict(batch=batch_data_shards[i], meta=meta_data, processing=processing)
-        shards.append(shard)
+    batch_data_shards = split_dict(batch_data, dp_size)
+    shards = [None] * num_workers
+    for group, shard in zip(groups, batch_data_shards):
+        for index in group:
+            shards[index] = dict(batch=dict(shard), meta=meta_data, processing=processing)
     return shards, reorder_indices
 
 
@@ -514,21 +619,7 @@ def combine_metric_shards(shards_list: list[dict]) -> dict:
     out: dict = {}
     # First, fold any paired ``.sum`` / ``.tokens`` keys into their base name
     # as a token-weighted global mean.
-    paired_bases: set[str] = set()
-    for k in numeric_totals:
-        if k.endswith(_METRIC_PAIR_SUM_SUFFIX):
-            base = k[: -len(_METRIC_PAIR_SUM_SUFFIX)]
-            tokens_key = base + _METRIC_PAIR_TOKENS_SUFFIX
-            if tokens_key in numeric_totals:
-                paired_bases.add(base)
-
-    for base in paired_bases:
-        sum_total = numeric_totals[base + _METRIC_PAIR_SUM_SUFFIX]
-        tokens_total = numeric_totals[base + _METRIC_PAIR_TOKENS_SUFFIX]
-        # Empty mini-batch (no valid tokens) is logged as 0.0; downstream
-        # reducers (np.mean / np.sum across the 4 mini-batches in the verl
-        # mini-batch loop) handle that case naturally.
-        out[base] = (sum_total / tokens_total) if tokens_total > 0 else 0.0
+    paired_bases = fold_metric_pairs(shards_list, out)
 
     # Then carry over any non-paired numeric keys as a simple mean across
     # the shards that contributed (matches the common case where a metric

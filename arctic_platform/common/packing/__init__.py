@@ -68,6 +68,33 @@ from .groups import split_microbatches
 from .groups import token_budget_groups
 from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
+from .media import MediaBatchError
+from .media import MediaStraddleError
+from .media import check_media
+from .media import media_token_spans
+from .media import select_media_rows
+from .media import split_media
+from .media import window_media
+from .media_bytes import MEDIA_BYTES_KEYS
+from .media_bytes import MediaPreprocessor
+from .media_bytes import MediaProcessing
+from .media_bytes import media_bytes_present
+from .media_spec import IMAGE_MEDIA
+from .media_spec import QWEN_VL_MEDIA_SPEC
+from .media_spec import VIDEO_MEDIA
+from .media_spec import MediaKind
+from .media_spec import MediaSpec
+from .media_spec import media_spec_for
+from .media_spec import merged_item_tokens
+from .media_spec import register_media_spec
+from .media_spec import registered_media_keys
+from .media_spec import registered_media_kinds
+from .mrope import IMAGE_TOKEN_TYPE
+from .mrope import MROPE_CHANNELS
+from .mrope import TEXT_TOKEN_TYPE
+from .mrope import VIDEO_TOKEN_TYPE
+from .mrope import mrope_position_ids
+from .mrope import vision_position_ids
 from .pack import IGNORE_INDEX
 from .pack import ROW_BROADCAST_KEYS
 from .pack import PackMetadata
@@ -88,31 +115,58 @@ __all__ = [
     "DROP",
     "cu_seqlens_from_position_ids",
     "IGNORE_INDEX",
+    "IMAGE_MEDIA",
+    "IMAGE_TOKEN_TYPE",
+    "MEDIA_BYTES_KEYS",
+    "MediaBatchError",
+    "MediaKind",
+    "MediaPreprocessor",
+    "MediaProcessing",
+    "MediaStraddleError",
+    "MediaSpec",
+    "MROPE_CHANNELS",
     "MicrobatchSplit",
     "PackMetadata",
+    "QWEN_VL_MEDIA_SPEC",
     "ROW_BROADCAST_KEYS",
     "batch_input_ids",
     "batch_num_rows",
     "batch_position_ids",
     "batch_seqlen",
     "batch_tensor",
+    "check_media",
     "costliest_first",
     "map_batch_values",
+    "media_spec_for",
+    "media_bytes_present",
+    "media_token_spans",
+    "merged_item_tokens",
+    "mrope_position_ids",
     "pack_microbatch",
     "packed_token_index",
     "pad_packed_microbatch",
+    "register_media_spec",
+    "registered_media_keys",
+    "registered_media_kinds",
+    "select_media_rows",
     "select_rows",
     "shard_valid_lengths",
     "split_groups_to_count",
+    "split_media",
     "sequence_pad_value",
     "singleton_microbatch_groups",
     "split_microbatches",
+    "TEXT_TOKEN_TYPE",
     "token_budget_groups",
     "token_budget_microbatch_groups",
     "token_shard",
     "token_validity_mask",
     "token_window",
     "unpack_output",
+    "VIDEO_MEDIA",
+    "VIDEO_TOKEN_TYPE",
+    "vision_position_ids",
     "window_cu_seqlens",
+    "window_media",
     "window_row_pieces",
 ]

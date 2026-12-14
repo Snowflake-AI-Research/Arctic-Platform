@@ -110,6 +110,37 @@ class TestMissingLabels(TestCasePlus):
             )
 
 
+@pytest.mark.parametrize(
+    "media",
+    [
+        {"pixel_values": torch.zeros(4, 6), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+        {"image_grid_thw": torch.tensor([[1, 2, 2]]), "image_row_ids": torch.tensor([0])},
+        {"pixel_values_videos": torch.zeros(4, 6), "video_grid_thw": torch.tensor([[1, 2, 2]])},
+        {"image_bytes": [b"\x89PNG"]},
+    ],
+    ids=["image", "grid-only", "video", "image-bytes"],
+)
+def test_pipeline_refuses_a_media_batch_rather_than_training_it_as_text(media):
+    """One worker hands a media batch to run_sft_pipeline as is; its media must not be dropped silently."""
+    from arctic_platform.common.packing import MediaBatchError
+
+    class Eng:
+        def train(self):
+            pass
+
+        def __call__(self, **kw):
+            raise AssertionError("should fail before forward")
+
+    batch = {
+        "input_ids": torch.ones(1, 4, dtype=torch.long),
+        "attention_mask": torch.ones(1, 4, dtype=torch.long),
+        "labels": torch.ones(1, 4, dtype=torch.long),
+        **media,
+    }
+    with pytest.raises(MediaBatchError, match=r"text inputs only, so media leaves \[.*\] would be dropped"):
+        run_sft_pipeline(Eng(), batch, meta={}, processing={"loss_fn": "sft"}, device="cpu")
+
+
 class TestDispatchDrift(TestCasePlus):
     def test_worker_dispatches_via_sft_loss_fns(self):
         """SFT routing uses the canonical set after class-first loss resolution."""

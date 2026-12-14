@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -39,6 +40,8 @@ from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeR
 from arctic_platform.model.implementations.moe.layers.moe import FeedForward
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
+from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
+from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
 
 from . import hyper_connection
 from .converting_qwen4_exp import convert_hf_layer_to_prime
@@ -361,11 +364,21 @@ class Qwen4ExpTextDecoderLayerPrimeRL(Qwen4ExpTextDecoderLayer):
         return _combine(self.mlp_hyper_connection, hyper_input, hidden_states, injection)
 
 
-class Qwen4ExpModelPrimeRL(Qwen4ExpModel):
+class Qwen4ExpModelPrimeRL(DummyVisionForwardMixin, Qwen4ExpModel):
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, *args, **kwargs):
         if position_ids is not None:
             kwargs["ple_position_ids"] = position_ids if position_ids.ndim == 2 else position_ids[0]
         return super().forward(input_ids, attention_mask, position_ids, *args, **kwargs)
+
+    def dummy_vision_input(self) -> dict[str, Any]:
+        """The vision tower's smallest valid input: one frame of one spatial-merge window of patches."""
+        vision: Any = self.config.vision_config
+        merge = vision.spatial_merge_size
+        patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        reference = next(self.visual.parameters())
+        pixel_values = torch.zeros(merge * merge, patch_dim, device=reference.device, dtype=reference.dtype)
+        grid_thw = torch.tensor([[1, merge, merge]], device=reference.device)
+        return {"hidden_states": pixel_values, "grid_thw": grid_thw, "return_dict": True}
 
 
 def _fp32_output(_module: nn.Module, _args, output: Tensor) -> Tensor:
@@ -420,6 +433,9 @@ class Qwen4ExpForConditionalGenerationPrimeRL(
                 layer.ple.ple_embedding.ngram_embedding = sharded_embedding
         self._is_vlm = True
         self._requires_hf_weight_sync = True
+        # GatedDeltaNet keeps packed rows apart only by these; the vision tower has boundaries of its own.
+        self._takes_packed_row_boundaries = True
+        keep_text_varlen_kwargs_out_of(self.model.visual)
 
     @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
@@ -436,6 +452,12 @@ class Qwen4ExpForConditionalGenerationPrimeRL(
     @classmethod
     def convert_to_prime(cls, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
         return convert_hf_to_prime(state_dict)
+
+    @classmethod
+    def convert_to_prime_checkpoint(cls, source_dir, save_dir) -> None:
+        from .converting_qwen4_exp import convert_hf_checkpoint_to_prime
+
+        convert_hf_checkpoint_to_prime(source_dir, save_dir)
 
     @classmethod
     def convert_layer_to_hf(
