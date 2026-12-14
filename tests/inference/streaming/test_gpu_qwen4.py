@@ -6,8 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from arctic_platform.testing_utils import require_torch_gpu
-
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.vllm,
@@ -15,7 +13,6 @@ pytestmark = [
 ]
 
 
-@require_torch_gpu
 def test_qwen4_sampling_and_decoded_prefix_reuse():
     from arctic_platform.inference.server.config import ModelConfig
     from arctic_platform.inference.server.worker import InferenceWorker
@@ -23,6 +20,7 @@ def test_qwen4_sampling_and_decoded_prefix_reuse():
 
     model = os.environ.get("ARCTIC_QWEN4_MODEL_PATH")
     assert model and Path(model).is_absolute() and Path(model).is_dir()
+    assert torch.cuda.is_available(), "A supported CUDA GPU is required"
     assert torch.cuda.device_count() >= 2
 
     async def run():
