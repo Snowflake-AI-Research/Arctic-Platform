@@ -21,6 +21,8 @@ vendored FLA ops, and the gated RMSNorm's rows-per-block tiling. Pinning both
 makes a token's result independent of how many tokens share the call, which
 is what the ``vllm_aligned`` trainer forward relies on. The trainer calls
 :func:`pin_gdn_kernels` too, so both processes run the same tile configs.
+Qwen3.5 is served from vLLM's generic implementation, the one the trainer
+reproduces (:func:`serve_generic_qwen3_5`).
 """
 
 import os
@@ -80,6 +82,42 @@ def pin_gdn_kernels() -> int:
     return pinned
 
 
+_GENERIC_QWEN3_5_MODULE = "vllm.model_executor.models.qwen3_5"
+_QWEN3_5_ARCHITECTURES = (
+    "Qwen3_5ForCausalLM",
+    "Qwen3_5MoeForCausalLM",
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen3_5MoeForConditionalGeneration",
+)
+
+
+def serve_generic_qwen3_5() -> list[str]:
+    """Serve Qwen3.5 from vLLM's generic implementation; returns the architectures re-registered.
+
+    On CUDA, vLLM 0.34 serves Qwen3.5 from ``vllm.models.qwen3_5``'s NVIDIA variant, which swaps in FlashInfer Gemma
+    norms, a fused GatedDeltaNet gated norm and a fused attention output gate. The ``vllm_aligned`` trainer
+    reproduces the generic implementation, which vLLM keeps for the other platforms (and served on CUDA up to 0.32).
+    """
+    import importlib
+
+    from vllm import ModelRegistry
+
+    try:
+        generic = importlib.import_module(_GENERIC_QWEN3_5_MODULE)
+    except ImportError:
+        return []
+    registered = []
+    for arch in _QWEN3_5_ARCHITECTURES:
+        current = ModelRegistry.models.get(arch)
+        if current is None or not hasattr(generic, arch):
+            continue
+        if getattr(current, "module_name", None) == _GENERIC_QWEN3_5_MODULE:
+            continue
+        ModelRegistry.register_model(arch, f"{_GENERIC_QWEN3_5_MODULE}:{arch}")
+        registered.append(arch)
+    return registered
+
+
 def ensure_gdn_batch_invariance() -> None:
     global _APPLIED
     if _APPLIED or not gdn_batch_invariance_requested():
@@ -88,4 +126,5 @@ def ensure_gdn_batch_invariance() -> None:
 
     GDNAttentionBackend.supports_batch_invariance = classmethod(lambda cls: True)
     pin_gdn_kernels()
+    serve_generic_qwen3_5()
     _APPLIED = True

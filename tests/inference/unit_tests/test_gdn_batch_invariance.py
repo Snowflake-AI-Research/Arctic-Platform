@@ -33,6 +33,17 @@ class _Heuristics:
         self.fn = fn
 
 
+class _ModelRegistry:
+    def __init__(self, models):
+        self.models = models
+        self.registered = {}
+
+    def register_model(self, arch, model_cls):
+        self.registered[arch] = model_cls
+        module_name, class_name = model_cls.split(":")
+        self.models[arch] = types.SimpleNamespace(module_name=module_name, class_name=class_name)
+
+
 @pytest.fixture
 def fake_modules(monkeypatch):
     autotuner_module = types.ModuleType("triton.runtime.autotuner")
@@ -63,13 +74,26 @@ def fake_modules(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.gdn_attn", gdn_attn)
 
+    # vLLM 0.34 on CUDA: the multimodal class comes from the NVIDIA variant, the text-only one is still generic.
+    registry = _ModelRegistry({
+        "Qwen3_5ForConditionalGeneration": types.SimpleNamespace(module_name="vllm.models.qwen3_5"),
+        "Qwen3_5ForCausalLM": types.SimpleNamespace(module_name=gdn_batch_invariance._GENERIC_QWEN3_5_MODULE),
+    })  # fmt: skip
+    sys.modules["vllm"].ModelRegistry = registry
+    generic = types.ModuleType(gdn_batch_invariance._GENERIC_QWEN3_5_MODULE)
+    for arch in gdn_batch_invariance._QWEN3_5_ARCHITECTURES:
+        setattr(generic, arch, type(arch, (), {}))
+    for name in ("vllm.model_executor", "vllm.model_executor.models"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, generic.__name__, generic)
+
     monkeypatch.setattr(gdn_batch_invariance, "_PINNED", False)
     monkeypatch.setattr(gdn_batch_invariance, "_APPLIED", False)
-    return kernels, layernorm_guard, backend
+    return kernels, layernorm_guard, backend, registry
 
 
 def test_pin_keeps_one_config_through_wrappers_and_one_row_per_block(fake_modules):
-    kernels, layernorm_guard, _ = fake_modules
+    kernels, layernorm_guard, _, _ = fake_modules
     assert gdn_batch_invariance.pin_gdn_kernels() == len(kernels)
     for kernel in kernels.values():
         assert kernel.fn.configs == ["a"] and kernel.fn.cache == {}
@@ -77,13 +101,23 @@ def test_pin_keeps_one_config_through_wrappers_and_one_row_per_block(fake_module
 
 
 def test_patch_is_opt_in(fake_modules, monkeypatch):
-    kernels, _, backend = fake_modules
+    kernels, _, backend, registry = fake_modules
     monkeypatch.delenv(gdn_batch_invariance.ENV_VAR, raising=False)
     gdn_batch_invariance.ensure_gdn_batch_invariance()
     assert backend.supports_batch_invariance() is False
     assert all(len(kernel.fn.configs) == 3 for kernel in kernels.values())
+    assert registry.registered == {}
 
     monkeypatch.setenv(gdn_batch_invariance.ENV_VAR, "1")
     gdn_batch_invariance.ensure_gdn_batch_invariance()
     assert backend.supports_batch_invariance() is True
     assert all(kernel.fn.configs == ["a"] for kernel in kernels.values())
+    assert list(registry.registered) == ["Qwen3_5ForConditionalGeneration"]
+
+
+def test_qwen3_5_is_served_from_the_generic_implementation(fake_modules):
+    *_, registry = fake_modules
+    generic = gdn_batch_invariance._GENERIC_QWEN3_5_MODULE
+    assert gdn_batch_invariance.serve_generic_qwen3_5() == ["Qwen3_5ForConditionalGeneration"]
+    assert registry.registered == {"Qwen3_5ForConditionalGeneration": f"{generic}:Qwen3_5ForConditionalGeneration"}
+    assert gdn_batch_invariance.serve_generic_qwen3_5() == []
