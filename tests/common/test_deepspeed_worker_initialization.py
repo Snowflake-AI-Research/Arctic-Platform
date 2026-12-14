@@ -91,6 +91,7 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
     worker.rank, worker.world_size, worker.master_port = 0, 8, 12345
     model = torch.nn.Identity()
+    model.config = SimpleNamespace(model_type="cosmos3_omni")
     observed = {}
     monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
     monkeypatch.setattr(mod, "pr0", lambda *args: None)
@@ -134,6 +135,7 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     assert observed["engine"]["ep_size"] == 8
     assert observed["engine"]["mpu"] is None
     assert observed["engine"]["media_job"] is media_job
+    assert worker._text_only_media_guard is not media_job
     assert observed["ds_config"]["train_batch_size"] == 8
 
 

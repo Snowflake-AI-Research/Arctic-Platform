@@ -8,6 +8,7 @@ import pytest
 
 from arctic_platform.inference.vllm import aligned_prefill_chunks
 from arctic_platform.inference.vllm import config
+from arctic_platform.inference.vllm import qwen_vl_video_wrapper
 from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
@@ -119,6 +120,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_kda_spec_single_state_patch",
         lambda: calls.append("kda_spec_single_state"),
     )
+    monkeypatch.setattr(
+        qwen_vl_video_wrapper,
+        "ensure_qwen_vl_video_wrapper_fix",
+        lambda: calls.append("qwen_vl_video_wrapper"),
+    )
     monkeypatch.setattr(glm5_batch_invariance, "ensure_glm5_batch_invariance", lambda: calls.append("glm5_batch_invariance"))
     monkeypatch.setattr(gdn_batch_invariance, "ensure_gdn_batch_invariance", lambda: calls.append("gdn_batch_invariance"))
     monkeypatch.setattr(
@@ -152,6 +158,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "mrope_yarn",
         "mamba_completion_refresh",
         "kda_spec_single_state",
+        "qwen_vl_video_wrapper",
         "glm5_batch_invariance",
         "gdn_batch_invariance",
         "mamba_batch_invariance",
