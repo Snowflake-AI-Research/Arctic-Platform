@@ -206,3 +206,97 @@ def test_lora_job_trains_media_rows(checkpoint):
     for name, param in model.named_parameters():
         if name in base:
             torch_assert_equal(param, base[name])
+
+
+def _text_row():
+    """A text-only microbatch: no image or video placeholder, no pixels."""
+    ids = [1, 2, 3, 4, 5, 6]
+    return {"input_ids": torch.tensor([ids]), "mm_token_type_ids": torch.zeros(1, len(ids), dtype=torch.long)}
+
+
+def test_full_job_freezes_the_vision_tower_and_trains_the_rest(checkpoint):
+    # A full job has no peft_config. transformers' forward runs the vision tower only on microbatches with media, so
+    # a trainable tower would get no gradient on a rank whose microbatch is text-only while other ranks' towers do.
+    model = _build(checkpoint).train()
+    visual = get_vision_encoder(model)
+
+    assert not any(param.requires_grad for param in visual.parameters())
+    vision_names = {name for name, param in model.named_parameters() if any(param is p for p in visual.parameters())}
+    trainable = {name for name, param in model.named_parameters() if param.requires_grad}
+    assert trainable == {name for name, _ in model.named_parameters()} - vision_names
+    assert all(param.requires_grad for param in get_language_model(model).parameters())
+    assert model.lm_head.weight.requires_grad
+    # The frozen tower stays in the model's state, which checkpoints and full-weight syncs read.
+    reference = AutoModelForImageTextToText.from_pretrained(checkpoint, dtype=torch.float32)
+    assert model.state_dict().keys() == reference.state_dict().keys()
+
+    # Every trainable parameter gets a gradient from a text-only microbatch, so every rank fills the same buckets.
+    (-_logprobs(model, _text_row()).mean()).backward()
+    for name, param in model.named_parameters():
+        assert (param.grad is not None) == param.requires_grad, name
+
+
+def _zero2_engine(model, lr=1e-2):
+    from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
+    from arctic_platform.common.deepspeed_engine import build_deepspeed_config
+    from arctic_platform.common.deepspeed_engine import initialize_training_engine
+    from arctic_platform.common.optimizer import OptimizerSettings
+
+    # AdamW as the catalog's full training job sets it; the unfused class, as FusedAdam needs a GPU.
+    optimizer = OptimizerSettings(name="AdamW", lr=lr, weight_decay=0.0, betas=[0.9, 0.999], eps=1e-8, fused=False)
+    spec = TrainingEngineSpec(dtype="float32", world_size=1, zero_stage=2, gradient_clipping=1.0, optimizer=optimizer)
+    engine, built, _ = initialize_training_engine(
+        model,
+        build_deepspeed_config(spec),
+        optimizer=optimizer,
+        ep_size=1,
+        mpu=None,
+        model_path="cosmos3_omni",
+        rank=0,
+        media_job=True,
+    )
+    return engine, built
+
+
+@pytest.mark.parametrize("built_by", ["build_model", "transformers"])
+def test_full_job_engine_holds_the_trainable_parameters_and_a_media_step_moves_only_them(checkpoint, built_by):
+    pytest.importorskip("deepspeed")
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        pytest.skip("needs the single-rank dist group tests/conftest.py sets up")
+    if built_by == "build_model":
+        model = _build(checkpoint)
+    else:
+        # A model built otherwise is frozen when its engine is set up.
+        model = AutoModelForImageTextToText.from_pretrained(checkpoint, dtype=torch.float32, attn_implementation="sdpa")
+        assert all(param.requires_grad for param in model.parameters())
+    engine, optimizer = _zero2_engine(model)
+    model = engine.module
+    visual = get_vision_encoder(model)
+
+    assert not any(param.requires_grad for param in visual.parameters())
+    held = {id(param) for group in optimizer.bit16_groups for param in group}
+    assert held == {id(param) for param in model.parameters() if param.requires_grad}
+    assert not held & {id(param) for param in visual.parameters()}
+
+    device = next(model.parameters()).device
+    before = {name: param.detach().clone() for name, param in model.named_parameters()}
+    losses = []
+    for _ in range(3):
+        step_loss = 0.0
+        for row in _rows():
+            row = {key: value.to(device) for key, value in row.items()}
+            loss = -_logprobs(engine, row).mean()
+            engine.backward(loss)
+            engine.step()
+            step_loss += loss.item()
+        losses.append(step_loss)
+    assert losses[-1] < losses[0]
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            assert not torch.equal(param, before[name]), name
+        else:
+            torch_assert_equal(param, before[name])
+    language_model = get_language_model(model)
+    assert all(param.requires_grad for param in language_model.parameters())

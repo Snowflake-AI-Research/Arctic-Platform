@@ -44,6 +44,7 @@ from arctic_platform.model.implementations.moe.conversion_cache import conversio
 from arctic_platform.model.implementations.moe.conversion_cache import conversion_cache_ready
 from arctic_platform.model.implementations.moe.conversion_cache import resolve_conversion_cache_path
 from arctic_platform.model.implementations.moe.layers.moe import ROUTER_REPLAY_FRESH
+from arctic_platform.model.implementations.moe.vlm import freeze_vision_encoder_without_dummy_forward
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
 from arctic_platform.model.loader import LoadedModel
@@ -104,6 +105,7 @@ __all__ = [
     "ds_worker_moe_model_spec",
     "effective_fused_cross_entropy",
     "freeze_fp8_weights_and_scales",
+    "freeze_vision_encoder_without_dummy_forward",
     "gather_peft_adapter_state_dict",
     "get_language_model",
     "hf_text_model_type",
