@@ -167,6 +167,12 @@ def _stream_ended(status: dict, request_id: str) -> bool:
     return status["state"] == "done" and not status["events"]
 
 
+def _universal_conversion(config: ArcticClientConfig) -> dict[str, int] | None:
+    """The converter worker counts the client config fixes, for a load that resizes (``None``: none fixed)."""
+    conversion = config.training.universal_conversion
+    return conversion.model_dump(exclude_none=True) if conversion is not None else None
+
+
 class _ArcticClientCore:
     """Transport + job plumbing shared by every frontend.
 
@@ -341,6 +347,7 @@ class ArcticClient(_ArcticClientCore):
                 checkpoint_id=checkpoint_id,
                 source_job_id=source_job_id,
                 universal_checkpoint_resize=universal_checkpoint_resize,
+                universal_conversion=_universal_conversion(self.config),
             )
         )
 
@@ -575,6 +582,7 @@ class AsyncArcticClient(_ArcticClientCore):
                 checkpoint_id=checkpoint_id,
                 source_job_id=source_job_id,
                 universal_checkpoint_resize=universal_checkpoint_resize,
+                universal_conversion=_universal_conversion(self.config),
             )
         )
 

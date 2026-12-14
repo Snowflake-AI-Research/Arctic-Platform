@@ -845,8 +845,8 @@ class TestGatherTrainingRefs(TestCasePlus):
     def test_load_forwards_the_resize_flag_to_every_worker(self):
         loads = []
 
-        async def _load(path, universal_checkpoint_resize):
-            loads.append((path, universal_checkpoint_resize))
+        async def _load(path, universal_checkpoint_resize, **conversion):
+            loads.append((path, universal_checkpoint_resize, conversion))
             return 5
 
         server = _server([type("W", (), {"load_checkpoint": _Remote(_load)})() for _ in range(2)])
@@ -854,7 +854,24 @@ class TestGatherTrainingRefs(TestCasePlus):
             loads.clear()
             out = asyncio.run(server.load_checkpoint(1, {"path": "/ckpt/checkpoint-5", **body}))
             self.assertEqual(out, {"job_id": 1, "path": "/ckpt/checkpoint-5", "global_step": 5})
-            self.assertEqual(loads, [("/ckpt/checkpoint-5", resize)] * 2)
+            unset = {"extract_workers": None, "merge_workers": None}
+            self.assertEqual(loads, [("/ckpt/checkpoint-5", resize, unset)] * 2)
+
+    def test_load_forwards_the_converter_worker_counts_to_every_worker(self):
+        loads = []
+
+        async def _load(path, universal_checkpoint_resize, **conversion):
+            loads.append(conversion)
+            return 5
+
+        server = _server([type("W", (), {"load_checkpoint": _Remote(_load)})() for _ in range(2)])
+        body = {
+            "path": "/ckpt/checkpoint-5",
+            "universal_checkpoint_resize": True,
+            "universal_checkpoint_conversion": {"merge_workers": 4},
+        }
+        asyncio.run(server.load_checkpoint(1, body))
+        self.assertEqual(loads, [{"extract_workers": None, "merge_workers": 4}] * 2)
 
     def test_save_refuses_after_the_training_latch_without_advancing_latest(self):
         saved = []
