@@ -80,6 +80,9 @@ def _load_engine_builder(monkeypatch):
 
 
 def _clear_fp32_lm_head(monkeypatch):
+    from arctic_platform.inference.vllm import fp32_lm_head
+
+    monkeypatch.setattr(fp32_lm_head, "_FP32_LM_HEAD_ENABLED", fp32_lm_head._FP32_LM_HEAD_ENABLED)
     # Record the original state even when the variable was initially absent.
     monkeypatch.setenv("ARCTIC_FP32_LM_HEAD", "0")
     monkeypatch.delenv("ARCTIC_FP32_LM_HEAD")
