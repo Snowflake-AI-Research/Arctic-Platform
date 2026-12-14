@@ -183,6 +183,7 @@ def init(inst: Instance, gpu=0):
 | `attach()` | Allocates the per-rank CPU buffer sized to that rank's `named_parameters()` | Also what puts real `pinned_cpu_bytes` / `max_pinned_bytes_per_worker` on the handle |
 | `stage()` | GPU params -> that buffer | |
 | `save_weights()` | Buffer -> `<model_dir>/weights` (flat at TP1, `weights/rank<N>/` at TP>1) | After `stage`, before `detach`, or there is nothing to write |
+| `release_host_weights()` | Empties the host-resident parameters' mappings (DeepSeek's Engram tables) so the image holds none of their pages; no-op elsewhere. Not in the scripts: `semip_engine._dump` and `example_full` call it | After `save_weights`, which wrote their bytes, and before `cuda_checkpoint`, which must find nothing registered. See [`instance_DESIGN.md`](instance_DESIGN.md) *Host-Resident Parameters* |
 | `detach()` | Frees the CPU buffer | Keeps the image small. Also zeroes both pinned counters (`_apply_result`), which is why every image records `pinned_cpu_bytes: 0` and why the restore must `attach().wait()` before planning |
 | `sleep()` | `llm.sleep(level=2)` — frees weight and KV memory | |
 | `cuda_checkpoint()` | `cuCheckpointProcess`; CUDA state to host | At TP>1 inserts `destroy_nccl()` itself |
@@ -279,7 +280,7 @@ the dump differently:
           flush=True)
 
     print("\n== saved -> up ==", flush=True)
-    inst.save_weights().detach().wait()
+    inst.save_weights().release_host_weights().detach().wait()
 ```
 
 It stages *before* generating, and it calls `repin()` — `cudaHostRegister` on
@@ -568,7 +569,7 @@ These are the things this design does not settle and should not pretend to.
 
 1. **What exactly does `vllm_child` accept?** Section 4's projection is a rule
    with a hole in it. Needs reading `vllm_child.py`'s engine construction and
-   comparing against `worker.py`'s `AsyncEngineArgs` path, then writing the
+   comparing against the `AsyncEngineArgs` path (`engine_builder._create_async_engine_args`), then writing the
    whitelist against that rather than against a guess.
 2. **Is the `generate()` warm-up load-bearing?** vLLM captures CUDA graphs
    during engine init, so the generation is probably a smoke test rather than a
@@ -613,7 +614,7 @@ following hit, with coherent output and clean teardown every time. `qwen_35b`
 Three things only running it could have found, all fixed here:
 
 1. **`fp32_lm_head` aborted the first attempt.** It is a `ModelConfig` field
-   (`server/config.py:50`, default `False`) that dss serializes into
+   (`arctic_platform/inference/config.py`, default `False`) that dss serializes into
    `engine_kwargs`, not something any job JSON sets. The cold path absorbs it by
    routing to `Fp32LmHeadAsyncEngineArgs`, and pops `forest_cascade_attn_configs`
    separately -- both *after* the semi_p early return, so semi-p had never met
@@ -676,10 +677,10 @@ Concrete values, so they can be argued with rather than rediscovered:
   download), `_DUMP_LOCK_POLL_S = 5`, `_DUMP_LOCK_GRACE_S = 30` for a lockfile
   that is still empty. Timeout raises and names the file to remove.
 - **Retry.** `_TIME_WAIT_S = 60` plus 15s headroom, `_RESTORE_RETRY_SLEEP_S = 10`.
-  `_is_address_in_use` tries `worker.py`'s `_is_address_in_use_error` first and
-  falls back to matching `"address already in use"` in `str(exc)`, because the
-  `Instance` surfaces a worker-side failure as `RuntimeError(...)` carrying
-  CRIU's stderr as text with no `__cause__` to walk. Which of the two fires is
+  `_is_address_in_use` tries `engine_builder.py`'s `_is_address_in_use_error`
+  first and falls back to matching `"address already in use"` in `str(exc)`,
+  because the `Instance` surfaces a worker-side failure as `RuntimeError(...)`
+  carrying CRIU's stderr as text with no `__cause__` to walk. Which of the two fires is
   worth checking on the first real collision.
 - **Dump smoke generation.** `_DUMP_PROMPT` with `max_tokens=32,
   temperature=0.0, ignore_eos=True`.

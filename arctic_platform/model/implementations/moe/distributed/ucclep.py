@@ -1,6 +1,7 @@
 """UCCL-EP dispatch/combine via ``uccl.ep`` (not the DeepEP drop-in wrapper)."""
 
 import os
+import weakref
 from dataclasses import dataclass
 
 import torch
@@ -108,6 +109,9 @@ def _dispatch_op_impl(
     handle_id = _get_next_handle_id()
     _handle_cache[handle_id.item()] = handle
     _pending_dispatch_events[handle_id.item()] = after_event
+    # Checkpoint recomputation or an exception can discard a dispatch before reaching combine.
+    finalizer = weakref.finalize(handle_id, _release_dispatch_handle, handle_id.item())
+    finalizer.atexit = False
     recv_num_tokens_per_expert = torch.tensor(recv_num_tokens_per_expert_list, dtype=torch.int32, device="cpu")
     return recv_x, recv_indices, recv_scores, recv_num_tokens_per_expert, handle_id
 
@@ -225,6 +229,11 @@ def _sync_dispatch(handle_id: torch.Tensor | int) -> None:
         pending_event.current_stream_wait()
 
 
+def _release_dispatch_handle(handle_key: int) -> None:
+    _sync_dispatch(handle_key)
+    _handle_cache.pop(handle_key, None)
+
+
 def configure_num_sms(num_sms: int) -> None:
     """Set the number of SMs for UCCL-EP intranode dispatch/combine kernels.
 
@@ -243,7 +252,7 @@ def get_buffer(group: ProcessGroup, hidden_bytes: int) -> Buffer:
 
     _configure_backward_barrier(group)
     num_nvl_bytes, num_rdma_bytes = 0, 0
-    for config in (Buffer.get_dispatch_config(group.size()), Buffer.get_combine_config(group.size())):
+    for config in (Buffer.get_dispatch_config(group.size(), hidden_bytes), Buffer.get_combine_config(group.size())):
         num_nvl_bytes = max(config.get_nvl_buffer_size_hint(hidden_bytes, group.size()), num_nvl_bytes)
         num_rdma_bytes = max(config.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes)
 

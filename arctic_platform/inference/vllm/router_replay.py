@@ -8,8 +8,12 @@ vLLM patch stack so weight sync and router replay can run with
 from __future__ import annotations
 
 import os
+from copy import copy
 
 from arctic_platform.inference.utils import require_supported_vllm_version
+
+# The server imports this key, so the module stays torch-free; its bytes survive the msgpack round trip in extra_args.
+FORCED_ROUTES_KEY = "dss_router_replay_forced_routes"
 
 
 def _check_supported_vllm_version() -> None:
@@ -60,9 +64,6 @@ def patch_scheduler_check_stop() -> None:
         sampling_params = request.sampling_params
         assert sampling_params is not None
 
-        if request.num_output_tokens < sampling_params.min_tokens:
-            return False
-
         last_token_id = request.output_token_ids[-1]
         if last_token_id == sampling_params.eos_token_id:
             request.status = RequestStatus.FINISHED_STOPPED
@@ -73,7 +74,9 @@ def patch_scheduler_check_stop() -> None:
             request.stop_reason = last_token_id
             return True
 
-        if _stop_token_sequence_matched(request):
+        # Once min_tokens is reached, a matching DSS suffix wins over the length cap.
+        min_tokens_reached = request.num_output_tokens >= sampling_params.min_tokens
+        if min_tokens_reached and _stop_token_sequence_matched(request):
             return True
 
         if (
@@ -82,6 +85,10 @@ def patch_scheduler_check_stop() -> None:
         ):
             request.status = RequestStatus.FINISHED_LENGTH_CAPPED
             return True
+
+        # vLLM's order: EOS, stop token ids and the length cap all precede min_tokens.
+        if not min_tokens_reached:
+            return False
 
         repetition_detection = sampling_params.repetition_detection
         if repetition_detection is not None and (
@@ -101,11 +108,38 @@ def patch_scheduler_check_stop() -> None:
     scheduler_mod.check_stop = check_stop_with_token_sequences
 
 
+def patch_aux_output_allow_dcp() -> None:
+    """DCP shards attention KV, not captured token rows; PCP still splits rows."""
+    from vllm.config import VllmConfig
+
+    original = VllmConfig._verify_aux_output_compatibility
+    if getattr(original, "_arctic_allow_dcp", False):
+        return
+
+    def verify_aux_output_compatibility(config: VllmConfig) -> None:
+        if config.aux_output_config.enabled and config.parallel_config.decode_context_parallel_size > 1:
+            config = copy(config)
+            config.parallel_config = copy(config.parallel_config)
+            config.parallel_config.decode_context_parallel_size = 1
+        original(config)
+
+    verify_aux_output_compatibility._arctic_allow_dcp = True
+    VllmConfig._verify_aux_output_compatibility = verify_aux_output_compatibility
+
+
 def ensure_router_replay_vllm_patches() -> None:
     _check_supported_vllm_version()
+    patch_aux_output_allow_dcp()
 
+    from arctic_platform.inference.vllm.forced_routes import ensure_forced_routes_patch
+    from arctic_platform.inference.vllm.own_route_rows import ensure_own_route_rows
     from vllm.v1.core.sched import scheduler as scheduler_mod
 
+    ensure_forced_routes_patch()
+    ensure_own_route_rows()
     if getattr(scheduler_mod.check_stop, "_arctic_router_replay_patch", False):
         return
+    from arctic_platform.inference.vllm.glm5next_indexer_replay import ensure_glm5next_indexer_replay
+
+    ensure_glm5next_indexer_replay()
     patch_scheduler_check_stop()
