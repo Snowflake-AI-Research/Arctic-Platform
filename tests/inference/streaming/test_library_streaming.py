@@ -48,6 +48,8 @@ class FakeEngine:
         self.active = set()
         self.aborted = []
         self.gate = asyncio.Event()
+        self.running = asyncio.Event()
+        self.running.set()
         self.calls = []
         self.model_config = SimpleNamespace(max_model_len=131072)
 
@@ -97,8 +99,13 @@ class FakeEngine:
             room = self.model_config.max_model_len - len(FAKE_PROMPT_TOKEN_IDS)
             limit = min(params["max_tokens"], room)
             for step in range(limit):
+                await self.running.wait()
                 if step == 1 and prompt == "blocked":
                     await self.gate.wait()
+                if step == 1 and prompt == "engine-dead":
+                    from vllm.v1.engine.exceptions import EngineDeadError
+
+                    raise EngineDeadError()
                 if step == 1 and prompt == "failure":
                     raise RuntimeError("sensitive engine details")
                 if step == 1 and prompt == "truncated":
@@ -133,6 +140,19 @@ class FakeEngine:
     async def abort(self, request_id):
         self.aborted.append(request_id)
 
+    # Keep-mode pause: queued and in-flight requests wait for resume.
+    async def is_paused(self):
+        return not self.running.is_set()
+
+    async def pause_generation(self, mode, clear_cache):
+        self.running.clear()
+
+    async def resume_generation(self):
+        self.running.set()
+
+    async def collective_rpc(self, method):
+        return []
+
 
 @ray.remote(num_cpus=0, max_concurrency=16)
 class FakeEngineWorker:
@@ -147,6 +167,7 @@ class FakeEngineWorker:
         self.worker._stream_sampling_params = lambda params: params
         self.registration_gate = asyncio.Event()
         self.registration_started = asyncio.Event()
+        self.registration_done = asyncio.Event()
         self.delay_registration = False
         self.legacy_gate = asyncio.Event()
         self.legacy_calls = 0
@@ -179,7 +200,22 @@ class FakeEngineWorker:
         self.registration_started.set()
         if self.delay_registration:
             await self.registration_gate.wait()
-        return self.worker.start_stream(*args)
+        try:
+            return self.worker.start_stream(*args)
+        finally:
+            self.registration_done.set()
+
+    async def freeze_generation(self):
+        return await self.worker.freeze_generation()
+
+    async def resume_generation(self):
+        return await self.worker.resume_generation()
+
+    async def send_router_replay(self):
+        # Land the delayed registration while the engine is frozen.
+        self.registration_gate.set()
+        await self.registration_done.wait()
+        return {"status": "sent", "engine_paused": await self.worker.llm.is_paused()}
 
     def delay_start(self):
         self.delay_registration = True
@@ -249,7 +285,7 @@ async def exercise(check):
     actor = FakeEngineWorker.remote()
     await actor.stats.remote()
     pool = ReplicaPool()
-    pool._scheduler = Scheduler([actor], dynamic_concurrency=False)
+    pool._scheduler = Scheduler([actor], capacity=1024)
     driver = Driver()
     driver._pools["model"] = pool
     try:
@@ -298,18 +334,21 @@ def test_complete_library_path(choices):
 def test_early_delivery_abort_and_unrelated_request():
     async def check(driver, pool, actor):
         stream = driver.stream_generate(
-            "model", "blocked", "blocked", {"max_tokens": 8, "n": 2}
+            "model", "blocked", "blocked", {"max_tokens": 8, "n": 2}, routing_key="group"
         )
         assert (await anext(stream))["text"] == "x"
         assert (await actor.stats.remote())["active"] == 1
         other = [
             event
             async for event in driver.stream_generate(
-                "model", "other", "normal", {"max_tokens": 2}
+                "model", "other", "normal", {"max_tokens": 2}, routing_key="group"
             )
         ]
         assert other[-1]["type"] == "completed"
+        ws = pool._scheduler._workers[0]
+        assert ws.busy_keys == {"group": 1} and not ws.idle_keys
         assert (await driver.abort("model", "blocked"))["status"] == "aborted"
+        assert not ws.busy_keys and list(ws.idle_keys) == ["group"]
         assert (await actor.stats.remote())["active"] == 0
         assert (await actor.stats.remote())["aborted"] > 0
         with pytest.raises(StreamError):
@@ -357,6 +396,31 @@ def test_engine_errors_are_terminal_and_sanitized(
         assert events[-1].get("context_limit_source") == context_limit_source
         assert not any(event["type"] == "completed" for event in events)
         assert "sensitive" not in str(events)
+
+    asyncio.run(exercise(check))
+
+
+@pytest.mark.parametrize("failure", ["actor", "engine"])
+def test_stream_death_quarantines_actor_for_both_apis(failure):
+    async def check(driver, pool, actor):
+        from vllm.v1.engine.exceptions import EngineDeadError
+
+        stream = driver.stream_generate("model", "first", "engine-dead", {"max_tokens": 3})
+        if failure == "actor":
+            ray.kill(actor)
+            death = ray.exceptions.ActorDiedError
+            with pytest.raises(death):
+                await anext(stream)
+        else:
+            death = EngineDeadError
+            events = [event async for event in stream]
+            assert events[-1]["code"] == "engine_error"
+
+        assert not pool._scheduler.is_worker_available(0)
+        with pytest.raises(death):
+            await asyncio.wait_for(driver.generate([1], {}, model_id="model"), 1)
+        with pytest.raises(death):
+            await asyncio.wait_for(anext(driver.stream_generate("model", "next", [1])), 1)
 
     asyncio.run(exercise(check))
 
@@ -790,6 +854,29 @@ def test_abort_during_registration():
         with pytest.raises(StreamError):
             await reader
         assert (await actor.stats.remote())["active"] == 0
+
+    asyncio.run(exercise(check))
+
+
+def test_registration_landing_during_router_replay_freeze_is_queued():
+    async def check(driver, pool, actor):
+        pool._workers = [actor]
+        await actor.delay_start.remote()
+
+        async def collect():
+            return [
+                event
+                async for event in driver.stream_generate(
+                    "model", "boundary", "normal", {"max_tokens": 3}
+                )
+            ]
+
+        reader = asyncio.create_task(collect())
+        await actor.wait_registration.remote()
+        result = await pool.send_router_replay()
+
+        assert result["workers"] == [{"status": "sent", "engine_paused": True}]
+        assert (await reader)[-1]["type"] == "completed"
 
     asyncio.run(exercise(check))
 

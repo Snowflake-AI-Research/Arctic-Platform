@@ -32,6 +32,10 @@ from weakref import WeakKeyDictionary
 import torch
 import torch.nn as nn
 
+from arctic_platform.debug.weight_sync import maybe_bind_broadcast_trainer_inventory
+from arctic_platform.debug.weight_sync import maybe_cleanup_broadcast_export
+from arctic_platform.debug.weight_sync import maybe_complete_broadcast_trainer_inventory
+
 WeightFormat = Literal["hf", "vllm", "lora"]
 WeightIterator = Iterator[tuple[str, torch.Tensor]]
 WeightIteratorBuilder = Callable[[nn.Module], Callable[..., WeightIterator]]
@@ -39,6 +43,13 @@ WeightIteratorBuilder = Callable[[nn.Module], Callable[..., WeightIterator]]
 PEFT_ADAPTER_DIRNAME = "default"
 
 logger = logging.getLogger(__name__)
+
+
+class CollectiveWeightExportError(RuntimeError):
+    """A shared export failure with no remaining live-weight gathers.
+
+    Raise only after every rank has received the failure at a safe stream boundary.
+    """
 
 
 @dataclass(frozen=True)
@@ -600,7 +611,17 @@ def iter_lora_weights(
     is_master: bool,
     is_zero3: bool,
 ) -> WeightIterator:
-    """Yield vLLM LoRA tensors; every rank participates in EP gathers."""
+    """Yield vLLM LoRA tensors; every rank participates in EP gathers.
+
+    Families whose served adapter layout differs (e.g. packed expert projections) convert the master's stream with
+    a ``vllm_lora_tensors`` class method.
+    """
+    tensors = _iter_lora_tensors(model, is_master=is_master, is_zero3=is_zero3)
+    convert = getattr(type(_family_model_for_export(model)), "vllm_lora_tensors", None)
+    yield from tensors if convert is None else convert(tensors)
+
+
+def _iter_lora_tensors(model: nn.Module, *, is_master: bool, is_zero3: bool) -> WeightIterator:
     if is_zero3:
         raise NotImplementedError("weight_format='lora' does not support ZeRO-3")
     if not is_peft_model(model):
@@ -692,6 +713,7 @@ def _iter_generic_weights(
             yield export_name, tensor
 
 
+@maybe_cleanup_broadcast_export
 def iter_model_weights(
     model: nn.Module,
     weight_format: WeightFormat,
@@ -709,6 +731,10 @@ def iter_model_weights(
 
     ``include_skipped=True`` exports the unmerged PEFT base for a weights-only checkpoint.
     Other full-weight streams refuse trainable LoRA adapters; synchronize those with ``weight_format="lora"``.
+    For checkpoint streams, coordinated sidecar failures raise only on the writer;
+    peers terminate before any further gathers. The checkpoint caller must propagate
+    the writer's status collectively after draining the stream. Ordinary export or
+    collective failures still raise locally and require caller-owned group abort.
     """
     if weight_format not in ("hf", "vllm", "lora"):
         raise ValueError(f"weight_format must be 'hf', 'vllm', or 'lora'; got {weight_format!r}")
@@ -716,8 +742,10 @@ def iter_model_weights(
         raise ValueError("include_skipped is only supported for weight_format='hf'")
     if weight_format != "lora" and not include_skipped:
         validate_full_weight_sync_source(model, weight_format)
+    maybe_bind_broadcast_trainer_inventory(model, is_master=is_master, is_zero3=is_zero3)
     if weight_format == "lora":
         yield from iter_lora_weights(model, is_master=is_master, is_zero3=is_zero3)
+        maybe_complete_broadcast_trainer_inventory(model, is_master=is_master)
         return
 
     contract = weight_export_contract(model)
@@ -726,7 +754,15 @@ def iter_model_weights(
         if is_zero3:
             raise NotImplementedError(f"weight_format={weight_format!r} does not support ZeRO-3")
         iterator = builder(_family_model_for_export(model))
-        yield from (iterator(include_skipped=True) if weight_format == "hf" and include_skipped else iterator())
+        try:
+            yield from (iterator(include_skipped=True) if weight_format == "hf" and include_skipped else iterator())
+        except CollectiveWeightExportError:
+            if is_master or not include_skipped:
+                raise
+            # The failure was shared before/after all live gathers. Let checkpoint
+            # peers reach the caller's shared writer-status barrier.
+            return
+        maybe_complete_broadcast_trainer_inventory(model, is_master=is_master)
         return
 
     if weight_format == "vllm" and contract is not None:
@@ -738,3 +774,4 @@ def iter_model_weights(
         is_zero3=is_zero3,
         checkpoint_dir=checkpoint_dir,
     )
+    maybe_complete_broadcast_trainer_inventory(model, is_master=is_master)

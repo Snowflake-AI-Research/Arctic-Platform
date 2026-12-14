@@ -31,6 +31,8 @@ LOADER_ARCHITECTURES = {
         "Qwen3_5ForCausalLM",
     },
     "qwen3_5_moe": {"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"},
+    "inkling": {"InklingForCausalLM", "InklingForConditionalGeneration"},
+    "inkling2": {"Inkling2ForConditionalGeneration"},
     "glm_moe_dsa": {"GlmMoeDsaForCausalLM"},
     "generic_moe": {
         "Qwen3MoeForCausalLM",
@@ -120,6 +122,10 @@ def test_every_trainable_architecture_has_a_chat_decision():
         # Trinity-Large-Preview: no thinking, hermes-style JSON tool calls.
         ("AfmoeForCausalLM", None, "hermes", True),
         ("NemotronHForCausalLM", "nemotron_v3", "qwen3_coder", True),
+        ("InklingForCausalLM", "inkling", "inkling", True),
+        ("InklingForConditionalGeneration", "inkling", "inkling", True),
+        ("Inkling2ForConditionalGeneration", "inkling", "inkling", True),
+        ("MuseSparkForConditionalGeneration", "musespark", "musespark", False),
     ],
 )
 def test_catalog_architectures_get_their_parsers(
@@ -193,6 +199,9 @@ def test_a_family_without_a_reasoner_takes_every_reasoning_effort():
         ("Glm5NextForConditionalGeneration", "minimal", "low"),
         ("Glm5NextForConditionalGeneration", "medium", "high"),
         ("Glm5NextForConditionalGeneration", "xhigh", "max"),
+        ("MuseSparkForConditionalGeneration", "minimal", "low"),
+        ("MuseSparkForConditionalGeneration", "high", "high"),
+        ("MuseSparkForConditionalGeneration", "max", "xhigh"),
     ],
 )
 def test_reasoning_effort_reaches_the_template_as_the_family_names_it(
@@ -241,6 +250,10 @@ ANY = None
 # (harmony_utils.py:68); vLLM's DeepSeek-V4 tokenizer maps every value
 # (tokenizers/deepseek_v4.py:51).
 TEMPLATE_EFFORTS = {
+    "InklingForCausalLM": REASONING_EFFORTS,
+    "InklingForConditionalGeneration": REASONING_EFFORTS,
+    "Inkling2ForConditionalGeneration": REASONING_EFFORTS,
+    "MuseSparkForConditionalGeneration": {"low", "medium", "high", "xhigh"},
     "Qwen3ForCausalLM": ANY,
     "Qwen3MoeForCausalLM": ANY,
     "Qwen3_5ForCausalLM": {"low", "medium", "xhigh"},

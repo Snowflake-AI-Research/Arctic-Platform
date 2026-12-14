@@ -136,6 +136,14 @@ CHAT_MODELS = MappingProxyType(
         "AfmoeForCausalLM": ChatModel(None, "hermes", thinking_optional=True),
         # Nemotron 3 Nano and Super.
         "NemotronHForCausalLM": ChatModel("nemotron_v3", "qwen3_coder", thinking_optional=True),
+        "InklingForCausalLM": ChatModel("inkling", "inkling", thinking_optional=True),
+        "InklingForConditionalGeneration": ChatModel("inkling", "inkling", thinking_optional=True),
+        "Inkling2ForConditionalGeneration": ChatModel("inkling", "inkling", thinking_optional=True),
+        "MuseSparkForConditionalGeneration": ChatModel(
+            "musespark",
+            "musespark",
+            reasoning_efforts=MappingProxyType({"minimal": "low", "max": "xhigh"}),
+        ),
     }
 )
 
@@ -431,6 +439,22 @@ class RenderedChat:
     starts_in_reasoning: bool = False
 
 
+@functools.cache
+def inkling_chat_parser():
+    from vllm.parser.inkling import InklingParser
+
+    class InklingChatParser(InklingParser):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(tokenizer, tools, **kwargs)
+            self.skip_tool_parsing = not bool(tools)
+
+        @property
+        def reasoning_parser(self):
+            return self
+
+    return InklingChatParser
+
+
 class ChatEngine:
     """vLLM's chat front end bound to one worker's engine."""
 
@@ -453,6 +477,9 @@ class ChatEngine:
         self.tokenizer = llm.renderer.get_tokenizer()
         # The renderer's own unified Parser class, so rendering and parsing agree.
         self.parser_cls = self.online.parser
+        # Inkling's block closers still need parsing after the first content block.
+        if chat_model.reasoning_parser == "inkling" and chat_model.tool_call_parser in (None, "inkling"):
+            self.parser_cls = inkling_chat_parser()
         # Set by probe().
         self.guard = None
         self._probe_task = None
@@ -601,13 +628,23 @@ class ChatEngine:
         wraps it in its final channel) and combines it with any tool grammar.
         """
         from jinja2 import TemplateError
-        from vllm.renderers.chat_utils import ChatTemplateResolutionError
         from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
         from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-        from vllm.exceptions import VLLMClientError
+        from vllm.exceptions import ChatTemplateResolutionError, VLLMClientError
         from vllm.renderers.inputs.preprocess import extract_prompt_len
 
         check_chat_input(prompt, structured_outputs)
+        # vLLM's Muse reasoner stays in reasoning at the user-channel header,
+        # so a JSON grammar would never be applied to the answer.
+        if structured_outputs is not None and self.chat_model.reasoning_parser in ("muse", "musespark"):
+            raise ChatInputError("invalid_chat_request", "structured_outputs")
+        # The Muse tool parser does not constrain required or named calls.
+        if (
+            self.chat_model.tool_call_parser in ("muse", "musespark")
+            and prompt.tools
+            and (prompt.tool_choice == "required" or isinstance(prompt.tool_choice, dict))
+        ):
+            raise ChatInputError("invalid_chat_request", "tool_choice")
         await self.probe()
         self.guard.check(prompt)
         fields = {

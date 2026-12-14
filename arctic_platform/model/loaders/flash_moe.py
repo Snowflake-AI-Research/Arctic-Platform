@@ -100,6 +100,13 @@ class Glm5NextOptions(FlashMoeOptions):
             " set to the same size: prompts are then prefilled that many tokens at a time, as the sampler cuts them."
         ),
     )
+    fp32_kda: bool = Field(
+        False,
+        description=(
+            "Normalize KDA q and k in fp32 as in vLLM's decode, run FLA with fp32 q, k and v, and cast the output "
+            "back to v's dtype. For BF16 inputs this doubles the storage for the saved q, k, v and chunk matrices."
+        ),
+    )
 
 
 class _FlashLoadOptions(Qwen3_5MoeOptions):
@@ -108,6 +115,7 @@ class _FlashLoadOptions(Qwen3_5MoeOptions):
     vllm_aligned_tensor_parallel: int = 1
     vllm_aligned_backward: str = "vllm"
     vllm_aligned_prefill_chunk: int = 0
+    fp32_kda: bool = False
 
 
 def _matches(family: str):

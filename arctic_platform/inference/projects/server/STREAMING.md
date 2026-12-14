@@ -351,22 +351,21 @@ the end of a stream needs up to 2n + 2 slots. A merge that would exceed the
 per-event byte limit starts a new event instead.
 
 Defaults: 128 queued events, 1 MiB queued serialized payload, 256 KiB per event,
-and 128 sessions per worker. Streaming and legacy
-`generate()` requests share each worker's `active_requests` / `concurrency_limit`
-budget. Each dispatched stream consumes one shared slot and is additionally counted
-against the per-worker `MAX_WORKER_STREAMS` cap (128); this is an extra ceiling,
-not a reserved capacity pool. With the default worker concurrency of 128, all 128
-slots can serve streaming requests. A lower configured worker concurrency still
-limits dispatch. There is no separate scheduler-wide streaming admission cap:
-additional streams wait for worker capacity, like legacy requests. For example,
-two replicas at the default concurrency can run 256 streams, with further
-requests waiting until a slot opens. The waiting request count is not bounded;
+and 128 sessions per worker.
+Streams and `generate()` requests are routed alike, by each worker's
+`active_requests`, and both queue in the engine beyond its `max_num_seqs`.
+`generate()` requests wait in the scheduler once every worker they can go to
+holds a backlog of twice `max_num_seqs` (less above `max_num_seqs` 1792, but
+never less than `max_num_seqs`). Streams are instead capped per worker
+by `MAX_WORKER_STREAMS` (128): a stream goes to the less loaded of two random
+workers with a free stream slot, and waits while none has one, or while its
+routing key's worker has none. For example, two replicas can run 256 streams, with further streams
+waiting until a slot opens. The waiting request count is not bounded;
 deployments that need a bounded backlog must apply a separate admission policy.
 Per-stream buffer limits, deadlines, and stalled-consumer cleanup still apply.
 Neither traffic class has reserved headroom or a fairness guarantee: heavy traffic
-of either kind can delay the other. For example, with a concurrency limit of 4,
-three active streams leave at most one slot for legacy generation. A full worker
-causes queued streams to wait; a definite registration rejection is not an engine
+of either kind can delay the other in the engine. A worker without a free stream
+slot causes queued streams to wait; a definite registration rejection is not an engine
 cleanup failure and does not quarantine the replica. Byte limits measure
 JSON payload, not Python heap/Ray/vLLM RSS. Event count, payload size, token/input
 caps and concurrency bound retained application objects; exact engine/object-store
@@ -438,3 +437,27 @@ all pools have been attempted. Failed model-specific shutdown does not trigger
 automatic capacity rebalancing.
 On Python 3.10, the server extra installs the `exceptiongroup` backport for the
 same multi-failure shutdown contract. Python 3.11 and later use the built-in type.
+
+## In-process streams (`LocalStreams`)
+
+A server that holds one engine from `engine_builder.build_engine` in its own
+process, with no Ray, streams through
+`local_streams.LocalStreams`. Each stream runs the worker's own generation,
+`streaming.EngineEvents`, and is read with `ClientStream`'s contract: version-one
+events with `sequence` and `request_id`, `terminal_error`, the deadline and stall
+cut-offs, and the abort statuses. It differs from a worker's stream in that:
+
+- Nothing is buffered. `read_buffered` always returns `[]`; each read takes the
+  engine's next event, and vLLM merges an unread backlog into one, so a backlog
+  over `max_event_bytes` ends the stream instead of being split.
+- Admission (the 128-stream cap) happens on the first read, as a worker's does
+  on registration. A stream past the cap is refused with
+  `stream_capacity_exceeded`, not queued as the scheduler queues it; the server
+  bounds its own streams below the cap.
+- No `RequestRecord` is pushed per stream (the scheduler's request metrics belong
+  to the replica pool); the server's own metrics count its requests.
+- As on a worker, a stop that interrupts the final close of the engine's output
+  counts as an unconfirmed cleanup (a worker is then quarantined).
+- There is no pause, sleep or weight-sync lifecycle, so no lifecycle gate. After
+  an unconfirmed cleanup or an engine death every later stream is refused with
+  `engine_error`; `streaming_status()` reports both, for the server's health check.

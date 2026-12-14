@@ -58,6 +58,10 @@ when only `vllm_config` is set. Engine choice is also controlled by the client
 Client create order is `sampling` → `log_prob` → `training` so the training
 NCCL rendezvous is last.
 
+**Sequence parallelism is currently supported only by training engines using ZeRO stage 2.** The sequence-parallel degree (`sp_size`) may exceed one for the training job, but a separate `log_prob` or reference job must use `sp_size=1`. Do not reuse the actor's parallelism configuration for the reference engine. `JobConfig` rejects an unsupported reference configuration before creating workers.
+
+**An execution failure in a sequence-parallel model request terminates all training workers.** Cancelling a Ray request does not interrupt a worker blocked inside a distributed collective. The server kills the training actors without restart, retains the original request error, and rejects further training operations. Collective preflight rejections and checkpoint or weight-transfer errors do not kill the actors. Partial gradients from a failed model request cannot be reused: destroy the failed job, create a replacement job from the last completed checkpoint, and obtain a new server proxy for its worker handles. Destroying the old training job clears its cached handles and failure flags; it does not attach the old proxy to the replacement workers.
+
 `checkpoint_path` is **required** for new training jobs (asserted at init and
 at save).
 
@@ -131,7 +135,7 @@ Forwarded in the `initialize` payload (`JobConfig`):
 
 ### Gradient Accumulation Precision
 
-**The AP DeepSpeed worker accumulates gradients in FP32 unless `data_types.grad_accum_dtype` says otherwise.** `DeepSpeedWorker.ds_training_config()` sets `grad_accum_dtype` to `"fp32"` when the key is missing or `null`, whether the `data_types` block is absent, empty, or carries only other fields. Every other field of a supplied block is kept, and the caller's block is not mutated.
+**The shared engine builder adds an FP32 accumulation default only for supported BF16 configurations.** `build_deepspeed_config()` uses the effective precision after configuration overrides; FP16 and FP32 retain DeepSpeed's native accumulation defaults. `DeepSpeedWorker.ds_training_config()` keeps its existing FP32 default for supported BF16, FP16 and FP32 ZeRO configurations. Both entry points set `grad_accum_dtype` to `"fp32"` when the key is missing or `null`, whether the `data_types` block is absent, empty, or carries only other fields. Mixed-precision ZeRO stage 0 and BF16 ZeRO stage 1 with gradient norms disabled and no CPU optimizer offload retain native defaults because DeepSpeed refuses FP32 accumulation. Every other field of a supplied block is kept, and the caller's block is not mutated.
 
 **Set `data_types.grad_accum_dtype` explicitly to select a different accumulation precision.** An explicit value always wins; the FP32 default written out in full is:
 
@@ -143,9 +147,9 @@ Forwarded in the `initialize` payload (`JobConfig`):
 }
 ```
 
-**BF16 model precision and gradient-accumulation precision are separate choices.** The setting above accumulates gradients in FP32 without changing BF16 model weights. An explicit `"bf16"` accumulation setting is preserved. A caller that initializes DeepSpeed without going through the AP worker gets DeepSpeed's own default, which accumulates in the model dtype.
+**BF16 model precision and gradient-accumulation precision are separate choices.** The setting above accumulates gradients in FP32 without changing BF16 model weights. An explicit `"bf16"` accumulation setting is preserved. A caller that initializes DeepSpeed directly, without AP's builder or worker, gets DeepSpeed's own default, which accumulates in the model dtype.
 
-**Regression coverage.** Worker tests cover an absent block, supplied blocks without `grad_accum_dtype` (`null`, `{}`, `{"grad_accum_dtype": null}`, other fields only), and explicit `"bf16"` and `"fp32"` values. A BF16 linear-layer control with ZeRO stage 2, eight microsteps and gradient accumulation of four requires identical losses and gradient norms for the worker default, an empty supplied block, and explicit FP32. These tests do not claim that BF16 and FP32 accumulation are equivalent or validate large-model convergence.
+**Regression coverage.** Worker tests cover an absent block, supplied blocks without `grad_accum_dtype` (`null`, `{}`, `{"grad_accum_dtype": null}`, other fields only), and explicit `"bf16"` and `"fp32"` values. Builder and worker tests verify effective precision overrides, the builder's native FP16/FP32 defaults, the worker's retained FP32 default, and preservation of explicit accumulation dtypes. A BF16 linear-layer control with ZeRO stage 2, eight microsteps and gradient accumulation of four requires identical losses and gradient norms for the worker default, an empty supplied block, and explicit FP32. These tests do not claim that BF16 and FP32 accumulation are equivalent or validate large-model convergence.
 
 ### GLM-5.3 Sparse Attention
 
@@ -156,6 +160,18 @@ Forwarded in the `initialize` payload (`JobConfig`):
 - `flashmla`: require the installed FlashMLA sparse kernel, Hopper or datacenter Blackwell and its supported layout; raise if unavailable or incompatible.
 
 **Backend execution errors propagate rather than switching kernels.** Device eligibility is checked before layout and package eligibility; CUDA classification and compute capability are cached once per concrete device per process. Compute-capability major 9 means Hopper and major 10 means datacenter Blackwell. Backend execution is logged once per sparse layer. See [the dispatch implementation](../arctic_platform/model/implementations/glm53/context_parallel.py).
+
+## Weight Conversion Cache
+
+Converted checkpoints are published as complete directories. Node-local caches use a writer lock; shared caches use global rank 0 as the writer.
+
+Shared-cache launchers should choose a new `DSS_WEIGHT_CONVERSION_ATTEMPT_ID` for every retry. Distributed loading establishes an identity collectively before checkpoint discovery when the launcher does not supply one.
+
+**Distributed weight loading requires every process-group rank.** The Qwen and GLM `load_dcp_from_hf` entry points use the default process group's barriers and distributed checkpoint reader, including for native checkpoints that need no conversion. Call these loaders on every rank, in the same order. A subset of ranks must not use these collective load entry points.
+
+Heartbeats start only after a conversion is selected. Before selection, independent source discovery and model setup are bounded by `DSS_WEIGHT_CONVERSION_TIMEOUT` (default 3600 seconds), not a separate startup deadline. A launcher with a known startup budget may set `DSS_WEIGHT_CONVERSION_WRITER_START_TIMEOUT` explicitly. After observing progress, a waiter fails if the writer stops publishing heartbeats for 120 seconds.
+
+Shared-cache cleanup reclaims workspaces with durable failure records or a confirmed dead owner on the current host. A remote hard-killed writer with no failure record cannot be distinguished from a live writer stalled in filesystem I/O; its workspace is retained. Remove that workspace only after confirming the owning attempt has terminated. Node-local retries reclaim old workspaces while holding their exclusive writer lock.
 
 ## Metric aggregation
 
@@ -191,6 +207,8 @@ With `colocate=True`:
 | `RAY_PORT` / `RAY_DASHBOARD_PORT` | Ray head |
 | `ARL_LOG_DP_SHARD_TOKENS` | Debug per-DP token stats |
 | `ARCTIC_INFERENCE_ENABLED` | Set when `arctic_inference_config` is present |
+| `ARCTIC_EXPERT_CHECKPOINT_SYNC_BYTES` | Bytes written between sync/page-cache eviction operations for AP rank-local expert shards; default `16777216` (16 MiB), `0` syncs only at completion. DeepSpeed owns dense/optimizer-file durability. |
+| `ARCTIC_EXPERT_CHECKPOINT_VERIFY` | `1` (default) reads every AP expert tensor back and checks its SHA-256 digest, adding a full shard read per saving rank. `0` skips full digest verification but retains ZIP-offset, tensor metadata, and first/last-byte checks. Only `0` and `1` are accepted. |
 | `NCCL_TOPO_FILE` | Stale inherited `/proc/self/fd/*` values are dropped in the worker (avoids OFI topology deadlock) |
 
 ## Gotchas
