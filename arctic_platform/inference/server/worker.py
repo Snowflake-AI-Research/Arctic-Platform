@@ -42,9 +42,6 @@ from arctic_platform.inference.vllm.dense_sample_logprobs import (
 from arctic_platform.inference.vllm.required_patches import log_required_vllm_patches
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
 from arctic_platform.inference.vllm.prefill_chunk_report import KEY as PREFILL_CHUNKS_KEY
-from arctic_platform.inference.vllm.spec_decode_grammar import (
-    ensure_spec_decode_grammar_fix,
-)
 from arctic_platform.inference.vllm.startup_error import (
     ENV_VAR as _STARTUP_ERROR_DIR_ENV,
     earliest_startup_error,
@@ -1089,7 +1086,6 @@ class InferenceWorker(StreamingWorkerMixin):
 
         _ensure_router_replay_vllm_patches()
         ensure_xgrammar_stop_mask_fix()
-        ensure_spec_decode_grammar_fix()
 
         from vllm.v1.engine.async_llm import AsyncLLM
 

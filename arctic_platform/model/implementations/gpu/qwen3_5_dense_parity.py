@@ -140,6 +140,12 @@ def _check_functions(functions: dict[str, Callable[..., Any]]) -> None:
         _fail(f"the installed transformers {transformers.__version__} has different source for {', '.join(changed)}")
     replaced = []
     for name, function in sorted(functions.items()):
+        # The patched attention always binds its own fp32 rotation, even after Liger rebinding.
+        if name == "apply_rotary_pos_emb" and function.__module__ == "liger_kernel.transformers.rope":
+            from liger_kernel.transformers.rope import liger_rotary_pos_emb
+
+            if function is liger_rotary_pos_emb:
+                continue
         if _digest(inspect.getsource(function)) != _STOCK_SOURCE_SHA256[name]:
             original = inspect.unwrap(function)
             replaced.append(f"{name} by {original.__module__}.{original.__qualname__}")

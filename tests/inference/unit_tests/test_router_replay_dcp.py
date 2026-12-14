@@ -16,7 +16,7 @@ def _capture_config(**parallel):
         model_config=SimpleNamespace(runner_type="generate", is_moe=True),
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         speculative_config=None,
-        parallel_config=ParallelConfig(tensor_parallel_size=8, **parallel),
+        parallel_config=ParallelConfig(tensor_parallel_size=8, distributed_executor_backend="ray", **parallel),
         kv_transfer_config=None,
     )
 
