@@ -164,6 +164,7 @@ def row_parallel_linear_kernel(x: torch.Tensor, weight: torch.Tensor, tp_size: i
         columns = slice(rank * shard, (rank + 1) * shard)
         partial = linear_kernel(x[..., columns].contiguous(), weight[:, columns].contiguous()).float()
         total = partial if total is None else total + partial
+    assert total is not None
     return total.to(x.dtype)
 
 

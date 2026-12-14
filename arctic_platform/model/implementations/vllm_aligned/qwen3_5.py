@@ -326,18 +326,19 @@ class GdnLayout:
                 reference_steps.append(_gdn_step(spans, pieces, exports, False, device))
 
         token_span = torch.empty(num_tokens, dtype=torch.long)
-        offset = torch.empty(num_tokens, dtype=torch.long)
+        token_offset = torch.empty(num_tokens, dtype=torch.long)
         for index, span in enumerate(spans):
             token_span[span.start : span.start + span.length] = index
-            offset[span.start : span.start + span.length] = torch.arange(span.length)
+            token_offset[span.start : span.start + span.length] = torch.arange(span.length)
         prev_index = torch.full((num_tokens, max(conv_width - 1, 0)), -1, dtype=torch.long)
         for shift in range(1, conv_width):
-            prev_index[:, shift - 1] = _earlier_token(spans, token_span, offset, shift)
-        init_spans = [i for i, span in enumerate(spans) if span.resume is not None]
+            prev_index[:, shift - 1] = _earlier_token(spans, token_span, token_offset, shift)
+        resumes = [(i, span.resume) for i, span in enumerate(spans) if span.resume is not None]
+        init_spans = [i for i, _ in resumes]
         init_index = [
-            [spans[spans[i].resume[0]].start + spans[i].resume[1] - conv_width + 1 + tap for tap in range(conv_width - 1)]
-            for i in init_spans
-        ]  # fmt: skip
+            [spans[provider].start + offset - conv_width + 1 + tap for tap in range(conv_width - 1)]
+            for _, (provider, offset) in resumes
+        ]
         lengths = torch.tensor([span.length for span in spans], dtype=torch.int32)
         return cls(
             seq_cu=torch.cat((torch.zeros(1, dtype=torch.int32), torch.cumsum(lengths, 0, dtype=torch.int32))).to(
@@ -379,12 +380,14 @@ def _span_levels(spans: list[GdnSpan]) -> list[int]:
     levels: list[int | None] = [None] * len(spans)
 
     def level(index: int, seen: frozenset) -> int:
-        if levels[index] is None:
+        value = levels[index]
+        if value is None:
             resume = spans[index].resume
             if resume is not None and resume[0] in seen | {index}:
                 raise ValueError(f"span {index} resumes in a cycle")
-            levels[index] = 0 if resume is None else level(resume[0], seen | {index}) + 1
-        return levels[index]
+            value = 0 if resume is None else level(resume[0], seen | {index}) + 1
+            levels[index] = value
+        return value
 
     return [level(i, frozenset()) for i in range(len(spans))]
 
@@ -557,7 +560,7 @@ def _gated_delta_net_core_kernel(mixed_qkv, a, b, A_log, dt_bias, conv_weight, d
                 use_qk_l2norm_in_kernel=True,
             )
             core[step.index] = out.reshape(-1, dims.num_v_heads, dims.head_v_dim).to(core.dtype)
-        if step.export_src is not None:
+        if step.export_src is not None and step.export_dst is not None:
             state[step.export_dst + 1] = state[step.export_src + 1]
     return core
 
@@ -611,7 +614,7 @@ def _gated_delta_net_core_reference(mixed_qkv, a, b, A_log, dt_bias, conv_weight
         rows.append(index)
         for position, i in enumerate(spans):
             states[i] = final[position]
-        if step.export_src is not None:
+        if step.export_src is not None and step.export_dst is not None:
             for src, dst in zip(step.export_src.tolist(), step.export_dst.tolist()):
                 states[dst] = states[src]
     core = torch.cat(pieces)[torch.argsort(torch.cat(rows))]

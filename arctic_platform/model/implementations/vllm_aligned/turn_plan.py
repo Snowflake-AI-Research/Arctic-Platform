@@ -39,8 +39,13 @@ one-token prefill chunk as a decode step, and so does the replay.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from arctic_platform.model.implementations.vllm_aligned.ops import PackedLayout
+    from arctic_platform.model.implementations.vllm_aligned.qwen3_5 import GdnLayout
 
 PLAN_KWARG = "vllm_aligned_plan"
 ABSENT, PREFILL, CHUNK_END, DECODE = 0, 1, 2, 3
@@ -136,8 +141,8 @@ class TurnLayout:
     expand_index: torch.Tensor
     positions: torch.Tensor
     output_index: torch.Tensor
-    attention: object
-    gdn: object
+    attention: PackedLayout
+    gdn: GdnLayout
 
 
 def build_turn_layout(
@@ -161,7 +166,7 @@ def build_turn_layout(
     bounds = cu_seqlens.to(torch.long).tolist()
     num_tokens = bounds[-1]
     spans: list[TurnSpan] = []
-    row_starts: list[int] = []
+    row_starts: list[int | None] = []
     for row, (row_start, row_end) in enumerate(zip(bounds[:-1], bounds[1:])):
         row_spans = parse_row(plan[row_start:row_end], row=row, block_size=block_size)
         if not row_spans:

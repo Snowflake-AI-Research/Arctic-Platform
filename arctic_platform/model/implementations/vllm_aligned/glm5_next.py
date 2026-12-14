@@ -116,7 +116,9 @@ def tp_sum(partials: list[torch.Tensor]) -> torch.Tensor:
     return total.to(partials[0].dtype)
 
 
-def _fp8_shard(weight: torch.Tensor, scale: torch.Tensor, tp: int, rank: int, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _fp8_shard(
+    weight: torch.Tensor, scale: torch.Tensor, tp: int, rank: int, dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     """A rank's shard of a block-FP8 weight and its block scales along ``dim`` (whole 128-blocks per rank)."""
     if tp == 1:
         return weight, scale
@@ -225,7 +227,8 @@ def _kda_conv_kernel(qkv: torch.Tensor, conv_weight: torch.Tensor, *, layout: An
         if trace is not None:
             trace.update(conv_in=qkv.transpose(0, 1), conv_weight=conv_weight, conv_out=out)
         return out
-    conv, saved = qkv.new_empty(qkv.shape), {}
+    conv = qkv.new_empty(qkv.shape)
+    saved: dict[Any, torch.Tensor] = {}
     for step in layout.steps:
         for slot, key in step.imports:
             conv_states[slot] = saved[key]
@@ -281,7 +284,8 @@ def _kda_core_kernel(q, k, v, g, beta, a_log, dt_bias, *, layout: Any, lower_bou
         if trace is not None:
             trace.update(q=q, k=k, v=v, g=g, beta=beta.unsqueeze(0))
         return prefill(layout.steps[0], q, k, v, g, beta)
-    core, saved = torch.empty(q.shape, dtype=q.dtype, device=q.device), {}
+    core = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    saved: dict[Any, torch.Tensor] = {}
     for step in layout.steps:
         for slot, key in step.imports:
             recurrent[slot] = saved[key]
@@ -309,21 +313,25 @@ def _gated_norm_kernel(x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor, *
     return rms_norm_gated(x.clone(), g, weight, None, "sigmoid", eps=eps)
 
 
-def kda_prefill(attn: Any, x: torch.Tensor, cu_seqlens: torch.Tensor, config: Any, trace: dict | None = None) -> torch.Tensor:
+def kda_prefill(
+    attn: Any, x: torch.Tensor, cu_seqlens: torch.Tensor, config: Any, trace: dict | None = None
+) -> torch.Tensor:
     """:func:`kda_forward` with every token prefilled."""
     return kda_forward(attn, x, cu_seqlens, config, trace=trace)
 
 
 def _kda_weights(attn: Any, tp: int = 1, rank: int = 0) -> Any:
     """Tensor-parallel rank ``rank``'s KDA weights as vLLM holds them: its heads of q/k/v/b, ``f_b``/``g_b``, the conv,
-    ``A_log`` and ``dt_bias``, the replicated ``f_a``/``g_a``, and its input columns of ``o_proj`` (and of its LoRA A)."""
+    ``A_log`` and ``dt_bias``, the replicated ``f_a``/``g_a``, and its input columns of ``o_proj`` (and of its LoRA A).
+    """
     import types
 
     gate = attn.forget_gate
     projection = attn.num_heads * attn.head_dim
     conv = attn.conv1d.weight.float().reshape(3 * projection, -1)
-    merged = [tp_shard(t, tp, rank) for t in (attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight,
-                                               attn.b_proj.weight)]  # fmt: skip
+    merged = [
+        tp_shard(t, tp, rank) for t in (attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.b_proj.weight)
+    ]
     return types.SimpleNamespace(
         heads=attn.num_heads // tp,
         head_dim=attn.head_dim,
@@ -379,8 +387,9 @@ def _kda_step(pieces: list[tuple[int, int, int]], *, decode: bool, resumed: set,
     )  # fmt: skip
 
 
-def _kda_steps_layout(spans: list[tuple[int, list[tuple[bool, int, int]], tuple[int, int] | None]],
-                      device: torch.device) -> Any:
+def _kda_steps_layout(
+    spans: list[tuple[int, list[tuple[bool, int, int]], tuple[int, int] | None]], device: torch.device
+) -> Any:
     """The KDA calls that replay how the sampler computed ``spans``: per span (its slot is its index + 1) its packed
     start, its segments ``(decode, lo, hi)`` relative to that start in the order the request ran them, and the
     ``(span, offset)`` whose state it resumed from (``None``: a new request).
@@ -410,7 +419,7 @@ def _kda_steps_layout(spans: list[tuple[int, list[tuple[bool, int, int]], tuple[
         if offset not in {hi for _, _, hi in normalized[span][1]}:
             raise ValueError(f"a span resumes at offset {offset} of span {span}, where none of its segments ends")
     resumed = {i + 1 for i, (_, _, resume) in enumerate(normalized) if resume is not None}
-    steps = []
+    steps: list[Any] = []
     for level in range(max(levels, default=-1) + 1):
         members = [i for i, value in enumerate(levels) if value == level]
         first = len(steps)
@@ -426,12 +435,17 @@ def _kda_steps_layout(spans: list[tuple[int, list[tuple[bool, int, int]], tuple[
                 step.exports = [(i + 1, (i, hi)) for i, _, hi in pieces if (i, hi) in wanted]
                 steps.append(step)
         steps[first].imports = [(i + 1, normalized[i][2]) for i in members if normalized[i][2] is not None]
-    return types.SimpleNamespace(num_slots=len(spans), steps=steps, single=False,
-                                 spans=[(start, segments[-1][2], resume) for start, segments, resume in normalized])
+    return types.SimpleNamespace(
+        num_slots=len(spans),
+        steps=steps,
+        single=False,
+        spans=[(start, segments[-1][2], resume) for start, segments, resume in normalized],
+    )
 
 
-def _single_turn_kda_layout(cu_seqlens: torch.Tensor, prompt_lens: torch.Tensor, prefill_chunk: int,
-                            device: torch.device) -> Any:
+def _single_turn_kda_layout(
+    cu_seqlens: torch.Tensor, prompt_lens: torch.Tensor, prefill_chunk: int, device: torch.device
+) -> Any:
     """:func:`_kda_steps_layout` for packed requests whose first ``prompt_lens`` tokens the sampler prefilled
     (whole, or ``prefill_chunk`` tokens at a time from the request's start), the rest decoded."""
     import types
@@ -809,10 +823,26 @@ def _mixer(layer: Any, x: torch.Tensor, ctx: Any) -> torch.Tensor:
     tp = getattr(ctx, "tp", 1)
     turns = getattr(ctx, "turns", None)
     if layer.block_type == "linear_attention":
-        return kda_forward(layer.self_attn, x, ctx.cu_seqlens, ctx.config, prompt_lens, tp=tp,
-                           prefill_chunk=getattr(ctx, "prefill_chunk", 0), layout=turns and turns.kda)
-    return mla_attention(layer.self_attn, x, ctx.positions, ctx.cu_seqlens, ctx.config, _record(ctx, layer), tp=tp,
-                         keys=turns and (turns.key_index, turns.key_cu))
+        return kda_forward(
+            layer.self_attn,
+            x,
+            ctx.cu_seqlens,
+            ctx.config,
+            prompt_lens,
+            tp=tp,
+            prefill_chunk=getattr(ctx, "prefill_chunk", 0),
+            layout=turns and turns.kda,
+        )
+    return mla_attention(
+        layer.self_attn,
+        x,
+        ctx.positions,
+        ctx.cu_seqlens,
+        ctx.config,
+        _record(ctx, layer),
+        tp=tp,
+        keys=turns and (turns.key_index, turns.key_cu),
+    )
 
 
 def fp8_block_linear(x: torch.Tensor, weight: torch.Tensor, weight_scale_inv: torch.Tensor) -> torch.Tensor:
@@ -851,8 +881,14 @@ def _merged_fp8(*linears: Any) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.cat([linear.weight for linear in linears]), torch.cat([linear.weight_scale_inv for linear in linears])
 
 
-def _fp8_mlp_partials(x: torch.Tensor, gate: tuple, up: tuple, down: tuple, swiglu_limit: float,
-                      tp: int) -> list[torch.Tensor]:  # fmt: skip
+def _fp8_mlp_partials(
+    x: torch.Tensor,
+    gate: tuple[torch.Tensor, torch.Tensor],
+    up: tuple[torch.Tensor, torch.Tensor],
+    down: tuple[torch.Tensor, torch.Tensor],
+    swiglu_limit: float,
+    tp: int,
+) -> list[torch.Tensor]:
     """vLLM's ``Glm5NextMLP`` on each tensor-parallel rank, before the all-reduce: its rows of the merged FP8
     ``gate_up``, the clamped SwiGLU, its input columns of the FP8 ``down``. ``gate``/``up``/``down`` are
     ``(weight, scale)``."""
@@ -869,15 +905,15 @@ def _fp8_mlp_partials(x: torch.Tensor, gate: tuple, up: tuple, down: tuple, swig
 
 def dense_mlp(mlp: Any, x: torch.Tensor, tp: int = 1) -> torch.Tensor:
     """vLLM's ``Glm5NextMLP``: merged FP8 ``gate_up``, the clamped SwiGLU, FP8 ``down`` (all-reduced at ``tp`` > 1)."""
-    pieces = [(p.weight, p.weight_scale_inv) for p in (mlp.gate_proj, mlp.up_proj, mlp.down_proj)]
-    return tp_sum(_fp8_mlp_partials(x, *pieces, mlp.swiglu_limit, tp))
+    gate, up, down = ((p.weight, p.weight_scale_inv) for p in (mlp.gate_proj, mlp.up_proj, mlp.down_proj))
+    return tp_sum(_fp8_mlp_partials(x, gate, up, down, mlp.swiglu_limit, tp))
 
 
 def shared_expert_partials(ffn: Any, x: torch.Tensor, swiglu_limit: float, tp: int = 1) -> list[torch.Tensor]:
     """vLLM's shared-expert ``Glm5NextMLP`` (``reduce_results=False``) on the trainer's ``BCFeedForward`` (``w1`` gate,
     ``w3`` up, ``w2`` down): each tensor-parallel rank's partial."""
-    pieces = [(ffn.w1, ffn.w1_scale_inv), (ffn.w3, ffn.w3_scale_inv), (ffn.w2, ffn.w2_scale_inv)]
-    return _fp8_mlp_partials(x, *pieces, swiglu_limit, tp)
+    gate, up, down = (ffn.w1, ffn.w1_scale_inv), (ffn.w3, ffn.w3_scale_inv), (ffn.w2, ffn.w2_scale_inv)
+    return _fp8_mlp_partials(x, gate, up, down, swiglu_limit, tp)
 
 
 def shared_expert_mlp(ffn: Any, x: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
@@ -911,6 +947,7 @@ def _triton_experts(num_experts: int, top_k: int, hidden: int, intermediate: int
                     w2_scale, device):  # fmt: skip
     """vLLM's routed-expert kernel for block-FP8 GLM-5.3-Flash at TP 1: ``FusedMoEKernel`` with ``TritonExperts``."""
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
     from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
@@ -918,7 +955,6 @@ def _triton_experts(num_experts: int, top_k: int, hidden: int, intermediate: int
     from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import make_fp8_moe_quant_config
-    from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize
 
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
@@ -1007,7 +1043,9 @@ def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group
     """Each tensor-parallel rank's routed-expert output: vLLM's Triton experts on that rank's shard of every expert's
     ``gate``/``up`` rows and ``down`` columns, the experts gathered from every expert-parallel rank."""
     w1, w2, w3 = (_full(t, total, ep_group) for t in (experts.w1, experts.w2, experts.w3))
-    s1, s2, s3 = (_full(t, total, ep_group) for t in (experts.w1_scale_inv, experts.w2_scale_inv, experts.w3_scale_inv))
+    s1, s2, s3 = (
+        _full(t, total, ep_group) for t in (experts.w1_scale_inv, experts.w2_scale_inv, experts.w3_scale_inv)
+    )
     out = []
     for rank in range(tp):
         (w1_r, s1_r), (w3_r, s3_r) = _fp8_shard(w1, s1, tp, rank, 1), _fp8_shard(w3, s3, tp, rank, 1)
@@ -1245,7 +1283,9 @@ def _vllm_mlp_quantization(layer: Any):
         return out if scores is None else stock_moe.apply_routing_weights(out, scores)
 
     def fp8_linear(x, weight, scale, block_size, delta=None):
-        out = torch.nn.functional.linear(fake_fp8(x, False), dequantize_from_fp8_blockwise(weight, scale, dtype=x.dtype))
+        out = torch.nn.functional.linear(
+            fake_fp8(x, False), dequantize_from_fp8_blockwise(weight, scale, dtype=x.dtype)
+        )
         return out if delta is None else out + torch.nn.functional.linear(x, delta.to(x.dtype))
 
     def block_linear(self, x):
@@ -1254,8 +1294,8 @@ def _vllm_mlp_quantization(layer: Any):
 
     saved = [(stock_moe.GroupedExperts, "_forward_fp8_decoded"), (fp8, "fp8_linear_with_lora_delta")]
     originals = [getattr(owner, name) for owner, name in saved]
-    stock_moe.GroupedExperts._forward_fp8_decoded = experts_decoded
-    fp8.fp8_linear_with_lora_delta = fp8_linear
+    for (owner, name), replacement in zip(saved, (experts_decoded, fp8_linear)):
+        setattr(owner, name, replacement)
     swapped = [m for m in layer.mlp.modules() if isinstance(m, torch.nn.Linear)
                and getattr(m, "weight_scale_inv", None) is not None and m.weight.element_size() == 1]  # fmt: skip
     for module in swapped:
@@ -1342,7 +1382,9 @@ def _vllm_backward_runner(input_ids: torch.Tensor, position_ids: torch.Tensor, k
                 mlp_exact = _mlp(layer, exact[2], ctx)
             with _vllm_mlp_quantization(layer):
                 if "routed_experts" in extra:
-                    out = layer.mlp(x.unsqueeze(0), routed_experts=extra["routed_experts"][:, :, layer._replay_layer_idx])
+                    out = layer.mlp(
+                        x.unsqueeze(0), routed_experts=extra["routed_experts"][:, :, layer._replay_layer_idx]
+                    )
                 else:
                     out = layer.mlp(x.unsqueeze(0))
             out = substitute(out.squeeze(0), mlp_exact)
@@ -1444,7 +1486,9 @@ def plan_block_size(plan: torch.Tensor, cu_seqlens: torch.Tensor) -> int:
             if where.numel() and int(where[0]) > 0:
                 boundaries.append(int(where[0]))
             changes = torch.nonzero(role[1:, column] != role[:-1, column]).flatten() + 1
-            boundaries += [int(p) for p in changes.tolist() if int(role[p - 1, column]) < 0 and int(role[p, column]) < 0]
+            boundaries += [
+                int(p) for p in changes.tolist() if int(role[p - 1, column]) < 0 and int(role[p, column]) < 0
+            ]
     return math.gcd(*boundaries) if boundaries else max(hi - lo for lo, hi in zip(bounds[:-1], bounds[1:]))
 
 
