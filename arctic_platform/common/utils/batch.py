@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+from collections.abc import Mapping
 from typing import Any
 
 # import itertools
@@ -23,6 +24,19 @@ from arctic_platform.common.registry import is_declared_summed_metric
 from arctic_platform.common.training_metrics import fold_metric_pairs
 
 from .server_models import resolve_parallelism_degree
+
+
+def contains_media(batch_data: Any) -> bool:
+    """Whether a batch or a list of microbatches contains media leaves."""
+    from arctic_platform.common.packing import MEDIA_BYTES_KEYS
+    from arctic_platform.common.packing import registered_media_keys
+
+    if isinstance(batch_data, list):
+        return any(contains_media(microbatch) for microbatch in batch_data)
+    if not isinstance(batch_data, Mapping):
+        return False
+    keys = registered_media_keys() | set(MEDIA_BYTES_KEYS.values())
+    return any(batch_data.get(key) is not None for key in keys)
 
 
 def dp_sp_world_size(world_size: int, sp_size: int = 1) -> int:

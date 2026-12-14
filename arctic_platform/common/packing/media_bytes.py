@@ -79,6 +79,13 @@ class MediaProcessing:
     video_pruning_rate: Optional[float] = None
     trust_remote_code: bool = False
 
+    def __post_init__(self) -> None:
+        if self.video_pruning_rate is not None and self.video_pruning_rate != 0:
+            raise MediaBatchError(
+                "video pruning is not supported for training: the trainer requires the full video token grid; "
+                "set video_pruning_rate to 0"
+            )
+
     @classmethod
     def from_engine_kwargs(cls, engine_kwargs: Mapping[str, Any]) -> "MediaProcessing":
         settings = {key: engine_kwargs[key] for key in _ENGINE_MEDIA_KEYS if engine_kwargs.get(key) is not None}
