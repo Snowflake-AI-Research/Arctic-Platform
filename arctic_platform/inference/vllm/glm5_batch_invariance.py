@@ -115,8 +115,13 @@ def grouped_topk(
     scoring_func: str = "softmax",
     routed_scaling_factor: float = 1.0,
     e_score_correction_bias: torch.Tensor | None = None,
+    is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """vLLM's torch grouped top-k with sorted selection and every sum in a fixed order."""
+    """vLLM's torch grouped top-k with sorted selection and every sum in a fixed order.
+
+    ``is_padding`` (vLLM 0.34) marks padding rows, which route nowhere: weight 0 and expert id -1, as vLLM's own
+    grouped top-k leaves them for the experts to skip.
+    """
     if scoring_func == "softmax":
         scores = torch.softmax(gating_output, dim=-1)
     elif scoring_func == "sigmoid":
@@ -148,7 +153,11 @@ def grouped_topk(
         topk_weights = topk_weights / _ordered_sum(topk_weights)
     if routed_scaling_factor != 1.0:
         topk_weights = topk_weights * routed_scaling_factor
-    return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+    topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+    if is_padding is not None:
+        topk_weights = topk_weights.masked_fill(is_padding.unsqueeze(1), 0)
+        topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+    return topk_weights, topk_ids
 
 
 def deterministic_topk(

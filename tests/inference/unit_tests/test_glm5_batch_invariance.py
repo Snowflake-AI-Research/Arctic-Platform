@@ -50,6 +50,11 @@ def test_grouped_topk_is_row_invariant_and_matches_the_reference_math():
         alone_w, alone_ids = grouped_topk(None, logits[row : row + 1], **kwargs)
         assert torch.equal(alone_w[0], weights[row]) and torch.equal(alone_ids[0], ids[row])
 
+    padding = torch.tensor([False, False, True, False, False, False, True])
+    padded_w, padded_ids = grouped_topk(None, logits, **kwargs, is_padding=padding)
+    assert torch.equal(padded_w[~padding], weights[~padding]) and torch.equal(padded_ids[~padding], ids[~padding])
+    assert bool((padded_w[padding] == 0).all()) and bool((padded_ids[padding] == -1).all())
+
 
 def test_deterministic_topk_breaks_ties_by_column_and_orders_descending():
     import torch
