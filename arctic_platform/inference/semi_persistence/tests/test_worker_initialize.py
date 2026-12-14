@@ -114,6 +114,9 @@ def env(monkeypatch):
             "chat", ChatModel=object, resolve_chat_model=noop),
         "arctic_platform.inference.server.metrics": _module(
             "metrics", RingStatLogger=_RING, get_collector=noop),
+        "arctic_platform.inference.server.media_prompts": _module(
+            "media_prompts", add_media_result=noop, is_media_prompt=noop,
+            media_modalities=noop, to_engine_prompt=noop, validate_media_prompt=noop),
         "arctic_platform.inference.server.streaming": _module(
             "streaming", StreamingWorkerMixin=object,
             stream_lifecycle_change=lambda method: method),
