@@ -40,6 +40,8 @@ SAMPLER_ENV = {
     "ARCTIC_INFERENCE_ENABLED": "0",
     "ARCTIC_GDN_BATCH_INVARIANT": "1",
     "ARCTIC_MAMBA_BATCH_INVARIANT": "1",
+    # Unquantized bf16 fused MoE keeps vLLM's per-batch-size tiles (arctic_platform.inference.vllm.moe_tile_configs).
+    "ARCTIC_MOE_STOCK_TILE_CONFIGS": "1",
     "VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE": "0",
     "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
     # bf16 linears on cuBLASLt without split-K (arctic_platform.inference.vllm.cublaslt_linear); the trainer matches.

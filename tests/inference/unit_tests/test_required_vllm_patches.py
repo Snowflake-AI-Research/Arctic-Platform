@@ -10,6 +10,7 @@ from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import layer_digest
 from arctic_platform.inference.vllm import mamba_batch_invariance
 from arctic_platform.inference.vllm import mamba_completion_refresh
+from arctic_platform.inference.vllm import moe_tile_configs
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import prefill_chunk_report
 from arctic_platform.inference.vllm import required_patches
@@ -94,6 +95,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_mamba_batch_invariance",
         lambda: calls.append("mamba_batch_invariance"),
     )
+    monkeypatch.setattr(
+        moe_tile_configs,
+        "ensure_moe_stock_tile_configs",
+        lambda: calls.append("moe_tile_configs"),
+    )
 
     monkeypatch.setattr(
         aligned_prefill_chunks,
@@ -127,6 +133,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "glm5_batch_invariance",
         "gdn_batch_invariance",
         "mamba_batch_invariance",
+        "moe_tile_configs",
         "aligned_prefill_chunks",
         "prefill_chunk_report",
         "layer_digest",
