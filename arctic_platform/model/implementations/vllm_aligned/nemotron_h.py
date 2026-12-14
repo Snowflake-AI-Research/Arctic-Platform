@@ -243,7 +243,7 @@ def _mamba_core_kernel(xbc, dt, conv_weight, conv_bias, A_log, D, dt_bias, g: _G
     H, P, G, N = g.mamba_heads, g.mamba_head_dim, g.n_groups, g.state_size
     slots = torch.arange(1, n + 1, dtype=torch.int32, device=device)  # slot 0 is vLLM's null block
     conv_states = xbc.new_zeros(n + 1, g.conv_width - 1, g.conv_dim).transpose(1, 2)
-    xbc = causal_conv1d_fn(xbc.t(), conv_weight.view(g.conv_dim, g.conv_width), conv_bias, conv_states=conv_states,
+    xbc = causal_conv1d_fn(xbc.t(), conv_weight.reshape(g.conv_dim, g.conv_width), conv_bias, conv_states=conv_states,
                            query_start_loc=lay.seq_cu, cache_indices=slots,
                            has_initial_state=torch.zeros(n, dtype=torch.bool, device=device), activation="silu").t()  # fmt: skip
     x, B, C = xbc.split((g.intermediate, G * N, G * N), dim=-1)
@@ -290,9 +290,9 @@ def _ssd_reference(x, dt, A, B, C, chunk: int) -> torch.Tensor:
     if pad:
         x, dt, B, C = (F.pad(t, (0, 0) * (t.dim() - 1) + (0, pad)) for t in (x, dt, B, C))
     c = x.shape[0] // chunk
-    X = (x * dt[..., None]).view(c, chunk, *x.shape[1:])
-    dA = (dt * A).view(c, chunk, -1).permute(2, 0, 1)  # [H, c, l]
-    B, C = B.view(c, chunk, *B.shape[1:]), C.view(c, chunk, *C.shape[1:])
+    X = (x * dt[..., None]).reshape(c, chunk, *x.shape[1:])
+    dA = (dt * A).reshape(c, chunk, -1).permute(2, 0, 1)  # [H, c, l]
+    B, C = B.reshape(c, chunk, *B.shape[1:]), C.reshape(c, chunk, *C.shape[1:])
     A_cumsum = torch.cumsum(dA, dim=-1)
     # Pairwise contractions: a four-operand einsum may materialize [c, l, s, H, N].
     scores = torch.einsum("clhn,cshn->chls", C, B) * torch.exp(_segsum(dA)).transpose(0, 1)
@@ -311,16 +311,16 @@ def _mamba_core_reference(xbc, dt, conv_weight, conv_bias, A_log, D, dt_bias, g:
     H, P, G, N = g.mamba_heads, g.mamba_head_dim, g.n_groups, g.state_size
     padded = torch.cat([xbc.new_zeros(1, g.conv_dim), xbc]).float()
     taps = torch.cat([padded[prev + 1], padded[1:, None]], dim=1)  # [L, width, conv_dim], oldest tap first
-    conv = (taps * conv_weight.view(g.conv_dim, g.conv_width).t().float()).sum(1)
+    conv = (taps * conv_weight.reshape(g.conv_dim, g.conv_width).t().float()).sum(1)
     if conv_bias is not None:
         conv = conv + conv_bias.float()
     x, B, C = F.silu(conv).split((g.intermediate, G * N, G * N), dim=-1)
-    x = x.view(-1, H, P)
-    B = B.view(-1, G, N).repeat_interleave(H // G, dim=1)
-    C = C.view(-1, G, N).repeat_interleave(H // G, dim=1)
+    x = x.reshape(-1, H, P)
+    B = B.reshape(-1, G, N).repeat_interleave(H // G, dim=1)
+    C = C.reshape(-1, G, N).repeat_interleave(H // G, dim=1)
     dt = F.softplus(dt.float() + dt_bias.float())
     y = _ssd_reference(x, dt, -torch.exp(A_log.float()), B, C, g.chunk_size) + x * D.float()[:, None]
-    return y.view(-1, g.intermediate)
+    return y.reshape(-1, g.intermediate)
 
 
 class _MambaCore(torch.autograd.Function):
@@ -363,9 +363,9 @@ class _MambaCore(torch.autograd.Function):
 def _gated_norm_kernel(y: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, groups: int, eps: float):
     """vLLM's ``Mixer2RMSNormGated.forward_native`` (taken for ``n_groups > 1``) under batch invariance."""
     x = y * F.silu(gate.to(torch.float32))
-    grouped = x.view(*x.shape[:-1], groups, x.shape[-1] // groups)
+    grouped = x.reshape(*x.shape[:-1], groups, x.shape[-1] // groups)
     grouped = grouped * torch.rsqrt(ops.mean_last_dim_kernel(grouped.pow(2)) + eps)
-    return weight * grouped.view(x.shape).to(y.dtype)
+    return weight * grouped.reshape(x.shape).to(y.dtype)
 
 
 class _GatedNorm(torch.autograd.Function):
@@ -381,9 +381,9 @@ class _GatedNorm(torch.autograd.Function):
         with torch.enable_grad():
             inputs = [t.detach().requires_grad_(True) for t in (y, gate, weight)]
             x = inputs[0].float() * F.silu(inputs[1].float())
-            grouped = x.view(*x.shape[:-1], ctx.groups, -1)
+            grouped = x.reshape(*x.shape[:-1], ctx.groups, -1)
             grouped = grouped * torch.rsqrt(grouped.pow(2).mean(-1, keepdim=True) + ctx.eps)
-            out = inputs[2].float() * grouped.view(x.shape)
+            out = inputs[2].float() * grouped.reshape(x.shape)
             grads = torch.autograd.grad(out, inputs, grad_out.float())
         return grads[0].to(y.dtype), grads[1].to(gate.dtype), grads[2].to(weight.dtype), None, None
 
