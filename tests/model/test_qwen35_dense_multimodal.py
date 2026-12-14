@@ -350,6 +350,28 @@ def test_load_huggingface_keeps_text_only_qwen3_5_text_on_causal_lm(tmp_path):
     assert isinstance(model, Qwen3_5ForCausalLM)
 
 
+def test_load_huggingface_trains_a_qwen3_5_vlm_as_its_text_model_under_vllm_aligned(tmp_path, monkeypatch):
+    from arctic_platform.model.implementations.vllm_aligned import qwen3_5 as aligned_qwen3_5
+    from arctic_platform.model.loaders import huggingface
+
+    _save_tiny_vlm(tmp_path)
+    applied = []
+    monkeypatch.setattr(huggingface, "_check_vllm_aligned_spec", lambda ctx: ("qwen3_5", 1024, False))
+    monkeypatch.setattr(aligned_qwen3_5, "apply_vllm_aligned_qwen3_5", lambda model, **kwargs: applied.append(model))
+    model = load_huggingface(
+        LoaderContext(
+            spec=ModelSpec(
+                model_path_or_name=str(tmp_path),
+                loader="huggingface",
+                attn_implementation="eager",
+                loader_options={"vllm_aligned": True},
+            )
+        )
+    ).model
+
+    assert isinstance(model, Qwen3_5ForCausalLM) and applied == [model]
+
+
 @pytest.mark.parametrize("fp32_parity", [True, False], ids=["fp32-parity", "stock"])
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
 def test_image_and_video_run_pipeline_matches_direct_forward(tmp_path, varlen_linear_attention, fp32_parity, pack):

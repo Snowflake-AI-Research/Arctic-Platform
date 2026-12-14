@@ -302,9 +302,9 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         # Fail before the weights load when the installed transformers is not the one the patch is verified for.
         check_stock_classes()
     model_type = _hf_model_type_for_load(ctx, kwargs.get("config"))
-    model_cls = (
-        AutoModelForImageTextToText if model_type and media_spec_for(model_type) is not None else AutoModelForCausalLM
-    )
+    # The vLLM-aligned forwards reproduce the text model, so a multimodal checkpoint trains as its text model there.
+    multimodal = model_type and media_spec_for(model_type) is not None and vllm_aligned is None
+    model_cls = AutoModelForImageTextToText if multimodal else AutoModelForCausalLM
     model = model_cls.from_pretrained(
         ctx.spec.model_path_or_name,
         attn_implementation=ctx.spec.attn_implementation,
