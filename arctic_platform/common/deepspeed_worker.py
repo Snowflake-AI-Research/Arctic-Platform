@@ -45,6 +45,7 @@ from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import sp_size_from_job_config
 from arctic_platform.common.utils import split_dict
 from arctic_platform.common.utils import unpack_batch
+from arctic_platform.common.utils.batch import contains_media
 from arctic_platform.common.utils.bf16_zero_norm import is_bf16_zero_norm_assert
 from arctic_platform.common.utils.debug import enable_full_determinism
 from arctic_platform.common.utils.debug import legacy_determinism_worker_env
@@ -255,6 +256,14 @@ class DeepSpeedWorker:
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)
         )
         model = loaded.model
+        from arctic_platform.common.packing import media_spec_for
+
+        model_type = getattr(getattr(model, "config", None), "model_type", "")
+        self._text_only_media_guard = (
+            self._has_optimizer
+            and not bool(ds_worker_config.get("media_job", False))
+            and media_spec_for(model_type) is not None
+        )
         self._gpu_mem_preallocation = getattr(model, "_arctic_gpu_mem_preallocation", None)
 
         zorro_train_enable = ds_worker_config.get("zorro_train_enable", False)
@@ -565,6 +574,7 @@ class DeepSpeedWorker:
         meta_data["dp_size"] = self.world_size
 
     def _forward_maybe_backward(self, batch: dict, backward: bool) -> dict:
+        self._validate_text_only_media(batch)
         # torch.autograd.set_detect_anomaly(True)
 
         PROFILE = False
@@ -843,6 +853,16 @@ class DeepSpeedWorker:
                 verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
             pipeline_outputs["_sequence_parallel_info"] = sp_info
         return pipeline_outputs
+
+    def _validate_text_only_media(self, batch: dict) -> None:
+        if not getattr(self, "_text_only_media_guard", False):
+            return
+        data = batch.get("kwargs") if "kwargs" in batch else batch.get("batch")
+        present = torch.tensor(int(contains_media(data)), dtype=torch.int32, device=self._device)
+        if self.world_size > 1:
+            dist.all_reduce(present, op=dist.ReduceOp.MAX)
+        if present.item():
+            raise ValueError("training job was initialized without media; set ds_worker_config.media_job=True")
 
     def forward_backward(self, batch: dict) -> dict:
         tname = timers.start("forward_backward")

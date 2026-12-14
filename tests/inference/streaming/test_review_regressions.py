@@ -18,7 +18,7 @@ from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifec
 
 
 def local_worker():
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state = WorkerLifecycleState.READY
     worker.llm = FakeEngine()
     worker._stream_sampling_params = lambda params: params

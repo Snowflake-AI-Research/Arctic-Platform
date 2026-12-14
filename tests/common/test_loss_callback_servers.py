@@ -311,6 +311,28 @@ def test_ray_forward_runs_loss_callbacks_around_real_split(monkeypatch):
     assert response["batch"]["output"].shape == (4, 2)
 
 
+@pytest.mark.parametrize("backward", [False, True])
+@pytest.mark.parametrize("media_key", ["pixel_values", "pixel_values_videos", "image_bytes", "video_bytes"])
+@pytest.mark.parametrize("as_microbatches", [False, True])
+def test_ray_training_refuses_undeclared_media_before_dispatch(backward, media_key, as_microbatches):
+    import arctic_platform.common.ray_server as ray_server
+
+    server = _training_server(ray_server)
+    server.jobs = {1: {"job_type": "training", "sp_size": 1}}
+    server.training_workers = [object(), object()]
+    if as_microbatches:
+        request = {"batch": [{"input_ids": torch.ones(1, 2)}, {media_key: [1]}], "meta": {}, "processing": {}}
+    else:
+        request = _request()
+        request["kwargs"][media_key] = [1]
+
+    with pytest.raises(ValueError, match="initialized without media.*media_job=True"):
+        asyncio.run((server.forward_backward if backward else server.forward)(1, request))
+
+    server.jobs[1]["media_job"] = True
+    server._validate_training_media(1, request)
+
+
 def test_ray_forward_rejects_weights_outside_the_dispatched_envelope():
     import arctic_platform.common.ray_server as ray_server
 
