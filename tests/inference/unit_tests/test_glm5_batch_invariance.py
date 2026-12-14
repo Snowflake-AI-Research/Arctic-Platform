@@ -117,6 +117,53 @@ def test_indexer_head_weights_use_the_batch_invariant_matmul(monkeypatch):
     assert attention.torch.float32 is torch.float32 and attention.torch.Tensor is torch.Tensor
 
 
+def test_router_gate_keeps_a_force_fp32_compute_weight_in_the_model_dtype(monkeypatch):
+    import sys
+    import types
+
+    import torch
+
+    from arctic_platform.inference.vllm import batch_invariant_fp32_logits
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    class GateLinear(torch.nn.Module):
+        def __init__(self, input_size, output_size, bias=False, out_dtype=None, params_dtype=None,
+                     force_fp32_compute=False, prefix=""):  # fmt: skip
+            super().__init__()
+            # vLLM 0.34 under batch invariance: the router kernels are off, so force_fp32_compute stores fp32.
+            dtype = torch.float32 if force_fp32_compute else torch.bfloat16
+            self.weight = torch.nn.Parameter(torch.randn(output_size, input_size).to(dtype), requires_grad=False)
+            self.out_dtype, self.bias = out_dtype, None
+
+        def forward(self, x):
+            raise AssertionError("the stock forward picks its kernel by token count")
+
+        def _return(self, output):
+            return output, None
+
+    gate_linear = types.ModuleType("vllm.model_executor.layers.fused_moe.router.gate_linear")
+    gate_linear.GateLinear = GateLinear
+    for name in ("vllm", "vllm.model_executor", "vllm.model_executor.layers", "vllm.model_executor.layers.fused_moe",
+                 "vllm.model_executor.layers.fused_moe.router"):  # fmt: skip
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, gate_linear.__name__, gate_linear)
+    calls = []
+
+    def matmul_fp32_out(a, b):
+        calls.append((a.dtype, b.dtype))
+        return a.float() @ b.float()
+
+    monkeypatch.setattr(batch_invariant_fp32_logits, "matmul_fp32_out", matmul_fp32_out)
+    glm5_batch_invariance.ensure_batch_invariant_router_gate()
+
+    gate = GateLinear(8, 4, out_dtype=torch.float32, force_fp32_compute=True, prefix="gate")
+    x = torch.randn(3, 8, dtype=torch.bfloat16)
+    logits, _ = gate(x)
+    assert gate.weight.dtype == torch.bfloat16
+    assert calls == [(torch.bfloat16, torch.bfloat16)] and logits.dtype == torch.float32
+    assert torch.equal(logits, x.float() @ gate.weight.float().t())
+
+
 def test_sparse_mla_prefill_always_takes_the_mqa_path(monkeypatch):
     import sys
     import types

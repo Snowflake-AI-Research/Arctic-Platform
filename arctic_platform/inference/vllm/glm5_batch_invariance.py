@@ -414,7 +414,13 @@ def ensure_batch_invariant_router_gate() -> None:
     ``GateLinear`` picks a kernel by token count (a CuteDSL kernel up to 16 tokens, a specialized one up to 32, then
     cuBLAS ``mm(out_dtype=fp32)``, which batch-invariant mode does not replace), so a token's routing scores depend
     on how many tokens share the step.
+
+    A ``force_fp32_compute`` gate (Nemotron-H's) keeps its weight in the model dtype, as on vLLM 0.32 on Hopper:
+    vLLM 0.34 stores that weight in fp32 once batch invariance turns its router kernels off, which would move the
+    logits onto another matmul than the ``vllm_aligned`` trainer's ``linear_fp32_out``.
     """
+    import inspect
+
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 
     from arctic_platform.inference.vllm.batch_invariant_fp32_logits import linear_fp32_out
@@ -422,6 +428,14 @@ def ensure_batch_invariant_router_gate() -> None:
     original = GateLinear.forward
     if getattr(original, "_arctic_batch_invariant", False):
         return
+    original_init = GateLinear.__init__
+    init_signature = inspect.signature(original_init)
+
+    def __init__(self, *args, **kwargs):
+        bound = init_signature.bind(self, *args, **kwargs)
+        if "force_fp32_compute" in init_signature.parameters:
+            bound.arguments["force_fp32_compute"] = False
+        original_init(*bound.args, **bound.kwargs)
 
     def forward(self, x):
         if self.out_dtype != torch.float32 or getattr(self, "bias", None) is not None:
@@ -433,6 +447,7 @@ def ensure_batch_invariant_router_gate() -> None:
         return self._return(output)
 
     forward._arctic_batch_invariant = True
+    GateLinear.__init__ = __init__
     GateLinear.forward = forward
 
 
