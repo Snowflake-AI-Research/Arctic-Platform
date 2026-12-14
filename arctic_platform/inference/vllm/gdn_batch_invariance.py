@@ -39,6 +39,14 @@ _FLA_AUTOTUNED_MODULES = (
     "wy_fast",
 )
 
+# FLA builds these kernels' config lists at import from a shared-memory query, which fails in a process that has not
+# initialized CUDA yet (vLLM 0.34 imports FLA that way in its engine process), so their first config differs between a
+# sampler and a trainer process. Both lists hold these block sizes; the first config holding them is what both pin.
+_CANONICAL_CONFIGS = {
+    "chunk_fwd_kernel_o": {"BK": 64, "BV": 64},
+    "chunk_local_cumsum_vector_kernel": {"BS": 32},
+}
+
 _PINNED = False
 _APPLIED = False
 
@@ -47,13 +55,21 @@ def gdn_batch_invariance_requested() -> bool:
     return os.environ.get(ENV_VAR, "0") == "1"
 
 
+def _pinned_config(autotuner):
+    want = _CANONICAL_CONFIGS.get(getattr(getattr(autotuner, "base_fn", None), "__name__", None), {})
+    for config in autotuner.configs:
+        if all(config.kwargs.get(key) == value for key, value in want.items()):
+            return config
+    return autotuner.configs[0]
+
+
 def _pin_autotuner(obj, autotuner_cls) -> int:
     pinned = 0
     seen: set[int] = set()
     while obj is not None and id(obj) not in seen:
         seen.add(id(obj))
         if isinstance(obj, autotuner_cls) and len(obj.configs) > 1:
-            obj.configs = obj.configs[:1]
+            obj.configs = [_pinned_config(obj)]
             obj.cache.clear()
             pinned += 1
         obj = getattr(obj, "fn", None)
@@ -61,7 +77,8 @@ def _pin_autotuner(obj, autotuner_cls) -> int:
 
 
 def pin_gdn_kernels() -> int:
-    """Pin FLA autotuners to their first config and gated-norm tiling to one row."""
+    """Pin FLA autotuners to one config each (:data:`_CANONICAL_CONFIGS` or the first) and gated-norm tiling to one
+    row."""
     global _PINNED
     if _PINNED:
         return 0

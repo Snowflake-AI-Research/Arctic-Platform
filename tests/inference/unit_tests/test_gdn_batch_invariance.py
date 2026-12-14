@@ -100,6 +100,19 @@ def test_pin_keeps_one_config_through_wrappers_and_one_row_per_block(fake_module
     assert layernorm_guard.calc_rows_per_block(4096, None) == 1
 
 
+def test_a_kernel_whose_configs_depend_on_the_import_pins_the_block_sizes_both_lists_hold():
+    def chunk_fwd_kernel_o():
+        pass
+
+    config = lambda bk, bv, warps: types.SimpleNamespace(kwargs={"BK": bk, "BV": bv}, num_warps=warps)  # noqa: E731
+    # The list FLA builds when it is imported before CUDA is initialized starts at 32-wide blocks.
+    tuner = _Autotuner([config(32, 32, 2), config(32, 64, 2), config(64, 32, 2), config(64, 64, 2), config(64, 64, 4)],
+                       fn=object())  # fmt: skip
+    tuner.base_fn = chunk_fwd_kernel_o
+    assert gdn_batch_invariance._pin_autotuner(tuner, _Autotuner) == 1
+    assert [(c.kwargs, c.num_warps) for c in tuner.configs] == [({"BK": 64, "BV": 64}, 2)]
+
+
 def test_patch_is_opt_in(fake_modules, monkeypatch):
     kernels, _, backend, registry = fake_modules
     monkeypatch.delenv(gdn_batch_invariance.ENV_VAR, raising=False)
