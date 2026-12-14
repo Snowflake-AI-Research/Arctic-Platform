@@ -1,5 +1,20 @@
 # Copyright 2025 Snowflake Inc.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
 """CPU tests for the per-op backward of the vLLM-aligned GLM-5.3-Flash forward (``glm5_next_backward``)."""
 
 import torch
@@ -21,7 +36,10 @@ def test_op_routes_through_vllm_op_only_in_differentiable_mode():
 
     x = torch.randn(3, 4, requires_grad=True)
     weight = torch.randn(2, 4)
-    kernel = lambda x, weight, *, scale: x @ weight.t() * scale
+
+    def kernel(x, weight, *, scale):
+        return x @ weight.t() * scale
+
     assert torch.equal(glm5_next._op(kernel, "ref_linear", x, weight, scale=1.0), x @ weight.t())
     with glm5_next.differentiable():
         out = glm5_next._op(kernel, "ref_linear", x, weight, scale=2.0)
@@ -49,7 +67,10 @@ def test_routed_experts_reference_runs_the_stock_dispatch_and_shares_its_gradien
     x = torch.randn(3, 4, requires_grad=True)
     weights = torch.rand(3, 2, requires_grad=True)
     ids = torch.tensor([[0, 1], [1, 2], [2, 0]], dtype=torch.int32)
-    kernel = lambda x, weights, ids, *, tp: tuple(x * weights.sum(-1, keepdim=True) / tp for _ in range(tp))
+
+    def kernel(x, weights, ids, *, tp):
+        return tuple(x * weights.sum(-1, keepdim=True) / tp for _ in range(tp))
+
     with glm5_next.differentiable():
         parts = glm5_next._op(kernel, "ref_routed_experts_ep", x, weights, ids, moe=moe, tp=4)
     assert len(parts) == 4 and moe.seen is None  # the reference runs only in the backward
@@ -67,7 +88,10 @@ def _naive_kda(q, k, v, g, beta, a_log, dt_bias, lower_bound):
     for t in range(q.shape[0]):
         qt = q[t].double() / torch.sqrt((q[t].double() ** 2).sum(-1, keepdim=True) + 1e-6) * dim**-0.5
         kt = k[t].double() / torch.sqrt((k[t].double() ** 2).sum(-1, keepdim=True) + 1e-6)
-        gate = lower_bound / (1 + torch.exp(-torch.exp(a_log.double()).unsqueeze(-1) * (g[t].double() + dt_bias.double().view(heads, dim))))
+        gate = lower_bound / (
+            1
+            + torch.exp(-torch.exp(a_log.double()).unsqueeze(-1) * (g[t].double() + dt_bias.double().view(heads, dim)))
+        )
         h = h * torch.exp(gate).unsqueeze(1)
         vt = (v[t].double() - torch.einsum("hvk,hk->hv", h, kt)) * torch.sigmoid(beta[t].double()).unsqueeze(-1)
         h = h + torch.einsum("hv,hk->hvk", vt, kt)
@@ -93,7 +117,7 @@ def test_kda_reference_is_the_gated_delta_rule_per_request_and_chunk_invariant()
 
 def test_sparse_mla_reference_attends_to_each_tokens_rows():
     torch.manual_seed(1)
-    tokens, heads, rope, latent, width = 5, 2, 3, 4, 3
+    tokens, heads, rope, latent = 5, 2, 3, 4
     q_rope, q_v = torch.randn(tokens, heads, rope), torch.randn(tokens, heads, latent)
     k_cache, v_cache = torch.randn(tokens, 1, 1, rope), torch.randn(tokens, 1, 1, latent)
     rows = torch.tensor([[0, -1, -1], [0, 1, -1], [1, 2, -1], [0, 2, 3], [4, 3, -1]], dtype=torch.int32)
@@ -218,7 +242,9 @@ def test_kda_and_conv_references_resume_a_span_from_its_providers_prefix():
                             chunk=4)  # fmt: skip
     (whole[offset:] * seen).sum().backward()
     assert torch.allclose(out[provider_len:], whole[offset:], atol=1e-5)
-    assert torch.allclose(out[:provider_len], bw.ref_kda_core(*base[:5], *base[5:], cu, -5.0)[:provider_len], atol=1e-5)
+    assert torch.allclose(
+        out[:provider_len], bw.ref_kda_core(*base[:5], *base[5:], cu, -5.0)[:provider_len], atol=1e-5
+    )
     for a, b in zip(leaves, direct):
         assert torch.allclose(a.grad, b.grad, atol=1e-5, rtol=1e-4)
 

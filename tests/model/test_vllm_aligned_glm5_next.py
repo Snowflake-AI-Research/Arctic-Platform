@@ -44,7 +44,9 @@ def test_aligned_layers_chain_like_checkpointed_layers():
     x = torch.randn(3, 4, requires_grad=True)
     h = x
     for layer in layers:
-        h = _AlignedLayer.apply(h, lambda s, layer=layer: torch.relu(layer(s)), lambda s, layer=layer: torch.relu(layer(s)))
+        h = _AlignedLayer.apply(
+            h, lambda s, layer=layer: torch.relu(layer(s)), lambda s, layer=layer: torch.relu(layer(s))
+        )
     h.sum().backward()
     y = x.detach().clone().requires_grad_(True)
     clones = [torch.nn.Linear(4, 4) for _ in layers]
@@ -67,7 +69,9 @@ def test_merged_fp8_stacks_weights_and_block_scales():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import _merged_fp8
 
     def linear(rows, cols, fill):
-        return types.SimpleNamespace(weight=torch.full((rows, cols), fill), weight_scale_inv=torch.full((rows // 128, 1), fill))
+        return types.SimpleNamespace(
+            weight=torch.full((rows, cols), fill), weight_scale_inv=torch.full((rows // 128, 1), fill)
+        )
 
     weight, scale = _merged_fp8(linear(256, 128, 1.0), linear(128, 128, 2.0))
     assert weight.shape == (384, 128) and scale.shape == (3, 1)
@@ -251,7 +255,10 @@ def test_add_lora_stacks_merged_slices_like_vllm(monkeypatch):
     x = torch.randn(5, 8, dtype=torch.bfloat16)
     y = torch.randn(5, 7, dtype=torch.bfloat16)
     q = (torch.randn(2, 8, dtype=torch.bfloat16), torch.randn(3, 2, dtype=torch.bfloat16))
-    kv = (torch.randn(2, 8, dtype=torch.bfloat16), torch.randn(2, 2, dtype=torch.bfloat16))  # 2 of 4 rows: no rope rows
+    kv = (
+        torch.randn(2, 8, dtype=torch.bfloat16),
+        torch.randn(2, 2, dtype=torch.bfloat16),
+    )  # 2 of 4 rows: no rope rows
     out = glm5_next.add_lora(y.clone(), x, [q, kv], (3, 4))
 
     def delta(a, b):
@@ -485,7 +492,7 @@ def test_kda_rank_weights_are_vllm_tensor_parallel_shards():
                           attn.b_proj.weight[2:], gate.f_a_proj.weight, attn.g_a_proj.weight])  # fmt: skip
     assert w.heads == 2 and torch.equal(w.merged, expected)
     conv = attn.conv1d.weight.reshape(3 * projection, kernel)
-    assert torch.equal(w.conv, torch.cat([conv[half], conv[projection:][half], conv[2 * projection:][half]]))
+    assert torch.equal(w.conv, torch.cat([conv[half], conv[projection:][half], conv[2 * projection :][half]]))
     assert torch.equal(w.f_b, gate.f_b_proj.weight[half]) and torch.equal(w.g_b, attn.g_b_proj.weight[half])
     assert torch.equal(w.a_log, gate.A_log[2:]) and torch.equal(w.dt_bias, gate.dt_bias[half])
     assert torch.equal(w.o_weight, attn.o_proj.weight[:, half]) and w.o_lora is None
@@ -522,7 +529,9 @@ def test_aligned_layer_backward_runs_with_deterministic_algorithms_and_restores_
     def stock(s):
         import torch.utils.deterministic
 
-        seen.append((torch.are_deterministic_algorithms_enabled(), torch.utils.deterministic.fill_uninitialized_memory))
+        seen.append(
+            (torch.are_deterministic_algorithms_enabled(), torch.utils.deterministic.fill_uninitialized_memory)
+        )
         return s * 2
 
     streams = torch.randn(3, 4, requires_grad=True)
@@ -532,6 +541,7 @@ def test_aligned_layer_backward_runs_with_deterministic_algorithms_and_restores_
     assert not torch.are_deterministic_algorithms_enabled()
     assert torch.utils.deterministic.fill_uninitialized_memory
     assert torch.equal(streams.grad, torch.full((3, 4), 2.0))
+
 
 def _steps(layout):
     return [(st.decode, st.rows.tolist(), st.cu.tolist(), st.slots.tolist(), st.has_initial_state.tolist(), st.imports,

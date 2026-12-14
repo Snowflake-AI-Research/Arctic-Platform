@@ -106,7 +106,9 @@ def ref_linear_fp32_out(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x.float() @ weight.float().t()
 
 
-def ref_add_lora(y: torch.Tensor, x: torch.Tensor, *factors: torch.Tensor, slices: tuple[int, ...], **_) -> torch.Tensor:
+def ref_add_lora(
+    y: torch.Tensor, x: torch.Tensor, *factors: torch.Tensor, slices: tuple[int, ...], **_
+) -> torch.Tensor:
     """``y`` plus each slice's ``x A^T B^T`` (``factors`` = A0, B0, A1, B1, ...; B narrower than its slice pads)."""
     deltas = []
     for i, width in enumerate(slices):
@@ -220,7 +222,9 @@ def _kda_chunk(q, k, v, g, beta, h, a_amp, g_bias, lower_bound, scale, mask=None
     eg = torch.exp(G)  # e^{G_i} <= 1
     rhs = b.permute(0, 2, 1)[..., None] * (v.transpose(1, 2) - torch.einsum("bhvk,bihk->bhiv", h, k * eg))
     u = torch.linalg.solve_triangular(lower, rhs, upper=False, unitriangular=True)  # [B, H, C, V]
-    out = torch.einsum("bhvk,bihk->bihv", h, q * eg) + torch.einsum("bhij,bhjv->bihv", qk.masked_fill(~(strict | eye.bool()), 0.0), u)
+    out = torch.einsum("bhvk,bihk->bihv", h, q * eg) + torch.einsum(
+        "bhij,bhjv->bihv", qk.masked_fill(~(strict | eye.bool()), 0.0), u
+    )
     last = torch.exp(G[:, -1:] - G)  # e^{G_C - G_j}, [B, C, H, K]
     h = h * eg[:, -1][..., None, :] + torch.einsum("bhjv,bjhk->bhvk", u, k * last)
     return out, h
@@ -269,8 +273,21 @@ def _kda_pieces(q, k, v, g, beta, pieces, h, a_amp, g_bias, lower_bound, scale, 
     return torch.cat(out, dim=1)[valid], h
 
 
-def ref_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: float, chunk: int = 64,
-                 stepwise: bool = False, layout=None, **_):
+def ref_kda_core(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    a_log,
+    dt_bias,
+    cu_seqlens,
+    lower_bound: float,
+    chunk: int = 64,
+    stepwise: bool = False,
+    layout=None,
+    **_,
+):
     """The KDA core over packed requests from a zero state: ``q/k/v/g [(1,) T, H, D]``, ``beta [T, H]`` raw logits,
     ``a_log [H]``, ``dt_bias [H * D]``; returns ``[T, H, D]`` in ``q``'s dtype. The requests step together, padded
     to the longest (a padded position's output is dropped, so it gets no gradient), ``chunk`` tokens at a time in the
@@ -280,7 +297,7 @@ def ref_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: floa
     provider's state after its first ``o`` tokens, so its gradient flows back into the provider's tokens; spans run
     level by level, each cut where other spans resume from it."""
     q, k, v, g = (t.reshape(t.shape[-3:]) for t in (q, k, v, g))
-    heads, dim, dtype = *q.shape[1:], q.dtype
+    heads, dim, dtype = q.shape[1], q.shape[2], q.dtype
     args = (torch.exp(a_log.float()).reshape(heads, 1), dt_bias.float().reshape(heads, dim), lower_bound, dim**-0.5,
             chunk, stepwise)  # fmt: skip
     spans = _resumed_spans(layout)
@@ -290,11 +307,14 @@ def ref_kda_core(q, k, v, g, beta, a_log, dt_bias, cu_seqlens, lower_bound: floa
         h = q.new_zeros((len(pieces), heads, v.shape[-1], dim), dtype=torch.float32)
         return _kda_pieces(q, k, v, g, beta, pieces, h, *args)[0].to(dtype)
     wanted = {resume for _, _, resume in spans if resume is not None}
-    cuts = [sorted({offset for span, offset in wanted if span == i} | {length}) for i, (_, length, _) in enumerate(spans)]
+    cuts = [
+        sorted({offset for span, offset in wanted if span == i} | {length}) for i, (_, length, _) in enumerate(spans)
+    ]
     levels: list[int] = []
     for _, _, resume in spans:
         levels.append(0 if resume is None else levels[resume[0]] + 1)
-    saved, outputs = {}, [[] for _ in spans]
+    saved: dict[tuple[int, int], torch.Tensor] = {}
+    outputs: list[list[torch.Tensor]] = [[] for _ in spans]
     zero = q.new_zeros((heads, v.shape[-1], dim), dtype=torch.float32)
     for level in range(max(levels) + 1):
         members = [i for i, value in enumerate(levels) if value == level]
@@ -321,7 +341,9 @@ def _sparse_mla_chunk(q_rope, q_v, k_all, v_all, idx, mask, softmax_scale):
 def _causal_mla(q_rope, q_v, k, v, softmax_scale):
     """Dense causal QV attention of one sequence's tokens over themselves: ``[L, N, R]``, ``[L, N, V]``, ``[L, R]``,
     ``[L, V]`` -> ``[L, N, V]``."""
-    scores = (torch.einsum("tnr,sr->nts", q_rope.float(), k) + torch.einsum("tnl,sl->nts", q_v.float(), v)) * softmax_scale
+    scores = (
+        torch.einsum("tnr,sr->nts", q_rope.float(), k) + torch.einsum("tnl,sl->nts", q_v.float(), v)
+    ) * softmax_scale
     causal = torch.ones(scores.shape[-2:], dtype=torch.bool, device=scores.device).tril()
     probs = torch.softmax(scores.masked_fill(~causal, float("-inf")), dim=-1)
     return torch.einsum("nts,sl->tnl", probs, v)
@@ -404,9 +426,7 @@ def ref_routed_experts_ep(x, weights, ids, *, moe, tp: int = 1):
     """:func:`ref_routed_experts`' math through the stock MoE's expert-parallel dispatch, so no rank holds every
     expert's weights. The forward's ``tp`` per-rank outputs are summed (``tp_sum``) and so get the same gradient:
     their VJPs add up to the unsharded experts', and each output here carries ``1 / tp`` of them."""
-    from arctic_platform.model.implementations.vllm_aligned.glm5_next import (
-        stock_routed_experts,
-    )
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import stock_routed_experts
 
     out = stock_routed_experts(moe, x, ids, weights)
     return tuple(out / tp for _ in range(tp))

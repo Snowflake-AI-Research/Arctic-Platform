@@ -301,6 +301,8 @@ def _batch_invariant_indexer_head_weights() -> None:
         return matmul_fp32_out(a.to(torch.bfloat16), b.to(torch.bfloat16))
 
     class _Torch(types.ModuleType):
+        mm: Any
+
         def __getattr__(self, name):
             return getattr(torch, name)
 
