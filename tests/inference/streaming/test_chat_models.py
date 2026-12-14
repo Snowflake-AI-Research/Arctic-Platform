@@ -43,6 +43,7 @@ LOADER_ARCHITECTURES = {
     },
     "glm5_next": {"Glm5NextForConditionalGeneration"},
     "qwen4_exp": {"Qwen4ExpForConditionalGeneration"},
+    "qwen4_moe": {"Qwen4MoeForConditionalGeneration"},
     "deepseek_v4": {"DeepseekV4ForCausalLM"},
     "deepseek_v41": {"DeepseekV41ForCausalLM"},
     # The frozen target is any model the other loaders list; the loader trains the draft.
@@ -262,6 +263,7 @@ TEMPLATE_EFFORTS = {
     "Qwen3_5MoeForConditionalGeneration": {"low", "medium", "xhigh"},
     "Qwen4ExpForCausalLM": {"low", "medium", "xhigh"},
     "Qwen4ExpForConditionalGeneration": {"low", "medium", "xhigh"},
+    "Qwen4MoeForConditionalGeneration": {"low", "high", "xhigh"},
     # GLM-5.2's; GLM-5.3's adds low, which the probe finds.
     "GlmMoeDsaForCausalLM": {"high", "max"},
     "Glm4MoeForCausalLM": ANY,
