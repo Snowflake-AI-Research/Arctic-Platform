@@ -29,6 +29,7 @@ from arctic_platform.model.implementations.moe.preserved_weights import capture_
 from arctic_platform.model.implementations.moe.preserved_weights import file_identity
 from arctic_platform.model.implementations.moe.preserved_weights import open_preserved_weight
 from arctic_platform.model.implementations.moe.preserved_weights import read_preserved_weight
+from arctic_platform.model.implementations.moe.preserved_weights import warn_unavailable_prediction_weights
 
 STATE_ATTRIBUTE = "_ap_preserved_glm_auxiliary_weights"
 _FAILURE_ATTRIBUTE = "_ap_preserved_glm_auxiliary_failure"
@@ -39,7 +40,7 @@ def _layer_prefixes(config) -> tuple[str, ...]:
     if getattr(text, "model_type", None) != "glm5_next_text":
         return ()
     count = getattr(text, "num_nextn_predict_layers", 0)
-    layers = getattr(text, "num_hidden_layers", None)
+    layers = getattr(text, "_ap_original_num_hidden_layers", getattr(text, "num_hidden_layers", None))
     if type(count) is not int or count < 0 or type(layers) is not int or layers <= 0:
         raise ValueError("GLM layer and prediction-layer counts must be nonnegative integers")
     return tuple(f"model.language_model.layers.{index}." for index in range(layers, layers + count))
@@ -112,6 +113,8 @@ def capture_auxiliary_weights(model: nn.Module, source_path: Path) -> None:
         dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
         setattr(model, _FAILURE_ATTRIBUTE, failure[0])
+        if is_master:
+            warn_unavailable_prediction_weights(source_path, "GLM prediction layers", failure[0])
         return
     if is_master:
         setattr(model, STATE_ATTRIBUTE, state)

@@ -9,12 +9,12 @@ import torch
 import arctic_platform.inference.server.worker as worker_module
 from arctic_platform.inference.server import router_replay
 from arctic_platform.inference.server.router_replay import RouterReplayCacheTX
+from arctic_platform.inference.server.engine_builder import _pop_router_replay_engine_kwargs
 from arctic_platform.inference.server.worker import (
     InferenceWorker,
     WorkerLifecycleState,
     _has_string_stop,
     _normalize_stop_token_sequences,
-    _pop_router_replay_engine_kwargs,
     _result_from_output,
 )
 from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
