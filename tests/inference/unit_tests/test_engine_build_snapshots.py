@@ -271,7 +271,7 @@ def build_with_worker(engine_kwargs, extra_env, monkeypatch):
     from arctic_platform.inference.server.worker import InferenceWorker
 
     captured, calls = _capture_engine_start(monkeypatch)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     asyncio.run(worker.initialize(dict(engine_kwargs), extra_env=extra_env))
     state = dict(
         chat_model=worker._chat_model,
