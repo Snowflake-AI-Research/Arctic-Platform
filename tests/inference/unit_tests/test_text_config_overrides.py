@@ -21,7 +21,7 @@ from transformers import AutoModelForCausalLM
 from vllm.config import ModelConfig as VllmModelConfig
 
 from arctic_platform.inference.server.config import ModelConfig as SamplerModelConfig
-from arctic_platform.inference.server.worker import _create_async_engine_args
+from arctic_platform.inference.server.engine_builder import _create_async_engine_args
 
 
 @pytest.mark.parametrize("layout", ["composite", "flat"])

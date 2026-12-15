@@ -25,6 +25,23 @@ from pydantic import Field
 from pydantic import StrictInt
 
 
+def maybe_truncate_hidden_layers(model_config, debug, logger) -> None:
+    """Keep the source layer boundary when constructing a diagnostic model with fewer live layers."""
+    if debug.num_layers is None:
+        return
+    target = getattr(model_config, "text_config", model_config)
+    original = target.num_hidden_layers
+    layers = min(debug.num_layers, original)
+    target._ap_original_num_hidden_layers = getattr(target, "_ap_original_num_hidden_layers", original)
+    logger.warning(
+        f"Setting the number of layers to {debug.num_layers} in the model config. This means "
+        f"{original - layers} layers will not be loaded."
+    )
+    target.num_hidden_layers = layers
+    if getattr(target, "layer_types", None) is not None:
+        target.layer_types = target.layer_types[:layers]
+
+
 class RouterStatsStrides(BaseModel):
     """Validated token/call strides for per-step router health statistics.
 
@@ -98,6 +115,30 @@ def gradient_norms_per_param(training_config: Mapping[str, Any]) -> bool:
             f"gradient_norms_per_param in the training debug config must be a bool, got {type(value).__name__}"
         )
     return value
+
+
+_TRAINING_DEBUG_OPTION_KEYS = {
+    "fp32_precision",
+    "full_determinism_must_comply",
+    "gradient_norms_per_param",
+    "gradient_sample_max_numel",
+    "router_stats_call_stride",
+    "router_stats_sample_stride",
+    "router_tokens_per_expert",
+}
+
+
+def without_training_debug_options(config: dict) -> dict:
+    """Drop worker-only debug options before validating model loader options."""
+    debug = config.get("debug")
+    if not isinstance(debug, dict):
+        return config
+    debug = {key: value for key, value in debug.items() if key not in _TRAINING_DEBUG_OPTION_KEYS}
+    if debug:
+        config["debug"] = debug
+    else:
+        config.pop("debug")
+    return config
 
 
 def router_tokens_per_expert(training_config: Mapping[str, Any]) -> bool:

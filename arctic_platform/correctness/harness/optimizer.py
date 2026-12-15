@@ -643,7 +643,10 @@ def participation_coordinator_class(training):
 
     from arctic_platform.correctness.harness import lora as native_lora
 
-    sources = {"training": native_lora._source(training._DeepSpeedWorker.__init__)}
+    sources = {
+        "training": native_lora._source(training._DeepSpeedWorker.__init__),
+        "job": native_lora._source(training),
+    }
     coordinator_base = participation_step_class(training.GPUTrainingJob.__ray_metadata__.modified_class)
 
     class ParticipationCoordinator(coordinator_base):
@@ -1138,6 +1141,7 @@ _NATIVE_SOURCE_ROLES = {
     "expert_checkpointer",
     "base_checkpointer",
     "training",
+    "worker",
     "zero",
     "zero_base",
     "engine",
@@ -1338,7 +1342,7 @@ def _native_runtime_sources(worker, sources: dict) -> None:
     checkpointer, engine = worker._checkpointer, worker._engine
     zero = engine.optimizer
     selected = {
-        "training": type(worker).save,
+        "worker": type(worker).save,
         "expert_checkpointer": type(checkpointer).save_resumable,
         "base_checkpointer": type(checkpointer).save_adapters,
         "engine": type(engine).save_checkpoint,
