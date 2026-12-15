@@ -200,9 +200,13 @@ class TestDeepSpeedWorkerFrozenWeights(TestCasePlus):
         engine.save_checkpoint = lambda path, exclude_frozen_parameters: saved.append(
             sorted(_deepspeed_module_state(engine, exclude_frozen_parameters))
         )
-        engine.load_checkpoint = lambda path, custom_load_fn: (loaded.update(fn=custom_load_fn), (path, {}))[1]
+        engine.load_checkpoint = lambda path, tag=None, custom_load_fn=None: (
+            loaded.update(fn=custom_load_fn),
+            (path, {}),
+        )[1]
         worker = object.__new__(DeepSpeedWorkerActor.__ray_actor_class__)
         worker.engine = engine
+        worker._expert_parallel = False
         worker.save_checkpoint(self.get_auto_remove_tmp_dir())
         self.assertEqual(worker.load_checkpoint(self.get_auto_remove_tmp_dir()), 3)
         return saved[0], loaded
