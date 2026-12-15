@@ -444,8 +444,11 @@ class Qwen3ModelOncePatcher:
             # pr0(f"{hidden_states_dedup.shape=}")
             # pr0(f"{position_embeddings[0].shape=}")
 
-            for decoder_layer in module.layers[: module.config.num_hidden_layers]:
-                layer_type = getattr(decoder_layer, "layer_type", None)
+            for layer_idx, decoder_layer in enumerate(module.layers[: module.config.num_hidden_layers]):
+                layer_types = getattr(module.config, "layer_types", None)
+                layer_type = (
+                    layer_types[layer_idx] if layer_types is not None else getattr(decoder_layer, "layer_type", None)
+                )
                 if layer_type == "linear_attention":
                     layer_mask = linear_attn_mask
                 else:
