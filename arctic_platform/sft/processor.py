@@ -293,6 +293,21 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
     return model_kwargs
 
 
+def _refuse_media(batch: dict) -> None:
+    """Refuse a batch with media leaves: this pipeline gives the model text inputs only."""
+    from arctic_platform.common.packing import MEDIA_BYTES_KEYS
+    from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import registered_media_keys
+
+    media_keys = registered_media_keys() | set(MEDIA_BYTES_KEYS.values())
+    keys = sorted(key for key in batch if key in media_keys and batch[key] is not None)
+    if keys:
+        raise MediaBatchError(
+            f"run_sft_pipeline gives the model text inputs only, so media leaves {keys} would be dropped and their"
+            " placeholder tokens trained as text"
+        )
+
+
 def run_sft_pipeline(
     engine,
     batch: dict,
@@ -308,10 +323,12 @@ def run_sft_pipeline(
     Packed batches (Axolotl ``sample_packing``) additionally carry
     ``position_ids`` with per-document resets; those are forwarded so HF FA2
     can run varlen attention instead of a dense padded rectangle. No GRPO
-    packing/unpad pipeline — SFT stays on the plain HF causal-LM surface.
+    packing/unpad pipeline — SFT stays on the plain HF causal-LM surface, so a
+    batch with media leaves is refused (``MediaBatchError``).
     """
     from arctic_platform import sft_profile
 
+    _refuse_media(batch)
     see_memory_usage("run_sft_pipeline start", force=True)
     loss_fn_name = processing.get("loss_fn", "sft")
     config = processing.get("config", {}) or {}

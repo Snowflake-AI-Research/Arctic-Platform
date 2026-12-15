@@ -615,6 +615,18 @@ def test_universal_load_reads_no_expert_file(stub_experts):
     assert (stub_experts, engine._config.load_universal_checkpoint) == ([], False)
 
 
+def test_load_hands_a_custom_load_fn_to_deepspeed_and_refuses_it_for_a_universal_load(stub_experts):
+    def custom(src, dst):
+        pass
+
+    engine = _Engine()
+    epc.load_expert_parallel_checkpoint(engine, "/dir", TAG, custom_load_fn=custom)
+    assert engine.calls[0][-1]["custom_load_fn"] is custom
+    with pytest.raises(ValueError, match="custom_load_fn"):
+        epc.load_expert_parallel_checkpoint(engine, "/universal", "copy", universal=True, custom_load_fn=custom)
+    assert len(engine.calls) == 1
+
+
 def test_universal_module_only_load_is_refused(stub_experts):
     # A universal load takes the experts from the fp32 masters that a module-only load skips.
     engine = _Engine()

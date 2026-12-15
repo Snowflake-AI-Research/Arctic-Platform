@@ -94,14 +94,26 @@ def _scored_swiglu_bwd_kernel(
     tl.store(ds_ptr + row, tl.sum(acc, axis=0))
 
 
-def _down_weight(weight: torch.Tensor, scale: torch.Tensor | None, block_size: int | None) -> torch.Tensor:
+def _down_mm(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor | None,
+    block_size: int | None,
+    offsets: torch.Tensor,
+    transpose: bool,
+) -> torch.Tensor:
+    """Grouped ``a_e @ W2_e.T`` (``transpose``) or ``a_e @ W2_e``, decoding a block-FP8 ``W2`` for the one GEMM."""
+
+    def gemm(w: torch.Tensor) -> torch.Tensor:
+        return torch._grouped_mm(a, w.transpose(-2, -1) if transpose else w, offs=offsets)
+
     if scale is None:
-        return weight.bfloat16()
+        return gemm(weight.bfloat16())
     if block_size is None:
         raise ValueError("block FP8 down-projection decode requires block_size")
-    from arctic_platform.model.implementations.fp8 import _decode_fp8_to_bf16
+    from arctic_platform.model.implementations.fp8 import _decoded_fp8_mm
 
-    return _decode_fp8_to_bf16(weight, scale, block_size)
+    return _decoded_fp8_mm(weight, scale, block_size, gemm)
 
 
 class _ScoredSwiGLUDownFn(torch.autograd.Function):
@@ -124,7 +136,7 @@ class _ScoredSwiGLUDownFn(torch.autograd.Function):
                 HAS_LIMIT=limit is not None,
                 BLOCK_D=_BLOCK_D,
             )
-        y = torch._grouped_mm(h, _down_weight(weight, scale, block_size).transpose(-2, -1), offs=offsets)
+        y = _down_mm(h, weight, scale, block_size, offsets, transpose=True)
         del h
         if rows < y.shape[0]:
             y[rows:].zero_()
@@ -136,9 +148,7 @@ class _ScoredSwiGLUDownFn(torch.autograd.Function):
         weight, scale = ctx.weights
         rows = ctx.rows
         hidden = gate_up.shape[1] // 2
-        grad_h = torch._grouped_mm(
-            grad.contiguous().to(gate_up.dtype), _down_weight(weight, scale, ctx.block_size), offs=offsets
-        )
+        grad_h = _down_mm(grad.contiguous().to(gate_up.dtype), weight, scale, ctx.block_size, offsets, transpose=False)
         d_gate_up = torch.empty_like(gate_up)
         dscores = torch.empty(scores.shape[0], dtype=torch.float32, device=gate_up.device)
         if rows:

@@ -45,6 +45,13 @@ PEFT_ADAPTER_DIRNAME = "default"
 logger = logging.getLogger(__name__)
 
 
+class CollectiveWeightExportError(RuntimeError):
+    """A shared export failure with no remaining live-weight gathers.
+
+    Raise only after every rank has received the failure at a safe stream boundary.
+    """
+
+
 @dataclass(frozen=True)
 class WeightExportContract:
     """Family-owned builders for full HF and direct-vLLM weight streams."""
@@ -604,7 +611,17 @@ def iter_lora_weights(
     is_master: bool,
     is_zero3: bool,
 ) -> WeightIterator:
-    """Yield vLLM LoRA tensors; every rank participates in EP gathers."""
+    """Yield vLLM LoRA tensors; every rank participates in EP gathers.
+
+    Families whose served adapter layout differs (e.g. packed expert projections) convert the master's stream with
+    a ``vllm_lora_tensors`` class method.
+    """
+    tensors = _iter_lora_tensors(model, is_master=is_master, is_zero3=is_zero3)
+    convert = getattr(type(_family_model_for_export(model)), "vllm_lora_tensors", None)
+    yield from tensors if convert is None else convert(tensors)
+
+
+def _iter_lora_tensors(model: nn.Module, *, is_master: bool, is_zero3: bool) -> WeightIterator:
     if is_zero3:
         raise NotImplementedError("weight_format='lora' does not support ZeRO-3")
     if not is_peft_model(model):
@@ -714,6 +731,10 @@ def iter_model_weights(
 
     ``include_skipped=True`` exports the unmerged PEFT base for a weights-only checkpoint.
     Other full-weight streams refuse trainable LoRA adapters; synchronize those with ``weight_format="lora"``.
+    For checkpoint streams, coordinated sidecar failures raise only on the writer;
+    peers terminate before any further gathers. The checkpoint caller must propagate
+    the writer's status collectively after draining the stream. Ordinary export or
+    collective failures still raise locally and require caller-owned group abort.
     """
     if weight_format not in ("hf", "vllm", "lora"):
         raise ValueError(f"weight_format must be 'hf', 'vllm', or 'lora'; got {weight_format!r}")
@@ -733,7 +754,14 @@ def iter_model_weights(
         if is_zero3:
             raise NotImplementedError(f"weight_format={weight_format!r} does not support ZeRO-3")
         iterator = builder(_family_model_for_export(model))
-        yield from (iterator(include_skipped=True) if weight_format == "hf" and include_skipped else iterator())
+        try:
+            yield from (iterator(include_skipped=True) if weight_format == "hf" and include_skipped else iterator())
+        except CollectiveWeightExportError:
+            if is_master or not include_skipped:
+                raise
+            # The failure was shared before/after all live gathers. Let checkpoint
+            # peers reach the caller's shared writer-status barrier.
+            return
         maybe_complete_broadcast_trainer_inventory(model, is_master=is_master)
         return
 

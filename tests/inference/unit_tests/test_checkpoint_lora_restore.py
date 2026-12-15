@@ -24,7 +24,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from arctic_platform.inference.server import worker as worker_module
+from arctic_platform.inference.server import engine_builder
 from arctic_platform.inference.server.weight_sync.receiver import WeightSyncExtension
 
 TEXT_ONLY_NAME = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
@@ -99,20 +99,11 @@ def _pack(tmp_path):
     return adapter_dir
 
 
-def _worker(engine):
-    cls = worker_module.InferenceWorker.__ray_metadata__.modified_class
-    worker = object.__new__(cls)
-    worker.llm = engine
-    worker._served_checkpoint_lora_dir = None
-    return worker
-
-
 def test_checkpoint_lora_adapter_loads_under_served_names(tmp_path):
     adapter_dir = _pack(tmp_path)
     engine = _Engine(unbound_per_rank=[[], []])
-    worker = _worker(engine)
 
-    asyncio.run(worker._load_checkpoint_lora_adapter(str(adapter_dir)))
+    loaded_lora = asyncio.run(engine_builder._load_checkpoint_lora(engine, str(adapter_dir)))
 
     [request] = engine.requests
     assert request.lora_path != str(adapter_dir)
@@ -121,13 +112,33 @@ def test_checkpoint_lora_adapter_loads_under_served_names(tmp_path):
     assert torch.equal(loaded[SERVED_NAME], torch.ones(2, 2))
     with open(f"{request.lora_path}/adapter_config.json") as f:
         assert json.load(f)["target_modules"] == ["q_proj"]
-    assert worker._active_lora_int_id == 1
+    assert loaded_lora.int_id == 1
+    assert loaded_lora.served_dir.name == request.lora_path
+
+
+def test_the_remapped_adapter_lives_as_long_as_the_engine(tmp_path):
+    import gc
+    import os
+
+    engine = _Engine(unbound_per_rank=[[], []])
+    loaded_lora = asyncio.run(engine_builder._load_checkpoint_lora(engine, str(_pack(tmp_path))))
+    served = loaded_lora.served_dir.name
+    [request] = engine.requests
+
+    # A caller that keeps only the engine still has the directory vLLM reloads an evicted adapter from.
+    del loaded_lora, request
+    gc.collect()
+    assert os.path.isdir(served)
+
+    del engine
+    gc.collect()
+    assert not os.path.exists(served)
 
 
 def test_checkpoint_lora_adapter_tolerates_modules_another_rank_serves(tmp_path):
     engine = _Engine(unbound_per_rank=[["layers.3.self_attn.qkv_proj"], []])
 
-    asyncio.run(_worker(engine)._load_checkpoint_lora_adapter(str(_pack(tmp_path))))
+    asyncio.run(engine_builder._load_checkpoint_lora(engine, str(_pack(tmp_path))))
 
     assert len(engine.requests) == 1
 
@@ -136,4 +147,4 @@ def test_checkpoint_lora_adapter_fails_when_a_module_binds_nowhere(tmp_path):
     engine = _Engine(unbound_per_rank=[["model.layers.0.self_attn.q_proj"], ["model.layers.0.self_attn.q_proj"]])
 
     with pytest.raises(RuntimeError, match="1 module"):
-        asyncio.run(_worker(engine)._load_checkpoint_lora_adapter(str(_pack(tmp_path))))
+        asyncio.run(engine_builder._load_checkpoint_lora(engine, str(_pack(tmp_path))))

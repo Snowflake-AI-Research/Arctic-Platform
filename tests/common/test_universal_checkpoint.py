@@ -20,7 +20,6 @@ import fcntl
 import os
 import re
 import socket
-import subprocess
 import sys
 import textwrap
 import time
@@ -382,8 +381,9 @@ class TestConversion(TestCasePlus):
         root = Path(self.get_auto_remove_tmp_dir())
         _write_checkpoint(root / TAG, dp=2)
         phases = [("1. Extracting ZeRO fragments", 1.5), ("2. Merging slices", 4.0), ("Done!", 9.0)]
-        with mock.patch.object(uc, "_run_converter", return_value=(0, "", phases)), mock.patch.object(
-            uc.time, "monotonic", side_effect=[100.0, 110.0]
+        with (
+            mock.patch.object(uc, "_run_converter", return_value=(0, "", phases)),
+            mock.patch.object(uc.time, "monotonic", side_effect=[100.0, 110.0]),
         ):
             with self.assertLogs(uc.logger, "INFO") as logs:
                 uc.convert_to_universal(str(root / TAG), str(root / "out"))
