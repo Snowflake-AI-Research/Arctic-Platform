@@ -29,7 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
-from arctic_platform.model.implementations.kernels.fused_swiglu import _CLAMP_BOUNDS_INCLUSIVE
+from arctic_platform.model.implementations.kernels import fused_swiglu
 from arctic_platform.model.implementations.moe.routing_weights import scale_rows
 
 _BLOCK_D = 1024
@@ -172,7 +172,7 @@ class _ScoredSwiGLUDownFn(torch.autograd.Function):
                 grad_h.stride(0),
                 0.0 if limit is None else float(limit),
                 HAS_LIMIT=limit is not None,
-                CLAMP_BOUNDS_INCLUSIVE=_CLAMP_BOUNDS_INCLUSIVE,
+                CLAMP_BOUNDS_INCLUSIVE=fused_swiglu._CLAMP_BOUNDS_INCLUSIVE,
                 BLOCK_D=_BLOCK_D,
             )
         if rows < gate_up.shape[0]:
