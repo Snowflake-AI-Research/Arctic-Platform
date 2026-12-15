@@ -45,8 +45,9 @@ that computed it, resuming from the prefix-cache pages and state the sampler reu
 The backward follows the Qwen3 path: each operator's forward is vLLM's kernel, and its backward is the trainer's
 math for the same function at the saved inputs. vLLM's GatedDeltaNet kernels have no backward, so that layer's
 backward recomputes it with the trainer's chunked gated delta rule (``fla``) over whole sequences and
-differentiates that; the prompt/decode split does not change the function, only its rounding. The decoder layers
-after the first are checkpointed in pairs when gradients are enabled.
+differentiates that; the prompt/decode split does not change the function, only its rounding. With activation
+checkpointing the decoder layers after the first are checkpointed in pairs, and the backward's rerun of them computes
+the GatedDeltaNet layers with that chunked rule directly instead of replaying the sampler's decode.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from __future__ import annotations
 import math
 import types
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -765,6 +767,8 @@ class _ForwardContext:
     cos_sin_cache: torch.Tensor
     fa_version: int
     sp_group: Any = None
+    # The backward's rerun of checkpointed layers (:func:`_checkpointed_layers`): its values need not be the sampler's.
+    rebuild_only: bool = False
 
 
 def _to_heads(group, x: torch.Tensor) -> torch.Tensor:
@@ -814,7 +818,10 @@ def _gated_delta_net(layer: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> 
         dims = _GdnDims(
             dims.num_k_heads // sp_size, dims.num_v_heads // sp_size, dims.head_k_dim, dims.head_v_dim, dims.activation
         )
-    core = _GatedDeltaNetCore.apply(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
+    if ctx.rebuild_only:
+        core = _gated_delta_net_core_reference(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
+    else:
+        core = _GatedDeltaNetCore.apply(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
     core = _to_tokens(group, core)
     normed = _GatedRMSNorm.apply(core, z, layer.norm.weight, layer.layer_norm_epsilon)
     return ops.row_parallel_linear(normed.flatten(-2), layer.out_proj.weight, ctx.geometry.tensor_parallel)
@@ -877,6 +884,16 @@ def _decoder_layers(layers: list, hidden: torch.Tensor, residual: torch.Tensor, 
     return hidden, residual
 
 
+def _checkpointed_layers(layers: list, hidden: torch.Tensor, residual: torch.Tensor, ctx: _ForwardContext):
+    """:func:`_decoder_layers` under reentrant activation checkpointing, which runs it twice: without gradients for the
+    logprobs, then in the backward with gradients to rebuild the graph the backward differentiates. The rebuild's
+    values need not be the sampler's, so its GatedDeltaNet layers run the trainer's chunked rule over whole sequences
+    rather than replaying the sampler's decode one token at a time, which costs as long as the longest completion."""
+    if torch.is_grad_enabled():
+        ctx = replace(ctx, rebuild_only=True)
+    return _decoder_layers(layers, hidden, residual, ctx)
+
+
 def _cos_sin_cache(backbone: Any, geometry: _Geometry, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     cache = getattr(backbone, "_vllm_aligned_cos_sin_cache", None)
     if cache is None or cache.device != device or cache.dtype != dtype:
@@ -907,7 +924,8 @@ def aligned_logprobs(
     ``plan`` is a :mod:`~arctic_platform.model.implementations.vllm_aligned.turn_plan` plan, ``[..., tokens, K,
     3]``: each row is then replayed request by request, and ``trained`` is not used. With gradients enabled the
     decoder layers after the first are checkpointed in pairs when the backbone has gradient checkpointing on (the
-    job's ``activation_checkpointing``); a recompute reruns the same kernels, so it reproduces the forward exactly.
+    job's ``activation_checkpointing``); the backward's rerun computes the GatedDeltaNet layers with the trainer's
+    chunked rule (:func:`_checkpointed_layers`).
     """
     backbone = model.model
     geometry: _Geometry = model._vllm_aligned_geometry
@@ -964,7 +982,7 @@ def aligned_logprobs(
         group = layers[start : start + _LAYERS_PER_CHECKPOINT]
         if checkpoint:
             hidden, residual = torch.utils.checkpoint.checkpoint(
-                _decoder_layers, group, hidden, residual, ctx, use_reentrant=False
+                _checkpointed_layers, group, hidden, residual, ctx, use_reentrant=True
             )
         else:
             hidden, residual = _decoder_layers(group, hidden, residual, ctx)
