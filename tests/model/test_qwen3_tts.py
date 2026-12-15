@@ -224,7 +224,9 @@ def test_shards_given_the_whole_batch_counts_add_up_to_its_loss(sft):
 
 
 def test_a_qwen3_tts_checkpoint_loads_through_its_loader(tmp_path):
-    Qwen3TTSForConditionalGeneration(_config()).save_pretrained(tmp_path)
+    torch.manual_seed(0)
+    original = Qwen3TTSSFTModel(Qwen3TTSForConditionalGeneration(_config()).float())
+    original.model.save_pretrained(tmp_path)
     spec = ModelSpec(model_path_or_name=str(tmp_path), dtype="float32", attn_implementation="sdpa")
 
     assert resolve_loader_name(spec) == "qwen3_tts"
@@ -233,6 +235,10 @@ def test_a_qwen3_tts_checkpoint_loads_through_its_loader(tmp_path):
         ModelSpec(model_path_or_name=str(tmp_path), loader="qwen3_tts", dtype="float32", attn_implementation="sdpa")
     ).model
     assert isinstance(model, Qwen3TTSSFTModel)
+    assert model.config.talker_config.rope_scaling["mrope_section"] == [4, 2, 2]
+    batch = build_sft_batch(_rows(), original.config)
+    with torch.no_grad():
+        assert torch.allclose(model(**batch)["loss"], original(**batch)["loss"], atol=1e-5)
     with pytest.raises(ValueError, match="data parallelism only"):
         build_model(
             ModelSpec(

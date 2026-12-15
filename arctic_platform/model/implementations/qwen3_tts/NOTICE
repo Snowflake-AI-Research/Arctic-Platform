@@ -3,8 +3,9 @@ configuration_qwen3_tts.py and modeling_qwen3_tts.py in this package are copies 
 Copyright 2026 The Alibaba Qwen team.
 
 Changes, for training under transformers 5 without the inference package:
-- configuration_qwen3_tts.py: the speaker encoder config takes and forwards **kwargs, so a checkpoint transformers 5
-  saved (its sub-configs carry model_type) loads;
+- configuration_qwen3_tts.py: the speaker encoder config takes and forwards **kwargs, and the talker and code
+  predictor configs read rope_scaling from rope_parameters when it is not given, so a checkpoint transformers 5 saved
+  (its sub-configs carry model_type, and it writes rope_scaling as rope_parameters) loads;
 - removed the Hugging Face download helper, the librosa mel-spectrogram functions, extract_speaker_embedding,
   load_speech_tokenizer and the from_pretrained override that loads the speech tokenizer (reference mel features are
   computed by the client; the checkpoint loads through transformers' from_pretrained);
