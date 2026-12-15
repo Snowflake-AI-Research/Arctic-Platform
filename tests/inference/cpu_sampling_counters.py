@@ -22,7 +22,6 @@ sys.modules['vllm.v1.engine.exceptions'].EngineDeadError = type('EngineDeadError
 sys.modules['vllm.v1.metrics.loggers'].StatLoggerBase = object
 for name in ('SchedulerStats', 'IterationStats', 'MultiModalCacheStats'):
     setattr(sys.modules['vllm.v1.metrics.stats'], name, object)
-sys.modules['ray'].remote = lambda cls: cls
 package = types.ModuleType('arctic_platform.inference.server')
 package.__path__ = [str(ROOT / 'arctic_platform/inference/server')]
 sys.modules[package.__name__] = package
