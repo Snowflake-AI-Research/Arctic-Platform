@@ -27,6 +27,7 @@ from arctic_platform.inference.server.engine_builder import (
     _prepare,
     _start,
     _start_async_llm,
+    resident_lora_request,
 )
 # Re-exported for callers that import it from here; patch it on engine_builder, where the build calls it.
 from arctic_platform.inference.server.engine_builder import _create_async_engine_args  # noqa: F401
@@ -468,7 +469,7 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
     """Give the ``arctic_platform.inference`` logger somewhere to go inside this actor.
 
     DSS installs its structured root pipeline in zone and driver processes, but
-    ``InferenceWorker`` is a plain ``@ray.remote`` actor and nothing configures
+    ``InferenceWorker`` runs as a plain Ray actor and nothing configures
     logging there.  The root logger keeps its default state, so
     ``logging.lastResort`` takes over: WARNING and above, unformatted, and
     everything at INFO discarded.  That is why no ``logger.info`` from
@@ -509,9 +510,8 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
         return f"failed: {exc!r}"
 
 
-@ray.remote
 class InferenceWorker(StreamingWorkerMixin):
-    """Ray actor that hosts an in-process vLLM AsyncLLM engine."""
+    """Hosts an in-process vLLM AsyncLLM engine. ``ReplicaPool`` runs it as a Ray actor."""
 
     _force_routes_enabled = False
 
@@ -546,21 +546,12 @@ class InferenceWorker(StreamingWorkerMixin):
         """LoRARequest for the synced adapter, or None (base serving).
 
         Weight sync already replaced the resident stable id through the adapter
-        manager. ``load_inplace`` stays false so vLLM does not try to load the
-        placeholder ``lora_path`` from disk.
+        manager.
         """
         if self._active_lora_int_id is None:
             return None
-        from vllm.lora.request import LoRARequest
-
         name = self._active_lora_name or f"policy-{self._active_lora_int_id}"
-        return LoRARequest(
-            lora_name=name,
-            lora_int_id=self._active_lora_int_id,
-            lora_path=f"arctic-nccl://{name}",
-            load_inplace=False,
-            is_3d_lora_weight=self._active_lora_is_3d,
-        )
+        return resident_lora_request(self._active_lora_int_id, name, self._active_lora_is_3d)
 
     async def _generate_once(
         self,
