@@ -571,6 +571,19 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
             raise ValueError(f"Inkling2 images: {count} image pad tokens for {features.shape[0]} image tokens")
         return hidden.masked_scatter(pads[..., None].to(hidden.device), features.to(hidden.dtype))
 
+    def _check_no_images(self, input_ids, image_grid_thw, mm_token_type_ids):
+        """Zero tiles are no images: refuse a call that still has images in its grids or pads."""
+        if image_grid_thw is not None and image_grid_thw.numel() and int(image_grid_thw.prod(-1).sum()):
+            raise ValueError(f"Inkling2 images: no pixel_values for image_grid_thw {image_grid_thw.tolist()}")
+        if mm_token_type_ids is not None:
+            count = int((mm_token_type_ids == 1).sum())
+        elif input_ids is not None:
+            count = int((input_ids == self.config.image_token_id).sum())
+        else:
+            count = 0
+        if count:
+            raise ValueError(f"Inkling2 images: {count} image pad tokens for 0 image tokens")
+
     def _batch(self, hidden, attention_mask, position_ids):
         size, length = hidden.shape[:2]
         config, group = self.config, self._sp_group
@@ -626,6 +639,9 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
         if attention_mask is not None and (not torch.is_tensor(attention_mask) or attention_mask.ndim != 2):
             raise ValueError("Inkling2 requires a two-dimensional padding mask")
         hidden = self.embed_norm(inputs_embeds)
+        if pixel_values is not None and pixel_values.shape[0] == 0:
+            self._check_no_images(input_ids, image_grid_thw, mm_token_type_ids)
+            pixel_values = image_grid_thw = None
         if pixel_values is not None:
             hidden = self._merge_images(hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids)
         elif getattr(self, "visual", None) is not None and self._needs_dummy_vision_forward({}):
