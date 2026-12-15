@@ -509,6 +509,10 @@ def _patch_deepspeed_ep_checkpoints(engine_type) -> None:
         )
         if len(parameters) == 0:
             return original_load(self, *args, **kwargs)
+        if getattr(getattr(self, "_config", None), "load_universal_checkpoint", False):
+            # A universal checkpoint has no per-rank expert file or ZeRO archive: DeepSpeed hands each EP rank its
+            # block of experts and rewrites the low-precision weights from the saved fp32 masters.
+            return original_load(self, *args, **kwargs)
         local_state = {}
         legacy_parameters = {}
         restore_legacy_masters = False

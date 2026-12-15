@@ -1059,6 +1059,21 @@ def test_ep_checkpoint_legacy_dense_fallback_for_ep_one(ep_checkpoint_engine, tm
     assert not hasattr(engine, "_ap_ep_legacy_parameters")
 
 
+def test_ep_checkpoint_universal_load_reads_no_expert_or_zero_file(ep_checkpoint_engine, tmp_path):
+    """A universal checkpoint has no per-rank expert shard or ZeRO archive; DeepSpeed restores experts from masters."""
+    engine = ep_checkpoint_engine
+    engine.module.frozen.requires_grad_(True)
+    engine.saved_checkpoint = dict(module={name: value.clone() for name, value in engine.module.state_dict().items()})
+    (tmp_path / "universal").mkdir()
+    engine._config = SimpleNamespace(load_universal_checkpoint=True)
+    assert engine.load_checkpoint(tmp_path, "universal", load_optimizer_states=True)[0] == "loaded"
+    engine._config = SimpleNamespace(load_universal_checkpoint=False)
+    with pytest.raises(FileNotFoundError, match="this rank's ZeRO optimizer file"):
+        engine.load_checkpoint(tmp_path, "universal", load_optimizer_states=True)
+    for attribute in ("_ap_ep_restore_legacy_masters", "_ap_ep_checkpoint_state", "_ap_ep_legacy_parameters"):
+        assert not hasattr(engine, attribute)
+
+
 @pytest.mark.parametrize("optimizer_states", [False, True])
 @pytest.mark.parametrize("zero_files", [False, True])
 def test_ep_checkpoint_legacy_ep_resume_requires_and_restores_zero_masters(
