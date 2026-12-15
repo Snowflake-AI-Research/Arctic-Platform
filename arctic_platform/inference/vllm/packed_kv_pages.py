@@ -59,7 +59,7 @@ def ensure_packed_kv_pages_patch() -> None:
     from vllm.config import VllmConfig
     from vllm.v1.core import kv_cache_planning
     from vllm.v1.engine.core import EngineCore
-    from vllm.v1.kv_cache_interface import MambaSpec, iter_layer_specs
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     post_init = VllmConfig.__post_init__
     if not getattr(post_init, "_arctic_packed_kv_pages", False):
@@ -86,29 +86,32 @@ def ensure_packed_kv_pages_patch() -> None:
 
     original = kv_cache_planning._get_packed_kv_cache_groups
 
-    def _get_packed_kv_cache_groups(vllm_config, kv_cache_spec):
+    # vLLM 0.35 plans from per-layer KVCacheLayerConfigs (spec plus manager policy), not bare specs.
+    def _get_packed_kv_cache_groups(vllm_config, layer_configs):
         enabled = packed_kv_pages_enabled(vllm_config)
-        groups = original(vllm_config, kv_cache_spec)
+        groups = original(vllm_config, layer_configs)
         if not enabled or groups is None or vllm_config.kv_transfer_config is not None:
             return groups
-        states = {name: spec for name, spec in kv_cache_spec.items() if isinstance(spec, MambaSpec)}
+        states = {name: config for name, config in layer_configs.items() if isinstance(config.spec, MambaSpec)}
         # Splitting a mixed-size state bucket can change the repeat count of unrelated groups.
-        page_sizes = {(spec.page_size_bytes, spec.real_page_size_bytes) for spec in states.values()}
+        page_sizes = {(config.spec.page_size_bytes, config.spec.real_page_size_bytes) for config in states.values()}
         if len(page_sizes) != 1:
             return groups
         padded, real = page_sizes.pop()
         if padded == real:
             return groups
-        unpadded = {name: replace(spec, page_size_padded=None) for name, spec in states.items()}
-        candidate = original(vllm_config, kv_cache_spec | unpadded)
+        unpadded = {
+            name: replace(config, spec=replace(config.spec, page_size_padded=None)) for name, config in states.items()
+        }
+        candidate = original(vllm_config, layer_configs | unpadded)
         if candidate is None:
             return groups
 
         def non_mamba_groups(cache_groups):
             return [
-                (group.layer_names, group.kv_cache_spec)
+                (group.layer_names, group.kv_cache_specs, group.manager_config, group.block_size)
                 for group in cache_groups
-                if any(not isinstance(spec, MambaSpec) for spec in iter_layer_specs(group.kv_cache_spec))
+                if any(not isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values())
             ]
 
         if (

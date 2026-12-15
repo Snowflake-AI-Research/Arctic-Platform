@@ -64,10 +64,6 @@ def ensure_mamba_completion_refresh() -> None:
     from vllm.utils.math_utils import cdiv
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 
-    def window_hit_blocks(manager_config, block_size: int) -> int:
-        # Contiguous tail blocks a sliding-window prefix hit needs (SlidingWindowManager.find_longest_cache_hit).
-        return cdiv(manager_config.params.sliding_window - 1, block_size)
-
     original_init = MambaManager.__init__
     original_remove = MambaManager._remove_blocks_in_range
     original_skipped = MambaManager.remove_skipped_blocks
@@ -134,7 +130,8 @@ def ensure_mamba_completion_refresh() -> None:
                 if blocks[idx].is_null:
                     break
                 retiring.append((idx, blocks[idx]))
-            _hold_newest(self, request_id, retiring, window_hit_blocks(self.manager_config, self.block_size))
+            keep = self._contiguous_blocks_for_hit(self.manager_config, self.block_size)
+            _hold_newest(self, request_id, retiring, keep)
             return original_window_remove(self, request_id, first_block, last_block)
 
         def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
@@ -142,10 +139,17 @@ def ensure_mamba_completion_refresh() -> None:
             return original_window_pop(self, request_id)
 
         @classmethod
+        def _contiguous_blocks_for_hit(cls, manager_config, block_size: int) -> int:
+            # Contiguous tail blocks a sliding-window prefix hit needs (SlidingWindowManager.find_longest_cache_hit).
+            # vLLM 0.35 inlines this; the hook lets a subclass with a different hit shape hold what it needs.
+            return cdiv(manager_config.params.sliding_window - 1, block_size)
+
+        @classmethod
         def max_admission_blocks(cls, config, block_size: int, max_in_flight_tokens: int, max_model_len: int):
             cap = original_window_cap(cls, config, block_size, max_in_flight_tokens, max_model_len)
-            # Real-held blocks now include the held tail (+1 as 0.34's widest, EAGLE, case).
-            return None if cap is None else cap + window_hit_blocks(config, block_size) + 1
+            # Real-held blocks now include the held tail (+1 as 0.34's widest, EAGLE, case, which also covers a
+            # window ending inside a block).
+            return None if cap is None else cap + cdiv(config.params.sliding_window - 1, block_size) + 1
 
     MambaCompletionRefreshPatch.apply_patch()
     SlidingWindowCompletionHoldPatch.apply_patch()

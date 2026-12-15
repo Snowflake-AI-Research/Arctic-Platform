@@ -14,12 +14,23 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, p
 from vllm.v1.request import RequestStatus
 
 from arctic_platform.inference.vllm import mamba_completion_refresh
+from arctic_platform.inference.vllm import packed_kv_pages
+from arctic_platform.inference.vllm import window_prefix_hits
 
 
 @pytest.fixture(scope="module", autouse=True)
 def manager_methods():
-    """Patch vLLM's managers once, through the required entry point's helper."""
+    """Patch vLLM's managers once, through the required entry point's helper, with the opt-in KV patches
+    (packed_kv_pages, window_prefix_hits) installed alongside; they stay inert without their keys."""
     mamba_completion_refresh.ensure_mamba_completion_refresh()
+    packed_kv_pages.ensure_packed_kv_pages_patch()
+    window_prefix_hits.ensure_window_prefix_hits_patch()
+
+
+def test_hash_grain_window_holds_the_block_a_hit_inside_a_block_needs():
+    config = SlidingWindowManager.config(sliding_window=2_048)
+    assert SlidingWindowManager._contiguous_blocks_for_hit(config, 640) == 4
+    assert window_prefix_hits.HashGrainSlidingWindowManager._contiguous_blocks_for_hit(config, 640) == 5
 
 
 ns = {

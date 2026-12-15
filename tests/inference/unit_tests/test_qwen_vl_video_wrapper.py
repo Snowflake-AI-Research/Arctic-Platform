@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from arctic_platform.inference.vllm import qwen_vl_video_wrapper as fix
+from tests.inference.real_vllm import use_real_vllm
 
 # nvidia/Cosmos3-Nano's config.json ids.
 START, IMAGE, VIDEO, END = 151652, 151655, 151656, 151653
@@ -139,17 +140,16 @@ def real_vllm(monkeypatch):
     """The real vLLM's Qwen3-VL and Cosmos3 classes, with what the patch sets on them and ``fix._PATCHED`` put back
     after the test.
 
-    Other tests leave stand-in vllm modules in sys.modules, some with an empty __path__; a real vLLM is loaded from
-    a file. Stand-ins are dropped for the test (and restored after) so it imports the real vLLM, or skips without
-    one.
+    Other tests leave stand-in vllm modules in sys.modules, some with an empty __path__; the real vLLM is put in
+    their place for the test (``use_real_vllm``, which imports it once per process), or the test skips without one.
     """
-    stand_in = sys.modules.get("vllm")
-    if stand_in is not None and getattr(stand_in, "__file__", None) is None:
-        for name in [name for name in sys.modules if name == "vllm" or name.startswith("vllm.")]:
-            monkeypatch.delitem(sys.modules, name)
-    pytest.importorskip("vllm")
+    use_real_vllm(monkeypatch, "vllm.model_executor.models.qwen3_vl")
     from vllm.model_executor.models import qwen3_vl
 
+    # vLLM 0.35.0 targets the whole wrapper itself when transformers is 5.25 or later; with the pinned transformers
+    # (5.20.2), whose processor these tests stand in for, it targets the bare video token, as 0.34.0 did.
+    if hasattr(qwen3_vl.Qwen3VLMultiModalProcessor, "_expands_only_video_token"):
+        monkeypatch.setattr(qwen3_vl.Qwen3VLMultiModalProcessor, "_expands_only_video_token", True)
     cosmos3_info = fix._cosmos3_processing_info()
     module = importlib.import_module(cosmos3_info.__module__)
     classes = {qwen3_vl.Qwen3VLMultiModalProcessor, qwen3_vl.Qwen3VLProcessingInfo, cosmos3_info}
@@ -180,6 +180,7 @@ def _real_info(info_cls, hf_processor, model_type="cosmos3_omni"):
     ctx = SimpleNamespace(
         get_hf_config=lambda *args, **kwargs: config,
         get_hf_processor=lambda *args, **kwargs: hf_processor,
+        get_merged_mm_kwargs=lambda kwargs, **_: dict(kwargs),
         get_tokenizer=lambda: None,
     )
     return info_cls(ctx)
@@ -424,3 +425,16 @@ def test_ensure_patches_qwen_without_cosmos3_and_raises_other_import_errors(monk
         fix.ensure_qwen_vl_video_wrapper_fix()
     assert raised.value is broken
     assert not fix._PATCHED
+
+
+def test_real_vllm_wrapper_target_is_kept_when_vllm_already_targets_it(real_vllm, monkeypatch):
+    # transformers 5.25+: vLLM 0.35.0 targets the wrapper first and the bare token after it; the patch leaves that be.
+    processor_cls = real_vllm.qwen3_vl.Qwen3VLMultiModalProcessor
+    if not hasattr(processor_cls, "_expands_only_video_token"):
+        pytest.skip("this vLLM has no wrapper target of its own")
+    monkeypatch.setattr(processor_cls, "_expands_only_video_token", False)
+    fix.ensure_qwen_vl_video_wrapper_fix()
+    processor = object.__new__(processor_cls)
+    processor.info = _real_info(real_vllm.cosmos3_info, _hf_processor())
+    targets = [u.target for u in processor._get_prompt_updates(None, {}, None) if u.modality == "video"]
+    assert targets == [[START, VIDEO, END], [VIDEO]]

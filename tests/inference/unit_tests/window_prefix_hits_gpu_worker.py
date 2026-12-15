@@ -16,13 +16,13 @@ from vllm import LLM, SamplingParams  # noqa: E402
 
 class CacheProbe:
     def cache_probe(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowSpec, iter_layer_specs
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
         groups = []
         for group in self.model_runner.kv_cache_config.kv_cache_groups:
-            for spec in list(iter_layer_specs(group.kv_cache_spec))[:1]:
-                if isinstance(spec, SlidingWindowSpec):
-                    groups.append({"kind": type(spec).__name__, "block_size": spec.block_size})
+            # vLLM 0.35 names a group's policy by its manager, not by a spec subclass.
+            if issubclass(group.manager_cls, SlidingWindowManager):
+                groups.append({"kind": group.manager_cls.__name__, "block_size": group.block_size})
         return {"runner": type(self.model_runner).__module__, "windows": groups}
 
 

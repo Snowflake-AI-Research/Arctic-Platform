@@ -164,6 +164,9 @@ def _is_affected_info(info: Any) -> bool:
 
 
 def _with_wrapper_target(updates: Sequence[Any], wrapper: list[int]) -> list[Any]:
+    if any(getattr(u, "modality", None) == "video" and list(u.target) == wrapper for u in updates):
+        # vLLM 0.35.0 with transformers 5.25+ already targets the wrapper first (bare token as fallback).
+        return list(updates)
     out = []
     for update in updates:
         if getattr(update, "modality", None) == "video":

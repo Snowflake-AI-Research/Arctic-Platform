@@ -72,8 +72,8 @@ class TestWindowPrefixHitsGPU(TestCasePlus):
         for native, patched in zip(results["disabled"]["probe"], results["enabled"]["probe"], strict=True):
             self.assertEqual(native["runner"], "vllm.v1.worker.gpu.model_runner")
             self.assertEqual(patched["runner"], native["runner"])
-            self.assertEqual(native["windows"], [{"kind": "SlidingWindowSpec", "block_size": 640}])
-            self.assertEqual(patched["windows"], [{"kind": "HashGrainSlidingWindowSpec", "block_size": 5120}])
+            self.assertEqual(native["windows"], [{"kind": "SlidingWindowManager", "block_size": 640}])
+            self.assertEqual(patched["windows"], [{"kind": "HashGrainSlidingWindowManager", "block_size": 5120}])
         for native, patched in zip(results["disabled"]["results"], results["enabled"]["results"], strict=True):
             self.assertEqual(native["tokens"], patched["tokens"])
             self.assertEqual(native["cached_tokens"], patched["cached_tokens"])

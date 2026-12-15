@@ -12,9 +12,8 @@ import torch
 
 pytest.importorskip("vllm")
 
-from vllm.config import VllmConfig  # noqa: E402
+from vllm.config import DeviceConfig, VllmConfig  # noqa: E402
 from vllm.config.cache import _layout_from_name  # noqa: E402
-from vllm.config.speculative import SpeculativeConfig  # noqa: E402
 from vllm.model_executor.layers.mamba.abstract import MambaBase  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.utils.hashing import sha256  # noqa: E402
@@ -23,13 +22,17 @@ from vllm.v1.core import kv_cache_planning as planning  # noqa: E402
 from vllm.v1.core import kv_cache_utils  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
 from vllm.v1.engine.core import EngineCore  # noqa: E402
+from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (  # noqa: E402
-    CircularBufferSpec,
+    AttentionSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
     SparseCacheRole,
-    iter_layer_specs,
 )
 from vllm.v1.request import Request  # noqa: E402
 from vllm.v1.worker.utils import allocate_kv_cache  # noqa: E402
@@ -64,19 +67,19 @@ class _Ns:
 
 
 class _Spec:
-    speculator_config = _Ns(num_lookahead_tokens=NUM_SPEC + 1, num_prefill_lookahead_tokens=1)
+    # vLLM 0.35 reads the drafter's lookahead margins from its speculator config.
+    speculator_config = _Ns(
+        num_lookahead_tokens=NUM_SPEC + 1,
+        num_prefill_lookahead_tokens=1,
+        num_hash_lookahead_tokens=0,  # DFlash draft KV does not depend on lookahead tokens
+        num_scheduled_spec_tokens=NUM_SPEC,
+    )
     method = "dflash"
     num_speculative_tokens = NUM_SPEC
     draft_model_config = None
-    disable_eagle_block_drop = False
-    disable_lookahead_block_hashes = False
-    use_eagle = SpeculativeConfig.use_eagle
-    use_dflash = SpeculativeConfig.use_dflash
-    use_dspark = SpeculativeConfig.use_dspark
-    uses_draft_model = SpeculativeConfig.uses_draft_model
-    use_multi_module_mtp = SpeculativeConfig.use_multi_module_mtp
-    needs_eagle_block_drop = SpeculativeConfig.needs_eagle_block_drop
-    use_eagle_block_drop = SpeculativeConfig.use_eagle_block_drop
+
+    def uses_dynamic_speculative_decoding(self):
+        return False
 
 
 class _Config:
@@ -88,6 +91,8 @@ class _Config:
     num_lookahead_tokens = VllmConfig.num_lookahead_tokens
     num_prefill_lookahead_tokens = VllmConfig.num_prefill_lookahead_tokens
     _resolve_num_hash_lookahead_tokens = VllmConfig._resolve_num_hash_lookahead_tokens
+    num_reprefillable_tokens = VllmConfig.num_reprefillable_tokens
+    num_scheduled_spec_tokens = VllmConfig.num_scheduled_spec_tokens
     use_v2_model_runner = True
     diffusion_config = None
     kv_transfer_config = None
@@ -111,7 +116,8 @@ class _Config:
             get_resolved_kv_cache_layout=lambda: LAYOUT,
         )
         self.scheduler_config = _Ns(
-            max_num_batched_tokens=BATCH_TOKENS, async_scheduling=True, disable_hybrid_kv_cache_manager=False
+            max_num_batched_tokens=BATCH_TOKENS, async_scheduling=True, async_scheduling_depth=2,
+            disable_hybrid_kv_cache_manager=False,
         )
         self.attention_config = _Ns(hisparse_config=None)
         self.device_config = _Ns(device_type="cuda")
@@ -120,7 +126,7 @@ class _Config:
 
 
 def layer_specs(dcp, draft):
-    """Per-layer specs as the workers report them; ``draft`` is the draft KV dtype or None."""
+    """Per-layer KV cache configs as the workers report them; ``draft`` is the draft KV dtype or None."""
     num_spec = 0 if draft is None else NUM_SPEC
     specs = {}
     for i in range(45):
@@ -135,24 +141,37 @@ def layer_specs(dcp, draft):
                 cache_role=SparseCacheRole.INDEXER, tokens_per_state=4, block_stride_alignment=4224,
             )
             ring = 4 * (1 << (cdiv(4 + num_spec, 4) - 1).bit_length())
-            tail = CircularBufferSpec(
+            # vLLM 0.35: a tail ring is an attention page allocated by the circular-buffer manager.
+            tail = AttentionSpec(
                 block_size=ring, num_kv_heads=2, head_size=128, head_size_v=0, dtype=torch.bfloat16, dcp_sharded=False
             )
-            specs |= {f"{name}.attn": latent, f"{name}.index": index, f"{name}.tail": tail}
+            specs |= {
+                f"{name}.attn": FullAttentionManager.layer_config(latent),
+                f"{name}.index": FullAttentionManager.layer_config(index),
+                f"{name}.tail": CircularBufferManager.layer_config(tail),
+            }
         else:
-            specs[f"{name}.mamba"] = MambaSpec(
+            state = MambaSpec(
                 shapes=((3 + num_spec, 3073), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32),
-                state_alignment=16, block_stride_alignment=16,
-                block_size=BLOCK, page_size_padded=MAMBA_PADDED_PAGE, mamba_cache_mode="align",
-                num_speculative_blocks=num_spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16,
+                state_alignment=16, block_stride_alignment=16, block_size=BLOCK, page_size_padded=MAMBA_PADDED_PAGE,
+            )
+            specs[f"{name}.mamba"] = MambaManager.layer_config(
+                state, enable_prefix_caching=True, num_speculative_blocks=num_spec, num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=16,
             )
     if draft is not None:
         for j in range(5):
-            specs[f"draft.layers.{j}.attn"] = SlidingWindowSpec(
-                block_size=BLOCK, num_kv_heads=1, head_size=128, dtype=draft, sliding_window=WINDOW, is_draft=True,
-                dcp_sharded=dcp == 1,
+            window = AttentionSpec(
+                block_size=BLOCK, num_kv_heads=1, head_size=128, dtype=draft, dcp_sharded=dcp == 1,
+            )
+            specs[f"draft.layers.{j}.attn"] = replace(
+                SlidingWindowManager.layer_config(window, sliding_window=WINDOW), is_draft=True
             )
     return specs
+
+
+def _with_spec(config, **changes):
+    return replace(config, spec=replace(config.spec, **changes))
 
 
 def plan(dcp, draft, packed):
@@ -166,21 +185,18 @@ def plan(dcp, draft, packed):
 
 def charge(cfg, config):
     """Blocks per request at max_model_len, per group, as the planner charges them."""
-    return [
-        cdiv(g.kv_cache_spec.max_memory_usage_bytes(cfg), g.kv_cache_spec.page_size_bytes)
-        for g in config.kv_cache_groups
-    ]
+    return [g.max_allocated_blocks_per_request(cfg) for g in config.kv_cache_groups]
 
 
 def group_kinds(config):
-    return [type(next(iter(iter_layer_specs(g.kv_cache_spec)))).__name__ for g in config.kv_cache_groups]
+    return [g.manager_cls.__name__ for g in config.kv_cache_groups]
 
 
 def non_mamba(config):
     return [
-        (g.layer_names, g.kv_cache_spec)
+        (g.layer_names, g.kv_cache_specs, g.manager_config)
         for g, kind in zip(config.kv_cache_groups, group_kinds(config))
-        if kind != "MambaSpec"
+        if kind != "MambaManager"
     ]
 
 
@@ -211,12 +227,13 @@ def test_uniform_pages_keep_native_groups(layout):
 @pytest.mark.parametrize("value", ["true", 1, None, []])
 def test_non_boolean_option_is_rejected_at_config_creation(value):
     with pytest.raises(ValueError, match="arctic_packed_kv_pages.*boolean"):
-        VllmConfig(additional_config={PACKED_KV_PAGES_KEY: value})
+        VllmConfig(device_config=DeviceConfig(device="cpu"), additional_config={PACKED_KV_PAGES_KEY: value})
 
 
 @pytest.mark.parametrize("value", [True, False])
 def test_boolean_option_is_accepted_at_config_creation(value):
-    assert VllmConfig(additional_config={PACKED_KV_PAGES_KEY: value}).additional_config[PACKED_KV_PAGES_KEY] is value
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"), additional_config={PACKED_KV_PAGES_KEY: value})
+    assert config.additional_config[PACKED_KV_PAGES_KEY] is value
 
 
 def test_prebuilt_config_is_revalidated_before_cache_initialization():
@@ -240,7 +257,7 @@ def test_mixed_state_sizes_keep_the_sliding_window_group():
     specs = {f"{role}{i}": layers[f"model.layers.3.{role}"] for i in range(2) for role in ("attn", "index")}
     specs.update({f"sw{i}": layers["draft.layers.0.attn"] for i in range(3)})
     for i, width in enumerate((4096, 4096, 8192, 8192, 8192, 8192)):
-        specs[f"state{i}"] = replace(layers["model.layers.0.mamba"], shapes=((width,),), dtypes=(torch.float32,))
+        specs[f"state{i}"] = _with_spec(layers["model.layers.0.mamba"], shapes=((width,),), dtypes=(torch.float32,))
     groups = planning.get_global_kv_cache_groups(cfg, [specs])
     assert [g.layer_names for g in groups if "sw0" in g.layer_names] == [["sw0", "sw1", "sw2"]]
     cfg.additional_config.clear()
@@ -253,7 +270,7 @@ def test_regrouping_other_layers_falls_back_to_native():
     specs = {"attn": layers["model.layers.3.attn"]}
     specs.update({f"sw{i}": layers["draft.layers.0.attn"] for i in range(9)})
     specs.update({
-        f"state{i}": replace(layers["model.layers.0.mamba"], page_size_padded=1_310_720)
+        f"state{i}": _with_spec(layers["model.layers.0.mamba"], page_size_padded=1_310_720)
         for i in range(12)
     })
     native = planning.get_global_kv_cache_groups(cfg, [specs])
@@ -262,7 +279,7 @@ def test_regrouping_other_layers_falls_back_to_native():
     enabled = planning.get_global_kv_cache_groups(cfg, [specs])
     assert enabled == native
     assert planning._pool_bytes_per_block(cfg, enabled) == native_stride
-    assert sum(isinstance(next(iter(iter_layer_specs(g.kv_cache_spec))), SlidingWindowSpec) for g in native) == 3
+    assert sum(g.manager_cls is SlidingWindowManager for g in native) == 3
 
 
 def test_changed_slab_width_falls_back_to_native():
@@ -270,7 +287,7 @@ def test_changed_slab_width_falls_back_to_native():
     layers = layer_specs(1, torch.bfloat16)
     specs = {
         "attn": layers["model.layers.3.attn"],
-        "state": replace(layers["model.layers.0.mamba"], page_size_padded=1_310_720),
+        "state": _with_spec(layers["model.layers.0.mamba"], page_size_padded=1_310_720),
     }
     native = planning.get_global_kv_cache_groups(cfg, [specs])
     native_stride = planning._pool_bytes_per_block(cfg, native)
@@ -285,10 +302,10 @@ def test_mamba_groups_charge_their_state_bytes(dcp, draft):
     cfg, before, stride = plan(dcp, draft, packed=False)
     _, after, packed_stride = plan(dcp, draft, packed=True)
     # Unpadded, 12 or 13 states share the slab the attention group sets: 3 Mamba groups, not 4.
-    assert group_kinds(before).count("MambaSpec") == 4
-    assert group_kinds(after).count("MambaSpec") == 3
+    assert group_kinds(before).count("MambaManager") == 4
+    assert group_kinds(after).count("MambaManager") == 3
     for group in after.kv_cache_groups:
-        for spec in iter_layer_specs(group.kv_cache_spec):
+        for spec in group.kv_cache_specs.values():
             if isinstance(spec, MambaSpec):
                 assert spec.page_size_bytes == spec.real_page_size_bytes
     # The slab, every other group, the block sizes and the prefix-cache alignment do not move.
@@ -326,14 +343,14 @@ def test_allocation_matches_the_charge(dcp, draft, packed):
     and with the key a Mamba page is exactly its state bytes."""
     cfg, planned, stride = plan(dcp, draft, packed)
     # The same placement the workers make, at 3 blocks so it fits in host memory.
-    config = planning.get_kv_cache_config_from_groups(cfg, planned.kv_cache_groups, 3 * stride)
+    config = planning.get_kv_cache_config_from_groups(cfg, planned.kv_cache_groups, 3)
     caches = allocate_kv_cache(config, torch.device("cpu"), LAYOUT)
     base = min(t.untyped_storage().data_ptr() for t in caches.values())
     assert {t.untyped_storage().nbytes() for t in caches.values()} == {config.num_blocks * stride}
     for group in config.kv_cache_groups:
         spans = []
         for name in group.layer_names:
-            spec = planning._get_per_layer_spec(group, name)
+            spec = group.kv_cache_specs[name]
             view = caches[name]
             assert view.stride(0) * view.element_size() == stride
             start = view[0].data_ptr() - base
@@ -358,7 +375,7 @@ def test_allocation_matches_the_charge(dcp, draft, packed):
             spans.append((start, start + spec.page_size_bytes))
         spans.sort()
         assert all(end <= nxt for (_, end), (nxt, _) in zip(spans, spans[1:]))
-        assert spans[-1][1] - spans[0][0] <= group.kv_cache_spec.page_size_bytes
+        assert spans[-1][1] - spans[0][0] <= group.page_size_bytes
 
 
 def _request(request_id, tokens, block_hasher):
@@ -385,12 +402,11 @@ def _two_turns(dcp, draft, packed):
         hash_block_size=hash_block,
         max_in_flight_tokens=cfg.max_in_flight_tokens,
         enable_caching=True,
-        num_prefill_lookahead=cfg.num_prefill_lookahead_tokens,
         num_hash_lookahead_tokens=cfg.num_hash_lookahead_tokens,
         dcp_world_size=dcp,
     )
     windows = [
-        mgr for mgr in manager.coordinator.single_type_managers if isinstance(mgr.kv_cache_spec, SlidingWindowSpec)
+        mgr for mgr in manager.coordinator.single_type_managers if isinstance(mgr, SlidingWindowManager)
     ]
     peak = [0] * len(windows)
     prompt = [i % 50_000 + 1 for i in range(3 * 5_120 + 900)]

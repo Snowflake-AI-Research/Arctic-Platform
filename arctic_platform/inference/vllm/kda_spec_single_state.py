@@ -24,7 +24,7 @@ Refused with the key: resumable (streaming-input) requests, which vLLM re-adds w
 pages and resumes from the state after the verify's first token rather than the accepted one;
 and KV transfer connectors, whose transfers are not ordered after the post-sampling writes.
 
-Enable through vLLM's ``additional_config`` (V2 model runner, align or none Mamba cache mode):
+Enable through vLLM's ``additional_config`` (V2 model runner, with or without Mamba prefix caching):
 
     vllm serve ... --additional-config '{"arctic_kda_spec_single_state": true}'
 
@@ -65,8 +65,6 @@ def _refuse_unsupported(vllm_config: Any) -> None:
         reasons.append("pipeline parallel size 1")
     if cache_config.use_replayssm or cache_config.use_kda_recoverssm:
         reasons.append("ReplaySSM / RecoverSSM disabled")
-    if cache_config.mamba_cache_mode not in ("align", "none"):
-        reasons.append("mamba_cache_mode 'align' or 'none'")
     if vllm_config.kv_transfer_config is not None:
         reasons.append("no KV transfer connector (its transfers are not ordered after the post-sampling writes)")
     if reasons:
@@ -139,7 +137,8 @@ def _replay_accepted(
     """Store each speculative row's accepted state (and align-mode boundary state) after sampling."""
     from vllm.utils.torch_utils import async_tensor_h2d
 
-    align = model_state.cache_config.mamba_cache_mode == "align"
+    # vLLM 0.35.0 has no mamba_cache_mode: its prefix-caching path is 0.34.0's "align" mode.
+    align = model_state.prefix_caching
     for group in step:
         metadata = group.metadata
         num_rows = metadata.num_spec_decodes
@@ -248,8 +247,10 @@ def ensure_kda_spec_single_state_patch() -> None:
             return original_recurrent(**kwargs)
         return _verify_without_state_stores(original_recurrent, layer, **kwargs)
 
-    def get_kv_cache_spec(self, vllm_config):
-        return replace(type(self).get_kv_cache_spec(self, vllm_config), num_speculative_blocks=0)
+    def get_kv_cache_config(self, vllm_config):
+        # vLLM 0.35.0 keeps num_speculative_blocks in the manager's params, not in the MambaSpec.
+        config = type(self).get_kv_cache_config(self, vllm_config)
+        return replace(config, manager_config=config.manager_config.replace_params(num_speculative_blocks=0))
 
     def forward_core(self, *args, **kwargs):
         token = _ACTIVE_LAYER.set(self)
@@ -276,7 +277,7 @@ def ensure_kda_spec_single_state_patch() -> None:
             torch.empty(tokens, 3 * heads * dim + heads + 2 * dim, **empty),
             torch.empty(1, tokens, heads, dim, **empty),
         )
-        self.get_kv_cache_spec = MethodType(get_kv_cache_spec, self)
+        self.get_kv_cache_config = MethodType(get_kv_cache_config, self)
         self._forward = MethodType(patched_forward, self)
 
     original_builder_init = GDNAttentionMetadataBuilder.__init__
