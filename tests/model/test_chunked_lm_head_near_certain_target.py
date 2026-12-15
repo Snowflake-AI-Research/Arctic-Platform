@@ -201,16 +201,16 @@ def test_near_certain_target_with_bfloat16_lm_head(kind, margin):
 
 @pytest.mark.parametrize("kind", ["dense", "moe"])
 @pytest.mark.parametrize("shift", [8.0, 32.0, 64.0])
-@pytest.mark.parametrize("tail", [False, True])
-def test_common_shift_gradient(kind, shift, tail):
-    h = torch.tensor([[[1.0, 0.0]]], requires_grad=True)
-    w = torch.tensor([[shift, 1.0], [shift, -1.0]])
+@pytest.mark.parametrize("tail, second", [(False, 0.0), (True, 0.0), (True, 1.0)])
+def test_common_shift_gradient(kind, shift, tail, second):
+    h = torch.tensor([[[1.0, second]]], requires_grad=True)
+    w = torch.tensor([[shift, 0.0], [shift, -17.0]])
     labels = torch.tensor([[0]])
     ref = h.detach().double().requires_grad_()
     log_probs = (ref @ w.double().T).log_softmax(-1)
     # With only padding, the tail covers the entire vocabulary.
     group_ids = torch.tensor([[[-1]]]) if tail else None
-    expected = log_probs.logsumexp(-1) if tail else log_probs[..., 0]
+    expected = ref[..., 0] * 0 if tail else log_probs[..., 0]
     expected.sum().backward()
     if kind == "moe":
         head = FusedOutputLinear(2, 2, 1, fp32_lm_head=True)

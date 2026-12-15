@@ -182,6 +182,8 @@ class GroupedLogProbAccumulator:
         rows = slice(token_start, token_end)
         finite_groups = torch.isfinite(self.groups[rows])
         candidate_gradients = torch.where(finite_groups, group_gradients[rows], 0.0)
+        # Without finite candidates the tail has constant log probability zero.
+        candidate_gradients[:, -1].masked_fill_(~finite_groups[:, :-1].any(-1), 0.0)
         normalizer_gradients = logprob_gradients + candidate_gradients.sum(-1)
         state = _GroupGradientChunk(
             rows,
