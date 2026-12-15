@@ -1844,7 +1844,7 @@ def _broadcast_replica(monkeypatch, fault):
             return ranks
 
     worker = SimpleNamespace(llm=FakeLLM(), abort_all_streams=_noop_abort_all_streams)
-    worker_class = InferenceWorker.__ray_metadata__.modified_class
+    worker_class = InferenceWorker
     return asyncio.run(worker_class.sync_weights_broadcast(worker, "127.0.0.1", 1234, 1, 5))
 
 
@@ -1995,7 +1995,7 @@ def test_worker_gathers_full_and_loaded_parameter_traces(monkeypatch):
             ]
 
     monkeypatch.setenv("ARCTIC_INFERENCE_DUMP_PARAM_L2", "1")
-    worker_class = InferenceWorker.__ray_metadata__.modified_class
+    worker_class = InferenceWorker
     result = asyncio.run(
         worker_class.sync_weights_broadcast(
             SimpleNamespace(
@@ -2060,7 +2060,7 @@ def test_broadcast_sync_reports_every_rank_memory(monkeypatch):
                 results.append(getattr(extension, method)(*args))
             return results
 
-    worker_class = InferenceWorker.__ray_metadata__.modified_class
+    worker_class = InferenceWorker
     result = asyncio.run(
         worker_class.sync_weights_broadcast(
             SimpleNamespace(llm=FakeLLM(), abort_all_streams=_noop_abort_all_streams), "127.0.0.1", 1234, 1, 3
