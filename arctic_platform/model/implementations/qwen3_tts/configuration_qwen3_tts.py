@@ -212,6 +212,9 @@ class Qwen3TTSTalkerCodePredictorConfig(PretrainedConfig):
         num_code_groups=32,
         **kwargs,
     ):
+        if rope_scaling is None:
+            # transformers 5 saves rope_scaling under the name rope_parameters.
+            rope_scaling = kwargs.pop("rope_parameters", None)
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
@@ -404,6 +407,9 @@ class Qwen3TTSTalkerConfig(PretrainedConfig):
         codec_language_id=None,
         **kwargs,
     ):
+        if rope_scaling is None:
+            # transformers 5 saves rope_scaling under the name rope_parameters.
+            rope_scaling = kwargs.pop("rope_parameters", None)
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
