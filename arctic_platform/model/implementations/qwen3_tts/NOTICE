@@ -12,7 +12,8 @@ Changes, for training under transformers 5 without the inference package:
 - default RoPE uses a local copy of transformers 4.57's computation (transformers 5 dropped "default" from
   ROPE_INIT_FUNCTIONS), and _init_weights recomputes the inv_freq buffer (transformers 5 materializes it empty);
 - create_causal_mask is called with transformers 5's argument names, and _tied_weights_keys is an empty mapping
-  (transformers 5's form; nothing was tied before either).
+  (transformers 5's form; nothing was tied before either);
+- modeling_qwen3_tts.py is marked for mypy to skip (its upstream annotations do not type-check).
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use these files except in compliance with
 the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0. Unless required by

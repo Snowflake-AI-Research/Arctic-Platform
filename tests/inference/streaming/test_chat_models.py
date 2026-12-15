@@ -47,6 +47,12 @@ LOADER_ARCHITECTURES = {
     "deepseek_v41": {"DeepseekV41ForCausalLM"},
     # The frozen target is any model the other loaders list; the loader trains the draft.
     "dflash2": {"DFlash2DraftModel"},
+    # The whole speech model; its talker and code predictor are its parts, never loaded alone.
+    "qwen3_tts": {
+        "Qwen3TTSForConditionalGeneration",
+        "Qwen3TTSTalkerForConditionalGeneration",
+        "Qwen3TTSTalkerCodePredictorModelForConditionalGeneration",
+    },
 }
 # Trainable architectures deliberately left without chat mode, with the reason.
 TRAINED_WITHOUT_CHAT: dict[str, str] = {
@@ -56,6 +62,14 @@ TRAINED_WITHOUT_CHAT: dict[str, str] = {
     "DeepseekV41ForCausalLM": (
         "V4.1 spaces its DSML tool-call tags and takes a numeric reasoning budget; "
         "vLLM's deepseek_v4 parsers read neither"
+    ),
+    **dict.fromkeys(
+        (
+            "Qwen3TTSForConditionalGeneration",
+            "Qwen3TTSTalkerForConditionalGeneration",
+            "Qwen3TTSTalkerCodePredictorModelForConditionalGeneration",
+        ),
+        "a text-to-speech model: it generates audio codes from text, never a chat reply",
     ),
 }
 
