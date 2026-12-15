@@ -35,8 +35,10 @@ MXFP8_BLOCK = 32
 def weight_targets(name: str) -> list[tuple[str, Literal["gate", "up"] | None]]:
     """Model parameters a checkpoint tensor fills, with the gate or up rows of an interleaved ``w13_weight``.
 
-    Block scales are read with their weights, and the vision tower is not trained.
+    Block scales are read with their weights. The vision tower's ``model.visual.*`` keeps its name.
     """
+    if name.startswith("model.visual."):
+        return [(name, None)]
     if not name.startswith("model.llm.") or name.endswith("_weight_scale"):
         return []
     if name == "model.llm.unembed.weight":
