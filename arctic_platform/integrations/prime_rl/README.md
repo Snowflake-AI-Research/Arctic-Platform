@@ -98,8 +98,8 @@ teacher's, on that GPU type; unset, Cortex uses its default.
 
 prime-rl's `opd` algorithm trains each sampled token toward a frozen teacher: the teacher
 prefill-scores every rollout, and the token's training signal is `log pi_teacher - log pi`
-(the `ref_kl` loss component). On Cortex each teacher is its own Cortex **sampling job**,
-fronted by a local **teacher proxy** (`teacher.py`) that the unmodified orchestrator talks to
+(the `ref_kl` loss component). On Cortex each teacher is a Cortex **sampling sub-job** (its own
+job's, or the policy's job's; see [Teacher layouts](#teacher-layouts)), fronted by a local **teacher proxy** (`teacher.py`) that the unmodified orchestrator talks to
 as if it were a vLLM server. Per-env `algo` blocks give every env its own teacher
 (multi-teacher OPD).
 
@@ -160,6 +160,30 @@ it starts one proxy per teacher and waits until each answers `/health`; a proxy 
 healthy after scoring one sequence end to end. Only then does it start the orchestrator.
 On exit it cancels every job it created, unless `cortex.keep_job` is set. Proxy logs go to
 `logs/teachers/<name>.log`.
+
+### Teacher layouts
+
+`cortex.teacher_layout` chooses where the teachers' sampling sub-jobs run:
+
+- `separate` (the default): each teacher is a sampling-only job of its own, as above.
+- `same_job`: every teacher is a sampling sub-job of the policy's job. The job holds the
+  training sub-job (`training:0`), the policy's sampler (`sampling:0`), then one sampling
+  sub-job per teacher in `[[cortex.teachers]]` order (`sampling:1`, `sampling:2`, ...). Each
+  teacher sub-job is built as its separate job's would be: its own model, GPUs, context, vLLM
+  settings and `external_stage_path` or `checkpoint_id`.
+
+| | `separate` | `same_job` |
+|---|---|---|
+| Jobs to create, wait for and cancel | The policy's, plus one per teacher | The policy's |
+| Placement | Each job on its own; one can idle while another queues | All sub-jobs placed together |
+| Reuse | A teacher can attach to a running job (`job_id`) | Teachers live and die with the policy's job |
+| Hardware | `cortex.hardware`, per job | `cortex.hardware`, shared by every sub-job |
+
+Under `same_job` each proxy attaches to its sub-job of the policy's job and names it on every
+scoring request, the worker names `sampling:0` on every generation, and weight syncs update
+`sampling:0` only. A teacher cannot set `job_id`. The dry run writes the one job body with the
+teachers in it; every launch logs each sub-job's GPUs. `cortex_job.json` records each teacher as
+`{"job_id": <policy job>, "sub_job": "sampling:N", "created": ...}`.
 
 ### Teacher proxy
 
@@ -426,6 +450,8 @@ Then:
   `cortex.poll_timeout` for v_N, because the worker offers it only after the load.
 - **Teachers** are frozen and keep no state. They are re-created, or attached as configured;
   `job = "attach"` also reattaches teacher jobs of the previous launch that are still running.
+  Under `same_job` they come with the policy's job. An attaching resume keeps the previous
+  launch's `teacher_layout` and teacher order.
 - **W&B.** The launch reuses the run id from `cortex_job.json`, so W&B resumes the same run.
 - **Launch history.** Each launch appends its jobs to `cortex_jobs.jsonl`. On the version above
   the previous launch's logs move to `logs/attempt_K/`.

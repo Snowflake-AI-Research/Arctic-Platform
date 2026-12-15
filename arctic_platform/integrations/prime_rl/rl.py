@@ -76,7 +76,9 @@ from .config import CortexWorkerConfig
 from .config import CortexWorkerResume
 from .jobs import CortexJobs
 from .jobs import job_body
+from .jobs import sub_job_table
 from .jobs import teacher_job_body
+from .jobs import teacher_sub_job_indices
 from .proof import RUN_FILE
 from .proof import ProofRecorder
 from .proof import check_fresh
@@ -198,6 +200,32 @@ def previous_job(entry: dict[str, Any] | None) -> tuple[str | None, bool]:
     return entry["job_id"], bool(entry.get("created"))
 
 
+def teacher_entry(job_id: str, created: bool, sub_job_index: int | None) -> dict[str, Any]:
+    """A teacher's entry in ``cortex_job.json``: its job, and under ``same_job`` its sub-job of the policy's."""
+    if sub_job_index is None:
+        return {"job_id": job_id, "created": created}
+    return {"job_id": job_id, "sub_job": f"sampling:{sub_job_index}", "created": created}
+
+
+def check_attached_layout(config: CortexRLConfig, previous: dict[str, Any] | None) -> None:
+    """An attaching resume serves the teachers where the previous launch did: from the policy's job's
+    sub-jobs under ``same_job``, from jobs of their own under ``separate``."""
+    indices = teacher_sub_job_indices(config)
+    entries = (previous or {}).get("teachers") or {}
+    for teacher in config.cortex.teachers:
+        entry = entries.get(teacher.name)
+        if entry is None:
+            continue
+        expected = f"sampling:{indices[teacher.name]}" if teacher.name in indices else None
+        if entry.get("sub_job") != expected:
+            where = f"sub-job {entry['sub_job']} of the policy's job" if entry.get("sub_job") else "a job of its own"
+            raise ValueError(
+                f"cortex.resume.job = 'attach': the previous launch served teacher {teacher.name!r} from {where}, "
+                f"which teacher_layout = {config.cortex.teacher_layout!r} with this teacher order does not; keep "
+                "the previous launch's layout and teachers, or resume with job = 'new'."
+            )
+
+
 def configure_orchestrator(config: CortexRLConfig, plan: ResumePlan | None) -> None:
     """Checkpoint the orchestrator with the Cortex checkpoints, and resume it from the record's state."""
     orchestrator = config.orchestrator
@@ -251,11 +279,14 @@ def teacher_body_path(config_dir: Path, teacher: CortexTeacherConfig) -> Path:
     return config_dir / TEACHERS_DIR / teacher_file(teacher, "_job_body.json")
 
 
-def write_teacher_config(config: CortexRLConfig, teacher: CortexTeacherConfig, job_id: str, config_dir: Path) -> Path:
+def write_teacher_config(
+    config: CortexRLConfig, teacher: CortexTeacherConfig, job_id: str, config_dir: Path, sub_job_index: int = 0
+) -> Path:
     proxy = CortexTeacherProxyConfig(
         cortex=config.cortex,
         teacher=teacher,
         job_id=job_id,
+        sub_job_index=sub_job_index,
         max_model_len=config.teacher_max_seq_len(teacher),
         log_level=config.log.level or os.environ.get("PRIME_LOG_LEVEL", "info"),
     )
@@ -358,6 +389,14 @@ def log_message(config: CortexRLConfig, log_dir: Path) -> str:
     return message
 
 
+def sub_job_message(config: CortexRLConfig) -> str:
+    rows = sub_job_table(config)
+    lines = [f"  {job:<28}{sub_job:<13}{serves:<28}{gpus:>3} GPUs" for job, sub_job, serves, gpus in rows]
+    total, count = sum(row[3] for row in rows), len({row[0] for row in rows})
+    header = f"GPUs by sub-job ({count} jobs, {total} GPUs, teacher_layout = {config.cortex.teacher_layout}):"
+    return "\n".join([header, *lines])
+
+
 def shared_wandb_env(config: CortexRLConfig) -> dict[str, str]:
     """Shared W&B mode, as under ``rl``: the worker logs the trainer side of one run."""
     if SAMPLE_LINE:
@@ -415,9 +454,15 @@ def cortex_rl(config: CortexRLConfig) -> None:
             )
         if owned:
             inherited.append(policy_job)
-    # Teachers are frozen: a resume re-creates them, or attaches to them as the policy job.
+    # Teachers are frozen: a resume re-creates them, or attaches to them as the policy job. Under same_job
+    # they are sub-jobs of the policy's job, and come with it.
+    indices = teacher_sub_job_indices(config)
+    separate = [teacher for teacher in config.cortex.teachers if teacher.name not in indices]
+    # An explicit cortex.job_id, not the previous launch, names the job same_job teachers come with.
+    if attach and not (indices and config.cortex.job_id is not None):
+        check_attached_layout(config, previous)
     teacher_job_ids: dict[str, str | None] = {}
-    for teacher in config.cortex.teachers:
+    for teacher in separate:
         teacher_job = teacher.job_id
         if teacher_job is None and attach:
             teacher_job, owned = previous_job(((previous or {}).get("teachers") or {}).get(teacher.name))
@@ -425,11 +470,13 @@ def cortex_rl(config: CortexRLConfig) -> None:
                 inherited.append(teacher_job)
         teacher_job_ids[teacher.name] = teacher_job
     if plan is not None and not attach and previous is not None:
-        left = [
-            entry["job_id"]
-            for entry in [previous, *(previous.get("teachers") or {}).values()]
-            if entry.get("created") and not entry.get("cancelled")
-        ]
+        left = list(
+            dict.fromkeys(
+                entry["job_id"]
+                for entry in [previous, *(previous.get("teachers") or {}).values()]
+                if entry.get("created") and not entry.get("cancelled")
+            )
+        )
         if left:
             logger.warning(f"The previous launch did not cancel its Cortex jobs {left}, which may still hold GPUs")
 
@@ -438,9 +485,10 @@ def cortex_rl(config: CortexRLConfig) -> None:
         check_fresh(proof_dir)
     body = job_body(config, load_optimizer_states=plan is None or plan.restores_optimizer)
     (config_dir / CORTEX_JOB_BODY).write_text(json.dumps(body, indent=2))
-    components: list[tuple[str, Path | str]] = [("Cortex job", config_dir / CORTEX_JOB_BODY)]
+    label = "Cortex job (with teachers)" if indices else "Cortex job"
+    components: list[tuple[str, Path | str]] = [(label, config_dir / CORTEX_JOB_BODY)]
     teacher_bodies = {}
-    for teacher in config.cortex.teachers:
+    for teacher in separate:
         if teacher_job_ids[teacher.name] is None:
             teacher_bodies[teacher.name] = teacher_job_body(config, teacher)
             path = teacher_body_path(config_dir, teacher)
@@ -449,6 +497,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
     if teacher_bodies:
         components.append(("Teacher jobs", config_dir / TEACHERS_DIR / "*_job_body.json"))
     logger.info(f"Configs:\n{config_message(config, config_dir, components)}")
+    logger.info(sub_job_message(config))
     if config.dry_run:
         logger.success("Dry run complete. To start the run, remove --dry-run from your command.")
         return
@@ -503,8 +552,12 @@ def cortex_rl(config: CortexRLConfig) -> None:
         # Create every job before waiting on any, so they are placed in parallel.
         job_id = create_or_attach("policy", body, policy_job)
         teacher_jobs = {
-            teacher.name: create_or_attach(
-                f"teacher {teacher.name}", teacher_bodies.get(teacher.name), teacher_job_ids[teacher.name]
+            teacher.name: (
+                job_id
+                if teacher.name in indices
+                else create_or_attach(
+                    f"teacher {teacher.name}", teacher_bodies.get(teacher.name), teacher_job_ids[teacher.name]
+                )
             )
             for teacher in config.cortex.teachers
         }
@@ -512,7 +565,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
             "job_id": job_id,
             "created": job_id in created_jobs,
             "teachers": {
-                name: {"job_id": teacher_job, "created": teacher_job in created_jobs}
+                name: teacher_entry(teacher_job, teacher_job in created_jobs, indices.get(name))
                 for name, teacher_job in teacher_jobs.items()
             },
             "run_id": os.environ["PRL_RUN_ID"],
@@ -523,12 +576,14 @@ def cortex_rl(config: CortexRLConfig) -> None:
         (run_dir / CORTEX_JOB).write_text(json.dumps(record, indent=2))
         with open(run_dir / CORTEX_JOBS, "a") as file:
             file.write(json.dumps({**record, "launched_at": time.time()}) + "\n")
-        for each_job in [job_id, *teacher_jobs.values()]:
+        for each_job in dict.fromkeys([job_id, *teacher_jobs.values()]):
             jobs.wait_running(each_job, config.cortex.job_ready_timeout)
         worker_resume = plan.worker_resume(job_id) if plan is not None else None
         worker_config = write_worker_config(config, job_id, config_dir, worker_resume)
         teacher_configs = {
-            teacher.name: write_teacher_config(config, teacher, teacher_jobs[teacher.name], config_dir)
+            teacher.name: write_teacher_config(
+                config, teacher, teacher_jobs[teacher.name], config_dir, indices.get(teacher.name, 0)
+            )
             for teacher in config.cortex.teachers
         }
         logger.info(log_message(config, log_dir))
@@ -602,7 +657,7 @@ def cortex_rl(config: CortexRLConfig) -> None:
     finally:
         if not config.cortex.keep_job:
             entries = [record, *record.get("teachers", {}).values()] if record else []
-            for each_job in created_jobs:
+            for each_job in dict.fromkeys(created_jobs):
                 logger.info(f"Cancelling Cortex job {each_job}")
                 try:
                     jobs.cancel(each_job)

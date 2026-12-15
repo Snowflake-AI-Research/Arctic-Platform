@@ -83,6 +83,7 @@ class CortexConnectionConfig(BaseConfig):
 
 
 LossComponent = Literal["rl", "ref_kl"]
+TeacherLayout = Literal["separate", "same_job"]
 
 
 class CortexRefKLConfig(BaseConfig):
@@ -176,9 +177,10 @@ class CortexSamplingConfig(BaseConfig):
 
 
 class CortexTeacherConfig(BaseConfig):
-    """A frozen teacher served from its own Cortex sampling job, behind a local proxy that answers
-    the prefill-scoring requests of prime-rl's ``opd`` algorithm. Point an env's
-    ``algo.teacher`` at it with ``name`` and ``base_url``."""
+    """A frozen teacher served from a Cortex sampling sub-job (its own job's, or one of the policy's job
+    under ``cortex.teacher_layout = "same_job"``), behind a local proxy that answers the prefill-scoring
+    requests of prime-rl's ``opd`` algorithm. Point an env's ``algo.teacher`` at it with ``name`` and
+    ``base_url``."""
 
     name: str
     """Served model name: the ``algo.teacher.name`` of the envs this teacher scores."""
@@ -190,7 +192,8 @@ class CortexTeacherConfig(BaseConfig):
     """Host the teacher proxy serves on."""
 
     job_id: str | None = None
-    """Attach to this running Cortex sampling job instead of creating one. An attached job is never cancelled."""
+    """Attach to this running Cortex sampling job instead of creating one. An attached job is never cancelled.
+    Only under the ``separate`` teacher layout."""
 
     model: str | None = None
     """Cortex catalog model of the created sampling job (e.g. ``Qwen/Qwen3.8-27B``). It must share the
@@ -342,7 +345,16 @@ class CortexConfig(BaseConfig):
     sampling: CortexSamplingConfig = CortexSamplingConfig()
 
     teachers: list[CortexTeacherConfig] = []
-    """Frozen teachers of the ``opd`` envs, one Cortex sampling job and one local proxy each."""
+    """Frozen teachers of the ``opd`` envs, one Cortex sampling sub-job and one local proxy each."""
+
+    teacher_layout: TeacherLayout = "separate"
+    """Where the teachers' sampling sub-jobs run. ``separate``: each in a sampling-only job of its own.
+    ``same_job``: in the policy's job, after its sampler (``sampling:0``), in ``teachers`` order
+    (``sampling:1``, ``sampling:2``, ...), each with its own GPUs, context and vLLM settings. The
+    launcher then creates, waits for and cancels one job, whose GPUs Cortex places together; a teacher
+    cannot attach to a job of its own (``job_id``), and ``job_id`` / an attaching resume must name a
+    policy job created with this layout and these teachers. Every sub-job of a job runs on its
+    ``hardware``. Weight syncs update ``sampling:0`` only."""
 
     checkpoint: CortexCheckpointConfig = CortexCheckpointConfig()
     """Periodic checkpoints of the training sub-job, kept in the Cortex job's checkpoint store."""
@@ -365,7 +377,7 @@ class CortexConfig(BaseConfig):
 
     hardware: str | None = None
     """GPU type of every job the launcher creates, the policy's and each teacher's (the create body's
-    ``hardware``, e.g. ``"B300"``). None uses the endpoint's default."""
+    ``hardware``, e.g. ``"B300"``), and so of every sub-job in them. None uses the endpoint's default."""
 
     mamba_cache_dtype: Literal["auto", "float32", "float16", "bfloat16"] = "auto"
     """Recurrent-state cache dtype of the policy's sampling sub-job and of every created teacher job, for
@@ -426,6 +438,17 @@ class CortexConfig(BaseConfig):
     def validate_proof_dir(cls, proof_dir: Path | None) -> Path | None:
         return None if proof_dir is None else proof_dir.expanduser().absolute()
 
+    @model_validator(mode="after")
+    def validate_teacher_layout(self):
+        attached = [teacher.name for teacher in self.teachers if teacher.job_id is not None]
+        if self.teacher_layout == "same_job" and attached:
+            raise ValueError(
+                "cortex.teacher_layout = 'same_job' serves every teacher from the policy's job, so teachers "
+                f"{attached} cannot attach to a job of their own (job_id): give them a model, or use "
+                "teacher_layout = 'separate'."
+            )
+        return self
+
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}/v1"
@@ -484,7 +507,11 @@ class CortexTeacherProxyConfig(BaseConfig):
     teacher: CortexTeacherConfig
 
     job_id: str
-    """Cortex sampling job the proxy attaches to."""
+    """Cortex job the proxy attaches to."""
+
+    sub_job_index: int = Field(0, ge=0)
+    """The job's sampling sub-job serving the teacher: 0 for a job of its own, the teacher's place in
+    ``cortex.teachers`` (from 1) under the ``same_job`` layout."""
 
     max_model_len: int
     """Context of the sampling job: a scored sequence must be shorter."""

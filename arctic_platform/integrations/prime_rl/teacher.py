@@ -199,8 +199,11 @@ class TeacherProxy:
                 model_name=self.teacher.model or self.teacher.name,
                 max_seq_len=self.config.max_model_len,
                 sampling_gpus=self.teacher.num_gpus,
+                sampling_index=self.config.sub_job_index,
             )
-            self.logger.info(f"Attaching teacher {self.teacher.name} to Cortex job {self.config.job_id}")
+            self.logger.info(
+                f"Attaching teacher {self.teacher.name} to Cortex sub-job {client_config.sampling_job_id}"
+            )
             self.sampler = await asyncio.to_thread(AsyncArcticRLClient, client_config)
         # Check the scoring path end to end before reporting healthy.
         await self.score([0, 0])
