@@ -35,6 +35,7 @@ from arctic_platform.common.profiles import huggingface
 from arctic_platform.common.profiles import inkling
 from arctic_platform.common.profiles import inkling2
 from arctic_platform.common.profiles import qwen3_5_moe
+from arctic_platform.common.profiles import qwen3_tts
 from arctic_platform.common.profiles import qwen4_exp
 
 _PROFILE_MODULES = (
@@ -49,6 +50,7 @@ _PROFILE_MODULES = (
     deepseek_v4,
     deepseek_v41,
     dflash2,
+    qwen3_tts,
 )
 
 

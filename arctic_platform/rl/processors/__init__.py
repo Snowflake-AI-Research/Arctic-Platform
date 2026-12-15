@@ -112,6 +112,7 @@ from .pipeline import metric_is_summed
 from .pipeline import register_loss_fn
 from .pipeline import register_post_processor
 from .pipeline import run_pipeline
+from .qwen3_tts import Qwen3TTSSFTLoss
 
 # SFT loss + pipeline (importing registers "sft" / "sft_ce" into LOSS_FNS)
 from .sft import LOGIT_LOSS_FNS
@@ -225,6 +226,7 @@ __all__ = [
     "cortex_grpo_loss",
     "cortex_grpo_mixed_v1_loss",
     "DFlash2Loss",
+    "Qwen3TTSSFTLoss",
     "cortex_grpo_echo_v1_loss",
     "weighted_logprob_sum",
     "sft_loss",
