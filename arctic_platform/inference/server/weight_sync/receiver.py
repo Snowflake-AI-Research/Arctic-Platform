@@ -440,8 +440,12 @@ def _refresh_cached_weight_copies(model) -> int:
         for module in model.modules():
             merged = getattr(module, "_merged_conv_weight", None)
             if merged is not None:
-                convs = (module.q_conv1d, module.k_conv1d, module.v_conv1d)
-                merged.copy_(torch.cat([c.weight.view(c.weight.size(0), c.weight.size(2)) for c in convs]))
+                if hasattr(module, "conv1d"):
+                    w = module.conv1d.weight
+                    merged.copy_(w.view(w.size(0), w.size(-1)))
+                else:
+                    convs = (module.q_conv1d, module.k_conv1d, module.v_conv1d)
+                    merged.copy_(torch.cat([c.weight.view(c.weight.size(0), c.weight.size(2)) for c in convs]))
                 refreshed += 1
             head_gate = getattr(module, "_wp_fp32", None)
             if head_gate is not None:
