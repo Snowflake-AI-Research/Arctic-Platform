@@ -387,3 +387,52 @@ def test_attention_gives_sdpa_a_batch_dim(monkeypatch):
     layers = range(VISION["num_hidden_layers"])
     assert shapes == [((1, heads, length, head_dim),) * 3 for _ in layers for length in lengths]
 
+
+def no_tiles():
+    side = VISION["adapter_merge_size"] * VISION["native_patch_size"]
+    return torch.zeros(0, side * side * 3), torch.zeros(0, 3, dtype=torch.long)
+
+
+def test_zero_tiles_are_a_text_only_batch():
+    """An empty ``pixel_values`` (zero tiles, flat or not) is no images: the forward is the text-only one."""
+    model = vision_model()
+    ids = torch.randint(0, MARKER, (2, 12), generator=torch.Generator().manual_seed(5))
+    pixels, grids = no_tiles()
+    with torch.no_grad():
+        text_only = first_layer_input(model, input_ids=ids)
+        flat = first_layer_input(model, input_ids=ids, pixel_values=pixels, image_grid_thw=grids)
+        tiles = first_layer_input(model, input_ids=ids, pixel_values=pixels.reshape(0, 8, 8, 3), image_grid_thw=None)
+        assert torch.equal(flat, text_only) and torch.equal(tiles, text_only)
+        typed = torch.zeros_like(ids)
+        hidden = first_layer_input(
+            model, input_ids=ids, pixel_values=pixels, image_grid_thw=grids, mm_token_type_ids=typed
+        )
+        assert torch.equal(hidden, text_only)
+
+
+def test_zero_tiles_refuse_image_pads_and_grids():
+    model = vision_model()
+    ids, _, grids = image_batch()
+    pixels, _ = no_tiles()
+    with torch.no_grad():
+        with pytest.raises(ValueError, match="image pad tokens for 0 image tokens"):
+            model(input_ids=ids, pixel_values=pixels, image_grid_thw=None)
+        with pytest.raises(ValueError, match="no pixel_values for image_grid_thw"):
+            model(input_ids=ids, pixel_values=pixels, image_grid_thw=grids)
+
+
+def test_zero_tiles_in_a_media_job_take_the_dummy_forward():
+    """In a job that takes media, zero tiles give the tower its zero gradients, as a batch without pixel_values."""
+    from arctic_platform.model.implementations.moe.vlm import set_media_job
+
+    model = vision_model().train()
+    set_media_job(model, True)
+    ids = torch.randint(0, MARKER, (1, 8), generator=torch.Generator().manual_seed(6))
+    pixels, grids = no_tiles()
+    baseline = first_layer_input(model, input_ids=ids)
+    with torch.enable_grad():
+        hidden = first_layer_input(model, detach=False, input_ids=ids, pixel_values=pixels, image_grid_thw=grids)
+        assert torch.equal(hidden.detach(), baseline)
+        hidden.sum().backward()
+    grads = [parameter.grad for parameter in model.model.visual.parameters()]
+    assert all(grad is not None and not grad.any() for grad in grads)
