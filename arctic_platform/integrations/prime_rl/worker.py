@@ -578,8 +578,13 @@ class CortexWorker:
         Only the weight-sync operation: the client's sync_weights() also resets the prefix
         cache, which first waits for every in-flight generation to finish. The operation's own
         pause already clears it (see the module docstring)."""
+        request = sync_weights_request(self.training.jobs)
+        payload = request.body["payload"]
+        self.logger.info(
+            f"Weight sync from {payload['source_sub_job_id']} to {', '.join(payload['target_sub_job_ids'])}"
+        )
         start = time.perf_counter()
-        result = await self.training_op(self.training.transport.call, sync_weights_request(self.training.jobs))
+        result = await self.training_op(self.training.transport.call, request)
         metrics = {"time/sync_weights": time.perf_counter() - start}
         cleared = cleared_cache(result)
         if cleared is not None:
