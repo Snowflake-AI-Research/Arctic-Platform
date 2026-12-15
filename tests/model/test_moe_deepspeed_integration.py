@@ -1073,8 +1073,6 @@ def test_ep_checkpoint_universal_load_requires_no_expert_or_zero_file(
     engine = ep_checkpoint_engine
     # Every expert optimized, so the non-universal load below reaches the legacy ZeRO-master check.
     engine.module.frozen.requires_grad_(True)
-    engine.saved_checkpoint = dict(module={name: value.clone() for name, value in engine.module.state_dict().items()})
-    (tmp_path / "universal").mkdir()
     engine.universal = True
     loaded = engine.load_checkpoint(
         tmp_path,

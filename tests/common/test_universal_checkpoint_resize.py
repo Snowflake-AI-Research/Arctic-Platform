@@ -337,6 +337,8 @@ def _ep_load(rank: int, world: int, port: int, root: str, stage: int, ep_size: i
             assert torch.equal(param.detach().cpu(), saved["state"][name]["fp32"].to(torch.bfloat16)), name
         if load_optimizer_states:
             assert _adam_steps(engine) == saved["adam_steps"], (_adam_steps(engine), saved["adam_steps"])
+        else:
+            assert not any("exp_avg" in s for s in engine.optimizer.optimizer.state.values())
         dist.barrier()
         assert sorted(p.name for p in ckpt.iterdir()) == before, "the universal copy was not removed"
         assert torch.isfinite(torch.tensor(_ep_train_step(engine)))
