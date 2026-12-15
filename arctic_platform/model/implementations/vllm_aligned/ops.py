@@ -220,27 +220,25 @@ class _RMSNorm(torch.autograd.Function):
         return grad_x, grad_weight, None, None
 
 
+def _flashinfer_norm():
+    import flashinfer.norm
+
+    return flashinfer.norm
+
+
 def gemma_rms_norm_kernel(
     x: torch.Tensor, weight: torch.Tensor, eps: float, residual: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """vLLM's ``GemmaRMSNorm`` (``x * (1 + w)``) without autograd, as its native IR op runs under batch invariance.
-
-    With ``residual``, the input is ``x + residual`` summed in fp32; the returned residual is that sum rounded to
-    the input dtype, while the norm reads the unrounded fp32 sum. The mean is vLLM's batch-invariant Triton mean,
-    which replaces ``aten::mean.dim`` in a batch-invariant sampler.
-    """
-    batch_invariant = _batch_invariant()
-    orig_dtype = x.dtype
-    gemma_weight = weight.float() + 1.0
-    hidden = x.to(torch.float32)
-    new_residual = None
-    if residual is not None:
-        hidden = hidden + residual.to(torch.float32)
-        new_residual = hidden.to(orig_dtype)
-    variance = batch_invariant.mean_batch_invariant(hidden.pow(2), [-1], True)
-    hidden = hidden * torch.rsqrt(variance + eps)
-    hidden = hidden.to(gemma_weight.dtype) * gemma_weight
-    return hidden.to(orig_dtype), new_residual
+    """The Gemma RMSNorm (``x * (1 + w)``) of vLLM's NVIDIA Qwen3.5 model without autograd: FlashInfer's
+    ``gemma_rmsnorm``, or with ``residual`` its ``gemma_fused_add_rmsnorm``, which returns the norm of ``x + residual``
+    and that sum rounded to the input dtype (the residual vLLM carries on)."""
+    norm = _flashinfer_norm()
+    weight = weight.to(x.dtype)
+    if residual is None:
+        return norm.gemma_rmsnorm(x.contiguous(), weight, eps), None
+    hidden, new_residual = x.contiguous().clone(), residual.to(x.dtype).contiguous().clone()
+    norm.gemma_fused_add_rmsnorm(hidden, new_residual, weight, eps)
+    return hidden, new_residual
 
 
 def _rms_norm_backward_fp32(hidden: torch.Tensor, weight: torch.Tensor, eps: float, grad: torch.Tensor):

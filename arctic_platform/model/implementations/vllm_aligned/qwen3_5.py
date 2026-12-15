@@ -14,21 +14,23 @@
 # limitations under the License.
 """vLLM-aligned logprobs for the dense Qwen3.5 family, the GatedDeltaNet hybrids such as Qwen3.8-27B.
 
-The logprobs the forward returns are computed by the functions vLLM 0.32 runs for ``Qwen3_5ForConditionalGeneration``
-on text, on CUDA, with ``VLLM_BATCH_INVARIANT=1``, the FLASH_ATTN backend,
+The logprobs the forward returns are computed by the functions vLLM 0.34 runs for ``Qwen3_5ForConditionalGeneration``
+on text, on CUDA (its NVIDIA implementation, ``vllm.models.qwen3_5``), with ``VLLM_BATCH_INVARIANT=1``, the FLASH_ATTN
+backend,
 ``additional_config={"gdn_prefill_backend": "triton"}``, ``VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE=0`` and
 :mod:`arctic_platform.inference.vllm.gdn_batch_invariance` enabled (``ARCTIC_GDN_BATCH_INVARIANT=1``); the trainer
 pins the same GDN kernel configs. Tensor parallelism, chunked prefill and prefix caching are reproduced as
 :func:`apply_vllm_aligned_qwen3_5` and :mod:`~arctic_platform.model.implementations.vllm_aligned.turn_plan` describe.
 Per decoder layer:
 
-* norms: ``GemmaRMSNorm`` as vLLM's native IR op, with the residual carried as vLLM carries it;
+* norms: FlashInfer's ``gemma_rmsnorm`` and ``gemma_fused_add_rmsnorm``, with the residual carried as vLLM carries it;
 * full attention: the concatenated q/k/v projection, ``fused_qk_rmsnorm_rope_gate``, FlashAttention over a paged KV
-  cache whose page size is the one vLLM picks for the hybrid (:func:`hybrid_kv_block_size`), ``sigmoid`` gating and
-  the output projection;
+  cache whose page size is the one vLLM picks for the hybrid (:func:`hybrid_kv_block_size`), ``fused_sigmoid_gate_mul``
+  and the output projection;
 * GatedDeltaNet: the concatenated ``[q, k, v, z]`` and ``[b, a]`` projections, ``causal_conv1d_fn``, then the
   chunked delta rule (``fused_post_conv_prep`` + ``chunk_gated_delta_rule``) over each prompt and the recurrent update
-  (``fused_sigmoid_gating_delta_rule_update``) over each decoded token, the gated RMSNorm and the output projection;
+  (``fused_sigmoid_gating_delta_rule_update``) over each decoded token, ``fused_gdn_gated_rms_norm`` and the output
+  projection;
 * MLP: the concatenated gate/up projection, ``silu_and_mul`` and the down projection;
 * the sampled token's logprob: Model Runner V2's ``compute_token_logprobs``.
 
@@ -195,9 +197,15 @@ def _fla_ops():
 
 
 def _gated_rms_norm():
-    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import rmsnorm_fn
+    from vllm.models.qwen3_5.nvidia.ops.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 
-    return rmsnorm_fn
+    return fused_gdn_gated_rms_norm
+
+
+def _sigmoid_gate_mul():
+    from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
+
+    return fused_sigmoid_gate_mul
 
 
 def _pin_gdn_kernels() -> None:
@@ -656,9 +664,13 @@ class _GatedRMSNorm(torch.autograd.Function):
     def forward(ctx, core, z, weight, eps):
         ctx.save_for_backward(core, z, weight)
         ctx.eps = eps
-        return _gated_rms_norm()(
-            core, weight, None, z=z, eps=eps, group_size=None, norm_before_gate=True, activation="silu"
-        )
+        tokens, heads, dim = core.shape
+        out = torch.empty((tokens, heads * dim), dtype=core.dtype, device=core.device)
+        _gated_rms_norm()(
+            x=core.reshape(tokens, heads * dim).contiguous(), z=z.reshape(tokens, heads * dim), weight=weight, out=out,
+            eps=eps, num_v_heads=heads, head_v_dim=dim, norm_before_gate=True, activation="silu",
+        )  # fmt: skip
+        return out.view(tokens, heads, dim)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -667,6 +679,22 @@ class _GatedRMSNorm(torch.autograd.Function):
             out = _gated_rms_norm_reference(*leaves, ctx.eps)
             grads = torch.autograd.grad(out, leaves, grad_out)
         return (*grads, None)
+
+
+class _SigmoidGateMul(torch.autograd.Function):
+    """``x * sigmoid(gate)``, rounded once, as vLLM's ``fused_sigmoid_gate_mul`` gates the attention output."""
+
+    @staticmethod
+    def forward(ctx, x, gate):
+        ctx.save_for_backward(x, gate)
+        return _sigmoid_gate_mul()(x, gate)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, gate = ctx.saved_tensors
+        sigmoid = torch.sigmoid(gate.float())
+        grad = grad_out.float()
+        return (grad * sigmoid).to(x.dtype), (grad * x.float() * sigmoid * (1.0 - sigmoid)).to(gate.dtype)
 
 
 def _qk_norm_rope_gate_reference(q_gate, key, q_weight, k_weight, cos_sin_cache, positions, geometry: _Geometry):
@@ -814,7 +842,7 @@ def _full_attention(attn: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> to
         query, key, value = (_to_heads(ctx.sp_group, x) for x in (query, key, value))
     out = ops.paged_attention(query, key, value, ctx.layout, scale=geometry.head_dim**-0.5, fa_version=ctx.fa_version)
     out = _to_tokens(ctx.sp_group, out).reshape(tokens, q_size)
-    out = out * torch.sigmoid(gate)
+    out = _SigmoidGateMul.apply(out.contiguous(), gate)
     return ops.row_parallel_linear(out, attn.o_proj.weight, geometry.tensor_parallel)
 
 
