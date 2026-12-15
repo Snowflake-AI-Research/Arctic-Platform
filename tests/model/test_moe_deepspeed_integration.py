@@ -435,7 +435,9 @@ def _make_ep_checkpoint_engine(monkeypatch):
             self.calls.append(
                 ("load", load_module_strict, load_optimizer_states, load_lr_scheduler_states, load_module_only)
             )
-            self.load_module_state_dict(self.saved_checkpoint, load_module_strict, custom_load_fn)
+            # As DeepSpeed, a universal load applies no module state.
+            if not self.universal:
+                self.load_module_state_dict(self.saved_checkpoint, load_module_strict, custom_load_fn)
             return "loaded", dict(tag=tag)
 
         def load_checkpoint(
@@ -1074,8 +1076,15 @@ def test_ep_checkpoint_universal_load_requires_no_expert_or_zero_file(
     engine.saved_checkpoint = dict(module={name: value.clone() for name, value in engine.module.state_dict().items()})
     (tmp_path / "universal").mkdir()
     engine.universal = True
-    assert engine.load_checkpoint(tmp_path, "universal", load_optimizer_states=optimizer_states)[0] == "loaded"
-    assert engine.calls[0] == ("load", True, optimizer_states, True, False)
+    loaded = engine.load_checkpoint(
+        tmp_path,
+        "universal",
+        load_module_strict=False,
+        load_optimizer_states=optimizer_states,
+        load_lr_scheduler_states=False,
+    )
+    assert loaded[0] == "loaded"
+    assert engine.calls == [("load", False, optimizer_states, False, False)]
     engine.universal = False
     missing = "this rank's ZeRO optimizer file" if optimizer_states else "missing its rank-local shard"
     with pytest.raises(FileNotFoundError, match=missing):

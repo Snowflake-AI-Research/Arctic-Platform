@@ -208,7 +208,7 @@ class _MoEModel(torch.nn.Module):
         self.layers = torch.nn.ModuleList()
         for layer in range(2):
             block = torch.nn.Module()
-            # AP's MoE type, so DeepSpeed detects the experts and AP's EP checkpoint patches handle them as in a job.
+            # AP's MoE type, so AP's MoE detection and EP checkpoint patches handle these experts as in a job.
             block.mlp = MoE.__new__(MoE)
             torch.nn.Module.__init__(block.mlp)
             block.mlp.num_experts = 4
@@ -453,9 +453,12 @@ class TestUniversalCheckpointResize(TestCasePlus):
 
 @require_deepspeed
 class TestUniversalCheckpointResizeCPU(TestCasePlus):
-    def test_expert_parallel_zero2_grow(self):
-        # EP 2 throughout: expert data parallelism 1 -> 2, through a universal copy with no per-rank expert files.
+    def test_expert_parallel_zero2_grow_and_resume(self):
+        # EP 2 throughout. Expert data parallelism 1 -> 2 converts to a universal copy, which holds none of AP's
+        # per-rank shards; at the saved size the load reads them.
         root = self.get_auto_remove_tmp_dir()
         with mock.patch.dict(os.environ, DS_ACCELERATOR="cpu"):
             _spawn(2, _ep_save, root, 2, 2)
-            _spawn(4, _ep_load, root, 2, 2, True)
+            for world, load_optimizer_states in ((4, True), (4, False), (2, True)):
+                with self.subTest(world=world, load_optimizer_states=load_optimizer_states):
+                    _spawn(world, _ep_load, root, 2, 2, load_optimizer_states)
