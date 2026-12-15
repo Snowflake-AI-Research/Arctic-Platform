@@ -321,3 +321,43 @@ def test_text_only_batch_is_unchanged_by_the_tower():
     ids = torch.randint(0, MARKER, (2, 12), generator=torch.Generator().manual_seed(3))
     with torch.no_grad():
         assert torch.equal(first_layer_input(model, input_ids=ids), first_layer_input(text_model, input_ids=ids))
+
+
+def test_lora_leaves_the_tower_frozen():
+    from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+    from arctic_platform.model.patches.peft import apply_peft
+    from tests.model.test_inkling2_training import LORA
+
+    model = vision_model()
+    assert get_vision_encoder(model) is model.model.visual
+    model = apply_peft(model.train(), {**LORA, "target_modules": ["wq_du", "wv_dv", "q_proj", "v_proj"]})
+    names = [name for name, _ in model.named_parameters()]
+    assert any("lora_" in name for name in names)
+    assert not any("lora_" in name and ".visual." in name for name in names)
+    text_model = model.get_base_model().model
+    visual = text_model.visual
+    assert not any(parameter.requires_grad for parameter in visual.parameters())
+    ids, pixels, grids = image_batch()
+    with torch.enable_grad():
+        hidden = first_layer_input(
+            model, text_model, detach=False, input_ids=ids, pixel_values=pixels, image_grid_thw=grids
+        )
+        if hidden.requires_grad:
+            hidden.sum().backward()
+    assert all(parameter.grad is None for parameter in visual.parameters())
+
+
+def test_text_only_batch_of_a_media_job_reaches_the_tower():
+    """In a job that takes media, a text-only training batch still gives the tower (zero) gradients."""
+    from arctic_platform.model.implementations.moe.vlm import set_media_job
+
+    model = vision_model().train()
+    ids = torch.randint(0, MARKER, (1, 8), generator=torch.Generator().manual_seed(4))
+    baseline = first_layer_input(model, input_ids=ids)
+    set_media_job(model, True)
+    hidden = first_layer_input(model, input_ids=ids)
+    assert torch.equal(hidden, baseline)
+    with torch.enable_grad():
+        first_layer_input(model, detach=False, input_ids=ids).sum().backward()
+    grads = [parameter.grad for parameter in model.model.visual.parameters()]
+    assert all(grad is not None and not grad.any() for grad in grads)
