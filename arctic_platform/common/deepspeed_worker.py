@@ -234,6 +234,7 @@ class DeepSpeedWorker:
         debug_config = job_config.get("training_config")
         debug = gpu_memory_debug_config(debug_config if debug_config is not None else ds_worker_config)
         ep_size = int(ds_worker_config.get("ep_size", 1))
+        self._expert_parallel = ep_size > 1
         if ep_size > 1:
             spec = ds_worker_moe_model_spec(model_name, {**ds_worker_config, "debug": debug})
         else:
@@ -920,14 +921,22 @@ class DeepSpeedWorker:
         return dict(metrics=metrics, batch=dict())
 
     def save_checkpoint(self, path: str, export_hf: bool = False) -> dict:
-        """Save DeepSpeed checkpoint; optionally export HF weights to ``{path}/hf/`` (rank 0)."""
+        """Save DeepSpeed checkpoint; optionally export HF weights to ``{path}/hf/`` (rank 0).
+
+        Expert parallelism saves in the format of ``expert_parallel_checkpoint``, which loads at another DP size.
+        """
         from arctic_platform.common.utils.checkpoint import omit_frozen_parameters
 
         # Frozen weights reload from the base model: rank 0's module state cannot hold other ranks' expert shards,
         # and a LoRA base needs no copy.
         exclude_frozen = self._frozen_weights_reload_from_base()
         with omit_frozen_parameters(self.engine.module) if exclude_frozen else contextlib.nullcontext():
-            self.engine.save_checkpoint(path, exclude_frozen_parameters=exclude_frozen)
+            if self._expert_parallel:
+                from arctic_platform.common.utils.expert_parallel_checkpoint import save_expert_parallel_checkpoint
+
+                save_expert_parallel_checkpoint(self.engine, path, exclude_frozen_parameters=exclude_frozen)
+            else:
+                self.engine.save_checkpoint(path, exclude_frozen_parameters=exclude_frozen)
         hf_path = None
         if export_hf:
             hf_path = self.export_hf_checkpoint(path)
@@ -937,18 +946,37 @@ class DeepSpeedWorker:
             "global_step": int(self.engine.global_steps),
         }
 
-    def load_checkpoint(self, path: str) -> int:
-        """Restore DeepSpeed state. Returns restored ``global_steps``, or 0 if none found."""
+    def load_checkpoint(
+        self,
+        path: str,
+        universal_checkpoint_resize: bool = False,
+        extract_workers: int | None = None,
+        merge_workers: int | None = None,
+    ) -> int:
+        """Restore DeepSpeed state. Returns restored ``global_steps``, or 0 if none found.
+
+        With ``universal_checkpoint_resize``, a ZeRO-1/2 checkpoint saved at another DP size is converted to a
+        DeepSpeed universal checkpoint under ``path`` and loaded from there. ``extract_workers`` and
+        ``merge_workers`` fix the worker counts of that conversion (``None``: sized per node).
+        """
         from arctic_platform.common.utils.checkpoint import load_module_state_skipping_ep_shards
         from arctic_platform.common.utils.checkpoint import restore_trainable_ep_shards
+        from arctic_platform.common.utils.expert_parallel_checkpoint import load_deepspeed_checkpoint
+        from arctic_platform.common.utils.universal_checkpoint import load_checkpoint_with_dp_resize
 
         custom_load_fn = None
         if self._frozen_weights_reload_from_base():
             custom_load_fn = load_module_state_skipping_ep_shards
-        load_path, _ = self.engine.load_checkpoint(path, custom_load_fn=custom_load_fn)
+        if universal_checkpoint_resize:
+            # A universal copy takes the weights from its optimizer fragments, so it reads no module state.
+            load_path, _ = load_checkpoint_with_dp_resize(
+                self.engine, path, extract_workers=extract_workers, merge_workers=merge_workers
+            )
+        else:
+            load_path, _ = load_deepspeed_checkpoint(self.engine, path, custom_load_fn=custom_load_fn)
         if load_path is None:
             return 0
-        if custom_load_fn is not None:
+        if custom_load_fn is not None and not universal_checkpoint_resize:
             restore_trainable_ep_shards(self.engine)
         return int(self.engine.global_steps)
 
