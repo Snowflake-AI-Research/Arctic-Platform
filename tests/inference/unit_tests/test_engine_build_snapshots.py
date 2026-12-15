@@ -260,6 +260,7 @@ def _capture_engine_start(monkeypatch):
         captured.update(vllm_config=vllm_config, kwargs=kwargs)
         return _FakeLLM(vllm_config, calls)
 
+    # Startup patches need the real class; intercept only the weight-loading boundary.
     monkeypatch.setattr(async_llm_module.AsyncLLM, "from_vllm_config", classmethod(from_vllm_config))
     return captured, calls
 
