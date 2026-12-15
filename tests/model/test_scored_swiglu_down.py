@@ -124,6 +124,10 @@ def test_scored_swiglu_down_gradients_match_autograd_reference(limit):
     rows = int(offsets[-1])
     weight = (torch.randn(_EXPERTS, _DIM, _HIDDEN, device="cuda") * 0.05).bfloat16()
     gate_up = (torch.randn(rows, 2 * _HIDDEN, device="cuda") * 2).bfloat16().requires_grad_(True)
+    if limit is not None:
+        with torch.no_grad():
+            gate_up[0, :4] = limit
+            gate_up[0, _HIDDEN : _HIDDEN + 4] = torch.tensor([limit, -limit, limit, -limit], device="cuda")
     scores = torch.rand(rows, device="cuda").requires_grad_(True)
     grad = torch.randn(rows, _DIM, device="cuda").bfloat16()
 
@@ -143,6 +147,9 @@ def test_scored_swiglu_down_gradients_match_autograd_reference(limit):
     assert _rel(gate_grad, g64.grad) < 2e-2
     assert _rel(up_grad, u64.grad) < 2e-2
     assert _rel(scores.grad, s64.grad) < 1e-2
+    if limit is not None:
+        assert torch.equal(gate_grad[0, :4] == 0, g64.grad[0, :4] == 0)
+        assert torch.equal(up_grad[0, :4] == 0, u64.grad[0, :4] == 0)
 
 
 def test_bf16_experts_keep_scaling_the_outputs():
