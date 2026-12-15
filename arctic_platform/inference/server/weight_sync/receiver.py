@@ -447,6 +447,16 @@ def _refresh_cached_weight_copies(model) -> int:
             if head_gate is not None:
                 head_gate.copy_(module.wk_weights_proj.weight[module.head_dim :].t())
                 refreshed += 1
+            elif callable(getattr(module, "refresh_derived_weights", None)):
+                # vLLM 0.35+ Indexer: refills wk_weights_proj + _gate_weight_fp32 in place
+                module.refresh_derived_weights()
+                refreshed += 1
+            if getattr(module, "hc_attn_fn_split", None) is not None and callable(
+                getattr(module, "split_hc_fns", None)
+            ):
+                # vLLM 0.35+ Glm5NextDecoderLayer: refills BF16 mHC split buffers in place
+                module.split_hc_fns()
+                refreshed += 1
             w_uk_t, w_uv = getattr(module, "W_UK_T", None), getattr(module, "W_UV", None)
             if w_uk_t is not None and w_uv is not None and getattr(module, "kv_b_proj", None) is not None:
                 from vllm.model_executor.layers.attention.mla_attention import split_kv_b_proj
@@ -843,14 +853,18 @@ class WeightSyncExtension:
         for name, tensor in engine.receive_weights(writer.loads_row_blocks):
             source_l2_sq = _tensor_l2_sq(tensor)
             recv_l2_sq.add_(source_l2_sq)
-            destination = writer.destination_name(name)
+            if hasattr(writer, "destination_names"):
+                writer_destinations = writer.destination_names(name)
+            else:
+                dest = writer.destination_name(name)
+                writer_destinations = [dest] if dest is not None else None
             copies = 1
-            if destination is not None:
+            if writer_destinations is not None:
                 first_row = rows_received.get(name, 0)
                 rows_received[name] = first_row + tensor.shape[0]
                 with maybe_observe_broadcast_tensor(verifier, writer.feed, name, tensor):
                     writer.feed(name, tensor, first_row)
-                destinations = [destination]
+                destinations = writer_destinations
             else:
                 copies = _loaded_copies(duplicating_mappers, name)
                 with maybe_observe_broadcast_tensor(verifier, lambda source, value: model.load_weights([(source, value)]), name, tensor):

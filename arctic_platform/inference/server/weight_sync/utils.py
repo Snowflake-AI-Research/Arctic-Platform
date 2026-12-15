@@ -716,13 +716,38 @@ class _ShardAwareFusedWriter:
                 continue
             wname = f"{mod_path}.weight"
             param = self._params.get(wname)
-            if param is None:
+            if param is not None:
+                self._handlers[wname] = {
+                    "family": "gdn_merged",
+                    "module": mod,
+                    "param": param,
+                    "destination": wname,
+                }
+                continue
+            # vLLM 0.35+: ``init_indexer_wk_weights_proj`` replaces
+            # ``wk_weights_proj.weight`` with a plain Tensor attribute aliased
+            # by the ``wk.weight`` and ``weights_proj.weight`` parameters.
+            parent_path = mod_path.rsplit(".", 1)[0] if "." in mod_path else ""
+            indexer = modules.get(parent_path)
+            wk_name = f"{parent_path}.wk.weight" if parent_path else "wk.weight"
+            wp_name = (
+                f"{parent_path}.weights_proj.weight"
+                if parent_path
+                else "weights_proj.weight"
+            )
+            wk_param = self._params.get(wk_name)
+            wp_param = self._params.get(wp_name)
+            if indexer is None or wk_param is None or wp_param is None:
                 continue
             self._handlers[wname] = {
-                "family": "gdn_merged",
+                "family": "sparse_indexer_split",
                 "module": mod,
-                "param": param,
-                "destination": wname,
+                "indexer": indexer,
+                "param": wk_param,
+                "wk_param": wk_param,
+                "wp_param": wp_param,
+                "destination": wk_name,
+                "destinations": [wk_name, wp_name],
             }
 
     def _register_moe(self, modules: dict[str, nn.Module]) -> None:
@@ -766,6 +791,15 @@ class _ShardAwareFusedWriter:
         handler = self._handler_for(name)
         return handler["destination"] if handler is not None else None
 
+    def destination_names(self, name: str) -> list[str] | None:
+        handler = self._handler_for(name)
+        if handler is None:
+            return None
+        destinations = handler.get("destinations")
+        if destinations is not None:
+            return list(destinations)
+        return [handler["destination"]]
+
     def loads_row_blocks(self, name: str) -> bool:
         """Whether :meth:`feed` can take *name* in blocks of whole experts (see ``first_row``)."""
         handler = self._handler_for(name)
@@ -787,6 +821,32 @@ class _ShardAwareFusedWriter:
         family = handler["family"]
         param = handler["param"]
         module = handler["module"]
+
+        if family == "sparse_indexer_split":
+            head_dim = int(module.output_sizes[0])
+            n_head = int(module.output_sizes[1])
+            if tensor.shape[0] != head_dim + n_head:
+                raise ValueError(
+                    f"Fused indexer wk_weights_proj tensor has {tensor.shape[0]} rows, "
+                    f"expected {head_dim} + {n_head}"
+                )
+            wk_param = handler["wk_param"]
+            wp_param = handler["wp_param"]
+            indexer = handler["indexer"]
+            wk_loader = getattr(wk_param, "weight_loader", None)
+            if callable(wk_loader):
+                wk_loader(wk_param, tensor[:head_dim])
+            else:
+                wk_param.data.copy_(tensor[:head_dim])
+            wp_loader = getattr(wp_param, "weight_loader", None)
+            if callable(wp_loader):
+                wp_loader(wp_param, tensor[head_dim:])
+            else:
+                wp_param.data.copy_(tensor[head_dim:])
+            refresh = getattr(indexer, "process_weights_after_loading", None)
+            if callable(refresh):
+                refresh()
+            return True
 
         if family == "gdn_merged":
             replicated_shard_ids = getattr(module, "replicated_shard_ids", None)
