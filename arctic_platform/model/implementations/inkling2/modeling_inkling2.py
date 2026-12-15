@@ -534,6 +534,28 @@ class Inkling2TextModel(nn.Module):
         if vision is not None:
             self.visual = Inkling2VisionTower(Inkling2VisionConfig.from_dict(vision, config.hidden_size))
 
+    def _merge_images(self, hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids):
+        """``hidden`` with the vision tower's outputs at the image pads, in order.
+
+        The pads are the image tokens of ``mm_token_type_ids`` when given, else the ``image_token_id`` tokens. The
+        tower's outputs replace the normalized token embeddings as they are: the embedding norm covers text only.
+        """
+        if getattr(self, "visual", None) is None:
+            raise ValueError("Inkling2 got pixel_values, but its config has no vision_config")
+        if image_grid_thw is None:
+            raise ValueError("Inkling2 pixel_values need their image_grid_thw")
+        if mm_token_type_ids is not None:
+            pads = mm_token_type_ids.reshape(hidden.shape[:2]) == 1
+        elif input_ids is not None:
+            pads = input_ids.reshape(hidden.shape[:2]) == self.config.image_token_id
+        else:
+            raise ValueError("Inkling2 images need input_ids or mm_token_type_ids to place them")
+        features = self.visual(pixel_values, image_grid_thw)
+        count = int(pads.sum())
+        if count != features.shape[0]:
+            raise ValueError(f"Inkling2 images: {count} image pad tokens for {features.shape[0]} image tokens")
+        return hidden.masked_scatter(pads[..., None].to(hidden.device), features.to(hidden.dtype))
+
     def _batch(self, hidden, attention_mask, position_ids):
         size, length = hidden.shape[:2]
         config, group = self.config, self._sp_group
@@ -574,12 +596,23 @@ class Inkling2TextModel(nn.Module):
             sp_group=group,
         )
 
-    def forward(self, input_ids=None, attention_mask=None, position_ids=None, inputs_embeds=None):
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        inputs_embeds=None,
+        pixel_values=None,
+        image_grid_thw=None,
+        mm_token_type_ids=None,
+    ):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         if attention_mask is not None and (not torch.is_tensor(attention_mask) or attention_mask.ndim != 2):
             raise ValueError("Inkling2 requires a two-dimensional padding mask")
         hidden = self.embed_norm(inputs_embeds)
+        if pixel_values is not None:
+            hidden = self._merge_images(hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids)
         batch = self._batch(hidden, attention_mask, position_ids)
         queries = self.attn_res
         blocks, partial = [], hidden
@@ -691,6 +724,9 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
+            pixel_values=kwargs.pop("pixel_values", None),
+            image_grid_thw=kwargs.pop("image_grid_thw", None),
+            mm_token_type_ids=kwargs.pop("mm_token_type_ids", None),
         )
         chunk_size = self._inkling2_lm_head_token_chunk_size
         if chunk_size is None:
