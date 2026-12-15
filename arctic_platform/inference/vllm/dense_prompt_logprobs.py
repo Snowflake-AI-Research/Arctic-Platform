@@ -301,15 +301,17 @@ def ensure_dense_prompt_logprobs_patch() -> None:
     original_from_new_request = LogprobsProcessor.from_new_request
     original_update = LogprobsProcessor._update_prompt_logprobs
 
+    # vLLM 0.35 made LogprobsProcessor slotted, so the tag cannot be set on it.
+    # A subclass without __slots__ has a __dict__; the original builds via cls(...).
+    dense_cls = type("DenseLogprobsProcessor", (LogprobsProcessor,), {})
+
     def from_new_request(cls, tokenizer, request):
         # The request is only in scope here; the processor does not keep it.
         # Decide now and record the answer on the instance.
-        processor = original_from_new_request(tokenizer, request)
-        setattr(
-            processor,
-            _WANTS_DENSE_ATTR,
-            wants_dense(getattr(request, "sampling_params", None)),
-        )
+        dense = wants_dense(getattr(request, "sampling_params", None))
+        processor = original_from_new_request.__func__(dense_cls if dense else cls, tokenizer, request)
+        if dense:
+            setattr(processor, _WANTS_DENSE_ATTR, True)
         return processor
 
     def _update_prompt_logprobs_dense(self, prompt_logprobs_tensors):

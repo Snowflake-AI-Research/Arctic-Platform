@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pickle
 
 import numpy as np
+import pytest
 import torch
 from arctic_platform.testing_utils import require_torch_gpu
 
@@ -41,11 +42,12 @@ def test_masks_only_unvalidated_structured_drafts_without_mutating_batch():
         torch.tensor([4]*4 + [2]*4 + [0] + [3]*4 + [1]*3),
         torch.tensor([0, 1, 2, 3]*2 + [0] + [0, 1, 2, 3] + [0, 1, 2]),
     )
+    pytest.importorskip("vllm")
     from vllm.v1.core.sched.output import GrammarOutput
 
     grammar = GrammarOutput(["a", "b", "d"], np.zeros((1, 1), dtype=np.int32))
     scheduled = {"a": [10, 11, 12], "b": [20, -1, -1], "d": [-1], "e": [50, 51]}
-    attach_spec_token_ids(grammar, SimpleNamespace(scheduled_spec_decode_tokens=scheduled))
+    grammar = attach_spec_token_ids(grammar, SimpleNamespace(scheduled_spec_decode_tokens=scheduled))
     scheduled["b"][1] = 21
     grammar = pickle.loads(pickle.dumps(grammar))
     masked = mask_unvalidated_drafts_v2(grammar, batch)

@@ -16,18 +16,45 @@
 """Reject drafts whose structured-output mask rows were not validated."""
 
 from copy import copy
+from dataclasses import fields
 
 import torch
+
+try:
+    from vllm.v1.core.sched.output import GrammarOutput
+except ImportError:  # Arctic installs without vLLM for its CPU tests
+    GrammarOutput = None
+
+if GrammarOutput is not None:
+
+    class GrammarOutputWithDrafts(GrammarOutput):
+        """A GrammarOutput carrying each structured request's scheduled drafts.
+
+        vLLM 0.35's GrammarOutput is slotted and pickles only its fields, so the drafts
+        travel in a subclass that pickles them too (the executor pickles it to workers).
+        """
+
+        def __init__(self, grammar_output, spec_token_ids):
+            super().__init__(*(getattr(grammar_output, f.name) for f in fields(GrammarOutput)))
+            self.spec_token_ids = spec_token_ids
+
+        def __reduce__(self):
+            base = GrammarOutput(*(getattr(self, f.name) for f in fields(GrammarOutput)))
+            return type(self), (base, self.spec_token_ids)
 
 
 def attach_spec_token_ids(grammar_output, scheduler_output):
     if grammar_output is not None:
         scheduled = scheduler_output.scheduled_spec_decode_tokens
-        grammar_output.spec_token_ids = {
+        spec_token_ids = {
             req_id: list(scheduled[req_id])
             for req_id in grammar_output.structured_output_request_ids
             if req_id in scheduled
         }
+        try:
+            grammar_output.spec_token_ids = spec_token_ids
+        except AttributeError:
+            grammar_output = GrammarOutputWithDrafts(grammar_output, spec_token_ids)
     return grammar_output
 
 

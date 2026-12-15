@@ -26,7 +26,11 @@ def expected_tokens():
 
 
 def interpret(monkeypatch, module, name):
-    monkeypatch.setattr(module, name, InterpretedFunction(getattr(module, name).fn))
+    kernel = getattr(module, name)
+    if not hasattr(kernel, "fn"):
+        # vLLM swaps in placeholder kernels when Triton has no active GPU driver.
+        pytest.skip("no GPU: vLLM disabled Triton, so there is no kernel to interpret")
+    monkeypatch.setattr(module, name, InterpretedFunction(kernel.fn))
 
 
 def glm_metadata(decode):
@@ -57,7 +61,7 @@ def glm_metadata(decode):
         num_decode_tokens=2 * decode,
         num_prefills=2 * (not decode),
         decode=decodes if decode else None,
-        prefill=None if decode else SimpleNamespace(max_prefill_seq_len=2054, chunks=[chunk]),
+        prefill=None if decode else SimpleNamespace(max_prefill_seq_len=2054, chunks=[chunk], shardq_gather_indices=None),
     )
 
 
@@ -82,10 +86,17 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
         if world_size > 1:
             dst.copy_(selected)
 
-    monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", lambda *args: torch.zeros(2, 514))
+    monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", lambda *args, **kwargs: torch.zeros(2, 514))
     monkeypatch.setattr(sparse_indexer, "fp8_fp4_paged_mqa_logits", lambda *args, **kwargs: torch.zeros(2, 514))
     monkeypatch.setattr(torch.ops._C, "top_k_per_row_prefill", lambda _, lo, hi, dst, *a: emit(dst), raising=False)
-    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", lambda backend: lambda logits, lens, n, dst, *a: emit(dst))
+    class Selector:
+        def __call__(self, logits, lens, n, dst, *a, **kwargs):
+            emit(dst)
+
+        def forward_prefill(self, logits, starts, ends, dst, k):  # vLLM 0.35's prefill path
+            emit(dst)
+
+    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", lambda backend: Selector())
     monkeypatch.setattr(sparse_indexer, "_merge_dcp_topk_global", merge)
     workspace = SimpleNamespace(get_simultaneous=lambda *specs: [torch.empty(s, dtype=d) for s, d in specs])
     monkeypatch.setattr(sparse_indexer, "current_workspace_manager", lambda: workspace)
@@ -94,7 +105,8 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
     monkeypatch.setattr(sparse_indexer, "get_forward_context", lambda: context)
     short = torch.full((2051,), -1, dtype=torch.int32)
     short[:4] = torch.arange(4)
-    short[2048] = 4
+    # vLLM 0.35's expansion packs the tail right after the row's pool tokens.
+    short[4] = 4
     for selected in selections():
         buffer = torch.zeros(2, 2051, dtype=torch.int32)
         sparse_indexer.sparse_attn_indexer_kpool(

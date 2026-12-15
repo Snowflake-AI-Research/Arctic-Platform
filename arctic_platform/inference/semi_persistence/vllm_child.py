@@ -3869,6 +3869,8 @@ def _semip_serve_core(core, input_address, output_address):
     core.__class__ = EngineCoreProc
     core.input_queue = queue.Queue()
     core.output_queue = queue.Queue()
+    # vLLM 0.35 holds inputs that arrive during a step here (_process_input_queue).
+    core._deferred_inputs = collections.deque()
     core.engine_index = 0
     core.engines_running = False
     core.shutdown_state = EngineShutdownState.RUNNING

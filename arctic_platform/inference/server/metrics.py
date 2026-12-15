@@ -177,12 +177,12 @@ class WorkerMetricsCollector:
         scheduler_stats: SchedulerStats | None,
         iteration_stats: IterationStats | None,
     ) -> None:
-        if iteration_stats is not None:
-            with self._spec_lock:
-                self._totals.num_preempted_reqs += iteration_stats.num_preempted_reqs
         if scheduler_stats is None:
             return
         self.num_waiting_reqs = int(scheduler_stats.num_waiting_reqs)
+        # vLLM 0.35.0 counts preemptions in SchedulerStats (since the previous stats), not in IterationStats.
+        with self._spec_lock:
+            self._totals.num_preempted_reqs += int(scheduler_stats.num_preempted_reqs)
         spec = scheduler_stats.spec_decoding_stats
         if spec is not None:
             with self._spec_lock:

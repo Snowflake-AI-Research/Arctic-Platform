@@ -42,10 +42,10 @@ class SamplingCounterContract(unittest.TestCase):
 
         handle = NS(drain_metrics=NS(remote=drain), set_replica_id=NS(remote=lambda _: None))
         sched = scheduler.Scheduler([handle], capacity=1024)
-        stats = NS(kv_cache_usage=.5, num_running_reqs=1, num_waiting_reqs=0,
+        # vLLM 0.35.0 reports preemptions in SchedulerStats; a step without scheduler stats adds none.
+        stats = NS(kv_cache_usage=.5, num_running_reqs=1, num_waiting_reqs=0, num_preempted_reqs=1,
                    spec_decoding_stats=NS(num_drafts=2, num_draft_tokens=6, num_accepted_tokens=3))
-        iteration = NS(num_preempted_reqs=1, num_generation_tokens=4,
-                       prompt_token_stats=NS(computed=0))
+        iteration = NS(num_generation_tokens=4, prompt_token_stats=NS(computed=0))
         with patch.object(metrics.time, 'time', side_effect=[100., 100.1, 102.]):
             for _ in range(3):
                 collector.push_snapshot(stats, iteration)
@@ -57,7 +57,7 @@ class SamplingCounterContract(unittest.TestCase):
         self.assertEqual(len(replica['snapshots']), 1)
         totals = replica['engine_totals']
         self.assertEqual({k: v for k, v in totals.items() if k != 'started_at'},
-                         dict(num_preempted_reqs=4, num_drafts=6,
+                         dict(num_preempted_reqs=3, num_drafts=6,
                               num_draft_tokens=18, num_accepted_tokens=9))
         again = asyncio.run(sched.drain_metrics())['replicas'][0]
         self.assertEqual(again['snapshots'], [])

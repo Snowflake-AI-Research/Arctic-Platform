@@ -6,6 +6,7 @@ import torch
 
 
 def _install_fix(monkeypatch, *, stop_accepted):
+    pytest.importorskip("vllm")
     import arctic_platform.inference.vllm.xgrammar_stop_mask as stop_mask
     from vllm.v1.structured_output.backend_xgrammar import XgrammarGrammar
 
@@ -19,7 +20,7 @@ def _install_fix(monkeypatch, *, stop_accepted):
     monkeypatch.setattr(
         stop_mask,
         "require_supported_vllm_version",
-        lambda _feature: "0.34.0",
+        lambda _feature: "0.35.0",
     )
     stop_mask.ensure_xgrammar_stop_mask_fix()
 
@@ -84,6 +85,7 @@ def test_xgrammar_stop_mask_install_is_idempotent(monkeypatch):
 
 
 def test_xgrammar_stop_mask_checks_vllm_version(monkeypatch):
+    pytest.importorskip("vllm")
     import arctic_platform.inference.vllm.xgrammar_stop_mask as stop_mask
     from vllm.v1.structured_output.backend_xgrammar import XgrammarGrammar
 
@@ -103,7 +105,7 @@ def test_xgrammar_stop_mask_checks_vllm_version(monkeypatch):
 def test_xgrammar_stop_mask_matches_pinned_accept_rollback_contract():
     import xgrammar as xgr
 
-    assert version("xgrammar") == "0.2.8"
+    assert version("xgrammar") == "0.2.9"
     vocab = [
         b'{"',
         b"value",
