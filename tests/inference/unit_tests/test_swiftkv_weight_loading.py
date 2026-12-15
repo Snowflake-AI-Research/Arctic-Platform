@@ -4,6 +4,7 @@ import torch
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
+from arctic_platform.testing_utils import torch_assert_equal
 from arctic_platform.inference.vllm.swiftkv.llama_swiftkv import LlamaSwiftKVForCausalLM, LlamaSwiftKVModel
 
 
@@ -23,7 +24,7 @@ def test_swiftkv_loads_weights_with_compressed_tensors_config():
     model.model.weight = torch.nn.Parameter(torch.zeros(2))
 
     assert model.load_weights([("model.weight", torch.tensor([1.0, 2.0]))]) == {"model.weight"}
-    torch.testing.assert_close(model.model.weight, torch.tensor([1.0, 2.0]))
+    torch_assert_equal(model.model.weight, torch.tensor([1.0, 2.0]))
 
 
 def test_swiftkv_loads_mapped_fp8_cache_scale():
