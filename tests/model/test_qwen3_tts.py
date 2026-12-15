@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import torch
 
@@ -225,6 +227,55 @@ def test_a_qwen3_tts_checkpoint_loads_through_its_loader(tmp_path):
                 parallelism={"sequence_parallel": 2},
             )
         )
+
+
+def test_a_trained_model_exports_as_a_custom_voice_checkpoint_with_its_codec(sft, tmp_path):
+    from safetensors.torch import load_file
+
+    from arctic_platform.model.implementations.qwen3_tts.export import CUSTOM_VOICE_SPEAKER_ID
+    from arctic_platform.model.implementations.qwen3_tts.export import export_custom_voice
+
+    source, output = tmp_path / "base", tmp_path / "export"
+    sft.model.save_pretrained(source)
+    (source / "speech_tokenizer").mkdir()
+    (source / "speech_tokenizer" / "config.json").write_text('{"codec": "12hz"}')
+    (source / "speech_tokenizer" / "model.safetensors").write_bytes(b"codec weights")
+    with torch.no_grad():
+        sft(**build_sft_batch(_rows(), sft.config))
+
+    export_custom_voice(sft.model, source, output, "LJ Speech", sft.speaker_embedding)
+
+    config = json.loads((output / "config.json").read_text())
+    assert config["tts_model_type"] == "custom_voice"
+    assert config["talker_config"]["spk_id"] == {"lj speech": CUSTOM_VOICE_SPEAKER_ID}
+    assert config["talker_config"]["spk_is_dialect"] == {"lj speech": False}
+    assert (output / "speech_tokenizer" / "config.json").read_text() == '{"codec": "12hz"}'
+    assert (output / "speech_tokenizer" / "model.safetensors").read_bytes() == b"codec weights"
+    weights = load_file(output / "model.safetensors")
+    assert not any(key.startswith("speaker_encoder.") for key in weights)
+    trained = sft.model.state_dict()["talker.model.codec_embedding.weight"]
+    exported = weights["talker.model.codec_embedding.weight"]
+    assert torch.equal(exported[CUSTOM_VOICE_SPEAKER_ID], sft.speaker_embedding)
+    assert torch.equal(exported[:CUSTOM_VOICE_SPEAKER_ID], trained[:CUSTOM_VOICE_SPEAKER_ID])
+
+    reloaded = Qwen3TTSForConditionalGeneration.from_pretrained(output, dtype=torch.float32)
+    assert reloaded.speaker_encoder is None and list(reloaded.supported_speakers) == ["lj speech"]
+    assert torch.equal(reloaded.talker.model.codec_embedding.weight[CUSTOM_VOICE_SPEAKER_ID], sft.speaker_embedding)
+
+
+def test_only_a_base_checkpoint_exports_and_the_embedding_must_fit(sft, tmp_path):
+    from arctic_platform.model.implementations.qwen3_tts.export import export_custom_voice
+
+    source = tmp_path / "base"
+    sft.model.save_pretrained(source)
+    with pytest.raises(ValueError, match="does not fit row 3000"):
+        export_custom_voice(sft.model, source, tmp_path / "a", "voice", torch.zeros(7))
+    with pytest.raises(ValueError, match="non-empty"):
+        export_custom_voice(sft.model, source, tmp_path / "b", "  ", torch.zeros(64))
+    config = json.loads((source / "config.json").read_text())
+    (source / "config.json").write_text(json.dumps({**config, "tts_model_type": "custom_voice"}))
+    with pytest.raises(ValueError, match="not a Qwen3-TTS base checkpoint"):
+        export_custom_voice(sft.model, source, tmp_path / "c", "voice", torch.zeros(64))
 
 
 def test_the_loss_object_reports_both_terms():
