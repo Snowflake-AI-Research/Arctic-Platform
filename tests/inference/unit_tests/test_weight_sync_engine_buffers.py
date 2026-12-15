@@ -376,3 +376,36 @@ def test_receiver_accepts_unaligned_fp32_from_older_sender(monkeypatch):
     received = dict(receiver.receive_weights())["gate"]
     assert torch.equal(received, expected)
     assert received.storage_offset() % expected.element_size() == 0
+
+
+def test_nonfinal_bucket_metadata_limit(monkeypatch):
+    from arctic_platform.inference.server.weight_sync.engine import META_BUF_SIZE, _META_PAYLOAD_LIMIT, _bucket_meta_nbytes
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream())
+    sender = NCCLEngine.__new__(NCCLEngine)
+    sender.is_sender = True
+    sender.device = torch.device("cpu")
+    sender.bucket_size = 2048
+    sender._port = 1234
+    sender._nccl_stream = _FakeStream()
+    sender._data_bufs = [torch.empty(2048, dtype=torch.uint8) for _ in range(2)]
+    sender._meta_bufs = [torch.empty(META_BUF_SIZE, dtype=torch.uint8) for _ in range(2)]
+    delivered = []
+
+    def flush(idx, meta, *, is_last, prev_idx):
+        sender._write_meta(idx, meta, is_last=is_last)
+        delivered.extend(entry["name"] for entry in sender._parse_meta(idx)["tensors"])
+
+    sender._flush_bucket_send = flush
+    entries = [
+        dict(name=str(i).zfill(4), shape=[1], dtype="torch.bfloat16", offset=2 * i, nbytes=2) for i in range(1024)
+    ]
+    # Fill the metadata exactly with "true", then force a flush with "false".
+    pad, remainder = divmod(_META_PAYLOAD_LIMIT - _bucket_meta_nbytes(entries, is_last=True), len(entries))
+    for i, entry in enumerate(entries):
+        entry["name"] += "x" * (pad + (i < remainder))
+    assert _bucket_meta_nbytes(entries, is_last=True) == _META_PAYLOAD_LIMIT
+    weights = [(e["name"], torch.ones(1, dtype=torch.bfloat16)) for e in entries]
+    weights.append(("extra", torch.zeros(1)))
+    sender.send_weights(weights)
+    assert delivered == [name for name, _ in weights]

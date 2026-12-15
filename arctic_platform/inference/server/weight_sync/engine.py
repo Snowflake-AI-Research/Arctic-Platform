@@ -194,10 +194,10 @@ class NCCLEngine:
                         "tensor_offset": tensor_offset,
                         "tensor_nbytes": nbytes,
                     }
-                    if _bucket_meta_nbytes([entry], is_last=True) > _META_PAYLOAD_LIMIT:
+                    if _bucket_meta_nbytes([entry], is_last=False) > _META_PAYLOAD_LIMIT:
                         raise RuntimeError(
                             f"Single-tensor metadata for {name!r} "
-                            f"({_bucket_meta_nbytes([entry], is_last=True)} B) "
+                            f"({_bucket_meta_nbytes([entry], is_last=False)} B) "
                             f"exceeds META_BUF_SIZE ({META_BUF_SIZE} B)"
                         )
                     self._data_bufs[pack_idx][:chunk_nbytes].copy_(
@@ -232,9 +232,9 @@ class NCCLEngine:
                 "offset": offset,  # updated after a possible flush below
                 "nbytes": nbytes,
             }
-            # Flush on data OR meta overflow (many tiny MoE LoRA names).
+            # Budget for a non-final flush because JSON false takes one more byte than true.
             meta_overflow = bool(bucket_meta) and (
-                _bucket_meta_nbytes(bucket_meta + [entry], is_last=True)
+                _bucket_meta_nbytes(bucket_meta + [entry], is_last=False)
                 > _META_PAYLOAD_LIMIT
             )
             data_overflow = bool(bucket_meta) and (
@@ -250,10 +250,10 @@ class NCCLEngine:
                 n_buckets += 1
                 entry["offset"] = 0
 
-            if _bucket_meta_nbytes([entry], is_last=True) > _META_PAYLOAD_LIMIT:
+            if _bucket_meta_nbytes([entry], is_last=False) > _META_PAYLOAD_LIMIT:
                 raise RuntimeError(
                     f"Single-tensor metadata for {name!r} "
-                    f"({_bucket_meta_nbytes([entry], is_last=True)} B) exceeds "
+                    f"({_bucket_meta_nbytes([entry], is_last=False)} B) exceeds "
                     f"META_BUF_SIZE ({META_BUF_SIZE} B)"
                 )
 

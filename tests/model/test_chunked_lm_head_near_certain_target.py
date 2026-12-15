@@ -197,3 +197,22 @@ def test_near_certain_target_with_bfloat16_lm_head(kind, margin):
     target_gradients = hidden.grad.reshape(len(LABELS), -1)[rows, LABELS]
     assert (target_gradients != 0).all()
     torch_assert_close(hidden.grad.reshape(len(LABELS), -1).double(), reference.grad, rtol=1e-2, atol=1e-30)
+
+
+@pytest.mark.parametrize("kind", ["dense", "moe"])
+@pytest.mark.parametrize("shift", [8.0, 32.0, 64.0])
+def test_common_shift_gradient(kind, shift):
+    h = torch.tensor([[[1.0, 0.0]]], requires_grad=True)
+    w = torch.tensor([[shift, 1.0], [shift, -1.0]])
+    labels = torch.tensor([[0]])
+    ref = h.detach().double().requires_grad_()
+    expected = (ref @ w.double().T).log_softmax(-1)[..., 0]
+    expected.sum().backward()
+    if kind == "moe":
+        head = FusedOutputLinear(2, 2, 1, fp32_lm_head=True)
+        actual = torch.func.functional_call(head, {"weight": w}, (h, labels))["logprobs"]
+    else:
+        actual = chunked_lm_head_logprobs(h, w, labels, token_chunk_size=1, vocab_chunk_size=2, fp32_lm_head=True)
+    actual.sum().backward()
+    torch_assert_close(actual, expected.float(), atol=0, rtol=0)
+    torch_assert_close(h.grad, ref.grad.float(), atol=0, rtol=0)
