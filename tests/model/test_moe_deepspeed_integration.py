@@ -1071,7 +1071,8 @@ def test_ep_checkpoint_universal_load_requires_no_expert_or_zero_file(
 ):
     """A universal copy has neither file; the load goes to DeepSpeed with its arguments unchanged."""
     engine = ep_checkpoint_engine
-    # Every expert optimized, so the non-universal load below reaches the legacy ZeRO-master check.
+    # Every expert optimized, so with optimizer states the non-universal load below reaches the legacy ZeRO-master
+    # check; without them it needs the AP shard.
     engine.module.frozen.requires_grad_(True)
     engine.universal = True
     loaded = engine.load_checkpoint(
