@@ -46,6 +46,8 @@ from arctic_platform.model.implementations.moe.conversion_cache import resolve_c
 from arctic_platform.model.implementations.moe.layers.moe import ROUTER_REPLAY_FRESH
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+from arctic_platform.model.implementations.qwen3_tts.export import export_custom_voice as export_qwen3_tts_custom_voice
+from arctic_platform.model.implementations.qwen3_tts.training import build_sft_batch as build_qwen3_tts_sft_batch
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import ModelParallelismMetadata
@@ -141,6 +143,8 @@ __all__ = [
     "apply_peft",
     "build_model",
     "build_moe_model",
+    "build_qwen3_tts_sft_batch",
+    "export_qwen3_tts_custom_voice",
     "register_loader",
     "register_patch",
     "resolve_conversion_cache_path",
