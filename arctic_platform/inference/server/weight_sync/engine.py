@@ -194,12 +194,6 @@ class NCCLEngine:
                         "tensor_offset": tensor_offset,
                         "tensor_nbytes": nbytes,
                     }
-                    if _bucket_meta_nbytes([entry], is_last=False) > _META_PAYLOAD_LIMIT:
-                        raise RuntimeError(
-                            f"Single-tensor metadata for {name!r} "
-                            f"({_bucket_meta_nbytes([entry], is_last=False)} B) "
-                            f"exceeds META_BUF_SIZE ({META_BUF_SIZE} B)"
-                        )
                     self._data_bufs[pack_idx][:chunk_nbytes].copy_(
                         w_bytes[tensor_offset:tensor_offset + chunk_nbytes],
                         non_blocking=True,
@@ -249,13 +243,6 @@ class NCCLEngine:
                 offset = 0
                 n_buckets += 1
                 entry["offset"] = 0
-
-            if _bucket_meta_nbytes([entry], is_last=False) > _META_PAYLOAD_LIMIT:
-                raise RuntimeError(
-                    f"Single-tensor metadata for {name!r} "
-                    f"({_bucket_meta_nbytes([entry], is_last=False)} B) exceeds "
-                    f"META_BUF_SIZE ({META_BUF_SIZE} B)"
-                )
 
             self._data_bufs[pack_idx][offset:offset + nbytes].copy_(
                 w_bytes, non_blocking=True,

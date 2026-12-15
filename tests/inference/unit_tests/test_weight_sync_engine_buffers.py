@@ -378,7 +378,8 @@ def test_receiver_accepts_unaligned_fp32_from_older_sender(monkeypatch):
     assert received.storage_offset() % expected.element_size() == 0
 
 
-def test_nonfinal_bucket_metadata_limit(monkeypatch):
+@pytest.mark.parametrize("case", ["nonfinal", "singleton", "split"])
+def test_bucket_metadata_limit(monkeypatch, case):
     from arctic_platform.inference.server.weight_sync.engine import META_BUF_SIZE, _META_PAYLOAD_LIMIT, _bucket_meta_nbytes
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream())
@@ -397,6 +398,16 @@ def test_nonfinal_bucket_metadata_limit(monkeypatch):
         delivered.extend(entry["name"] for entry in sender._parse_meta(idx)["tensors"])
 
     sender._flush_bucket_send = flush
+    if case != "nonfinal":
+        size = 1 if case == "singleton" else sender.bucket_size
+        entry = dict(name="", shape=[size], dtype="torch.bfloat16", offset=0, nbytes=min(2 * size, sender.bucket_size))
+        if case == "split":
+            entry.update(tensor_offset=sender.bucket_size, tensor_nbytes=2 * size)
+        name = "x" * (_META_PAYLOAD_LIMIT - _bucket_meta_nbytes([entry], is_last=True))
+        sender.send_weights([(name, torch.ones(size, dtype=torch.bfloat16))])
+        assert delivered == [name] * (2 if case == "split" else 1)
+        return
+
     entries = [
         dict(name=str(i).zfill(4), shape=[1], dtype="torch.bfloat16", offset=2 * i, nbytes=2) for i in range(1024)
     ]

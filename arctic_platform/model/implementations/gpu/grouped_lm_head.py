@@ -66,6 +66,7 @@ def prepare_group_temperature(
 class _GroupGradientChunk:
     rows: slice
     candidate_gradients: torch.Tensor
+    tail_shift: torch.Tensor
     tail_log_normalizer: torch.Tensor
 
 
@@ -110,7 +111,8 @@ class GroupedLogProbAccumulator:
             device=inv_temperature.device,
         )
         self.candidate_logits = self.groups[:, :-1]
-        self.tail_logits = self.groups[:, -1]
+        self.tail_max = self.groups[:, -1]
+        self.tail_log_norm = torch.full_like(self.tail_max, float("-inf"))
 
     def _extract_candidates_and_exclude_from_tail(
         self,
@@ -143,7 +145,13 @@ class GroupedLogProbAccumulator:
         rows = slice(token_start, token_start + scaled_logits.shape[0])
         in_tile, _, candidate_logits = self._extract_candidates_and_exclude_from_tail(scaled_logits, rows, vocab_start)
         self.candidate_logits[rows] = torch.where(in_tile, candidate_logits, self.candidate_logits[rows])
-        self.tail_logits[rows] = torch.logaddexp(self.tail_logits[rows], scaled_logits.logsumexp(-1))
+        # Keep the tail log normalizer relative to its running maximum, even across empty tiles.
+        old_max = self.tail_max[rows]
+        new_max = torch.maximum(old_max, scaled_logits.amax(-1))
+        shift = torch.where(torch.isfinite(new_max), new_max, 0.0)
+        old_norm = self.tail_log_norm[rows] + (old_max - shift)
+        self.tail_log_norm[rows] = torch.logaddexp(old_norm, scaled_logits.sub_(shift[:, None]).logsumexp(-1))
+        self.tail_max[rows] = new_max
 
     def normalized_log_probs(self, token_chunk_size: int) -> torch.Tensor:
         # (bucket - peak) - softplus(logsumexp(others - peak)) keeps a near-certain bucket's tiny log-probability,
@@ -155,7 +163,8 @@ class GroupedLogProbAccumulator:
             sorted_ids, order = self.token_ids[rows].sort(-1)
             repeated = torch.zeros_like(order, dtype=torch.bool)
             repeated.scatter_(-1, order[:, 1:], sorted_ids[:, 1:] == sorted_ids[:, :-1])
-            groups = self.groups[rows]
+            groups = self.groups[rows] - self.groups[rows].amax(-1, keepdim=True)
+            groups[:, -1] += self.tail_log_norm[rows]
             unique = torch.cat([groups[:, :-1].masked_fill(repeated, float("-inf")), groups[:, -1:]], -1)
             peak, index = unique.max(-1, keepdim=True)
             others = unique.sub_(peak).scatter_(-1, index, float("-inf")).logsumexp(-1, keepdim=True)
@@ -177,11 +186,8 @@ class GroupedLogProbAccumulator:
         state = _GroupGradientChunk(
             rows,
             candidate_gradients,
-            torch.where(
-                finite_groups[:, -1],
-                self.tail_logits[rows],
-                0.0,
-            ),
+            torch.where(finite_groups[:, -1], self.tail_max[rows], 0.0),
+            torch.where(finite_groups[:, -1], self.tail_log_norm[rows], 0.0),
         )
         return normalizer_gradients, state
 
@@ -199,7 +205,8 @@ class GroupedLogProbAccumulator:
             columns,
             torch.where(in_tile, state.candidate_gradients[:, :-1], 0.0),
         )
-        complement_probabilities = scaled_logits.sub(state.tail_log_normalizer[:, None]).exp_()
+        scaled_logits.sub_(state.tail_shift[:, None])
+        complement_probabilities = scaled_logits.sub_(state.tail_log_normalizer[:, None]).exp_()
         grad_logits.addcmul_(
             complement_probabilities,
             state.candidate_gradients[:, -1:],
