@@ -24,16 +24,37 @@ def ensure_glm5next_mhc_post_pre() -> None:
     if current_platform.is_xpu():  # The GLM5Next package itself rejects XPU at import.
         return
 
+    import inspect
+
     from vllm.models.glm5next.common.model import Glm5NextDecoderLayer
 
     from arctic_platform.inference.patching import ArcticPatch
 
+    _hc_pre_kw_cache: dict[object, tuple[bool, frozenset[str]]] = {}
+
+    def _filter_hc_pre_kwargs(fn: object, kwargs: dict) -> dict:
+        if not kwargs:
+            return kwargs
+        entry = _hc_pre_kw_cache.get(fn)
+        if entry is None:
+            params = inspect.signature(fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            entry = (has_var_kw, frozenset(params))
+            _hc_pre_kw_cache[fn] = entry
+        has_var_kw, names = entry
+        return kwargs if has_var_kw else {k: v for k, v in kwargs.items() if k in names}
+
     class _Glm5NextDecoderLayerPatch(ArcticPatch[Glm5NextDecoderLayer]):
         # At 32 rows or fewer the fused op feeds its FP32 residual, not the stored BF16 one, to the next gates and
         # RMS. This is its own path above 32 rows. Remove when vLLM's mhc_fused_tilelang reads the stored residual.
-        def hc_fused_post_pre(self, x, residual, post, comb, hc_fn, hc_scale, hc_base, norm_weight=None, norm_eps=0.0):
+        def hc_fused_post_pre(
+            self, x, residual, post, comb, hc_fn, hc_scale, hc_base, norm_weight=None, norm_eps=0.0, **kwargs
+        ):
             residual = self.hc_post(x, residual, post, comb)
-            post, comb, x = self.hc_pre(residual, hc_fn, hc_scale, hc_base, norm_weight=norm_weight, norm_eps=norm_eps)
+            pre_kwargs = _filter_hc_pre_kwargs(type(self).hc_pre, kwargs)
+            post, comb, x = self.hc_pre(
+                residual, hc_fn, hc_scale, hc_base, norm_weight=norm_weight, norm_eps=norm_eps, **pre_kwargs
+            )
             return residual, post, comb, x
 
     _Glm5NextDecoderLayerPatch.apply_patch()
