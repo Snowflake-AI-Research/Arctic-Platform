@@ -1234,8 +1234,19 @@ class ArcticRLRayServer:
                         path = os.path.join(path, f"checkpoint-{int(f.read().strip())}")
                 except ValueError:
                     pass
+        resize = bool(body.get("universal_checkpoint_resize", False))
+        conversion = body.get("universal_checkpoint_conversion") or {}
         steps = await self._gather_training_refs(
-            lambda: [w.load_checkpoint.remote(path) for w in self.training_workers], job_id=job_id
+            lambda: [
+                w.load_checkpoint.remote(
+                    path,
+                    resize,
+                    extract_workers=conversion.get("extract_workers"),
+                    merge_workers=conversion.get("merge_workers"),
+                )
+                for w in self.training_workers
+            ],
+            job_id=job_id,
         )
         return {"job_id": job_id, "path": path, "global_step": int(steps[0]) if steps else 0}
 
