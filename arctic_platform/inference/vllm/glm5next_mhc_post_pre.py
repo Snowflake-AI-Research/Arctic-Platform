@@ -19,14 +19,26 @@ from functools import cache
 
 @cache
 def ensure_glm5next_mhc_post_pre() -> None:
+    import os
+
     from vllm.platforms import current_platform
 
     if current_platform.is_xpu():  # The GLM5Next package itself rejects XPU at import.
         return
 
+    if os.environ.get("GLM53_PERF_OPT"):
+        # arctic_inference_opt's glm53_h200 plugin replaces hc_fused_post_pre (and hc_post
+        # for sequence-parallel boundaries). Applying this patch would overwrite
+        # glmopt_mhc_sp2.hc_fused_post_pre (when loaded after the plugin) and route middle
+        # layers through its last-layer-only hc_post view, breaking FULL CUDA-graph capture.
+        return
+
     import inspect
 
     from vllm.models.glm5next.common.model import Glm5NextDecoderLayer
+
+    if getattr(Glm5NextDecoderLayer.hc_fused_post_pre, "__module__", "").startswith("arctic_inference_opt."):
+        return
 
     from arctic_platform.inference.patching import ArcticPatch
 
