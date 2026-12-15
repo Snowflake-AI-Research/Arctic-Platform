@@ -236,3 +236,88 @@ def test_checkpoint_vision_weights_fill_the_tower():
     # Text weights map as before.
     assert weight_targets("model.llm.embed.weight") == [("model.embed_tokens.weight", None)]
     assert weight_targets("model.llm.unembed.weight") == [("lm_head.weight", None)]
+
+
+IMAGE_TOKEN = 60
+MARKER = 59
+
+
+def vision_model(**overrides):
+    from tests.model.test_inkling2_training import tiny_model
+
+    model = tiny_model(vision_config=VISION, image_token_id=IMAGE_TOKEN, **overrides)
+    with torch.no_grad():
+        for parameter in model.model.visual.parameters():
+            parameter.normal_(std=0.3)
+    return model.eval()
+
+
+def image_batch(grids=GRIDS[:2], text=5):
+    """One row: text, then per image its marker and one pad per token, then text."""
+    generator = torch.Generator().manual_seed(2)
+    ids = [torch.randint(0, MARKER, (text,), generator=generator)]
+    for grid in grids:
+        ids += [torch.tensor([MARKER]), torch.full((int(grid.prod()),), IMAGE_TOKEN)]
+        ids.append(torch.randint(0, MARKER, (2,), generator=generator))
+    ids = torch.cat(ids)[None]
+    return ids, random_tiles(grids).flatten(1), grids
+
+
+class _Captured(Exception):
+    pass
+
+
+def first_layer_input(model, text_model=None, detach=True, **inputs):
+    """The first decoder layer's input; the forward stops there (CPU has no compiled FlexAttention backward)."""
+    captured = {}
+
+    def capture(_module, args):
+        captured["partial"] = args[1].detach().clone() if detach else args[1]
+        raise _Captured
+
+    text_model = model.model if text_model is None else text_model
+    handle = text_model.layers[0].register_forward_pre_hook(capture)
+    try:
+        with pytest.raises(_Captured):
+            model(**inputs)
+    finally:
+        handle.remove()
+    return captured["partial"]
+
+
+def test_tower_outputs_replace_the_normalized_embeddings_at_image_pads():
+    model = vision_model()
+    ids, pixels, grids = image_batch()
+    with torch.no_grad():
+        hidden = first_layer_input(model, input_ids=ids, pixel_values=pixels, image_grid_thw=grids)
+        features = model.model.visual(pixels, grids).to(hidden.dtype)
+        text = model.model.embed_norm(model.model.embed_tokens(ids))
+    pads = ids == IMAGE_TOKEN
+    torch.testing.assert_close(hidden[pads], features, rtol=0, atol=0)
+    torch.testing.assert_close(hidden[~pads], text[~pads], rtol=0, atol=0)
+    # The token types place the images alike.
+    with torch.no_grad():
+        typed = first_layer_input(
+            model, input_ids=ids, pixel_values=pixels, image_grid_thw=grids, mm_token_type_ids=pads.long()
+        )
+    assert torch.equal(typed, hidden)
+
+
+def test_image_pad_count_must_match_the_tower():
+    model = vision_model()
+    ids, pixels, grids = image_batch()
+    with pytest.raises(ValueError, match="image pad tokens"):
+        with torch.no_grad():
+            model(input_ids=ids[:, :-4], pixel_values=pixels, image_grid_thw=grids)
+
+
+def test_text_only_batch_is_unchanged_by_the_tower():
+    from tests.model.test_inkling2_training import tiny_model
+
+    model = vision_model()
+    text_model = tiny_model().eval()
+    missing, unexpected = text_model.load_state_dict(model.state_dict(), strict=False)
+    assert not missing and all(name.startswith("model.visual.") for name in unexpected)
+    ids = torch.randint(0, MARKER, (2, 12), generator=torch.Generator().manual_seed(3))
+    with torch.no_grad():
+        assert torch.equal(first_layer_input(model, input_ids=ids), first_layer_input(text_model, input_ids=ids))
