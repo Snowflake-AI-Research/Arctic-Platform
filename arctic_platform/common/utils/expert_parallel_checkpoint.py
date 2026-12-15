@@ -468,6 +468,7 @@ def load_expert_parallel_checkpoint(
     load_module_only: bool = False,
     load_optimizer_states: bool = True,
     load_lr_scheduler_states: bool | None = None,
+    custom_load_fn=None,
 ):
     """``engine.load_checkpoint`` for a checkpoint in this format; returns what it returns. Collective.
 
@@ -475,13 +476,16 @@ def load_expert_parallel_checkpoint(
     fp32 master; DeepSpeed hands each EP rank its contiguous block and rewrites the bf16 experts from it, so no expert
     file is read. Otherwise this rank's experts come from its file, which holds weights, not optimizer state, so it is
     read for a module-only load too. ``load_lr_scheduler_states`` defaults to a full (not module-only) optimizer load.
-    A universal load cannot be module-only: it would leave the experts at their initial values.
+    A universal load cannot be module-only: it would leave the experts at their initial values. ``custom_load_fn``
+    replaces DeepSpeed's module-state load on a non-universal load, as in ``engine.load_checkpoint``.
     """
     if universal and load_module_only:
         raise ValueError(
             "a universal load restores the experts from their fp32 masters, which a module-only load skips; load a "
             "module-only checkpoint without universal=True"
         )
+    if universal and custom_load_fn is not None:
+        raise ValueError("a universal load reads no module state, so it takes no custom_load_fn")
     if load_lr_scheduler_states is None:
         load_lr_scheduler_states = load_optimizer_states and not load_module_only
     tag = resolve_tag(load_dir, tag)
@@ -500,6 +504,7 @@ def load_expert_parallel_checkpoint(
             load_module_only=load_module_only,
             load_optimizer_states=load_optimizer_states,
             load_lr_scheduler_states=load_lr_scheduler_states,
+            **({"custom_load_fn": custom_load_fn} if custom_load_fn is not None else {}),
         )
     if result[0] is None:
         return result
