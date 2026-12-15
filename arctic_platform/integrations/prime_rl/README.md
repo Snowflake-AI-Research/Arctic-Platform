@@ -383,6 +383,11 @@ instead. They apply to rl and opd runs alike.
 - **Orchestrator.** The orchestrator checkpoints itself on the same interval, from
   `[ckpt]` on the orchestrator alone. It saves after shipping the step's batch:
   its progress counters and the train source's sampling state (rng and curricula).
+  The orchestrator must save the last step when it ships it too, and then stop
+  collecting rollouts and exit while the worker still trains; the launcher then waits
+  up to `cortex.poll_timeout` for the worker to finish. An orchestrator that saves
+  the last step only when it exits, after filling a batch past it, leaves the
+  last checkpoint without its state (see below).
   The worker copies this state to `cortex_checkpoints/step_N/orchestrator/`, with every
   file of the step once its done marker stands, and copies again if the orchestrator
   rewrote the step meanwhile. The copy is needed because the orchestrator rewrites its

@@ -117,7 +117,8 @@ if not SAMPLE_LINE:
 SESSION_ID_HEADER = "X-Session-ID"
 WEIGHT_DIR_PATTERN = re.compile(r"^step_(\d+)$")
 # The orchestrator saves its state of a step right after shipping the batch, long before the
-# worker has trained it, except after the last step, which it saves once the final policy is applied.
+# worker has trained it. Orchestrators that save the last step only when they exit, after filling
+# a batch past it, miss this wait, and the last checkpoint cannot resume.
 ORCHESTRATOR_STATE_TIMEOUT = 600.0
 # The probe a checkpoint records: the sampler's log-probs of this text's first PROBE_TOKENS tokens.
 PROBE_TEXT = (
