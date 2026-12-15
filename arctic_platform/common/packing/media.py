@@ -233,9 +233,11 @@ def media_token_spans(
     """
     if kind not in spec.kinds:
         raise ValueError(f"{kind.name} media is not one of the spec's kinds {list(spec.modalities)}")
-    spatial_merge_size = spec.checked_merge_size(spatial_merge_size)
-    check_media(media, int(cu_seqlens.numel()) - 1, spec=spec, spatial_merge_size=spatial_merge_size)
-    return _token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec)
+    merge_size = spec.checked_merge_size(spatial_merge_size)
+    check_media(media, int(cu_seqlens.numel()) - 1, spec=spec, spatial_merge_size=merge_size)
+    if merge_size is None:
+        raise ValueError("placing media tokens needs the model's spatial_merge_size to expand its grids")
+    return _token_spans(media, kind, mm_token_type_ids, cu_seqlens, merge_size, spec)
 
 
 def _token_spans(
