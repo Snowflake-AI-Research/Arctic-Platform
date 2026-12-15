@@ -208,6 +208,21 @@ def test_the_loss_trains_the_talker_and_code_predictor_but_not_the_speaker_encod
     assert sft.speaker_embedding.shape == (64,)
 
 
+def test_shards_given_the_whole_batch_counts_add_up_to_its_loss(sft):
+    rows = _rows(texts=(6, 9, 5), frames=(4, 7, 3))
+    talker_labels, code_labels = sum(f + 1 for f in (4, 7, 3)), sum(f * (GROUPS - 1) for f in (4, 7, 3))
+    with torch.no_grad():
+        whole = sft(**build_sft_batch(rows, sft.config))["loss"]
+        shards = [
+            sft(**build_sft_batch(part, sft.config), loss_denominators=(talker_labels, code_labels))["loss"]
+            for part in (rows[:1], rows[1:])
+        ]
+
+    assert torch.allclose(sum(shards), whole, atol=1e-5)
+    with pytest.raises(ValueError, match="positive label counts"):
+        sft(**build_sft_batch(rows[:1], sft.config), loss_denominators=(0, code_labels))
+
+
 def test_a_qwen3_tts_checkpoint_loads_through_its_loader(tmp_path):
     Qwen3TTSForConditionalGeneration(_config()).save_pretrained(tmp_path)
     spec = ModelSpec(model_path_or_name=str(tmp_path), dtype="float32", attn_implementation="sdpa")

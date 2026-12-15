@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -131,7 +132,9 @@ class Qwen3TTSSFTModel(nn.Module):
 
     The speaker encoder is frozen and its embedding detached; the talker and the code predictor train. The forward
     returns ``loss`` (``talker_loss + SUB_TALKER_LOSS_WEIGHT * sub_talker_loss``, each a mean over its labels) and
-    the sums and counts behind both means, so callers can combine shards weighted by their labels.
+    the sums and counts behind both means, so callers can combine shards weighted by their labels. A caller that
+    splits one batch over data-parallel ranks passes ``loss_denominators``, the whole batch's talker and code
+    predictor label counts: each rank's ``loss`` is then its share of the whole batch's loss.
     """
 
     def __init__(self, model: nn.Module, sub_talker_loss_weight: float = SUB_TALKER_LOSS_WEIGHT) -> None:
@@ -156,6 +159,7 @@ class Qwen3TTSSFTModel(nn.Module):
         codec_embedding_mask: torch.Tensor,
         codec_0_labels: torch.Tensor,
         codec_mask: torch.Tensor,
+        loss_denominators: Optional[Sequence[float]] = None,
         **_: Any,
     ) -> dict[str, torch.Tensor]:
         model = self.model
@@ -198,8 +202,15 @@ class Qwen3TTSSFTModel(nn.Module):
             sub_logits.reshape(-1, sub_logits.shape[-1]), sub_labels.reshape(-1), reduction="sum"
         )
 
-        talker_loss = talker_sum / talker_count.clamp(min=1)
-        sub_talker_loss = sub_sum / sub_count.clamp(min=1)
+        if loss_denominators is None:
+            talker_loss = talker_sum / talker_count.clamp(min=1)
+            sub_talker_loss = sub_sum / sub_count.clamp(min=1)
+        else:
+            talker_denominator, sub_denominator = (float(value) for value in loss_denominators)
+            if talker_denominator <= 0 or sub_denominator <= 0:
+                raise ValueError(f"loss_denominators must be positive label counts, got {tuple(loss_denominators)}")
+            talker_loss = talker_sum / talker_denominator
+            sub_talker_loss = sub_sum / sub_denominator
         return {
             "loss": talker_loss + self.sub_talker_loss_weight * sub_talker_loss,
             "talker_loss_sum": talker_sum.detach(),
