@@ -430,6 +430,10 @@ class ArcticClientConfig(BaseModel):
         # flattening them onto inference_config is silently ignored (extra="allow").
         vllm = dict(self.sampling.vllm)
         vllm.pop("max_model_len", None)  # owned by top-level max_seq_len
+        # Neutrino refuses these as vllm_config keys and takes them as raw engine arguments instead.
+        untyped = {key: vllm.pop(key) for key in _CORTEX_ENGINE_KWARGS if key in vllm}
+        if untyped:
+            vllm["extra_engine_kwargs"] = {**untyped, **(vllm.get("extra_engine_kwargs") or {})}
         inference: dict[str, Any] = {
             **(self.sampling.arctic_inference_config or {}),
             "max_seq_len": self.max_seq_len,
@@ -448,6 +452,9 @@ class ArcticClientConfig(BaseModel):
         if self.seed is not None:
             sub["seed"] = self.seed
         return sub
+
+
+_CORTEX_ENGINE_KWARGS = ("compilation_config",)
 
 
 def _neutrino_optimizer(ds_optimizer: Any) -> dict[str, Any] | None:
