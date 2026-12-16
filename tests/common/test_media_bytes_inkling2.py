@@ -122,3 +122,11 @@ def test_video_bytes_to_inkling2_are_refused_by_name(model_path):
 def test_undecodable_image_bytes_are_refused(model_path):
     with pytest.raises(MediaBatchError, match=r"could not decode image 0"):
         MediaPreprocessor(model_path, SPEC)({"image_bytes": [b"not a png"], "image_row_ids": torch.tensor([0])})
+
+
+def test_decompression_bomb_image_bytes_are_refused(model_path, monkeypatch):
+    # Pillow raises DecompressionBombError (not an OSError) for an image over twice MAX_IMAGE_PIXELS.
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 40 * 40)
+    _, data = _png(120, 120)
+    with pytest.raises(MediaBatchError, match=r"could not decode image 0 \(DecompressionBombError\)"):
+        MediaPreprocessor(model_path, SPEC)({"image_bytes": [data], "image_row_ids": torch.tensor([0])})

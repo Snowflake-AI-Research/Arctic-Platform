@@ -89,6 +89,7 @@ def tiled_image_item(model_path: str, data: bytes, index: int) -> Tuple[torch.Te
     them."""
     from PIL import Image
     from PIL import UnidentifiedImageError
+    from PIL.Image import DecompressionBombError
 
     settings = tile_processing(model_path)
     size = settings.get("size") or {}
@@ -98,7 +99,8 @@ def tiled_image_item(model_path: str, data: bytes, index: int) -> Tuple[torch.Te
     try:
         image = Image.open(io.BytesIO(data))
         image.load()
-    except (UnidentifiedImageError, OSError, ValueError) as error:
+    # Pillow refuses an image past twice ``Image.MAX_IMAGE_PIXELS`` with DecompressionBombError, not an OSError.
+    except (UnidentifiedImageError, DecompressionBombError, OSError, ValueError) as error:
         raise MediaBatchError(f"could not decode image {index} ({type(error).__name__})") from None
     # Like Hugging Face's processor, conversion keeps a transparent image's alpha to blend it below.
     blend = bool(settings.get("do_convert_rgb", True)) and image.has_transparency_data
