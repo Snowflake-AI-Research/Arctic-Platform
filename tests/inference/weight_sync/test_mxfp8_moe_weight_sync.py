@@ -151,7 +151,7 @@ def test_quantized_sampler_route_reaches_the_mxfp8_experts():
 
     tensors = _checkpoint(torch.Generator().manual_seed(3))
     model = _Model()
-    updater = _FP8InplaceUpdater(model, torch.bfloat16, "cpu")
+    updater = _FP8InplaceUpdater(model, torch.bfloat16, "cpu", w13_interleaved=True)
     updater.feed(f"{PREFIX}.w13_weight", decode_mxfp8(tensors["w13_weight"], tensors["w13_weight_scale"]).bfloat16())
     updater.feed(f"{PREFIX}.w2_weight", tensors["w2_weight"])
     updater.feed(f"{PREFIX}.w2_weight_scale", tensors["w2_weight_scale"])
@@ -258,7 +258,7 @@ def test_mxfp8_sampler_loader_places_both_forms_exactly(form, halves):
 
     tensors = _checkpoint(torch.Generator().manual_seed(4))
     model = _Sampler(halves=halves)
-    fallback = _MXFP8ExpertFallback(model)
+    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     assert fallback.active
     for name, tensor in _sent(tensors, form).items():
         assert fallback.load(name, tensor)
@@ -276,7 +276,7 @@ def test_mxfp8_in_place_copy_keeps_the_samplers_w13_layout(form, halves):
     served = _checkpoint(torch.Generator().manual_seed(4))
     model = _Sampler(checkpoint_loader=False, held=_as_halves(served) if halves else served)
     trained = _moved(served, torch.Generator().manual_seed(5))
-    fallback = _MXFP8ExpertFallback(model)
+    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     for name, tensor in _sent(trained, form).items():
         assert fallback.load(name, tensor)
     _assert_holds(model.experts, _as_halves(trained) if halves else trained)
@@ -287,31 +287,33 @@ def test_mxfp8_in_place_copy_refuses_a_w13_whose_layout_it_cannot_tell():
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     tensors = _checkpoint(torch.Generator().manual_seed(4))
-    fallback = _MXFP8ExpertFallback(_Sampler(checkpoint_loader=False))
+    fallback = _MXFP8ExpertFallback(_Sampler(checkpoint_loader=False), w13_interleaved=True)
     with pytest.raises(ValueError, match="mxfp8"):
         fallback.load(f"{CKPT_PREFIX}.w13_weight", tensors["w13_weight"])
     assert fallback.load(f"{CKPT_PREFIX}.w2_weight", tensors["w2_weight"])
 
 
-def test_a_loader_that_places_bf16_values_without_scales_is_not_a_load():
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
+def test_a_loader_that_places_bf16_values_without_scales_is_not_a_load(halves):
     """The sampler's loader takes a BF16 expert under its hf name but never its scales: the fallback does not count
-    that, and the served experts end up byte exact, scales included."""
+    that, puts back what it wrote, and the served experts end up byte exact in the sampler's layout, scales included."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     served = _checkpoint(torch.Generator().manual_seed(4))
     trained = _moved(served, torch.Generator().manual_seed(6))
-    model = _Sampler(checkpoint_loader=False, held=served, hf_values_loader=True)
-    fallback = _MXFP8ExpertFallback(model)
+    layout = _as_halves if halves else dict
+    model = _Sampler(checkpoint_loader=False, held=layout(served), hf_values_loader=True)
+    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     for name, tensor in _sent(trained, "hf").items():
         assert fallback.load(name, tensor)
-    _assert_holds(model.experts, trained)
+    _assert_holds(model.experts, layout(trained))
 
 
 def test_mxfp8_sampler_refuses_an_unplaceable_expert_naming_mxfp8():
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     tensors = _checkpoint(torch.Generator().manual_seed(5))
-    fallback = _MXFP8ExpertFallback(_Sampler(checkpoint_loader=False, path="elsewhere"))
+    fallback = _MXFP8ExpertFallback(_Sampler(checkpoint_loader=False, path="elsewhere"), w13_interleaved=True)
     with pytest.raises(ValueError, match="mxfp8"):
         fallback.load(f"{HF_PREFIX}.w13_weight", _hf_form(tensors)["w13_weight"])
     assert fallback.load(f"{HF_PREFIX}.w13_weight", _hf_form(tensors)["w13_weight"], refuse=False) == []
@@ -325,7 +327,7 @@ def test_fallback_is_inactive_off_mxfp8():
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     model = _Sampler(checkpoint_loader=False, dtype=torch.bfloat16)
-    fallback = _MXFP8ExpertFallback(model)
+    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     assert not fallback.active
     assert fallback.load(f"{HF_PREFIX}.w13_weight", torch.ones(EXPERTS, 2 * INTER, HIDDEN)) == []
     assert model.offered == []
@@ -349,7 +351,7 @@ def test_load_batched_on_an_mxfp8_sampler_loads_both_forms(form):
     model = _Sampler()
     sent = list(_sent(tensors, form).items())
     loaded, _, _, mappings, skipped = receiver.WeightSyncExtension._load_batched(
-        SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent)
+        SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent), w13_interleaved=True
     )
     assert loaded == len(sent) and skipped == [] and set(mappings) == {name for name, _ in sent}
     _assert_holds(model.experts, tensors)
@@ -366,7 +368,7 @@ def test_load_batched_hands_interleaved_w13_to_the_expert_loader_as_gate_and_up(
     model = _Model()
     sent = list(_sent(tensors, form).items())
     loaded, _, _, mappings, skipped = receiver.WeightSyncExtension._load_batched(
-        SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent)
+        SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent), w13_interleaved=True
     )
     assert loaded == len(sent) and skipped == [] and set(mappings) == {name for name, _ in sent}
     _assert_holds(model.experts, _as_halves(tensors))
@@ -401,7 +403,7 @@ def test_load_fp8_lays_interleaved_w13_out_as_the_samplers_gate_and_up(form, pre
     tensors = _checkpoint(torch.Generator().manual_seed(8))
     model = _Model()
     sent = _wire(tensors, form, prefix)
-    loaded, _ = _fp8_receiver(model)._load_fp8(model, _Engine(sent))
+    loaded, _ = _fp8_receiver(model)._load_fp8(model, _Engine(sent), w13_interleaved=True)
     assert loaded == len(sent)
     _assert_holds(model.experts, _as_halves(tensors))
 
@@ -424,7 +426,7 @@ def test_p2p_sync_weights_on_an_mxfp8_sampler_loads_interleaved_w13_exactly(form
         extension, "_build_result", lambda start, mem, path, loaded: {"update_path": path, "params_loaded": loaded},
         raising=False,
     )
-    result = extension.sync_weights("127.0.0.1", 0, 1, 2)
+    result = extension.sync_weights("127.0.0.1", 0, 1, 2, w13_layout="interleaved")
     assert result["update_path"] == "fp8" and result["params_loaded"] == len(sent)
     _assert_holds(model.experts, _as_halves(tensors))
 
@@ -463,9 +465,11 @@ def test_mixed_sampler_loads_its_bf16_moe_layer_as_the_base_does(route):
     model = _MixedModel()
     sent = _wire(tensors, "mxfp8") + [(f"model.layers.1.mlp.experts.{n}", t) for n, t in plain.items()]
     if route == "load_batched":
-        receiver.WeightSyncExtension._load_batched(SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent))
+        receiver.WeightSyncExtension._load_batched(
+            SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent), w13_interleaved=True
+        )
     else:
-        _fp8_receiver(model)._load_fp8(model, _Engine(sent))
+        _fp8_receiver(model)._load_fp8(model, _Engine(sent), w13_interleaved=True)
     _assert_holds(model.model.layers[0].mlp.experts, _as_halves(tensors))
     _assert_holds(model.model.layers[1].mlp.experts, plain)
 
@@ -499,7 +503,7 @@ def test_routed_experts_mxfp8_receive_takes_blocks_of_whole_experts(form):
     sent = list(_sent(tensors, form).items())
     engine = _BlockEngine(sent)
     loaded, _, _, mappings, skipped = receiver.WeightSyncExtension._load_batched(
-        SimpleNamespace(device=torch.device("cpu")), model, engine
+        SimpleNamespace(device=torch.device("cpu")), model, engine, w13_interleaved=True
     )
     assert skipped == [] and set(mappings) == {name for name, _ in sent}
     assert all(blocks == EXPERTS for blocks in engine.blocks.values())
@@ -517,19 +521,22 @@ def test_partial_rank_refusal_keeps_a_w13s_values_and_scales_together():
     model = _Sampler(checkpoint_loader=False, held=served)
     held = {name: param.detach().clone() for name, param in model.experts.named_parameters()}
     trained = _moved(_checkpoint(torch.Generator().manual_seed(4)), torch.Generator().manual_seed(13))
-    fallback = _MXFP8ExpertFallback(model)
+    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     assert fallback.load(f"{CKPT_PREFIX}.w13_weight", trained["w13_weight"], refuse=False) == []
     assert fallback.load(f"{CKPT_PREFIX}.w13_weight_scale", trained["w13_weight_scale"], refuse=False) == []
     _assert_holds(model.experts, {n: held[n] for n in ("w13_weight", "w13_weight_scale")})
 
 
-def test_a_loader_that_places_scales_without_values_is_not_a_load():
-    """A loader that reports the scales placed but not the values does not count; the values end up exact too."""
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
+def test_a_loader_that_places_scales_without_values_is_not_a_load(halves):
+    """A loader that reports the scales placed but not the values does not count; what it wrote is put back, and the
+    values and scales end up exact in the sampler's layout ([gate | up] too)."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     served = _checkpoint(torch.Generator().manual_seed(4))
     trained = _moved(served, torch.Generator().manual_seed(14))
-    model = _Sampler(checkpoint_loader=False, held=served)
+    layout = _as_halves if halves else dict
+    model = _Sampler(checkpoint_loader=False, held=layout(served))
 
     def scales_only(weights):
         loaded = set()
@@ -541,10 +548,10 @@ def test_a_loader_that_places_scales_without_values_is_not_a_load():
         return loaded
 
     model.load_weights = scales_only
-    fallback = _MXFP8ExpertFallback(model)
+    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     for name, tensor in _sent(trained, "hf").items():
         assert any(not dest.endswith("_scale") for dest in fallback.load(name, tensor))
-    _assert_holds(model.experts, trained)
+    _assert_holds(model.experts, layout(trained))
 
 
 def test_refused_hf_non_expert_tensors_on_an_mxfp8_sampler_name_mxfp8():
@@ -567,6 +574,74 @@ def test_load_fp8_on_a_sampler_without_routed_experts_keeps_its_w13_layout(form,
     tensors = _checkpoint(torch.Generator().manual_seed(15))
     model = _Sampler(halves=halves)
     sent = list(_sent(tensors, form).items())
-    loaded, _ = _fp8_receiver(model)._load_fp8(model, _Engine(sent))
+    loaded, _ = _fp8_receiver(model)._load_fp8(model, _Engine(sent), w13_interleaved=True)
     assert loaded == len(sent)
     _assert_holds(model.experts, _as_halves(tensors) if halves else tensors)
+
+
+# -- a w13 the sender does not mark interleaved is vLLM's [gate | up] (any MoE model but Inkling 2) ----------------
+
+
+def _gate_up(generator):
+    """A non-Inkling MoE model's experts as vLLM lays them out: w13 (values and scales) [gate | up]."""
+    return _as_halves(_checkpoint(generator))
+
+
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+@pytest.mark.parametrize("route", ["load_batched", "load_fp8", "p2p_sync_weights"])
+def test_gate_up_w13_of_another_moe_model_loads_as_on_the_base(route, form, monkeypatch):
+    """Without an interleaved layout from the sender (``model.llm.*`` names, ``w13_layout``), a ``w13_weight`` on an
+    MXFP8 ``RoutedExperts`` sampler goes to the fused writer as [gate | up], values and scales byte exact."""
+    from types import SimpleNamespace
+
+    receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
+    if route != "load_batched":
+        pytest.importorskip("vllm.model_executor.layers.linear")
+    tensors = _gate_up(torch.Generator().manual_seed(15))
+    model = _Model()
+    sent = _wire(tensors, form)
+    if route == "load_batched":
+        loaded, _, _, _, skipped = receiver.WeightSyncExtension._load_batched(
+            SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent)
+        )
+        assert skipped == []
+    elif route == "load_fp8":
+        loaded, _ = _fp8_receiver(model)._load_fp8(model, _Engine(sent))
+    else:
+        extension = _fp8_receiver(model)
+        monkeypatch.setattr(extension, "_get_or_create_engine", lambda *args, **kwargs: _Engine(sent), raising=False)
+        import vllm.distributed.parallel_state as parallel_state
+
+        monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+        monkeypatch.setattr(receiver, "_memory_before", lambda device: {})
+        monkeypatch.setattr(
+            extension, "_build_result", lambda start, mem, path, loaded: {"update_path": path, "params_loaded": loaded},
+            raising=False,
+        )
+        loaded = extension.sync_weights("127.0.0.1", 0, 1, 2)["params_loaded"]
+    assert loaded == len(sent)
+    _assert_holds(model.experts, tensors)
+
+
+def test_w13_layout_takes_only_the_known_layouts():
+    receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
+    assert receiver._w13_interleaved("interleaved") and not receiver._w13_interleaved("halves")
+    assert not receiver._w13_interleaved(None)
+    with pytest.raises(ValueError, match="w13_layout"):
+        receiver._w13_interleaved("gate_up")
+
+
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
+def test_unmarked_w13_on_a_sampler_without_an_expert_loader_keeps_its_served_layout(halves):
+    """Off the expert loader, a w13 the sender does not mark is copied in the layout the served weights show: an
+    unmarked w13 in the sampler's own layout lands byte exact on either sampler."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    layout = _as_halves if halves else dict
+    served = layout(_checkpoint(torch.Generator().manual_seed(16)))
+    trained = _moved(served, torch.Generator().manual_seed(17))
+    model = _Sampler(checkpoint_loader=False, held=served)
+    fallback = _MXFP8ExpertFallback(model)
+    for name, tensor in _sent(trained, "hf").items():
+        assert fallback.load(name, tensor)
+    _assert_holds(model.experts, trained)

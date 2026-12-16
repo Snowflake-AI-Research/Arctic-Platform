@@ -272,7 +272,9 @@ class _FP8InplaceUpdater:
     one module's BF16 buffer (~100-200 MB) rather than the full model.
     """
 
-    def __init__(self, model: nn.Module, target_dtype: torch.dtype, device, *, source_config=None):
+    def __init__(
+        self, model: nn.Module, target_dtype: torch.dtype, device, *, source_config=None, w13_interleaved: bool = False
+    ):
         from vllm.model_executor.parameter import BasevLLMParameter
         from vllm.model_executor.layers.linear import (
             ColumnParallelLinear, MergedColumnParallelLinear,
@@ -311,7 +313,7 @@ class _FP8InplaceUpdater:
         self._dequant: dict[str, dict] = {}
         self._unplaced: list[str] = []
         self._fused_writer = _ShardAwareFusedWriter(model, device)
-        self._mxfp8_experts = _MXFP8ExpertFallback(model)
+        self._mxfp8_experts = _MXFP8ExpertFallback(model, w13_interleaved=w13_interleaved)
 
     def _param_name(self, name: str) -> str | None:
         """The vLLM parameter a wire name denotes, matching across LoRA and checkpoint wrapper levels."""
@@ -524,8 +526,8 @@ class _FP8InplaceUpdater:
     def _route(self, sf_key: str, tensor: torch.Tensor) -> bool:
         """Write or stage ``tensor``; ``False`` when no vLLM parameter takes it."""
         if self._mxfp8_experts.takes(sf_key, self._fused_writer):
-            # A synced w13 is checkpoint-interleaved; the fallback de-interleaves it for the expert loader, where the
-            # fused writer would cut its rows in halves as gate and up.
+            # A w13 the sender marks checkpoint-interleaved; the fallback de-interleaves it for the expert loader,
+            # where the fused writer would cut its rows in halves as gate and up.
             return bool(self._mxfp8_experts.load(sf_key, tensor, writer=self._fused_writer))
         if sf_key.endswith(".weight"):
             mod_candidate = sf_key[: -len(".weight")]
@@ -1135,10 +1137,16 @@ class _MXFP8ExpertFallback:
     E4M3 + ``*_scale``). In that order it is handed to the sampler's own loader under its checkpoint name (BF16 is
     quantized first, so the loader sees the checkpoint's form and layout), copied in place into a parameter of the
     same name and shape, or refused with an error naming MXFP8. Inactive (loads nothing) on any other sampler.
+
+    A w13 is taken as checkpoint-interleaved (gate 0::2, up 1::2) only when the sender says so: a ``model.llm.*``
+    name (Inkling 2's checkpoint form) or ``w13_interleaved`` (the receive of an export that interleaves, e.g. the hf
+    export of a model whose checkpoint does). Any other w13 is vLLM's [gate | up]: the expert loader gets it as sent,
+    as on the base. A parameter without a loader is copied in the layout its served weights show (``_w13_halves``).
     """
 
-    def __init__(self, model: nn.Module):
+    def __init__(self, model: nn.Module, w13_interleaved: bool = False):
         self._model = model
+        self._w13_interleaved = w13_interleaved
         self._params: dict[str, nn.Parameter] = dict(model.named_parameters())
         self._mxfp8 = {
             name
@@ -1168,6 +1176,10 @@ class _MXFP8ExpertFallback:
     @staticmethod
     def handles(name: str) -> bool:
         return name.endswith(_MXFP8_EXPERT_LEAVES) or name.removesuffix("_scale").endswith(_MXFP8_EXPERT_LEAVES)
+
+    def interleaved(self, name: str) -> bool:
+        """Whether the sender marks *name* (a w13 value or scale) as the checkpoint's interleaved gate/up rows."""
+        return self._w13_interleaved or name.startswith("model.llm.")
 
     def takes(self, name: str, writer=None) -> bool:
         """Whether *name* is an expert tensor whose destination parameter is MXFP8.
@@ -1245,6 +1257,14 @@ class _MXFP8ExpertFallback:
             values, scales = encode_mxfp8(tensor)
         if not callable(getattr(self._model, "load_weights", None)):
             return []
+        # A load of values without their scales (or the reverse) does not count; what it wrote is put back, so the
+        # next route (the in-place copy) starts from the served weights.
+        real = self._resolve(name, mxfp8_only=False) if quantize else None
+        held = {}
+        if real is not None:
+            for key in (real.removesuffix("_scale"), real.removesuffix("_scale") + "_scale"):
+                if key in self._params:
+                    held[key] = self._params[key].data.clone()
         for target in dict.fromkeys((checkpoint, name)):
             pairs = [(target, values), (target + "_scale", scales)] if quantize else [(target, tensor)]
             loaded = self._model.load_weights(pairs)
@@ -1254,20 +1274,23 @@ class _MXFP8ExpertFallback:
             if quantize and not (
                 any(dest.endswith("_scale") for dest in loaded) and any(not dest.endswith("_scale") for dest in loaded)
             ):
-                continue  # values without their scales (or the reverse) are not a load
+                with torch.no_grad():
+                    for key, value in held.items():
+                        self._params[key].data.copy_(value)
+                continue
             if loaded:
                 return loaded
         return []
 
-    @staticmethod
-    def _feed_expert_loader(writer, name: str, tensor: torch.Tensor, first_row: int = 0) -> list[str]:
+    def _feed_expert_loader(self, writer, name: str, tensor: torch.Tensor, first_row: int = 0) -> list[str]:
         """Hand the experts to the sampler's per-expert ``weight_loader`` (the fused writer), which places gate and
         up rows in the sampler's own layout and shards: the interleaved w13 goes in as the writer's [gate | up]."""
-        names = _MXFP8ExpertFallback._writer_names(name)
+        interleaved = self.interleaved(name)
+        names = self._writer_names(name)
         name = next((candidate for candidate in names if writer.is_mxfp8_expert(candidate)), None)
         if name is None:
             return []
-        if name.removesuffix("_scale").endswith("w13_weight"):
+        if interleaved and name.removesuffix("_scale").endswith("w13_weight"):
             tensor = _w13_as_halves(tensor)
         writer.feed(name, tensor, first_row)
         destination = writer.destination_name(name)
