@@ -8,7 +8,10 @@ from triton.runtime.interpreter import InterpretedFunction
 from vllm.models.glm5next.nvidia import sparse_indexer
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer
 
+from arctic_platform.inference.utils import VLLM_VERSION_QWEN4, get_runtime_vllm_version
 from arctic_platform.inference.vllm.required_patches import apply_required_vllm_patches
+
+IS_QWEN4 = get_runtime_vllm_version() == VLLM_VERSION_QWEN4
 
 
 def selections():
@@ -57,7 +60,7 @@ def glm_metadata(decode):
         num_decode_tokens=2 * decode,
         num_prefills=2 * (not decode),
         decode=decodes if decode else None,
-        prefill=None if decode else SimpleNamespace(max_prefill_seq_len=2054, chunks=[chunk]),
+        prefill=None if decode else SimpleNamespace(max_prefill_seq_len=2054, chunks=[chunk], shardq_gather_indices=None),
     )
 
 
@@ -82,10 +85,17 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
         if world_size > 1:
             dst.copy_(selected)
 
-    monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", lambda *args: torch.zeros(2, 514))
+    def indexer(backend):
+        def select(logits, lens, n, dst, *args):
+            emit(dst)
+
+        select.forward_prefill = lambda logits, lo, hi, dst, k: emit(dst)
+        return select
+
+    monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", lambda *args, **kwargs: torch.zeros(2, 514))
     monkeypatch.setattr(sparse_indexer, "fp8_fp4_paged_mqa_logits", lambda *args, **kwargs: torch.zeros(2, 514))
     monkeypatch.setattr(torch.ops._C, "top_k_per_row_prefill", lambda _, lo, hi, dst, *a: emit(dst), raising=False)
-    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", lambda backend: lambda logits, lens, n, dst, *a: emit(dst))
+    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", indexer)
     monkeypatch.setattr(sparse_indexer, "_merge_dcp_topk_global", merge)
     workspace = SimpleNamespace(get_simultaneous=lambda *specs: [torch.empty(s, dtype=d) for s, d in specs])
     monkeypatch.setattr(sparse_indexer, "current_workspace_manager", lambda: workspace)
@@ -94,7 +104,7 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
     monkeypatch.setattr(sparse_indexer, "get_forward_context", lambda: context)
     short = torch.full((2051,), -1, dtype=torch.int32)
     short[:4] = torch.arange(4)
-    short[2048] = 4
+    short[4 if IS_QWEN4 else 2048] = 4
     for selected in selections():
         buffer = torch.zeros(2, 2051, dtype=torch.int32)
         sparse_indexer.sparse_attn_indexer_kpool(
@@ -125,7 +135,8 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
 def test_qsa_block_order(monkeypatch, decode):
     apply_required_vllm_patches()
     ops = qsa_indexer
-    interpret(monkeypatch, ops, "_expand_qsa_indices_kernel")
+    if not IS_QWEN4:
+        interpret(monkeypatch, ops, "_expand_qsa_indices_kernel")
     score_kernel = ops._qsa_mqa_paged_uniform_kernel if decode else ops._qsa_mqa_paged_prefill_kernel
     monkeypatch.setattr(score_kernel, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(ops.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 1)
@@ -153,6 +164,11 @@ def test_qsa_block_order(monkeypatch, decode):
         else:
             starts = torch.tensor([0, 1, 2], dtype=torch.int32)
             ops.qsa_select_paged_prefill(q, cache, pages, starts, visible, 2048, 4, 1, blocks, 2054)
+        if IS_QWEN4:
+            expected = torch.stack([torch.cat([torch.tensor([0]), torch.arange(2, 513)]),
+                                    torch.cat([torch.tensor([0]), torch.full((511,), -1)])]).int()
+            torch.testing.assert_close(blocks, expected)
+            continue
         ops.expand_qsa_block_indices(blocks, positions, visible, 4, 2048, out)
         torch.testing.assert_close(out[:, :-1], torch.stack([expected_tokens(), short]))
         torch.testing.assert_close(out[:, -1], torch.tensor([2050, 5], dtype=torch.int32))

@@ -12,6 +12,11 @@ import torch
 
 pytest.importorskip("vllm")
 
+from arctic_platform.inference.utils import VLLM_VERSION_QWEN4, get_runtime_vllm_version  # noqa: E402
+
+if get_runtime_vllm_version() == VLLM_VERSION_QWEN4:
+    pytest.skip("packed KV pages are unsupported by the Qwen4 vLLM build", allow_module_level=True)
+
 from vllm.config import VllmConfig  # noqa: E402
 from vllm.config.cache import _layout_from_name  # noqa: E402
 from vllm.config.speculative import SpeculativeConfig  # noqa: E402

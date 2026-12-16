@@ -100,10 +100,10 @@ def test_xgrammar_stop_mask_checks_vllm_version(monkeypatch):
     assert XgrammarGrammar.fill_bitmask is original
 
 
-def test_xgrammar_stop_mask_matches_pinned_accept_rollback_contract():
+def test_xgrammar_stop_mask_matches_accept_rollback_contract():
     import xgrammar as xgr
 
-    assert version("xgrammar") == "0.2.8"
+    assert version("xgrammar") in {"0.2.8", "0.2.9"}
     vocab = [
         b'{"',
         b"value",

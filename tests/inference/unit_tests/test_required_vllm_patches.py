@@ -6,6 +6,7 @@ import textwrap
 
 import pytest
 
+from arctic_platform.inference.utils import VLLM_VERSION_QWEN4, get_runtime_vllm_version
 from arctic_platform.inference.vllm import config
 from arctic_platform.inference.vllm import cross_node_symm_mem
 from arctic_platform.inference.vllm import qwen_vl_video_wrapper
@@ -19,14 +20,18 @@ from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import packed_kv_pages
+from arctic_platform.inference.vllm import qwen4_cache_options
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
 from arctic_platform.inference.vllm import sparse_topk_order
 from arctic_platform.inference.vllm import spec_decode_grammar
 from arctic_platform.inference.vllm import tp_spec_decode_sync
-from arctic_platform.inference.vllm import window_prefix_hits
 from arctic_platform.inference.vllm import xgrammar_stop_mask
+
+IS_QWEN4 = get_runtime_vllm_version() == VLLM_VERSION_QWEN4
+if not IS_QWEN4:
+    from arctic_platform.inference.vllm import window_prefix_hits
 
 
 def test_required_vllm_patches_are_applied_together(monkeypatch):
@@ -93,11 +98,14 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_packed_kv_pages_patch",
         lambda: calls.append("packed_kv_pages"),
     )
-    monkeypatch.setattr(
-        window_prefix_hits,
-        "ensure_window_prefix_hits_patch",
-        lambda: calls.append("window_prefix_hits"),
-    )
+    if IS_QWEN4:
+        monkeypatch.setattr(qwen4_cache_options, "ensure_qwen4_cache_options_guard", lambda: calls.append("cache_guard"))
+    else:
+        monkeypatch.setattr(
+            window_prefix_hits,
+            "ensure_window_prefix_hits_patch",
+            lambda: calls.append("window_prefix_hits"),
+        )
     monkeypatch.setattr(
         mrope_yarn,
         "ensure_mrope_yarn_fix",
@@ -140,8 +148,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "sparse_topk_order",
         "glm5next_lora",
         "kv_group_size",
-        "packed_kv_pages",
-        "window_prefix_hits",
+        *(["cache_guard"] if IS_QWEN4 else ["packed_kv_pages", "window_prefix_hits"]),
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",
@@ -157,6 +164,8 @@ def _stub_every_patch_helper(monkeypatch):
     source = textwrap.dedent(inspect.getsource(required_patches.apply_required_vllm_patches))
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ImportFrom):
+            if IS_QWEN4 and node.module.endswith(".window_prefix_hits"):
+                continue
             module = importlib.import_module(node.module)
             for alias in node.names:
 

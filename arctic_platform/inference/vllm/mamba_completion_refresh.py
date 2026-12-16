@@ -44,9 +44,15 @@ def ensure_mamba_completion_refresh() -> None:
     if _APPLIED:
         return
 
-    from arctic_platform.inference.utils import require_supported_vllm_version
+    from arctic_platform.inference.utils import VLLM_VERSION_QWEN4, require_supported_vllm_version
 
-    require_supported_vllm_version("Mamba completion checkpoint refresh")
+    version = require_supported_vllm_version("Mamba completion checkpoint refresh")
+    if version == VLLM_VERSION_QWEN4:
+        from arctic_platform.inference.vllm.mamba_completion_refresh_035 import apply_completion_refresh_035
+
+        apply_completion_refresh_035()
+        _APPLIED = True
+        return
 
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import SlidingWindowSpec

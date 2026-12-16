@@ -8,6 +8,7 @@ import ast
 from collections import defaultdict, deque, namedtuple
 import ctypes
 import gc
+from importlib.metadata import PackageNotFoundError, version
 import importlib.util
 import itertools
 import os
@@ -16,6 +17,16 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+
+try:
+    _vllm_version = version("vllm")
+except PackageNotFoundError:
+    _vllm_version = None
+
+pytestmark = pytest.mark.skipif(
+    _vllm_version == "0.35.0rc1.dev267+g937ab3837" and not os.environ.get("VLLM_SOURCE_ROOT"),
+    reason="vLLM 0.34 cache manager API; see test_mamba_completion_refresh_035.py",
+)
 
 
 def methods(root, file, cls, names, keep_classmethod=False):

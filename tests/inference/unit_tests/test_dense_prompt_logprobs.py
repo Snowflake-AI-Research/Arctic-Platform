@@ -300,8 +300,16 @@ class _StubProcessor:
         self.prompt_logprobs = [None] + [{} for _ in range(N - 1)]
 
 
-@pytest.fixture
-def patched(monkeypatch):
+class _SlottedStubProcessor:
+    __slots__ = ("num_prompt_logprobs", "prompt_logprobs", "updates")
+
+    __init__ = _StubProcessor.__init__
+    from_new_request = _StubProcessor.__dict__["from_new_request"]
+    _update_prompt_logprobs = _StubProcessor._update_prompt_logprobs
+
+
+@pytest.fixture(params=[_StubProcessor, _SlottedStubProcessor])
+def patched(monkeypatch, request):
     """Install stub vLLM modules, apply the patch, hand back the stub class."""
     import sys
     from types import ModuleType
@@ -309,7 +317,8 @@ def patched(monkeypatch):
     vllm = ModuleType("vllm")
     vllm.__version__ = "0.34.0"
     logprobs_mod = ModuleType("vllm.v1.engine.logprobs")
-    logprobs_mod.LogprobsProcessor = _StubProcessor
+    processor_cls = request.param
+    logprobs_mod.LogprobsProcessor = processor_cls
     for name, module in (
         ("vllm", vllm),
         ("vllm.v1", ModuleType("vllm.v1")),
@@ -318,14 +327,14 @@ def patched(monkeypatch):
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
-    original = (_StubProcessor.from_new_request, _StubProcessor._update_prompt_logprobs)
+    original = (processor_cls.__dict__["from_new_request"], processor_cls._update_prompt_logprobs)
     from arctic_platform.inference.vllm.dense_prompt_logprobs import (
         ensure_dense_prompt_logprobs_patch,
     )
 
     ensure_dense_prompt_logprobs_patch()
-    yield _StubProcessor
-    _StubProcessor.from_new_request, _StubProcessor._update_prompt_logprobs = original
+    yield processor_cls
+    processor_cls.from_new_request, processor_cls._update_prompt_logprobs = original
 
 
 def _request(dense: bool):
@@ -338,7 +347,7 @@ def _request(dense: bool):
 def test_patched_from_new_request_still_behaves_like_a_classmethod(patched):
     processor = patched.from_new_request(None, _request(dense=True))
 
-    assert isinstance(processor, _StubProcessor)
+    assert isinstance(processor, patched)
     assert processor.num_prompt_logprobs == K
 
 
