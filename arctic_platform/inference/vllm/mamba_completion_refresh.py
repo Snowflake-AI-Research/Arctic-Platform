@@ -8,8 +8,9 @@ the Mamba state there and every sliding-window group's tail ending there; the
 last two retire into the free queue during the run. Each request now keeps
 referencing the newest such blocks per group and returns them through the
 normal, fenced, tail-first completion free; older retired Mamba checkpoints
-are still refreshed there when resident. CPU tested on vLLM 0.34, not GPU validated; the
-vLLM 0.35 port (prefix_caching for the align mode, Params' sliding_window) is not yet tested.
+are still refreshed there when resident. CPU tested on vLLM 0.34. The vLLM 0.35 port (prefix_caching
+for the align mode, Params' sliding_window) has run on the 0.35.0 build serving Inkling 2 image and video
+prompts and LoRA image training; the kept-boundary refresh itself is not GPU validated on either version.
 """
 
 from __future__ import annotations
