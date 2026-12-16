@@ -172,16 +172,16 @@ GPU.
 | Key | Default | Notes |
 |-----|---------|-------|
 | `output_modality` | required | `"image"` |
-| `size` | the engine's | `"WxH"`, two positive integers |
-| `num_inference_steps` | the engine's | Positive integer |
+| `size` | the engine's, else `1024x1024` (`640x640` on Cosmos3 Edge) | `"WxH"`, two positive integers |
+| `num_inference_steps` | the engine's, else `50` | Positive integer |
 | `guidance_scale` | the engine's | Finite number |
 | `seed` | random | Integer |
 
 The engine gets a copy of its own default sampling params with these set, and
 one image per prompt. A request is refused before the engine is called when a
 key is unknown, a value is malformed, the prompt is empty or not text, or the
-size or step count it would run with (its own or the engine's default) is over
-`generation_limits`.
+size or step count it would run with (its own, else the engine's default, else
+Cosmos3's, which the worker sets on the params) is over `generation_limits`.
 
 ### Results
 
@@ -207,10 +207,10 @@ bytes. `ReplicaPool.generate` and the RL client's `generate` return the bytes.
 
 | Key | Default | Notes |
 |-----|---------|-------|
-| `size` | the engine's | `"WxH"`, even width and height (H.264 yuv420p) |
+| `size` | the engine's, else `1280x720` (`832x480` on Cosmos3 Edge), or from the conditioning media | `"WxH"`, even width and height (H.264 yuv420p) |
 | `num_frames` | `189` | Positive integer. Without it the request gets Cosmos3's text-to-video length, not the one frame of the engine's default params |
 | `fps` | the engine's frame rate, else `24` | Positive number. Also sets the params' `frame_rate` |
-| `num_inference_steps` | the engine's | Positive integer |
+| `num_inference_steps` | the engine's, else `35` | Positive integer |
 | `guidance_scale`, `flow_shift` | the engine's | Finite numbers |
 | `seed` | random | Integer |
 | `condition_frame_indexes_vision` | none | Video-to-video only: a non-empty list of distinct non-negative latent frame indexes |
@@ -238,10 +238,14 @@ condition key without a conditioning video; a media prompt with other keys,
 another modality, more or fewer than one item or placeholder, the wrong
 placeholder or no text; media that does not decode; a conditioning video over
 1024 frames or 1 GiB decoded, or an image over 2**26 pixels; and a size, frame
-count or step count over `generation_limits` (the size and step count the
-request runs with, its own or the engine's default; the frame count, its own
-or 189). At most two conditioning images or videos per replica are decoded or
-held at once.
+count or step count over `generation_limits`. Each is checked as the request
+runs with it: its own, else the engine's default, else Cosmos3's, which the
+worker sets on the params before calling the engine (a video 1280x720 and 35
+steps, or 832x480 on a Cosmos3 Edge checkpoint, and 189 frames). A conditioned
+video without a size gets the one Cosmos3 derives from the conditioning image
+or the video's first frame (720x1280 worth of pixels at its aspect, each side
+a multiple of 16), checked once the media is decoded. At most two
+conditioning images or videos per replica are decoded or held at once.
 
 ### Video results
 

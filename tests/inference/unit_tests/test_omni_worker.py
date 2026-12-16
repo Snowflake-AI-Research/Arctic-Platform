@@ -17,6 +17,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import io
+import json
 import struct
 import sys
 import types
@@ -93,9 +94,18 @@ with _vllm_stand_in():
     from arctic_platform.inference.server.config import ModelConfig
     from arctic_platform.inference.server.multi_model import Driver
     from arctic_platform.inference.server.omni_worker import (
+        COSMOS3_CONDITIONED_AREA,
+        COSMOS3_EDGE_BACKBONE_TYPE,
+        COSMOS3_EDGE_T2I_DEFAULT_SIZE,
+        COSMOS3_EDGE_T2V_DEFAULT_SIZE,
+        COSMOS3_T2I_DEFAULT_NUM_INFERENCE_STEPS,
+        COSMOS3_T2I_DEFAULT_SIZE,
         COSMOS3_T2V_DEFAULT_NUM_FRAMES,
+        COSMOS3_T2V_DEFAULT_NUM_INFERENCE_STEPS,
+        COSMOS3_T2V_DEFAULT_SIZE,
         MEDIA_PLACEHOLDER_IDS,
         OmniInferenceWorker,
+        conditioned_size,
         encode_mp4,
         encode_png,
     )
@@ -112,12 +122,13 @@ def _actor_source(actor_cls):
 
 @dataclasses.dataclass
 class FakeDiffusionParams:
-    """The fields of ``OmniDiffusionSamplingParams`` the worker sets."""
+    """The fields of ``OmniDiffusionSamplingParams`` the worker sets, with its defaults: the size, step count and
+    guidance scale are unset, and the pipeline picks them."""
 
-    width: int | None = 640
-    height: int | None = 480
-    num_inference_steps: int | None = 28
-    guidance_scale: float | None = 3.5
+    width: int | None = None
+    height: int | None = None
+    num_inference_steps: int | None = None
+    guidance_scale: float | None = None
     seed: int | None = None
     num_outputs_per_prompt: int = 2
     num_frames: int = 1  # OmniDiffusionSamplingParams' own default (one image)
@@ -604,17 +615,26 @@ def test_generate_passes_request_settings_and_returns_engine_png(fake_omni):
     assert result["settings"] == {"size": "96x64", "num_inference_steps": 7, "guidance_scale": 2.5, "seed": 1234}
 
 
-def test_left_out_settings_keep_engine_defaults_and_seed_is_picked(fake_omni):
+def test_left_out_settings_get_cosmos3s_defaults_and_seed_is_picked(fake_omni):
     worker = _ready_worker()
     engine = fake_omni.instances[0]
     result = _run(worker.generate("a lighthouse", {"output_modality": "image"}))
     sent = engine.calls[0][1][0]
-    assert (sent.width, sent.height, sent.num_inference_steps, sent.guidance_scale) == (640, 480, 28, 3.5)
+    assert (sent.width, sent.height, sent.num_inference_steps, sent.guidance_scale) == (1024, 1024, 50, None)
     assert isinstance(sent.seed, int) and not isinstance(sent.seed, bool)
-    assert result["settings"] == {"size": "640x480", "num_inference_steps": 28, "guidance_scale": 3.5,
+    assert result["settings"] == {"size": "1024x1024", "num_inference_steps": 50, "guidance_scale": None,
                                   "seed": sent.seed}
-    assert _decode_png(result["media"][0]["data"]).shape == (480, 640, 3)
+    assert _decode_png(result["media"][0]["data"]).shape == (1024, 1024, 3)
     assert engine.default_sampling_params_list[0].seed is None
+    assert engine.default_sampling_params_list[0].width is None
+
+
+def test_an_engine_default_size_is_kept(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    engine.default_sampling_params_list = [FakeDiffusionParams(width=640, height=480, num_inference_steps=28)]
+    result = _run(worker.generate("a lighthouse", {"output_modality": "image"}))
+    assert (result["settings"]["size"], result["settings"]["num_inference_steps"]) == ("640x480", 28)
 
 
 @pytest.mark.parametrize("size", ["1024", "0x64", "64x-1", "axb", "64x64x64", "64X64", " 64x64", "", 64, "1.5x2"])
@@ -720,10 +740,16 @@ def test_an_image_over_the_step_cap_is_refused_before_the_engine(fake_omni, step
     assert fake_omni.instances[0].calls == []
 
 
-def test_an_engine_default_over_the_cap_is_refused(fake_omni):
-    worker = _limited_worker(max_num_inference_steps=10)
-    # The fake engine's default is 28 steps.
-    with pytest.raises(ValueError, match="num_inference_steps 28 is over"):
+@pytest.mark.parametrize(
+    "limits, match",
+    [
+        ({"max_num_inference_steps": 10}, "num_inference_steps 50 is over"),
+        ({"max_pixels_per_frame": 512 * 512}, "size 1024x1024 is 1048576 pixels per frame, over"),
+    ],
+)
+def test_cosmos3s_default_over_the_cap_is_refused(fake_omni, limits, match):
+    worker = _limited_worker(**limits)
+    with pytest.raises(ValueError, match=match):
         _run(worker.generate("p", {"output_modality": "image"}))
     assert fake_omni.instances[0].calls == []
 
@@ -847,8 +873,8 @@ def test_video_settings_left_out_are_the_engine_defaults_and_a_seed_is_picked(fa
     sent = engine.calls[0][1][0]
     assert (sent.width, sent.height, sent.num_frames, sent.fps, sent.frame_rate) == (64, 48, 9, 16, None)
     assert isinstance(sent.seed, int) and sent.extra_args == {"flow_shift": 3.0}
-    assert result["settings"] == {"size": "64x48", "num_frames": 9, "fps": 16, "num_inference_steps": 28,
-                                  "guidance_scale": 3.5, "flow_shift": 3.0, "seed": sent.seed}
+    assert result["settings"] == {"size": "64x48", "num_frames": 9, "fps": 16, "num_inference_steps": 35,
+                                  "guidance_scale": None, "flow_shift": 3.0, "seed": sent.seed}
     _, width, height, rate, frames = _open_mp4(result["media"][0]["data"])
     assert (width, height, rate, len(frames)) == (64, 48, 16, 9)
     assert engine.default_sampling_params_list[0] == FakeDiffusionParams(
@@ -1345,8 +1371,7 @@ def test_decoding_and_encoding_run_off_the_event_loop_and_count_as_load(fake_omn
 
 
 @needs_av
-@pytest.mark.parametrize("defaults", [FakeDiffusionParams(width=63, height=48), FakeDiffusionParams(width=0),
-                                      FakeDiffusionParams(width=64, height=None)])
+@pytest.mark.parametrize("defaults", [FakeDiffusionParams(width=63, height=48), FakeDiffusionParams(width=0)])
 def test_a_default_size_an_mp4_cannot_take_is_refused_before_the_engine(fake_omni, defaults):
     worker = _ready_worker()
     engine = fake_omni.instances[0]
@@ -1375,21 +1400,91 @@ def test_engine_frames_of_another_size_or_too_few_are_refused(fake_omni, returne
     assert worker.num_waiting_reqs() == 0
 
 
-@needs_av
-def test_the_echoed_size_is_the_generated_frames_when_the_engine_picks_it(fake_omni):
-    worker = _ready_worker()
-    engine = fake_omni.instances[0]
-    engine.default_sampling_params_list = [FakeDiffusionParams(width=None, height=None)]
+class _Sent(Exception):
+    """Raised by a stand-in engine once it has seen the params, so the test stops before generating."""
+
+
+def _sent_params(worker, engine, prompt, request):
+    """The params the worker gives the engine for *request*."""
 
     async def generate(prompt, request_id="", *, sampling_params_list=None):
         engine.calls.append((prompt, sampling_params_list))
-        yield SimpleNamespace(images=[fake_video(1, 9, 24, 40)])
+        raise _Sent
+        yield
 
     engine.generate = generate
-    result = _run(worker.generate("p", {"output_modality": "video", "num_frames": 9}))
-    assert result["settings"]["size"] == "40x24"
-    _, width, height, _, frames = _open_mp4(result["media"][0]["data"])
-    assert (width, height, len(frames)) == (40, 24, 9)
+    with pytest.raises(_Sent):
+        _run(worker.generate(prompt, request))
+    return engine.calls[-1][1][0]
+
+
+def _edge_model(tmp_path):
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "transformer" / "config.json").write_text(json.dumps({"backbone_type": COSMOS3_EDGE_BACKBONE_TYPE}))
+    return str(tmp_path)
+
+
+def test_a_video_the_request_does_not_size_gets_cosmos3s_default_size_and_steps(fake_omni):
+    worker = _ready_worker()
+    sent = _sent_params(worker, fake_omni.instances[0], "p", {"output_modality": "video", "num_frames": 9})
+    assert (sent.width, sent.height, sent.num_inference_steps) == (1280, 720, 35)
+
+
+@pytest.mark.parametrize("modality, size", [("image", (640, 640)), ("video", (832, 480))])
+def test_a_cosmos3_edge_model_gets_its_own_default_size(fake_omni, tmp_path, modality, size):
+    worker = _ready_worker(model=_edge_model(tmp_path))
+    request = {"output_modality": modality, **({"num_frames": 9} if modality == "video" else {})}
+    sent = _sent_params(worker, fake_omni.instances[0], "p", request)
+    assert (sent.width, sent.height) == size
+
+
+def test_the_default_sizes_and_steps_are_cosmos3s():
+    pipeline = pytest.importorskip("vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3")
+    assert COSMOS3_T2I_DEFAULT_SIZE == (pipeline.COSMOS3_T2I_DEFAULT_WIDTH, pipeline.COSMOS3_T2I_DEFAULT_HEIGHT)
+    assert COSMOS3_T2V_DEFAULT_SIZE == (pipeline.COSMOS3_T2V_DEFAULT_WIDTH, pipeline.COSMOS3_T2V_DEFAULT_HEIGHT)
+    assert COSMOS3_EDGE_T2I_DEFAULT_SIZE == (
+        pipeline.COSMOS3_EDGE_T2I_DEFAULT_WIDTH, pipeline.COSMOS3_EDGE_T2I_DEFAULT_HEIGHT)
+    assert COSMOS3_EDGE_T2V_DEFAULT_SIZE == (
+        pipeline.COSMOS3_EDGE_T2V_DEFAULT_WIDTH, pipeline.COSMOS3_EDGE_T2V_DEFAULT_HEIGHT)
+    assert COSMOS3_T2I_DEFAULT_NUM_INFERENCE_STEPS == pipeline.COSMOS3_T2I_DEFAULT_NUM_INFERENCE_STEPS
+    assert COSMOS3_T2V_DEFAULT_NUM_INFERENCE_STEPS == pipeline.COSMOS3_T2V_DEFAULT_NUM_INFERENCE_STEPS
+    assert COSMOS3_EDGE_BACKBONE_TYPE == pipeline.COSMOS3_EDGE_BACKBONE_TYPE
+
+
+@pytest.mark.parametrize(
+    "media, size", [((1280, 720), (1280, 720)), ((720, 1280), (720, 1280)), ((1000, 1000), (960, 960)),
+                    ((200, 100), (1344, 672))],
+)
+def test_a_conditioned_video_is_sized_from_its_media_as_cosmos3_sizes_it(media, size):
+    assert conditioned_size(*media) == size
+    assert size[0] % 16 == 0 and size[1] % 16 == 0 and size[0] * size[1] <= COSMOS3_CONDITIONED_AREA
+
+
+def _wide_image_prompt(engine):
+    png = _png(np.zeros((100, 200, 3), dtype=np.uint8))
+    return _media_prompt(engine.tokenizer.encode("the fox turns its head"), "image", png)
+
+
+def test_an_image_conditioned_video_without_a_size_gets_the_size_cosmos3_derives_from_the_image(fake_omni):
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    sent = _sent_params(worker, engine, _wide_image_prompt(engine), {"output_modality": "video", "num_frames": 9})
+    assert (sent.width, sent.height, sent.num_inference_steps) == (1344, 672, 35)
+
+
+def test_a_conditioned_size_over_the_cap_is_refused_before_the_engine_and_frees_its_slot(fake_omni):
+    worker = _limited_worker(max_pixels_per_frame=900_000)
+    engine = fake_omni.instances[0]
+    prompt = _wide_image_prompt(engine)
+
+    async def refused_three_times():
+        for _ in range(3):
+            with pytest.raises(ValueError, match="size 1344x672 is 903168 pixels per frame, over"):
+                await worker.generate(prompt, {"output_modality": "video", "num_frames": 9})
+        return worker._media_slots._value
+
+    assert _run(refused_three_times()) == 2
+    assert engine.calls == []
 
 
 # ---------------------------------------------------------------- video generation limits
