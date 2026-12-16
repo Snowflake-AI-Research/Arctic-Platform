@@ -1,0 +1,22 @@
+configuration_qwen3_tts.py and modeling_qwen3_tts.py in this package are copies of files from Qwen3-TTS
+(https://github.com/QwenLM/Qwen3-TTS, the qwen-tts 0.1.1 package: qwen_tts/core/models/), Apache License 2.0,
+Copyright 2026 The Alibaba Qwen team.
+
+Changes, for training under transformers 5 without the inference package:
+- configuration_qwen3_tts.py: the speaker encoder config takes and forwards **kwargs, and the talker and code
+  predictor configs read rope_scaling from rope_parameters when it is not given, so a checkpoint transformers 5 saved
+  (its sub-configs carry model_type, and it writes rope_scaling as rope_parameters) loads;
+- removed the Hugging Face download helper, the librosa mel-spectrogram functions, extract_speaker_embedding,
+  load_speech_tokenizer and the from_pretrained override that loads the speech tokenizer (reference mel features are
+  computed by the client; the checkpoint loads through transformers' from_pretrained);
+- padding_idx reads pad_token_id with a None default (transformers 5 configs no longer define it);
+- default RoPE uses a local copy of transformers 4.57's computation (transformers 5 dropped "default" from
+  ROPE_INIT_FUNCTIONS), and _init_weights recomputes the inv_freq buffer (transformers 5 materializes it empty);
+- create_causal_mask is called with transformers 5's argument names, and _tied_weights_keys is an empty mapping
+  (transformers 5's form; nothing was tied before either);
+- modeling_qwen3_tts.py is marked for mypy to skip (its upstream annotations do not type-check).
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use these files except in compliance with
+the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0. Unless required by
+applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
