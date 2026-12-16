@@ -269,11 +269,7 @@ def test_copied_text_model_forward_differs_from_stock_only_in_the_layer_loop():
     stock = _body_lines(modeling_qwen3_5.Qwen3_5TextModel.forward)
     stock_body = stock[stock.index(first) :]
     # The copy reaches the stock module's names through ``modeling.``.
-    body = (
-        hf_dense_parity._text_model_forward_body_525
-        if hf_dense_parity._NEW_CACHE_API
-        else hf_dense_parity._text_model_forward_body
-    )
+    body = hf_dense_parity._text_model_forward_body
     copied = [line.replace("modeling.", "") for line in _body_lines(body)]
     copied_body = copied[copied.index(first) :]
     changes = [
@@ -292,11 +288,7 @@ def test_copied_text_model_forward_differs_from_stock_only_in_the_layer_loop():
 
 def test_replaced_decoder_layer_forward_keeps_the_stock_token_mixer():
     stock = _body_lines(modeling_qwen3_5.Qwen3_5DecoderLayer.forward)
-    decoder = (
-        hf_dense_parity._decoder_layer_forward_525
-        if hf_dense_parity._NEW_CACHE_API
-        else hf_dense_parity._decoder_layer_forward
-    )
+    decoder = hf_dense_parity._decoder_layer_forward
     copied = _body_lines(decoder)
     start = 'if self.block_type == "linear_attention":'
     stock_mixer = stock[stock.index(start) : stock.index("hidden_states = residual + hidden_states")]
@@ -466,10 +458,7 @@ def test_cache_matches_full_forward():
     with torch.no_grad():
         expected = model.model(input_ids=ids, use_cache=False).last_hidden_state[:, -1:]
         prefix = model.model(input_ids=ids[:, :-1], use_cache=True)
-        cache_key = "cache" if hf_dense_parity._NEW_CACHE_API else "past_key_values"
-        actual = model.model(
-            input_ids=ids[:, -1:], use_cache=True, **{cache_key: getattr(prefix, cache_key)}
-        ).last_hidden_state
+        actual = model.model(input_ids=ids[:, -1:], use_cache=True, cache=prefix.cache).last_hidden_state
     torch_assert_close(actual, expected, rtol=0, atol=1e-5)
 
 
@@ -593,8 +582,6 @@ def test_tensors_each_checkpointed_layer_receives(mode):
 
 @pytest.mark.parametrize("mode", _MODES)
 def test_checkpointed_layer_hooks_run_once(mode):
-    if not hf_dense_parity._NEW_CACHE_API:
-        return
     model = _model_in_mode(mode)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     calls = [0] * len(model.model.layers)
@@ -610,8 +597,6 @@ def test_checkpointed_layer_hooks_run_once(mode):
 
 @pytest.mark.parametrize("mode", _MODES)
 def test_checkpointed_layers_do_not_write_to_cache(mode):
-    if not hf_dense_parity._NEW_CACHE_API:
-        return
     model = _model_in_mode(mode)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     caches = []
