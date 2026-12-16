@@ -182,6 +182,14 @@ class ChatCompletionsProxy:
                 return []
             return list(session.episodes)
 
+    def messages(self, routing_key: str) -> list[dict[str, Any]]:
+        """The rollout's last request and the reply it got, for saving with its trajectory."""
+        with self._mu:
+            session = self._sessions.get(routing_key)
+            if session is None or session.assistant is None:
+                return []
+            return [*session.raw_messages, session.assistant]
+
     def drop(self, routing_key: str) -> None:
         """Forget a finished rollout. The next request with this key starts a new session."""
         with self._mu:

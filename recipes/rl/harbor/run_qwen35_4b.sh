@@ -9,10 +9,14 @@
 #     this machine and also needs HARBOR_ALLOW_HOST_EXEC=1
 #   - HARBOR_ENV_KWARGS='{"base_image": "sandbox-base", "connection": "MY_CONN", "role": "MY_ROLE"}'
 #     (a JSON object passed to the environment, like `harbor run --ek`; see README.md)
+#   - or HARBOR_ENV=hub: Harbor Hub runs the sandboxes and the agent. Needs HARBOR_API_KEY; takes
+#     published tasks from TRAIN_HARBOR_TASKS, or HARBOR_HUB_DATASET=org/name instead of task
+#     directories, and HARBOR_HUB_ORG=<organization> (default: your personal workspace)
 # and optionally:
 #   - HARBOR_SKILL=/path/to/skill_or_skills_dir
 #   - HARBOR_VERIFIER_ENV='{"KEY": "value or ${VAR}"}' (added to every task's verifier env, like `harbor run --ve`)
 #   - HARBOR_AGENT=harbor_rl.agent:OpenHandsHarborAgent (or your own driver-side Harbor BaseAgent; installed agents are refused)
+#     With HARBOR_ENV=hub: a Harbor Hub agent name, default pi
 
 set -euo pipefail
 
@@ -39,11 +43,33 @@ if [[ -z "${SKYRL_HOME:-}" || ! -d "${SKYRL_HOME}/integrations/arctic_rl" ]]; th
     exit 1
 fi
 
+HARBOR_ENV="${HARBOR_ENV:-snowflake}"
+if [[ "${HARBOR_ENV}" == "hub" ]]; then
+    HARBOR_AGENT="${HARBOR_AGENT:-pi}"
+    if [[ -z "${HARBOR_API_KEY:-}" ]]; then
+        echo "ERROR: HARBOR_ENV=hub needs HARBOR_API_KEY, a Harbor Hub API key (sk-harbor-...)." >&2
+        echo "       Create one at https://hub.harborframework.com." >&2
+        exit 1
+    fi
+elif [[ -n "${HARBOR_HUB_DATASET:-}" ]]; then
+    echo "ERROR: HARBOR_HUB_DATASET needs HARBOR_ENV=hub. To run its tasks on ${HARBOR_ENV}, download them" >&2
+    echo "       with \`harbor download ${HARBOR_HUB_DATASET}\` and set TRAIN_HARBOR_TASKS." >&2
+    exit 1
+fi
+HARBOR_AGENT="${HARBOR_AGENT:-harbor_rl.agent:OpenHandsHarborAgent}"
+
 TRAIN_HARBOR_TASKS="${TRAIN_HARBOR_TASKS:-${HARBOR_TASKS_DIR:-}}"
 EVAL_HARBOR_TASKS="${EVAL_HARBOR_TASKS:-${TRAIN_HARBOR_TASKS:-}}"
 DATA_DIR="${DATA_DIR:-${HOME}/data/harbor-rl}"
 
-if [[ -n "${TRAIN_HARBOR_TASKS}" ]]; then
+if [[ -n "${HARBOR_HUB_DATASET:-}" ]]; then
+    uv run "${SCRIPT_DIR}/prepare_data.py" \
+        --hub-dataset "${HARBOR_HUB_DATASET}" \
+        ${HARBOR_HUB_EVAL_DATASET:+--hub-eval-dataset "${HARBOR_HUB_EVAL_DATASET}"} \
+        ${HARBOR_TASKS:+--tasks "${HARBOR_TASKS}"} \
+        ${HARBOR_REPEAT:+--repeat "${HARBOR_REPEAT}"} \
+        --out "${DATA_DIR}"
+elif [[ -n "${TRAIN_HARBOR_TASKS}" ]]; then
     PYTHONPATH="${AP_ROOT}:${SCRIPT_DIR}:${LOCALIZATION_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
     uv run "${SCRIPT_DIR}/prepare_data.py" \
         --train-tasks-dir "${TRAIN_HARBOR_TASKS}" \
@@ -58,6 +84,7 @@ VAL_FILES="${DATA_DIR}/validation.parquet"
 if [[ ! -f "${TRAIN_FILES}" || ! -f "${VAL_FILES}" ]]; then
     echo "ERROR: Harbor parquets not found under ${DATA_DIR}." >&2
     echo "       Set TRAIN_HARBOR_TASKS=/path/to/train_tasks and EVAL_HARBOR_TASKS=/path/to/eval_tasks" >&2
+    echo "       (or, with HARBOR_ENV=hub, HARBOR_HUB_DATASET=terminal-bench/terminal-bench-2)" >&2
     echo "       or run: uv run recipes/rl/harbor/prepare_data.py --train-tasks-dir <DIR> --eval-tasks-dir <DIR> --out ${DATA_DIR}" >&2
     exit 1
 fi
@@ -122,12 +149,12 @@ export RAY_DEDUP_LOGS=0
 export RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export HF_HOME="${HF_HOME:-${HOME}/.cache/huggingface}"
 export OPENHANDS_WORKSPACE="${OPENHANDS_WORKSPACE:-/tmp/testbed}"
-export HARBOR_AGENT="${HARBOR_AGENT:-harbor_rl.agent:OpenHandsHarborAgent}"
-export HARBOR_ENV="${HARBOR_ENV:-snowflake}"
+export HARBOR_AGENT
+export HARBOR_ENV
 export HARBOR_ENV_KWARGS="${HARBOR_ENV_KWARGS:-}"
 export HARBOR_VERIFIER_ENV="${HARBOR_VERIFIER_ENV:-}"
 export HARBOR_SKILL="${HARBOR_SKILL:-}"
-export ARCTIC_CORTEX_JOB_COMMENT="${ARCTIC_CORTEX_JOB_COMMENT:-harbor rl ${MODEL} ${NUM_TRAIN_GPUS}+${NUM_SAMPLING_ENGINES}}"
+export ARCTIC_CORTEX_JOB_COMMENT="${ARCTIC_CORTEX_JOB_COMMENT:-harbor rl ${HARBOR_ENV} ${MODEL} ${NUM_TRAIN_GPUS}+${NUM_SAMPLING_ENGINES}}"
 
 # run_engines_locally=false requires one external_server_url per engine. These
 # are placeholders: generation goes through the Cortex client, which never

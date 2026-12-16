@@ -13,14 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = ["pandas", "pyarrow"]
 # ///
-"""Build train.parquet and validation.parquet from train and eval Harbor task directories.
+"""Build train.parquet and validation.parquet from Harbor tasks.
 
-The two inputs are:
-1. ``--train-tasks-dir`` (or ``TRAIN_HARBOR_TASKS``)
-2. ``--eval-tasks-dir`` (or ``EVAL_HARBOR_TASKS``; defaults to ``--train-tasks-dir``)
+The tasks come from either:
+1. ``--train-tasks-dir`` and ``--eval-tasks-dir`` (defaults to the train
+   directory): local task directories. Every ``HARBOR_ENV`` can run them;
+   ``hub`` only those published to the Harbor registry, whose ``task.toml``
+   has a ``[task] name``.
+2. ``--hub-dataset ORG/NAME[@REF]`` and ``--hub-eval-dataset`` (defaults to
+   the train dataset): a dataset on Harbor Hub, for ``HARBOR_ENV=hub`` only.
+   Rows name each task and pin its content hash; nothing is downloaded. Needs
+   ``HARBOR_API_KEY``.
 
 Also supports ``--export-swe-smith-to DIR`` to export the SWE-smith code
 localization dataset into Harbor task directories (``train/`` and ``eval/``)
@@ -31,8 +37,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
+import tomllib
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -44,6 +54,83 @@ REVISION = "b1e6864f1c847455ea64c7ebdb4164da2b902bb6"
 URL = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/data/train-00000-of-00001.parquet"
 VALIDATION_ROWS = 100
 SEED = 42
+HUB_API = "https://api.harborframework.com/functions/v1/api/v1"
+HUB_API_VERSION = "2026-12-07.websocket-trial-summary-relay-url"
+
+
+def hub_dataset_tasks(dataset: str) -> list[dict[str, str]]:
+    """``[{task, ref}]`` for each task of Harbor Hub dataset ``org/name[@ref]``, in the dataset's order."""
+    key = os.environ.get("HARBOR_API_KEY", "").strip()
+    if not key:
+        raise SystemExit("ERROR: --hub-dataset needs HARBOR_API_KEY, a Harbor Hub API key (sk-harbor-...).")
+    name, _, ref = dataset.partition("@")
+    org, _, package = name.partition("/")
+    if not org or not package:
+        raise SystemExit(
+            f"ERROR: --hub-dataset takes ORG/NAME[@REF], like terminal-bench/terminal-bench-2; got {dataset!r}"
+        )
+    quoted = [urllib.parse.quote(part, safe="") for part in (org, package, ref or "latest")]
+    request = urllib.request.Request(
+        f"{HUB_API}/packages/{quoted[0]}/{quoted[1]}/versions/{quoted[2]}/manifest",
+        # Hub's edge refuses urllib's default User-Agent.
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Harbor-API-Version": HUB_API_VERSION,
+            "User-Agent": "arctic-platform",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            manifest = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(
+            f"ERROR: Harbor Hub has no dataset {dataset!r} visible to this key (HTTP {exc.code})."
+        ) from exc
+    tasks = [
+        dict(task=f"{item['organization_name']}/{item['task_name']}", ref=f"sha256:{item['content_hash']}")
+        for item in manifest.get("tasks") or []
+    ]
+    if not tasks:
+        raise SystemExit(f"ERROR: Harbor Hub dataset {dataset!r} has no tasks.")
+    return tasks
+
+
+def _rows_from_hub_tasks(tasks: list[dict[str, str]]) -> list[dict[str, Any]]:
+    names = [task["task"].rsplit("/", 1)[-1] for task in tasks]
+    records = []
+    for task, name in zip(tasks, names):
+        # Hub sends the agent the task's instruction, so the prompt column only names the task in logs.
+        instance_id = name if names.count(name) == 1 else task["task"].replace("/", "__")
+        records.append(
+            dict(
+                instance_id=instance_id,
+                problem_statement=task["task"],
+                prompt=[{"role": "user", "content": task["task"]}],
+                harbor_hub_task=task["task"],
+                harbor_hub_ref=task["ref"],
+            )
+        )
+    return records
+
+
+def build_hub(
+    dataset: str,
+    eval_dataset: str | None = None,
+    *,
+    task_names: list[str] | None = None,
+    repeat: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build ``(train_df, val_df)`` from Harbor Hub datasets. The eval dataset defaults to ``dataset``."""
+    tasks = hub_dataset_tasks(dataset)
+    if task_names:
+        by_name = {t["task"]: t for t in tasks} | {t["task"].rsplit("/", 1)[-1]: t for t in tasks}
+        unknown = [name for name in task_names if name not in by_name]
+        if unknown:
+            raise SystemExit(f"ERROR: {dataset} has no tasks named {', '.join(unknown)}")
+        tasks = [by_name[name] for name in task_names]
+    eval_tasks = hub_dataset_tasks(eval_dataset) if eval_dataset else tasks
+    train_df = pd.DataFrame(_rows_from_hub_tasks(tasks) * max(int(repeat), 1)).reset_index(drop=True)
+    return train_df, pd.DataFrame(_rows_from_hub_tasks(eval_tasks))
 
 
 def discover_harbor_tasks(tasks_root: Path, task_names: list[str] | None = None) -> list[Path]:
@@ -64,6 +151,16 @@ def discover_harbor_tasks(tasks_root: Path, task_names: list[str] | None = None)
     return found
 
 
+def _registry_name(task_dir: Path) -> str | None:
+    """The ``org/name`` Harbor Hub knows a downloaded task by, or None for an unpublished task."""
+    try:
+        config = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    name = (config.get("task") or {}).get("name")
+    return name if isinstance(name, str) and "/" in name else None
+
+
 def _rows_from_task_dirs(task_dirs: list[Path]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for task_dir in task_dirs:
@@ -75,6 +172,7 @@ def _rows_from_task_dirs(task_dirs: list[Path]) -> list[dict[str, Any]]:
             problem_statement=instruction,
             prompt=[{"role": "user", "content": instruction}],
             harbor_task_dir=str(task_dir),
+            harbor_hub_task=_registry_name(task_dir),
         )
         truth_path = task_dir / "tests" / "ground_truth.json"
         if truth_path.is_file():
@@ -175,6 +273,18 @@ def main() -> None:
         help="Directory of evaluation Harbor tasks (defaults to --train-tasks-dir).",
     )
     parser.add_argument(
+        "--hub-dataset",
+        default=None,
+        help=(
+            "Harbor Hub dataset ORG/NAME[@REF] to train on with HARBOR_ENV=hub, e.g. terminal-bench/terminal-bench-2."
+        ),
+    )
+    parser.add_argument(
+        "--hub-eval-dataset",
+        default=None,
+        help="Harbor Hub dataset to evaluate on (defaults to --hub-dataset).",
+    )
+    parser.add_argument(
         "--tasks",
         type=str,
         default=None,
@@ -220,16 +330,22 @@ def main() -> None:
         )
         print(f"Exported SWE-smith Harbor tasks to {train_tasks_dir} and {eval_tasks_dir}")
 
-    if train_tasks_dir is None:
-        parser.error("Provide --train-tasks-dir (or --export-swe-smith-to)")
-
     task_names = [t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else None
-    train, validation = build(
-        train_tasks_dir,
-        eval_tasks_dir,
-        task_names=task_names,
-        repeat=args.repeat,
-    )
+    if args.hub_dataset is not None:
+        if train_tasks_dir is not None:
+            parser.error("Use --hub-dataset or --train-tasks-dir, not both")
+        train, validation = build_hub(
+            args.hub_dataset, args.hub_eval_dataset, task_names=task_names, repeat=args.repeat
+        )
+    elif train_tasks_dir is None:
+        parser.error("Provide --train-tasks-dir, --hub-dataset, or --export-swe-smith-to")
+    else:
+        train, validation = build(
+            train_tasks_dir,
+            eval_tasks_dir,
+            task_names=task_names,
+            repeat=args.repeat,
+        )
 
     args.out.mkdir(parents=True, exist_ok=True)
     train.to_parquet(args.out / "train.parquet")
