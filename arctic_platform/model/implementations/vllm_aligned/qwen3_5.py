@@ -467,6 +467,15 @@ def _reference_gated_delta_rule():
     return chunk_gated_delta_rule
 
 
+def _trainer_causal_conv1d():
+    """causal-conv1d's differentiable conv, which keeps packed rows apart through ``seq_idx``; ``None`` without it."""
+    try:
+        from causal_conv1d import causal_conv1d_fn
+    except ImportError:
+        return None
+    return causal_conv1d_fn
+
+
 def _reference_causal_conv(x: torch.Tensor, weight: torch.Tensor, prev_index: torch.Tensor) -> torch.Tensor:
     """Depthwise causal convolution and SiLU over packed sequences, differentiable.
 
@@ -579,7 +588,18 @@ def _gated_delta_net_core_reference(mixed_qkv, a, b, A_log, dt_bias, conv_weight
     """The same function as :func:`_gated_delta_net_core_kernel`, in the trainer's differentiable kernels."""
     tokens = mixed_qkv.shape[0]
     conv_weight = conv_weight.reshape(conv_weight.shape[0], conv_weight.shape[-1])
-    conv_out = _reference_causal_conv(mixed_qkv.float(), conv_weight.float(), gdn.prev_index).to(mixed_qkv.dtype)
+    conv = None if gdn.resumes else _trainer_causal_conv1d()
+    if conv is not None:
+        # With no span resuming another, prev_index stops each tap at its sequence's start, as seq_idx does.
+        lengths = gdn.seq_cu[1:] - gdn.seq_cu[:-1]
+        seq_idx = torch.repeat_interleave(
+            torch.arange(gdn.num_seqs, dtype=torch.int32, device=mixed_qkv.device), lengths, output_size=tokens
+        )
+        conv_out = conv(
+            mixed_qkv.contiguous().t()[None], conv_weight, None, seq_idx=seq_idx[None], activation=dims.activation
+        )[0].t()
+    else:
+        conv_out = _reference_causal_conv(mixed_qkv.float(), conv_weight.float(), gdn.prev_index).to(mixed_qkv.dtype)
     query, key, value = conv_out.split([dims.key_dim, dims.key_dim, dims.value_dim], dim=-1)
     groups = dims.num_v_heads // dims.num_k_heads
     query = query.reshape(tokens, dims.num_k_heads, dims.head_k_dim).repeat_interleave(groups, dim=1)

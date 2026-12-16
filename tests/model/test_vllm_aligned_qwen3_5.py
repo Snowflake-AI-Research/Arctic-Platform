@@ -524,6 +524,49 @@ def test_a_resume_must_land_on_a_segment_end():
         qwen3_5.GdnLayout.from_spans(spans, num_tokens=14, conv_width=4, device=torch.device("cpu"))
 
 
+def _fake_trainer_causal_conv1d(x, weight, bias, *, seq_idx, activation):
+    """causal-conv1d's packed conv: a tap reads zero across a change of ``seq_idx``."""
+    assert activation == "silu" and bias is None
+    assert x.stride(1) == 1, "seq_idx needs the channel-last layout"
+    rows, ids = x[0].float(), seq_idx[0]
+    width = weight.shape[1]
+    out = rows * weight[:, width - 1, None].float()
+    for shift in range(1, width):
+        same = F.pad(ids, (shift, 0), value=-1)[:-shift] == ids
+        out = out + F.pad(rows, (shift, 0))[:, :-shift] * same * weight[:, width - 1 - shift, None].float()
+    return F.silu(out).to(x.dtype)[None]
+
+
+def test_the_rebuild_takes_causal_conv1d_for_the_reference_conv_when_no_span_resumes(fake_vllm, monkeypatch):
+    torch.manual_seed(0)
+    dims = qwen3_5._GdnDims(num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8, activation="silu")
+    trained = torch.zeros(20, dtype=torch.bool)
+    trained[[3, 4, 9, 10, 11, 15, 16, 17, 18, 19]] = True
+    gdn = qwen3_5.GdnLayout.build(torch.tensor([0, 5, 12, 20], dtype=torch.int32), trained)
+    conv_dim = 2 * dims.key_dim + dims.value_dim
+    leaves = [
+        torch.randn(20, conv_dim),
+        torch.randn(20, dims.num_v_heads),
+        torch.randn(20, dims.num_v_heads),
+        torch.randn(dims.num_v_heads),
+        torch.randn(dims.num_v_heads),
+        torch.randn(conv_dim, 1, 4),
+    ]
+
+    def rebuild(conv):
+        monkeypatch.setattr(qwen3_5, "_trainer_causal_conv1d", lambda: conv)
+        inputs = [leaf.clone().requires_grad_(True) for leaf in leaves]
+        core = qwen3_5._gated_delta_net_core_reference(*inputs, dims, gdn)
+        core.square().sum().backward()
+        return core.detach(), [leaf.grad for leaf in inputs]
+
+    reference, reference_grads = rebuild(None)
+    kernel, kernel_grads = rebuild(_fake_trainer_causal_conv1d)
+    torch.testing.assert_close(kernel, reference)
+    for kernel_grad, reference_grad in zip(kernel_grads, reference_grads):
+        torch.testing.assert_close(kernel_grad, reference_grad)
+
+
 def test_chunked_prefill_keeps_the_stock_function_and_gradient(fake_vllm, monkeypatch):
     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
 
