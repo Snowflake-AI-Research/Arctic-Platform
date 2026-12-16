@@ -103,22 +103,14 @@ def _vlm_config(*, spatial_merge_size: int = 1) -> Qwen3_5Config:
     )
 
 
-@pytest.mark.parametrize(
-    "kernel", ["convolution", "recurrence", "hf-recurrence", "normalization", "normalization-gate"]
-)
+@pytest.mark.parametrize("kernel", ["convolution", "recurrence", "hf-recurrence"])
 @pytest.mark.parametrize("value_heads", [2, 4], ids=["equal-heads", "grouped-heads"])
-def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, value_heads):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, value_heads, dtype):
     def cuda_only_kernel(*args, **kwargs):
         raise AssertionError("CUDA-only kernel must not receive CPU tensors")
 
     cuda_only_kernel.__module__ = "fla.ops.gated_delta_rule"
-
-    class CudaOnlyNorm(torch.nn.Module):
-        def __init__(self, hidden_size, eps):
-            super().__init__()
-            self.weight = torch.nn.Parameter(torch.ones(hidden_size))
-
-        forward = cuda_only_kernel
 
     for cls in (
         hf_qwen3_5.Qwen3_5GatedDeltaNet,
@@ -130,22 +122,20 @@ def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, v
     set_seed(0)
     config = _vlm_config().text_config
     config.linear_num_value_heads = value_heads
-    if kernel == "normalization-gate":
-        config.hidden_act = "relu"
-    actual = hf_qwen3_5.Qwen3_5GatedDeltaNet(config, layer_idx=0)
+    actual = hf_qwen3_5.Qwen3_5GatedDeltaNet(config, layer_idx=0).to(dtype)
     reference = copy.deepcopy(actual)
     actual.causal_conv1d_fn = cuda_only_kernel if kernel == "convolution" else None
     actual.chunk_gated_delta_rule = cuda_only_kernel if kernel == "recurrence" else torch_chunk_gated_delta_rule
     if kernel == "hf-recurrence":
         actual.chunk_gated_delta_rule = hf_qwen3_5.torch_chunk_gated_delta_rule
-    if kernel == "normalization":
-        actual.norm = CudaOnlyNorm(config.linear_value_head_dim, config.rms_norm_eps)
-    reference.norm = hf_qwen3_5.Qwen3_5RMSNormGated(config.linear_value_head_dim, config.rms_norm_eps)
-    reference.norm.load_state_dict(actual.norm.state_dict())
 
     def reference_packed(hidden):
         batch, length, _ = hidden.shape
         mixed = reference.in_proj_qkv(hidden).transpose(1, 2)
+        # Match projection order so BF16 hidden-gradient accumulation rounds identically.
+        z = reference.in_proj_z(hidden).reshape(batch, length, -1, reference.head_v_dim)
+        b = reference.in_proj_b(hidden)
+        a = reference.in_proj_a(hidden)
         mixed = F.silu(
             torch.cat(
                 [reference.conv1d(mixed[:, :, start:stop])[:, :, : stop - start] for start, stop in ((0, 4), (4, 9))],
@@ -160,8 +150,8 @@ def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, v
         if replication > 1:
             query = query.repeat_interleave(replication, dim=2)
             key = key.repeat_interleave(replication, dim=2)
-        g = -reference.A_log.float().exp() * F.softplus(reference.in_proj_a(hidden).float() + reference.dt_bias)
-        beta = reference.in_proj_b(hidden).sigmoid()
+        beta = b.sigmoid()
+        g = -reference.A_log.float().exp() * F.softplus(a.float() + reference.dt_bias)
         pieces = [
             torch_chunk_gated_delta_rule(
                 query[:, start:stop],
@@ -174,11 +164,11 @@ def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, v
             for start, stop in ((0, 4), (4, 9))
         ]
         core = torch.cat(pieces, dim=1)
-        z = reference.in_proj_z(hidden).reshape(-1, reference.head_v_dim)
+        z = z.reshape(-1, reference.head_v_dim)
         core = reference.norm(core.reshape(-1, reference.head_v_dim), z)
         return reference.out_proj(core.reshape(batch, length, -1))
 
-    hidden = torch.randn(1, 9, config.hidden_size, requires_grad=True)
+    hidden = torch.randn(1, 9, config.hidden_size, dtype=dtype, requires_grad=True)
     reference_hidden = hidden.detach().clone().requires_grad_(True)
     cu_seqlens = torch.tensor([0, 4, 9], dtype=torch.int32)
 
@@ -187,10 +177,9 @@ def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, v
     torch_assert_equal(output, expected)
     output.square().sum().backward()
     expected.square().sum().backward()
-    # The analytical norm backward changes FP32 gradient reduction order.
-    torch_assert_close(hidden.grad, reference_hidden.grad, rtol=0, atol=1e-5)
+    torch_assert_equal(hidden.grad, reference_hidden.grad)
     for name, parameter in actual.named_parameters():
-        torch_assert_close(parameter.grad, reference.get_parameter(name).grad, rtol=0, atol=1e-5)
+        torch_assert_equal(parameter.grad, reference.get_parameter(name).grad)
 
 
 def _save_tiny_vlm(

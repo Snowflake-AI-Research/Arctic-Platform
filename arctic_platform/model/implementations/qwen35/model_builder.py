@@ -43,7 +43,6 @@ from arctic_platform.model.implementations.gpu.activation_offload import install
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
-from arctic_platform.model.implementations.gpu.vllm_rounding import rms_norm_gated_fp32
 from arctic_platform.model.implementations.debug.determinism import CHECKPOINT_PRESERVE_RNG_STATE
 from arctic_platform.model.implementations.moe.weights import hf_export_param_name
 
@@ -210,12 +209,7 @@ def _patch_qwen3_5_linear_attn_varlen():
 
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
-        if core_attn_out.is_cuda:
-            core_attn_out = self.norm(core_attn_out, z)
-        else:
-            core_attn_out = rms_norm_gated_fp32(
-                core_attn_out, z, self.norm.weight, self.layer_norm_epsilon, "silu"
-            )
+        core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
         return self.out_proj(core_attn_out)
 
