@@ -47,7 +47,6 @@ from vllm.model_executor.model_loader.default_loader import DefaultModelLoader  
 from vllm.model_executor.model_loader.utils import initialize_model  # noqa: E402
 
 from arctic_platform.inference.vllm.cosmos3_lora_model import HF_LM_PREFIX  # noqa: E402
-from arctic_platform.inference.vllm.cosmos3_lora_model import ROOT_WEIGHT_PATTERNS  # noqa: E402
 from arctic_platform.inference.vllm.cosmos3_lora_model import Cosmos3LoRAForConditionalGeneration  # noqa: E402
 
 LAYERS = 2
@@ -202,12 +201,12 @@ def test_cosmos3_lora_model_reads_the_checkpoints_own_folders(tmp_path, single_r
     )
     model = _build(str(tmp_path), LoRAConfig(max_lora_rank=8, max_loras=1))
     assert model.allow_patterns_overrides == Cosmos3LoRAForConditionalGeneration.allow_patterns_overrides
-    assert model.allow_patterns_overrides != ROOT_WEIGHT_PATTERNS
+    assert model.allow_patterns_overrides is not None
     assert _weights_read(str(tmp_path), model) == {_TEXT_TENSOR, _VISION_TENSOR}
 
 
-def test_cosmos3_lora_model_reads_a_root_sharded_checkpoint(tmp_path, single_rank):
-    # A save_pretrained export: the same flat names, sharded at the root, an adapter in a subfolder.
+def _root_sharded_checkpoint(tmp_path):
+    """A save_pretrained export: the same flat names, sharded at the root and indexed, an adapter in a subfolder."""
     _tiny_config().save_pretrained(tmp_path)
     _write_shard(tmp_path / "model-00001-of-00002.safetensors", _TEXT_TENSOR)
     _write_shard(tmp_path / "model-00002-of-00002.safetensors", _VISION_TENSOR)
@@ -223,6 +222,25 @@ def test_cosmos3_lora_model_reads_a_root_sharded_checkpoint(tmp_path, single_ran
         )
     )
     _write_shard(tmp_path / "default" / "adapter_model.safetensors", "lora_A.weight")
+
+
+def test_cosmos3_lora_model_reads_a_root_sharded_checkpoint(tmp_path, single_rank):
+    _root_sharded_checkpoint(tmp_path)
     model = _build(str(tmp_path), LoRAConfig(max_lora_rank=8, max_loras=1))
-    assert model.allow_patterns_overrides == ROOT_WEIGHT_PATTERNS
+    assert model.allow_patterns_overrides is None
     assert _weights_read(str(tmp_path), model) == {_TEXT_TENSOR, _VISION_TENSOR}
+
+
+def test_cosmos3_lora_model_reads_only_the_root_shards_the_index_names(tmp_path, single_rank):
+    _root_sharded_checkpoint(tmp_path)
+    # An earlier save's file the index does not name.
+    _write_shard(tmp_path / "model.safetensors", "layers.0.self_attn.stale.weight")
+    model = _build(str(tmp_path), LoRAConfig(max_lora_rank=8, max_loras=1))
+    assert _weights_read(str(tmp_path), model) == {_TEXT_TENSOR, _VISION_TENSOR}
+
+
+def test_cosmos3_lora_model_reads_an_unindexed_root_file(tmp_path, single_rank):
+    _tiny_config().save_pretrained(tmp_path)
+    _write_shard(tmp_path / "model.safetensors", _TEXT_TENSOR)
+    model = _build(str(tmp_path), LoRAConfig(max_lora_rank=8, max_loras=1))
+    assert _weights_read(str(tmp_path), model) == {_TEXT_TENSOR}
