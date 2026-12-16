@@ -239,14 +239,15 @@ def proxy():
     server.stop()
 
 
-def _batch(groups: dict[str, int], step: int = 1) -> dict:
+def _batch(groups: dict[str, int] | list[tuple[str, int]], step: int = 1) -> dict:
+    """SkyRL's batch for ``groups`` of ``(task, samples)``. Each group is one dataset row, numbered like SkyRL's."""
     env_extras, trajectory_ids = [], []
-    for uid, n in groups.items():
+    for row, (task, n) in enumerate(groups.items() if isinstance(groups, dict) else groups):
         for repetition in range(n):
             env_extras.append(
-                dict(instance_id=uid, harbor_hub_task=f"terminal-bench/{uid}", harbor_hub_ref="sha256:abc")
+                dict(instance_id=task, harbor_hub_task=f"terminal-bench/{task}", harbor_hub_ref="sha256:abc")
             )
-            trajectory_ids.append(SimpleNamespace(instance_id=uid, repetition_id=repetition))
+            trajectory_ids.append(SimpleNamespace(instance_id=str(row), repetition_id=repetition))
     metadata = SimpleNamespace(training_phase="train", global_step=step)
     return dict(env_extras=env_extras, trajectory_ids=trajectory_ids, batch_metadata=metadata)
 
@@ -283,9 +284,21 @@ def test_each_prompt_group_runs_as_one_job_and_trains_on_hub_rewards(proxy, tmp_
     reply = next(r for r in hub.replies if '"tool_calls"' in r)
     assert json.loads(reply.split("data: ")[1])["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "bash"
     assert reply.endswith("data: [DONE]\n\n")
-    written = json.loads((tmp_path / "step_1" / "train" / "cobol_0.json").read_text())
+    written = json.loads((tmp_path / "step_1" / "train" / "cobol_1_0.json").read_text())
     assert written["hub_url"].startswith("https://hub.harborframework.com/jobs/")
     assert [m["role"] for m in written["messages"]][-1] == "assistant"
+
+
+def test_a_task_twice_in_one_step_saves_both_groups(proxy, tmp_path):
+    hub = FakeHub(["tool", "plain", "tool", "plain"])
+    generator = _generator(proxy, hub, tmp_path)
+    try:
+        _run(generator, _batch([("fix-git", 2), ("fix-git", 2)]))
+    finally:
+        generator.close()
+        hub.stop()
+    assert len(hub.jobs) == 2
+    assert len(list((tmp_path / "step_1" / "train").glob("fix-git_*.json"))) == 4
 
 
 def test_a_compacted_rollout_trains_as_one_row(proxy, tmp_path):

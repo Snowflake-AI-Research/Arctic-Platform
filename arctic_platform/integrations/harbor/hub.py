@@ -820,7 +820,8 @@ class HarborHubGenerator:
             return
         directory = Path(self._traj_dir) / f"step_{step}" / phase
         directory.mkdir(parents=True, exist_ok=True)
-        stem = f"{env_extra.get('instance_id', 'unknown')}_{getattr(trajectory, 'repetition_id', 0)}"
+        # A task listed more than once can land twice in one step; SkyRL's row id keeps their files apart.
+        stem = f"{env_extra.get('instance_id', 'unknown')}_{trajectory.instance_id}_{trajectory.repetition_id}"
         if rollout.error:
             (directory / f"{stem}.error").write_text(rollout.error, encoding="utf-8")
             return
