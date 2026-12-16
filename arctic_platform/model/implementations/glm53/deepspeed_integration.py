@@ -103,6 +103,10 @@ def _build_iter_full_hf_weights_with_auxiliary(model: nn.Module):
     return iterator
 
 
+# Reads the model's weights only through build_iter_full_hf_weights, so held parameters (moe/dense_shard.py) export.
+_build_iter_full_hf_weights_with_auxiliary.reads_held_parameters = True
+
+
 def _adapter(attn_implementation: str = GLM53_ATTN_BACKEND) -> MoEDeepSpeedAdapter:
     return replace(
         qwen_ds._generic_adapter(),

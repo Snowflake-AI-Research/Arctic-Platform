@@ -688,7 +688,10 @@ def _export_builder(builder, weight_format: str):
     from .deepspeed_integration import build_iter_full_hf_weights
     from .vllm_weights import build_iter_full_vllm_weights
 
-    if builder is None or builder in (build_iter_full_hf_weights, build_iter_full_vllm_weights):
+    # reads_held_parameters: a family wrapper that reads the weights only through build_iter_full_hf_weights.
+    if builder in (None, build_iter_full_hf_weights, build_iter_full_vllm_weights) or getattr(
+        builder, "reads_held_parameters", False
+    ):
         return builder
     label = getattr(builder, "__qualname__", repr(builder))
 

@@ -608,3 +608,71 @@ def test_ep_weight_gather_to_cpu_two_rank_gloo(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def _node_sharded_glm_export_worker(rank, init_method):
+    import deepspeed.comm as ds_dist
+    import torch.distributed as dist
+
+    from arctic_platform.model.implementations.glm53 import deepspeed_integration as glm
+    from arctic_platform.model.implementations.glm53.converting_glm5_next import convert_prime_layer_to_hf
+    from arctic_platform.model.implementations.moe import dense_shard
+    from arctic_platform.model.weight_export import WeightExportContract
+    from arctic_platform.model.weight_export import register_weight_export
+
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    ds_dist.init_distributed(
+        dist_backend="gloo",
+        auto_mpi_discovery=False,
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+
+        class Model(nn.Module):
+            convert_layer_to_hf = staticmethod(convert_prime_layer_to_hf)
+
+        model = Model()
+        model.model = nn.Module()
+        model.model.language_model = nn.Module()
+        layer = nn.Module()
+        layer.self_attn = nn.Module()
+        # A fused KDA conv: its HF names come from splitting it in three along dim 0.
+        layer.self_attn.conv1d = nn.Linear(4, 6, bias=False)
+        layer.input_layernorm = nn.Linear(4, 1, bias=False)
+        model.model.language_model.layers = nn.ModuleList([layer])
+        with torch.no_grad():
+            for index, parameter in enumerate(model.parameters()):
+                parameter.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 100 * index)
+        whole = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+        register_weight_export(model, WeightExportContract(hf=glm._build_iter_full_hf_weights_with_auxiliary))
+        assert dense_shard.install_dense_shards(model, [layer], group_size=2)
+
+        # The family wrapper reads the shards through build_iter_full_hf_weights, so it is not refused.
+        assert weight_export_contract(model).hf is glm._build_iter_full_hf_weights_with_auxiliary
+        exporter = common.build_iter_full_hf_weights(model)
+        names = exporter.weight_names(include_skipped=True)
+        exported = dict(exporter(include_skipped=True))
+        published = dict(iter_model_weights(model, "hf", is_master=rank == 0, is_zero3=False, include_skipped=True))
+        if rank == 0:
+            prefix = "model.language_model.layers.0"
+            conv = whole[f"{prefix}.self_attn.conv1d.weight"].chunk(3)
+            expected = {
+                f"{prefix}.input_layernorm.weight": whole[f"{prefix}.input_layernorm.weight"],
+                **{f"{prefix}.self_attn.{part}_conv1d.weight": c for part, c in zip("qkv", conv, strict=True)},
+            }
+            assert names == set(expected) == set(exported) == set(published)
+            for name, wanted in expected.items():
+                torch_assert_equal(published[name], wanted)
+        else:
+            assert exported == published == {}
+    finally:
+        dist.destroy_process_group()
+
+
+def test_node_sharded_export_names_and_family_wrapper_see_whole_weights(tmp_path):
+    """The GLM family HF export of a node-sharded model exports instead of refusing, and weight_names (the preserved
+    sidecar's collision check), read from the empty placeholders, names what the export writes."""
+    mp.spawn(_node_sharded_glm_export_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)

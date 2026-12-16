@@ -243,6 +243,10 @@ def _build_iter_full_hf_weights_with_mtp(model: nn.Module):
     return iterator
 
 
+# Reads the model's weights only through build_iter_full_hf_weights, so held parameters (moe/dense_shard.py) export.
+_build_iter_full_hf_weights_with_mtp.reads_held_parameters = True
+
+
 def _apply_sequence_parallelism(model: nn.Module, sp_size: int, sp_group) -> None:
     if sp_size > 1:
         apply_sequence_parallelism(model, sp_size, sp_group)
