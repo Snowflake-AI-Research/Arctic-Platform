@@ -17,12 +17,54 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 
 import pytest
 
 from arctic_platform.model.implementations.gpu.sp import gated_delta_net
 from arctic_platform.model.implementations.gpu.sp import transformers as sp_transformers
+
+
+@pytest.mark.parametrize("available_at_import", [True, False])
+def test_transformers_kernelized_dispatch_uses_the_captured_kernel(monkeypatch, available_at_import):
+    from torch import nn
+    from transformers.integrations import use_kernel_func_from_hub_with_fallback
+    from transformers.integrations import use_kernelized_func
+
+    def causal_conv1d_fn(x, weight, *, seq_idx=None):
+        return x
+
+    package = ModuleType("causal_conv1d")
+    if available_at_import:
+        package.causal_conv1d_fn = causal_conv1d_fn
+    monkeypatch.setitem(sys.modules, "causal_conv1d", package)
+
+    def fallback(x, weight, **kwargs):
+        return x
+
+    dispatch = use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "causal_conv1d")(fallback)
+
+    @use_kernelized_func(dispatch)
+    class GatedDeltaNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv_kernel_size = 4
+            self.chunk_gated_delta_rule = lambda *, cu_seqlens: None
+
+        def forward(self, hidden_states):
+            return hidden_states
+
+    monkeypatch.setattr(sys.modules[__name__], "causal_conv1d_fn", dispatch, raising=False)
+    layer = GatedDeltaNet()
+    package.causal_conv1d_fn = causal_conv1d_fn
+    if available_at_import:
+        assert gated_delta_net._resolve_gated_delta_net_kernel(layer, "causal_conv1d_fn") is causal_conv1d_fn
+        gated_delta_net.validate_packed_gated_delta_net_kernels(layer)
+        layer._kernel_funcs["causal_conv1d_fn"].forward = lambda *args, **kwargs: None
+    with pytest.raises(RuntimeError, match="boundary-aware causal_conv1d_fn"):
+        gated_delta_net.validate_packed_gated_delta_net_kernels(layer)
 
 
 def _fake_sp_group(monkeypatch, world_size=1):
