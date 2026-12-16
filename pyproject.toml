@@ -208,7 +208,7 @@ inference = [
     "exceptiongroup>=1.0; python_version < '3.11'",
     "fastapi",
     # vLLM 0.35 adapter, pending kvcached 0.1.7. Pip source builds require torch and --no-build-isolation.
-    "kvcached @ git+https://github.com/ovg-project/kvcached.git@b674dc56fd0d8463e9a1814c520ec776e48f6cfc",
+    "kvcached @ git+https://github.com/ovg-project/kvcached.git@b44e7d09086d975b8b04234a57b4ee10eb26f799",
     "pydantic>=2.0",
     "ray",
     "tqdm",
