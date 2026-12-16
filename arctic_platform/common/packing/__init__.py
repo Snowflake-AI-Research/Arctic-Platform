@@ -89,6 +89,7 @@ from .media_spec import merged_item_tokens
 from .media_spec import register_media_spec
 from .media_spec import registered_media_keys
 from .media_spec import registered_media_kinds
+from .media_spec import window_offset_key
 from .mrope import IMAGE_TOKEN_TYPE
 from .mrope import MROPE_CHANNELS
 from .mrope import TEXT_TOKEN_TYPE
@@ -168,5 +169,6 @@ __all__ = [
     "vision_position_ids",
     "window_cu_seqlens",
     "window_media",
+    "window_offset_key",
     "window_row_pieces",
 ]

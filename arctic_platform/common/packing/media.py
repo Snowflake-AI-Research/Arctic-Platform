@@ -62,6 +62,7 @@ from .errors import MediaStraddleError
 from .media_spec import MediaKind
 from .media_spec import MediaSpec
 from .media_spec import registered_media_keys
+from .media_spec import window_offset_key
 from .mrope import TEXT_TOKEN_TYPE
 from .mrope import VIDEO_TOKEN_TYPE
 from .mrope import check_grid_thw
@@ -370,11 +371,16 @@ def window_media(
     for kind in kinds:
         values, grid, row_ids = (media[key] for key in kind.keys)
         spans = _token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec)
-        for item, (start, end) in enumerate(spans.tolist()):
-            for cut in cuts:
-                if start < cut < end:
-                    raise MediaStraddleError(kind.name, item, (start, end), cut)
-        inside = torch.nonzero((spans[:, 0] >= window_start) & (spans[:, 1] <= window_end)).flatten()
+        if spec.items_may_cross_windows:
+            inside = torch.nonzero((spans[:, 0] < window_end) & (spans[:, 1] > window_start)).flatten()
+            offset = max(window_start - int(spans[inside[0], 0]), 0) if inside.numel() else 0
+            result[window_offset_key(kind)] = torch.tensor([offset], dtype=torch.long)
+        else:
+            for item, (start, end) in enumerate(spans.tolist()):
+                for cut in cuts:
+                    if start < cut < end:
+                        raise MediaStraddleError(kind.name, item, (start, end), cut)
+            inside = torch.nonzero((spans[:, 0] >= window_start) & (spans[:, 1] <= window_end)).flatten()
         patch_counts = _patch_counts(grid)
         patch_starts = torch.cumsum(patch_counts, dim=0) - patch_counts
         patch_index = (
