@@ -91,6 +91,7 @@ with _vllm_stand_in():
         arctic_platform.inference.server = server_package
 
     from arctic_platform.inference.server import api
+    from arctic_platform.inference.server import omni_worker
     from arctic_platform.inference.server.config import ModelConfig
     from arctic_platform.inference.server.multi_model import Driver
     from arctic_platform.inference.server.omni_worker import (
@@ -113,6 +114,7 @@ with _vllm_stand_in():
     from arctic_platform.inference.server.worker import InferenceWorker
 
 OmniWorkerClass = OmniInferenceWorker
+_LOAD_TEXT_TOKENIZER = omni_worker._load_text_tokenizer
 
 
 def _actor_source(actor_cls):
@@ -173,10 +175,13 @@ class FakeAsyncOmni:
         self.shut_down = False
         self.extra_frames = 0
         self.tokenizer = FakeTokenizer()
+        self.input_processor = None
         FakeAsyncOmni.instances.append(self)
 
     async def get_tokenizer(self):
-        return self.tokenizer
+        # As vLLM-Omni's for a diffusion-only model, which builds no input processor to take one from.
+        assert self.input_processor is not None
+        return self.input_processor.tokenizer
 
     async def generate(self, prompt, sampling_params=None, request_id="", *, sampling_params_list=None, **kwargs):
         if self.dead:
@@ -206,6 +211,8 @@ def fake_omni(monkeypatch):
     package.__path__ = []
     package.AsyncOmni = FakeAsyncOmni
     monkeypatch.setitem(sys.modules, "vllm_omni", package)
+    # The models here are names, not checkpoints: their text_tokenizer is the fake engine's.
+    monkeypatch.setattr(omni_worker, "_load_text_tokenizer", lambda model: FakeTokenizer())
     return FakeAsyncOmni
 
 
@@ -1605,3 +1612,51 @@ def test_the_http_endpoint_returns_text_results_as_they_were(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["results"] == [text, None]
+
+
+def _save_text_tokenizer(model_dir):
+    """A word-level tokenizer in ``model_dir/text_tokenizer``, as a Cosmos3 checkpoint holds one; the ids of its words."""
+    from tokenizers import Tokenizer
+    from tokenizers import models
+    from tokenizers import pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"<unk>": 0, "the": 1, "fox": 2, "turns": 3, "its": 4, "head": 5}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>").save_pretrained(model_dir / "text_tokenizer")
+    return [1, 2, 3, 4, 5]
+
+
+def _conditioned_request():
+    return {"output_modality": "video", "size": "32x16", "num_frames": 2}
+
+
+def test_a_media_prompt_is_decoded_with_the_models_text_tokenizer(fake_omni, monkeypatch, tmp_path):
+    pytest.importorskip("tokenizers")
+    monkeypatch.setattr(omni_worker, "_load_text_tokenizer", _LOAD_TEXT_TOKENIZER)
+    ids = _save_text_tokenizer(tmp_path)
+    worker = _ready_worker(model=str(tmp_path))
+    engine = fake_omni.instances[0]
+    png = _png(np.zeros((16, 32, 3), dtype=np.uint8))
+    _sent_params(worker, engine, _media_prompt(ids, "image", png), _conditioned_request())
+    assert engine.calls[-1][0]["prompt"] == "the fox turns its head"
+
+
+def test_a_model_without_a_text_tokenizer_decodes_with_the_engines(fake_omni, monkeypatch):
+    monkeypatch.setattr(omni_worker, "_load_text_tokenizer", lambda model: None)
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    # An engine with a stage of its own that reads text has an input processor to take the tokenizer from.
+    engine.input_processor = SimpleNamespace(tokenizer=engine.tokenizer)
+    _sent_params(worker, engine, _wide_image_prompt(engine), _conditioned_request())
+    assert engine.calls[-1][0]["prompt"] == "the fox turns its head"
+
+
+def test_a_media_prompt_with_no_tokenizer_to_decode_it_is_refused_with_why(fake_omni, monkeypatch):
+    monkeypatch.setattr(omni_worker, "_load_text_tokenizer", lambda model: None)
+    worker = _ready_worker()
+    engine = fake_omni.instances[0]
+    with pytest.raises(RuntimeError, match="has no text_tokenizer folder, and the vLLM-Omni engine has no tokenizer"):
+        _run(worker.generate(_wide_image_prompt(engine), _conditioned_request()))
+    assert engine.calls == []

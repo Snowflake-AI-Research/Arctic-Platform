@@ -229,9 +229,12 @@ prompt = {
 }
 ```
 
-The text is the token ids without the placeholder, decoded with the engine's
-tokenizer. Exactly one image or video is taken, as the encoded file's bytes;
-the engine gets the image as a PIL image and the video as its decoded frames.
+The text is the token ids without the placeholder, decoded with the model's
+`text_tokenizer` (the tokenizer Cosmos3's pipeline reads its prompt with),
+else, for a model without one, the engine's: a diffusion-only engine has no
+tokenizer of its own. Exactly one image or video is taken, as the encoded
+file's bytes; the engine gets the image as a PIL image and the video as its
+decoded frames.
 
 Refused before the engine is called: an unknown key or a malformed value; a
 condition key without a conditioning video; a media prompt with other keys,

@@ -4,9 +4,9 @@ A job selects it with ``ModelConfig.engine == "vllm_omni"``; ``ReplicaPool``
 makes it in place of :class:`InferenceWorker`, with ``ModelConfig.replica_gpus``
 GPUs per replica (the ``num_gpus`` the engine is given). Only
 vLLM-Omni's public API is used: ``vllm_omni.AsyncOmni`` to build and call the
-engine (and its ``get_tokenizer``), its ``default_sampling_params_list``
-(``OmniDiffusionSamplingParams``) for the request's params, and an
-``OmniTextPrompt``-shaped prompt. vLLM-Omni is imported in ``initialize``, so
+engine (and its ``get_tokenizer``, for a model without a ``text_tokenizer``),
+its ``default_sampling_params_list`` (``OmniDiffusionSamplingParams``) for the
+request's params, and an ``OmniTextPrompt``-shaped prompt. vLLM-Omni is imported in ``initialize``, so
 this module imports without it. A job's ``ModelConfig.guardrails``, when set,
 reaches the engine as ``model_config={"guardrails": <value>}``; unset,
 vLLM-Omni's default applies.
@@ -27,7 +27,8 @@ frame of the engine's default params. Its prompt is a text prompt
 one encoded PNG/JPEG image or MP4 video): image- or video-to-video. A
 video-to-video request may add ``condition_frame_indexes_vision`` (latent frame
 indexes) and ``condition_video_keep`` (``"first"`` or ``"last"``). The text is
-the token ids decoded with the engine's tokenizer; the image reaches the engine
+the token ids decoded with the model's ``text_tokenizer``, which Cosmos3's
+pipeline reads its prompt with, else the engine's; the image reaches the engine
 as a PIL image and the video as its decoded frames. The engine's frames come
 back as one H.264 MP4 (``media`` item ``{"type": "video", "format": "mp4"}``)
 with the settings the engine was given and, when conditioned, the sha256 of the
@@ -481,6 +482,18 @@ def conditioned_size(media_width: int, media_height: int) -> tuple[int, int]:
     return width, height
 
 
+def _load_text_tokenizer(model: str | None) -> Any:
+    """The model's ``text_tokenizer`` (``AutoTokenizer`` from that folder of the checkpoint), or None when it has none."""
+    if model is None:
+        return None
+    from transformers import AutoTokenizer
+
+    try:
+        return AutoTokenizer.from_pretrained(model, subfolder="text_tokenizer")
+    except (OSError, ValueError):
+        return None
+
+
 def _transformer_backbone(model: str) -> Any:
     """``backbone_type`` from the model's ``transformer/config.json``, local or in the Hugging Face cache; None when
     there is none."""
@@ -610,6 +623,7 @@ class OmniInferenceWorker:
         self._waiting = 0
         self._limits = OmniGenerationLimits()
         self._tokenizer: Any = None
+        self._model: str | None = None
         self._edge = False
         self._media_slots: asyncio.Semaphore | None = None
         self._media_slots_loop: Any = None
@@ -627,6 +641,7 @@ class OmniInferenceWorker:
         self._model_id = model_id
         self._limits = OmniGenerationLimits(**(engine_kwargs.get("generation_limits") or {}))
         model = engine_kwargs["model"]
+        self._model = model
         omni_kwargs = {k: v for k, v in engine_kwargs.items() if k not in _MODEL_CONFIG_FIELDS}
         guardrails = engine_kwargs.get("guardrails")
         if guardrails is not None:
@@ -692,17 +707,32 @@ class OmniInferenceWorker:
         return params, downstream
 
     async def _get_tokenizer(self) -> Any:
+        """The tokenizer a media prompt's token ids are decoded with: the model's ``text_tokenizer``, which Cosmos3's
+        pipeline reads its prompt with, else the engine's. A diffusion-only engine has none of its own:
+        ``AsyncOmni.get_tokenizer`` asserts on the input processor such an engine does not build."""
         if self._tokenizer is None:
-            get = getattr(self.engine, "get_tokenizer", None)
-            if not callable(get):
-                raise RuntimeError("the vLLM-Omni engine has no tokenizer to decode the prompt's token ids with")
-            tokenizer = get()
-            if inspect.isawaitable(tokenizer):
-                tokenizer = await tokenizer
+            tokenizer = await asyncio.to_thread(_load_text_tokenizer, self._model)
             if tokenizer is None:
-                raise RuntimeError("the vLLM-Omni engine returned no tokenizer")
+                tokenizer = await self._engine_tokenizer()
             self._tokenizer = tokenizer
         return self._tokenizer
+
+    async def _engine_tokenizer(self) -> Any:
+        get = getattr(self.engine, "get_tokenizer", None)
+        tokenizer = None
+        if callable(get):
+            try:
+                tokenizer = get()
+                if inspect.isawaitable(tokenizer):
+                    tokenizer = await tokenizer
+            except AssertionError:
+                tokenizer = None
+        if tokenizer is None:
+            raise RuntimeError(
+                f"no tokenizer to decode a media prompt's token ids with: the model {self._model!r} has no "
+                "text_tokenizer folder, and the vLLM-Omni engine has no tokenizer of its own"
+            )
+        return tokenizer
 
     async def _decode_text(self, token_ids: list[int]) -> str:
         tokenizer = await self._get_tokenizer()
