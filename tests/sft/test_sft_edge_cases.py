@@ -137,7 +137,7 @@ def test_pipeline_refuses_a_media_batch_rather_than_training_it_as_text(media):
         "labels": torch.ones(1, 4, dtype=torch.long),
         **media,
     }
-    with pytest.raises(MediaBatchError, match=r"text inputs only, so media leaves \[.*\] would be dropped"):
+    with pytest.raises(MediaBatchError, match=r"so media leaves \[.*\] would be dropped"):
         run_sft_pipeline(Eng(), batch, meta={}, processing={"loss_fn": "sft"}, device="cpu")
 
 

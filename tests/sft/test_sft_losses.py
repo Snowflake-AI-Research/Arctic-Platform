@@ -322,7 +322,7 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
 
         calls = {}
 
-        def _stub(model, hidden, labels, *, mode, peak_mem_gib):
+        def _stub(model, hidden, labels, *, mode, peak_mem_gib, loss_weights=None):
             calls["mode"] = mode
             calls["peak_mem_gib"] = peak_mem_gib
             calls["hidden_shape"] = tuple(hidden.shape)

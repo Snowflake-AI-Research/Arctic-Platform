@@ -26,7 +26,7 @@ from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.config import ParallelismConfig
 from arctic_platform.model.config import Patches
 
-_LOADER_OPTION_KEYS_IN_TRAINING = ("fp32_parity", "fp32_residual")
+_LOADER_OPTION_KEYS_IN_TRAINING = ("fp32_parity", "fp32_residual", "modality", "freeze_vision")
 _ZORRO_TRAIN_KEYS = (
     "response_len",
     "max_token_len",
