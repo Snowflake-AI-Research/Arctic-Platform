@@ -258,13 +258,14 @@ class HarnessGenerator:
             return
         directory = Path(self._traj_dir) / f"step_{metadata.global_step}" / phase
         directory.mkdir(parents=True, exist_ok=True)
-        repetition = getattr(request.trajectory_id, "repetition_id", 0)
         instance_id = request.env_extra.get("instance_id", "unknown")
+        # A task listed more than once can land twice in one step; SkyRL's row id keeps their files apart.
+        stem = f"{instance_id}_{request.trajectory_id.to_string()}"
         if artifacts.get("error"):
-            path = directory / f"{instance_id}_{repetition}.error"
+            path = directory / f"{stem}.error"
             path.write_text(str(artifacts["error"]), encoding="utf-8")
             return
-        path = directory / f"{instance_id}_{repetition}.json"
+        path = directory / f"{stem}.json"
         payload = trajectory_payload(instance_id, grade, artifacts)
         path.write_text(json.dumps(payload, default=str), encoding="utf-8")
 
