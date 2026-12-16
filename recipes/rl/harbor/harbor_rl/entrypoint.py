@@ -18,6 +18,8 @@ Select with ``trainer.override_entrypoint=harbor_rl.entrypoint``.
 Uses :class:`arctic_platform.integrations.harbor.adapter.HarborTrialAdapter`
 to run every rollout through Harbor's :class:`harbor.trial.trial.Trial`
 against :class:`arctic_platform.integrations.harness.proxy.ChatCompletionsProxy`.
+With ``HARBOR_ENV=hub``, :class:`arctic_platform.integrations.harbor.hub.HarborHubGenerator`
+runs them on Harbor Hub instead.
 """
 
 from __future__ import annotations
@@ -43,6 +45,13 @@ from arctic_platform.integrations.harbor.adapter import HarborTrialAdapter
 from arctic_platform.integrations.harbor.adapter import grade_harbor
 from arctic_platform.integrations.harbor.adapter import require_driver_resident_agent
 from arctic_platform.integrations.harbor.adapter import resolve_env
+from arctic_platform.integrations.harbor.hub import DEFAULT_HUB_AGENT
+from arctic_platform.integrations.harbor.hub import HUB_ENV
+from arctic_platform.integrations.harbor.hub import HarborHubGenerator
+from arctic_platform.integrations.harbor.hub import HubError
+from arctic_platform.integrations.harbor.hub import HubSettings
+from arctic_platform.integrations.harbor.hub import hub_api_key
+from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harness.generator import Grade
 from arctic_platform.integrations.harness.generator import HarnessGenerator
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
@@ -71,6 +80,19 @@ def harbor_verifier_env() -> dict[str, str]:
     if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
         raise ValueError("HARBOR_VERIFIER_ENV must be a JSON object of strings")
     return env
+
+
+def hub_mode() -> bool:
+    return (os.environ.get("HARBOR_ENV") or DEFAULT_HARBOR_ENV).strip().lower() == HUB_ENV
+
+
+def hub_settings(cfg: Any) -> HubSettings:
+    return HubSettings(
+        model_name=cfg.trainer.policy.model.path,
+        organization=os.environ.get("HARBOR_HUB_ORG") or None,
+        agent=os.environ.get("HARBOR_AGENT") or DEFAULT_HUB_AGENT,
+        max_turns=int(cfg.generator.max_turns),
+    )
 
 
 def _prepare_task_fn() -> Any:
@@ -119,6 +141,16 @@ def _experiment_cls():
                 default_max_tokens=cfg.generator.sampling_params.max_generate_length,
             )
             self.sampling_proxy.start()
+            if hub_mode():
+                self.hub_generator = HarborHubGenerator(
+                    tokenizer,
+                    self.sampling_proxy,
+                    str(Path(cfg.trainer.ckpt_path) / "trajectories"),
+                    hub_settings(cfg),
+                    step_wise=bool(cfg.generator.step_wise_trajectories),
+                )
+                self.hub_generator.start()
+                return self.hub_generator
             model_name = cfg.trainer.policy.model.path
             max_turns = int(cfg.generator.max_turns)
             workspace = os.environ.get("OPENHANDS_WORKSPACE", "/tmp/testbed")
@@ -190,7 +222,7 @@ def _run_remote(remote_cfg: Any, reconnect_config: Any) -> None:
     finally:
         # Ray raises SystemExit on SIGTERM, so this also runs when the job is stopped.
         # The adapter closes first: its rollouts are the proxy's only clients.
-        adapter = getattr(experiment, "harbor_adapter", None)
+        adapter = getattr(experiment, "harbor_adapter", None) or getattr(experiment, "hub_generator", None)
         proxy = getattr(experiment, "sampling_proxy", None)
         try:
             if adapter is not None:
@@ -216,6 +248,9 @@ def _require_source_checkout() -> None:
 
 def check_harbor_env() -> None:
     """Fail on the driver, before any GPUs are provisioned, if ``HARBOR_ENV`` can't run tasks."""
+    if hub_mode():
+        check_hub_env()
+        return
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.environment_type import EnvironmentType
 
@@ -252,6 +287,56 @@ def check_harbor_env() -> None:
         EnvironmentFactory.run_preflight(EnvironmentType(env))
 
 
+_LOCAL_ONLY_SETTINGS = dict(
+    HARBOR_ENV_KWARGS="Harbor Hub picks the sandbox for each rollout",
+    HARBOR_SKILL="skills are installed into the driver-side agent, which Harbor Hub does not run",
+    HARBOR_VERIFIER_ENV="Harbor Hub verifiers read task secrets; add them with `harbor hub secrets add`",
+)
+
+
+def check_hub_env() -> None:
+    set_here = [name for name in _LOCAL_ONLY_SETTINGS if os.environ.get(name, "").strip()]
+    if set_here:
+        reasons = "\n".join(f"       {name}: {_LOCAL_ONLY_SETTINGS[name]}" for name in set_here)
+        raise SystemExit(f"ERROR: HARBOR_ENV=hub doesn't use {', '.join(set_here)}. Unset them:\n{reasons}")
+    try:
+        hub_api_key()
+        HubSettings(model_name="check", agent=os.environ.get("HARBOR_AGENT") or DEFAULT_HUB_AGENT)
+    except HubError as exc:
+        raise SystemExit(f"ERROR: {exc}") from exc
+
+
+def _hub_tasks(files: list[str]) -> list[tuple[str, str | None]]:
+    import pyarrow.parquet as pq
+
+    tasks: dict[tuple[str, str | None], None] = {}
+    for path in files:
+        table = pq.read_table(path)
+        if "harbor_hub_task" not in table.column_names:
+            raise SystemExit(
+                f"ERROR: {path} names no Harbor Hub tasks. Rebuild it with prepare_data.py from tasks downloaded\n"
+                "       from the Harbor registry (their task.toml has a [task] name), or with --hub-dataset."
+            )
+        refs = table.column("harbor_hub_ref").to_pylist() if "harbor_hub_ref" in table.column_names else None
+        for index, task in enumerate(table.column("harbor_hub_task").to_pylist()):
+            if not task:
+                raise SystemExit(f"ERROR: row {index} of {path} is not a published Harbor task, so Hub can't run it.")
+            tasks[(task, refs[index] if refs else None)] = None
+    return list(tasks)
+
+
+def _require_local_tasks(train_file: str) -> None:
+    import pyarrow.parquet as pq
+
+    rows = pq.read_table(train_file).slice(0, 1).to_pylist()
+    if rows and not rows[0].get("harbor_task_dir") and rows[0].get("harbor_hub_task"):
+        raise SystemExit(
+            f"ERROR: {train_file} came from --hub-dataset and has no local task directories, so only HARBOR_ENV=hub\n"
+            f"       can run it. To use {os.environ.get('HARBOR_ENV') or DEFAULT_HARBOR_ENV}, download the tasks with "
+            "`harbor download <dataset>` and set TRAIN_HARBOR_TASKS."
+        )
+
+
 def main() -> None:
     from integrations.arctic_rl.config import ArcticRLTrainerConfig
     from integrations.arctic_rl.config import ArcticSkyRLConfig
@@ -268,15 +353,25 @@ def main() -> None:
         cfg.trainer.arctic_rl = ArcticRLTrainerConfig()
     validate_openhands_cfg(cfg)
     validate_cfg(cfg)
-    if not task_check_skipped():
-        check_first_task(
-            cfg.data.train_data[0],
-            env=resolve_env(os.environ.get("HARBOR_ENV") or DEFAULT_HARBOR_ENV),
-            env_kwargs=harbor_env_kwargs(),
-            verifier_env=harbor_verifier_env(),
-            rollouts=int(cfg.trainer.train_batch_size) * int(cfg.generator.n_samples_per_prompt),
-            prepare_task_fn=_prepare_task_fn(),
-        )
+    if hub_mode():
+        tasks = _hub_tasks([*cfg.data.train_data, *cfg.data.val_data])
+        if not task_check_skipped():
+            print(f"Checking that Harbor Hub accepts this run's {len(tasks)} tasks before provisioning GPUs ...")
+            try:
+                print(asyncio.run(preflight(hub_settings(cfg), tasks, int(cfg.generator.n_samples_per_prompt))))
+            except HubError as exc:
+                raise SystemExit(f"ERROR: {exc}\n       Fix that, or set HARBOR_SKIP_TASK_CHECK=1 to skip this check.")
+    else:
+        _require_local_tasks(cfg.data.train_data[0])
+        if not task_check_skipped():
+            check_first_task(
+                cfg.data.train_data[0],
+                env=resolve_env(os.environ.get("HARBOR_ENV") or DEFAULT_HARBOR_ENV),
+                env_kwargs=harbor_env_kwargs(),
+                verifier_env=harbor_verifier_env(),
+                rollouts=int(cfg.trainer.train_batch_size) * int(cfg.generator.n_samples_per_prompt),
+                prepare_task_fn=_prepare_task_fn(),
+            )
     launch_driver(
         cfg,
         _run_remote,

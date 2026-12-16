@@ -132,6 +132,30 @@ bash recipes/rl/harbor/run_qwen35_4b.sh trainer.max_training_steps=100
 
 Each task clones its repository from GitHub inside the sandbox, so `egress_eai` must name an external access integration that allows `github.com`; your account administrator creates it. The export writes 800 training tasks, enough for the 100 steps. A 25-step run of this example on Snowflake sandboxes averaged a reward of `0.59` over steps 1–10, `1.81` over steps 11–20, and `2.39` over steps 21–25, with a best step of `2.54` (the maximum is `3.0`). A 32-step run on the first 256 tasks, with `trainer.eval_before_train=true trainer.eval_interval=10`, averaged `0.74`, `1.77`, and `2.14` over steps 1–10, 11–20, and 21–30, and its eval score rose from `0.47` before training to `1.09`, `1.88`, `1.60`, and `2.04` after steps 10, 20, 30, and 32; 2,047 of 2,048 training rollouts were graded.
 
+### 3. Tasks on Harbor Hub
+
+With `HARBOR_ENV=hub`, [Harbor Hub](https://hub.harborframework.com) runs the sandboxes, the agent, and the verifier, and Cortex Training still trains and samples the model. Any dataset published on the Hub works without downloading or rebuilding its tasks:
+
+```bash
+export HARBOR_ENV=hub
+export HARBOR_API_KEY=sk-harbor-...          # from https://hub.harborframework.com
+export HARBOR_HUB_DATASET=terminal-bench/terminal-bench-2
+export HARBOR_HUB_ORG=my-org                 # optional: bills the org instead of your personal workspace
+export ARCTIC_CORTEX_JOB_COMMENT="<your name> harbor hub"
+
+bash recipes/rl/harbor/run_qwen35_4b.sh trainer.max_training_steps=10
+```
+
+The launcher pins each task to the content hash it had when the data was prepared, so a dataset republished during the run doesn't change what you train on. `HARBOR_TASKS=a,b` keeps only some tasks and `HARBOR_HUB_EVAL_DATASET` sets the eval tasks, which default to the training tasks. Task directories that `harbor download` fetched, or any whose `task.toml` names a published task (`[task] name = "org/name"`), also run on the Hub from `TRAIN_HARBOR_TASKS`, so the same data trains on Snowflake sandboxes or on the Hub by changing only `HARBOR_ENV`.
+
+Each group of `N_ROLLOUTS` rollouts of a task is one Hub job, linked from the log and from every saved trajectory. The Hub sends the agent's model calls back to the driver over a relay WebSocket the driver opens itself, so the driver needs no public address and the model never leaves Cortex. Before provisioning GPUs, the launcher checks that the organization exists and you belong to it, dry-runs a job, and lists any secret a task needs that the organization hasn't stored, with the `harbor hub secrets add` command that adds it; `HARBOR_SKIP_TASK_CHECK=1` skips the check.
+
+The agent is one the Hub runs: `HARBOR_AGENT` names it, `pi` by default (`terminus-2`, `claude-code`, `codex`, ...). The Hub runs it inside the task's sandbox, which is safe here because its model calls go to the Hub relay: the driver adds the rollout's key when it forwards them, so nothing in the sandbox sees a driver or Cortex credential. `HARBOR_SKILL`, `HARBOR_ENV_KWARGS`, and `HARBOR_VERIFIER_ENV` configure the driver-side agent and the local environments, so the launcher refuses them with `HARBOR_ENV=hub`; set verifier keys as organization secrets instead.
+
+When `pi` fills its context it replaces the history with a summary and carries on. Each rollout still trains as one row: the context it finished in, starting from the summary. The turns before the summary are not trained.
+
+A rollout the Hub can't grade (its sandbox fails, the verifier times out) is saved as a `.error` file and masked out of the loss, and one that never called the model is rerun after 30, 60, and 120 seconds. A group with fewer than 75% of its rollouts graded is masked entirely, since its advantages would rest on one or two samples. The step fails only when nothing in it was graded.
+
 ## Two Ways to Customize Your Training Run
 
 ### Option A: Use the `cortex-training-rl` Skill
@@ -149,11 +173,12 @@ Every harness setting, sandbox backend, model, and RL hyperparameter in `recipes
 | What you want to change | Variable / Flag | Default | Example |
 | :--- | :--- | :--- | :--- |
 | **Task datasets** | `TRAIN_HARBOR_TASKS`, `EVAL_HARBOR_TASKS` | — | `~/tasks/train`, `~/tasks/eval` |
+| **Harbor Hub dataset** (`HARBOR_ENV=hub`) | `HARBOR_HUB_DATASET`, `HARBOR_HUB_EVAL_DATASET` | — | `terminal-bench/terminal-bench-2` |
 | **Agent skill (`SKILL.md`)** | `HARBOR_SKILL` | — | `~/skills/debug/SKILL.md:~/skills/git/SKILL.md` |
 | **Agent tools** | `OPENHANDS_TOOLS` | `terminal` (+ finish tool) | `terminal,task_tracker` |
 | **Agent system prompt** | `OPENHANDS_SYSTEM_PROMPT_FILE` | built-in prompt | `~/prompts/custom_agent.j2` |
-| **Harbor agent class** | `HARBOR_AGENT` | `harbor_rl.agent:OpenHandsHarborAgent` | `my_pkg:MyAgent` (a driver-side `BaseAgent`; see [Where Rollouts Run](#where-rollouts-run)) |
-| **Harbor environment (`--env`)** | `HARBOR_ENV` / `HARBOR_ENV_KWARGS` | `snowflake` / — | `host` (trusted tasks only) |
+| **Harbor agent class** | `HARBOR_AGENT` | `harbor_rl.agent:OpenHandsHarborAgent` (`pi` on the Hub) | `my_pkg:MyAgent` (a driver-side `BaseAgent`; see [Where Rollouts Run](#where-rollouts-run)), or a Hub agent name |
+| **Harbor environment (`--env`)** | `HARBOR_ENV` / `HARBOR_ENV_KWARGS` | `snowflake` / — | `host` (trusted tasks only), `hub` (see [Tasks on Harbor Hub](#3-tasks-on-harbor-hub)) |
 | **Verifier env (`--ve`)** | `HARBOR_VERIFIER_ENV` | — | `{"JUDGE_CONCURRENCY": "4"}` |
 | **Base model** | `MODEL` | `Qwen/Qwen3.5-4B` | — |
 | **GPU allocation (train / sample)** | `NUM_TRAIN_GPUS` / `NUM_SAMPLING_ENGINES` | `4` / `4` | `8` / `8` |
