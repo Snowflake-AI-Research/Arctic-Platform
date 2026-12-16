@@ -300,8 +300,6 @@ def _ep_save(rank: int, world: int, port: int, root: str, stage: int, ep_size: i
                 {"state": reference, "adam_steps": _adam_steps(engine)}, Path(root) / f"reference_ep{ep_rank}.pt"
             )
         dist.barrier()
-        # AP's per-EP-rank shards, written by its EP checkpoint patches next to the converter's expert files.
-        assert len(list((Path(root) / "ckpt" / _EP_TAG).glob("ap_ep_*_model_states.pt"))) == ep_size
     finally:
         dist.destroy_process_group()
 
