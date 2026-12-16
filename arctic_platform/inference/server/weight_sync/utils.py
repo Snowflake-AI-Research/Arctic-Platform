@@ -1269,14 +1269,16 @@ class _MXFP8ExpertFallback:
             values, scales = encode_mxfp8(tensor)
         if not callable(getattr(self._model, "load_weights", None)):
             return []
-        # A load of values without their scales (or the reverse) does not count; what it wrote is put back, so the
-        # next route (the in-place copy) starts from the served weights.
+        # A load of values without their scales (or the reverse) does not count. The in-place copy that follows
+        # rewrites both on the same experts, so nothing is kept for it; where it cannot, the experts this tensor
+        # covers (rows 0 to its length) are kept and put back, never a whole parameter.
         real = self._resolve(name, mxfp8_only=False) if quantize else None
         held = {}
-        if real is not None:
+        rows = slice(0, tensor.shape[0])
+        if real is not None and not self._copies_in_place(name, values, scales):
             for key in (real.removesuffix("_scale"), real.removesuffix("_scale") + "_scale"):
                 if key in self._params:
-                    held[key] = self._params[key].data.clone()
+                    held[key] = self._params[key].data[rows].clone()
         for target in dict.fromkeys((checkpoint, name)):
             pairs = [(target, values), (target + "_scale", scales)] if quantize else [(target, tensor)]
             loaded = self._model.load_weights(pairs)
@@ -1288,11 +1290,23 @@ class _MXFP8ExpertFallback:
             ):
                 with torch.no_grad():
                     for key, value in held.items():
-                        self._params[key].data.copy_(value)
+                        self._params[key].data[rows].copy_(value)
                 continue
             if loaded:
                 return loaded
         return []
+
+    def _copies_in_place(self, name: str, values: torch.Tensor, scales: torch.Tensor) -> bool:
+        """Whether ``_copy_in_place`` writes both the quantized *values* and *scales* of *name* (from row 0)."""
+        real = self._resolve(name)
+        if real is None or real.endswith("_scale") or real + "_scale" not in self._params:
+            return False
+        if self._layout_unstated(name):
+            return False
+        rows = slice(0, values.shape[0])
+        return tuple(self._params[real].data[rows].shape) == tuple(values.shape) and tuple(
+            self._params[real + "_scale"].data[rows].shape
+        ) == tuple(scales.shape)
 
     def _feed_expert_loader(self, writer, name: str, tensor: torch.Tensor, first_row: int = 0) -> list[str]:
         """Hand the experts to the sampler's per-expert ``weight_loader`` (the fused writer), which places gate and

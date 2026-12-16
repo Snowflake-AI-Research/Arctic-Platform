@@ -234,7 +234,7 @@ class _Sampler(nn.Module):
                 getattr(self.experts, leaf).data.copy_(tensor)
                 loaded.add(f"{HF_PREFIX}.{leaf}")
             elif self.hf_values_loader and name.startswith(HF_PREFIX + ".") and not leaf.endswith("_scale"):
-                getattr(self.experts, leaf).data.copy_(tensor.to(torch.float8_e4m3fn))
+                getattr(self.experts, leaf).data[: tensor.shape[0]].copy_(tensor.to(torch.float8_e4m3fn))
                 loaded.add(name)
         return loaded
 
@@ -568,6 +568,56 @@ def test_a_loader_that_places_scales_without_values_is_not_a_load():
     for name, tensor in _sent(trained, "hf").items():
         assert any(not dest.endswith("_scale") for dest in fallback.load(name, tensor))
     _assert_holds(model.experts, layout(trained))
+
+
+class _ClonedParameterBytes:
+    """Counts the bytes cloned out of a model's parameter storage while active (an undo snapshot's extra memory)."""
+
+    def __init__(self, model, monkeypatch):
+        self.storages = {param.untyped_storage().data_ptr() for param in model.parameters()}
+        self.bytes = 0
+        clone = torch.Tensor.clone
+
+        def counting(tensor, *args, **kwargs):
+            if tensor.untyped_storage().data_ptr() in self.storages:
+                self.bytes += tensor.numel() * tensor.element_size()
+            return clone(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "clone", counting)
+
+
+def test_a_bf16_receive_the_in_place_copy_places_snapshots_nothing(monkeypatch):
+    """A loader that places values without scales is not a load; the in-place copy rewrites both, so the receive
+    clones none of the parameter (no whole-parameter undo copy on the GPU) and still lands byte exact."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    served = _checkpoint(torch.Generator().manual_seed(4))
+    trained = _moved(served, torch.Generator().manual_seed(18))
+    model = _Sampler(checkpoint_loader=False, held=_as_halves(served), hf_values_loader=True)
+    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
+    cloned = _ClonedParameterBytes(model, monkeypatch)
+    for name, tensor in _sent(trained, "hf").items():
+        assert fallback.load(name, tensor)
+    assert cloned.bytes == 0
+    _assert_holds(model.experts, _as_halves(trained))
+
+
+def test_a_bf16_receive_that_cannot_be_placed_snapshots_only_the_experts_it_carries(monkeypatch):
+    """Where no route places the experts (a w13 whose sender names no layout, on a rank holding part of the model),
+    the values the loader wrote are put back from a snapshot of only the received experts' rows."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    served = _as_halves(_checkpoint(torch.Generator().manual_seed(4)))
+    model = _Sampler(checkpoint_loader=False, held=served, hf_values_loader=True)
+    held = {name: param.detach().clone() for name, param in model.experts.named_parameters()}
+    w13 = _hf_form(_moved(_checkpoint(torch.Generator().manual_seed(4)), torch.Generator().manual_seed(19)))
+    first = w13["w13_weight"][:1]
+    fallback = _MXFP8ExpertFallback(model)
+    cloned = _ClonedParameterBytes(model, monkeypatch)
+    assert fallback.load(f"{HF_PREFIX}.w13_weight", first, refuse=False) == []
+    one_expert = held["w13_weight"][:1].nbytes + held["w13_weight_scale"][:1].nbytes
+    assert cloned.bytes == one_expert < held["w13_weight"].nbytes
+    _assert_holds(model.experts, {n: held[n] for n in ("w13_weight", "w13_weight_scale")})
 
 
 def test_refused_hf_non_expert_tensors_on_an_mxfp8_sampler_name_mxfp8():
