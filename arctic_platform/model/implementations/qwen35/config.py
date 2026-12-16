@@ -64,5 +64,7 @@ class ModelConfig:
     fp32_routed_weighting: bool = False
     # GLM-5.3-Flash KDA keeps the L2-normalized q and k in fp32 through the recurrence.
     fp32_kda: bool = False
+    # GLM-5.3-Flash scores the sparse-attention indexer with vLLM's fp32 head gate and Hadamard + FP8 operands.
+    fp8_indexer: bool = False
 
     debug: DebugModelConfig = field(default_factory=DebugModelConfig)

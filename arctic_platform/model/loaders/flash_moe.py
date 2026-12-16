@@ -68,11 +68,19 @@ class Glm5NextOptions(FlashMoeOptions):
             "back to v's dtype. For BF16 inputs this doubles the storage for the saved q, k, v and chunk matrices."
         ),
     )
+    fp8_indexer: bool = Field(
+        False,
+        description=(
+            "Score the sparse-attention indexer as vLLM does: an fp32 head gate, and Hadamard-rotated FP8 query and "
+            "pooled keys with one power-of-two scale per vector. Selection only; it takes no gradient."
+        ),
+    )
 
 
 class _FlashLoadOptions(Qwen3_5MoeOptions):
     fp32_routed_weighting: bool = False
     fp32_kda: bool = False
+    fp8_indexer: bool = False
 
 
 def _matches(family: str):

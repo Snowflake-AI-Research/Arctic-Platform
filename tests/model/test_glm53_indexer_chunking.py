@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check bounded selection against the original eager FP32 indexer."""
+"""Check bounded selection against an unchunked eager indexer with the same numerics."""
 
 from unittest.mock import patch
 
@@ -28,11 +28,15 @@ from arctic_platform.testing_utils import torch_assert_equal
 
 
 @torch.no_grad()
-def _eager_reference(indexer, hidden, residual, mask, boundaries, *, packed, rank):
+def _eager_reference(indexer, hidden, residual, mask, boundaries, *, packed, rank, fp8=False):
     batch, length = hidden.shape[:2]
     query = indexer.wq_b(residual).view(batch, length, -1, indexer.head_dim)
-    weights = indexer.weights_proj(hidden.to(indexer.weights_proj.weight.dtype)).float()
-    weights *= indexer.n_heads**-0.5
+    if fp8:
+        weights = hidden.float() @ indexer.weights_proj.weight.float().t()
+        weights *= indexer.softmax_scale * indexer.n_heads**-0.5
+    else:
+        weights = indexer.weights_proj(hidden.to(indexer.weights_proj.weight.dtype)).float()
+        weights *= indexer.n_heads**-0.5
     width = indexer.index_topk + (indexer.index_kpool - 1 if indexer.index_kpool_always_select_tail else 0)
     output = torch.full((batch, length, width), -1, device=hidden.device, dtype=torch.int32)
     offset = rank * length
@@ -48,9 +52,17 @@ def _eager_reference(indexer, hidden, residual, mask, boundaries, *, packed, ran
             <= torch.arange(lo - start, hi - start, device=hidden.device)[None, :, None]
         ) & valid_keys[:, None]
         keys, indices, valid = indexer.get_pooled_states(packed_states=states)
-        scores = torch.matmul(query[:, query_slice].float(), keys.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * indexer.softmax_scale)
-        scores = torch.matmul(weights[:, query_slice].unsqueeze(-2), scores).squeeze(-2)
+        if fp8:
+            keys, key_scales = cp._sampler_pooled_keys(indexer, states, indices)
+            query_fp8, query_scales = cp._hadamard_fp8(query[:, query_slice])
+            scores = torch.matmul(query_fp8.float(), keys.transpose(-1, -2).float().unsqueeze(1))
+            scores = F.relu(scores) * key_scales.transpose(-1, -2).unsqueeze(1)
+            chunk_weights = weights[:, query_slice] * query_scales.squeeze(-1)
+        else:
+            scores = torch.matmul(query[:, query_slice].float(), keys.transpose(-1, -2).float().unsqueeze(1))
+            scores = F.relu(scores * indexer.softmax_scale)
+            chunk_weights = weights[:, query_slice]
+        scores = torch.matmul(chunk_weights.unsqueeze(-2), scores).squeeze(-2)
         pool_end = indices[..., -1].clamp(0, end - start - 1)
         candidates = visible.gather(-1, pool_end[:, None].expand(batch, hi - lo, -1)) & valid[:, None]
         scores.masked_fill_(~candidates, torch.finfo(scores.dtype).min)
@@ -80,14 +92,14 @@ def _inputs(length, device, tiny_glm_sparse_model):
     return indexer, hidden, residual, mask, packed
 
 
-def _check_chunked_indices(rank, tail, device, tiny_glm_sparse_model):
+def _check_chunked_indices(rank, tail, device, tiny_glm_sparse_model, fp8=False):
     set_seed(29)
     indexer, hidden, residual, mask, packed = _inputs(24, device, tiny_glm_sparse_model)
     indexer.index_kpool_always_select_tail = tail
     boundaries = torch.tensor([0, 3, 9, 17, 24], device=device, dtype=torch.int32)
     local = slice(rank * 8, (rank + 1) * 8)
     hidden, residual, mask = hidden[:, local], residual[:, local], mask[:, local]
-    expected = _eager_reference(indexer, hidden, residual, mask, boundaries, packed=packed, rank=rank)
+    expected = _eager_reference(indexer, hidden, residual, mask, boundaries, packed=packed, rank=rank, fp8=fp8)
     score_sizes = []
     matmul = torch.matmul
 
@@ -107,27 +119,31 @@ def _check_chunked_indices(rank, tail, device, tiny_glm_sparse_model):
                 boundaries,
                 cp_group=None,
                 cp_rank=rank,
+                fp8=fp8,
             )
     torch_assert_equal(actual, expected)
     assert score_sizes and max(score_sizes) <= 96
 
 
+@pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("rank", [0, 1, 2])
 @pytest.mark.parametrize("tail", [False, True])
-def test_chunked_indices_match_eager_with_packed_boundaries(rank, tail, tiny_glm_sparse_model):
-    _check_chunked_indices(rank, tail, "cpu", tiny_glm_sparse_model)
+def test_chunked_indices_match_eager_with_packed_boundaries(rank, tail, fp8, tiny_glm_sparse_model):
+    _check_chunked_indices(rank, tail, "cpu", tiny_glm_sparse_model, fp8)
 
 
 @require_torch_gpu
+@pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("rank", [0, 1, 2])
 @pytest.mark.parametrize("tail", [False, True])
-def test_chunked_cuda_indices_match_eager_with_packed_boundaries(rank, tail, tiny_glm_sparse_model):
-    _check_chunked_indices(rank, tail, "cuda", tiny_glm_sparse_model)
+def test_chunked_cuda_indices_match_eager_with_packed_boundaries(rank, tail, fp8, tiny_glm_sparse_model):
+    _check_chunked_indices(rank, tail, "cuda", tiny_glm_sparse_model, fp8)
 
 
-def _check_model_parity(device, tiny_glm_sparse_model):
+def _check_model_parity(device, tiny_glm_sparse_model, fp8=False):
     set_seed(31)
     model = tiny_glm_sparse_model().to(device).train()
+    model.model.layers[0].self_attn.indexer._fp8_indexer = fp8
     tokens = torch.arange(1, 17, device=device)[None]
     positions = torch.arange(16, device=device)[None]
 
@@ -140,11 +156,11 @@ def _check_model_parity(device, tiny_glm_sparse_model):
         gradients = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
         return output.detach(), loss.detach(), gradients
 
-    def eager(indexer, hidden, residual, mask, boundaries, *, cp_group, cp_rank, **kwargs):
+    def eager(indexer, hidden, residual, mask, boundaries, *, cp_group, cp_rank, fp8, **kwargs):
         key = indexer.k_norm(indexer.wk(hidden))
         gates = F.linear(hidden, indexer.index_kpool_compress_gate)
         packed = torch.cat((key, gates, mask[..., None].to(key.dtype)), dim=-1)
-        return _eager_reference(indexer, hidden, residual, mask, boundaries, packed=packed, rank=cp_rank)
+        return _eager_reference(indexer, hidden, residual, mask, boundaries, packed=packed, rank=cp_rank, fp8=fp8)
 
     expected, expected_loss, expected_gradients = run(eager)
     with patch.object(cp, "_INDEXER_SCORE_CHUNK_BYTES", 128):
@@ -156,13 +172,15 @@ def _check_model_parity(device, tiny_glm_sparse_model):
         torch_assert_equal(gradient, expected_gradients[name], msg=name)
 
 
-def test_chunking_preserves_model_outputs_and_parameter_gradients(tiny_glm_sparse_model):
-    _check_model_parity("cpu", tiny_glm_sparse_model)
+@pytest.mark.parametrize("fp8", [False, True])
+def test_chunking_preserves_model_outputs_and_parameter_gradients(fp8, tiny_glm_sparse_model):
+    _check_model_parity("cpu", tiny_glm_sparse_model, fp8)
 
 
 @require_torch_gpu
-def test_cuda_chunking_preserves_model_outputs_and_parameter_gradients(tiny_glm_sparse_model):
-    _check_model_parity("cuda", tiny_glm_sparse_model)
+@pytest.mark.parametrize("fp8", [False, True])
+def test_cuda_chunking_preserves_model_outputs_and_parameter_gradients(fp8, tiny_glm_sparse_model):
+    _check_model_parity("cuda", tiny_glm_sparse_model, fp8)
 
 
 @require_torch_gpu
