@@ -21,6 +21,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from arctic_platform.inference.vllm.sparse_topk_order import sort_topk_ids
 from arctic_platform.model.implementations.glm53 import context_parallel as cp
 from arctic_platform.testing_utils import require_torch_gpu
 from arctic_platform.testing_utils import set_seed
@@ -55,8 +56,9 @@ def _eager_reference(indexer, hidden, residual, mask, boundaries, *, packed, ran
         candidates = visible.gather(-1, pool_end[:, None].expand(batch, hi - lo, -1)) & valid[:, None]
         scores.masked_fill_(~candidates, torch.finfo(scores.dtype).min)
         selected = scores.topk(min(indexer.index_topk // indexer.index_kpool, scores.shape[-1]), dim=-1).indices
-        selected_indices = indices[torch.arange(batch, device=hidden.device)[:, None, None], selected]
-        selected_indices.masked_fill_(~candidates.gather(-1, selected)[..., None].expand_as(selected_indices), -1)
+        selected = sort_topk_ids(selected.masked_fill(~candidates.gather(-1, selected), -1))  # the sampler's order
+        selected_indices = indices[torch.arange(batch, device=hidden.device)[:, None, None], selected.clamp_min(0)]
+        selected_indices.masked_fill_((selected < 0)[..., None].expand_as(selected_indices), -1)
         selected_indices = selected_indices.flatten(-2)
         if indexer.index_kpool_always_select_tail:
             selected_indices = indexer.append_visible_tail(selected_indices, visible, valid_keys)
@@ -123,6 +125,42 @@ def test_chunked_indices_match_eager_with_packed_boundaries(rank, tail, tiny_glm
 @pytest.mark.parametrize("tail", [False, True])
 def test_chunked_cuda_indices_match_eager_with_packed_boundaries(rank, tail, tiny_glm_sparse_model):
     _check_chunked_indices(rank, tail, "cuda", tiny_glm_sparse_model)
+
+
+def _relu_scores(q, k, k_scales, w, ks, ke, width):
+    """The fused scorer's contract in torch, so the fused path's selection runs on the CPU."""
+    scores = (torch.einsum("hmd,nd->mhn", q.float(), k[:width].float()).relu() * w[..., None]).sum(1)
+    columns = torch.arange(width)
+    return (scores * k_scales[:width]).masked_fill((columns < ks[:, None]) | (columns >= ke[:, None]), float("-inf"))
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("replayed", [False, True])
+def test_selected_pools_take_the_samplers_order(fused, replayed, tiny_glm_sparse_model):
+    """Each row lists its pools' keys by ascending pool id, then unused slots, then the tail, as the sampler does."""
+    set_seed(41)
+    indexer, hidden, residual, mask, packed = _inputs(24, "cpu", tiny_glm_sparse_model)
+    indexer.index_topk, indexer.index_kpool_always_select_tail = 8, True
+    hidden, residual, mask, packed = hidden[1:], residual[1:], mask[1:], packed[1:]
+    boundaries = torch.tensor([0, 24], dtype=torch.int32)
+    expected = _eager_reference(indexer, hidden, residual, mask, boundaries, packed=packed, rank=0)[0]
+    replay = None
+    if replayed:
+        replay = torch.full((24, 4), -2, dtype=torch.int32)  # no capture: the trainer's own pools
+        replay[8:] = torch.tensor([3, 0, 2, -1], dtype=torch.int32)
+        expected[8:, :8] = torch.tensor([0, 1, 4, 5, 6, 7, -1, -1], dtype=torch.int32)
+    if fused:
+        query = indexer.wq_b(residual).view(24, -1, indexer.head_dim)
+        weights = indexer.weights_proj(hidden.to(indexer.weights_proj.weight.dtype)).float()[0]
+        with patch.object(cp.fp8_indexer, "weighted_relu_scores", _relu_scores):
+            actual = cp._unpadded_segment_indices(
+                indexer, query, weights * indexer.n_heads**-0.5, packed, torch.arange(24), expected.shape[-1], replay
+            )
+    else:
+        actual = cp._select_sparse_indices(
+            indexer, hidden, residual, mask, boundaries, cp_group=None, cp_rank=0, replay=replay
+        )[0]
+    torch_assert_equal(actual, expected)
 
 
 def _check_model_parity(device, tiny_glm_sparse_model):
