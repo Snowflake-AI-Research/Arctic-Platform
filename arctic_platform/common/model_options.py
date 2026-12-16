@@ -103,6 +103,18 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "lm_head.untied",
+        runs_in="trainer",
+        goal="mode",
+        why=(
+            "Clone tied input embeddings into an independent lm_head.weight at load time and set"
+            " tie_word_embeddings=False on the model config, so the LM head trains independently and saved"
+            " checkpoints persist it as a separate tensor. Idempotent on models already untied."
+        ),
+        source="`loader_options.untie_word_embeddings`",
+        registry=registry,
+    )
+    register_option(
         "liger",
         runs_in="trainer",
         goal="speed",

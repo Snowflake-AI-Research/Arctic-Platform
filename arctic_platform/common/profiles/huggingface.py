@@ -15,8 +15,8 @@
 
 """Profile of the default ``huggingface`` loader.
 
-Its options are ``Patches`` and ``ModelSpec`` fields, and the loader's own ``loader_options.fp32_parity`` and
-``loader_options.fp32_residual``.
+Its options are ``Patches`` and ``ModelSpec`` fields, and the loader's own ``loader_options.fp32_parity``,
+``loader_options.fp32_residual`` and ``loader_options.untie_word_embeddings``.
 
 The loader reads ``ModelSpec.dtype`` too, but ``numerics.optimization_dtype`` is unsupported here: on this route
 the job sets that dtype, and the key would have no effect.
@@ -51,6 +51,7 @@ def register(registry: Registry) -> None:
             "lm_head.fp32",
             "lm_head.token_chunk_size",
             "lm_head.vocab_chunk_size",
+            "lm_head.untied",
             "numerics.fp32_parity",
             "numerics.fp32_residual",
             "liger",

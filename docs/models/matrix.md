@@ -21,6 +21,7 @@ each loader's own validation. The reasons follow the table.
 | `lm_head.cross_entropy` | trainer | memory | yes | yes | no | yes | yes | yes | no | yes | yes | yes | yes |
 | `lm_head.fp32` | both | parity | yes | yes | no | yes | yes | yes | yes | yes | yes | yes | yes |
 | `lm_head.token_chunk_size` | trainer | memory | yes | yes | no | yes | yes | yes | yes | yes | yes | yes | yes |
+| `lm_head.untied` | trainer | mode | no | no | no | no | no | no | yes | no | no | no | no |
 | `lm_head.vocab_chunk_size` | trainer | memory | no | no | no | no | no | no | yes | no | no | no | no |
 | `moe.comm_backend` | trainer | speed | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | yes | yes |
 | `moe.comm_sms` | trainer | speed | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | yes | yes |
@@ -51,6 +52,7 @@ each loader's own validation. The reasons follow the table.
 - `lm_head.cross_entropy`: Fuse the LM head with the cross-entropy so the full logits are never materialized. Today: `loader_options.fused_cross_entropy`.
 - `lm_head.fp32`: Compute the LM-head projection in fp32, so trainer and sampler log-probs agree. Today: `patches.lm_head.fp32`; `loader_options.fp32_lm_head`; sampler `ARCTIC_FP32_LM_HEAD`.
 - `lm_head.token_chunk_size`: Token tile size of the chunked LM-head projection. Today: `patches.lm_head.token_chunk_size`; `loader_options.fused_lm_head_token_chunk_size`.
+- `lm_head.untied`: Clone tied input embeddings into an independent lm_head.weight at load time and set tie_word_embeddings=False on the model config, so the LM head trains independently and saved checkpoints persist it as a separate tensor. Idempotent on models already untied. Today: `loader_options.untie_word_embeddings`.
 - `lm_head.vocab_chunk_size`: Vocabulary tile size of the chunked LM-head projection. Today: `patches.lm_head.vocab_chunk_size`.
 - `moe.comm_backend`: The expert-parallel all-to-all backend. Today: `loader_options.ep_comm_backend`.
 - `moe.comm_sms`: Streaming multiprocessors reserved for expert-parallel communication. Today: `loader_options.deepep_num_sms`.
@@ -72,11 +74,12 @@ each loader's own validation. The reasons follow the table.
 
 Extends `generic_moe`.
 
-9 of 27 options unsupported.
+10 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): DeepSeek V4 runs its own fused sparse attention kernel, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_parity` (no): no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp
@@ -89,11 +92,12 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-9 of 27 options unsupported.
+10 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): DeepSeek V4.1 runs its own fused sparse attention kernel, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_parity` (no): no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp
@@ -104,7 +108,7 @@ Extends `generic_moe`.
 
 ## `dflash2`
 
-19 of 27 options unsupported.
+20 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): neither the DFlash2 draft nor the target it reads uses sparse MLA attention
 - `checkpointing.freq` (no): the loader rejects `patches.gradient_checkpointing`
@@ -116,6 +120,7 @@ Extends `generic_moe`.
 - `lm_head.cross_entropy` (no): the draft objective computes its own cross-entropy
 - `lm_head.fp32` (no): the draft objective reads the target's own LM head; the loader rejects `patches.lm_head`
 - `lm_head.token_chunk_size` (no): the loader rejects `patches.lm_head`; `loader_options.objective_chunk_blocks` bounds memory
+- `lm_head.untied` (no): the draft reads the frozen target's LM head; only huggingface supports untying
 - `lm_head.vocab_chunk_size` (no): the loader rejects `patches.lm_head`; `loader_options.objective_chunk_blocks` bounds memory
 - `moe.comm_backend` (n/a): the loader rejects expert parallelism and has no expert options
 - `moe.comm_sms` (n/a): the loader rejects expert parallelism and has no expert options
@@ -134,11 +139,12 @@ Extends `generic_moe`.
 
 ## `generic_moe`
 
-9 of 27 options unsupported.
+10 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_parity` (no): no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp
@@ -151,10 +157,11 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-6 of 27 options unsupported.
+7 of 28 options unsupported.
 
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
 - `peft` (no): the loader rejects `patches.peft`: expert adapter integration is not yet supported
@@ -162,10 +169,11 @@ Extends `generic_moe`.
 
 ## `glm_moe_dsa`
 
-10 of 27 options unsupported.
+11 of 28 options unsupported.
 
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_parity` (no): no fp32_parity option; see qwen3_5_moe, huggingface, glm5_next, qwen4_exp
@@ -177,7 +185,7 @@ Extends `generic_moe`.
 
 ## `huggingface`
 
-9 of 27 options unsupported.
+9 of 28 options unsupported.
 
 - `attention.sparse_mla` (no): no equivalent option; sparse MLA is used only by the GLM loaders glm_moe_dsa and glm5_next
 - `checkpointing.mode` (no): no equivalent option; `patches.gradient_checkpointing` always recomputes whole layers
@@ -198,12 +206,13 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-11 of 27 options unsupported.
+12 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `checkpointing.targets` (no): only full activation checkpointing is supported
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): native Inkling causal LM loss is used
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `moe.sonicmoe` (no): routed experts use grouped GEMM or the expert loop
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
@@ -217,12 +226,13 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-12 of 27 options unsupported.
+13 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): no model family behind this loader uses sparse MLA attention
 - `checkpointing.targets` (no): only full activation checkpointing is supported
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): native Inkling2 causal LM loss is used
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `moe.sonicmoe` (no): routed experts use grouped GEMM or the expert loop
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
@@ -235,11 +245,12 @@ Extends `generic_moe`.
 
 ## `qwen3_5_moe`
 
-8 of 27 options unsupported.
+9 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): Qwen3.5-MoE has no sparse MLA attention
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
@@ -251,11 +262,12 @@ Extends `generic_moe`.
 
 Extends `generic_moe`.
 
-7 of 27 options unsupported.
+8 of 28 options unsupported.
 
 - `attention.sparse_mla` (n/a): Qwen3.8-Flash-Next uses QSA attention, not sparse MLA
 - `compile.fullgraph` (no): the loader rejects `patches.compile`
 - `liger` (no): the loader rejects `patches.liger`; set `lm_head.cross_entropy` to liger instead
+- `lm_head.untied` (no): this loader has no untie_word_embeddings option; only huggingface has one
 - `lm_head.vocab_chunk_size` (no): no equivalent option
 - `numerics.fp32_kda` (no): no fp32_kda option; only glm5_next has one
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one

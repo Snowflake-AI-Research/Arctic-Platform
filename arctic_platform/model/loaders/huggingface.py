@@ -69,6 +69,15 @@ class HuggingfaceOptions(BaseModel):
             " unaffected."
         ),
     )
+    untie_word_embeddings: bool = Field(
+        False,
+        description=(
+            "Clone tied input embeddings into an independent lm_head.weight parameter after loading and set"
+            " tie_word_embeddings=False on the model config (and composite text_config when present), so the LM head"
+            " trains independently and saved checkpoints persist it as a separate tensor. Idempotent on checkpoints"
+            " whose embeddings are already untied."
+        ),
+    )
 
     @model_validator(mode="after")
     def _fp32_residual_needs_fp32_parity(self) -> HuggingfaceOptions:
@@ -169,6 +178,53 @@ def _attach_vlm_media_support(model) -> None:
             model._takes_packed_row_boundaries = True
 
 
+def untie_word_embeddings(model: Any) -> bool:
+    """Break input/output embedding weight sharing on a loaded HuggingFace model.
+
+    When input and output embeddings share storage, clones the input embedding weight into an independent
+    ``nn.Parameter`` on the output embedding module so ``lm_head.weight`` trains independently. Always sets
+    ``tie_word_embeddings = False`` on the model config (and composite ``text_config`` when present) so later
+    ``tie_weights()`` calls do not re-tie them and saved checkpoints persist both tensors.
+
+    Returns ``True`` if tied weights were cloned into an independent parameter, or ``False`` if they were already
+    separate (idempotent on already-untied checkpoints).
+    """
+    import torch.nn as nn
+
+    get_in = getattr(model, "get_input_embeddings", None)
+    get_out = getattr(model, "get_output_embeddings", None)
+    in_emb = get_in() if callable(get_in) else None
+    out_emb = get_out() if callable(get_out) else None
+    in_weight = getattr(in_emb, "weight", None)
+    out_weight = getattr(out_emb, "weight", None)
+    if (
+        in_emb is None
+        or out_emb is None
+        or not isinstance(in_weight, nn.Parameter)
+        or not isinstance(out_weight, nn.Parameter)
+    ):
+        raise ValueError("untie_word_embeddings requires a model with nn.Parameter input and output embedding weights")
+
+    tied = out_weight is in_weight or (
+        out_weight.data_ptr() != 0
+        and out_weight.data_ptr() == in_weight.data_ptr()
+        and out_weight.shape == in_weight.shape
+    )
+    if tied:
+        out_emb.weight = nn.Parameter(in_weight.detach().clone(), requires_grad=in_weight.requires_grad)
+
+    config = getattr(model, "config", None)
+    if config is not None:
+        if hasattr(config, "tie_word_embeddings"):
+            config.tie_word_embeddings = False
+        get_text_config = getattr(config, "get_text_config", None)
+        text_config = get_text_config() if callable(get_text_config) else getattr(config, "text_config", None)
+        if text_config is not None and text_config is not config and hasattr(text_config, "tie_word_embeddings"):
+            text_config.tie_word_embeddings = False
+
+    return tied
+
+
 def apply_loader_numerics(model, options: HuggingfaceOptions, *, sequence_parallel: bool) -> None:
     """Apply this loader's numerical patches to an already loaded stock Transformers model.
 
@@ -197,13 +253,16 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
     if parallelism.sequence_parallel > 1 and groups.get("sp_group") is None:
         raise ValueError("huggingface sequence parallelism requires parallel_groups['sp_group']")
 
+    options = HuggingfaceOptions.model_validate(ctx.spec.loader_options)
+    if options.untie_word_embeddings and "tie_word_embeddings" in ctx.spec.text_config_overrides:
+        raise ValueError("untie_word_embeddings cannot be combined with text_config_overrides['tie_word_embeddings']")
+
     kwargs = {}
     if len(ctx.spec.text_config_overrides) > 0:
         config = AutoConfig.from_pretrained(ctx.spec.model_path_or_name)
         apply_text_config_overrides(config, ctx.spec.text_config_overrides)
         kwargs["config"] = config
 
-    options = HuggingfaceOptions.model_validate(ctx.spec.loader_options)
     if options.fp32_parity and _is_local_qwen3_5_dense(str(ctx.spec.model_path_or_name)):
         from arctic_platform.model.implementations.gpu.qwen3_5_dense_parity import check_stock_classes
 
@@ -219,6 +278,8 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         dtype=ctx.spec.dtype,
         **kwargs,
     )
+    if options.untie_word_embeddings:
+        untie_word_embeddings(model)
     _attach_vlm_media_support(model)
     if model.config.model_type == "qwen3":
         from transformers.loss.loss_utils import ForCausalLMLoss
