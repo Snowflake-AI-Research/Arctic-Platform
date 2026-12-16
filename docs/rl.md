@@ -197,6 +197,10 @@ One result per prompt:
 
 `settings` is what the engine was given, including the seed it picked.
 
+Over the HTTP `/generate` endpoint each media item's `data` is the file's
+bytes as base64 text, with `"encoding": "base64"` beside it, since JSON has no
+bytes. `ReplicaPool.generate` and the RL client's `generate` return the bytes.
+
 ### Video requests
 
 `sampling_params` with `output_modality: "video"`:

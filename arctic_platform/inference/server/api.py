@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -97,11 +98,34 @@ async def init_endpoint(request: InitRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _json_safe_media_item(item: Any) -> Any:
+    data = item.get("data") if isinstance(item, dict) else None
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return item
+    return {**item, "data": base64.b64encode(bytes(data)).decode("ascii"), "encoding": "base64"}
+
+
+def _json_safe(results: Any) -> Any:
+    """*results* with each media item's file bytes as base64 text, marked ``"encoding": "base64"``.
+
+    JSON has no bytes: FastAPI decodes them as UTF-8, which fails on every PNG and MP4. Callers of the backend over Ray
+    keep the raw bytes.
+    """
+    if not isinstance(results, list):
+        return results
+    return [
+        {**result, "media": [_json_safe_media_item(item) for item in result["media"]]}
+        if isinstance(result, dict) and result.get("media")
+        else result
+        for result in results
+    ]
+
+
 @app.post("/generate")
 async def generate_endpoint(request: GenerateRequest):
     try:
         results = await backend.generate(**request.model_dump())
-        return {"results": results}
+        return {"results": _json_safe(results)}
     except RuntimeError as e:
         msg = str(e).lower()
         if "paused" in msg or "cancelled" in msg:

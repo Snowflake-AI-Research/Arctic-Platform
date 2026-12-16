@@ -8,6 +8,7 @@ vLLM-Omni's engine is replaced by a small fake of its public API (``vllm_omni.As
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import copy
 import dataclasses
@@ -88,6 +89,7 @@ with _vllm_stand_in():
         sys.modules["arctic_platform.inference.server"] = server_package
         arctic_platform.inference.server = server_package
 
+    from arctic_platform.inference.server import api
     from arctic_platform.inference.server.config import ModelConfig
     from arctic_platform.inference.server.multi_model import Driver
     from arctic_platform.inference.server.omni_worker import (
@@ -1459,3 +1461,52 @@ def test_the_default_frame_count_of_a_request_without_num_frames_is_capped_too(f
     with pytest.raises(ValueError, match="num_frames 189 is over this job's cap of 188"):
         _run(worker.generate("p", request))
     assert fake_omni.instances[0].calls == []
+
+
+class _HttpBackend:
+    """Stands in for the HTTP app's backend: returns the given results for any prompts."""
+
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    async def generate(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.results
+
+    async def shutdown(self):
+        pass
+
+
+def _post_generate(monkeypatch, results):
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    backend = _HttpBackend(results)
+    monkeypatch.setattr(api, "backend", backend)
+    with TestClient(api.app) as client:
+        response = client.post("/generate", json={"prompts": ["a red cube"], "sampling_params": {}})
+    return response, backend
+
+
+def test_the_http_endpoint_returns_image_and_video_bytes_as_base64(fake_omni, monkeypatch):
+    image = _run(_ready_worker().generate("a lighthouse", {"output_modality": "image"}))
+    video = {"text": "", "token_ids": [], "media": [{"type": "video", "format": "mp4", "data": b"\x00\x00\x00\x18ftypmp42"}]}
+
+    response, backend = _post_generate(monkeypatch, [image, video])
+
+    assert response.status_code == 200
+    items = [result["media"][0] for result in response.json()["results"]]
+    assert [item["encoding"] for item in items] == ["base64", "base64"]
+    assert [base64.b64decode(item["data"]) for item in items] == [image["media"][0]["data"], b"\x00\x00\x00\x18ftypmp42"]
+    assert image["media"][0]["data"][:8] == b"\x89PNG\r\n\x1a\n", "the backend's result keeps its bytes"
+    assert backend.calls[0]["prompts"] == ["a red cube"]
+
+
+def test_the_http_endpoint_returns_text_results_as_they_were(monkeypatch):
+    text = {"text": "hello", "token_ids": [1, 2], "finish_reason": "stop"}
+
+    response, _ = _post_generate(monkeypatch, [text, None])
+
+    assert response.status_code == 200
+    assert response.json()["results"] == [text, None]
