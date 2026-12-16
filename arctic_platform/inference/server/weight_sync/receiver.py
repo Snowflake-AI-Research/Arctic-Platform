@@ -807,7 +807,7 @@ class WeightSyncExtension:
         from arctic_platform.inference.server.weight_sync.utils import _ShardAwareFusedWriter
 
         writer = _ShardAwareFusedWriter(model, self.device)
-        mxfp8_experts = None  # built on the first source the loader does not place
+        mxfp8_experts = None  # built on the first expert source
         refuse_unplaced = not _rank_holds_part_of_the_model(self)
         verifier = maybe_current_broadcast_verifier()
         maybe_bind_broadcast_loader(verifier, writer)
@@ -820,12 +820,28 @@ class WeightSyncExtension:
             (), dtype=torch.float64, device=self.device
         )
         rows_received: dict[str, int] = {}
-        for name, tensor in engine.receive_weights(writer.loads_row_blocks):
+
+        def loads_row_blocks(name: str) -> bool:
+            # MXFP8 experts arrive whole: the fallback loads and lays out a whole w13.
+            is_mxfp8 = getattr(writer, "is_mxfp8_expert", None)
+            return writer.loads_row_blocks(name) and not (callable(is_mxfp8) and is_mxfp8(name))
+
+        for name, tensor in engine.receive_weights(loads_row_blocks):
             source_l2_sq = _tensor_l2_sq(tensor)
             recv_l2_sq.add_(source_l2_sq)
             destination = writer.destination_name(name)
             copies = 1
-            if destination is not None:
+            mxfp8_source = name.removesuffix("_scale").endswith((".mlp.experts.w13_weight", ".mlp.experts.w2_weight"))
+            if mxfp8_source and mxfp8_experts is None:
+                from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+                mxfp8_experts = _MXFP8ExpertFallback(model)
+            if mxfp8_source and mxfp8_experts.active:
+                # Experts of an MXFP8 sampler go to the fallback first: it hands the loader the checkpoint's
+                # interleaved w13 with its scales, where the fused writer would split the rows in halves and a
+                # BF16 load by name could leave the scales stale.
+                destinations = mxfp8_experts.load(name, tensor, refuse=refuse_unplaced, writer=writer)
+            elif destination is not None:
                 first_row = rows_received.get(name, 0)
                 rows_received[name] = first_row + tensor.shape[0]
                 with maybe_observe_broadcast_tensor(verifier, writer.feed, name, tensor):
@@ -839,13 +855,6 @@ class WeightSyncExtension:
                     destinations = [loaded_names]
                 else:
                     destinations = sorted(set(loaded_names or ()))
-                if not destinations:
-                    # An MXFP8 sampler's experts in a form its loader does not take by this name.
-                    if mxfp8_experts is None:
-                        from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
-
-                        mxfp8_experts = _MXFP8ExpertFallback(model)
-                    destinations = mxfp8_experts.load(name, tensor, refuse=refuse_unplaced)
             destinations = _canonicalize_destinations(destinations, param_names)
             if destinations:
                 source_to_destinations[name] = destinations
