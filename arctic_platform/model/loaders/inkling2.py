@@ -47,6 +47,8 @@ class Inkling2Options(BaseModel):
     fused_cross_entropy: Literal[False] = False
     fp32_lm_head: bool = False
     ac_config: ActivationCheckpointConfig | None = None
+    # What the hf weight export (sync and weights-only save) emits; "mxfp8" is the official checkpoint layout.
+    weight_export_layout: Literal["bf16", "mxfp8"] = "bf16"
 
     @field_validator("fused_lm_head_token_chunk_size")
     @classmethod
