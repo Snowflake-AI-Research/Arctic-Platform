@@ -18,8 +18,11 @@ for dense Qwen3.5 / Qwen3.8 (``model_type == "qwen3_5"``) loaded via the ``huggi
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
+import torch.nn.functional as F
 import transformers.models.qwen3_5.modeling_qwen3_5 as hf_qwen3_5
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
@@ -34,6 +37,10 @@ from arctic_platform.model import build_model
 from arctic_platform.model.implementations.moe.vlm import TEXT_VARLEN_KWARGS
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 from arctic_platform.model.implementations.moe.vlm import set_media_job
+from arctic_platform.model.implementations.qwen35.model_builder import _patch_qwen3_5_linear_attn_varlen
+from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    torch_chunk_gated_delta_rule,
+)
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loaders.huggingface import load_huggingface
 from arctic_platform.model.patches.utils import transformer_layers
@@ -94,6 +101,90 @@ def _vlm_config(*, spatial_merge_size: int = 1) -> Qwen3_5Config:
         vision_start_token_id=VISION_START_ID,
         vision_end_token_id=VISION_END_ID,
     )
+
+
+@pytest.mark.parametrize("kernel", ["convolution", "recurrence", "normalization"])
+@pytest.mark.parametrize("value_heads", [2, 4], ids=["equal-heads", "grouped-heads"])
+def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, value_heads):
+    def cuda_only_kernel(*args, **kwargs):
+        raise AssertionError("CUDA-only kernel must not receive CPU tensors")
+
+    cuda_only_kernel.__module__ = "fla.ops.gated_delta_rule"
+
+    class CudaOnlyNorm(torch.nn.Module):
+        def __init__(self, hidden_size, eps):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(hidden_size))
+
+        forward = cuda_only_kernel
+
+    for cls in (
+        hf_qwen3_5.Qwen3_5GatedDeltaNet,
+        hf_qwen3_5.Qwen3_5DecoderLayer,
+        hf_qwen3_5.Qwen3_5TextModel,
+    ):
+        monkeypatch.setattr(cls, "forward", cls.forward)
+    _patch_qwen3_5_linear_attn_varlen()
+    set_seed(0)
+    config = _vlm_config().text_config
+    config.linear_num_value_heads = value_heads
+    actual = hf_qwen3_5.Qwen3_5GatedDeltaNet(config, layer_idx=0)
+    reference = copy.deepcopy(actual)
+    actual.causal_conv1d_fn = cuda_only_kernel if kernel == "convolution" else None
+    actual.chunk_gated_delta_rule = cuda_only_kernel if kernel == "recurrence" else torch_chunk_gated_delta_rule
+    if kernel == "normalization":
+        actual.norm = CudaOnlyNorm(config.linear_value_head_dim, config.rms_norm_eps)
+    reference.norm = hf_qwen3_5.Qwen3_5RMSNormGated(config.linear_value_head_dim, config.rms_norm_eps)
+    reference.norm.load_state_dict(actual.norm.state_dict())
+
+    def reference_packed(hidden):
+        batch, length, _ = hidden.shape
+        mixed = reference.in_proj_qkv(hidden).transpose(1, 2)
+        mixed = F.silu(
+            torch.cat(
+                [reference.conv1d(mixed[:, :, start:stop])[:, :, : stop - start] for start, stop in ((0, 4), (4, 9))],
+                dim=-1,
+            )
+        ).transpose(1, 2)
+        query, key, value = torch.split(mixed, [reference.key_dim, reference.key_dim, reference.value_dim], dim=-1)
+        replication = reference.num_v_heads // reference.num_k_heads
+        query = query.reshape(batch, length, reference.num_k_heads, reference.head_k_dim)
+        key = key.reshape(batch, length, reference.num_k_heads, reference.head_k_dim)
+        value = value.reshape(batch, length, reference.num_v_heads, reference.head_v_dim)
+        if replication > 1:
+            query = query.repeat_interleave(replication, dim=2)
+            key = key.repeat_interleave(replication, dim=2)
+        g = -reference.A_log.float().exp() * F.softplus(reference.in_proj_a(hidden).float() + reference.dt_bias)
+        beta = reference.in_proj_b(hidden).sigmoid()
+        pieces = [
+            torch_chunk_gated_delta_rule(
+                query[:, start:stop],
+                key[:, start:stop],
+                value[:, start:stop],
+                g=g[:, start:stop],
+                beta=beta[:, start:stop],
+                use_qk_l2norm_in_kernel=True,
+            )[0]
+            for start, stop in ((0, 4), (4, 9))
+        ]
+        core = torch.cat(pieces, dim=1)
+        z = reference.in_proj_z(hidden).reshape(-1, reference.head_v_dim)
+        core = reference.norm(core.reshape(-1, reference.head_v_dim), z)
+        return reference.out_proj(core.reshape(batch, length, -1))
+
+    hidden = torch.randn(1, 9, config.hidden_size, requires_grad=True)
+    reference_hidden = hidden.detach().clone().requires_grad_(True)
+    cu_seqlens = torch.tensor([0, 4, 9], dtype=torch.int32)
+
+    output = actual(hidden, cu_seqlens=cu_seqlens)
+    expected = reference_packed(reference_hidden)
+    torch_assert_equal(output, expected)
+    output.square().sum().backward()
+    expected.square().sum().backward()
+    # The analytical norm backward changes FP32 gradient reduction order.
+    torch_assert_close(hidden.grad, reference_hidden.grad, rtol=0, atol=1e-5)
+    for name, parameter in actual.named_parameters():
+        torch_assert_close(parameter.grad, reference.get_parameter(name).grad, rtol=0, atol=1e-5)
 
 
 def _save_tiny_vlm(

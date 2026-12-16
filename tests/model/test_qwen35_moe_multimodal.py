@@ -126,9 +126,13 @@ def _model(*, dense_mlp: bool = True, fp32_parity: bool = False) -> Qwen3_5MoeFo
 @pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
 @pytest.mark.parametrize("fp32_parity", [False, True])
 @pytest.mark.parametrize("kernel", ["convolution", "recurrence", "normalization"])
-def test_cpu_gated_delta_net_bypasses_cuda_kernels(monkeypatch, packed, fp32_parity, kernel):
+@pytest.mark.parametrize("value_heads", [2, 4], ids=["equal-heads", "grouped-heads"])
+def test_cpu_gated_delta_net_bypasses_cuda_kernels(monkeypatch, packed, fp32_parity, kernel, value_heads):
     def cuda_only_kernel(*args, **kwargs):
         raise AssertionError("CUDA-only kernel must not receive CPU tensors")
+
+    # FLA groups value heads internally; the substituted torch rule requires expanded query/key heads.
+    cuda_only_kernel.__module__ = "fla.ops.gated_delta_rule"
 
     class CudaOnlyNorm(torch.nn.Module):
         def __init__(self, hidden_size, eps):
@@ -146,6 +150,7 @@ def test_cpu_gated_delta_net_bypasses_cuda_kernels(monkeypatch, packed, fp32_par
     monkeypatch.setattr(modeling_qwen3_5_moe, "FusedRMSNormGated", CudaOnlyNorm if kernel == "normalization" else None)
     set_seed(0)
     config = _tiny_config(fp32_parity=fp32_parity).text_config
+    config.linear_num_value_heads = value_heads
     actual = modeling_qwen3_5_moe.Qwen3_5MoeGatedDeltaNet(config)
     reference = copy.deepcopy(actual)
     reference._causal_conv1d_fn = None

@@ -42,7 +42,9 @@ from arctic_platform.model.implementations.moe.preserved_weights import capture_
 from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
+from arctic_platform.model.implementations.gpu.sp.gated_delta_net import kernel_groups_value_heads
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
+from arctic_platform.model.implementations.gpu.vllm_rounding import rms_norm_gated_fp32
 from arctic_platform.model.implementations.debug.determinism import CHECKPOINT_PRESERVE_RNG_STATE
 from arctic_platform.model.implementations.moe.weights import hf_export_param_name
 
@@ -136,6 +138,7 @@ def _patch_qwen3_5_linear_attn_varlen():
         Qwen3_5TextModel,
         apply_mask_to_padding_states,
     )
+    from .models.qwen3_5_moe.modeling_qwen3_5_moe import torch_chunk_gated_delta_rule
 
     if getattr(Qwen3_5GatedDeltaNet.forward, "_prl_varlen_patched", False):
         return
@@ -154,7 +157,7 @@ def _patch_qwen3_5_linear_attn_varlen():
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if self.causal_conv1d_fn is not None:
+        if self.causal_conv1d_fn is not None and mixed_qkv.is_cuda:
             seg_lens = cu_seqlens[1:] - cu_seqlens[:-1]
             seq_idx = torch.repeat_interleave(
                 torch.arange(seg_lens.numel(), dtype=torch.int32, device=hidden_states.device),
@@ -186,11 +189,14 @@ def _patch_qwen3_5_linear_attn_varlen():
 
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        gated_delta_rule = self.chunk_gated_delta_rule
+        if not query.is_cuda and kernel_groups_value_heads(gated_delta_rule):
+            gated_delta_rule = torch_chunk_gated_delta_rule
         query, key = repeat_query_key_for_value_heads(
-            query, key, self.num_k_heads, self.num_v_heads, self.chunk_gated_delta_rule
+            query, key, self.num_k_heads, self.num_v_heads, gated_delta_rule
         )
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
+        core_attn_out, _ = gated_delta_rule(
             query,
             key,
             value,
@@ -204,7 +210,12 @@ def _patch_qwen3_5_linear_attn_varlen():
 
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
-        core_attn_out = self.norm(core_attn_out, z)
+        if core_attn_out.is_cuda:
+            core_attn_out = self.norm(core_attn_out, z)
+        else:
+            core_attn_out = rms_norm_gated_fp32(
+                core_attn_out, z, self.norm.weight, self.layer_norm_epsilon, self.activation
+            )
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
         return self.out_proj(core_attn_out)
 
