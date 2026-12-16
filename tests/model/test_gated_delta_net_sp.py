@@ -28,42 +28,59 @@ from arctic_platform.model.implementations.gpu.sp import transformers as sp_tran
 
 
 @pytest.mark.parametrize("available_at_import", [True, False])
-def test_transformers_kernelized_dispatch_uses_the_captured_kernel(monkeypatch, available_at_import):
+@pytest.mark.parametrize("attribute", ["causal_conv1d_fn", "chunk_gated_delta_rule"])
+def test_transformers_kernelized_dispatch_uses_the_captured_kernel(monkeypatch, available_at_import, attribute):
     from torch import nn
     from transformers.integrations import use_kernel_func_from_hub_with_fallback
     from transformers.integrations import use_kernelized_func
 
-    def causal_conv1d_fn(x, weight, *, seq_idx=None):
+    def kernel(x, weight, *, seq_idx=None, cu_seqlens=None):
         return x
 
-    package = ModuleType("causal_conv1d")
+    if attribute == "causal_conv1d_fn":
+        package = target = ModuleType("causal_conv1d")
+        package_name = "causal_conv1d"
+        dispatch_name = "causal_conv1d_fn"
+    else:
+        package = ModuleType("fla")
+        package.__path__ = []
+        package.ops = ModuleType("fla.ops")
+        package.ops.__path__ = []
+        target = package.ops.gated_delta_rule = ModuleType("fla.ops.gated_delta_rule")
+        monkeypatch.setitem(sys.modules, "fla.ops", package.ops)
+        monkeypatch.setitem(sys.modules, "fla.ops.gated_delta_rule", target)
+        package_name = "fla"
+        dispatch_name = "torch_chunk_gated_delta_rule"
     if available_at_import:
-        package.causal_conv1d_fn = causal_conv1d_fn
-    monkeypatch.setitem(sys.modules, "causal_conv1d", package)
+        setattr(target, attribute, kernel)
+    monkeypatch.setitem(sys.modules, package_name, package)
 
     def fallback(x, weight, **kwargs):
         return x
 
-    dispatch = use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "causal_conv1d")(fallback)
+    dispatch = use_kernel_func_from_hub_with_fallback(attribute, package_name)(fallback)
 
     @use_kernelized_func(dispatch)
     class GatedDeltaNet(nn.Module):
         def __init__(self):
             super().__init__()
             self.conv_kernel_size = 4
-            self.chunk_gated_delta_rule = lambda *, cu_seqlens: None
+            if attribute == "causal_conv1d_fn":
+                self.chunk_gated_delta_rule = lambda *, cu_seqlens: None
+            else:
+                self.causal_conv1d_fn = lambda *, seq_idx: None
 
         def forward(self, hidden_states):
             return hidden_states
 
-    monkeypatch.setattr(sys.modules[__name__], "causal_conv1d_fn", dispatch, raising=False)
+    monkeypatch.setattr(sys.modules[__name__], dispatch_name, dispatch, raising=False)
     layer = GatedDeltaNet()
-    package.causal_conv1d_fn = causal_conv1d_fn
+    setattr(target, attribute, kernel)
     if available_at_import:
-        assert gated_delta_net._resolve_gated_delta_net_kernel(layer, "causal_conv1d_fn") is causal_conv1d_fn
+        assert gated_delta_net._resolve_gated_delta_net_kernel(layer, attribute) is kernel
         gated_delta_net.validate_packed_gated_delta_net_kernels(layer)
-        layer._kernel_funcs["causal_conv1d_fn"].forward = lambda *args, **kwargs: None
-    with pytest.raises(RuntimeError, match="boundary-aware causal_conv1d_fn"):
+        layer._kernel_funcs[attribute].forward = lambda *args, **kwargs: None
+    with pytest.raises(RuntimeError, match=f"boundary-aware {attribute}"):
         gated_delta_net.validate_packed_gated_delta_net_kernels(layer)
 
 
