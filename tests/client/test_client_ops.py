@@ -797,6 +797,23 @@ class TestCortexSamplingSubJob:
         (sampling,) = [sub for sub in cfg.to_cortex() if "inference_config" in sub]
         assert sampling["inference_config"]["vllm_config"]["tensor_parallel_size"] == 16
 
+    def test_sends_compilation_config_as_an_engine_kwarg(self):
+        """Neutrino rejects ``vllm_config.compilation_config`` as a job config error."""
+        from arctic_platform.client import CortexConfig
+
+        compilation = {"pass_config": {"fuse_allreduce_rms": False}}
+        cfg = ArcticClientConfig(
+            model_name="m",
+            sampling_gpus=4,
+            backend=CortexConfig(base_url="https://x", pat="y"),
+            sampling={"vllm": {"compilation_config": compilation, "extra_engine_kwargs": {"seed": 1}}},
+        )
+        (sampling,) = [sub for sub in cfg.to_cortex() if "inference_config" in sub]
+        assert sampling["inference_config"]["vllm_config"] == dict(
+            extra_engine_kwargs=dict(compilation_config=compilation, seed=1)
+        )
+        assert cfg.sampling.vllm["compilation_config"] == compilation
+
 
 class TestCortexBackendOnlyConstruction:
     def test_backend_config_does_not_initialize_jobs(self):
