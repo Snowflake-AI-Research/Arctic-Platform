@@ -238,6 +238,57 @@ def _loaded_destination_names(
     }
 
 
+def _split_glm53_indexer_weight(model, name: str, tensor: torch.Tensor):
+    """Expand a fused wire weight when vLLM stores the two indexer projections separately."""
+    suffix = ".indexer.wk_weights_proj.weight"
+    if not name.endswith(suffix):
+        return None
+
+    from arctic_platform.inference.server.weight_sync.utils import _canonical_name
+    from vllm.models.glm5next.common.attention import Indexer
+
+    source = _canonical_name(name)
+    mapper = getattr(model, "hf_to_vllm_mapper", None)
+    map_name = getattr(mapper, "map_name", None) or getattr(mapper, "_map_name", None)
+    mapped = map_name(source) if callable(map_name) else source
+    if not isinstance(mapped, str) or not mapped.endswith(suffix):
+        return None
+    try:
+        indexer = model.get_submodule(mapped.removesuffix(".wk_weights_proj.weight"))
+    except AttributeError:
+        return None
+    if not isinstance(indexer, Indexer):
+        return None
+    fused = getattr(indexer, "wk_weights_proj", None)
+    wk = getattr(getattr(indexer, "wk", None), "weight", None)
+    gate = getattr(getattr(indexer, "weights_proj", None), "weight", None)
+    if (isinstance(getattr(fused, "weight", None), torch.nn.Parameter)
+            or not isinstance(wk, torch.nn.Parameter) or not isinstance(gate, torch.nn.Parameter)):
+        return None
+    if wk.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return None
+    expected = (wk.shape[0] + gate.shape[0], *wk.shape[1:])
+    if tuple(gate.shape[1:]) != tuple(wk.shape[1:]) or tuple(tensor.shape) != expected:
+        raise ValueError(f"{name}: expected fused indexer shape {expected}, got {tuple(tensor.shape)}")
+    parameter_names = {id(param): key for key, param in model.named_parameters()}
+    if id(wk) not in parameter_names or id(gate) not in parameter_names:
+        return None
+    wk_weight, gate_weight = tensor.split((wk.shape[0], gate.shape[0]), dim=0)
+    base = source.removesuffix("wk_weights_proj.weight")
+    weights = [(base + "wk.weight", wk_weight), (base + "weights_proj.weight", gate_weight)]
+    return weights, {parameter_names[id(wk)], parameter_names[id(gate)]}
+
+
+def _load_sync_weight(model, name: str, tensor: torch.Tensor):
+    split = _split_glm53_indexer_weight(model, name, tensor)
+    loaded = model.load_weights(split[0] if split is not None else [(name, tensor)])
+    if split is not None:
+        destinations = {loaded} if isinstance(loaded, str) else set(loaded or ())
+        if not split[1].issubset(destinations):
+            raise RuntimeError(f"{name}: indexer loader omitted destinations {sorted(split[1] - destinations)}")
+    return loaded
+
+
 def _served_lm_module_prefix(model) -> str:
     """Prefix under which ``model`` registers its decoder layers: ``model.`` for
     dense LMs, ``language_model.model.`` for multimodal wrappers (e.g.
@@ -441,18 +492,7 @@ def _refuse_synced_host_resident_params(model) -> None:
 
 
 def _refresh_cached_weight_copies(model) -> int:
-    """Rebuild the weight copies vLLM GLM-5.3 caches on its first forward from the synced parameters.
-
-    ``Glm5NextLinearAttention._forward`` (vLLM 0.31/0.32 ``glm5next/common/kda.py``) concatenates
-    the three conv weights once and reuses that copy, so a sync never reaches the convolution; the
-    sparse indexer (``glm5next/common/attention.py``) keeps an fp32 transpose of its head-gate rows.
-    Copied in place under inference mode: CUDA graphs may hold their addresses, and they are inference tensors.
-    Returns how many caches were refreshed; a GLM-5.3 sampler reporting 0 after its first forward means
-    vLLM renamed them and the refresh no longer applies.
-
-    Every sync of base weights ends here, so this is also where one that wrote a semi_p host-resident
-    parameter fails (``_refuse_synced_host_resident_params``).
-    """
+    """Refresh GLM's cached convolution and indexer weights in place after sync."""
     _refuse_synced_host_resident_params(model)
     refreshed = 0
     with torch.inference_mode():
@@ -465,6 +505,11 @@ def _refresh_cached_weight_copies(model) -> int:
             head_gate = getattr(module, "_wp_fp32", None)
             if head_gate is not None:
                 head_gate.copy_(module.wk_weights_proj.weight[module.head_dim :].t())
+                refreshed += 1
+            fused = getattr(module, "wk_weights_proj", None)
+            refresh = getattr(module, "refresh_derived_weights", None)
+            if getattr(fused, "_gate_weight_fp32", None) is not None and callable(refresh):
+                refresh()
                 refreshed += 1
     return refreshed
 
@@ -813,6 +858,11 @@ class WeightSyncExtension:
                     view.copy_(tensor)
                 source_to_destinations[name] = [destination]
                 applied_source_l2_sq.add_(source_l2_sq)
+            elif _split_glm53_indexer_weight(model, name, tensor) is not None:
+                with maybe_observe_broadcast_tensor(verifier, lambda source, value: _load_sync_weight(model, source, value), name, tensor):
+                    destinations = _load_sync_weight(model, name, tensor)
+                source_to_destinations[name] = sorted(set(destinations))
+                applied_source_l2_sq.add_(source_l2_sq)
             else:
                 orphans.append(name)
             loaded += 1
@@ -901,8 +951,8 @@ class WeightSyncExtension:
                 destinations = [destination]
             else:
                 copies = _loaded_copies(duplicating_mappers, name)
-                with maybe_observe_broadcast_tensor(verifier, lambda source, value: model.load_weights([(source, value)]), name, tensor):
-                    loaded_names = model.load_weights([(name, tensor)])
+                with maybe_observe_broadcast_tensor(verifier, lambda source, value: _load_sync_weight(model, source, value), name, tensor):
+                    loaded_names = _load_sync_weight(model, name, tensor)
                 if isinstance(loaded_names, str):
                     destinations = [loaded_names]
                 else:
