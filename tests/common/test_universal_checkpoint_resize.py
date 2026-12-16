@@ -12,12 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""GPU tests for ``load_checkpoint_with_dp_resize`` on real DeepSpeed ZeRO-1/2 engines.
+"""Tests for ``load_checkpoint_with_dp_resize`` on real DeepSpeed ZeRO-1/2 engines.
 
 A checkpoint saved with ``engine.save_checkpoint`` at one DP size is loaded at other DP sizes. The fp32 masters, and
 the Adam moments and step when loaded, must come back bitwise, compared per parameter with the values gathered
-before the save. The engines keep DeepSpeed's default shared checkpoint storage, so rank 0 alone converts. Tests
-needing four ranks skip on smaller machines.
+before the save. The engines keep DeepSpeed's default shared checkpoint storage, so rank 0 alone converts. GPU tests
+needing four ranks skip on smaller machines; ``TestUniversalCheckpointResizeCPU`` runs an expert-parallel resize on
+CPU gloo ranks.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -54,8 +56,11 @@ def _init(rank: int, world: int, port: int) -> None:
     os.environ.update(
         MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world)
     )
-    torch.cuda.set_device(rank)
-    deepspeed.init_distributed(timeout=timedelta(minutes=5))
+    if os.environ.get("DS_ACCELERATOR") == "cpu":
+        deepspeed.init_distributed(dist_backend="gloo", timeout=timedelta(minutes=5))
+    else:
+        torch.cuda.set_device(rank)
+        deepspeed.init_distributed(timeout=timedelta(minutes=5))
 
 
 def _engine(world: int, stage: int, sp_size: int):
@@ -195,13 +200,18 @@ class _Experts(torch.nn.Module):
 class _MoEModel(torch.nn.Module):
     # Two MoE layers of four experts, two per EP rank; each EP rank's experts differ, replicas share them.
     def __init__(self, ep_rank: int, ep_size: int):
+        from arctic_platform.model.implementations.moe.layers.moe import MoE
+
         super().__init__()
         torch.manual_seed(0)
         self.proj = torch.nn.Linear(4, 4, bias=False)
         self.layers = torch.nn.ModuleList()
         for layer in range(2):
             block = torch.nn.Module()
-            block.mlp = torch.nn.Module()
+            # AP's MoE type, so AP's MoE detection and EP checkpoint patches handle these experts as in a job.
+            block.mlp = MoE.__new__(MoE)
+            torch.nn.Module.__init__(block.mlp)
+            block.mlp.num_experts = 4
             block.mlp.experts = _Experts(4 // ep_size, seed=100 * layer + ep_rank)
             self.layers.append(block)
 
@@ -214,10 +224,11 @@ class _MoEModel(torch.nn.Module):
 
 def _ep_engine(world: int, stage: int, ep_size: int, sp_size: int = 1):
     import deepspeed
-    import deepspeed.runtime.engine as ds_engine
     import torch.distributed as dist
     from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
     from deepspeed.utils import groups
+
+    from arctic_platform.model.implementations.moe.deepspeed_integration import patch_deepspeed_moe_detection
 
     mpu = None
     if sp_size > 1:
@@ -232,14 +243,7 @@ def _ep_engine(world: int, stage: int, ep_size: int, sp_size: int = 1):
         for param in block.mlp.experts.parameters():
             param.allreduce = False
             param.group_name = group_name
-    original = ds_engine.DeepSpeedEngine._configure_distributed_model
-
-    def detect_experts(self, module):
-        original(self, module)
-        self.has_moe_layers = True
-        self.num_experts = [4, 4]
-
-    ds_engine.DeepSpeedEngine._configure_distributed_model = detect_experts
+    patch_deepspeed_moe_detection()
     param_groups = split_params_into_different_moe_groups_for_optimizer(
         [{"name": "default", "params": list(model.parameters())}]
     )
@@ -253,10 +257,8 @@ def _ep_engine(world: int, stage: int, ep_size: int, sp_size: int = 1):
         "zero_optimization": {"stage": stage},
         "communication_data_type": "fp32",
     }
-    try:
-        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
-    finally:
-        ds_engine.DeepSpeedEngine._configure_distributed_model = original
+    engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
+    assert engine.has_moe_layers and engine.num_experts == [4, 4], (engine.has_moe_layers, engine.num_experts)
     return engine, group_name
 
 
@@ -298,6 +300,8 @@ def _ep_save(rank: int, world: int, port: int, root: str, stage: int, ep_size: i
                 {"state": reference, "adam_steps": _adam_steps(engine)}, Path(root) / f"reference_ep{ep_rank}.pt"
             )
         dist.barrier()
+        # AP's per-EP-rank shards, written by its EP checkpoint patches next to the converter's expert files.
+        assert len(list((Path(root) / "ckpt" / _EP_TAG).glob("ap_ep_*_model_states.pt"))) == ep_size
     finally:
         dist.destroy_process_group()
 
@@ -333,6 +337,8 @@ def _ep_load(rank: int, world: int, port: int, root: str, stage: int, ep_size: i
             assert torch.equal(param.detach().cpu(), saved["state"][name]["fp32"].to(torch.bfloat16)), name
         if load_optimizer_states:
             assert _adam_steps(engine) == saved["adam_steps"], (_adam_steps(engine), saved["adam_steps"])
+        else:
+            assert not any("exp_avg" in s for s in engine.optimizer.optimizer.state.values())
         dist.barrier()
         assert sorted(p.name for p in ckpt.iterdir()) == before, "the universal copy was not removed"
         assert torch.isfinite(torch.tensor(_ep_train_step(engine)))
@@ -386,14 +392,18 @@ def _ep_refused_load(rank: int, world: int, port: int, root: str) -> None:
         dist.destroy_process_group()
 
 
+def _spawn(world: int, worker, *args) -> None:
+    port = reserve_free_port(get_unique_port_number() + 1, span=7)
+    torch.multiprocessing.spawn(worker, args=(world, port, *args), nprocs=world, join=True)
+
+
 @require_deepspeed
 @require_torch_multi_gpu
 class TestUniversalCheckpointResize(TestCasePlus):
     def _spawn(self, world: int, worker, *args) -> None:
         if torch.cuda.device_count() < world:
             self.skipTest(f"needs {world} GPUs")
-        port = reserve_free_port(get_unique_port_number() + 1, span=7)
-        torch.multiprocessing.spawn(worker, args=(world, port, *args), nprocs=world, join=True)
+        _spawn(world, worker, *args)
 
     def _check(self, stage: int, save: tuple[int, int], loads: list[tuple[int, int, bool]]) -> None:
         root = self.get_auto_remove_tmp_dir()
@@ -441,3 +451,16 @@ class TestUniversalCheckpointResize(TestCasePlus):
         root = self.get_auto_remove_tmp_dir()
         self._spawn(4, _ep_mesh_save, root)
         self._spawn(2, _ep_refused_load, root)
+
+
+@require_deepspeed
+class TestUniversalCheckpointResizeCPU(TestCasePlus):
+    def test_expert_parallel_zero2_grow_and_resume(self):
+        # EP 2 throughout. Expert data parallelism 1 -> 2 converts to a universal copy, which holds none of AP's
+        # per-rank shards; at the saved size the load reads them.
+        root = self.get_auto_remove_tmp_dir()
+        with mock.patch.dict(os.environ, DS_ACCELERATOR="cpu"):
+            _spawn(2, _ep_save, root, 2, 2)
+            for world, load_optimizer_states in ((4, True), (4, False), (2, True)):
+                with self.subTest(world=world, load_optimizer_states=load_optimizer_states):
+                    _spawn(world, _ep_load, root, 2, 2, load_optimizer_states)
