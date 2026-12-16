@@ -33,9 +33,13 @@ back as one H.264 MP4 (``media`` item ``{"type": "video", "format": "mp4"}``)
 with the settings the engine was given and, when conditioned, the sha256 of the
 conditioning bytes.
 
-A request whose size (pixels per frame) or step count (its own or the
-engine's default) or frame count (its own or 189) is over the job's
-``OmniGenerationLimits`` is refused before the engine is called.
+A request whose size (pixels per frame), step count or frame count is over the
+job's ``OmniGenerationLimits`` is refused before the engine is called. Each is
+checked as the request runs: its own, else the engine's default, else
+Cosmos3's, which the worker sets on the params (an image 1024x1024 and 50
+steps; a video 1280x720, or for a conditioned video the size Cosmos3 derives
+from the conditioning media, and 35 steps and 189 frames; Cosmos3 Edge
+640x640 and 832x480).
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ import copy
 import hashlib
 import inspect
 import io
+import json
 import logging
 import math
 import os
@@ -52,6 +57,7 @@ import random
 import struct
 import zlib
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -82,6 +88,18 @@ VIDEO_REQUEST_KEYS = frozenset({
 # only when the params' num_frames is unset, and OmniDiffusionSamplingParams.num_frames defaults to 1 (one image),
 # so the worker sets it, as vLLM-Omni's own video endpoint sets num_frames on every request.
 COSMOS3_T2V_DEFAULT_NUM_FRAMES = 189
+# The size (width, height) and step count Cosmos3's pipeline gives a request that leaves them unset (the COSMOS3_*_DEFAULT_*
+# constants and the conditioned-video area in vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py). The pipeline
+# fills in only what the params leave unset, so the worker sets these first and checks the job's caps on what runs.
+COSMOS3_T2I_DEFAULT_SIZE = (1024, 1024)
+COSMOS3_EDGE_T2I_DEFAULT_SIZE = (640, 640)
+COSMOS3_T2V_DEFAULT_SIZE = (1280, 720)
+COSMOS3_EDGE_T2V_DEFAULT_SIZE = (832, 480)
+COSMOS3_T2I_DEFAULT_NUM_INFERENCE_STEPS = 50
+COSMOS3_T2V_DEFAULT_NUM_INFERENCE_STEPS = 35
+COSMOS3_CONDITIONED_AREA = 720 * 1280
+# transformer/config.json's backbone_type of a Cosmos3 Edge checkpoint, whose defaults differ.
+COSMOS3_EDGE_BACKBONE_TYPE = "cosmos3_edge_nemotron_dense"
 # Read by the engine from the diffusion params' extra_args (no attribute of their own).
 _EXTRA_ARG_KEYS = ("flow_shift", "condition_frame_indexes_vision", "condition_video_keep")
 _CONDITION_KEYS = ("condition_frame_indexes_vision", "condition_video_keep")
@@ -447,6 +465,42 @@ def _sp(params: Any, key: str) -> Any:
     return getattr(params, key, None)
 
 
+def _set_unset(params: Any, width: int | None, height: int | None, steps: int | None) -> None:
+    """Set each of width, height and num_inference_steps that neither the request nor the engine's defaults set."""
+    for key, value in (("width", width), ("height", height), ("num_inference_steps", steps)):
+        if value is not None and _sp(params, key) is None:
+            setattr(params, key, value)
+
+
+def conditioned_size(media_width: int, media_height: int) -> tuple[int, int]:
+    """The (width, height) Cosmos3 gives a video conditioned on media of this size when the request names none: its
+    conditioned area at the media's aspect, each side rounded down to a multiple of 16."""
+    aspect = media_height / media_width
+    width = round(math.sqrt(COSMOS3_CONDITIONED_AREA / aspect)) // 16 * 16
+    height = round(math.sqrt(COSMOS3_CONDITIONED_AREA * aspect)) // 16 * 16
+    return width, height
+
+
+def _transformer_backbone(model: str) -> Any:
+    """``backbone_type`` from the model's ``transformer/config.json``, local or in the Hugging Face cache; None when
+    there is none."""
+    path = Path(model, "transformer", "config.json")
+    if not path.is_file():
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            cached = try_to_load_from_cache(model, "transformer/config.json")
+        except (ImportError, ValueError):
+            return None
+        if not isinstance(cached, str):
+            return None
+        path = Path(cached)
+    try:
+        return json.loads(path.read_text()).get("backbone_type")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _video_frames(output: Any) -> Any:
     """The engine's video as a ``(T, H, W, 3)`` uint8 array (from floats in [0, 1] or uint8)."""
     import numpy as np
@@ -556,6 +610,7 @@ class OmniInferenceWorker:
         self._waiting = 0
         self._limits = OmniGenerationLimits()
         self._tokenizer: Any = None
+        self._edge = False
         self._media_slots: asyncio.Semaphore | None = None
         self._media_slots_loop: Any = None
 
@@ -586,6 +641,8 @@ class OmniInferenceWorker:
 
         logger.info("OmniInferenceWorker: building vLLM-Omni engine for %s", model)
         self.engine = AsyncOmni(model=model, **omni_kwargs)
+        # Read once the engine has fetched the model, so a Hub model's config is in the cache.
+        self._edge = _transformer_backbone(model) == COSMOS3_EDGE_BACKBONE_TYPE
         self.state = WorkerLifecycleState.READY
 
     def _diffusion_params(self, request: dict[str, Any]) -> tuple[Any, list[Any]]:
@@ -712,6 +769,10 @@ class OmniInferenceWorker:
         if self.engine is None or self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"OmniInferenceWorker is not ready (state {self.state.value})")
         params, downstream = self._video_params(request)
+        _set_unset(params, None, None, COSMOS3_T2V_DEFAULT_NUM_INFERENCE_STEPS)
+        if conditioning is None or self._edge:
+            default_width, default_height = COSMOS3_EDGE_T2V_DEFAULT_SIZE if self._edge else COSMOS3_T2V_DEFAULT_SIZE
+            _set_unset(params, default_width, default_height, None)
         width, height = _sp(params, "width"), _sp(params, "height")
         if width is not None or height is not None:
             # A default size the MP4 cannot take is refused before anything is generated.
@@ -743,6 +804,12 @@ class OmniInferenceWorker:
                 # Decoding runs off the event loop: the actor keeps answering health checks meanwhile.
                 decode = _decode_image if modality == "image" else _decode_video
                 slots, media = await self._decode_in_slot(decode, data)
+                if width is None or height is None:
+                    # Cosmos3 sizes the video from the image, or the first frame of the video, it is conditioned on.
+                    media_width, media_height = (media if modality == "image" else media[0]).size
+                    _set_unset(params, *conditioned_size(media_width, media_height), None)
+                    width, height = _sp(params, "width"), _sp(params, "height")
+                    _check_limits(self._limits, width, height, None)
                 omni_prompt["multi_modal_data"] = {modality: media}
                 del media
                 kind = "i2v" if modality == "image" else "v2v"
@@ -791,6 +858,8 @@ class OmniInferenceWorker:
         if self.engine is None or self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"OmniInferenceWorker is not ready (state {self.state.value})")
         params, downstream = self._diffusion_params(request)
+        width, height = COSMOS3_EDGE_T2I_DEFAULT_SIZE if self._edge else COSMOS3_T2I_DEFAULT_SIZE
+        _set_unset(params, width, height, COSMOS3_T2I_DEFAULT_NUM_INFERENCE_STEPS)
         _check_limits(
             self._limits,
             getattr(params, "width", None),
