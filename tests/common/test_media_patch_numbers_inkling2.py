@@ -20,6 +20,7 @@ pixels afterwards. The numbers must select the same rows, windows and spans as t
 stand for.
 """
 
+import dataclasses
 import math
 
 import pytest
@@ -131,11 +132,18 @@ def test_window_media_is_the_same_on_patch_numbers(window):
     assert_same_media(from_tiles, from_numbers)
 
 
-def test_a_straddle_is_refused_the_same_on_patch_numbers():
+def test_a_straddle_is_windowed_the_same_on_patch_numbers():
     types, cu = packed_types(ROWS)
+    from_tiles = window_media(media_with(tiles()), types, cu, (0, 5), spec=SPEC, spatial_merge_size=1)
+    from_numbers = window_media(media_with(patch_numbers()), types, cu, (0, 5), spec=SPEC, spatial_merge_size=1)
+    assert_same_media(from_tiles, from_numbers)
+    assert (
+        from_tiles["image_window_token_offset"].tolist() == from_numbers["image_window_token_offset"].tolist() == [0]
+    )
+    refusing = dataclasses.replace(SPEC, items_may_cross_windows=False)
     for values in (tiles(), patch_numbers()):
         with pytest.raises(MediaBatchError, match=r"image 0"):
-            window_media(media_with(values), types, cu, (0, 5), spec=SPEC, spatial_merge_size=1)
+            window_media(media_with(values), types, cu, (0, 5), spec=refusing, spatial_merge_size=1)
 
 
 def packing_batch(values: torch.Tensor) -> dict:

@@ -549,11 +549,17 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
         pixel_values = reference.new_zeros(1, side * side * config.num_channels)
         return {"pixel_values": pixel_values, "image_grid_thw": torch.tensor([[1, 1, 1]])}
 
-    def _merge_images(self, hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids):
+    def _merge_images(self, hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids, token_offset=None):
         """``hidden`` with the vision tower's outputs at the image pads, in order.
 
         The pads are the image tokens of ``mm_token_type_ids`` when given, else the ``image_token_id`` tokens. The
         tower's outputs replace the normalized token embeddings as they are: the embedding norm covers text only.
+
+        ``token_offset`` (``[1]``, from a sequence-parallel window whose images may cross its boundaries,
+        ``window_offset_key``) is how many of the first image's tokens sit before this window: the pads take the
+        tower's outputs from that row on, and the last image's rows past the window are dropped. Every rank that
+        holds part of an image encodes it whole, but only the rows its pads take reach the loss, so each image
+        row's gradient comes from the one rank that holds its pad, as with an image in a single window.
         """
         if getattr(self, "visual", None) is None:
             raise ValueError("Inkling2 got pixel_values, but its config has no vision_config")
@@ -567,6 +573,14 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
             raise ValueError("Inkling2 images need input_ids or mm_token_type_ids to place them")
         features = self.visual(pixel_values, image_grid_thw)
         count = int(pads.sum())
+        if token_offset is not None:
+            offset = int(token_offset.reshape(-1)[0])
+            if offset < 0 or offset + count > features.shape[0] or offset >= int(image_grid_thw[0].prod()):
+                raise ValueError(
+                    f"Inkling2 images: {count} image pad tokens from token {offset} of {features.shape[0]} image"
+                    " tokens"
+                )
+            features = features[offset : offset + count]
         if count != features.shape[0]:
             raise ValueError(f"Inkling2 images: {count} image pad tokens for {features.shape[0]} image tokens")
         return hidden.masked_scatter(pads[..., None].to(hidden.device), features.to(hidden.dtype))
@@ -633,6 +647,7 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
         pixel_values=None,
         image_grid_thw=None,
         mm_token_type_ids=None,
+        image_window_token_offset=None,
     ):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -643,7 +658,9 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
             self._check_no_images(input_ids, image_grid_thw, mm_token_type_ids)
             pixel_values = image_grid_thw = None
         if pixel_values is not None:
-            hidden = self._merge_images(hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids)
+            hidden = self._merge_images(
+                hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids, image_window_token_offset
+            )
         elif getattr(self, "visual", None) is not None and self._needs_dummy_vision_forward({}):
             zero = self.visual(**self.dummy_vision_input()).sum() * 0
             hidden = hidden + zero.to(hidden.dtype)
@@ -761,6 +778,7 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
             pixel_values=kwargs.pop("pixel_values", None),
             image_grid_thw=kwargs.pop("image_grid_thw", None),
             mm_token_type_ids=kwargs.pop("mm_token_type_ids", None),
+            image_window_token_offset=kwargs.pop("image_window_token_offset", None),
         )
         chunk_size = self._inkling2_lm_head_token_chunk_size
         if chunk_size is None:

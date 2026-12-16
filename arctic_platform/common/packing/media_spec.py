@@ -106,6 +106,12 @@ IMAGE_MEDIA = MediaKind("image", "pixel_values", "image_grid_thw", "image_row_id
 VIDEO_MEDIA = MediaKind("video", "pixel_values_videos", "video_grid_thw", "video_row_ids", VIDEO_TOKEN_TYPE)
 
 
+def window_offset_key(kind: MediaKind) -> str:
+    """The leaf a window of an ``items_may_cross_windows`` call carries: ``[1]``, how many tokens of the window's
+    first ``kind`` item sit before the window (0 when it starts inside)."""
+    return f"{kind.name}_window_token_offset"
+
+
 # ``MediaSpec.position_kind``: ``[4, 1, T]`` M-RoPE positions (Qwen-VL), or plain ``[1, T]`` positions that restart
 # at 0 in each packed row, media tokens taking ordinary sequential positions as text does.
 MROPE_POSITIONS = "mrope"
@@ -166,6 +172,7 @@ class MediaSpec:
     grid_counts_tokens: bool = False
     video_frames_token_id: Optional[int] = None
     prompt_placeholder_ids: Optional[Callable[[Any], Dict[str, int]]] = None
+    items_may_cross_windows: bool = False
 
     def sampling_placeholder_ids(self, config: Any) -> Dict[str, int]:
         """``{modality: token id}`` a sampling prompt marks each item with (``prompt_placeholder_ids``, else
@@ -372,6 +379,7 @@ INKLING2_MEDIA_SPEC = MediaSpec(
     grid_counts_tokens=True,
     video_frames_token_id=INKLING2_VIDEO_FRAMES_TOKEN_ID,
     prompt_placeholder_ids=_inkling2_prompt_placeholder_ids,
+    items_may_cross_windows=True,
 )
 
 # Model types with the Qwen-VL layout whose forward takes images and videos and reads [4, B, T] M-RoPE positions;
