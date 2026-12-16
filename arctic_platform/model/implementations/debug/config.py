@@ -25,6 +25,23 @@ from pydantic import Field
 from pydantic import StrictInt
 
 
+def maybe_truncate_hidden_layers(model_config, debug, logger) -> None:
+    """Keep the source layer boundary when constructing a diagnostic model with fewer live layers."""
+    if debug.num_layers is None:
+        return
+    target = getattr(model_config, "text_config", model_config)
+    original = target.num_hidden_layers
+    layers = min(debug.num_layers, original)
+    target._ap_original_num_hidden_layers = getattr(target, "_ap_original_num_hidden_layers", original)
+    logger.warning(
+        f"Setting the number of layers to {debug.num_layers} in the model config. This means "
+        f"{original - layers} layers will not be loaded."
+    )
+    target.num_hidden_layers = layers
+    if getattr(target, "layer_types", None) is not None:
+        target.layer_types = target.layer_types[:layers]
+
+
 class RouterStatsStrides(BaseModel):
     """Validated token/call strides for per-step router health statistics.
 
