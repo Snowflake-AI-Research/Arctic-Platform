@@ -269,6 +269,14 @@ _MATERIALIZE_SWITCH_INTERVAL_S = 1e-4
 # into rank<N>/ subdirectories with one of these each.
 _WEIGHTS_MANIFEST = "weights_meta.json"
 
+# With the node caches' weight grid on, a node's mirror holds only a slice of
+# a large weight set. SEMIP_WEIGHT_GATHER=peers assembles the whole set from
+# every node's daemon under <cache root>/.weights/ before the restore reads
+# it; unset, weights are read in place as before. See
+# semi_persistence/weight_gather.py.
+_WEIGHT_GATHER_ENV = "SEMIP_WEIGHT_GATHER"
+_GATHERED_WEIGHTS_DIR = ".weights"
+
 # How many mismatching mappings to name in a log line before summarizing.
 _ENV_FILES_REPORT = 5
 
@@ -1444,9 +1452,16 @@ def _weights_dir_for_restore(model_dir: str, weight_root: str | None,
 
     Falls back to ``None`` when neither holds weights, which lets
     ``load_weights`` raise naming the local path it expected.
+
+    With ``SEMIP_WEIGHT_GATHER=peers``, a published set this node's mirror
+    does not hold whole and verified -- a slice of it under the weight grid,
+    or nothing yet -- is gathered from every node's daemon into this pod's
+    cache, and read from there.
     """
     if _has_weights(model_dir):
         return None
+    if _weight_gather_wanted(weight_root, weight_hash):
+        return _gathered_weights_dir(weight_root, weight_hash)
     published = _published_weights_dir(weight_root, weight_hash)
     if published:
         logger.info("semi_p: reading weights in place from %s", published)
@@ -1461,6 +1476,92 @@ def _weights_dir_for_restore(model_dir: str, weight_root: str | None,
             "skeleton still referenced them, or have not finished syncing",
             weight_hash, os.path.join(weight_root, weight_hash))
     return None
+
+
+def _weights_restorable(source_dir: str, weight_root: str | None,
+                        weight_hash: str | None) -> bool:
+    """Whether the weights the skeleton at *source_dir* names can be read here.
+
+    Read in place from the mirror, or, with ``SEMIP_WEIGHT_GATHER=peers`` and
+    a mirror that holds only a slice of them, gathered into this pod's cache
+    now, so that a set the daemons cannot assemble is a miss before the
+    skeleton is copied. ``_weights_dir_for_restore`` then reuses the gather.
+    """
+    if _weight_gather_wanted(weight_root, weight_hash):
+        return _gathered_weights_dir(weight_root, weight_hash) is not None
+    if _published_weights_dir(weight_root, weight_hash):
+        return True
+    logger.warning(
+        "semi_p: %s names weight hash %s, but %s holds no %s (nor rank0/), "
+        "so its shards cannot be read in place; cold-starting. The weights "
+        "were unpublished while this skeleton still referenced them, or "
+        "have not finished syncing.",
+        source_dir, weight_hash,
+        os.path.join(weight_root or "<no mirror>", weight_hash or "?"),
+        _WEIGHTS_MANIFEST)
+    return False
+
+
+def _weight_gather_wanted(weight_root: str | None,
+                          weight_hash: str | None) -> bool:
+    """Whether the job asked to gather weights and the mirror cannot serve them in place."""
+    if not weight_root or not weight_hash:
+        return False
+    if os.environ.get(_WEIGHT_GATHER_ENV, "").strip().lower() in ("", "off"):
+        return False
+    weights = os.path.join(weight_root, weight_hash)
+    return not (_holds_shards(weights) and _verification_refusal(weights) is None)
+
+
+def _gathered_weights_dir(weight_root: str, weight_hash: str) -> str | None:
+    """Gather the published set into ``<cache root>/.weights/``; ``None`` on a miss.
+
+    The daemons serve a file under the path it has below the image source
+    root, so a weight root outside that root cannot be gathered.
+    """
+    weights = os.path.join(weight_root, weight_hash)
+    source_root = _image_source_root()
+    rel = os.path.relpath(weights, source_root) if source_root else os.pardir
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        logger.warning(
+            "semi_p: %s is not under the image source %r, so the node caches "
+            "cannot serve it; cold-starting", weights, source_root)
+        return None
+    gather = importlib.import_module(
+        "arctic_platform.inference.semi_persistence.weight_gather")
+    if not gather.enabled():
+        return None
+    root = (os.environ.get(_IMAGE_CACHE_ENV)
+            or _DEFAULT_IMAGE_CACHE).strip().rstrip("/")
+    dest = os.path.join(root, _GATHERED_WEIGHTS_DIR, rel)
+    try:
+        stats = gather.gather_weights(weights, rel.replace(os.sep, "/"), dest)
+    except gather.Unavailable as exc:
+        logger.warning("semi_p: cannot gather weights %s from the node caches "
+                       "(%s); cold-starting", rel, exc)
+        return None
+    except Exception:  # noqa: BLE001 - a failed gather is a miss, not a crash
+        logger.exception("semi_p: gathering weights %s failed; cold-starting", rel)
+        return None
+    if stats.reused:
+        logger.info("semi_p: reading weights from %s, gathered earlier in this pod",
+                    dest)
+    else:
+        logger.info(
+            "semi_p: gathered weights %s into %s: %d file(s), %.2f GiB in %.1fs "
+            "(%.0f MB/s); %.2f GiB from %d of %d daemon(s)%s, %.2f GiB from "
+            "the local mirror, over %d flow(s)%s",
+            rel, dest, stats.files, stats.total_bytes / 2**30, stats.elapsed_s,
+            stats.total_bytes / 1e6 / stats.elapsed_s if stats.elapsed_s > 0 else 0.0,
+            stats.peer_bytes / 2**30, stats.holders, stats.peers,
+            f" ({stats.failed_peers} failed)" if stats.failed_peers else "",
+            stats.local_bytes / 2**30, stats.flows,
+            ", O_DIRECT" if stats.direct else "")
+    if not _holds_shards(dest):
+        logger.warning("semi_p: gathered %s but it holds no shard manifest; "
+                       "cold-starting", dest)
+        return None
+    return dest
 
 
 def _verification_refusal(directory: str) -> str | None:
@@ -1688,15 +1789,7 @@ def _materialize_from_source(source_dir: str | None, model_dir: str,
     # We do not copy weights, by design -- so a skeleton whose weights are not
     # on this node cannot be restored from. Checked before the copy rather than
     # after, since the copy is the expensive half and this is a filesystem test.
-    if not _published_weights_dir(weight_root, weight_hash):
-        logger.warning(
-            "semi_p: %s names weight hash %s, but %s holds no %s (nor rank0/), "
-            "so its shards cannot be read in place; cold-starting. The weights "
-            "were unpublished while this skeleton still referenced them, or "
-            "have not finished syncing.",
-            source_dir, weight_hash,
-            os.path.join(weight_root or "<no mirror>", weight_hash or "?"),
-            _WEIGHTS_MANIFEST)
+    if not _weights_restorable(source_dir, weight_root, weight_hash):
         return False
 
     if _check_env_files(meta, model_dir, under_model_dir=False):
