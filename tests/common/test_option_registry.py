@@ -80,6 +80,7 @@ EXPECTED_PROFILES = {
     "generic_moe",
     "glm5_next",
     "qwen4_exp",
+    "qwen4_moe",
     "deepseek_v4",
     "deepseek_v41",
     "dflash2",

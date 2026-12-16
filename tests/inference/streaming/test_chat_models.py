@@ -43,6 +43,7 @@ LOADER_ARCHITECTURES = {
     },
     "glm5_next": {"Glm5NextForConditionalGeneration"},
     "qwen4_exp": {"Qwen4ExpForConditionalGeneration"},
+    "qwen4_moe": {"Qwen4MoeForConditionalGeneration"},
     "deepseek_v4": {"DeepseekV4ForCausalLM"},
     "deepseek_v41": {"DeepseekV41ForCausalLM"},
     # The frozen target is any model the other loaders list; the loader trains the draft.

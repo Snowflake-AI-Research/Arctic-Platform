@@ -187,7 +187,7 @@ QWEN_VL_MEDIA_SPEC = MediaSpec(
 
 # Model types with the Qwen-VL layout whose forward takes images and videos and reads [4, B, T] M-RoPE positions;
 # cosmos3_omni on transformers' Qwen3-VL forward (Qwen3VLTextModel). See the module docstring.
-QWEN_VL_MODEL_TYPES = ("qwen4_exp", "qwen3_5", "qwen3_5_moe", "cosmos3_omni")
+QWEN_VL_MODEL_TYPES = ("qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe", "cosmos3_omni")
 
 _MEDIA_SPECS: Dict[str, MediaSpec] = {}
 

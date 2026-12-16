@@ -63,7 +63,7 @@ def _cosmos3_nano_config():
         pytest.skip("this transformers has no cosmos3_omni config")
 
 
-@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen3_5", "qwen3_5_moe", "cosmos3_omni"])
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe", "cosmos3_omni"])
 def test_supported_qwen_vl_models_get_the_qwen_vl_spec(model_type):
     assert media_spec_for(model_type) is QWEN_VL_MEDIA_SPEC
 
