@@ -55,7 +55,8 @@ def _weight_sync_names_are_strict() -> bool:
 def _w13_interleaved(w13_layout: str | None) -> bool:
     """Whether a sync's fused ``experts.w13_weight`` rows are the checkpoint's interleaved gate/up, as its sender says.
 
-    ``None`` and ``"halves"`` are vLLM's [gate | up]; ``model.llm.*`` names are interleaved whatever this says."""
+    ``"halves"`` is vLLM's [gate | up]; ``None`` says nothing, which the expert loader takes as [gate | up] and an
+    MXFP8 parameter without a loader refuses. ``model.llm.*`` names are interleaved whatever this says."""
     if w13_layout not in (None, "halves", "interleaved"):
         raise ValueError(f"w13_layout must be 'interleaved', 'halves' or None; got {w13_layout!r}")
     return w13_layout == "interleaved"
@@ -587,7 +588,8 @@ class WeightSyncExtension:
         If *engine_only* is True, only the NCCL rendezvous is performed.
         If *direct_mode* is True, per-weight send/recv is used (BF16 TP=1).
         ``w13_layout="interleaved"`` says the sender's fused ``experts.w13_weight`` rows are the checkpoint's
-        interleaved gate/up (see :func:`_w13_interleaved`); by default a w13 is vLLM's [gate | up].
+        interleaved gate/up, ``"halves"`` that they are vLLM's [gate | up] (see :func:`_w13_interleaved`). Unsaid,
+        the expert loader takes a w13 as [gate | up], and an MXFP8 parameter without a loader refuses it.
 
         Every TP rank receives the full model, and ``recv_l2_sq`` is the sum of
         squares of the full tensors this rank received. The zero-copy path
@@ -612,6 +614,7 @@ class WeightSyncExtension:
 
         tp = get_tensor_model_parallel_world_size()
         self._sync_w13_interleaved = _w13_interleaved(w13_layout)
+        self._sync_w13_halves = w13_layout == "halves"
 
         recv_l2_sq: float | None = None
         applied_source_l2_sq: float | None = None
@@ -661,8 +664,13 @@ class WeightSyncExtension:
 
         if w13_interleaved is None:
             w13_interleaved = getattr(self, "_sync_w13_interleaved", False)
-        # Only an interleaving sender's receive names the layout, so the updater keeps the base's arguments otherwise.
-        layout = {"w13_interleaved": True} if w13_interleaved else {}
+        # Only a receive whose sender names the layout passes it, so the updater keeps the base's arguments otherwise.
+        if w13_interleaved:
+            layout = {"w13_interleaved": True}
+        elif getattr(self, "_sync_w13_halves", False):
+            layout = {"w13_halves": True}
+        else:
+            layout = {}
 
         updater = _FP8InplaceUpdater(
             model,
@@ -720,9 +728,9 @@ class WeightSyncExtension:
                 forms = sorted({_form_name(received_dtypes.get(name)) for name in experts})
                 message += (
                     f"\n\nThis is an mxfp8 sampler and {len(experts)} of them are expert tensors in the "
-                    f"{', '.join(forms)} form that no MXFP8 parameter took: a w13 is taken as vLLM's [gate | up] "
-                    "unless the sender says it is the checkpoint's interleaved rows (model.llm.* names, or "
-                    "w13_layout='interleaved'); send the mxfp8 checkpoint form (model.llm.* E4M3 values with UE8M0 "
+                    f"{', '.join(forms)} form that no MXFP8 parameter took: a w13 is placed only in the layout its "
+                    "sender names (model.llm.* names or w13_layout='interleaved' for the checkpoint's rows, "
+                    "w13_layout='halves' for vLLM's [gate | up]); send the mxfp8 checkpoint form (model.llm.* E4M3 values with UE8M0 "
                     "*_scale) or pass w13_layout."
                 )
             raise RuntimeError(message)
@@ -851,6 +859,7 @@ class WeightSyncExtension:
         writer = _ShardAwareFusedWriter(model, self.device)
         if w13_interleaved is None:
             w13_interleaved = getattr(self, "_sync_w13_interleaved", False)
+        w13_halves = not w13_interleaved and getattr(self, "_sync_w13_halves", False)
         mxfp8_experts = None  # built on the first expert source
         refuse_unplaced = not _rank_holds_part_of_the_model(self)
         verifier = maybe_current_broadcast_verifier()
@@ -881,7 +890,9 @@ class WeightSyncExtension:
             if mxfp8_source and mxfp8_experts is None:
                 from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
-                mxfp8_experts = _MXFP8ExpertFallback(model, w13_interleaved=w13_interleaved)
+                mxfp8_experts = _MXFP8ExpertFallback(
+                    model, w13_interleaved=w13_interleaved, w13_halves=w13_halves
+                )
             if mxfp8_source and mxfp8_experts.takes(name, writer):
                 # Experts bound for an MXFP8 parameter go to the fallback first: it de-interleaves the checkpoint's
                 # w13 for the expert loader, where the fused writer would split the rows in halves and a BF16 load
@@ -931,7 +942,9 @@ class WeightSyncExtension:
             if mxfp8_experts is None:
                 from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
-                mxfp8_experts = _MXFP8ExpertFallback(model, w13_interleaved=w13_interleaved)
+                mxfp8_experts = _MXFP8ExpertFallback(
+                    model, w13_interleaved=w13_interleaved, w13_halves=w13_halves
+                )
             if mxfp8_experts.active:
                 message += (
                     "\n\nThis is an mxfp8 sampler: its loader reported no destination for these names; send them as "
@@ -1050,6 +1063,7 @@ class WeightSyncExtension:
         source_to_destinations: dict[str, list[str]] | None = None
         skipped_source_names: list[str] | None = None
         self._sync_w13_interleaved = _w13_interleaved(w13_layout or ("interleaved" if weight_format == "hf" else None))
+        self._sync_w13_halves = w13_layout == "halves"
         if weight_format == "hf":
             path = "batched"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
