@@ -157,6 +157,9 @@ class MediaSpec:
       with when the server serves that video as timestamped frames (``frames_prompt_ids``): each frame its
       ``frame_timestamp_text`` then one image's prompt placeholder (``sampling_placeholder_ids``). It never
       reaches the engine. None: no video.
+    * ``items_may_cross_windows`` -- an item may straddle a sequence-parallel window boundary: ``window_media``
+      gives each window every item it touches, whole, with the first item's token offset, instead of refusing the
+      straddle (``MediaStraddleError``). Default False; only Inkling 2 sets it.
     """
 
     kinds: Tuple[MediaKind, ...]
