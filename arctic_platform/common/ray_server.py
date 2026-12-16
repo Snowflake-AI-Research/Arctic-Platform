@@ -44,6 +44,7 @@ from arctic_platform.common.utils import log_dp_shard_tokens
 from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import ray_split_batch
 from arctic_platform.common.utils import unpack_batch
+from arctic_platform.common.utils.batch import contains_media
 from arctic_platform.common.utils.batch import restore_batch_order
 from arctic_platform.common.utils.checkpoint import resolve_checkpoint_save_paths
 from arctic_platform.common.utils.debug import ProfilerContext
@@ -561,6 +562,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
 
         if job_type == "training":
             job_info["checkpoint_path"] = os.path.join(job_config.checkpoint_path, f"arctic_rl_job_{job_id}")
+            job_info["media_job"] = bool((job_config.ds_worker_config or {}).get("media_job", False))
             os.makedirs(job_info["checkpoint_path"], exist_ok=True)
             job_info["sync_path"] = os.path.join(job_info["checkpoint_path"], "weight_sync.pt")
             # Weight-sync strategy is static per run: record it on the job so weight_sync need not resend it each call
@@ -1029,6 +1031,7 @@ class ArcticRLRayServer:
 
         tname = timers.start("xyz fwd_bwd: _verify_job")
         self._verify_job(job_id, "training")
+        self._validate_training_media(job_id, batch)
         workers = self.training_workers
         timers.stop_and_print_elapsed(tname)
 
@@ -1111,6 +1114,8 @@ class ArcticRLRayServer:
         info = self.jobs[job_id]
         self._verify_job(job_id, ["training", "log_prob"])
         job_type = info["job_type"]
+        if job_type == "training":
+            self._validate_training_media(job_id, batch)
         if job_type == "log_prob":
             workers = self.log_prob_workers
         else:
@@ -1154,6 +1159,12 @@ class ArcticRLRayServer:
         )
 
         return merged
+
+    def _validate_training_media(self, job_id: int, batch: dict) -> None:
+        if not self.jobs[job_id].get("media_job", False):
+            _, batch_data, _, _ = unpack_batch(batch)
+            if contains_media(batch_data):
+                raise ValueError("training job was initialized without media; set ds_worker_config.media_job=True")
 
     async def step(self, job_id: int, body: dict[str, Any] | None = None) -> dict[str, Any]:
         # `body` is unused; accepted so the client can call with (job_id, body).
@@ -1229,8 +1240,19 @@ class ArcticRLRayServer:
                         path = os.path.join(path, f"checkpoint-{int(f.read().strip())}")
                 except ValueError:
                     pass
+        resize = bool(body.get("universal_checkpoint_resize", False))
+        conversion = body.get("universal_checkpoint_conversion") or {}
         steps = await self._gather_training_refs(
-            lambda: [w.load_checkpoint.remote(path) for w in self.training_workers], job_id=job_id
+            lambda: [
+                w.load_checkpoint.remote(
+                    path,
+                    resize,
+                    extract_workers=conversion.get("extract_workers"),
+                    merge_workers=conversion.get("merge_workers"),
+                )
+                for w in self.training_workers
+            ],
+            job_id=job_id,
         )
         return {"job_id": job_id, "path": path, "global_step": int(steps[0]) if steps else 0}
 

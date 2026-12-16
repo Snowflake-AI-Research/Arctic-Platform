@@ -29,6 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
+from arctic_platform.model.implementations.kernels import fused_swiglu
 from arctic_platform.model.implementations.moe.routing_weights import scale_rows
 
 _BLOCK_D = 1024
@@ -62,6 +63,7 @@ def _scored_swiglu_bwd_kernel(
     stride_gh,
     limit,
     HAS_LIMIT: tl.constexpr,
+    CLAMP_BOUNDS_INCLUSIVE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     # gh = grad @ W2, the gradient of the unscored h: dh = s * gh, ds = <gh, h>.
@@ -75,8 +77,12 @@ def _scored_swiglu_bwd_kernel(
         u = tl.load(up_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
         gh = tl.load(gh_ptr + row * stride_gh + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_LIMIT:
-            pass_g = g <= limit
-            pass_u = (u >= -limit) & (u <= limit)
+            if CLAMP_BOUNDS_INCLUSIVE:
+                pass_g = g <= limit
+                pass_u = (u >= -limit) & (u <= limit)
+            else:
+                pass_g = g < limit
+                pass_u = (u > -limit) & (u < limit)
             g = tl.minimum(g, limit)
             u = tl.minimum(tl.maximum(u, -limit), limit)
         sig = tl.sigmoid(g)
@@ -166,6 +172,7 @@ class _ScoredSwiGLUDownFn(torch.autograd.Function):
                 grad_h.stride(0),
                 0.0 if limit is None else float(limit),
                 HAS_LIMIT=limit is not None,
+                CLAMP_BOUNDS_INCLUSIVE=fused_swiglu._CLAMP_BOUNDS_INCLUSIVE,
                 BLOCK_D=_BLOCK_D,
             )
         if rows < gate_up.shape[0]:

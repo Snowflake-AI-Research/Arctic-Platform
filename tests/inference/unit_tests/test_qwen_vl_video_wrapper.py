@@ -12,8 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cosmos3 video prompts expand the chat template's whole video wrapper (huggingface/transformers#51229,
-vllm-project/vllm#70521); images and other models on the same processors are unchanged."""
+"""Qwen-VL and Cosmos3 video prompts expand the whole video wrapper; other modalities stay unchanged."""
 
 import dataclasses
 import importlib
@@ -22,11 +21,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from arctic_platform.inference.vllm import cosmos3_video_wrapper as fix
+from arctic_platform.inference.vllm import qwen_vl_video_wrapper as fix
 
 # nvidia/Cosmos3-Nano's config.json ids.
 START, IMAGE, VIDEO, END = 151652, 151655, 151656, 151653
 WRAPPER = "<|vision_start|><|video_pad|><|vision_end|>"
+MODEL_TYPES = ("cosmos3_omni", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp")
 
 
 def test_text_wrappers_collapse_to_the_bare_video_token():
@@ -65,8 +65,10 @@ def test_the_processor_replaces_the_whole_wrapper_and_keeps_images():
     processor = _Processor()
     processor.__class__ = fix._wrapper_replacing_processor_cls(_Processor)
     image = "<|vision_start|><|image_pad|><|vision_end|>"
-    assert processor(text=f"x{WRAPPER}{image}") == f"x<|video_pad|>{image}"
-    assert processor(None, [WRAPPER, "<|video_pad|>"]) == ["<|video_pad|>", "<|video_pad|>"]
+    assert processor(text=f"x{WRAPPER}{image}", videos=[object()]) == f"x<|video_pad|>{image}"
+    assert processor(None, [WRAPPER, "<|video_pad|>"], [object()]) == ["<|video_pad|>", "<|video_pad|>"]
+    assert processor(images=[object()], text=WRAPPER) == WRAPPER
+    assert processor(text=WRAPPER, videos=[]) == WRAPPER
     assert isinstance(processor, _Processor)
     assert _Processor()(text=WRAPPER) == WRAPPER
 
@@ -79,14 +81,12 @@ class _Replacement:
 
 
 class _Cosmos3Info:
+    def __init__(self, model_type="cosmos3_omni"):
+        self.model_type = model_type
+
     def get_hf_config(self):
-        return SimpleNamespace(vision_start_token_id=START, video_token_id=VIDEO, vision_end_token_id=END)
-
-
-class _Qwen4Info:
-    """Another model on the same processors (qwen4_exp has its own processing info)."""
-
-    get_hf_config = _Cosmos3Info.get_hf_config
+        return SimpleNamespace(model_type=self.model_type, vision_start_token_id=START, video_token_id=VIDEO,
+                               vision_end_token_id=END)
 
 
 def _multimodal_processor_cls():
@@ -97,31 +97,40 @@ def _multimodal_processor_cls():
         def _get_prompt_updates(self):
             return [_Replacement("image", "<|image_pad|>", "i"), _Replacement("video", "<|video_pad|>", "v")]
 
-        def _apply_prompt_updates(self, token_ids, updates):
+        def _apply_prompt_updates(self, token_ids, mm_prompt_updates):
             return token_ids
 
-    fix._patch_get_prompt_updates(Processor, _Cosmos3Info)
-    fix._patch_apply_prompt_updates(Processor, _Cosmos3Info)
+    fix._patch_get_prompt_updates(Processor)
+    fix._patch_apply_prompt_updates(Processor)
     return Processor
 
 
-def test_cosmos3_video_target_is_the_whole_wrapper():
-    processor = _multimodal_processor_cls()(_Cosmos3Info())
+@pytest.mark.parametrize("model_type", MODEL_TYPES)
+def test_affected_models_target_the_whole_wrapper(model_type):
+    processor = _multimodal_processor_cls()(_Cosmos3Info(model_type))
     image, video = processor._get_prompt_updates()
     assert image == _Replacement("image", "<|image_pad|>", "i")
     assert video == _Replacement("video", [START, VIDEO, END], "v")
-    assert processor._apply_prompt_updates([1, VIDEO, 2], None) == [1, START, VIDEO, END, 2]
+    assert processor._apply_prompt_updates([1, VIDEO, 2], {"video": [[object()]]}) == [1, START, VIDEO, END, 2]
 
 
-def test_other_models_keep_their_targets_and_prompts():
-    processor = _multimodal_processor_cls()(_Qwen4Info())
+@pytest.mark.parametrize("updates", [{}, {"image": [[object()]]}, {"video": []}, {"video": [[]]}])
+@pytest.mark.parametrize("model_type", MODEL_TYPES)
+def test_without_video_updates_leaves_video_tokens_unchanged(updates, model_type):
+    processor = _multimodal_processor_cls()(_Cosmos3Info(model_type))
+    prompt = [1, VIDEO, 2, START, IMAGE, END]
+    assert processor._apply_prompt_updates(prompt, mm_prompt_updates=updates) == prompt
+
+
+@pytest.mark.parametrize("model_type", ["lfm3_vl", "cosmos3_edge", "unrelated"])
+def test_other_models_keep_their_targets_and_prompts(model_type):
+    processor = _multimodal_processor_cls()(_Cosmos3Info(model_type))
     assert [u.target for u in processor._get_prompt_updates()] == ["<|image_pad|>", "<|video_pad|>"]
-    assert processor._apply_prompt_updates([1, VIDEO, 2], None) == [1, VIDEO, 2]
+    assert processor._apply_prompt_updates([1, VIDEO, 2], {"video": [[object()]]}) == [1, VIDEO, 2]
 
 
 _MISSING = object()
-# The class attributes ensure_cosmos3_video_wrapper_fix() may set: _get_prompt_updates and _apply_prompt_updates on
-# the multimodal processors, get_hf_processor on Cosmos3's processing info.
+# The class attributes the patch may set on the multimodal processors and processing info.
 _PATCHED_NAMES = ("_get_prompt_updates", "_apply_prompt_updates", "get_hf_processor")
 
 
@@ -164,9 +173,10 @@ def real_vllm(monkeypatch):
         fix._PATCHED = already_patched
 
 
-def _real_info(info_cls, hf_processor):
+def _real_info(info_cls, hf_processor, model_type="cosmos3_omni"):
     """A real *info_cls* (vLLM's Cosmos3 or Qwen3-VL processing info) over a context with Cosmos3-Nano's ids."""
-    config = SimpleNamespace(vision_start_token_id=START, video_token_id=VIDEO, vision_end_token_id=END)
+    config = SimpleNamespace(model_type=model_type, vision_start_token_id=START, video_token_id=VIDEO,
+                             vision_end_token_id=END)
     ctx = SimpleNamespace(
         get_hf_config=lambda *args, **kwargs: config,
         get_hf_processor=lambda *args, **kwargs: hf_processor,
@@ -213,7 +223,7 @@ def test_real_vllm_cosmos3_video_target_is_the_whole_wrapper(real_vllm):
         return token_ids, {}
 
     processor_cls._apply_prompt_updates = apply_prompt_updates
-    fix.ensure_cosmos3_video_wrapper_fix()
+    fix.ensure_qwen_vl_video_wrapper_fix()
     assert fix._PATCHED
 
     cosmos3 = _real_info(cosmos3_info, _hf_processor())
@@ -223,18 +233,91 @@ def test_real_vllm_cosmos3_video_target_is_the_whole_wrapper(real_vllm):
     assert getattr(type(cosmos3.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
     processor = object.__new__(processor_cls)
     processor.info = cosmos3
-    processor._apply_prompt_updates([1, VIDEO, 2, START, VIDEO, END], {})
+    processor._apply_prompt_updates([1, VIDEO, 2, START, VIDEO, END], {"video": [[object()]]})
     assert seen[-1] == [1, START, VIDEO, END, 2, START, VIDEO, END]
+    processor._apply_prompt_updates([1, VIDEO, 2, START, IMAGE, END], {"image": [[object()]]})
+    assert seen[-1] == [1, VIDEO, 2, START, IMAGE, END]
 
-    # Another model on the same multimodal processor (Qwen3-VL's own processing info) is unchanged.
-    qwen3 = _real_info(qwen3_vl.Qwen3VLProcessingInfo, _hf_processor())
-    assert _real_updates(processor_cls, qwen3)["video"].target == [VIDEO]
-    other = object.__new__(processor_cls)
-    other.info = qwen3
-    other._apply_prompt_updates([1, VIDEO, 2], {})
-    assert seen[-1] == [1, VIDEO, 2]
-    assert vars(qwen3_vl.Qwen3VLProcessingInfo)["get_hf_processor"] is qwen3_vl_get_hf_processor
-    assert not getattr(type(qwen3.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
+    qwen3 = _real_info(qwen3_vl.Qwen3VLProcessingInfo, _hf_processor(), "qwen3_vl")
+    assert _real_updates(processor_cls, qwen3)["video"].target == [START, VIDEO, END]
+    assert vars(qwen3_vl.Qwen3VLProcessingInfo)["get_hf_processor"] is not qwen3_vl_get_hf_processor
+    assert getattr(type(qwen3.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
+
+
+def test_real_vllm_applies_only_the_requested_modality(real_vllm):
+    from vllm.multimodal.processing.processor import PromptUpdateDetails, ResolvedPromptUpdate, UpdateMode
+
+    fix.ensure_qwen_vl_video_wrapper_fix()
+    processor = object.__new__(real_vllm.qwen3_vl.Qwen3VLMultiModalProcessor)
+    processor.info = _real_info(real_vllm.cosmos3_info, _hf_processor())
+
+    image = ResolvedPromptUpdate(
+        "image", 0, UpdateMode.REPLACE, [IMAGE], PromptUpdateDetails.from_seq([IMAGE, IMAGE])
+    )
+    tokens, _ = processor._apply_prompt_updates([1, VIDEO, 2, START, IMAGE, END], {"image": [[image]]})
+    assert tokens == [1, VIDEO, 2, START, IMAGE, IMAGE, END]
+
+    video = ResolvedPromptUpdate(
+        "video", 0, UpdateMode.REPLACE, [START, VIDEO, END],
+        PromptUpdateDetails.from_seq([3, START, VIDEO, VIDEO, END]),
+    )
+    for prompt in ([1, VIDEO, 2], [1, START, VIDEO, END, 2]):
+        tokens, _ = processor._apply_prompt_updates(prompt, {"video": [[video]]})
+        assert tokens == [1, 3, START, VIDEO, VIDEO, END, 2]
+
+
+@pytest.mark.parametrize(
+    "module_name, info_name, model_type",
+    [
+        ("qwen3_vl", "Qwen3VLProcessingInfo", "qwen3_vl"),
+        ("qwen3_vl_moe", "Qwen3VLMoeProcessingInfo", "qwen3_vl_moe"),
+        ("qwen3_5", "Qwen3_5ProcessingInfo", "qwen3_5"),
+        ("qwen3_5", "Qwen3_5MoeProcessingInfo", "qwen3_5_moe"),
+        ("cosmos3", "Cosmos3ProcessingInfo", "cosmos3_omni"),
+        ("qwen3_vl", "Qwen3VLProcessingInfo", "qwen4_exp"),
+    ],
+)
+def test_real_vllm_info_types_select_the_qwen_fix(real_vllm, module_name, info_name, model_type):
+    module = importlib.import_module(f"vllm.model_executor.models.{module_name}")
+    info = _real_info(getattr(module, info_name), _hf_processor(), model_type)
+    fix.ensure_qwen_vl_video_wrapper_fix()
+    assert getattr(type(info.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
+    assert _real_updates(real_vllm.qwen3_vl.Qwen3VLMultiModalProcessor, info)["video"].target == [START, VIDEO, END]
+
+
+@pytest.mark.parametrize("model_type", ["cosmos3_edge", "lfm3_vl"])
+def test_other_vllm_families_do_not_use_the_qwen_fix(real_vllm, model_type):
+    info = _real_info(real_vllm.qwen3_vl.Qwen3VLProcessingInfo, _hf_processor(), model_type)
+    fix.ensure_qwen_vl_video_wrapper_fix()
+    assert not getattr(type(info.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
+    assert _real_updates(real_vllm.qwen3_vl.Qwen3VLMultiModalProcessor, info)["video"].target == [VIDEO]
+
+
+def test_real_qwen38_processing_info_when_available(real_vllm):
+    module = pytest.importorskip("vllm.models.qwen4_exp.nvidia.model")
+    info = _real_info(module.Qwen4ExpProcessingInfo, _hf_processor(), "qwen4_exp")
+    fix.ensure_qwen_vl_video_wrapper_fix()
+    assert getattr(type(info.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
+    assert _real_updates(real_vllm.qwen3_vl.Qwen3VLMultiModalProcessor, info)["video"].target == [START, VIDEO, END]
+
+
+@pytest.mark.parametrize(
+    "module_name, info_name, processor_name, model_type",
+    [
+        ("cosmos3_edge", "Cosmos3EdgeProcessingInfo", "Cosmos3EdgeMultiModalProcessor", "cosmos3_edge"),
+        ("lfm3_vl", "Lfm3VlProcessingInfo", "Qwen3VLMultiModalProcessor", "lfm3_vl"),
+    ],
+)
+def test_real_other_vllm_families_keep_their_video_targets(
+    real_vllm, module_name, info_name, processor_name, model_type
+):
+    module = importlib.import_module(f"vllm.model_executor.models.{module_name}")
+    info = _real_info(getattr(module, info_name), _hf_processor(), model_type)
+    processor_cls = getattr(module, processor_name)
+    before = _real_updates(processor_cls, info)["video"].target
+    fix.ensure_qwen_vl_video_wrapper_fix()
+    assert _real_updates(processor_cls, info)["video"].target == before
+    assert not getattr(type(info.get_hf_processor()), "_arctic_replaces_video_wrapper", False)
 
 
 def _import_raising(errors):
@@ -304,24 +387,40 @@ def test_the_cosmos3_module_without_its_processing_info_is_an_error(monkeypatch)
 
 
 def _stand_in_qwen3_vl(monkeypatch):
+    class ProcessingInfo:
+        def get_hf_processor(self):
+            return _Processor()
+
+        def get_hf_config(self):
+            return SimpleNamespace(model_type="qwen3_vl")
+
+    class Processor:
+        def _get_prompt_updates(self):
+            return []
+
+        def _apply_prompt_updates(self, token_ids, mm_prompt_updates):
+            return token_ids
+
     module = SimpleNamespace(
-        Qwen3VLMultiModalProcessor=type("Qwen3VLMultiModalProcessor", (), {}),
-        Qwen3VLProcessingInfo=type("Qwen3VLProcessingInfo", (), {}),
+        Qwen3VLMultiModalProcessor=Processor,
+        Qwen3VLProcessingInfo=ProcessingInfo,
     )
     monkeypatch.setitem(sys.modules, "vllm.model_executor.models.qwen3_vl", module)
     monkeypatch.setattr(fix, "_PATCHED", False)
 
 
-def test_ensure_skips_a_vllm_without_cosmos3_and_raises_other_import_errors(monkeypatch):
+def test_ensure_patches_qwen_without_cosmos3_and_raises_other_import_errors(monkeypatch):
     _stand_in_qwen3_vl(monkeypatch)
     monkeypatch.setattr(fix, "_cosmos3_processing_info", lambda: (_ for _ in ()).throw(fix.Cosmos3NotServed("absent")))
-    fix.ensure_cosmos3_video_wrapper_fix()
+    fix.ensure_qwen_vl_video_wrapper_fix()
     assert fix._PATCHED
+    assert getattr(type(sys.modules["vllm.model_executor.models.qwen3_vl"].Qwen3VLProcessingInfo().get_hf_processor()),
+                   "_arctic_replaces_video_wrapper", False)
 
     monkeypatch.setattr(fix, "_PATCHED", False)
     broken = ModuleNotFoundError("No module named 'einops'", name="einops")
     monkeypatch.setattr(fix, "_cosmos3_processing_info", lambda: (_ for _ in ()).throw(broken))
     with pytest.raises(ModuleNotFoundError) as raised:
-        fix.ensure_cosmos3_video_wrapper_fix()
+        fix.ensure_qwen_vl_video_wrapper_fix()
     assert raised.value is broken
     assert not fix._PATCHED

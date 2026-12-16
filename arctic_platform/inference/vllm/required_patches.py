@@ -40,7 +40,8 @@ def apply_required_vllm_patches() -> None:
     global _ran_patch_helpers
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
     from arctic_platform.inference.vllm.cosmos3_lora import ensure_cosmos3_lora
-    from arctic_platform.inference.vllm.cosmos3_video_wrapper import ensure_cosmos3_video_wrapper_fix
+    from arctic_platform.inference.vllm.cross_node_symm_mem import ensure_cross_node_symm_mem_guard
+    from arctic_platform.inference.vllm.qwen_vl_video_wrapper import ensure_qwen_vl_video_wrapper_fix
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
@@ -79,7 +80,8 @@ def apply_required_vllm_patches() -> None:
         ensure_mrope_yarn_fix,
         ensure_mamba_completion_refresh,
         ensure_kda_spec_single_state_patch,
-        ensure_cosmos3_video_wrapper_fix,
+        ensure_qwen_vl_video_wrapper_fix,
+        ensure_cross_node_symm_mem_guard,
     )
     for patch in patches:
         patch()

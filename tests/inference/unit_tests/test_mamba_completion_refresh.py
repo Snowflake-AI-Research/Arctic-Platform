@@ -146,7 +146,7 @@ def manager_methods(monkeypatch):
         ("cosmos3_lora", "ensure_cosmos3_lora"),
         ("decoded_tail_prefix_hit", "ensure_decoded_tail_prefix_hit"),
         ("kda_spec_single_state", "ensure_kda_spec_single_state_patch"),
-        ("cosmos3_video_wrapper", "ensure_cosmos3_video_wrapper_fix"),
+        ("qwen_vl_video_wrapper", "ensure_qwen_vl_video_wrapper_fix"),
     ]:
         stub = ModuleType(f"arctic_platform.inference.vllm.{name}")
         setattr(stub, entry, lambda: None)

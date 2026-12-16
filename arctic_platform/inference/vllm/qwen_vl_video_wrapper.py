@@ -13,26 +13,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cosmos3 video prompts: expand the chat template's whole ``<|vision_start|><|video_pad|><|vision_end|>``.
+"""Expand Qwen-VL and Cosmos3 video prompts without an extra outer vision wrapper.
 
 The Qwen3-VL chat template writes a video as ``<|vision_start|><|video_pad|><|vision_end|>``, and the Qwen3-VL
 processor writes each frame as ``<t seconds><|vision_start|><|video_pad|>...<|vision_end|>``. transformers before
 5.25 expands only the bare ``<|video_pad|>``, and vLLM takes its video replacement target from that processor
 (``Qwen3VLMultiModalProcessor`` targets the bare token when the processor overrides ``replace_video_token``), so the
-template's outer pair stays around all the frames and every video costs two more tokens than the format Cosmos3 was
-trained on (transformers 5.9, and huggingface/transformers#51229), which has no outer pair.
+template's outer pair stays around all the frames, unlike the format these models were trained on (transformers 5.9,
+and huggingface/transformers#51229).
 
-For Cosmos3 only (vLLM serves it with ``Cosmos3ProcessingInfo``), this patch:
+For Cosmos3, Qwen3-VL, Qwen3.5 and Qwen3.8, this patch:
 
 - makes the HF processor vLLM loads replace the whole wrapper, as #51229's ``get_text_with_replacements`` does: it
   collapses each wrapper in the text to the bare ``<|video_pad|>`` before the processor expands it;
 - makes vLLM's video replacement target the whole wrapper, as vllm-project/vllm#70521 does; a bare
   ``<|video_pad|>`` in a token prompt is first given the wrapper, so it expands the same way.
 
-Images, and every other model on the same processor and multimodal processor, are left as they are.
+Images and other model families on the same processors are left as they are.
 
-Remove once the transformers pin includes huggingface/transformers#51229 and the vLLM pin includes
-vllm-project/vllm#70521.
+Remove once sampling uses Transformers 5.25+ and vLLM 0.35+ and video prompt parity is verified.
 """
 
 import dataclasses
@@ -47,6 +46,10 @@ logger = logging.getLogger(__name__)
 VISION_START = "<|vision_start|>"
 VIDEO_PAD = "<|video_pad|>"
 VISION_END = "<|vision_end|>"
+
+_AFFECTED_MODEL_TYPES = frozenset({
+    "cosmos3_omni", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp",
+})
 
 # vLLM's Cosmos3 model module: a vLLM without it does not serve Cosmos3, and there is nothing to fix.
 _COSMOS3_MODULE = "vllm.model_executor.models.cosmos3"
@@ -99,6 +102,9 @@ def _wrapper_replacing_processor_cls(processor_cls: type) -> type:
     """A subclass of *processor_cls* that replaces the whole video wrapper, not only the bare video token."""
 
     def __call__(self, *args, **kwargs):
+        videos = kwargs.get("videos", args[2] if len(args) > 2 else None)
+        if videos is None or (isinstance(videos, (list, tuple)) and not videos):
+            return processor_cls.__call__(self, *args, **kwargs)
         start = getattr(self, "vision_start_token", None) or VISION_START
         video = getattr(self, "video_token", None) or VIDEO_PAD
         end = getattr(self, "vision_end_token", None) or VISION_END
@@ -153,8 +159,8 @@ def _video_ids(info: Any) -> Optional[tuple[int, int, int]]:
     return None if None in ids else ids  # type: ignore[return-value]
 
 
-def _is_cosmos3(processor: Any, cosmos3_info: type) -> bool:
-    return isinstance(getattr(processor, "info", None), cosmos3_info)
+def _is_affected_info(info: Any) -> bool:
+    return info is not None and getattr(info.get_hf_config(), "model_type", None) in _AFFECTED_MODEL_TYPES
 
 
 def _with_wrapper_target(updates: Sequence[Any], wrapper: list[int]) -> list[Any]:
@@ -172,7 +178,7 @@ def _with_wrapper_target(updates: Sequence[Any], wrapper: list[int]) -> list[Any
 _PATCHED = False
 
 
-def ensure_cosmos3_video_wrapper_fix() -> None:
+def ensure_qwen_vl_video_wrapper_fix() -> None:
     global _PATCHED
     if _PATCHED:
         return
@@ -180,57 +186,61 @@ def ensure_cosmos3_video_wrapper_fix() -> None:
 
     try:
         cosmos3_info = _cosmos3_processing_info()
-    except Cosmos3NotServed as error:  # This vLLM does not serve Cosmos3: nothing to fix.
+    except Cosmos3NotServed as error:
         logger.debug("not patching Cosmos3 video prompts: %s", error)
-        _PATCHED = True
-        return
+        cosmos3_info = None
     if cosmos3_info is Qwen3VLProcessingInfo:
         raise RuntimeError("Cosmos3ProcessingInfo is Qwen3VLProcessingInfo: the fix would change every Qwen3-VL model")
 
-    orig_get_hf_processor = cosmos3_info.get_hf_processor
+    orig_get_hf_processor = Qwen3VLProcessingInfo.get_hf_processor
 
     def get_hf_processor(self, *args, **kwargs):
         processor = orig_get_hf_processor(self, *args, **kwargs)
-        if not getattr(type(processor), "_arctic_replaces_video_wrapper", False):
+        if _is_affected_info(self) and not getattr(type(processor), "_arctic_replaces_video_wrapper", False):
             processor.__class__ = _wrapper_replacing_processor_cls(type(processor))
         return processor
 
-    cosmos3_info.get_hf_processor = get_hf_processor
+    Qwen3VLProcessingInfo.get_hf_processor = get_hf_processor
 
-    # Patch Qwen3-VL's multimodal processor and any Cosmos3 one vLLM derives from it; the patched methods act only
-    # when the processor serves Cosmos3.
+    # Some Cosmos3 versions derive a separate multimodal processor.
     processor_classes = {Qwen3VLMultiModalProcessor}
-    module = importlib.import_module(cosmos3_info.__module__)
-    for value in vars(module).values():
-        if isinstance(value, type) and issubclass(value, Qwen3VLMultiModalProcessor):
-            processor_classes.add(value)
+    if cosmos3_info is not None:
+        module = importlib.import_module(cosmos3_info.__module__)
+        for value in vars(module).values():
+            if isinstance(value, type) and issubclass(value, Qwen3VLMultiModalProcessor):
+                processor_classes.add(value)
 
     for processor_cls in processor_classes:
         if "_get_prompt_updates" in vars(processor_cls) or processor_cls is Qwen3VLMultiModalProcessor:
-            _patch_get_prompt_updates(processor_cls, cosmos3_info)
+            _patch_get_prompt_updates(processor_cls)
         if processor_cls is Qwen3VLMultiModalProcessor or "_apply_prompt_updates" in vars(processor_cls):
-            _patch_apply_prompt_updates(processor_cls, cosmos3_info)
+            _patch_apply_prompt_updates(processor_cls)
     _PATCHED = True
 
 
-def _patch_get_prompt_updates(processor_cls: type, cosmos3_info: type) -> None:
+def _patch_get_prompt_updates(processor_cls: type) -> None:
     orig = processor_cls._get_prompt_updates
 
     def _get_prompt_updates(self, *args, **kwargs):
         updates = orig(self, *args, **kwargs)
-        if not _is_cosmos3(self, cosmos3_info) or (ids := _video_ids(self.info)) is None:
+        if not _is_affected_info(getattr(self, "info", None)) or (ids := _video_ids(self.info)) is None:
             return updates
         return _with_wrapper_target(updates, list(ids))
 
     processor_cls._get_prompt_updates = _get_prompt_updates
 
 
-def _patch_apply_prompt_updates(processor_cls: type, cosmos3_info: type) -> None:
+def _patch_apply_prompt_updates(processor_cls: type) -> None:
     orig = processor_cls._apply_prompt_updates
 
-    def _apply_prompt_updates(self, token_ids, *args, **kwargs):
-        if _is_cosmos3(self, cosmos3_info) and (ids := _video_ids(self.info)) is not None:
+    def _apply_prompt_updates(self, token_ids, mm_prompt_updates, *args, **kwargs):
+        if (
+            mm_prompt_updates
+            and any(mm_prompt_updates.get("video", ()))
+            and _is_affected_info(getattr(self, "info", None))
+            and (ids := _video_ids(self.info)) is not None
+        ):
             token_ids = wrap_bare_video_tokens(token_ids, *ids)
-        return orig(self, token_ids, *args, **kwargs)
+        return orig(self, token_ids, mm_prompt_updates, *args, **kwargs)
 
     processor_cls._apply_prompt_updates = _apply_prompt_updates
