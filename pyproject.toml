@@ -5,9 +5,11 @@ build-backend = "hatchling.build"
 [tool.uv.extra-build-dependencies]
 kvcached = ["torch==2.14.0"]
 
+[tool.uv.sources]
+# vLLM 0.35 adapter, pending kvcached 0.1.7. PyPI rejects git URLs in published metadata.
+kvcached = { git = "https://github.com/ovg-project/kvcached.git", rev = "b44e7d09086d975b8b04234a57b4ee10eb26f799" }
+
 [tool.hatch.metadata]
-# this is needed when we want to point to a github branch in `dependencies` - leave it enabled
-allow-direct-references = true
 license-files = [
   "LICENSE",
 ]
@@ -207,8 +209,8 @@ sft = [
 inference = [
     "exceptiongroup>=1.0; python_version < '3.11'",
     "fastapi",
-    # vLLM 0.35 adapter, pending kvcached 0.1.7. Pip source builds require torch and --no-build-isolation.
-    "kvcached @ git+https://github.com/ovg-project/kvcached.git@b44e7d09086d975b8b04234a57b4ee10eb26f799",
+    # uv installs the vLLM 0.35 adapter from [tool.uv.sources]; pip installs PyPI kvcached.
+    "kvcached>=0.1.6",
     "pydantic>=2.0",
     "ray",
     "tqdm",
