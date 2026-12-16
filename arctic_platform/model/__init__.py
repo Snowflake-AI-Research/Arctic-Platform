@@ -43,6 +43,7 @@ from arctic_platform.model.implementations.moe.config_validation import validate
 from arctic_platform.model.implementations.moe.conversion_cache import conversion_cache_is_node_local
 from arctic_platform.model.implementations.moe.conversion_cache import conversion_cache_ready
 from arctic_platform.model.implementations.moe.conversion_cache import resolve_conversion_cache_path
+from arctic_platform.model.implementations.moe.layers.moe import ROUTED_EXPERTS_DTYPE
 from arctic_platform.model.implementations.moe.layers.moe import ROUTER_REPLAY_FRESH
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
@@ -144,6 +145,7 @@ __all__ = [
     "register_loader",
     "register_patch",
     "resolve_conversion_cache_path",
+    "ROUTED_EXPERTS_DTYPE",
     "ROUTER_REPLAY_FRESH",
     "save_exported_state_dict",
     "select_loader",
