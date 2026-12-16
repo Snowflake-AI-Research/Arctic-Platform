@@ -50,6 +50,12 @@ def test_compatible_caller_settings_are_kept_and_the_input_is_not_mutated():
     )
 
 
+def test_a_prefill_chunk_alignment_that_is_a_multiple_of_ours_is_kept():
+    config = apply_vllm_aligned_sampler({"extra_env": {"ARCTIC_PREFILL_CHUNK_ALIGN": "2048"}})
+
+    assert config["extra_env"]["ARCTIC_PREFILL_CHUNK_ALIGN"] == "2048"
+
+
 @pytest.mark.parametrize(
     "given, field",
     [
@@ -57,6 +63,8 @@ def test_compatible_caller_settings_are_kept_and_the_input_is_not_mutated():
         ({"extra_env": {"ARCTIC_INFERENCE_ENABLED": "1"}}, "extra_env.ARCTIC_INFERENCE_ENABLED"),
         ({"enable_prefix_caching": True}, "enable_prefix_caching"),
         ({"extra_env": {"ARCTIC_MAMBA_BATCH_INVARIANT": "0"}}, "extra_env.ARCTIC_MAMBA_BATCH_INVARIANT"),
+        ({"extra_env": {"ARCTIC_PREFILL_CHUNK_ALIGN": "0"}}, "extra_env.ARCTIC_PREFILL_CHUNK_ALIGN"),
+        ({"extra_env": {"ARCTIC_PREFILL_CHUNK_ALIGN": "100"}}, "extra_env.ARCTIC_PREFILL_CHUNK_ALIGN"),
         ({"speculative_config": {"method": "mtp", "num_speculative_tokens": 1}}, "speculative_config"),
         ({"gdn_prefill_backend": "flashinfer"}, "gdn_prefill_backend"),
         ({"extra_engine_kwargs": {"compilation_config": {"mode": "VLLM_COMPILE"}}}, "compilation_config.mode"),

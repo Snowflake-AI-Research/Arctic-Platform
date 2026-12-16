@@ -25,6 +25,9 @@ worker exists.
 * decode-only full CUDA graphs without torch.compile: a graph replays the eager kernels, while compilation would fuse
   operators and change the arithmetic; prefill and mixed steps run eagerly;
 * no prefix caching: a cached prefix changes where a GatedDeltaNet state is resumed;
+* chunked prefill cut only at multiples of 128 tokens (:mod:`arctic_platform.inference.vllm.aligned_prefill_chunks`):
+  a GatedDeltaNet or Mamba-2 prefill resumed at a multiple of its chunk size (64, 128) gives an uncut prompt's bits,
+  so the trainer prefills each prompt whole, while a cut wherever the step's token budget runs out does not;
 * the Triton GatedDeltaNet prefill with its batch-invariant patches, and no packed recurrent decode;
 * Mamba-2 under batch invariance with its SSD prefill kernels pinned
   (:mod:`arctic_platform.inference.vllm.mamba_batch_invariance`);
@@ -47,10 +50,19 @@ SAMPLER_ENV = {
     # bf16 linears on cuBLASLt without split-K (arctic_platform.inference.vllm.cublaslt_linear); the trainer matches.
     "ARCTIC_VLLM_CUBLASLT_LINEAR": "1",
     "CUBLASLT_WORKSPACE_SIZE": "1",
+    # Any multiple of it is kept as given (_keeps_the_match).
+    "ARCTIC_PREFILL_CHUNK_ALIGN": "128",
 }
 COMPILATION_CONFIG = {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}
 # Graph modes that replay the eager kernels; "NONE" is the fully eager engine (exact too, slower).
 _EXACT_CUDAGRAPH_MODES = ("FULL_DECODE_ONLY", "NONE")
+
+
+def _keeps_the_match(key: str, given: Any) -> bool:
+    """Whether a caller's value of a :data:`SAMPLER_ENV` key, other than ours, preserves the match."""
+    if key == "ARCTIC_PREFILL_CHUNK_ALIGN":
+        return str(given).isdigit() and int(given) > 0 and int(given) % int(SAMPLER_ENV[key]) == 0
+    return False
 
 
 def apply_vllm_aligned_sampler(vllm_config: dict[str, Any]) -> dict[str, Any]:
@@ -63,7 +75,9 @@ def apply_vllm_aligned_sampler(vllm_config: dict[str, Any]) -> dict[str, Any]:
     env = dict(config.get("extra_env") or {})
     for key, value in SAMPLER_ENV.items():
         if key in env and str(env[key]) != value:
-            raise ValueError(f"numerics.vllm_aligned needs vllm_config.extra_env.{key}={value}, got {env[key]!r}")
+            if not _keeps_the_match(key, env[key]):
+                raise ValueError(f"numerics.vllm_aligned needs vllm_config.extra_env.{key}={value}, got {env[key]!r}")
+            continue
         env[key] = value
     config["extra_env"] = env
     if config.get("enable_prefix_caching"):
