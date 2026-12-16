@@ -103,7 +103,9 @@ def _vlm_config(*, spatial_merge_size: int = 1) -> Qwen3_5Config:
     )
 
 
-@pytest.mark.parametrize("kernel", ["convolution", "recurrence", "normalization"])
+@pytest.mark.parametrize(
+    "kernel", ["convolution", "recurrence", "hf-recurrence", "normalization", "normalization-gate"]
+)
 @pytest.mark.parametrize("value_heads", [2, 4], ids=["equal-heads", "grouped-heads"])
 def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, value_heads):
     def cuda_only_kernel(*args, **kwargs):
@@ -128,10 +130,14 @@ def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, v
     set_seed(0)
     config = _vlm_config().text_config
     config.linear_num_value_heads = value_heads
+    if kernel == "normalization-gate":
+        config.hidden_act = "relu"
     actual = hf_qwen3_5.Qwen3_5GatedDeltaNet(config, layer_idx=0)
     reference = copy.deepcopy(actual)
     actual.causal_conv1d_fn = cuda_only_kernel if kernel == "convolution" else None
     actual.chunk_gated_delta_rule = cuda_only_kernel if kernel == "recurrence" else torch_chunk_gated_delta_rule
+    if kernel == "hf-recurrence":
+        actual.chunk_gated_delta_rule = hf_qwen3_5.torch_chunk_gated_delta_rule
     if kernel == "normalization":
         actual.norm = CudaOnlyNorm(config.linear_value_head_dim, config.rms_norm_eps)
     reference.norm = hf_qwen3_5.Qwen3_5RMSNormGated(config.linear_value_head_dim, config.rms_norm_eps)

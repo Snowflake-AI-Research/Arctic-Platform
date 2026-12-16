@@ -42,7 +42,6 @@ from arctic_platform.model.implementations.moe.preserved_weights import capture_
 from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
-from arctic_platform.model.implementations.gpu.sp.gated_delta_net import kernel_groups_value_heads
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
 from arctic_platform.model.implementations.gpu.vllm_rounding import rms_norm_gated_fp32
 from arctic_platform.model.implementations.debug.determinism import CHECKPOINT_PRESERVE_RNG_STATE
@@ -190,7 +189,8 @@ def _patch_qwen3_5_linear_attn_varlen():
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         gated_delta_rule = self.chunk_gated_delta_rule
-        if not query.is_cuda and kernel_groups_value_heads(gated_delta_rule):
+        if not query.is_cuda and gated_delta_rule is not torch_chunk_gated_delta_rule:
+            # HF's torch fallback does not isolate packed sequences.
             gated_delta_rule = torch_chunk_gated_delta_rule
         query, key = repeat_query_key_for_value_heads(
             query, key, self.num_k_heads, self.num_v_heads, gated_delta_rule
@@ -214,7 +214,7 @@ def _patch_qwen3_5_linear_attn_varlen():
             core_attn_out = self.norm(core_attn_out, z)
         else:
             core_attn_out = rms_norm_gated_fp32(
-                core_attn_out, z, self.norm.weight, self.layer_norm_epsilon, self.activation
+                core_attn_out, z, self.norm.weight, self.layer_norm_epsilon, "silu"
             )
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
         return self.out_proj(core_attn_out)
