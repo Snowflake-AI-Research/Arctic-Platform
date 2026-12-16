@@ -225,7 +225,11 @@ def judge(sync: dict) -> Tuple[List[Mismatch], Dict[str, float]]:
             for name in set(sent) & set(received)
             if any(sent[name].get(f) != received[name].get(f) for f in _MANIFEST_FIELDS)
         )
-        dropped = sorted(name for name, entry in received.items() if not entry.get("destinations"))
+        dropped = sorted(
+            name
+            for name, entry in received.items()
+            if not entry.get("destinations") and (lora or entry.get("omitted_tower") is not True)
+        )
         destinations: Dict[str, dict] = record.get("destinations") or {}
         missing_destination_records = (
             sorted(

@@ -35,7 +35,7 @@ if "ray" not in sys.modules:
 if "vllm" not in sys.modules:
     vllm_module = types.ModuleType("vllm")
     vllm_module.__path__ = []
-    vllm_module.__version__ = "0.34.0"
+    vllm_module.__version__ = "0.35.0"
     config_module = types.ModuleType("vllm.config")
     scheduler_module = types.ModuleType("vllm.v1.core.sched.scheduler")
     loggers_module = types.ModuleType("vllm.v1.metrics.loggers")
@@ -310,6 +310,187 @@ class _FakeEngine:
 
     def receive_weights(self, in_row_blocks=None):
         yield from self._items
+
+
+@pytest.fixture
+def omitted_tower_model(monkeypatch):
+    class MissingTower(nn.Module):
+        def __init__(self, stage_name):
+            super().__init__()
+            self.stage_name = stage_name
+
+    module = types.ModuleType("vllm.model_executor.models.utils")
+    module.StageMissingLayer = MissingTower
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    class Model(nn.Module):
+        hf_to_vllm_mapper = SimpleNamespace(
+            map_name=lambda name: name.removeprefix("model.")
+        )
+
+        def __init__(self):
+            super().__init__()
+            self.visual = MissingTower("vision_tower")
+            self.language_model = nn.Linear(2, 2, bias=False)
+            self.calls = []
+
+        def load_weights(self, weights):
+            name, value = next(iter(weights))
+            self.calls.append(name)
+            if name == "language_model.weight":
+                self.language_model.weight.data.copy_(value)
+                return {name}
+            return set()
+
+    return Model()
+
+
+def test_omitted_tower_matcher_only_accepts_the_actual_tower(omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync.receiver import _omitted_tower_matcher
+
+    matches = _omitted_tower_matcher(omitted_tower_model)
+    assert matches("visual.blocks.0.weight")
+    assert matches("model.visual.blocks.0.weight")
+    assert not matches("visual_other.weight")
+    assert not matches("language_model.weight")
+    assert not matches("visual.blocks.0.lora_A.weight")
+
+
+def test_omitted_tower_still_records_received_bytes(omitted_tower_model):
+    from arctic_platform.debug.weight_sync import ShadowVerifier
+    from arctic_platform.debug.weight_sync import tensor_manifest
+    from arctic_platform.inference.server.weight_sync.receiver import maybe_record_omitted_weight
+
+    verifier = ShadowVerifier(omitted_tower_model, max_shadow_bytes=1024)
+    value = torch.tensor([3.0])
+    maybe_record_omitted_weight(verifier, "model.visual.weight", value)
+    received = verifier.finish()["received"]["model.visual.weight"]
+    assert received["sha256"] == tensor_manifest(value)["sha256"]
+    assert received["destinations"] == []
+    assert received["omitted_tower"] is True
+
+
+@pytest.mark.parametrize("source", ["visual.weight", "model.visual.weight"])
+def test_load_batched_skips_omitted_tower_but_checks_other_weights(monkeypatch, omitted_tower_model, source):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    class Writer:
+        def __init__(self, model, device):
+            pass
+
+        def loads_row_blocks(self, name):
+            return False
+
+        def destination_name(self, name):
+            return None
+
+    monkeypatch.setattr(utils, "_ShardAwareFusedWriter", Writer)
+    receiver = WeightSyncExtension()
+    receiver.device = torch.device("cpu")
+    engine = _FakeEngine([(source, torch.tensor([3.0])), ("language_model.weight", torch.ones(2, 2))])
+
+    loaded, received, applied, mapping, skipped = receiver._load_batched(omitted_tower_model, engine)
+    assert (loaded, received, applied) == (2, 13.0, 4.0)
+    assert mapping == {"language_model.weight": ["language_model.weight"]}
+    assert skipped == [source]
+    assert omitted_tower_model.calls == ["language_model.weight"]
+
+    with pytest.raises(AssertionError, match="unknown.weight"):
+        receiver._load_batched(omitted_tower_model, _FakeEngine([("unknown.weight", torch.ones(1))]))
+
+
+def test_load_fp8_skips_omitted_tower_and_keeps_transport_checksum(monkeypatch, omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    class Updater:
+        pending = 0
+        unplaced = ()
+        names = []
+
+        def __init__(self, model, dtype, device, *, source_config=None):
+            pass
+
+        def feed(self, name, tensor):
+            self.names.append(name)
+
+    monkeypatch.setattr(utils, "_FP8InplaceUpdater", Updater)
+    receiver = SimpleNamespace(device=torch.device("cpu"), model_config=SimpleNamespace(dtype=torch.bfloat16))
+    engine = _FakeEngine([("model.visual.weight", torch.tensor([3.0])), ("language_model.weight", torch.tensor([2.0]))])
+
+    assert WeightSyncExtension._load_fp8(receiver, omitted_tower_model, engine) == (2, 13.0)
+    assert Updater.names == ["language_model.weight"]
+
+
+def test_load_direct_skips_omitted_tower_and_checks_other_weights(monkeypatch, omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    omitted_tower_model.hf_to_vllm_mapper = None
+
+    class Writer:
+        def __init__(self, model, device):
+            self.model = model
+
+        def get_view(self, name):
+            return self.model.language_model.weight.data if name == "language_model.weight" else None
+
+        def get_destination(self, name):
+            return name if name == "language_model.weight" else None
+
+    monkeypatch.setattr(utils, "_DirectParamWriter", Writer)
+    receiver = WeightSyncExtension()
+    receiver.device = torch.device("cpu")
+    engine = _FakeEngine([("visual.weight", torch.tensor([3.0])), ("language_model.weight", torch.ones(2, 2))])
+
+    assert receiver._load_direct(omitted_tower_model, engine) == (
+        2, 13.0, 4.0, {"language_model.weight": ["language_model.weight"]}, ["visual.weight"]
+    )
+    with pytest.raises(AssertionError, match="unknown.weight"):
+        receiver._load_direct(omitted_tower_model, _FakeEngine([("unknown.weight", torch.ones(1))]))
+
+
+def test_direct_zero_copy_passes_omitted_tower_filter(monkeypatch, omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    class Writer:
+        def __init__(self, model, device):
+            pass
+
+        def all_keys(self):
+            return []
+
+    class Engine:
+        def receive_weights_direct(self, views, *, is_omitted):
+            assert is_omitted("model.visual.weight")
+            assert not is_omitted("unknown.weight")
+            return {"params_loaded": 1, "orphan": 0}
+
+    monkeypatch.setattr(utils, "_DirectParamWriter", Writer)
+    assert WeightSyncExtension._load_direct_zero_copy(
+        SimpleNamespace(device=torch.device("cpu")), omitted_tower_model, Engine()
+    ) == 1
+
+
+def test_direct_receive_drains_omitted_and_unexpected_weights():
+    from arctic_platform.inference.server.weight_sync.engine import NCCLEngine
+
+    engine = object.__new__(NCCLEngine)
+    engine.is_sender = False
+    engine.device = torch.device("cpu")
+    engine._nccl_stream = SimpleNamespace(synchronize=lambda: None)
+    engine._meta_bufs = [torch.zeros(1, dtype=torch.uint8)]
+    engine._data_bufs = [torch.zeros(16, dtype=torch.uint8)]
+    entries = [
+        {"name": name, "nbytes": 4, "shape": [1], "dtype": "torch.float32"}
+        for name in ("visual.weight", "unknown.weight")
+    ]
+    batches = iter([{"is_last": False, "tensors": entries}, {"is_last": True}])
+    engine._parse_meta = lambda index: next(batches)
+    received = []
+    engine._recv_buf = lambda buf, stream: received.append(buf.numel())
+
+    result = engine.receive_weights_direct({}, is_omitted=lambda name: name.startswith("visual."))
+    assert (result["params_loaded"], result["orphan"]) == (2, 1)
+    assert received == [1, 4, 4, 1]
 
 
 def test_load_direct_tracks_canonical_destinations_and_fusion(monkeypatch):

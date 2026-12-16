@@ -240,7 +240,10 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
 
 @pytest.mark.parametrize("width", [1, 2], ids=["routes", "routes+further"])  # rows per position; one routes
 @pytest.mark.parametrize("has_parent", [False, True], ids=["first-turn", "continuation"])
-def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent, width):
+def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent, width, monkeypatch):
+    import vllm.envs
+
+    monkeypatch.setattr(vllm.envs, "VLLM_USE_FUSED_MOE_GROUPED_TOPK", False)
     ensure_router_replay_vllm_patches()
     worker = InferenceWorker()
     worker.state, worker._force_routes_enabled, worker._route_layers = WorkerLifecycleState.READY, True, 1
@@ -253,6 +256,8 @@ def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_p
         prompt = prompt_input["prompt_token_ids"]
         req = Request(request_id, prompt, params, None)
         connector = object.__new__(AuxOutputSchedulerConnector)
+        connector._computed_from = {}
+        connector._block_size = connector._hash_block_size = 16
         req.num_computed_tokens = 2
         first = NewRequestData.from_request(req, (), prompt)
         assert not (first.sampling_params.extra_args or {}).get(FORCED_ROUTES_KEY)

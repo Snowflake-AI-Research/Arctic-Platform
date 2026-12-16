@@ -15,8 +15,8 @@
 
 from importlib.metadata import requires
 
-VLLM_VERSION_034 = "0.34.0"
-SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_034,)
+VLLM_VERSION_035 = "0.35.0"
+SUPPORTED_VLLM_VERSIONS = (VLLM_VERSION_035,)
 
 
 def get_compatible_vllm_version():

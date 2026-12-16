@@ -39,12 +39,11 @@ def _package_identity() -> str:
 def apply_required_vllm_patches() -> None:
     global _ran_patch_helpers
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
-    from arctic_platform.inference.vllm.cross_node_symm_mem import ensure_cross_node_symm_mem_guard
     from arctic_platform.inference.vllm.qwen_vl_video_wrapper import ensure_qwen_vl_video_wrapper_fix
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
-    from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
+    from arctic_platform.inference.vllm.flashinfer_sparse_mla_plan import ensure_flashinfer_sparse_mla_plan
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
@@ -66,11 +65,11 @@ def apply_required_vllm_patches() -> None:
         ensure_spec_decode_grammar_fix,
         ensure_deepseek_v41_lora,
         ensure_dense_prompt_logprobs_patch,
+        ensure_flashinfer_sparse_mla_plan,
         apply_hybrid_state_fixes,
         ensure_tp_spec_decode_sync,
         ensure_sparse_mla_verify_rows_skip_mha,
         apply_sparse_topk_order_fix,
-        ensure_glm5next_lora,
         ensure_kv_group_size_patch,
         ensure_packed_kv_pages_patch,
         ensure_window_prefix_hits_patch,
@@ -79,7 +78,6 @@ def apply_required_vllm_patches() -> None:
         ensure_mamba_completion_refresh,
         ensure_kda_spec_single_state_patch,
         ensure_qwen_vl_video_wrapper_fix,
-        ensure_cross_node_symm_mem_guard,
     )
     for patch in patches:
         patch()

@@ -26,6 +26,7 @@ from functools import cache
 
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.request import Request
@@ -44,8 +45,8 @@ class SchedulerDecodedTailPatch(ArcticPatch[Scheduler]):
         if finished and coordinator.enable_partial_hash_hits:
             for manager in coordinator.single_type_managers:
                 # R-SWA recycles decode gaps and HiSparse publishes only after host writeback.
-                if type(manager) is FullAttentionManager and manager.kv_cache_spec.prefix_cacheable:
-                    cacheable = coordinator.get_num_cacheable_tokens(settled, manager.kv_cache_group_id)
+                if type(manager) is FullAttentionManager and manager.prefix_cacheable(manager.manager_config):
+                    cacheable = coordinator.get_num_cacheable_tokens(settled)
                     _cache_computed_tail(manager, request, cacheable)
                     routes = self.aux_output_connector
                     if routes is not None and routes._manager is manager:
@@ -75,7 +76,9 @@ def _cache_computed_tail(manager: FullAttentionManager, request: Request, cachea
 def _retain_partial_routes(routes: AuxOutputSchedulerConnector, request: Request, cacheable: int) -> None:
     grain = routes._hash_block_size
     per_block = routes._block_size // grain
-    prompt_limit = request.num_prompt_tokens - int(not routes._manager.use_eagle)
+    prompt_limit = get_reusable_prefix_length(
+        request.num_prompt_tokens, num_hash_lookahead_tokens=routes._block_pool.num_hash_lookahead_tokens
+    )
     for limit in (min(prompt_limit, cacheable), cacheable):
         end = min(limit // grain, len(request.block_hashes))
         count = end % per_block
