@@ -195,13 +195,13 @@ def is_media_prompt(prompt) -> bool:
     return isinstance(prompt, dict) and "multi_modal_data" in prompt
 
 
-# Prompt token-id bounds: at most this many ids, each in [0, MAX_TOKEN_ID).
-MAX_PROMPT_TOKENS = 131072
+# Prompt token-id bounds: at most this many ids (a 1M-token engine's window), each in [0, MAX_TOKEN_ID).
+MAX_PROMPT_TOKENS = 1048576
 MAX_TOKEN_ID = 2**31
 
 
 def valid_token_ids(token_ids) -> bool:
-    """Whether *token_ids* is a list of 1..131072 ints in [0, 2**31)."""
+    """Whether *token_ids* is a list of 1..MAX_PROMPT_TOKENS ints in [0, 2**31)."""
     return (
         isinstance(token_ids, list)
         and 0 < len(token_ids) <= MAX_PROMPT_TOKENS
@@ -223,7 +223,7 @@ def validate_media_prompt(prompt: dict) -> dict:
     if is_token_tensor(token_ids):
         token_ids = check_token_tensor(token_ids).tolist()
     if not valid_token_ids(token_ids):
-        raise ValueError("Media prompt_token_ids must be 1..131072 nonnegative token IDs")
+        raise ValueError(f"Media prompt_token_ids must be 1..{MAX_PROMPT_TOKENS} nonnegative token IDs")
     media = prompt.get("multi_modal_data")
     if not isinstance(media, dict) or not media:
         raise ValueError("A media prompt needs a non-empty multi_modal_data dict; send token ids as a list")
