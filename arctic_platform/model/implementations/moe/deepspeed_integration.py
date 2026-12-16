@@ -278,7 +278,8 @@ def build_iter_full_hf_weights(model: nn.Module):
         return frozenset(names)
 
     def iterator(*, include_skipped: bool = False):
-        is_master = not dist.is_initialized() or dist.get_rank() == 0
+        # Ordinary exports keep requiring a process group; only a checkpoint export may run without one.
+        is_master = (include_skipped and not dist.is_initialized()) or dist.get_rank() == 0
         by_layer, skipped = selected_layers(include_skipped)
 
         def export_layer(index: int, tensors: list[tuple[str, torch.Tensor]]):
