@@ -100,7 +100,12 @@ with _vllm_stand_in():
     from arctic_platform.inference.server.replica_pool import ReplicaPool
     from arctic_platform.inference.server.worker import InferenceWorker
 
-OmniWorkerClass = OmniInferenceWorker.__ray_metadata__.modified_class
+OmniWorkerClass = OmniInferenceWorker
+
+
+def _actor_source(actor_cls):
+    """The worker class a ``ray.remote`` actor class wraps."""
+    return actor_cls.__ray_metadata__.modified_class.__ray_actor_class__
 
 
 @dataclasses.dataclass
@@ -246,7 +251,7 @@ class _Recorded:
         self.engine_kwargs = None
 
         def make_worker(pool, replica_idx=None):
-            self.made.append(pool._worker_cls)
+            self.made.append(_actor_source(pool._worker_cls))
             return object()
 
         async def initialize_workers(pool, engine_kwargs, extra_env):
@@ -281,15 +286,15 @@ def test_the_rl_servers_sampling_pool_takes_the_omni_worker_for_vllm_omni(monkey
     state = _rl_server_state(monkeypatch, sampling_gpus=2)
     _run(state.initialize({"job_type": "sampling", "model_name": "org/t2i", "vllm_config": {"engine": "vllm_omni"}}))
 
-    assert state.sampling_pool._worker_cls is OmniInferenceWorker
+    assert _actor_source(state.sampling_pool._worker_cls) is OmniInferenceWorker
     assert recorded.made == [OmniInferenceWorker, OmniInferenceWorker]
     assert recorded.engine_kwargs["num_gpus"] == 1
 
     # A vLLM job on the same pool, after the first is gone, gets the vLLM worker back.
     state.sampling_pool._reset_lifecycle_state()
-    assert state.sampling_pool._worker_cls is InferenceWorker
+    assert _actor_source(state.sampling_pool._worker_cls) is InferenceWorker
     _run(state.initialize({"job_type": "sampling", "model_name": "org/llm", "vllm_config": {}}))
-    assert state.sampling_pool._worker_cls is InferenceWorker
+    assert _actor_source(state.sampling_pool._worker_cls) is InferenceWorker
     assert recorded.made[2:] == [InferenceWorker, InferenceWorker]
 
 

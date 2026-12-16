@@ -545,7 +545,6 @@ def _release_after_decode(done: Any, slots: asyncio.Semaphore) -> None:
     slots.release()
 
 
-@ray.remote
 class OmniInferenceWorker:
     """Ray actor that hosts an in-process vLLM-Omni engine for text-to-image and video."""
 
