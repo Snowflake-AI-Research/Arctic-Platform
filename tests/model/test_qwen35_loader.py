@@ -353,7 +353,7 @@ def test_preserved_sidecar_releases_tensor_before_reading_next(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     preserved = SimpleNamespace(names=frozenset({"mtp.0", "mtp.1"}), weights=weights())
-    iterator = mtp_weights.finish_preserved_weight_export(preserved, set(), description="MTP")
+    iterator = mtp_weights.finish_preserved_weight_export(preserved, description="MTP")
     for _, tensor in iterator:
         del tensor
     gc.collect()
@@ -435,7 +435,7 @@ def test_qwen_hf_export_without_include_skipped_never_reads_mtp_sidecar(monkeypa
     assert calls == [("ordinary", False)]
 
 
-def test_qwen_full_hf_export_validates_mtp_first_and_appends_after_ordinary_stream(monkeypatch):
+def test_qwen_full_hf_export_streams_mtp_before_ordinary_stream(monkeypatch):
     import torch
 
     from arctic_platform.model.implementations.qwen35 import deepspeed_integration as qwen
@@ -474,12 +474,12 @@ def test_qwen_full_hf_export_validates_mtp_first_and_appends_after_ordinary_stre
 
     exported = list(qwen._build_iter_full_hf_weights_with_mtp(model)(include_skipped=True))
 
-    assert exported == [("model.weight", ordinary_tensor), ("mtp.fc.weight", mtp_tensor)]
+    assert exported == [("mtp.fc.weight", mtp_tensor), ("model.weight", ordinary_tensor)]
     assert events == [
         ("sidecar-validated",),
+        ("sidecar-start",),
         ("ordinary-start", True),
         ("ordinary-exhausted",),
-        ("sidecar-start",),
     ]
 
 
