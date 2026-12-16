@@ -73,6 +73,8 @@ class _PerRankManifest:
     ``staging_bytes`` is set by a sender whose TX cache is not on the NCCL
     device: the GPU bytes it can stage per round. ``supports_staged_rounds``
     is that field's handshake.
+    ``supports_active_sender_budgets`` negotiates excluding senders absent
+    from the transfer plan when selecting the shared staging budget.
     ``token_ranges`` lets a receiver ask for one ``[start, end)`` slice of a
     capture's token axis per sid (a sid it omits arrives whole), and
     ``supports_token_ranges`` is that field's handshake.
@@ -91,6 +93,7 @@ class _PerRankManifest:
     supports_staged_rounds: bool = False
     token_ranges: dict[str, tuple[int, int]] | None = None
     supports_token_ranges: bool = False
+    supports_active_sender_budgets: bool = False
 
 
 @dataclass(frozen=True)
@@ -224,13 +227,20 @@ def _plan_rounds(
 
     Pure function of the gathered manifests and the plan, so every rank
     derives the same rounds. When a sender advertised ``staging_bytes``, each
-    sender's ops fill consecutive rounds of at most the smallest advertised
-    budget (a capture larger than the budget goes alone), keeping plan order,
+    sender's ops fill consecutive rounds of at most the smallest participating
+    sender's budget (a capture larger than the budget goes alone), keeping plan order,
     so each sender/receiver pair posts its ops in the same order on both
     sides. With no budget advertised, or a peer whose planner predates rounds
-    (it runs one fused op), the plan is a single round.
+    (it runs one fused op), the plan is a single round. Older peers use all
+    advertised budgets, including those of senders absent from the plan.
     """
-    budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
+    active_senders = {op.sender_rank for op in plan}
+    active_only = all(getattr(m, "supports_active_sender_budgets", False) for m in manifests)
+    budgets = [
+        m.staging_bytes
+        for m in manifests
+        if m.staging_bytes and (not active_only or m.rank in active_senders)
+    ]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
         return [plan]
     budget = min(budgets)
@@ -502,6 +512,7 @@ class RouterReplayGroup:
             staging_bytes=self._round_budget() if stages else None,
             supports_staged_rounds=True,
             supports_token_ranges=True,
+            supports_active_sender_budgets=True,
         )
 
     def _round_budget(self) -> int:
@@ -529,6 +540,7 @@ class RouterReplayGroup:
             supports_staged_rounds=True,
             token_ranges=None if token_ranges is None else dict(token_ranges),
             supports_token_ranges=True,
+            supports_active_sender_budgets=True,
         )
 
     def _exchange_manifest(

@@ -162,6 +162,7 @@ def _sender_manifest(rank, held):
     return _PerRankManifest(
         role="sender", rank=rank, held=list(held), shapes={sid: [1, 2, 2] for sid in held},
         supports_allow_missing=True, supports_staged_rounds=True, supports_token_ranges=True,
+        supports_active_sender_budgets=True,
     )
 
 
@@ -169,6 +170,7 @@ def _receiver_manifest(rank, needed, token_ranges=None):
     return _PerRankManifest(
         role="receiver", rank=rank, needed=list(needed), supports_allow_missing=True,
         supports_staged_rounds=True, token_ranges=token_ranges, supports_token_ranges=True,
+        supports_active_sender_budgets=True,
     )
 
 
