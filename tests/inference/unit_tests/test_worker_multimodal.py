@@ -304,8 +304,8 @@ def test_bad_media_prompts_never_reach_vllm(prompt):
         asyncio.run(worker.generate(prompt, {"max_tokens": 1}))
 
 
-def test_long_media_prompt_reaches_vllm_and_one_over_the_cap_does_not():
-    from arctic_platform.inference.server.media_prompts import MAX_PROMPT_TOKENS
+def test_long_media_prompt_reaches_vllm_and_one_over_the_media_bound_does_not():
+    from arctic_platform.inference.server.media_prompts import MAX_MEDIA_PROMPT_TOKENS, MAX_PROMPT_TOKENS, valid_token_ids
 
     # A long agent context (370k ids) with one image is a valid media prompt; one id past the cap is refused.
     long_ids = [1] * 370_000 + [IMAGE_PAD, 2]
@@ -317,9 +317,11 @@ def test_long_media_prompt_reaches_vllm_and_one_over_the_cap_does_not():
 
     worker = _new_worker()
     worker._generate_once = fail_generate_once
-    over = {"prompt_token_ids": [1] * MAX_PROMPT_TOKENS + [IMAGE_PAD], "multi_modal_data": {"image": IMAGE}}
+    over = {"prompt_token_ids": [1] * MAX_MEDIA_PROMPT_TOKENS + [IMAGE_PAD], "multi_modal_data": {"image": IMAGE}}
     with pytest.raises(ValueError, match="prompt_token_ids"):
         asyncio.run(worker.generate(over, {"max_tokens": 1}))
+    # Token-id prompts elsewhere (the streaming path) keep the 131,072 bound.
+    assert not valid_token_ids([1] * (MAX_PROMPT_TOKENS + 1))
 
 
 @pytest.mark.parametrize("enable_thinking", [None, False, True])
