@@ -301,6 +301,34 @@ def test_a_sequence_scores_the_same_alone_and_packed(fake_vllm):
     )
 
 
+class _SavedTensors:
+    def __init__(self, *tensors):
+        self.saved_tensors = tensors
+
+
+@pytest.mark.parametrize("activation", ["silu_and_mul", "relu_squared"])
+def test_the_mlp_activation_backward_in_row_pieces_is_the_whole_one(monkeypatch, activation):
+    torch.manual_seed(0)
+    x = torch.randn(2, 7, 8, dtype=torch.bfloat16)
+    if activation == "silu_and_mul":
+        function, grad = ops._SiluAndMul, torch.randn(2, 7, 4, dtype=torch.bfloat16)
+        reference = lambda x: F.silu(x[..., :4]) * x[..., 4:]  # noqa: E731
+    else:
+        function, grad = ops._ReluSquared, torch.randn(2, 7, 8, dtype=torch.bfloat16)
+        reference = lambda x: F.relu(x) ** 2  # noqa: E731
+
+    monkeypatch.setattr(ops, "_BACKWARD_ROWS", 3)
+    pieces = function.backward(_SavedTensors(x), grad)
+    monkeypatch.setattr(ops, "_BACKWARD_ROWS", 1 << 20)
+    whole = function.backward(_SavedTensors(x), grad)
+    x32 = x.float().requires_grad_(True)
+    reference(x32).backward(grad.float())
+
+    assert pieces.shape == x.shape and pieces.dtype == x.dtype
+    assert torch.equal(pieces, whole)
+    torch.testing.assert_close(pieces.float(), x32.grad, rtol=1e-2, atol=1e-2)
+
+
 def test_packed_layout_gives_each_sequence_its_own_pages():
     position_ids = torch.cat([torch.arange(n) for n in (5, 17, 1)]).unsqueeze(0)
 

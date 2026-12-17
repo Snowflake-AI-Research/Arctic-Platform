@@ -432,6 +432,11 @@ def rotary_cos_sin_cache(
     return torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(dtype)
 
 
+# Rows per piece of the MLP activations' fp32 backward: whole, it holds several fp32 copies of the
+# [tokens, 2 x intermediate] activation at once, tens of GiB on a long-context micro-batch.
+_BACKWARD_ROWS = 4096
+
+
 class _SiluAndMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -445,13 +450,16 @@ class _SiluAndMul(torch.autograd.Function):
     def backward(ctx, grad_out):
         (x,) = ctx.saved_tensors
         half = x.shape[-1] // 2
-        gate = x[..., :half].float()
-        up = x[..., half:].float()
-        sigmoid = torch.sigmoid(gate)
-        grad = grad_out.float()
-        grad_gate = grad * up * sigmoid * (1.0 + gate * (1.0 - sigmoid))
-        grad_up = grad * gate * sigmoid
-        return torch.cat((grad_gate, grad_up), dim=-1).to(x.dtype)
+        rows, grads = x.reshape(-1, x.shape[-1]), grad_out.reshape(-1, half)
+        out = torch.empty_like(rows)
+        for start in range(0, rows.shape[0], _BACKWARD_ROWS):
+            piece = slice(start, start + _BACKWARD_ROWS)
+            gate, up = rows[piece, :half].float(), rows[piece, half:].float()
+            sigmoid = torch.sigmoid(gate)
+            grad = grads[piece].float()
+            out[piece, :half] = grad * up * sigmoid * (1.0 + gate * (1.0 - sigmoid))
+            out[piece, half:] = grad * gate * sigmoid
+        return out.view_as(x)
 
 
 class _ReluSquared(torch.autograd.Function):
@@ -466,7 +474,12 @@ class _ReluSquared(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         (x,) = ctx.saved_tensors
-        return (grad_out.float() * 2.0 * torch.relu(x.float())).to(x.dtype)
+        rows, grads = x.reshape(-1, x.shape[-1]), grad_out.reshape(-1, x.shape[-1])
+        out = torch.empty_like(rows)
+        for start in range(0, rows.shape[0], _BACKWARD_ROWS):
+            piece = slice(start, start + _BACKWARD_ROWS)
+            out[piece] = grads[piece].float() * 2.0 * torch.relu(rows[piece].float())
+        return out.view_as(x)
 
 
 def relu_squared(x: torch.Tensor) -> torch.Tensor:
