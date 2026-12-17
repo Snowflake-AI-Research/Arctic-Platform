@@ -164,26 +164,55 @@ HF_PREFIX = "model.layers.0.mlp.experts"
 CKPT_PREFIX = "model.llm.layers.0.mlp.experts"
 
 
+def _as_halves(tensors):
+    """The checkpoint's experts with w13 (values and scales) as [gate | up] halves instead of interleaved rows."""
+    return {
+        name: torch.cat((value[:, 0::2], value[:, 1::2]), dim=1) if name.startswith("w13") else value
+        for name, value in tensors.items()
+    }
+
+
+def _moved(tensors, generator):
+    """The checkpoint after a small training step, in MXFP8 form (what a sync of trained weights sends)."""
+    from arctic_platform.common.mxfp8 import encode_mxfp8
+
+    moved = {}
+    for name in ("w13_weight", "w2_weight"):
+        weight = decode_mxfp8(tensors[name], tensors[name + "_scale"])
+        weight = weight * (1 + 0.02 * torch.randn(weight.shape, generator=generator))
+        moved[name], moved[name + "_scale"] = encode_mxfp8(weight.bfloat16())
+    return moved
+
+
 class _PlainExperts(nn.Module):
     """MXFP8 experts as a plain module: no ``RoutedExperts`` API, so ``_ShardAwareFusedWriter`` skips them."""
 
-    def __init__(self, dtype=torch.float8_e4m3fn):
+    def __init__(self, dtype=torch.float8_e4m3fn, held=None):
         super().__init__()
-        for name, value in _checkpoint(torch.Generator().manual_seed(0)).items():
-            value = torch.zeros_like(value, dtype=dtype) if not name.endswith("_scale") else torch.zeros_like(value)
-            self.register_parameter(name, nn.Parameter(value, requires_grad=False))
+        for name, value in (held or _checkpoint(torch.Generator().manual_seed(0))).items():
+            if held is None:
+                value = torch.zeros_like(value, dtype=None if name.endswith("_scale") else dtype)
+            self.register_parameter(name, nn.Parameter(value.clone(), requires_grad=False))
 
 
 class _Sampler(nn.Module):
-    """An MXFP8 sampler whose ``load_weights`` takes the checkpoint's names only (``checkpoint_loader``) or none."""
+    """An MXFP8 sampler whose ``load_weights`` takes the checkpoint's names only (``checkpoint_loader``) or none.
 
-    def __init__(self, checkpoint_loader=True, dtype=torch.float8_e4m3fn, path=HF_PREFIX):
+    ``halves``: it keeps w13 as [gate | up] halves, and its checkpoint loader de-interleaves. ``hf_values_loader``:
+    its loader also takes an expert under the hf name, placing the values only (never the scales)."""
+
+    def __init__(
+        self, checkpoint_loader=True, dtype=torch.float8_e4m3fn, path=HF_PREFIX, held=None, halves=False,
+        hf_values_loader=False,
+    ):
         super().__init__()
         self.checkpoint_loader = checkpoint_loader
+        self.halves = halves
+        self.hf_values_loader = hf_values_loader
         self.model = nn.Module()
         self.model.layers = nn.ModuleList([nn.Module()])
         self.model.layers[0].mlp = nn.Module()
-        self.model.layers[0].mlp.experts = _PlainExperts(dtype)
+        self.model.layers[0].mlp.experts = _PlainExperts(dtype, held)
         if path != HF_PREFIX:
             self.model.layers[0].mlp.experts = nn.Module()
             self.model.layers[0].mlp.other = _PlainExperts(dtype)
@@ -197,9 +226,15 @@ class _Sampler(nn.Module):
         loaded = set()
         for name, tensor in weights:
             self.offered.append((name, tensor.dtype))
+            leaf = name.rsplit(".", 1)[1]
             if self.checkpoint_loader and name.startswith(CKPT_PREFIX + "."):
-                getattr(self.experts, name.rsplit(".", 1)[1]).data.copy_(tensor)
-                loaded.add(f"{HF_PREFIX}.{name.rsplit('.', 1)[1]}")
+                if self.halves and leaf.startswith("w13"):
+                    tensor = torch.cat((tensor[:, 0::2], tensor[:, 1::2]), dim=1)
+                getattr(self.experts, leaf).data.copy_(tensor)
+                loaded.add(f"{HF_PREFIX}.{leaf}")
+            elif self.hf_values_loader and name.startswith(HF_PREFIX + ".") and not leaf.endswith("_scale"):
+                getattr(self.experts, leaf).data.copy_(tensor.to(torch.float8_e4m3fn))
+                loaded.add(name)
         return loaded
 
 
@@ -208,25 +243,67 @@ def _hf_form(tensors):
     return {name: decode_mxfp8(tensors[name], tensors[name + "_scale"]).bfloat16() for name in names}
 
 
-@pytest.mark.parametrize("checkpoint_loader", [True, False], ids=["sampler_loader", "in_place_copy"])
+def _sent(tensors, form):
+    if form == "hf":
+        return {f"{HF_PREFIX}.{n}": t for n, t in _hf_form(tensors).items()}
+    return {f"{CKPT_PREFIX}.{n}": t for n, t in tensors.items()}
+
+
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
 @pytest.mark.parametrize("form", ["hf", "mxfp8"])
-def test_mxfp8_sampler_places_both_forms_exactly(checkpoint_loader, form):
+def test_mxfp8_sampler_loader_places_both_forms_exactly(form, halves):
+    """The checkpoint (interleaved w13) through the sampler's own loader lands byte exact in the sampler's layout."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     tensors = _checkpoint(torch.Generator().manual_seed(4))
-    model = _Sampler(checkpoint_loader)
+    model = _Sampler(halves=halves)
     fallback = _MXFP8ExpertFallback(model)
     assert fallback.active
-    sent = (
-        {f"{HF_PREFIX}.{n}": t for n, t in _hf_form(tensors).items()}
-        if form == "hf"
-        else {f"{CKPT_PREFIX}.{n}": t for n, t in tensors.items()}
-    )
-    for name, tensor in sent.items():
+    for name, tensor in _sent(tensors, form).items():
         assert fallback.load(name, tensor)
-    _assert_holds(model.experts, tensors)
-    if checkpoint_loader and form == "hf":
+    _assert_holds(model.experts, _as_halves(tensors) if halves else tensors)
+    if form == "hf":
         assert {name for name, _ in model.offered} == {f"{CKPT_PREFIX}.{n}" for n in tensors}
+
+
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+def test_mxfp8_in_place_copy_keeps_the_samplers_w13_layout(form, halves):
+    """No loader takes the experts: the copy lays the interleaved w13 out as the served parameter does."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    served = _checkpoint(torch.Generator().manual_seed(4))
+    model = _Sampler(checkpoint_loader=False, held=_as_halves(served) if halves else served)
+    trained = _moved(served, torch.Generator().manual_seed(5))
+    fallback = _MXFP8ExpertFallback(model)
+    for name, tensor in _sent(trained, form).items():
+        assert fallback.load(name, tensor)
+    _assert_holds(model.experts, _as_halves(trained) if halves else trained)
+
+
+def test_mxfp8_in_place_copy_refuses_a_w13_whose_layout_it_cannot_tell():
+    """A zeroed (unserved) sampler parameter says nothing about its gate/up layout: refuse rather than guess."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    tensors = _checkpoint(torch.Generator().manual_seed(4))
+    fallback = _MXFP8ExpertFallback(_Sampler(checkpoint_loader=False))
+    with pytest.raises(ValueError, match="mxfp8"):
+        fallback.load(f"{CKPT_PREFIX}.w13_weight", tensors["w13_weight"])
+    assert fallback.load(f"{CKPT_PREFIX}.w2_weight", tensors["w2_weight"])
+
+
+def test_a_loader_that_places_bf16_values_without_scales_is_not_a_load():
+    """The sampler's loader takes a BF16 expert under its hf name but never its scales: the fallback does not count
+    that, and the served experts end up byte exact, scales included."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    served = _checkpoint(torch.Generator().manual_seed(4))
+    trained = _moved(served, torch.Generator().manual_seed(6))
+    model = _Sampler(checkpoint_loader=False, held=served, hf_values_loader=True)
+    fallback = _MXFP8ExpertFallback(model)
+    for name, tensor in _sent(trained, "hf").items():
+        assert fallback.load(name, tensor)
+    _assert_holds(model.experts, trained)
 
 
 def test_mxfp8_sampler_refuses_an_unplaceable_expert_naming_mxfp8():
@@ -269,13 +346,26 @@ def test_load_batched_on_an_mxfp8_sampler_loads_both_forms(form):
     receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
     tensors = _checkpoint(torch.Generator().manual_seed(6))
     model = _Sampler()
-    sent = (
-        [(f"{HF_PREFIX}.{n}", t) for n, t in _hf_form(tensors).items()]
-        if form == "hf"
-        else [(f"{CKPT_PREFIX}.{n}", t) for n, t in tensors.items()]
-    )
+    sent = list(_sent(tensors, form).items())
     loaded, _, _, mappings, skipped = receiver.WeightSyncExtension._load_batched(
         SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent)
     )
     assert loaded == len(sent) and skipped == [] and set(mappings) == {name for name, _ in sent}
     _assert_holds(model.experts, tensors)
+
+
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+def test_load_batched_hands_interleaved_w13_to_the_expert_loader_as_gate_and_up(form):
+    """A ``RoutedExperts`` sampler keeps w13 as [gate | up]: the checkpoint's interleaved rows land de-interleaved,
+    byte exact with their scales, never split down the middle."""
+    from types import SimpleNamespace
+
+    receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
+    tensors = _checkpoint(torch.Generator().manual_seed(7))
+    model = _Model()
+    sent = list(_sent(tensors, form).items())
+    loaded, _, _, mappings, skipped = receiver.WeightSyncExtension._load_batched(
+        SimpleNamespace(device=torch.device("cpu")), model, _Engine(sent)
+    )
+    assert loaded == len(sent) and skipped == [] and set(mappings) == {name for name, _ in sent}
+    _assert_holds(model.experts, _as_halves(tensors))
