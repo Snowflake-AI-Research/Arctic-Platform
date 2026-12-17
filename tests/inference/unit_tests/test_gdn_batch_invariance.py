@@ -62,6 +62,13 @@ def fake_modules(monkeypatch):
     for name in ("vllm.v1", "vllm.v1.attention", "vllm.v1.attention.backends"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.gdn_attn", gdn_attn)
+    gdn_layer = types.ModuleType("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
+    gdn_layer.gdn_prefill_conv_supported = lambda *args: True
+    for name in ("vllm.model_executor", "vllm.model_executor.layers", "vllm.model_executor.layers.mamba",
+                 "vllm.model_executor.layers.mamba.gdn"):  # fmt: skip
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, gdn_layer.__name__, gdn_layer)
+    sys.modules["vllm.model_executor.layers.mamba.gdn"].qwen_gdn_linear_attn = gdn_layer
 
     monkeypatch.setattr(gdn_batch_invariance, "_PINNED", False)
     monkeypatch.setattr(gdn_batch_invariance, "_APPLIED", False)
@@ -87,3 +94,10 @@ def test_patch_is_opt_in(fake_modules, monkeypatch):
     gdn_batch_invariance.ensure_gdn_batch_invariance()
     assert backend.supports_batch_invariance() is True
     assert all(kernel.fn.configs == ["a"] for kernel in kernels.values())
+
+
+def test_a_prefill_only_step_keeps_the_conv_apart_from_the_post_conv_prep(fake_modules):
+    gdn_layer = sys.modules["vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"]
+    assert gdn_batch_invariance.unfuse_gdn_prefill_conv() is True
+    assert gdn_layer.gdn_prefill_conv_supported(object(), object(), object(), 128, 128) is False
+    assert gdn_batch_invariance.unfuse_gdn_prefill_conv() is False

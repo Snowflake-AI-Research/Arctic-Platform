@@ -16,10 +16,11 @@
 """Opt-in: let GatedDeltaNet hybrids run under ``VLLM_BATCH_INVARIANT=1``.
 
 vLLM refuses batch-invariant mode for the GDN backend. Its kernels are
-row-local except for two shape-dependent choices: Triton autotuning in the
-vendored FLA ops, and the gated RMSNorm's rows-per-block tiling. Pinning both
-makes a token's result independent of how many tokens share the call, which
-is what the ``vllm_aligned`` trainer forward relies on. The trainer calls
+row-local except for three batch-dependent choices: Triton autotuning in the
+vendored FLA ops, the gated RMSNorm's rows-per-block tiling, and the fused
+prefill conv a step without decodes takes. Fixing all three makes a token's
+result independent of the batch it is computed in, which is what the
+``vllm_aligned`` trainer forward relies on. The trainer calls
 :func:`pin_gdn_kernels` too, so both processes run the same tile configs.
 """
 
@@ -80,6 +81,27 @@ def pin_gdn_kernels() -> int:
     return pinned
 
 
+def _no_fused_prefill_conv(*args, **kwargs) -> bool:
+    return False
+
+
+def unfuse_gdn_prefill_conv() -> bool:
+    """Keep every GatedDeltaNet prefill on ``causal_conv1d_fn`` and ``fused_post_conv_prep``; returns whether vLLM
+    could fuse them.
+
+    vLLM 0.35 runs the conv and the post-conv prep of a step that only prefills as one kernel
+    (``gdn_prefill_conv``), and those of a step that also decodes as two. They round differently, so a prompt's
+    result would depend on whether its step decoded anything.
+    """
+    try:
+        from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    except ImportError:
+        return False
+    supported = getattr(qwen_gdn_linear_attn, "gdn_prefill_conv_supported", _no_fused_prefill_conv)
+    qwen_gdn_linear_attn.gdn_prefill_conv_supported = _no_fused_prefill_conv
+    return supported is not _no_fused_prefill_conv
+
+
 def ensure_gdn_batch_invariance() -> None:
     global _APPLIED
     if _APPLIED or not gdn_batch_invariance_requested():
@@ -88,4 +110,5 @@ def ensure_gdn_batch_invariance() -> None:
 
     GDNAttentionBackend.supports_batch_invariance = classmethod(lambda cls: True)
     pin_gdn_kernels()
+    unfuse_gdn_prefill_conv()
     _APPLIED = True
