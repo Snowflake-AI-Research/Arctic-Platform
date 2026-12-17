@@ -410,6 +410,7 @@ def _final_engine_payload(cfg: dict) -> dict:
     for name in ("master_addr", "master_port", "zone_id", "init_event_url", "worker_event_url", "init_status_url"):
         payload.pop(name, None)
     payload.pop("_sp_model_parallelism_metadata", None)
+    payload.pop("_job_media", None)
     return payload
 
 
