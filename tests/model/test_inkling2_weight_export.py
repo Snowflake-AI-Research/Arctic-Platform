@@ -261,16 +261,22 @@ def test_sync_export_layout_follows_the_sampler_and_restores_the_model():
 
 
 @pytest.mark.parametrize("layout", ["bf16", "mxfp8", "full"])
-def test_trainer_export_matches_the_receiver_fixture(layout):
+def test_trainer_export_matches_the_receiver_fixture(layout, tmp_path):
     """The vLLM-side sync test feeds ``fixtures/inkling2_export_*.safetensors`` as the trainer's export; the trainer
-    must still emit exactly those names, in that order, with those bits."""
+    must still emit exactly those names, in that order, with those bits. The export runs as the fixture was made: in a
+    child on PyTorch's portable CPU kernels (``make_inkling2_export.exported``), so the seeded init is the same on
+    every host (x86's AVX2 ``normal_`` can differ from it by an fp32 ulp, which flips bf16 bits)."""
     from safetensors import safe_open
 
     from tests.inference.weight_sync.fixtures import make_inkling2_export as fixture
 
     with safe_open(str(fixture.FIXTURES / f"inkling2_export_{layout}.safetensors"), "pt") as f:
         expected = [(name, f.get_tensor(name)) for name in f.metadata()["order"].split(",")]
-    actual = fixture.full_export() if layout == "full" else fixture.trainer_export(layout)
+    actual = fixture.exported(layout, tmp_path / f"{layout}.safetensors")
     assert [name for name, _ in actual] == [name for name, _ in expected]
     for (name, value), (_, want) in zip(actual, expected):
+        assert value.device.type == "cpu", name
+        if value.dtype == want.dtype and value.shape == want.shape:
+            differ = int((value.contiguous().view(torch.uint8) != want.contiguous().view(torch.uint8)).sum())
+            name = f"{name}: {differ} of {want.numel() * want.element_size()} bytes differ"
         assert_same_bits(value, want, name)

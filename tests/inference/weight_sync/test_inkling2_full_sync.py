@@ -11,6 +11,7 @@ source), with Humming replaced by a recorder of its inputs; the GPU test runs th
 from __future__ import annotations
 
 import ast
+import contextlib
 import types
 
 import pytest
@@ -24,6 +25,87 @@ from arctic_platform.inference.server.weight_sync.inkling2 import Inkling2SyncLo
 from arctic_platform.inference.server.weight_sync.inkling2 import served_expert_layout  # noqa: E402
 
 LAYERS, EXPERTS, HIDDEN, INTER = 2, 8, 64, 32
+# The Hopper tests' widths: vLLM's ``HummingExperts`` (``ops/moe_sm90.py``) pads n to a multiple of 256 and k to 128 and
+# asserts nothing was padded, so each expert GEMM's n and k must already be multiples (w13: n = 2 * inter, k = hidden;
+# w2: n = hidden, k = inter). The served model has 4608 / 2304.
+WIDE_HIDDEN, WIDE_INTER = 256, 128
+WIDE = dict(hidden_size=WIDE_HIDDEN, intermediate_size=WIDE_INTER)
+
+
+@contextlib.contextmanager
+def _default_dtype(dtype):
+    """Builds under *dtype* as vLLM's loader builds a model under ``model_config.dtype``."""
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(old)
+
+
+def _wide_export(kind, tmp_path):
+    """The tiny trainer's real sync export at the Hopper widths (``tiny_config(**WIDE)``), made in a child process
+    (``fixtures/make_inkling2_export.py``): ``"bf16"`` / ``"mxfp8"`` (gate and experts of layers 0-1, as the committed
+    fixtures) or ``"text"`` (every text tensor, ``"mxfp8"`` layout)."""
+    from tests.inference.weight_sync.fixtures import make_inkling2_export as fixture
+
+    return fixture.exported(kind, tmp_path / f"wide_{kind}.safetensors", **WIDE)
+
+
+def _vllm_configs(hf_config, quant):
+    """vLLM configs for building the real ``Inkling2ForConditionalGeneration`` without a checkpoint on disk: the
+    ``vllm_config`` the model is given, and the current one its layers read (``get_current_vllm_config()``; e.g.
+    ``InklingConvState`` reads ``model_config.dtype`` and supports bfloat16 only). Both carry one model config; build the
+    model under ``_default_dtype(model_config.dtype)``. Attach it to the current config with ``_attach`` only after
+    ``initialize_model_parallel``, which reads the current ``model_config`` (``is_moe``) and treats None as MoE."""
+    from vllm.config import DeviceConfig
+    from vllm.config import VllmConfig
+
+    # Fields read: ``dtype`` (``InklingConvState``, bf16 only), ``head_dtype`` (``LogitsProcessor``: the lm_head dtype,
+    # the model dtype unless overridden), and the model's own ``hf_config`` / ``enable_prompt_embeds`` /
+    # ``multimodal_config``.
+    model_config = types.SimpleNamespace(
+        hf_config=hf_config, dtype=torch.bfloat16, head_dtype=torch.bfloat16, enable_prompt_embeds=False,
+        multimodal_config=None,
+    )
+    vllm_config = types.SimpleNamespace(
+        model_config=model_config, quant_config=quant, parallel_config=types.SimpleNamespace(pipeline_parallel_size=1),
+        lora_config=None,
+    )
+    current = VllmConfig(device_config=DeviceConfig("cuda"))
+    return vllm_config, current
+
+
+def _new_forward_context(current):
+    """Before each build: the layers register themselves by name in the current config's
+    ``compilation_config.static_forward_context`` (``InklingConvState``, ``get_current_vllm_config()``) and refuse a
+    name already there, so a second model under one config needs an empty context. These tests never run a forward
+    or bind a KV cache, which is what reads the context."""
+    current.compilation_config.static_forward_context.clear()
+
+
+def _loaded_rows(model, name, param):
+    """The rows of *param* a checkpoint loads: all of them, except ``attn.qkvr.weight``, whose last slice is padding."""
+    if not name.endswith(".attn.qkvr.weight"):
+        return param.shape[0]
+    from vllm.distributed import get_tensor_model_parallel_world_size
+
+    # vLLM attention.py:226-238: qkvr's slices are q, r, gate_attn, attn_sink_proj, k, v and a pad to a multiple of
+    # 8 rows for cuBLAS alignment, which no checkpoint name maps to (model.py:539-544) and whose outputs are discarded.
+    modules = dict(model.named_modules())
+    attn, qkvr = modules[name.removesuffix(".qkvr.weight")], modules[name.removesuffix(".weight")]
+    sizes = list(getattr(attn, "split_sizes", None) or qkvr.output_sizes)
+    shards = {shard for new, shard in type(model)._shards.values() if "qkvr" in new}
+    assert len(sizes) in (len(shards), len(shards) + 1), (name, sizes, shards)
+    tp = get_tensor_model_parallel_world_size()
+    rows = sum(size // tp for size in sizes[: len(shards)])
+    assert param.shape[0] == sum(size // tp for size in sizes), (name, tuple(param.shape), sizes)
+    return rows
+
+
+def _attach(current, vllm_config):
+    """VllmConfig builds its model config from a model path; this tiny config has none, so it is attached after."""
+    object.__setattr__(current, "model_config", vllm_config.model_config)
 
 
 def _vllm_name_rules() -> tuple[tuple, dict]:
@@ -40,15 +122,15 @@ def _vllm_name_rules() -> tuple[tuple, dict]:
     return rules["_renames"], rules["_shards"]
 
 
-def _config():
+def _config(hidden=HIDDEN, inter=INTER):
     return types.SimpleNamespace(
         n_routed_experts=EXPERTS, num_experts_per_tok=2, mlp_gate_softcap=0.0, mlp_up_softcap=0.0,
-        hidden_size=HIDDEN, intermediate_size=INTER, use_gate_bias=True, route_scale=1.0, n_shared_experts=0,
+        hidden_size=hidden, intermediate_size=inter, use_gate_bias=True, route_scale=1.0, n_shared_experts=0,
         num_hidden_layers=LAYERS,
     )
 
 
-def _sampler_class():
+def _sampler_class(hidden=HIDDEN, inter=INTER):
     renames, shards = _vllm_name_rules()
 
     class Layer(nn.Module):
@@ -60,18 +142,18 @@ def _sampler_class():
         def __init__(self, config):
             super().__init__()
             self.embed_tokens = nn.Module()
-            self.embed_tokens.weight = nn.Parameter(torch.empty(16, HIDDEN, dtype=torch.bfloat16), requires_grad=False)
+            self.embed_tokens.weight = nn.Parameter(torch.empty(16, hidden, dtype=torch.bfloat16), requires_grad=False)
             self.layers = nn.ModuleList(Layer(config) for _ in range(LAYERS))
             # A quantized (fp8) non-expert parameter, which no BF16 tensor may be cast into raw.
             self.fp8_proj = nn.Module()
-            self.fp8_proj.weight = nn.Parameter(torch.empty(4, HIDDEN, dtype=torch.float8_e4m3fn), requires_grad=False)
+            self.fp8_proj.weight = nn.Parameter(torch.empty(4, hidden, dtype=torch.float8_e4m3fn), requires_grad=False)
 
     class Inkling2ForConditionalGeneration(nn.Module):
         _renames, _shards = renames, shards
 
         def __init__(self):
             super().__init__()
-            self.text_config = _config()
+            self.text_config = _config(hidden, inter)
             self.visual = None
             self.model = Body(self.text_config)
 
@@ -106,22 +188,23 @@ def humming(monkeypatch):
     monkeypatch.setattr(moe_sm90, "HummingExperts", _RecordedHumming)
 
 
-def _checkpoint(seed):
+def _checkpoint(seed, hidden=HIDDEN, inter=INTER):
     """Checkpoint-form (``"mxfp8"`` export layout) expert tensors: ``model.llm.*`` names, E4M3 + UE8M0 scales."""
     g = torch.Generator().manual_seed(seed)
     out = {}
     for i in range(LAYERS):
-        for leaf, shape in (("w13_weight", (EXPERTS, 2 * INTER, HIDDEN)), ("w2_weight", (EXPERTS, HIDDEN, INTER))):
-            bf16 = torch.randn(shape, generator=g).to(torch.bfloat16)
+        for leaf, shape in (("w13_weight", (EXPERTS, 2 * inter, hidden)), ("w2_weight", (EXPERTS, hidden, inter))):
+            # Drawn on CPU with a CPU generator: the same values on every host, also inside a ``torch.device`` context.
+            bf16 = torch.randn(shape, generator=g, device="cpu").to(torch.bfloat16)
             name = f"model.llm.layers.{i}.mlp.experts.{leaf}"
             out[name], out[name + "_scale"] = encode_mxfp8(bf16)
             out[name + "#bf16"] = bf16
     return out
 
 
-def _fresh(checkpoint, process):
+def _fresh(checkpoint, process, hidden=HIDDEN, inter=INTER):
     """A sampler loaded from *checkpoint* by the experts' own loaders, as vLLM's ``load_weights`` does."""
-    model = _sampler_class()()
+    model = _sampler_class(hidden, inter)()
     params = dict(model.named_parameters())
     for name, tensor in checkpoint.items():
         if name.endswith("#bf16"):
@@ -318,16 +401,19 @@ def test_trainer_export_syncs_layer_by_layer(tp, humming, layout, rank):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="Humming experts: Hopper"
 )
 @pytest.mark.parametrize("layout", ["mxfp8", "bf16"])
-def test_real_humming_is_refreshed_in_place_on_hopper(tp, layout):
+def test_real_humming_is_refreshed_in_place_on_hopper(tp, layout, tmp_path):
     """On H100/H200: vLLM's real ``HummingExperts`` after a sync hold the bytes a fresh load builds, at the addresses
-    the captured CUDA graphs read."""
+    the captured CUDA graphs read. At the Hopper widths (``WIDE``): the trainer's real export at those widths."""
     tp(1, 2)
+    # The checkpoints are built on CPU (seeded CPU generator, CPU encode) and moved; only the model is built on CUDA.
+    old = {n: t.cuda() for n, t in _checkpoint(1, WIDE_HIDDEN, WIDE_INTER).items()}
+    new = {n: t.cuda() for n, t in _wide_export("mxfp8", tmp_path) if ".experts." in n}
     with torch.device("cuda"):
-        model = _fresh({n: t.cuda() for n, t in _checkpoint(1).items()}, process=True)
-        expected = _served(_fresh({n: t.cuda() for n, t in _trainer_export("mxfp8") if ".experts." in n}, process=True))
+        model = _fresh(old, process=True, hidden=WIDE_HIDDEN, inter=WIDE_INTER)
+        expected = _served(_fresh(new, process=True, hidden=WIDE_HIDDEN, inter=WIDE_INTER))
     before = {key: value.data_ptr() for key, value in _served(model).items()}
     loader = Inkling2SyncLoader(model)
-    for name, tensor in _trainer_export(layout):
+    for name, tensor in _wide_export(layout, tmp_path):
         if ".experts." in name:
             for first in range(0, EXPERTS, 3):
                 loader.load(name, tensor[first : first + 3].cuda(), first)
@@ -387,14 +473,12 @@ def test_weight_export_layout_is_asked_of_the_engine_workers(tp):
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="vLLM Inkling 2 on Hopper"
 )
-def test_real_inkling2_model_syncs_the_trainer_export_on_hopper():
+def test_real_inkling2_model_syncs_the_trainer_export_on_hopper(tmp_path):
     """vLLM's real ``Inkling2ForConditionalGeneration`` (tiny, TP1, all experts MXFP8) after its Humming repack: the
     trainer's MXFP8 export, received layer by layer, leaves Humming equal to a fresh load, in place. Not run off GPU
     (its attention ops need NVIDIA gluon)."""
     import os
 
-    from vllm.config import DeviceConfig
-    from vllm.config import VllmConfig
     from vllm.config import set_current_vllm_config
     from vllm.distributed import parallel_state
     from vllm.models.inkling2.configs import Inkling2MMConfig
@@ -402,29 +486,28 @@ def test_real_inkling2_model_syncs_the_trainer_export_on_hopper():
     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
 
     port = os.environ.setdefault("ARCTIC_TEST_INKLING2_PORT", "29533")
-    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cuda"))):
+    text = dict(
+        vocab_size=64, hidden_size=WIDE_HIDDEN, num_hidden_layers=LAYERS, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=16, d_rel=4, rel_extent=16, local_layer_ids=[0], sliding_window_size=8, n_layers_per_attn_res_block=1,
+        n_routed_experts=EXPERTS, num_experts_per_tok=2, intermediate_size=WIDE_INTER, model_max_length=1024,
+    )
+    config = Inkling2MMConfig(text_config=text, architectures=["Inkling2ForConditionalGeneration"])
+    tensors = [f"model.llm.layers.{i}.mlp.experts.{w}_weight" for i in range(LAYERS) for w in ("w13", "w2")]
+    quant = Inkling2QuantConfig({"model": {"parameter_groups": [{"compute_dtype": "mxfp8", "tensors": tensors}]}})
+    vllm_config, current = _vllm_configs(config, quant)
+    with set_current_vllm_config(current):
         if not parallel_state.model_parallel_is_initialized():
             parallel_state.init_distributed_environment(
                 world_size=1, rank=0, local_rank=0, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="nccl"
             )
             parallel_state.initialize_model_parallel(1, 1)
-        text = dict(
-            vocab_size=64, hidden_size=HIDDEN, num_hidden_layers=LAYERS, num_attention_heads=4, num_key_value_heads=2,
-            head_dim=16, d_rel=4, rel_extent=16, local_layer_ids=[0], sliding_window_size=8, n_layers_per_attn_res_block=1,
-            n_routed_experts=EXPERTS, num_experts_per_tok=2, intermediate_size=INTER, model_max_length=1024,
-        )
-        config = Inkling2MMConfig(text_config=text, architectures=["Inkling2ForConditionalGeneration"])
-        tensors = [f"model.llm.layers.{i}.mlp.experts.{w}_weight" for i in range(LAYERS) for w in ("w13", "w2")]
-        quant = Inkling2QuantConfig({"model": {"parameter_groups": [{"compute_dtype": "mxfp8", "tensors": tensors}]}})
-        vllm_config = types.SimpleNamespace(
-            model_config=types.SimpleNamespace(hf_config=config, enable_prompt_embeds=False, multimodal_config=None),
-            quant_config=quant, parallel_config=types.SimpleNamespace(pipeline_parallel_size=1), lora_config=None,
-        )
-        export = [(n, t.cuda()) for n, t in _trainer_export("mxfp8")]
+        _attach(current, vllm_config)
+        export = [(n, t.cuda()) for n, t in _wide_export("mxfp8", tmp_path)]
         experts = {n: t for n, t in export if ".experts." in n}
 
         def build(checkpoint):
-            with torch.device("cuda"):
+            _new_forward_context(current)
+            with torch.device("cuda"), _default_dtype(vllm_config.model_config.dtype):
                 model = Inkling2ForConditionalGeneration(vllm_config=vllm_config)
             params = dict(model.named_parameters())
             for name, tensor in checkpoint.items():
@@ -435,7 +518,7 @@ def test_real_inkling2_model_syncs_the_trainer_export_on_hopper():
                     module.process_weights_after_loading()
             return model
 
-        old = {n: t.cuda() for n, t in _checkpoint(1).items() if not n.endswith("#bf16")}
+        old = {n: t.cuda() for n, t in _checkpoint(1, WIDE_HIDDEN, WIDE_INTER).items() if not n.endswith("#bf16")}
         model, expected = build(old), _served(build(experts))
         before = {key: value.data_ptr() for key, value in _served(model).items()}
         loader = Inkling2SyncLoader(model)
@@ -448,7 +531,8 @@ def test_real_inkling2_model_syncs_the_trainer_export_on_hopper():
             assert value.data_ptr() == before[key], key
             assert torch.equal(value.view(torch.uint8), expected[key].view(torch.uint8)), key
         gate = dict(export)["model.llm.layers.1.mlp.gate.bias"]
-        assert torch.equal(model.model.layers[1].mlp.gate.bias, gate.float())
+        # Exact in fp32: the bias parameter's dtype (fp32 or bf16) holds the bf16 wire value exactly either way.
+        assert torch.equal(model.model.layers[1].mlp.gate.bias.float(), gate.float())
 
 
 def test_worker_refusal_leads_the_reported_failure():
@@ -537,48 +621,48 @@ def test_visual_sync_through_the_real_vision_encoder(vllm_tp1):
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="vLLM Inkling 2 on Hopper"
 )
-def test_real_inkling2_model_syncs_every_text_tensor_the_trainer_exports_on_hopper():
+def test_real_inkling2_model_syncs_every_text_tensor_the_trainer_exports_on_hopper(tmp_path):
     """vLLM's real ``Inkling2ForConditionalGeneration`` on the trainer's tiny config: every text tensor of the
     trainer's export (embed, attention shards into ``qkvr`` and ``attn_norm``, ``attn_queries`` / ``mlp_queries``,
     norms, router, MXFP8 experts, lm_head), one per call, leaves every parameter and the Humming experts equal to
-    vLLM's own one-call ``load_weights`` of the same tensors. Not run off GPU."""
+    vLLM's own one-call ``load_weights`` of the same tensors. At the Hopper widths (``WIDE``): the committed full fixture
+    is 64 wide, which Humming does not serve, so the trainer's real text export at ``tiny_config(**WIDE)`` is made in a
+    child process. Not run off GPU."""
     import os
 
-    from vllm.config import DeviceConfig
-    from vllm.config import VllmConfig
     from vllm.config import set_current_vllm_config
     from vllm.distributed import parallel_state
     from vllm.models.inkling2.configs import Inkling2MMConfig
     from vllm.models.inkling2.nvidia.model import Inkling2ForConditionalGeneration
     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
 
-    export = [(n, t.cuda()) for n, t in _full_export() if not n.startswith("model.visual.")]
-    # tests/model/test_inkling2_training.py tiny_config, which the fixture was exported from (trainer-only keys out).
+    export = [(n, t.cuda()) for n, t in _wide_export("text", tmp_path)]
+    assert not any(n.startswith("model.visual.") for n, _ in export)
+    # tests/model/test_inkling2_training.py tiny_config(**WIDE), which the export is made from (trainer-only keys out).
     text = dict(
-        vocab_size=64, unpadded_vocab_size=61, hidden_size=64, num_hidden_layers=5, num_attention_heads=4,
+        vocab_size=64, unpadded_vocab_size=61, hidden_size=WIDE_HIDDEN, num_hidden_layers=5, num_attention_heads=4,
         num_key_value_heads=2, head_dim=16, swa_num_attention_heads=2, swa_num_key_value_heads=1, sliding_window_size=8,
         local_layer_ids=[0, 1, 3, 4], d_rel=4, rel_extent=16, log_scaling_n_floor=4, qk_l2_clip_threshold=2.0,
         rel_l2_clip_threshold=1.0, sconv_kernel_size=4, n_layers_per_attn_res_block=2, n_routed_experts=8,
-        num_experts_per_tok=2, intermediate_size=32, mlp_gate_softcap=1.0, mlp_up_softcap=2.0, route_scale=2.0,
+        num_experts_per_tok=2, intermediate_size=WIDE_INTER, mlp_gate_softcap=1.0, mlp_up_softcap=2.0, route_scale=2.0,
         final_logit_softcapping=3.0,
     )
     port = os.environ.setdefault("ARCTIC_TEST_INKLING2_PORT", "29534")
-    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cuda"))):
+    config = Inkling2MMConfig(text_config=text, architectures=["Inkling2ForConditionalGeneration"])
+    experts = [n for n, _ in export if n.endswith(("experts.w13_weight", "experts.w2_weight"))]
+    quant = Inkling2QuantConfig({"model": {"parameter_groups": [{"compute_dtype": "mxfp8", "tensors": experts}]}})
+    vllm_config, current = _vllm_configs(config, quant)
+    with set_current_vllm_config(current):
         if not parallel_state.model_parallel_is_initialized():
             parallel_state.init_distributed_environment(
                 world_size=1, rank=0, local_rank=0, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="nccl"
             )
             parallel_state.initialize_model_parallel(1, 1)
-        config = Inkling2MMConfig(text_config=text, architectures=["Inkling2ForConditionalGeneration"])
-        experts = [n for n, _ in export if n.endswith(("experts.w13_weight", "experts.w2_weight"))]
-        quant = Inkling2QuantConfig({"model": {"parameter_groups": [{"compute_dtype": "mxfp8", "tensors": experts}]}})
-        vllm_config = types.SimpleNamespace(
-            model_config=types.SimpleNamespace(hf_config=config, enable_prompt_embeds=False, multimodal_config=None),
-            quant_config=quant, parallel_config=types.SimpleNamespace(pipeline_parallel_size=1), lora_config=None,
-        )
+        _attach(current, vllm_config)
 
         def build(tensors):
-            with torch.device("cuda"):
+            _new_forward_context(current)
+            with torch.device("cuda"), _default_dtype(vllm_config.model_config.dtype):
                 model = Inkling2ForConditionalGeneration(vllm_config=vllm_config)
             # vLLM's whole-checkpoint loader takes each tensor in its parameter's dtype (a real checkpoint's fp32
             # router bias; the bf16 trainer sends bf16, which the sync converts).
@@ -605,7 +689,8 @@ def test_real_inkling2_model_syncs_every_text_tensor_the_trainer_exports_on_hopp
         expected = dict(reference.named_parameters())
         for name, param in model.named_parameters():
             if param.numel():
-                assert torch.equal(param.view(torch.uint8), expected[name].view(torch.uint8)), name
+                rows = _loaded_rows(model, name, param)
+                assert torch.equal(param[:rows].view(torch.uint8), expected[name][:rows].view(torch.uint8)), name
         reference_served = _served(reference)
         for key, value in _served(model).items():
             assert value.data_ptr() == before[key], key
