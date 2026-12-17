@@ -17,6 +17,7 @@
 
 Module and parameter names follow the official checkpoint (``model.llm.`` becomes ``model.``), except the routed
 experts, which use AP's ``w1``/``w3``/``w2`` for the checkpoint's interleaved ``w13_weight`` and ``w2_weight``.
+A config with a ``vision_config`` adds the vision tower at ``model.visual`` (``vision_inkling2.py``).
 """
 
 from __future__ import annotations
@@ -38,6 +39,10 @@ from arctic_platform.model.implementations.fp8 import grouped_expert_lora_rows
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
 from arctic_platform.model.implementations.inkling2.configuration_inkling2 import Inkling2TextConfig
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2LayerScale
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionConfig
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionEmbeddings
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionTower
 from arctic_platform.model.implementations.inkling.attention import relative_attention
 from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeRL
 from arctic_platform.model.implementations.moe.distributed.ep_backend import uses_dispatch_ep
@@ -525,6 +530,9 @@ class Inkling2TextModel(nn.Module):
         self.layers = nn.ModuleList(Inkling2DecoderLayer(config, index) for index in range(config.num_hidden_layers))
         self.attn_res = Inkling2AttnRes(config)
         self.norm = Inkling2RMSNorm(config.hidden_size, config.rms_norm_eps)
+        vision = getattr(config, "vision_config", None)
+        if vision is not None:
+            self.visual = Inkling2VisionTower(Inkling2VisionConfig.from_dict(vision, config.hidden_size))
 
     def _batch(self, hidden, attention_mask, position_ids):
         size, length = hidden.shape[:2]
@@ -632,6 +640,16 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         elif isinstance(module, GroupedExperts):
             for parameter in (module.w1, module.w2, module.w3):
                 nn.init.normal_(parameter, std=std)
+        elif isinstance(module, nn.LayerNorm):
+            nn.init.ones_(module.weight)
+            nn.init.zeros_(module.bias)
+        elif isinstance(module, Inkling2VisionEmbeddings):
+            for parameter in (module.position_embedding, module.class_embedding, module.cls_position_embedding):
+                nn.init.normal_(parameter, std=std)
+        elif isinstance(module, Inkling2LayerScale):
+            nn.init.constant_(module.gamma, 0.1)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            nn.init.zeros_(module.bias)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -750,6 +768,8 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         for module in self.modules():
             if isinstance(module, Inkling2MoE):
                 module.tokens_per_expert.zero_()
+            elif isinstance(module, Inkling2VisionTower):
+                module.init_buffers_post_meta()
 
     @staticmethod
     def vllm_lora_tensors(tensors):
