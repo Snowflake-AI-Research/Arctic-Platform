@@ -8,10 +8,12 @@ registry and helpers are kept for parity with prime-rl.
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib import metadata
 from typing import Any
 
 import torch
 import torch.nn as nn
+from packaging.version import Version
 from transformers.configuration_utils import PretrainedConfig
 
 
@@ -230,7 +232,16 @@ def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
 
 # FlashAttention-4's SM100 backward before 4.0.0b30 (Dao-AILab/flash-attention#2698) fails to compile, or writes wrong
 # dK/dV, for a head size that is not a multiple of this, such as the 72 of the Qwen3.5 and Qwen3.6 vision towers.
+# Remove keep_unaligned_heads_off_flash_attention_4 once every environment has flash-attn-4 4.0.0b30 or later.
 _FLASH_ATTENTION_4_HEAD_DIM_MULTIPLE = 32
+_FLASH_ATTENTION_4_FIXED_VERSION = Version("4.0.0b30")
+
+
+def _flash_attention_4_mishandles_unaligned_heads() -> bool:
+    try:
+        return Version(metadata.version("flash-attn-4")) < _FLASH_ATTENTION_4_FIXED_VERSION
+    except metadata.PackageNotFoundError:
+        return True
 
 
 def keep_unaligned_heads_off_flash_attention_4(vision_encoder: nn.Module) -> None:
@@ -238,10 +249,13 @@ def keep_unaligned_heads_off_flash_attention_4(vision_encoder: nn.Module) -> Non
 
     A job's ``attn_implementation`` reaches the vision tower of a composite model too. The tower runs in backward on
     every microbatch of a media job (``DummyVisionForwardMixin``), so a head size FlashAttention-4 cannot train fails
-    the first training step even when no batch carries media.
+    the first training step even when no batch carries media. flash-attn-4 4.0.0b30 and later train such head sizes,
+    so the tower keeps FlashAttention-4 there.
     """
     config = getattr(vision_encoder, "config", None)
     if getattr(config, "_attn_implementation", None) != "flash_attention_4":
+        return
+    if not _flash_attention_4_mishandles_unaligned_heads():
         return
     num_heads = getattr(config, "num_heads", None) or getattr(config, "num_attention_heads", None)
     hidden_size = getattr(config, "hidden_size", None)

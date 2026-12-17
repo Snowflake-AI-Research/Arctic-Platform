@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from arctic_platform.common.deepspeed_engine import initialize_training_engine
+from arctic_platform.model.implementations.moe import vlm
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
@@ -238,8 +239,22 @@ class _VisionTower(nn.Module):
         ("sdpa", {"hidden_size": 1152, "num_heads": 16}, "sdpa"),
     ],
 )
-def test_only_unaligned_flash_attention_4_vision_heads_move_to_sdpa(attn_implementation, dims, expected):
+def test_only_unaligned_flash_attention_4_vision_heads_move_to_sdpa(monkeypatch, attn_implementation, dims, expected):
+    monkeypatch.setattr(vlm.metadata, "version", lambda _name: "4.0.0b28")
     vision = _VisionTower(attn_implementation, **dims)
+
+    keep_unaligned_heads_off_flash_attention_4(vision)
+
+    assert vision.config._attn_implementation == expected
+
+
+@pytest.mark.parametrize(
+    "installed, expected",
+    [("4.0.0b28", "sdpa"), ("4.0.0b29", "sdpa"), ("4.0.0b30", "flash_attention_4"), ("4.0.1", "flash_attention_4")],
+)
+def test_flash_attention_4_with_the_upstream_fix_keeps_unaligned_vision_heads(monkeypatch, installed, expected):
+    monkeypatch.setattr(vlm.metadata, "version", lambda _name: installed)
+    vision = _VisionTower("flash_attention_4", hidden_size=1152, num_heads=16)
 
     keep_unaligned_heads_off_flash_attention_4(vision)
 
@@ -263,7 +278,8 @@ def test_a_qwen3_5_moe_vision_tower_with_head_size_72_trains_in_a_flash_attentio
 
     keep_unaligned_heads_off_flash_attention_4(vision)
 
-    assert vision.config._attn_implementation == "sdpa"
+    expected = "sdpa" if vlm._flash_attention_4_mishandles_unaligned_heads() else "flash_attention_4"
+    assert vision.config._attn_implementation == expected
     # Two images of one and four spatial-merge windows, the dummy vision input's size and a larger one.
     merge = config.spatial_merge_size
     grid_thw = torch.tensor([[1, merge, merge], [1, 2 * merge, 2 * merge]], device="cuda")
