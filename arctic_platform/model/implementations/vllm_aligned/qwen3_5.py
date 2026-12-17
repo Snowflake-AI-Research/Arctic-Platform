@@ -14,7 +14,7 @@
 # limitations under the License.
 """vLLM-aligned logprobs for the dense Qwen3.5 family, the GatedDeltaNet hybrids such as Qwen3.8-27B.
 
-The logprobs the forward returns are computed by the functions vLLM 0.34 runs for ``Qwen3_5ForConditionalGeneration``
+The logprobs the forward returns are computed by the functions vLLM 0.35 runs for ``Qwen3_5ForConditionalGeneration``
 on text, on CUDA (its NVIDIA implementation, ``vllm.models.qwen3_5``), with ``VLLM_BATCH_INVARIANT=1``, the FLASH_ATTN
 backend,
 ``additional_config={"gdn_prefill_backend": "triton"}``, ``VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE=0`` and
