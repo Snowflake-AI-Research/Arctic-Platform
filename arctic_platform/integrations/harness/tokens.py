@@ -33,6 +33,7 @@ def masked_row(
     reward: float,
     reward_detail: dict[str, Any],
     exhausted: bool,
+    logprobs: list[float] | None = None,
 ) -> dict[str, Any]:
     """One SkyRL row. The reward is the grader's scalar for the whole rollout."""
     return dict(
@@ -42,4 +43,16 @@ def masked_row(
         reward_detail=reward_detail,
         loss_mask=mask_if_exhausted(loss_mask, exhausted),
         stop_reason="complete",
+        rollout_logprobs=list(logprobs) if logprobs is not None else None,
     )
+
+
+def batch_logprobs(rows: list[dict[str, Any]]) -> list[list[float]] | None:
+    """Every row's sampler logprobs, or None unless all rows have them.
+
+    SkyRL takes rollout logprobs for the whole batch or not at all.
+    """
+    logprobs = [row.get("rollout_logprobs") for row in rows]
+    if any(values is None for values in logprobs):
+        return None
+    return logprobs

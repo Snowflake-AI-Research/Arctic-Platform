@@ -50,18 +50,23 @@ def _bearer_ok(request: web.Request, api_key: str | None) -> bool:
     return request.headers.get("Authorization", "") == f"Bearer {api_key}"
 
 
-def _numeric_logprobs(raw: Any, length: int) -> list[float] | None:
-    """Sampler logprobs, when they line up with the response tokens."""
-    if not isinstance(raw, list) or len(raw) != length:
+def _numeric_logprobs(raw: Any, token_ids: list[int]) -> list[float] | None:
+    """The sampled token's logprob at each response position, when the sampler returned one for every token.
+
+    A position is a float, one ``{"logprob": ...}`` record, or records keyed by token id (the sampled token
+    plus top-k extras), which have to be looked up by id rather than by position.
+    """
+    if not isinstance(raw, list) or len(raw) != len(token_ids):
         return None
     values = []
-    for item in raw:
-        if isinstance(item, (int, float)):
-            values.append(float(item))
-        elif isinstance(item, dict) and isinstance(item.get("logprob"), (int, float)):
-            values.append(float(item["logprob"]))
-        else:
+    for item, token_id in zip(raw, token_ids):
+        if isinstance(item, dict) and "logprob" not in item:
+            item = item.get(token_id, item.get(str(token_id)))
+        if isinstance(item, dict):
+            item = item.get("logprob")
+        if not isinstance(item, (int, float)):
             return None
+        values.append(float(item))
     return values
 
 
@@ -139,7 +144,9 @@ class ChatCompletionsProxy:
         app.router.add_get("/health", self._health)
         app.router.add_get("/v1/models", self._models)
         app.router.add_get("/r/{routing_key}/v1/models", self._models)
-        self._runner = web.AppRunner(app, access_log=None)
+        # An agent that gives up on a turn (its own timeout, a cancelled rollout) cancels the generation, so the
+        # sampler isn't left decoding for nobody and the undelivered turn isn't recorded.
+        self._runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
@@ -222,8 +229,12 @@ class ChatCompletionsProxy:
         return self._tokenizer.encode(text, add_special_tokens=False)
 
     def sampling_params(self, body: dict[str, Any], prompt_len: int) -> dict[str, Any]:
+        # The trainer's per-turn budget also caps what an agent asks for; it bounds the sequences trained on, and a
+        # turn the agent abandons keeps decoding on the sampler until it ends.
         requested = body.get("max_completion_tokens") or body.get("max_tokens") or self._default_max_tokens
-        params: dict[str, Any] = dict(max_tokens=min(int(requested), self._max_model_len - prompt_len))
+        max_tokens = min(int(requested), self._default_max_tokens, self._max_model_len - prompt_len)
+        # The sampled tokens' logprobs are the behavior policy a trainer can weigh its update against.
+        params: dict[str, Any] = dict(max_tokens=max_tokens, logprobs=1)
         for key in ("temperature", "top_p", "top_k", "stop", "seed"):
             if body.get(key) is not None:
                 params[key] = body[key]
@@ -278,7 +289,7 @@ class ChatCompletionsProxy:
                     response_ids,
                     params,
                     extended,
-                    _numeric_logprobs(result.get("logprobs"), len(response_ids)),
+                    _numeric_logprobs(result.get("logprobs"), response_ids),
                 )
         finish_reason = result.get("finish_reason") or "stop"
         if len(tool_calls) > 0 and finish_reason == "stop":

@@ -80,3 +80,46 @@ def test_a_failed_cancel_does_not_hide_the_original_error(created):
         with entrypoint._releasing_created_jobs():
             entrypoint._create_cortex_client(_config()).shutdown = fail
             raise ValueError("training failed")
+
+
+def _skyrl_cfg(rank: int, target_modules: str = "all-linear") -> SimpleNamespace:
+    lora = SimpleNamespace(rank=rank, alpha=32, dropout=0.0, target_modules=target_modules, exclude_modules=None)
+    return SimpleNamespace(trainer=SimpleNamespace(policy=SimpleNamespace(model=SimpleNamespace(lora=lora))))
+
+
+def _rl_config():
+    from arctic_platform.rl.config import ArcticRLClientConfig
+
+    return ArcticRLClientConfig(
+        model_name="Qwen/Qwen3.5-4B",
+        training_gpus=4,
+        sampling_gpus=4,
+        ds_worker_config={"attn_implementation": "flash_attention_3"},
+    )
+
+
+def test_without_a_lora_rank_the_full_weights_train():
+    config = _rl_config()
+    assert entrypoint._with_lora(_skyrl_cfg(0), config) is config
+
+
+def test_a_lora_rank_trains_and_serves_an_adapter_on_cortex(monkeypatch):
+    monkeypatch.setenv("ARCTIC_CORTEX_BASE_URL", "https://cortex.example")
+    monkeypatch.setenv("ARCTIC_CORTEX_PAT", "pat")
+    config = entrypoint._with_lora(_skyrl_cfg(32), _rl_config())
+    assert config.ds_worker_config["attn_implementation"] == "flash_attention_3"
+    unified = _cortex_dispatch._to_unified_config(config)
+    assert unified.training.peft == dict(
+        peft_type="Lora", r=32, lora_alpha=32, lora_dropout=0.0, bias="none", target_modules="all-linear"
+    )
+    subs = unified.to_cortex()
+    (training,) = [sub for sub in subs if "training_config" in sub]
+    (sampling,) = [sub for sub in subs if "inference_config" in sub]
+    assert training["training_config"]["peft_config"] == unified.training.peft
+    assert sampling["inference_config"]["peft_config"] == unified.training.peft
+
+
+def test_comma_separated_target_modules_reach_cortex_as_a_list():
+    # Cortex refuses all-linear and patterns on Qwen/Qwen3.6-35B-A3B and takes only a list of names.
+    config = entrypoint._with_lora(_skyrl_cfg(32, "q_proj, k_proj,v_proj,o_proj"), _rl_config())
+    assert config.ds_worker_config["peft_config"]["target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj"]

@@ -25,6 +25,7 @@ import re
 import time
 
 from openhands_localization.config import grpo_processing_config
+from openhands_localization.config import uses_sampler_logprobs
 
 _CHECKPOINT_ID_RE = re.compile(r"/checkpoints/(cp_[0-9a-fA-F-]+)/")
 
@@ -51,6 +52,7 @@ def openhands_trainer_cls():
         def __init__(self, cfg, client) -> None:
             super().__init__(cfg, client)
             self._loss_config = grpo_processing_config(cfg)
+            self._sampler_ratio = uses_sampler_logprobs(cfg)
 
         def forward_backward(self, model: str, data, loss_fn=None, loss_fn_config=None) -> dict[str, float]:
             repacked = self._repack_to_verl_shape(data)
@@ -77,12 +79,27 @@ def openhands_trainer_cls():
                 loss_mask=loss_mask,
                 advantages=self._left_pad_to_seq(repacked["advantages"], seq_len),
             )
+            if self._sampler_ratio:
+                batch["old_log_probs_shifted"] = self._sampler_log_probs(repacked, seq_len)
             result = _run(
                 self.client.fwd_bwd(dict(batch=batch, meta=meta, processing=dict(config=dict(self._loss_config))))
             )
             result.pop("job_id", None)
             metrics = result.get("metrics", result)
             return metrics
+
+        def _sampler_log_probs(self, repacked: dict, seq_len: int):
+            """The sampler's logprobs as Cortex's pi_old: entry ``t`` is the logprob of token ``t + 1``."""
+            rollout = repacked.get("rollout_logprobs")
+            if rollout is None:
+                raise RuntimeError(
+                    "policy_loss_type=importance_sampling takes the ratio against the sampler, "
+                    "but the generator returned no rollout logprobs"
+                )
+            sampled = self._left_pad_to_seq(rollout.float(), seq_len)
+            shifted = sampled.new_zeros(sampled.shape)
+            shifted[:, :-1] = sampled[:, 1:]
+            return shifted
 
         def get_timing_metrics(self) -> dict[str, float]:
             return {}

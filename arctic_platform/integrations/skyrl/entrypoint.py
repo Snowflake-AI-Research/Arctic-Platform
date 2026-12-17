@@ -111,7 +111,7 @@ def _patch_upstream() -> Any:
 
     # Safe against upstream drift only while these names exist. Fail here rather
     # than later with a client that is silently the wrong one.
-    for name in ("create_arctic_rl_client", "skyrl_entrypoint", "ArcticRLExp"):
+    for name in ("create_arctic_rl_client", "build_rl_config", "skyrl_entrypoint", "ArcticRLExp"):
         if not hasattr(upstream, name):
             raise RuntimeError(
                 f"integrations.arctic_rl.entrypoint no longer exposes {name!r}; "
@@ -123,6 +123,7 @@ def _patch_upstream() -> Any:
 
     install_cortex_driver_shims()
     upstream.create_arctic_rl_client = _create_cortex_client
+    upstream.build_rl_config = _build_rl_config
     return upstream
 
 
@@ -140,6 +141,42 @@ def _with_placement_timeout(cfg: Any, rl_config: Any) -> Any:
     if timeout == rl_config.job_ready_timeout:
         return rl_config
     return rl_config.model_copy(update=dict(job_ready_timeout=timeout))
+
+
+def _with_lora(cfg: Any, rl_config: Any) -> Any:
+    """``rl_config`` training SkyRL's ``trainer.policy.model.lora`` adapter instead of the full weights.
+
+    Cortex trains the adapter, serves it from the sampling engines, and syncs only its tensors. A comma-separated
+    ``target_modules`` (SkyRL types it as one string) becomes a list of module names, which some Cortex models
+    require in place of ``all-linear`` or a pattern.
+    """
+    lora = cfg.trainer.policy.model.lora
+    if int(lora.rank) <= 0:
+        return rl_config
+    targets = lora.target_modules
+    if isinstance(targets, str) and "," in targets:
+        targets = [name.strip() for name in targets.split(",") if name.strip()]
+    elif not isinstance(targets, str):
+        targets = list(targets)
+    peft = dict(
+        peft_type="Lora",
+        r=int(lora.rank),
+        lora_alpha=int(lora.alpha),
+        lora_dropout=float(lora.dropout),
+        bias="none",
+        target_modules=targets,
+    )
+    if lora.exclude_modules:
+        peft["exclude_modules"] = lora.exclude_modules
+    worker = dict(rl_config.ds_worker_config or {}, peft_config=peft)
+    return rl_config.model_copy(update=dict(ds_worker_config=worker))
+
+
+def _build_rl_config(cfg: Any) -> Any:
+    """Upstream's ``build_rl_config``, which leaves out the LoRA adapter."""
+    from integrations.arctic_rl.config import build_rl_config
+
+    return _with_lora(cfg, build_rl_config(cfg))
 
 
 def launch_driver(
@@ -161,12 +198,11 @@ def launch_driver(
     import os
     from pathlib import Path
 
-    from integrations.arctic_rl.config import build_rl_config
     from loguru import logger
     from skyrl.train.utils.utils import prepare_runtime_environment
 
     upstream = patch_upstream()
-    rl_config = _with_placement_timeout(cfg, build_rl_config(cfg))
+    rl_config = _with_placement_timeout(cfg, _build_rl_config(cfg))
     env_vars = prepare_runtime_environment(cfg)
     for key, value in os.environ.items():
         if key.startswith(env_prefixes):

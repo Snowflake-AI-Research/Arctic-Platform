@@ -66,6 +66,8 @@ if [[ -n "${HARBOR_HUB_DATASET:-}" ]]; then
     uv run "${SCRIPT_DIR}/prepare_data.py" \
         --hub-dataset "${HARBOR_HUB_DATASET}" \
         ${HARBOR_HUB_EVAL_DATASET:+--hub-eval-dataset "${HARBOR_HUB_EVAL_DATASET}"} \
+        ${HARBOR_NUM_EVAL_TASKS:+--hub-num-eval-tasks "${HARBOR_NUM_EVAL_TASKS}"} \
+        ${HARBOR_NUM_TRAIN_TASKS:+--hub-num-train-tasks "${HARBOR_NUM_TRAIN_TASKS}"} \
         ${HARBOR_TASKS:+--tasks "${HARBOR_TASKS}"} \
         ${HARBOR_REPEAT:+--repeat "${HARBOR_REPEAT}"} \
         --out "${DATA_DIR}"
@@ -92,12 +94,21 @@ fi
 MODEL="${MODEL:-Qwen/Qwen3.5-4B}"
 NUM_TRAIN_GPUS="${NUM_TRAIN_GPUS:-4}"
 NUM_SAMPLING_ENGINES="${NUM_SAMPLING_ENGINES:-4}"
+SAMPLING_TP="${SAMPLING_TP:-1}"
+# 0 trains the full weights; a rank trains a LoRA adapter, which Cortex also serves for sampling.
+# LORA_TARGET_MODULES is all-linear, a pattern, or comma-separated names; some Cortex models take only names
+# (Qwen/Qwen3.6-35B-A3B: q_proj,k_proj,v_proj,o_proj).
+LORA_RANK="${LORA_RANK:-0}"
+LORA_ALPHA="${LORA_ALPHA:-32}"
+LORA_TARGET_MODULES="${LORA_TARGET_MODULES:-all-linear}"
 BATCH_SIZE="${BATCH_SIZE:-8}"
 N_ROLLOUTS="${N_ROLLOUTS:-8}"
 MAX_TURNS="${MAX_TURNS:-10}"
 MAX_GENERATE_LENGTH="${MAX_GENERATE_LENGTH:-8192}"
 MAX_CONTEXT_LENGTH="${MAX_CONTEXT_LENGTH:-32768}"
 LR="${LR:-1.0e-6}"
+# A run ends after EPOCHS passes over the training tasks even if max_training_steps is higher.
+EPOCHS="${EPOCHS:-1}"
 LOGGER="${LOGGER:-console}"
 RUN_NAME="${RUN_NAME:-qwen35-4b-harbor-rl}"
 CKPT_DIR="${CKPT_DIR:-${HOME}/checkpoints/${RUN_NAME}}"
@@ -200,6 +211,9 @@ uv run --isolated --extra skyrl-train \
     trainer.algorithm.use_kl_in_reward=false \
     trainer.algorithm.use_entropy_loss=false \
     trainer.policy.model.path="${MODEL}" \
+    trainer.policy.model.lora.rank="${LORA_RANK}" \
+    trainer.policy.model.lora.alpha="${LORA_ALPHA}" \
+    "trainer.policy.model.lora.target_modules='${LORA_TARGET_MODULES}'" \
     data.train_data="['${TRAIN_FILES}']" \
     data.val_data="['${VAL_FILES}']" \
     data.dataloader.num_workers=0 \
@@ -208,7 +222,7 @@ uv run --isolated --extra skyrl-train \
     trainer.placement.policy_num_gpus_per_node="${NUM_TRAIN_GPUS}" \
     generator.inference_engine.backend=vllm \
     generator.inference_engine.num_engines="${NUM_SAMPLING_ENGINES}" \
-    generator.inference_engine.tensor_parallel_size=1 \
+    generator.inference_engine.tensor_parallel_size="${SAMPLING_TP}" \
     generator.inference_engine.run_engines_locally=false \
     "generator.inference_engine.external_server_urls=${ENGINE_URLS}" \
     generator.sampling_params.logprobs=null \
@@ -220,7 +234,7 @@ uv run --isolated --extra skyrl-train \
     generator.max_input_length="${MAX_CONTEXT_LENGTH}" \
     generator.sampling_params.max_generate_length="${MAX_GENERATE_LENGTH}" \
     generator.sampling_params.temperature=1.0 \
-    trainer.epochs=1 \
+    trainer.epochs="${EPOCHS}" \
     trainer.update_epochs_per_batch=1 \
     trainer.train_batch_size="${BATCH_SIZE}" \
     trainer.policy_mini_batch_size="${BATCH_SIZE}" \

@@ -964,9 +964,9 @@ class TestCortexSharedHelper:
 
         from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
 
-        # Row 0 is full width; row 1 carries two leading pad columns.
-        ids = torch.tensor([[1, 2, 3, 4], [0, 0, 7, 8]])
-        attn = torch.tensor([[1, 1, 1, 1], [0, 0, 1, 1]])
+        # Row 0 is full width; row 1 carries one leading pad column.
+        ids = torch.tensor([[1, 2, 3, 4], [0, 9, 7, 8]])
+        attn = torch.tensor([[1, 1, 1, 1], [0, 1, 1, 1]])
         adv = torch.tensor([[0.0, 0.0, 0.5, 0.5], [0.0, 0.0, -0.25, -0.25]])
         resp_mask = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]])
 
@@ -982,14 +982,16 @@ class TestCortexSharedHelper:
             },
         )
 
-        assert torch.equal(out["kwargs"]["input_ids"], torch.tensor([[1, 2, 3, 4], [7, 8, 0, 0]]))
-        assert torch.equal(out["kwargs"]["attention_mask"], torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]]))
-        # The scored tokens and their advantages must have moved with the ids.
+        assert torch.equal(out["kwargs"]["input_ids"], torch.tensor([[1, 2, 3, 4], [9, 7, 8, 0]]))
+        assert torch.equal(out["kwargs"]["attention_mask"], torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0]]))
+        # Column t scores input_ids[t + 1], so the mask sits one column before each scored token.
         loss_mask, moved_adv = out["context"]["loss_mask"], out["context"]["advantages"]
-        assert out["kwargs"]["input_ids"][1][loss_mask[1]].tolist() == [7, 8]
+        assert loss_mask.tolist() == [[False, True, True, False], [True, True, False, False]]
+        assert out["kwargs"]["input_ids"][1][1:][loss_mask[1][:-1]].tolist() == [7, 8]
         assert moved_adv[1][loss_mask[1]].tolist() == [-0.25, -0.25]
-        # Row 0 was already aligned and must be untouched.
+        # Row 0 was already aligned, so only the frame shift applies.
         assert out["kwargs"]["input_ids"][0].tolist() == [1, 2, 3, 4]
+        assert out["kwargs"]["input_ids"][0][1:][loss_mask[0][:-1]].tolist() == [3, 4]
         assert moved_adv[0][loss_mask[0]].tolist() == [0.5, 0.5]
         # No advantage may survive on a padding column.
         assert torch.equal((moved_adv != 0), loss_mask)
@@ -1000,10 +1002,10 @@ class TestCortexSharedHelper:
 
         from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
 
-        ids = torch.tensor([[1, 2, 3, 4], [0, 0, 7, 8]])
-        attn = torch.tensor([[1, 1, 1, 1], [0, 0, 1, 1]])
+        ids = torch.tensor([[1, 2, 3, 4], [0, 9, 7, 8]])
+        attn = torch.tensor([[1, 1, 1, 1], [0, 1, 1, 1]])
         resp_mask = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]])
-        old = torch.tensor([[0.0, 0.0, -0.1, -0.2], [0.0, 0.0, -0.7, -0.8]], dtype=torch.float64)
+        old = torch.tensor([[0.0, -0.1, -0.2, 0.0], [0.0, -0.7, -0.8, 0.0]], dtype=torch.float64)
         out = to_cortex_fwd_bwd_payload(
             {
                 "batch": {

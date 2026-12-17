@@ -57,6 +57,7 @@ from arctic_platform.integrations.harness.generator import Grade
 from arctic_platform.integrations.harness.generator import _detail_means
 from arctic_platform.integrations.harness.generator import rows_for_rollout
 from arctic_platform.integrations.harness.generator import trajectory_payload
+from arctic_platform.integrations.harness.tokens import batch_logprobs
 
 logger = logging.getLogger(__name__)
 
@@ -796,7 +797,7 @@ class HarborHubGenerator:
             loss_masks=[row["loss_mask"] for row in rows],
             stop_reasons=[row["stop_reason"] for row in rows],
             rollout_metrics=metrics,
-            rollout_logprobs=None,
+            rollout_logprobs=batch_logprobs(rows),
             is_last_step=is_last_step if self._step_wise else None,
         )
 
@@ -841,11 +842,12 @@ class HarborHubGenerator:
 
     async def _shutdown(self) -> None:
         if self._hub is not None:
-            for job_id in list(self._active_jobs):
-                try:
-                    await self._hub.cancel(job_id)
-                except Exception:
-                    logger.warning("Couldn't cancel Harbor Hub job %s (%s)", job_id, job_url(job_id), exc_info=True)
+            # All at once: a stopped run may be killed seconds into shutdown, and any job left keeps billing.
+            jobs = list(self._active_jobs)
+            results = await asyncio.gather(*(self._hub.cancel(job_id) for job_id in jobs), return_exceptions=True)
+            for job_id, result in zip(jobs, results):
+                if isinstance(result, Exception):
+                    logger.warning("Couldn't cancel Harbor Hub job %s (%s): %r", job_id, job_url(job_id), result)
         if self._connector is not None:
             self._connector.cancel()
             await asyncio.gather(self._connector, return_exceptions=True)

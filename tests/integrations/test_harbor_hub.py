@@ -376,6 +376,43 @@ def test_a_job_hub_refuses_fails_the_step_without_reruns(proxy, tmp_path):
     assert hub.submits == 2
 
 
+def test_an_agent_that_hangs_up_cancels_its_generation():
+    started, cancelled = threading.Event(), threading.Event()
+
+    async def generate(prompt_ids, params, routing_key):
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    server = ChatCompletionsProxy(
+        generate_fn=generate, tokenizer=_Tokenizer(), model_name="m", max_model_len=4096, default_max_tokens=64
+    )
+    server.start()
+    try:
+        key = server.issue("r1")
+
+        async def hang_up():
+            import aiohttp
+
+            async with aiohttp.ClientSession() as session:
+                request = session.post(
+                    f"{server.url_for('r1')}/chat/completions",
+                    json=dict(messages=[dict(role="user", content="hi")], stream=True),
+                    headers=dict(Authorization=f"Bearer {key}"),
+                )
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(request, timeout=0.5)
+
+        asyncio.run(hang_up())
+        assert started.wait(5) and cancelled.wait(5)
+        assert server.episodes("r1") == []
+    finally:
+        server.stop()
+
+
 def test_close_cancels_unfinished_jobs(proxy, tmp_path):
     hub = FakeHub(["hang", "hang"])
     generator = _generator(proxy, hub, tmp_path)

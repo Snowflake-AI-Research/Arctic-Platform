@@ -28,7 +28,9 @@ from arctic_platform.integrations.harness.generator import _detail_means
 from arctic_platform.integrations.harness.generator import rows_for_rollout
 from arctic_platform.integrations.harness.generator import trajectory_payload
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
+from arctic_platform.integrations.harness.proxy import _numeric_logprobs
 from arctic_platform.integrations.harness.proxy import stream_chunks
+from arctic_platform.integrations.harness.tokens import batch_logprobs
 from arctic_platform.integrations.harness.tool_parser import parse_tool_calls
 
 
@@ -185,6 +187,30 @@ def test_a_replaced_history_trains_the_context_the_rollout_finished_in():
     assert len(rows_for_rollout(episodes, grade, _Tokenizer(), step_wise=True)) == 2
 
 
+def test_rows_carry_the_sampler_logprobs_where_the_mask_trains():
+    episodes = [
+        Episode([1, 2], [3], [-0.5], {}, False),
+        Episode([1, 2, 3, 4], [5], [-0.25], {}, False),
+    ]
+    grade = Grade(reward=1.0, reward_detail=dict(reward=1.0), exhausted=False)
+    (row,) = rows_for_rollout(episodes, grade, _Tokenizer(), step_wise=False)
+    assert row["loss_mask"] == [1, 0, 1]
+    assert row["rollout_logprobs"] == [-0.5, 0.0, -0.25]
+    missing = [Episode([1, 2], [3], None, {}, False), episodes[1]]
+    (row,) = rows_for_rollout(missing, grade, _Tokenizer(), step_wise=False)
+    assert row["rollout_logprobs"] is None
+    assert batch_logprobs([dict(rollout_logprobs=[-0.5]), row]) is None
+    assert batch_logprobs([dict(rollout_logprobs=[-0.5]), dict(rollout_logprobs=[0.0])]) == [[-0.5], [0.0]]
+
+
+def test_sampler_logprobs_parse_every_shape_cortex_returns():
+    assert _numeric_logprobs([-0.5, {"logprob": -0.25}], [3, 4]) == [-0.5, -0.25]
+    top_k = [{3: {"logprob": -0.5}, 9: {"logprob": -0.1}}, {"4": {"logprob": -0.25}}]
+    assert _numeric_logprobs(top_k, [3, 4]) == [-0.5, -0.25]
+    assert _numeric_logprobs([-0.5], [3, 4]) is None
+    assert _numeric_logprobs([{9: {"logprob": -0.1}}], [3]) is None
+
+
 def test_a_rollout_with_no_episodes_is_one_masked_token():
     grade = Grade(reward=1.0, reward_detail=dict(reward=1.0), exhausted=False)
     rows = rows_for_rollout([], grade, _Tokenizer(), step_wise=False)
@@ -224,6 +250,16 @@ def test_each_rollout_gets_its_own_url_and_parser():
     proxy.base_url = "http://127.0.0.1:9"
     assert proxy.url_for("step1-train-0") == "http://127.0.0.1:9/r/step1-train-0/v1"
     assert proxy._parse_tool_calls("ls") == ("parsed:ls", [])
+
+
+def test_the_trainers_turn_budget_caps_what_the_agent_asks_for():
+    proxy = ChatCompletionsProxy(
+        generate_fn=None, tokenizer=None, model_name="m", max_model_len=100, default_max_tokens=16
+    )
+    assert proxy.sampling_params(dict(max_tokens=32000), prompt_len=10)["max_tokens"] == 16
+    assert proxy.sampling_params(dict(max_completion_tokens=8), prompt_len=10)["max_tokens"] == 8
+    assert proxy.sampling_params({}, prompt_len=90)["max_tokens"] == 10
+    assert proxy.sampling_params({}, prompt_len=10)["logprobs"] == 1
 
 
 def test_stream_chunks_carry_the_whole_message_and_usage():
