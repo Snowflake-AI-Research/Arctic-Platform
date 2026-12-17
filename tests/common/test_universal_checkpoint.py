@@ -29,8 +29,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from arctic_platform.common.utils import autoep_staging
 from arctic_platform.common.utils import universal_checkpoint as uc
-from arctic_platform.common.utils import universal_staging
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import require_deepspeed
 from arctic_platform.testing_utils import torch_assert_equal
@@ -97,24 +97,24 @@ def _write_expert_parallel_checkpoint(
 _STUB_STAGE_CLI = """
     from unittest import mock
 
-    from arctic_platform.common.utils import universal_staging
+    from arctic_platform.common.utils import autoep_staging
 
     def stage(src, staging, shards):
         return [{"src": src, "staging": staging, "shards": shards}], {"files": 0}
 
-    with mock.patch.object(universal_staging, "stage", stage):
-        universal_staging.main()
+    with mock.patch.object(autoep_staging, "stage", stage):
+        autoep_staging.main()
 """
 _INELIGIBLE_STAGE_CLI = """
     from unittest import mock
 
-    from arctic_platform.common.utils import universal_staging
+    from arctic_platform.common.utils import autoep_staging
 
     def stage(src, staging, shards):
-        raise universal_staging.NotEligible("a shard is a view")
+        raise autoep_staging.NotEligible("a shard is a view")
 
-    with mock.patch.object(universal_staging, "stage", stage):
-        universal_staging.main()
+    with mock.patch.object(autoep_staging, "stage", stage):
+        autoep_staging.main()
 """
 _FAILING_STAGE_CLI = """
     import os, sys
@@ -162,12 +162,12 @@ _SLOW_STAGE_CLI = """
 _ORPHANED_WORKER = """
     import os, sys, time
 
-    from arctic_platform.common.utils import universal_staging
+    from arctic_platform.common.utils import autoep_staging
 
     parent = os.getpid()
     worker = os.fork()
     if worker == 0:
-        universal_staging._die_with_parent(parent)
+        autoep_staging._die_with_parent(parent)
         time.sleep(600)
         os._exit(0)
     print(worker, flush=True)
@@ -176,7 +176,7 @@ _ORPHANED_WORKER = """
 
 
 class _PlainAio:
-    """``universal_staging._Aio`` with plain reads and ``torch.save``, for a machine without DeepNVMe."""
+    """``autoep_staging._Aio`` with plain reads and ``torch.save``, for a machine without DeepNVMe."""
 
     files = 0
 
@@ -202,7 +202,7 @@ def _staging_cli_runs(env: dict, script: str, *args: str):
     def run(cmd, **kwargs):
         return popen([sys.executable, "-c", textwrap.dedent(script), *args, *cmd[3:]], env=env, **kwargs)
 
-    return mock.patch.object(universal_staging.subprocess, "Popen", side_effect=run)
+    return mock.patch.object(autoep_staging.subprocess, "Popen", side_effect=run)
 
 
 def _running(pid: int) -> bool:
@@ -706,8 +706,8 @@ class TestAutoEPStaging(TestCasePlus):
             torch.save(shard, _expert_shard_paths(src)[1])
             with (
                 self.subTest(error=error),
-                mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-                mock.patch.object(universal_staging.subprocess, "Popen", side_effect=AssertionError("staged")),
+                mock.patch.object(autoep_staging, "unavailable_reason", return_value=None),
+                mock.patch.object(autoep_staging.subprocess, "Popen", side_effect=AssertionError("staged")),
                 self.assertRaisesRegex(RuntimeError, error),
             ):
                 uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
@@ -716,7 +716,7 @@ class TestAutoEPStaging(TestCasePlus):
     def _stage_page_cache(self, root: Path, src: Path) -> tuple[list[dict], Path]:
         """Stage ``src`` the page-cache way, whatever this machine could do."""
         staging = root / "staging-page-cache"
-        with mock.patch.object(universal_staging, "stage_in_subprocess", return_value=None):
+        with mock.patch.object(autoep_staging, "stage_in_subprocess", return_value=None):
             layers = uc.stage_autoep_input(str(src), str(staging), _expert_shard_paths(src))
         return layers, staging
 
@@ -741,7 +741,7 @@ class TestAutoEPStaging(TestCasePlus):
                 self.assertEqual(a[key].untyped_storage().nbytes(), b[key].untyped_storage().nbytes())
 
     def test_deepnvme_staging_stages_the_same_files_as_the_page_cache_path(self):
-        if not universal_staging.available():
+        if not autoep_staging.available():
             self.skipTest(
                 "needs a DeepSpeed with FastFileWriter.save(source=) and FastFileReader, and the async_io op"
             )
@@ -749,7 +749,7 @@ class TestAutoEPStaging(TestCasePlus):
         src = root / TAG
         _write_expert_parallel_checkpoint(src)
         expected_layers, expected = self._stage_page_cache(root, src)
-        with self.assertLogs(universal_staging.logger, level="INFO") as logs:
+        with self.assertLogs(autoep_staging.logger, level="INFO") as logs:
             layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIn("with DeepNVMe", logs.output[0])  # the fast path ran, not the fallback
         self.assertEqual(layers, expected_layers)
@@ -762,9 +762,9 @@ class TestAutoEPStaging(TestCasePlus):
         _write_expert_parallel_checkpoint(src)
         expected_layers, expected = self._stage_page_cache(root, src)
         with (
-            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            mock.patch.object(autoep_staging, "unavailable_reason", return_value=None),
             _staging_cli_runs(self.get_env(), _FAILING_STAGE_CLI),
-            self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+            self.assertLogs(autoep_staging.logger, level="WARNING") as logs,
         ):
             layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIn("io_queue_init failed", logs.output[0])
@@ -777,11 +777,11 @@ class TestAutoEPStaging(TestCasePlus):
         _write_expert_parallel_checkpoint(src)
         shards = _expert_shard_paths(src)
         with (
-            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            mock.patch.object(autoep_staging, "unavailable_reason", return_value=None),
             _staging_cli_runs(self.get_env(), _STUB_STAGE_CLI),
-            self.assertLogs(universal_staging.logger, level="INFO"),
+            self.assertLogs(autoep_staging.logger, level="INFO"),
         ):
-            layers = universal_staging.stage_in_subprocess(str(src), str(staging), shards)
+            layers = autoep_staging.stage_in_subprocess(str(src), str(staging), shards)
         self.assertEqual(layers, [{"src": str(src), "staging": str(staging), "shards": shards}])
         self.assertEqual(sorted(os.listdir(root)), [TAG, "latest"])
 
@@ -790,11 +790,11 @@ class TestAutoEPStaging(TestCasePlus):
         src, staging = root / TAG, root / "staging"
         _write_expert_parallel_checkpoint(src)
         with (
-            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            mock.patch.object(autoep_staging, "unavailable_reason", return_value=None),
             _staging_cli_runs(self.get_env(), _INELIGIBLE_STAGE_CLI),
-            self.assertLogs(universal_staging.logger, level="INFO") as logs,
+            self.assertLogs(autoep_staging.logger, level="INFO") as logs,
         ):
-            layers = universal_staging.stage_in_subprocess(str(src), str(staging), _expert_shard_paths(src))
+            layers = autoep_staging.stage_in_subprocess(str(src), str(staging), _expert_shard_paths(src))
         self.assertIsNone(layers)
         self.assertEqual([r.levelname for r in logs.records], ["INFO"])
         self.assertIn("a shard is a view", logs.output[0])
@@ -807,13 +807,11 @@ class TestAutoEPStaging(TestCasePlus):
         for result, error in (("missing", "FileNotFoundError"), ("garbled", "JSONDecodeError")):
             with (
                 self.subTest(result=result),
-                mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+                mock.patch.object(autoep_staging, "unavailable_reason", return_value=None),
                 _staging_cli_runs(self.get_env(), _RESULTLESS_STAGE_CLI, result),
-                self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+                self.assertLogs(autoep_staging.logger, level="WARNING") as logs,
             ):
-                staged = universal_staging.stage_in_subprocess(
-                    str(src), str(root / "staging"), _expert_shard_paths(src)
-                )
+                staged = autoep_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
             self.assertIsNone(staged)
             self.assertIn(error, logs.output[0])
             self.assertEqual(sorted(os.listdir(root)), [TAG, "latest"])
@@ -824,13 +822,13 @@ class TestAutoEPStaging(TestCasePlus):
         _write_expert_parallel_checkpoint(src)
         pid_file = root / "worker.pid"
         with (
-            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-            mock.patch.object(universal_staging, "_STALL_S", 5),
-            mock.patch.object(universal_staging, "_POLL_S", 0.1),
+            mock.patch.object(autoep_staging, "unavailable_reason", return_value=None),
+            mock.patch.object(autoep_staging, "_STALL_S", 5),
+            mock.patch.object(autoep_staging, "_POLL_S", 0.1),
             _staging_cli_runs(self.get_env(), _STUCK_STAGE_CLI, str(pid_file)),
-            self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+            self.assertLogs(autoep_staging.logger, level="WARNING") as logs,
         ):
-            staged = universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
+            staged = autoep_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIsNone(staged)
         self.assertIn("no progress for 5s", logs.output[0])
         self.assertFalse((root / "staging").exists())
@@ -847,26 +845,26 @@ class TestAutoEPStaging(TestCasePlus):
         src = root / TAG
         _write_expert_parallel_checkpoint(src)
         with (
-            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-            mock.patch.object(universal_staging, "_STALL_S", 3),
-            mock.patch.object(universal_staging, "_POLL_S", 0.1),
+            mock.patch.object(autoep_staging, "unavailable_reason", return_value=None),
+            mock.patch.object(autoep_staging, "_STALL_S", 3),
+            mock.patch.object(autoep_staging, "_POLL_S", 0.1),
             _staging_cli_runs(
                 self.get_env(), _SLOW_STAGE_CLI, "20"
             ),  # 5 s of writes into one file, a chunk every 0.25 s
-            self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+            self.assertLogs(autoep_staging.logger, level="WARNING") as logs,
         ):
-            universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
+            autoep_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIn("exit 1:\nstaged slowly", logs.output[0])
 
     def test_a_staging_directory_that_cannot_be_removed_is_reported(self):
         root = Path(self.get_auto_remove_tmp_dir())
         (root / "staging").mkdir()
         with (
-            mock.patch.object(universal_staging, "_REMOVE_S", 0),
-            mock.patch.object(universal_staging.shutil, "rmtree"),
+            mock.patch.object(autoep_staging, "_REMOVE_S", 0),
+            mock.patch.object(autoep_staging.shutil, "rmtree"),
             self.assertRaisesRegex(RuntimeError, "is still there 0s after its DeepNVMe staging was killed"),
         ):
-            universal_staging._remove_staging(str(root / "staging"))
+            autoep_staging._remove_staging(str(root / "staging"))
 
     def test_a_staging_process_dies_with_its_parent(self):
         parent = subprocess.run(
@@ -888,10 +886,10 @@ class TestAutoEPStaging(TestCasePlus):
         expected_layers, expected = self._stage_page_cache(root, src)
         aio = _PlainAio()
         with (
-            mock.patch.object(universal_staging, "_aio_for_process", return_value=aio),
-            mock.patch.object(universal_staging, "_worker_count", return_value=2),  # not the host's memory and slots
+            mock.patch.object(autoep_staging, "_aio_for_process", return_value=aio),
+            mock.patch.object(autoep_staging, "_worker_count", return_value=2),  # not the host's memory and slots
         ):
-            layers, totals = universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
+            layers, totals = autoep_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertEqual(layers, expected_layers)
         self.assertEqual(totals["files"], 2 * 4 + 1)  # two layers of four experts, and the model states
         self._assert_same_staging(root / "staging", expected)
@@ -902,12 +900,12 @@ class TestAutoEPStaging(TestCasePlus):
         _write_expert_parallel_checkpoint(src)
         main_aio = SimpleNamespace(save=lambda *args, **kwargs: None, files=0)
         with (
-            mock.patch.object(universal_staging, "_stage_task", _die),
-            mock.patch.object(universal_staging, "_aio_for_process", return_value=main_aio),
-            mock.patch.object(universal_staging, "_worker_count", return_value=2),
+            mock.patch.object(autoep_staging, "_stage_task", _die),
+            mock.patch.object(autoep_staging, "_aio_for_process", return_value=main_aio),
+            mock.patch.object(autoep_staging, "_worker_count", return_value=2),
             self.assertRaises(BrokenProcessPool),
         ):
-            universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
+            autoep_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
 
     def test_staging_workers_fit_in_host_memory_and_async_io_slots(self):
         tasks = [("staging", "shard", "prefix", 0, rank, 2, [("w1", 0, 1 << 30, None, None)]) for rank in range(100)]
@@ -927,30 +925,30 @@ class TestAutoEPStaging(TestCasePlus):
                 self.subTest(memory=memory, slots=slots, task_count=task_count),
                 mock.patch.object(uc, "_usable_cpus", return_value=64),
                 mock.patch.object(uc, "_available_memory_bytes", return_value=memory),
-                mock.patch.object(universal_staging, "_free_aio_slots", return_value=slots),
+                mock.patch.object(autoep_staging, "_free_aio_slots", return_value=slots),
             ):
                 if isinstance(workers, str):
-                    with self.assertRaisesRegex(universal_staging.NotEligible, workers):
-                        universal_staging._worker_count(tasks[:task_count])
+                    with self.assertRaisesRegex(autoep_staging.NotEligible, workers):
+                        autoep_staging._worker_count(tasks[:task_count])
                 else:
-                    self.assertEqual(universal_staging._worker_count(tasks[:task_count]), workers)
+                    self.assertEqual(autoep_staging._worker_count(tasks[:task_count]), workers)
 
     def test_the_page_cache_path_says_why_deepnvme_was_not_used(self):
         root = Path(self.get_auto_remove_tmp_dir())
         src = root / TAG
         _write_expert_parallel_checkpoint(src)
         with (
-            mock.patch.object(universal_staging, "unavailable_reason", return_value="no FastFileReader"),
-            self.assertLogs(universal_staging.logger, level="INFO") as logs,
+            mock.patch.object(autoep_staging, "unavailable_reason", return_value="no FastFileReader"),
+            self.assertLogs(autoep_staging.logger, level="INFO") as logs,
         ):
-            staged = universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
+            staged = autoep_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIsNone(staged)
         self.assertIn("no FastFileReader", logs.output[0])
 
     def test_shards_that_are_not_standalone_storages_are_staged_through_the_page_cache(self):
         import torch
 
-        if not universal_staging.available():
+        if not autoep_staging.available():
             self.skipTest(
                 "needs a DeepSpeed with FastFileWriter.save(source=) and FastFileReader, and the async_io op"
             )
@@ -961,7 +959,7 @@ class TestAutoEPStaging(TestCasePlus):
         wide = {w: torch.cat([shards[0][f"{_EXPERTS}.{w}"]] * 2) for w in _EXPERT_SHAPES}
         torch.save({f"{_EXPERTS}.{w}": wide[w][:2] for w in _EXPERT_SHAPES}, _expert_shard_paths(src)[0])
         expected_layers, expected = self._stage_page_cache(root, src)
-        with self.assertLogs(universal_staging.logger, level="INFO") as logs:
+        with self.assertLogs(autoep_staging.logger, level="INFO") as logs:
             layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertEqual(len(logs.records), 1)
         self.assertEqual(logs.records[0].levelname, "INFO")
@@ -983,9 +981,9 @@ class TestAutoEPStaging(TestCasePlus):
             torch.save(views, _expert_shard_paths(src)[0])
             with (
                 self.subTest(name),
-                self.assertRaisesRegex(universal_staging.NotEligible, "not a standalone contiguous storage"),
+                self.assertRaisesRegex(autoep_staging.NotEligible, "not a standalone contiguous storage"),
             ):
-                universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
+                autoep_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
             self.assertFalse((root / "staging").exists())
 
 

@@ -19,8 +19,7 @@ DP size. Converting it with DeepSpeed's ``ds_to_universal`` and loading the copy
 restores the fp32 master weights exactly, and the Adam moments and LR scheduler when those are loaded too.
 
 ``load_checkpoint_with_dp_resize`` is the collective entry point for a training worker. The other helpers are its
-building blocks, for callers that choose where the converted copy goes and which ranks convert it. Torch and
-DeepSpeed are imported lazily.
+building blocks, for callers that choose where the converted copy goes and which ranks convert it.
 
 Expert-parallel checkpoints saved in the format of ``expert_parallel_checkpoint``, with each EP rank's experts in a
 ``{name: tensor}`` file, convert through DeepSpeed's AutoEP support: ``convert_to_universal(..., expert_shards=...)``
@@ -51,6 +50,19 @@ from collections.abc import Sequence
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
+
+import deepspeed
+import torch
+import torch.distributed as dist
+from deepspeed.checkpoint.constants import AUTOEP_EP_SIZE
+from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
+from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
+from deepspeed.checkpoint.constants import AUTOEP_NUM_EXPERTS
+from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
+from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
+from deepspeed.checkpoint.constants import CHECKPOINT_PP_DEGREE
+from deepspeed.checkpoint.constants import CHECKPOINT_TP_DEGREE
+from deepspeed.checkpoint.constants import PARAM_SHAPES
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +158,6 @@ def _int_field(state: Any, key: str) -> int | None:
 
 
 def _saved_model_state(tag_dir: str) -> dict | None:
-    import torch
 
     path = os.path.join(tag_dir, _MODEL_STATES)
     if not os.path.isfile(path):
@@ -162,8 +173,6 @@ def saved_dp_world_size(tag_dir: str) -> int | None:
 
 
 def _has_model_parallelism(state: dict | None) -> bool:
-    from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
-    from deepspeed.checkpoint.constants import CHECKPOINT_PP_DEGREE
 
     if _int_field(state, "mp_world_size") != 1:
         return True
@@ -236,10 +245,6 @@ def autoep_layers_metadata(
     ``expert_names`` names the expert-parallel parameters. Each must be a trainable ``<prefix>.experts.w1``, ``w2`` or
     ``w3`` holding the rank's contiguous block of experts, the only layout ``ds_to_universal`` consolidates.
     """
-    from deepspeed.checkpoint.constants import AUTOEP_EP_SIZE
-    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_EXPERTS
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
 
     layers: dict[str, dict[str, tuple[int, ...]]] = {}
     for name in expert_names:
@@ -283,10 +288,6 @@ def _staging_inputs(src_tag_dir: str, expert_shards: Sequence[str]) -> tuple[dic
 
     Raises for a checkpoint ``ds_to_universal`` cannot convert (no model states, tensor or pipeline parallelism, shards
     that disagree, expert weights it cannot consolidate)."""
-    import torch
-    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
-    from deepspeed.checkpoint.constants import PARAM_SHAPES
 
     state = _saved_model_state(src_tag_dir)
     if state is None:
@@ -333,20 +334,15 @@ def stage_autoep_input(src_tag_dir: str, staging_dir: str, expert_shards: Sequen
     model states carrying ``ds_autoep_layers``, and one file per (layer, expert). Returns the layer metadata.
 
     With a DeepSpeed that has the DeepNVMe zip writer and ``FastFileReader``, the files are written by
-    ``universal_staging`` with O_DIRECT, in parallel, and the result is the same tensors under the same names; any
+    ``autoep_staging`` with O_DIRECT, in parallel, and the result is the same tensors under the same names; any
     other case, or a failure of that path, takes the page-cache path below. A failed attempt whose partial staging
     directory cannot be removed raises instead.
     """
-    import torch
-    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
-    from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_EXPERTS
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
 
-    from arctic_platform.common.utils import universal_staging
+    from arctic_platform.common.utils import autoep_staging
 
     state, shards, layers = _staging_inputs(src_tag_dir, expert_shards)
-    staged = universal_staging.stage_in_subprocess(src_tag_dir, staging_dir, expert_shards)
+    staged = autoep_staging.stage_in_subprocess(src_tag_dir, staging_dir, expert_shards)
     if staged is not None:
         return staged
     _link_source_files(src_tag_dir, staging_dir)
@@ -445,11 +441,6 @@ def _largest_merged_numel(input_dir: str) -> int | None:
 
     An AutoEP expert weight is merged at its consolidated size, every EP rank's experts.
     """
-    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
-    from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_EXPERTS
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
-    from deepspeed.checkpoint.constants import PARAM_SHAPES
 
     state = _saved_model_state(input_dir)
     if state is None:
@@ -746,9 +737,6 @@ def deepspeed_records_sequence_parallel_as_one_replica() -> bool:
         from deepspeed.runtime.engine import _checkpoint_parallel_metadata
     except ImportError:
         return False
-    from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
-    from deepspeed.checkpoint.constants import CHECKPOINT_PP_DEGREE
-    from deepspeed.checkpoint.constants import CHECKPOINT_TP_DEGREE
 
     sp_size = 2
     ulysses_mpu = SimpleNamespace(
@@ -764,7 +752,6 @@ def deepspeed_records_sequence_parallel_as_one_replica() -> bool:
 
 def require_resize_support(engine) -> None:
     """Raise unless ``engine`` can load a universal checkpoint converted from another DP size."""
-    import deepspeed
 
     stage = engine.zero_optimization_stage()
     if stage not in (1, 2):
@@ -783,9 +770,6 @@ def require_single_replica_dims(tag_dir: str) -> None:
     A sequence-parallel engine resizes only such a checkpoint: a Ulysses save by a DeepSpeed without the fix of
     ``deepspeed_records_sequence_parallel_as_one_replica`` records the SP size as TP.
     """
-    from deepspeed.checkpoint.constants import CHECKPOINT_PARALLEL_DIMS
-    from deepspeed.checkpoint.constants import CHECKPOINT_PP_DEGREE
-    from deepspeed.checkpoint.constants import CHECKPOINT_TP_DEGREE
 
     state = _saved_model_state(tag_dir)
     dims = state.get(CHECKPOINT_PARALLEL_DIMS) if state is not None else None
@@ -798,7 +782,6 @@ def require_single_replica_dims(tag_dir: str) -> None:
 
 
 def _world() -> tuple[int, int]:
-    import torch.distributed as dist
 
     if not dist.is_initialized():
         return 0, 1
@@ -806,7 +789,6 @@ def _world() -> tuple[int, int]:
 
 
 def _from_rank0(value):
-    import torch.distributed as dist
 
     if not dist.is_initialized():
         return value
@@ -816,7 +798,6 @@ def _from_rank0(value):
 
 
 def _gather(value, group=None) -> list:
-    import torch.distributed as dist
 
     if not dist.is_initialized():
         return [value]
@@ -828,7 +809,6 @@ def _gather(value, group=None) -> list:
 @contextlib.contextmanager
 def _wait_group(timeout_s: float) -> Iterator[Any]:
     """A gloo group over every rank whose collectives time out after ``timeout_s``. Collective."""
-    import torch.distributed as dist
 
     if not dist.is_initialized():
         yield None

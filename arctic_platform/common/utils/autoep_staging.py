@@ -14,6 +14,9 @@
 # limitations under the License.
 """Stage the AutoEP input of ``ds_to_universal`` with DeepNVMe.
 
+This is specific to expert-parallel checkpoints: it writes the layout DeepSpeed's AutoEP saves, one file per (layer,
+expert), from the per-EP-rank expert shards. Nothing else a universal conversion reads or writes goes through it.
+
 ``universal_checkpoint.stage_autoep_input`` reads each expert shard through a memory map and clones one expert at a
 time, so every byte arrives through a page fault and a shallow queue, and every expert file goes through the page
 cache. This module reads, for one (layer, EP rank), the whole storage record of each of the three expert weights with
@@ -54,9 +57,17 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 
+import torch
+from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
+from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
+from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
+
+from arctic_platform.common.utils import expert_parallel_checkpoint as epc
+from arctic_platform.common.utils import universal_checkpoint as uc
+
 logger = logging.getLogger(__name__)
 
-_MODULE = "arctic_platform.common.utils.universal_staging"
+_MODULE = "arctic_platform.common.utils.autoep_staging"
 _RESULT_SUFFIX = ".staging-result.json"
 _OUTPUT_TAIL_CHARS = 4000
 # A stage with no storage I/O and no growth of its staging directory for _STALL_S, checked every _POLL_S, is stuck.
@@ -113,7 +124,6 @@ class _Aio:
     """A process's DeepNVMe handle, two page-locked write windows and reader."""
 
     def __init__(self, par: int, window: int, threads: int):
-        import torch
         from deepspeed.io import FastFileReader
         from deepspeed.ops.op_builder import AsyncIOBuilder
 
@@ -167,9 +177,6 @@ def _stage_task(task: tuple) -> tuple[int, int, int]:
 
     The tensors saved are views of the read buffer, each its own storage of exactly one expert, as the page-cache
     path's clones are. Returns the bytes read, this worker's pid and the files it has written so far."""
-    import torch
-
-    from arctic_platform.common.utils import universal_checkpoint as uc
 
     staging, path, prefix, layer_id, rank, num_local, specs = task
     torch.set_num_threads(1)
@@ -211,7 +218,6 @@ def _worker_count(tasks: list[tuple]) -> int:
     process holds two write windows and its reader's two source buffers of about a window each.
 
     Raises ``NotEligible`` when host memory or the free async I/O slots do not hold one worker."""
-    from arctic_platform.common.utils import universal_checkpoint as uc
 
     workers = max(1, min(WORKERS, uc._usable_cpus(), len(tasks)))
     memory = uc._available_memory_bytes()
@@ -251,13 +257,6 @@ def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> t
 
     Raises ``NotEligible``, before writing anything, when a shard's tensors are not standalone contiguous storages or
     the host cannot hold a staging worker."""
-    import torch
-    from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
-    from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
-    from deepspeed.checkpoint.constants import AUTOEP_NUM_LOCAL_EXPERTS
-
-    from arctic_platform.common.utils import expert_parallel_checkpoint as epc
-    from arctic_platform.common.utils import universal_checkpoint as uc
 
     started = time.monotonic()
     state, shards, layers = uc._staging_inputs(src_tag_dir, expert_shards)
