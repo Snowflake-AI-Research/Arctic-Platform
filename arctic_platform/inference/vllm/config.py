@@ -119,23 +119,6 @@ def ensure_dflash_max_position_patch() -> None:
     global _DFLASH_PATCHED
     if _DFLASH_PATCHED:
         return
-    original = SpeculativeConfig.__post_init__
-
-    @wraps(original)
-    def post_init(self):
-        result = original(self)
-        if self.method == "dflash":
-            # DFlash queries the draft up to num_speculative_tokens past the last target position, unclamped.
-            draft = self.draft_model_config.hf_config
-            draft.max_position_embeddings = max(
-                draft.max_position_embeddings,
-                self.target_model_config.max_model_len + self.num_speculative_tokens,
-            )
-        return result
-
-    SpeculativeConfig.__post_init__ = post_init
-    SpeculativeConfigPatch._orig_post_init = post_init
-
     from vllm.model_executor.layers.rotary_embedding import YaRNScalingRotaryEmbedding
     from vllm.model_executor.models import qwen3_dflash
 

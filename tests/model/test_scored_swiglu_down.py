@@ -115,8 +115,13 @@ def test_scored_experts_match_scaling_the_outputs_and_keep_no_output_copy(pad):
 
 
 @pytest.mark.parametrize("limit", [None, 1.0])
-def test_scored_swiglu_down_gradients_match_autograd_reference(limit):
+@pytest.mark.parametrize("bounds_inclusive", [None, False, True])
+def test_scored_swiglu_down_gradients_match_autograd_reference(limit, bounds_inclusive, monkeypatch):
+    from arctic_platform.model.implementations.kernels import fused_swiglu
     from arctic_platform.model.implementations.kernels.scored_swiglu_down import scored_swiglu_down
+
+    if bounds_inclusive is not None:
+        monkeypatch.setattr(fused_swiglu, "_CLAMP_BOUNDS_INCLUSIVE", bounds_inclusive)
 
     torch.manual_seed(0)
     counts = torch.tensor(_COUNTS, device="cuda")
@@ -124,6 +129,10 @@ def test_scored_swiglu_down_gradients_match_autograd_reference(limit):
     rows = int(offsets[-1])
     weight = (torch.randn(_EXPERTS, _DIM, _HIDDEN, device="cuda") * 0.05).bfloat16()
     gate_up = (torch.randn(rows, 2 * _HIDDEN, device="cuda") * 2).bfloat16().requires_grad_(True)
+    if limit is not None:
+        with torch.no_grad():
+            gate_up[0, :4] = limit
+            gate_up[0, _HIDDEN : _HIDDEN + 4] = torch.tensor([limit, -limit, limit, -limit], device="cuda")
     scores = torch.rand(rows, device="cuda").requires_grad_(True)
     grad = torch.randn(rows, _DIM, device="cuda").bfloat16()
 
@@ -133,7 +142,16 @@ def test_scored_swiglu_down_gradients_match_autograd_reference(limit):
 
     gate, up = gate_up.detach()[:, :_HIDDEN], gate_up.detach()[:, _HIDDEN:]
     g64, u64, s64 = (t.detach().double().requires_grad_(True) for t in (gate, up, scores))
-    g_c, u_c = (g64, u64) if limit is None else (g64.clamp(max=limit), u64.clamp(min=-limit, max=limit))
+    if limit is None:
+        g_c, u_c = g64, u64
+    elif bounds_inclusive is None:
+        g_c, u_c = g64.clamp(max=limit), u64.clamp(min=-limit, max=limit)
+    else:
+        # Select the boundary derivative explicitly, independently of the installed torch build.
+        pass_gate = g64 <= limit if bounds_inclusive else g64 < limit
+        pass_up = (u64 >= -limit) & (u64 <= limit) if bounds_inclusive else (u64 > -limit) & (u64 < limit)
+        g_c = torch.where(pass_gate, g64, g64.clamp(max=limit).detach())
+        u_c = torch.where(pass_up, u64, u64.clamp(min=-limit, max=limit).detach())
     h = torch.nn.functional.silu(g_c) * u_c
     segments = torch.split(h, counts.tolist())
     y = torch.cat([seg @ weight[i].double().T for i, seg in enumerate(segments)])
@@ -143,6 +161,9 @@ def test_scored_swiglu_down_gradients_match_autograd_reference(limit):
     assert _rel(gate_grad, g64.grad) < 2e-2
     assert _rel(up_grad, u64.grad) < 2e-2
     assert _rel(scores.grad, s64.grad) < 1e-2
+    if limit is not None:
+        assert torch.equal(gate_grad[0, :4] == 0, g64.grad[0, :4] == 0)
+        assert torch.equal(up_grad[0, :4] == 0, u64.grad[0, :4] == 0)
 
 
 def test_bf16_experts_keep_scaling_the_outputs():
