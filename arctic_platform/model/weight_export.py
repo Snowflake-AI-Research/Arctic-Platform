@@ -314,6 +314,41 @@ def _is_ep_sharded_parameter(parameter: Any) -> bool:
     return getattr(parameter, "group_name", None) is not None and getattr(parameter, "allreduce", True) is False
 
 
+def _is_shared_expert_lora_parameter(parameter: Any) -> bool:
+    return bool(getattr(parameter, "_ap_shared_expert_lora", False))
+
+
+def _shared_expert_total_count(parameter: Any) -> int:
+    local_experts = int(getattr(parameter, "_ap_shared_expert_num_local_experts", 1))
+    ep_group_name = getattr(parameter, "_ap_shared_expert_ep_group_name", None)
+    if ep_group_name is None:
+        return local_experts
+    import deepspeed.utils.groups as ds_groups
+    import torch.distributed as dist
+
+    group = ds_groups._get_expert_parallel_group(ep_group_name)
+    return local_experts * dist.get_world_size(group=group)
+
+
+def _expand_shared_expert_lora_for_peft(tensor: torch.Tensor, *, export_name: str, num_experts: int) -> torch.Tensor:
+    parts = export_name.split(".")
+    if "lora_B" in parts:
+        # PEFT ParamWrapper stores lora_B as [out, r * E] in (out, r, E) order.
+        return (
+            tensor.unsqueeze(2)
+            .expand(-1, -1, num_experts)
+            .reshape(tensor.shape[0], tensor.shape[1] * num_experts)
+            .contiguous()
+        )
+    # PEFT ParamWrapper stores lora_A as [E * r, in] in (E, r, in) order.
+    return (
+        tensor.unsqueeze(0)
+        .expand(num_experts, -1, -1)
+        .reshape(num_experts * tensor.shape[0], tensor.shape[1])
+        .contiguous()
+    )
+
+
 def _has_ep_sharded_parameters(model: nn.Module) -> bool:
     return any(_is_ep_sharded_parameter(parameter) for parameter in model.parameters())
 
@@ -382,14 +417,20 @@ def gather_peft_adapter_state_dict(
         with deepspeed.zero.GatheredParameters(parameters, modifier_rank=0):
             if rank != 0:
                 return {}
-            return {
-                name if keep_checkpoint_wrappers else strip_activation_checkpoint_segments(name): (
-                    parameter.detach().cpu().contiguous()
-                )
-                for name, parameter in adapter_parameters
-            }
+            output: dict[str, torch.Tensor] = {}
+            for name, parameter in adapter_parameters:
+                export_name = name if keep_checkpoint_wrappers else strip_activation_checkpoint_segments(name)
+                tensor = parameter.detach().cpu().contiguous()
+                if _is_shared_expert_lora_parameter(parameter):
+                    tensor = _expand_shared_expert_lora_for_peft(
+                        tensor,
+                        export_name=export_name,
+                        num_experts=_shared_expert_total_count(parameter),
+                    )
+                output[export_name] = tensor
+            return output
 
-    output: dict[str, torch.Tensor] = {}
+    output = {}
     for name, parameter in adapter_parameters:
         export_name = name if keep_checkpoint_wrappers else strip_activation_checkpoint_segments(name)
         if _is_ep_sharded_parameter(parameter):
@@ -402,7 +443,14 @@ def gather_peft_adapter_state_dict(
             if rank == 0:
                 output[export_name] = gathered.detach().cpu().contiguous()
         elif rank == 0:
-            output[export_name] = parameter.detach().cpu().contiguous()
+            tensor = parameter.detach().cpu().contiguous()
+            if _is_shared_expert_lora_parameter(parameter):
+                tensor = _expand_shared_expert_lora_for_peft(
+                    tensor,
+                    export_name=export_name,
+                    num_experts=_shared_expert_total_count(parameter),
+                )
+            output[export_name] = tensor
     return output
 
 
@@ -643,6 +691,20 @@ def _iter_lora_tensors(model: nn.Module, *, is_master: bool, is_zero3: bool) -> 
         expert_parameter_ids.add(id(parameter))
         prefix = strip_activation_checkpoint_segments(experts_prefix).replace(".base_layer", "")
         label = f"{prefix}.{weight_name}.lora_{kind}"
+        if _is_shared_expert_lora_parameter(parameter):
+            if is_master:
+                local = parameter.data.contiguous()
+                if local.ndim != 2:
+                    raise ValueError(f"expected shared expert LoRA to be 2-D, got {tuple(local.shape)} ({label})")
+                expected_dim = local.shape[0] if kind == "A" else local.shape[1]
+                if expected_dim != lora_rank:
+                    raise ValueError(
+                        f"shared expert LoRA rank mismatch: expected {lora_rank}, got {expected_dim} ({label})"
+                    )
+                num_experts = _shared_expert_total_count(parameter)
+                expanded = local.unsqueeze(0).expand(num_experts, -1, -1).contiguous()
+                yield rename(_expert_lora_vllm_key(prefix, weight_name, kind)), expanded
+            continue
         local = _reshape_expert_lora_for_ep(parameter.data.contiguous(), kind, lora_rank, label=label)
         if _is_ep_sharded_parameter(parameter):
             import torch.distributed as dist

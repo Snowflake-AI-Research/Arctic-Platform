@@ -32,6 +32,7 @@ SUPPORTED_LORA_PEFT_CONFIG_KEYS = frozenset(
         "bias",
         "target_modules",
         "target_parameters",
+        "share_expert_lora_factors",
     }
 )
 
@@ -97,7 +98,13 @@ def normalize_lora_peft_config(
     if not target_modules and not target_parameters:
         raise ValueError(f"{location} must specify target_modules, target_parameters, or both")
 
-    return {
+    share_expert_lora_factors = peft_config.get("share_expert_lora_factors", False)
+    if not isinstance(share_expert_lora_factors, bool):
+        raise ValueError(f"{location}.share_expert_lora_factors must be a bool, got {share_expert_lora_factors!r}")
+    if share_expert_lora_factors and not target_parameters:
+        raise ValueError(f"{location}.share_expert_lora_factors=True requires non-empty target_parameters")
+
+    normalized: dict[str, Any] = {
         "peft_type": "Lora",
         "task_type": "CAUSAL_LM",
         "r": rank,
@@ -107,3 +114,6 @@ def normalize_lora_peft_config(
         "target_modules": target_modules,
         "target_parameters": target_parameters,
     }
+    if share_expert_lora_factors:
+        normalized["share_expert_lora_factors"] = True
+    return normalized

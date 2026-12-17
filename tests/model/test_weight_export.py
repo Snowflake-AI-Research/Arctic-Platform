@@ -1171,3 +1171,183 @@ def test_vllm_ep_export_frees_each_gather_before_the_next(monkeypatch, rank):
     assert len(gathered) == 12  # 2 layers x 3 expert tensors x 2 buffers
     assert at_allocation == [0] * 12
     assert not any(at_yield) and bool(at_yield) == (rank == 0)
+
+
+def test_iter_lora_weights_expands_shared_expert_factors(monkeypatch):
+    from arctic_platform.model import apply_peft
+
+    torch.manual_seed(99)
+    num_local_experts, dim, hidden, rank = 2, 8, 12, 3
+
+    class GroupedExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w1 = nn.Parameter(torch.randn(num_local_experts, hidden, dim))
+            self.w2 = nn.Parameter(torch.randn(num_local_experts, dim, hidden))
+            self.w3 = nn.Parameter(torch.randn(num_local_experts, hidden, dim))
+
+    class TinyMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = GroupedExperts()
+
+    wrapped = apply_peft(
+        TinyMoE(),
+        {
+            "peft_type": "LORA",
+            "r": rank,
+            "lora_alpha": 6,
+            "target_modules": [],
+            "target_parameters": ["experts.w1", "experts.w2", "experts.w3"],
+            "share_expert_lora_factors": True,
+        },
+    )
+    with torch.no_grad():
+        for p in wrapped.parameters():
+            if p.requires_grad:
+                p.copy_(torch.randn_like(p) * 0.25)
+
+    exported = dict(iter_lora_weights(wrapped, is_master=True, is_zero3=False))
+    prefix = "base_model.model.experts"
+    assert exported[f"{prefix}.w1.lora_A.weight"].shape == (num_local_experts, rank, dim)
+    assert exported[f"{prefix}.w1.lora_B.weight"].shape == (num_local_experts, hidden, rank)
+    assert exported[f"{prefix}.w3.lora_A.weight"].shape == (num_local_experts, rank, dim)
+    assert exported[f"{prefix}.w3.lora_B.weight"].shape == (num_local_experts, hidden, rank)
+    assert exported[f"{prefix}.w2.lora_A.weight"].shape == (num_local_experts, rank, hidden)
+    assert exported[f"{prefix}.w2.lora_B.weight"].shape == (num_local_experts, dim, rank)
+
+    torch.testing.assert_close(exported[f"{prefix}.w1.lora_A.weight"][0], exported[f"{prefix}.w1.lora_A.weight"][1])
+    torch.testing.assert_close(exported[f"{prefix}.w3.lora_A.weight"][0], exported[f"{prefix}.w3.lora_A.weight"][1])
+    torch.testing.assert_close(exported[f"{prefix}.w2.lora_B.weight"][0], exported[f"{prefix}.w2.lora_B.weight"][1])
+
+    from peft.tuners.lora.layer import ParamWrapper
+
+    for mod in wrapped.modules():
+        if isinstance(mod, ParamWrapper):
+            key = mod.parameter_name
+            a = exported[f"{prefix}.{key}.lora_A.weight"]
+            b = exported[f"{prefix}.{key}.lora_B.weight"]
+            delta_from_export = torch.bmm(b, a) * mod.scaling["default"]
+            torch.testing.assert_close(delta_from_export, mod.get_delta_weight("default"), rtol=1e-5, atol=1e-5)
+
+    from arctic_platform.model.patches.peft import is_shared_expert_lora_param
+
+    for p in wrapped.parameters():
+        if not p.requires_grad:
+            continue
+        if is_shared_expert_lora_param(p):
+            p._ap_shared_expert_ep_group_name = "ep_size_2"
+        else:
+            p.allreduce = False
+            p.group_name = "ep_size_2"
+
+    group = object()
+    groups_module = ModuleType("deepspeed.utils.groups")
+    groups_module._get_expert_parallel_group = lambda _name: group
+    utils_module = ModuleType("deepspeed.utils")
+    utils_module.__path__ = []
+    utils_module.groups = groups_module
+    deepspeed_module = ModuleType("deepspeed")
+    deepspeed_module.__path__ = []
+    deepspeed_module.utils = utils_module
+    monkeypatch.setitem(sys.modules, "deepspeed", deepspeed_module)
+    monkeypatch.setitem(sys.modules, "deepspeed.utils", utils_module)
+    monkeypatch.setitem(sys.modules, "deepspeed.utils.groups", groups_module)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+
+    all_gather_calls = []
+
+    def fake_all_gather(outputs, local, group=None):
+        all_gather_calls.append(tuple(local.shape))
+        for idx, out in enumerate(outputs):
+            out.copy_(local + idx)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    exported_ep = dict(iter_lora_weights(wrapped, is_master=True, is_zero3=False))
+
+    assert len(all_gather_calls) == 3
+    e_total = num_local_experts * 2
+    assert exported_ep[f"{prefix}.w1.lora_A.weight"].shape == (e_total, rank, dim)
+    assert exported_ep[f"{prefix}.w1.lora_B.weight"].shape == (e_total, hidden, rank)
+    assert exported_ep[f"{prefix}.w2.lora_A.weight"].shape == (e_total, rank, hidden)
+    assert exported_ep[f"{prefix}.w2.lora_B.weight"].shape == (e_total, dim, rank)
+    for e in range(1, e_total):
+        torch.testing.assert_close(
+            exported_ep[f"{prefix}.w1.lora_A.weight"][0], exported_ep[f"{prefix}.w1.lora_A.weight"][e]
+        )
+        torch.testing.assert_close(
+            exported_ep[f"{prefix}.w2.lora_B.weight"][0], exported_ep[f"{prefix}.w2.lora_B.weight"][e]
+        )
+
+    state_ep = gather_peft_adapter_state_dict(wrapped, rank=0, is_zero3=False)
+    for name, tensor in state_ep.items():
+        if "lora_A" in name:
+            assert tensor.shape[0] == e_total * rank
+        elif "lora_B" in name:
+            assert tensor.shape[1] == e_total * rank
+
+
+def test_save_peft_adapters_shared_expert_lora_reloads_into_vanilla_peft(tmp_path):
+    from peft import PeftModel
+
+    from arctic_platform.model import apply_peft
+
+    torch.manual_seed(2026)
+    num_experts, dim, hidden, rank = 4, 8, 12, 3
+
+    class GroupedExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w1 = nn.Parameter(torch.randn(num_experts, hidden, dim) * 0.1)
+            self.w2 = nn.Parameter(torch.randn(num_experts, dim, hidden) * 0.1)
+            self.w3 = nn.Parameter(torch.randn(num_experts, hidden, dim) * 0.1)
+
+        def forward(self, x):
+            gate = torch.einsum("ebd,ehd->ebh", x, self.w1)
+            up = torch.einsum("ebd,ehd->ebh", x, self.w3)
+            return torch.einsum("ebh,edh->ebd", torch.nn.functional.silu(gate) * up, self.w2)
+
+    class TinyMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = GroupedExperts()
+
+        def forward(self, x):
+            return self.experts(x)
+
+    base = TinyMoE()
+    fresh_base = TinyMoE()
+    fresh_base.load_state_dict(base.state_dict())
+
+    wrapped = apply_peft(
+        base,
+        {
+            "peft_type": "LORA",
+            "r": rank,
+            "lora_alpha": 6,
+            "target_modules": [],
+            "target_parameters": ["experts.w1", "experts.w2", "experts.w3"],
+            "share_expert_lora_factors": True,
+        },
+    )
+    with torch.no_grad():
+        for p in wrapped.parameters():
+            if p.requires_grad:
+                p.copy_(torch.randn_like(p) * 0.2)
+
+    x = torch.randn(num_experts, 5, dim)
+    wrapped.eval()
+    with torch.no_grad():
+        expected_out = wrapped(x)
+
+    save_peft_adapters(wrapped, str(tmp_path))
+    adapter_dir = tmp_path / PEFT_ADAPTER_DIRNAME
+    assert (adapter_dir / "adapter_config.json").is_file()
+    assert (adapter_dir / "adapter_model.safetensors").is_file()
+
+    reloaded = PeftModel.from_pretrained(fresh_base, str(adapter_dir)).eval()
+    with torch.no_grad():
+        actual_out = reloaded(x)
+    torch.testing.assert_close(actual_out, expected_out, rtol=1e-5, atol=1e-5)

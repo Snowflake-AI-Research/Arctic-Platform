@@ -758,6 +758,12 @@ def tag_expert_lora_adapters_for_deepspeed(model: nn.Module, ep_group_name: str)
             continue
         for parameter in experts.parameters(recurse=True):
             if parameter.requires_grad and getattr(parameter, "group_name", None) is None:
+                if getattr(parameter, "_ap_shared_expert_lora", False):
+                    # Shared expert LoRA factors are replicated across all EP ranks
+                    # so DeepSpeed all-reduces their gradients over the full world;
+                    # record the EP group name only so export knows E_total.
+                    parameter._ap_shared_expert_ep_group_name = ep_group_name
+                    continue
                 parameter.allreduce = False
                 parameter.group_name = ep_group_name
                 count += 1
