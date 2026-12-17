@@ -28,6 +28,13 @@ from arctic_platform.inference.vllm.forced_routes import ForcedRoutes, bind_rout
 E, K, D = 16, 4, 8  # experts, top-k, hidden width
 
 
+@pytest.fixture(autouse=True)
+def cpu_grouped_topk(monkeypatch):
+    import vllm.envs
+
+    monkeypatch.setattr(vllm.envs, "VLLM_USE_FUSED_MOE_GROUPED_TOPK", False)
+
+
 def _router(bias):
     # Grouped top-k with one group: sigmoid scores, a correction bias, renormalised, scaled.
     return GroupedTopKRouter(

@@ -148,11 +148,12 @@ def _build_mask_kwargs(
         params, accepts_var_kw = {}, True  # can't introspect (e.g. C builtin) -> stay permissive
 
     embeds_key = "input_embeds" if ("input_embeds" in params and "inputs_embeds" not in params) else "inputs_embeds"
+    cache_key = "cache" if "cache" in params else "past_key_values"
     mask_kwargs = {
         "config": config,
         "attention_mask": attention_mask,
         "cache_position": cache_position,
-        "past_key_values": past_key_values,
+        cache_key: past_key_values,
         "position_ids": position_ids,
         embeds_key: inputs_embeds,
     }
@@ -444,8 +445,11 @@ class Qwen3ModelOncePatcher:
             # pr0(f"{hidden_states_dedup.shape=}")
             # pr0(f"{position_embeddings[0].shape=}")
 
-            for decoder_layer in module.layers[: module.config.num_hidden_layers]:
-                layer_type = getattr(decoder_layer, "layer_type", None)
+            for layer_idx, decoder_layer in enumerate(module.layers[: module.config.num_hidden_layers]):
+                layer_types = getattr(module.config, "layer_types", None)
+                layer_type = (
+                    layer_types[layer_idx] if layer_types is not None else getattr(decoder_layer, "layer_type", None)
+                )
                 if layer_type == "linear_attention":
                     layer_mask = linear_attn_mask
                 else:

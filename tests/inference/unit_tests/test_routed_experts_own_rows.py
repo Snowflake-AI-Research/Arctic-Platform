@@ -36,7 +36,8 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
 from arctic_platform.inference.vllm.required_patches import apply_required_vllm_patches
@@ -64,10 +65,10 @@ class _Engine:
         config = KVCacheConfig(
             num_blocks=256, kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["mla"], MLAAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=1,
-                                                          dtype=torch.float32)),
-                KVCacheGroupSpec(["mamba"], MambaSpec(block_size=BLOCK, shapes=((1,),), dtypes=(torch.float32,),
-                                                      mamba_cache_mode="align")),
+                KVCacheGroup.from_layers({"mla": KVCacheLayerConfig(FullAttentionManager.config(),
+                    MLAAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32))}),
+                KVCacheGroup.from_layers({"mamba": KVCacheLayerConfig(MambaManager.config(enable_prefix_caching=True),
+                    MambaSpec(block_size=BLOCK, shapes=((1,),), dtypes=(torch.float32,)))}),
             ],
         )  # fmt: skip
         self.manager = KVCacheManager(config, max_model_len=1 << 12, enable_caching=True, hash_block_size=BLOCK,
@@ -79,7 +80,7 @@ class _Engine:
         s.mamba_partial_cache_hit = self.manager.coordinator.enable_partial_hash_hits
         s.mamba_has_prefill_checkpoint_blocks = s.mamba_shared_prefix_checkpoint = False
         s.max_num_scheduled_tokens, s.scheduler_config = budget, SimpleNamespace(long_prefill_token_threshold=0)
-        s.aux_output_connector = self.aux = AuxOutputSchedulerConnector(self.manager)
+        s.aux_output_connector = self.aux = AuxOutputSchedulerConnector(self.manager, num_objects=1024)
         w = self.worker = AuxOutputWorkerConnector.__new__(AuxOutputWorkerConnector)
         w._store = BackgroundBlockObjectStore(BlockObjectStore(max_bytes=1 << 20, object_nbytes=BLOCK * L * K * 2),
                                               max_pending_batches=16)  # fmt: skip

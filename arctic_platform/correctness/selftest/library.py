@@ -31025,6 +31025,21 @@ def test_rl_checks_weight_sync_agreement_passes():
     assert metrics["sampler_ranks"] == 2
 
 
+@pytest.mark.parametrize("omitted", [False, True])
+def test_rl_checks_weight_sync_omitted_tower(omitted):
+    sync = _rl_checks_sync()
+    for rank in range(2):
+        record = _rl_checks_rank(sync, rank)
+        record["received"]["a.weight"]["destinations"] = []
+        if omitted:
+            record["received"]["a.weight"]["omitted_tower"] = True
+        del record["destinations"]["a.weight"]
+
+    failed, metrics = rl_weight_sync.judge(sync)
+    assert metrics["sampler_dropped"] == (0 if omitted else 2)
+    assert len(failed) == (0 if omitted else 2)
+
+
 @pytest.mark.parametrize(
     "case", ["complete", "missing-proof", "missing-rank", "changed-bytes", "trainable", "wrong-count", "extra-sent"]
 )
