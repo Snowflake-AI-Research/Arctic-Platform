@@ -130,7 +130,11 @@ def _parity(rank, size, layout, frozen_tower):
 
 def _lora_parity(rank, size, layout):
     """A LoRA model (Inkling 2's recipe adapters, tower and embeddings frozen) takes the window's offset through its
-    PEFT wrapper: each rank's rows equal the unsharded call's, and the tower has no gradient to reduce."""
+    PEFT wrapper: each rank's rows equal the unsharded call's, and after a backward through the frozen tower the
+    tower has no gradient, while the ranks' pixel gradients, summed, equal the unsharded call's.
+
+    The forward stops at the first decoder layer (CPU has no compiled FlexAttention backward), before the adapters,
+    so the pixels are the leaf that carries the backward through the tower."""
     call, metadata = straddle_call(layout, size)
     window_tokens = metadata.padded_tokens // size
     span = slice(rank * window_tokens, (rank + 1) * window_tokens)
@@ -138,11 +142,31 @@ def _lora_parity(rank, size, layout):
     text_model = model.base_model.model.model
     assert any("lora_" in name for name, p in model.named_parameters() if p.requires_grad)
     assert not any(p.requires_grad for p in text_model.visual.parameters())
-    whole = first_layer_input(model, text_model, **model_inputs(call))
-    window = token_shard(call, metadata, size, rank, spec=SPEC, spatial_merge_size=1)
-    rows = first_layer_input(model, text_model, **model_inputs(window))
-    torch_assert_close(rows, whole[:, span], atol=1e-6, rtol=0)
+
+    inputs = model_inputs(call)
+    inputs["pixel_values"] = inputs["pixel_values"].clone().requires_grad_(True)
+    whole = first_layer_input(model, text_model, detach=False, **inputs)
+    weights = torch.randn(whole.shape, generator=torch.Generator().manual_seed(5))
+    _loss(whole, weights).backward()
+    expected = inputs["pixel_values"].grad
+    assert expected is not None and bool(expected.abs().sum() > 0)
     assert all(p.grad is None for p in text_model.visual.parameters())
+
+    window = token_shard(call, metadata, size, rank, spec=SPEC, spatial_merge_size=1)
+    inputs = model_inputs(window)
+    inputs["pixel_values"] = inputs["pixel_values"].clone().requires_grad_(True)
+    rows = first_layer_input(model, text_model, detach=False, **inputs)
+    torch_assert_close(rows.detach(), whole.detach()[:, span], atol=1e-6, rtol=0)
+    grad = torch.zeros_like(expected)
+    if inputs["pixel_values"].shape[0]:
+        _loss(rows, weights[:, span]).backward()
+        # The window's pixel rows are whole images of the call's; each row's values are its own (random).
+        matches = (window["pixel_values"][:, None, :] == call["pixel_values"][None, :, :]).all(-1)
+        assert bool((matches.sum(-1) == 1).all())
+        grad.index_add_(0, matches.to(torch.long).argmax(-1), inputs["pixel_values"].grad)
+    assert all(p.grad is None for p in text_model.visual.parameters())
+    dist.all_reduce(grad)
+    torch_assert_close(grad, expected, atol=1e-5, rtol=1e-5)
 
 
 def _worker(rank, size, port):
