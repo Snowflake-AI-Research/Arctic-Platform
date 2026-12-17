@@ -301,6 +301,88 @@ def test_start_refuses_muse_spark_batch_sharded_sampling_on_cuda(monkeypatch):
         asyncio.run(engine_builder._start(prepared, start=lambda vllm_config: pytest.fail("engine started")))
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_start_uses_text_only_for_glm_rust_processor(monkeypatch, retry):
+    envs = types.ModuleType("vllm.envs")
+    envs.VLLM_USE_RUST_FRONTEND = False
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+    monkeypatch.setattr(engine_builder, "_uses_rust_only_glm_processor", lambda _: True)
+    seen = []
+
+    def create_args(kwargs, **_):
+        seen.append(dict(kwargs))
+        config = _FakeVllmConfig()
+        config.model_config = SimpleNamespace(
+            skip_tokenizer_init=True, use_mla=False, architecture="Glm5NextForConditionalGeneration",
+            language_model_only=kwargs.get("language_model_only", False),
+        )
+        return SimpleNamespace(create_engine_config=lambda **_: config)
+
+    monkeypatch.setattr(engine_builder, "_create_async_engine_args", create_args)
+    monkeypatch.setattr(engine_builder, "_resolve_chat_mode", lambda *_: (None, False))
+    monkeypatch.setattr(engine_builder, "_env_float", lambda *_: 0)
+    attempts = []
+    before = []
+
+    def start(config):
+        attempts.append(config.model_config.language_model_only)
+        if retry and len(attempts) == 1:
+            raise RuntimeError("EADDRINUSE: address already in use")
+        return _FakeLLM()
+
+    prepared = engine_builder._PreparedEngine(engine_kwargs={"model": "local-or-hf"}, arctic_enabled=False)
+    asyncio.run(engine_builder._start(prepared, start=start, before_start=lambda kwargs, _: before.append(dict(kwargs))))
+
+    assert [item.get("language_model_only") for item in seen] == ([None, True, True] if retry else [None, True])
+    assert attempts == ([True, True] if retry else [True])
+    assert all(item["language_model_only"] is True for item in before)
+
+
+@pytest.mark.parametrize("override", [
+    {"language_model_only": False},
+    {"language_model_only": True},
+    {"limit_mm_per_prompt": {"image": 1}},
+    {"enable_mm_embeds": True},
+])
+def test_start_respects_explicit_glm_media_options(monkeypatch, override):
+    config = _FakeVllmConfig()
+    config.model_config = SimpleNamespace(
+        skip_tokenizer_init=True, use_mla=False, architecture="Glm5NextForConditionalGeneration",
+    )
+    seen = []
+
+    def create_args(kwargs, **_):
+        seen.append(dict(kwargs))
+        return SimpleNamespace(create_engine_config=lambda **_: config)
+
+    monkeypatch.setattr(engine_builder, "_create_async_engine_args", create_args)
+    monkeypatch.setattr(engine_builder, "_resolve_chat_mode", lambda *_: (None, False))
+    prepared = engine_builder._PreparedEngine(engine_kwargs={"model": "m", **override}, arctic_enabled=False)
+    asyncio.run(engine_builder._start(prepared, start=lambda _: _FakeLLM()))
+
+    assert seen == [{"model": "m", **override}]
+
+
+def test_rust_frontend_keeps_multimodal_default(monkeypatch):
+    envs = types.ModuleType("vllm.envs")
+    envs.VLLM_USE_RUST_FRONTEND = True
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+    config = SimpleNamespace(model_config=SimpleNamespace(architecture="Glm5NextForConditionalGeneration"))
+    assert not engine_builder._auto_text_only(config, {})
+
+
+def test_glm_with_a_different_processor_keeps_multimodal_default(monkeypatch):
+    envs = types.ModuleType("vllm.envs")
+    envs.VLLM_USE_RUST_FRONTEND = False
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+    monkeypatch.setattr(engine_builder, "_uses_rust_only_glm_processor", lambda _: False)
+    config = SimpleNamespace(model_config=SimpleNamespace(architecture="Glm5NextForConditionalGeneration"))
+    assert not engine_builder._auto_text_only(config, {})
+
+
 def test_start_awaits_an_async_start_and_runs_before_start_first(monkeypatch):
     order = []
     monkeypatch.setattr(engine_builder, "_create_async_engine_args", lambda kwargs, **_: _FakeEngineArgs())
