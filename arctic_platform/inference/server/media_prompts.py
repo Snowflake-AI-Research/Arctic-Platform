@@ -1,6 +1,7 @@
 """Media prompts: vLLM ``TokensPrompt`` keys with ``multi_modal_data``.
 
-Media arrives as raw encoded bytes, one placeholder token per item;
+Media arrives as raw encoded bytes, one prompt placeholder token per item (Inkling 2: an
+image's ``<|content_image|>`` marker alone, which the engine expands to the marker then the image's pads);
 ``decode_media`` turns them into what vLLM's engine takes, with vLLM's own
 loaders, keeping the original bytes (``MediaWithBytes``) so that vLLM's media
 hashes match.
