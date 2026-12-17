@@ -502,6 +502,12 @@ def save_hf_pretrained(model: nn.Module, output_dir: str) -> None:
     )
 
 
+def hf_export_config(model: nn.Module, config: dict[str, Any]) -> dict[str, Any]:
+    """The ``config.json`` that matches the ``hf`` export's tensors; the source config unless the family says so."""
+    hook = getattr(_family_model_for_export(model), "export_hf_config", None)
+    return hook(config) if callable(hook) else config
+
+
 def save_exported_state_dict(state_dict: dict[str, torch.Tensor], output_dir: str) -> None:
     """Write an exported HF state dict using AP's sharded safetensors layout."""
     from pathlib import Path

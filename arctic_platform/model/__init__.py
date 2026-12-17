@@ -69,6 +69,7 @@ from arctic_platform.model.weight_export import WeightExportContract
 from arctic_platform.model.weight_export import checkpoint_peft_adapter_dir
 from arctic_platform.model.weight_export import gather_peft_adapter_state_dict
 from arctic_platform.model.weight_export import hf_checkpoint_name_map
+from arctic_platform.model.weight_export import hf_export_config
 from arctic_platform.model.weight_export import hf_export_parameter_name
 from arctic_platform.model.weight_export import hf_sync_name_map
 from arctic_platform.model.weight_export import iter_lora_weights
@@ -109,6 +110,7 @@ __all__ = [
     "hf_text_model_type",
     "get_vision_encoder",
     "hf_checkpoint_name_map",
+    "hf_export_config",
     "hf_export_parameter_name",
     "hf_sync_name_map",
     "iter_lora_weights",

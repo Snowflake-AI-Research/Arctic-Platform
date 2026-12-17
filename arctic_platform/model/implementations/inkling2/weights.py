@@ -27,18 +27,24 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from torch.distributed.tensor import DTensor
 
+from arctic_platform.common.mxfp8 import decode_mxfp8
+from arctic_platform.common.mxfp8 import encode_mxfp8
 from arctic_platform.model.loader import canonical_parameter_name
 
-MXFP8_BLOCK = 32
+# Text-model names of the bf16 ``hf`` export; the official checkpoint nests them under ``model.llm.``.
+HF_EXPORT_PREFIXES = ("model.layers.", "model.embed_tokens.", "model.embed_norm.", "model.norm.", "model.attn_res.")
 
 
 def weight_targets(name: str) -> list[tuple[str, Literal["gate", "up"] | None]]:
     """Model parameters a checkpoint tensor fills, with the gate or up rows of an interleaved ``w13_weight``.
 
-    Block scales are read with their weights. The vision tower's ``model.visual.*`` keeps its name.
+    Block scales are read with their weights. The vision tower's ``model.visual.*`` keeps its name. The bf16
+    ``hf`` export's names (``model.layers.*``, ``lm_head.weight``) are read as well, so its weights-only save loads.
     """
-    if name.startswith("model.visual."):
+    if name.startswith("model.visual.") or name == "lm_head.weight":
         return [(name, None)]
+    if name.startswith(HF_EXPORT_PREFIXES):
+        name = "model.llm." + name.removeprefix("model.").replace("embed_tokens.", "embed.", 1)
     if not name.startswith("model.llm.") or name.endswith("_weight_scale"):
         return []
     if name == "model.llm.unembed.weight":
@@ -52,9 +58,44 @@ def weight_targets(name: str) -> list[tuple[str, Literal["gate", "up"] | None]]:
     return [(name, None)]
 
 
-def decode_mxfp8(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """FP32 weights of E4M3 ``values`` with one UE8M0 ``scales`` exponent per 32 consecutive inputs."""
-    return values.float() * torch.exp2(scales.float() - 127).repeat_interleave(MXFP8_BLOCK, dim=-1)
+def checkpoint_name(name: str) -> str:
+    """The official checkpoint name of an HF-layout tensor (the inverse of :func:`weight_targets`)."""
+    if name.startswith("model.visual."):
+        return name
+    if name == "lm_head.weight":
+        return "model.llm.unembed.weight"
+    if not name.startswith("model."):
+        raise ValueError(f"Inkling2 tensor {name} has no checkpoint name")
+    if name.startswith("model.embed_tokens."):
+        name = "model.embed." + name.removeprefix("model.embed_tokens.")
+    return "model.llm." + name.removeprefix("model.")
+
+
+def to_checkpoint_layout(
+    state_dict: dict[str, torch.Tensor], dtypes: dict[str, torch.dtype] | None = None
+) -> dict[str, torch.Tensor]:
+    """HF-layout tensors under checkpoint names, routed experts re-quantized to MXFP8 with ``*_scale`` tensors.
+
+    Other tensors take their checkpoint dtype from ``dtypes`` (checkpoint name -> dtype) when it names them.
+    """
+    out = {}
+    for name, tensor in state_dict.items():
+        target = checkpoint_name(name)
+        if target.endswith((".mlp.experts.w13_weight", ".mlp.experts.w2_weight")):
+            out[target], out[target + "_scale"] = encode_mxfp8(tensor)
+        else:
+            dtype = (dtypes or {}).get(target)
+            out[target] = tensor if dtype is None else tensor.to(dtype)
+    return out
+
+
+_SAFETENSORS_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "U8": torch.uint8,
+}
 
 
 class CheckpointReader:
@@ -82,6 +123,10 @@ class CheckpointReader:
             self._files[filename] = safe_open(self.path / filename, framework="pt", device="cpu")
         return self._files[filename].get_slice(name)
 
+    def dtype(self, name: str) -> torch.dtype:
+        """The stored dtype of ``name``, without reading it."""
+        return _SAFETENSORS_DTYPES[self._slice(name).get_dtype()]
+
     def read(self, name: str, rows: slice | None = None, device=None) -> torch.Tensor:
         source = self._slice(name)
         value = source[rows] if rows is not None else source[:]
@@ -102,12 +147,14 @@ class CheckpointReader:
 
 
 @torch.no_grad()
-def load_weights(model, config, parallel_dims):
+def load_weights(model, config, parallel_dims, device=None):
     reader = CheckpointReader(config.name)
-    device = torch.cuda.current_device()
+    device = torch.cuda.current_device() if device is None else device
     model.to_empty(device=device)
     targets = {canonical_parameter_name(name): tensor for name, tensor in model.state_dict().items()}
     loaded = set()
+    # The MXFP8 export layout writes non-expert tensors back in these dtypes.
+    model._inkling2_checkpoint_dtypes = {}
     for name in reader.names():
         for target_name, part in weight_targets(name):
             if target_name not in targets:
@@ -128,6 +175,7 @@ def load_weights(model, config, parallel_dims):
                 raise ValueError(f"Inkling2 weight {name}: checkpoint shape {value.shape}, expected {local.shape}")
             local.copy_(value)
             loaded.add(target_name)
+            model._inkling2_checkpoint_dtypes[name] = reader.dtype(name)
             del value
     reader.close()
     missing = targets.keys() - loaded

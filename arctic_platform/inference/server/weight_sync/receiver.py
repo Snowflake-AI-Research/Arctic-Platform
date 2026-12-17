@@ -935,6 +935,8 @@ class WeightSyncExtension:
         :class:`_ShardAwareFusedWriter`, which drives each param's own
         ``weight_loader`` to shard correctly.  Non-fused names fall through
         untouched, so the HF-named (``weight_format="hf"``) path is unaffected.
+        On an MXFP8 sampler, expert tensors the loader does not place go to
+        :class:`_MXFP8ExpertFallback`, which loads them in place or refuses them.
 
         Returns the received count, all-byte and applied-parameter-source
         squared-L2 norms, canonical destination mapping, and skipped sources.
@@ -947,6 +949,8 @@ class WeightSyncExtension:
         from arctic_platform.inference.server.weight_sync.utils import _ShardAwareFusedWriter
 
         writer = _ShardAwareFusedWriter(model, self.device)
+        mxfp8_experts = None  # built on the first source the loader does not place
+        refuse_unplaced = not _rank_holds_part_of_the_model(self)
         verifier = maybe_current_broadcast_verifier()
         maybe_bind_broadcast_loader(verifier, writer)
         duplicating_mappers = _shard_duplicating_mappers(model)
@@ -983,6 +987,13 @@ class WeightSyncExtension:
                     destinations = [loaded_names]
                 else:
                     destinations = sorted(set(loaded_names or ()))
+                if not destinations:
+                    # An MXFP8 sampler's experts in a form its loader does not take by this name.
+                    if mxfp8_experts is None:
+                        from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+                        mxfp8_experts = _MXFP8ExpertFallback(model)
+                    destinations = mxfp8_experts.load(name, tensor, refuse=refuse_unplaced)
             destinations = _canonicalize_destinations(destinations, param_names)
             if destinations:
                 source_to_destinations[name] = destinations

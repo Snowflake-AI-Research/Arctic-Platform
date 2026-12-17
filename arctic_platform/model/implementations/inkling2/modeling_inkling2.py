@@ -43,6 +43,7 @@ from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkli
 from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionConfig
 from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionEmbeddings
 from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionTower
+from arctic_platform.model.implementations.inkling2.weights import to_checkpoint_layout
 from arctic_platform.model.implementations.inkling.attention import relative_attention
 from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeRL
 from arctic_platform.model.implementations.moe.distributed.ep_backend import uses_dispatch_ep
@@ -683,18 +684,24 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
         )[0]
 
 
+WEIGHT_EXPORT_LAYOUTS = ("bf16", "mxfp8")
+
+
 class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
     config_class = Inkling2TextConfig
     base_model_prefix = "model"
     _no_split_modules = ["Inkling2DecoderLayer"]
     _inkling2_lm_head_token_chunk_size = None
     _inkling2_fp32_lm_head = False
+    weight_export_layout = "bf16"
 
     def __init__(self, config):
         super().__init__(config)
         self.model = Inkling2TextModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        # No direct vLLM export: the served checkpoint names experts model.llm.*.w13_weight, so syncs must be hf.
+        self._requires_hf_weight_sync = True
         self.post_init()
         for name, parameter in self.named_parameters():
             if self.keeps_fp32_parameter(name):
@@ -887,6 +894,38 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
                 yield f"{prefix}.w13_weight.lora_B.weight", torch.stack((gate, up), 2).flatten(1, 2)
         if pending:
             raise ValueError(f"Inkling2 expert LoRA needs adapters on both w1 and w3: {sorted(pending)}")
+
+    def set_weight_export_layout(self, layout):
+        """Pick what the ``hf`` export (sync and weights-only save) emits.
+
+        ``"bf16"`` (default): ``model.layers.*`` names in the training dtype. ``"mxfp8"``: the official checkpoint
+        layout, ``model.llm.*`` names with routed experts re-quantized to E4M3 values and UE8M0 ``*_scale`` tensors.
+        """
+        if layout not in WEIGHT_EXPORT_LAYOUTS:
+            raise ValueError(f"Inkling2 weight export layout must be one of {WEIGHT_EXPORT_LAYOUTS}, got {layout!r}")
+        self.weight_export_layout = layout
+        # The hf exporter binds model.convert_layer_to_hf; an instance attribute overrides the classmethod.
+        if layout == "mxfp8":
+            self.convert_layer_to_hf = self._convert_layer_to_checkpoint
+        else:
+            self.__dict__.pop("convert_layer_to_hf", None)
+
+    def export_hf_config(self, config):
+        """``config.json`` of a weights-only save in this export layout: MXFP8 keeps the checkpoint's
+        ``quantization_config``, bf16 has none."""
+        if self.weight_export_layout == "mxfp8":
+            return config
+        config = {key: value for key, value in config.items() if key != "quantization_config"}
+        if isinstance(config.get("text_config"), dict):
+            config["text_config"] = {k: v for k, v in config["text_config"].items() if k != "quantization_config"}
+        return config
+
+    def _convert_layer_to_checkpoint(self, state_dict, layer_idx):
+        dtypes = getattr(self, "_inkling2_checkpoint_dtypes", None)
+        converted = to_checkpoint_layout(type(self).convert_layer_to_hf(state_dict, layer_idx), dtypes)
+        state_dict.clear()
+        state_dict.update(converted)
+        return state_dict
 
     @classmethod
     def convert_layer_to_hf(cls, state_dict, layer_idx):
