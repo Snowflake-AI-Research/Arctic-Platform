@@ -1,0 +1,149 @@
+# Multi-teacher on-policy distillation (MOPD) of the Qwen3.6-35B-A3B MoE with the trainer and algorithm
+# settings of a large-scale prime-rl MOPD recipe, on public envs: math (i3_math) and logic (i3_logic), each
+# scored by its own frozen specialist of the same base. Written for a prime-rl version with per-sample
+# rollout batches (`prime_rl.transport`), per-env `[[orchestrator.train.env]]` blocks, the custom loss and
+# `trainer.ref_kl.adv_clip`; `math-logic-trivia-mopd.toml` is the same run for the pinned prime-rl.
+#
+# Mirrored from the recipe: group_size 1 and a 512-sample batch with up to 4 off-policy steps; every action
+# token is distilled (opd on every env), so the trainer's custom cispo + ref_kl loss reduces to its ref_kl
+# term, clip(log pi_teacher - log pi, -5, 5) with the one-sided trust region and the 1e-3 squared-log-ratio
+# term; AdamW at a constant 2e-6 with beta2 0.98, eps 1e-15 and no weight decay; an fp32 LM head; router
+# replay (the training forward reuses the experts the sampler routed each token to); the qwen3.5 renderer
+# with thinking on and every turn's reasoning kept in the prompt; orchestrator.recompute_kv_on_update (a
+# Cortex weight sync re-prefills in-flight generations). The recipe also freezes the MoE routers and masks the
+# ref_kl trust region with prime-rl's own mask, which need the "moe.freeze_router" and "prob_fall_mask_max"
+# engine options of a Cortex build that has them (see the README); both are off here.
+#
+# Each teacher starts from a weights-only Cortex checkpoint: replace the placeholder checkpoint_id /
+# source_job_id with the checkpoint and the training job that saved it. The training sub-job takes the Cortex
+# catalog's H200 shape of the model (8 GPUs, sp 4, ep 8, the arctic provider, ZeRO-2); the policy samples
+# on 2 GPUs and each teacher on 1: 12 GPUs.
+#
+#   python -m arctic_platform.integrations.prime_rl.rl \
+#     @ arctic_platform/integrations/prime_rl/examples/qwen3.6-35b-a3b/math-logic-mopd-router-replay.toml
+
+max_steps = 250
+
+[model]
+name = "Qwen/Qwen3.6-35B-A3B"
+
+[wandb]
+project = "prime_rl_cortex_training"
+
+[trainer]
+enable_router_replay = true
+
+[trainer.model]
+seq_len = 32768
+attn = "flash_attention_3"
+ep = 8
+ac_offloading = "None"
+freeze_moe_router = false
+fp32_lm_head = true
+fused_lm_head_token_chunk_size = 32768
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.optim]
+type = "adamw"
+lr = 2e-6
+eps = 1e-15
+weight_decay = 0.0
+betas2 = 0.98
+
+[trainer.scheduler]
+type = "constant"
+
+# Every env distills, so no token reaches this loss: Cortex trains them all with its teacher term.
+[trainer.loss]
+type = "custom"
+import_path = "prime_rl.trainer.rl.loss.cispo_ref_kl_loss"
+loss_scale_mode = "none"
+
+[trainer.ref_kl]
+adv_clip = 5.0
+
+[orchestrator]
+seq_len = 32768
+batch_size = 512
+group_size = 1
+max_off_policy_steps = 4
+recompute_kv_on_update = true
+
+[orchestrator.renderer]
+name = "qwen3.5"
+enable_thinking = true
+thinking_retention = "all"
+
+[orchestrator.train.sampling]
+temperature = 1.0
+max_completion_tokens = 16384
+
+[[orchestrator.train.env]]
+name = "math"
+env.taskset = { id = "i3_math" }
+env.agent.harness = { id = "null" }
+env.agent.runtime = { type = "subprocess" }
+
+[orchestrator.train.env.algo]
+type = "opd"
+
+[orchestrator.train.env.algo.teacher]
+name = "teacher-math"
+base_url = ["http://localhost:8001/v1"]
+
+[[orchestrator.train.env]]
+name = "logic"
+env.taskset = { id = "i3_logic" }
+env.agent.harness = { id = "null" }
+env.agent.runtime = { type = "subprocess" }
+
+[orchestrator.train.env.algo]
+type = "opd"
+
+[orchestrator.train.env.algo.teacher]
+name = "teacher-logic"
+base_url = ["http://localhost:8002/v1"]
+
+[cortex.training]
+model_provider = "arctic"
+num_gpus = 8
+sp_size = 4
+zero_stage = 2
+
+[cortex.training.ref_kl]
+trust_region = true
+
+[cortex.router_replay]
+mode = "strict"
+
+[cortex.sampling]
+num_gpus = 2
+gpu_memory_utilization = 0.8
+
+[cortex.sampling.vllm_config]
+tensor_parallel_size = 1
+
+[[cortex.teachers]]
+name = "teacher-math"
+model = "Qwen/Qwen3.6-35B-A3B"
+checkpoint_id = "cp_00000000-0000-0000-0000-000000000001"
+source_job_id = "MATH-TEACHER-TRAINING-JOB"
+port = 8001
+num_gpus = 1
+gpu_memory_utilization = 0.8
+vllm_config = { tensor_parallel_size = 1 }
+
+[[cortex.teachers]]
+name = "teacher-logic"
+model = "Qwen/Qwen3.6-35B-A3B"
+checkpoint_id = "cp_00000000-0000-0000-0000-000000000002"
+source_job_id = "LOGIC-TEACHER-TRAINING-JOB"
+port = 8002
+num_gpus = 1
+gpu_memory_utilization = 0.8
+vllm_config = { tensor_parallel_size = 1 }
+
+[cortex.checkpoint]
+interval = 50

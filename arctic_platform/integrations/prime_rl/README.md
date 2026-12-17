@@ -44,6 +44,24 @@ The reused prime-rl surface (`entrypoints.rl` config plumbing, `transports.batch
 `transports.weights.base` markers, `utils.pathing`) is internal to prime-rl; bump the pin
 deliberately and re-run the dry run below after any bump.
 
+The launcher also runs prime-rl versions with **per-sample rollout batches**: a
+`prime_rl.transport` package (`TrainingBatch` of `TrainingSample`), per-env
+`[[orchestrator.train.env]]` blocks, list `base_url`s, the `custom` loss and
+`trainer.ref_kl.adv_clip`. `_prime_rl.py` detects the version and adapts to it. On such a
+version:
+
+- the orchestrator runs as `python -m prime_rl.orchestrator.orchestrator` and starts its env
+  servers itself;
+- the worker reads `rollouts/step_N/train_rollouts.bin` (the filesystem transport, which the
+  launcher selects when the config picks none) and commits each policy with
+  `broadcasts/step_N/STABLE` after syncing it to the sampler;
+- `ipo` (with `ipo_threshold` and `kl_tau`) is the rl loss; there is no `cispo`;
+- `[cortex.resume]` is rejected (checkpoints still save). The launcher resumes the
+  orchestrator through `resume.dir`, which these versions lack.
+
+`examples/qwen3.6-35b-a3b/math-logic-mopd-router-replay.toml` targets such a version. The other
+examples target the pin.
+
 The launcher host needs no GPU, but at this pin it needs a Linux install of prime-rl: two of
 prime-rl's own import paths, which the unmodified orchestrator takes, are Linux/CUDA-only. The
 `opd` scoring client imports vLLM's `GenerateResponse` (vLLM installs on Linux only), and
@@ -169,10 +187,17 @@ ref_kl tokens carry a zero task advantage and their teacher log-prob in
 |---|---|---|
 | `use_cispo_loss`, `loss_agg_mode` | `true`, `token-mean` | same |
 | `is_weight_clip_max` | the rl loss's cap | the rl loss's cap; `1e4` (prime-rl's ref_kl cap) when no env runs rl |
-| `prob_diff_mask_max_pos/neg` | ipo's `eps` | same; no trust region when no env runs rl |
+| `prob_diff_mask_max_pos/neg` | ipo's `eps` (or `ipo_threshold`) | same; no trust region when no env runs rl |
+| `log_ratio_sq_coef` | ipo's `kl_tau`, where it has one | same |
 | `teacher_tau` | — | `1`, or `N / n_ref_kl` in a step that mixes components |
-| `teacher_clip`, `teacher_clip_negative` | — | `cortex.training.ref_kl.adv_clip` (default 5) |
+| `teacher_clip`, `teacher_clip_negative` | — | `trainer.ref_kl.adv_clip` or `cortex.training.ref_kl.adv_clip` (default 5) |
 | `prob_diff_mask_max_neg`, `log_ratio_sq_coef` | — | `0.2`, `1e-3` with `cortex.training.ref_kl.trust_region` |
+| `prob_fall_mask_max` | — | `0.2` instead of `prob_diff_mask_max_neg`, with the trust region and the `prob_fall_mask_max` engine option |
+
+When no env runs rl (every env distills), no token reaches `trainer.loss`, so any loss is
+accepted there, including a `custom` one. A `custom` loss with rl tokens is rejected: Cortex
+cannot run an imported loss function. `trust_region` defaults to on where prime-rl's own ref_kl
+loss has a trust region (versions with `trainer.ref_kl`), off otherwise.
 
 prime-rl normalizes each component by its own token count, while Cortex's token mean
 divides by the union `N`. In a step that mixes components, the payload therefore scales rl
@@ -187,8 +212,11 @@ Differences from prime-rl's `ref_kl` loss at the pin:
   `adv_clip = 5` follows MOPD.
 - **Trust region.** None by default. prime-rl drops ref_kl tokens whose probability fell
   more than 0.2 below the sampler's. `trust_region = true` approximates this with
-  `prob_diff_mask_max_neg`, which only drops tokens whose total advantage is negative. It
-  also adds MOPD's `1e-3` squared-log-ratio term, which the pinned loss does not have.
+  `prob_diff_mask_max_neg`, which only drops such tokens when their total advantage is
+  negative, so it differs from prime-rl's mask. With the `prob_fall_mask_max` engine option
+  (see [Engine options](#engine-options)) the trust region maps to `prob_fall_mask_max`, which
+  drops them whatever the advantage's sign, as prime-rl does. Either way it also adds MOPD's
+  `1e-3` squared-log-ratio term, which the pinned loss does not have.
 - **Mixed runs.** In a run with rl envs too, the rl loss's ratio cap (and ipo's trust
   region) also apply to the ref_kl tokens.
 
@@ -204,6 +232,96 @@ Differences from prime-rl's `ref_kl` loss at the pin:
 - **Teacher capacity.** Teacher scoring adds one prefill per sample on the teacher's GPUs.
   Size `num_gpus` and `tensor_parallel_size` for prompt-plus-completion prefills of up to
   `seq_len` tokens.
+
+## Training settings
+
+- **Optimizer.** AdamW only, at a constant learning rate. `lr`, `betas1/2`, `weight_decay`
+  and, where prime-rl has it, `eps` (else 1e-8) go to the training sub-job.
+- **LM head.** `trainer.model.fp32_lm_head` and `fused_lm_head_token_chunk_size` go to the
+  MoE provider's block, and also to the top level of the training config with `ep = 1`, where
+  Cortex reads them.
+- **Frozen parameters.** Cortex trains every parameter by default, so `freeze_attention` is
+  rejected, and so is `freeze_moe_router` unless the `moe.freeze_router` engine option is on
+  (see [Engine options](#engine-options)). At the pin, `freeze_moe_router` defaults to frozen in
+  RL, so MoE runs without the option set it to `false`.
+- **Rendering.** The worker renders `/v1/chat/completions` with the orchestrator's renderer
+  (`enable_thinking`, `thinking_retention`, ...). The orchestrator's `tokenizer.chat_template`
+  (a template or its path) replaces the tokenizer's, for renderers that apply it. The token
+  route (`/inference/v1/generate`) returns the sampler's token ids unchanged.
+- **Weight sync.** After each optimizer step the worker asks Cortex to sync the weights to the
+  sampling sub-job. The sync pauses the sampler's in-flight generations (`pause` strategy,
+  `keep` mode), swaps the weights, clears the prefix cache and resumes. Clearing the cache
+  preempts the in-flight generations: each keeps the tokens it has generated and re-prefills
+  them under the new weights before it continues, so the KV of every continued generation is
+  recomputed under the new policy. That is what `orchestrator.recompute_kv_on_update` asks of
+  prime-rl's own inference server (pause in `keep` mode with `clear_cache`), so the setting is
+  accepted. The worker logs the sampler's answer as `weight_sync/clear_cache`, and with
+  `recompute_kv_on_update` it fails the run when a sync kept the cache (a sampler build that
+  does not clear it on a `keep` pause).
+- **Rejected orchestrator settings.** `kv_admission` reads the inference server's KV-cache
+  metrics, which the worker does not serve. `dp_rank_count`, `router_url`, `elastic` and
+  `admin_base_url` also stay unset: the worker is one endpoint.
+
+### Engine options
+
+Some prime-rl settings need training-engine features that not every Cortex build has. A run opts
+into them by name, once its Cortex build supports them:
+
+```toml
+[cortex]
+engine_options = ["moe.freeze_router", "prob_fall_mask_max"]
+```
+
+- `moe.freeze_router`: `trainer.model.freeze_moe_router = true` sets the training sub-job's
+  `model_options.moe.freeze_router`, which keeps the MoE routers' weights fixed. Without the
+  option, a frozen router is rejected.
+- `prob_fall_mask_max`: the ref_kl trust region masks tokens with `prob_fall_mask_max = 0.2`, prime-rl's
+  mask, instead of the `prob_diff_mask_max_neg` approximation.
+
+Without the options, a training sub-job gets neither key, so a build that does not know them
+still accepts the job.
+
+### Router replay
+
+With `trainer.enable_router_replay` (MoE provider only), the training forward routes every
+token to the experts the sampler chose for it. The sampling sub-job captures the routing of
+every generation of the token route (`/inference/v1/generate`) under a replay id unique to the
+request (`dss_router_replay_id`, `rr1:...`), with the id of its trajectory (`dss_sample_id`),
+and returns its record of the capture. String stops are sent as token sequences
+(`dss_stop_token_sequences`), so a capture ends on a token boundary. The worker matches each
+training row to a capture by its tokens, and the forward-backward names the capture
+(`rr_sample_ids`) with the sampler's record of it (`rr_replay_meta`, one per row) and the
+sampling job (`router_replay` in the training metadata). The training sub-job admits a row only
+when its tokens are exactly the capture's prompt plus completion, and drops the routing once
+used (`rr_discard`).
+
+The turns of one rollout share its session (`X-Session-ID`). When a turn's prompt extends the
+previous turn's prompt and completion, the request continues that turn's trajectory and names
+its capture as the prefix (`dss_router_replay_prefix_id`). The sampler then forces the recorded
+routes while it prefills the prefix, and the new capture is the prefix's plus the new tokens.
+The rollout's requests are routed to one sampler replica (by trajectory), which holds the
+prefix. A multi-turn row thus replays every token with the routing of the turn that sampled it,
+as prime-rl's own router replay does. The superseded prefix capture is discarded. A prompt that
+does not extend the previous turn (the rollout branched, e.g. after its context was rewritten)
+starts a new trajectory, and the earlier branch keeps its capture for its own row.
+
+Captures no row trained within `max_off_policy_steps + max_async_level + 2` steps (filtered,
+failed or too off-policy rollouts) are discarded on the sampler, and so is everything still
+held at exit. An off-policy row within that horizon still finds its capture.
+
+Caveats:
+
+- Replica affinity is soft. When a later turn lands on a replica that does not hold its prefix
+  (or the prefix was evicted), the sampler recomputes the prefix's routing under the current
+  weights instead. The worker counts these as `router_replay/prefix_misses`.
+- A weight sync re-prefills in-flight generations (see Weight sync above), so the tokens they had
+  generated before the sync carry the routing of the re-prefill, under the new weights.
+- The chat-completions route (evals) captures nothing.
+
+`[cortex.router_replay]` sets `mode`: `strict` (default) fails a step with a row that
+matches no capture, and `best_effort` routes such rows with the trainer's gate (the worker logs
+them as `router_replay/unmatched_samples`). It also sets the training- and sampling-side cache
+sizes (5 and 20 GiB).
 
 ## Checkpoints and resume
 

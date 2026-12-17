@@ -28,7 +28,12 @@ import pytest
 
 from arctic_platform.integrations.prime_rl import checkpoint
 from arctic_platform.integrations.prime_rl import rl
+from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.config import CortexTeacherConfig
+
+pinned_examples = pytest.mark.skipif(
+    SAMPLE_LINE, reason="the examples use the pinned prime-rl's config schema; test_sample_line.py covers this one"
+)
 
 pytest.importorskip("i3_math")
 pytest.importorskip("i3_logic")
@@ -78,6 +83,7 @@ def fake_cortex(monkeypatch):
     return FakeJobs
 
 
+@pinned_examples
 def test_dry_run_writes_the_teacher_job_bodies(load_config, fake_cortex):
     config = load_config(MOPD, "--dry-run")
     rl.cortex_rl(config)
@@ -87,6 +93,7 @@ def test_dry_run_writes_the_teacher_job_bodies(load_config, fake_cortex):
     assert bodies == ["logic-teacher_job_body.json", "math-teacher_job_body.json"]
 
 
+@pinned_examples
 def test_created_jobs_are_cancelled_and_attached_ones_kept(load_config, example_dict, fake_cortex):
     data = example_dict(MOPD)
     logic = data["cortex"]["teachers"][1]
@@ -118,6 +125,7 @@ def test_created_jobs_are_cancelled_and_attached_ones_kept(load_config, example_
     }
 
 
+@pinned_examples
 def test_keep_job_cancels_nothing(load_config, fake_cortex):
     config = load_config(MOPD, "--cortex.keep-job")
     fake_cortex.fail_on = "JOB_3"
@@ -191,6 +199,7 @@ def written_configs(config) -> tuple[dict | None, dict]:
     return (json.loads(worker.read_text()) if worker.exists() else None), orchestrator
 
 
+@pinned_examples
 def test_resume_into_a_new_job(load_config, resume_launch):
     previous_launch(load_config(MOPD, *RESUME_ARGS))
     config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.checkpoint", "20")
@@ -223,6 +232,7 @@ def test_resume_into_a_new_job(load_config, resume_launch):
     assert all(teacher["cancelled"] for teacher in record["teachers"].values())
 
 
+@pinned_examples
 def test_resume_attaches_to_the_previous_launch_jobs(load_config, resume_launch):
     previous_launch(load_config(MOPD, *RESUME_ARGS))
     config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.job", "attach")
@@ -242,6 +252,7 @@ def test_resume_attaches_to_the_previous_launch_jobs(load_config, resume_launch)
     assert jobs.cancelled == ["OLD", "OLD_MATH", "JOB_1"]
 
 
+@pinned_examples
 def test_attach_needs_a_job_left_running(load_config, resume_launch):
     previous_launch(load_config(MOPD, *RESUME_ARGS), job_record={"job_id": "OLD", "created": True, "cancelled": True})
     config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.job", "attach")
@@ -250,6 +261,7 @@ def test_attach_needs_a_job_left_running(load_config, resume_launch):
     assert resume_launch.instances == []
 
 
+@pinned_examples
 def test_another_training_gpu_count_resumes_into_a_job_that_skips_the_optimizer(load_config, resume_launch):
     previous_launch(load_config(MOPD, *RESUME_ARGS), num_gpus=16)
     config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.allow-weights-only")
@@ -259,6 +271,7 @@ def test_another_training_gpu_count_resumes_into_a_job_that_skips_the_optimizer(
     assert jobs.created[0]["sub_job_configs"][0]["training_config"]["load_optimizer_states"] is False
 
 
+@pinned_examples
 def test_resume_without_records_fails_before_any_job(load_config, resume_launch):
     config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.checkpoint", "latest")
     with pytest.raises(checkpoint.CheckpointRecordError, match="No Cortex checkpoint records"):
@@ -266,6 +279,7 @@ def test_resume_without_records_fails_before_any_job(load_config, resume_launch)
     assert resume_launch.instances == []
 
 
+@pinned_examples
 def test_a_resume_dry_run_drops_nothing(load_config, resume_launch):
     previous_launch(load_config(MOPD, *RESUME_ARGS))
     config = load_config(MOPD, *RESUME_ARGS, "--cortex.resume.checkpoint", "10", "--dry-run")
