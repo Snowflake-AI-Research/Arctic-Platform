@@ -41,7 +41,9 @@ timestamp text before it. An item's span runs from its first token to its last, 
 images and videos, and the window holds all of the item's placeholder tokens to scatter them into. An item whose
 span crosses a window boundary is refused, because each window would get all of its pixels but only part of its
 placeholder tokens. A caller avoids that by moving the boundary off the item: pad or reorder the text before it
-so that the item starts in the window it ends in.
+so that the item starts in the window it ends in. A spec with ``items_may_cross_windows`` (Inkling 2) accepts the
+crossing instead: each window gets every item it holds any token of, whole, and ``window_offset_key(kind)`` says
+how many tokens of its first item sit before the window.
 """
 
 from __future__ import annotations
