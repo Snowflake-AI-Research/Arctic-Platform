@@ -34,6 +34,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from arctic_platform.common.mxfp8 import encode_mxfp8_in_pieces
 from arctic_platform.model.implementations.fp8 import expert_lora_output
 from arctic_platform.model.implementations.fp8 import grouped_expert_lora_rows
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
@@ -685,6 +686,14 @@ class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
 
 
 WEIGHT_EXPORT_LAYOUTS = ("bf16", "mxfp8")
+_ROUTED_EXPERT_WEIGHT = re.compile(r"model\.layers\.\d+\.mlp\.experts\.w[123]")
+
+
+def _interleave_rows(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Gate and up rows interleaved per expert; FP8 values stack as raw bytes, which every device supports."""
+    if gate.dtype != torch.float8_e4m3fn:
+        return torch.stack((gate, up), dim=2).flatten(1, 2)
+    return torch.stack((gate.view(torch.uint8), up.view(torch.uint8)), dim=2).flatten(1, 2).view(gate.dtype)
 
 
 class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
@@ -932,7 +941,23 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         """Checkpoint-format routed experts: gate and up rows interleaved in ``w13_weight``."""
         prefix = f"model.layers.{layer_idx}.mlp.experts."
         if prefix + "w1" in state_dict:
-            gate, up = state_dict.pop(prefix + "w1"), state_dict.pop(prefix + "w3")
-            state_dict[prefix + "w13_weight"] = torch.stack((gate, up), dim=2).flatten(1, 2)
+            # Device-encoded MXFP8 experts (see export_device_encoder) carry ``*_scale`` tensors along their rows.
+            for suffix in ("", "_scale"):
+                if prefix + "w1" + suffix not in state_dict:
+                    continue
+                gate, up = state_dict.pop(prefix + "w1" + suffix), state_dict.pop(prefix + "w3" + suffix)
+                state_dict[prefix + "w13_weight" + suffix] = _interleave_rows(gate, up)
             state_dict[prefix + "w2_weight"] = state_dict.pop(prefix + "w2")
+            if prefix + "w2_scale" in state_dict:
+                state_dict[prefix + "w2_weight_scale"] = state_dict.pop(prefix + "w2_scale")
         return state_dict
+
+    def export_device_encoder(self, name):
+        """The MXFP8 encoder a sync runs on a routed expert weight's own device before gathering it, or ``None``.
+
+        Only the ``"mxfp8"`` layout encodes experts; blocks run along each expert's rows, so encoding the local
+        experts piece by piece gives the bits :func:`to_checkpoint_layout` would write for the gathered tensor.
+        """
+        if self.weight_export_layout != "mxfp8" or not _ROUTED_EXPERT_WEIGHT.fullmatch(name):
+            return None
+        return encode_mxfp8_in_pieces
