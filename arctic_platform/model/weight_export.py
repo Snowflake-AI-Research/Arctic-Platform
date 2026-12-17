@@ -23,6 +23,7 @@ import os
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -283,6 +284,32 @@ def _family_model_for_export(model: nn.Module) -> nn.Module:
     if not is_peft_model(model):
         return model
     return pretrained_module_for_hf_save(model)
+
+
+@contextmanager
+def sync_export_layout(model: nn.Module, layout: str | None) -> Iterator[None]:
+    """Export *model*'s weights in the layout its sync target serves, for the duration of the block.
+
+    *layout* is the sampler's own answer (``InferenceWorker.weight_export_layout``): ``"mxfp8"`` for an Inkling 2
+    sampler whose experts are MXFP8, so the experts travel pre-quantized in the checkpoint form; ``None`` leaves the
+    model's export as it is. A model without export layouts cannot honor one, and raises naming it. The model's own
+    layout (which weights-only saves use) is restored afterwards.
+    """
+    if layout is None:
+        yield
+        return
+    family = _family_model_for_export(model)
+    setter = getattr(family, "set_weight_export_layout", None)
+    if setter is None:
+        raise ValueError(
+            f"the sampler takes weight_export_layout={layout!r}, but {type(family).__name__} has no export layouts"
+        )
+    previous = getattr(family, "weight_export_layout", "bf16")
+    setter(layout)
+    try:
+        yield
+    finally:
+        setter(previous)
 
 
 def pretrained_config_of(model: Any) -> Any:

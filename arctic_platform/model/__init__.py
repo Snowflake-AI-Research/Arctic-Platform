@@ -82,6 +82,7 @@ from arctic_platform.model.weight_export import save_exported_state_dict
 from arctic_platform.model.weight_export import save_hf_pretrained
 from arctic_platform.model.weight_export import save_peft_adapters
 from arctic_platform.model.weight_export import supports_weight_format
+from arctic_platform.model.weight_export import sync_export_layout
 from arctic_platform.model.weight_export import validate_lora_sync_trainable_parameters
 from arctic_platform.model.weight_export import weight_export_contract
 
@@ -137,6 +138,7 @@ __all__ = [
     "save_hf_pretrained",
     "save_peft_adapters",
     "supports_weight_format",
+    "sync_export_layout",
     "TiledMlpPatch",
     "ZorroTrainPatch",
     "apply_patches",

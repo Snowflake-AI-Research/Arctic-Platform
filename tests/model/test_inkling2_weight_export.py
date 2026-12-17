@@ -238,3 +238,39 @@ def test_export_config_leaves_other_models_alone():
 
     config = {"model_type": "other", "quantization_config": MXFP8_QUANTIZATION}
     assert hf_export_config(torch.nn.Linear(2, 2), config) is config
+
+
+def test_sync_export_layout_follows_the_sampler_and_restores_the_model():
+    """A weight sync exports in the layout the sampler serves (``"mxfp8"``: checkpoint names, E4M3 + UE8M0 experts)
+    and leaves the model's own layout, which weights-only saves use, as it was."""
+    from arctic_platform.model import sync_export_layout
+
+    model = Inkling2ForCausalLMPrimeRL(tiny_config())
+    _, bf16_names = export(model)
+    with sync_export_layout(model, "mxfp8"):
+        exported, _ = export(model)
+    assert model.weight_export_layout == "bf16" and export(model)[1] == bf16_names
+    w13 = "model.llm.layers.0.mlp.experts.w13_weight"
+    assert exported[w13].dtype == torch.float8_e4m3fn and exported[w13 + "_scale"].dtype == torch.uint8
+    assert not any(name.startswith("model.layers.") for name in exported)
+    with sync_export_layout(model, None):
+        assert export(model)[1] == bf16_names
+    with pytest.raises(ValueError, match="has no export layouts"):
+        with sync_export_layout(torch.nn.Linear(2, 2), "mxfp8"):
+            pass
+
+
+@pytest.mark.parametrize("layout", ["bf16", "mxfp8", "full"])
+def test_trainer_export_matches_the_receiver_fixture(layout):
+    """The vLLM-side sync test feeds ``fixtures/inkling2_export_*.safetensors`` as the trainer's export; the trainer
+    must still emit exactly those names, in that order, with those bits."""
+    from safetensors import safe_open
+
+    from tests.inference.weight_sync.fixtures import make_inkling2_export as fixture
+
+    with safe_open(str(fixture.FIXTURES / f"inkling2_export_{layout}.safetensors"), "pt") as f:
+        expected = [(name, f.get_tensor(name)) for name in f.metadata()["order"].split(",")]
+    actual = fixture.full_export() if layout == "full" else fixture.trainer_export(layout)
+    assert [name for name, _ in actual] == [name for name, _ in expected]
+    for (name, value), (_, want) in zip(actual, expected):
+        assert_same_bits(value, want, name)

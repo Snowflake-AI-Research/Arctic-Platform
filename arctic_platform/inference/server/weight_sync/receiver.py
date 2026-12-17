@@ -999,6 +999,13 @@ class WeightSyncExtension:
         from arctic_platform.inference.server.weight_sync.utils import _ShardAwareFusedWriter
 
         writer = _ShardAwareFusedWriter(model, self.device)
+        # vLLM's Inkling 2 loader takes only a whole checkpoint; this one loads the synced subset.
+        inkling2 = None
+        if type(model).__name__ == "Inkling2ForConditionalGeneration":
+            from arctic_platform.inference.server.weight_sync.inkling2 import Inkling2SyncLoader
+            from arctic_platform.inference.server.weight_sync.inkling2 import is_inkling2_model
+
+            inkling2 = Inkling2SyncLoader(model) if is_inkling2_model(model) else None
         if w13_interleaved is None:
             w13_interleaved = getattr(self, "_sync_w13_interleaved", False)
         w13_halves = not w13_interleaved and getattr(self, "_sync_w13_halves", False)
@@ -1019,6 +1026,8 @@ class WeightSyncExtension:
 
         def loads_row_blocks(name: str) -> bool:
             # MXFP8 experts sent under the checkpoint's names (model.llm.*) come in blocks of whole experts too.
+            if inkling2 is not None:
+                return inkling2.loads_row_blocks(name)
             checkpoint = name.startswith("model.llm.")
             return writer.loads_row_blocks(name) or (
                 checkpoint and writer.is_mxfp8_expert("model." + name.removeprefix("model.llm."))
@@ -1034,14 +1043,21 @@ class WeightSyncExtension:
                 continue
             destination = writer.destination_name(name)
             copies = 1
-            mxfp8_source = name.removesuffix("_scale").endswith((".mlp.experts.w13_weight", ".mlp.experts.w2_weight"))
+            mxfp8_source = inkling2 is None and name.removesuffix("_scale").endswith(
+                (".mlp.experts.w13_weight", ".mlp.experts.w2_weight")
+            )
             if mxfp8_source and mxfp8_experts is None:
                 from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
                 mxfp8_experts = _MXFP8ExpertFallback(
                     model, w13_interleaved=w13_interleaved, w13_halves=w13_halves
                 )
-            if mxfp8_source and mxfp8_experts.takes(name, writer):
+            if inkling2 is not None:
+                first_row = rows_received.get(name, 0)
+                rows_received[name] = first_row + tensor.shape[0]
+                # Not replayed by the broadcast verifier: the loader stages experts across calls.
+                destinations = inkling2.load(name, tensor, first_row)
+            elif mxfp8_source and mxfp8_experts.takes(name, writer):
                 # Experts bound for an MXFP8 parameter go to the fallback first: it de-interleaves the checkpoint's
                 # w13 for the expert loader, where the fused writer would split the rows in halves and a BF16 load
                 # by name could leave the scales stale. Blocks of whole experts arrive as for the writer.
@@ -1072,6 +1088,8 @@ class WeightSyncExtension:
             else:
                 skipped_source_names.append(name)
             del tensor  # a rebuilt oversized tensor must not outlive its load
+        if inkling2 is not None:
+            inkling2.finish()
         loaded = len(source_to_destinations) + len(skipped_source_names)
         unexpected = [name for name in skipped_source_names if is_omitted is None or not is_omitted(name)]
         if unexpected and not _rank_holds_part_of_the_model(self):
@@ -1114,6 +1132,14 @@ class WeightSyncExtension:
             source_to_destinations,
             skipped_source_names,
         )
+
+    def weight_export_layout(self) -> str | None:
+        """The export layout a trainer's full-weight sync to this sampler should use (``"mxfp8"`` for Inkling 2
+        MXFP8 experts), read from the served model; ``None`` when the model sets none (see
+        :func:`~arctic_platform.inference.server.weight_sync.inkling2.served_expert_layout`)."""
+        from arctic_platform.inference.server.weight_sync.inkling2 import served_expert_layout
+
+        return served_expert_layout(self.model_runner.model)
 
     # ------------------------------------------------------------------
     # Broadcast-mode weight sync (single world_size > 2 NCCL group)
