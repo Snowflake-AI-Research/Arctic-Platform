@@ -511,7 +511,7 @@ def _patch_deepspeed_ep_checkpoints(engine_type) -> None:
             return original_load(self, *args, **kwargs)
         if self.load_universal_checkpoint():
             # DeepSpeed applies no parameters from a universal copy's module state, only persistent buffers: each EP
-            # rank's experts come from the fp32 masters, which also rewrite the low-precision weights. No expert shard
+            # rank's experts come from the fp32 master weights, which also rewrite the low-precision weights. No expert shard
             # is injected, so none is required.
             return original_load(self, *args, **kwargs)
         local_state = {}
