@@ -32,6 +32,7 @@ import torch.distributed as dist
 
 from arctic_platform.model.implementations.inkling2.deepspeed_integration import apply_sequence_parallelism
 from arctic_platform.model.implementations.moe.vlm import set_media_job
+from arctic_platform.testing_utils import torch_assert_close
 from tests.model.test_inkling2_vision import IMAGE_TOKEN
 from tests.model.test_inkling2_vision import MARKER
 from tests.model.test_inkling2_vision import first_layer_input
@@ -160,11 +161,15 @@ def test_tower_gradients_reduce_to_the_single_rank_ones(world, sp_size, tmp_path
     assert any(name.startswith("proj_") for name in expected_grads)
     for rank, result in enumerate(results):
         for name, grad in result["grads"].items():
-            torch.testing.assert_close(grad, expected_grads[name], rtol=1e-4, atol=1e-5, msg=f"rank {rank} {name}")
+            # Float32 gradients summed over a different order of tokens and ranks; a norm weight's gradient sums over
+            # every token and reaches ~70, where a few ulps are already over 1e-5 (seen: 1.1e-5 absolute, at most
+            # 2.4e-6 relative). rtol=1e-5 is that few-ulp reorder noise, not a looser claim.
+            torch_assert_close(grad, expected_grads[name], rtol=1e-5, atol=1e-5, msg=f"rank {rank} {name}")
         # Replicas stay equal after the optimizer step, and equal the single-rank step.
         assert result["replicas_equal"]
         for name, weight in result["weights"].items():
-            torch.testing.assert_close(weight, expected_weights[name], rtol=1e-4, atol=1e-5, msg=f"rank {rank} {name}")
+            # Weights of order 1 after one step: float32 rounding only, so no relative tolerance.
+            torch_assert_close(weight, expected_weights[name], rtol=0, atol=1e-5, msg=f"rank {rank} {name}")
 
 
 def test_full_weight_training_trains_the_tower():
