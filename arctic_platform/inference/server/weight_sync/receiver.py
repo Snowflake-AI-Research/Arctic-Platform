@@ -1000,7 +1000,9 @@ class WeightSyncExtension:
                 source_to_destinations[name] = destinations
                 if any(destination in param_names for destination in destinations):
                     applied_source_l2_sq.add_(source_l2_sq * copies)
-                    source_norms[name] = (source_l2_sq, copies, tensor.numel())
+                    # A fused MoE tensor received in row blocks adds up over its blocks.
+                    seen_l2_sq, _, seen_numel = source_norms.get(name, (0.0, copies, 0))
+                    source_norms[name] = (seen_l2_sq + source_l2_sq, copies, seen_numel + tensor.numel())
             else:
                 skipped_source_names.append(name)
             del tensor  # a rebuilt oversized tensor must not outlive its load

@@ -554,7 +554,7 @@ def test_the_rebuild_takes_causal_conv1d_for_the_reference_conv_when_no_span_res
     ]
 
     def rebuild(conv):
-        monkeypatch.setattr(qwen3_5, "_trainer_causal_conv1d", lambda: conv)
+        monkeypatch.setattr(qwen3_5, "_trainer_causal_conv1d", lambda device: conv)
         inputs = [leaf.clone().requires_grad_(True) for leaf in leaves]
         core = qwen3_5._gated_delta_net_core_reference(*inputs, dims, gdn)
         core.square().sum().backward()
@@ -565,6 +565,10 @@ def test_the_rebuild_takes_causal_conv1d_for_the_reference_conv_when_no_span_res
     torch.testing.assert_close(kernel, reference)
     for kernel_grad, reference_grad in zip(kernel_grads, reference_grads):
         torch.testing.assert_close(kernel_grad, reference_grad)
+
+
+def test_the_rebuild_keeps_the_reference_conv_off_cuda():
+    assert qwen3_5._trainer_causal_conv1d(torch.device("cpu")) is None
 
 
 def test_chunked_prefill_keeps_the_stock_function_and_gradient(fake_vllm, monkeypatch):

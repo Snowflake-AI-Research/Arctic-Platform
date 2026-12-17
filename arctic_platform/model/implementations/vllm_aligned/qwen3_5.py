@@ -199,7 +199,7 @@ def _fla_ops():
 
 
 def _gated_rms_norm():
-    from vllm.models.qwen3_5.nvidia.ops.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
+    from vllm.models.qwen3_5.common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 
     return fused_gdn_gated_rms_norm
 
@@ -467,8 +467,11 @@ def _reference_gated_delta_rule():
     return chunk_gated_delta_rule
 
 
-def _trainer_causal_conv1d():
-    """causal-conv1d's differentiable conv, which keeps packed rows apart through ``seq_idx``; ``None`` without it."""
+def _trainer_causal_conv1d(device: torch.device):
+    """causal-conv1d's differentiable conv, which keeps packed rows apart through ``seq_idx``; ``None`` without it
+    or off CUDA, where it has no kernel."""
+    if device.type != "cuda":
+        return None
     try:
         from causal_conv1d import causal_conv1d_fn
     except ImportError:
@@ -588,7 +591,7 @@ def _gated_delta_net_core_reference(mixed_qkv, a, b, A_log, dt_bias, conv_weight
     """The same function as :func:`_gated_delta_net_core_kernel`, in the trainer's differentiable kernels."""
     tokens = mixed_qkv.shape[0]
     conv_weight = conv_weight.reshape(conv_weight.shape[0], conv_weight.shape[-1])
-    conv = None if gdn.resumes else _trainer_causal_conv1d()
+    conv = None if gdn.resumes else _trainer_causal_conv1d(mixed_qkv.device)
     if conv is not None:
         # With no span resuming another, prev_index stops each tap at its sequence's start, as seq_idx does.
         lengths = gdn.seq_cu[1:] - gdn.seq_cu[:-1]
