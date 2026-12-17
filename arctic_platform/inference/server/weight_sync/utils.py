@@ -1259,16 +1259,25 @@ class _MXFP8ExpertFallback:
 
         The loader knows the sampler's own w13 layout, so it is given the checkpoint's form (gate/up interleaved,
         E4M3 + UE8M0 scales). A BF16 tensor is quantized and sent with its scales; the load counts only when the
-        loader placed the scales too, so no BF16 load leaves stale MXFP8 scales behind.
+        loader placed the scales too, so no BF16 load leaves stale MXFP8 scales behind. A renamed w13 goes under its
+        checkpoint name only in the checkpoint's interleaved rows: as sent when its sender says interleaved,
+        re-interleaved when it says [gate | up] halves, and not at all when it says neither.
         """
+        from arctic_platform.common.mxfp8 import encode_mxfp8
+
         checkpoint = "model.llm." + name.removeprefix("model.") if name.startswith("model.layers.") else name
         quantize = tensor.is_floating_point() and tensor.dtype != torch.float8_e4m3fn and not name.endswith("_scale")
-        if quantize:
-            from arctic_platform.common.mxfp8 import encode_mxfp8
-
-            values, scales = encode_mxfp8(tensor)
         if not callable(getattr(self._model, "load_weights", None)):
             return []
+        offers = {}
+        if checkpoint != name:
+            if not name.removesuffix("_scale").endswith("w13_weight") or self.interleaved(name):
+                offers[checkpoint] = tensor
+            elif self._w13_halves:
+                offers[checkpoint] = _w13_as_interleaved(tensor)
+        offers[name] = tensor
+        if quantize:
+            values, scales = encode_mxfp8(tensor)
         # A load of values without their scales (or the reverse) does not count. The in-place copy that follows
         # rewrites both on the same experts, so nothing is kept for it; where it cannot, the experts this tensor
         # covers (rows 0 to its length) are kept and put back, never a whole parameter.
@@ -1279,8 +1288,12 @@ class _MXFP8ExpertFallback:
             for key in (real.removesuffix("_scale"), real.removesuffix("_scale") + "_scale"):
                 if key in self._params:
                     held[key] = self._params[key].data[rows].clone()
-        for target in dict.fromkeys((checkpoint, name)):
-            pairs = [(target, values), (target + "_scale", scales)] if quantize else [(target, tensor)]
+        for target, offered in offers.items():
+            if quantize:
+                offered_values, offered_scales = (values, scales) if offered is tensor else encode_mxfp8(offered)
+                pairs = [(target, offered_values), (target + "_scale", offered_scales)]
+            else:
+                pairs = [(target, offered)]
             loaded = self._model.load_weights(pairs)
             if isinstance(loaded, str):
                 loaded = [loaded]
@@ -1382,6 +1395,12 @@ def _expert_layer(name: str) -> str | None:
 def _w13_as_halves(w13: torch.Tensor) -> torch.Tensor:
     """Checkpoint-interleaved w13 rows ``[E, 2I, ...]`` (gate 0::2, up 1::2) as ``[gate | up]`` halves."""
     return torch.cat((w13[:, 0::2], w13[:, 1::2]), dim=1)
+
+
+def _w13_as_interleaved(w13: torch.Tensor) -> torch.Tensor:
+    """``[gate | up]`` halves ``[E, 2I, ...]`` as the checkpoint's interleaved rows (gate 0::2, up 1::2)."""
+    gate, up = w13.chunk(2, dim=1)
+    return torch.stack((gate, up), dim=2).flatten(1, 2)
 
 
 # ---------------------------------------------------------------------------

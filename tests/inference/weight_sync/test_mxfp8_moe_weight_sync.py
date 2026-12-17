@@ -695,3 +695,78 @@ def test_w13_layout_takes_only_the_known_layouts():
     assert not receiver._w13_interleaved(None)
     with pytest.raises(ValueError, match="w13_layout"):
         receiver._w13_interleaved("gate_up")
+
+
+# -- a w13 its sender says is [gate | up] halves, on a sampler whose checkpoint loader takes interleaved rows -------
+
+
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+def test_checkpoint_loader_gets_a_halves_w13_re_interleaved(form, halves):
+    """A w13 sent as [gate | up] (``w13_layout="halves"``) under an hf name reaches the checkpoint loader in the
+    checkpoint's interleaved rows: values and scales exact, gate and up each in their own rows."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    tensors = _checkpoint(torch.Generator().manual_seed(18))
+    model = _Sampler(halves=halves)
+    fallback = _MXFP8ExpertFallback(model, w13_halves=True)
+    for name, tensor in _wire(_as_halves(tensors), form):
+        assert fallback.load(name, tensor)
+    _assert_holds(model.experts, _as_halves(tensors) if halves else tensors)
+    held = model.experts.w13_weight.view(torch.uint8)
+    gate, up = held.chunk(2, dim=1) if halves else (held[:, 0::2], held[:, 1::2])
+    sent = _as_halves(tensors)["w13_weight"].view(torch.uint8)
+    assert torch.equal(gate, sent[:, :INTER]) and torch.equal(up, sent[:, INTER:])
+    assert {name for name, _ in model.offered} >= {f"{CKPT_PREFIX}.w13_weight"}
+
+
+def test_checkpoint_loader_is_not_offered_a_w13_whose_sender_names_no_layout():
+    """With no ``w13_layout``, an hf-named w13 is not offered as the checkpoint's interleaved rows: it is refused
+    naming ``w13_layout`` and the sampler's experts keep what they held."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    served = _checkpoint(torch.Generator().manual_seed(19))
+    model = _Sampler(held=served)
+    fallback = _MXFP8ExpertFallback(model)
+    sent = _sent(_moved(served, torch.Generator().manual_seed(20)), "hf")
+    with pytest.raises(ValueError, match="w13_layout"):
+        fallback.load(f"{HF_PREFIX}.w13_weight", sent[f"{HF_PREFIX}.w13_weight"])
+    assert all(not name.startswith(f"{CKPT_PREFIX}.w13") for name, _ in model.offered)
+    _assert_holds(model.experts, {"w13_weight": served["w13_weight"], "w13_weight_scale": served["w13_weight_scale"]})
+
+
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+@pytest.mark.parametrize("entry", ["p2p_sync_weights", "broadcast_vllm", "broadcast_hf"])
+def test_a_halves_w13_reaches_a_checkpoint_loader_sampler_exactly_on_every_entry(entry, form, halves, monkeypatch):
+    """``sync_weights`` and ``sync_weights_broadcast`` (vllm and hf format) with ``w13_layout="halves"``: the
+    receiver loads the [gate | up] w13 into a checkpoint-loader sampler exactly, in the sampler's own layout."""
+    from types import SimpleNamespace
+
+    pytest.importorskip("vllm.model_executor.layers.linear")
+    receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
+    import vllm.distributed.parallel_state as parallel_state
+
+    tensors = _checkpoint(torch.Generator().manual_seed(21))
+    model = _Sampler(halves=halves)
+    extension = _fp8_receiver(model)
+    sent = _wire(_as_halves(tensors), form)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: SimpleNamespace(rank=0), raising=False)
+    monkeypatch.setattr(receiver, "_memory_before", lambda device: {})
+    monkeypatch.setattr(receiver, "maybe_admit_broadcast_receiver", lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(
+        extension, "_build_result", lambda start, mem, path, loaded: {"update_path": path, "params_loaded": loaded},
+        raising=False,
+    )
+    if entry == "p2p_sync_weights":
+        monkeypatch.setattr(extension, "_get_or_create_engine", lambda *args, **kwargs: _Engine(sent), raising=False)
+        result = extension.sync_weights("127.0.0.1", 0, 1, 2, w13_layout="halves")
+    else:
+        monkeypatch.setattr(
+            extension, "_get_or_create_broadcast_engine", lambda *args, **kwargs: _Engine(sent), raising=False
+        )
+        weight_format = entry.removeprefix("broadcast_")
+        result = extension.sync_weights_broadcast("127.0.0.1", 0, 1, 2, weight_format=weight_format, w13_layout="halves")
+    assert result["params_loaded"] == len(sent)
+    _assert_holds(model.experts, _as_halves(tensors) if halves else tensors)
