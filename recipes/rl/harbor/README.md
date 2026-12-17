@@ -146,7 +146,7 @@ export ARCTIC_CORTEX_JOB_COMMENT="<your name> harbor hub"
 bash recipes/rl/harbor/run_qwen35_4b.sh trainer.max_training_steps=10
 ```
 
-The launcher pins each task to the content hash it had when the data was prepared, so a dataset republished during the run doesn't change what you train on. `HARBOR_TASKS=a,b` keeps only some tasks and `HARBOR_HUB_EVAL_DATASET` sets the eval tasks, which default to the training tasks. Task directories that `harbor download` fetched, or any whose `task.toml` names a published task (`[task] name = "org/name"`), also run on the Hub from `TRAIN_HARBOR_TASKS`, so the same data trains on Snowflake sandboxes or on the Hub by changing only `HARBOR_ENV`.
+The launcher pins each task to the content hash it had when the data was prepared, so a dataset republished during the run doesn't change what you train on. `HARBOR_TASKS=a,b` keeps only some tasks and `HARBOR_HUB_EVAL_DATASET` sets the eval tasks, which default to the training tasks. `HARBOR_NUM_EVAL_TASKS=64` instead holds out 64 randomly chosen tasks of the dataset for eval and never trains on them, and `HARBOR_NUM_TRAIN_TASKS` keeps that many of the rest for training. A run ends after `EPOCHS` passes over the training tasks (1 by default), so raise it to train a small task set for more steps. Task directories that `harbor download` fetched, or any whose `task.toml` names a published task (`[task] name = "org/name"`), also run on the Hub from `TRAIN_HARBOR_TASKS`, so the same data trains on Snowflake sandboxes or on the Hub by changing only `HARBOR_ENV`.
 
 Each group of `N_ROLLOUTS` rollouts of a task is one Hub job, linked from the log and from every saved trajectory. The Hub sends the agent's model calls back to the driver over a relay WebSocket the driver opens itself, so the driver needs no public address and the model never leaves Cortex. Before provisioning GPUs, the launcher checks that the organization exists and you belong to it, dry-runs a job, and lists any secret a task needs that the organization hasn't stored, with the `harbor hub secrets add` command that adds it; `HARBOR_SKIP_TASK_CHECK=1` skips the check.
 
@@ -155,6 +155,18 @@ The agent is one the Hub runs: `HARBOR_AGENT` names it, `pi` by default (`termin
 When `pi` fills its context it replaces the history with a summary and carries on. Each rollout still trains as one row: the context it finished in, starting from the summary. The turns before the summary are not trained.
 
 A rollout the Hub can't grade (its sandbox fails, the verifier times out) is saved as a `.error` file and masked out of the loss, and one that never called the model is rerun after 30, 60, and 120 seconds. A group with fewer than 75% of its rollouts graded is masked entirely, since its advantages would rest on one or two samples. The step fails only when nothing in it was graded.
+
+An agent that gives up on a turn, by its own timeout or because its rollout was cancelled, cancels the generation on the driver, and no turn is longer than `MAX_GENERATE_LENGTH` whatever the agent asks for. Both keep the sampling engines from decoding turns nobody will read, which would otherwise hold up the weight sync at the end of the step.
+
+To train a larger model, train a LoRA adapter; Cortex serves it from the sampling engines and syncs only the adapter after each step. Cortex checks the adapter's target modules against the model before provisioning GPUs; `Qwen/Qwen3.6-35B-A3B` takes only the attention projections, as a list of names:
+
+```bash
+MODEL=Qwen/Qwen3.6-35B-A3B LORA_RANK=32 LORA_ALPHA=32 LORA_TARGET_MODULES=q_proj,k_proj,v_proj,o_proj \
+LR=4e-5 NUM_TRAIN_GPUS=2 NUM_SAMPLING_ENGINES=6 BATCH_SIZE=8 N_ROLLOUTS=4 MAX_TURNS=20 MAX_GENERATE_LENGTH=2048 \
+bash recipes/rl/harbor/run_qwen35_4b.sh trainer.max_training_steps=20
+```
+
+Hub runs a limited number of rollouts at once per organization (about 100 for ours), shared by every run in it, so a step of `BATCH_SIZE` $\times$ `N_ROLLOUTS` above that runs in waves.
 
 ## Two Ways to Customize Your Training Run
 
@@ -181,7 +193,9 @@ Every harness setting, sandbox backend, model, and RL hyperparameter in `recipes
 | **Harbor environment (`--env`)** | `HARBOR_ENV` / `HARBOR_ENV_KWARGS` | `snowflake` / — | `host` (trusted tasks only), `hub` (see [Tasks on Harbor Hub](#3-tasks-on-harbor-hub)) |
 | **Verifier env (`--ve`)** | `HARBOR_VERIFIER_ENV` | — | `{"JUDGE_CONCURRENCY": "4"}` |
 | **Base model** | `MODEL` | `Qwen/Qwen3.5-4B` | — |
-| **GPU allocation (train / sample)** | `NUM_TRAIN_GPUS` / `NUM_SAMPLING_ENGINES` | `4` / `4` | `8` / `8` |
+| **LoRA adapter** | `LORA_RANK` / `LORA_ALPHA` / `LORA_TARGET_MODULES` | `0` (full weights) / `32` / `all-linear` | `32` / `32` / `q_proj,k_proj,v_proj,o_proj` |
+| **GPU allocation (train / sample)** | `NUM_TRAIN_GPUS` / `NUM_SAMPLING_ENGINES` / `SAMPLING_TP` | `4` / `4` / `1` | `8` / `8` / `2` |
+| **Passes over the training tasks** | `EPOCHS` | `1` | `10` |
 | **Rollout concurrency** | `BATCH_SIZE` $\times$ `N_ROLLOUTS` | `8` $\times$ `8` (`64`/step) | `16` $\times$ `8` (`128`/step) |
 | **Horizon & context length** | `MAX_TURNS` / `MAX_CONTEXT_LENGTH` | `10` / `32768` | `20` / `32768` |
 | **Learning rate & RL loss** | `LR` / Hydra CLI args | `1.0e-6` (`gspo`) | `LR=5e-7 trainer.algorithm.policy_loss_type=grpo` |

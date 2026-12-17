@@ -139,7 +139,9 @@ class ChatCompletionsProxy:
         app.router.add_get("/health", self._health)
         app.router.add_get("/v1/models", self._models)
         app.router.add_get("/r/{routing_key}/v1/models", self._models)
-        self._runner = web.AppRunner(app, access_log=None)
+        # An agent that gives up on a turn (its own timeout, a cancelled rollout) cancels the generation, so the
+        # sampler isn't left decoding for nobody and the undelivered turn isn't recorded.
+        self._runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
@@ -222,8 +224,11 @@ class ChatCompletionsProxy:
         return self._tokenizer.encode(text, add_special_tokens=False)
 
     def sampling_params(self, body: dict[str, Any], prompt_len: int) -> dict[str, Any]:
+        # The trainer's per-turn budget also caps what an agent asks for; it bounds the sequences trained on, and a
+        # turn the agent abandons keeps decoding on the sampler until it ends.
         requested = body.get("max_completion_tokens") or body.get("max_tokens") or self._default_max_tokens
-        params: dict[str, Any] = dict(max_tokens=min(int(requested), self._max_model_len - prompt_len))
+        max_tokens = min(int(requested), self._default_max_tokens, self._max_model_len - prompt_len)
+        params: dict[str, Any] = dict(max_tokens=max_tokens)
         for key in ("temperature", "top_p", "top_k", "stop", "seed"):
             if body.get(key) is not None:
                 params[key] = body[key]

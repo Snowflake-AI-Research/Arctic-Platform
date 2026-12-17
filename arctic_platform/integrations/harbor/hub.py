@@ -841,11 +841,12 @@ class HarborHubGenerator:
 
     async def _shutdown(self) -> None:
         if self._hub is not None:
-            for job_id in list(self._active_jobs):
-                try:
-                    await self._hub.cancel(job_id)
-                except Exception:
-                    logger.warning("Couldn't cancel Harbor Hub job %s (%s)", job_id, job_url(job_id), exc_info=True)
+            # All at once: a stopped run may be killed seconds into shutdown, and any job left keeps billing.
+            jobs = list(self._active_jobs)
+            results = await asyncio.gather(*(self._hub.cancel(job_id) for job_id in jobs), return_exceptions=True)
+            for job_id, result in zip(jobs, results):
+                if isinstance(result, Exception):
+                    logger.warning("Couldn't cancel Harbor Hub job %s (%s): %r", job_id, job_url(job_id), result)
         if self._connector is not None:
             self._connector.cancel()
             await asyncio.gather(self._connector, return_exceptions=True)
