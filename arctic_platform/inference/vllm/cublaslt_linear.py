@@ -26,15 +26,19 @@ from __future__ import annotations
 import os
 
 ENV = "ARCTIC_VLLM_CUBLASLT_LINEAR"
+# For an output narrower than this, cuBLASLt picks kernels that give a row different bits at a few rows than at
+# many, even without split-K: Qwen3.5-MoE's one-column shared-expert gate, Qwen3.6-27B's 96-column GatedDeltaNet
+# b/a projection. Those stay on vLLM's Triton matmul, which is the same at every row count.
+MIN_CUBLASLT_OUTPUT = 128
 _APPLIED = False
 
 
 def cublaslt_linear(x, weight, bias=None):
-    """``x @ weight.T + bias``: cuBLASLt, except vLLM's Triton matmul for a one-column output (e.g. Qwen3.5-MoE's
-    shared-expert gate), where cuBLASLt's kernel gives a row different bits at different row counts."""
+    """``x @ weight.T + bias``: cuBLASLt, except vLLM's Triton matmul for an output narrower than
+    :data:`MIN_CUBLASLT_OUTPUT` columns."""
     import torch.nn.functional as F
 
-    if weight.shape[0] == 1:
+    if weight.shape[0] < MIN_CUBLASLT_OUTPUT:
         from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 
         return linear_batch_invariant(x, weight, bias)
