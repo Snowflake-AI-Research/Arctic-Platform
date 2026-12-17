@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import sys
 import tempfile
 import tomllib
@@ -119,8 +120,15 @@ def build_hub(
     *,
     task_names: list[str] | None = None,
     repeat: int = 1,
+    num_eval_tasks: int = 0,
+    num_train_tasks: int = 0,
+    seed: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Build ``(train_df, val_df)`` from Harbor Hub datasets. The eval dataset defaults to ``dataset``."""
+    """Build ``(train_df, val_df)`` from Harbor Hub datasets. The eval dataset defaults to ``dataset``.
+
+    ``num_eval_tasks`` holds that many tasks of ``dataset``, drawn with ``seed``, out of training to evaluate on;
+    ``num_train_tasks`` keeps that many of the rest, for datasets too large to train on whole.
+    """
     tasks = hub_dataset_tasks(dataset)
     if task_names:
         by_name = {t["task"]: t for t in tasks} | {t["task"].rsplit("/", 1)[-1]: t for t in tasks}
@@ -128,7 +136,18 @@ def build_hub(
         if unknown:
             raise SystemExit(f"ERROR: {dataset} has no tasks named {', '.join(unknown)}")
         tasks = [by_name[name] for name in task_names]
-    eval_tasks = hub_dataset_tasks(eval_dataset) if eval_dataset else tasks
+    held_out: list[dict[str, str]] = []
+    if num_eval_tasks or num_train_tasks:
+        if num_eval_tasks and eval_dataset:
+            raise SystemExit("ERROR: hold out eval tasks or name an eval dataset, not both")
+        tasks = list(tasks)
+        random.Random(seed).shuffle(tasks)
+        held_out, tasks = tasks[:num_eval_tasks], tasks[num_eval_tasks:]
+        if num_train_tasks:
+            tasks = tasks[:num_train_tasks]
+        if not tasks:
+            raise SystemExit(f"ERROR: holding out {num_eval_tasks} eval tasks leaves none of {dataset} to train on")
+    eval_tasks = hub_dataset_tasks(eval_dataset) if eval_dataset else held_out or tasks
     train_df = pd.DataFrame(_rows_from_hub_tasks(tasks) * max(int(repeat), 1)).reset_index(drop=True)
     return train_df, pd.DataFrame(_rows_from_hub_tasks(eval_tasks))
 
@@ -285,6 +304,19 @@ def main() -> None:
         help="Harbor Hub dataset to evaluate on (defaults to --hub-dataset).",
     )
     parser.add_argument(
+        "--hub-num-eval-tasks",
+        type=int,
+        default=0,
+        help="Tasks of --hub-dataset held out of training and evaluated on (default: 0, evaluate on the train tasks).",
+    )
+    parser.add_argument(
+        "--hub-num-train-tasks",
+        type=int,
+        default=0,
+        help="Train on only this many tasks of --hub-dataset, drawn at random (default: 0, all of them).",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="Seed for drawing the held-out and training tasks.")
+    parser.add_argument(
         "--tasks",
         type=str,
         default=None,
@@ -335,7 +367,13 @@ def main() -> None:
         if train_tasks_dir is not None:
             parser.error("Use --hub-dataset or --train-tasks-dir, not both")
         train, validation = build_hub(
-            args.hub_dataset, args.hub_eval_dataset, task_names=task_names, repeat=args.repeat
+            args.hub_dataset,
+            args.hub_eval_dataset,
+            task_names=task_names,
+            repeat=args.repeat,
+            num_eval_tasks=args.hub_num_eval_tasks,
+            num_train_tasks=args.hub_num_train_tasks,
+            seed=args.seed,
         )
     elif train_tasks_dir is None:
         parser.error("Provide --train-tasks-dir, --hub-dataset, or --export-swe-smith-to")

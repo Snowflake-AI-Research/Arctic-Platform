@@ -226,6 +226,15 @@ def test_each_rollout_gets_its_own_url_and_parser():
     assert proxy._parse_tool_calls("ls") == ("parsed:ls", [])
 
 
+def test_the_trainers_turn_budget_caps_what_the_agent_asks_for():
+    proxy = ChatCompletionsProxy(
+        generate_fn=None, tokenizer=None, model_name="m", max_model_len=100, default_max_tokens=16
+    )
+    assert proxy.sampling_params(dict(max_tokens=32000), prompt_len=10)["max_tokens"] == 16
+    assert proxy.sampling_params(dict(max_completion_tokens=8), prompt_len=10)["max_tokens"] == 8
+    assert proxy.sampling_params({}, prompt_len=90)["max_tokens"] == 10
+
+
 def test_stream_chunks_carry_the_whole_message_and_usage():
     completion = dict(
         id="c",

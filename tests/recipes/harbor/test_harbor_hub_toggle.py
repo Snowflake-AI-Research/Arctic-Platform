@@ -41,6 +41,19 @@ def test_downloaded_registry_tasks_can_run_in_either_mode(tmp_path: Path) -> Non
     assert pd.isna(rows.loc["my-task", "harbor_hub_task"])
 
 
+def test_held_out_hub_tasks_are_evaluated_and_never_trained(monkeypatch) -> None:
+    prep = _load_prepare_data()
+    published = [dict(task=f"org/t{i}", ref=f"sha256:{i}") for i in range(20)]
+    monkeypatch.setattr(prep, "hub_dataset_tasks", lambda dataset: list(published))
+    train, val = prep.build_hub("org/set", num_eval_tasks=5, num_train_tasks=8, seed=3)
+    assert len(val) == 5 and len(train) == 8
+    assert not set(val["harbor_hub_task"]) & set(train["harbor_hub_task"])
+    again, _ = prep.build_hub("org/set", num_eval_tasks=5, num_train_tasks=8, seed=3)
+    assert list(again["harbor_hub_task"]) == list(train["harbor_hub_task"])
+    with pytest.raises(SystemExit, match="not both"):
+        prep.build_hub("org/set", "org/other", num_eval_tasks=5)
+
+
 def test_hub_tasks_come_from_every_data_file(tmp_path: Path) -> None:
     train, val = tmp_path / "train.parquet", tmp_path / "val.parquet"
     pd.DataFrame(
