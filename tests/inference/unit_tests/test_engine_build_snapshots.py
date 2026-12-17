@@ -172,6 +172,8 @@ class _FakeLLM:
         if method == "served_lora_names":
             # One rank whose served tree drops PEFT's wrapper prefix, as dense models do.
             return [[name.replace("base_model.model.", "") for name in args[0]]]
+        if method == "served_expert_lora_support":
+            return [{"model": "qwen3", "architecture": "Qwen3ForCausalLM", "experts_without_lora": []}]
         if method == "unbound_lora_modules":
             return [[]]
         raise AssertionError(f"unexpected collective_rpc {method}")
