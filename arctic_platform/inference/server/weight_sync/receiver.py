@@ -110,7 +110,7 @@ def _model_parameter_l2(
         full_l2_sq.add_(value)
         if collect:
             names.append(name)
-            values.append(value)
+            values.append(value.to(device))
         if loaded_destinations is not None and name in loaded_destinations:
             loaded_l2_sq.add_(value)
             found.add(name)
