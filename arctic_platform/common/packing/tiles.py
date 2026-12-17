@@ -15,7 +15,8 @@
 
 """Images cut into fixed tiles, one language-model token per tile, as a tiling processor (Inkling 2's) builds them.
 
-No resize: the image is converted to RGB, padded on the bottom and right to a multiple of the tile size with ``fill``
+No resize: the image is converted to RGB (one with transparency is first blended onto a grey checkerboard, as
+Hugging Face's processor does), padded on the bottom and right to a multiple of the tile size with ``fill``
 (-1, before rescaling, as Hugging Face's processor pads its tiles), cut into ``tile x tile`` tiles in raster order,
 then rescaled and normalized, padding included. The values are
 ``[tokens, tile, tile, 3]`` and the grid ``[1, ceil(H / tile), ceil(W / tile)]``, counted in tokens.
@@ -71,6 +72,18 @@ def tile_image(pixels: torch.Tensor, tile: int, fill: float = _PAD_FILL) -> Tupl
     return tiles.contiguous(), torch.tensor([[1, rows, cols]], dtype=torch.long)
 
 
+def composite_on_checkerboard(rgba: torch.Tensor) -> torch.Tensor:
+    """``[H, W, 4]`` uint8 pixels as ``[H, W, 3]``, alpha-blended onto the grey 8 px checkerboard (204 and 153) Hugging
+    Face's processor puts behind a transparent image, with its rounding."""
+    height, width = int(rgba.shape[0]), int(rgba.shape[1])
+    rows = torch.arange(height)[:, None] // 8
+    columns = torch.arange(width)[None, :] // 8
+    background = torch.where((rows + columns) % 2 == 0, 204, 153)[..., None]
+    values = rgba.to(torch.int32)
+    alpha = values[..., 3:4]
+    return ((values[..., :3] * alpha + background * (255 - alpha) + 127) // 255).to(torch.uint8)
+
+
 def tiled_image_item(model_path: str, data: bytes, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
     """One encoded image's ``(values, grid)`` as the tiling processor of the checkpoint at ``model_path`` builds
     them."""
@@ -87,12 +100,17 @@ def tiled_image_item(model_path: str, data: bytes, index: int) -> Tuple[torch.Te
         image.load()
     except (UnidentifiedImageError, OSError, ValueError) as error:
         raise MediaBatchError(f"could not decode image {index} ({type(error).__name__})") from None
+    # Like Hugging Face's processor, conversion keeps a transparent image's alpha to blend it below.
+    blend = bool(settings.get("do_convert_rgb", True)) and image.has_transparency_data
     if settings.get("do_convert_rgb", True):
-        image = image.convert("RGB")
-    if image.mode != "RGB":
+        image = image.convert("RGBA" if blend else "RGB")
+    if image.mode != ("RGBA" if blend else "RGB"):
         raise MediaBatchError(f"image {index} is {image.mode}, not RGB")
     pixels = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8)
-    tiles, grid = tile_image(pixels.reshape(image.height, image.width, 3).to(torch.float32), tile)
+    pixels = pixels.reshape(image.height, image.width, len(image.mode))
+    if blend:
+        pixels = composite_on_checkerboard(pixels)
+    tiles, grid = tile_image(pixels.to(torch.float32), tile)
     if settings.get("do_rescale", True):
         tiles = tiles * float(settings.get("rescale_factor", 1 / 255))
     if settings.get("do_normalize", True):
