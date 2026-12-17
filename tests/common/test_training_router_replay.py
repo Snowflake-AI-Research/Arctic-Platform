@@ -22,6 +22,8 @@ from arctic_platform.common.packing import pack_microbatch
 from arctic_platform.common.packing import pad_packed_microbatch
 from arctic_platform.common.packing import token_shard
 from arctic_platform.common.training_router_replay import RouterReplayValidationError
+from arctic_platform.common.training_router_replay import enable_fresh_replay_routing
+from arctic_platform.common.training_router_replay import router_replay_capture_validation
 from arctic_platform.common.training_router_replay import shard_router_replay_keys
 from arctic_platform.common.training_router_replay import validate_router_replay_receive_results
 from arctic_platform.common.training_router_replay import validate_router_replay_request
@@ -115,3 +117,77 @@ def test_receive_validation_reports_mismatched_router_shapes_and_counts_each_id_
         validate_router_replay_receive_results(results, shards)
     assert (error.value.stage, error.value.reason) == ("receive", "router_shape")
     assert error.value.diagnostics["invalid_rows"][0]["expected_layers"] == 4
+
+
+def test_capture_validation_uses_full_capture_length_for_sp_slices():
+    validation = router_replay_capture_validation(
+        sample_id="rr1:a",
+        row=1,
+        rank=2,
+        metadata={"capture_len": 5, "trajectory_id": "trajectory"},
+        cache_metadata={"shape": [2, 3, 4]},
+        capture_slices={"rr1:a": (3, 5)},
+        dropped=False,
+    )
+    assert validation == {
+        "valid": True,
+        "reason": None,
+        "rank": 2,
+        "row": 1,
+        "replay_id": "rr1:a",
+        "trajectory_id": "trajectory",
+        "capture_len": 5,
+        "expected_capture_len": 5,
+        "capture_delta_tokens": 0,
+        "shape": [5, 3, 4],
+        "layers": 3,
+        "top_k": 4,
+    }
+
+
+@pytest.mark.parametrize(
+    ("cache", "metadata", "dropped", "reason", "valid"),
+    [
+        (None, {"capture_len": 3}, False, "cache_missing", False),
+        (None, {"capture_len": 3}, True, "cache_missing", True),
+        ({"shape": [3, True, 2]}, {"capture_len": 3}, False, "capture_shape", False),
+        ({"shape": [3, 4, 2]}, {}, False, "metadata_capture_len", False),
+        ({"shape": [3, 4, 2]}, {"capture_len": 5}, False, "capture_len", False),
+    ],
+)
+def test_capture_validation_distinguishes_missing_fresh_and_invalid(cache, metadata, dropped, reason, valid):
+    validation = router_replay_capture_validation(
+        sample_id="rr1:a",
+        row=0,
+        rank=0,
+        metadata=metadata,
+        cache_metadata=cache,
+        capture_slices={},
+        dropped=dropped,
+    )
+    assert (validation["reason"], validation["valid"]) == (reason, valid)
+    assert validation.get("fresh", False) is (cache is None and dropped)
+    if reason == "capture_len":
+        assert validation["capture_delta_tokens"] == -2
+
+
+def test_best_effort_requires_checkpointed_routers_to_replay_recompute():
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+    class Router(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.enabled = False
+
+        def enable_fresh_replay_routing(self):
+            self.enabled = True
+
+    block = torch.nn.Module()
+    block.router = Router()
+    model = torch.nn.ModuleList([checkpoint_wrapper(block)])
+    with pytest.raises(ValueError, match="router_replay_recompute=True"):
+        enable_fresh_replay_routing(model)
+    assert not block.router.enabled
+    block.router._self_replay_wrapped = True
+    enable_fresh_replay_routing(model)
+    assert block.router.enabled
