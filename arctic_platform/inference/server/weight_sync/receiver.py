@@ -788,7 +788,7 @@ class WeightSyncExtension:
             except Exception as exc:
                 raise RuntimeError(
                     f"FP8 weight sync failed for {name!r} with shape "
-                    f"{tuple(tensor.shape)} and dtype {tensor.dtype}"
+                    f"{tuple(tensor.shape)} and dtype {tensor.dtype}: {exc}"
                 ) from exc
             loaded += 1
             del tensor  # a rebuilt oversized tensor must not outlive its load
@@ -965,9 +965,11 @@ class WeightSyncExtension:
         rows_received: dict[str, int] = {}
 
         def loads_row_blocks(name: str) -> bool:
-            # MXFP8 experts arrive whole: the fallback loads and lays out a whole w13.
-            is_mxfp8 = getattr(writer, "is_mxfp8_expert", None)
-            return writer.loads_row_blocks(name) and not (callable(is_mxfp8) and is_mxfp8(name))
+            # MXFP8 experts sent under the checkpoint's names (model.llm.*) come in blocks of whole experts too.
+            checkpoint = name.startswith("model.llm.")
+            return writer.loads_row_blocks(name) or (
+                checkpoint and writer.is_mxfp8_expert("model." + name.removeprefix("model.llm."))
+            )
 
         for name, tensor in engine.receive_weights(loads_row_blocks):
             source_l2_sq = _tensor_l2_sq(tensor)
@@ -984,11 +986,15 @@ class WeightSyncExtension:
                 from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
                 mxfp8_experts = _MXFP8ExpertFallback(model)
-            if mxfp8_source and mxfp8_experts.active:
-                # Experts of an MXFP8 sampler go to the fallback first: it hands the loader the checkpoint's
-                # interleaved w13 with its scales, where the fused writer would split the rows in halves and a
-                # BF16 load by name could leave the scales stale.
-                destinations = mxfp8_experts.load(name, tensor, refuse=refuse_unplaced, writer=writer)
+            if mxfp8_source and mxfp8_experts.takes(name, writer):
+                # Experts bound for an MXFP8 parameter go to the fallback first: it de-interleaves the checkpoint's
+                # w13 for the expert loader, where the fused writer would split the rows in halves and a BF16 load
+                # by name could leave the scales stale. Blocks of whole experts arrive as for the writer.
+                first_row = rows_received.get(name, 0)
+                rows_received[name] = first_row + tensor.shape[0]
+                destinations = mxfp8_experts.load(
+                    name, tensor, refuse=refuse_unplaced, writer=writer, first_row=first_row
+                )
             elif destination is not None:
                 first_row = rows_received.get(name, 0)
                 rows_received[name] = first_row + tensor.shape[0]
@@ -1026,6 +1032,15 @@ class WeightSyncExtension:
                 message += (
                     f"\n\n{len(adapters)} of them are LoRA adapter tensors, which have no full-weight destination: "
                     "vLLM serves adapters through its LoRA manager, which weight_format='lora' loads."
+                )
+            if mxfp8_experts is None:
+                from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+                mxfp8_experts = _MXFP8ExpertFallback(model)
+            if mxfp8_experts.active:
+                message += (
+                    "\n\nThis is an mxfp8 sampler: its loader reported no destination for these names; send them as "
+                    "the mxfp8 checkpoint names them (model.llm.*)."
                 )
             raise AssertionError(message)
         if unexpected:

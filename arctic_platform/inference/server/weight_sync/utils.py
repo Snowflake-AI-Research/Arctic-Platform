@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import struct
 
 import torch
@@ -310,6 +311,7 @@ class _FP8InplaceUpdater:
         self._dequant: dict[str, dict] = {}
         self._unplaced: list[str] = []
         self._fused_writer = _ShardAwareFusedWriter(model, device)
+        self._mxfp8_experts = _MXFP8ExpertFallback(model)
 
     def _param_name(self, name: str) -> str | None:
         """The vLLM parameter a wire name denotes, matching across LoRA and checkpoint wrapper levels."""
@@ -521,6 +523,10 @@ class _FP8InplaceUpdater:
 
     def _route(self, sf_key: str, tensor: torch.Tensor) -> bool:
         """Write or stage ``tensor``; ``False`` when no vLLM parameter takes it."""
+        if self._mxfp8_experts.takes(sf_key, self._fused_writer):
+            # A synced w13 is checkpoint-interleaved; the fallback de-interleaves it for the expert loader, where the
+            # fused writer would cut its rows in halves as gate and up.
+            return bool(self._mxfp8_experts.load(sf_key, tensor, writer=self._fused_writer))
         if sf_key.endswith(".weight"):
             mod_candidate = sf_key[: -len(".weight")]
             prefix, _, leaf = _canonical_name(mod_candidate).rpartition(".")
@@ -1142,7 +1148,13 @@ class _MXFP8ExpertFallback:
             and getattr(self._params.get(name + "_scale"), "dtype", None) == torch.uint8
         }
         self._index = _canonical_index(self._params)
-        self._w13_layouts: dict[str, bool] = {}
+        # Layer numbers of the sampler's expert parameters, MXFP8 and not, for names no parameter resolves.
+        self._expert_layers = {True: set(), False: set()}
+        for name in self._params:
+            layer = _expert_layer(name)
+            if layer is not None and name.endswith(("w13_weight", "w2_weight")):
+                self._expert_layers[name in self._mxfp8].add(layer)
+        self._w13_layouts: dict[str, bool | None] = {}
         self._mappers = []
         for _, module in model.named_modules():
             mapper = getattr(module, "hf_to_vllm_mapper", None)
@@ -1157,8 +1169,37 @@ class _MXFP8ExpertFallback:
     def handles(name: str) -> bool:
         return name.endswith(_MXFP8_EXPERT_LEAVES) or name.removesuffix("_scale").endswith(_MXFP8_EXPERT_LEAVES)
 
-    def load(self, name: str, tensor: torch.Tensor, refuse: bool = True, writer=None) -> list[str]:
-        """Destinations *name* was loaded into; ``[]`` when inactive or (with ``refuse=False``) unplaced."""
+    def takes(self, name: str, writer=None) -> bool:
+        """Whether *name* is an expert tensor whose destination parameter is MXFP8.
+
+        Decided per destination, not per sampler: experts of a MoE layer the sampler keeps unquantized (bf16) are not
+        taken, and load as on any other sampler. A name no parameter resolves is taken when its layer has MXFP8 experts
+        only (or, without a layer number, when the sampler has no unquantized experts)."""
+        if not self.active or not self.handles(name):
+            return False
+        if writer is not None:
+            for candidate in self._writer_names(name):
+                if writer.destination_name(candidate) is not None:
+                    return writer.is_mxfp8_expert(candidate)
+        real = self._resolve(name, mxfp8_only=False)
+        if real is not None:
+            return real.removesuffix("_scale") in self._mxfp8
+        layer = _expert_layer(name)
+        if layer is None:
+            return not self._expert_layers[False]
+        return layer in self._expert_layers[True] and layer not in self._expert_layers[False]
+
+    @staticmethod
+    def _writer_names(name: str) -> list[str]:
+        return [name, "model." + name.removeprefix("model.llm.")] if name.startswith("model.llm.") else [name]
+
+    def load(
+        self, name: str, tensor: torch.Tensor, refuse: bool = True, writer=None, first_row: int = 0
+    ) -> list[str]:
+        """Destinations *name* was loaded into; ``[]`` when inactive or (with ``refuse=False``) unplaced.
+
+        *tensor* may be a block of whole experts, ``first_row`` onward, when the fused writer drives *name*'s
+        parameter (see ``_ShardAwareFusedWriter.loads_row_blocks``)."""
         if not self.active or not self.handles(name):
             return []
         is_scale = name.endswith("_scale")
@@ -1172,11 +1213,14 @@ class _MXFP8ExpertFallback:
                 f"MXFP8 expert weight {name!r}: cannot load a {tensor.dtype} tensor on an mxfp8 sampler; send BF16 "
                 "(quantized on receive) or E4M3 values with their UE8M0 *_scale tensors"
             )
-        destinations = self._load_by_loader(name, tensor)
-        if not destinations and writer is not None:
-            destinations = self._feed_expert_loader(writer, name, tensor)
+        destinations = []
+        if writer is not None:
+            # The sampler's per-expert loader places gate and up rows in its own layout and shards, block by block.
+            destinations = self._feed_expert_loader(writer, name, tensor, first_row)
+        if not destinations and first_row == 0:
+            destinations = self._load_by_loader(name, tensor)
         if not destinations:
-            destinations = self._copy_in_place(name, tensor)
+            destinations = self._copy_in_place(name, tensor, first_row)
         if not destinations and refuse:
             raise ValueError(
                 f"MXFP8 expert tensor {name!r} ({tensor.dtype}, shape {tuple(tensor.shape)}) has no destination on "
@@ -1207,29 +1251,31 @@ class _MXFP8ExpertFallback:
             if isinstance(loaded, str):
                 loaded = [loaded]
             loaded = sorted(set(loaded or ()))
-            if quantize and not any(dest.endswith("_scale") for dest in loaded):
-                continue  # values without their scales are not a load
+            if quantize and not (
+                any(dest.endswith("_scale") for dest in loaded) and any(not dest.endswith("_scale") for dest in loaded)
+            ):
+                continue  # values without their scales (or the reverse) are not a load
             if loaded:
                 return loaded
         return []
 
     @staticmethod
-    def _feed_expert_loader(writer, name: str, tensor: torch.Tensor) -> list[str]:
+    def _feed_expert_loader(writer, name: str, tensor: torch.Tensor, first_row: int = 0) -> list[str]:
         """Hand the experts to the sampler's per-expert ``weight_loader`` (the fused writer), which places gate and
         up rows in the sampler's own layout and shards: the interleaved w13 goes in as the writer's [gate | up]."""
-        names = [name, "model." + name.removeprefix("model.llm.")] if name.startswith("model.llm.") else [name]
+        names = _MXFP8ExpertFallback._writer_names(name)
         name = next((candidate for candidate in names if writer.is_mxfp8_expert(candidate)), None)
         if name is None:
             return []
         if name.removesuffix("_scale").endswith("w13_weight"):
             tensor = _w13_as_halves(tensor)
-        writer.feed(name, tensor)
+        writer.feed(name, tensor, first_row)
         destination = writer.destination_name(name)
         if name.endswith("_scale") or tensor.dtype == torch.float8_e4m3fn:
             return [destination]
         return [destination, destination + "_scale"]
 
-    def _resolve(self, name: str) -> str | None:
+    def _resolve(self, name: str, mxfp8_only: bool = True) -> str | None:
         candidates = [name]
         if name.startswith("model.llm."):
             candidates.append("model." + name.removeprefix("model.llm."))
@@ -1238,22 +1284,23 @@ class _MXFP8ExpertFallback:
                 candidates.extend(mapped for mapped, _ in mapper.apply([(candidate, torch.empty(0))]))
         for candidate in candidates:
             real = candidate if candidate in self._params else self._index.get(_canonical_name(candidate))
-            if real is not None and real.removesuffix("_scale") in self._mxfp8:
+            if real is not None and (not mxfp8_only or real.removesuffix("_scale") in self._mxfp8):
                 return real
         return None
 
-    def _copy_in_place(self, name: str, tensor: torch.Tensor) -> list[str]:
+    def _copy_in_place(self, name: str, tensor: torch.Tensor, first_row: int = 0) -> list[str]:
         real = self._resolve(name)
         if real is None:
             return []
-        param = self._params[real]
+        rows = slice(first_row, first_row + tensor.shape[0])
+        param = self._params[real].data[rows]
         if real.endswith("_scale") or tensor.dtype == torch.float8_e4m3fn:
             writes = [(real, param, tensor)]
         else:
             from arctic_platform.common.mxfp8 import encode_mxfp8
 
             values, scales = encode_mxfp8(tensor)
-            writes = [(real, param, values), (real + "_scale", self._params[real + "_scale"], scales)]
+            writes = [(real, param, values), (real + "_scale", self._params[real + "_scale"].data[rows], scales)]
         for target, destination, value in writes:
             if tuple(destination.shape) != tuple(value.shape):
                 raise ValueError(
@@ -1268,7 +1315,7 @@ class _MXFP8ExpertFallback:
                 writes = [(target, destination, _w13_as_halves(value)) for target, destination, value in writes]
         with torch.no_grad():
             for _, destination, value in writes:
-                destination.data.copy_(value.to(destination.device))
+                destination.copy_(value.to(destination.device))
         return [target for target, _, _ in writes]
 
     def _w13_halves(self, real: str, param: torch.Tensor, value: torch.Tensor) -> bool | None:
@@ -1276,7 +1323,8 @@ class _MXFP8ExpertFallback:
 
         A synced w13 (values or scales) is checkpoint-interleaved. A parameter without a loader does not say its
         layout, so it is read from what the parameter holds now (the served weights): the arrangement of the sent rows
-        that lies far closer to it. ``None`` when neither does (e.g. a zeroed parameter), so the copy is refused.
+        that lies far closer to it. ``None`` when neither does (e.g. a zeroed parameter), so the copy is refused; that
+        answer is kept too, so the values and scales of one w13 are both refused, never one written without the other.
         """
         key = real.removesuffix("_scale")
         if key in self._w13_layouts:
@@ -1286,11 +1334,20 @@ class _MXFP8ExpertFallback:
         halves = (held - _w13_as_halves(value).float().cpu()).abs().sum().item()
         if interleaved == halves:
             # Identical arrangements (gate rows equal up rows) need no decision; anything else is ambiguous.
-            return False if torch.equal(value, _w13_as_halves(value)) else None
-        if min(interleaved, halves) > 0.5 * max(interleaved, halves):
-            return None
-        self._w13_layouts[key] = halves < interleaved
+            if torch.equal(value, _w13_as_halves(value)):
+                return False
+            self._w13_layouts[key] = None
+        elif min(interleaved, halves) > 0.5 * max(interleaved, halves):
+            self._w13_layouts[key] = None
+        else:
+            self._w13_layouts[key] = halves < interleaved
         return self._w13_layouts[key]
+
+
+def _expert_layer(name: str) -> str | None:
+    """The decoder layer number of an expert tensor name (``...layers.<n>.mlp.experts...``), else ``None``."""
+    match = re.search(r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.", name)
+    return match.group(1) if match else None
 
 
 def _w13_as_halves(w13: torch.Tensor) -> torch.Tensor:
