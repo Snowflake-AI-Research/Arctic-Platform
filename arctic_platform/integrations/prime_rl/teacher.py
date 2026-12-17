@@ -220,7 +220,7 @@ class TeacherProxy:
             await runner.cleanup()
             # Close the HTTP session only: the client's shutdown() cancels the Cortex job,
             # which belongs to the launcher.
-            await self.sampler.transport.aclose()
+            await asyncio.to_thread(self.sampler.transport.close)
 
 
 def main() -> None:

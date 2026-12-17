@@ -633,6 +633,10 @@ class CortexTransport(Transport):
             self.job_id = None
             self._owns_job = False
             self._awaiting_job_visibility = False
+        self.close()
+
+    def close(self) -> None:
+        """Close the HTTP session and leave the job alone; the next call opens a new session."""
         self._on_loop(self._close_session()).result()
 
     # ── deliver one op ───────────────────────────────────────────────────────

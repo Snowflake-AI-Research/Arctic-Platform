@@ -1053,8 +1053,8 @@ class CortexWorker:
                 await self.discard_remaining()
             # Close the HTTP sessions only: the clients' shutdown() cancels the Cortex job,
             # which belongs to the launcher.
-            await self.sampler.transport.aclose()
-            self.training.transport.session.close()
+            await asyncio.to_thread(self.sampler.transport.close)
+            self.training.transport.close()
             if self.jobs is not None:
                 self.jobs.close()
 
