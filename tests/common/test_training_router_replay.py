@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
+
 import pytest
 import torch
 
@@ -62,6 +64,12 @@ def test_exact_replay_request_and_structured_preflight_error():
     assert (error.value.stage, error.value.reason) == ("prepare", "tito_mismatch")
     assert error.value.diagnostics["row"] == 1
     assert error.value.diagnostics["expected_row_capture_len"] == 3
+    restored = pickle.loads(pickle.dumps(error.value))
+    assert (restored.stage, restored.reason, restored.diagnostics) == (
+        error.value.stage,
+        error.value.reason,
+        error.value.diagnostics,
+    )
 
 
 def test_replay_ids_and_token_windows_follow_packed_sp_rows():

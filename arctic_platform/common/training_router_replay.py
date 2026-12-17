@@ -28,11 +28,14 @@ from arctic_platform.common import packing
 class RouterReplayValidationError(RuntimeError):
     """A replay request or receive result was rejected before model execution."""
 
-    def __init__(self, *, stage: str, reason: str, diagnostics: Dict[str, Any]) -> None:
+    def __init__(self, stage: str, reason: str, diagnostics: Dict[str, Any]) -> None:
         self.stage = stage
         self.reason = reason
         self.diagnostics = diagnostics
-        super().__init__(f"router replay {stage}: {reason}")
+        super().__init__(stage, reason, diagnostics)
+
+    def __str__(self) -> str:
+        return f"router replay {self.stage}: {self.reason}"
 
 
 def _raise_router_replay_validation(*, stage: str, reason: str, diagnostics: Dict[str, Any]) -> None:
