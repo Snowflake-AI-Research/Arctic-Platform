@@ -131,7 +131,9 @@ class Inkling2VisionAttention(nn.Module):
         q, k = apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
         outputs = []
         for q_i, k_i, v_i in zip(*(t.transpose(0, 1).split(lengths, dim=1) for t in (q, k, v))):
-            outputs.append(F.scaled_dot_product_attention(q_i, k_i, v_i))
+            # A batch dim of one: the flash and memory-efficient kernels take only (batch, heads, tokens, dim), and
+            # the math fallback keeps every heads x L x L attention matrix for backward.
+            outputs.append(F.scaled_dot_product_attention(q_i[None], k_i[None], v_i[None])[0])
         return self.out_proj(torch.cat(outputs, dim=1).transpose(0, 1).reshape(length, -1))
 
 
