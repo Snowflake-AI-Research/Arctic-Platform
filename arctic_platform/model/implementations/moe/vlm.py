@@ -228,6 +228,29 @@ def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
     vision_encoder.register_forward_pre_hook(drop_text_boundaries, with_kwargs=True)
 
 
+# FlashAttention-4's SM100 backward before 4.0.0b30 (Dao-AILab/flash-attention#2698) fails to compile, or writes wrong
+# dK/dV, for a head size that is not a multiple of this, such as the 72 of the Qwen3.5 and Qwen3.6 vision towers.
+_FLASH_ATTENTION_4_HEAD_DIM_MULTIPLE = 32
+
+
+def keep_unaligned_heads_off_flash_attention_4(vision_encoder: nn.Module) -> None:
+    """Switch ``vision_encoder`` from ``flash_attention_4`` to SDPA when its head size is not a multiple of 32.
+
+    A job's ``attn_implementation`` reaches the vision tower of a composite model too. The tower runs in backward on
+    every microbatch of a media job (``DummyVisionForwardMixin``), so a head size FlashAttention-4 cannot train fails
+    the first training step even when no batch carries media.
+    """
+    config = getattr(vision_encoder, "config", None)
+    if getattr(config, "_attn_implementation", None) != "flash_attention_4":
+        return
+    num_heads = getattr(config, "num_heads", None) or getattr(config, "num_attention_heads", None)
+    hidden_size = getattr(config, "hidden_size", None)
+    head_dim = getattr(config, "head_dim", None) or (hidden_size // num_heads if hidden_size and num_heads else None)
+    if head_dim is None or head_dim % _FLASH_ATTENTION_4_HEAD_DIM_MULTIPLE == 0:
+        return
+    vision_encoder.set_attn_implementation("sdpa")
+
+
 # Set on every module of a vision tower whose attention stays local: each rank runs its own images whole.
 _LOCAL_ATTENTION_ATTR = "_arctic_local_attention"
 
