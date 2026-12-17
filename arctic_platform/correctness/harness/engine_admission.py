@@ -370,16 +370,11 @@ def verify_runtime_node(cfg: dict, admission: dict, host: str, world_size: int, 
     _validate_engine_config(resolved)
     if resolved != admission["runtime_receipts"][host]["resolved"]:
         raise ValueError("final worker engine configuration differs from the admitted request")
+    hashed = {key: value for key, value in cfg.items() if key != _JOB_MEDIA_KEY}
     return {
         "host": host,
         "job_id": cfg["job_id"],
-        "payload_sha256": (
-            hashlib.sha256(
-                json.dumps(
-                    {k: v for k, v in cfg.items() if k != _JOB_MEDIA_KEY}, sort_keys=True, allow_nan=False
-                ).encode()
-            ).hexdigest()
-        ),
+        "payload_sha256": hashlib.sha256(json.dumps(hashed, sort_keys=True, allow_nan=False).encode()).hexdigest(),
         "sources": sources,
         "resolved": resolved,
     }
