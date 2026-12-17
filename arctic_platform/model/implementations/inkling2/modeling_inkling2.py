@@ -50,6 +50,7 @@ from arctic_platform.model.implementations.moe.layers.moe import GroupedExperts
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
 from arctic_platform.model.implementations.moe.layers.moe import _maybe_to_local
+from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 
 _EXPERT_LORA_NAME = re.compile(r"(.*\.experts)\.(w[123])\.lora_([AB])\.weight")
 
@@ -519,7 +520,13 @@ class Inkling2AttnRes(nn.Module):
         self.output_query = nn.Parameter(torch.zeros(hidden, dtype=torch.float32))
 
 
-class Inkling2TextModel(nn.Module):
+class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
+    """The decoder, with the vision tower at ``visual`` when the config has a ``vision_config``.
+
+    Its own forward stands in for ``DummyVisionForwardMixin.forward``: images merge after the embedding norm, and in
+    a job that takes media a text-only training batch adds a zero from a one-tile tower call there instead.
+    """
+
     _sp_group = None
 
     def __init__(self, config):
@@ -533,6 +540,14 @@ class Inkling2TextModel(nn.Module):
         vision = getattr(config, "vision_config", None)
         if vision is not None:
             self.visual = Inkling2VisionTower(Inkling2VisionConfig.from_dict(vision, config.hidden_size))
+
+    def dummy_vision_input(self):
+        """One image of one tile."""
+        config = self.visual.config
+        reference = self.visual.proj_in.weight
+        side = config.adapter_merge_size * config.native_patch_size
+        pixel_values = reference.new_zeros(1, side * side * config.num_channels)
+        return {"pixel_values": pixel_values, "image_grid_thw": torch.tensor([[1, 1, 1]])}
 
     def _merge_images(self, hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids):
         """``hidden`` with the vision tower's outputs at the image pads, in order.
@@ -613,6 +628,9 @@ class Inkling2TextModel(nn.Module):
         hidden = self.embed_norm(inputs_embeds)
         if pixel_values is not None:
             hidden = self._merge_images(hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids)
+        elif getattr(self, "visual", None) is not None and self._needs_dummy_vision_forward({}):
+            zero = self.visual(**self.dummy_vision_input()).sum() * 0
+            hidden = hidden + zero.to(hidden.dtype)
         batch = self._batch(hidden, attention_mask, position_ids)
         queries = self.attn_res
         blocks, partial = [], hidden
