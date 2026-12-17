@@ -24,6 +24,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -32,6 +33,7 @@ from arctic_platform.common.utils import universal_checkpoint as uc
 from arctic_platform.common.utils import universal_staging
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import require_deepspeed
+from arctic_platform.testing_utils import torch_assert_equal
 
 TAG = "global_step3"
 
@@ -76,6 +78,69 @@ def _write_expert_parallel_checkpoint(tag_dir: Path, dp: int = 2, edp_groups=Non
         }
         torch.save(shards[rank], path)
     return shards
+
+
+# Stand-ins for the staging CLI, given its arguments after any of their own.
+_STUB_STAGE_CLI = """
+    from unittest import mock
+
+    from arctic_platform.common.utils import universal_staging
+
+    def stage(src, staging, shards):
+        return [{"src": src, "staging": staging, "shards": shards}], {"files": 0}
+
+    with mock.patch.object(universal_staging, "stage", stage):
+        universal_staging.main()
+"""
+_FAILING_STAGE_CLI = """
+    import os, sys
+
+    os.makedirs(sys.argv[sys.argv.index("--staging") + 1])  # what a worker that died halfway leaves behind
+    print("io_queue_init failed")
+    sys.exit(1)
+"""
+_RESULTLESS_STAGE_CLI = """
+    import os, sys
+
+    os.makedirs(sys.argv[sys.argv.index("--staging") + 1])
+    if sys.argv[1] == "garbled":
+        with open(sys.argv[sys.argv.index("--result") + 1], "w") as f:
+            f.write("{")
+"""
+_STUCK_STAGE_CLI = """
+    import os, sys, time
+
+    os.makedirs(sys.argv[sys.argv.index("--staging") + 1])
+    worker = os.fork()
+    if worker == 0:
+        time.sleep(600)
+        os._exit(0)
+    with open(sys.argv[1], "w") as f:
+        f.write(str(worker))
+    time.sleep(600)
+"""
+
+
+def _staging_cli_runs(script: str, *args: str):
+    """Make ``stage_in_subprocess`` run ``script`` with ``args`` and the staging CLI's arguments."""
+    popen = subprocess.Popen
+
+    def run(cmd, **kwargs):
+        return popen([sys.executable, "-c", textwrap.dedent(script), *args, *cmd[3:]], **kwargs)
+
+    return mock.patch.object(universal_staging.subprocess, "Popen", side_effect=run)
+
+
+def _running(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
+def _die(task):
+    os._exit(1)
 
 
 class _FakeEngine:
@@ -553,14 +618,26 @@ class TestAutoEPStaging(TestCasePlus):
                 self.assertTrue(torch.equal(tensor, shards[rank][f"{_EXPERTS}.{w}"][local]))
                 self.assertEqual(tensor.untyped_storage().nbytes(), tensor.numel() * tensor.element_size())
 
-    def test_shards_with_different_parameters_are_refused(self):
+    def test_shards_that_do_not_fit_the_checkpoint_are_refused_before_staging(self):
         import torch
 
         root = Path(self.get_auto_remove_tmp_dir())
-        _write_expert_parallel_checkpoint(root / TAG)
-        torch.save({f"{_EXPERTS}.w1": torch.zeros(2, 3, 4)}, _expert_shard_paths(root / TAG)[1])
-        with self.assertRaisesRegex(RuntimeError, r"holds \['layers.0.mlp.experts.w2'"):
-            uc.stage_autoep_input(str(root / TAG), str(root / "staging"), _expert_shard_paths(root / TAG))
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        three_experts = {f"{_EXPERTS}.{w}": torch.zeros(3, *shape[1:]) for w, shape in _EXPERT_SHAPES.items()}
+        for shard, error in (
+            ({f"{_EXPERTS}.w1": torch.zeros(2, 3, 4)}, r"holds \['layers.0.mlp.experts.w2'"),
+            (three_experts, "holds 3 experts of layers.0.mlp.experts.w1, expected 2"),
+        ):
+            torch.save(shard, _expert_shard_paths(src)[1])
+            with (
+                self.subTest(error=error),
+                mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+                mock.patch.object(universal_staging.subprocess, "Popen", side_effect=AssertionError("staged")),
+                self.assertRaisesRegex(RuntimeError, error),
+            ):
+                uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
+            self.assertFalse((root / "staging").exists())
 
     def _stage_page_cache(self, root: Path, src: Path) -> tuple[list[dict], Path]:
         """Stage ``src`` the page-cache way, whatever this machine could do."""
@@ -580,11 +657,13 @@ class TestAutoEPStaging(TestCasePlus):
             a = torch.load(left / name, weights_only=False)
             b = torch.load(right / name, weights_only=False)
             if name == "mp_rank_00_model_states.pt":
-                self.assertEqual(a["ds_autoep_layers"], b["ds_autoep_layers"])
+                self.assertEqual(
+                    {k: v for k, v in a.items() if k != "module"}, {k: v for k, v in b.items() if k != "module"}
+                )
                 a, b = a["module"], b["module"]
             self.assertEqual(sorted(a), sorted(b))
             for key in a:
-                self.assertTrue(torch.equal(a[key], b[key]), f"{name}: {key}")
+                torch_assert_equal(a[key], b[key], msg=f"{name}: {key}")
                 self.assertEqual(a[key].untyped_storage().nbytes(), b[key].untyped_storage().nbytes())
 
     def test_deepnvme_staging_stages_the_same_files_as_the_page_cache_path(self):
@@ -608,20 +687,102 @@ class TestAutoEPStaging(TestCasePlus):
         src = root / TAG
         _write_expert_parallel_checkpoint(src)
         expected_layers, expected = self._stage_page_cache(root, src)
-
-        def fail(cmd, **kwargs):
-            os.makedirs(cmd[cmd.index("--staging") + 1])  # what a worker that died halfway leaves behind
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="io_queue_init failed")
-
         with (
-            mock.patch.object(universal_staging, "available", return_value=True),
-            mock.patch.object(universal_staging.subprocess, "run", side_effect=fail),
+            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            _staging_cli_runs(_FAILING_STAGE_CLI),
             self.assertLogs(universal_staging.logger, level="WARNING") as logs,
         ):
             layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIn("io_queue_init failed", logs.output[0])
         self.assertEqual(layers, expected_layers)
         self._assert_same_staging(root / "staging", expected)
+
+    def test_the_staging_cli_hands_its_result_to_the_caller(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src, staging = root / TAG, root / "staging"
+        _write_expert_parallel_checkpoint(src)
+        shards = _expert_shard_paths(src)
+        with (
+            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            _staging_cli_runs(_STUB_STAGE_CLI),
+            self.assertLogs(universal_staging.logger, level="INFO"),
+        ):
+            layers = universal_staging.stage_in_subprocess(str(src), str(staging), shards)
+        self.assertEqual(layers, [{"src": str(src), "staging": str(staging), "shards": shards}])
+        self.assertEqual(sorted(os.listdir(root)), [TAG, "latest"])
+
+    def test_a_staging_cli_that_exits_without_a_result_falls_back(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        for result, error in (("missing", "FileNotFoundError"), ("garbled", "JSONDecodeError")):
+            with (
+                self.subTest(result=result),
+                mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+                _staging_cli_runs(_RESULTLESS_STAGE_CLI, result),
+                self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+            ):
+                staged = universal_staging.stage_in_subprocess(
+                    str(src), str(root / "staging"), _expert_shard_paths(src)
+                )
+            self.assertIsNone(staged)
+            self.assertIn(error, logs.output[0])
+            self.assertEqual(sorted(os.listdir(root)), [TAG, "latest"])
+
+    def test_a_stuck_staging_is_killed_with_its_workers(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        pid_file = root / "worker.pid"
+        with (
+            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            mock.patch.object(universal_staging, "_timeout_s", return_value=2),
+            _staging_cli_runs(_STUCK_STAGE_CLI, str(pid_file)),
+            self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+        ):
+            staged = universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertIsNone(staged)
+        self.assertIn("still running after 2s", logs.output[0])
+        self.assertFalse((root / "staging").exists())
+        worker = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 10
+        while _running(worker) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(_running(worker))
+
+    def test_a_dead_staging_worker_fails_the_stage_instead_of_hanging(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        main_aio = SimpleNamespace(save=lambda *args, **kwargs: None, files=0)
+        with (
+            mock.patch.object(universal_staging, "_stage_task", _die),
+            mock.patch.object(universal_staging, "_aio_for_process", return_value=main_aio),
+            self.assertRaises(BrokenProcessPool),
+        ):
+            universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
+
+    def test_staging_workers_fit_in_host_memory(self):
+        tasks = [("staging", "shard", "prefix", 0, rank, 2, [("w1", 0, 1 << 30, None, None)]) for rank in range(100)]
+        for memory, task_count, workers in ((None, 100, 48), (None, 3, 3), (10 << 30, 100, 8), (1 << 20, 100, 1)):
+            with (
+                self.subTest(memory=memory, task_count=task_count),
+                mock.patch.object(uc, "_usable_cpus", return_value=64),
+                mock.patch.object(uc, "_available_memory_bytes", return_value=memory),
+            ):
+                self.assertEqual(universal_staging._worker_count(tasks[:task_count]), workers)
+
+    def test_the_page_cache_path_says_why_deepnvme_was_not_used(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        with (
+            mock.patch.object(universal_staging, "unavailable_reason", return_value="no FastFileReader"),
+            self.assertLogs(universal_staging.logger, level="INFO") as logs,
+        ):
+            staged = universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertIsNone(staged)
+        self.assertIn("no FastFileReader", logs.output[0])
 
     def test_shards_that_are_not_standalone_storages_are_staged_through_the_page_cache(self):
         import torch
