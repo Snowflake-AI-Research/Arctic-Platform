@@ -536,6 +536,78 @@ class TestInkling2Training(TestCasePlus):
         torch_assert_close(w13[:, 1::2], expected["w3"], atol=1e-5, rtol=1e-5)
         torch_assert_close(delta("w2"), expected["w2"], atol=1e-5, rtol=1e-5)
 
+    def _saved_and_synced_expert_lora(self):
+        """A checkpoint's adapter dir, written by the saver, and the tensors LoRA weight sync sends for that model."""
+        from arctic_platform.model import PEFT_ADAPTER_DIRNAME
+        from arctic_platform.model import save_peft_adapters
+        from arctic_platform.model.weight_export import iter_lora_weights
+
+        set_seed(8)
+        model = apply_peft(tiny_model(), EXPERT_LORA)
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                if ".lora_B." in name:
+                    parameter.normal_()
+        synced = dict(iter_lora_weights(model, is_master=True, is_zero3=False))
+        checkpoint_dir = Path(self.get_auto_remove_tmp_dir())
+        save_peft_adapters(model, str(checkpoint_dir))
+        return checkpoint_dir / PEFT_ADAPTER_DIRNAME, synced
+
+    def test_checkpoint_lora_pack_is_the_adapter_lora_sync_serves(self):
+        """The saved expert LoRA pack holds the tensors LoRA weight sync sends, so vLLM serves both alike."""
+        from safetensors.torch import load_file
+
+        adapter_dir, synced = self._saved_and_synced_expert_lora()
+        saved = load_file(str(adapter_dir / "adapter_model.safetensors"))
+        self.assertEqual(set(saved), set(synced))
+        for name, tensor in synced.items():
+            torch_assert_equal(saved[name], tensor.to(saved[name].dtype))
+        self.assertIn("base_model.model.model.layers.0.mlp.experts.w13_weight.lora_A.weight", saved)
+        # No PEFT ParamWrapper nests: vLLM's checkpoint validator skips base_layer names and refuses the rest.
+        self.assertFalse(any(".base_layer." in name for name in saved))
+        with open(adapter_dir / "adapter_config.json") as f:
+            target_modules = json.load(f)["target_modules"]
+        self.assertLessEqual({"w13_weight", "w2_weight", "wq_du", "wv_dv"}, set(target_modules))
+
+    def test_checkpoint_lora_loads_the_adapter_lora_sync_serves(self):
+        """The sampler's checkpoint loader hands vLLM weight sync's served names and 3D flag for a saved pack."""
+        pytest.importorskip("vllm")
+        import asyncio
+
+        from safetensors.torch import load_file
+        from torch import nn
+
+        from arctic_platform.inference.server import engine_builder
+        from arctic_platform.inference.server.weight_sync.receiver import WeightSyncExtension
+        from arctic_platform.inference.server.weight_sync.receiver import is_3d_lora_weight
+
+        adapter_dir, synced = self._saved_and_synced_expert_lora()
+        served_model = nn.Module()
+        served_model.model = nn.Module()
+        served_model.model.layers = nn.ModuleList([nn.Linear(2, 2)])
+        extension = object.__new__(WeightSyncExtension)
+        extension.model_runner = SimpleNamespace(model=served_model)
+
+        class Engine:
+            requests = []
+
+            async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+                if method == "served_lora_names":
+                    return [extension.served_lora_names(*args)]
+                return [[]]
+
+            async def add_lora(self, request):
+                self.requests.append(request)
+                return True
+
+        engine = Engine()
+        loaded = asyncio.run(engine_builder._load_checkpoint_lora(engine, str(adapter_dir)))
+        [request] = engine.requests
+        served = load_file(f"{request.lora_path}/adapter_model.safetensors")
+        self.assertEqual(sorted(served), sorted(extension.served_lora_names(list(synced))))
+        self.assertEqual(request.is_3d_lora_weight, is_3d_lora_weight(synced))
+        self.assertEqual(loaded.is_3d, request.is_3d_lora_weight)
+
     @require_torch_gpu
     def test_bf16_grouped_experts_backward_keeps_fp32_parameters(self):
         set_seed(3)

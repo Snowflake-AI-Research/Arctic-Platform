@@ -817,15 +817,24 @@ def _reasoning_parser(reasoning_parser_name: str | None, llm: Any) -> Any:
 
 
 async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
+    from safetensors import safe_open
     from vllm.lora.request import LoRARequest
 
+    from arctic_platform.inference.server.weight_sync.receiver import is_3d_lora_weight
+
+    served_path, served_dir = await _served_checkpoint_lora_path(llm, lora_path)
+    weights_path = os.path.join(served_path, "adapter_model.safetensors")
     cfg_path = os.path.join(lora_path, "adapter_config.json")
     is_3d = False
-    if os.path.isfile(cfg_path):
+    if os.path.isfile(weights_path):
+        # The 3D layout is LoRA weight sync's call on the same tensor names, not target_parameters: a family that
+        # serves its experts under its own names (Inkling 2's w13_weight / w2_weight) has 3D tensors in 2D mode.
+        with safe_open(weights_path, framework="pt") as handle:
+            is_3d = is_3d_lora_weight(handle.keys())
+    elif os.path.isfile(cfg_path):
         with open(cfg_path) as f:
             adapter_cfg = json.load(f)
         is_3d = bool(isinstance(adapter_cfg, dict) and adapter_cfg.get("target_parameters"))
-    served_path, served_dir = await _served_checkpoint_lora_path(llm, lora_path)
     request = LoRARequest(
         lora_name="default",
         lora_int_id=1,

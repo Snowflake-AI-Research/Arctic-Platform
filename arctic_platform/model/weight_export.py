@@ -427,6 +427,9 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
     model.save_pretrained(adapter_dir, state_dict=state, safe_serialization=True, save_embedding_layers=False)
     # The sampler loads this pack into vLLM as is, so families whose served module names differ rename here.
     rename = getattr(type(_family_model_for_export(model)), "vllm_lora_name", None) or (lambda name: name)
+    # Families that serve their experts in their own adapter layout get the tensors LoRA weight sync sends.
+    convert = getattr(type(_family_model_for_export(model)), "vllm_lora_tensors", None)
+    experts = _saved_param_wrapper_expert_loras(model) if convert is not None else {}
     # PEFT must select against live wrapped names before we make the pack portable.
     for adapter_name in model.peft_config:
         output_dir = adapter_dir if adapter_name == "default" else os.path.join(adapter_dir, adapter_name)
@@ -438,13 +441,24 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
             renamed = False
             for name in saved_names:
                 unwrapped = strip_activation_checkpoint_segments(name)
-                export_name = rename(unwrapped)
+                tensor = handle.get_tensor(name)
+                expert = experts.get((adapter_name, unwrapped))
+                if expert is None:
+                    export_name = rename(unwrapped)
+                else:
+                    prefix, weight_name, kind, lora_rank = expert
+                    export_name = rename(_expert_lora_vllm_key(prefix, weight_name, kind))
+                    tensor = _reshape_expert_lora_for_ep(tensor, kind, lora_rank, label=unwrapped)
                 renamed = renamed or export_name != unwrapped
                 if export_name in portable:
                     raise ValueError(f"PEFT checkpoint names collide after unwrapping: {export_name}")
-                portable[export_name] = handle.get_tensor(name)
+                portable[export_name] = tensor
         if len(portable) == 0:
             raise ValueError(f"PEFT saved an empty adapter: {adapter_name}")
+        if convert is not None:
+            converted = dict(convert(portable.items()))
+            renamed = renamed or list(converted) != list(portable)
+            portable = converted
         if list(portable) == saved_names:
             continue
         with TemporaryDirectory(prefix=".adapter-", dir=output_dir) as temporary_dir:
@@ -609,6 +623,30 @@ def _iter_param_wrapper_expert_loras(model: nn.Module):
                     continue
                 rank = _peft_adapter_rank(model, f"lora_{kind}.{adapter_name}.weight")
                 yield experts_prefix, weight_name, kind, weight, rank
+
+
+def _saved_param_wrapper_expert_loras(model: nn.Module) -> dict[tuple[str, str], tuple[str, str, str, int]]:
+    """``(adapter, name PEFT saves)`` of each expert LoRA factor -> ``(experts prefix, w*, kind, r)`` as synced."""
+    try:
+        from peft.tuners.lora.layer import ParamWrapper
+    except ImportError:
+        return {}
+    found = {}
+    for module_name, module in model.named_modules():
+        if not isinstance(module, ParamWrapper):
+            continue
+        weight_name = getattr(module, "parameter_name", None)
+        experts_prefix = strip_activation_checkpoint_segments(module_name).replace(".base_layer", "")
+        if weight_name not in _EXPERT_W_TO_VLLM_PROJ or not (
+            experts_prefix.endswith(".experts") or experts_prefix == "experts"
+        ):
+            continue
+        saved_module = strip_activation_checkpoint_segments(module_name)
+        for kind, bucket in (("A", module.lora_A), ("B", module.lora_B)):
+            for adapter_name in bucket or ():
+                rank = _peft_adapter_rank(model, f"lora_{kind}.{adapter_name}.weight")
+                found[adapter_name, f"{saved_module}.lora_{kind}.weight"] = (experts_prefix, weight_name, kind, rank)
+    return found
 
 
 def iter_lora_weights(
