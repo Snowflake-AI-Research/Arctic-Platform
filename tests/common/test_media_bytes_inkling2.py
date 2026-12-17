@@ -27,8 +27,10 @@ from PIL import Image
 
 from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import MediaPreprocessor
+from arctic_platform.common.packing import MediaProcessing
 from arctic_platform.common.packing import check_media
 from arctic_platform.common.packing import media_spec_for
+from arctic_platform.testing_utils import torch_assert_close
 
 SPEC = media_spec_for("inkling2")
 SIZES = [(80, 120), (41, 79), (400, 40), (40, 400), (1, 97), (40, 40), (1024, 768)]
@@ -130,3 +132,64 @@ def test_decompression_bomb_image_bytes_are_refused(model_path, monkeypatch):
     _, data = _png(120, 120)
     with pytest.raises(MediaBatchError, match=r"could not decode image 0 \(DecompressionBombError\)"):
         MediaPreprocessor(model_path, SPEC)({"image_bytes": [data], "image_row_ids": torch.tensor([0])})
+
+
+def _png_header(height, width):
+    """A PNG whose header states ``height x width`` RGB pixels and whose data is one empty chunk: Pillow reads the
+    size without decoding (or allocating) any pixel."""
+    import struct
+    import zlib
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")
+
+
+def test_an_image_over_the_sampler_pixel_cap_is_refused_from_its_header(model_path, monkeypatch):
+    # 60000 x 3000 pixels: 180M, just over vLLM's default VLLM_MAX_IMAGE_PIXELS and under Pillow's bomb cap here.
+    monkeypatch.delenv("VLLM_MAX_IMAGE_PIXELS", raising=False)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", None)
+    data = _png_header(60000, 3000)
+    with pytest.raises(MediaBatchError, match=r"image 0 is 3000x60000 \(180000000 pixels\), over the sampler's "):
+        MediaPreprocessor(model_path, SPEC)({"image_bytes": [data], "image_row_ids": torch.tensor([0])})
+
+
+def test_the_pixel_cap_follows_the_sampler_setting(model_path, monkeypatch):
+    monkeypatch.setenv("VLLM_MAX_IMAGE_PIXELS", str(40 * 41 - 1))
+    _, data = _png(41, 40)
+    with pytest.raises(MediaBatchError, match=r"image 0 is 40x41 \(1640 pixels\), over the sampler's 1639 pixel cap"):
+        MediaPreprocessor(model_path, SPEC)({"image_bytes": [data], "image_row_ids": torch.tensor([0])})
+    monkeypatch.setenv("VLLM_MAX_IMAGE_PIXELS", str(40 * 41))
+    out = MediaPreprocessor(model_path, SPEC)({"image_bytes": [data], "image_row_ids": torch.tensor([0])})
+    assert out["image_grid_thw"].tolist() == [[1, 2, 1]]
+
+
+@pytest.mark.parametrize(
+    "image_io", [{"image_mode": "RGBA"}, {"rgba_background_color": [0, 0, 0]}, {"image_backend": "pil"}]
+)
+def test_media_io_kwargs_that_leave_the_sampler_pixels_unchanged_are_taken(model_path, image_io):
+    # The sampler's Inkling 2 processor decodes each item's original bytes again, whatever mode vLLM decoded it in.
+    pixels, data = _png(41, 79)
+    processing = MediaProcessing(media_io_kwargs={"image": image_io})
+    out = MediaPreprocessor(model_path, SPEC, processing, dtype=torch.float32)(
+        {"image_bytes": [data], "image_row_ids": torch.tensor([0])}
+    )
+    torch_assert_close(out["pixel_values"], _expected_tiles(pixels), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "processing, named",
+    [
+        (MediaProcessing(media_io_kwargs={"image": {"max_side": 512}}), r"media_io_kwargs\['image'\]\['max_side'\]"),
+        (MediaProcessing(media_io_kwargs={"video": {"num_frames": 8}}), r"media_io_kwargs\['video'\]"),
+        (MediaProcessing(mm_processor_kwargs={"max_pixels": 1 << 20}), r"mm_processor_kwargs\['max_pixels'\]"),
+    ],
+)
+def test_media_settings_the_tiling_cannot_apply_are_refused_by_name(model_path, processing, named):
+    _, data = _png(40, 40)
+    with pytest.raises(
+        MediaBatchError, match=r"the Inkling 2 tiling cannot apply the sampler's media settings " + named
+    ):
+        MediaPreprocessor(model_path, SPEC, processing)({"image_bytes": [data], "image_row_ids": torch.tensor([0])})

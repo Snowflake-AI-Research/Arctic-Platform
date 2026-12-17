@@ -21,7 +21,9 @@ Hugging Face's processor does), padded on the bottom and right to a multiple of 
 then rescaled and normalized, padding included. The values are
 ``[tokens, tile, tile, 3]`` and the grid ``[1, ceil(H / tile), ceil(W / tile)]``, counted in tokens.
 
-Runs on CPU with Pillow; it needs no vLLM.
+Runs on CPU with Pillow; it needs no vLLM. Of the sampler's media settings (``MediaProcessing``) it takes the ones
+that leave the sampler's Inkling 2 pixels unchanged and refuses the rest (``check_tile_processing``), and it refuses
+an image with more pixels than the sampler takes, from the image header, before any pixel is decoded.
 """
 
 from __future__ import annotations
@@ -49,6 +51,42 @@ _DEFAULT_PROCESSING: Dict[str, Any] = {
     "image_std": [0.5, 0.5, 0.5],
 }
 _PAD_FILL = -1.0
+# The sampler's image pixel cap: vLLM's ``ImageMediaIO`` refuses an image whose header gives more pixels than
+# ``VLLM_MAX_IMAGE_PIXELS`` (this default; 0 or less: no cap) before decoding it. The processor config sets no size
+# limit and Inkling 2's processor neither resizes nor caps, so this is the largest image the sampler encodes.
+_MAX_IMAGE_PIXELS_ENV = "VLLM_MAX_IMAGE_PIXELS"
+_DEFAULT_MAX_IMAGE_PIXELS = 178_956_970
+# ``media_io_kwargs["image"]`` keys vLLM's ``ImageMediaIO`` reads. They decide the mode of the image vLLM decodes,
+# but Inkling 2's processor decodes the item's original bytes again (``decode_image``), so none changes its pixels.
+_SAMPLER_NEUTRAL_IMAGE_IO_KEYS = frozenset({"image_mode", "rgba_background_color", "image_backend"})
+
+
+def max_image_pixels() -> int:
+    """The most pixels an image may have, as the sampler caps them; 0: no cap."""
+    return max(int(os.environ.get(_MAX_IMAGE_PIXELS_ENV, _DEFAULT_MAX_IMAGE_PIXELS)), 0)
+
+
+def check_tile_processing(processing: Any) -> None:
+    """Refuse the sampler's media settings (a ``MediaProcessing``) the tiling cannot apply as the sampler does.
+
+    Inkling 2's processor takes no ``mm_processor_kwargs`` (vLLM's ``get_supported_mm_processor_kwargs`` is empty)
+    and no video; of ``media_io_kwargs`` only the image keys that leave its pixels unchanged pass.
+    """
+    refused = [f"mm_processor_kwargs[{key!r}]" for key in sorted(processing.mm_processor_kwargs or {})]
+    for modality, settings in sorted((processing.media_io_kwargs or {}).items()):
+        if modality != "image":
+            if settings:
+                refused.append(f"media_io_kwargs[{modality!r}]")
+            continue
+        refused.extend(
+            f"media_io_kwargs['image'][{key!r}]"
+            for key in sorted(settings or {})
+            if key not in _SAMPLER_NEUTRAL_IMAGE_IO_KEYS
+        )
+    if refused:
+        raise MediaBatchError(
+            f"the Inkling 2 tiling cannot apply the sampler's media settings {', '.join(refused)}; leave them unset"
+        )
 
 
 def tile_processing(model_path: str) -> Dict[str, Any]:
@@ -96,11 +134,23 @@ def tiled_image_item(model_path: str, data: bytes, index: int) -> Tuple[torch.Te
     tile = int(size.get("height", TILE_SIZE))
     if int(size.get("width", tile)) != tile:
         raise MediaBatchError(f"the tiling processor needs square tiles, got size {size}")
-    try:
-        image = Image.open(io.BytesIO(data))
-        image.load()
+    cap = max_image_pixels()
     # Pillow refuses an image past twice ``Image.MAX_IMAGE_PIXELS`` with DecompressionBombError, not an OSError.
-    except (UnidentifiedImageError, DecompressionBombError, OSError, ValueError) as error:
+    errors = (UnidentifiedImageError, DecompressionBombError, OSError, ValueError)
+    try:
+        # Opening reads only the header: the size is known before any pixel is decoded.
+        image = Image.open(io.BytesIO(data))
+    except errors as error:
+        raise MediaBatchError(f"could not decode image {index} ({type(error).__name__})") from None
+    width, height = image.size
+    if cap and width * height > cap:
+        raise MediaBatchError(
+            f"image {index} is {width}x{height} ({width * height} pixels), over the sampler's {cap} pixel cap "
+            f"({_MAX_IMAGE_PIXELS_ENV})"
+        )
+    try:
+        image.load()
+    except errors as error:
         raise MediaBatchError(f"could not decode image {index} ({type(error).__name__})") from None
     # Like Hugging Face's processor, conversion keeps a transparent image's alpha to blend it below.
     blend = bool(settings.get("do_convert_rgb", True)) and image.has_transparency_data
