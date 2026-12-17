@@ -348,10 +348,15 @@ def window_media(
     """The media one ``[start, end)`` token window needs: every item whose span sits inside it, whole.
 
     An item whose span straddles a window boundary -- some of its tokens before it and some at or after it -- is
-    refused with a ``MediaStraddleError`` naming the item, its span and the boundary. ``boundaries`` are the token
-    offsets where the call's windows meet, so that every window of one call refuses the same straddle; they
-    default to this window's own ``start`` and ``end``. To avoid a straddle, move the boundary off the item: pad or
-    reorder the text before the item so it lands wholly in one window.
+    refused with a ``MediaStraddleError`` naming the item, its span and the boundary, unless the spec's
+    ``items_may_cross_windows`` is set. ``boundaries`` are the token offsets where the call's windows meet, so that
+    every window of one call refuses the same straddle; they default to this window's own ``start`` and ``end``. To
+    avoid a straddle, move the boundary off the item: pad or reorder the text before the item so it lands wholly in
+    one window.
+
+    With ``items_may_cross_windows`` set, nothing is refused: the window gets every item with a token in it, whole,
+    and ``window_offset_key(kind)`` holds ``[1]``, how many of its first item's tokens sit before ``start`` (0 when
+    that item starts inside the window or the window has none), so the model can take that item's rows from there.
 
     A kind with no item in the window keeps its keys, with zero items, so every window of a call carries the
     same set of leaves. The media is checked first (``check_media``) against the call's rows.
