@@ -21,12 +21,12 @@ import torch
 from arctic_platform.common.packing import pack_microbatch
 from arctic_platform.common.packing import pad_packed_microbatch
 from arctic_platform.common.packing import token_shard
-from arctic_platform.common.training_router_replay import RouterReplayValidationError
-from arctic_platform.common.training_router_replay import enable_fresh_replay_routing
-from arctic_platform.common.training_router_replay import router_replay_capture_validation
-from arctic_platform.common.training_router_replay import shard_router_replay_keys
-from arctic_platform.common.training_router_replay import validate_router_replay_receive_results
-from arctic_platform.common.training_router_replay import validate_router_replay_request
+from arctic_platform.common.router_replay.routing import enable_fresh_replay_routing
+from arctic_platform.common.router_replay.sharding import shard_router_replay_keys
+from arctic_platform.common.router_replay.validation import RouterReplayValidationError
+from arctic_platform.common.router_replay.validation import router_replay_capture_validation
+from arctic_platform.common.router_replay.validation import validate_router_replay_receive_results
+from arctic_platform.common.router_replay.validation import validate_router_replay_request
 
 
 def _request():

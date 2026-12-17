@@ -15,8 +15,8 @@
 
 import math
 
-from arctic_platform.common.router_replay_metrics import aggregate_router_replay_stats
-from arctic_platform.common.router_replay_metrics import router_replay_row_metrics
+from arctic_platform.common.router_replay.metrics import aggregate_router_replay_stats
+from arctic_platform.common.router_replay.metrics import router_replay_row_metrics
 
 
 def test_aggregate_router_replay_stats_uses_average_and_maximum_semantics():

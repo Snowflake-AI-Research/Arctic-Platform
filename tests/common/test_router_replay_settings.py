@@ -16,8 +16,8 @@
 import pytest
 from pydantic import ValidationError
 
-from arctic_platform.common.router_replay_settings import RouterReplaySettings
-from arctic_platform.common.router_replay_settings import router_replay_sampling_engine_kwargs
+from arctic_platform.common.router_replay.settings import RouterReplaySettings
+from arctic_platform.common.router_replay.settings import router_replay_sampling_engine_kwargs
 
 
 def test_router_replay_settings_defaults_and_validation():

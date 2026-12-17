@@ -13,17 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Request validation and row sharding for training-side router replay."""
+"""Validate training replay requests and received captures."""
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
 from typing import Any
 from typing import Dict
 from typing import List
-
-from arctic_platform.common import packing
 
 
 class RouterReplayValidationError(RuntimeError):
@@ -222,59 +219,6 @@ def validate_router_replay_request(
     return True
 
 
-def shard_router_replay_keys(
-    batch: dict,
-    *,
-    shards: List[dict],
-    dp_indices: List[int],
-    rank_map: List[tuple[int, int]] | None,
-    dp_assignment: List[List[int]] | None,
-    world_size: int,
-    sp_size: int,
-    packed_microbatches_key: str = "packed_microbatches",
-    pack_meta_key: str = "pack_meta",
-) -> None:
-    """Give each rank its DP rows' replay IDs and, under SP, its token ranges."""
-    sample_ids = batch.get("rr_sample_ids")
-    replay_meta = batch.get("rr_replay_meta")
-    if isinstance(sample_ids, (str, bytes)) or not isinstance(sample_ids, (list, tuple)):
-        return
-    sample_ids = list(sample_ids)
-    sp_size = max(sp_size, 1)
-    dp_size = world_size // sp_size
-    assignment = dp_assignment
-    if assignment is None:
-        import torch
-
-        assignment = [chunk.tolist() for chunk in torch.tensor_split(torch.arange(len(sample_ids)), dp_size)]
-    else:
-        n_rows = sum(len(indices) for indices in assignment)
-        if len(sample_ids) != n_rows:
-            raise ValueError(
-                f"router-replay rr_sample_ids count ({len(sample_ids)}) does not match batch row count "
-                f"({n_rows}); the client must supply one sample id per row"
-            )
-    for shard, dp_index in zip(shards, dp_indices):
-        shard["rr_sample_ids"] = [sample_ids[idx] for idx in assignment[dp_index]]
-        if isinstance(replay_meta, (list, tuple)):
-            shard["rr_replay_meta"] = [replay_meta[idx] for idx in assignment[dp_index]]
-    if sp_size == 1:
-        return
-    for shard, (_dp_index, sp_rank) in zip(shards, rank_map):
-        token_ranges = [(0, 0)] * len(shard["rr_sample_ids"])
-        for window, metadata, group in zip(
-            shard[packed_microbatches_key], shard[pack_meta_key], shard["mb_groups"], strict=True
-        ):
-            position_ids = packing.batch_tensor(window, "position_ids", min_dims=2)
-            if position_ids is not None and position_ids.ndim == 3:
-                position_ids = position_ids[0]
-            pieces = packing.window_row_pieces(position_ids, metadata, sp_size, sp_rank)
-            for row, positions in zip(group, pieces, strict=True):
-                if positions.numel():
-                    token_ranges[int(row)] = (int(positions.min()), int(positions.max()) + 1)
-        shard["rr_token_ranges"] = token_ranges
-
-
 def validate_router_replay_receive_results(
     results: List[Any],
     shards: List[dict],
@@ -432,63 +376,6 @@ def validate_router_replay_receive_results(
         )
 
 
-def enable_fresh_replay_routing(model) -> None:
-    """Switch every MoE router to best-effort replay, or reject a model whose routers cannot route a fresh row.
-
-    Best-effort replay marks rows with no capture as ``ROUTER_REPLAY_FRESH`` inside ``routed_experts``; a
-    router that ignores ``routed_experts`` (``NemotronHRouter``) or gathers it unconditionally would silently
-    drop or crash on those rows, so the job fails at init instead. Strict jobs never call this, so their
-    routers keep the gather-only replay path.
-
-    Fresh tokens pick experts by ``topk``, so a whole-block checkpoint recompute could pick different ones
-    (``CheckpointError``) unless the self-replay wrapper (``ac_config.router_replay_recompute``) hands it the
-    forward's choice; a checkpointed router without the wrapper is rejected too. Selective checkpointing
-    never reruns the router, so it needs nothing.
-    """
-    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
-
-    routers = [router for module in model.modules() if (router := getattr(module, "router", None)) is not None]
-    unsupported = sorted(
-        {
-            type(router).__name__
-            for router in routers
-            if not callable(getattr(router, "enable_fresh_replay_routing", None))
-        }
-    )
-    if not routers:
-        raise ValueError(
-            "training_config.router_replay.mode='best_effort' requires a model with MoE routers that consume "
-            "replayed routing; this model has none. Use router_replay.mode='strict'."
-        )
-    if unsupported:
-        raise ValueError(
-            "training_config.router_replay.mode='best_effort' requires MoE routers that route tokens "
-            f"without replayed routing by their own gate; unsupported router(s): {unsupported}, or the installed "
-            "Arctic Platform predates best-effort replay. Deploy a newer Arctic Platform or use "
-            "router_replay.mode='strict'."
-        )
-    unreplayed = sorted(
-        {
-            type(router).__name__
-            for wrapper in model.modules()
-            if isinstance(wrapper, CheckpointWrapper)
-            for module in wrapper.modules()
-            # Only install_self_router_replay sets the marker, so an unwrapped router has no such attribute.
-            if (router := getattr(module, "router", None)) is not None
-            and not getattr(router, "_self_replay_wrapped", False)
-        }
-    )
-    if unreplayed:
-        raise ValueError(
-            "training_config.router_replay.mode='best_effort' with whole-block activation checkpointing requires "
-            "ac_config.router_replay_recompute=True, so fresh tokens keep their experts across the recompute; "
-            f"checkpointed router(s) without it: {unreplayed}. Enable router_replay_recompute or use "
-            "router_replay.mode='strict'."
-        )
-    for router in routers:
-        router.enable_fresh_replay_routing()
-
-
 def router_replay_capture_validation(
     *,
     sample_id: str,
@@ -546,76 +433,3 @@ def router_replay_capture_validation(
     if fresh:
         validation["fresh"] = True
     return validation
-
-
-def require_best_effort_router_replay_group(group_cls) -> None:
-    """Reject receiver implementations that cannot exchange best-effort captures."""
-    if "allow_missing" not in inspect.signature(group_cls.recv).parameters:
-        raise RuntimeError(
-            "training_config.router_replay.mode='best_effort' requires an Arctic Platform inference runtime whose "
-            "RouterReplayGroup.recv accepts allow_missing; the installed one predates it. "
-            "Deploy the newer Arctic Platform first, or use router_replay.mode='strict'."
-        )
-
-
-class TrainingRouterReplayReceiver:
-    """Receive and consume the captures for one training worker."""
-
-    def __init__(self) -> None:
-        self.dropped_sample_ids: frozenset[str] = frozenset()
-
-    def receive(
-        self,
-        group: Any,
-        cache: Any,
-        sample_ids: List[str],
-        *,
-        rank: int,
-        best_effort: bool,
-        discard: bool = True,
-        replay_meta: List[dict] | None = None,
-        token_ranges: List[Any] | None = None,
-    ) -> dict:
-        if group is None or cache is None:
-            raise RuntimeError("router-replay receiver is not initialized")
-        recv_kwargs = {}
-        accepts_ranges = "token_ranges" in inspect.signature(group.recv).parameters
-        if token_ranges is not None and accepts_ranges:
-            recv_kwargs["token_ranges"] = dict(zip(sample_ids, map(tuple, token_ranges), strict=True))
-        if best_effort:
-            recv_kwargs["allow_missing"] = True
-        result = group.recv(cache, needed_sample_ids=sample_ids, discard=discard, **recv_kwargs)
-        self.dropped_sample_ids = frozenset(result["dropped_sample_ids"]) if best_effort else frozenset()
-        slices = result.get("capture_slices", {})
-        validations = []
-        if replay_meta:
-            for row, sample_id in enumerate(sample_ids):
-                metadata = replay_meta[row] if row < len(replay_meta) else {}
-                validations.append(
-                    router_replay_capture_validation(
-                        sample_id=sample_id,
-                        row=row,
-                        rank=rank,
-                        metadata=metadata,
-                        cache_metadata=cache.peek(sample_id),
-                        capture_slices=slices,
-                        dropped=sample_id in self.dropped_sample_ids,
-                    )
-                )
-        result["validations"] = validations
-        result["rx_stats"] = cache.stats()
-        return result
-
-    def consume(self, batch: dict, cache: Any) -> None:
-        sample_ids = batch.pop("rr_sample_ids", None)
-        batch.pop("rr_replay_meta", None)
-        batch.pop("rr_discard", None)
-        batch.pop("rr_token_ranges", None)
-        if not sample_ids:
-            return
-        if cache is None:
-            raise RuntimeError("router-replay RX cache is not initialized")
-        dropped, self.dropped_sample_ids = self.dropped_sample_ids, frozenset()
-        batch["routed_experts_list"] = [
-            None if sample_id in dropped else cache.pop(sample_id) for sample_id in sample_ids
-        ]
