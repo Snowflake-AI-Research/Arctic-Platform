@@ -225,6 +225,93 @@ def write_checkpoint(path, config, tensors):
     return str(path)
 
 
+def _vllm_lora_pack_loader():
+    """vLLM's checkpoint LoRA load (``worker_manager._load_adapter``) of a pack, against Inkling 2's served modules.
+
+    The expected-module set is computed as ``_load_adapter`` computes it, from Inkling 2's patched
+    ``get_supported_lora_modules`` on a stand-in of one served layer whose experts take LoRA or not
+    (``Inkling2Experts.supports_lora`` is False for NVFP4 / MXFP8).
+    """
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm.models.inkling2.nvidia.lora")
+
+    def load(adapter_dir, experts_take_lora):
+        from torch import nn
+        from vllm.lora.lora_model import LoRAModel
+        from vllm.lora.peft_helper import PEFTHelper
+        from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+        from vllm.model_executor.layers.linear import RowParallelLinear
+        from vllm.model_executor.models.utils import WeightsMapper
+        from vllm.models.inkling2.nvidia import lora as inkling2_lora
+        from vllm.models.inkling2.nvidia.moe import Inkling2MoE
+
+        def bare(cls):
+            module = object.__new__(cls)
+            nn.Module.__init__(module)
+            return module
+
+        inkling2_lora.register()
+        import vllm.lora.utils as lora_utils
+
+        served = nn.Module()
+        served.model = nn.Module()
+        layer = nn.Module()
+        served.model.layers = nn.ModuleList([layer])
+        layer.attn = nn.Module()
+        layer.attn.qkvr = bare(MergedColumnParallelLinear)
+        layer.attn.wo_ud = bare(RowParallelLinear)
+        layer.mlp = bare(Inkling2MoE)
+        layer.mlp.experts = nn.Module()
+        layer.mlp.experts.supports_lora = experts_take_lora
+        # Inkling2ForConditionalGeneration's packed_modules_mapping and hf_to_vllm_mapper (its module needs Blackwell
+        # Triton to import).
+        packed = inkling2_lora.PACKED_MODULES_MAPPING
+        mapper = WeightsMapper(
+            orig_to_new_substr=inkling2_lora.LORA_NAME_SUBSTRINGS, orig_to_new_prefix=inkling2_lora.LORA_NAME_PREFIXES
+        )
+        expected = []
+        for module in lora_utils.get_supported_lora_modules(served):
+            expected.extend(packed.get(module, [module]))
+            if module == "experts":
+                expected.append(module)
+        import vllm.lora.lora_model as lora_model_module
+
+        pin_memory, lora_model_module.PIN_MEMORY = lora_model_module.PIN_MEMORY, False  # CPU host: nothing to pin.
+        try:
+            return LoRAModel.from_local_checkpoint(
+                str(adapter_dir),
+                set(expected),
+                peft_helper=PEFTHelper.from_local_dir(str(adapter_dir), 4096),
+                lora_model_id=1,
+                device="cpu",
+                dtype=torch.float32,
+                weights_mapper=mapper.get_rename_mapper(),
+            )
+        finally:
+            lora_model_module.PIN_MEMORY = pin_memory
+
+    return load
+
+
+def _load_checkpoint_lora_with(adapter_dir, support):
+    """Run the sampler's checkpoint loader against one rank reporting ``support``; add_lora must not be reached."""
+    import asyncio
+
+    from arctic_platform.inference.server import engine_builder
+
+    class Engine:
+        async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+            if method == "served_lora_names":
+                return [list(args[0])]
+            assert method == "served_expert_lora_support", method
+            return [support]
+
+        async def add_lora(self, request):
+            raise AssertionError("add_lora reached")
+
+    return asyncio.run(engine_builder._load_checkpoint_lora(Engine(), str(adapter_dir)))
+
+
 class TestInkling2Training(TestCasePlus):
     def setUp(self):
         super().setUp()
@@ -593,6 +680,8 @@ class TestInkling2Training(TestCasePlus):
             async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
                 if method == "served_lora_names":
                     return [extension.served_lora_names(*args)]
+                if method == "served_expert_lora_support":
+                    return [{"model": "tiny", "architecture": "Inkling2ForConditionalGeneration"}]
                 return [[]]
 
             async def add_lora(self, request):
@@ -606,6 +695,59 @@ class TestInkling2Training(TestCasePlus):
         self.assertEqual(sorted(served), sorted(extension.served_lora_names(list(synced))))
         self.assertEqual(request.is_3d_lora_weight, is_3d_lora_weight(synced))
         self.assertEqual(loaded.is_3d, request.is_3d_lora_weight)
+
+    def test_vllm_loads_the_saved_pack_when_served_experts_take_lora(self):
+        """vLLM's real LoRAModel and _validate_lora_modules take the saved pack when the experts take LoRA (BF16)."""
+        _vllm_load_lora_pack = _vllm_lora_pack_loader()
+        adapter_dir, _ = self._saved_and_synced_expert_lora()
+        lora_model = _vllm_load_lora_pack(adapter_dir, experts_take_lora=True)
+        self.assertIn("model.layers.0.mlp_w13", lora_model.loras)
+        self.assertIn("model.layers.0.mlp_w2", lora_model.loras)
+
+    def test_vllm_refuses_the_saved_pack_when_served_experts_take_no_lora(self):
+        """With NVFP4 / MXFP8 experts vLLM refuses the saved pack, and the loader names why before add_lora."""
+        _vllm_load_lora_pack = _vllm_lora_pack_loader()
+        adapter_dir, _ = self._saved_and_synced_expert_lora()
+        with self.assertRaisesRegex(ValueError, "expected target modules"):
+            _vllm_load_lora_pack(adapter_dir, experts_take_lora=False)
+        support = {
+            "model": "Inkling-2-Small-MXFP8",
+            "architecture": "Inkling2ForConditionalGeneration",
+            "experts_without_lora": [("model.layers.0.mlp", "MXFP8")],
+        }
+        with self.assertRaisesRegex(RuntimeError, "Inkling-2-Small-MXFP8.*MXFP8.*model.layers.0.mlp.*BF16 experts"):
+            _load_checkpoint_lora_with(adapter_dir, support)
+
+    def test_vllm_refuses_a_pack_saved_before_the_served_layout(self):
+        """PEFT's nested expert names (pre-caddc2b packs) fail in vLLM; the loader says to re-save, naming one."""
+        _vllm_load_lora_pack = _vllm_lora_pack_loader()
+        from safetensors.torch import save_file
+
+        adapter_dir = Path(self.get_auto_remove_tmp_dir())
+        prefix = "base_model.model.model.layers.0.mlp.experts"
+        tensors = {
+            f"{prefix}.lora_A.weight": torch.zeros(8, 16),
+            f"{prefix}.lora_B.weight": torch.zeros(32, 8),
+            f"{prefix}.base_layer.lora_A.weight": torch.zeros(8, 32),
+            f"{prefix}.base_layer.lora_B.weight": torch.zeros(16, 8),
+        }
+        save_file(tensors, str(adapter_dir / "adapter_model.safetensors"))
+        config = {
+            "peft_type": "LORA",
+            "task_type": "CAUSAL_LM",
+            "r": 8,
+            "lora_alpha": 16,
+            "bias": "none",
+            "target_modules": [],
+            "target_parameters": ["experts.w1", "experts.w2", "experts.w3"],
+        }
+        (adapter_dir / "adapter_config.json").write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "expected target modules"):
+            _vllm_load_lora_pack(adapter_dir, experts_take_lora=True)
+        support = {"model": "tiny", "architecture": "Inkling2ForConditionalGeneration"}
+        with self.assertRaisesRegex(RuntimeError, r"predates the served Inkling 2 expert layout.*re-save") as err:
+            _load_checkpoint_lora_with(adapter_dir, support)
+        self.assertIn(f"{prefix}.base_layer.lora_A.weight", str(err.exception))
 
     @require_torch_gpu
     def test_bf16_grouped_experts_backward_keeps_fp32_parameters(self):

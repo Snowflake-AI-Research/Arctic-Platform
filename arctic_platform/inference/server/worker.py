@@ -105,6 +105,17 @@ def _clear_ray_blanked_cuda_visible_devices() -> bool:
     return True
 
 
+def _raise_on_unbound_synced_lora(results: list[Any], lora_name: str, lora_int_id: int) -> None:
+    """Fail a LoRA sync whose adapter has modules no rank's served LoRA layers read (vLLM drops them silently)."""
+    from arctic_platform.common.peft import unbound_lora_refusal
+
+    per_rank = [set(r.get("lora_unbound_modules") or ()) for r in results if isinstance(r, dict)]
+    never_bound = set.intersection(*per_rank) if per_rank else set()
+    refusal = unbound_lora_refusal(f"{lora_name!r} (id {lora_int_id})", never_bound)
+    if refusal:
+        raise RuntimeError(f"LoRA weight sync failed: {refusal}")
+
+
 def _with_rank_recv_l2_sq(results: list[Any]) -> dict[str, Any]:
     """Rank 0's weight-load result, plus every TP rank's ``recv_l2_sq``.
 
@@ -1548,6 +1559,7 @@ class InferenceWorker(StreamingWorkerMixin):
         )
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
         if not engine_only:
+            _raise_on_unbound_synced_lora(results, lora_name, lora_int_id)
             self._active_lora_int_id = lora_int_id
             self._active_lora_name = lora_name
             self._active_lora_is_3d = bool(
