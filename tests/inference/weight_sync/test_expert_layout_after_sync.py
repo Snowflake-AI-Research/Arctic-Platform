@@ -8,11 +8,18 @@ in the worker by running vLLM's own ``load_weights`` on the checkpoint's expert 
 checkpoint naming is assumed here.
 
 Steps, each scored with teacher-forced prompt log-probs and a short greedy generation (prefix caching off):
-  1. baseline;
-  2. identity sync (the loaded weights, resent): the first and last MoE layers' expert bytes must be unchanged
-     and the scores must match the baseline;
+  1. baseline, scored twice;
+  2. identity sync (the loaded weights, resent): every MoE layer's expert bytes must be unchanged and the scores
+     must match the baseline;
   3. perturbed sync (every expert weight scaled by 1 +/- ``--eps``): scores move; compare across backends;
   4. identity sync back, twice: bytes and scores must return to the baseline (no double conversion).
+
+Scores must match per token when the two baseline scorings agree exactly. A MoE kernel that is not run-to-run
+deterministic (FlashInfer CUTLASS moves single tokens by up to ~1 nat with the same weights) is judged instead by
+the expert bytes, which the perturbed sync must change in every layer, and by the mean prompt log-prob, which a
+scrambled layout moves by several nats; ``judged_by`` in the report says which. Every sync must also redo the
+kernel layout of every routed-expert layer on a backend that re-lays experts out, and of none on Triton or with
+``--no-relayout``; ``<step>_sync.relaid_out`` records the count.
 
 Run once per backend on the same GPU type and compare the JSON outputs::
 
@@ -45,6 +52,9 @@ PROMPTS = [
     "Question: What is 17 multiplied by 23? Answer: 17 times 23 is 391, because 17 times 20 is 340 and 17 times 3 "
     "is 51.",
 ]
+RECEIVER = "arctic_platform.inference.server.weight_sync.receiver"
+KEPT_LAYOUT = ("TRITON", "BATCHED_TRITON")
+CHECKSUM_BYTES = 1 << 24
 
 
 def _expert_layers(model):
@@ -101,33 +111,44 @@ def _worker_build_wire(self) -> int:
 
 
 def _worker_disable_relayout(self) -> bool:
-    receiver = sys.modules["arctic_platform.inference.server.weight_sync.receiver"]
-    layouts = getattr(receiver, "_ExpertKernelLayouts", None)
+    layouts = getattr(sys.modules[RECEIVER], "_ExpertKernelLayouts", None)
     if layouts is not None:
         layouts._finish = lambda layouts_self: None
     return layouts is not None
 
 
-def _worker_snapshot(self) -> int:
-    layers = _expert_layers(self.model_runner.model)
-    self._layout_test_snapshot = [
-        (name, key, getattr(module, key).detach().clone())
-        for name, module in (layers[0], layers[-1])
-        for key in ("w13_weight", "w2_weight")
-    ]
-    return len(self._layout_test_snapshot)
+def _worker_checksums(self) -> dict:
+    """Every routed-expert weight's bytes, weighted by their offsets and summed per ``CHECKSUM_BYTES``, on the GPU.
 
-
-def _worker_unchanged(self) -> dict:
+    Equal bytes give equal sums and moved rows change them, so every layer is checked without a second copy of the
+    experts next to the wire tensors.
+    """
     import torch
 
-    modules = dict(self.model_runner.model.named_modules())
-    return {f"{name}.{key}": bool(torch.equal(getattr(modules[name], key), before))
-            for name, key, before in self._layout_test_snapshot}
+    checksums = {}
+    for name, module in _expert_layers(self.model_runner.model):
+        for key in ("w13_weight", "w2_weight"):
+            data = getattr(module, key).detach().reshape(-1).view(torch.uint8)
+            offsets = torch.arange(1, min(CHECKSUM_BYTES, data.numel()) + 1, device=data.device)
+            sums = [(chunk.to(torch.int64) * offsets[: len(chunk)]).sum() for chunk in data.split(CHECKSUM_BYTES)]
+            checksums[f"{name}.{key}"] = torch.stack(sums).tolist()
+    return checksums
+
+
+def _changed(before: dict, after: dict) -> dict:
+    """How many layers' ``w13_weight`` and ``w2_weight`` bytes differ between two ``_worker_checksums``."""
+    changed = {"w13_weight": 0, "w2_weight": 0}
+    for name, sums in after.items():
+        if sums != before[name]:
+            changed[name.rsplit(".", 1)[-1]] += 1
+    return changed
 
 
 def _worker_sync(self, eps: float, seed: int) -> dict:
-    """Send the wire tensors (scaled by 1 +/- eps when eps > 0) through the receiver's TP=1 load path."""
+    """Send the wire tensors (scaled by 1 +/- eps when eps > 0) through the receiver's TP=1 load path.
+
+    ``relaid_out`` counts the routed-expert layers whose kernel layout the receiver redid.
+    """
     import torch
 
     def scaled(tensor):
@@ -148,13 +169,28 @@ def _worker_sync(self, eps: float, seed: int) -> dict:
                 else:
                     yield name, tensor
 
+    layouts = getattr(sys.modules[RECEIVER], "_ExpertKernelLayouts", None)
+    exit_layouts = getattr(layouts, "__exit__", None)
+    relaid_out = []
+
+    def exit_and_count(layouts_self, *exc_info):
+        suppress = exit_layouts(layouts_self, *exc_info)
+        relaid_out.append(layouts_self.relaid_out)
+        return suppress
+
     self_wire = self._layout_test_wire
     model = self.model_runner.model
     torch.cuda.synchronize()
     start = time.time()
-    loaded, *_ = self._load_direct(model, Engine())
+    if layouts is not None:
+        layouts.__exit__ = exit_and_count
+    try:
+        loaded, *_ = self._load_direct(model, Engine())
+    finally:
+        if layouts is not None:
+            layouts.__exit__ = exit_layouts
     torch.cuda.synchronize()
-    return {"loaded": loaded, "elapsed_s": time.time() - start}
+    return {"loaded": loaded, "elapsed_s": time.time() - start, "relaid_out": sum(relaid_out)}
 
 
 def _score(llm) -> dict:
@@ -186,6 +222,35 @@ def _max_abs_diff(a: dict, b: dict) -> float:
     )
 
 
+def _judge(report: dict, tolerance: float) -> tuple[str, list[str]]:
+    """What a run's steps are judged by, and the expectations they fail.
+
+    A backend that scores the same weights identically twice must reproduce the baseline per token. On one that does
+    not, per-token noise is as large as the perturbation's effect, so the expert bytes decide, with the mean prompt
+    log-prob as a backstop for the steps that must return to the baseline.
+    """
+    deterministic = report["baseline_repeat_max_abs_diff_vs_baseline"] == 0.0
+    failures = []
+    for step in ("identity", "restored", "restored_again"):
+        if any(report[f"{step}_changed"].values()):
+            failures.append(f"{step} sync changed expert bytes: {report[f'{step}_changed']}")
+        if deterministic and report[f"{step}_max_abs_diff_vs_baseline"] > tolerance:
+            failures.append(f"{step} prompt log-probs moved {report[f'{step}_max_abs_diff_vs_baseline']:.4f}")
+        mean_moved = abs(report[step]["mean_prompt_logprob"] - report["baseline"]["mean_prompt_logprob"])
+        if not deterministic and mean_moved > tolerance:
+            failures.append(f"{step} mean prompt log-prob moved {mean_moved:.4f}")
+    if deterministic and report["perturbed_max_abs_diff_vs_baseline"] <= tolerance:
+        failures.append("perturbed sync did not change the outputs")
+    if not deterministic and min(report["perturbed_changed"].values()) < report["expert_layers"]:
+        failures.append(f"perturbed sync did not change every expert weight: {report['perturbed_changed']}")
+    expected = report["expert_layers"] if report["relayout"] and report["backend"] not in KEPT_LAYOUT else 0
+    for step in ("identity", "perturbed", "restored", "restored_again"):
+        relaid_out = report[f"{step}_sync"]["relaid_out"]
+        if relaid_out != expected:
+            failures.append(f"{step} sync re-laid out {relaid_out} routed-expert layer(s), expected {expected}")
+    return ("per-token prompt log-probs" if deterministic else "expert bytes and mean prompt log-prob"), failures
+
+
 def run(args) -> int:
     from vllm import LLM
 
@@ -195,6 +260,8 @@ def run(args) -> int:
         moe_backend=args.moe_backend,
         worker_extension_cls="arctic_platform.inference.server.weight_sync.WeightSyncExtension",
         max_model_len=args.max_model_len,
+        max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_model_len,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enable_prefix_caching=False,
         enforce_eager=args.enforce_eager,
@@ -206,33 +273,31 @@ def run(args) -> int:
     if args.no_relayout:
         report["relayout_disabled"] = rpc(_worker_disable_relayout)[0]
     report["wire_tensors"] = rpc(_worker_build_wire)[0]
-    rpc(_worker_snapshot)
+    checksums = rpc(_worker_checksums)[0]
+    report["expert_layers"] = len(checksums) // 2
 
     report["baseline"] = _score(llm)
+    report["baseline_repeat"] = _score(llm)
+    report["baseline_repeat_max_abs_diff_vs_baseline"] = _max_abs_diff(report["baseline_repeat"], report["baseline"])
     steps = [("identity", 0.0), ("perturbed", args.eps), ("restored", 0.0), ("restored_again", 0.0)]
     for step, eps in steps:
         report[f"{step}_sync"] = rpc(_worker_sync, args=(eps, args.seed))[0]
-        report[f"{step}_unchanged"] = rpc(_worker_unchanged)[0]
+        report[f"{step}_changed"] = _changed(checksums, rpc(_worker_checksums)[0])
         report[step] = _score(llm)
         report[f"{step}_max_abs_diff_vs_baseline"] = _max_abs_diff(report[step], report["baseline"])
 
-    failures = []
-    for step in ("identity", "restored", "restored_again"):
-        if not all(report[f"{step}_unchanged"].values()):
-            failures.append(f"{step} sync changed expert bytes: {report[f'{step}_unchanged']}")
-        if report[f"{step}_max_abs_diff_vs_baseline"] > args.tolerance:
-            failures.append(f"{step} prompt log-probs moved {report[f'{step}_max_abs_diff_vs_baseline']:.4f}")
-    if report["perturbed_max_abs_diff_vs_baseline"] <= args.tolerance:
-        failures.append("perturbed sync did not change the outputs")
+    report["judged_by"], failures = _judge(report, args.tolerance)
     report["failures"] = failures
     print(json.dumps({k: v for k, v in report.items() if not isinstance(v, dict) or "texts" not in v}, indent=1))
-    for step in ("baseline", "identity", "perturbed", "restored"):
+    for step in ("baseline", "baseline_repeat", "identity", "perturbed", "restored"):
         print(f"{step}: mean prompt logprob {report[step]['mean_prompt_logprob']:.4f}, "
               f"mean sampled logprob {report[step]['mean_sampled_logprob']:.4f}")
+    print(f"Judged by {report['judged_by']}: the baseline scored twice differs by up to "
+          f"{report['baseline_repeat_max_abs_diff_vs_baseline']:.4f} per token")
     if args.out:
         with open(args.out, "w") as f:
             json.dump(report, f)
-    if args.no_relayout and report["backend"] not in ("TRITON", "BATCHED_TRITON"):
+    if args.no_relayout and report["backend"] not in KEPT_LAYOUT:
         print("Re-layout disabled, expected failures (the bug):", failures or "none -- NOT REPRODUCED")
         return 0 if failures else 1
     print("FAILURES:", failures or "none")
@@ -261,7 +326,11 @@ def main() -> int:
     parser.add_argument("--eps", type=float, default=0.02)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--tolerance", type=float, default=0.05)
-    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--max-model-len", type=int, default=4096)  # also the batched-token budget
+    # vLLM 0.35's defaults (1024 sequences, 16384 batched tokens) do not start Qwen3.6-35B-A3B at
+    # --gpu-memory-utilization 0.5: a B200 has fewer Mamba cache blocks than sequences, and an H200 has no KV cache
+    # left. The check scores 4 prompts at a time.
+    parser.add_argument("--max-num-seqs", type=int, default=32)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.5)
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--out")
