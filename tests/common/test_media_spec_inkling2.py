@@ -15,6 +15,7 @@
 
 """The Inkling 2 media spec: 40x40 tiles counted in tokens, 4800-value pixel rows, 1-D positions, images only."""
 
+import dataclasses
 import json
 import math
 import os
@@ -31,6 +32,7 @@ from arctic_platform.common.packing import check_media
 from arctic_platform.common.packing import media_spec_for
 from arctic_platform.common.packing import media_token_spans
 from arctic_platform.common.packing import window_media
+from arctic_platform.common.packing import window_offset_key
 from arctic_platform.common.packing.media_spec import INKLING2_IMAGE_MARKER_ID
 from arctic_platform.common.packing.media_spec import INKLING2_IMAGE_TOKEN_ID
 from arctic_platform.common.packing.media_spec import INKLING2_PIXEL_ROW_WIDTH
@@ -222,12 +224,28 @@ def test_video_to_inkling2_is_refused_by_name():
         split_engine_media(engine, batch)
 
 
-def test_window_through_an_image_is_refused():
+def test_window_through_an_image_gets_the_whole_image_and_its_offset():
+    """Inkling 2 opts in to items crossing windows: each window that holds some of an image's pads gets it whole,
+    with how many of its tokens came before the window; the same spec without the opt-in refuses as before."""
     grid = grid_for(80, 120)  # 6 tokens at [2, 8)
     types, cu = packed_types([[("text", 2), ("image", grid), ("text", 4)]])
     media = media_for([grid], [0])
+    first = window_media(media, types, cu, (0, 6), spec=SPEC, spatial_merge_size=1, boundaries=[0, 6, 12])
+    second = window_media(media, types, cu, (6, 12), spec=SPEC, spatial_merge_size=1, boundaries=[0, 6, 12])
+    for window, offset in ((first, 0), (second, 4)):
+        assert window["image_grid_thw"].tolist() == [grid]
+        assert torch.equal(window["pixel_values"], media["pixel_values"])
+        assert window[window_offset_key(IMAGE_MEDIA)].tolist() == [offset]
     with pytest.raises(MediaStraddleError):
-        window_media(media, types, cu, (0, 6), spec=SPEC, spatial_merge_size=1, boundaries=[0, 6, 12])
+        window_media(
+            media,
+            types,
+            cu,
+            (0, 6),
+            spec=dataclasses.replace(SPEC, items_may_cross_windows=False),
+            spatial_merge_size=1,
+            boundaries=[0, 6, 12],
+        )
     whole = window_media(media, types, cu, (0, 8), spec=SPEC, spatial_merge_size=1, boundaries=[0, 8, 16])
     assert whole["image_grid_thw"].tolist() == [grid]
     empty = window_media(media, types, cu, (8, 16), spec=SPEC, spatial_merge_size=1, boundaries=[0, 8, 16])
@@ -330,7 +348,7 @@ def test_sp_windows_carry_whole_images_and_1d_positions():
 
 
 @pytest.mark.parametrize("shard_index", range(2))
-def test_sp_window_cutting_an_image_is_refused_on_every_shard(shard_index):
+def test_sp_window_cutting_an_image_gives_it_to_both_shards(shard_index):
     from arctic_platform.common.packing import pack_microbatch
     from arctic_platform.common.packing import pad_packed_microbatch
     from arctic_platform.common.packing import token_shard
@@ -339,8 +357,20 @@ def test_sp_window_cutting_an_image_is_refused_on_every_shard(shard_index):
     packed, metadata = pad_packed_microbatch(
         *pack_microbatch(packing_batch(rows), spec=SPEC, spatial_merge_size=1), 2, spec=SPEC
     )
+    window = token_shard(packed, metadata, 2, shard_index, spec=SPEC, spatial_merge_size=1)
+    assert window["image_grid_thw"].tolist() == [[1, 2, 2]]
+    assert torch.equal(window["pixel_values"], packed["pixel_values"])
+    assert window[window_offset_key(IMAGE_MEDIA)].tolist() == [[0, 1][shard_index]]
+    assert int((window["mm_token_type_ids"] == IMAGE_TOKEN_TYPE).sum()) == [1, 3][shard_index]
     with pytest.raises(MediaStraddleError):
-        token_shard(packed, metadata, 2, shard_index, spec=SPEC, spatial_merge_size=1)
+        token_shard(
+            packed,
+            metadata,
+            2,
+            shard_index,
+            spec=dataclasses.replace(SPEC, items_may_cross_windows=False),
+            spatial_merge_size=1,
+        )
 
 
 def test_merge_size_may_be_left_out_and_is_one():
