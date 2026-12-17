@@ -1,0 +1,102 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Images cut into fixed tiles, one language-model token per tile, as a tiling processor (Inkling 2's) builds them.
+
+No resize: the image is converted to RGB, padded on the bottom and right to a multiple of the tile size with ``fill``
+(-1, before rescaling, as Hugging Face's processor pads its tiles), cut into ``tile x tile`` tiles in raster order,
+then rescaled and normalized, padding included. The values are
+``[tokens, tile, tile, 3]`` and the grid ``[1, ceil(H / tile), ceil(W / tile)]``, counted in tokens.
+
+Runs on CPU with Pillow; it needs no vLLM.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+from typing import Any
+from typing import Dict
+from typing import Tuple
+
+import torch
+
+from .errors import MediaBatchError
+
+TILE_SIZE = 40
+# The processor's defaults, as the checkpoint's processor_config.json states them.
+_DEFAULT_PROCESSING: Dict[str, Any] = {
+    "do_convert_rgb": True,
+    "do_rescale": True,
+    "rescale_factor": 1 / 255,
+    "do_normalize": True,
+    "image_mean": [0.5, 0.5, 0.5],
+    "image_std": [0.5, 0.5, 0.5],
+}
+_PAD_FILL = -1.0
+
+
+def tile_processing(model_path: str) -> Dict[str, Any]:
+    """The image processor settings in ``model_path/processor_config.json``, over the defaults."""
+    settings = dict(_DEFAULT_PROCESSING, size={"height": TILE_SIZE, "width": TILE_SIZE})
+    path = os.path.join(model_path, "processor_config.json")
+    if os.path.isfile(path):
+        with open(path) as handle:
+            config = json.load(handle)
+        settings.update(config.get("image_processor", config))
+    return settings
+
+
+def tile_image(pixels: torch.Tensor, tile: int, fill: float = _PAD_FILL) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``[H, W, 3]`` pixels as ``([tokens, tile, tile, 3], [1, 3] grid)``, padded with ``fill``."""
+    height, width = int(pixels.shape[0]), int(pixels.shape[1])
+    rows, cols = math.ceil(height / tile), math.ceil(width / tile)
+    padded = torch.full((rows * tile, cols * tile, pixels.shape[2]), fill, dtype=pixels.dtype)
+    padded[:height, :width] = pixels
+    tiles = padded.reshape(rows, tile, cols, tile, -1).permute(0, 2, 1, 3, 4).reshape(rows * cols, tile, tile, -1)
+    return tiles.contiguous(), torch.tensor([[1, rows, cols]], dtype=torch.long)
+
+
+def tiled_image_item(model_path: str, data: bytes, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """One encoded image's ``(values, grid)`` as the tiling processor of the checkpoint at ``model_path`` builds
+    them."""
+    from PIL import Image
+    from PIL import UnidentifiedImageError
+
+    settings = tile_processing(model_path)
+    size = settings.get("size") or {}
+    tile = int(size.get("height", TILE_SIZE))
+    if int(size.get("width", tile)) != tile:
+        raise MediaBatchError(f"the tiling processor needs square tiles, got size {size}")
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.load()
+    except (UnidentifiedImageError, OSError, ValueError) as error:
+        raise MediaBatchError(f"could not decode image {index} ({type(error).__name__})") from None
+    if settings.get("do_convert_rgb", True):
+        image = image.convert("RGB")
+    if image.mode != "RGB":
+        raise MediaBatchError(f"image {index} is {image.mode}, not RGB")
+    pixels = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8)
+    tiles, grid = tile_image(pixels.reshape(image.height, image.width, 3).to(torch.float32), tile)
+    if settings.get("do_rescale", True):
+        tiles = tiles * float(settings.get("rescale_factor", 1 / 255))
+    if settings.get("do_normalize", True):
+        mean = torch.tensor(settings.get("image_mean", [0.5] * 3), dtype=torch.float32)
+        std = torch.tensor(settings.get("image_std", [0.5] * 3), dtype=torch.float32)
+        tiles = (tiles - mean) / std
+    return tiles, grid
