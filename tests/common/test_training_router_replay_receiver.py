@@ -15,8 +15,8 @@
 
 import pytest
 
-from arctic_platform.common.training_router_replay import TrainingRouterReplayReceiver
-from arctic_platform.common.training_router_replay import require_best_effort_router_replay_group
+from arctic_platform.common.router_replay.receiver import TrainingRouterReplayReceiver
+from arctic_platform.common.router_replay.receiver import require_best_effort_router_replay_group
 
 
 class Cache(dict):
