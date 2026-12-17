@@ -215,6 +215,20 @@ def main() -> None:
         help="job pin_memory_backend: PyTorch's caching host allocator or the training framework's own pinning",
     )
     parser.add_argument(
+        "--worker-cpus",
+        default="auto",
+        help=(
+            "job worker_cpus: CPU-optimizer threads per worker. auto (default) splits the GPU's NUMA-node cores"
+            " among this job's workers on that node, an integer sets the count, inherit keeps the environment"
+        ),
+    )
+    parser.add_argument(
+        "--cpu-binding",
+        choices=["numa", "none"],
+        default="numa",
+        help="job cpu_binding: pin each worker to its cores on its GPU's NUMA node, or leave it unbound",
+    )
+    parser.add_argument(
         "--tile-forward",
         action="store_true",
         help="tiling arms: also tile the first, no-grad mixer forward (tiled_remat.tile_forward)",
@@ -229,6 +243,8 @@ def main() -> None:
     start = args.start_length if args.start_length is not None else at_wall(args.model, args.arm)
     eval_arms.OFFLOAD_ENGINE = args.offload_engine
     eval_arms.PIN_MEMORY_BACKEND = args.pin_memory_backend
+    eval_arms.WORKER_CPUS = int(args.worker_cpus) if args.worker_cpus.isdigit() else args.worker_cpus
+    eval_arms.CPU_BINDING = args.cpu_binding
     if args.tile_forward:
         eval_arms.TILED_REMAT_TILE_FORWARD = True  # job_config reads it when it builds the worker config
     print(
@@ -287,6 +303,8 @@ def main() -> None:
         "tile_forward": eval_arms.TILED_REMAT_TILE_FORWARD,
         "offload_engine": eval_arms.OFFLOAD_ENGINE,
         "pin_memory_backend": eval_arms.PIN_MEMORY_BACKEND,
+        "worker_cpus": eval_arms.WORKER_CPUS,
+        "cpu_binding": eval_arms.CPU_BINDING,
         "tiled_remat_token_budget": eval_arms.TILED_REMAT_TOKEN_BUDGET,
     }
     write_history(args.out, args.model, args.arm, wall, history, settings=settings)

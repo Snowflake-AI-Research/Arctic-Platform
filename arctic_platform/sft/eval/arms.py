@@ -35,6 +35,8 @@ TILED_REMAT_TOKEN_BUDGET = 8192  # TiledRematPatch default / plan budget
 TILED_REMAT_TILE_FORWARD = False  # set by `--tile-forward`: tile the first, no-grad mixer forward too
 OFFLOAD_ENGINE = "arctic"  # set by `--offload-engine`: activation_offload.engine for the offload arms
 PIN_MEMORY_BACKEND = "torch"  # set by `--pin-memory-backend`: the job's pin_memory_backend
+WORKER_CPUS: str | int = "auto"  # set by `--worker-cpus`: the job's worker_cpus
+CPU_BINDING = "numa"  # set by `--cpu-binding`: the job's cpu_binding
 WARMUP_STEPS = 1
 PROBE_STEPS = 3  # plan: 3 steps after 1 warmup
 
@@ -100,6 +102,8 @@ def job_config(model_name: str, arm: str, *, world_size: int = 1) -> dict[str, A
         "ds_config": ds_config(world_size=world_size),
         "ds_worker_config": ds_worker_config(arm),
         "pin_memory_backend": PIN_MEMORY_BACKEND,
+        "worker_cpus": WORKER_CPUS,
+        "cpu_binding": CPU_BINDING,
         "training_config": {
             "optimizer": {"lr": LR, "betas": [0.9, 0.999], "eps": 1e-8, "weight_decay": 0.0},
             "gradient_accumulation_steps": 1,

@@ -49,6 +49,7 @@ from arctic_platform.common.utils.debug import enable_full_determinism
 from arctic_platform.common.utils.debug import pr0
 from arctic_platform.common.utils.debug import see_memory_usage
 from arctic_platform.common.weight_checksum import tensor_l2_sq
+from arctic_platform.common.worker_cpus import apply_worker_cpus
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_configure_router_replay_trace
 from arctic_platform.debug.training import maybe_finish_router_replay_after_destroy
@@ -180,6 +181,10 @@ class DeepSpeedWorker:
             os.environ.pop("NCCL_TOPO_FILE", None)
 
         deepspeed.init_distributed()
+        # Before the optimizer starts its thread pool: Ray leaves this actor on one OpenMP thread, unbound.
+        apply_worker_cpus(
+            job_config.get("worker_cpus", "auto"), job_config.get("cpu_binding", "numa"), world_size=self.world_size
+        )
 
         model_name = job_config["model_name"]
         ds_config = deepcopy(job_config.get("ds_config") or {})
