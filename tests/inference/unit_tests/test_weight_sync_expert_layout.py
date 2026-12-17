@@ -1,6 +1,6 @@
 """A weight sync must leave routed experts in the kernel layout vLLM gave them after loading.
 
-vLLM 0.34's FlashInfer TRT-LLM MoE backend (the default for unquantized MoE on Blackwell) shuffles ``w13_weight`` /
+vLLM 0.35's FlashInfer TRT-LLM MoE backend (the default for unquantized MoE on Blackwell) shuffles ``w13_weight`` /
 ``w2_weight`` in place after loading and keeps their checkpoint shapes. The receiver writes checkpoint-layout
 experts, so without redoing that conversion the kernel reads scrambled experts while every sum of squares still
 matches. The layer here stands in for that backend with its own row shuffle and runs on CPU.
@@ -106,9 +106,9 @@ def _load_experts(experts: _Experts, w13: torch.Tensor, w2: torch.Tensor) -> Non
         experts.weight_loader(experts.w2_weight, w2[expert], "w2_weight", "w2", expert)
 
 
-def _fresh(seed: int, **kwargs) -> _Experts:
+def _fresh(seed: int, backend: str = "FLASHINFER_TRTLLM", **kwargs) -> _Experts:
     """What a cold start of the checkpoint gives: load, then post-load processing."""
-    experts = _Experts(_Method("FLASHINFER_TRTLLM"), **kwargs)
+    experts = _Experts(_Method(backend), **kwargs)
     _load_experts(experts, *_checkpoint(seed))
     experts.quant_method.process_weights_after_loading(experts)
     return experts
@@ -201,6 +201,15 @@ def test_syncs_match_a_fresh_load_in_place_and_repeat_without_permuting_twice(re
     assert (experts.w13_weight.data_ptr(), experts.w2_weight.data_ptr()) == addresses
 
 
+@pytest.mark.parametrize("backend", ["FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "FLASHINFER_CUTEDSL", "AITER"])
+def test_every_backend_whose_layout_the_receiver_redoes_matches_a_fresh_load(receiver, backend):
+    model = _Model(_fresh(seed=0, backend=backend))
+
+    _sync_through_loader(receiver, model, seed=1)
+
+    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=1, backend=backend))
+
+
 def test_loaders_are_restored_after_a_sync_and_after_a_failed_one(receiver):
     model = _Model(_fresh(seed=0))
     experts = model.layers[0].mlp.experts
@@ -267,8 +276,13 @@ def test_a_partial_sync_fails_instead_of_permuting_stale_rows_twice(receiver):
 
 @pytest.mark.parametrize(
     "method",
-    [_Method("MOONEP"), _Method("CPU"), _Method("FLASHINFER_TRTLLM", fp8=True)],
-    ids=["moonep", "cpu", "fp8-flashinfer-trtllm"],
+    [
+        _Method("MOONEP"),
+        _Method("CPU"),
+        _Method("FLASHINFER_TRTLLM", fp8=True),
+        _Method("FLASHINFER_MOE_EP_CUTEDSL", fp8=True),
+    ],
+    ids=["moonep", "cpu", "fp8-flashinfer-trtllm", "fp8-flashinfer-moe-ep-cutedsl"],
 )
 def test_writing_experts_the_receiver_cannot_relay_out_fails(receiver, method):
     experts = _Experts(method)

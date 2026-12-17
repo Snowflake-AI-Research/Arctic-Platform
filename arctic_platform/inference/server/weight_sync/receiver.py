@@ -532,13 +532,13 @@ class _ExpertKernelLayouts:
     """Redo the kernel layout vLLM gives routed-expert weights after loading, for the layers a sync rewrote.
 
     Some MoE backends re-lay out ``w13_weight`` / ``w2_weight`` in place after loading and keep their checkpoint
-    shapes (vLLM 0.34 ``convert_to_unquantized_kernel_format``: FlashInfer TRT-LLM shuffles rows into its block
-    layout, FlashInfer CUTLASS swaps the halves of ``w13``, AITER shuffles). A sync writes checkpoint-layout bytes
-    into that storage, which the kernel then reads as scrambled experts; a sum of squares cannot tell. On a clean
-    exit, each layer the sync wrote reruns its own ``process_weights_after_loading``, which converts in place, so
-    captured CUDA graphs keep their addresses. That is only right once the sync rewrote every local expert of both
-    weights: converting rows still in kernel layout would permute them twice. A layer on a backend whose layout the
-    receiver cannot redo fails the sync.
+    shapes (vLLM 0.35 ``convert_to_unquantized_kernel_format``: FlashInfer TRT-LLM shuffles rows into its block
+    layout, FlashInfer CUTLASS swaps the halves of ``w13``, FlashInfer CuTe-DSL interleaves them, AITER shuffles).
+    A sync writes checkpoint-layout bytes into that storage, which the kernel then reads as scrambled experts; a
+    sum of squares cannot tell. On a clean exit, each layer the sync wrote reruns its own
+    ``process_weights_after_loading``, which converts in place, so captured CUDA graphs keep their addresses. That
+    is only right once the sync rewrote every local expert of both weights: converting rows still in kernel layout
+    would permute them twice. A layer on a backend whose layout the receiver cannot redo fails the sync.
 
     Loads through the experts' ``weight_loader`` are tracked; report whole-parameter writes with :meth:`wrote`::
 
@@ -547,11 +547,15 @@ class _ExpertKernelLayouts:
             layouts.wrote(parameter_name)
     """
 
-    # Backend enum names, from vLLM 0.34 ``convert_to_unquantized_kernel_format`` / ``convert_to_fp8_moe_kernel_format``.
+    # Backend enum names, from vLLM 0.35 ``convert_to_unquantized_kernel_format`` and the FP8 experts'
+    # ``prepare_fp8_weights``.
     _KEPT = frozenset({"TRITON", "BATCHED_TRITON", "XPU"})
-    _REDONE = frozenset({"FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "AITER"})
+    _REDONE = frozenset({"FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "FLASHINFER_CUTEDSL", "AITER"})
     _FP8_RELAID = frozenset(
-        {"FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "MARLIN", "HUMMING", "AITER", "AITER_MXFP8", "CPU", "CPU_W8A8"}
+        {
+            "FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "FLASHINFER_MOE_EP_CUTEDSL", "MARLIN", "HUMMING", "AITER",
+            "AITER_MXFP8", "CPU", "CPU_W8A8",
+        }
     )
 
     def __init__(self, model, device):
