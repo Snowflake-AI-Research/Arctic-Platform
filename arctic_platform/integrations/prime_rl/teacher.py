@@ -44,6 +44,7 @@ from prime_rl.utils.process import set_proc_title
 from arctic_platform.client import AsyncArcticRLClient
 
 from .config import CortexTeacherProxyConfig
+from .proof import TeacherProof
 from .serving import CortexActivity
 from .serving import arctic_client_config
 
@@ -120,6 +121,8 @@ class TeacherProxy:
         self.activity = CortexActivity()
         self.slots = asyncio.Semaphore(self.teacher.max_concurrency)
         self.sampler = sampler
+        proof_dir = config.cortex.proof_dir
+        self.proof = TeacherProof(proof_dir, self.teacher.name, config.job_id) if proof_dir is not None else None
 
     async def score(self, token_ids: list[int]) -> tuple[dict[str, Any], list[float | None]]:
         """The Cortex generation of ``token_ids`` and the teacher's log-prob of each token."""
@@ -150,6 +153,8 @@ class TeacherProxy:
             raise web.HTTPBadRequest(text="A teacher proxy only prefill-scores: set sampling_params.prompt_logprobs.")
         token_ids = [int(token_id) for token_id in body["token_ids"]]
         result, logprobs = await self.score(token_ids)
+        if self.proof is not None:
+            self.proof.score(token_ids, logprobs)
         self.logger.debug(
             f"Teacher {self.teacher.name} scored {len(token_ids)} tokens (sequence {sequence_fingerprint(token_ids)},"
             f" mean log-prob {sum(logprobs[1:]) / (len(logprobs) - 1):.4f})"

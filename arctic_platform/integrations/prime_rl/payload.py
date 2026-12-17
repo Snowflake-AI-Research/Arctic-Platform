@@ -50,6 +50,7 @@ class Sample:
     """The router-replay id of the capture the row's tokens are, when the run replays routing."""
     replay_meta: dict[str, Any] | None = None
     """The sampler's record of that capture (``rr_replay_meta``)."""
+    env_name: str | None = None
 
     @property
     def loss_mask(self) -> np.ndarray:
@@ -101,6 +102,7 @@ def _training_sample(sample: Any) -> SimpleNamespace:
         jpc_weights=sample.jpc_weights,
         mm_kwargs=sample.mm_kwargs,
         mm_token_type_ids=sample.mm_token_type_ids,
+        env_names=[sample.env_name] * len(sample.token_ids),
     )
 
 
@@ -149,6 +151,7 @@ def _split_samples(micro_batch: Any) -> list[Sample]:
     advantages = np.asarray(micro_batch.advantages, dtype=np.float32)
     inference_logprobs = np.asarray(micro_batch.inference_logprobs, dtype=np.float32)
     bounds = np.cumsum([0, *micro_batch.sequence_lengths])
+    env_names = getattr(micro_batch, "env_names", None)
     return [
         Sample(
             input_ids[start:end],
@@ -157,6 +160,7 @@ def _split_samples(micro_batch: Any) -> list[Sample]:
             advantages[start:end],
             inference_logprobs[start:end],
             None if ref_logprobs is None else ref_logprobs[start:end],
+            env_name=env_names[start] if env_names else None,
         )
         for start, end in zip(bounds[:-1], bounds[1:])
     ]
