@@ -75,14 +75,17 @@ def test_unbound_lora_modules_lists_adapter_modules_with_no_served_layer():
 
 
 class _Engine:
-    def __init__(self, unbound_per_rank):
+    def __init__(self, unbound_per_rank, support_per_rank=None):
         self.unbound_per_rank = unbound_per_rank
+        self.support_per_rank = support_per_rank or [{"model": "m", "architecture": "Qwen3ForCausalLM"}]
         self.requests = []
 
     async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         if method == "served_lora_names":
             (names,) = args
             return [[name.replace("base_model.model.model.", "base_model.model.language_model.model.") for name in names]]
+        if method == "served_expert_lora_support":
+            return self.support_per_rank
         assert method == "unbound_lora_modules" and args == (1,)
         return self.unbound_per_rank
 
@@ -148,3 +151,108 @@ def test_checkpoint_lora_adapter_fails_when_a_module_binds_nowhere(tmp_path):
 
     with pytest.raises(RuntimeError, match="1 module"):
         asyncio.run(engine_builder._load_checkpoint_lora(engine, str(_pack(tmp_path))))
+
+
+INKLING2 = "Inkling2ForConditionalGeneration"
+EXPERT_NAME = "base_model.model.model.layers.0.mlp.experts.w13_weight.lora_A.weight"
+NESTED_EXPERT_NAME = "base_model.model.model.layers.0.mlp.experts.base_layer.lora_A.weight"
+
+
+def _expert_pack(tmp_path, name=EXPERT_NAME, target_parameters=()):
+    adapter_dir = tmp_path / "default"
+    adapter_dir.mkdir()
+    tensors = {TEXT_ONLY_NAME: torch.ones(2, 2), name: torch.ones(2, 2)}
+    save_file(tensors, str(adapter_dir / "adapter_model.safetensors"))
+    config = {"r": 2, "target_modules": ["q_proj", "w13_weight"], "target_parameters": list(target_parameters)}
+    (adapter_dir / "adapter_config.json").write_text(json.dumps(config))
+    return adapter_dir
+
+
+def test_checkpoint_expert_lora_is_refused_when_served_experts_take_no_lora(tmp_path):
+    support = {"model": "Inkling-2-Small-MXFP8", "architecture": INKLING2,
+               "experts_without_lora": [("model.layers.0.mlp", "MXFP8"), ("model.layers.1.mlp", "MXFP8")]}
+    engine = _Engine(unbound_per_rank=[[]], support_per_rank=[support])
+
+    with pytest.raises(RuntimeError) as err:
+        asyncio.run(engine_builder._load_checkpoint_lora(engine, str(_expert_pack(tmp_path))))
+
+    message = str(err.value)
+    for part in ("Inkling-2-Small-MXFP8", "MXFP8", "model.layers.0.mlp", "experts.w13_weight", "needs BF16 experts"):
+        assert part in message
+    assert engine.requests == []
+
+
+def test_checkpoint_lora_without_expert_tensors_loads_on_experts_that_take_no_lora(tmp_path):
+    support = {"model": "m", "architecture": INKLING2, "experts_without_lora": [("model.layers.0.mlp", "NVFP4")]}
+    engine = _Engine(unbound_per_rank=[[]], support_per_rank=[support])
+
+    asyncio.run(engine_builder._load_checkpoint_lora(engine, str(_pack(tmp_path))))
+
+    assert len(engine.requests) == 1
+
+
+def test_checkpoint_lora_saved_before_the_served_expert_layout_is_refused(tmp_path):
+    engine = _Engine(unbound_per_rank=[[]], support_per_rank=[{"model": "m", "architecture": INKLING2}])
+
+    with pytest.raises(RuntimeError, match="predates the served Inkling 2 expert layout.*re-save") as err:
+        asyncio.run(engine_builder._load_checkpoint_lora(engine, str(_expert_pack(tmp_path, NESTED_EXPERT_NAME))))
+
+    assert "layers.0.mlp.experts.base_layer.lora_A.weight" in str(err.value)
+    assert engine.requests == []
+
+
+@pytest.mark.parametrize(
+    "architecture, target_parameters, is_3d",
+    [
+        # Inkling 2: the tensor names decide (served w13_weight names are 2D mode), not target_parameters.
+        (INKLING2, ["experts.gate_up_proj"], False),
+        # Other MoE families keep target_parameters, including PEFT's experts.base_layer names.
+        ("Qwen3MoeForCausalLM", ["experts.gate_up_proj"], True),
+        ("Qwen3MoeForCausalLM", [], False),
+    ],
+)
+def test_checkpoint_lora_3d_flag_follows_the_family_rule(tmp_path, architecture, target_parameters, is_3d):
+    name = EXPERT_NAME if architecture == INKLING2 else NESTED_EXPERT_NAME
+    engine = _Engine(unbound_per_rank=[[]], support_per_rank=[{"model": "m", "architecture": architecture}])
+
+    loaded = asyncio.run(
+        engine_builder._load_checkpoint_lora(engine, str(_expert_pack(tmp_path, name, target_parameters)))
+    )
+
+    [request] = engine.requests
+    assert request.is_3d_lora_weight is is_3d and loaded.is_3d is is_3d
+
+
+def test_served_expert_lora_support_names_experts_that_take_no_lora():
+    class Experts(nn.Module):
+        supports_lora = False
+
+        def __init__(self, nvfp4):
+            super().__init__()
+            self.nvfp4 = nvfp4
+
+    class MoE(nn.Module):
+        def __init__(self, experts):
+            super().__init__()
+            self.experts = experts
+
+    served = nn.Module()
+    served.layers = nn.ModuleList([MoE(Experts(False)), MoE(Experts(True)), MoE(nn.Linear(2, 2))])
+    ext = _extension(served)
+    ext.model_config = SimpleNamespace(served_model_name="Inkling-2-Small-MXFP8", model="/ckpt")
+
+    support = ext.served_expert_lora_support()
+
+    assert support["model"] == "Inkling-2-Small-MXFP8"
+    assert support["experts_without_lora"] == [("layers.0", "MXFP8"), ("layers.1", "NVFP4")]
+
+
+def test_lora_sync_fails_on_modules_no_rank_binds():
+    from arctic_platform.inference.server.worker import _raise_on_unbound_synced_lora
+
+    expert = "model.layers.0.mlp_w13"
+    # A module only another pipeline stage serves is unbound on one rank: not a failure.
+    _raise_on_unbound_synced_lora([{"lora_unbound_modules": ["model.layers.3.attn.qkvr"]}, {}], "a", 1)
+    _raise_on_unbound_synced_lora([{"lora_unbound_modules": []}], "a", 1)
+    with pytest.raises(RuntimeError, match=r"LoRA weight sync failed: .*'a' \(id 1\).*1 module.*mlp_w13"):
+        _raise_on_unbound_synced_lora([{"lora_unbound_modules": [expert]}, {"lora_unbound_modules": [expert]}], "a", 1)

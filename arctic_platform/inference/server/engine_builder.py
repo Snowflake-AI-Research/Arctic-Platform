@@ -820,17 +820,38 @@ async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
     from safetensors import safe_open
     from vllm.lora.request import LoRARequest
 
+    from arctic_platform.common.peft import expert_lora_refusal
+    from arctic_platform.common.peft import predates_served_expert_layout
+    from arctic_platform.common.peft import unbound_lora_refusal
     from arctic_platform.inference.server.weight_sync.receiver import is_3d_lora_weight
 
     served_path, served_dir = await _served_checkpoint_lora_path(llm, lora_path)
     weights_path = os.path.join(served_path, "adapter_model.safetensors")
     cfg_path = os.path.join(lora_path, "adapter_config.json")
-    is_3d = False
+    names: list[str] = []
     if os.path.isfile(weights_path):
-        # The 3D layout is LoRA weight sync's call on the same tensor names, not target_parameters: a family that
-        # serves its experts under its own names (Inkling 2's w13_weight / w2_weight) has 3D tensors in 2D mode.
         with safe_open(weights_path, framework="pt") as handle:
-            is_3d = is_3d_lora_weight(handle.keys())
+            names = list(handle.keys())
+    support_per_rank = await llm.collective_rpc("served_expert_lora_support")
+    inkling2 = str(support_per_rank[0].get("architecture") or "").startswith("Inkling2")
+    if inkling2:
+        stale = predates_served_expert_layout(names)
+        if stale:
+            raise RuntimeError(
+                f"LoRA adapter {lora_path} predates the served Inkling 2 expert layout (tensor {stale} is PEFT's "
+                "nested expert name, not experts.w13_weight / experts.w2_weight): re-save it from the trainer "
+                "checkpoint with the current save_peft_adapters"
+            )
+    # Refuse before add_lora: vLLM's own error for experts that take no LoRA only lists the expected modules.
+    for rank_support in support_per_rank:
+        refusal = expert_lora_refusal(lora_path, names, rank_support)
+        if refusal:
+            raise RuntimeError(refusal)
+    is_3d = False
+    if inkling2 and names:
+        # The 3D layout is LoRA weight sync's call on the same tensor names, not target_parameters: Inkling 2 serves
+        # its experts under its own names (w13_weight / w2_weight), 3D tensors in 2D mode.
+        is_3d = is_3d_lora_weight(names)
     elif os.path.isfile(cfg_path):
         with open(cfg_path) as f:
             adapter_cfg = json.load(f)
@@ -848,11 +869,9 @@ async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
     # vLLM only checks leaf names on load; a module that matches no served layer is silently dropped.
     unbound_per_rank = await llm.collective_rpc("unbound_lora_modules", args=(1,))
     never_bound = set.intersection(*(set(names) for names in unbound_per_rank)) if unbound_per_rank else set()
-    if never_bound:
-        raise RuntimeError(
-            f"LoRA adapter {lora_path} has {len(never_bound)} module(s) that match no served module, "
-            f"e.g. {sorted(never_bound)[:3]}"
-        )
+    refusal = unbound_lora_refusal(lora_path, never_bound)
+    if refusal:
+        raise RuntimeError(refusal)
     if served_dir is not None:
         # vLLM may reload the adapter from here after an LRU eviction, so it lives as long as the engine.
         weakref.finalize(llm, served_dir.cleanup)

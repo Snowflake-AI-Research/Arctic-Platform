@@ -383,6 +383,28 @@ def is_3d_lora_weight(names) -> bool:
     return has_3d_gate_up and not has_double_base_nest and not has_per_expert_2d
 
 
+def _unbound_lora_modules(adapter_manager, lora_model) -> list[str]:
+    """Modules of ``lora_model`` that no served LoRA layer of ``adapter_manager`` reads."""
+    if not lora_model.loras:
+        return []
+    return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+
+
+def _experts_without_lora(model) -> list[tuple[str, str]]:
+    """``(module, expert precision)`` for each served MoE whose experts set ``supports_lora`` False."""
+    found = []
+    for name, module in model.named_modules() if model is not None else ():
+        experts = getattr(module, "experts", None)
+        if isinstance(experts, torch.nn.Module) and getattr(experts, "supports_lora", True) is False:
+            if hasattr(experts, "nvfp4"):
+                precision = "NVFP4" if experts.nvfp4 else "MXFP8"
+            else:
+                weight = getattr(experts, "w13_weight", None)
+                precision = str(getattr(weight, "dtype", "unknown")).removeprefix("torch.")
+            found.append((name, precision))
+    return found
+
+
 def _install_lora_adapter(adapter_manager, lora_model, lora_int_id: int) -> tuple[bool, bool]:
     """Register and activate one adapter, failing if vLLM rejects either step."""
     added = bool(adapter_manager.add_adapter(lora_model))
@@ -1199,7 +1221,17 @@ class WeightSyncExtension:
         lora_model = adapter_manager.get_adapter(lora_int_id)
         if lora_model is None:
             raise RuntimeError(f"LoRA adapter id {lora_int_id} is not registered")
-        return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+        return _unbound_lora_modules(adapter_manager, lora_model)
+
+    def served_expert_lora_support(self) -> dict:
+        """The served model and its MoE modules whose experts take no LoRA, as ``(module, precision)`` pairs."""
+        model = getattr(self.model_runner, "model", None)
+        model_config = getattr(self, "model_config", None)
+        return {
+            "model": getattr(model_config, "served_model_name", None) or getattr(model_config, "model", None),
+            "architecture": type(model).__name__ if model is not None else None,
+            "experts_without_lora": _experts_without_lora(model),
+        }
 
     def sync_lora_weights_broadcast(
         self,
@@ -1308,6 +1340,9 @@ class WeightSyncExtension:
         result["lora_sync_staging"] = staging
         result["lora_evict_first"] = evict_first
         result["is_3d_lora_weight"] = bool(getattr(lora_model, "is_3d_lora_weight", False))
+        # vLLM's activate_adapter binds only wrapped modules and drops the rest without an error. A module another
+        # rank serves (pipeline stages) is unbound here, so the replica fails the sync on the ranks' intersection.
+        result["lora_unbound_modules"] = _unbound_lora_modules(adapter_manager, lora_model)
         result["recv_l2_sq"] = recv_l2_sq.item()
 
         # Free 2×bucket staging; keep the NCCL communicator for the next sync.

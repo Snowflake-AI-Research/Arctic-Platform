@@ -107,3 +107,51 @@ def normalize_lora_peft_config(
         "target_modules": target_modules,
         "target_parameters": target_parameters,
     }
+
+
+def predates_served_expert_layout(names) -> str | None:
+    """One Inkling 2 adapter tensor in PEFT's nested expert layout (``experts.lora_*`` around ``base_layer``), or None.
+
+    Inkling 2 only: other MoE families serve PEFT's ``experts.base_layer`` names as they are. Inkling 2 checkpoints
+    saved before the saver wrote LoRA weight sync's served layout (``experts.w13_weight`` ...) hold these
+    ParamWrapper names. Their nest order maps to w1/w2/w3 only on the live trainer model, so they are not converted.
+    """
+    for name in sorted(names):
+        if ".experts." in name and (".base_layer." in name or ".experts.lora_" in name):
+            return name
+    return None
+
+
+def expert_lora_names(names) -> list[str]:
+    """Adapter tensor names that target routed experts."""
+    return sorted(name for name in names if ".experts." in name)
+
+
+def expert_lora_refusal(adapter: str, names, served: dict) -> str | None:
+    """Why an adapter with expert LoRA cannot be served, or None.
+
+    ``served`` is a worker's ``served_expert_lora_support()``: the served model and its MoE modules whose experts take
+    no LoRA (vLLM's ``experts.supports_lora`` False; Inkling 2's NVFP4 / MXFP8 experts).
+    """
+    experts = expert_lora_names(names)
+    refused = served.get("experts_without_lora") or []
+    if not experts or not refused:
+        return None
+    precisions = sorted({precision for _, precision in refused})
+    modules = [module for module, _ in refused]
+    return (
+        f"LoRA adapter {adapter} has {len(experts)} expert LoRA tensor(s) (e.g. {experts[0]}), but model "
+        f"{served.get('model')} ({served.get('architecture')}) serves {'/'.join(precisions)} experts that take no "
+        f"LoRA in {len(modules)} module(s) (e.g. {', '.join(modules[:3])}). Expert LoRA needs BF16 experts: serve "
+        f"a BF16 checkpoint, or train the adapter without expert targets."
+    )
+
+
+def unbound_lora_refusal(adapter: str, unbound) -> str | None:
+    """Error for adapter modules no served LoRA layer reads (vLLM drops them silently), or None."""
+    unbound = sorted(unbound)
+    if not unbound:
+        return None
+    return (
+        f"LoRA adapter {adapter} has {len(unbound)} module(s) that match no served module, e.g. {unbound[:3]}"
+    )
