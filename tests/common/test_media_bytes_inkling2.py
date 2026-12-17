@@ -30,7 +30,8 @@ from arctic_platform.common.packing import MediaPreprocessor
 from arctic_platform.common.packing import MediaProcessing
 from arctic_platform.common.packing import check_media
 from arctic_platform.common.packing import media_spec_for
-from arctic_platform.testing_utils import torch_assert_close
+from arctic_platform.common.packing.tiles import tile_processing
+from arctic_platform.testing_utils import torch_assert_equal
 
 SPEC = media_spec_for("inkling2")
 SIZES = [(80, 120), (41, 79), (400, 40), (40, 400), (1, 97), (40, 40), (1024, 768)]
@@ -66,17 +67,20 @@ def _png(height, width, seed=0):
     return pixels, torch.frombuffer(bytearray(buffer.getvalue()), dtype=torch.uint8)
 
 
-def _expected_tiles(pixels):
-    """Tile (r, c) holds pixels [40r, 40r + 40) x [40c, 40c + 40), normalized to [-1, 1]; past the image, the
-    processor's -1 fill rescaled and normalized too: -1 - 2 / 255."""
+def _expected_tiles(pixels, rescale=1 / 255, mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)):
+    """Tile (r, c) holds pixels [40r, 40r + 40) x [40c, 40c + 40), past the image the processor's -1 fill, all
+    rescaled and normalized (by default to [-1, 1]) in float32, one operation at a time as the processor does, so
+    the values are bit-exact (and so is their bf16 rounding)."""
     height, width, _ = pixels.shape
     rows, cols = math.ceil(height / 40), math.ceil(width / 40)
-    tiles = torch.full((rows * cols, 40, 40, 3), (-1.0 / 255 - 0.5) / 0.5)
-    normalized = pixels.float() / 255 * 2 - 1
+    padded = torch.full((rows * 40, cols * 40, 3), -1.0, dtype=torch.float32)
+    padded[:height, :width] = pixels.float()
+    mean, std = torch.tensor(mean, dtype=torch.float32), torch.tensor(std, dtype=torch.float32)
+    normalized = (padded * float(rescale) - mean) / std
+    tiles = torch.empty(rows * cols, 40, 40, 3)
     for r in range(rows):
         for c in range(cols):
-            block = normalized[40 * r : 40 * r + 40, 40 * c : 40 * c + 40]
-            tiles[r * cols + c, : block.shape[0], : block.shape[1]] = block
+            tiles[r * cols + c] = normalized[40 * r : 40 * r + 40, 40 * c : 40 * c + 40]
     return tiles
 
 
@@ -95,7 +99,7 @@ def test_image_bytes_become_raster_tiles_without_vllm(model_path, size, monkeypa
     assert "image_bytes" not in out
     assert out["image_grid_thw"].tolist() == [grid]
     assert tuple(out["pixel_values"].shape) == (tokens, 40, 40, 3)
-    torch.testing.assert_close(out["pixel_values"], _expected_tiles(pixels), atol=1e-6, rtol=0)
+    torch_assert_equal(out["pixel_values"], _expected_tiles(pixels))
     check_media(out, 1, spec=SPEC, spatial_merge_size=1)
 
 
@@ -109,9 +113,11 @@ def test_several_images_and_the_real_processor_config():
     )
     assert out["image_grid_thw"].tolist() == [[1, 2, 2], [1, 1, 1]]
     assert out["pixel_values"].dtype == torch.bfloat16
-    torch.testing.assert_close(
-        out["pixel_values"].float(), torch.cat([_expected_tiles(p1), _expected_tiles(p2)]), atol=1e-2, rtol=0
-    )
+    settings = tile_processing(model_path)
+    norm = dict(rescale=settings["rescale_factor"], mean=settings["image_mean"], std=settings["image_std"])
+    expected = torch.cat([_expected_tiles(p1, **norm), _expected_tiles(p2, **norm)])
+    # The processor builds float32 values and casts them once, so they are the bf16 rounding of the float32 ones.
+    torch_assert_equal(out["pixel_values"], expected.to(torch.bfloat16))
 
 
 def test_video_bytes_to_inkling2_are_refused_by_name(model_path):
@@ -176,7 +182,7 @@ def test_media_io_kwargs_that_leave_the_sampler_pixels_unchanged_are_taken(model
     out = MediaPreprocessor(model_path, SPEC, processing, dtype=torch.float32)(
         {"image_bytes": [data], "image_row_ids": torch.tensor([0])}
     )
-    torch_assert_close(out["pixel_values"], _expected_tiles(pixels), atol=1e-6, rtol=0)
+    torch_assert_equal(out["pixel_values"], _expected_tiles(pixels))
 
 
 @pytest.mark.parametrize(
