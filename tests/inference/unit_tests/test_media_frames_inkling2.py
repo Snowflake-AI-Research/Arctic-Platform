@@ -31,11 +31,13 @@ from tests.inference.unit_tests.test_worker_multimodal import _stand_in_vllm  # 
 from tests.inference.unit_tests.test_worker_multimodal import _video_libraries
 from tests.inference.unit_tests.test_worker_multimodal import media_prompts_module as media_prompts
 
+from arctic_platform.common.packing.media_spec import INKLING2_IMAGE_MARKER_ID
 from arctic_platform.common.packing.media_spec import INKLING2_VIDEO_FRAMES_TOKEN_ID
 from arctic_platform.common.packing.media_spec import frame_timestamp_text
 from arctic_platform.common.packing.media_spec import media_spec_for
 
-IMAGE_PAD = 200054
+# A sampling prompt marks each image, a frame included, with <|content_image|> alone; the engine adds the pads.
+IMAGE_MARKER = INKLING2_IMAGE_MARKER_ID
 VIDEO_PAD = INKLING2_VIDEO_FRAMES_TOKEN_ID
 
 
@@ -196,7 +198,7 @@ def test_a_video_becomes_its_frames_each_after_its_timestamp(monkeypatch, opencv
     picked = np.linspace(0, 99, 32, dtype=int).tolist()
     expected = [1]
     for index in picked:
-        expected += _ts(f"<{index / 10.0:.1f} seconds>") + [IMAGE_PAD]
+        expected += _ts(f"<{index / 10.0:.1f} seconds>") + [IMAGE_MARKER]
     expected += [2]
     assert sent["prompt_token_ids"] == expected
     assert set(sent["multi_modal_data"]) == {"image"}
@@ -217,7 +219,7 @@ def test_a_short_clip_gives_every_frame_and_num_frames_comes_from_the_engine(mon
     assert loaders.num_frames == [8]
     expected = []
     for index in range(5):
-        expected += _ts(f"<{index / 2.0:.1f} seconds>") + [IMAGE_PAD]
+        expected += _ts(f"<{index / 2.0:.1f} seconds>") + [IMAGE_MARKER]
     assert sent["prompt_token_ids"] == expected
 
 
@@ -226,7 +228,7 @@ def test_images_and_videos_keep_their_order(monkeypatch, opencv):
     _Loaders({VIDEO: _clip(2), other: _clip(1)}, fps=1.0).install(monkeypatch)
     a, b = PNG + b"a", PNG + b"b"
     prompt = {
-        "prompt_token_ids": [IMAGE_PAD, VIDEO_PAD, 5, IMAGE_PAD, VIDEO_PAD],
+        "prompt_token_ids": [IMAGE_MARKER, VIDEO_PAD, 5, IMAGE_MARKER, VIDEO_PAD],
         "multi_modal_data": {"image": [a, b], "video": [VIDEO, other]},
     }
 
@@ -234,7 +236,7 @@ def test_images_and_videos_keep_their_order(monkeypatch, opencv):
 
     t0, t1 = _ts("<0.0 seconds>"), _ts("<1.0 seconds>")
     assert sent["prompt_token_ids"] == (
-        [IMAGE_PAD] + t0 + [IMAGE_PAD] + t1 + [IMAGE_PAD] + [5, IMAGE_PAD] + t0 + [IMAGE_PAD]
+        [IMAGE_MARKER] + t0 + [IMAGE_MARKER] + t1 + [IMAGE_MARKER] + [5, IMAGE_MARKER] + t0 + [IMAGE_MARKER]
     )
     got = [i.original_bytes for i in sent["multi_modal_data"]["image"]]
     assert got[0] == a and got[3] == b
@@ -277,16 +279,16 @@ def test_no_video_decoder_is_refused(monkeypatch):
 
 
 def test_inkling_advertises_video_only_when_it_decodes(monkeypatch, opencv):
-    assert media_prompts.media_modalities(_model_config()) == {"image": IMAGE_PAD, "video": VIDEO_PAD}
+    assert media_prompts.media_modalities(_model_config()) == {"image": IMAGE_MARKER, "video": VIDEO_PAD}
     # No image slots: nothing to serve frames as.
     assert media_prompts.media_modalities(_model_config(limits={"image": 0})) == {}
     monkeypatch.setattr(media_prompts, "_video_probe_failure", lambda media_io_kwargs: "RuntimeError: no codec")
-    assert media_prompts.media_modalities(_model_config()) == {"image": IMAGE_PAD}
+    assert media_prompts.media_modalities(_model_config()) == {"image": IMAGE_MARKER}
 
 
 def test_inkling_without_a_video_library_keeps_images_only(monkeypatch):
     _video_libraries(monkeypatch)
-    assert media_prompts.media_modalities(_model_config()) == {"image": IMAGE_PAD}
+    assert media_prompts.media_modalities(_model_config()) == {"image": IMAGE_MARKER}
 
 
 def test_qwen_video_is_one_video_item(monkeypatch, opencv):
@@ -300,3 +302,27 @@ def test_qwen_video_is_one_video_item(monkeypatch, opencv):
     assert sent["prompt_token_ids"] == [1, 902]
     [video] = sent["multi_modal_data"]["video"]
     assert video.original_bytes == VIDEO and loaders.images == []
+
+
+@pytest.mark.parametrize(
+    "token_ids, media",
+    [
+        # Bare pads, the layout before the marker: vLLM 0.35.0 would find no <|content_image|> to expand.
+        ([1, 200054, 200054, 2], {"image": [PNG + b"a"]}),
+        # The chat template's marker and one pad: the engine would add the pads after the one already there.
+        ([1, IMAGE_MARKER, 200054, 2], {"image": [PNG + b"a"]}),
+        ([1, IMAGE_MARKER, 200054, VIDEO_PAD], {"image": [PNG + b"a"], "video": [VIDEO]}),
+    ],
+    ids=["bare_pads", "marker_and_pad", "with_video"],
+)
+def test_a_prompt_with_image_pads_is_refused_before_the_engine(monkeypatch, opencv, token_ids, media):
+    loaders = _Loaders({VIDEO: _clip(2)}).install(monkeypatch)
+    with pytest.raises(ValueError, match="marks each image with 200005 alone"):
+        _run({"prompt_token_ids": token_ids, "multi_modal_data": media})
+    assert loaders.images == []
+
+
+def test_qwen_prompts_are_not_checked_for_inkling_pads(monkeypatch):
+    # 200054 is an ordinary id to a model whose spec samples with its own placeholder ids.
+    hf_config = SimpleNamespace(model_type="qwen4_exp", image_token_id=901, video_token_id=902)
+    media_prompts._refuse_engine_pads({"prompt_token_ids": [200054, 901]}, hf_config)

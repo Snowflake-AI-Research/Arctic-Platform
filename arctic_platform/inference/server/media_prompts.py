@@ -16,7 +16,8 @@ from here.
 A model whose media spec takes images only but has a ``video_frames_token_id``
 (Inkling 2) is served video as timestamped frames (``video_as_frames``): the
 frames the engine's video loader picks, each its timestamp text then one image
-placeholder, the frames themselves PNG images. Nothing video-shaped reaches
+prompt placeholder (Inkling 2: its ``<|content_image|>`` marker, 200005), the
+frames themselves PNG images. Nothing video-shaped reaches
 the engine.
 
 Importing this module does not import vLLM or any video library.
@@ -457,7 +458,7 @@ def _video_frames_ids(hf_config: Any) -> tuple[int, int] | None:
     spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
     if spec is None or spec.video_frames_token_id is None:
         return None
-    image_id = spec.placeholder_ids(hf_config).get("image")
+    image_id = spec.sampling_placeholder_ids(hf_config).get("image")
     return None if image_id is None else (int(spec.video_frames_token_id), int(image_id))
 
 
@@ -477,6 +478,7 @@ async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any, get_t
 
     if model_config.multimodal_config is None:
         raise ValueError(f"Model {model_config.model} does not take multi_modal_data")
+    _refuse_engine_pads(prompt, getattr(model_config, "hf_config", None))
     info = renderer.get_mm_processor().info
     frames_ids = (
         _video_frames_ids(getattr(model_config, "hf_config", None)) if "video" in prompt["multi_modal_data"] else None
@@ -499,6 +501,29 @@ async def to_engine_prompt(prompt: dict, model_config: Any, renderer: Any, get_t
         media = decoded["multi_modal_data"]
         decoded = {**decoded, "multi_modal_data": {**media, "video": [media["video"]]}}
     return TokensPrompt(**decoded)
+
+
+def _refuse_engine_pads(prompt: dict, hf_config: Any) -> None:
+    """Refuse a prompt that carries an item's pads where the engine adds them itself.
+
+    A spec whose sampling prompt marks an item with another token than its pads (``prompt_placeholder_ids``;
+    Inkling 2: the marker 200005, the pads 200054) sends the marker alone: the engine appends the pads after it, so
+    pads in the prompt would be doubled, or, with no marker, refused by the engine for want of a placeholder.
+    """
+    from arctic_platform.common.packing.media_spec import media_spec_for
+
+    spec = media_spec_for(getattr(hf_config, "model_type", None) or "")
+    if spec is None or spec.prompt_placeholder_ids is None:
+        return
+    markers = spec.sampling_placeholder_ids(hf_config)
+    token_ids = prompt["prompt_token_ids"]
+    for modality, pad in spec.placeholder_ids(hf_config).items():
+        marker = markers.get(modality)
+        if marker is not None and pad != marker and pad in token_ids:
+            raise ValueError(
+                f"a {spec.label} media prompt marks each {modality} with {marker} alone, the engine adds its"
+                f" {pad} pads; this prompt carries {token_ids.count(pad)} of them"
+            )
 
 
 async def _frames_engine_prompt(
@@ -585,8 +610,10 @@ def media_modalities(model_config: Any) -> dict[str, int]:
 def _placeholder_ids(hf_config: Any) -> dict[str, int]:
     """``{modality: placeholder token id}`` from a loaded HF config and its ``model_type``.
 
-    ``{}`` for an unknown model type. A config's ``image_token_id`` is not always the token the client has
-    to send: Gemma 3's processor expands its begin-of-image token, not ``image_token_id``.
+    ``{}`` for an unknown model type. These are the ids a sampling prompt sends, the ones the engine's processor
+    expands (``sampling_placeholder_ids``). A config's ``image_token_id`` is not always the token the client has
+    to send: Gemma 3's processor expands its begin-of-image token, not ``image_token_id``, and Inkling 2's its
+    ``<|content_image|>`` marker (200005), not the 200054 pad.
     """
     # Imported here, not at module level: this keeps ``common.packing`` (and
     # the ``torch.nn.functional`` it imports) off the import path of this
@@ -598,4 +625,4 @@ def _placeholder_ids(hf_config: Any) -> dict[str, int]:
         # vLLM expands <|patch|> and <|video|>, named by these config fields.
         return config_placeholder_ids(hf_config)
     spec = media_spec_for(model_type)
-    return spec.placeholder_ids(hf_config) if spec is not None else {}
+    return spec.sampling_placeholder_ids(hf_config) if spec is not None else {}

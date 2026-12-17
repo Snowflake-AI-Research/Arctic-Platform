@@ -41,10 +41,11 @@ def every_codec(monkeypatch):
 @pytest.mark.parametrize(
     "hf_config, image_id",
     [
-        (SimpleNamespace(model_type="inkling2", image_token_id=11, video_token_id=12), 11),
-        (SimpleNamespace(model_type="inkling2", text_config=SimpleNamespace(image_token_id=13)), 13),
-        # The released config.json has no image_token_id: the processor's <|unused_200054|>.
-        (SimpleNamespace(model_type="inkling2", eos_token_id=200006), 200054),
+        # The config's image_token_id names the pad; a sampling prompt sends the <|content_image|> marker either way.
+        (SimpleNamespace(model_type="inkling2", image_token_id=11, video_token_id=12), 200005),
+        (SimpleNamespace(model_type="inkling2", text_config=SimpleNamespace(image_token_id=13)), 200005),
+        # The released config.json has no image_token_id.
+        (SimpleNamespace(model_type="inkling2", eos_token_id=200006), 200005),
     ],
     ids=["top_level", "text_config", "processor_default"],
 )
@@ -56,7 +57,7 @@ def test_inkling2_advertises_its_image_placeholder_and_video_as_frames(every_cod
 def test_inkling2_advertises_no_video_when_video_does_not_decode(every_codec, monkeypatch):
     monkeypatch.setattr(media_prompts, "_video_probe_failure", lambda media_io_kwargs: "RuntimeError: no codec")
     hf_config = SimpleNamespace(model_type="inkling2", eos_token_id=200006)
-    assert media_prompts.media_modalities(_model_config(hf_config)) == {"image": 200054}
+    assert media_prompts.media_modalities(_model_config(hf_config)) == {"image": 200005}
 
 
 def test_qwen_still_advertises_video(every_codec):

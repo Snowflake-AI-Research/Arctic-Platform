@@ -31,8 +31,10 @@ from arctic_platform.common.packing import check_media
 from arctic_platform.common.packing import media_spec_for
 from arctic_platform.common.packing import media_token_spans
 from arctic_platform.common.packing import window_media
+from arctic_platform.common.packing.media_spec import INKLING2_IMAGE_MARKER_ID
 from arctic_platform.common.packing.media_spec import INKLING2_IMAGE_TOKEN_ID
 from arctic_platform.common.packing.media_spec import INKLING2_PIXEL_ROW_WIDTH
+from arctic_platform.common.packing.media_spec import inkling2_image_ids
 from arctic_platform.common.packing.mrope import IMAGE_TOKEN_TYPE
 from arctic_platform.common.packing.mrope import TEXT_TOKEN_TYPE
 from arctic_platform.rl.processors.media import check_prepacked_media
@@ -110,6 +112,29 @@ def test_placeholder_defaults_to_the_processor_token():
     assert INKLING2_IMAGE_TOKEN_ID == 200054
     assert SPEC.placeholder_ids({"model_type": "inkling2"}) == {"image": 200054}
     assert SPEC.spatial_merge_size({}) == 1
+
+
+@pytest.mark.parametrize(
+    "config", [{}, {"image_token_id": 7}, SimpleNamespace(text_config=SimpleNamespace(image_token_id=7))]
+)
+def test_a_sampling_prompt_marks_each_image_with_content_image(config):
+    # vLLM 0.35.0's Inkling 2 processor targets <|content_image|> (200005) and appends the pads after it.
+    assert INKLING2_IMAGE_MARKER_ID == 200005
+    assert SPEC.sampling_placeholder_ids(config) == {"image": 200005}
+
+
+def test_other_specs_sample_with_their_placeholder_ids():
+    qwen = media_spec_for("qwen4_exp")
+    assert qwen.prompt_placeholder_ids is None
+    assert qwen.sampling_placeholder_ids({"image_token_id": 29, "video_token_id": 30}) == {"image": 29, "video": 30}
+
+
+def test_an_image_in_a_training_batch_is_its_marker_then_one_pad_per_tile():
+    assert inkling2_image_ids(1) == [200005, 200054]
+    assert inkling2_image_ids(6) == [200005] + [200054] * 6
+    assert inkling2_image_ids(2, pad_id=7) == [200005, 7, 7]
+    with pytest.raises(ValueError, match="at least one tile"):
+        inkling2_image_ids(0)
 
 
 def test_placeholder_of_the_released_config():
