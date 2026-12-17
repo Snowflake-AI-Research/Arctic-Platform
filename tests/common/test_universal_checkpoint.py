@@ -887,7 +887,10 @@ class TestAutoEPStaging(TestCasePlus):
         _write_expert_parallel_checkpoint(src, num_layers=2, dtype=torch.bfloat16)
         expected_layers, expected = self._stage_page_cache(root, src)
         aio = _PlainAio()
-        with mock.patch.object(universal_staging, "_aio_for_process", return_value=aio):
+        with (
+            mock.patch.object(universal_staging, "_aio_for_process", return_value=aio),
+            mock.patch.object(universal_staging, "_worker_count", return_value=2),  # not the host's memory and slots
+        ):
             layers, totals = universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertEqual(layers, expected_layers)
         self.assertEqual(totals["files"], 2 * 4 + 1)  # two layers of four experts, and the model states
@@ -901,6 +904,7 @@ class TestAutoEPStaging(TestCasePlus):
         with (
             mock.patch.object(universal_staging, "_stage_task", _die),
             mock.patch.object(universal_staging, "_aio_for_process", return_value=main_aio),
+            mock.patch.object(universal_staging, "_worker_count", return_value=2),
             self.assertRaises(BrokenProcessPool),
         ):
             universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
