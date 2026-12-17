@@ -361,3 +361,29 @@ def test_text_only_batch_of_a_media_job_reaches_the_tower():
         first_layer_input(model, detach=False, input_ids=ids).sum().backward()
     grads = [parameter.grad for parameter in model.model.visual.parameters()]
     assert all(grad is not None and not grad.any() for grad in grads)
+
+
+def test_attention_gives_sdpa_a_batch_dim(monkeypatch):
+    """Every attention call passes (1, heads, tokens, dim), the layout the flash and memory-efficient kernels need,
+    and gets what the 3-D call gives."""
+    from arctic_platform.model.implementations.inkling2 import vision_inkling2
+
+    sdpa = F.scaled_dot_product_attention
+    shapes = []
+
+    def spy(q, k, v, *args, **kwargs):
+        shapes.append(tuple(t.shape for t in (q, k, v)))
+        output = sdpa(q, k, v, *args, **kwargs)
+        torch.testing.assert_close(output[0], sdpa(q[0], k[0], v[0]), rtol=0, atol=0)
+        return output
+
+    monkeypatch.setattr(vision_inkling2.F, "scaled_dot_product_attention", spy)
+    tower = random_tower()
+    with torch.no_grad():
+        tower(random_tiles(), GRIDS)
+    heads, head_dim = VISION["num_attention_heads"], VISION["hidden_size"] // VISION["num_attention_heads"]
+    # One call per layer and image, over the image's patches and its class token.
+    lengths = [4 * int(grid.prod()) + 1 for grid in GRIDS]
+    layers = range(VISION["num_hidden_layers"])
+    assert shapes == [((1, heads, length, head_dim),) * 3 for _ in layers for length in lengths]
+
