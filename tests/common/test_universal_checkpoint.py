@@ -209,7 +209,7 @@ def _running(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
             return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # the latter while the process is being torn down
         return False
 
 
@@ -488,7 +488,7 @@ class TestConversion(TestCasePlus):
         (_, extract), (_, merge), _ = phases
         self.assertGreaterEqual(extract, 0.2)
         self.assertLess(extract, 0.5)
-        self.assertGreaterEqual(merge - extract, 0.4)
+        self.assertGreaterEqual(merge - extract, 0.3)  # the child sleeps 0.4 s; the two timestamps can differ a little
         self.assertIn("args", output)
 
     def test_converter_with_a_full_stderr_finishes(self):
