@@ -129,6 +129,11 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spati
     Grids have to pass ``check_grid_thw`` at ``spatial_merge_size`` (integer sizes of at least 1, ``h`` and ``w``
     divisible by the merge, one frame per image, a bounded patch count), row ids have to be integers naming rows
     in order, and the values have to hold exactly the patches the grids describe. Media needs the merge size.
+
+    For a spec with a ``pixel_row_width``, floating-point values are pixel rows and have to be that wide
+    (``values.shape[1:]`` multiplied out). Integer values are patch numbers -- a caller that holds the pixels once
+    and moves only the numbers through these helpers, gathering the pixels afterwards -- and have to be
+    ``[patches, 1]``, one number per patch; their width is not checked against ``pixel_row_width``.
     """
     kinds = _present_kinds(media, spec)
     if not kinds:
@@ -166,7 +171,16 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spati
                 f"{kind.grid_key} describes {patches}"
                 + _for_model(spec)
             )
-        if spec.pixel_row_width is not None:
+        if spec.pixel_row_width is None:
+            continue
+        if is_integer_tensor(values):
+            # Patch numbers standing in for the pixels: one per patch, gathered back into pixel rows later.
+            if values.ndim != 2 or int(values.shape[1]) != 1:
+                raise MediaBatchError(
+                    f"{spec.label} expects integer {kind.values_key} to be patch numbers, one per {kind.name} "
+                    f"token ([patches, 1]), got shape {tuple(values.shape)}"
+                )
+        else:
             width = math.prod(int(size) for size in values.shape[1:])
             if values.ndim < 2 or width != spec.pixel_row_width:
                 raise MediaBatchError(

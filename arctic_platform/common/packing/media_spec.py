@@ -140,7 +140,8 @@ class MediaSpec:
     * ``position_kind`` -- ``"mrope"`` (``[4, 1, T]`` positions, the default) or ``"1d"`` (``[1, T]`` positions,
       an arange per packed row). The RL processor path, packing and windowing branch on it.
     * ``pixel_row_width`` -- values per pixel row (``values.shape[1:]`` multiplied out) when the model fixes it, as
-      a tiling processor does; None leaves the width unchecked.
+      a tiling processor does; None leaves the width unchecked. Only floating-point values (pixel rows) are held to
+      it: integer values are patch numbers, ``[patches, 1]``, and ``check_media`` checks that shape instead.
     * ``name`` -- the model type the spec was written for, named in its error messages.
     * ``bytes_processor(model_path, kind, data, index)`` -- one encoded item's ``(values, grid)`` in the batch
       layout, built without vLLM (``MediaPreprocessor``); None runs vLLM's processor for the model.
