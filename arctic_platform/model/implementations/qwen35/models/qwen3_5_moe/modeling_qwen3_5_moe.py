@@ -31,6 +31,7 @@ from arctic_platform.model.implementations.gpu.lm_head import slice_temperature_
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import head_parallel_gated_delta_net
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
 from arctic_platform.model.implementations.gpu.vllm_rounding import FusedAddRMSNorm as _FusedAddRMSNorm
+from arctic_platform.model.implementations.gpu.vllm_rounding import rms_norm_gated_fp32
 from arctic_platform.model.implementations.gpu.vllm_rounding import rope_rotary_slice_fp32 as _rope_rotary_slice_fp32
 from arctic_platform.model.implementations.moe.layers.lm_head import PrimeLmOutput
 from arctic_platform.model.implementations.moe.layers.moe import FeedForward
@@ -353,7 +354,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             )
         else:
             mixed_qkv = mixed_qkv.transpose(1, 2)
-            if self._causal_conv1d_fn is not None:
+            if self._causal_conv1d_fn is not None and mixed_qkv.is_cuda:
                 seq_idx = None
                 if cu_seqlens is not None:
                     seg_lens = cu_seqlens[1:] - cu_seqlens[:-1]
@@ -387,10 +388,13 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             # low-precision ``b`` would round the gate before the kernel reads it.
             beta = b.float().sigmoid() if self.fp32_parity else b.sigmoid()
             g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+            gated_delta_rule = self._chunk_gated_delta_rule
+            if not mixed_qkv.is_cuda and gated_delta_rule is chunk_gated_delta_rule:
+                gated_delta_rule = torch_chunk_gated_delta_rule
             query, key = repeat_query_key_for_value_heads(
-                query, key, self.num_k_heads, self.num_v_heads, self._chunk_gated_delta_rule
+                query, key, self.num_k_heads, self.num_v_heads, gated_delta_rule
             )
-            core_attn_out, _ = self._chunk_gated_delta_rule(
+            core_attn_out, _ = gated_delta_rule(
                 query,
                 key,
                 value,
@@ -405,7 +409,12 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # Gated RMSNorm
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
-        core_attn_out = self.norm(core_attn_out, z)
+        if not core_attn_out.is_cuda and FusedRMSNormGated is not None and isinstance(self.norm, FusedRMSNormGated):
+            core_attn_out = rms_norm_gated_fp32(
+                core_attn_out, z, self.norm.weight, self.layer_norm_epsilon, "silu"
+            )
+        else:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
         return self.out_proj(core_attn_out)

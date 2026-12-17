@@ -152,7 +152,7 @@ correctness = [
 
 # qwen3.5 and other models that use GDN attention layers need this for much better perf
 gdn = [
-    "flash-linear-attention",
+    "flash-linear-attention==0.6.1",
     "causal-conv1d",
 ]
 
@@ -179,7 +179,7 @@ cortex = [
 # user-supplied.
 tinker = [
     "arctic_platform[cortex]",
-    "transformers",
+    "transformers==5.25.0",
 ]
 
 # A training-only on-prem server, plus the client that drives it. Deliberately
@@ -200,8 +200,7 @@ sft = [
     "safetensors",
     "tensordict",
     "torch>=2.9",  # checkpoint(early_stop=...) and CPU grouped matrix multiplication
-    # Keep training and sampling on the verified release allowed by vLLM 0.35.
-    "transformers==5.20.2",
+    "transformers==5.25.0",
 ]
 
 # Sampling stack that lives in arctic_platform.inference. Not referenced by
@@ -214,6 +213,7 @@ inference = [
     "pydantic>=2.0",
     "ray",
     "tqdm",
+    "transformers==5.25.0",
     "uvicorn",
     "vllm==0.35.0",
     "xgrammar==0.2.9",
