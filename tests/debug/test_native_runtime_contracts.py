@@ -163,6 +163,7 @@ def test_fp8_replay_receives_the_live_source_config_and_keeps_native_failure(mon
     namespace = {
         "torch": torch,
         "_tensor_l2_sq": tensor_l2_sq,
+        "_omitted_tower_matcher": lambda model: None,
         "maybe_current_broadcast_verifier": lambda: verifier,
         "maybe_bind_fp8_updater": bind,
         "maybe_observe_fp8_tensor": lambda *args: __import__("contextlib").nullcontext(),

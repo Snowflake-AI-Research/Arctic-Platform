@@ -18,6 +18,7 @@ Run from the package directory::
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import enum
 import os
@@ -218,6 +219,7 @@ def test_serve_core_swaps_class_and_sets_proc_state(child, fake_vllm):
     assert core.process_input_queue_block is False
     assert core.enable_fault_tolerance is False
     assert core.reject_new_requests is False
+    assert core._deferred_inputs == collections.deque()
     assert core.addresses == _ZmqAddresses(inputs=["ipc:///tmp/in"],
                                            outputs=["ipc:///tmp/out"])
     assert summary == dict(child["_semip_core_summary"](core.vllm_config), forced_route_support_rpc=True)

@@ -619,8 +619,15 @@ class TestInkling2Training(TestCasePlus):
 
     def checkpoint_path(self, **overrides):
         path = Path(self.get_auto_remove_tmp_dir())
+        text_config = tiny_config(**overrides).to_dict()
         (path / "config.json").write_text(
-            json.dumps({"model_type": "inkling2", "text_config": tiny_config(**overrides).to_dict()})
+            json.dumps(
+                {
+                    "model_type": "inkling2",
+                    "text_config": text_config,
+                    "vision_config": {"text_hidden_size": text_config["hidden_size"]},
+                }
+            )
         )
         return str(path)
 

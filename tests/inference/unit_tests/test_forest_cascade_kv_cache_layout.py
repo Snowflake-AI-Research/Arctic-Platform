@@ -3,7 +3,7 @@
 import pytest
 import torch
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec, KVCacheTensor, compute_layout_strides, create_kv_cache_views,
+    AttentionSpec, KVCacheTensor, compute_layout_strides, create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -14,7 +14,7 @@ from arctic_platform.inference.vllm.attention.flash_attn_forest_cascade import F
 
 @pytest.mark.parametrize("layout", list(KVCacheLayout))
 def test_native_cache_views_preserve_keys_and_values(layout):
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float32)
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float32)
     strides = compute_layout_strides(spec, 3, 2, layout)
     size = 2 * 3 * spec.page_size_bytes
     raw = torch.empty(size, dtype=torch.int8)
@@ -42,7 +42,7 @@ def test_bulk_cache_update_matches_native_update_for_packed_views(layout, dtype)
     if not try_load_torch_library():
         pytest.skip("Arctic custom ops are unavailable")
     set_seed(17)
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=32, dtype=dtype)
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=32, dtype=dtype)
     strides = compute_layout_strides(spec, 3, 2, layout)
     size = 2 * 3 * spec.page_size_bytes
     tensor = KVCacheTensor(size=size, layers=["a", "b"], layer_stride=strides[0], block_stride=strides[1])
