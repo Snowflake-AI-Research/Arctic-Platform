@@ -429,3 +429,119 @@ def validate_router_replay_receive_results(
                 "invalid_row_count": len(failures),
             },
         )
+
+
+def enable_fresh_replay_routing(model) -> None:
+    """Switch every MoE router to best-effort replay, or reject a model whose routers cannot route a fresh row.
+
+    Best-effort replay marks rows with no capture as ``ROUTER_REPLAY_FRESH`` inside ``routed_experts``; a
+    router that ignores ``routed_experts`` (``NemotronHRouter``) or gathers it unconditionally would silently
+    drop or crash on those rows, so the job fails at init instead. Strict jobs never call this, so their
+    routers keep the gather-only replay path.
+
+    Fresh tokens pick experts by ``topk``, so a whole-block checkpoint recompute could pick different ones
+    (``CheckpointError``) unless the self-replay wrapper (``ac_config.router_replay_recompute``) hands it the
+    forward's choice; a checkpointed router without the wrapper is rejected too. Selective checkpointing
+    never reruns the router, so it needs nothing.
+    """
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
+
+    routers = [router for module in model.modules() if (router := getattr(module, "router", None)) is not None]
+    unsupported = sorted(
+        {
+            type(router).__name__
+            for router in routers
+            if not callable(getattr(router, "enable_fresh_replay_routing", None))
+        }
+    )
+    if not routers:
+        raise ValueError(
+            "training_config.router_replay.mode='best_effort' requires a model with MoE routers that consume "
+            "replayed routing; this model has none. Use router_replay.mode='strict'."
+        )
+    if unsupported:
+        raise ValueError(
+            "training_config.router_replay.mode='best_effort' requires MoE routers that route tokens "
+            f"without replayed routing by their own gate; unsupported router(s): {unsupported}, or the installed "
+            "Arctic Platform predates best-effort replay. Deploy a newer Arctic Platform or use "
+            "router_replay.mode='strict'."
+        )
+    unreplayed = sorted(
+        {
+            type(router).__name__
+            for wrapper in model.modules()
+            if isinstance(wrapper, CheckpointWrapper)
+            for module in wrapper.modules()
+            # Only install_self_router_replay sets the marker, so an unwrapped router has no such attribute.
+            if (router := getattr(module, "router", None)) is not None
+            and not getattr(router, "_self_replay_wrapped", False)
+        }
+    )
+    if unreplayed:
+        raise ValueError(
+            "training_config.router_replay.mode='best_effort' with whole-block activation checkpointing requires "
+            "ac_config.router_replay_recompute=True, so fresh tokens keep their experts across the recompute; "
+            f"checkpointed router(s) without it: {unreplayed}. Enable router_replay_recompute or use "
+            "router_replay.mode='strict'."
+        )
+    for router in routers:
+        router.enable_fresh_replay_routing()
+
+
+def router_replay_capture_validation(
+    *,
+    sample_id: str,
+    row: int,
+    rank: int,
+    metadata: Any,
+    cache_metadata: Any,
+    capture_slices: dict,
+    dropped: bool,
+) -> dict:
+    """Describe one received capture, using the full length when only a slice was received."""
+    shape = cache_metadata.get("shape") if isinstance(cache_metadata, dict) else None
+    if shape is not None and sample_id in capture_slices:
+        shape = [capture_slices[sample_id][1], *shape[1:]]
+    valid_shape = (
+        isinstance(shape, (list, tuple))
+        and len(shape) == 3
+        and all(
+            not isinstance(dimension, bool) and isinstance(dimension, int) and dimension > 0 for dimension in shape
+        )
+    )
+    capture_len = shape[0] if valid_shape else None
+    expected_capture_len = (
+        int(metadata["capture_len"])
+        if isinstance(metadata, dict) and isinstance(metadata.get("capture_len"), int)
+        else None
+    )
+    fresh = cache_metadata is None and dropped
+    if cache_metadata is None:
+        reason = "cache_missing"
+    elif not valid_shape:
+        reason = "capture_shape"
+    elif expected_capture_len is None:
+        reason = "metadata_capture_len"
+    elif capture_len != expected_capture_len:
+        reason = "capture_len"
+    else:
+        reason = None
+    validation = {
+        "valid": reason is None or fresh,
+        "reason": reason,
+        "rank": rank,
+        "row": row,
+        "replay_id": sample_id,
+        "trajectory_id": metadata.get("trajectory_id") if isinstance(metadata, dict) else None,
+        "capture_len": capture_len,
+        "expected_capture_len": expected_capture_len,
+        "capture_delta_tokens": (
+            capture_len - expected_capture_len if capture_len is not None and expected_capture_len is not None else 0
+        ),
+        "shape": shape,
+        "layers": shape[1] if valid_shape else None,
+        "top_k": shape[2] if valid_shape else None,
+    }
+    if fresh:
+        validation["fresh"] = True
+    return validation
