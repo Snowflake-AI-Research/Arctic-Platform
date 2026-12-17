@@ -28448,6 +28448,8 @@ def _inference_export_locality_node(host="127.0.0.1", slots=8):
 def _inference_export_locality_admission(monkeypatch, tmp_path):
     hostfile = tmp_path / "hostfile"
     hostfile.write_text("127.0.0.1 slots=8\n")
+    monkeypatch.delenv("DSS_GATEWAY_HOSTFILE", raising=False)
+    monkeypatch.delenv("ARCTIC_HOSTFILE", raising=False)
     monkeypatch.setattr(export, "_LOCAL_HOSTFILE", hostfile)
     return {
         "allocation_id": "test-allocation",
@@ -28465,6 +28467,19 @@ def _inference_export_prescribed_hostfile(_inference_export_locality_admission, 
     hostfile.symlink_to(target)
     monkeypatch.setattr(export, "_LOCAL_HOSTFILE_TARGET", target)
     return _inference_export_locality_admission
+
+
+def test_inference_allocation_hostfile_follows_the_gateway_hostfile_setting(monkeypatch, tmp_path) -> None:
+    configured = tmp_path / "allocation-hostfile"
+    configured.write_text("127.0.0.1 slots=8\n")
+    monkeypatch.setattr(export, "_LOCAL_HOSTFILE", tmp_path / "job-hostfile")
+    monkeypatch.delenv("ARCTIC_HOSTFILE", raising=False)
+    monkeypatch.setenv("DSS_GATEWAY_HOSTFILE", str(configured))
+    identity = export._local_hostfile_identity()
+    assert identity["path"] == identity["target_path"] == str(configured)
+    monkeypatch.delenv("DSS_GATEWAY_HOSTFILE")
+    with pytest.raises(FileNotFoundError):
+        export._local_hostfile_identity()
 
 
 _inference_sampling_topology_MODEL_EXPERTS = {
