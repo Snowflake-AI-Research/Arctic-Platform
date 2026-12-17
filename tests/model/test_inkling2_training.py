@@ -38,6 +38,8 @@ from arctic_platform.model.implementations.inkling2.weights import weight_target
 from arctic_platform.model.patches.peft import apply_peft
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import require_torch_gpu
+from arctic_platform.testing_utils import require_vllm
+from arctic_platform.testing_utils import require_vllm_module
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
@@ -225,15 +227,17 @@ def write_checkpoint(path, config, tensors):
     return str(path)
 
 
+_INKLING2_VLLM_LORA = "vllm.models.inkling2.nvidia.lora"
+
+
 def _vllm_lora_pack_loader():
     """vLLM's checkpoint LoRA load (``worker_manager._load_adapter``) of a pack, against Inkling 2's served modules.
 
     The expected-module set is computed as ``_load_adapter`` computes it, from Inkling 2's patched
     ``get_supported_lora_modules`` on a stand-in of one served layer whose experts take LoRA or not
-    (``Inkling2Experts.supports_lora`` is False for NVFP4 / MXFP8).
+    (``Inkling2Experts.supports_lora`` is False for NVFP4 / MXFP8). A test calling it needs
+    ``@require_vllm_module(_INKLING2_VLLM_LORA)``.
     """
-    pytest.importorskip("vllm")
-    pytest.importorskip("vllm.models.inkling2.nvidia.lora")
 
     def load(adapter_dir, experts_take_lora):
         from torch import nn
@@ -655,9 +659,9 @@ class TestInkling2Training(TestCasePlus):
             target_modules = json.load(f)["target_modules"]
         self.assertLessEqual({"w13_weight", "w2_weight", "wq_du", "wv_dv"}, set(target_modules))
 
+    @require_vllm
     def test_checkpoint_lora_loads_the_adapter_lora_sync_serves(self):
         """The sampler's checkpoint loader hands vLLM weight sync's served names and 3D flag for a saved pack."""
-        pytest.importorskip("vllm")
         import asyncio
 
         from safetensors.torch import load_file
@@ -696,6 +700,7 @@ class TestInkling2Training(TestCasePlus):
         self.assertEqual(request.is_3d_lora_weight, is_3d_lora_weight(synced))
         self.assertEqual(loaded.is_3d, request.is_3d_lora_weight)
 
+    @require_vllm_module(_INKLING2_VLLM_LORA)
     def test_vllm_loads_the_saved_pack_when_served_experts_take_lora(self):
         """vLLM's real LoRAModel and _validate_lora_modules take the saved pack when the experts take LoRA (BF16)."""
         _vllm_load_lora_pack = _vllm_lora_pack_loader()
@@ -704,6 +709,7 @@ class TestInkling2Training(TestCasePlus):
         self.assertIn("model.layers.0.mlp_w13", lora_model.loras)
         self.assertIn("model.layers.0.mlp_w2", lora_model.loras)
 
+    @require_vllm_module(_INKLING2_VLLM_LORA)
     def test_vllm_refuses_the_saved_pack_when_served_experts_take_no_lora(self):
         """With NVFP4 / MXFP8 experts vLLM refuses the saved pack, and the loader names why before add_lora."""
         _vllm_load_lora_pack = _vllm_lora_pack_loader()
@@ -718,6 +724,7 @@ class TestInkling2Training(TestCasePlus):
         with self.assertRaisesRegex(RuntimeError, "Inkling-2-Small-MXFP8.*MXFP8.*model.layers.0.mlp.*BF16 experts"):
             _load_checkpoint_lora_with(adapter_dir, support)
 
+    @require_vllm_module(_INKLING2_VLLM_LORA)
     def test_vllm_refuses_a_pack_saved_before_the_served_layout(self):
         """PEFT's nested expert names (pre-caddc2b packs) fail in vLLM; the loader says to re-save, naming one."""
         _vllm_load_lora_pack = _vllm_lora_pack_loader()
