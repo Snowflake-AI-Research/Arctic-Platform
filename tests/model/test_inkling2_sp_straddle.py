@@ -125,6 +125,9 @@ def _parity(rank, size, layout, frozen_tower):
     for name in sorted(expected):
         grad = actual[name].clone() if name in actual else torch.zeros_like(expected[name])
         dist.all_reduce(grad)
+        # Float32 gradients reduced over windows in another order than the unsharded call's; norm weights' gradients
+        # sum over every token and reach ~70, where a few ulps exceed 1e-5 (seen: 2.3e-5 absolute, at most 7e-7
+        # relative). rtol=1e-5 is that reorder noise.
         torch_assert_close(grad, expected[name], atol=1e-5, rtol=1e-5, msg=name)
 
 
@@ -166,7 +169,8 @@ def _lora_parity(rank, size, layout):
         grad.index_add_(0, matches.to(torch.long).argmax(-1), inputs["pixel_values"].grad)
     assert all(p.grad is None for p in text_model.visual.parameters())
     dist.all_reduce(grad)
-    torch_assert_close(grad, expected, atol=1e-5, rtol=1e-5)
+    # Float32 pixel gradients summed across windows: reorder noise only.
+    torch_assert_close(grad, expected, atol=1e-5, rtol=0)
 
 
 def _worker(rank, size, port):
