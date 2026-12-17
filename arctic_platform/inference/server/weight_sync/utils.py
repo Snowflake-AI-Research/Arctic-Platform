@@ -273,7 +273,8 @@ class _FP8InplaceUpdater:
     """
 
     def __init__(
-        self, model: nn.Module, target_dtype: torch.dtype, device, *, source_config=None, w13_interleaved: bool = False
+        self, model: nn.Module, target_dtype: torch.dtype, device, *, source_config=None, w13_interleaved: bool = False,
+        w13_halves: bool = False,
     ):
         from vllm.model_executor.parameter import BasevLLMParameter
         from vllm.model_executor.layers.linear import (
@@ -313,7 +314,7 @@ class _FP8InplaceUpdater:
         self._dequant: dict[str, dict] = {}
         self._unplaced: list[str] = []
         self._fused_writer = _ShardAwareFusedWriter(model, device)
-        self._mxfp8_experts = _MXFP8ExpertFallback(model, w13_interleaved=w13_interleaved)
+        self._mxfp8_experts = _MXFP8ExpertFallback(model, w13_interleaved=w13_interleaved, w13_halves=w13_halves)
 
     def _param_name(self, name: str) -> str | None:
         """The vLLM parameter a wire name denotes, matching across LoRA and checkpoint wrapper levels."""
@@ -1138,15 +1139,20 @@ class _MXFP8ExpertFallback:
     quantized first, so the loader sees the checkpoint's form and layout), copied in place into a parameter of the
     same name and shape, or refused with an error naming MXFP8. Inactive (loads nothing) on any other sampler.
 
-    A w13 is taken as checkpoint-interleaved (gate 0::2, up 1::2) only when the sender says so: a ``model.llm.*``
-    name (Inkling 2's checkpoint form) or ``w13_interleaved`` (the receive of an export that interleaves, e.g. the hf
-    export of a model whose checkpoint does). Any other w13 is vLLM's [gate | up]: the expert loader gets it as sent,
-    as on the base. A parameter without a loader is copied in the layout its served weights show (``_w13_halves``).
+    A w13's gate/up layout is taken only from what the sender says, never from the values: checkpoint-interleaved
+    (gate 0::2, up 1::2) for a ``model.llm.*`` name (Inkling 2's checkpoint form) or ``w13_interleaved`` (an hf
+    broadcast, or ``w13_layout="interleaved"``), vLLM's [gate | up] for ``w13_halves`` (``w13_layout="halves"``).
+    The expert loader gets any other w13 as sent, as on the base. A parameter without a loader holds vLLM's
+    [gate | up], as the fused writer fills it: an interleaved w13 is de-interleaved into it, a [gate | up] one is
+    copied as sent, and one whose sender said neither is refused naming ``w13_layout``.
     """
 
-    def __init__(self, model: nn.Module, w13_interleaved: bool = False):
+    def __init__(self, model: nn.Module, w13_interleaved: bool = False, w13_halves: bool = False):
+        if w13_interleaved and w13_halves:
+            raise ValueError("a w13 is either interleaved or [gate | up] halves (w13_layout), not both")
         self._model = model
         self._w13_interleaved = w13_interleaved
+        self._w13_halves = w13_halves
         self._params: dict[str, nn.Parameter] = dict(model.named_parameters())
         self._mxfp8 = {
             name
@@ -1162,7 +1168,6 @@ class _MXFP8ExpertFallback:
             layer = _expert_layer(name)
             if layer is not None and name.endswith(("w13_weight", "w2_weight")):
                 self._expert_layers[name in self._mxfp8].add(layer)
-        self._w13_layouts: dict[str, bool | None] = {}
         self._mappers = []
         for _, module in model.named_modules():
             mapper = getattr(module, "hf_to_vllm_mapper", None)
@@ -1233,12 +1238,19 @@ class _MXFP8ExpertFallback:
             destinations = self._load_by_loader(name, tensor)
         if not destinations:
             destinations = self._copy_in_place(name, tensor, first_row)
+        if not destinations and refuse and self._layout_unstated(name):
+            raise ValueError(
+                f"MXFP8 expert tensor {name!r} ({tensor.dtype}, shape {tuple(tensor.shape)}): no loader takes it on "
+                "this mxfp8 sampler and its sender did not say its gate/up layout; pass w13_layout ('interleaved' "
+                "for the checkpoint's rows, 'halves' for vLLM's [gate | up]) or send the mxfp8 checkpoint form "
+                "(model.llm.* names)"
+            )
         if not destinations and refuse:
             raise ValueError(
                 f"MXFP8 expert tensor {name!r} ({tensor.dtype}, shape {tuple(tensor.shape)}) has no destination on "
                 "this mxfp8 sampler: neither its loader (with the block scales) nor an E4M3 parameter of that name "
-                "and shape whose gate/up layout this sync can tell takes it; send the expert set in the mxfp8 "
-                "checkpoint form (model.llm.* E4M3 values with UE8M0 *_scale)"
+                "and shape takes it; send the expert set in the mxfp8 checkpoint form (model.llm.* E4M3 values with "
+                "UE8M0 *_scale)"
             )
         return destinations
 
@@ -1331,40 +1343,20 @@ class _MXFP8ExpertFallback:
                     f"{target!r} {tuple(destination.shape)}"
                 )
         if real.removesuffix("_scale").endswith("w13_weight"):
-            halves = self._w13_halves(real, param, writes[0][2])
-            if halves is None:
+            # The parameter holds vLLM's [gate | up]; only the sender says which rows it sent.
+            if self._layout_unstated(name):
                 return []
-            if halves:
+            if self.interleaved(name):
                 writes = [(target, destination, _w13_as_halves(value)) for target, destination, value in writes]
         with torch.no_grad():
             for _, destination, value in writes:
                 destination.copy_(value.to(destination.device))
         return [target for target, _, _ in writes]
 
-    def _w13_halves(self, real: str, param: torch.Tensor, value: torch.Tensor) -> bool | None:
-        """Whether the sampler keeps ``real``'s w13 as [gate | up] halves, not the checkpoint's interleaved rows.
-
-        A synced w13 (values or scales) is checkpoint-interleaved. A parameter without a loader does not say its
-        layout, so it is read from what the parameter holds now (the served weights): the arrangement of the sent rows
-        that lies far closer to it. ``None`` when neither does (e.g. a zeroed parameter), so the copy is refused; that
-        answer is kept too, so the values and scales of one w13 are both refused, never one written without the other.
-        """
-        key = real.removesuffix("_scale")
-        if key in self._w13_layouts:
-            return self._w13_layouts[key]
-        held = param.detach().float().cpu()
-        interleaved = (held - value.float().cpu()).abs().sum().item()
-        halves = (held - _w13_as_halves(value).float().cpu()).abs().sum().item()
-        if interleaved == halves:
-            # Identical arrangements (gate rows equal up rows) need no decision; anything else is ambiguous.
-            if torch.equal(value, _w13_as_halves(value)):
-                return False
-            self._w13_layouts[key] = None
-        elif min(interleaved, halves) > 0.5 * max(interleaved, halves):
-            self._w13_layouts[key] = None
-        else:
-            self._w13_layouts[key] = halves < interleaved
-        return self._w13_layouts[key]
+    def _layout_unstated(self, name: str) -> bool:
+        """Whether *name* is a w13 (value or scale) whose sender said neither interleaved nor [gate | up]."""
+        is_w13 = name.removesuffix("_scale").endswith("w13_weight")
+        return is_w13 and not self.interleaved(name) and not self._w13_halves
 
 
 def _expert_layer(name: str) -> str | None:

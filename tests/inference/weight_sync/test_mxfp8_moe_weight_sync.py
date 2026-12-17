@@ -267,41 +267,60 @@ def test_mxfp8_sampler_loader_places_both_forms_exactly(form, halves):
         assert {name for name, _ in model.offered} == {f"{CKPT_PREFIX}.{n}" for n in tensors}
 
 
-@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
 @pytest.mark.parametrize("form", ["hf", "mxfp8"])
-def test_mxfp8_in_place_copy_keeps_the_samplers_w13_layout(form, halves):
-    """No loader takes the experts: the copy lays the interleaved w13 out as the served parameter does."""
+@pytest.mark.parametrize("served", ["served", "zeroed"])
+def test_mxfp8_in_place_copy_lays_a_marked_w13_out_as_gate_and_up(form, served):
+    """No loader takes the experts: an interleaved w13 (as its sender says) is copied as vLLM's [gate | up], whatever
+    the parameter held before; the copy never reads the served values."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
-    served = _checkpoint(torch.Generator().manual_seed(4))
-    model = _Sampler(checkpoint_loader=False, held=_as_halves(served) if halves else served)
-    trained = _moved(served, torch.Generator().manual_seed(5))
+    checkpoint = _checkpoint(torch.Generator().manual_seed(4))
+    model = _Sampler(checkpoint_loader=False, held=_as_halves(checkpoint) if served == "served" else None)
+    trained = _moved(checkpoint, torch.Generator().manual_seed(5))
     fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     for name, tensor in _sent(trained, form).items():
         assert fallback.load(name, tensor)
-    _assert_holds(model.experts, _as_halves(trained) if halves else trained)
+    _assert_holds(model.experts, _as_halves(trained))
 
 
-def test_mxfp8_in_place_copy_refuses_a_w13_whose_layout_it_cannot_tell():
-    """A zeroed (unserved) sampler parameter says nothing about its gate/up layout: refuse rather than guess."""
+def test_mxfp8_in_place_copy_takes_a_w13_the_sender_says_is_gate_and_up_as_sent():
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
-    tensors = _checkpoint(torch.Generator().manual_seed(4))
-    fallback = _MXFP8ExpertFallback(_Sampler(checkpoint_loader=False), w13_interleaved=True)
-    with pytest.raises(ValueError, match="mxfp8"):
-        fallback.load(f"{CKPT_PREFIX}.w13_weight", tensors["w13_weight"])
-    assert fallback.load(f"{CKPT_PREFIX}.w2_weight", tensors["w2_weight"])
+    served = _as_halves(_checkpoint(torch.Generator().manual_seed(4)))
+    trained = _moved(served, torch.Generator().manual_seed(7))
+    model = _Sampler(checkpoint_loader=False, held=served)
+    fallback = _MXFP8ExpertFallback(model, w13_halves=True)
+    for name, tensor in _sent(trained, "hf").items():
+        assert fallback.load(name, tensor)
+    _assert_holds(model.experts, trained)
 
 
-@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
-def test_a_loader_that_places_bf16_values_without_scales_is_not_a_load(halves):
+@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_served", "halves_served"])
+def test_mxfp8_in_place_copy_refuses_a_w13_whose_sender_names_no_layout(halves):
+    """An hf-named w13 with no ``w13_layout`` and no loader is refused naming ``w13_layout``, whatever the served
+    values look like; its w2 still loads."""
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    served = _checkpoint(torch.Generator().manual_seed(16))
+    served = _as_halves(served) if halves else served
+    trained = _moved(served, torch.Generator().manual_seed(17))
+    model = _Sampler(checkpoint_loader=False, held=served)
+    fallback = _MXFP8ExpertFallback(model)
+    sent = _sent(trained, "hf")
+    with pytest.raises(ValueError, match="w13_layout"):
+        fallback.load(f"{HF_PREFIX}.w13_weight", sent[f"{HF_PREFIX}.w13_weight"])
+    assert fallback.load(f"{HF_PREFIX}.w2_weight", sent[f"{HF_PREFIX}.w2_weight"])
+    _assert_holds(model.experts, {"w13_weight": served["w13_weight"], "w13_weight_scale": served["w13_weight_scale"]})
+
+
+def test_a_loader_that_places_bf16_values_without_scales_is_not_a_load():
     """The sampler's loader takes a BF16 expert under its hf name but never its scales: the fallback does not count
-    that, puts back what it wrote, and the served experts end up byte exact in the sampler's layout, scales included."""
+    that, puts back what it wrote, and the in-place copy lands the experts byte exact as [gate | up], scales included."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     served = _checkpoint(torch.Generator().manual_seed(4))
     trained = _moved(served, torch.Generator().manual_seed(6))
-    layout = _as_halves if halves else dict
+    layout = _as_halves
     model = _Sampler(checkpoint_loader=False, held=layout(served), hf_values_loader=True)
     fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
     for name, tensor in _sent(trained, "hf").items():
@@ -511,31 +530,28 @@ def test_routed_experts_mxfp8_receive_takes_blocks_of_whole_experts(form):
 
 
 def test_partial_rank_refusal_keeps_a_w13s_values_and_scales_together():
-    """On a rank holding part of the model (``refuse=False``) an undecidable w13 layout leaves both its values and
-    its scales as they were: never new values with old scales, or the reverse."""
+    """On a rank holding part of the model (``refuse=False``) a w13 whose sender names no layout leaves both its
+    values and its scales as they were: never new values with old scales, or the reverse."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     served = _as_halves(_checkpoint(torch.Generator().manual_seed(4)))
-    # The served values say nothing (zeroed); the served scales alone would tell the [gate | up] layout.
-    served["w13_weight"] = torch.zeros_like(served["w13_weight"])
     model = _Sampler(checkpoint_loader=False, held=served)
     held = {name: param.detach().clone() for name, param in model.experts.named_parameters()}
-    trained = _moved(_checkpoint(torch.Generator().manual_seed(4)), torch.Generator().manual_seed(13))
-    fallback = _MXFP8ExpertFallback(model, w13_interleaved=True)
-    assert fallback.load(f"{CKPT_PREFIX}.w13_weight", trained["w13_weight"], refuse=False) == []
-    assert fallback.load(f"{CKPT_PREFIX}.w13_weight_scale", trained["w13_weight_scale"], refuse=False) == []
+    trained = _as_halves(_moved(_checkpoint(torch.Generator().manual_seed(4)), torch.Generator().manual_seed(13)))
+    fallback = _MXFP8ExpertFallback(model)
+    assert fallback.load(f"{HF_PREFIX}.w13_weight", trained["w13_weight"], refuse=False) == []
+    assert fallback.load(f"{HF_PREFIX}.w13_weight_scale", trained["w13_weight_scale"], refuse=False) == []
     _assert_holds(model.experts, {n: held[n] for n in ("w13_weight", "w13_weight_scale")})
 
 
-@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
-def test_a_loader_that_places_scales_without_values_is_not_a_load(halves):
+def test_a_loader_that_places_scales_without_values_is_not_a_load():
     """A loader that reports the scales placed but not the values does not count; what it wrote is put back, and the
-    values and scales end up exact in the sampler's layout ([gate | up] too)."""
+    in-place copy lands values and scales exact as [gate | up]."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     served = _checkpoint(torch.Generator().manual_seed(4))
     trained = _moved(served, torch.Generator().manual_seed(14))
-    layout = _as_halves if halves else dict
+    layout = _as_halves
     model = _Sampler(checkpoint_loader=False, held=layout(served))
 
     def scales_only(weights):
@@ -629,19 +645,3 @@ def test_w13_layout_takes_only_the_known_layouts():
     assert not receiver._w13_interleaved(None)
     with pytest.raises(ValueError, match="w13_layout"):
         receiver._w13_interleaved("gate_up")
-
-
-@pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
-def test_unmarked_w13_on_a_sampler_without_an_expert_loader_keeps_its_served_layout(halves):
-    """Off the expert loader, a w13 the sender does not mark is copied in the layout the served weights show: an
-    unmarked w13 in the sampler's own layout lands byte exact on either sampler."""
-    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
-
-    layout = _as_halves if halves else dict
-    served = layout(_checkpoint(torch.Generator().manual_seed(16)))
-    trained = _moved(served, torch.Generator().manual_seed(17))
-    model = _Sampler(checkpoint_loader=False, held=served)
-    fallback = _MXFP8ExpertFallback(model)
-    for name, tensor in _sent(trained, "hf").items():
-        assert fallback.load(name, tensor)
-    _assert_holds(model.experts, trained)
