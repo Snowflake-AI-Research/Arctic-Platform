@@ -23,6 +23,8 @@ from arctic_platform.common.mxfp8 import E4M3_MAX
 from arctic_platform.common.mxfp8 import E4M3_ROUNDS_TO_MAX
 from arctic_platform.common.mxfp8 import encode_mxfp8
 from arctic_platform.common.mxfp8 import encode_mxfp8_in_pieces
+from arctic_platform.testing_utils import require_torch_gpu
+from arctic_platform.testing_utils import torch_assert_equal
 from tests.model.test_inkling2_training import tiny_config
 from tests.model.test_inkling2_training import write_checkpoint
 from tests.model.test_inkling2_weight_export import assert_same_bits
@@ -52,7 +54,8 @@ def expert_blocks(dtype=torch.bfloat16):
 def assert_same_encoding(actual, expected):
     for got, want in zip(actual, expected):
         assert got.dtype == want.dtype and got.shape == want.shape
-        assert torch.equal(got.cpu().view(torch.uint8), want.view(torch.uint8))
+        # Bit for bit: the encodings' bytes, compared with rtol and atol 0.
+        torch_assert_equal(got.cpu().view(torch.uint8), want.view(torch.uint8))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -63,7 +66,7 @@ def test_pieces_encode_the_same_bits_as_one_call(dtype, piece):
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@require_torch_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_gpu_encode_equals_cpu_encode_bit_for_bit(dtype):
     weights = expert_blocks(dtype)
