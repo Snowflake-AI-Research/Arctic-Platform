@@ -77,12 +77,19 @@ def to_checkpoint_layout(
     """HF-layout tensors under checkpoint names, routed experts re-quantized to MXFP8 with ``*_scale`` tensors.
 
     Other tensors take their checkpoint dtype from ``dtypes`` (checkpoint name -> dtype) when it names them.
+    Experts already encoded (E4M3 values with their ``*_scale`` tensor, as a sync encodes them on the GPU) pass
+    through as they are.
     """
     out = {}
     for name, tensor in state_dict.items():
         target = checkpoint_name(name)
+        if target.endswith((".mlp.experts.w13_weight_scale", ".mlp.experts.w2_weight_scale")):
+            continue
         if target.endswith((".mlp.experts.w13_weight", ".mlp.experts.w2_weight")):
-            out[target], out[target + "_scale"] = encode_mxfp8(tensor)
+            if tensor.dtype == torch.float8_e4m3fn:
+                out[target], out[target + "_scale"] = tensor, state_dict[name + "_scale"]
+            else:
+                out[target], out[target + "_scale"] = encode_mxfp8(tensor)
         else:
             dtype = (dtypes or {}).get(target)
             out[target] = tensor if dtype is None else tensor.to(dtype)

@@ -54,3 +54,32 @@ def encode_mxfp8(weights: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     exponent = exponent.clamp(-127, 127)
     values = (blocks * torch.exp2(-exponent).unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX)
     return values.flatten(-2).to(torch.float8_e4m3fn), (exponent + 127).to(torch.uint8)
+
+
+# Upper bound on the elements one :func:`encode_mxfp8_in_pieces` call widens to fp32 at a time (256 MiB in fp32).
+MXFP8_PIECE_ELEMENTS = 64 * 1024 * 1024
+
+
+def encode_mxfp8_in_pieces(
+    weights: torch.Tensor, max_piece_elements: int = MXFP8_PIECE_ELEMENTS
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`encode_mxfp8` of ``weights`` on its own device, a block of leading-dimension rows (experts) at a time.
+
+    Blocks run along the last dimension, so the result is the same bits as one whole-tensor call, but no fp32 copy
+    holds more than ``max_piece_elements`` (or one row, if a row is larger).
+    """
+    if weights.shape[-1] % MXFP8_BLOCK:
+        raise ValueError(f"MXFP8 needs the last dimension to be a multiple of {MXFP8_BLOCK}, got {weights.shape}")
+    if weights.ndim < 2 or weights.device.type == "meta":
+        return encode_mxfp8(weights)
+    values = torch.empty(weights.shape, dtype=torch.float8_e4m3fn, device=weights.device)
+    scale_shape = (*weights.shape[:-1], weights.shape[-1] // MXFP8_BLOCK)
+    scales = torch.empty(scale_shape, dtype=torch.uint8, device=weights.device)
+    row_elements = max(weights[0].numel(), 1)
+    step = max(1, max_piece_elements // row_elements)
+    for start in range(0, weights.shape[0], step):
+        piece_values, piece_scales = encode_mxfp8(weights[start : start + step])
+        values[start : start + step].copy_(piece_values)
+        scales[start : start + step].copy_(piece_scales)
+        del piece_values, piece_scales
+    return values, scales
