@@ -22,6 +22,8 @@ the vision tower, GatedDeltaNet, gated SDPA attention, interleaved M-RoPE, and L
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -30,6 +32,7 @@ import transformers
 from arctic_platform.common.packing import mrope_position_ids
 from arctic_platform.model.implementations.moe.layers.lm_head import inject_prime_lm_head
 from arctic_platform.model.implementations.moe.vlm import set_media_job
+from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
 from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
 from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import set_seed
@@ -118,6 +121,56 @@ def _model(*, dense_mlp: bool = True, fp32_parity: bool = False) -> Qwen3_5MoeFo
         for layer in model.model.language_model.layers:
             layer.mlp = _DenseMLP(config.text_config.hidden_size)
     return model
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("fp32_parity", [False, True])
+@pytest.mark.parametrize("kernel", ["convolution", "recurrence", "normalization"])
+@pytest.mark.parametrize("value_heads", [2, 4], ids=["equal-heads", "grouped-heads"])
+def test_cpu_gated_delta_net_bypasses_cuda_kernels(monkeypatch, packed, fp32_parity, kernel, value_heads):
+    def cuda_only_kernel(*args, **kwargs):
+        raise AssertionError("CUDA-only kernel must not receive CPU tensors")
+
+    # FLA groups value heads internally; the substituted torch rule requires expanded query/key heads.
+    cuda_only_kernel.__module__ = "fla.ops.gated_delta_rule"
+
+    class CudaOnlyNorm(torch.nn.Module):
+        def __init__(self, hidden_size, eps):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(hidden_size))
+
+        forward = cuda_only_kernel
+
+    monkeypatch.setattr(
+        modeling_qwen3_5_moe, "causal_conv1d_fn", cuda_only_kernel if kernel == "convolution" else None
+    )
+    monkeypatch.setattr(
+        modeling_qwen3_5_moe, "chunk_gated_delta_rule", cuda_only_kernel if kernel == "recurrence" else None
+    )
+    monkeypatch.setattr(modeling_qwen3_5_moe, "FusedRMSNormGated", CudaOnlyNorm if kernel == "normalization" else None)
+    set_seed(0)
+    config = _tiny_config(fp32_parity=fp32_parity).text_config
+    config.linear_num_value_heads = value_heads
+    actual = modeling_qwen3_5_moe.Qwen3_5MoeGatedDeltaNet(config)
+    reference = copy.deepcopy(actual)
+    reference._causal_conv1d_fn = None
+    reference._chunk_gated_delta_rule = modeling_qwen3_5_moe.torch_chunk_gated_delta_rule
+    reference.norm = modeling_qwen3_5_moe.Qwen3_5MoeRMSNormGated(config.linear_value_head_dim, config.rms_norm_eps)
+    reference.norm.load_state_dict(actual.norm.state_dict())
+    hidden = torch.randn(1, 9, config.hidden_size, requires_grad=True)
+    reference_hidden = hidden.detach().clone().requires_grad_(True)
+    cu_seqlens = torch.tensor([0, 4, 9], dtype=torch.int32) if packed else None
+
+    output = actual(hidden, cu_seqlens=cu_seqlens)
+    expected = reference(reference_hidden, cu_seqlens=cu_seqlens)
+    torch_assert_equal(output, expected)
+    output.square().sum().backward()
+    expected.square().sum().backward()
+    # The normalization fallback's analytical backward changes FP32 reduction order (observed ~3e-6 noise).
+    atol = 1e-5 if kernel == "normalization" else 0
+    torch_assert_close(hidden.grad, reference_hidden.grad, rtol=0, atol=atol)
+    for name, parameter in actual.named_parameters():
+        torch_assert_close(parameter.grad, reference.get_parameter(name).grad, rtol=0, atol=atol)
 
 
 def _merged_tokens(grid: torch.Tensor) -> int:
