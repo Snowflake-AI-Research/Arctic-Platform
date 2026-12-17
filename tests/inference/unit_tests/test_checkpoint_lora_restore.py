@@ -24,6 +24,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
+from arctic_platform.common.peft import expert_lora_refusal
 from arctic_platform.inference.server import engine_builder
 from arctic_platform.inference.server.weight_sync.receiver import WeightSyncExtension
 
@@ -245,6 +246,37 @@ def test_served_expert_lora_support_names_experts_that_take_no_lora():
 
     assert support["model"] == "Inkling-2-Small-MXFP8"
     assert support["experts_without_lora"] == [("layers.0", "MXFP8"), ("layers.1", "NVFP4")]
+
+
+@pytest.mark.parametrize("served_name", ["Inkling-2-Small-MXFP8", "acme/inkling-two-small-8bit-v3", "/ckpt/renamed"])
+def test_expert_lora_refusal_decides_from_the_served_experts_not_the_model_name(served_name):
+    """A renamed or variant 8-bit Inkling 2 is refused as the listed name is: the served experts decide, not a name."""
+
+    class Experts(nn.Module):
+        supports_lora = False
+        nvfp4 = False
+
+    class MoE(nn.Module):
+        def __init__(self, experts):
+            super().__init__()
+            self.experts = experts
+
+    names = [TEXT_ONLY_NAME, EXPERT_NAME]
+    quantized = nn.Module()
+    quantized.layers = nn.ModuleList([MoE(Experts())])
+    ext = _extension(quantized)
+    ext.model_config = SimpleNamespace(served_model_name=served_name, model="/ckpt")
+
+    refusal = expert_lora_refusal("/ckpt/default", names, ext.served_expert_lora_support())
+
+    assert refusal is not None and served_name in refusal and "MXFP8" in refusal
+
+    bf16 = nn.Module()
+    bf16.layers = nn.ModuleList([MoE(nn.Linear(2, 2))])
+    ext = _extension(bf16)
+    ext.model_config = SimpleNamespace(served_model_name=served_name, model="/ckpt")
+
+    assert expert_lora_refusal("/ckpt/default", names, ext.served_expert_lora_support()) is None
 
 
 def test_lora_sync_fails_on_modules_no_rank_binds():
