@@ -441,21 +441,25 @@ def _build_lora_model(
             "Packed %d fused expert LoRA layer(s) via pack_moe_stacked",
             packed_layers,
         )
-    # 3D only for single-nest experts.base_layer (not ParamWrapper nests / 2D).
-    has_double_base_nest = any(".base_layer.base_layer." in name for name in tensors)
-    has_3d_gate_up = any(".experts.base_layer." in name for name in tensors)
+    if is_3d_lora_weight(tensors):
+        lora_model.is_3d_lora_weight = True
+    return lora_model
+
+
+def is_3d_lora_weight(names) -> bool:
+    """Whether adapter tensor ``names`` are PEFT 3D MoE ones, for ``LoRARequest.is_3d_lora_weight``.
+
+    3D only for single-nest experts.base_layer (not ParamWrapper nests / 2D).
+    """
+    names = list(names)
+    has_double_base_nest = any(".base_layer.base_layer." in name for name in names)
+    has_3d_gate_up = any(".experts.base_layer." in name for name in names)
     has_per_expert_2d = any(
         (".experts." in name)
         and any(f".{p}." in name for p in ("gate_proj", "down_proj", "up_proj"))
-        for name in tensors
+        for name in names
     )
-    if (
-        has_3d_gate_up
-        and not has_double_base_nest
-        and not has_per_expert_2d
-    ):
-        lora_model.is_3d_lora_weight = True
-    return lora_model
+    return has_3d_gate_up and not has_double_base_nest and not has_per_expert_2d
 
 
 def _install_lora_adapter(adapter_manager, lora_model, lora_int_id: int) -> tuple[bool, bool]:
