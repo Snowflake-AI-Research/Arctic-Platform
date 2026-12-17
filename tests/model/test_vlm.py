@@ -23,7 +23,9 @@ from arctic_platform.common.deepspeed_engine import initialize_training_engine
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+from arctic_platform.model.implementations.moe.vlm import keep_unaligned_heads_off_flash_attention_4
 from arctic_platform.model.implementations.moe.vlm import refuse_media_training_with_trainable_vision_encoder
+from arctic_platform.testing_utils import require_torch_gpu
 
 
 class _PeftWrapper(nn.Module):
@@ -212,3 +214,63 @@ def test_other_media_jobs_keep_a_trainable_vision_tower(model_type, dummy_vision
 
     refuse_media_training_with_trainable_vision_encoder(model)
     assert all(parameter.requires_grad for parameter in model.parameters())
+
+
+class _VisionTower(nn.Module):
+    def __init__(self, attn_implementation, **dims):
+        super().__init__()
+        self.config = SimpleNamespace(_attn_implementation=attn_implementation, **dims)
+
+    def set_attn_implementation(self, attn_implementation):
+        self.config._attn_implementation = attn_implementation
+
+
+@pytest.mark.parametrize(
+    "attn_implementation, dims, expected",
+    [
+        # The Qwen3.5 and Qwen3.6 vision towers: head size 72.
+        ("flash_attention_4", {"hidden_size": 1152, "num_heads": 16}, "sdpa"),
+        ("flash_attention_4", {"hidden_size": 1280, "num_attention_heads": 16}, "sdpa"),
+        ("flash_attention_4", {"hidden_size": 1152, "num_heads": 16, "head_dim": 64}, "flash_attention_4"),
+        ("flash_attention_4", {"hidden_size": 1536, "num_heads": 16}, "flash_attention_4"),
+        ("flash_attention_4", {}, "flash_attention_4"),
+        ("flash_attention_3", {"hidden_size": 1152, "num_heads": 16}, "flash_attention_3"),
+        ("sdpa", {"hidden_size": 1152, "num_heads": 16}, "sdpa"),
+    ],
+)
+def test_only_unaligned_flash_attention_4_vision_heads_move_to_sdpa(attn_implementation, dims, expected):
+    vision = _VisionTower(attn_implementation, **dims)
+
+    keep_unaligned_heads_off_flash_attention_4(vision)
+
+    assert vision.config._attn_implementation == expected
+
+
+@require_torch_gpu
+def test_a_qwen3_5_moe_vision_tower_with_head_size_72_trains_in_a_flash_attention_4_job():
+    pytest.importorskip("flash_attn.cute")
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("FlashAttention-4's SM100 backward")
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen3_5MoeVisionModel"):
+        pytest.skip("this transformers has no Qwen3_5MoeVisionModel")
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeVisionConfig
+
+    config = Qwen3_5MoeVisionConfig(depth=1, hidden_size=144, num_heads=2, intermediate_size=64, out_hidden_size=32)
+    vision = transformers.Qwen3_5MoeVisionModel._from_config(
+        config, attn_implementation="flash_attention_4", dtype=torch.bfloat16
+    ).cuda()
+
+    keep_unaligned_heads_off_flash_attention_4(vision)
+
+    assert vision.config._attn_implementation == "sdpa"
+    # Two images of one and four spatial-merge windows, the dummy vision input's size and a larger one.
+    merge = config.spatial_merge_size
+    grid_thw = torch.tensor([[1, merge, merge], [1, 2 * merge, 2 * merge]], device="cuda")
+    patch_dim = config.in_channels * config.temporal_patch_size * config.patch_size**2
+    pixel_values = torch.randn(int(grid_thw.prod(-1).sum()), patch_dim, device="cuda", dtype=torch.bfloat16)
+    output = vision(pixel_values, grid_thw=grid_thw, return_dict=True)
+    output.pooler_output.float().square().sum().backward()
+
+    grads = [parameter.grad for parameter in vision.parameters()]
+    assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)

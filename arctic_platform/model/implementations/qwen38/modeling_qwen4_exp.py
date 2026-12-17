@@ -42,6 +42,7 @@ from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
+from arctic_platform.model.implementations.moe.vlm import keep_unaligned_heads_off_flash_attention_4
 
 from . import hyper_connection
 from .converting_qwen4_exp import convert_hf_layer_to_prime
@@ -436,6 +437,7 @@ class Qwen4ExpForConditionalGenerationPrimeRL(
         # GatedDeltaNet keeps packed rows apart only by these; the vision tower has boundaries of its own.
         self._takes_packed_row_boundaries = True
         keep_text_varlen_kwargs_out_of(self.model.visual)
+        keep_unaligned_heads_off_flash_attention_4(self.model.visual)
 
     @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
