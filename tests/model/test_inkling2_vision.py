@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionConfig
 from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionTower
+from arctic_platform.testing_utils import torch_assert_close
 
 VISION = dict(
     hidden_size=32,
@@ -163,9 +164,11 @@ def test_tower_matches_hugging_face_eager():
         reference = hf_tower(tower)
         hugging_face = None if reference is None else reference(pixel_values=tiles, image_grid_thw=GRIDS).pooler_output
     assert actual.shape == (int(GRIDS.prod(-1).sum()), TEXT_HIDDEN)
-    torch.testing.assert_close(actual.double(), expected, rtol=1e-5, atol=1e-5)
+    # The tower runs in float32 against a float64 (or another kernel's float32) reference: float32 rounding over the
+    # tower's layers, outputs of order 1.
+    torch_assert_close(actual.double(), expected, rtol=0, atol=1e-5)
     if hugging_face is not None:
-        torch.testing.assert_close(actual, hugging_face, rtol=1e-5, atol=1e-5)
+        torch_assert_close(actual, hugging_face, rtol=0, atol=1e-5)
 
 
 def test_tower_runs_images_alone():
@@ -176,7 +179,8 @@ def test_tower_runs_images_alone():
         together = tower(tiles, GRIDS)
         first = int(GRIDS[0].prod())
         alone = tower(tiles[:first], GRIDS[:1])
-    torch.testing.assert_close(together[:first], alone, rtol=1e-5, atol=1e-5)
+    # Float32 matmuls over a different number of rows may block their sums differently: rounding only.
+    torch_assert_close(together[:first], alone, rtol=0, atol=1e-5)
 
 
 # Checkpoint rev 14f2cb2's vision tensors other than the per-layer ones, with their shapes.
@@ -293,8 +297,8 @@ def test_tower_outputs_replace_the_normalized_embeddings_at_image_pads():
         features = model.model.visual(pixels, grids).to(hidden.dtype)
         text = model.model.embed_norm(model.model.embed_tokens(ids))
     pads = ids == IMAGE_TOKEN
-    torch.testing.assert_close(hidden[pads], features, rtol=0, atol=0)
-    torch.testing.assert_close(hidden[~pads], text[~pads], rtol=0, atol=0)
+    torch_assert_close(hidden[pads], features, rtol=0, atol=0)
+    torch_assert_close(hidden[~pads], text[~pads], rtol=0, atol=0)
     # The token types place the images alike.
     with torch.no_grad():
         typed = first_layer_input(
@@ -374,7 +378,7 @@ def test_attention_gives_sdpa_a_batch_dim(monkeypatch):
     def spy(q, k, v, *args, **kwargs):
         shapes.append(tuple(t.shape for t in (q, k, v)))
         output = sdpa(q, k, v, *args, **kwargs)
-        torch.testing.assert_close(output[0], sdpa(q[0], k[0], v[0]), rtol=0, atol=0)
+        torch_assert_close(output[0], sdpa(q[0], k[0], v[0]), rtol=0, atol=0)
         return output
 
     monkeypatch.setattr(vision_inkling2.F, "scaled_dot_product_attention", spy)
