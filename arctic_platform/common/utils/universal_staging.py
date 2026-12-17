@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 _MODULE = "arctic_platform.common.utils.universal_staging"
 _RESULT_SUFFIX = ".staging-result.json"
 _OUTPUT_TAIL_CHARS = 4000
-# A stage whose staging directory has not grown for _STALL_S, checked every _POLL_S, is stuck: the page cache takes over.
+# A stage with no storage I/O and no growth of its staging directory for _STALL_S, checked every _POLL_S, is stuck.
 _STALL_S = 600
 _POLL_S = 10
 _REMOVE_S = 60  # how long to retry removing a failed stage's directory while its killed workers finish their writes
@@ -202,14 +202,15 @@ def _worker_count(tasks: list[tuple]) -> int:
     """Workers for ``tasks``: at most ``WORKERS``, one per usable CPU and per task, and as many as host memory and the
     free async I/O slots hold beside the main process's.
 
-    A worker's reader keeps a buffer as large as the largest task it has read, beside its write windows."""
+    A worker's reader keeps a buffer as large as the largest task it has read, beside its write windows. The main
+    process holds two write windows and its reader's two source buffers of about a window each."""
     from arctic_platform.common.utils import universal_checkpoint as uc
 
     workers = max(1, min(WORKERS, uc._usable_cpus(), len(tasks)))
     memory = uc._available_memory_bytes()
     if memory is not None and tasks:
         largest = max(sum(size for _, _, size, _, _ in specs) for *_, specs in tasks)
-        workers = max(1, min(workers, max(0, memory - 2 * MAIN_WINDOW) // (largest + 2 * WORKER_WINDOW)))
+        workers = max(1, min(workers, max(0, memory - 4 * MAIN_WINDOW) // (largest + 2 * WORKER_WINDOW)))
     slots = _free_aio_slots()
     if slots is not None:
         workers = max(1, min(workers, (slots - _aio_slots(MAIN_PAR)) // _aio_slots(WORKER_PAR)))
@@ -301,19 +302,40 @@ def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> t
     return layers, totals
 
 
-def _staged_size(staging_dir: str) -> tuple[int, int]:
-    """Entries in ``staging_dir`` and their bytes."""
-    entries = size = 0
+def _group_io_bytes(pgid: int) -> int:
+    """Bytes the processes of group ``pgid`` have read from and written to storage (0 without ``/proc``)."""
+    try:
+        pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return 0
+    total = 0
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                if int(f.read().rsplit(")", 1)[1].split()[2]) != pgid:
+                    continue
+            with open(f"/proc/{pid}/io", encoding="utf-8") as f:
+                total += sum(int(line.split()[1]) for line in f if line.startswith(("read_bytes:", "write_bytes:")))
+        except (OSError, ValueError, IndexError):
+            continue
+    return total
+
+
+def _progress(proc: subprocess.Popen, staging_dir: str) -> tuple[int, int, int]:
+    """The staging subprocess's storage I/O, and the entries in ``staging_dir`` and their allocated bytes.
+
+    ``FastFileWriter`` sizes a file before writing it, so sizes do not move while it is written; its blocks do."""
+    entries = allocated = 0
     with contextlib.suppress(FileNotFoundError), os.scandir(staging_dir) as scan:
         for entry in scan:
             entries += 1
             with contextlib.suppress(FileNotFoundError):
-                size += entry.stat(follow_symlinks=False).st_size
-    return entries, size
+                allocated += entry.stat(follow_symlinks=False).st_blocks
+    return _group_io_bytes(proc.pid), entries, allocated
 
 
 def _wait_while_staging(proc: subprocess.Popen, staging_dir: str) -> bool:
-    """Wait for ``proc`` to exit; ``True``, with ``proc`` still running, once ``staging_dir`` stops growing."""
+    """Wait for ``proc`` to exit; ``True``, with ``proc`` still running, once it stops making progress."""
     progress, since = None, time.monotonic()
     while True:
         try:
@@ -321,7 +343,7 @@ def _wait_while_staging(proc: subprocess.Popen, staging_dir: str) -> bool:
             return False
         except subprocess.TimeoutExpired:
             pass
-        current = _staged_size(staging_dir)
+        current = _progress(proc, staging_dir)
         if current != progress:
             progress, since = current, time.monotonic()
         elif time.monotonic() - since >= _STALL_S:
@@ -340,8 +362,10 @@ def _remove_staging(staging_dir: str) -> None:
     deadline = time.monotonic() + _REMOVE_S
     while True:
         shutil.rmtree(staging_dir, ignore_errors=True)
-        if not os.path.lexists(staging_dir) or time.monotonic() > deadline:
+        if not os.path.lexists(staging_dir):
             return
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{staging_dir!r} is still there {_REMOVE_S}s after its DeepNVMe staging was killed")
         time.sleep(1)
 
 
@@ -366,7 +390,7 @@ def stage_in_subprocess(src_tag_dir: str, staging_dir: str, expert_shards: Seque
             log.seek(0)
             output = log.read()[-_OUTPUT_TAIL_CHARS:]
         if stalled:
-            reason = f"{staging_dir} did not grow for {_STALL_S}s:\n{output}"
+            reason = f"no progress for {_STALL_S}s:\n{output}"
         elif proc.returncode == 0:
             with open(result_path, encoding="utf-8") as f:
                 result = json.load(f)

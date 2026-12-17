@@ -137,9 +137,14 @@ _SLOW_STAGE_CLI = """
 
     staging = sys.argv[sys.argv.index("--staging") + 1]
     os.makedirs(staging)
-    for i in range(int(sys.argv[1])):
-        time.sleep(0.25)
-        open(os.path.join(staging, str(i)), "w").close()
+    chunks, chunk = int(sys.argv[1]), 256 << 10
+    with open(os.path.join(staging, "mp_rank_00_model_states.pt"), "wb") as f:
+        f.truncate(chunks * chunk)  # sized up front, as FastFileWriter does
+        for i in range(chunks):
+            time.sleep(0.25)
+            f.write(b"x" * chunk)
+            f.flush()
+            os.fsync(f.fileno())
     print("staged slowly")
     sys.exit(1)
 """
@@ -802,7 +807,7 @@ class TestAutoEPStaging(TestCasePlus):
         ):
             staged = universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIsNone(staged)
-        self.assertIn("did not grow for 5s", logs.output[0])
+        self.assertIn("no progress for 5s", logs.output[0])
         self.assertFalse((root / "staging").exists())
         self._assert_exits(int(pid_file.read_text(encoding="utf-8")))
 
@@ -818,13 +823,23 @@ class TestAutoEPStaging(TestCasePlus):
         _write_expert_parallel_checkpoint(src)
         with (
             mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-            mock.patch.object(universal_staging, "_STALL_S", 1),
+            mock.patch.object(universal_staging, "_STALL_S", 3),
             mock.patch.object(universal_staging, "_POLL_S", 0.1),
-            _staging_cli_runs(_SLOW_STAGE_CLI, "12"),  # 3 s of writes, a file every 0.25 s
+            _staging_cli_runs(_SLOW_STAGE_CLI, "20"),  # 5 s of writes into one file, a chunk every 0.25 s
             self.assertLogs(universal_staging.logger, level="WARNING") as logs,
         ):
             universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIn("exit 1:\nstaged slowly", logs.output[0])
+
+    def test_a_staging_directory_that_cannot_be_removed_is_reported(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        (root / "staging").mkdir()
+        with (
+            mock.patch.object(universal_staging, "_REMOVE_S", 0),
+            mock.patch.object(universal_staging.shutil, "rmtree"),
+            self.assertRaisesRegex(RuntimeError, "is still there 0s after its DeepNVMe staging was killed"),
+        ):
+            universal_staging._remove_staging(str(root / "staging"))
 
     def test_a_staging_process_dies_with_its_parent(self):
         parent = subprocess.run(
