@@ -14,14 +14,15 @@
 # limitations under the License.
 """Build the ModelSpec used to load a dense Hugging Face model.
 
-``dense_model_spec`` is the one translation from dense training options to a ``ModelSpec``. DSS calls it
-with its ``training_config``; the on-prem worker calls it through ``ds_worker_dense_model_spec``.
+``dense_model_spec`` translates dense training options to a ``ModelSpec``. Service settings use
+``settings_dense_model_spec``; the on-prem worker retains its existing adapter.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from arctic_platform.common.model_settings import ModelSettings
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.config import ParallelismConfig
 from arctic_platform.model.config import Patches
@@ -108,6 +109,53 @@ def dense_model_spec(
         **({"loader_options": loader_options} if loader_options else {}),
         **({"debug": debug} if debug else {}),
     )
+
+
+def settings_dense_model_spec(
+    settings: ModelSettings,
+    *,
+    model_path: str,
+    dtype: str,
+    sequence_parallel: int,
+    zorro_train: dict | None = None,
+    debug: dict | None = None,
+) -> ModelSpec:
+    """``dense_model_spec`` for a job's typed ``ModelSettings``.
+
+    ``fp32_parity`` and ``fp32_residual`` are loader options; everything else is a patch or a spec field.
+    """
+    training_options = settings.model_dump(
+        exclude={*_LOADER_OPTION_KEYS_IN_TRAINING, "model_options", "prime_rl_request_entries"}
+    )
+    spec = dense_model_spec(
+        model_path=model_path,
+        dtype=dtype,
+        attn_implementation=settings.resolved_attn_implementation(),
+        sequence_parallel=sequence_parallel,
+        liger=bool(settings.use_liger),
+        training_options=training_options,
+        loader_options={
+            key: getattr(settings, key)
+            for key in _LOADER_OPTION_KEYS_IN_TRAINING
+            if getattr(settings, key) is not None
+        },
+        zorro_train=zorro_train,
+        debug=debug,
+    )
+    if settings.text_config_overrides is not None:
+        spec.text_config_overrides = settings.text_config_overrides
+    return spec
+
+
+def ds_worker_zorro_train(ds_worker_config: dict[str, Any], attn_implementation: str | None) -> dict | None:
+    """The ZoRRo Train patch options ``zorro_train_enable`` selects from the on-prem ``ds_worker_config``."""
+    cfg = ds_worker_config or {}
+    if not cfg.get("zorro_train_enable", False):
+        return None
+    # The ZoRRo Train attention patcher handles eager and flash attention only.
+    if attn_implementation == "sdpa":
+        raise ValueError("ZoRRo Train does not support attn_implementation='sdpa'; use eager or flash attention")
+    return {key: cfg[key] for key in _ZORRO_TRAIN_KEYS if key in cfg}
 
 
 def ds_worker_dense_model_spec(

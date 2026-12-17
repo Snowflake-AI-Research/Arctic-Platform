@@ -25,6 +25,27 @@ from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
 from arctic_platform.common.deepspeed_engine import build_deepspeed_config
 
 
+@pytest.mark.parametrize("micro_batch, expected_gas", [(1, 8), (2, 4), (4, 2)])
+def test_existing_onprem_client_batch_settings_reach_engine(micro_batch, expected_gas):
+    from arctic_platform.client import ArcticClientConfig
+    from arctic_platform.common.utils.server_models import JobConfig
+
+    client = ArcticClientConfig(
+        model_name="model",
+        training_gpus=4,
+        training={
+            "ds_config": {"train_batch_size": 32, "train_micro_batch_size_per_gpu": micro_batch},
+            "ds_worker_config": {"attn_implementation": "eager"},
+        },
+    )
+    job = JobConfig.model_validate(client.to_onprem("training"))
+    spec = TrainingEngineSpec.from_deepspeed_config(job.ds_config, dtype="float32", world_size=4)
+    config = build_deepspeed_config(spec)
+    assert config["train_micro_batch_size_per_gpu"] == micro_batch
+    assert config["gradient_accumulation_steps"] == expected_gas
+    assert config["train_batch_size"] == 32
+
+
 def test_onprem_engine_adapter_translates_optimizer_and_preserves_scheduler_and_gas():
     ds_config = {
         "train_micro_batch_size_per_gpu": 2,
