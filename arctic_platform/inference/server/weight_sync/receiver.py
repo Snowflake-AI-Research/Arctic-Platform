@@ -514,6 +514,32 @@ def _refresh_cached_weight_copies(model) -> int:
     return refreshed
 
 
+# vLLM UnquantizedMoeBackend members whose conversion rewrites the loaded experts.
+_RELAID_OUT_EXPERT_BACKENDS = frozenset(
+    {"AITER", "FLASHINFER_CUTEDSL", "FLASHINFER_CUTLASS", "FLASHINFER_TRTLLM", "MOONEP"}
+)
+
+
+def _convert_experts_to_kernel_layout(model) -> int:
+    """Convert synced fused-MoE experts to the layout their kernel reads.
+
+    On these backends vLLM converts unquantized experts once, after the cold-start load (FlashInfer TRT-LLM
+    permutes them in place into its block layout), and a sync writes checkpoint-layout values over them, which
+    the kernel reads as garbage. vLLM's MoE method converts again when called on a weight update, keeping each
+    parameter's storage. Every sync rewrites every expert: converting experts it did not rewrite would permute
+    them twice. MoonEP cannot convert again and raises.
+    """
+    converted = 0
+    with torch.no_grad():
+        for module in model.modules():
+            method = getattr(module, "quant_method", None)
+            backend = getattr(method, "unquantized_backend", None)
+            if getattr(backend, "name", None) in _RELAID_OUT_EXPERT_BACKENDS:
+                method.process_weights_after_loading(module)
+                converted += 1
+    return converted
+
+
 def _ensure_engine_process_vllm_patches() -> None:
     require_supported_vllm_version("WeightSyncExtension")
 
@@ -711,9 +737,11 @@ class WeightSyncExtension:
                 skipped_source_names,
             ) = self._load_batched(model, engine)
         refreshed = _refresh_cached_weight_copies(model)
+        converted = _convert_experts_to_kernel_layout(model)
 
         result = self._build_result(start, mem_before, path, loaded)
         result["cached_weight_copies_refreshed"] = refreshed
+        result["moe_layers_converted"] = converted
         if recv_l2_sq is not None:
             result["recv_l2_sq"] = recv_l2_sq
         if applied_source_l2_sq is not None:
@@ -1186,6 +1214,8 @@ class WeightSyncExtension:
         if recv_l2_sq is not None:
             result["recv_l2_sq"] = recv_l2_sq
         maybe_broadcast_receiver_result(result, verifier, rank=rank)
+        # The verifier checks the bytes the loaders wrote; converting them first would read as a change after it.
+        result["moe_layers_converted"] = _convert_experts_to_kernel_layout(model)
         return result
 
     # ------------------------------------------------------------------
@@ -1382,9 +1412,11 @@ class WeightSyncExtension:
         loaded = len(all_weights)
         spec_model.load_weights(all_weights)
         refreshed = _refresh_cached_weight_copies(spec_model)
+        converted = _convert_experts_to_kernel_layout(spec_model)
 
         result = self._build_result(start, mem_before, "batched", loaded)
         result["cached_weight_copies_refreshed"] = refreshed
+        result["moe_layers_converted"] = converted
         return result
 
     # ------------------------------------------------------------------
@@ -1485,9 +1517,11 @@ class WeightSyncExtension:
             )
 
         refreshed = _refresh_cached_weight_copies(model)
+        converted = _convert_experts_to_kernel_layout(model)
         torch.cuda.synchronize()
         result = self._build_result(start, mem_before, "cuda_ipc", loaded)
         result["cached_weight_copies_refreshed"] = refreshed
+        result["moe_layers_converted"] = converted
         result["recv_l2_sq"] = recv_l2_sq.item()
         return result
 
@@ -1534,6 +1568,7 @@ class WeightSyncExtension:
             self._validate_weight_sync_names(model, validate_names, context="cuda_ipc_stream")
             # The caller passes validate_names with the last chunk only.
             result["cached_weight_copies_refreshed"] = _refresh_cached_weight_copies(model)
+            result["moe_layers_converted"] = _convert_experts_to_kernel_layout(model)
 
         torch.cuda.synchronize()
         return {
@@ -1566,9 +1601,11 @@ class WeightSyncExtension:
             loaded += 1
 
         refreshed = _refresh_cached_weight_copies(model)
+        converted = _convert_experts_to_kernel_layout(model)
         torch.cuda.synchronize()
         result = self._build_result(start, mem_before, "cpu_to_gpu", loaded)
         result["cached_weight_copies_refreshed"] = refreshed
+        result["moe_layers_converted"] = converted
         result["recv_l2_sq"] = recv_l2_sq.item()
         return result
 
