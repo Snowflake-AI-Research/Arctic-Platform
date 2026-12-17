@@ -456,20 +456,36 @@ class RecordingLogger:
         return lambda message: self.records.append((level, message))
 
 
+SYNC_TARGET = ("info", "Weight sync from JOB:training:0 to JOB:sampling:0")
+
+
+def test_every_weight_sync_logs_its_source_and_target(worker_module, load_config, replay_dict, monkeypatch):
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict))
+    worker.logger = RecordingLogger()
+    worker.training.sync_result = {"status": "ok"}
+    asyncio.run(worker.sync_weights())
+    asyncio.run(worker.sync_weights())
+    assert [record for record in worker.logger.records if record[0] == "info"] == [SYNC_TARGET, SYNC_TARGET]
+
+
 def test_the_first_weight_sync_logs_the_cache_answer(worker_module, load_config, replay_dict, monkeypatch):
     worker = make_worker(worker_module, monkeypatch, load_config(replay_dict), recompute_kv_on_update=True)
     worker.logger = RecordingLogger()
     worker.training.sync_result = {"targets": [{"recv": {"clear_cache": True}}]}
     asyncio.run(worker.sync_weights())
     asyncio.run(worker.sync_weights())
-    assert worker.logger.records == [("info", "The weight sync cleared the sampler's prefix cache")]
+    assert worker.logger.records == [
+        SYNC_TARGET,
+        ("info", "The weight sync cleared the sampler's prefix cache"),
+        SYNC_TARGET,
+    ]
     # A sampler that does not say leaves recompute_kv_on_update unchecked, which the worker warns about once.
     worker = make_worker(worker_module, monkeypatch, load_config(replay_dict), recompute_kv_on_update=True)
     worker.logger = RecordingLogger()
     worker.training.sync_result = {"status": "ok"}
     asyncio.run(worker.sync_weights())
     asyncio.run(worker.sync_weights())
-    [(level, message)] = worker.logger.records
+    [(level, message)] = [record for record in worker.logger.records if record != SYNC_TARGET]
     assert level == "warning" and "recompute_kv_on_update cannot be checked" in message
 
 

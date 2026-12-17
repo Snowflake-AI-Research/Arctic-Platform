@@ -276,4 +276,26 @@ def build_fwd_bwd_payload(
         stats["batch/num_rl_tokens"] = float(num_rl)
         stats["batch/num_ref_kl_tokens"] = float(num_ref_kl)
         stats["loss/teacher_tau"] = teacher_tau
+        stats.update(sampler_teacher_kl(samples))
     return payload, stats
+
+
+def sampler_teacher_kl(samples: Sequence[Sample]) -> dict[str, float]:
+    """``log pi_teacher - log pi_sampler`` over the ref_kl tokens: token-weighted per env, and averaged over rows
+    (each row's token mean, then the mean over rows), the weighting of the native trainer's ``ref_kl/mean``. The
+    server's ``ref_kl`` uses the trainer's log-probs and weights every token alike."""
+    per_env: dict[str, list[float]] = {}
+    row_means = []
+    for sample in samples:
+        mask = sample.ref_kl_mask[1:]
+        if sample.ref_logprobs is None or not mask.any():
+            continue
+        delta = (np.asarray(sample.ref_logprobs[1:], dtype=np.float64) - sample.inference_logprobs[1:])[mask]
+        total = per_env.setdefault(sample.env_name or "unknown", [0.0, 0.0])
+        total[0] += float(delta.sum())
+        total[1] += float(delta.size)
+        row_means.append(float(delta.mean()))
+    stats = {f"ref_kl_sampler/{env}": value / count for env, (value, count) in per_env.items()}
+    if row_means:
+        stats["ref_kl_sampler/rowmean"] = float(np.mean(row_means))
+    return stats

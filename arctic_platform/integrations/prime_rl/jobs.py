@@ -52,8 +52,16 @@ def short_state(status: Any) -> str:
     return str(status or "").lower().removeprefix("job_state_")
 
 
-def sub_job_id(job_id: str, job_type: str) -> str:
-    return f"{job_id}:{job_type}:0"
+def sub_job_id(job_id: str, job_type: str, index: int = 0) -> str:
+    return f"{job_id}:{job_type}:{index}"
+
+
+def teacher_sub_job_indices(config: CortexRLConfig) -> dict[str, int]:
+    """Each teacher's sampling sub-job in the policy's job under ``same_job``: the policy's sampler is
+    ``sampling:0``, the teachers follow in config order. Empty under ``separate``."""
+    if config.cortex.teacher_layout != "same_job":
+        return {}
+    return {teacher.name: index for index, teacher in enumerate(config.cortex.teachers, start=1)}
 
 
 def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
@@ -215,15 +223,24 @@ def _with_job_settings(body: dict[str, Any], config: CortexRLConfig) -> dict[str
 
 def job_body(config: CortexRLConfig, *, load_optimizer_states: bool = True) -> dict[str, Any]:
     """``load_optimizer_states=False`` makes a load of a resumable checkpoint restore the weights only,
-    which a checkpoint of another training GPU count needs; Cortex fixes it at creation."""
+    which a checkpoint of another training GPU count needs; Cortex fixes it at creation. Under
+    ``same_job`` the teachers' sampling sub-jobs follow the policy's (see ``teacher_sub_job_indices``)."""
     training = training_sub_job(config)
     if not load_optimizer_states:
         training["training_config"]["load_optimizer_states"] = False
-    return _with_job_settings({"sub_job_configs": [training, sampling_sub_job(config)]}, config)
+    sub_jobs = [training, sampling_sub_job(config)]
+    if config.cortex.teacher_layout == "same_job":
+        sub_jobs.extend(teacher_sub_job(config, teacher) for teacher in config.cortex.teachers)
+    return _with_job_settings({"sub_job_configs": sub_jobs}, config)
 
 
 def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
-    """A sampling-only job serving a frozen teacher, from the catalog model, a Cortex checkpoint or
+    """A sampling-only job serving a frozen teacher (the ``separate`` layout)."""
+    return _with_job_settings({"sub_job_configs": [teacher_sub_job(config, teacher)]}, config)
+
+
+def teacher_sub_job(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
+    """The sampling sub-job serving a frozen teacher, from the catalog model, a Cortex checkpoint or
     imported weights."""
     assert teacher.model is not None, "an attached teacher has no job body"
     sub_job = _sampling_sub_job(
@@ -241,7 +258,22 @@ def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> di
             "checkpoint_id": teacher.checkpoint_id,
             "source_job_id": teacher.source_job_id,
         }
-    return _with_job_settings({"sub_job_configs": [sub_job]}, config)
+    return sub_job
+
+
+def sub_job_table(config: CortexRLConfig) -> list[tuple[str, str, str, int]]:
+    """``(job, sub-job, serves, GPUs)`` of every sub-job of the job bodies, in job and sub-job order."""
+    rows = [
+        ("policy", "training:0", "training", config.cortex.training.num_gpus),
+        ("policy", "sampling:0", "policy", config.cortex.sampling.num_gpus),
+    ]
+    indices = teacher_sub_job_indices(config)
+    for teacher in config.cortex.teachers:
+        if teacher.name in indices:
+            rows.append(("policy", f"sampling:{indices[teacher.name]}", teacher.name, teacher.num_gpus))
+        elif teacher.job_id is None:
+            rows.append((f"teacher {teacher.name}", "sampling:0", teacher.name, teacher.num_gpus))
+    return rows
 
 
 def _is_transient(error: BaseException) -> bool:
@@ -324,6 +356,14 @@ class CortexJobs:
         if short_state(self.get(job_id).get("status")) in JOB_TERMINAL_STATES:
             return
         self._send("POST", f"/{job_id}:cancel")
+
+    def delete_checkpoint(self, job_id: str, checkpoint_id: str) -> None:
+        """Delete a checkpoint from a job's store; the job may have ended. One already gone (404) is done."""
+        try:
+            self._send("DELETE", f"/{job_id}/checkpoints/{checkpoint_id}")
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
 
     def wait_running(self, job_id: str, timeout: float) -> dict[str, Any]:
         logger = get_logger()

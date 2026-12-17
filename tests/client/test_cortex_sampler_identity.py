@@ -36,6 +36,7 @@ def transport():
     result = object.__new__(CortexTransport)
     result.config = CortexConfig(base_url="http://gs.test")
     result._router_replay_sampling_ids = {}
+    result._shared_sub_jobs = set()
     return result
 
 
