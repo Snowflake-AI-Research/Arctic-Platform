@@ -97,6 +97,22 @@ def _weight_sync_names_are_strict() -> bool:
     return os.environ.get("ARCTIC_WEIGHT_SYNC_STRICT_NAMES", "1") != "0"
 
 
+def _w13_interleaved(w13_layout: str | None) -> bool:
+    """Whether a sync's fused ``experts.w13_weight`` rows are the checkpoint's interleaved gate/up, as its sender says.
+
+    ``None`` and ``"halves"`` are vLLM's [gate | up]; ``model.llm.*`` names are interleaved whatever this says."""
+    if w13_layout not in (None, "halves", "interleaved"):
+        raise ValueError(f"w13_layout must be 'interleaved', 'halves' or None; got {w13_layout!r}")
+    return w13_layout == "interleaved"
+
+
+def _form_name(dtype) -> str:
+    """How a refusal names a received expert tensor's form: ``bf16 (bfloat16)``, ``mxfp8 (float8_e4m3fn)``, ..."""
+    name = str(dtype).removeprefix("torch.")
+    short = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32", "float8_e4m3fn": "mxfp8", "uint8": "mxfp8 scale"}
+    return f"{short[name]} ({name})" if name in short else name
+
+
 def _rank_holds_part_of_the_model(extension) -> bool:
     """Whether vLLM places some of this model's parameters only on other ranks of the replica.
 
@@ -676,6 +692,7 @@ class WeightSyncExtension:
         engine_only: bool = False,
         direct_mode: bool = False,
         reverse: bool = False,
+        w13_layout: str | None = None,
     ) -> dict:
         """Receive weights via NCCL and load them into the model.
 
@@ -685,6 +702,8 @@ class WeightSyncExtension:
 
         If *engine_only* is True, only the NCCL rendezvous is performed.
         If *direct_mode* is True, per-weight send/recv is used (BF16 TP=1).
+        ``w13_layout="interleaved"`` says the sender's fused ``experts.w13_weight`` rows are the checkpoint's
+        interleaved gate/up (see :func:`_w13_interleaved`); by default a w13 is vLLM's [gate | up].
 
         Every TP rank receives the full model, and ``recv_l2_sq`` is the sum of
         squares of the full tensors this rank received. The zero-copy path
@@ -708,6 +727,7 @@ class WeightSyncExtension:
         mem_before = _memory_before(self.device)
 
         tp = get_tensor_model_parallel_world_size()
+        self._sync_w13_interleaved = _w13_interleaved(w13_layout)
 
         recv_l2_sq: float | None = None
         applied_source_l2_sq: float | None = None
@@ -751,15 +771,21 @@ class WeightSyncExtension:
     # Loading strategies
     # ------------------------------------------------------------------
 
-    def _load_fp8(self, model, engine) -> tuple[int, float]:
+    def _load_fp8(self, model, engine, w13_interleaved: bool | None = None) -> tuple[int, float]:
         from arctic_platform.inference.server.weight_sync.utils import _FP8InplaceUpdater
         from arctic_platform.inference.server.weight_sync.utils import _is_lora_adapter_name
+
+        if w13_interleaved is None:
+            w13_interleaved = getattr(self, "_sync_w13_interleaved", False)
+        # Only an interleaving sender's receive names the layout, so the updater keeps the base's arguments otherwise.
+        layout = {"w13_interleaved": True} if w13_interleaved else {}
 
         updater = _FP8InplaceUpdater(
             model,
             self.model_config.dtype,
             self.device,
             source_config=getattr(self.model_config, "hf_config", None),
+            **layout,
         )
         verifier = maybe_current_broadcast_verifier()
         replay = maybe_bind_fp8_updater(
@@ -770,13 +796,16 @@ class WeightSyncExtension:
                 self.model_config.dtype,
                 self.device,
                 source_config=getattr(self.model_config, "hf_config", None),
+                **layout,
             ),
         )
         loaded = 0
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         is_omitted = _omitted_tower_matcher(model)
+        received_dtypes: dict[str, torch.dtype] = {}
         for name, tensor in engine.receive_weights():
             recv_l2_sq.add_(_tensor_l2_sq(tensor))
+            received_dtypes[name] = tensor.dtype
             if is_omitted is not None and is_omitted(name):
                 maybe_record_omitted_weight(verifier, name, tensor)
                 loaded += 1
@@ -805,6 +834,18 @@ class WeightSyncExtension:
                 message += (
                     f"\n\n{len(adapters)} of them are LoRA adapter tensors, which have no full-weight destination: "
                     "vLLM serves adapters through its LoRA manager, which weight_format='lora' loads."
+                )
+            from arctic_platform.inference.server.weight_sync.utils import _MXFP8_EXPERT_LEAVES
+
+            experts = [name for name in unplaced if name.removesuffix("_scale").endswith(_MXFP8_EXPERT_LEAVES)]
+            if experts and getattr(getattr(updater, "_mxfp8_experts", None), "active", False):
+                forms = sorted({_form_name(received_dtypes.get(name)) for name in experts})
+                message += (
+                    f"\n\nThis is an mxfp8 sampler and {len(experts)} of them are expert tensors in the "
+                    f"{', '.join(forms)} form that no MXFP8 parameter took: a w13 is taken as vLLM's [gate | up] "
+                    "unless the sender says it is the checkpoint's interleaved rows (model.llm.* names, or "
+                    "w13_layout='interleaved'); send the mxfp8 checkpoint form (model.llm.* E4M3 values with UE8M0 "
+                    "*_scale) or pass w13_layout."
                 )
             raise RuntimeError(message)
         if updater.pending:
@@ -920,6 +961,7 @@ class WeightSyncExtension:
         self,
         model,
         engine,
+        w13_interleaved: bool | None = None,
     ) -> tuple[int, float, float, dict[str, list[str]], list[str]]:
         """Batched path for TP>1 models (including FP8+TP>1) and HF-named sync.
 
@@ -949,6 +991,8 @@ class WeightSyncExtension:
         from arctic_platform.inference.server.weight_sync.utils import _ShardAwareFusedWriter
 
         writer = _ShardAwareFusedWriter(model, self.device)
+        if w13_interleaved is None:
+            w13_interleaved = getattr(self, "_sync_w13_interleaved", False)
         mxfp8_experts = None  # built on the first expert source
         refuse_unplaced = not _rank_holds_part_of_the_model(self)
         verifier = maybe_current_broadcast_verifier()
@@ -985,7 +1029,7 @@ class WeightSyncExtension:
             if mxfp8_source and mxfp8_experts is None:
                 from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
-                mxfp8_experts = _MXFP8ExpertFallback(model)
+                mxfp8_experts = _MXFP8ExpertFallback(model, w13_interleaved=w13_interleaved)
             if mxfp8_source and mxfp8_experts.takes(name, writer):
                 # Experts bound for an MXFP8 parameter go to the fallback first: it de-interleaves the checkpoint's
                 # w13 for the expert loader, where the fused writer would split the rows in halves and a BF16 load
@@ -1036,7 +1080,7 @@ class WeightSyncExtension:
             if mxfp8_experts is None:
                 from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
-                mxfp8_experts = _MXFP8ExpertFallback(model)
+                mxfp8_experts = _MXFP8ExpertFallback(model, w13_interleaved=w13_interleaved)
             if mxfp8_experts.active:
                 message += (
                     "\n\nThis is an mxfp8 sampler: its loader reported no destination for these names; send them as "
@@ -1095,6 +1139,7 @@ class WeightSyncExtension:
         bucket_size: int = 256 * 1024 * 1024,
         engine_only: bool = False,
         weight_format: str = "vllm",
+        w13_layout: str | None = None,
     ) -> dict:
         """Join the broadcast group and load weights from rank 0.
 
@@ -1104,6 +1149,11 @@ class WeightSyncExtension:
         - ``"vllm"`` (default): tensor names match
           ``vllm_model.named_parameters()``
         - ``"hf"``: tensor names match the HuggingFace checkpoint layout
+
+        ``w13_layout`` is the layout of a fused ``experts.w13_weight``: ``"interleaved"`` (the checkpoint's gate/up
+        rows interleaved) or ``"halves"`` (vLLM's [gate | up]). By default it is interleaved for ``"hf"`` (an hf
+        export carries a fused w13 only as a checkpoint that fuses it, such as Inkling 2's) and [gate | up] otherwise;
+        ``model.llm.*`` (Inkling 2 checkpoint) names are interleaved on every path.
 
         When ``envs.ARCTIC_INFERENCE_DUMP_PARAM_L2`` is set, the result also
         includes full-model and loaded-only per-parameter L2 values, the
@@ -1148,6 +1198,7 @@ class WeightSyncExtension:
         applied_source_l2_sq: float | None = None
         source_to_destinations: dict[str, list[str]] | None = None
         skipped_source_names: list[str] | None = None
+        self._sync_w13_interleaved = _w13_interleaved(w13_layout or ("interleaved" if weight_format == "hf" else None))
         if weight_format == "hf":
             path = "batched"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
