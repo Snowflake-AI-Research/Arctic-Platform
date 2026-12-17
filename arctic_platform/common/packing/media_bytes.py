@@ -28,7 +28,8 @@ processor's output for one item into the batch layout; the result replaces the b
 and grid leaves. Token counts are checked where they always are, against the grids (``media_token_spans``).
 
 vLLM is imported only when the first item is processed, so a process that never sees media bytes never loads it.
-A spec with a ``bytes_processor`` (Inkling 2's tiling) builds its items with it instead, on CPU, without vLLM.
+A spec with a ``bytes_processor`` (Inkling 2's tiling) builds its items with it instead, on CPU, without vLLM; its
+``bytes_processing_check`` refuses the media settings it cannot apply as the sampler does.
 """
 
 from __future__ import annotations
@@ -163,6 +164,8 @@ class MediaPreprocessor:
                 )
             if torch.is_tensor(items) or not isinstance(items, Sequence) or isinstance(items, (bytes, bytearray)):
                 raise MediaBatchError(f"{key} must be a list with one encoded {kind.name} per item")
+            if self.spec.bytes_processing_check is not None:
+                self.spec.bytes_processing_check(self.processing)
             values, grids = [], []
             for index, item in enumerate(items):
                 encoded = item_bytes(item, f"{key}[{index}]")

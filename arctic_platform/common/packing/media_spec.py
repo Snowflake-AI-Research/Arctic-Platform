@@ -151,6 +151,8 @@ class MediaSpec:
     * ``name`` -- the model type the spec was written for, named in its error messages.
     * ``bytes_processor(model_path, kind, data, index)`` -- one encoded item's ``(values, grid)`` in the batch
       layout, built without vLLM (``MediaPreprocessor``); None runs vLLM's processor for the model.
+    * ``bytes_processing_check(processing)`` -- refuses (``MediaBatchError``) the sampler's media settings
+      (``MediaProcessing``) that ``bytes_processor`` cannot apply as the sampler does; None checks nothing.
     * ``grid_counts_tokens`` -- the grids count language-model tokens, with no spatial merge: the merge size is 1,
       and a caller may leave it out (None); any other merge size is refused (``checked_merge_size``).
     * ``video_frames_token_id`` -- for a model that takes images only, the placeholder id a prompt marks a video
@@ -172,6 +174,7 @@ class MediaSpec:
     pixel_row_width: Optional[int] = None
     name: str = ""
     bytes_processor: Optional[Callable[[str, MediaKind, bytes, int], Tuple[Any, Any]]] = None
+    bytes_processing_check: Optional[Callable[[Any], None]] = None
     grid_counts_tokens: bool = False
     video_frames_token_id: Optional[int] = None
     prompt_placeholder_ids: Optional[Callable[[Any], Dict[str, int]]] = None
@@ -369,6 +372,12 @@ def _inkling2_bytes_processor(model_path: str, kind: MediaKind, data: bytes, ind
     return tiled_image_item(model_path, data, index)
 
 
+def _inkling2_bytes_processing_check(processing: Any) -> None:
+    from .tiles import check_tile_processing
+
+    check_tile_processing(processing)
+
+
 INKLING2_MEDIA_SPEC = MediaSpec(
     kinds=(IMAGE_MEDIA,),
     placeholder_ids=_inkling2_placeholder_ids,
@@ -379,6 +388,7 @@ INKLING2_MEDIA_SPEC = MediaSpec(
     pixel_row_width=INKLING2_PIXEL_ROW_WIDTH,
     name="inkling2",
     bytes_processor=_inkling2_bytes_processor,
+    bytes_processing_check=_inkling2_bytes_processing_check,
     grid_counts_tokens=True,
     video_frames_token_id=INKLING2_VIDEO_FRAMES_TOKEN_ID,
     prompt_placeholder_ids=_inkling2_prompt_placeholder_ids,
