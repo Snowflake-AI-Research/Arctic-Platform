@@ -21,7 +21,7 @@ budget runs out. With ``ARCTIC_PREFILL_CHUNK_ALIGN=C`` every chunk of a prompt e
 ``C`` tokens from the sequence start; a chunk that cannot reach one waits for the next step. The vLLM-aligned trainer
 (``vllm_aligned_prefill_chunk=C``) splits its prefill at the same positions.
 
-Only the plain cache mode is supported: prefix caching ("align" mode) adds stops that depend on the cache contents.
+Prefix caching on a model with Mamba layers is not supported: it adds stops that depend on the cache contents.
 """
 
 from __future__ import annotations
@@ -63,23 +63,18 @@ def ensure_aligned_prefill_chunks() -> None:
     from vllm.v1.core.sched.scheduler import Scheduler
 
     original_init = Scheduler.__init__
-    original_split = Scheduler._mamba_block_aligned_split
 
     def __init__(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        if self.cache_config.mamba_cache_mode == "align":
-            raise ValueError(f"{ENV_VAR} does not support prefix caching (mamba_cache_mode='align')")
-        self._arctic_plain_mamba_split = not self.need_mamba_block_aligned_split
+        # vLLM sets this for a model with Mamba layers under prefix caching.
+        if self.need_mamba_block_aligned_split:
+            raise ValueError(f"{ENV_VAR} does not support prefix caching on a model with Mamba layers")
         # The scheduler calls the split hook only when this is set.
         self.need_mamba_block_aligned_split = True
 
     def _mamba_block_aligned_split(
         self, request, num_new_tokens, num_new_local_computed_tokens=0, num_external_computed_tokens=0
     ):
-        if not getattr(self, "_arctic_plain_mamba_split", False):
-            num_new_tokens = original_split(
-                self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
-            )
         start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
         return aligned_chunk_tokens(start, num_new_tokens, prefill_end, alignment)
