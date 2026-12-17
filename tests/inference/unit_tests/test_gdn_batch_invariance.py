@@ -68,6 +68,13 @@ def fake_modules(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, qwen3_5_model.__name__, qwen3_5_model)
     sys.modules["vllm.models.qwen3_5.nvidia"].model = qwen3_5_model
+    gdn_layer = types.ModuleType("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
+    gdn_layer.gdn_prefill_conv_supported = lambda *args: True
+    for name in ("vllm.model_executor", "vllm.model_executor.layers", "vllm.model_executor.layers.mamba",
+                 "vllm.model_executor.layers.mamba.gdn"):  # fmt: skip
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, gdn_layer.__name__, gdn_layer)
+    sys.modules["vllm.model_executor.layers.mamba.gdn"].qwen_gdn_linear_attn = gdn_layer
 
     monkeypatch.setattr(gdn_batch_invariance, "_PINNED", False)
     monkeypatch.setattr(gdn_batch_invariance, "_APPLIED", False)
@@ -113,3 +120,10 @@ def test_qwen3_5_keeps_its_tensor_parallel_all_reduce_out_of_the_norms(fake_modu
     assert gdn_batch_invariance.unfuse_qwen3_5_allreduce_norm() is True
     assert model.flashinfer_trtllm_fused_allreduce_norm is None
     assert gdn_batch_invariance.unfuse_qwen3_5_allreduce_norm() is False
+
+
+def test_a_prefill_only_step_keeps_the_conv_apart_from_the_post_conv_prep(fake_modules):
+    gdn_layer = sys.modules["vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"]
+    assert gdn_batch_invariance.unfuse_gdn_prefill_conv() is True
+    assert gdn_layer.gdn_prefill_conv_supported(object(), object(), object(), 128, 128) is False
+    assert gdn_batch_invariance.unfuse_gdn_prefill_conv() is False
