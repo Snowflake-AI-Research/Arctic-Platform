@@ -521,6 +521,14 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
         return f"failed: {exc!r}"
 
 
+def _serves_quantized_inkling2(model_config: Any) -> bool:
+    """Whether the engine's model config is vLLM's Inkling 2 with quantized (NVFP4 / MXFP8) routed experts."""
+    hf_config = getattr(model_config, "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or ()
+    inkling2 = any(name.startswith("Inkling2") for name in architectures)
+    return inkling2 and getattr(model_config, "quantization", None) is not None
+
+
 class InferenceWorker(StreamingWorkerMixin):
     """Hosts an in-process vLLM AsyncLLM engine. ``ReplicaPool`` runs it as a Ray actor."""
 
@@ -1061,6 +1069,29 @@ class InferenceWorker(StreamingWorkerMixin):
 
     def get_state(self) -> str:
         return self.state.value
+
+    async def weight_export_layout(self) -> str | None:
+        """The export layout a trainer should send this worker's full-weight sync in (``WeightSyncExtension.
+        weight_export_layout``): ``"mxfp8"`` for Inkling 2 MXFP8 experts, ``None`` when the model sets none.
+
+        Only a quantized Inkling 2 (from the model config: its architecture and quantization) is asked, of the
+        engine's own workers, which hold the served parameters and so tell MXFP8 experts from NVFP4 ones; every
+        other model answers ``None`` with no RPC. A quantized Inkling 2 whose engine cannot answer raises: a sync
+        into it could not pick its layout."""
+        if self.llm is None:
+            raise RuntimeError("weight_export_layout: the engine is not up")
+        if not _serves_quantized_inkling2(self.llm.model_config):
+            return None
+        rpc = getattr(self.llm, "collective_rpc", None)
+        if rpc is None:
+            raise RuntimeError(
+                "weight_export_layout: this quantized Inkling 2 engine has no collective_rpc, so its expert precision "
+                "(and a full-weight sync's layout) cannot be read"
+            )
+        layouts = set(await rpc("weight_export_layout"))
+        if len(layouts) != 1:
+            raise RuntimeError(f"weight_export_layout: the engine's workers disagree: {sorted(map(str, layouts))}")
+        return layouts.pop()
 
     def media_modalities(self) -> dict[str, int]:
         """``{modality: placeholder token id}`` for each modality this worker's ``generate`` decodes.
