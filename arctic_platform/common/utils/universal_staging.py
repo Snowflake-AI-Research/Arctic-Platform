@@ -31,7 +31,8 @@ which a process holding CUDA and NCCL state must not.
 
 The kernel's ``fs.aio-max-nr`` (65536 by default) caps the async I/O slots of all processes together. A handle of
 intra-op parallelism ``p`` takes ``(p + 1) * QUEUE_DEPTH`` of them and a reader holds two handles, so a worker takes 768
-and the main process 3456: 40320 with ``WORKERS`` workers. Fewer workers start when fewer slots are free.
+and the main process 3456: 40320 with ``WORKERS`` workers. Fewer workers start when fewer slots are free; when
+they do not hold the main process and one worker, the page-cache path runs instead.
 """
 
 from __future__ import annotations
@@ -67,6 +68,7 @@ _NOT_ELIGIBLE_EXIT = 3
 _AIO_MAX_NR, _AIO_NR = "/proc/sys/fs/aio-max-nr", "/proc/sys/fs/aio-nr"
 
 WORKERS = 48
+MEMORY_SHARE = 0.5  # of the available host memory the staging buffers may lock
 # A worker's handle parallelism, fill threads and write window; one worker holds a handle, a reader and two windows.
 WORKER_PAR, WORKER_THREADS, WORKER_WINDOW = 1, 2, 64 << 20
 # The same for the process that saves the model states while the workers run.
@@ -76,7 +78,7 @@ _BLOCK = 4096  # O_DIRECT alignment of a window
 
 
 class NotEligible(RuntimeError):
-    """The checkpoint cannot be staged this way; the caller takes the page-cache path."""
+    """The checkpoint cannot be staged this way on this host; the caller takes the page-cache path."""
 
 
 def unavailable_reason() -> str | None:
@@ -201,21 +203,30 @@ def _free_aio_slots() -> int | None:
 
 
 def _worker_count(tasks: list[tuple]) -> int:
-    """Workers for ``tasks``: at most ``WORKERS``, one per usable CPU and per task, and as many as host memory and the
-    free async I/O slots hold beside the main process's.
+    """Workers for ``tasks``: at most ``WORKERS``, one per usable CPU and per task, and as many as ``MEMORY_SHARE`` of the
+    available host memory and the free async I/O slots hold beside the main process's. The rest of the memory is left
+    to what the buffers do not count: each worker's own pages and the trainer's.
 
     A worker's reader keeps a buffer as large as the largest task it has read, beside its write windows. The main
-    process holds two write windows and its reader's two source buffers of about a window each."""
+    process holds two write windows and its reader's two source buffers of about a window each.
+
+    Raises ``NotEligible`` when host memory or the free async I/O slots do not hold one worker."""
     from arctic_platform.common.utils import universal_checkpoint as uc
 
     workers = max(1, min(WORKERS, uc._usable_cpus(), len(tasks)))
     memory = uc._available_memory_bytes()
     if memory is not None and tasks:
         largest = max(sum(size for _, _, size, _, _ in specs) for *_, specs in tasks)
-        workers = max(1, min(workers, max(0, memory - 4 * MAIN_WINDOW) // (largest + 2 * WORKER_WINDOW)))
+        fit = max(0, int(memory * MEMORY_SHARE) - 4 * MAIN_WINDOW) // (largest + 2 * WORKER_WINDOW)
+        if fit < 1:
+            raise NotEligible(f"{memory} bytes of available memory do not hold a staging worker for {largest} bytes")
+        workers = min(workers, fit)
     slots = _free_aio_slots()
     if slots is not None:
-        workers = max(1, min(workers, (slots - _aio_slots(MAIN_PAR)) // _aio_slots(WORKER_PAR)))
+        fit = (slots - _aio_slots(MAIN_PAR)) // _aio_slots(WORKER_PAR)
+        if fit < 1:
+            raise NotEligible(f"{slots} free fs.aio-max-nr slots do not hold the staging processes")
+        workers = min(workers, fit)
     return workers
 
 
@@ -224,16 +235,22 @@ def _die_with_parent(parent: int) -> None:
 
     The stage runs in its own session, which a launcher's kill of the job's process group does not reach, and a parent
     that is killed does not run the cleanup that would stop it."""
-    with contextlib.suppress(OSError, AttributeError):
-        ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
-    if os.getppid() != parent:  # the parent exited before the death signal was set
+    try:
+        failed = (
+            ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, ctypes.c_ulong(signal.SIGKILL), 0, 0, 0) != 0
+        )
+    except (OSError, AttributeError):  # no prctl: not Linux
+        failed = False
+    # A process that cannot be tied to its parent would outlive a killed trainer: stop, and the stage falls back.
+    if failed or os.getppid() != parent:  # or the parent exited before the death signal was set
         os._exit(1)
 
 
 def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> tuple[list[dict], dict]:
     """``universal_checkpoint.stage_autoep_input`` with DeepNVMe; returns the layer metadata and the I/O totals.
 
-    Raises ``NotEligible`` when a shard's tensors are not standalone contiguous storages."""
+    Raises ``NotEligible``, before writing anything, when a shard's tensors are not standalone contiguous storages or
+    the host cannot hold a staging worker."""
     import torch
     from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX
     from deepspeed.checkpoint.constants import AUTOEP_LAYERS_KEY
@@ -253,7 +270,6 @@ def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> t
             if storage_offset != 0 or stride != expected.stride() or records[rank][name][1] != expected.nbytes:
                 raise NotEligible(f"{name!r} in expert shard {rank} is not a standalone contiguous storage")
 
-    uc._link_source_files(src_tag_dir, staging_dir)
     tasks = []
     for layer in layers:
         prefix, num_local = layer[AUTOEP_EXPERT_KEY_PREFIX], layer[AUTOEP_NUM_LOCAL_EXPERTS]
@@ -265,8 +281,9 @@ def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> t
                 specs.append((weight, offset, size, dtype, shape))
             tasks.append((staging_dir, expert_shards[rank], prefix, layer["moe_layer_id"], rank, num_local, specs))
 
-    planned = time.monotonic()
     workers = _worker_count(tasks)
+    uc._link_source_files(src_tag_dir, staging_dir)
+    planned = time.monotonic()
     # A worker that dies fails the futures with BrokenProcessPool; with multiprocessing.Pool its task would never return.
     with ProcessPoolExecutor(
         workers,

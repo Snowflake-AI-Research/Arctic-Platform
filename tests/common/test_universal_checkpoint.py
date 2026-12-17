@@ -105,6 +105,17 @@ _STUB_STAGE_CLI = """
     with mock.patch.object(universal_staging, "stage", stage):
         universal_staging.main()
 """
+_INELIGIBLE_STAGE_CLI = """
+    from unittest import mock
+
+    from arctic_platform.common.utils import universal_staging
+
+    def stage(src, staging, shards):
+        raise universal_staging.NotEligible("a shard is a view")
+
+    with mock.patch.object(universal_staging, "stage", stage):
+        universal_staging.main()
+"""
 _FAILING_STAGE_CLI = """
     import os, sys
 
@@ -774,6 +785,21 @@ class TestAutoEPStaging(TestCasePlus):
         self.assertEqual(layers, [{"src": str(src), "staging": str(staging), "shards": shards}])
         self.assertEqual(sorted(os.listdir(root)), [TAG, "latest"])
 
+    def test_a_checkpoint_the_staging_cli_cannot_stage_falls_back_quietly(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src, staging = root / TAG, root / "staging"
+        _write_expert_parallel_checkpoint(src)
+        with (
+            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            _staging_cli_runs(self.get_env(), _INELIGIBLE_STAGE_CLI),
+            self.assertLogs(universal_staging.logger, level="INFO") as logs,
+        ):
+            layers = universal_staging.stage_in_subprocess(str(src), str(staging), _expert_shard_paths(src))
+        self.assertIsNone(layers)
+        self.assertEqual([r.levelname for r in logs.records], ["INFO"])
+        self.assertIn("a shard is a view", logs.output[0])
+        self.assertEqual(sorted(os.listdir(root)), [TAG, "latest"])
+
     def test_a_staging_cli_that_exits_without_a_result_falls_back(self):
         root = Path(self.get_auto_remove_tmp_dir())
         src = root / TAG
@@ -884,10 +910,14 @@ class TestAutoEPStaging(TestCasePlus):
         for memory, slots, task_count, workers in (
             (None, None, 100, 48),
             (None, None, 3, 3),
-            (10880 << 20, None, 100, 8),  # (10880 MiB - the main process's 1 GiB) // (1 GiB + 128 MiB) per worker
-            (1 << 20, None, 100, 1),
+            # (half of 21760 MiB - the main process's 1 GiB) // (1 GiB + 128 MiB) per worker
+            (21760 << 20, None, 100, 8),
+            (4 << 30, None, 100, "available memory"),
             (None, 65536, 100, 48),
             (None, 10000, 100, 8),  # (10000 - 3456 for the main process) // 768 per worker
+            (None, 4224, 100, 1),
+            (1 << 20, None, 100, "available memory"),
+            (None, 4223, 100, "fs.aio-max-nr"),
         ):
             with (
                 self.subTest(memory=memory, slots=slots, task_count=task_count),
@@ -895,7 +925,11 @@ class TestAutoEPStaging(TestCasePlus):
                 mock.patch.object(uc, "_available_memory_bytes", return_value=memory),
                 mock.patch.object(universal_staging, "_free_aio_slots", return_value=slots),
             ):
-                self.assertEqual(universal_staging._worker_count(tasks[:task_count]), workers)
+                if isinstance(workers, str):
+                    with self.assertRaisesRegex(universal_staging.NotEligible, workers):
+                        universal_staging._worker_count(tasks[:task_count])
+                else:
+                    self.assertEqual(universal_staging._worker_count(tasks[:task_count]), workers)
 
     def test_the_page_cache_path_says_why_deepnvme_was_not_used(self):
         root = Path(self.get_auto_remove_tmp_dir())
