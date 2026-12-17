@@ -29,7 +29,15 @@ _LOSS_AGG_MODE = dict(
     sequence_mean="seq-mean-token-mean",
     seq_mean_token_sum_norm="seq-mean-token-sum-norm",
 )
-_POLICY_LOSS_TYPES = ("regular", "gspo")
+_POLICY_LOSS_TYPES = ("regular", "gspo", "importance_sampling")
+# Cortex's GRPO loss clips the ratio at [1 - eps_clip, 1 + eps_clip_higher]; bounds this wide leave Tinker's
+# unclipped importance-sampling loss.
+_UNCLIPPED = 1e9
+
+
+def uses_sampler_logprobs(cfg: Any) -> bool:
+    """True when the policy ratio is taken against the sampler's logprobs rather than the trainer's own."""
+    return cfg.trainer.algorithm.policy_loss_type == "importance_sampling"
 
 
 def grpo_processing_config(cfg: Any) -> dict[str, Any]:
@@ -43,6 +51,8 @@ def grpo_processing_config(cfg: Any) -> dict[str, Any]:
     )
     if algo.policy_loss_type == "gspo":
         loss_config["importance_sampling_level"] = "sequence"
+    if uses_sampler_logprobs(cfg):
+        loss_config.update(eps_clip=_UNCLIPPED, eps_clip_higher=_UNCLIPPED)
     return loss_config
 
 

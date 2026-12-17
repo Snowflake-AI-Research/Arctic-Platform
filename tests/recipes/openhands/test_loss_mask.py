@@ -88,6 +88,14 @@ def test_gspo_config_is_sequence_level():
     assert config["entropy_coeff"] == 0.0
 
 
+def test_importance_sampling_is_an_unclipped_token_ratio():
+    config = grpo_processing_config(_cfg(policy_loss_type="importance_sampling"))
+    assert "importance_sampling_level" not in config
+    assert config["eps_clip"] >= 1e6
+    assert config["eps_clip_higher"] >= 1e6
+    validate_openhands_cfg(_cfg(policy_loss_type="importance_sampling"))
+
+
 def test_validate_accepts_the_recipe_and_rejects_a_second_update():
     validate_openhands_cfg(_cfg())
     cfg = _cfg()

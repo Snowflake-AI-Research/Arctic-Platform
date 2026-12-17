@@ -57,6 +57,7 @@ from arctic_platform.integrations.harness.generator import Grade
 from arctic_platform.integrations.harness.generator import _detail_means
 from arctic_platform.integrations.harness.generator import rows_for_rollout
 from arctic_platform.integrations.harness.generator import trajectory_payload
+from arctic_platform.integrations.harness.tokens import batch_logprobs
 
 logger = logging.getLogger(__name__)
 
@@ -796,7 +797,7 @@ class HarborHubGenerator:
             loss_masks=[row["loss_mask"] for row in rows],
             stop_reasons=[row["stop_reason"] for row in rows],
             rollout_metrics=metrics,
-            rollout_logprobs=None,
+            rollout_logprobs=batch_logprobs(rows),
             is_last_step=is_last_step if self._step_wise else None,
         )
 

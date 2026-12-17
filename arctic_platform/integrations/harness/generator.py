@@ -32,7 +32,9 @@ from typing import Any
 from typing import Callable
 from typing import Protocol
 
+from arctic_platform.integrations.harness.episodes import sampled_logprobs
 from arctic_platform.integrations.harness.episodes import training_sequences
+from arctic_platform.integrations.harness.tokens import batch_logprobs
 from arctic_platform.integrations.harness.tokens import masked_row
 
 logger = logging.getLogger(__name__)
@@ -109,11 +111,19 @@ def rows_for_rollout(
     sequences = training_sequences(episodes, step_wise) if len(episodes) > 0 else []
     if len(sequences) == 0:
         eos = tokenizer.eos_token_id or 0
-        row = masked_row([eos], [eos], [0], 0.0, grade.reward_detail, True)
+        row = masked_row([eos], [eos], [0], 0.0, grade.reward_detail, True, logprobs=[0.0])
         row["stop_reason"] = "error"
         return [row]
     return [
-        masked_row(prompt_ids, response_ids, mask, grade.reward, grade.reward_detail, grade.exhausted)
+        masked_row(
+            prompt_ids,
+            response_ids,
+            mask,
+            grade.reward,
+            grade.reward_detail,
+            grade.exhausted,
+            logprobs=sampled_logprobs(episodes, prompt_ids, response_ids),
+        )
         for prompt_ids, response_ids, mask in sequences
     ]
 
@@ -222,7 +232,7 @@ class HarnessGenerator:
             loss_masks=[row["loss_mask"] for row in rows],
             stop_reasons=[row["stop_reason"] for row in rows],
             rollout_metrics=metrics,
-            rollout_logprobs=None,
+            rollout_logprobs=batch_logprobs(rows),
             is_last_step=is_last_step if self._step_wise else None,
         )
         return output

@@ -263,6 +263,23 @@ def sampled_mask(episodes: list[Episode], prompt_ids: list[int], response_ids: l
     return mask[len(prompt_ids) :]
 
 
+def sampled_logprobs(episodes: list[Episode], prompt_ids: list[int], response_ids: list[int]) -> list[float] | None:
+    """The sampler's logprob on each response token :func:`sampled_mask` marks, 0.0 elsewhere.
+
+    None if an episode that counts toward the sequence came back without logprobs.
+    """
+    full = list(prompt_ids) + list(response_ids)
+    values = [0.0] * len(full)
+    for episode in episodes:
+        sampled = list(episode.prompt_token_ids) + list(episode.response_token_ids)
+        if full[: len(sampled)] != sampled:
+            continue
+        if episode.logprobs is None or len(episode.logprobs) != len(episode.response_token_ids):
+            return None
+        values[len(episode.prompt_token_ids) : len(sampled)] = [float(v) for v in episode.logprobs]
+    return values[len(prompt_ids) :]
+
+
 def sequence_from_chain(chain: list[Episode]) -> tuple[list[int], list[int], list[int]]:
     """First prompt, every later token the last prompt still contains, and the mask."""
     first = list(chain[0].prompt_token_ids)
