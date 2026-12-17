@@ -334,7 +334,8 @@ def stage_autoep_input(src_tag_dir: str, staging_dir: str, expert_shards: Sequen
 
     With a DeepSpeed that has the DeepNVMe zip writer and ``FastFileReader``, the files are written by
     ``universal_staging`` with O_DIRECT, in parallel, and the result is the same tensors under the same names; any
-    other case, or a failure of that path, takes the page-cache path below.
+    other case, or a failure of that path, takes the page-cache path below. A failed attempt whose partial staging
+    directory cannot be removed raises instead.
     """
     import torch
     from deepspeed.checkpoint.constants import AUTOEP_EXPERT_KEY_PREFIX

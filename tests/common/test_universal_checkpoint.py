@@ -180,17 +180,16 @@ class _PlainAio:
     def save(self, obj, path, src_path=None):
         import torch
 
-        # torch.save writes a view's whole storage; FastFileWriter.save writes only the view.
-        torch.save({k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in obj.items()}, path)
+        torch.save(obj, path)
         self.files += 1
 
 
-def _staging_cli_runs(script: str, *args: str):
-    """Make ``stage_in_subprocess`` run ``script`` with ``args`` and the staging CLI's arguments."""
+def _staging_cli_runs(env: dict, script: str, *args: str):
+    """Make ``stage_in_subprocess`` run ``script`` with ``args`` and the staging CLI's arguments, in ``env``."""
     popen = subprocess.Popen
 
     def run(cmd, **kwargs):
-        return popen([sys.executable, "-c", textwrap.dedent(script), *args, *cmd[3:]], **kwargs)
+        return popen([sys.executable, "-c", textwrap.dedent(script), *args, *cmd[3:]], env=env, **kwargs)
 
     return mock.patch.object(universal_staging.subprocess, "Popen", side_effect=run)
 
@@ -753,7 +752,7 @@ class TestAutoEPStaging(TestCasePlus):
         expected_layers, expected = self._stage_page_cache(root, src)
         with (
             mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-            _staging_cli_runs(_FAILING_STAGE_CLI),
+            _staging_cli_runs(self.get_env(), _FAILING_STAGE_CLI),
             self.assertLogs(universal_staging.logger, level="WARNING") as logs,
         ):
             layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
@@ -768,7 +767,7 @@ class TestAutoEPStaging(TestCasePlus):
         shards = _expert_shard_paths(src)
         with (
             mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-            _staging_cli_runs(_STUB_STAGE_CLI),
+            _staging_cli_runs(self.get_env(), _STUB_STAGE_CLI),
             self.assertLogs(universal_staging.logger, level="INFO"),
         ):
             layers = universal_staging.stage_in_subprocess(str(src), str(staging), shards)
@@ -783,7 +782,7 @@ class TestAutoEPStaging(TestCasePlus):
             with (
                 self.subTest(result=result),
                 mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-                _staging_cli_runs(_RESULTLESS_STAGE_CLI, result),
+                _staging_cli_runs(self.get_env(), _RESULTLESS_STAGE_CLI, result),
                 self.assertLogs(universal_staging.logger, level="WARNING") as logs,
             ):
                 staged = universal_staging.stage_in_subprocess(
@@ -802,7 +801,7 @@ class TestAutoEPStaging(TestCasePlus):
             mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
             mock.patch.object(universal_staging, "_STALL_S", 5),
             mock.patch.object(universal_staging, "_POLL_S", 0.1),
-            _staging_cli_runs(_STUCK_STAGE_CLI, str(pid_file)),
+            _staging_cli_runs(self.get_env(), _STUCK_STAGE_CLI, str(pid_file)),
             self.assertLogs(universal_staging.logger, level="WARNING") as logs,
         ):
             staged = universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
@@ -825,7 +824,9 @@ class TestAutoEPStaging(TestCasePlus):
             mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
             mock.patch.object(universal_staging, "_STALL_S", 3),
             mock.patch.object(universal_staging, "_POLL_S", 0.1),
-            _staging_cli_runs(_SLOW_STAGE_CLI, "20"),  # 5 s of writes into one file, a chunk every 0.25 s
+            _staging_cli_runs(
+                self.get_env(), _SLOW_STAGE_CLI, "20"
+            ),  # 5 s of writes into one file, a chunk every 0.25 s
             self.assertLogs(universal_staging.logger, level="WARNING") as logs,
         ):
             universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
@@ -843,7 +844,12 @@ class TestAutoEPStaging(TestCasePlus):
 
     def test_a_staging_process_dies_with_its_parent(self):
         parent = subprocess.run(
-            [sys.executable, "-c", textwrap.dedent(_ORPHANED_WORKER)], capture_output=True, text=True, check=True
+            [sys.executable, "-c", textwrap.dedent(_ORPHANED_WORKER)],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=self.get_env(),
+            timeout=60,  # the orphan holds the pipe open if it outlives its parent
         )
         self._assert_exits(int(parent.stdout))
 
@@ -878,7 +884,7 @@ class TestAutoEPStaging(TestCasePlus):
         for memory, slots, task_count, workers in (
             (None, None, 100, 48),
             (None, None, 3, 3),
-            (10 << 30, None, 100, 8),  # (10 GiB - the main process's 512 MiB) // (1 GiB + 128 MiB) per worker
+            (10880 << 20, None, 100, 8),  # (10880 MiB - the main process's 1 GiB) // (1 GiB + 128 MiB) per worker
             (1 << 20, None, 100, 1),
             (None, 65536, 100, 48),
             (None, 10000, 100, 8),  # (10000 - 3456 for the main process) // 768 per worker
@@ -917,11 +923,32 @@ class TestAutoEPStaging(TestCasePlus):
         wide = {w: torch.cat([shards[0][f"{_EXPERTS}.{w}"]] * 2) for w in _EXPERT_SHAPES}
         torch.save({f"{_EXPERTS}.{w}": wide[w][:2] for w in _EXPERT_SHAPES}, _expert_shard_paths(src)[0])
         expected_layers, expected = self._stage_page_cache(root, src)
-        with self.assertLogs(universal_staging.logger, level="WARNING") as logs:
+        with self.assertLogs(universal_staging.logger, level="INFO") as logs:
             layers = uc.stage_autoep_input(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(logs.records[0].levelname, "INFO")
         self.assertIn("not a standalone contiguous storage", logs.output[0])
         self.assertEqual(layers, expected_layers)
         self._assert_same_staging(root / "staging", expected)
+
+    def test_shards_that_are_views_are_refused_before_staging(self):
+        import torch
+
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        shards = _write_expert_parallel_checkpoint(src)
+        wide = {w: torch.cat([shards[0][f"{_EXPERTS}.{w}"]] * 2) for w in _EXPERT_SHAPES}
+        for name, views in (
+            ("a slice of a larger storage", {f"{_EXPERTS}.{w}": wide[w][:2] for w in _EXPERT_SHAPES}),
+            ("a view at an offset", {f"{_EXPERTS}.{w}": wide[w][2:] for w in _EXPERT_SHAPES}),
+        ):
+            torch.save(views, _expert_shard_paths(src)[0])
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(universal_staging.NotEligible, "not a standalone contiguous storage"),
+            ):
+                universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
+            self.assertFalse((root / "staging").exists())
 
 
 @require_deepspeed

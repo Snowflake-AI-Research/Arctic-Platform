@@ -22,8 +22,9 @@ from many worker processes at once. The model states are saved the same way, the
 The staged files hold the same tensors under the same names.
 
 It needs a DeepSpeed whose ``FastFileWriter.save`` takes a ``source`` and which has ``deepspeed.io.FastFileReader``. Without
-one, or when the async_io op cannot load, or when a shard's tensors are not standalone contiguous storages, or when
-anything fails, ``stage_in_subprocess`` returns ``None`` and the caller stages through the page cache.
+one, or when the async_io op cannot load, or when a shard's tensors are not standalone contiguous storages, or when the
+staging subprocess fails, loses a worker, stalls or leaves no readable result, ``stage_in_subprocess`` returns ``None``
+and the caller stages through the page cache. It raises if the partial staging directory cannot be removed.
 
 The work runs in a subprocess for the reason ``convert_to_universal`` runs the converter in one: it forks workers,
 which a process holding CUDA and NCCL state must not.
@@ -62,10 +63,11 @@ _STALL_S = 600
 _POLL_S = 10
 _REMOVE_S = 60  # how long to retry removing a failed stage's directory while its killed workers finish their writes
 _PR_SET_PDEATHSIG = 1
+_NOT_ELIGIBLE_EXIT = 3
 _AIO_MAX_NR, _AIO_NR = "/proc/sys/fs/aio-max-nr", "/proc/sys/fs/aio-nr"
 
 WORKERS = 48
-# A worker's handle parallelism, fill threads and write window; one worker holds a handle, a reader and a window.
+# A worker's handle parallelism, fill threads and write window; one worker holds a handle, a reader and two windows.
 WORKER_PAR, WORKER_THREADS, WORKER_WINDOW = 1, 2, 64 << 20
 # The same for the process that saves the model states while the workers run.
 MAIN_PAR, MAIN_THREADS, MAIN_WINDOW = 8, 8, 256 << 20
@@ -371,7 +373,8 @@ def _remove_staging(staging_dir: str) -> None:
 
 def stage_in_subprocess(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> list[dict] | None:
     """``stage`` in a subprocess. Returns the layer metadata, or ``None`` with nothing left in ``staging_dir`` when
-    this DeepSpeed cannot do it or the attempt fails, in which case the caller stages through the page cache.
+    this DeepSpeed cannot do it or the attempt fails, in which case the caller stages through the page cache. Raises
+    ``RuntimeError`` if a failed attempt's ``staging_dir`` cannot be removed.
 
     The caller validates the checkpoint first (``universal_checkpoint._staging_inputs``), so a failure here is one of
     this path's, not of the checkpoint."""
@@ -396,6 +399,9 @@ def stage_in_subprocess(src_tag_dir: str, staging_dir: str, expert_shards: Seque
                 result = json.load(f)
             logger.info("staged %s with DeepNVMe: %s", src_tag_dir, result["totals"])
             return result["layers"]
+        elif proc.returncode == _NOT_ELIGIBLE_EXIT:
+            logger.info("staging %s through the page cache: %s", src_tag_dir, output.strip())
+            return None
         else:
             reason = f"exit {proc.returncode}:\n{output}"
     except (OSError, ValueError, KeyError) as e:
@@ -419,7 +425,11 @@ def main() -> None:
     parser.add_argument("--shards", nargs="+", required=True)
     args = parser.parse_args()
     _die_with_parent(args.parent)
-    layers, totals = stage(args.src, args.staging, args.shards)
+    try:
+        layers, totals = stage(args.src, args.staging, args.shards)
+    except NotEligible as e:
+        print(e)
+        sys.exit(_NOT_ELIGIBLE_EXIT)
     with open(args.result, "w", encoding="utf-8") as f:
         json.dump({"layers": layers, "totals": totals}, f)
 
