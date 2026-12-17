@@ -54,6 +54,23 @@ def test_served_lora_names_moves_trainer_roots_under_a_multimodal_wrapper():
     assert names == [SERVED_NAME, SERVED_NAME]
 
 
+def test_served_lora_names_moves_lm_head_under_a_multimodal_wrapper():
+    lm_head_name = "base_model.model.lm_head.lora_A.weight"
+    served_lm_head_name = "base_model.model.language_model.lm_head.lora_A.weight"
+
+    multimodal = nn.Module()
+    multimodal.language_model = nn.Module()
+    multimodal.language_model.model = _decoder()
+    assert _extension(multimodal).served_lora_names([lm_head_name, served_lm_head_name]) == [
+        served_lm_head_name,
+        served_lm_head_name,
+    ]
+
+    dense = nn.Module()
+    dense.model = _decoder()
+    assert _extension(dense).served_lora_names([lm_head_name]) == [lm_head_name]
+
+
 def test_served_lora_names_keeps_a_dense_models_names():
     served = nn.Module()
     served.model = _decoder()
