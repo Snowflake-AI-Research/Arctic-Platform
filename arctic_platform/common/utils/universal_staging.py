@@ -28,15 +28,16 @@ anything fails, ``stage_in_subprocess`` returns ``None`` and the caller stages t
 The work runs in a subprocess for the reason ``convert_to_universal`` runs the converter in one: it forks workers,
 which a process holding CUDA and NCCL state must not.
 
-Each DeepNVMe handle and reader takes ``QUEUE_DEPTH`` slots per thread of the kernel's ``fs.aio-max-nr`` (65536 by
-default), which caps the slots of all processes together, so ``WORKERS`` workers need the small queue depth and
-parallelism set below.
+The kernel's ``fs.aio-max-nr`` (65536 by default) caps the async I/O slots of all processes together. A handle of
+intra-op parallelism ``p`` takes ``(p + 1) * QUEUE_DEPTH`` of them and a reader holds two handles, so a worker takes 768
+and the main process 3456: 40320 with ``WORKERS`` workers. Fewer workers start when fewer slots are free.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import inspect
 import json
 import logging
@@ -46,6 +47,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -55,9 +57,12 @@ logger = logging.getLogger(__name__)
 _MODULE = "arctic_platform.common.utils.universal_staging"
 _RESULT_SUFFIX = ".staging-result.json"
 _OUTPUT_TAIL_CHARS = 4000
-# A stage still running after the larger of these, the latter at its shards' size, is stuck: the page cache takes over.
-_MIN_TIMEOUT_S = 600
-_MIN_BYTES_PER_S = 256 << 20
+# A stage whose staging directory has not grown for _STALL_S, checked every _POLL_S, is stuck: the page cache takes over.
+_STALL_S = 600
+_POLL_S = 10
+_REMOVE_S = 60  # how long to retry removing a failed stage's directory while its killed workers finish their writes
+_PR_SET_PDEATHSIG = 1
+_AIO_MAX_NR, _AIO_NR = "/proc/sys/fs/aio-max-nr", "/proc/sys/fs/aio-nr"
 
 WORKERS = 48
 # A worker's handle parallelism, fill threads and write window; one worker holds a handle, a reader and a window.
@@ -83,6 +88,12 @@ def unavailable_reason() -> str | None:
         return f"this DeepSpeed has no deepspeed.io.FastFileReader or FastFileWriter ({e})"
     if "source" not in inspect.signature(FastFileWriter.save).parameters:
         return "this DeepSpeed's FastFileWriter.save takes no source"
+    try:
+        from deepspeed.git_version_info import installed_ops
+    except ImportError:
+        installed_ops = {}
+    if installed_ops.get("async_io"):
+        return None  # a prebuilt op loads without the compiler and libaio headers is_compatible's test build needs
     try:
         compatible = AsyncIOBuilder().is_compatible(False)
     except Exception as e:  # an op builder that cannot probe this system
@@ -174,8 +185,22 @@ def _stage_task(task: tuple) -> tuple[int, int, int]:
     return sum(size for _, _, size, _, _ in specs), os.getpid(), aio.files
 
 
+def _aio_slots(par: int) -> int:
+    """``fs.aio-max-nr`` slots of a process's handle and reader of intra-op parallelism ``par``."""
+    return 3 * (par + 1) * QUEUE_DEPTH
+
+
+def _free_aio_slots() -> int | None:
+    try:
+        with open(_AIO_MAX_NR, encoding="utf-8") as limit, open(_AIO_NR, encoding="utf-8") as used:
+            return int(limit.read()) - int(used.read())
+    except (OSError, ValueError):
+        return None
+
+
 def _worker_count(tasks: list[tuple]) -> int:
-    """Workers for ``tasks``: at most ``WORKERS``, one per usable CPU and per task, and as many as host memory holds.
+    """Workers for ``tasks``: at most ``WORKERS``, one per usable CPU and per task, and as many as host memory and the
+    free async I/O slots hold beside the main process's.
 
     A worker's reader keeps a buffer as large as the largest task it has read, beside its write windows."""
     from arctic_platform.common.utils import universal_checkpoint as uc
@@ -184,8 +209,22 @@ def _worker_count(tasks: list[tuple]) -> int:
     memory = uc._available_memory_bytes()
     if memory is not None and tasks:
         largest = max(sum(size for _, _, size, _, _ in specs) for *_, specs in tasks)
-        workers = max(1, min(workers, memory // (largest + 2 * WORKER_WINDOW)))
+        workers = max(1, min(workers, max(0, memory - 2 * MAIN_WINDOW) // (largest + 2 * WORKER_WINDOW)))
+    slots = _free_aio_slots()
+    if slots is not None:
+        workers = max(1, min(workers, (slots - _aio_slots(MAIN_PAR)) // _aio_slots(WORKER_PAR)))
     return workers
+
+
+def _die_with_parent(parent: int) -> None:
+    """Have the kernel kill this process when ``parent`` exits.
+
+    The stage runs in its own session, which a launcher's kill of the job's process group does not reach, and a parent
+    that is killed does not run the cleanup that would stop it."""
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+    if os.getppid() != parent:  # the parent exited before the death signal was set
+        os._exit(1)
 
 
 def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> tuple[list[dict], dict]:
@@ -226,7 +265,12 @@ def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> t
     planned = time.monotonic()
     workers = _worker_count(tasks)
     # A worker that dies fails the futures with BrokenProcessPool; with multiprocessing.Pool its task would never return.
-    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork")) as pool:
+    with ProcessPoolExecutor(
+        workers,
+        mp_context=multiprocessing.get_context("fork"),
+        initializer=_die_with_parent,
+        initargs=(os.getpid(),),
+    ) as pool:
         futures = [pool.submit(_stage_task, task) for task in tasks]
         try:
             state[AUTOEP_LAYERS_KEY] = layers
@@ -257,15 +301,48 @@ def stage(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> t
     return layers, totals
 
 
-def _timeout_s(expert_shards: Sequence[str]) -> float:
-    return max(_MIN_TIMEOUT_S, sum(os.path.getsize(path) for path in expert_shards) / _MIN_BYTES_PER_S)
+def _staged_size(staging_dir: str) -> tuple[int, int]:
+    """Entries in ``staging_dir`` and their bytes."""
+    entries = size = 0
+    with contextlib.suppress(FileNotFoundError), os.scandir(staging_dir) as scan:
+        for entry in scan:
+            entries += 1
+            with contextlib.suppress(FileNotFoundError):
+                size += entry.stat(follow_symlinks=False).st_size
+    return entries, size
+
+
+def _wait_while_staging(proc: subprocess.Popen, staging_dir: str) -> bool:
+    """Wait for ``proc`` to exit; ``True``, with ``proc`` still running, once ``staging_dir`` stops growing."""
+    progress, since = None, time.monotonic()
+    while True:
+        try:
+            proc.wait(timeout=_POLL_S)
+            return False
+        except subprocess.TimeoutExpired:
+            pass
+        current = _staged_size(staging_dir)
+        if current != progress:
+            progress, since = current, time.monotonic()
+        elif time.monotonic() - since >= _STALL_S:
+            return True
 
 
 def _kill_process_group(proc: subprocess.Popen) -> None:
     """Kill ``proc`` and the workers it forked, which would go on writing into the staging directory."""
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGKILL)
-    proc.communicate()
+    proc.wait()
+
+
+def _remove_staging(staging_dir: str) -> None:
+    """Remove ``staging_dir``, retrying while a killed worker finishes the write it was in."""
+    deadline = time.monotonic() + _REMOVE_S
+    while True:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        if not os.path.lexists(staging_dir) or time.monotonic() > deadline:
+            return
+        time.sleep(1)
 
 
 def stage_in_subprocess(src_tag_dir: str, staging_dir: str, expert_shards: Sequence[str]) -> list[dict] | None:
@@ -280,22 +357,23 @@ def stage_in_subprocess(src_tag_dir: str, staging_dir: str, expert_shards: Seque
         return None
     result_path = staging_dir.rstrip("/") + _RESULT_SUFFIX
     cmd = [sys.executable, "-m", _MODULE, "--src", src_tag_dir, "--staging", staging_dir, "--result", result_path]
-    cmd += ["--shards", *expert_shards]
-    timeout = _timeout_s(expert_shards)
+    cmd += ["--parent", str(os.getpid()), "--shards", *expert_shards]
     proc = None
     try:
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True
-        )
-        output, _ = proc.communicate(timeout=timeout)
-        if proc.returncode == 0:
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            stalled = _wait_while_staging(proc, staging_dir)
+            log.seek(0)
+            output = log.read()[-_OUTPUT_TAIL_CHARS:]
+        if stalled:
+            reason = f"{staging_dir} did not grow for {_STALL_S}s:\n{output}"
+        elif proc.returncode == 0:
             with open(result_path, encoding="utf-8") as f:
                 result = json.load(f)
             logger.info("staged %s with DeepNVMe: %s", src_tag_dir, result["totals"])
             return result["layers"]
-        reason = f"exit {proc.returncode}:\n{output[-_OUTPUT_TAIL_CHARS:]}"
-    except subprocess.TimeoutExpired:
-        reason = f"still running after {timeout:.0f}s"
+        else:
+            reason = f"exit {proc.returncode}:\n{output}"
     except (OSError, ValueError, KeyError) as e:
         reason = repr(e)
     finally:
@@ -304,7 +382,7 @@ def stage_in_subprocess(src_tag_dir: str, staging_dir: str, expert_shards: Seque
         with contextlib.suppress(FileNotFoundError):
             os.remove(result_path)
     logger.warning("DeepNVMe staging of %s failed, staging through the page cache instead: %s", src_tag_dir, reason)
-    shutil.rmtree(staging_dir, ignore_errors=True)
+    _remove_staging(staging_dir)
     return None
 
 
@@ -313,8 +391,10 @@ def main() -> None:
     parser.add_argument("--src", required=True)
     parser.add_argument("--staging", required=True)
     parser.add_argument("--result", required=True)
+    parser.add_argument("--parent", type=int, required=True)
     parser.add_argument("--shards", nargs="+", required=True)
     args = parser.parse_args()
+    _die_with_parent(args.parent)
     layers, totals = stage(args.src, args.staging, args.shards)
     with open(args.result, "w", encoding="utf-8") as f:
         json.dump({"layers": layers, "totals": totals}, f)

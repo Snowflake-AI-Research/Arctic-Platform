@@ -56,8 +56,11 @@ def _expert_shard_paths(tag_dir: Path) -> list[str]:
     return [str(tag_dir / f"experts_ep_rank_{rank:03d}.pt") for rank in range(2)]
 
 
-def _write_expert_parallel_checkpoint(tag_dir: Path, dp: int = 2, edp_groups=None) -> dict:
-    """A DP ``dp`` x EP 2 checkpoint with two local experts per rank; returns each EP rank's expert tensors.
+def _write_expert_parallel_checkpoint(
+    tag_dir: Path, dp: int = 2, edp_groups=None, num_layers: int = 1, dtype=None
+) -> dict:
+    """A DP ``dp`` x EP 2 checkpoint with ``num_layers`` MoE layers of two local experts per rank, in ``dtype``
+    (default float32); returns each EP rank's expert tensors.
 
     ``edp_groups`` defaults to DeepSpeed's expert-data-parallel groups, EP rank r's replicas being ranks r, r + 2, ...
     """
@@ -65,7 +68,10 @@ def _write_expert_parallel_checkpoint(tag_dir: Path, dp: int = 2, edp_groups=Non
 
     from arctic_platform.common.utils import expert_parallel_checkpoint as epc
 
-    param_shapes = [{"dense.weight": (4, 4)}, {f"{_EXPERTS}.{w}": shape for w, shape in _EXPERT_SHAPES.items()}]
+    names = {
+        f"layers.{layer}.mlp.experts.{w}": shape for layer in range(num_layers) for w, shape in _EXPERT_SHAPES.items()
+    }
+    param_shapes = [{"dense.weight": (4, 4)}, names]
     _write_checkpoint(tag_dir, dp=dp, param_shapes=param_shapes, module={"dense.weight": torch.zeros(4, 4)})
     if edp_groups is None:
         edp_groups = [list(range(r, dp, 2)) for r in range(2)]
@@ -73,7 +79,14 @@ def _write_expert_parallel_checkpoint(tag_dir: Path, dp: int = 2, edp_groups=Non
     shards = {}
     for rank, path in enumerate(_expert_shard_paths(tag_dir)):
         shards[rank] = {
-            f"{_EXPERTS}.{w}": torch.arange(torch.Size(shape).numel(), dtype=torch.float32).view(shape) + 100 * rank
+            f"layers.{layer}.mlp.experts.{w}": (
+                (
+                    torch.arange(torch.Size(shape).numel(), dtype=torch.float32).view(shape)
+                    + 100 * rank
+                    + 1000 * layer
+                ).to(dtype or torch.float32)
+            )
+            for layer in range(num_layers)
             for w, shape in _EXPERT_SHAPES.items()
         }
         torch.save(shards[rank], path)
@@ -110,15 +123,61 @@ _RESULTLESS_STAGE_CLI = """
 _STUCK_STAGE_CLI = """
     import os, sys, time
 
-    os.makedirs(sys.argv[sys.argv.index("--staging") + 1])
     worker = os.fork()
     if worker == 0:
         time.sleep(600)
         os._exit(0)
     with open(sys.argv[1], "w") as f:
         f.write(str(worker))
+    os.makedirs(sys.argv[sys.argv.index("--staging") + 1])
     time.sleep(600)
 """
+_SLOW_STAGE_CLI = """
+    import os, sys, time
+
+    staging = sys.argv[sys.argv.index("--staging") + 1]
+    os.makedirs(staging)
+    for i in range(int(sys.argv[1])):
+        time.sleep(0.25)
+        open(os.path.join(staging, str(i)), "w").close()
+    print("staged slowly")
+    sys.exit(1)
+"""
+_ORPHANED_WORKER = """
+    import os, sys, time
+
+    from arctic_platform.common.utils import universal_staging
+
+    parent = os.getpid()
+    worker = os.fork()
+    if worker == 0:
+        universal_staging._die_with_parent(parent)
+        time.sleep(600)
+        os._exit(0)
+    print(worker, flush=True)
+    time.sleep(1)
+"""
+
+
+class _PlainAio:
+    """``universal_staging._Aio`` with plain reads and ``torch.save``, for a machine without DeepNVMe."""
+
+    files = 0
+
+    def read_ranges(self, path, ranges):
+        import numpy as np
+
+        with open(path, "rb") as f:
+            return [
+                np.frombuffer(os.pread(f.fileno(), size, offset), dtype=np.uint8).copy() for offset, size in ranges
+            ]
+
+    def save(self, obj, path, src_path=None):
+        import torch
+
+        # torch.save writes a view's whole storage; FastFileWriter.save writes only the view.
+        torch.save({k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in obj.items()}, path)
+        self.files += 1
 
 
 def _staging_cli_runs(script: str, *args: str):
@@ -736,19 +795,56 @@ class TestAutoEPStaging(TestCasePlus):
         pid_file = root / "worker.pid"
         with (
             mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
-            mock.patch.object(universal_staging, "_timeout_s", return_value=2),
+            mock.patch.object(universal_staging, "_STALL_S", 5),
+            mock.patch.object(universal_staging, "_POLL_S", 0.1),
             _staging_cli_runs(_STUCK_STAGE_CLI, str(pid_file)),
             self.assertLogs(universal_staging.logger, level="WARNING") as logs,
         ):
             staged = universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
         self.assertIsNone(staged)
-        self.assertIn("still running after 2s", logs.output[0])
+        self.assertIn("did not grow for 5s", logs.output[0])
         self.assertFalse((root / "staging").exists())
-        worker = int(pid_file.read_text(encoding="utf-8"))
+        self._assert_exits(int(pid_file.read_text(encoding="utf-8")))
+
+    def _assert_exits(self, pid: int) -> None:
         deadline = time.monotonic() + 10
-        while _running(worker) and time.monotonic() < deadline:
+        while _running(pid) and time.monotonic() < deadline:
             time.sleep(0.1)
-        self.assertFalse(_running(worker))
+        self.assertFalse(_running(pid))
+
+    def test_a_staging_that_keeps_writing_is_not_stopped(self):
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src)
+        with (
+            mock.patch.object(universal_staging, "unavailable_reason", return_value=None),
+            mock.patch.object(universal_staging, "_STALL_S", 1),
+            mock.patch.object(universal_staging, "_POLL_S", 0.1),
+            _staging_cli_runs(_SLOW_STAGE_CLI, "12"),  # 3 s of writes, a file every 0.25 s
+            self.assertLogs(universal_staging.logger, level="WARNING") as logs,
+        ):
+            universal_staging.stage_in_subprocess(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertIn("exit 1:\nstaged slowly", logs.output[0])
+
+    def test_a_staging_process_dies_with_its_parent(self):
+        parent = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(_ORPHANED_WORKER)], capture_output=True, text=True, check=True
+        )
+        self._assert_exits(int(parent.stdout))
+
+    def test_staging_without_deepnvme_writes_what_the_page_cache_path_writes(self):
+        import torch
+
+        root = Path(self.get_auto_remove_tmp_dir())
+        src = root / TAG
+        _write_expert_parallel_checkpoint(src, num_layers=2, dtype=torch.bfloat16)
+        expected_layers, expected = self._stage_page_cache(root, src)
+        aio = _PlainAio()
+        with mock.patch.object(universal_staging, "_aio_for_process", return_value=aio):
+            layers, totals = universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
+        self.assertEqual(layers, expected_layers)
+        self.assertEqual(totals["files"], 2 * 4 + 1)  # two layers of four experts, and the model states
+        self._assert_same_staging(root / "staging", expected)
 
     def test_a_dead_staging_worker_fails_the_stage_instead_of_hanging(self):
         root = Path(self.get_auto_remove_tmp_dir())
@@ -762,13 +858,21 @@ class TestAutoEPStaging(TestCasePlus):
         ):
             universal_staging.stage(str(src), str(root / "staging"), _expert_shard_paths(src))
 
-    def test_staging_workers_fit_in_host_memory(self):
+    def test_staging_workers_fit_in_host_memory_and_async_io_slots(self):
         tasks = [("staging", "shard", "prefix", 0, rank, 2, [("w1", 0, 1 << 30, None, None)]) for rank in range(100)]
-        for memory, task_count, workers in ((None, 100, 48), (None, 3, 3), (10 << 30, 100, 8), (1 << 20, 100, 1)):
+        for memory, slots, task_count, workers in (
+            (None, None, 100, 48),
+            (None, None, 3, 3),
+            (10 << 30, None, 100, 8),  # (10 GiB - the main process's 512 MiB) // (1 GiB + 128 MiB) per worker
+            (1 << 20, None, 100, 1),
+            (None, 65536, 100, 48),
+            (None, 10000, 100, 8),  # (10000 - 3456 for the main process) // 768 per worker
+        ):
             with (
-                self.subTest(memory=memory, task_count=task_count),
+                self.subTest(memory=memory, slots=slots, task_count=task_count),
                 mock.patch.object(uc, "_usable_cpus", return_value=64),
                 mock.patch.object(uc, "_available_memory_bytes", return_value=memory),
+                mock.patch.object(universal_staging, "_free_aio_slots", return_value=slots),
             ):
                 self.assertEqual(universal_staging._worker_count(tasks[:task_count]), workers)
 
