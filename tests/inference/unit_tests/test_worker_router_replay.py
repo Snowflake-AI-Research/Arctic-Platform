@@ -58,6 +58,32 @@ async def test_cancelled_request_releases_an_evicted_prefix():
     assert cache.stats()["bytes_in_use"] == 0
 
 
+@pytest.mark.asyncio
+async def test_media_decode_receives_tokenizer_and_releases_an_evicted_prefix(monkeypatch):
+    cache = RouterReplayCacheTX("cpu", max_bytes=16)
+    cache.put("parent", torch.ones((4, 1, 1), dtype=torch.uint8))
+    worker = InferenceWorker()
+    worker.state = WorkerLifecycleState.READY
+    worker._router_replay_tx = cache
+    worker._force_routes_enabled, worker._route_layers = True, 1
+    tokenizer = object()
+    worker.llm = SimpleNamespace(model_config=object(), renderer=object(), get_tokenizer=lambda: tokenizer)
+
+    async def fail_decode(prompt, config, renderer, *, get_tokenizer):
+        assert get_tokenizer() is tokenizer
+        cache.discard(["parent"])
+        assert cache.stats()["bytes_in_use"] == 4
+        raise ValueError("media decode failed")
+
+    monkeypatch.setattr(worker_module, "to_engine_prompt", fail_decode)
+    prompt = {"prompt_token_ids": [1, 2, 3, 4, 5], "multi_modal_data": {"video": [b"clip"]}}
+    params = {"max_tokens": 1, "dss_sample_id": "trajectory", "dss_router_replay_id": "child",
+              "extra_args": {"dss_router_replay_prefix_id": "parent"}}
+    with pytest.raises(ValueError, match="media decode failed"):
+        await worker.generate(prompt, params)
+    assert cache.stats()["bytes_in_use"] == 0
+
+
 class _Cache:
     def __init__(self):
         self.puts = []

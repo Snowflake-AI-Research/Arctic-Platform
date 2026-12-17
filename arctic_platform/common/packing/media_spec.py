@@ -34,7 +34,10 @@ The Inkling 2 entry (``inkling2``): images only, cut by its processor into 40x40
 tile, so its grid ``[1, ceil(H / 40), ceil(W / 40)]`` counts tokens (``t * h * w``, no merge) and each token's pixel
 row is ``40 * 40 * 3`` values; one placeholder per token (the config's ``image_token_id``, top level or under
 ``text_config``, else the processor's 200054) with no start or end token; ``"1d"`` positions, an arange per packed
-row in which image tokens take ordinary sequential positions. Its images are tiled on CPU (``tiles.py``).
+row in which image tokens take ordinary sequential positions. Its images are tiled on CPU (``tiles.py``). Inkling 2
+takes no video, but the inference server serves a video to it as timestamped frames: per frame picked by the engine's
+video loader, ``<{t:.1f} seconds>`` (``frame_timestamp_text``) then the frame as an image. A prompt marks such a video
+with ``video_frames_token_id`` (200055).
 
 These model types have a forward that reads ``[4, B, T]`` M-RoPE ``position_ids`` and takes
 both ``pixel_values`` and ``pixel_values_videos``: ``qwen4_exp``, ``qwen4_moe`` and ``qwen3_5_moe`` on Arctic modeling,
@@ -124,6 +127,9 @@ class MediaSpec:
       layout, built without vLLM (``MediaPreprocessor``); None runs vLLM's processor for the model.
     * ``grid_counts_tokens`` -- the grids count language-model tokens, with no spatial merge: the merge size is 1,
       and a caller may leave it out (None); any other merge size is refused (``checked_merge_size``).
+    * ``video_frames_token_id`` -- for a model that takes images only, the placeholder id a prompt marks a video
+      with when the server serves that video as timestamped frames (``frames_prompt_ids``): each frame its
+      ``frame_timestamp_text`` then one image placeholder. It never reaches the engine. None: no video.
     """
 
     kinds: Tuple[MediaKind, ...]
@@ -137,6 +143,7 @@ class MediaSpec:
     name: str = ""
     bytes_processor: Optional[Callable[[str, MediaKind, bytes, int], Tuple[Any, Any]]] = None
     grid_counts_tokens: bool = False
+    video_frames_token_id: Optional[int] = None
 
     def __post_init__(self) -> None:
         names = [kind.name for kind in self.kinds]
@@ -148,6 +155,8 @@ class MediaSpec:
             )
         if self.pixel_row_width is not None and int(self.pixel_row_width) < 1:
             raise ValueError(f"a media spec's pixel_row_width must be at least 1, got {self.pixel_row_width}")
+        if self.video_frames_token_id is not None and (VIDEO_MEDIA.name in names or IMAGE_MEDIA.name not in names):
+            raise ValueError("only a media spec that takes images and no video can take video as frames")
 
     def checked_merge_size(self, spatial_merge_size: Optional[int]) -> Optional[int]:
         """The merge size to check this spec's grids at: ``spatial_merge_size`` as given, or 1 for a spec whose grids
@@ -269,6 +278,32 @@ INKLING2_PIXEL_ROW_WIDTH = INKLING2_TILE_SIZE * INKLING2_TILE_SIZE * 3
 INKLING2_IMAGE_TOKEN_ID = 200054
 
 
+# The placeholder a prompt marks an Inkling 2 video with (``<|unused_200055|>``): the server turns each into the
+# video's timestamped frames, so the engine never sees it. Not the image's 200054, so that a prompt's images and videos
+# keep their order.
+INKLING2_VIDEO_FRAMES_TOKEN_ID = 200055
+
+
+def frame_timestamp_text(frame_index: int, fps: float) -> str:
+    """The text before a video frame served as an image: ``<{t:.1f} seconds>``, t = the frame's index / the fps."""
+    if not fps or fps <= 0:
+        raise ValueError(f"a video served as frames needs a positive fps, got {fps}")
+    return f"<{frame_index / fps:.1f} seconds>"
+
+
+def frames_prompt_ids(frame_indices: Any, fps: float, image_token_id: int, encode: Callable[[str], Any]) -> list:
+    """A video's prompt ids as timestamped frames, one image placeholder per frame (unexpanded).
+
+    Per frame, in order: ``encode(frame_timestamp_text(index, fps))`` (the model's tokenizer, no special tokens),
+    then ``image_token_id``; the engine expands each placeholder to the frame's tokens.
+    """
+    ids: list = []
+    for index in frame_indices:
+        ids.extend(int(token) for token in encode(frame_timestamp_text(int(index), fps)))
+        ids.append(int(image_token_id))
+    return ids
+
+
 def _inkling2_placeholder_ids(config: Any) -> Dict[str, int]:
     ids = config_placeholder_ids(config)
     return {"image": ids.get("image", INKLING2_IMAGE_TOKEN_ID)}
@@ -291,6 +326,7 @@ INKLING2_MEDIA_SPEC = MediaSpec(
     name="inkling2",
     bytes_processor=_inkling2_bytes_processor,
     grid_counts_tokens=True,
+    video_frames_token_id=INKLING2_VIDEO_FRAMES_TOKEN_ID,
 )
 
 # Model types with the Qwen-VL layout whose forward takes images and videos and reads [4, B, T] M-RoPE positions;
