@@ -443,7 +443,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         sliced = hidden_states[:, slice_indices, :]
         sliced_labels = labels[:, slice_indices] if labels is not None else None
-        if type(self.lm_head) is nn.Linear:
+        base_lm_head = self.lm_head.get_base_layer() if hasattr(self.lm_head, "get_base_layer") else self.lm_head
+        if type(base_lm_head) is nn.Linear:
             return PrimeLmOutput(logits=self.lm_head(sliced))
         return self.lm_head(sliced, sliced_labels, temperature=temperature)
 
