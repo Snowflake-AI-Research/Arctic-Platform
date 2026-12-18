@@ -72,7 +72,6 @@ class ForwardBackwardMeta(BaseModel):
 
     balance_batch: BalanceBatch = None
     zorro_train_enable: StrictBool | None = None
-    post_output_rows: list[StrictInt] | None = None
 
     @model_validator(mode="after")
     def _require_zorro_keys(self) -> Self:
@@ -98,6 +97,8 @@ class ForwardBackwardProcessing(BaseModel):
 
     # A registered name or a dotted import path.
     loss_fn: StrictStr
+    # Request rows whose post outputs are returned; None means all rows.
+    post_output_rows: list[StrictInt] | None = None
 
 
 class ForwardBackwardRequest(BaseModel):

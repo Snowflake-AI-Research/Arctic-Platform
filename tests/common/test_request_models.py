@@ -22,6 +22,7 @@ import torch
 from pydantic import ValidationError
 
 from arctic_platform.common.request_models import ForwardBackwardMeta
+from arctic_platform.common.request_models import ForwardBackwardProcessing
 from arctic_platform.common.request_models import validate_balance_batch
 from arctic_platform.common.request_models import validate_forward_backward_request
 
@@ -63,9 +64,9 @@ def test_balance_batch_accepts_booleans_none_and_missing(meta):
 
 @pytest.mark.parametrize("rows", [[1.0], ["1"], [True]])
 def test_post_output_rows_are_strict_ints(rows):
-    assert ForwardBackwardMeta(post_output_rows=[0, 3]).post_output_rows == [0, 3]
+    assert ForwardBackwardProcessing(loss_fn="grpo", post_output_rows=[0, 3]).post_output_rows == [0, 3]
     with pytest.raises(ValidationError, match="post_output_rows"):
-        ForwardBackwardMeta(post_output_rows=rows)
+        ForwardBackwardProcessing(loss_fn="grpo", post_output_rows=rows)
 
 
 @pytest.mark.parametrize("processing", [{}, {"loss_fn": None}, {"post": ["compute_logprobs"]}, None])
