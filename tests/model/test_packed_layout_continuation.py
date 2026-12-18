@@ -955,6 +955,51 @@ def test_hf_gated_delta_net_without_the_root_handoff_does_not_match(hf_flash_ref
     assert (_run(model, _hf_logits, batch, scored, shared)[0] - rows[0]).abs().max() > 1e-4
 
 
+def test_qwen3_5_with_a_vision_tower_refuses_sharing(hf_flash_reference, gdn_reference):
+    """``load_huggingface`` builds Qwen3.5 checkpoints as ``ForConditionalGeneration``; the vision tower has no path."""
+    from transformers import Qwen3_5Config
+    from transformers import Qwen3_5ForConditionalGeneration
+
+    config = Qwen3_5Config(
+        text_config=dict(
+            vocab_size=VOCAB,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=HEAD_DIM,
+            layer_types=["linear_attention", "full_attention"],
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=4,
+            linear_value_head_dim=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            max_position_embeddings=128,
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=16,
+            num_heads=2,
+            out_hidden_size=32,
+            patch_size=2,
+            spatial_merge_size=1,
+            temporal_patch_size=1,
+            in_channels=3,
+            num_position_embeddings=16,
+        ),
+    )
+    model = _hf_model(Qwen3_5ForConditionalGeneration, config)
+    assert gated_delta_net.apply_gated_delta_net_prefix_continuation(model) == 1
+    batch, groups, scored, (shared, unshared) = _gdn_batch("qwen3_5")
+    with using_layout(model, unshared):
+        pass
+    with pytest.raises(ValueError, match="Qwen3_5VisionAttention"):
+        with using_layout(model, shared):
+            pass
+
+
 def _custom_qwen3_5_moe(monkeypatch):
     monkeypatch.setenv("TILELANG_CACHE_DIR", "/tmp/tilelang-cache")
     # Plain imports: a regression that breaks them must fail the tests, not skip them.

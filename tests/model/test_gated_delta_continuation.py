@@ -561,6 +561,20 @@ def test_sp1_adapter_runs_the_stock_forward_with_a_cache_and_an_unshared_stash(v
     assert model.linear_attn.stock_calls == 1
 
 
+def test_sp1_adapter_runs_the_stock_forward_on_an_unshared_call_when_the_kernels_cannot_continue(monkeypatch):
+    from arctic_platform.common.packing.layout import using_layout
+
+    hidden, layout = _sharing_rows()
+    unshared = PackedLayout.build(layout.row_index.ge(0).long(), [[0], [1]], [0, 0])
+    packed = unshared.pack(hidden).unsqueeze(0)
+    model = _hybrid()
+    reason = "prefix sharing needs causal-conv1d's causal_conv1d_fn with seq_idx"
+    monkeypatch.setattr(gated_delta_net, "prefix_continuation_kernel_blocker", lambda conv, rule: reason)
+    with using_layout(model, unshared):
+        model.linear_attn(packed, cu_seq_lens_q=unshared.cu_seqlens)
+    assert model.linear_attn.stock_calls == 1
+
+
 @pytest.mark.parametrize("model_name", ["qwen3_5", "qwen3_5_moe", "qwen3_next"])
 def test_adapter_reads_the_cache_argument_name_the_installed_transformers_uses(model_name):
     import importlib

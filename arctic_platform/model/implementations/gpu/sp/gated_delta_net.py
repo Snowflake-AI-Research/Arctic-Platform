@@ -398,9 +398,9 @@ def _build_continuation(layout: PackedLayout, kernel_size: int) -> GatedDeltaCon
         carry_index=torch.cat(carry),
         carry_cu_seqlens=F.pad(torch.tensor(carry_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32), (1, 0)),
         keep_index=torch.cat(keep),
-        root_cu_seqlens=layout.cu_seqlens[: num_roots + 1].to(torch.int32),
-        continuation_cu_seqlens=(layout.cu_seqlens[num_roots:] - root_tokens).to(torch.int32),
-        parent=layout.parent[num_roots:].to(torch.long),
+        root_cu_seqlens=layout.cu_seqlens[: num_roots + 1].cpu().to(torch.int32),
+        continuation_cu_seqlens=(layout.cu_seqlens[num_roots:].cpu() - root_tokens).to(torch.int32),
+        parent=layout.parent[num_roots:].cpu().to(torch.long),
         root_tokens=root_tokens,
     )
 
@@ -1160,6 +1160,17 @@ def _adapt_gated_delta_net_module(
             f"GatedDeltaNet value heads ({num_value_heads}) must be divisible by key heads ({num_key_heads})"
         )
 
+    kernels_ready: list[bool] = []
+
+    def unshared_call_has_kernels() -> bool:
+        # The packed path needs the same kernels a sharing call does (the rule takes cu_seqlens, the convolution
+        # takes seq_idx); without them the stock forward, which has its own fallbacks, runs.
+        if not kernels_ready:
+            kernels_ready.append(
+                prefix_continuation_kernel_blocker(original_causal_convolution, original_gated_delta_rule) is None
+            )
+        return kernels_ready[0]
+
     def forward(self, *args, **kwargs):
         hidden_states = _hidden_states_from_call(args, kwargs)
         cache = next((kwargs[name] for name in _CACHE_ARGUMENT_NAMES if kwargs.get(name) is not None), None)
@@ -1172,7 +1183,12 @@ def _adapt_gated_delta_net_module(
             if process_group is None:
                 # The stock forward resets state only at cu_seq_lens_q the caller passes; an unshared stash that is
                 # exactly this call gives its own segments instead.
-                if stash is None or cache is not None or tuple(hidden_states.shape[:2]) != (1, stash.num_tokens):
+                if (
+                    stash is None
+                    or cache is not None
+                    or tuple(hidden_states.shape[:2]) != (1, stash.num_tokens)
+                    or not unshared_call_has_kernels()
+                ):
                     return type(self).forward(self, *args, **kwargs)
                 layout = stash
         if cache is not None:
@@ -1319,9 +1335,10 @@ def apply_gated_delta_net_sequence_parallelism(model: nn.Module, process_group, 
 def apply_gated_delta_net_prefix_continuation(model: nn.Module) -> int:
     """Install the GatedDeltaNet adapter at SP=1 and return the count of adapted modules.
 
-    Calls with no layout stashed, with a cache, or under an unshared layout that is not exactly the call run each
-    module's stock forward. An unshared layout that is exactly the call gives the stock numerics its own segments.
-    A cache under a sharing layout raises. Calls under a sharing layout run the packed path in stock numerics (Q/K repeated to the value heads, beta as
+    Calls with no layout stashed, with a cache, or under an unshared layout that is not exactly the call (or when
+    the installed kernels lack ``cu_seqlens`` / ``seq_idx``) run each module's stock forward. An unshared layout
+    that is exactly the call gives the stock numerics its own segments. A cache under a sharing layout raises.
+    Calls under a sharing layout run the packed path in stock numerics (Q/K repeated to the value heads, beta as
     ``b.sigmoid()`` in ``b``'s dtype, so an fp32 ``in_proj_b`` output hook still applies), with boundaries from
     the layout and each continuation resuming its root.
     """
@@ -1337,7 +1354,7 @@ def apply_gated_delta_net_prefix_continuation(model: nn.Module) -> int:
             _adapt_gated_delta_net_module(module, None, fp32_beta=False, stock_numerics=True)
         except RuntimeError as exc:
             # The stock forward still runs; prefix sharing refuses an unadapted GatedDeltaNet.
-            logger.info("GatedDeltaNet %s keeps its stock forward without prefix continuation: %s", name, exc)
+            logger.warning("GatedDeltaNet %s keeps its stock forward without prefix continuation: %s", name, exc)
             continue
         adapted += 1
     return adapted

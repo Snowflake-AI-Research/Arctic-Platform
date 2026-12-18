@@ -17,8 +17,9 @@
 
 Pack/unpack gathers from one source row per packed token so a shared position is not
 last-write-wins and is not gradient-counted once per row. ``layout.cu_seqlens`` are
-attention segments, not loss rows. Sharing-on supports token-mean loss aggregation and token-level importance
-sampling only, and refuses a model with ``torch.compile``'d modules.
+attention segments, not loss rows. Sharing-on supports token-mean loss aggregation and token-level reductions
+only (no per-sequence sums over ``cu_seqlens``). Any non-``None`` layout, shared or not, refuses a model with
+``torch.compile``'d modules.
 
 Lifetime: :func:`using_layout` is the only way to activate a layout. It must wrap forward,
 loss, and backward of one model call. Entering with a sharing layout validates every
@@ -46,9 +47,9 @@ thread may run a model forward while a context is active: code with no module to
 An unshared layout refuses nothing that runs packed today (padded calls, SP shards, SDPA, caches)
 except a ``torch.compile``'d model (:func:`require_uncompiled`), and it only supplies the segments it knows
 where the call is exactly the layout's tokens: ``cu_seqlens_from_position_ids`` returns them for the layout's
-own positions, and
-Arctic-Platform SDPA (:func:`dense_causal_attention`) attends within each segment instead of
-across the whole packed call. Other calls behave as they do with no layout.
+own positions, Arctic-Platform SDPA (:func:`dense_causal_attention`) attends within each segment instead of
+across the whole packed call, and the SP=1 GatedDeltaNet adapter resets its state at each segment. Other calls
+behave as they do with no layout.
 
 Every model that runs while a sharing context is active needs its own :func:`using_layout` (an
 unshared layout is fine). Arctic-Platform attention (flash or SDPA), the GatedDeltaNet adapters,
@@ -182,6 +183,20 @@ def active_layout_requires_token_level_importance_sampling() -> None:
     """
     if prefix_sharing_active():
         raise ValueError("prefix sharing only supports importance_sampling_level='token'; got 'sequence'")
+
+
+def require_no_packed_per_sequence_reduction(what: str) -> None:
+    """Refuse a per-sequence reduction over the caller's ``cu_seqlens`` while a sharing layout is active.
+
+    Every such reduction (sequence statistics of a ratio mask, ECHO observation counts, sequence-level importance
+    sampling) sums loss tokens inside the caller's segments. Under a layout those segments are the layout's
+    attention segments, not loss rows, and nothing yet ties a caller's ``cu_seqlens`` to them.
+    """
+    if prefix_sharing_active():
+        raise ValueError(
+            f"prefix sharing does not support {what}: it reduces over the caller's cu_seqlens segments, which "
+            "under a layout are attention segments, not loss rows"
+        )
 
 
 def require_no_prefix_sharing(what: str) -> None:

@@ -671,6 +671,22 @@ def test_sequence_level_importance_sampling_refused_when_sharing():
     _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
 
 
+def test_per_sequence_sums_over_cu_seqlens_refused_when_sharing():
+    from arctic_platform.rl.processors.functional import _packed_per_sequence_sums
+
+    values = torch.ones(6)
+    cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
+    _, shared = _shared_layout()
+    unshared = PackedLayout.build(_rows([4, 4])["attention_mask"], [[0], [1]], [0, 0], _rows([4, 4])["position_ids"])
+    _packed_per_sequence_sums(cu_seqlens, values)
+    with using_layout(FlashAttention(), unshared):
+        _packed_per_sequence_sums(cu_seqlens, values)
+    with using_layout(FlashAttention(), shared):
+        with pytest.raises(ValueError, match="per-sequence sums over packed tokens"):
+            _packed_per_sequence_sums(cu_seqlens, values)
+    _packed_per_sequence_sums(cu_seqlens, values)
+
+
 @pytest.mark.parametrize("how", ["module-compile", "torch-compile-wrapper"])
 @pytest.mark.parametrize("sharing", [True, False])
 def test_using_layout_refuses_a_compiled_module(how, sharing):
