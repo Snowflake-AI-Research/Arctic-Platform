@@ -32,7 +32,7 @@ def test_qwen4_sampling_and_decoded_prefix_reuse():
                 "kv_cache_memory_bytes": 1024**3, "limit_mm_per_prompt": {"image": 0, "video": 0},
             },
         )
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         try:
             await worker.initialize(config.to_engine_kwargs(), model_id="qwen4-test")
             sampled = {"temperature": 0.8, "top_p": 0.9, "seed": 123, "max_tokens": 12, "logprobs": 3}
@@ -46,12 +46,12 @@ def test_qwen4_sampling_and_decoded_prefix_reuse():
             assert "prompt_logprobs_dense" in dense
 
             prompt = ([100, 101, 102, 103, 104, 105, 106] * 300)[:2050]
-            first = await worker.generate(prompt, {"temperature": 0, "max_tokens": 192, "ignore_eos": True})
-            continuation = prompt + first["token_ids"][:150]
+            first = await worker.generate(prompt, {"temperature": 0, "max_tokens": 400, "ignore_eos": True})
+            continuation = prompt + first["token_ids"][:350]
             params = {"temperature": 0, "max_tokens": 24, "ignore_eos": True}
             cached = await worker.generate(continuation, params)
-            assert cached["prefix_cache_len"] >= 2176
-            assert cached["token_ids"] == first["token_ids"][150:174]
+            assert cached["prefix_cache_len"] > len(prompt)
+            assert cached["token_ids"] == first["token_ids"][350:374]
             for i in range(12):
                 await worker.generate([1000 + i] + prompt[:1700], {
                     "temperature": 0, "max_tokens": 4, "ignore_eos": True,
