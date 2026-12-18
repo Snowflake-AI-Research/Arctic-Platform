@@ -760,7 +760,7 @@ _IMPLEMENTATIONS = "arctic_platform.model.implementations"
     ],
 )
 def test_position_id_boundary_helper_fails_closed_under_sharing(module_path, name):
-    helper = getattr(pytest.importorskip(module_path), name)
+    helper = getattr(importlib.import_module(module_path), name)
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
     with using_layout(_ap_attention(), shared):
@@ -775,12 +775,8 @@ class _PastSegmentGuard(Exception):
 
 
 def test_qwen3_5_moe_segment_boundaries_come_from_the_stash():
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import (
-            Qwen3_5MoeModel,
-        )
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # A plain import: a regression that breaks it must fail this test, not skip it.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
 
     def first_layer(hidden_states, residual, *, cu_seqlens, max_seqlen, **unused):
         raise _PastSegmentGuard(cu_seqlens.tolist(), max_seqlen)
@@ -887,7 +883,7 @@ def _reference_stock_rule(
 @pytest.fixture
 def gdn_reference(monkeypatch):
     for name in _GDN_MODELS:
-        modeling = pytest.importorskip(f"transformers.models.{name}.modeling_{name}")
+        modeling = importlib.import_module(f"transformers.models.{name}.modeling_{name}")
         monkeypatch.setattr(modeling, "causal_conv1d_fn", _reference_conv)
         monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", _reference_stock_rule)
     kernels = {"causal_conv1d_fn": _reference_conv, "chunk_gated_delta_rule": reference_rule}
@@ -961,11 +957,10 @@ def test_hf_gated_delta_net_without_the_root_handoff_does_not_match(hf_flash_ref
 
 def _custom_qwen3_5_moe(monkeypatch):
     monkeypatch.setenv("TILELANG_CACHE_DIR", "/tmp/tilelang-cache")
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import configuration_qwen3_5_moe
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # Plain imports: a regression that breaks them must fail the tests, not skip them.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import configuration_qwen3_5_moe
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
+
     return configuration_qwen3_5_moe, modeling_qwen3_5_moe
 
 
@@ -1086,7 +1081,7 @@ def test_flash_modules_survive_a_flash_attn_cute_that_raises_attribute_error(mon
     import sys
     import types
 
-    stock = pytest.importorskip(module_path)
+    stock = importlib.import_module(module_path)
     # Executing the module again registers its attention classes; keep that out of the real registry.
     monkeypatch.setattr(layout_module, "_NATIVE_PREFIX_ATTENTION", set(layout_module._NATIVE_PREFIX_ATTENTION))
 

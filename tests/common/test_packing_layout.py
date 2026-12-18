@@ -47,6 +47,7 @@ from arctic_platform.common.packing import skip_share_if_router_disagree
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import LAYOUT_ATTR
 from arctic_platform.common.packing.layout import _scoring_positions
+from arctic_platform.common.packing.layout import active_layout_requires_token_level_importance_sampling
 from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 from arctic_platform.common.packing.layout import dense_causal_attention
 from arctic_platform.common.packing.layout import get_active_packed_layout
@@ -650,6 +651,57 @@ def test_token_mean_required_when_sharing():
     active_layout_requires_token_mean("seq-mean-token-sum")
 
 
+def test_sequence_level_importance_sampling_refused_when_sharing():
+    from arctic_platform.rl.processors.functional import _compute_sequence_level_ratio_and_advantages
+
+    log_ratio = torch.zeros(6)
+    advantages = torch.ones(6)
+    loss_mask = torch.ones(6, dtype=torch.bool)
+    cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
+    _, shared = _shared_layout()
+    unshared = PackedLayout.build(_rows([4, 4])["attention_mask"], [[0], [1]], [0, 0], _rows([4, 4])["position_ids"])
+    assert not unshared.has_sharing
+    _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+    active_layout_requires_token_level_importance_sampling()
+    with using_layout(FlashAttention(), unshared):
+        _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+    with using_layout(FlashAttention(), shared):
+        with pytest.raises(ValueError, match="importance_sampling_level='token'"):
+            _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+    _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+
+
+@pytest.mark.parametrize("how", ["module-compile", "torch-compile-wrapper"])
+@pytest.mark.parametrize("sharing", [True, False])
+def test_using_layout_refuses_a_compiled_module(how, sharing):
+    _, shared = _shared_layout()
+    layout = (
+        shared
+        if sharing
+        else PackedLayout.build(_rows([4, 4])["attention_mask"], [[0], [1]], [0, 0], _rows([4, 4])["position_ids"])
+    )
+    assert layout.has_sharing is sharing
+    model = nn.Sequential(FlashAttention(), nn.Linear(2, 2))
+    if how == "module-compile":
+        model[1].compile()
+        target = model
+    else:
+        target = torch.compile(model)  # lazy: nothing is traced until the first call
+    with pytest.raises(ValueError, match="torch.compile'd modules"):
+        with using_layout(target, layout):
+            pytest.fail("the context must not open")
+    assert get_active_packed_layout() is None
+    # No layout does not read the stash, so a compiled model may enter with None.
+    with using_layout(target, None):
+        pass
+
+
+def test_using_layout_accepts_an_uncompiled_module():
+    _, shared = _shared_layout()
+    with using_layout(FlashAttention(), shared):
+        pass
+
+
 def test_agg_loss_rejects_seq_mean_under_sharing_layout():
     # rl.processors must load before the verl module, which it imports back.
     # isort: off
@@ -998,10 +1050,9 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
 
 
 def test_custom_qwen3_5_moe_is_a_verified_prefix_sharing_model():
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # A plain import: a regression that breaks it must fail this test, not skip it.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
+
     assert modeling_qwen3_5_moe.Qwen3_5MoeModel in layout_module._PREFIX_SHARING_MODELS
 
 
