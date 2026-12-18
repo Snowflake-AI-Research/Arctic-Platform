@@ -237,6 +237,35 @@ class TestForwardSubJobRouting:
         assert "target_sub_job_id" not in send.urls[0]
 
 
+class TestForwardResult:
+    def test_tensors_survive_the_result_decode(self):
+        """forward returns log-prob tensors; only generate is lowered to lists."""
+        result = _dssst1_result({"batch": {"logprobs": torch.tensor([[-0.5, -1.5]])}, "avg_loss": 1.0})
+        transport, _ = _transport(result)
+
+        decoded = transport.call(fwd_no_grad_request(transport.jobs, _batch()))
+
+        assert torch.is_tensor(decoded["batch"]["logprobs"])
+        assert decoded["batch"]["logprobs"].tolist() == [[-0.5, -1.5]]
+
+    def test_result_without_a_payload_passes_through(self):
+        """An error/plain-JSON result must not be mistaken for an envelope."""
+        transport, _ = _transport({"job_id": JOB, "status": "weird"})
+
+        assert transport.call(fwd_no_grad_request(transport.jobs, _batch())) == {
+            "job_id": JOB,
+            "status": "weird",
+        }
+
+
+class TestStillUnsupported:
+    def test_log_probs_raises(self):
+        """The text-in `log-probs` op has no Cortex route; forward is the tensor path."""
+        transport, _ = _transport()
+        with pytest.raises(NotImplementedError, match="log-probs"):
+            transport.call(Request("log-probs", TRAINING, {"prompts": ["hi"]}))
+
+
 class TestRouterReplayWire:
     @pytest.mark.parametrize("operation", ["forward-backward", "forward"])
     @pytest.mark.parametrize("chunked", [False, True])
@@ -402,32 +431,3 @@ class TestRouterReplayJobIdentity:
         transport.call(fwd_bwd_request(transport.jobs, _batch(), router_replay=replay))
         frame = wire.decode_byte_chunks(send.frames, kind="request")
         assert wire.read_metadata(frame)["router_replay"] == replay
-
-
-class TestForwardResult:
-    def test_tensors_survive_the_result_decode(self):
-        """forward returns log-prob tensors; only generate is lowered to lists."""
-        result = _dssst1_result({"batch": {"logprobs": torch.tensor([[-0.5, -1.5]])}, "avg_loss": 1.0})
-        transport, _ = _transport(result)
-
-        decoded = transport.call(fwd_no_grad_request(transport.jobs, _batch()))
-
-        assert torch.is_tensor(decoded["batch"]["logprobs"])
-        assert decoded["batch"]["logprobs"].tolist() == [[-0.5, -1.5]]
-
-    def test_result_without_a_payload_passes_through(self):
-        """An error/plain-JSON result must not be mistaken for an envelope."""
-        transport, _ = _transport({"job_id": JOB, "status": "weird"})
-
-        assert transport.call(fwd_no_grad_request(transport.jobs, _batch())) == {
-            "job_id": JOB,
-            "status": "weird",
-        }
-
-
-class TestStillUnsupported:
-    def test_log_probs_raises(self):
-        """The text-in `log-probs` op has no Cortex route; forward is the tensor path."""
-        transport, _ = _transport()
-        with pytest.raises(NotImplementedError, match="log-probs"):
-            transport.call(Request("log-probs", TRAINING, {"prompts": ["hi"]}))

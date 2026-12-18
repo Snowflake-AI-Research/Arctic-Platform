@@ -33,54 +33,57 @@ from torch import Tensor
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.checkpoint.hf_storage import HuggingFaceStorageReader
 from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
-from torch.distributed.tensor import DTensor
-from torch.distributed.tensor import distribute_tensor
-from transformers import AutoConfig
-from transformers import AutoModelForCausalLM
-from transformers import GenerationConfig
-from transformers import PretrainedConfig
+from torch.distributed.tensor import DTensor, distribute_tensor
+from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig, PretrainedConfig
 
+from arctic_platform.model.config import ActivationCheckpointConfig
+from arctic_platform.model.implementations.debug.config import maybe_truncate_hidden_layers
 from arctic_platform.debug.lora import maybe_observe_checkpoint_reader
 from arctic_platform.debug.training import maybe_capture_reduced_fixture_mtp
-from arctic_platform.model.config import ActivationCheckpointConfig
-from arctic_platform.model.implementations.debug.determinism import CHECKPOINT_PRESERVE_RNG_STATE
+from arctic_platform.model.implementations.moe.preserved_weights import capture_prediction_weights
 from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
-from arctic_platform.model.implementations.moe.conversion_cache import WEIGHT_CONVERSION_CACHE_SCOPE_ENV
-from arctic_platform.model.implementations.moe.conversion_cache import _write_conversion_cache
-from arctic_platform.model.implementations.moe.conversion_cache import conversion_cache_is_node_local
-from arctic_platform.model.implementations.moe.conversion_cache import conversion_cache_ready
-from arctic_platform.model.implementations.moe.conversion_cache import ensure_node_local_conversion_cache
-from arctic_platform.model.implementations.moe.conversion_cache import resolve_conversion_cache_path
-from arctic_platform.model.implementations.moe.conversion_cache import resolve_ready_conversion_cache_path
-from arctic_platform.model.implementations.moe.distributed.ep_backend import get_ep_comm_module
-from arctic_platform.model.implementations.moe.distributed.ep_backend import uses_dispatch_ep
-from arctic_platform.model.implementations.moe.hf_loader import load_hf_weights
-from arctic_platform.model.implementations.moe.hf_loader import supports_direct_hf_loading
-from arctic_platform.model.implementations.moe.layers.checkpointing import get_supported_targets
-from arctic_platform.model.implementations.moe.layers.checkpointing import set_selective_activation_checkpointing
-from arctic_platform.model.implementations.moe.layers.checkpointing import supports_selective_activation_checkpointing
-from arctic_platform.model.implementations.moe.layers.moe import LatentMoE
-from arctic_platform.model.implementations.moe.layers.moe import MoE
-from arctic_platform.model.implementations.moe.layers.moe import install_combine_replay
-from arctic_platform.model.implementations.moe.logging_utils import get_logger
-from arctic_platform.model.implementations.moe.parallel_dims import ParallelDims
-from arctic_platform.model.implementations.moe.vlm import get_language_model
-from arctic_platform.model.implementations.moe.vlm import is_vlm_architecture
+from arctic_platform.model.implementations.debug.determinism import CHECKPOINT_PRESERVE_RNG_STATE
 from arctic_platform.model.implementations.moe.weights import hf_export_param_name
-from arctic_platform.model.implementations.moe.weights import load_state_dict
-from arctic_platform.model.implementations.moe.weights import load_state_dict_keys
-from arctic_platform.model.implementations.moe.weights import save_state_dict
-from arctic_platform.model.implementations.moe.world import get_world
 
 from .config import ModelConfig
-from .models import AutoModelForCausalLMPrimeRL
-from .models import PreTrainedModelPrimeRL
-from .models import get_custom_impl_import_error
-from .models import get_custom_vlm_cls
-from .models import supports_custom_impl
+from arctic_platform.model.implementations.moe.distributed.ep_backend import get_ep_comm_module, uses_dispatch_ep
+from arctic_platform.model.implementations.moe.conversion_cache import (
+    WEIGHT_CONVERSION_CACHE_SCOPE_ENV,
+    begin_conversion_preparation,
+    conversion_cache_attempt_id,
+    conversion_cache_is_node_local,
+    conversion_cache_ready,
+    conversion_preparation_root,
+    ensure_node_local_conversion_cache,
+    get_checkpoint_converter,
+    record_conversion_preparation_failure,
+    resolve_conversion_cache_path,
+    wait_for_conversion_cache,
+    resolve_ready_conversion_cache_path,
+    _write_conversion_cache,
+)
+from arctic_platform.model.implementations.moe.hf_loader import load_hf_weights, supports_direct_hf_loading
+from arctic_platform.model.implementations.moe.logging_utils import get_logger
+from .models import (
+    AutoModelForCausalLMPrimeRL,
+    PreTrainedModelPrimeRL,
+    get_custom_impl_import_error,
+    get_custom_vlm_cls,
+    supports_custom_impl,
+)
+from arctic_platform.model.implementations.moe.layers.checkpointing import (
+    get_supported_targets,
+    set_selective_activation_checkpointing,
+    supports_selective_activation_checkpointing,
+)
+from arctic_platform.model.implementations.moe.layers.moe import LatentMoE, MoE, install_combine_replay
+from arctic_platform.model.implementations.moe.parallel_dims import ParallelDims
+from arctic_platform.model.implementations.moe.vlm import get_language_model, is_vlm_architecture
+from arctic_platform.model.implementations.moe.weights import load_state_dict, load_state_dict_keys, save_state_dict
+from arctic_platform.model.implementations.moe.world import get_world
 
 
 def _patch_qwen3_5_moe_conversion_mapping():
@@ -93,6 +96,7 @@ def _patch_qwen3_5_moe_conversion_mapping():
         register_checkpoint_conversion_mapping("qwen3_5_moe_text", qwen3_5_text_mapping, overwrite=True)
 
     register_checkpoint_conversion_mapping("qwen3_5_moe", [], overwrite=True)
+
 
 
 def _patch_qwen3_5_text_position_ids():
@@ -125,14 +129,18 @@ def _patch_qwen3_5_text_position_ids():
         decoder_layer_cls.forward = _make_patched_forward(_original_forward)
 
 
+
 def _patch_qwen3_5_linear_attn_varlen():
     """Thread cu_seqlens through Qwen3.5 GatedDeltaNet so packed batches don't
     leak conv/SSM state across sequences."""
     import torch.nn.functional as F
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
-    from transformers.models.qwen3_5.modeling_qwen3_5 import apply_mask_to_padding_states
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5DecoderLayer,
+        Qwen3_5GatedDeltaNet,
+        Qwen3_5TextModel,
+        apply_mask_to_padding_states,
+    )
+    from .models.qwen3_5_moe.modeling_qwen3_5_moe import torch_chunk_gated_delta_rule
 
     if getattr(Qwen3_5GatedDeltaNet.forward, "_prl_varlen_patched", False):
         return
@@ -151,7 +159,7 @@ def _patch_qwen3_5_linear_attn_varlen():
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if self.causal_conv1d_fn is not None:
+        if self.causal_conv1d_fn is not None and mixed_qkv.is_cuda:
             seg_lens = cu_seqlens[1:] - cu_seqlens[:-1]
             seq_idx = torch.repeat_interleave(
                 torch.arange(seg_lens.numel(), dtype=torch.int32, device=hidden_states.device),
@@ -183,11 +191,15 @@ def _patch_qwen3_5_linear_attn_varlen():
 
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        gated_delta_rule = self.chunk_gated_delta_rule
+        if not query.is_cuda and gated_delta_rule is not torch_chunk_gated_delta_rule:
+            # HF's torch fallback does not isolate packed sequences.
+            gated_delta_rule = torch_chunk_gated_delta_rule
         query, key = repeat_query_key_for_value_heads(
-            query, key, self.num_k_heads, self.num_v_heads, self.chunk_gated_delta_rule
+            query, key, self.num_k_heads, self.num_v_heads, gated_delta_rule
         )
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
+        core_attn_out, _ = gated_delta_rule(
             query,
             key,
             value,
@@ -385,6 +397,7 @@ def get_model(
     # Read by the custom Qwen3.5-MoE decoder, which a composite model builds from its text config.
     model_config.fp32_parity = config.fp32_parity
     model_config.fp32_routed_weighting = config.fp32_routed_weighting
+    model_config.fp32_kda = config.fp32_kda
     if getattr(model_config, "text_config", None) is not None:
         model_config.text_config.fp32_parity = config.fp32_parity
         model_config.text_config.fp32_routed_weighting = config.fp32_routed_weighting
@@ -396,11 +409,7 @@ def get_model(
         pad_token_id = next(
             (
                 v
-                for v in [
-                    gen_config.pad_token_id,
-                    gen_config.eos_token_id,
-                    getattr(model_config, "eos_token_id", None),
-                ]
+                for v in [gen_config.pad_token_id, gen_config.eos_token_id, getattr(model_config, "eos_token_id", None)]
                 if v is not None
             ),
             None,
@@ -414,18 +423,7 @@ def get_model(
 
     logger.debug(f"Loaded model config ({model_config.to_dict()})")
 
-    if config.debug.num_layers is not None:
-        # VLM configs nest num_hidden_layers under text_config
-        target_config = getattr(model_config, "text_config", model_config)
-        num_hidden_layers = min(config.debug.num_layers, target_config.num_hidden_layers)
-        logger.warning(
-            f"Setting the number of layers to {config.debug.num_layers} in the model config. This means "
-            f"{target_config.num_hidden_layers - num_hidden_layers} layers will not be loaded."
-        )
-        target_config.num_hidden_layers = num_hidden_layers
-        # Truncate layer_types too: a strict validator requires num_hidden_layers == len(layer_types).
-        if getattr(target_config, "layer_types", None) is not None:
-            target_config.layer_types = target_config.layer_types[:num_hidden_layers]
+    maybe_truncate_hidden_layers(model_config, config.debug, logger)
 
     # Determine the implementation to use
     custom_vlm_cls = get_custom_vlm_cls(model_config) if is_vlm_arch else None
@@ -469,9 +467,9 @@ def get_model(
             )
         logger.debug(f"Loaded model {config.name} in {time.perf_counter() - load_model_start_time:.2f} seconds")
 
-    assert (
-        model.lm_head.weight.dtype == dtype
-    ), f"LM head dtype wasnt loaded correctly {model.lm_head.weight.dtype} != {dtype}"
+    assert model.lm_head.weight.dtype == dtype, (
+        f"LM head dtype wasnt loaded correctly {model.lm_head.weight.dtype} != {dtype}"
+    )
     return model
 
 
@@ -612,9 +610,14 @@ def _select_hf_load_source(
     return cache_path is None, cache_path
 
 
+
+@record_conversion_preparation_failure(distributed=True, heartbeat=False)
 def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
-    model.__dict__.pop("_ap_preserved_mtp_weights", None)
-    model.__dict__.pop("_ap_preserved_glm_auxiliary_weights", None)
+    """Collectively load weights; every rank in the default process group must call.
+
+    Native checkpoints and random initialization still use the existing barriers, and DCP loading
+    is collective. This entry point is not a rank-subset loading API.
+    """
     device = "cpu" if config.fsdp_cpu_offload else "cuda"
     model.to_empty(device=device)
     torch.distributed.barrier()
@@ -626,6 +629,9 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
             fix_model_post_empty(model)
 
     logger = get_logger()
+    model.__dict__.pop("_ap_preserved_mtp_weights", None)
+    model.__dict__.pop("_ap_preserved_glm_auxiliary_weights", None)
+    model._ap_weights_random_initialized = config.debug.random_init
     if config.debug.random_init:
         logger.warning("Randomly initializing model. Skipping loading weights from HF.")
         _init_buffers_post_meta()
@@ -636,26 +642,114 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
         _move_buffers_to_cuda(model, config)
         return
 
-    snapshot_path = resolve_weight_source(config)
+    if not Path(config.name).exists():
+        snapshot_path = Path(
+            snapshot_download(
+                repo_id=config.name,
+                repo_type="model",
+                allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+            )
+        )
+    else:
+        logger.info(
+            f"Loading model weights from path {config.name}, skipping snapshot download. If this is not expected, "
+            f"please remove the directory {config.name} and run again"
+        )
+        snapshot_path = Path(config.name)
+
+    capture_prediction_weights(model, snapshot_path)
     maybe_capture_reduced_fixture_mtp(model, snapshot_path, config)
 
-    world = get_world()
-    direct_hf_load, converted_path = _select_hf_load_source(model, config, snapshot_path)
-    if not direct_hf_load and converted_path is None:
-        converted_path = prepare_weight_conversion(
-            model, config, snapshot_path, rank=world.rank, local_rank=world.local_rank
-        )
+    # Dynamically convert between different weight formats if needed.
+    conversion = None
+    direct_hf_load = False
+    if isinstance(model, PreTrainedModelPrimeRL):
+        snapshot_keys = dict.fromkeys(load_state_dict_keys(snapshot_path))
+        model_keys = dict.fromkeys(model.state_dict().keys())
+
+        source_path = snapshot_path
+        if model.is_hf_state_dict(snapshot_keys) and model.is_prime_state_dict(model_keys):
+            if supports_direct_hf_loading(model):
+                cache_path = resolve_ready_conversion_cache_path(config, source_path, "prime")
+                if cache_path is None:
+                    direct_hf_load = True
+                else:
+                    snapshot_path = cache_path
+            else:
+                conversion = ("prime", model.convert_to_prime, "HF", "PrimeRL")
+        elif model.is_prime_state_dict(snapshot_keys) and model.is_hf_state_dict(model_keys):
+            conversion = ("hf", model.convert_to_hf, "PrimeRL", "HF")
+
+        if conversion is not None:
+            fmt, convert_fn, src_fmt, dst_fmt = conversion
+            if fmt == "prime" and config.dequantize_checkpoint and any(k.endswith(".scale") for k in snapshot_keys):
+                # Packed and dequantized conversions of one checkpoint must not share a cache.
+                fmt = "prime-dequantized"
+            logger.warning(
+                f"Found {src_fmt} weight format in snapshot state dict and {dst_fmt} weight format in model "
+                "state dict. Trying to auto-convert..."
+            )
+            snapshot_path = resolve_conversion_cache_path(config, source_path, fmt)
+            node_local_cache = conversion_cache_is_node_local(snapshot_path)
+            world = get_world()
+            attempt_id, fresh_attempt = conversion_cache_attempt_id(shared=not node_local_cache)
+            if not conversion_cache_ready(snapshot_path):
+                begin_conversion_preparation()
+            # Models whose snapshot cannot sit in host memory convert shard by shard.
+            target_format = "prime" if dst_fmt == "PrimeRL" else "hf"
+            stream_convert_fn = get_checkpoint_converter(model, target_format)
+            if node_local_cache:
+                ensure_node_local_conversion_cache(
+                    source_path,
+                    snapshot_path,
+                    convert_fn,
+                    src_fmt,
+                    dst_fmt,
+                    load_state_dict,
+                    save_state_dict,
+                    rank=world.rank,
+                    local_rank=world.local_rank,
+                    stream_convert_fn=stream_convert_fn,
+                    attempt_id=attempt_id,
+                    node_local=True,
+                    fresh_attempt=fresh_attempt,
+                    preparation_root=conversion_preparation_root(config, source_path),
+                )
+            elif not conversion_cache_ready(snapshot_path) and world.is_master:
+                ensure_node_local_conversion_cache(
+                    source_path,
+                    snapshot_path,
+                    convert_fn,
+                    src_fmt,
+                    dst_fmt,
+                    load_state_dict,
+                    save_state_dict,
+                    rank=world.rank,
+                    local_rank=world.local_rank,
+                    stream_convert_fn=stream_convert_fn,
+                    attempt_id=attempt_id,
+                    node_local=False,
+                    fresh_attempt=fresh_attempt,
+                    preparation_root=conversion_preparation_root(config, source_path),
+                )
+
+            elif not conversion_cache_ready(snapshot_path):
+                wait_for_conversion_cache(
+                    snapshot_path,
+                    attempt_id=attempt_id,
+                    fresh_attempt=fresh_attempt,
+                    preparation_root=conversion_preparation_root(config, source_path),
+                )
 
     # All ranks wait for master rank to finish conversion
     torch.distributed.barrier()
-    if converted_path is not None and not conversion_cache_ready(converted_path):
+    if conversion is not None and not conversion_cache_ready(snapshot_path):
+        world = get_world()
         raise FileNotFoundError(
             "Converted weight cache is missing or incomplete after conversion barrier: "
-            f"path={converted_path}, rank={world.rank}, local_rank={world.local_rank}, "
+            f"path={snapshot_path}, rank={world.rank}, local_rank={world.local_rank}, "
             f"scope={os.environ.get(WEIGHT_CONVERSION_CACHE_SCOPE_ENV, 'auto')}"
         )
-    if converted_path is not None:
-        snapshot_path = converted_path
 
     logger.info(f"Loading weights using {'direct HF loading' if direct_hf_load else 'HF DCP'} from {snapshot_path}")
     load_dcp_start_time = time.perf_counter()
@@ -666,11 +760,11 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
     if direct_hf_load:
         load_hf_weights(state_dict, snapshot_path, model.convert_layer_to_prime)
     else:
+        reader = HuggingFaceStorageReader(path=snapshot_path.as_posix())
+        maybe_observe_checkpoint_reader(reader, model, state_dict, config, parallel_dims)
         dcp_load(
             state_dict,
-            storage_reader=maybe_observe_checkpoint_reader(
-                HuggingFaceStorageReader(path=snapshot_path.as_posix()), model, state_dict, config, parallel_dims
-            ),
+            storage_reader=reader,
         )
     # Restore weight tying broken by to_empty() for HF models
     if not isinstance(model, PreTrainedModelPrimeRL) and model.config.tie_word_embeddings:
@@ -708,7 +802,9 @@ def _random_init_deterministic(model: nn.Module, config: ModelConfig) -> None:
             generator.manual_seed(_name_seed(name))
             if is_dtensor:
                 # Same full tensor on every rank -> deterministic per-rank shard.
-                full_tensor = torch.empty(tuple(param.shape), dtype=local_tensor.dtype, device=local_tensor.device)
+                full_tensor = torch.empty(
+                    tuple(param.shape), dtype=local_tensor.dtype, device=local_tensor.device
+                )
                 full_tensor.normal_(mean=0.0, std=init_std, generator=generator)
                 sharded_tensor = distribute_tensor(full_tensor, param.device_mesh, param.placements)
                 local_tensor.copy_(sharded_tensor.to_local())

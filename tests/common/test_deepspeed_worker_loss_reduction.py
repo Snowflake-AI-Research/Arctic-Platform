@@ -159,7 +159,13 @@ class _SPAccumulationEngine(_Engine):
         super().step()
 
 
-def _sp_execution_worker():
+def _sp_execution_worker(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather",
+        lambda output, value, **kwargs: [peer.copy_(value) for peer in output],
+    )
     worker = _worker(_SPAccumulationEngine())
     worker.world_size = 4
     worker.sp_size = 2
@@ -189,7 +195,7 @@ def _sp_execution_worker():
 
 @pytest.mark.parametrize("backward", [True, False])
 def test_sp_execution_worker_preserves_objective_gas_scales_boundaries_and_steps(monkeypatch, backward):
-    worker, info, request = _sp_execution_worker()
+    worker, info, request = _sp_execution_worker(monkeypatch)
     guards, calls = [], []
     monkeypatch.setattr(
         deepspeed_worker, "verify_sequence_parallel_reduction", lambda engine, **kwargs: guards.append(kwargs)
@@ -235,7 +241,7 @@ def test_sp_execution_worker_preserves_objective_gas_scales_boundaries_and_steps
 
 
 def test_sp_execution_worker_rejects_unselected_reducer_before_model(monkeypatch):
-    worker, _, request = _sp_execution_worker()
+    worker, _, request = _sp_execution_worker(monkeypatch)
 
     def reject(*args, **kwargs):
         raise ValueError("unselected reducer")
@@ -251,7 +257,7 @@ def test_sp_execution_worker_rejects_unselected_reducer_before_model(monkeypatch
 
 
 def test_sp_execution_worker_rejects_membership_changed_during_execution(monkeypatch):
-    worker, info, request = _sp_execution_worker()
+    worker, info, request = _sp_execution_worker(monkeypatch)
     monkeypatch.setattr(deepspeed_worker, "verify_sequence_parallel_reduction", lambda *args, **kwargs: None)
 
     def selected(*args, **kwargs):
@@ -264,7 +270,7 @@ def test_sp_execution_worker_rejects_membership_changed_during_execution(monkeyp
 
 
 def test_sp_execution_worker_rechecks_reducer_before_publishing_result(monkeypatch):
-    worker, _, request = _sp_execution_worker()
+    worker, _, request = _sp_execution_worker(monkeypatch)
     calls = []
 
     def verify(*args, **kwargs):
@@ -280,6 +286,205 @@ def test_sp_execution_worker_rechecks_reducer_before_publishing_result(monkeypat
     with pytest.raises(ValueError, match="selected reducer changed"):
         worker.forward_backward(request)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("fault", ["invalid-second-target", "peer-invalid", "unknown-field"])
+def test_sp_request_preflight_rejects_every_microbatch_before_model_or_boundary(monkeypatch, fault):
+    worker, _, request = _sp_execution_worker(monkeypatch)
+    if fault == "invalid-second-target":
+        request["batch"][1]["loss_mask"][0, -1] = 1
+    elif fault == "unknown-field":
+        request["batch"][1]["prompt_group_ids"] = torch.ones(1, 4)
+    else:
+        monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **kwargs: flag.fill_(1))
+    monkeypatch.setattr(
+        deepspeed_worker, "run_sequence_parallel_grpo", lambda *args, **kwargs: pytest.fail("model ran")
+    )
+    monkeypatch.setattr(
+        deepspeed_worker, "verify_sequence_parallel_reduction", lambda *args, **kwargs: pytest.fail("reducer ran")
+    )
+    with pytest.raises(ValueError, match="microbatch 1|another logical-DP shard"):
+        worker.forward_backward(request)
+    assert worker.engine.events == []
+    assert worker.engine.parameter.grad is None
+
+
+@pytest.mark.parametrize("fault", ["unpack", "device-transfer", "split", "gas-count", "positional", "gas-query"])
+def test_sp_worker_request_preparation_errors_reach_failure_collective(monkeypatch, fault):
+    worker, _, request = _sp_execution_worker(monkeypatch)
+    flags = []
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **kwargs: flags.append(flag.item()))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("request preparation failed")
+
+    if fault == "unpack":
+        del request["meta"]
+    elif fault == "device-transfer":
+        monkeypatch.setattr(worker, "_move_batch_to_device", fail)
+    elif fault == "split":
+        request["batch"] = request["batch"][0]
+    elif fault == "gas-count":
+        request["batch"].pop()
+    elif fault == "positional":
+        unpack = deepspeed_worker.unpack_batch
+
+        def positional(batch):
+            _, data, meta, processing = unpack(batch)
+            return {"unexpected": True}, data, meta, processing
+
+        monkeypatch.setattr(deepspeed_worker, "unpack_batch", positional)
+    else:
+        monkeypatch.setattr(worker.engine, "gradient_accumulation_steps", fail)
+
+    with pytest.raises((KeyError, RuntimeError, ValueError)):
+        worker.forward_backward(request)
+
+    assert flags == [1]
+    assert worker.engine.events == []
+    assert worker.engine.parameter.grad is None
+
+
+def test_sp_worker_malformed_request_rejects_healthy_peer_at_entry(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    bad_worker, _, bad_request = _sp_execution_worker(monkeypatch)
+    peer_worker, _, peer_request = _sp_execution_worker(monkeypatch)
+    del bad_request["meta"]
+    flags = []
+    rendezvous = Barrier(2, timeout=2)
+
+    def reduce(flag, **kwargs):
+        flags.append(flag.item())
+        rendezvous.wait()
+        flag.fill_(max(flags))
+
+    def run(worker, request):
+        try:
+            worker.forward_backward(request)
+        except Exception as error:
+            return error
+        pytest.fail("malformed SP request unexpectedly reached execution")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        bad = executor.submit(run, bad_worker, bad_request)
+        peer = executor.submit(run, peer_worker, peer_request)
+        errors = [bad.result(timeout=5), peer.result(timeout=5)]
+
+    assert sorted(flags) == [0, 1]
+    assert isinstance(errors[0], RuntimeError) and "SP request" in str(errors[0])
+    assert isinstance(errors[1], ValueError) and "another logical-DP shard" in str(errors[1])
+    assert bad_worker.engine.events == peer_worker.engine.events == []
+    assert bad_worker.engine.parameter.grad is peer_worker.engine.parameter.grad is None
+
+
+def test_sp_worker_second_preflight_compares_resolved_loss_scales(monkeypatch):
+    worker, _, request = _sp_execution_worker(monkeypatch)
+    signatures = []
+    flags = []
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **kwargs: flags.append(flag.item()))
+    monkeypatch.setattr(deepspeed_worker, "verify_sequence_parallel_reduction", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        deepspeed_worker, "run_sequence_parallel_grpo", lambda *args, **kwargs: pytest.fail("model ran")
+    )
+
+    def gather(output, value, **kwargs):
+        signatures.append(value.clone())
+        for peer in output:
+            peer.copy_(value)
+        if len(signatures) == 2:
+            output[-1][0] ^= 1
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    with pytest.raises(ValueError, match="identical token rows and loss inputs"):
+        worker.forward_backward(request)
+    assert len(signatures) == 2 and not torch.equal(*signatures)
+    assert flags == [0, 0, 0, 1]
+    assert worker.engine.events == []
+    assert worker.engine.parameter.grad is None
+
+
+@pytest.mark.parametrize("fault", ["runtime", "membership", "expert-parallel", "dp"])
+def test_sp_preflight_collectively_rejects_runtime_and_request_errors(monkeypatch, fault):
+    from arctic_platform.model.implementations.gpu.sp import utils as sp
+
+    worker, _, request = _sp_execution_worker(monkeypatch)
+    reductions = []
+
+    def reduce(flag, **kwargs):
+        reductions.append(flag.item())
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("local preflight runtime error")
+
+    if fault == "runtime":
+        monkeypatch.setattr(sp, "prepare_token_partition", fail)
+    elif fault == "membership":
+        worker.get_sequence_parallel_info = fail
+    elif fault == "expert-parallel":
+        worker.ep_group = object()
+    else:
+        request["meta"]["dp_size"] = 1
+    monkeypatch.setattr(
+        deepspeed_worker, "verify_sequence_parallel_reduction", lambda *args, **kwargs: pytest.fail("reducer ran")
+    )
+    with pytest.raises((RuntimeError, ValueError), match="preflight runtime error|ep_size=1|dp_size"):
+        worker.forward_backward(request)
+    assert reductions == [1]
+    assert worker.engine.events == []
+    assert worker.engine.parameter.grad is None
+
+
+@pytest.mark.parametrize("fault", ["local-loss", "peer-loss", "reducer"])
+def test_sp_loss_setup_errors_reach_failure_collective_before_boundary(monkeypatch, fault):
+    from arctic_platform.rl import processors
+
+    worker, _, request = _sp_execution_worker(monkeypatch)
+    flags = []
+
+    def reduce(flag, **kwargs):
+        flags.append(flag.item())
+        if fault == "peer-loss" and len(flags) == 3:
+            flag.fill_(1)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected rank-local loss setup failure")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    monkeypatch.setattr(
+        deepspeed_worker,
+        "verify_sequence_parallel_reduction",
+        fail if fault == "reducer" else lambda *args, **kwargs: None,
+    )
+    if fault == "local-loss":
+        monkeypatch.setattr(processors, "resolve_packed_loss_reduction", fail)
+    with pytest.raises((RuntimeError, ValueError), match="loss setup failure|another logical-DP shard"):
+        worker.forward_backward(request)
+    assert flags == [0, 0, 0 if fault == "peer-loss" else 1]
+    assert worker.engine.events == []
+    assert worker.engine.parameter.grad is None
+
+
+def test_sp_request_rejects_different_member_rows_before_loss_or_model(monkeypatch):
+    worker, _, request = _sp_execution_worker(monkeypatch)
+    flags = []
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **kwargs: flags.append(flag.item()))
+
+    def gather(output, value, **kwargs):
+        for peer in output:
+            peer.copy_(value)
+        output[-1][0] ^= 1
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    with pytest.raises(ValueError, match="identical token rows"):
+        worker.forward_backward(request)
+    assert flags == [0, 1]
+    assert worker.engine.events == []
+    assert worker.engine.parameter.grad is None
 
 
 def test_native_worker_applies_local_mean_scales_with_one_stateful_loss_object():

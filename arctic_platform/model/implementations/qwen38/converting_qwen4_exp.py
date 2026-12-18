@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
@@ -29,7 +30,7 @@ def _layer_prefix(layer_idx: int) -> str:
     return f"model.language_model.layers.{layer_idx}"
 
 
-def _layer_indices(state_dict: dict[str, Tensor]) -> list[int]:
+def _layer_indices(state_dict: Mapping[str, object]) -> list[int]:
     return sorted({int(match.group(1)) for name in state_dict if (match := _LAYER_RE.match(name)) is not None})
 
 
@@ -54,34 +55,6 @@ def _concatenate_ple_shards(state_dict: dict[str, Tensor]) -> None:
             [state_dict.pop(name) for _, name in shards],
             dim=0,
         )
-
-
-def _indexed_expert_keys(state_dict: dict[str, Tensor], prefix: str) -> dict[int, dict[str, str]]:
-    pattern = re.compile(rf"^{re.escape(prefix)}\.mlp\.experts\.(\d+)\.(gate_proj|down_proj|up_proj)\.weight$")
-    experts: dict[int, dict[str, str]] = {}
-    for name in state_dict:
-        match = pattern.match(name)
-        if match is not None:
-            projections = experts.setdefault(int(match.group(1)), {})
-            projection = match.group(2)
-            if projection in projections:
-                raise ValueError(f"Duplicate Qwen3.8 expert projection for {prefix}: {name}")
-            projections[projection] = name
-    if not experts:
-        return experts
-    if any(
-        f"{prefix}.mlp.experts.{projection}" in state_dict
-        for projection in ("gate_up_proj", "down_proj", "w1", "w2", "w3")
-    ):
-        raise ValueError(f"Mixed Qwen3.8 expert layouts for {prefix}")
-    indices = sorted(experts)
-    if indices != list(range(len(indices))):
-        raise KeyError(f"Non-contiguous Qwen3.8 experts for {prefix}: {indices}")
-    for index, projections in experts.items():
-        missing = {"gate_proj", "down_proj", "up_proj"} - projections.keys()
-        if missing:
-            raise KeyError(f"Incomplete Qwen3.8 expert {prefix}.{index}: missing {sorted(missing)}")
-    return experts
 
 
 def convert_hf_layer_to_prime(
@@ -213,6 +186,7 @@ def _checkpoint_groups(names: tuple[str, ...]) -> list[list[str]]:
 
 
 def convert_hf_checkpoint_to_prime(source_dir: Path, save_dir: Path) -> None:
+    """Convert complete Qwen3.8 dependency groups without loading the entire checkpoint."""
     from ..moe.weights import convert_safetensor_checkpoint
 
     convert_safetensor_checkpoint(source_dir, save_dir, convert_hf_to_prime, _checkpoint_groups)
@@ -222,3 +196,31 @@ def convert_prime_to_hf(state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
     for layer_idx in _layer_indices(state_dict):
         convert_prime_layer_to_hf(state_dict, layer_idx)
     return state_dict
+
+
+def _indexed_expert_keys(state_dict: Mapping[str, object], prefix: str) -> dict[int, dict[str, str]]:
+    pattern = re.compile(rf"^{re.escape(prefix)}\.mlp\.experts\.(\d+)\.(gate_proj|down_proj|up_proj)\.weight$")
+    experts: dict[int, dict[str, str]] = {}
+    for name in state_dict:
+        match = pattern.match(name)
+        if match is not None:
+            projections = experts.setdefault(int(match.group(1)), {})
+            projection = match.group(2)
+            if projection in projections:
+                raise ValueError(f"Duplicate Qwen3.8 expert projection for {prefix}: {name}")
+            projections[projection] = name
+    if not experts:
+        return experts
+    if any(
+        f"{prefix}.mlp.experts.{projection}" in state_dict
+        for projection in ("gate_up_proj", "down_proj", "w1", "w2", "w3")
+    ):
+        raise ValueError(f"Mixed Qwen3.8 expert layouts for {prefix}")
+    indices = sorted(experts)
+    if indices != list(range(len(indices))):
+        raise KeyError(f"Non-contiguous Qwen3.8 experts for {prefix}: {indices}")
+    for index, projections in experts.items():
+        missing = {"gate_proj", "down_proj", "up_proj"} - projections.keys()
+        if missing:
+            raise KeyError(f"Incomplete Qwen3.8 expert {prefix}.{index}: missing {sorted(missing)}")
+    return experts

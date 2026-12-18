@@ -326,15 +326,8 @@ def _authenticate_fixture(model, root: Path, config, request: ReducedFixtureMTP)
 
 def maybe_capture_reduced_fixture_mtp(model, source_path: Path, config) -> None:
     """Authenticate each rank's snapshot; the source remains immutable through later DCP loading."""
-    from arctic_platform.model.implementations.glm53 import auxiliary_weights
-    from arctic_platform.model.implementations.qwen35 import mtp_weights
-
-    model.__dict__.pop("_ap_preserved_mtp_weights", None)
-    model.__dict__.pop(auxiliary_weights.STATE_ATTRIBUTE, None)
     supplied = getattr(config.debug, "reduced_fixture_mtp", None)
     if supplied is None:
-        mtp_weights.capture_mtp_weights(model, source_path)
-        auxiliary_weights.capture_auxiliary_weights(model, source_path)
         return
     import torch.distributed as dist
 
@@ -356,9 +349,9 @@ def maybe_capture_reduced_fixture_mtp(model, source_path: Path, config) -> None:
         raise RuntimeError(f"Cannot authenticate reduced prediction fixture: {failures}") from cause
     if any(row[1] != result[1] for row in results):
         raise RuntimeError("Reduced fixture prediction-weight decisions differ across ranks")
-    if not result[1]:
-        mtp_weights.capture_mtp_weights(model, source_path)
-        auxiliary_weights.capture_auxiliary_weights(model, source_path)
+    if result[1]:
+        model.__dict__.pop("_ap_preserved_mtp_weights", None)
+        model.__dict__.pop("_ap_preserved_glm_auxiliary_weights", None)
 
 
 # Router Replay Trace

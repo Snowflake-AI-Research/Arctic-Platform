@@ -63,6 +63,7 @@ class Qwen3_5MoeOptions(BaseModel):
         False,
         description="Run BF16 routed experts through SonicMoE on the EP receive buffer when that kernel applies.",
     )
+    freeze_moe_router: bool = Field(False, description="Freeze every MoE layer's router (top-k gate).")
     fused_cross_entropy: bool | Literal["liger"] = Field("liger", description="LM-head fused CE backend.")
     fused_lm_head_token_chunk_size: int | Literal["auto", "disabled"] = Field(
         "disabled", description="Chunked LM-head logprobs token size."
@@ -86,6 +87,7 @@ class Qwen3_5MoeOptions(BaseModel):
         None, description="Dir for the one-time HF<->Prime weight-conversion cache."
     )
     ac_config: ActivationCheckpointConfig | None = Field(None, description="Activation checkpointing config.")
+    row_invariant_projections: bool = Field(False, description="Pad short linear calls to a workspace-derived height.")
     debug: DebugModelOptions | None = Field(None, description="Test-only tiny-model overrides.")
 
     @model_validator(mode="after")

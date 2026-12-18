@@ -492,7 +492,8 @@ Diagnostics have their own resource requirements and are not substitutes for the
 
 ```text
 Use .agents/skills/correctness/SKILL.md to fix onboarding for
-./work/configs/tiny-qwen3-129m-one-h200.json, then run its applicable tests.
+arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full--fp32.json,
+then run its applicable tests.
 Discover the environment, reports, logs and prepared artifacts yourself.
 ```
 

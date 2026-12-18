@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import numbers
 import os
@@ -44,8 +45,10 @@ from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import sp_size_from_job_config
 from arctic_platform.common.utils import split_dict
 from arctic_platform.common.utils import unpack_batch
+from arctic_platform.common.utils.batch import contains_media
 from arctic_platform.common.utils.bf16_zero_norm import is_bf16_zero_norm_assert
 from arctic_platform.common.utils.debug import enable_full_determinism
+from arctic_platform.common.utils.debug import legacy_determinism_worker_env
 from arctic_platform.common.utils.debug import pr0
 from arctic_platform.common.utils.debug import see_memory_usage
 from arctic_platform.common.weight_checksum import tensor_l2_sq
@@ -64,9 +67,17 @@ from arctic_platform.model import ModelSpec
 from arctic_platform.model import build_model
 from arctic_platform.model import ds_worker_dense_model_spec
 from arctic_platform.model import ds_worker_moe_model_spec
+from arctic_platform.model import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.debug import configure_fp32_precision
+from arctic_platform.model.debug import configure_full_determinism
+from arctic_platform.model.debug import configure_matmul_precision
+from arctic_platform.model.debug import determinism_worker_env
+from arctic_platform.model.debug import full_determinism_enabled
+from arctic_platform.model.debug import maybe_partial_determinism_support
+from arctic_platform.model.debug import resolve_seed
 from arctic_platform.model.implementations.debug.gpu_memory import gpu_memory_debug_config
 from arctic_platform.model.implementations.gpu.sp.utils import run_sequence_parallel_grpo
-from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_grpo
+from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_microbatches
 from arctic_platform.model.implementations.gpu.sp.utils import verify_sequence_parallel_reduction
 
 logger = logging.getLogger(__name__)
@@ -97,16 +108,43 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
     ``actor_options(rank)`` is the kwargs for ``DeepSpeedWorker.options``. Rank 0's host is the
     distributed rendezvous master so off-node ranks do not hang on their own localhost.
     """
+    training_config = config_dict.get("training_config") or {}
+    if config_dict.get("full_determinism", False):
+        worker_env = legacy_determinism_worker_env(config_dict.get("seed", 42))
+    elif full_determinism_enabled(training_config):
+        worker_env = determinism_worker_env(training_config, resolve_seed(config_dict.get("seed"), training_config))
+    else:
+        worker_env = {}
     workers = []
     try:
         for rank in range(gpus):
-            workers.append(DeepSpeedWorker.options(**actor_options(rank)).remote(rank, gpus, master_port))
+            options = actor_options(rank)
+            if worker_env:
+                options = deepcopy(options)
+                options.setdefault("runtime_env", {}).setdefault("env_vars", {}).update(worker_env)
+            workers.append(DeepSpeedWorker.options(**options).remote(rank, gpus, master_port))
         master_addr = await workers[0].get_ip.remote()
         await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
     except Exception:
         await asyncio.gather(*[w.destroy.remote() for w in workers], return_exceptions=True)
         raise
     return workers
+
+
+def _configure_training_debug(job_config: dict, rank: int) -> dict:
+    training_config = job_config.get("training_config") or {}
+    if job_config.get("full_determinism", False):
+        enable_full_determinism(seed=job_config.get("seed", 42))
+    elif full_determinism_enabled(training_config):
+        from transformers.trainer_utils import set_seed
+
+        configure_full_determinism(training_config)
+        seed = resolve_seed(job_config.get("seed"), training_config)
+        assert seed is not None
+        set_seed(seed + rank)
+    configure_matmul_precision(training_config)
+    configure_fp32_precision(training_config)
+    return training_config
 
 
 @ray.remote
@@ -133,32 +171,6 @@ class DeepSpeedWorker:
     def get_ip(self) -> str:
         return self.my_addr
 
-    def get_sequence_parallel_info(self) -> dict:
-        """Return the initialized rank's actual ordered SP membership for batch routing."""
-        if self.engine is None or not dist.is_initialized():
-            raise RuntimeError("sequence-parallel routing requires an initialized worker")
-        rank, world_size = dist.get_rank(), dist.get_world_size()
-        if (rank, world_size) != (self.rank, self.world_size):
-            raise RuntimeError("worker rank/world size disagrees with its process group")
-        if self.sp_size > 1:
-            if self.sp_group is None:
-                raise RuntimeError("sequence-parallel worker has no SP group")
-            ranks = list(dist.get_process_group_ranks(self.sp_group))
-            size, sp_rank = dist.get_world_size(self.sp_group), dist.get_rank(self.sp_group)
-        else:
-            ranks, size, sp_rank = [rank], 1, 0
-        if (
-            size != self.sp_size
-            or sp_rank != self.sp_rank
-            or len(ranks) != size
-            or len(set(ranks)) != size
-            or not 0 <= sp_rank < size
-            or ranks[sp_rank] != rank
-            or any(not 0 <= peer < world_size for peer in ranks)
-        ):
-            raise RuntimeError("sequence-parallel membership disagrees with the initialized worker")
-        return {"rank": rank, "world_size": world_size, "sp_size": size, "sp_rank": sp_rank, "sp_ranks": ranks}
-
     @maybe_cleanup_router_replay_on_failure(runtime=True)
     def initialize(self, master_addr: str, job_config: dict) -> bool:
         self.master_addr = master_addr
@@ -172,8 +184,7 @@ class DeepSpeedWorker:
             }
         )
 
-        if job_config.get("full_determinism", False):
-            enable_full_determinism(seed=job_config.get("seed", 42))
+        training_config = _configure_training_debug(job_config, self.rank)
 
         # aws-ofi-nccl generates a per-process topology and hands it to NCCL by setting NCCL_TOPO_FILE to a
         # /proc/self/fd/<N> path (an in-memory fd). That handle is only valid in the process that created it: once
@@ -201,15 +212,17 @@ class DeepSpeedWorker:
 
         ds_worker_config = deepcopy(job_config.get("ds_worker_config") or {})
         ds_worker_config["world_size"] = self.world_size
-        if "sp_size" in ds_worker_config:
+        if ds_worker_config.get("sp_size") is not None:
             if (
-                "sequence_parallel" in ds_worker_config
+                ds_worker_config.get("sequence_parallel") is not None
                 and ds_worker_config["sequence_parallel"] != ds_worker_config["sp_size"]
             ):
                 raise ValueError("worker sp_size conflicts with sequence_parallel")
             ds_worker_config["sequence_parallel"] = ds_worker_config["sp_size"]
         self.ds_worker_config = ds_worker_config
         self.sp_size = sp_size_from_job_config({**job_config, "ds_worker_config": ds_worker_config})
+        if self.job_type == "log_prob" and self.sp_size > 1:
+            raise ValueError("Sequence-parallel log_prob jobs are not supported by the forward-only DeepSpeed engine")
 
         # Build the DeepSpeed config per job type. Training engines get an
         # optimizer; the reference/log-prob engine is forward-only and is
@@ -227,7 +240,7 @@ class DeepSpeedWorker:
         debug_config = job_config.get("training_config")
         debug = gpu_memory_debug_config(debug_config if debug_config is not None else ds_worker_config)
         ep_size = int(ds_worker_config.get("ep_size", 1))
-        # The MoE loader owns forward and checkpointing options.
+        self._expert_parallel = ep_size > 1
         if ep_size > 1:
             spec = ds_worker_moe_model_spec(model_name, {**ds_worker_config, "debug": debug})
         else:
@@ -243,12 +256,22 @@ class DeepSpeedWorker:
             )
         if spec.parallelism.sequence_parallel != self.sp_size:
             raise ValueError("worker sp_size disagrees with the resolved ModelSpec")
+        if not job_config.get("full_determinism", False) and full_determinism_enabled(training_config):
+            maybe_partial_determinism_support(model_name, spec.attn_implementation, training_config)
         parallel_groups = self._setup_model_parallel_groups(spec, ds_config, ds_worker_config)
         maybe_admit_worker_construction(self, spec, ds_config, parallel_groups, build_model, deepspeed.initialize)
         loaded = (
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)
         )
         model = loaded.model
+        from arctic_platform.common.packing import media_spec_for
+
+        model_type = getattr(getattr(model, "config", None), "model_type", "")
+        self._text_only_media_guard = (
+            self._has_optimizer
+            and not bool(ds_worker_config.get("media_job", False))
+            and media_spec_for(model_type) is not None
+        )
         self._gpu_mem_preallocation = getattr(model, "_arctic_gpu_mem_preallocation", None)
 
         zorro_train_enable = ds_worker_config.get("zorro_train_enable", False)
@@ -272,12 +295,15 @@ class DeepSpeedWorker:
                 model_path=model_name,
                 rank=self.rank,
                 adam_w_mode=engine_spec.adam_w_mode,
+                media_job=bool(ds_worker_config.get("media_job", False)),
             )
         else:
             # Forward-only/log-prob remains a separate no-optimizer contract.
+            if ep_size > 1:
+                preserve_fp8_params_through_ds_cast(model)
+            init_kwargs = {"mpu": self.mpu} if self.mpu is not None else {}
             ds_config = maybe_configure_broadcast_training(ds_config)
             ds_config = maybe_configure_router_replay_trace(ds_config, model, self.rank)
-            init_kwargs = {"mpu": self.mpu} if self.mpu is not None else {}
             self.engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
         maybe_verify_worker_engine(self)
         self._device = get_accelerator().device_name(self.engine.local_rank)
@@ -294,6 +320,32 @@ class DeepSpeedWorker:
 
         return True
 
+    def get_sequence_parallel_info(self) -> dict:
+        """Return the initialized rank's actual ordered SP membership for batch routing."""
+        if self.engine is None or not dist.is_initialized():
+            raise RuntimeError("sequence-parallel routing requires an initialized worker")
+        rank, world_size = dist.get_rank(), dist.get_world_size()
+        if (rank, world_size) != (self.rank, self.world_size):
+            raise RuntimeError("worker rank/world size disagrees with its process group")
+        if self.sp_size > 1:
+            if self.sp_group is None:
+                raise RuntimeError("sequence-parallel worker has no SP group")
+            ranks = list(dist.get_process_group_ranks(self.sp_group))
+            size, sp_rank = dist.get_world_size(self.sp_group), dist.get_rank(self.sp_group)
+        else:
+            ranks, size, sp_rank = [rank], 1, 0
+        if (
+            size != self.sp_size
+            or sp_rank != self.sp_rank
+            or len(ranks) != size
+            or len(set(ranks)) != size
+            or not 0 <= sp_rank < size
+            or ranks[sp_rank] != rank
+            or any(not 0 <= peer < world_size for peer in ranks)
+        ):
+            raise RuntimeError("sequence-parallel membership disagrees with the initialized worker")
+        return {"rank": rank, "world_size": world_size, "sp_size": size, "sp_rank": sp_rank, "sp_ranks": ranks}
+
     def _setup_model_parallel_groups(self, spec: ModelSpec, ds_config: dict, worker_config: dict):
         from arctic_platform.model.parallel.groups import expert_parallel_group
         from arctic_platform.model.parallel.groups import setup_parallel_groups
@@ -301,6 +353,10 @@ class DeepSpeedWorker:
 
         ep_size = spec.parallelism.expert_parallel
         sp_size = spec.parallelism.sequence_parallel
+        if ep_size > 1 and sp_size > 1:
+            raise ValueError("SP GRPO currently requires ep_size=1; EP>1 gradient parity is not established")
+        if sp_size > 1 and (ds_config.get("zero_optimization") or {}).get("stage") != 2:
+            raise ValueError("SP GRPO requires ZeRO stage 2 before model initialization")
         self.mpu, self.sp_group, self.sp_rank, self.ep_group = None, None, 0, None
         if ep_size == sp_size == 1:
             return None
@@ -455,6 +511,31 @@ class DeepSpeedWorker:
         return cfg
 
     # move batch to device
+    def _split_for_gradient_accumulation(self, batch_data: dict, steps: int) -> list[dict]:
+        """``batch_data`` as ``steps`` microbatches of its rows, each with its own rows' images and videos.
+
+        A batch with no top-level media leaves is cut as before. With media, the engine's media spec says which
+        leaves are media and which row owns each item; a model without one cannot say, so more than one
+        microbatch of its media is refused rather than cut by patch and item counts.
+        """
+        from arctic_platform.common.packing import MediaBatchError
+        from arctic_platform.common.packing import media_spec_for
+        from arctic_platform.common.packing import registered_media_keys
+        from arctic_platform.common.utils.batch import split_media_batch
+
+        if steps <= 1 or not any(batch_data.get(key) is not None for key in registered_media_keys()):
+            return split_dict(batch_data, steps)
+        config = getattr(getattr(self.engine, "module", self.engine), "config", None)
+        model_type = getattr(config, "model_type", None)
+        spec = media_spec_for(model_type or "")
+        if spec is None:
+            raise MediaBatchError(
+                f"model_type {model_type!r} has no media spec to say which row owns each image, so its media"
+                f" batch cannot be split into {steps} gradient accumulation microbatches; send them as a list"
+                " of microbatches, or use gradient_accumulation_steps=1"
+            )
+        return split_media_batch(batch_data, steps, spec, spec.spatial_merge_size(config))
+
     def _move_batch_to_device(self, batch: Any, device: torch.device):
         if isinstance(batch, dict):
             return {k: self._move_batch_to_device(v, device) for k, v in batch.items()}
@@ -502,63 +583,85 @@ class DeepSpeedWorker:
         meta_data["dp_size"] = self.world_size
 
     def _forward_maybe_backward(self, batch: dict, backward: bool) -> dict:
+        self._validate_text_only_media(batch)
         # torch.autograd.set_detect_anomaly(True)
 
-        pr0(f"_forward_maybe_backward mode: {backward=}")
         PROFILE = False
-        # if backward:
-        #     PROFILE = True
-        if PROFILE:
-            torch.cuda.memory._record_memory_history(max_entries=int(1e12))
-        see_memory_usage("_forward_maybe_backward start", force=True)
 
         from arctic_platform import sft_profile
         from arctic_platform.rl.processors.base_loss import _pop_loss_object
 
-        loss_object = _pop_loss_object(batch)
-        args, batch_data, meta_data, processing = unpack_batch(batch)
-        with sft_profile.timed("h2d"):
-            if isinstance(batch_data, list):
-                batch_data = [self._move_batch_to_device(mb, self._device) for mb in batch_data]
-            else:
-                batch_data = self._move_batch_to_device(batch_data, self._device)
-            if sft_profile.enabled() and torch.cuda.is_available():
-                torch.cuda.synchronize()
-
         tag = "forward_only" if not backward else "forward_backward"
+        loss_object = None
+        args, meta_data, processing = {}, {}, {}
+        batch_data = None
+        grad_accum_steps = None
+        micro_batch_data = []
 
-        if isinstance(batch_data, list):
-            for i, mb in enumerate(batch_data):
-                log_dp_shard_tokens(self.rank, f"{tag} shard mb{i}", mb, meta_data)
-            pr0(f"[DeepSpeedWorker] {tag}: gas_list={len(batch_data)} {meta_data.keys()=} {processing.keys()=}")
-        else:
-            log_dp_shard_tokens(self.rank, f"{tag} shard", batch_data, meta_data)
-            pr0(f"[DeepSpeedWorker] {tag}: {batch_data.keys()=} {meta_data.keys()=} {processing.keys()=}")
-            for k, v in batch_data.items():
-                pr0(f"[DeepSpeedWorker] {tag}: {k=}: shape={getattr(v, 'shape', type(v).__name__)}")
+        def prepare_request():
+            nonlocal loss_object, args, batch_data, grad_accum_steps, meta_data, processing
+            pr0(f"_forward_maybe_backward mode: {backward=}")
+            if PROFILE:
+                torch.cuda.memory._record_memory_history(max_entries=int(1e12))
+            see_memory_usage("_forward_maybe_backward start", force=True)
+            loss_object = _pop_loss_object(batch)
+            args, batch_data, request_meta, request_processing = unpack_batch(batch)
+            if self.sp_size > 1:
+                # Keep the dictionaries passed to collective admission populated in place.
+                meta_data.update(request_meta)
+                processing.update(request_processing)
+                if args:
+                    raise ValueError("SP model route requires named token inputs, not positional arguments")
+            else:
+                meta_data, processing = request_meta, request_processing
+            with sft_profile.timed("h2d"):
+                if isinstance(batch_data, list):
+                    batch_data = [self._move_batch_to_device(mb, self._device) for mb in batch_data]
+                else:
+                    batch_data = self._move_batch_to_device(batch_data, self._device)
+                if sft_profile.enabled() and torch.cuda.is_available():
+                    torch.cuda.synchronize()
 
-        grad_accum_steps = self.engine.gradient_accumulation_steps()
-        # H3: list-of-microbatches from the client skips concat→split_dict.
-        if isinstance(batch_data, list):
-            micro_batch_data = batch_data
-            if len(micro_batch_data) != grad_accum_steps:
-                raise ValueError(
-                    f"Received {len(micro_batch_data)} GAS microbatches but "
-                    f"engine.gradient_accumulation_steps()={grad_accum_steps}"
-                )
+            if isinstance(batch_data, list):
+                for i, mb in enumerate(batch_data):
+                    log_dp_shard_tokens(self.rank, f"{tag} shard mb{i}", mb, meta_data)
+                pr0(f"[DeepSpeedWorker] {tag}: gas_list={len(batch_data)} {meta_data.keys()=} {processing.keys()=}")
+            else:
+                log_dp_shard_tokens(self.rank, f"{tag} shard", batch_data, meta_data)
+                pr0(f"[DeepSpeedWorker] {tag}: {batch_data.keys()=} {meta_data.keys()=} {processing.keys()=}")
+                for k, v in batch_data.items():
+                    pr0(f"[DeepSpeedWorker] {tag}: {k=}: shape={getattr(v, 'shape', type(v).__name__)}")
+
+            grad_accum_steps = self.engine.gradient_accumulation_steps()
+            if isinstance(batch_data, list):
+                if len(batch_data) != grad_accum_steps:
+                    raise ValueError(
+                        f"Received {len(batch_data)} GAS microbatches but "
+                        f"engine.gradient_accumulation_steps()={grad_accum_steps}"
+                    )
+                micro_batch_data.extend(batch_data)
+            else:
+                micro_batch_data.extend(self._split_for_gradient_accumulation(batch_data, grad_accum_steps))
+
+        sp_info = None
+        if self.sp_size > 1:
+            sp_info = validate_sequence_parallel_microbatches(
+                micro_batch_data,
+                sp_info=self.get_sequence_parallel_info,
+                synchronize=True,
+                device=self._device,
+                meta=meta_data,
+                processing=processing,
+                backward=backward,
+                ep_group=getattr(self, "ep_group", None),
+                sp_group=self.sp_group,
+                request_check=prepare_request,
+            )
         else:
-            micro_batch_data = split_dict(batch_data, grad_accum_steps)
+            prepare_request()
         num_micro_batches = len(micro_batch_data)
         pipeline_micro_batch_outputs = []
         return_tensors = meta_data.get("worker_return_tensors", False)
-        sp_info = None
-        if self.sp_size > 1:
-            if args:
-                raise ValueError("SP model route requires named token inputs, not positional arguments")
-            validate_sequence_parallel_grpo(meta_data, processing, backward=backward)
-            sp_info = self.get_sequence_parallel_info()
-            if backward:
-                verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
 
         # Resolve before selecting a specialized pipeline so class registry
         # precedence applies equally to SFT and RL names. Do not fill a missing
@@ -568,35 +671,52 @@ class DeepSpeedWorker:
         from arctic_platform.rl.processors import resolve_loss
         from arctic_platform.sft.processor import SFT_LOSS_FNS
 
-        if loss_object is None and loss_fn is not None:
-            loss_object = resolve_loss(loss_fn)
-        if loss_object is not None:
-            loss_object.model_call_count_callback(
-                [num_micro_batches],
-                processing.get("config") or {},
-            )
-        legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
-        use_sft_pipeline = (
-            legacy_sft_loss is not None
-            and loss_object is not None
-            and loss_object.is_legacy_adapter_for(legacy_sft_loss)
-        )
-
-        if use_sft_pipeline:
-            self._inject_sft_global_token_meta(loss_fn, batch_data, meta_data)
-
+        use_sft_pipeline = False
         loss_reduction = None
-        if not use_sft_pipeline:
-            from arctic_platform.rl.processors import resolve_packed_loss_reduction
 
-            loss_reduction = resolve_packed_loss_reduction(
-                processing,
-                [{**meta_data, **micro_batch} for micro_batch in micro_batch_data],
-                require_declared=False,
-                loss_object=loss_object,
+        def prepare_loss():
+            nonlocal loss_object, use_sft_pipeline, loss_reduction
+            if sp_info is not None and backward:
+                verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
+            if loss_object is None and loss_fn is not None:
+                loss_object = resolve_loss(loss_fn)
+            if loss_object is not None:
+                loss_object.model_call_count_callback([num_micro_batches], processing.get("config") or {})
+            legacy_sft_loss = LOSS_FNS.get(loss_fn) if loss_fn in SFT_LOSS_FNS else None
+            use_sft_pipeline = (
+                legacy_sft_loss is not None
+                and loss_object is not None
+                and loss_object.is_legacy_adapter_for(legacy_sft_loss)
             )
+            if use_sft_pipeline:
+                self._inject_sft_global_token_meta(loss_fn, batch_data, meta_data)
+            else:
+                from arctic_platform.rl.processors import resolve_packed_loss_reduction
+
+                loss_reduction = resolve_packed_loss_reduction(
+                    processing,
+                    [{**meta_data, **micro_batch} for micro_batch in micro_batch_data],
+                    require_declared=False,
+                    loss_object=loss_object,
+                )
 
         pr0(f"mbs {len(micro_batch_data)=} {grad_accum_steps=}")
+
+        if sp_info is not None:
+            validate_sequence_parallel_microbatches(
+                micro_batch_data,
+                sp_info=sp_info,
+                synchronize=True,
+                device=self._device,
+                request_check=prepare_loss,
+                loss_scales=lambda: loss_reduction.loss_scales if loss_reduction is not None else None,
+                sp_group=self.sp_group,
+                meta=meta_data,
+                processing=processing,
+                backward=backward,
+            )
+        else:
+            prepare_loss()
 
         for i, micro_batch in enumerate(micro_batch_data):
 
@@ -727,7 +847,6 @@ class DeepSpeedWorker:
             exit()
 
         pr0(f"[DeepSpeedWorker] {tag}: {pipeline_outputs.keys()=}")
-        from arctic_platform import sft_profile
 
         if sft_profile.enabled():
             metrics = pipeline_outputs.get("metrics")
@@ -743,6 +862,16 @@ class DeepSpeedWorker:
                 verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
             pipeline_outputs["_sequence_parallel_info"] = sp_info
         return pipeline_outputs
+
+    def _validate_text_only_media(self, batch: dict) -> None:
+        if not getattr(self, "_text_only_media_guard", False):
+            return
+        data = batch.get("kwargs") if "kwargs" in batch else batch.get("batch")
+        present = torch.tensor(int(contains_media(data)), dtype=torch.int32, device=self._device)
+        if self.world_size > 1:
+            dist.all_reduce(present, op=dist.ReduceOp.MAX)
+        if present.item():
+            raise ValueError("training job was initialized without media; set ds_worker_config.media_job=True")
 
     def forward_backward(self, batch: dict) -> dict:
         tname = timers.start("forward_backward")
@@ -800,8 +929,22 @@ class DeepSpeedWorker:
         return dict(metrics=metrics, batch=dict())
 
     def save_checkpoint(self, path: str, export_hf: bool = False) -> dict:
-        """Save DeepSpeed checkpoint; optionally export HF weights to ``{path}/hf/`` (rank 0)."""
-        self.engine.save_checkpoint(path)
+        """Save DeepSpeed checkpoint; optionally export HF weights to ``{path}/hf/`` (rank 0).
+
+        Expert parallelism saves in the format of ``expert_parallel_checkpoint``, which loads at another DP size.
+        """
+        from arctic_platform.common.utils.checkpoint import omit_frozen_parameters
+
+        # Frozen weights reload from the base model: rank 0's module state cannot hold other ranks' expert shards,
+        # and a LoRA base needs no copy.
+        exclude_frozen = self._frozen_weights_reload_from_base()
+        with omit_frozen_parameters(self.engine.module) if exclude_frozen else contextlib.nullcontext():
+            if self._expert_parallel:
+                from arctic_platform.common.utils.expert_parallel_checkpoint import save_expert_parallel_checkpoint
+
+                save_expert_parallel_checkpoint(self.engine, path, exclude_frozen_parameters=exclude_frozen)
+            else:
+                self.engine.save_checkpoint(path, exclude_frozen_parameters=exclude_frozen)
         hf_path = None
         if export_hf:
             hf_path = self.export_hf_checkpoint(path)
@@ -811,12 +954,50 @@ class DeepSpeedWorker:
             "global_step": int(self.engine.global_steps),
         }
 
-    def load_checkpoint(self, path: str) -> int:
-        """Restore DeepSpeed state. Returns restored ``global_steps``, or 0 if none found."""
-        load_path, _ = self.engine.load_checkpoint(path)
+    def load_checkpoint(
+        self,
+        path: str,
+        universal_checkpoint_resize: bool = False,
+        extract_workers: int | None = None,
+        merge_workers: int | None = None,
+    ) -> int:
+        """Restore DeepSpeed state. Returns restored ``global_steps``, or 0 if none found.
+
+        With ``universal_checkpoint_resize``, a ZeRO-1/2 checkpoint saved at another DP size is converted to a
+        DeepSpeed universal checkpoint under ``path`` and loaded from there. ``extract_workers`` and
+        ``merge_workers`` fix the worker counts of that conversion (``None``: sized per node).
+        """
+        from arctic_platform.common.utils.checkpoint import load_module_state_skipping_ep_shards
+        from arctic_platform.common.utils.checkpoint import restore_trainable_ep_shards
+        from arctic_platform.common.utils.expert_parallel_checkpoint import load_deepspeed_checkpoint
+        from arctic_platform.common.utils.universal_checkpoint import load_checkpoint_with_dp_resize
+
+        custom_load_fn = None
+        if self._frozen_weights_reload_from_base():
+            custom_load_fn = load_module_state_skipping_ep_shards
+        if universal_checkpoint_resize:
+            # A universal copy takes the weights from its optimizer fragments, so it reads no module state.
+            load_path, _ = load_checkpoint_with_dp_resize(
+                self.engine, path, extract_workers=extract_workers, merge_workers=merge_workers
+            )
+        else:
+            load_path, _ = load_deepspeed_checkpoint(self.engine, path, custom_load_fn=custom_load_fn)
         if load_path is None:
             return 0
+        if custom_load_fn is not None and not universal_checkpoint_resize:
+            restore_trainable_ep_shards(self.engine)
         return int(self.engine.global_steps)
+
+    def _frozen_weights_reload_from_base(self) -> bool:
+        """Whether checkpoints leave frozen weights out, for expert-parallel models and LoRA below ZeRO-3 (whose
+        module state holds partitioned placeholders)."""
+        from arctic_platform.common.utils.checkpoint import has_ep_sharded_parameters
+        from arctic_platform.model.weight_export import is_peft_model
+
+        module = self.engine.module
+        return has_ep_sharded_parameters(module) or (
+            is_peft_model(module) and self.engine.zero_optimization_stage() < 3
+        )
 
     def export_hf_checkpoint(self, checkpoint_dir: str) -> str | None:
         """Convert a DeepSpeed checkpoint dir to HF ``save_pretrained`` under ``hf/``.
@@ -1380,14 +1561,20 @@ class DeepSpeedWorker:
 
     @maybe_finish_router_replay_after_destroy
     def destroy(self) -> bool:
-        maybe_release_lora_worker(self)
-        if self._weight_sender is not None:
-            self._weight_sender.destroy()
+        try:
+            try:
+                maybe_release_lora_worker(self)
+            finally:
+                if self._weight_sender is not None:
+                    self._weight_sender.destroy()
+        finally:
             self._weight_sender = None
-        if dist.is_initialized():
-            dist.destroy_process_group()
-        self.engine = None
-        self._gpu_mem_preallocation = None
+            try:
+                if dist.is_initialized():
+                    dist.destroy_process_group()
+            finally:
+                self.engine = None
+                self._gpu_mem_preallocation = None
         return True
 
 

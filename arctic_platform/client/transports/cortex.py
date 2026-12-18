@@ -37,7 +37,6 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from dataclasses import replace
 from typing import Any
-from typing import Iterator
 from urllib.parse import quote
 
 from tenacity import AsyncRetrying
@@ -49,6 +48,13 @@ from arctic_platform import wire
 from arctic_platform.client.config import ArcticClientConfig
 from arctic_platform.client.config import CortexConfig
 from arctic_platform.client.config import JobId
+from arctic_platform.client.credentials import CredentialProvider
+from arctic_platform.client.credentials import CredentialRefreshError
+from arctic_platform.client.credentials import is_auth_expired
+from arctic_platform.client.credentials import iter_error_dicts as _iter_error_dicts
+from arctic_platform.client.credentials import json_body
+from arctic_platform.client.credentials import provider_for
+from arctic_platform.client.credentials import worth_checking_for_expiry
 from arctic_platform.client.requests import cancel_job_request
 from arctic_platform.client.requests import get_job_request
 from arctic_platform.client.transport import JOB_TYPES
@@ -107,16 +113,6 @@ def _capacity_query(request: Request, body: dict) -> list[Send]:
     if breakdown is not None and not isinstance(breakdown, str):
         body = {**body, "breakdown": ",".join(breakdown)}
     return _query(request, body)
-
-
-def _training_frame(body: dict) -> bytes:
-    """Keep replay coordination in the metadata the zone reads, outside the model batch."""
-    batch = dict(body)
-    metadata = dict(_CHUNKED_RESULTS)
-    replay = batch.pop("router_replay", None)
-    if replay is not None:
-        metadata["router_replay"] = replay
-    return wire.dumps(batch, metadata=metadata)
 
 
 def _octet(wire_op: str, *, force_chunk: bool = False) -> Callable[[Request, dict], list[Send]]:
@@ -467,28 +463,6 @@ class _ChunkGroupError(Exception):
         return self.detail["code"] == _CHUNK_GROUP_RESTART_REQUIRED
 
 
-def _iter_error_dicts(value: Any, *, depth: int = 0) -> Iterator[dict]:
-    """Yield error dicts from direct or GS-wrapped (JSON-in-string) error bodies."""
-    if depth > 8:
-        return
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _iter_error_dicts(child, depth=depth + 1)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _iter_error_dicts(child, depth=depth + 1)
-    elif isinstance(value, str):
-        decoder = json.JSONDecoder()
-        for index, char in enumerate(value):
-            if char in "[{":
-                try:
-                    decoded, _ = decoder.raw_decode(value[index:])
-                except ValueError:
-                    continue
-                yield from _iter_error_dicts(decoded, depth=depth + 1)
-
-
 def _chunk_group_detail(body: Any) -> dict | None:
     """The chunk-group error dict in an error body, else None."""
     for candidate in _iter_error_dicts(body):
@@ -585,9 +559,12 @@ class CortexTransport(Transport):
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     # A loop and its thread are not picklable; the receiving side starts its own.
+    # The credential provider is rebuilt from `config` on first use, so the pickle
+    # carries no more credentials than `config` already does.
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
         del state["_loop"], state["_session"]
+        state.pop("_credentials", None)
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -766,14 +743,16 @@ class CortexTransport(Transport):
         database, schema = quote(cx.database, safe="$"), quote(cx.schema_, safe="$")
         return f"{base}/api/v2/databases/{database}/schemas/{schema}/{cx.endpoint}"
 
+    @property
+    def credentials(self) -> CredentialProvider:
+        provider = self.__dict__.get("_credentials")
+        if provider is None:  # built from config on first use, and again after unpickling
+            provider = self._credentials = provider_for(self.config.base_url, self.config.pat)
+        return provider
+
     def _auth_headers(self) -> dict[str, str]:
-        cx = self.config
-        if cx.base_url is not None:  # local/dev host: no PAT auth
-            return {}
-        return {  # config validated the PAT is present for host/PAT auth
-            "Authorization": f"Bearer {cx.pat.get_secret_value()}",
-            "X-Snowflake-Authorization-Token-Type": "PROGRAMMATIC_ACCESS_TOKEN",
-        }
+        # Asked on every request, so a provider can rotate its token between two.
+        return self.credentials.headers()
 
     def _job(self) -> dict:
         route = replace(_route("get-job"), policy=_JOB_VISIBILITY_READ) if self._awaiting_job_visibility else None
@@ -788,20 +767,59 @@ class CortexTransport(Transport):
 
         if self._session is None:
             connector = aiohttp.TCPConnector(ssl=self.config.verify_ssl)
-            self._session = aiohttp.ClientSession(headers=self._auth_headers(), connector=connector)
+            self._session = aiohttp.ClientSession(connector=connector)
         session = self._session
         retries = self.config.max_retries if policy.max_retries is None else policy.max_retries
         timeout = min(self.config.request_timeout, policy.timeout or self.config.request_timeout)
         kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
 
-        async def attempt() -> dict:
-            async with session.request(method, url, **kwargs) as resp:
-                if resp.status >= 400:
-                    await _raise_for_status(resp)
+        # An expired token is a sign-in rejection before the request reaches the
+        # training service, so the server did no work and one auth retry is safe on
+        # every route, polls, generate-stream and the _NO_REPLAY ones included.
+        # It is separate from the transient retries below and happens at most once
+        # per request, so it can never loop.
+        refreshed = False
+
+        async def exchange(auth: dict[str, str]) -> tuple[bool, Any]:
+            """Send once; return whether the answer is an expired token, and today's
+            outcome for it: the decoded reply, or the error to raise."""
+            headers = {**(kwargs.get("headers") or {}), **auth}
+            async with session.request(method, url, **{**kwargs, "headers": headers}) as resp:
                 body = await resp.read()
+                decoded = None
+                expired = False
+                if not refreshed and worth_checking_for_expiry(self.credentials, resp.status, len(body)):
+                    decoded = json_body(getattr(resp, "content_type", None), body)
+                    expired = is_auth_expired(resp.status, decoded)
+                if resp.status >= 400:
+                    try:
+                        await _raise_for_status(resp)
+                    except Exception as error:
+                        return expired, error
                 # `:cancel` answers 200 with an empty body. Decoding that as JSON
                 # would report an already-completed release as a failure.
-                return json.loads(body) if body.strip() else {}
+                if decoded is not None:
+                    return expired, decoded
+                return expired, json.loads(body) if body.strip() else {}
+
+        def settle(outcome: Any) -> dict:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        async def attempt() -> dict:
+            nonlocal refreshed
+            sent = self._auth_headers()
+            expired, outcome = await exchange(sent)
+            if not expired:
+                return settle(outcome)
+            refreshed = True
+            try:
+                # A real provider signs in again here, so keep it off the loop.
+                fresh = await asyncio.to_thread(self.credentials.refresh, sent)
+            except CredentialRefreshError:
+                return settle(outcome)  # nothing else to try: the original answer stands
+            return settle((await exchange(fresh))[1])
 
         retryer = AsyncRetrying(
             retry=retry_if_exception(policy.retry_on),
@@ -901,3 +919,13 @@ def _decode_result(result: dict, chunks: Sequence[bytes] = ()) -> Any:
     if "metrics" in result:
         decoded["metrics"] = {**decoded.get("metrics", {}), **result["metrics"]}
     return decoded
+
+
+def _training_frame(body: dict) -> bytes:
+    """Keep replay coordination in the metadata the zone reads, outside the model batch."""
+    batch = dict(body)
+    metadata = dict(_CHUNKED_RESULTS)
+    replay = batch.pop("router_replay", None)
+    if replay is not None:
+        metadata["router_replay"] = replay
+    return wire.dumps(batch, metadata=metadata)

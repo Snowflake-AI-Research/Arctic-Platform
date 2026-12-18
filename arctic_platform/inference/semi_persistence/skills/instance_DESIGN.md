@@ -280,11 +280,11 @@ executes the cached plan as pure I/O.
 ### stage (GPU main + drafter params -> worker CPU buffer)
 
 `stage()` runs `_semip_stage` on every worker via `collective_rpc` (so
-it can reach `worker.model_runner.drafter` -- `apply_model` only passes
+it can reach `worker.model_runner.speculator` -- `apply_model` only passes
 the main `nn.Module`).  Each worker builds a unified
 `name -> tensor.data` source table covering
 `main.named_parameters()` keyed `"main:p:<name>"` plus, if
-`drafter.model` exists, `drafter.model.named_parameters()` keyed
+`speculator.model` exists, `speculator.model.named_parameters()` keyed
 `"drafter:p:<name>"`.  It then walks its own `index` and copies each
 entry's `.data` (contiguous, viewed as uint8) into its own buffer at
 the recorded offset.  This captures weights in vLLM's post-processed
@@ -448,8 +448,15 @@ owns, registered with `cudaHostRegister`, and checked for device pointer
 pointer as an argument, so the table must never move.  `param.data` then
 points at the mapping, torch's block goes back to the driver, and a
 checksum of the contents is recorded.  A parameter that cannot be
-registered at its own address stays where it was.  TP=1 has no worker
-hook and is unchanged.
+registered at its own address stays where it was.  Any other tensor
+over the same memory keeps the parameter where it is, except a UVA view
+of the whole storage held as an attribute (Qwen4's PLE table caches
+`_uva_weight` on the layer and `_uva_weight_scale` on its method): that
+attribute is set to a view of the mapping, and the log lists it under
+`repointed`.  TP=1 keeps vLLM's own
+`Worker`, in `vllm_child`'s process: `_semip_worker.install_tp1_rehome`
+appends the same step to its `load_model` while `LLM()` is built, and
+takes it off again afterwards.
 
 **Dump.**  `attach` leaves these entries out of the host copy, so
 `stage`, the chunk plan, `restore_weights` and the staging budget skip

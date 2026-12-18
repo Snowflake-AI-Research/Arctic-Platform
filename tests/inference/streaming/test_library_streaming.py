@@ -102,6 +102,10 @@ class FakeEngine:
                 await self.running.wait()
                 if step == 1 and prompt == "blocked":
                     await self.gate.wait()
+                if step == 1 and prompt == "engine-dead":
+                    from vllm.v1.engine.exceptions import EngineDeadError
+
+                    raise EngineDeadError()
                 if step == 1 and prompt == "failure":
                     raise RuntimeError("sensitive engine details")
                 if step == 1 and prompt == "truncated":
@@ -156,7 +160,7 @@ class FakeEngineWorker:
         load_library()
         from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-        worker_type = InferenceWorker.__ray_metadata__.modified_class
+        worker_type = InferenceWorker
         self.worker = worker_type()
         self.worker.state = WorkerLifecycleState.READY
         self.worker.llm = FakeEngine()
@@ -330,18 +334,21 @@ def test_complete_library_path(choices):
 def test_early_delivery_abort_and_unrelated_request():
     async def check(driver, pool, actor):
         stream = driver.stream_generate(
-            "model", "blocked", "blocked", {"max_tokens": 8, "n": 2}
+            "model", "blocked", "blocked", {"max_tokens": 8, "n": 2}, routing_key="group"
         )
         assert (await anext(stream))["text"] == "x"
         assert (await actor.stats.remote())["active"] == 1
         other = [
             event
             async for event in driver.stream_generate(
-                "model", "other", "normal", {"max_tokens": 2}
+                "model", "other", "normal", {"max_tokens": 2}, routing_key="group"
             )
         ]
         assert other[-1]["type"] == "completed"
+        ws = pool._scheduler._workers[0]
+        assert ws.busy_keys == {"group": 1} and not ws.idle_keys
         assert (await driver.abort("model", "blocked"))["status"] == "aborted"
+        assert not ws.busy_keys and list(ws.idle_keys) == ["group"]
         assert (await actor.stats.remote())["active"] == 0
         assert (await actor.stats.remote())["aborted"] > 0
         with pytest.raises(StreamError):
@@ -389,6 +396,31 @@ def test_engine_errors_are_terminal_and_sanitized(
         assert events[-1].get("context_limit_source") == context_limit_source
         assert not any(event["type"] == "completed" for event in events)
         assert "sensitive" not in str(events)
+
+    asyncio.run(exercise(check))
+
+
+@pytest.mark.parametrize("failure", ["actor", "engine"])
+def test_stream_death_quarantines_actor_for_both_apis(failure):
+    async def check(driver, pool, actor):
+        from vllm.v1.engine.exceptions import EngineDeadError
+
+        stream = driver.stream_generate("model", "first", "engine-dead", {"max_tokens": 3})
+        if failure == "actor":
+            ray.kill(actor)
+            death = ray.exceptions.ActorDiedError
+            with pytest.raises(death):
+                await anext(stream)
+        else:
+            death = EngineDeadError
+            events = [event async for event in stream]
+            assert events[-1]["code"] == "engine_error"
+
+        assert not pool._scheduler.is_worker_available(0)
+        with pytest.raises(death):
+            await asyncio.wait_for(driver.generate([1], {}, model_id="model"), 1)
+        with pytest.raises(death):
+            await asyncio.wait_for(anext(driver.stream_generate("model", "next", [1])), 1)
 
     asyncio.run(exercise(check))
 
@@ -950,7 +982,7 @@ def test_engine_parameters_and_adapter_are_preserved():
     async def check():
         from arctic_platform.inference.server.worker import WorkerLifecycleState
 
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.state = WorkerLifecycleState.READY
         worker.llm = FakeEngine()
         worker._stream_sampling_params = lambda params: params
@@ -984,7 +1016,7 @@ def test_engine_parameters_and_adapter_are_preserved():
 
 def test_legacy_worker_still_returns_final_output():
     async def check():
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.llm = FakeEngine()
         output = await worker._generate_once(
             "normal", {"n": 1, "max_tokens": 3}, "legacy"
@@ -1000,7 +1032,7 @@ def test_lifecycle_mutation_blocks_new_stream_registration():
         from dataclasses import asdict
         from arctic_platform.inference.server.worker import WorkerLifecycleState
 
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.state = WorkerLifecycleState.READY
         worker.llm = FakeEngine()
         entered = asyncio.Event()
@@ -1030,7 +1062,7 @@ def test_failed_abort_quarantines_worker():
         from dataclasses import asdict
         from arctic_platform.inference.server.worker import WorkerLifecycleState
 
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.state = WorkerLifecycleState.READY
         worker.llm = FakeEngine()
         worker._stream_sampling_params = lambda params: params

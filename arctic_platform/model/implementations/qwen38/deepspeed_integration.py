@@ -87,11 +87,29 @@ def _build_iter_full_hf_weights(model: nn.Module):
         for name, tensor in ordinary(include_skipped=include_skipped):
             if include_skipped and parts > 1 and name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
                 prefix = name.removesuffix(".weight")
-                for index, shard in enumerate(tensor.tensor_split(parts, dim=0)):
-                    yield f"{prefix}.shard_{index}.weight", shard
+                for index, shard in enumerate(tensor.chunk(parts, dim=0)):
+                    # HF sizes shards by backing storage, so split views need independent storage.
+                    yield f"{prefix}.shard_{index}.weight", shard.clone()
+                    del shard
             else:
                 yield name, tensor
+            del tensor
 
+    def weight_names(*, include_skipped: bool = False):
+        names = ordinary.weight_names(include_skipped=include_skipped)
+        if not include_skipped or parts == 1:
+            return names
+        return frozenset(
+            exported
+            for name in names
+            for exported in (
+                tuple(f"{name.removesuffix('.weight')}.shard_{index}.weight" for index in range(parts))
+                if name.endswith(".ple.ple_embedding.ngram_embedding.weight")
+                else (name,)
+            )
+        )
+
+    setattr(iterator, "weight_names", weight_names)
     return iterator
 
 

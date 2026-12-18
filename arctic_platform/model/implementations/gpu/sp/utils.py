@@ -24,10 +24,13 @@ source admission and constructor capacity remain the operational caller's work.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
 import math
 from dataclasses import dataclass
 from numbers import Real
+from typing import Callable
 
 import torch
 import torch.distributed as dist
@@ -66,7 +69,7 @@ class TokenPartition:
 
     @property
     def width(self) -> int:
-        return self.token_count // len(self.ranks)
+        return (self.token_count + len(self.ranks) - 1) // len(self.ranks)
 
     @property
     def start(self) -> int:
@@ -75,6 +78,18 @@ class TokenPartition:
     @property
     def stop(self) -> int:
         return self.start + self.width
+
+
+def _local_token_slice(name: str, value: torch.Tensor, partition: TokenPartition) -> torch.Tensor:
+    local = value[:, partition.start : partition.stop]
+    padding = partition.width - local.shape[1]
+    if padding:
+        tail = value.new_full((1, padding, *value.shape[2:]), -100 if name == "labels" else 0)
+        if name == "position_ids":
+            start = max(0, partition.start - partition.token_count)
+            tail[0] = torch.arange(start, start + padding, device=value.device)
+        local = torch.cat((local, tail), dim=1)
+    return local.contiguous()
 
 
 def _membership(info: dict) -> tuple[int, int, tuple[int, ...], int]:
@@ -109,12 +124,19 @@ def prepare_token_partition(
     removed without changing any valid token or supplied position. Next-token
     labels are constructed per full row *before* packing/slicing; an explicit
     ``labels`` tensor is already prediction aligned and is preserved. Active
-    loss positions must have valid next-token targets. No SP alignment padding
-    or token dropping is invented: nondivisible packed lengths fail pre-model.
+    loss positions must have valid next-token targets. Equal local slices add
+    at most SP-1 ignored tokens in a separate document. Full packed loss tensors
+    and boundaries exclude that alignment tail, preserving every denominator.
     """
     rank, world, ranks, local = _membership(sp_info)
-    if not isinstance(batch, dict) or set(batch) - TOKEN_FIELDS - {"attention_mask"}:
-        raise ValueError("undeclared SP token fields")
+    if not isinstance(batch, dict):
+        raise ValueError("SP batch must be a dictionary")
+    unsupported = set(batch) - TOKEN_FIELDS - {"attention_mask"}
+    if unsupported:
+        raise ValueError(
+            f"undeclared SP token fields: {sorted(unsupported)}; "
+            "optional GRPO masks, KL weights and prompt-group/count fields are not supported by this SP route"
+        )
     ids, attention = batch.get("input_ids"), batch.get("attention_mask")
     if (
         not isinstance(ids, torch.Tensor)
@@ -132,8 +154,6 @@ def prepare_token_partition(
     if bool((mask[:, 1:] & ~mask[:, :-1]).any().item()) or not bool(mask.any(dim=1).all().item()):
         raise ValueError("SP requires nonempty right-padded rows")
     token_count = int(mask.sum().item())
-    if token_count % len(ranks):
-        raise ValueError("packed token count must divide evenly across SP ranks; no padding recipe admitted")
     tensors = dict(batch)
     tensors.pop("attention_mask")
     if "position_ids" not in tensors:
@@ -151,6 +171,8 @@ def prepare_token_partition(
             raise ValueError(f"SP {name} must be a 2D integer tensor")
     if bool((tensors["position_ids"][mask] < 0).any().item()):
         raise ValueError("SP valid-token positions must be nonnegative")
+    if bool((tensors["position_ids"][:, 0] != 0).any().item()):
+        raise ValueError("SP every row must begin at a document boundary (position_ids=0)")
     if "labels" not in tensors:
         labels = torch.full_like(ids, -100)
         labels[:, :-1] = ids[:, 1:]
@@ -172,7 +194,7 @@ def prepare_token_partition(
         raise ValueError("SP packed positions must begin at a document boundary")
     cu = torch.cat([starts, starts.new_tensor([token_count])]).to(torch.int32)
     partition = TokenPartition(rank, world, ranks, local, token_count, tuple(ids.shape))
-    local_batch = {name: value[:, partition.start : partition.stop].contiguous() for name, value in packed.items()}
+    local_batch = {name: _local_token_slice(name, value, partition) for name, value in packed.items()}
     return local_batch, packed, mask, cu, partition
 
 
@@ -218,7 +240,7 @@ class _TokenLocalEngine:
             if name in TOKEN_FIELDS:
                 if not torch.is_tensor(value) or value.shape[:2] != (1, part.token_count):
                     raise ValueError(f"model token field {name!r} is not full packed SP input")
-                local_kwargs[name] = value[:, part.start : part.stop].contiguous()
+                local_kwargs[name] = _local_token_slice(name, value, part)
             elif name in {"use_cache", "temperature", "calculate_entropy"}:
                 if torch.is_tensor(value) and value.numel() != 1:
                     raise ValueError(f"SP model scalar {name!r} cannot contain token data")
@@ -239,7 +261,7 @@ class _TokenLocalEngine:
         gathered = dist_nn.all_gather(local_logprobs.contiguous(), group=self.group)
         if len(gathered) != len(part.ranks) or any(value.shape != local_logprobs.shape for value in gathered):
             raise ValueError("SP gather did not return one equal token slice per member")
-        return {"logprobs": torch.cat(gathered, dim=1)}
+        return {"logprobs": torch.cat(gathered, dim=1)[:, : part.token_count]}
 
     def backward(self, loss, *, scale_wrt_gas):
         _check_group(self.partition, self.group)
@@ -249,6 +271,45 @@ class _TokenLocalEngine:
 def validate_sequence_parallel_grpo(meta: dict, processing: dict, *, backward: bool) -> None:
     """Reject unsupported objectives before dispatching any token-local model."""
     config = processing.get("config") or {}
+    if not isinstance(config, dict):
+        raise ValueError("SP GRPO config must be a dictionary")
+    # The logical rows are already replicated after the logprob gather. Sequence-level
+    # loss collectives would reduce that replication a second time in autograd.
+    allowed = {
+        "eps_clip",
+        "eps_clip_higher",
+        "c_clip",
+        "behav_imp_weight_cap",
+        "current_version",
+        "prox_logp_method",
+        "use_sapo_loss",
+        "sapo_tau_pos",
+        "sapo_tau_neg",
+        "use_decoupled_loss",
+        "use_cispo_loss",
+        "is_weight_clip_max",
+        "teacher_tau",
+        "teacher_clip",
+        "teacher_clip_negative",
+        "loss_agg_mode",
+        "dp_size",
+        "batch_num_tokens",
+        "global_batch_size",
+        "entropy_coeff",
+        "use_kl_loss",
+        "kl_loss_coef",
+        "kl_loss_type",
+        "sampler_kl_coef",
+        "sampler_kl_type",
+        "sampler_kl_ratio_cap",
+        "importance_sampling_level",
+    }
+    unsupported = set(config) - allowed
+    if unsupported or config.get("importance_sampling_level", "token") != "token":
+        raise ValueError(f"SP GRPO supports token-level loss config only; unsupported keys: {sorted(unsupported)}")
+    for value in (config.get("dp_size"), meta.get("dp_size")):
+        if value is not None and (type(value) is not int or value <= 0):
+            raise ValueError("SP dp_size must be a positive integer")
     if (
         type(backward) is not bool
         or processing.get("loss_fn") != "grpo"
@@ -259,6 +320,121 @@ def validate_sequence_parallel_grpo(meta: dict, processing: dict, *, backward: b
         or any(name in meta for name in TOKEN_FIELDS | {"cu_seqlens", "fwd_meta_keys", "action_masks"})
     ):
         raise ValueError("SP adapter supports only the selected compute_logprobs/token-mean grpo route")
+
+
+def _request_signature(microbatches, meta, processing, loss_scales, device):
+    """Compare accidental input drift with bounded device-side byte moments, not a host tensor copy."""
+
+    def scalar(value):
+        if isinstance(value, torch.Tensor) and value.numel() == 1:
+            return value.item()
+        raise TypeError(f"SP request metadata must be JSON values or scalar tensors, got {type(value).__name__}")
+
+    checksum = hashlib.sha256()
+    checksum.update(
+        json.dumps(
+            dict(meta=meta, processing=processing, loss_scales=loss_scales),
+            sort_keys=True,
+            allow_nan=False,
+            default=scalar,
+        ).encode()
+    )
+    moments = torch.zeros(3, dtype=torch.int64, device=device)
+    offset = 0
+    for index, microbatch in enumerate(microbatches):
+        for name in sorted(TOKEN_FIELDS & microbatch.keys() | {"attention_mask"}):
+            tensor = microbatch[name].detach().contiguous()
+            checksum.update(f"{index}:{name}:{tensor.dtype}:{tuple(tensor.shape)}:".encode())
+            payload = tensor.reshape(-1).view(torch.uint8)
+            for start in range(0, payload.numel(), 1 << 20):
+                values = payload[start : start + (1 << 20)].to(dtype=torch.int64)
+                positions = torch.arange(
+                    offset + 1, offset + 1 + values.numel(), dtype=torch.int64, device=tensor.device
+                )
+                moments += torch.stack((values.sum(), (values * positions).sum(), (values * positions.square()).sum()))
+                offset += values.numel()
+    metadata = torch.tensor(list(checksum.digest()), dtype=torch.uint8, device=device)
+    return torch.cat((metadata, moments.view(torch.uint8)))
+
+
+class SequenceParallelPreflightError(Exception):
+    """Admission failed collectively before the request could mutate gradients."""
+
+
+class _PreflightValueError(SequenceParallelPreflightError, ValueError):
+    pass
+
+
+class _PreflightRuntimeError(SequenceParallelPreflightError, RuntimeError):
+    pass
+
+
+def validate_sequence_parallel_microbatches(
+    microbatches: list[dict],
+    *,
+    sp_info: dict | Callable[[], dict],
+    synchronize: bool = False,
+    device=None,
+    meta: dict | None = None,
+    processing: dict | None = None,
+    backward: bool = True,
+    ep_group=None,
+    loss_scales=None,
+    request_check: Callable[[], None] | None = None,
+    sp_group=None,
+) -> dict:
+    """Validate the entire request before any model call or gradient-boundary mutation."""
+    failure = None
+    index = None
+    signature = None
+    try:
+        membership = sp_info() if callable(sp_info) else sp_info
+        _, world, ranks, _ = _membership(membership)
+        if ep_group is not None:
+            raise ValueError("SP GRPO currently requires ep_size=1; EP>1 gradient parity is not established")
+        if request_check is not None:
+            request_check()
+        if meta is not None and processing is not None:
+            validate_sequence_parallel_grpo(meta, processing, backward=backward)
+            logical_dp = world // len(ranks)
+            configured_dp = (processing.get("config") or {}).get("dp_size")
+            if meta.get("dp_size", logical_dp) != logical_dp or (
+                configured_dp is not None and configured_dp != logical_dp
+            ):
+                raise ValueError("SP meta dp_size does not match actual logical-DP membership")
+        loss_scales = loss_scales() if callable(loss_scales) else loss_scales
+        if loss_scales is not None and len(loss_scales) != len(microbatches):
+            raise ValueError("SP packed loss scale count must match the microbatch count")
+        if loss_scales is not None and any(
+            isinstance(scale, bool) or not isinstance(scale, Real) or not math.isfinite(scale) or scale < 0
+            for scale in loss_scales
+        ):
+            raise ValueError("SP packed loss scale must be finite and nonnegative")
+        for index, microbatch in enumerate(microbatches):
+            prepare_token_partition(microbatch, sp_info=membership)
+        index = None
+        if sp_group is not None:
+            signature = _request_signature(microbatches, meta, processing, loss_scales, device)
+    except Exception as error:
+        context = "request" if index is None else f"microbatch {index}"
+        failure_type = _PreflightValueError if isinstance(error, ValueError) else _PreflightRuntimeError
+        failure = failure_type(f"SP {context}: {error}")
+    if synchronize:
+        flag = torch.tensor(int(failure is not None), dtype=torch.int32, device=device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        if flag.item() and failure is None:
+            failure = _PreflightValueError("SP request preflight failed on another logical-DP shard")
+    if failure is not None:
+        raise failure
+    if synchronize and signature is not None:
+        signatures = [torch.empty_like(signature) for _ in ranks]
+        dist.all_gather(signatures, signature, group=sp_group)
+        mismatch = any(not torch.equal(signature, peer) for peer in signatures)
+        flag = torch.tensor(int(mismatch), dtype=torch.int32, device=device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        if flag.item():
+            raise _PreflightValueError("SP members must receive identical token rows and loss inputs")
+    return membership
 
 
 def verify_sequence_parallel_reduction(engine, *, sp_info: dict, sp_group) -> None:
@@ -280,6 +456,7 @@ def verify_sequence_parallel_reduction(engine, *, sp_info: dict, sp_group) -> No
         or not optimizer.partition_gradients
         or not optimizer.reduce_scatter
         or not optimizer.postscale_gradients
+        or not optimizer.gradient_average
         or optimizer.gradient_predivide_factor != 1.0
         or optimizer.dp_process_group is not engine.seq_data_parallel_group
         or set(dist.get_process_group_ranks(optimizer.dp_process_group)) != set(range(world))
@@ -330,6 +507,11 @@ def run_sequence_parallel_grpo(
     a selected SP engine whose dense/expert gradient reduction sums sequence
     contributions and averages logical DP replicas. This source adapter is not
     installed-runtime, native-capacity, router-application or numerical proof.
+
+    Equal model slices include an ignored alignment tail; loss inputs and returned rows exclude it.
+    Preflight failures are collective, but errors inside native
+    model/backward collectives (including CUDA OOM) require the launcher to abort the whole process group. Peers
+    can otherwise wait until their process-group timeout, and earlier microbatch gradients must not be reused.
     """
     # Keep the optional RL runtime outside the model library's import/typecheck boundary.
     processors = importlib.import_module("arctic_platform.rl.processors")

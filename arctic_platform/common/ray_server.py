@@ -44,6 +44,7 @@ from arctic_platform.common.utils import log_dp_shard_tokens
 from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import ray_split_batch
 from arctic_platform.common.utils import unpack_batch
+from arctic_platform.common.utils.batch import contains_media
 from arctic_platform.common.utils.batch import restore_batch_order
 from arctic_platform.common.utils.checkpoint import resolve_checkpoint_save_paths
 from arctic_platform.common.utils.debug import ProfilerContext
@@ -56,8 +57,7 @@ from arctic_platform.common.utils.server_models import JobConfig
 from arctic_platform.common.utils.server_models import LogProbsRequest
 from arctic_platform.common.utils.server_models import WeightSyncRequest
 from arctic_platform.common.utils.server_models import build_model_config
-from arctic_platform.common.utils.weight_sync import received_checksums
-from arctic_platform.common.weight_checksum import compare_weight_checksums
+from arctic_platform.common.utils.server_models import resolve_parallelism_degree
 from arctic_platform.debug.lora import maybe_lora_max_param_bytes
 from arctic_platform.debug.lora import maybe_lora_replica_pool
 from arctic_platform.debug.lora import maybe_lora_sync_result
@@ -561,6 +561,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
 
         if job_type == "training":
             job_info["checkpoint_path"] = os.path.join(job_config.checkpoint_path, f"arctic_rl_job_{job_id}")
+            job_info["media_job"] = bool((job_config.ds_worker_config or {}).get("media_job", False))
             os.makedirs(job_info["checkpoint_path"], exist_ok=True)
             job_info["sync_path"] = os.path.join(job_info["checkpoint_path"], "weight_sync.pt")
             # Weight-sync strategy is static per run: record it on the job so weight_sync need not resend it each call
@@ -779,6 +780,7 @@ class ArcticRLRayServer:
         self._training_op_lock = asyncio.Lock()
         self._training_failed = False
         self._training_failure: BaseException | None = None
+        self._training_workers_aborted = False
         # Set to the reason ``weight_norm`` stopped. A later call returns that reason and does not touch the workers.
         self._weight_norm_disabled: str | None = None
 
@@ -812,14 +814,34 @@ class ArcticRLRayServer:
         if self._training_failure is None:
             self._training_failure = error or asyncio.CancelledError()
 
-    async def _await_training_refs(self, submit_refs, *, latch: bool = True, check_failed: bool = True):
+    def _abort_sequence_parallel_workers(self, error: BaseException) -> None:
+        """Cancellation cannot interrupt a worker thread blocked in a distributed collective."""
+        if getattr(self, "_training_workers_aborted", False) or not any(
+            job.get("job_type") == "training" and resolve_parallelism_degree(job.get("sp_size"), "sp_size") > 1
+            for job in self.jobs.values()
+        ):
+            return
+        self._mark_training_failed(error)
+        self._training_workers_aborted = True
+        for worker in self.training_workers:
+            try:
+                ray.kill(worker, no_restart=True)
+            except Exception:
+                # Keep the request's failure as the primary exception even if Ray is already disconnected.
+                logger.exception("could not terminate failed sequence-parallel worker")
+
+    async def _await_training_refs(
+        self, submit_refs, *, latch: bool = True, check_failed: bool = True, abort_on_failure: bool = False
+    ):
         """Await refs. Caller must already hold ``_training_op_lock`` for training refs.
 
         The first failure cancels every ref still running, on the worker and in
         this process, and marks the workers failed. The step result is
         discarded, and a later training op is refused while a data-parallel
         collective may still be running. Cancelling this await (client
-        disconnect, timeout) does the same.
+        disconnect, timeout) does the same. Only model requests with
+        ``abort_on_failure=True`` terminate SP actors after execution failures.
+        Collective admission rejections leave the actors and training state usable.
 
         ``latch=False`` is the sampling-worker path: a sampler error is raised
         and does not block later ``step`` / ``weight_sync``. ``check_failed=False``
@@ -838,6 +860,14 @@ class ArcticRLRayServer:
             paired.append((ref, asyncio.ensure_future(_consume())))
         tasks = [task for _, task in paired]
         cancelled_collective = False
+        preflight_rejected = False
+
+        def is_preflight(error):
+            from arctic_platform.model.implementations.gpu.sp.utils import SequenceParallelPreflightError
+
+            return isinstance(error, SequenceParallelPreflightError) or isinstance(
+                getattr(error, "cause", None), SequenceParallelPreflightError
+            )
 
         def _cancel_unfinished() -> None:
             nonlocal cancelled_collective
@@ -852,6 +882,19 @@ class ArcticRLRayServer:
             else:
                 done, pending = set(), set()
             errors = [task.exception() for task in done if not task.cancelled() and task.exception() is not None]
+            if errors and all(is_preflight(error) for error in errors):
+                # These workers have already completed the global admission collective.
+                # Drain rejections, but stop as soon as any peer reports an execution failure.
+                while pending and all(is_preflight(error) for error in errors):
+                    completed, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+                    errors.extend(
+                        task.exception() for task in completed if not task.cancelled() and task.exception() is not None
+                    )
+                preflight_rejected = not pending and all(is_preflight(error) for error in errors)
+                if preflight_rejected:
+                    raise errors[0]
+            # An execution failure must not be hidden by another rank's admission rejection.
+            errors.sort(key=is_preflight)
             if errors and pending:
                 _cancel_unfinished()
             if latch and (cancelled_collective or (errors and pending)):
@@ -862,10 +905,16 @@ class ArcticRLRayServer:
                 raise errors[0]
         except asyncio.CancelledError:
             cancelled_collective = True
+            if latch and abort_on_failure and not preflight_rejected:
+                self._abort_sequence_parallel_workers(asyncio.CancelledError())
+            raise
+        except BaseException as error:
+            if latch and abort_on_failure and not is_preflight(error):
+                self._abort_sequence_parallel_workers(error)
             raise
         finally:
             _cancel_unfinished()
-            if latch and cancelled_collective:
+            if latch and cancelled_collective and not preflight_rejected:
                 self._mark_training_failed(None)
         return [task.result() for _, task in paired]
 
@@ -873,35 +922,7 @@ class ArcticRLRayServer:
         """Await sampler refs. A sampler failure does not latch training workers."""
         return await self._await_training_refs(submit_refs, latch=False, check_failed=False)
 
-    async def _await_weight_sync_refs(self, receive_task, send_tasks):
-        """Run send and receive together, cancelling a peer on transfer failure."""
-        training_await = asyncio.ensure_future(self._await_training_refs(lambda: send_tasks, check_failed=False))
-        sampling_await = asyncio.ensure_future(self._await_sampling_refs(lambda: [receive_task]))
-        try:
-            done, _pending = await asyncio.wait({training_await, sampling_await}, return_when=asyncio.FIRST_EXCEPTION)
-            sampling_error = _finished_task_error(sampling_await) if sampling_await in done else None
-            training_error = _finished_task_error(training_await) if training_await in done else None
-            if training_error is not None:
-                if not sampling_await.done():
-                    sampling_await.cancel()
-                raise training_error
-            if sampling_error is not None:
-                if not training_await.done():
-                    training_await.cancel()
-                    try:
-                        await training_await
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                raise sampling_error
-            sent = await training_await
-            received = (await sampling_await)[0]
-            return received, sent
-        finally:
-            for pending_await in (training_await, sampling_await):
-                if not pending_await.done():
-                    pending_await.cancel()
-
-    async def _gather_training_refs(self, submit_refs):
+    async def _gather_training_refs(self, submit_refs, *, abort_on_failure: bool = False, job_id: int | None = None):
         """Submit and await worker ObjectRefs without blocking the transport loop.
 
         ``submit_refs`` runs inside the lock so one op's ``.remote()`` calls stay
@@ -909,8 +930,10 @@ class ArcticRLRayServer:
         """
         self._raise_if_training_failed()
         async with self._training_op_lock:
+            if job_id is not None:
+                self._verify_job(job_id, "training")
             self._raise_if_training_failed()
-            return await self._await_training_refs(submit_refs)
+            return await self._await_training_refs(submit_refs, abort_on_failure=abort_on_failure)
 
     def _verify_job(self, job_id: int, expected_types: Union[str, list[str]]) -> None:
         info = self.jobs.get(job_id)
@@ -925,15 +948,51 @@ class ArcticRLRayServer:
         return {"status": "OK"}
 
     async def destroy(self, job_id: int, job_type: str) -> dict[str, Any]:
-        return await self.arctic_rl_ray_server_state.destroy.remote(job_id, job_type)
+        self._verify_job(job_id, job_type)
+        if job_type != "training":
+            result = await self.arctic_rl_ray_server_state.destroy.remote(job_id, job_type)
+            self.jobs.pop(job_id, None)
+            return result
+        async with self._training_op_lock:
+            self._verify_job(job_id, "training")
+            result = await self.arctic_rl_ray_server_state.destroy.remote(job_id, job_type)
+            self.training_workers = []
+            self.jobs.pop(job_id, None)
+            self._training_failed = False
+            self._training_failure = None
+            self._training_workers_aborted = False
+            self._weight_norm_disabled = None
+            self.weight_sync_ready = False
+            return result
 
-    def _split_model_batch(self, batch: dict, workers, *, sp_size: int, backward: bool):
+    async def _split_model_batch(self, batch: dict, workers, *, sp_size: int, backward: bool):
         worker_sp_info = None
         if sp_size > 1:
             _, _, meta, processing = unpack_batch(batch)
             validate_sequence_parallel_grpo(meta, processing, backward=backward)
-            worker_sp_info = ray.get([worker.get_sequence_parallel_info.remote() for worker in workers])
-        shards, reorder = ray_split_batch(batch, len(workers), sp_size=sp_size, worker_sp_info=worker_sp_info)
+            worker_sp_info = await asyncio.gather(*[worker.get_sequence_parallel_info.remote() for worker in workers])
+
+        def split_and_validate():
+            shards, reorder = ray_split_batch(batch, len(workers), sp_size=sp_size, worker_sp_info=worker_sp_info)
+            if worker_sp_info is not None:
+                from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_microbatches
+
+                groups = set()
+                for shard, info in zip(shards, worker_sp_info):
+                    group = tuple(info["sp_ranks"])
+                    if group in groups:
+                        continue
+                    groups.add(group)
+                    _, shard_batch, _, _ = unpack_batch(shard)
+                    validate_sequence_parallel_microbatches(
+                        shard_batch if isinstance(shard_batch, list) else [shard_batch], sp_info=info
+                    )
+            return shards, reorder
+
+        if sp_size > 1:
+            shards, reorder = await asyncio.to_thread(split_and_validate)
+        else:
+            shards, reorder = split_and_validate()
         return shards, reorder, worker_sp_info
 
     @staticmethod
@@ -971,6 +1030,7 @@ class ArcticRLRayServer:
 
         tname = timers.start("xyz fwd_bwd: _verify_job")
         self._verify_job(job_id, "training")
+        self._validate_training_media(job_id, batch)
         workers = self.training_workers
         timers.stop_and_print_elapsed(tname)
 
@@ -981,8 +1041,8 @@ class ArcticRLRayServer:
 
         loss_object = prepare_request_loss(batch)
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
-        sp_size = self.jobs[job_id]["sp_size"]
-        shards, reorder_indices, worker_sp_info = self._split_model_batch(
+        sp_size = resolve_parallelism_degree(self.jobs[job_id].get("sp_size"), "sp_size")
+        shards, reorder_indices, worker_sp_info = await self._split_model_batch(
             batch, workers, sp_size=sp_size, backward=True
         )
         _attach_loss_object_to_shards(shards, loss_object)
@@ -1005,7 +1065,9 @@ class ArcticRLRayServer:
         prof = ProfilerContext(type=PROFILER_TYPE, name="GATHER")
         with prof():
             results = await self._gather_training_refs(
-                lambda: [w.forward_backward.remote(s) for w, s in zip(workers, shards)]
+                lambda: [w.forward_backward.remote(s) for w, s in zip(workers, shards)],
+                abort_on_failure=sp_size > 1,
+                job_id=job_id,
             )
 
         timers.stop_and_print_elapsed(tname)
@@ -1051,6 +1113,8 @@ class ArcticRLRayServer:
         info = self.jobs[job_id]
         self._verify_job(job_id, ["training", "log_prob"])
         job_type = info["job_type"]
+        if job_type == "training":
+            self._validate_training_media(job_id, batch)
         if job_type == "log_prob":
             workers = self.log_prob_workers
         else:
@@ -1059,8 +1123,8 @@ class ArcticRLRayServer:
             raise ValueError(f"Job {job_id} ({job_type}) has no DeepSpeed workers")
 
         loss_object = prepare_request_loss(batch)
-        sp_size = info["sp_size"]
-        shards, reorder_indices, worker_sp_info = self._split_model_batch(
+        sp_size = resolve_parallelism_degree(info.get("sp_size"), "sp_size")
+        shards, reorder_indices, worker_sp_info = await self._split_model_batch(
             batch, workers, sp_size=sp_size, backward=False
         )
         _attach_loss_object_to_shards(shards, loss_object)
@@ -1070,7 +1134,7 @@ class ArcticRLRayServer:
             return [w.forward_no_grad.remote(s) for w, s in zip(workers, shards)]
 
         if job_type == "training":
-            results = await self._gather_training_refs(_submit_forward)
+            results = await self._gather_training_refs(_submit_forward, abort_on_failure=sp_size > 1, job_id=job_id)
         else:
             results = await asyncio.gather(*_submit_forward())
 
@@ -1095,10 +1159,18 @@ class ArcticRLRayServer:
 
         return merged
 
+    def _validate_training_media(self, job_id: int, batch: dict) -> None:
+        if not self.jobs[job_id].get("media_job", False):
+            _, batch_data, _, _ = unpack_batch(batch)
+            if contains_media(batch_data):
+                raise ValueError("training job was initialized without media; set ds_worker_config.media_job=True")
+
     async def step(self, job_id: int, body: dict[str, Any] | None = None) -> dict[str, Any]:
         # `body` is unused; accepted so the client can call with (job_id, body).
         self._verify_job(job_id, "training")
-        results = await self._gather_training_refs(lambda: [w.step.remote() for w in self.training_workers])
+        results = await self._gather_training_refs(
+            lambda: [w.step.remote() for w in self.training_workers], job_id=job_id
+        )
         merged = dict(
             job_id=job_id,
             metrics=merge_dict_shards([r["metrics"] for r in results]),
@@ -1111,6 +1183,7 @@ class ArcticRLRayServer:
         self._verify_job(job_id, "training")
         workers = self.training_workers
         async with self._training_op_lock:
+            self._verify_job(job_id, "training")
             results = (
                 await self._await_training_refs(
                     lambda: [self.arctic_rl_ray_server_state._empty_training_cache.remote(workers)]
@@ -1134,6 +1207,7 @@ class ArcticRLRayServer:
         export_hf = bool(body.get("export_hf", False))
         limit = body.get("save_total_limit")
         async with self._training_op_lock:
+            self._verify_job(job_id, "training")
             results = await self._await_training_refs(
                 lambda: [w.save_checkpoint.remote(path, export_hf) for w in self.training_workers],
             )
@@ -1165,8 +1239,19 @@ class ArcticRLRayServer:
                         path = os.path.join(path, f"checkpoint-{int(f.read().strip())}")
                 except ValueError:
                     pass
+        resize = bool(body.get("universal_checkpoint_resize", False))
+        conversion = body.get("universal_checkpoint_conversion") or {}
         steps = await self._gather_training_refs(
-            lambda: [w.load_checkpoint.remote(path) for w in self.training_workers]
+            lambda: [
+                w.load_checkpoint.remote(
+                    path,
+                    resize,
+                    extract_workers=conversion.get("extract_workers"),
+                    merge_workers=conversion.get("merge_workers"),
+                )
+                for w in self.training_workers
+            ],
+            job_id=job_id,
         )
         return {"job_id": job_id, "path": path, "global_step": int(steps[0]) if steps else 0}
 
@@ -1244,11 +1329,17 @@ class ArcticRLRayServer:
             mode = "all"
         workers = self.training_workers
         if mode == "non_lp":
-            results = await self._gather_training_refs(lambda: [w.offload_non_lp_states.remote() for w in workers])
+            results = await self._gather_training_refs(
+                lambda: [w.offload_non_lp_states.remote() for w in workers], job_id=job_id
+            )
         elif mode == "lp_params":
-            results = await self._gather_training_refs(lambda: [w.offload_lp_params.remote() for w in workers])
+            results = await self._gather_training_refs(
+                lambda: [w.offload_lp_params.remote() for w in workers], job_id=job_id
+            )
         else:
-            results = await self._gather_training_refs(lambda: [w.offload_to_cpu.remote() for w in workers])
+            results = await self._gather_training_refs(
+                lambda: [w.offload_to_cpu.remote() for w in workers], job_id=job_id
+            )
         logger.info("Offload training (mode=%s): %s", mode, results)
         return {"job_id": job_id, "workers": results}
 
@@ -1256,7 +1347,9 @@ class ArcticRLRayServer:
         """Reload all training state to GPU (wake training workers)."""
         self._verify_job(job_id, "training")
         workers = self.training_workers
-        results = await self._gather_training_refs(lambda: [w.backload_to_gpu.remote() for w in workers])
+        results = await self._gather_training_refs(
+            lambda: [w.backload_to_gpu.remote() for w in workers], job_id=job_id
+        )
         logger.info("Wake training: %s", results)
         return {"job_id": job_id, "workers": results}
 
@@ -1341,6 +1434,8 @@ class ArcticRLRayServer:
         )
 
         async with self._training_op_lock:
+            self._verify_job(training_job_id, "training")
+            self._verify_job(sampling_job_id, "sampling")
             self._raise_if_training_failed()
             if colocate:
                 lp_pool = self.log_prob_pool
@@ -1622,20 +1717,46 @@ class ArcticRLRayServer:
         )
 
         t0 = time.monotonic()
-        pool_response, send_results = await self._await_weight_sync_refs(receive_task, send_tasks)
+        # Send and receive run together. A training-send failure latches the
+        # workers. A sampler-side receive error cancels any send still running,
+        # which latches as well.
+        training_await = asyncio.ensure_future(self._await_training_refs(lambda: send_tasks, check_failed=False))
+        sampling_await = asyncio.ensure_future(self._await_sampling_refs(lambda: [receive_task]))
+        try:
+            done, _pending = await asyncio.wait({training_await, sampling_await}, return_when=asyncio.FIRST_EXCEPTION)
+            sampling_error = _finished_task_error(sampling_await) if sampling_await in done else None
+            training_error = _finished_task_error(training_await) if training_await in done else None
+            if training_error is not None:
+                if not sampling_await.done():
+                    sampling_await.cancel()
+                raise training_error
+            if sampling_error is not None:
+                if not training_await.done():
+                    training_await.cancel()
+                    try:
+                        await training_await
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                raise sampling_error
+            send_results = await training_await
+            (pool_response,) = await sampling_await
+        finally:
+            for pending_await in (training_await, sampling_await):
+                if not pending_await.done():
+                    pending_await.cancel()
+        logger.info("Weight sync complete in %.3fs (%d group(s))", time.monotonic() - t0, len(schedule.groups))
+        from arctic_platform.common.utils.weight_sync import received_checksums
+        from arctic_platform.common.weight_checksum import compare_weight_checksums
+
         workers_results = pool_response.get("workers", [])
         checksum = compare_weight_checksums(
             {
-                f"training rank {group.sender_train_rank}": receipt.get("sent_l2_sq")
-                for group, receipt in zip(schedule.groups, send_results)
+                f"training rank {g.sender_train_rank}": r.get("sent_l2_sq")
+                for g, r in zip(schedule.groups, send_results)
             },
-            received_checksums(
-                [f"sampling replica {index}" for index in range(len(workers_results))], workers_results
-            ),
+            received_checksums([f"sampling replica {i}" for i in range(len(workers_results))], workers_results),
         )
-        results = maybe_lora_sync_result(self, {"status": "ok", **checksum}, pool_response, send_results)
-        logger.info("Weight sync complete in %.3fs (%d group(s))", time.monotonic() - t0, len(schedule.groups))
-        return results
+        return maybe_lora_sync_result(self, {"status": "ok", **checksum}, pool_response, send_results)
 
     async def log_probs(self, job_id: int, request: dict[str, Any]) -> dict[str, Any]:
         self._verify_job(job_id, "log_prob")
@@ -1648,6 +1769,13 @@ class ArcticRLRayServer:
             full_texts = request.prompts
 
         if info.get("engine") == "deepspeed":
+            sp_size = resolve_parallelism_degree(info.get("sp_size"), "sp_size")
+            if sp_size > 1:
+                raise ValueError(
+                    "log_probs does not support sequence-parallel DeepSpeed jobs; use forward with "
+                    "loss_fn='grpo', post=['compute_logprobs'], and the supported token-mean GRPO payload; "
+                    "pure log-probability forward requests are not supported"
+                )
             tokenizer = self.log_prob_tokenizer
             encoded = tokenizer(full_texts, return_tensors="pt", padding=True)
             workers = self.log_prob_workers
@@ -1655,7 +1783,7 @@ class ArcticRLRayServer:
             # shape fwd_no_grad sends), split it across DP workers, and forward each dict shard.
             # balance_batch false keeps request order; torch.cat does not undo a reorder.
             wrapper = dict(batch=dict(encoded), meta={"balance_batch": False}, processing={})
-            shards, _ = ray_split_batch(wrapper, len(workers), sp_size=info.get("sp_size", 1))
+            shards, _ = ray_split_batch(wrapper, len(workers), sp_size=sp_size)
             raw = await asyncio.gather(*[w.compute_log_probs.remote(s) for w, s in zip(workers, shards)])
             results = torch.cat([r.cpu() for r in raw], dim=0)
         else:

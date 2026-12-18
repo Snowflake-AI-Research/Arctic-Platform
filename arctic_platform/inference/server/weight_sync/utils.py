@@ -177,9 +177,13 @@ _STACKED_PARAMS = {
 }
 
 _SHARD_IDS = {
-    "q_proj": "q", "k_proj": "k", "v_proj": "v",
-    "gate_proj": 0, "up_proj": 1,
-    "q_a_proj": 0, "kv_a_proj_with_mqa": 1,
+    "q_proj": "q",
+    "k_proj": "k",
+    "v_proj": "v",
+    "gate_proj": 0,
+    "up_proj": 1,
+    "q_a_proj": 0,
+    "kv_a_proj_with_mqa": 1,
 }
 
 _SHARD_COUNTS = {"qkv_proj": 3, "gate_up_proj": 2, "fused_qkv_a_proj": 2}
@@ -213,20 +217,49 @@ def _is_lora_adapter_name(name: str) -> bool:
     return ".lora_A." in name or ".lora_B." in name
 
 
-def _dequant_fp8_block(weight: torch.Tensor, scale_inv: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+def _checkpoint_fp8_block_size(config):
+    """Read the checkpoint's declared block shape, never infer it from a partial tensor."""
+    quantization = getattr(config, "quantization_config", None)
+    if quantization is None:
+        quantization = getattr(getattr(config, "text_config", None), "quantization_config", None)
+    if isinstance(quantization, dict):
+        return quantization.get("weight_block_size")
+    return getattr(quantization, "weight_block_size", None)
+
+
+def _dequant_fp8_block(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    dtype: torch.dtype,
+    *,
+    block_size=None,
+) -> torch.Tensor:
     """Dequantize a block-FP8 weight with its per-block inverse scale, as vLLM's GLM-5 checkpoint loader does.
 
-    The block edge is ``in_features / scale columns``; a partial last block on either axis is zero-padded for the
-    scale broadcast and trimmed afterwards (``kv_a_proj_with_mqa`` has 576 rows = 4 * 128 + 64).
+    The checkpoint quantization contract supplies the two block edges; a partial last block on either axis is
+    zero-padded for the scale broadcast and trimmed afterwards (``kv_a_proj_with_mqa`` has 576 rows = 4 * 128 + 64).
     """
-    out_dim, in_dim = weight.shape
-    block = in_dim // scale_inv.shape[1]
-    if block <= 0 or scale_inv.shape != (-(-out_dim // block), -(-in_dim // block)):
+    if weight.ndim != 2 or scale_inv.ndim != 2 or min(*weight.shape, *scale_inv.shape) <= 0:
         raise ValueError(
             f"block-FP8 scale shape {tuple(scale_inv.shape)} does not tile weight shape {tuple(weight.shape)}"
         )
-    padded = torch.nn.functional.pad(weight.to(torch.float32), (0, (-in_dim) % block, 0, (-out_dim) % block))
-    scale = scale_inv.to(torch.float32).repeat_interleave(block, dim=0).repeat_interleave(block, dim=1)
+    out_dim, in_dim = weight.shape
+    if (
+        not isinstance(block_size, (tuple, list))
+        or len(block_size) != 2
+        or any(type(edge) is not int or edge <= 0 for edge in block_size)
+    ):
+        raise ValueError("block-FP8 dequantization requires a declared positive two-axis weight_block_size")
+    row_block, column_block = block_size
+    if scale_inv.shape != (-(-out_dim // row_block), -(-in_dim // column_block)):
+        raise ValueError(
+            f"block-FP8 scale shape {tuple(scale_inv.shape)} does not tile weight shape {tuple(weight.shape)}"
+        )
+    padded = torch.nn.functional.pad(
+        weight.to(torch.float32),
+        (0, (-in_dim) % column_block, 0, (-out_dim) % row_block),
+    )
+    scale = scale_inv.to(torch.float32).repeat_interleave(row_block, dim=0).repeat_interleave(column_block, dim=1)
     return (padded * scale).to(dtype)[:out_dim, :in_dim].contiguous()
 
 
@@ -238,7 +271,7 @@ class _FP8InplaceUpdater:
     one module's BF16 buffer (~100-200 MB) rather than the full model.
     """
 
-    def __init__(self, model: nn.Module, target_dtype: torch.dtype, device):
+    def __init__(self, model: nn.Module, target_dtype: torch.dtype, device, *, source_config=None):
         from vllm.model_executor.parameter import BasevLLMParameter
         from vllm.model_executor.layers.linear import (
             ColumnParallelLinear, MergedColumnParallelLinear,
@@ -249,6 +282,9 @@ class _FP8InplaceUpdater:
         self._model = model
         self._device = device
         self._dtype = target_dtype
+        self._checkpoint_block_size = _checkpoint_fp8_block_size(
+            source_config if source_config is not None else getattr(model, "config", None),
+        )
 
         self._fp8_modules: dict[str, nn.Module] = {}
         self._params: dict[str, nn.Parameter] = dict(model.named_parameters())
@@ -319,7 +355,12 @@ class _FP8InplaceUpdater:
 
     def _load_dequantized(self, entry: dict) -> None:
         param = self._params[entry["destination"]]
-        weight = _dequant_fp8_block(entry["weight"], entry["scale"], param.dtype)
+        weight = _dequant_fp8_block(
+            entry["weight"],
+            entry["scale"],
+            param.dtype,
+            block_size=self._checkpoint_block_size,
+        )
         shard = entry["shard"]
         if shard is None:
             self._copy_param(param, weight)
@@ -487,9 +528,7 @@ class _FP8InplaceUpdater:
             param_name = self._param_name(sf_key)
             mod_path = self._fp8_module_path(mod_candidate)
             if tensor.dtype in _FP8_DTYPES and param_name is not None and mod_path is not None:
-                self._copy_native_fp8_param(
-                    self._fp8_modules[mod_path], self._params[param_name], tensor
-                )
+                self._copy_native_fp8_param(self._fp8_modules[mod_path], self._params[param_name], tensor)
                 return True
 
             merged = _STACKED_PARAMS.get(leaf)
@@ -511,9 +550,7 @@ class _FP8InplaceUpdater:
             param_name = self._param_name(sf_key)
             mod_path = self._fp8_module_path(mod_candidate)
             if param_name is not None and mod_path is not None:
-                self._copy_native_fp8_scale(
-                    self._fp8_modules[mod_path], self._params[param_name], tensor
-                )
+                self._copy_native_fp8_scale(self._fp8_modules[mod_path], self._params[param_name], tensor)
                 return True
             if param_name is None and self._stage_dequant(sf_key, mod_candidate, "scale", tensor):
                 return True
@@ -567,15 +604,6 @@ class _FP8InplaceUpdater:
         """Received names that reached no vLLM parameter, including block-FP8 halves whose partner never arrived."""
         stranded = [name for entry in self._dequant.values() for name in entry["names"]]
         return [*self._unplaced, *stranded]
-
-    def staged(self):
-        """Each staging tensor this updater holds across received tensors, with the parameters it will write."""
-        for path, buffer in self._bufs.items():
-            yield buffer, [f"{path}.weight", f"{path}.weight_scale"]
-        for entry in self._dequant.values():
-            for part in ("weight", "scale"):
-                if part in entry:
-                    yield entry[part], [entry["destination"]]
 
 
 # Param-name patterns that are legitimately NOT shipped by a BF16 sender:
@@ -800,9 +828,8 @@ class _ShardAwareFusedWriter:
         self._register_gdn(modules)
         self._register_sparse_indexer(modules)
         self._register_moe(modules)
-        # A LoRA wrapper moves the wrapped layer under ``base_layer``; the wire names it without that level.
-        for name, canonical in [(name, _canonical_name(name)) for name in self._handlers]:
-            self._handlers.setdefault(canonical, self._handlers[name])
+        # Preserve exact paths, but never pick one of two wrapped destinations for a canonical wire name.
+        self._handler_index = _canonical_index(self._handlers)
 
     # -- registration ------------------------------------------------------
 
@@ -825,12 +852,15 @@ class _ShardAwareFusedWriter:
         except Exception:
             return
 
+        module_index = _canonical_index(modules)
         for mod_path, mod in modules.items():
             if not isinstance(mod, MergedColumnParallelLinear):
                 continue
             canonical_path = _canonical_name(mod_path)
             parent_path = canonical_path.rsplit(".", 1)[0] if "." in canonical_path else ""
             parent = modules.get(parent_path)
+            if parent is None:
+                parent = modules.get(module_index.get(parent_path))
             if parent is None or not isinstance(parent, GatedDeltaNetAttention):
                 continue
             wname = f"{mod_path}.weight"
@@ -846,9 +876,7 @@ class _ShardAwareFusedWriter:
 
     def _register_sparse_indexer(self, modules: dict[str, nn.Module]) -> None:
         try:
-            from vllm.model_executor.layers.linear import (
-                MergedColumnParallelLinear,
-            )
+            from vllm.model_executor.layers.linear import MergedColumnParallelLinear
         except Exception:
             return
 
@@ -881,10 +909,12 @@ class _ShardAwareFusedWriter:
                     and hasattr(mod, "_map_global_expert_id_to_local_expert_id")
                     and callable(getattr(mod, "weight_loader", None))):
                 continue
-            for leaf, family in (("w13_weight", "moe_w13"),
-                                 ("w2_weight", "moe_w2"),
-                                 ("w13_weight_scale_inv", "moe_w13"),
-                                 ("w2_weight_scale_inv", "moe_w2")):
+            for leaf, family in (
+                ("w13_weight", "moe_w13"),
+                ("w2_weight", "moe_w2"),
+                ("w13_weight_scale_inv", "moe_w13"),
+                ("w2_weight_scale_inv", "moe_w2"),
+            ):
                 reg_name = f"{mod_path}.{leaf}"
                 param = self._params.get(reg_name)
                 if param is None:
@@ -907,7 +937,8 @@ class _ShardAwareFusedWriter:
         handler = self._handlers.get(name)
         if handler is not None:
             return handler
-        return self._handlers.get(_canonical_name(name))
+        real_name = self._handler_index.get(_canonical_name(name))
+        return self._handlers.get(real_name) if real_name is not None else None
 
     def family(self, name: str) -> str | None:
         handler = self._handler_for(name)
@@ -917,8 +948,16 @@ class _ShardAwareFusedWriter:
         handler = self._handler_for(name)
         return handler["destination"] if handler is not None else None
 
-    def feed(self, name: str, tensor: torch.Tensor) -> bool:
+    def loads_row_blocks(self, name: str) -> bool:
+        """Whether :meth:`feed` can take *name* in blocks of whole experts (see ``first_row``)."""
+        handler = self._handler_for(name)
+        return handler is not None and handler["family"] in ("moe_w13", "moe_w2")
+
+    def feed(self, name: str, tensor: torch.Tensor, first_row: int = 0) -> bool:
         """Load one received *full* (un-sharded) fused tensor into its param.
+
+        A fused MoE tensor may instead come in blocks of whole experts, *tensor*
+        holding experts ``first_row`` onward.
 
         Returns ``True`` if this writer handled *name* (a fused family), or
         ``False`` if the caller should fall back to ``model.load_weights``.
@@ -970,20 +1009,20 @@ class _ShardAwareFusedWriter:
             )
             weight_name = handler["weight_name"]
             tensor = self._refined_block_scale(module, param, weight_name, tensor)
-            for expert_id in range(tensor.shape[0]):
+            for expert_id, expert in enumerate(tensor, start=first_row):
                 if gated:
-                    inter = tensor.shape[1] // 2
+                    inter = expert.shape[0] // 2
                     module.weight_loader(
-                        param, tensor[expert_id, :inter, :],
+                        param, expert[:inter, :],
                         weight_name, "w1", expert_id, return_success=True,
                     )
                     module.weight_loader(
-                        param, tensor[expert_id, inter:, :],
+                        param, expert[inter:, :],
                         weight_name, "w3", expert_id, return_success=True,
                     )
                 else:
                     module.weight_loader(
-                        param, tensor[expert_id],
+                        param, expert,
                         weight_name, "w1", expert_id, return_success=True,
                     )
             return True
@@ -991,9 +1030,9 @@ class _ShardAwareFusedWriter:
         if family == "moe_w2":
             weight_name = handler["weight_name"]
             tensor = self._refined_block_scale(module, param, weight_name, tensor)
-            for expert_id in range(tensor.shape[0]):
+            for expert_id, expert in enumerate(tensor, start=first_row):
                 module.weight_loader(
-                    param, tensor[expert_id],
+                    param, expert,
                     weight_name, "w2", expert_id, return_success=True,
                 )
             return True

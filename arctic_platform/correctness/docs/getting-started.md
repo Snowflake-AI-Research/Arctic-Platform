@@ -198,7 +198,7 @@ It shouldn't be needed for model archs that have already been onboarded in the p
 
 ```text
 Use .agents/skills/correctness/SKILL.md to fix onboarding for
-arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full.json,
+arctic_platform/correctness/configs/tiny-qwen3-129m/standard/h200-training-full--fp32.json,
 then run its applicable tests.
 Discover the environment, reports, logs and prepared artifacts yourself.
 ```

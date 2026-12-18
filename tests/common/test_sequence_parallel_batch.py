@@ -141,7 +141,8 @@ def test_sp_preparation_balances_logical_dp_rows_and_preserves_inverse_reorder(m
     def balance(num_shards, meta, **kwargs):
         observed.append(num_shards)
         assert meta["balance_batch"] is True
-        return [order[:2], order[2:]]
+        torch_assert_equal(kwargs["input_ids"], source["batch"]["input_ids"])
+        return [[2, 0], [3, 1]]
 
     monkeypatch.setattr(balanced_batch, "assign_balanced_batch", balance)
     source["meta"]["balance_batch"] = True
@@ -150,6 +151,24 @@ def test_sp_preparation_balances_logical_dp_rows_and_preserves_inverse_reorder(m
     assert reorder == order
     logical = {"input_ids": torch.cat([shards[0]["batch"]["input_ids"], shards[1]["batch"]["input_ids"]])}
     torch_assert_equal(restore_batch_order(logical, reorder)["input_ids"], source["batch"]["input_ids"])
+
+
+def test_sp_preparation_real_balancer_assigns_logical_groups_and_restores_rows():
+    source = _envelope(rows=4)
+    source["meta"]["balance_batch"] = True
+    source["batch"]["attention_mask"] = torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0], [1, 1, 0, 0], [1, 0, 0, 0]])
+    original = deepcopy(source)
+    shards, reorder = _split_batch(source, 4, 2, worker_sp_info=_membership())
+    assert reorder == [0, 3, 1, 2]
+    for group in ((0, 2), (1, 3)):
+        left, right = (shards[index] for index in group)
+        assert left["batch"] is not right["batch"]
+        assert left["meta"]["dp_size"] == right["meta"]["dp_size"] == 2
+        for name in ("input_ids", "attention_mask", "labels", "position_ids"):
+            torch_assert_equal(left["batch"][name], right["batch"][name])
+    logical = {"input_ids": torch.cat([shards[0]["batch"]["input_ids"], shards[1]["batch"]["input_ids"]])}
+    torch_assert_equal(restore_batch_order(logical, reorder)["input_ids"], original["batch"]["input_ids"])
+    assert "position_ids" not in source["batch"]
 
 
 def test_sp_preparation_real_balancer_assigns_rows_to_logical_groups():
