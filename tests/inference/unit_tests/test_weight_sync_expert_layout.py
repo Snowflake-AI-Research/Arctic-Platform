@@ -95,7 +95,12 @@ class _Model(nn.Module):
         self.layers[0].mlp.experts = experts
 
     def load_weights(self, weights):
-        raise AssertionError("fused expert names load through the experts' weight_loader")
+        weights = list(weights)
+        params = dict(self.named_parameters())
+        for name, tensor in weights:
+            assert ".experts." not in name, "fused expert names load through the experts' weight_loader"
+            params[name].data.copy_(tensor)
+        return {name for name, _ in weights}
 
 
 def _checkpoint(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -303,6 +308,45 @@ def test_a_verified_broadcast_sync_redoes_the_layout_after_the_verifier(receiver
         f"{PREFIX}.{key}": {"uncovered": 0, "mismatched": 0} for key in ("w13_weight", "w2_weight")
     }
     _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=8))
+
+
+@pytest.mark.parametrize("weight_format", ["vllm", "hf"])
+def test_a_broadcast_sync_that_omits_the_experts_leaves_them_alone(receiver, monkeypatch, weight_format):
+    """Nothing makes the sender send every expert, and redoing the layout of experts a sync did not write would
+    permute them a second time."""
+    model = _Model(_fresh(seed=0))
+    model.norm = nn.Module()
+    model.norm.weight = nn.Parameter(torch.zeros(HIDDEN, dtype=torch.bfloat16), requires_grad=False)
+    norm = torch.randn(HIDDEN, generator=torch.Generator().manual_seed(10)).to(torch.bfloat16)
+    worker = _nccl_worker(receiver, monkeypatch, model, _Engine([("norm.weight", norm)]))
+
+    worker.sync_weights_broadcast("127.0.0.1", 1234, 0, 2, weight_format=weight_format)
+
+    assert torch.equal(model.norm.weight, norm)
+    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=0))
+
+
+@pytest.mark.parametrize(
+    "weight_format, sent, unwritten",
+    [
+        ("vllm", lambda w13, w2: [("w13_weight", w13)], lambda experts: experts.w2_weight),
+        ("hf", lambda w13, w2: [("w13_weight", w13)], lambda experts: experts.w2_weight),
+        ("hf", lambda w13, w2: [("w13_weight", w13[:2]), ("w2_weight", w2)], lambda experts: experts.w13_weight[2:]),
+    ],
+    ids=["vllm-missing-w2", "hf-missing-w2", "hf-missing-experts"],
+)
+def test_a_broadcast_sync_that_writes_part_of_a_layer_fails_before_the_redo(
+    receiver, monkeypatch, weight_format, sent, unwritten
+):
+    """A missing shard passes the transfer checksum, which covers only what was sent."""
+    model = _Model(_fresh(seed=0))
+    items = [(f"{PREFIX}.{key}", tensor) for key, tensor in sent(*_checkpoint(11))]
+    worker = _nccl_worker(receiver, monkeypatch, model, _Engine(items))
+
+    with pytest.raises(RuntimeError, match="rewrote only some local experts"):
+        worker.sync_weights_broadcast("127.0.0.1", 1234, 0, 2, weight_format=weight_format)
+
+    assert torch.equal(unwritten(model.layers[0].mlp.experts), unwritten(_fresh(seed=0)))
 
 
 def _placed_by_eplb(experts: _Experts, redundant: int) -> _Experts:
