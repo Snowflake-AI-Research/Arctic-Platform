@@ -72,9 +72,10 @@ layout, because it would restart its state at each continuation instead of carry
 
 Not supported inside :func:`using_layout`: sequence parallelism (SP >= 2, a shard's
 ``position_ids`` do not cover the layout) and padded calls (``pad_packed_microbatch``). The
-Arctic-Platform models refuse both on the packed-token-count checks in ``cu_seqlens_from_position_ids``
-and :func:`prefix_varlen_args`; Hugging Face attention under an unshared layout reads its own
-``position_ids`` and is not checked, so there it is unsupported rather than refused.
+Arctic-Platform models check the packed-token count in ``cu_seqlens_from_position_ids`` and
+:func:`prefix_varlen_args`, which a padded call or a padded SP shard fails; an unpadded SP call whose gathered
+width equals the layout's passes it, and is unverified. Hugging Face attention under an unshared layout reads its
+own ``position_ids`` and is not checked at all, so both calls are unsupported rather than refused.
 
 MoE policy (documentation only; nothing here adjusts token counts): a shared root token goes
 through the router and experts once per call, so ``tokens_per_expert``, expert-bias updates,
@@ -140,7 +141,10 @@ def is_loss_weight_key(key: str) -> bool:
 
 
 def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
-    """Share unweighted predict-next positions, optionally rounded down to a GDN chunk."""
+    """Share unweighted predict-next positions, optionally rounded down to a multiple of ``chunk``.
+
+    ``chunk`` is for a mixer that needs chunk-aligned roots (GatedDeltaNet); no mixer this module accepts does.
+    """
     if first_weighted < 0:
         raise ValueError(f"first_weighted must be >= 0, got {first_weighted}")
     if chunk is None:
@@ -574,7 +578,8 @@ def pack_with_layout(
     must be the batch the layout was built from: the same valid cells, the layout's positions
     (which replace the batch's, on the device of ``input_ids``, else of ``position_ids``, else of
     the layout; the mask is dropped from the packed batch, so it does not say where the call runs), and,
-    when the layout shares, tokens that agree on every shared cell. ``position_ids`` of any other
+    when the layout shares, tokens (and ``inputs_embeds``) that agree on every shared cell. A sharing layout also
+    refuses ``action_masks``, whose flat positions assume rows packed back to back. ``position_ids`` of any other
     shape (such as multi-axis RoPE positions) are refused, and so is a batch that carries media leaves
     (``media_spec.py``): their leading dimension counts patches or images, and a layout does not renumber
     their row ids.
@@ -582,6 +587,11 @@ def pack_with_layout(
     sent = sorted(registered_media_keys().intersection(_batch_keys(data)))
     if sent:
         raise MediaBatchError(f"media leaves {sent} cannot be packed with a PackedLayout; use pack_microbatch")
+    if layout.has_sharing and "action_masks" in _batch_keys(data):
+        raise ValueError(
+            "action_masks cannot be packed with a sharing PackedLayout: their positions assume rows packed back "
+            "to back, and a layout stores roots first and a shared prefix once; use pack_microbatch"
+        )
     if label_shift not in (None, 0, 1):
         raise ValueError(f"label_shift must be 0 or 1, got {label_shift}")
     batch_size, sequence_length = layout.row_index.shape
@@ -600,6 +610,12 @@ def pack_with_layout(
         if key in ("attention_mask", "position_ids", "input_ids") and torch.is_tensor(value):
             if tuple(value.shape) == (batch_size, sequence_length):
                 identity.setdefault(key, []).append(value)
+        if (
+            key == "inputs_embeds"
+            and torch.is_tensor(value)
+            and tuple(value.shape[:2]) == (batch_size, sequence_length)
+        ):
+            identity.setdefault(key, []).append(value)
         if key == "attention_mask":
             return DROP
         if key == "routed_experts" and torch.is_tensor(value):
@@ -707,6 +723,16 @@ def _require_batch_matches_layout(layout: PackedLayout, identity: Dict[str, list
         if mismatch.any():
             raise ValueError(
                 f"the batch's input_ids differ across rows on a shared prefix cell ({_first_cell(mismatch)})"
+            )
+    for embeds in identity.get("inputs_embeds", []) if layout.has_sharing else []:
+        valid_here = valid.to(embeds.device)
+        mismatch = torch.zeros_like(valid_here)
+        mismatch[valid_here] = (
+            (layout.pack(embeds)[row_index[valid].to(embeds.device)] != embeds[valid_here]).flatten(1).any(1)
+        )
+        if mismatch.any():
+            raise ValueError(
+                f"the batch's inputs_embeds differ across rows on a shared prefix cell ({_first_cell(mismatch)})"
             )
 
 
