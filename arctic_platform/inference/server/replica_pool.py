@@ -1083,24 +1083,35 @@ class ReplicaPool:
         async with self._stream_lifecycle():
             # All at once, so a caller that refetches the available replicas after
             # one is killed never retries on another that is about to go.
-            for idx in range(target_count, len(self._workers)):
+            marked = [
+                idx for idx in range(target_count, len(self._workers))
+                if self._scheduler.is_worker_available(idx)
+            ]
+            for idx in marked:
                 self._scheduler.mark_worker_unavailable(idx)
-            while len(self._workers) > target_count:
-                idx = len(self._workers) - 1
-                try:
-                    await self._scheduler.abort_streams(worker_idx=idx)
-                    await self._scheduler.drain_worker(idx)
-                finally:
-                    worker = self._workers.pop()
-                    if len(self._slots) > len(self._workers):
-                        self._slots.pop()
+            try:
+                while len(self._workers) > target_count:
+                    idx = len(self._workers) - 1
                     try:
-                        ray.kill(worker)
-                    except Exception:
-                        logger.warning("Failed to kill removed worker %d", idx, exc_info=True)
+                        await self._scheduler.abort_streams(worker_idx=idx)
+                        await self._scheduler.drain_worker(idx)
                     finally:
-                        self._scheduler.remove_last_worker()
-                    logger.info(f"Scaled down: removed worker {idx}")
+                        worker = self._workers.pop()
+                        if len(self._slots) > len(self._workers):
+                            self._slots.pop()
+                        try:
+                            ray.kill(worker)
+                        except Exception:
+                            logger.warning("Failed to kill removed worker %d", idx, exc_info=True)
+                        finally:
+                            self._scheduler.remove_last_worker()
+                        logger.info(f"Scaled down: removed worker {idx}")
+            except BaseException:
+                # The replicas a failed scale-down never reached stay in the pool.
+                for idx in marked:
+                    if idx < len(self._workers):
+                        self._scheduler.mark_worker_available(idx)
+                raise
 
     async def scale_up(self, target_count: int) -> None:
         """Add workers until *target_count* are running.
