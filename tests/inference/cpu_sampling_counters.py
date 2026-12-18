@@ -45,7 +45,7 @@ class SamplingCounterContract(unittest.TestCase):
     def test_iteration_totals_survive_thinning_eviction_and_repeated_drains(self):
         collector = metrics.WorkerMetricsCollector(max_snapshots=1, min_interval_s=1)
         metrics._COLLECTORS[0] = collector
-        actor = worker.InferenceWorker.__new__(worker.InferenceWorker)
+        actor = worker.InferenceWorker()
 
         async def drain():
             return actor.drain_metrics()
@@ -79,7 +79,7 @@ class SamplingCounterContract(unittest.TestCase):
 
     def test_drain_reports_the_worker_process_tree_rss_and_node_available_memory(self):
         metrics._COLLECTORS[0] = metrics.WorkerMetricsCollector()
-        actor = worker.InferenceWorker.__new__(worker.InferenceWorker)
+        actor = worker.InferenceWorker()
 
         async def drain():
             return actor.drain_metrics()
@@ -100,6 +100,22 @@ class SamplingCounterContract(unittest.TestCase):
         self.assertGreater(memory['process_tree_rss_bytes'], own + (64 << 20))
         self.assertLess(0, memory['node_available_bytes'])
         self.assertLess(memory['node_available_bytes'], psutil.virtual_memory().total)
+
+    def test_profile_is_included_in_one_replica_drain(self):
+        metrics._COLLECTORS[0] = metrics.WorkerMetricsCollector()
+        actor = worker.InferenceWorker()
+        actor._engine_step_profile_files = {'trace.json': b'trace'}
+
+        async def drain():
+            return actor.drain_metrics()
+
+        sched = scheduler.Scheduler([NS(drain_metrics=NS(remote=drain), set_replica_id=NS(remote=lambda _: None))],
+                                    capacity=1)
+        first = asyncio.run(sched.drain_metrics())['replicas'][0]
+        second = asyncio.run(sched.drain_metrics())['replicas'][0]
+        self.assertEqual(first['engine_step_profile'], {'trace.json': b'trace'})
+        self.assertIn('host_memory', first)
+        self.assertNotIn('engine_step_profile', second)
 
     def test_request_metrics_are_serialized_only_when_vllm_supplies_them(self):
         detail = dict(num_draft_tokens=6, num_accepted_draft_tokens=3,
