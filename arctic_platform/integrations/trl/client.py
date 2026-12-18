@@ -24,9 +24,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from pydantic import ConfigDict
-from pydantic import StrictBool
-from pydantic import TypeAdapter
+
+from arctic_platform.common.request_models import validate_balance_batch
 
 
 @dataclass
@@ -136,8 +135,9 @@ class ArcticTrainingClient:
         # into equal rank bins, so the default keeps arrival order. Opt in only
         # when every prompt group fits a rank. It is sent as balance_batch, so
         # it must be a real boolean: None would balance on the server.
-        flag = TypeAdapter(StrictBool, config=ConfigDict(title="zorro_load_balancer"))
-        self.zorro_load_balancer = flag.validate_python(zorro_load_balancer)
+        if zorro_load_balancer is None:
+            raise ValueError("zorro_load_balancer must be a boolean, got None")
+        self.zorro_load_balancer = validate_balance_batch(zorro_load_balancer, "zorro_load_balancer")
         if zorro_train_enable:
             if not server_side_loss:
                 raise ValueError(

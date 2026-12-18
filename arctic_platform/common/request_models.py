@@ -23,6 +23,7 @@ dispatcher can use it without torch or the ``common.utils`` package init.
 from __future__ import annotations
 
 from typing import Any
+from typing import Optional
 
 from pydantic import AliasChoices
 from pydantic import BaseModel
@@ -31,12 +32,32 @@ from pydantic import Field
 from pydantic import StrictBool
 from pydantic import StrictInt
 from pydantic import StrictStr
+from pydantic import TypeAdapter
+from pydantic import ValidationError
 from pydantic import model_validator
 from typing_extensions import Self
 
 # Scalars the ZoRRo splitter reads when balancing is on. ``rollout_n`` may
 # stand in for ``zorro_train_max_rollouts``.
 ZORRO_BALANCE_KEYS = ("max_response_len", "max_token_len_per_gpu")
+
+# False keeps arrival order. True or missing balances. This is the one definition of the rule: the model field below,
+# ``validate_balance_batch`` and every caller of either use it.
+BalanceBatch = Optional[StrictBool]
+_BALANCE_BATCH = TypeAdapter(BalanceBatch)
+
+
+def validate_balance_batch(value: Any, name: str = "balance_batch") -> bool | None:
+    """Return ``value`` if it is a boolean or None, else raise ``ValueError`` naming ``name``.
+
+    For code that holds a bare ``balance_batch`` rather than a whole request: a client argument, a config entry, or
+    one place of a request that sends it twice (pass the place as ``name``, for example ``context.balance_batch``).
+    Nothing is coerced, so ``0``, ``"false"`` and a 0-d tensor are refused.
+    """
+    try:
+        return _BALANCE_BATCH.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(f"{name} must be a boolean or null, got {type(value).__name__} {value!r}") from exc
 
 
 class ForwardBackwardMeta(BaseModel):
@@ -49,8 +70,7 @@ class ForwardBackwardMeta(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    # False keeps arrival order. True or missing balances.
-    balance_batch: StrictBool | None = None
+    balance_batch: BalanceBatch = None
     zorro_train_enable: StrictBool | None = None
     post_output_rows: list[StrictInt] | None = None
 

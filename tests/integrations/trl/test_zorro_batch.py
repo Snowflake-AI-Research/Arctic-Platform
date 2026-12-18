@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-from pydantic import ValidationError
 
 pytest.importorskip("trl.experimental.async_grpo.async_grpo_trainer")
 
@@ -362,7 +361,7 @@ def test_zorro_load_balancer_off_allows_ragged_groups():
 @pytest.mark.parametrize("value", [None, 0, 1, "false"])
 def test_zorro_load_balancer_must_be_boolean(value):
     # It is sent as balance_batch; a non-boolean would make the server balance instead of keeping arrival order.
-    with pytest.raises(ValidationError, match="zorro_load_balancer"):
+    with pytest.raises(ValueError, match="zorro_load_balancer must be a boolean"):
         ArcticTrainingClient(
             client=_RecordingClient(torch.zeros(3, 6), torch.zeros(3, 6), 0.0),
             server_side_loss=True,

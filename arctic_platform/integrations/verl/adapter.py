@@ -47,7 +47,7 @@ from arctic_platform.client import SamplingConfig
 from arctic_platform.client import TrainingConfig
 from arctic_platform.common.balance_metadata import prompt_rows_for_balance
 from arctic_platform.common.balance_metadata import stamp_client_balance
-from arctic_platform.common.request_models import ForwardBackwardMeta
+from arctic_platform.common.request_models import validate_balance_batch
 from arctic_platform.rl.ray_server import ArcticRLRayServerState
 
 logger = logging.getLogger(__name__)
@@ -148,7 +148,7 @@ def _balance_batch_setting(train_cfg) -> bool:
             "remote_backend.train.load_balancer is ignored. "
             "Set remote_backend.train.balance_batch false to keep arrival order."
         )
-    setting = ForwardBackwardMeta(balance_batch=train_cfg.get("balance_batch", None)).balance_batch
+    setting = validate_balance_batch(train_cfg.get("balance_batch", None), "remote_backend.train.balance_batch")
     if setting is None:
         return True
     return setting

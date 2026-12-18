@@ -22,6 +22,7 @@ import torch
 from pydantic import ValidationError
 
 from arctic_platform.common.request_models import ForwardBackwardMeta
+from arctic_platform.common.request_models import validate_balance_batch
 from arctic_platform.common.request_models import validate_forward_backward_request
 
 ZORRO_META = {
@@ -42,6 +43,17 @@ def test_balance_batch_rejects_non_booleans(value):
     # Each would otherwise read as "not false" and balance a caller that meant to opt out.
     with pytest.raises(ValidationError, match="balance_batch"):
         ForwardBackwardMeta(balance_batch=value)
+
+
+@pytest.mark.parametrize("value", [0, 1, "false", torch.tensor(False)])
+def test_validate_balance_batch_rejects_non_booleans(value):
+    with pytest.raises(ValueError, match=r"context\.balance_batch must be a boolean or null"):
+        validate_balance_batch(value, "context.balance_batch")
+
+
+@pytest.mark.parametrize("value", [True, False, None])
+def test_validate_balance_batch_returns_booleans_and_none_unchanged(value):
+    assert validate_balance_batch(value) is value
 
 
 @pytest.mark.parametrize("meta", [{}, {"balance_batch": None}, {"balance_batch": True}, {"balance_batch": False}])
