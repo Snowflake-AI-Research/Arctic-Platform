@@ -31970,6 +31970,21 @@ def test_rl_checks_router_replay_recompute_not_required_without_full_checkpointi
     assert not rl_router_replay.expects_full_recompute({})
 
 
+def test_training_client_config_leaves_the_deepspeed_batch_to_dss(tmp_path, monkeypatch):
+    from arctic_platform.client import CortexConfig
+    from arctic_platform.correctness.harness import gateway as gateway_module
+
+    monkeypatch.setattr(gateway_module, "require_data_fast_path", lambda path, label: path)
+
+    training = {"n_gpus": 8, "sp_size": 4, "train_batch_size": 8, "ds_config": {"zero_optimization": {"stage": 2}}}
+    payload = {"model_name": "Qwen/Qwen3-8B", "training_config": training}
+    dss = SimpleNamespace(workdir=tmp_path, backend=CortexConfig(base_url="http://127.0.0.1:8000"))
+    assert "train_batch_size" not in _training_client_config(dss, payload).training.ds_config
+    assert (
+        _training_client_config(SimpleNamespace(workdir=tmp_path), payload).training.ds_config["train_batch_size"] == 8
+    )
+
+
 def test_rl_checks_rl_batch_scores_only_answer_predictions():
     batch = rl_batch([[5, 6, 7, 8], [9, 4]], [2, 1], pad_id=0)
     assert batch["kwargs"]["input_ids"].tolist() == [[5, 6, 7, 8], [9, 4, 0, 0]]

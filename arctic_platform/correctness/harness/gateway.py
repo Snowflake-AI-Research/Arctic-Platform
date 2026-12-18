@@ -1221,7 +1221,11 @@ def _training_client_config(session: GatewaySession, payload: dict) -> ArcticCli
     gradient_clipping = tc.pop("gradient_clipping", None)
     optimizer = tc.pop("optimizer", None)
     peft = tc.pop("peft_config", None)
-    if train_batch_size is not None:
+    backend = getattr(session, "backend", OnPremConfig())
+    # DSS sets DeepSpeed's train_batch_size itself (micro 1, accumulation 1, times the data-parallel size, since the
+    # client steps after every fwd-bwd) and merges ds_config over it. The config's train_batch_size is the rows per
+    # step, which the payloads carry, so on a DSS backend it stays out of ds_config.
+    if train_batch_size is not None and not isinstance(backend, CortexConfig):
         ds.setdefault("train_batch_size", train_batch_size)
     if gradient_clipping is not None:
         ds.setdefault("gradient_clipping", gradient_clipping)
@@ -1231,7 +1235,6 @@ def _training_client_config(session: GatewaySession, payload: dict) -> ArcticCli
     if activation_checkpointing is not None:
         tc.setdefault("enable_gradient_checkpointing", bool(activation_checkpointing))
     debug = tc.get("debug") if isinstance(tc.get("debug"), dict) else {}
-    backend = getattr(session, "backend", OnPremConfig())
     checkpoint_path = None
     if not isinstance(backend, CortexConfig):
         workdir = require_data_fast_path(session.workdir, label="training workdir")
