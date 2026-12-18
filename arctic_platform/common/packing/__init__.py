@@ -75,6 +75,7 @@ from .layout import active_layout_requires_token_mean
 from .layout import is_loss_weight_key
 from .layout import pack_with_layout
 from .layout import require_identical_prefixes
+from .layout import require_no_packed_per_sequence_reduction
 from .layout import require_no_prefix_sharing
 from .layout import require_prefix_continuation
 from .layout import require_router_replay_decision
@@ -167,6 +168,7 @@ __all__ = [
     "packed_token_index",
     "pad_packed_microbatch",
     "require_identical_prefixes",
+    "require_no_packed_per_sequence_reduction",
     "require_no_prefix_sharing",
     "require_prefix_continuation",
     "require_router_replay_decision",

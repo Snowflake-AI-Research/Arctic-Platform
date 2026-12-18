@@ -34,6 +34,7 @@ from deepspeed.utils import groups
 
 from arctic_platform.common.packing.layout import active_layout_requires_token_level_importance_sampling
 from arctic_platform.common.packing.layout import active_layout_requires_token_mean
+from arctic_platform.common.packing.layout import require_no_packed_per_sequence_reduction
 
 _GLOBAL_LOSS_SCALE_KEYS = ("dp_size", "batch_num_tokens", "global_batch_size")
 
@@ -121,6 +122,7 @@ def _packed_per_sequence_sums(
             "cu_seqlens must be a 1-D integer tensor with at least two boundary entries, "
             f"got shape {tuple(cu_seqlens.shape)} dtype {cu_seqlens.dtype}."
         )
+    require_no_packed_per_sequence_reduction("per-sequence sums over packed tokens")
     device = values[0].device
     cu_seqlens = cu_seqlens.to(device)
     if int(cu_seqlens[0].item()) != 0:
