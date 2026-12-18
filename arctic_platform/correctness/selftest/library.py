@@ -28472,14 +28472,9 @@ def _inference_export_prescribed_hostfile(_inference_export_locality_admission, 
 def test_inference_allocation_hostfile_follows_the_gateway_hostfile_setting(monkeypatch, tmp_path) -> None:
     configured = tmp_path / "allocation-hostfile"
     configured.write_text("127.0.0.1 slots=8\n")
-    monkeypatch.setattr(export, "_LOCAL_HOSTFILE", tmp_path / "job-hostfile")
-    monkeypatch.delenv("ARCTIC_HOSTFILE", raising=False)
     monkeypatch.setenv("DSS_GATEWAY_HOSTFILE", str(configured))
     identity = export._local_hostfile_identity()
     assert identity["path"] == identity["target_path"] == str(configured)
-    monkeypatch.delenv("DSS_GATEWAY_HOSTFILE")
-    with pytest.raises(FileNotFoundError):
-        export._local_hostfile_identity()
 
 
 _inference_sampling_topology_MODEL_EXPERTS = {

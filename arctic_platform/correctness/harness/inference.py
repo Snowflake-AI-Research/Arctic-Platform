@@ -975,10 +975,7 @@ def _local_manifest(root, deadline, fingerprints=None):
 
 
 def _local_hostfile():
-    """The allocation hostfile the owned gateway also reads: DSS_GATEWAY_HOSTFILE or ARCTIC_HOSTFILE, else /job/hostfile.
-
-    Allocations without /job, such as pods with a read-only root filesystem, name their hostfile in the environment.
-    """
+    """The hostfile the owned gateway also reads: DSS_GATEWAY_HOSTFILE or ARCTIC_HOSTFILE, else /job/hostfile."""
     configured = os.environ.get("DSS_GATEWAY_HOSTFILE") or os.environ.get("ARCTIC_HOSTFILE")
     return Path(configured) if configured else _LOCAL_HOSTFILE
 
