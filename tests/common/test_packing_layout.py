@@ -525,6 +525,24 @@ def test_pack_with_layout_needs_a_loss_bound_under_sharing():
     pack_with_layout(batch, unshared, loss=True)
 
 
+def test_pack_with_layout_refuses_action_masks_and_differing_embeddings_when_sharing():
+    batch, layout = _shared_layout()
+    unshared = PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"])
+    action_masks = {"positions": torch.zeros(1, dtype=torch.long), "seq_len": 8}
+    pack_with_layout({**batch, "action_masks": action_masks}, unshared, label_shift=0)
+    with pytest.raises(ValueError, match="action_masks cannot be packed"):
+        pack_with_layout({**batch, "action_masks": action_masks}, layout, label_shift=0)
+
+    embeds = torch.randn(2, 4, 5)
+    embeds[1, :3] = embeds[0, :3]
+    no_ids = {key: value for key, value in batch.items() if key != "input_ids"}
+    pack_with_layout({**no_ids, "inputs_embeds": embeds}, layout, label_shift=0)
+    pack_with_layout({**no_ids, "inputs_embeds": torch.randn(2, 4, 5)}, unshared, label_shift=0)
+    embeds[1, 1] += 1.0
+    with pytest.raises(ValueError, match="inputs_embeds differ across rows on a shared prefix cell"):
+        pack_with_layout({**no_ids, "inputs_embeds": embeds}, layout, label_shift=0)
+
+
 def test_pack_with_layout_puts_position_ids_on_the_batch_device(monkeypatch):
     batch, layout = _shared_layout()
     assert layout.position_ids.device.type == "cpu"
