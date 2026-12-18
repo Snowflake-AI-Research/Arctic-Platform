@@ -32,6 +32,7 @@ import torch.distributed as dist
 import torch.distributed.nn.functional as dist_autograd
 from deepspeed.utils import groups
 
+from arctic_platform.common.packing.layout import active_layout_requires_token_level_importance_sampling
 from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 
 _GLOBAL_LOSS_SCALE_KEYS = ("dp_size", "batch_num_tokens", "global_batch_size")
@@ -686,6 +687,7 @@ def _compute_sequence_level_ratio_and_advantages(
     row the window never reaches -- so the per-sequence vectors align elementwise across
     ranks and reduce as they are.
     """
+    active_layout_requires_token_level_importance_sampling()
     sp_group = _get_sequence_parallel_group()
     if log_ratio.ndim == 1:
         if cu_seqlens is None:

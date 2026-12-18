@@ -27,6 +27,7 @@ the tolerances below); disabling the prefix gather must not. ``test_packed_layou
 """
 
 import functools
+import importlib
 import threading
 import tomllib
 from pathlib import Path
@@ -739,7 +740,7 @@ _IMPLEMENTATIONS = "arctic_platform.model.implementations"
     ],
 )
 def test_position_id_boundary_helper_fails_closed_under_sharing(module_path, name):
-    helper = getattr(pytest.importorskip(module_path), name)
+    helper = getattr(importlib.import_module(module_path), name)
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
     with using_layout(_ap_attention(), shared):
@@ -754,12 +755,8 @@ class _PastSegmentGuard(Exception):
 
 
 def test_qwen3_5_moe_segment_boundaries_fail_closed_under_sharing():
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import (
-            Qwen3_5MoeModel,
-        )
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # A plain import: a regression that breaks it must fail this test, not skip it.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
 
     def stop(*args, **kwargs):
         raise _PastSegmentGuard
@@ -798,7 +795,7 @@ def test_flash_modules_survive_a_flash_attn_cute_that_raises_attribute_error(mon
     import sys
     import types
 
-    stock = pytest.importorskip(module_path)
+    stock = importlib.import_module(module_path)
     # Executing the module again registers its attention classes; keep that out of the real registry.
     monkeypatch.setattr(layout_module, "_NATIVE_PREFIX_ATTENTION", set(layout_module._NATIVE_PREFIX_ATTENTION))
 

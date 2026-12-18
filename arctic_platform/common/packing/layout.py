@@ -17,7 +17,8 @@
 
 Pack/unpack gathers from one source row per packed token so a shared position is not
 last-write-wins and is not gradient-counted once per row. ``layout.cu_seqlens`` are
-attention segments, not loss rows. Sharing-on supports token-mean loss aggregation only.
+attention segments, not loss rows. Sharing-on supports token-mean loss aggregation and token-level importance
+sampling only, and refuses a model with ``torch.compile``'d modules.
 
 Lifetime: :func:`using_layout` is the only way to activate a layout. It must wrap forward,
 loss, and backward of one model call. Entering with a sharing layout validates every
@@ -152,6 +153,17 @@ def active_layout_requires_token_mean(loss_agg_mode: str) -> None:
     """Refuse any ``loss_agg_mode`` but token-mean while a sharing layout is active."""
     if prefix_sharing_active() and loss_agg_mode != "token-mean":
         raise ValueError(f"prefix sharing only supports loss_agg_mode='token-mean'; got {loss_agg_mode!r}")
+
+
+def active_layout_requires_token_level_importance_sampling() -> None:
+    """Refuse sequence-level importance sampling while a sharing layout is active.
+
+    A sequence's mean ratio and advantage are taken over the loss tokens inside the caller's ``cu_seqlens``
+    segments. Under a layout those segments are the layout's attention segments, not loss rows, and nothing
+    yet ties a caller's ``cu_seqlens`` to them, so a mismatch would average over the wrong rows without an error.
+    """
+    if prefix_sharing_active():
+        raise ValueError("prefix sharing only supports importance_sampling_level='token'; got 'sequence'")
 
 
 def require_no_prefix_sharing(what: str) -> None:
@@ -812,6 +824,8 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
     gather for ``use_reentrant=True`` (``transformers<5`` ``gradient_checkpointing_enable()``
     default); :meth:`PackedLayout.unpack` raises on the latter only if the loss flows through it.
     """
+    if layout is not None:
+        require_uncompiled(model)
     if layout is not None and layout.has_sharing:
         require_prefix_continuation(model)
         require_router_replay_decision(model, layout)
@@ -945,6 +959,26 @@ def _flash_kernel(module: torch.nn.Module) -> int:
     if type(module) in _NATIVE_PREFIX_ATTENTION:
         return module._flash_attn_version
     return _HF_FLASH_KERNELS[module.config._attn_implementation]
+
+
+def require_uncompiled(model: torch.nn.Module) -> None:
+    """Raise if any submodule of ``model`` is ``torch.compile``'d (``Module.compile`` or ``torch.compile(module)``).
+
+    A compiled module reads the stash and the layout's ``cu_seqlens`` inside the traced region, where they
+    are guarded as constants or force graph breaks; a later call with another layout could then replay a graph
+    built from the first one's segments. Compiling under a layout is not verified, so it is refused.
+    """
+    compiled = [
+        name or type(model).__name__
+        for name, module in model.named_modules()
+        if type(module).__name__ == "OptimizedModule" or module.__dict__.get("_compiled_call_impl") is not None
+    ]
+    if compiled:
+        raise ValueError(
+            f"using_layout does not support torch.compile'd modules ({', '.join(compiled[:3])}"
+            f"{', ...' if len(compiled) > 3 else ''}): a compiled graph can replay another call's segments. "
+            "Run the layout call on an uncompiled model"
+        )
 
 
 def require_bottom_right_causal_flash(model: torch.nn.Module) -> None:
