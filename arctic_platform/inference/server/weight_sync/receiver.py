@@ -375,6 +375,85 @@ def _pack_fused_expert_loras(lora_model) -> int:
     return packed
 
 
+def _resolve_gdn_qkvz_output_sizes(model, module_path: str) -> tuple[int, int, int, int] | None:
+    """Return the unsharded ``(q, k, v, z)`` output sizes of a served GDN ``in_proj_qkvz`` layer."""
+    if model is None or not hasattr(model, "get_submodule"):
+        return None
+    try:
+        layer = model.get_submodule(module_path)
+    except AttributeError:
+        return None
+    base = getattr(layer, "base_layer", layer)
+    output_sizes = getattr(base, "output_sizes", None) or getattr(layer, "output_sizes", None)
+    if output_sizes is None or len(output_sizes) != 4:
+        return None
+    q_dim, k_dim, v_dim, z_dim = (int(size) for size in output_sizes)
+    if q_dim <= 0 or k_dim <= 0 or v_dim <= 0 or z_dim <= 0:
+        return None
+    return (q_dim, k_dim, v_dim, z_dim)
+
+
+def _split_fused_gdn_qkv_loras(lora_model, model) -> int:
+    """Split legacy fused ``in_proj_qkv`` LoRAs into ``in_proj_{q,k,v}`` when vLLM expects 4 ``in_proj_qkvz`` slices."""
+    if model is None:
+        return 0
+    mapping = getattr(model, "packed_modules_mapping", None)
+    if not isinstance(mapping, dict):
+        return 0
+    expected = ("in_proj_q", "in_proj_k", "in_proj_v", "in_proj_z")
+    current = mapping.get("in_proj_qkvz")
+    if not isinstance(current, (list, tuple)) or tuple(current) != expected:
+        return 0
+
+    fused_entries = [
+        (name, lora)
+        for name, lora in list(lora_model.loras.items())
+        if name == "in_proj_qkv" or name.endswith(".in_proj_qkv")
+    ]
+    if not fused_entries:
+        return 0
+
+    from vllm.lora.lora_weights import LoRALayerWeights
+
+    split_count = 0
+    for name, lora in fused_entries:
+        prefix = name[: -len(".in_proj_qkv")] if name.endswith(".in_proj_qkv") else ""
+        qkvz_path = f"{prefix}.in_proj_qkvz" if prefix else "in_proj_qkvz"
+        output_sizes = _resolve_gdn_qkvz_output_sizes(model, qkvz_path)
+        if output_sizes is None:
+            raise RuntimeError(
+                f"Cannot split fused GDN LoRA {name!r}: served module {qkvz_path!r} "
+                "does not expose 4-slice output_sizes"
+            )
+        q_dim, k_dim, v_dim, _ = output_sizes
+        expected_rows = q_dim + k_dim + v_dim
+        if lora.lora_b is None or lora.lora_b.shape[0] != expected_rows:
+            actual = None if lora.lora_b is None else tuple(lora.lora_b.shape)
+            raise ValueError(
+                f"Fused GDN LoRA {name!r} has lora_b shape {actual}, expected dim0={expected_rows} "
+                f"from {qkvz_path}.output_sizes={output_sizes}"
+            )
+        b_q, b_k, b_v = torch.split(lora.lora_b, [q_dim, k_dim, v_dim], dim=0)
+        for suffix, b_slice in (("in_proj_q", b_q), ("in_proj_k", b_k), ("in_proj_v", b_v)):
+            target_name = f"{prefix}.{suffix}" if prefix else suffix
+            if target_name in lora_model.loras:
+                raise ValueError(
+                    f"Conflicting fused {name!r} and separate {target_name!r} GDN LoRA weights"
+                )
+            lora_model.loras[target_name] = LoRALayerWeights(
+                target_name,
+                lora.rank,
+                lora.lora_alpha,
+                lora.lora_a,
+                b_slice.contiguous(),
+                embeddings_tensor=getattr(lora, "embeddings_tensor", None),
+                scaling=getattr(lora, "scaling", None),
+            )
+        lora_model.loras.pop(name, None)
+        split_count += 1
+    return split_count
+
+
 def _build_lora_model(
     lora_int_id: int,
     tensors: "dict[str, torch.Tensor]",
@@ -440,6 +519,12 @@ def _build_lora_model(
         logger.info(
             "Packed %d fused expert LoRA layer(s) via pack_moe_stacked",
             packed_layers,
+        )
+    split_gdn_layers = _split_fused_gdn_qkv_loras(lora_model, model)
+    if split_gdn_layers:
+        logger.info(
+            "Split %d fused GDN in_proj_qkv LoRA layer(s) into separate in_proj_{q,k,v} slices",
+            split_gdn_layers,
         )
     # 3D only for single-nest experts.base_layer (not ParamWrapper nests / 2D).
     has_double_base_nest = any(".base_layer.base_layer." in name for name in tensors)

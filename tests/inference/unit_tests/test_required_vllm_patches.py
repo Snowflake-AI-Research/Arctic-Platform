@@ -12,6 +12,7 @@ from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import flashinfer_sparse_mla_plan
+from arctic_platform.inference.vllm import gdn_qkv_lora
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
@@ -60,6 +61,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         flashinfer_sparse_mla_plan,
         "ensure_flashinfer_sparse_mla_plan",
         lambda: calls.append("flashinfer_sparse_mla_plan"),
+    )
+    monkeypatch.setattr(
+        gdn_qkv_lora,
+        "ensure_gdn_qkv_lora",
+        lambda: calls.append("gdn_qkv_lora"),
     )
     monkeypatch.setattr(
         hybrid_state_fixes,
@@ -133,6 +139,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "deepseek_v41_lora",
         "dense_prompt_logprobs",
         "flashinfer_sparse_mla_plan",
+        "gdn_qkv_lora",
         "hybrid_state",
         "tp_spec_decode_sync",
         "sparse_mla_verify_rows",

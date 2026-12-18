@@ -18,15 +18,22 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from types import SimpleNamespace
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from arctic_platform.common.config import validate_peft_config
+from arctic_platform.common.peft import GDN_QKV_FUSED_TARGET
+from arctic_platform.common.peft import GDN_QKV_SEPARATE_TARGETS
+from arctic_platform.common.peft import validate_gdn_qkv_target_modules
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.patch import register_patch
+
+_GDN_QKV_LORA_HOOK_ATTR = "_ap_gdn_qkv_lora_hook"
 
 
 def is_fp8_lora_dtype(dtype: Any) -> bool:
@@ -246,6 +253,190 @@ def _targets_outside(target_modules: Any, prefix: str) -> Any:
     return rf"(?!{re.escape(prefix)}(?:\.|$)){targets}"
 
 
+class _GdnQkvProjectionSlice(nn.Linear):
+    """Non-owning view over one Q, K, or V output slice of a fused GDN ``in_proj_qkv`` projection.
+
+    Subclasses ``nn.Linear`` so PEFT attaches standard LoRA ``Linear`` adapters under
+    ``in_proj_q``, ``in_proj_k``, and ``in_proj_v`` while keeping ``in_proj_qkv.weight`` as the
+    sole base parameter (preserving HF export, FP8 blockwise storage, and bit-exact step-0 parity).
+    """
+
+    def __init__(self, fused_qkv: nn.Linear, start: int, end: int) -> None:
+        nn.Module.__init__(self)
+        self.in_features = fused_qkv.in_features
+        self.out_features = end - start
+        self._slice_start = start
+        self._slice_end = end
+        # Bypass nn.Module.__setattr__ so fused_qkv is not registered as a child submodule.
+        self.__dict__["_fused_qkv"] = fused_qkv
+        self.register_parameter("bias", None)
+
+    @property
+    def weight(self) -> torch.Tensor:  # type: ignore[override]
+        fused_qkv: nn.Linear = self.__dict__["_fused_qkv"]
+        return fused_qkv.weight[self._slice_start : self._slice_end]
+
+    @property
+    def _slice_bias(self) -> torch.Tensor | None:
+        fused_qkv: nn.Linear = self.__dict__["_fused_qkv"]
+        fused_bias = getattr(fused_qkv, "bias", None)
+        if fused_bias is None:
+            return None
+        return fused_bias[self._slice_start : self._slice_end]
+
+    def forward(self, input: torch.Tensor, *, base_slice: torch.Tensor | None = None) -> torch.Tensor:
+        if base_slice is not None:
+            return base_slice
+        return F.linear(input, self.weight, self._slice_bias)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"slice=[{self._slice_start}:{self._slice_end}]"
+        )
+
+
+class _GdnQkvLoraHook:
+    """Forward hook on fused ``in_proj_qkv`` that adds separate Q/K/V LoRA slice outputs."""
+
+    def __init__(self, linear_attn: nn.Module, key_dim: int, value_dim: int) -> None:
+        self.linear_attn = linear_attn
+        self.split_sizes = [key_dim, key_dim, value_dim]
+
+    def __call__(self, module: nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> torch.Tensor:
+        q_mod = getattr(self.linear_attn, "in_proj_q", None)
+        k_mod = getattr(self.linear_attn, "in_proj_k", None)
+        v_mod = getattr(self.linear_attn, "in_proj_v", None)
+        if q_mod is None and k_mod is None and v_mod is None:
+            return output
+        hidden_states = args[0]
+        q_base, k_base, v_base = torch.split(output, self.split_sizes, dim=-1)
+        q = q_mod(hidden_states, base_slice=q_base) if q_mod is not None else q_base
+        k = k_mod(hidden_states, base_slice=k_base) if k_mod is not None else k_base
+        v = v_mod(hidden_states, base_slice=v_base) if v_mod is not None else v_base
+        return torch.cat((q, k, v), dim=-1)
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _resolve_gdn_qkv_dims(module: nn.Module, module_name: str) -> tuple[int, int] | None:
+    """Return ``(key_dim, value_dim)`` for a GatedDeltaNet module with fused ``in_proj_qkv``."""
+    in_proj_qkv = getattr(module, "in_proj_qkv", None)
+    if not isinstance(in_proj_qkv, nn.Linear):
+        return None
+
+    key_dim = _positive_int(getattr(module, "key_dim", None))
+    if key_dim is None:
+        num_k_heads = _positive_int(getattr(module, "num_k_heads", None))
+        if num_k_heads is None:
+            num_k_heads = _positive_int(getattr(module, "num_heads", None))
+        head_k_dim = _positive_int(getattr(module, "head_k_dim", None))
+        if num_k_heads is not None and head_k_dim is not None:
+            key_dim = num_k_heads * head_k_dim
+
+    value_dim = _positive_int(getattr(module, "value_dim", None))
+    if value_dim is None:
+        num_v_heads = _positive_int(getattr(module, "num_v_heads", None))
+        head_v_dim = _positive_int(getattr(module, "head_v_dim", None))
+        if num_v_heads is not None and head_v_dim is not None:
+            value_dim = num_v_heads * head_v_dim
+
+    if key_dim is None or value_dim is None:
+        return None
+
+    expected_out = 2 * key_dim + value_dim
+    if in_proj_qkv.out_features != expected_out:
+        raise ValueError(
+            f"GatedDeltaNet module {module_name!r} has in_proj_qkv.out_features={in_proj_qkv.out_features}, "
+            f"expected 2 * key_dim ({key_dim}) + value_dim ({value_dim}) = {expected_out}"
+        )
+    return key_dim, value_dim
+
+
+def _as_peft_matcher_config(peft_config: Any) -> Any:
+    if isinstance(peft_config, dict):
+        return SimpleNamespace(
+            target_modules=peft_config.get("target_modules"),
+            exclude_modules=peft_config.get("exclude_modules"),
+            modules_to_save=peft_config.get("modules_to_save"),
+            layers_to_transform=peft_config.get("layers_to_transform"),
+            layers_pattern=peft_config.get("layers_pattern"),
+            target_parameters=peft_config.get("target_parameters"),
+        )
+    return peft_config
+
+
+def prepare_separate_gdn_qkv_lora(model: nn.Module, peft_config: Any) -> int:
+    """Attach virtual ``in_proj_{q,k,v}`` slice projections on GDN blocks when targeted separately.
+
+    Keeping ``in_proj_qkv`` intact as a single frozen base GEMM preserves base checkpoint layout,
+    block-FP8 compatibility, and bit-exact step-0 numerics while letting PEFT train independent
+    LoRA adapters for Q, K, and/or V that match vLLM's 4-slice ``in_proj_qkvz`` layout.
+    """
+    matcher_config = _as_peft_matcher_config(peft_config)
+    target_modules = getattr(matcher_config, "target_modules", None)
+    validate_gdn_qkv_target_modules(target_modules)
+    if target_modules is None or target_modules == "all-linear":
+        return 0
+
+    from peft.tuners.tuners_utils import check_target_module_exists
+
+    gdn_modules: list[tuple[str, nn.Module, int, int]] = []
+    for name, module in model.named_modules():
+        dims = _resolve_gdn_qkv_dims(module, name)
+        if dims is not None:
+            gdn_modules.append((name, module, dims[0], dims[1]))
+
+    prepared = 0
+    for prefix, module, key_dim, value_dim in gdn_modules:
+        fused_key = f"{prefix}.{GDN_QKV_FUSED_TARGET}" if prefix else GDN_QKV_FUSED_TARGET
+        fused_matched = bool(check_target_module_exists(matcher_config, fused_key))
+
+        slice_bounds = {
+            "in_proj_q": (0, key_dim),
+            "in_proj_k": (key_dim, 2 * key_dim),
+            "in_proj_v": (2 * key_dim, 2 * key_dim + value_dim),
+        }
+        matched_slices = [
+            slice_name
+            for slice_name in GDN_QKV_SEPARATE_TARGETS
+            if check_target_module_exists(matcher_config, f"{prefix}.{slice_name}" if prefix else slice_name)
+        ]
+        if not matched_slices:
+            continue
+        if fused_matched:
+            if isinstance(target_modules, str):
+                # A broad regex (e.g. ".*in_proj.*") matches fused in_proj_qkv; keep fused behavior.
+                continue
+            raise ValueError(
+                f"peft_config.target_modules cannot target both fused {GDN_QKV_FUSED_TARGET!r} "
+                f"and separate GDN projections ({matched_slices})"
+            )
+
+        fused_qkv = module.in_proj_qkv
+        assert isinstance(fused_qkv, nn.Linear)
+        for slice_name in matched_slices:
+            existing = getattr(module, slice_name, None)
+            if existing is not None and not isinstance(existing, _GdnQkvProjectionSlice):
+                raise ValueError(
+                    f"Cannot attach separate GDN LoRA slice {slice_name!r} on {prefix!r}: "
+                    f"attribute already exists ({type(existing).__name__})"
+                )
+            if existing is None:
+                start, end = slice_bounds[slice_name]
+                setattr(module, slice_name, _GdnQkvProjectionSlice(fused_qkv, start, end))
+
+        if _GDN_QKV_LORA_HOOK_ATTR not in fused_qkv.__dict__:
+            handle = fused_qkv.register_forward_hook(_GdnQkvLoraHook(module, key_dim, value_dim))
+            fused_qkv.__dict__[_GDN_QKV_LORA_HOOK_ATTR] = handle
+        prepared += 1
+    return prepared
+
+
 def apply_peft(
     model: nn.Module,
     peft_config: dict[str, Any] | None,
@@ -272,6 +463,7 @@ def apply_peft(
     supports_exclude = "exclude_modules" in {field.name for field in dataclasses.fields(config_class)}
     peft_config = exclude_vision_encoder(model, peft_config, supports_exclude_modules=supports_exclude)
     config = config_class(**peft_config)
+    prepare_separate_gdn_qkv_lora(model, config)
     if model_has_fp8_weights(model):
         model = peft.get_peft_model(model, config, autocast_adapter_dtype=False)
         cast_trainable_params_off_fp8(model, optimization_dtype)
