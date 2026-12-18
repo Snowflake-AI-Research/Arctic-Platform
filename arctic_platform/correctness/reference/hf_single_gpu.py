@@ -226,12 +226,15 @@ def build_engine(
     else:
         model = cls.from_pretrained(model_path, dtype=torch_dtype, attn_implementation=attn_implementation).to(device)
     if peft_adapter_path:
+        from peft import PeftConfig
         from peft import PeftModel
 
         from arctic_platform.correctness.harness.lora import shared_adapter_identity as adapter_identity
         from arctic_platform.correctness.harness.lora import shared_initialize_adapter as initialize_adapter
+        from arctic_platform.model.patches.peft import prepare_separate_gdn_qkv_lora
 
         supplied_identity = adapter_identity(peft_adapter_path, peft_config)
+        prepare_separate_gdn_qkv_lora(model, PeftConfig.from_pretrained(peft_adapter_path))
         model = PeftModel.from_pretrained(model, peft_adapter_path, is_trainable=True)
         initialize_adapter(model, peft_adapter_path, supplied_identity)
     elif peft_config:

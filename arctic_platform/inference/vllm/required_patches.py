@@ -44,6 +44,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.flashinfer_sparse_mla_plan import ensure_flashinfer_sparse_mla_plan
+    from arctic_platform.inference.vllm.gdn_qkv_lora import ensure_gdn_qkv_lora
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
@@ -66,6 +67,7 @@ def apply_required_vllm_patches() -> None:
         ensure_deepseek_v41_lora,
         ensure_dense_prompt_logprobs_patch,
         ensure_flashinfer_sparse_mla_plan,
+        ensure_gdn_qkv_lora,
         apply_hybrid_state_fixes,
         ensure_tp_spec_decode_sync,
         ensure_sparse_mla_verify_rows_skip_mha,

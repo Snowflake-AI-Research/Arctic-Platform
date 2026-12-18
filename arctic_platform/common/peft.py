@@ -22,6 +22,9 @@ PEFT_LORA_DEFAULT_R = 8
 PEFT_LORA_DEFAULT_ALPHA = 8
 PEFT_LORA_DEFAULT_DROPOUT = 0.0
 PEFT_LORA_DEFAULT_BIAS = "none"
+GDN_QKV_FUSED_TARGET = "in_proj_qkv"
+GDN_QKV_SEPARATE_TARGETS = ("in_proj_q", "in_proj_k", "in_proj_v")
+_GDN_QKV_SEPARATE_TARGET_SET = frozenset(GDN_QKV_SEPARATE_TARGETS)
 SUPPORTED_LORA_PEFT_CONFIG_KEYS = frozenset(
     {
         "peft_type",
@@ -34,6 +37,37 @@ SUPPORTED_LORA_PEFT_CONFIG_KEYS = frozenset(
         "target_parameters",
     }
 )
+
+
+def _target_leaf_name(target: str) -> str:
+    return target.rsplit(".", 1)[-1]
+
+
+def validate_gdn_qkv_target_modules(
+    target_modules: Any,
+    *,
+    location: str = "peft_config.target_modules",
+) -> None:
+    """Reject targeting both fused ``in_proj_qkv`` and separate ``in_proj_{q,k,v}`` adapters."""
+    if target_modules is None or isinstance(target_modules, str):
+        return
+    if not isinstance(target_modules, (list, tuple, set, frozenset)):
+        return
+    has_fused = False
+    separate: set[str] = set()
+    for entry in target_modules:
+        if not isinstance(entry, str):
+            continue
+        leaf = _target_leaf_name(entry)
+        if leaf == GDN_QKV_FUSED_TARGET:
+            has_fused = True
+        elif leaf in _GDN_QKV_SEPARATE_TARGET_SET:
+            separate.add(leaf)
+    if has_fused and separate:
+        raise ValueError(
+            f"{location} cannot target both fused {GDN_QKV_FUSED_TARGET!r} "
+            f"and separate GDN projections ({sorted(separate)})"
+        )
 
 
 def normalize_lora_peft_config(
@@ -96,6 +130,7 @@ def normalize_lora_peft_config(
 
     if not target_modules and not target_parameters:
         raise ValueError(f"{location} must specify target_modules, target_parameters, or both")
+    validate_gdn_qkv_target_modules(target_modules, location=f"{location}.target_modules")
 
     return {
         "peft_type": "Lora",

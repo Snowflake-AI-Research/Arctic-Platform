@@ -64,6 +64,7 @@ from arctic_platform.model.parallel.validation import validate_sequence_parallel
 from arctic_platform.model.patch import apply_patches
 from arctic_platform.model.patch import register_patch
 from arctic_platform.model.patches.peft import apply_peft
+from arctic_platform.model.patches.peft import prepare_separate_gdn_qkv_lora
 from arctic_platform.model.weight_export import PEFT_ADAPTER_DIRNAME
 from arctic_platform.model.weight_export import WeightExportContract
 from arctic_platform.model.weight_export import checkpoint_peft_adapter_dir
@@ -139,6 +140,7 @@ __all__ = [
     "ZorroTrainPatch",
     "apply_patches",
     "apply_peft",
+    "prepare_separate_gdn_qkv_lora",
     "build_model",
     "build_moe_model",
     "register_loader",

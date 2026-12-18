@@ -90,4 +90,7 @@ def validate_peft_config(peft_config: dict[str, Any] | None) -> dict[str, Any] |
         peft_type = peft_config.get("peft_type")
         if not isinstance(peft_type, str) or not peft_type.strip():
             raise ValueError("peft_config.peft_type must be a non-empty string; use None to disable PEFT")
+        from arctic_platform.common.peft import validate_gdn_qkv_target_modules
+
+        validate_gdn_qkv_target_modules(peft_config.get("target_modules"))
     return peft_config

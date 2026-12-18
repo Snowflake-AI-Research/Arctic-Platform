@@ -356,9 +356,13 @@ def materialize_adapter(cfg, model_path: str | Path, workdir: str | Path) -> Pat
     if not peft_options["target_parameters"]:
         del peft_options["target_parameters"]
     # Allocate only topology on meta: no full base weights and no global RNG draws.
+    from arctic_platform.model.patches.peft import prepare_separate_gdn_qkv_lora
+
     with torch.random.fork_rng(devices=[]), torch.device("meta"):
         model = model_class(config).to(dtype=getattr(torch, dtype))
-        model = peft.get_peft_model(model, peft.LoraConfig(**peft_options))
+        lora_cfg = peft.LoraConfig(**peft_options)
+        prepare_separate_gdn_qkv_lora(model, lora_cfg)
+        model = peft.get_peft_model(model, lora_cfg)
     specs = []
     raw_names = {}
     for raw_name, parameter in model.named_parameters():
