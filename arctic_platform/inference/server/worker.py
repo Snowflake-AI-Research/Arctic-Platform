@@ -1262,8 +1262,8 @@ class InferenceWorker(StreamingWorkerMixin):
         mode: str = "keep",
         clear_cache: bool = False,
     ) -> dict[str, Any]:
-        if mode not in {"keep", "abort"}:
-            raise ValueError(f"Unknown pause_generation mode: {mode!r}. Use: keep, abort")
+        if mode not in {"keep", "wait", "abort"}:
+            raise ValueError(f"Unknown pause_generation mode: {mode!r}. Use: keep, wait, abort")
         if self.state != WorkerLifecycleState.READY or self.llm is None:
             return {"status": "skipped", "reason": f"state={self.state.value}"}
         await self.llm.pause_generation(mode=mode, clear_cache=clear_cache)

@@ -382,20 +382,23 @@ def test_pause_abort_uses_requested_clear_cache(path, configured, requested):
 
 @pytest.mark.parametrize("path", SYNC_PATHS)
 @pytest.mark.parametrize(
-    "kwargs",
+    "kwargs, engine_pause",
     [
-        {"strategy": "drain"},
-        {"strategy": "skip"},
-        {"strategy": "hotswap"},
-        {"strategy": "pause", "engine_only": True},
+        ({"strategy": "drain"}, "pause_generation:wait:False"),
+        ({"strategy": "skip"}, "pause_generation:abort:False"),
+        ({"strategy": "hotswap"}, None),
+        ({"strategy": "pause", "engine_only": True}, None),
     ],
 )
-def test_non_pause_syncs_issue_no_pause_and_report_no_clear(path, kwargs):
+def test_non_pause_syncs_pause_engines_only_to_drain_or_skip(path, kwargs, engine_pause):
     async def run():
         events: list[str] = []
         out = await _run_sync(_pool(events), path, **kwargs)
         assert out["clear_cache"] is False
-        assert not any(e.startswith("pause_generation") for e in events)
+        assert [e for e in events if e.startswith("pause_generation")] == ([engine_pause] if engine_pause else [])
+        assert events.count("resume_generation") == (1 if engine_pause else 0)
+        if engine_pause:
+            assert events.index(engine_pause) < next(i for i, e in enumerate(events) if e.startswith("sync"))
 
     asyncio.run(run())
 

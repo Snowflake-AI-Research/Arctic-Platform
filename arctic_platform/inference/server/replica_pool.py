@@ -21,6 +21,8 @@ logger = logging.getLogger("arctic_platform.inference.server")
 
 WEIGHT_SYNC_STRATEGIES = {"pause", "drain", "skip", "hotswap"}
 WEIGHT_SYNC_PAUSE_MODES = {"keep", "abort"}
+# The vLLM pause a strategy puts on the engines, which callers may reach past the scheduler.
+_STRATEGY_ENGINE_PAUSE = {"drain": "wait", "skip": "abort"}
 _DEFAULT_WORKER_SHUTDOWN_CONCURRENCY = 64
 _SYNCED_LORA_ADAPTER_ID = 1
 
@@ -1706,8 +1708,10 @@ class ReplicaPool:
 
           - **pause**: pause scheduler admission, pause vLLM generation,
             sync, reset prefix cache, resume.
-          - **drain**: pause scheduler, wait for in-flight to finish, sync, resume.
-          - **skip**: mark workers unavailable, cancel in-flight, sync, re-enable.
+          - **drain**: pause scheduler and vLLM generation (``wait``), so
+            in-flight requests finish, sync, resume.
+          - **skip**: mark workers unavailable, cancel in-flight, pause vLLM
+            generation (``abort``), sync, re-enable.
           - **hotswap**: sync while serving continues. Unsafe during active generation.
 
         With **pause** and ``pause_mode="keep"``, the pause also clears the
@@ -1715,9 +1719,9 @@ class ReplicaPool:
         ``ModelConfig.clear_cache_on_weight_sync`` is true (the default). A
         request can force clearing on but not off; a run opts out by setting
         ``clear_cache_on_weight_sync: false`` in its ``vllm_config``. Other
-        pause modes use ``clear_cache`` as given, and the other strategies
-        issue no pause. The response's ``clear_cache`` is the value sent to
-        the workers' pause, or ``False`` when no pause was issued.
+        pause modes use ``clear_cache`` as given, and drain and skip never
+        clear it. The response's ``clear_cache`` is the value sent to the
+        workers' pause for **pause**, and ``False`` otherwise.
         """
         self._validate_weight_sync_strategy(strategy, pause_mode)
         self._check_model_id(model_id)
@@ -1753,6 +1757,7 @@ class ReplicaPool:
             scheduler_paused = False
             skipped_workers = False
             generation_paused = False
+            engines_paused = False
             pause_clear_cache = False
             weight_update_started = False
             update_succeeded = False
@@ -1780,6 +1785,11 @@ class ReplicaPool:
                 elif effective_strategy == "skip":
                     for i in range(n):
                         self._scheduler.cancel_worker_inflight(i)
+                if effective_strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._pause_generation_for_weight_sync(
+                        _STRATEGY_ENGINE_PAUSE[effective_strategy], False
+                    )
+                    engines_paused = True
 
                 tp = self.tp_size
                 replica_to_group: dict[int, dict[str, Any]] = {}
@@ -1838,11 +1848,16 @@ class ReplicaPool:
                             "Weight sync failed after vLLM generation was paused; "
                             "leaving scheduler and workers paused for operator recovery."
                         )
-                elif scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
-                    self._scheduler.resume()
-                if skipped_workers and can_restore_scheduling:
-                    for index in available_workers:
-                        self._scheduler.mark_worker_available(index)
+                else:
+                    try:
+                        if engines_paused and can_restore_scheduling:
+                            await self._resume_workers()
+                    finally:
+                        if scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
+                            self._scheduler.resume()
+                        if skipped_workers and can_restore_scheduling:
+                            for index in available_workers:
+                                self._scheduler.mark_worker_available(index)
 
 
             per_worker = [
@@ -1903,6 +1918,7 @@ class ReplicaPool:
             scheduler_paused = False
             skipped_workers = False
             generation_paused = False
+            engines_paused = False
             pause_clear_cache = False
             weight_update_started = False
             update_succeeded = False
@@ -1930,6 +1946,11 @@ class ReplicaPool:
                 elif effective_strategy == "skip":
                     for i in range(n):
                         self._scheduler.cancel_worker_inflight(i)
+                if effective_strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._pause_generation_for_weight_sync(
+                        _STRATEGY_ENGINE_PAUSE[effective_strategy], False
+                    )
+                    engines_paused = True
 
                 self._updating_workers = set(range(n))
                 weight_update_started = True
@@ -1961,11 +1982,16 @@ class ReplicaPool:
                             f"{fail_label} failed after vLLM generation was paused; "
                             "leaving scheduler and workers paused for operator recovery."
                         )
-                elif scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
-                    self._scheduler.resume()
-                if skipped_workers and can_restore_scheduling:
-                    for index in available_workers:
-                        self._scheduler.mark_worker_available(index)
+                else:
+                    try:
+                        if engines_paused and can_restore_scheduling:
+                            await self._resume_workers()
+                    finally:
+                        if scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
+                            self._scheduler.resume()
+                        if skipped_workers and can_restore_scheduling:
+                            for index in available_workers:
+                                self._scheduler.mark_worker_available(index)
 
             per_worker = [
                 {"status": "error", "message": str(r)} if isinstance(r, Exception) else r
