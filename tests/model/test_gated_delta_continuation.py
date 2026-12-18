@@ -336,6 +336,7 @@ class FakeGatedDeltaNet(torch.nn.Module):
         return q, k, v, z, b.reshape(batch, tokens, VALUE_HEADS), a.reshape(batch, tokens, VALUE_HEADS)
 
     def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
+        kwargs.pop("cache", None)
         self.stock_calls += 1
         batch, tokens, _ = hidden_states.shape
         if hasattr(self, "in_proj_qkvz"):
@@ -537,14 +538,44 @@ def _sharing_rows():
     return hidden, PackedLayout.build(mask, [[0, 1]], [64], input_ids=input_ids)
 
 
-def test_sp1_adapter_refuses_cached_state_under_a_sharing_layout(verified_kernels):
+@pytest.mark.parametrize("name", ["cache", "cache_params"])
+def test_sp1_adapter_refuses_cached_state_under_a_sharing_layout(verified_kernels, name):
     from arctic_platform.common.packing.layout import using_layout
 
     hidden, layout = _sharing_rows()
     model = _hybrid()
     with using_layout(model, layout):
         with pytest.raises(RuntimeError, match="cached recurrent"):
-            model.linear_attn(layout.pack(hidden).unsqueeze(0), cache_params=object())
+            model.linear_attn(layout.pack(hidden).unsqueeze(0), **{name: object()})
+
+
+@pytest.mark.parametrize("name", ["cache", "cache_params"])
+def test_sp1_adapter_runs_the_stock_forward_with_a_cache_and_an_unshared_stash(verified_kernels, name):
+    from arctic_platform.common.packing.layout import using_layout
+
+    hidden, layout = _sharing_rows()
+    unshared = PackedLayout.build(layout.row_index.ge(0).long(), [[0], [1]], [0, 0])
+    model = _hybrid()
+    with using_layout(model, unshared):
+        model.linear_attn(unshared.pack(hidden).unsqueeze(0), **{name: object()})
+    assert model.linear_attn.stock_calls == 1
+
+
+@pytest.mark.parametrize("model_name", ["qwen3_5", "qwen3_5_moe", "qwen3_next"])
+def test_adapter_reads_the_cache_argument_name_the_installed_transformers_uses(model_name):
+    import importlib
+    import inspect
+
+    from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _CACHE_ARGUMENT_NAMES
+
+    modeling = importlib.import_module(f"transformers.models.{model_name}.modeling_{model_name}")
+    (cls,) = [
+        value for name, value in vars(modeling).items() if name.endswith("GatedDeltaNet") and isinstance(value, type)
+    ]
+    forward = cls.forward
+    # The first parameter after hidden_states carries the cache; a rename the adapter does not read would
+    # let a cached call take the packed path.
+    assert list(inspect.signature(forward).parameters)[2] in _CACHE_ARGUMENT_NAMES
 
 
 def test_sp1_adapter_without_a_stash_refuses_inside_another_models_sharing_context(verified_kernels):

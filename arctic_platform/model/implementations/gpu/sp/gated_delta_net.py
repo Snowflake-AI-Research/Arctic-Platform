@@ -854,6 +854,10 @@ def head_parallel_gated_delta_rule(
     return output, None
 
 
+# transformers >= 5.25 names the GatedDeltaNet forward's cache argument ``cache``; earlier releases call it
+# ``cache_params``.
+_CACHE_ARGUMENT_NAMES = ("cache", "cache_params")
+
 _KERNEL_DISPATCH = {
     "causal_conv1d_fn": (
         "causal_conv1d_fn",
@@ -1158,9 +1162,9 @@ def _adapt_gated_delta_net_module(
 
     def forward(self, *args, **kwargs):
         hidden_states = _hidden_states_from_call(args, kwargs)
-        cache_params = kwargs.get("cache_params")
-        if cache_params is None and len(args) > 1:
-            cache_params = args[1]
+        cache = next((kwargs[name] for name in _CACHE_ARGUMENT_NAMES if kwargs.get(name) is not None), None)
+        if cache is None and len(args) > 1:
+            cache = args[1]
         layout = get_sharing_layout(self)
         if layout is None:
             stash = get_stashed_layout(self)
@@ -1168,17 +1172,13 @@ def _adapt_gated_delta_net_module(
             if process_group is None:
                 # The stock forward resets state only at cu_seq_lens_q the caller passes; an unshared stash that is
                 # exactly this call gives its own segments instead.
-                if (
-                    stash is None
-                    or cache_params is not None
-                    or tuple(hidden_states.shape[:2]) != (1, stash.num_tokens)
-                ):
+                if stash is None or cache is not None or tuple(hidden_states.shape[:2]) != (1, stash.num_tokens):
                     return type(self).forward(self, *args, **kwargs)
                 layout = stash
-        if cache_params is not None:
+        if cache is not None:
             raise RuntimeError(
                 "the packed GatedDeltaNet path (sequence parallelism or prefix sharing) is a training path and "
-                "does not support cached recurrent or convolution state"
+                "does not support cached recurrent or convolution state; call the model with use_cache=False"
             )
         # Under a sharing layout the boundaries are the layout's; seq_idx / cu_seq_lens_* the caller passed describe
         # the unshared rows and are not read.
@@ -1319,7 +1319,8 @@ def apply_gated_delta_net_sequence_parallelism(model: nn.Module, process_group, 
 def apply_gated_delta_net_prefix_continuation(model: nn.Module) -> int:
     """Install the GatedDeltaNet adapter at SP=1 and return the count of adapted modules.
 
-    Calls without a sharing :class:`PackedLayout` stashed still run each module's stock forward. Calls under a
+    Calls with no layout stashed, or with a cache, run each module's stock forward. An unshared layout that is
+    exactly the call gives the stock numerics its own segments. Calls under a
     sharing layout run the packed path in stock numerics (Q/K repeated to the value heads, beta as
     ``b.sigmoid()`` in ``b``'s dtype, so an fp32 ``in_proj_b`` output hook still applies), with boundaries from
     the layout and each continuation resuming its root.
