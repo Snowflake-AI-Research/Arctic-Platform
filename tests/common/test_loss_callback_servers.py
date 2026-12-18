@@ -332,6 +332,26 @@ def test_ray_fwd_bwd_validates_the_request_once_at_the_entry(mutate, match):
         asyncio.run(server.forward_backward(1, request))
 
 
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        (lambda request: request["context"].update(balance_batch="false"), "balance_batch"),
+        (lambda request: request["context"].update(zorro_train_enable=True), "ZoRRo meta is missing"),
+        (lambda request: request["processing"].update(loss_fn=3), "loss_fn"),
+        (lambda request: request["processing"].update(post_output_rows=[0]), "only supported by forward/backward"),
+    ],
+)
+def test_ray_forward_validates_the_request_once_at_the_entry(mutate, match):
+    import arctic_platform.common.ray_server as ray_server
+
+    server = _training_server(ray_server)
+    server.jobs = {1: {"job_type": "training", "sp_size": 1}}
+    request = _request()
+    mutate(request)
+    with pytest.raises(ValueError, match=match):
+        asyncio.run(server.forward(1, request))
+
+
 @pytest.mark.parametrize("backward", [False, True])
 @pytest.mark.parametrize("media_key", ["pixel_values", "pixel_values_videos", "image_bytes", "video_bytes"])
 @pytest.mark.parametrize("as_microbatches", [False, True])

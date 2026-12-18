@@ -39,6 +39,7 @@ from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
 from arctic_platform.common.deepspeed_worker import spawn_and_initialize_workers
 from arctic_platform.common.ray_cluster import init_ray_cluster
 from arctic_platform.common.request_models import validate_forward_backward_request
+from arctic_platform.common.request_models import validate_forward_request
 from arctic_platform.common.server import ArcticRLServerState
 from arctic_platform.common.utils import finalize_fwd_bwd_metrics
 from arctic_platform.common.utils import log_dp_shard_tokens
@@ -1111,6 +1112,8 @@ class ArcticRLRayServer:
         info = self.jobs[job_id]
         self._verify_job(job_id, ["training", "log_prob"])
         job_type = info["job_type"]
+        # The one validation of the request's meta and processing. Code behind this trusts them.
+        validate_forward_request(batch)
         if job_type == "training":
             self._validate_training_media(job_id, batch)
         if job_type == "log_prob":

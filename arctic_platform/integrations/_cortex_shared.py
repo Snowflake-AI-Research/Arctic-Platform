@@ -26,6 +26,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from typing import Any
 
+from arctic_platform.common.request_models import ForwardMeta
+from arctic_platform.common.request_models import ForwardProcessing
+
 if TYPE_CHECKING:
     import torch
 
@@ -53,8 +56,9 @@ def _forward_processing(processing: Any, meta: dict) -> dict:
     """
     if processing is None:
         processing = {}
-    if not isinstance(processing, dict):
-        raise ValueError(f"forward processing must be a dict, got {type(processing).__name__}")
+    # The shared model checks the shape (a dict, a string or null loss_fn, no post_output_rows). What follows is
+    # what a Cortex zone can serve.
+    ForwardProcessing.model_validate(processing)
     unknown = set(processing) - {"post", "loss_fn", "config"}
     if unknown:
         raise ValueError(f"forward processing has unsupported keys {sorted(unknown)}")
@@ -107,10 +111,9 @@ def to_cortex_fwd_payload(batch: dict) -> dict:
     if input_ids is None or attention_mask is None:
         raise ValueError("cortex /forward requires input_ids and attention_mask")
 
+    # This call keeps arrival order (balance_batch is set false below), so ZoRRo needs only max_prompt_len.
+    ForwardMeta.model_validate({**meta, "balance_batch": False})
     if meta.get("zorro_train_enable"):
-        missing = _missing_zorro_meta_keys(meta)
-        if missing:
-            raise ValueError("ZoRRo meta is missing " + ", ".join(missing))
         prompts = tensors.get("prompts")
         if not torch.is_tensor(prompts) or prompts.ndim != 2 or int(prompts.shape[1]) == 0:
             raise ValueError("ZoRRo forward requires batch['prompts'] with width max_prompt_len")
@@ -212,18 +215,6 @@ def restore_left_aligned_logprobs(logprobs, attention_mask):
     order = torch.argsort((~mask).to(torch.int8), dim=1, stable=True)
     restored = torch.zeros_like(logprobs).scatter(1, order, logprobs)
     return torch.where(mask, restored, torch.zeros_like(restored))
-
-
-def _missing_zorro_meta_keys(meta: dict) -> list[str]:
-    """Keys the worker indexes directly once ZoRRo is on.
-
-    ``run_pipeline`` reads ``max_prompt_len`` when ``zorro_train_enable`` is set.
-    """
-    missing: list[str] = []
-    if meta.get("zorro_train_enable"):
-        if "max_prompt_len" not in meta:
-            missing.append("max_prompt_len")
-    return missing
 
 
 def to_cortex_fwd_bwd_payload(
