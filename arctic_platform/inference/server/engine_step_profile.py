@@ -4,7 +4,7 @@
 ``InferenceWorker`` sets vLLM's ``profiler_config`` (:func:`profiler_config`) and starts one session on rank 0
 (:func:`start`). vLLM's worker profiler counts engine steps from there: it records steps ``start_step`` to
 ``start_step + num_steps - 1`` and stops itself, writing a Chrome trace and its kernel table into the session's
-directory. :func:`take` hands those files out once; ``InferenceWorker.drain_metrics`` returns them as
+directory. :func:`take` reads those files until acknowledged; ``InferenceWorker.drain_metrics`` returns them as
 ``engine_step_profile`` in that replica's payload.
 """
 
@@ -20,6 +20,7 @@ logger = logging.getLogger("arctic_platform.inference.server")
 MAX_SHIPPED_BYTES = 512 * 1024**2
 # How often the profiled replica asks rank 0 whether its session has ended.
 POLL_S = 10.0
+TAKE_RETRIES = 3
 
 
 def profiler_config(directory: str) -> Any:
@@ -47,14 +48,14 @@ def start(worker: Any, start_step: int, num_steps: int) -> bool:
 
 
 def take(worker: Any) -> dict[str, bytes] | None:
-    """On rank 0 once the session has ended, its files by name (empty if the profiler wrote none), then removed.
+    """On rank 0 once the session has ended, return its files by name without removing them.
 
     ``None`` on other ranks and while the session waits for its first step or is still recording.
     """
     if worker.rank != 0 or worker.parallel_config.data_parallel_index != 0:
         return None
     profiler = worker.profiler
-    if profiler._active:
+    if profiler is not None and profiler._active:
         # take runs between engine steps. vLLM stops only at the step after the window, so end a window whose last
         # step has run (an idle engine takes no further step) and a session whose start failed at step K.
         if profiler.is_running and profiler._profiling_for_iters == profiler._max_iters:
@@ -77,7 +78,21 @@ def take(worker: Any) -> dict[str, bytes] | None:
             continue
         with open(path, "rb") as file:
             files[name] = file.read()
-        os.remove(path)
+    return files
+
+
+def ack(worker: Any, names: list[str]) -> None:
+    """Remove files only after the frontend has received them."""
+    if worker.rank != 0 or worker.parallel_config.data_parallel_index != 0:
+        return
+    directory = worker.profiler_config.torch_profiler_dir
+    if not os.path.isdir(directory):
+        return
+    for name in names:
+        if os.path.basename(name) != name or name in ("", ".", ".."):
+            raise ValueError("invalid profile filename")
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            os.remove(path)
     if not os.listdir(directory):
         os.rmdir(directory)
-    return files

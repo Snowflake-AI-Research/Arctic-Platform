@@ -19,10 +19,12 @@ import pytest
 import torch
 from vllm.config import ProfilerConfig
 from vllm.profiler import wrapper as vllm_profiler_wrapper
+from vllm.v1.core.sched.output import IterationDetails
 from vllm.v1.engine import async_llm as vllm_async_llm
 from vllm.v1.worker.gpu_worker import Worker
 
 from arctic_platform.inference.server import engine_step_profile
+from arctic_platform.inference.server import engine_builder as builder_mod
 from arctic_platform.inference.server import worker as worker_mod
 from arctic_platform.inference.server.config import ENGINE_STEP_PROFILE_MAX_STEPS
 from arctic_platform.inference.server.config import ModelConfig
@@ -104,12 +106,15 @@ class _Engine:
     """AsyncLLM with the engine process replaced: collective_rpc runs each rank's method here, in rank order."""
 
     instances: list[_Engine] = []
+    fail_start = False
 
     def __init__(self, vllm_config):
         self.vllm_config = vllm_config
         self.ranks = [_Rank(rank, vllm_config.profiler_config) for rank in range(TP)]
         self.rpcs: list[str] = []
         self.fail_take = False
+        self.lose_take = False
+        self.fail_ack = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config, stat_loggers):
@@ -118,17 +123,22 @@ class _Engine:
 
     async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         self.rpcs.append(method)
+        if method == "start_engine_step_profile" and self.fail_start:
+            raise RuntimeError("start RPC failed")
         if method == "take_engine_step_profile" and self.fail_take:
             raise RuntimeError("engine core died")
-        return [getattr(rank, method)(*args, **(kwargs or {})) for rank in self.ranks]
+        if method == "ack_engine_step_profile" and self.fail_ack:
+            raise RuntimeError("ack RPC failed")
+        results = [getattr(rank, method)(*args, **(kwargs or {})) for rank in self.ranks]
+        if method == "take_engine_step_profile" and self.lose_take and results[0] is not None:
+            self.lose_take = False
+            raise RuntimeError("response lost")
+        return results
 
     def step(self, prompt_tokens: int) -> None:
         """One engine step: every rank's execute_model enters vLLM's profiler step before its forward."""
-        scheduled = SimpleNamespace(
-            scheduled_new_reqs=[SimpleNamespace(req_id="r")], num_scheduled_tokens={"r": prompt_tokens},
-            scheduled_cached_reqs=SimpleNamespace(is_context_phase=lambda req_id: False),
-            scheduled_encoder_input_stats=None,
-        )
+        scheduled = SimpleNamespace(iteration_details=IterationDetails(
+            num_prefill_requests=1, num_prefill_tokens=prompt_tokens))
         for rank in self.ranks:
             with rank.annotate_profile(scheduled):
                 torch.ones(8).mul_(2)
@@ -137,19 +147,24 @@ class _Engine:
 @pytest.fixture
 def engine(monkeypatch):
     _Engine.instances.clear()
+    _Engine.fail_start = False
     monkeypatch.setattr(vllm_async_llm, "AsyncLLM", _Engine)
     # The worker profiler picks its platform's default activities; this host has no GPU.
     monkeypatch.setattr(vllm_profiler_wrapper, "current_platform",
                         SimpleNamespace(device_type="cuda", is_cpu=lambda: False))
     monkeypatch.setattr(engine_step_profile, "POLL_S", 0.0)
+    import vllm.plugins
+    monkeypatch.setattr(vllm.plugins, "load_general_plugins", lambda: None)
     for name in ("_ensure_arctic_vllm_patches", "_ensure_router_replay_vllm_patches",
-                 "ensure_xgrammar_stop_mask_fix", "ensure_spec_decode_grammar_fix"):
-        monkeypatch.setattr(worker_mod, name, lambda: None)
-    monkeypatch.setattr(worker_mod, "_create_async_engine_args", lambda kwargs, **_: SimpleNamespace(
+                 "ensure_xgrammar_stop_mask_fix", "log_required_vllm_patches"):
+        monkeypatch.setattr(builder_mod, name, lambda: None)
+    monkeypatch.setattr(builder_mod, "_resolve_chat_mode", lambda *args: (None, False))
+    monkeypatch.setattr(builder_mod, "_create_async_engine_args", lambda kwargs, **_: SimpleNamespace(
         create_engine_config=lambda: SimpleNamespace(
             profiler_config=ProfilerConfig(),
             structured_outputs_config=SimpleNamespace(enable_in_reasoning=False),
             model_config=SimpleNamespace(skip_tokenizer_init=True, architecture="LlamaForCausalLM"),
+            parallel_config=SimpleNamespace(),
         )))
     return _Engine
 
@@ -175,7 +190,7 @@ async def _async(value):
 
 
 def _new_worker(loop, engine_kwargs):
-    worker = worker_mod.InferenceWorker.__ray_metadata__.modified_class()
+    worker = worker_mod.InferenceWorker()
     loop.run_until_complete(worker.initialize(dict(engine_kwargs), model_id="job-1"))
     return worker
 
@@ -292,6 +307,60 @@ def test_data_parallel_peer_skips_both_rpcs():
     rank.parallel_config.data_parallel_index = 1
     assert not rank.start_engine_step_profile(1, 2)
     assert rank.take_engine_step_profile() is None and rank.profiler is None
+
+
+def test_start_rpc_failure_does_not_block_readiness(engine, caplog):
+    engine.fail_start = True
+    loop = asyncio.new_event_loop()
+    worker = _new_worker(loop, _started({"start_step": 1, "num_steps": 2})[0][0])
+    assert worker.state == worker_mod.WorkerLifecycleState.READY
+    assert worker._engine_step_profile_task is None
+    assert "could not start trace" in caplog.text
+    loop.close()
+
+
+def test_configuration_failure_does_not_block_readiness(engine, monkeypatch, caplog):
+    def fail(_directory):
+        raise RuntimeError("profiler configuration failed")
+
+    monkeypatch.setattr(engine_step_profile, "profiler_config", fail)
+    loop = asyncio.new_event_loop()
+    worker = _new_worker(loop, _started({"start_step": 1, "num_steps": 2})[0][0])
+    assert worker.state == worker_mod.WorkerLifecycleState.READY
+    assert engine.instances[-1].rpcs == []
+    assert "could not configure profiler" in caplog.text
+    loop.close()
+
+
+def test_unknown_extension_is_not_sent_profile_rpcs(engine, caplog):
+    kwargs = _started({"start_step": 1, "num_steps": 2})[0][0]
+    kwargs["worker_extension_cls"] = "example.CustomExtension"
+    loop = asyncio.new_event_loop()
+    worker = _new_worker(loop, kwargs)
+    assert worker.state == worker_mod.WorkerLifecycleState.READY
+    assert engine.instances[-1].rpcs == []
+    assert "unsupported engine or worker extension" in caplog.text
+    loop.close()
+
+
+@pytest.mark.parametrize("fail_ack", [False, True])
+def test_lost_take_response_is_retried_before_files_are_removed(engine, fail_ack):
+    loop = asyncio.new_event_loop()
+    worker = _new_worker(loop, _started({"start_step": 1, "num_steps": 2})[0][0])
+    llm = engine.instances[-1]
+    llm.lose_take = True
+    llm.fail_ack = fail_ack
+    directory = Path(llm.ranks[0].profiler_config.torch_profiler_dir)
+    payloads = []
+    _run(loop, worker, llm, [1001, 1002, 1003], payloads)
+    loop.close()
+    assert payloads[0]["engine_step_profile"]
+    assert llm.rpcs.count("take_engine_step_profile") >= 2
+    assert llm.rpcs.count("ack_engine_step_profile") == 1
+    assert directory.exists() is fail_ack
+    if fail_ack:
+        assert {p.name for p in directory.iterdir()} == set(payloads[0]["engine_step_profile"])
+        engine_step_profile.ack(llm.ranks[0], list(payloads[0]["engine_step_profile"]))
 
 
 @pytest.mark.parametrize("profile", [{"start_step": 0, "num_steps": 1}, {"start_step": 1, "num_steps": 0},

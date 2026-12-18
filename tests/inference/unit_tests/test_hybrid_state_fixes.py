@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -9,7 +10,6 @@ from vllm.v1.worker.utils import KVBlockZeroer
 
 from arctic_platform.inference.vllm.hybrid_state_fixes import KVBlockZeroerPatch
 from arctic_platform.inference.vllm.hybrid_state_fixes import MambaManagerPatch
-from arctic_platform.inference.vllm.hybrid_state_fixes import SingleTypeKVCacheManagerPatch
 from arctic_platform.inference.vllm.hybrid_state_fixes import _sanitize_stale_gdn_metadata
 from arctic_platform.testing_utils import require_torch_gpu
 
@@ -30,61 +30,24 @@ def test_stale_gdn_rows_are_nulled_and_clamped():
     )
 
 
-def test_mamba_managers_record_blocks_when_zeroing_is_enabled():
-    manager = SimpleNamespace()
+def test_mamba_managers_record_blocks_when_zeroing_is_enabled(monkeypatch):
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    def original_init(*args):
-        manager._record_new_block_ids = False
-
-    manager._orig_init = original_init
-    spec = MambaSpec(
-        block_size=4,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-    )
-
-    SingleTypeKVCacheManagerPatch.__init__(
-        manager,
-        spec,
-        object(),
-        False,
-        0,
-        4,
-        needs_kv_cache_zeroing=True,
-    )
-
+    monkeypatch.setattr(MambaManager, "zeroes_new_blocks", MambaManagerPatch.zeroes_new_blocks)
+    spec = MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,))
+    group = KVCacheGroup({"state": spec}, MambaManager.config(enable_prefix_caching=True), 4)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=4)
+    manager = MambaManager(group, pool, enable_caching=True, kv_cache_group_id=0,
+                           scheduler_block_size=4, needs_kv_cache_zeroing=True)
     assert manager._record_new_block_ids
 
 
 def test_align_mode_without_zeroing_delegates_without_recording():
-    manager = SimpleNamespace(mamba_cache_mode="align")
-
-    def original_init(*args):
-        manager._record_new_block_ids = False
-
-    manager._orig_init = original_init
+    manager = SimpleNamespace(prefix_caching=True, _record_new_block_ids=False)
     manager._orig_allocate_new_blocks = lambda request_id, num_tokens, num_tokens_main_model: ["delegated"]
-    spec = MambaSpec(
-        block_size=4,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-    )
-
-    SingleTypeKVCacheManagerPatch.__init__(
-        manager,
-        spec,
-        object(),
-        False,
-        0,
-        4,
-        needs_kv_cache_zeroing=False,
-    )
-    result = MambaManagerPatch.allocate_new_blocks(manager, "request", 8, 8)
-
-    assert not manager._record_new_block_ids
-    assert result == ["delegated"]
+    assert MambaManagerPatch.allocate_new_blocks(manager, "request", 8, 8) == ["delegated"]
 
 
 def test_align_mode_records_only_physical_allocations():
@@ -101,7 +64,7 @@ def test_align_mode_records_only_physical_allocations():
 
     pool = BlockPool()
     manager = SimpleNamespace(
-        mamba_cache_mode="align",
+        prefix_caching=True,
         _record_new_block_ids=True,
         block_pool=pool,
         new_block_ids=[],
@@ -127,7 +90,6 @@ def test_mamba_state_tensors_are_included_in_zeroing_metadata():
         block_size=2,
         shapes=((3, 2), (2, 2)),
         dtypes=(torch.float32, torch.float32),
-        mamba_cache_mode="align",
     )
     layer_name = "model.layers.0.linear_attn"
     group = SimpleNamespace(

@@ -74,11 +74,13 @@ EXPECTED_KEYS = {
 EXPECTED_PROFILES = {
     "huggingface",
     "inkling",
+    "inkling2",
     "qwen3_5_moe",
     "glm_moe_dsa",
     "generic_moe",
     "glm5_next",
     "qwen4_exp",
+    "qwen4_moe",
     "deepseek_v4",
     "deepseek_v41",
     "dflash2",

@@ -38,6 +38,7 @@ from arctic_platform.client import JobHandles
 from arctic_platform.client import OnPremConfig
 from arctic_platform.client import Request
 from arctic_platform.client import Transport
+from arctic_platform.client import UniversalConversionConfig
 from arctic_platform.client import base as base_module
 from arctic_platform.client import requests as cluster_requests
 from arctic_platform.client import unresolved_ops
@@ -169,6 +170,21 @@ class TestOpMapping:
         assert req.op == "load-checkpoint"
         assert req.job_id == TRAINING
         assert req.body == {"path": "/tmp/x", "step": 2, "checkpoint_id": None, "source_job_id": None}
+
+    def test_load_checkpoint_universal_resize_is_on_prem_only(self, client):
+        _call(client, "load_checkpoint", path="/tmp/x", universal_checkpoint_resize=True)
+        assert _last(client).body["universal_checkpoint_resize"] is True
+        with pytest.raises(ValueError, match="training_config.universal_checkpoint_resize"):
+            _call(client, "load_checkpoint", checkpoint_id="cp_1", universal_checkpoint_resize=True)
+
+    def test_load_checkpoint_sends_the_converter_worker_counts_of_the_config(self, client):
+        _call(client, "load_checkpoint", path="/tmp/x", universal_checkpoint_resize=True)
+        assert "universal_checkpoint_conversion" not in _last(client).body
+        client.config.training.universal_conversion = UniversalConversionConfig(merge_workers=4)
+        _call(client, "load_checkpoint", path="/tmp/x", universal_checkpoint_resize=True)
+        assert _last(client).body["universal_checkpoint_conversion"] == {"merge_workers": 4}
+        _call(client, "load_checkpoint", path="/tmp/x")
+        assert "universal_checkpoint_conversion" not in _last(client).body
 
     def test_generate_targets_sampling_and_unwraps_results(self, client):
         """generate -> sampling job; returns the 'results' list."""

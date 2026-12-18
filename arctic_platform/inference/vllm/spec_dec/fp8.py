@@ -344,6 +344,10 @@ class Fp8LinearMethodEmbedding(OriginalFp8LinearMethod):
 
 
 class Fp8ConfigWithEmbedding(Fp8Config):
+    def __init__(self):
+        super().__init__()
+        # This method quantizes the BF16 speculator checkpoint after loading.
+        self.is_checkpoint_fp8_serialized = False
 
     def get_quant_method(self, layer: torch.nn.Module,
                          prefix: str) -> Optional["QuantizeMethodBase"]:
