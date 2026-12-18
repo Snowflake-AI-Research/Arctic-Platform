@@ -29,6 +29,8 @@ the tolerances below); disabling the prefix gather must not. ``test_packed_layou
 import functools
 import importlib
 import threading
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -422,6 +424,40 @@ def _flatten(items):
             yield item
 
 
+_KERNEL_CACHE_HOOKS = ("lazy_import_flash_attention", "_lazy_define_process_function", "_pad_input", "_unpad_input")
+
+
+def _pinned_transformers():
+    """The ``transformers==X`` pin of this checkout's ``[sft]`` extra, or ``None`` outside a checkout."""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    dependencies = tomllib.loads(pyproject.read_text())["project"]["optional-dependencies"]["sft"]
+    return next((dep.split("==", 1)[1] for dep in dependencies if dep.startswith("transformers==")), None)
+
+
+def _kernel_cache_unavailable(reason):
+    """Fail on the pinned transformers, whose kernel cache these tests are written against; skip on any other."""
+    import transformers
+
+    pinned = _pinned_transformers()
+    if transformers.__version__ == pinned:
+        pytest.fail(f"{reason} on the pinned transformers {pinned}; update hf_flash_reference for it")
+    pytest.skip(f"{reason} (transformers {transformers.__version__}, pinned {pinned}); kernel cache layout changed")
+
+
+@pytest.mark.parametrize("installed_is_pinned", [True, False])
+def test_hf_flash_reference_fails_rather_than_skips_on_the_pinned_transformers(monkeypatch, installed_is_pinned):
+    import transformers
+
+    pinned = _pinned_transformers()
+    assert pinned is not None, "pyproject.toml pins no transformers version"
+    monkeypatch.setattr(transformers, "__version__", pinned if installed_is_pinned else f"{pinned}.post999")
+    expected = pytest.fail.Exception if installed_is_pinned else pytest.skip.Exception
+    with pytest.raises(expected, match="no \\['_pad_input'\\]"):
+        _kernel_cache_unavailable("transformers.modeling_flash_attention_utils has no ['_pad_input']")
+
+
 @pytest.fixture
 def hf_flash_reference(monkeypatch):
     """Run transformers' own ``flash_attention_forward`` with only the flash kernels swapped for the CPU reference.
@@ -435,10 +471,9 @@ def hf_flash_reference(monkeypatch):
     from transformers import modeling_flash_attention_utils as fa_utils
     from transformers.integrations.flash_attention import flash_attention_forward
 
-    needed = ("lazy_import_flash_attention", "_lazy_define_process_function", "_pad_input", "_unpad_input")
-    missing = [name for name in needed if not hasattr(fa_utils, name)]
+    missing = [name for name in _KERNEL_CACHE_HOOKS if not hasattr(fa_utils, name)]
     if missing:
-        pytest.skip(f"transformers.modeling_flash_attention_utils has no {missing}; kernel cache layout changed")
+        _kernel_cache_unavailable(f"transformers.modeling_flash_attention_utils has no {missing}")
     calls = []
 
     # ``wraps`` keeps the reference's signature, which transformers inspects to pick the kwargs it forwards.
@@ -460,7 +495,7 @@ def hf_flash_reference(monkeypatch):
     for name, value in cache.items():
         monkeypatch.setattr(fa_utils, name, value, raising=False)
     if varlen not in list(_flatten(fa_utils.lazy_import_flash_attention("flash_attention_2"))):
-        pytest.skip("transformers' lazy_import_flash_attention ignores the seeded kernel cache")
+        _kernel_cache_unavailable("transformers' lazy_import_flash_attention ignores the seeded kernel cache")
     assert ALL_ATTENTION_FUNCTIONS["flash_attention_2"] is flash_attention_forward
     assert "flash_attention_2" not in ALL_ATTENTION_FUNCTIONS._local_mapping
     return SimpleNamespace(forward=flash_attention_forward, calls=calls)
