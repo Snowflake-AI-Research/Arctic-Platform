@@ -3,7 +3,8 @@
 
 Loads one single-GPU vLLM engine with the weight-sync worker extension, then drives the receiver's TP=1 load path
 (``WeightSyncExtension._load_direct``, which hands fused vLLM-format expert tensors to ``_load_batched``) with the
-checkpoint-layout ``experts.w13_weight`` / ``experts.w2_weight`` a trainer broadcasts. The wire tensors are built
+checkpoint-layout ``experts.w13_weight`` / ``experts.w2_weight`` a trainer broadcasts, and redoes the expert layout
+after it as every receiver sync does (``_convert_experts_to_kernel_layout``). The wire tensors are built
 in the worker by running vLLM's own ``load_weights`` on the checkpoint's expert tensors into scratch storage, so no
 checkpoint naming is assumed here.
 
@@ -29,7 +30,7 @@ Run once per backend on the same GPU type and compare the JSON outputs::
         --no-relayout --out trtllm-unfixed.json
     python tests/inference/weight_sync/test_expert_layout_after_sync.py --compare triton.json trtllm.json
 
-``--no-relayout`` disables the receiver's expert re-layout to reproduce the bug: on a backend that re-lays out
+``--no-relayout`` skips the receiver's expert re-layout to reproduce the bug: on a backend that re-lays out
 experts, step 2 then changes the bytes and drops the mean log-prob by several nats. The exit status is non-zero
 when an expectation fails.
 """
@@ -110,13 +111,6 @@ def _worker_build_wire(self) -> int:
     return len(self._layout_test_wire)
 
 
-def _worker_disable_relayout(self) -> bool:
-    layouts = getattr(sys.modules[RECEIVER], "_ExpertKernelLayouts", None)
-    if layouts is not None:
-        layouts._finish = lambda layouts_self: None
-    return layouts is not None
-
-
 def _worker_checksums(self) -> dict:
     """Every routed-expert weight's bytes, weighted by their offsets and summed per ``CHECKSUM_BYTES``, on the GPU.
 
@@ -144,7 +138,7 @@ def _changed(before: dict, after: dict) -> dict:
     return changed
 
 
-def _worker_sync(self, eps: float, seed: int) -> dict:
+def _worker_sync(self, eps: float, seed: int, relayout: bool = True) -> dict:
     """Send the wire tensors (scaled by 1 +/- eps when eps > 0) through the receiver's TP=1 load path.
 
     ``relaid_out`` counts the routed-expert layers whose kernel layout the receiver redid.
@@ -169,28 +163,14 @@ def _worker_sync(self, eps: float, seed: int) -> dict:
                 else:
                     yield name, tensor
 
-    layouts = getattr(sys.modules[RECEIVER], "_ExpertKernelLayouts", None)
-    exit_layouts = getattr(layouts, "__exit__", None)
-    relaid_out = []
-
-    def exit_and_count(layouts_self, *exc_info):
-        suppress = exit_layouts(layouts_self, *exc_info)
-        relaid_out.append(layouts_self.relaid_out)
-        return suppress
-
     self_wire = self._layout_test_wire
     model = self.model_runner.model
     torch.cuda.synchronize()
     start = time.time()
-    if layouts is not None:
-        layouts.__exit__ = exit_and_count
-    try:
-        loaded, *_ = self._load_direct(model, Engine())
-    finally:
-        if layouts is not None:
-            layouts.__exit__ = exit_layouts
+    loaded, *_ = self._load_direct(model, Engine())
+    relaid_out = sys.modules[RECEIVER]._convert_experts_to_kernel_layout(model) if relayout else 0
     torch.cuda.synchronize()
-    return {"loaded": loaded, "elapsed_s": time.time() - start, "relaid_out": sum(relaid_out)}
+    return {"loaded": loaded, "elapsed_s": time.time() - start, "relaid_out": relaid_out}
 
 
 def _score(llm) -> dict:
@@ -270,8 +250,6 @@ def run(args) -> int:
     rpc = llm.collective_rpc
     report = {"model": args.model, "moe_backend_arg": args.moe_backend, "relayout": not args.no_relayout}
     report["backend"] = rpc(_worker_backend)[0]
-    if args.no_relayout:
-        report["relayout_disabled"] = rpc(_worker_disable_relayout)[0]
     report["wire_tensors"] = rpc(_worker_build_wire)[0]
     checksums = rpc(_worker_checksums)[0]
     report["expert_layers"] = len(checksums) // 2
@@ -281,7 +259,7 @@ def run(args) -> int:
     report["baseline_repeat_max_abs_diff_vs_baseline"] = _max_abs_diff(report["baseline_repeat"], report["baseline"])
     steps = [("identity", 0.0), ("perturbed", args.eps), ("restored", 0.0), ("restored_again", 0.0)]
     for step, eps in steps:
-        report[f"{step}_sync"] = rpc(_worker_sync, args=(eps, args.seed))[0]
+        report[f"{step}_sync"] = rpc(_worker_sync, args=(eps, args.seed, not args.no_relayout))[0]
         report[f"{step}_changed"] = _changed(checksums, rpc(_worker_checksums)[0])
         report[step] = _score(llm)
         report[f"{step}_max_abs_diff_vs_baseline"] = _max_abs_diff(report[step], report["baseline"])

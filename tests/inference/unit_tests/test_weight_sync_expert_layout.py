@@ -142,7 +142,12 @@ class _Engine:
 def receiver(monkeypatch):
     source = ast.parse(_RECEIVER.read_text())
     # The receiver's definitions, without importing the vLLM / NCCL package around them.
-    source.body = [node for node in source.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
+    source.body = [
+        node
+        for node in source.body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        or isinstance(node, ast.Assign) and node.targets[0].id.endswith("_EXPERT_BACKENDS")
+    ]
     source.body.insert(0, ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0))
     namespace = {
         **{name: value for name, value in vars(evidence).items() if name.startswith("maybe_")},
@@ -159,14 +164,10 @@ def receiver(monkeypatch):
     spec = importlib.util.spec_from_file_location("arctic_platform.inference.server.weight_sync.utils", _UTILS)
     utils = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(utils)
-    oracle = ModuleType("vllm.model_executor.layers.fused_moe.oracle.unquantized")
-    oracle.convert_to_unquantized_kernel_format = lambda backend, moe_config, w13, w2, layer=None: _kernel_layout(
-        w13, w2
-    )
     linear = ModuleType("vllm.model_executor.layers.linear")
     linear.QKVParallelLinear = type("QKVParallelLinear", (nn.Module,), {})
     linear.MergedColumnParallelLinear = type("MergedColumnParallelLinear", (nn.Module,), {})
-    for module in (utils, oracle, linear):
+    for module in (utils, linear):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     return SimpleNamespace(**namespace)
 
@@ -179,12 +180,10 @@ def _worker(receiver, model):
     return worker
 
 
-def _sync_through_loader(receiver, model: _Model, seed: int):
-    w13, w2 = _checkpoint(seed)
-    experts = model.layers[0].mlp.experts
-    with receiver._ExpertKernelLayouts(model, "cpu") as layouts:
-        _load_experts(experts, w13, w2)
-    return layouts
+def _sync(receiver, model: _Model, seed: int) -> int:
+    """Write checkpoint experts through the loaders, then redo the layout as every receiver load path does."""
+    _load_experts(model.layers[0].mlp.experts, *_checkpoint(seed))
+    return receiver._convert_experts_to_kernel_layout(model)
 
 
 def test_the_bug_scrambles_experts_while_sums_of_squares_match():
@@ -203,7 +202,7 @@ def test_syncs_match_a_fresh_load_in_place_and_repeat_without_permuting_twice(re
     addresses = (experts.w13_weight.data_ptr(), experts.w2_weight.data_ptr())
 
     for seed in (1, 1, 2):
-        _sync_through_loader(receiver, model, seed)
+        assert _sync(receiver, model, seed) == 1
         _assert_same_experts(experts, _fresh(seed))
     assert (experts.w13_weight.data_ptr(), experts.w2_weight.data_ptr()) == addresses
 
@@ -212,67 +211,51 @@ def test_syncs_match_a_fresh_load_in_place_and_repeat_without_permuting_twice(re
 def test_every_backend_whose_layout_the_receiver_redoes_matches_a_fresh_load(receiver, backend):
     model = _Model(_fresh(seed=0, backend=backend))
 
-    layouts = _sync_through_loader(receiver, model, seed=1)
-
-    assert layouts.relaid_out == 1
+    assert _sync(receiver, model, seed=1) == 1
     _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=1, backend=backend))
 
 
-def test_loaders_are_restored_after_a_sync_and_after_a_failed_one(receiver):
+def test_experts_behind_vllms_modular_wrapper_are_found(receiver):
+    """vLLM's LoRA and elastic-EP layers wrap the MoE method and forward post-load processing to it."""
     model = _Model(_fresh(seed=0))
     experts = model.layers[0].mlp.experts
-    _sync_through_loader(receiver, model, seed=1)
-    with pytest.raises(ValueError, match="receive failed"):
-        with receiver._ExpertKernelLayouts(model, "cpu"):
-            raise ValueError("receive failed")
-
-    assert "weight_loader" not in experts.__dict__
-    assert experts.w13_weight.weight_loader == experts.weight_loader
-    assert experts.w2_weight.weight_loader == experts.weight_loader
-
-
-def test_batched_fused_sync_in_expert_blocks_matches_a_fresh_load(receiver):
-    model = _Model(_fresh(seed=0))
-    w13, w2 = _checkpoint(3)
-    engine = _Engine(
-        [
-            (f"{PREFIX}.w13_weight", w13[:2]),
-            (f"{PREFIX}.w13_weight", w13[2:]),
-            (f"{PREFIX}.w2_weight", w2),
-        ]
+    method = experts.quant_method
+    experts.quant_method = SimpleNamespace(
+        old_quant_method=method, process_weights_after_loading=method.process_weights_after_loading
     )
 
-    loaded, *_ = _worker(receiver, model)._load_batched(model, engine)
-
-    assert loaded == 2
-    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=3))
+    assert _sync(receiver, model, seed=1) == 1
+    _assert_same_experts(experts, _fresh(seed=1))
 
 
-def test_expert_parallel_sync_redoes_the_layout_of_local_experts_only(receiver):
-    model = _Model(_fresh(seed=0, first=2, local=2))
-    w13, w2 = _checkpoint(4)
-    engine = _Engine([(f"{PREFIX}.w13_weight", w13), (f"{PREFIX}.w2_weight", w2)])
+@pytest.mark.parametrize("backend", ["TRITON", "BATCHED_TRITON"])
+def test_backends_that_keep_the_checkpoint_layout_are_left_alone(receiver, backend):
+    experts = _Experts(_Method(backend))
+    model = _Model(experts)
+    w13, w2 = _checkpoint(7)
 
-    _worker(receiver, model)._load_batched(model, engine)
+    receiver._refuse_unconvertible_experts(model)
+    _load_experts(experts, w13, w2)
 
-    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=4, first=2, local=2))
+    assert receiver._convert_experts_to_kernel_layout(model) == 0
+    assert torch.equal(experts.w13_weight, w13) and torch.equal(experts.w2_weight, w2)
 
 
-@pytest.mark.parametrize("path", ["direct", "direct_zero_copy"])
-def test_whole_parameter_writes_match_a_fresh_load(receiver, path):
+def test_a_redo_that_moves_the_experts_fails(receiver):
     model = _Model(_fresh(seed=0))
-    w13, w2 = _checkpoint(5)
-    engine = _Engine([(f"{PREFIX}.w13_weight", w13), (f"{PREFIX}.w2_weight", w2)])
+    experts = model.layers[0].mlp.experts
+    experts.quant_method.process_weights_after_loading = lambda layer: setattr(
+        layer.w13_weight, "data", layer.w13_weight.data.clone()
+    )
 
-    getattr(_worker(receiver, model), f"_load_{path}")(model, engine)
+    with pytest.raises(RuntimeError, match="moved its weights; captured CUDA graphs"):
+        _sync(receiver, model, seed=1)
 
-    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=5))
 
-
-def _nccl_worker(receiver, monkeypatch, model, engine):
-    """A TP=1 rank-0 receiver on CPU whose NCCL broadcast engine is *engine*."""
+def _nccl_worker(receiver, monkeypatch, model, engine, *, tp: int = 1):
+    """A rank-0 receiver on CPU whose NCCL point-to-point and broadcast engines are *engine*."""
     parallel_state = ModuleType("vllm.distributed.parallel_state")
-    parallel_state.get_tensor_model_parallel_world_size = lambda: 1
+    parallel_state.get_tensor_model_parallel_world_size = lambda: tp
     parallel_state.get_world_group = lambda: SimpleNamespace(rank=0)
     monkeypatch.setitem(sys.modules, parallel_state.__name__, parallel_state)
     for name, value in (
@@ -280,9 +263,42 @@ def _nccl_worker(receiver, monkeypatch, model, engine):
     ):
         monkeypatch.setattr(torch.cuda, name, lambda *args, value=value: value)
     worker = _worker(receiver, model)
+    worker._get_or_create_engine = lambda *args, **kwargs: engine
     worker._get_or_create_broadcast_engine = lambda *args: engine
     worker._build_result = lambda start, mem_before, path, loaded: {"path": path, "loaded": loaded}
     return worker
+
+
+def _expert_engine(seed: int, *, blocks: bool = False) -> _Engine:
+    w13, w2 = _checkpoint(seed)
+    w13_items = [(f"{PREFIX}.w13_weight", w13[:2]), (f"{PREFIX}.w13_weight", w13[2:])] if blocks else [
+        (f"{PREFIX}.w13_weight", w13)
+    ]
+    return _Engine([*w13_items, (f"{PREFIX}.w2_weight", w2)])
+
+
+@pytest.mark.parametrize(
+    "tp, direct_mode, blocks, path",
+    [(1, False, False, "direct"), (1, True, False, "direct_zero_copy"), (2, False, True, "batched")],
+    ids=["direct", "direct-zero-copy", "batched-in-expert-blocks"],
+)
+def test_a_point_to_point_sync_matches_a_fresh_load(receiver, monkeypatch, tp, direct_mode, blocks, path):
+    model = _Model(_fresh(seed=0))
+    worker = _nccl_worker(receiver, monkeypatch, model, _expert_engine(3, blocks=blocks), tp=tp)
+
+    result = worker.sync_weights("127.0.0.1", 1234, 0, 2, direct_mode=direct_mode)
+
+    assert result["path"] == path
+    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=3))
+
+
+def test_an_expert_parallel_sync_redoes_the_layout_of_local_experts_only(receiver, monkeypatch):
+    model = _Model(_fresh(seed=0, first=2, local=2))
+    worker = _nccl_worker(receiver, monkeypatch, model, _expert_engine(4), tp=2)
+
+    worker.sync_weights("127.0.0.1", 1234, 0, 2)
+
+    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=4, first=2, local=2))
 
 
 @pytest.mark.parametrize("weight_format", ["vllm", "hf"])
@@ -291,9 +307,7 @@ def test_a_verified_broadcast_sync_redoes_the_layout_after_the_verifier(receiver
     redone after it finishes; redoing it first reads as a change after verification."""
     monkeypatch.setenv(evidence.VERIFY_ENV, "1")
     model = _Model(_fresh(seed=0))
-    w13, w2 = _checkpoint(8)
-    engine = _Engine([(f"{PREFIX}.w13_weight", w13), (f"{PREFIX}.w2_weight", w2)])
-    worker = _nccl_worker(receiver, monkeypatch, model, engine)
+    worker = _nccl_worker(receiver, monkeypatch, model, _expert_engine(8))
 
     result = worker.sync_weights_broadcast("127.0.0.1", 1234, 0, 2, weight_format=weight_format)
 
@@ -315,44 +329,27 @@ def _placed_by_eplb(experts: _Experts, redundant: int) -> _Experts:
     return experts
 
 
-@pytest.mark.parametrize("redundant", [2, 0], ids=["redundant-slots", "no-redundant-slots"])
-def test_a_sync_into_experts_placed_by_eplb_is_refused_before_anything_is_written(receiver, redundant):
-    """vLLM sizes the experts by physical slots, replicas included, and EPLB moves experts between them, while a sync
-    places checkpoint experts by their initial slots, so it cannot rewrite every local slot before the redo."""
-    experts = _placed_by_eplb(_fresh(seed=0), redundant)
-    model = _Model(experts)
-    w13, w2 = _checkpoint(9)
-    engine = _Engine([(f"{PREFIX}.w13_weight", w13), (f"{PREFIX}.w2_weight", w2)])
-
-    with pytest.raises(RuntimeError, match=rf"does not support EPLB.*{redundant} redundant expert slot.*Nothing was"):
-        _worker(receiver, model)._load_batched(model, engine)
-
-    _assert_same_experts(experts, _fresh(seed=0))
-    assert "weight_loader" not in experts.__dict__
-
-
-@pytest.mark.parametrize("sync", ["sync_weights", "sync_weights_broadcast"])
-def test_the_engine_setup_refuses_eplb_before_joining_the_nccl_group(receiver, monkeypatch, sync):
-    model = _Model(_placed_by_eplb(_fresh(seed=0), redundant=2))
+def _refusing_worker(receiver, monkeypatch, model):
     worker = _nccl_worker(receiver, monkeypatch, model, engine=None)
     worker._get_or_create_engine = lambda *args, **kwargs: pytest.fail("joined the point-to-point group")
     worker._get_or_create_broadcast_engine = lambda *args: pytest.fail("joined the broadcast group")
-
-    with pytest.raises(RuntimeError, match="does not support EPLB"):
-        getattr(worker, sync)("127.0.0.1", 1234, 0, 2, engine_only=True)
+    return worker
 
 
-def test_a_partial_sync_fails_instead_of_permuting_stale_rows_twice(receiver):
-    model = _Model(_fresh(seed=0))
-    experts = model.layers[0].mlp.experts
-    w13, w2 = _checkpoint(6)
+@pytest.mark.parametrize("sync", ["sync_weights", "sync_weights_broadcast"])
+@pytest.mark.parametrize("redundant", [2, 0], ids=["redundant-slots", "no-redundant-slots"])
+def test_a_sync_into_experts_placed_by_eplb_is_refused_before_joining_the_nccl_group(
+    receiver, monkeypatch, sync, redundant
+):
+    """vLLM sizes the experts by physical slots, replicas included, and EPLB moves experts between them, while a sync
+    places checkpoint experts by their initial slots, so it cannot rewrite every local slot before the redo."""
+    experts = _placed_by_eplb(_fresh(seed=0), redundant)
+    worker = _refusing_worker(receiver, monkeypatch, _Model(experts))
 
-    with pytest.raises(RuntimeError, match=r"only some local experts.*w2_weight w2 0/4"):
-        with receiver._ExpertKernelLayouts(model, "cpu"):
-            for expert in range(EXPERTS):
-                experts.weight_loader(experts.w13_weight, w13[expert, :INTER], "w13_weight", "w1", expert)
-                experts.weight_loader(experts.w13_weight, w13[expert, INTER:], "w13_weight", "w3", expert)
-    assert torch.equal(experts.w2_weight, _fresh(seed=0).w2_weight)
+    with pytest.raises(RuntimeError, match=rf"does not support EPLB.*{redundant} redundant expert slot.*Nothing was"):
+        getattr(worker, sync)("127.0.0.1", 1234, 0, 2)
+
+    _assert_same_experts(experts, _fresh(seed=0))
 
 
 @pytest.mark.parametrize(
@@ -365,36 +362,14 @@ def test_a_partial_sync_fails_instead_of_permuting_stale_rows_twice(receiver):
     ],
     ids=["moonep", "cpu", "fp8-flashinfer-trtllm", "fp8-flashinfer-moe-ep-cutedsl"],
 )
-def test_writing_experts_the_receiver_cannot_relay_out_fails(receiver, method):
-    experts = _Experts(method)
-    model = _Model(experts)
+@pytest.mark.parametrize("sync", ["sync_weights", "sync_weights_broadcast"])
+def test_a_sync_into_experts_the_receiver_cannot_relay_out_is_refused_before_joining_the_nccl_group(
+    receiver, monkeypatch, method, sync
+):
+    worker = _refusing_worker(receiver, monkeypatch, _Model(_Experts(method)))
 
-    with pytest.raises(RuntimeError, match="cannot redo.*moe_backend='triton'"):
-        _sync_through_loader(receiver, model, seed=1)
-    with pytest.raises(RuntimeError, match="Streamed CUDA IPC weight sync cannot redo"):
-        receiver._ExpertKernelLayouts(model, "cpu").refuse("Streamed CUDA IPC")
-
-
-@pytest.mark.parametrize("backend", ["TRITON", "BATCHED_TRITON"])
-def test_backends_that_keep_the_checkpoint_layout_are_left_alone(receiver, backend):
-    experts = _Experts(_Method(backend))
-    model = _Model(experts)
-    w13, w2 = _checkpoint(7)
-
-    with receiver._ExpertKernelLayouts(model, "cpu") as layouts:
-        _load_experts(experts, w13, w2)
-    receiver._ExpertKernelLayouts(model, "cpu").refuse("Streamed CUDA IPC")
-
-    assert layouts.relaid_out == 0
-    assert torch.equal(experts.w13_weight, w13) and torch.equal(experts.w2_weight, w2)
-
-
-def test_validation_catches_post_load_processing_that_did_not_run(receiver):
-    model = _Model(_fresh(seed=0))
-    model.layers[0].mlp.experts.quant_method.converts = False
-
-    with pytest.raises(RuntimeError, match="does not hold the FLASHINFER_TRTLLM kernel layout"):
-        _sync_through_loader(receiver, model, seed=1)
+    with pytest.raises(RuntimeError, match="cannot redo.*Nothing was written.*moe_backend='triton'"):
+        getattr(worker, sync)("127.0.0.1", 1234, 0, 2)
 
 
 @pytest.fixture
@@ -414,19 +389,16 @@ def test_the_gpu_check_counts_relaid_out_layers_and_changed_bytes(receiver, chec
     worker = _worker(receiver, model)
     w13, w2 = _checkpoint(0)
     worker._layout_test_wire = {f"{PREFIX}.w13_weight": w13, f"{PREFIX}.w2_weight": w2}
-    exit_layouts = receiver._ExpertKernelLayouts.__exit__
     before = check._worker_checksums(worker)
 
-    def sync(eps):
-        relaid_out = check._worker_sync(worker, eps, 0)["relaid_out"]
+    def sync(eps, relayout=True):
+        relaid_out = check._worker_sync(worker, eps, 0, relayout)["relaid_out"]
         return relaid_out, check._changed(before, check._worker_checksums(worker))
 
     assert sync(0.0) == (1, {"w13_weight": 0, "w2_weight": 0})
     assert sync(0.02) == (1, {"w13_weight": 1, "w2_weight": 1})
     assert sync(0.0) == (1, {"w13_weight": 0, "w2_weight": 0})
-    assert check._worker_disable_relayout(worker)
-    assert sync(0.0) == (0, {"w13_weight": 1, "w2_weight": 1})
-    assert receiver._ExpertKernelLayouts.__exit__ is exit_layouts
+    assert sync(0.0, relayout=False) == (0, {"w13_weight": 1, "w2_weight": 1})
 
 
 def test_the_gpu_check_checksums_see_experts_move_across_chunks(check, monkeypatch):
