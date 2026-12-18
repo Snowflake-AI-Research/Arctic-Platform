@@ -26,7 +26,8 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
 from arctic_platform.inference.vllm.required_patches import apply_required_vllm_patches
@@ -53,20 +54,16 @@ def _scheduler(key, *, retention=RETENTION, state_block=HASH, speculative=False)
         num_blocks=4_096,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["mla"], MLAAttentionSpec(block_size=HASH, num_kv_heads=1, head_size=1, dtype=torch.float32)
-            ),
-            KVCacheGroupSpec(
-                ["mamba"],
-                MambaSpec(
-                    block_size=state_block,
-                    shapes=((1,),),
-                    dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
-                    num_prefill_checkpoint_blocks=1,
-                    prefill_checkpoint_alignment=16,
+            KVCacheGroup.from_layers({"mla": KVCacheLayerConfig(
+                FullAttentionManager.config(),
+                MLAAttentionSpec(block_size=HASH, num_kv_heads=1, head_size=1, dtype=torch.float32),
+            )}),
+            KVCacheGroup.from_layers({"mamba": KVCacheLayerConfig(
+                MambaManager.config(
+                    enable_prefix_caching=True, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16,
                 ),
-            ),
+                MambaSpec(block_size=state_block, shapes=((1,),), dtypes=(torch.float32,)),
+            )}),
         ],
         prefix_cache_retention_interval=retention,
     )
@@ -107,7 +104,7 @@ class _Engine:
         self.scheduler = _scheduler(key, **layout)
         self.manager = self.scheduler.kv_cache_manager
         self.mamba = next(
-            m for m in self.manager.coordinator.single_type_managers if isinstance(m.kv_cache_spec, MambaSpec)
+            m for m in self.manager.coordinator.single_type_managers if isinstance(m, MambaManager)
         )
         self.decodes = decodes  # other requests' decode tokens in every step
         self.waiting, self.running, self.chunks, self.state_at, self.ends = [], [], {}, {}, {}
@@ -129,12 +126,12 @@ class _Engine:
             HASH,
             self.mamba.block_size,
             16,
-            False,
             self.mamba.cache_hit_alignment_tokens,
+            0,
         )
         if offset and not table[col].is_null:
             self.state_at[table[col].block_id] = start + offset
-        for block in [*table, *self.mamba._held_boundary_blocks[request.request_id].values()]:
+        for block in table:
             if not block.is_null and block.block_hash is not None:
                 assert self.state_at[block.block_id] == block.block_hash_num_tokens
 
@@ -169,8 +166,8 @@ class _Engine:
         while not done():
             self.step()
 
-    def preempt_all(self):
-        """`Scheduler.reset_prefix_cache(reset_running_requests=True)`, as a weight sync that clears the cache does."""
+    def preempt_all(self, clear_cache=True):
+        """Recompute running requests after preemption."""
         while self.running:
             request = self.running.pop()
             self.manager.free(request)
@@ -178,10 +175,11 @@ class _Engine:
             request.num_computed_tokens = 0
             self.chunks.pop(request.request_id, None)
             self.waiting.insert(0, request)
-        assert self.manager.reset_prefix_cache()
+        if clear_cache:
+            assert self.manager.reset_prefix_cache()
 
 
-def _turns(key, prompts, ends=None, decodes=8, **layout):
+def _turns(key, prompts, ends=None, decodes=8, clear_cache=True, **layout):
     engine = _Engine(key, decodes, **layout)
     requests = []
     for i, (prompt, _, _) in enumerate(prompts):
@@ -192,12 +190,11 @@ def _turns(key, prompts, ends=None, decodes=8, **layout):
             lambda: all(r.num_output_tokens >= before for r, (_, before, _) in zip(requests, prompts, strict=True))
         )
         ends = [r.num_tokens + after for r, (_, _, after) in zip(requests, prompts, strict=True)]
-        engine.preempt_all()
+        engine.preempt_all(clear_cache)
     engine.ends = {r.request_id: end for r, end in zip(requests, ends, strict=True)}
     engine.run_until(lambda: not engine.running and not engine.waiting)
     states = [
-        sorted(b.block_hash_num_tokens for b in [*engine.mamba.req_to_blocks[r.request_id],
-                                                 *engine.mamba._held_boundary_blocks[r.request_id].values()]
+        sorted(b.block_hash_num_tokens for b in engine.mamba.req_to_blocks[r.request_id]
                if not b.is_null and b.block_hash is not None)
         for r in requests
     ]  # fmt: skip
@@ -253,14 +250,22 @@ def test_without_the_key_the_scheduler_keeps_vllms_split():
         _scheduler("true")
 
 
-def test_prompt_only_retention_stops_at_the_prompt_checkpoint():
-    prompts = [(406, 130, 2)]
+@pytest.mark.parametrize("prompts, boundary", [([(406, 25, 25)], 400), ([(406, 130, 2)], 512)])
+def test_prompt_only_retention_preserves_latest_reusable_checkpoint(prompts, boundary):
     replay, ends, chunks, _ = _turns(True, prompts, retention=0)
-    assert replay == _turns(False, prompts, ends, retention=0)[0]
-    assert any(end == 400 for _, end in chunks[0])
+    assert replay == _turns(False, prompts, ends, retention=0)[0] == [boundary]
+    assert _turns(False, prompts, retention=0)[0][0] < boundary
+    assert any(end == boundary for _, end in chunks[0])
 
 
 @pytest.mark.parametrize("retention", [0, RETENTION])
+def test_preemption_without_cache_reset_reuses_available_states(retention):
+    prompts = [(406, 25, 25), (496, 40, 10)]
+    replay, ends, _, _ = _turns(True, prompts, retention=retention, clear_cache=False)
+    assert replay == _turns(False, prompts, ends, retention=retention)[0]
+
+
+@pytest.mark.parametrize("retention", [0, RETENTION, RETENTION * 2])
 def test_random_replays_hit_where_never_preempted_requests_do(retention):
     rng = random.Random(retention)
     for _ in range(12):
@@ -274,3 +279,11 @@ def test_random_replays_hit_where_never_preempted_requests_do(retention):
 def test_uncovered_layouts_keep_native_split():
     for layout in (dict(speculative=True), dict(state_block=64), dict(retention=None)):
         assert "_mamba_block_aligned_split" not in vars(_scheduler(True, **layout))
+    scheduler = _scheduler(False)
+    scheduler.vllm_config.additional_config[RESUME_PREFILL_CHECKPOINT_KEY] = True
+    scheduler.kv_cache_manager.coordinator.single_type_managers = tuple(
+        manager for manager in scheduler.kv_cache_manager.coordinator.single_type_managers
+        if not isinstance(manager, MambaManager)
+    )
+    bind_resume_prefill_checkpoint(scheduler)
+    assert "_mamba_block_aligned_split" not in vars(scheduler)

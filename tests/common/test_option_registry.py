@@ -41,7 +41,7 @@ from arctic_platform.common.option_registry import settle
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import execute_subprocess_async
 
-# The real registry: the 23 keys with where they run and their goal, and the registered loaders.
+# Expected scope and goal of each public option.
 EXPECTED_KEYS = {
     "checkpointing.mode": ("trainer", "memory"),
     "checkpointing.freq": ("trainer", "memory"),
@@ -65,6 +65,7 @@ EXPECTED_KEYS = {
     "numerics.fp32_residual": ("trainer", "parity"),
     "numerics.fp32_routed_weighting": ("trainer", "parity"),
     "numerics.fp32_kda": ("trainer", "parity"),
+    "numerics.row_invariant_projections": ("trainer", "parity"),
     "numerics.optimization_dtype": ("trainer", "parity"),
     "compile.fullgraph": ("trainer", "speed"),
     "peft": ("trainer", "mode"),
@@ -73,11 +74,13 @@ EXPECTED_KEYS = {
 EXPECTED_PROFILES = {
     "huggingface",
     "inkling",
+    "inkling2",
     "qwen3_5_moe",
     "glm_moe_dsa",
     "generic_moe",
     "glm5_next",
     "qwen4_exp",
+    "qwen4_moe",
     "deepseek_v4",
     "deepseek_v41",
     "dflash2",
@@ -536,7 +539,8 @@ class TestCommandLine(TestCasePlus):
     def test_check_passes_on_real_data(self):
         out = self._run("check")
         assert len(out) == 1
-        assert out[0].startswith("check passed: 26 options x 10 profiles = 260 cells, ")
+        keys, profiles = len(EXPECTED_KEYS), len(EXPECTED_PROFILES)
+        assert out[0].startswith(f"check passed: {keys} options x {profiles} profiles = {keys * profiles} cells, ")
 
     def test_matrix_write_reproduces_committed_file(self):
         tmp_dir = Path(self.get_auto_remove_tmp_dir())

@@ -35,7 +35,7 @@ if "ray" not in sys.modules:
 if "vllm" not in sys.modules:
     vllm_module = types.ModuleType("vllm")
     vllm_module.__path__ = []
-    vllm_module.__version__ = "0.33.0"
+    vllm_module.__version__ = "0.35.0"
     config_module = types.ModuleType("vllm.config")
     scheduler_module = types.ModuleType("vllm.v1.core.sched.scheduler")
     loggers_module = types.ModuleType("vllm.v1.metrics.loggers")
@@ -104,6 +104,8 @@ if "vllm" not in sys.modules:
         "vllm.distributed": {},
         "vllm.distributed.aux_output_connector": {},
         "vllm.distributed.aux_output_connector.connector": dict(AuxOutputSchedulerConnector=object),
+        # Route-capture patches need vLLM's connector classes; this file loads none of them.
+        "arctic_platform.inference.vllm.own_route_rows": dict(ensure_own_route_rows=lambda: None),
         "vllm.v1.core.sched.output": dict(NewRequestData=NewRequestData),
         "vllm.v1.worker": {},
         "vllm.v1.worker.gpu": {},
@@ -306,8 +308,189 @@ class _FakeEngine:
     def __init__(self, items):
         self._items = items
 
-    def receive_weights(self):
+    def receive_weights(self, in_row_blocks=None):
         yield from self._items
+
+
+@pytest.fixture
+def omitted_tower_model(monkeypatch):
+    class MissingTower(nn.Module):
+        def __init__(self, stage_name):
+            super().__init__()
+            self.stage_name = stage_name
+
+    module = types.ModuleType("vllm.model_executor.models.utils")
+    module.StageMissingLayer = MissingTower
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    class Model(nn.Module):
+        hf_to_vllm_mapper = SimpleNamespace(
+            map_name=lambda name: name.removeprefix("model.")
+        )
+
+        def __init__(self):
+            super().__init__()
+            self.visual = MissingTower("vision_tower")
+            self.language_model = nn.Linear(2, 2, bias=False)
+            self.calls = []
+
+        def load_weights(self, weights):
+            name, value = next(iter(weights))
+            self.calls.append(name)
+            if name == "language_model.weight":
+                self.language_model.weight.data.copy_(value)
+                return {name}
+            return set()
+
+    return Model()
+
+
+def test_omitted_tower_matcher_only_accepts_the_actual_tower(omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync.receiver import _omitted_tower_matcher
+
+    matches = _omitted_tower_matcher(omitted_tower_model)
+    assert matches("visual.blocks.0.weight")
+    assert matches("model.visual.blocks.0.weight")
+    assert not matches("visual_other.weight")
+    assert not matches("language_model.weight")
+    assert not matches("visual.blocks.0.lora_A.weight")
+
+
+def test_omitted_tower_still_records_received_bytes(omitted_tower_model):
+    from arctic_platform.debug.weight_sync import ShadowVerifier
+    from arctic_platform.debug.weight_sync import tensor_manifest
+    from arctic_platform.inference.server.weight_sync.receiver import maybe_record_omitted_weight
+
+    verifier = ShadowVerifier(omitted_tower_model, max_shadow_bytes=1024)
+    value = torch.tensor([3.0])
+    maybe_record_omitted_weight(verifier, "model.visual.weight", value)
+    received = verifier.finish()["received"]["model.visual.weight"]
+    assert received["sha256"] == tensor_manifest(value)["sha256"]
+    assert received["destinations"] == []
+    assert received["omitted_tower"] is True
+
+
+@pytest.mark.parametrize("source", ["visual.weight", "model.visual.weight"])
+def test_load_batched_skips_omitted_tower_but_checks_other_weights(monkeypatch, omitted_tower_model, source):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    class Writer:
+        def __init__(self, model, device):
+            pass
+
+        def loads_row_blocks(self, name):
+            return False
+
+        def destination_name(self, name):
+            return None
+
+    monkeypatch.setattr(utils, "_ShardAwareFusedWriter", Writer)
+    receiver = WeightSyncExtension()
+    receiver.device = torch.device("cpu")
+    engine = _FakeEngine([(source, torch.tensor([3.0])), ("language_model.weight", torch.ones(2, 2))])
+
+    loaded, received, applied, mapping, skipped = receiver._load_batched(omitted_tower_model, engine)
+    assert (loaded, received, applied) == (2, 13.0, 4.0)
+    assert mapping == {"language_model.weight": ["language_model.weight"]}
+    assert skipped == [source]
+    assert omitted_tower_model.calls == ["language_model.weight"]
+
+    with pytest.raises(AssertionError, match="unknown.weight"):
+        receiver._load_batched(omitted_tower_model, _FakeEngine([("unknown.weight", torch.ones(1))]))
+
+
+def test_load_fp8_skips_omitted_tower_and_keeps_transport_checksum(monkeypatch, omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    class Updater:
+        pending = 0
+        unplaced = ()
+        names = []
+
+        def __init__(self, model, dtype, device, *, source_config=None):
+            pass
+
+        def feed(self, name, tensor):
+            self.names.append(name)
+
+    monkeypatch.setattr(utils, "_FP8InplaceUpdater", Updater)
+    receiver = SimpleNamespace(device=torch.device("cpu"), model_config=SimpleNamespace(dtype=torch.bfloat16))
+    engine = _FakeEngine([("model.visual.weight", torch.tensor([3.0])), ("language_model.weight", torch.tensor([2.0]))])
+
+    assert WeightSyncExtension._load_fp8(receiver, omitted_tower_model, engine) == (2, 13.0)
+    assert Updater.names == ["language_model.weight"]
+
+
+def test_load_direct_skips_omitted_tower_and_checks_other_weights(monkeypatch, omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    omitted_tower_model.hf_to_vllm_mapper = None
+
+    class Writer:
+        def __init__(self, model, device):
+            self.model = model
+
+        def get_view(self, name):
+            return self.model.language_model.weight.data if name == "language_model.weight" else None
+
+        def get_destination(self, name):
+            return name if name == "language_model.weight" else None
+
+    monkeypatch.setattr(utils, "_DirectParamWriter", Writer)
+    receiver = WeightSyncExtension()
+    receiver.device = torch.device("cpu")
+    engine = _FakeEngine([("visual.weight", torch.tensor([3.0])), ("language_model.weight", torch.ones(2, 2))])
+
+    assert receiver._load_direct(omitted_tower_model, engine) == (
+        2, 13.0, 4.0, {"language_model.weight": ["language_model.weight"]}, ["visual.weight"]
+    )
+    with pytest.raises(AssertionError, match="unknown.weight"):
+        receiver._load_direct(omitted_tower_model, _FakeEngine([("unknown.weight", torch.ones(1))]))
+
+
+def test_direct_zero_copy_passes_omitted_tower_filter(monkeypatch, omitted_tower_model):
+    from arctic_platform.inference.server.weight_sync import utils
+
+    class Writer:
+        def __init__(self, model, device):
+            pass
+
+        def all_keys(self):
+            return []
+
+    class Engine:
+        def receive_weights_direct(self, views, *, is_omitted):
+            assert is_omitted("model.visual.weight")
+            assert not is_omitted("unknown.weight")
+            return {"params_loaded": 1, "orphan": 0}
+
+    monkeypatch.setattr(utils, "_DirectParamWriter", Writer)
+    assert WeightSyncExtension._load_direct_zero_copy(
+        SimpleNamespace(device=torch.device("cpu")), omitted_tower_model, Engine()
+    ) == 1
+
+
+def test_direct_receive_drains_omitted_and_unexpected_weights():
+    from arctic_platform.inference.server.weight_sync.engine import NCCLEngine
+
+    engine = object.__new__(NCCLEngine)
+    engine.is_sender = False
+    engine.device = torch.device("cpu")
+    engine._nccl_stream = SimpleNamespace(synchronize=lambda: None)
+    engine._meta_bufs = [torch.zeros(1, dtype=torch.uint8)]
+    engine._data_bufs = [torch.zeros(16, dtype=torch.uint8)]
+    entries = [
+        {"name": name, "nbytes": 4, "shape": [1], "dtype": "torch.float32"}
+        for name in ("visual.weight", "unknown.weight")
+    ]
+    batches = iter([{"is_last": False, "tensors": entries}, {"is_last": True}])
+    engine._parse_meta = lambda index: next(batches)
+    received = []
+    engine._recv_buf = lambda buf, stream: received.append(buf.numel())
+
+    result = engine.receive_weights_direct({}, is_omitted=lambda name: name.startswith("visual."))
+    assert (result["params_loaded"], result["orphan"]) == (2, 1)
+    assert received == [1, 4, 4, 1]
 
 
 def test_load_direct_tracks_canonical_destinations_and_fusion(monkeypatch):
@@ -1078,6 +1261,37 @@ def test_fused_writer_refines_block_scales_behind_a_lora_modular_quant_method():
     torch.testing.assert_close(experts.w13_weight_scale_inv.data, scale.repeat_interleave(2, dim=1))
 
 
+@pytest.mark.parametrize("weight_name", ["w13_weight_scale_inv", "w2_weight_scale_inv"])
+@pytest.mark.parametrize("bucket_size", [17, 1024])
+def test_load_batched_refines_lora_expert_scales_across_row_blocks(monkeypatch, weight_name, bucket_size):
+    experts = _Fp8RoutedExperts(experts=4)
+    shape = (4, 2, 2) if weight_name == "w13_weight_scale_inv" else (4, 2, 1)
+    scale = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    expected = scale.repeat_interleave(2, dim=1).repeat_interleave(3, dim=2)
+    param = _frozen(torch.zeros_like(expected))
+    param.quant_method = "block"
+    setattr(experts, weight_name, param)
+    experts.quant_method = SimpleNamespace(old_quant_method=SimpleNamespace(weight_scale_refine=(2, 3)))
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.experts = nn.Module()
+    model.mlp.experts.base_layer = nn.Module()
+    model.mlp.experts.base_layer.routed_experts = experts
+    name = f"mlp.experts.{weight_name}"
+
+    loaded, received, applied, mappings, skipped = WeightSyncExtension._load_batched(
+        SimpleNamespace(device=torch.device("cpu")), model,
+        _bucketed_receiver(monkeypatch, [(name, scale)], bucket_size),
+    )
+
+    assert torch.equal(param.data, expected)
+    assert loaded == 1 and skipped == []
+    assert mappings == {name: [f"mlp.experts.base_layer.routed_experts.{weight_name}"]}
+    assert received == applied == _tensor_l2_sq(scale).item()
+    assert {expert_id for _, _, expert_id, _ in experts.calls} == set(range(4))
+    assert all(loaded_name == weight_name for loaded_name, _, _, _ in experts.calls)
+
+
 @pytest.mark.parametrize("scale_first", [False, True])
 def test_fp8_dequant_staging_copies_both_transport_halves(monkeypatch, scale_first):
     from arctic_platform.inference.server.weight_sync.utils import _FP8InplaceUpdater
@@ -1469,6 +1683,12 @@ def test_fused_writer_feeds_nongated_w13_as_w1_only():
     assert calls == ["w1", "w1"]
 
 
+@pytest.fixture(autouse=True)
+def cpu_device_memory(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 0))
+
+
 @pytest.mark.parametrize(
     ("quantization", "weight_format", "applicable"),
     [(None, "hf", True), ("fp8", "vllm", False)],
@@ -1572,6 +1792,71 @@ def test_broadcast_distinguishes_full_and_loaded_parameter_traces(monkeypatch):
     assert result["skipped_source_count"] == 1
     assert result["skipped_source_names"] == ["receiver_only.bias"]
     assert result["loaded_destination_trace_collected"] is True
+
+
+class _ShardingModel(nn.Module):
+    """Installs its TP rank's row of ``proj`` and all of ``norm``; ``fault`` breaks rank 1's install."""
+
+    def __init__(self, rank, fault):
+        super().__init__()
+        self.rank, self.fault = rank, fault if rank == 1 else None
+        self.proj = nn.Parameter(torch.zeros(3, dtype=torch.bfloat16))
+        self.norm = nn.Parameter(torch.zeros(3))
+
+    def load_weights(self, weights):
+        for name, tensor in weights:
+            value = tensor[self.rank] if name == "proj" else tensor
+            if self.fault == "unapplied" or (self.fault == "dropped" and name == "norm"):
+                continue
+            if self.fault == "partial" and name == "proj":
+                value = torch.cat([value[:1], self.proj.data[1:].float()])
+            getattr(self, name).data.copy_(value)
+        return {name for name, _ in weights}
+
+
+def _broadcast_replica(monkeypatch, fault):
+    """One TP-2 replica's reply: each rank loads the same received tensors, then the worker gathers the ranks."""
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    parallel_state = types.ModuleType("vllm.distributed.parallel_state")
+    parallel_state.get_tensor_model_parallel_world_size = lambda: 2
+    parallel_state.get_world_group = lambda: SimpleNamespace(rank=0)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", parallel_state)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    weights = [("proj", torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])), ("norm", torch.tensor([1.0, 1.0, 2.0]))]
+    ranks = []
+    for rank in range(2):
+        extension = SimpleNamespace(
+            device=torch.device("cpu"),
+            model_runner=SimpleNamespace(model=_ShardingModel(rank, fault)),
+            model_config=SimpleNamespace(quantization=None),
+            _get_or_create_broadcast_engine=lambda *args: SimpleNamespace(receive_weights=lambda *a: iter(weights)),
+            _build_result=lambda *args: {"status": "done"},
+        )
+        extension._load_batched = lambda model, engine, ext=extension: WeightSyncExtension._load_batched(
+            ext, model, engine
+        )
+        ranks.append(WeightSyncExtension.sync_weights_broadcast(extension, "127.0.0.1", 1234, 1, 5))
+
+    class FakeLLM:
+        async def collective_rpc(self, *args, **kwargs):
+            return ranks
+
+    worker = SimpleNamespace(llm=FakeLLM(), abort_all_streams=_noop_abort_all_streams)
+    worker_class = InferenceWorker
+    return asyncio.run(worker_class.sync_weights_broadcast(worker, "127.0.0.1", 1234, 1, 5))
+
+
+@pytest.mark.parametrize("fault", ["unapplied", "partial", "dropped"])
+def test_broadcast_returns_every_ranks_installed_sum_of_squares(monkeypatch, fault):
+    """A rank that kept old weights, wrote part of a tensor or dropped one differs from the same rank elsewhere."""
+    healthy = _broadcast_replica(monkeypatch, fault=None)
+    faulty = _broadcast_replica(monkeypatch, fault=fault)
+
+    assert healthy["rank_recv_l2_sq"] == faulty["rank_recv_l2_sq"]
+    assert healthy["rank_model_l2_sq_after"][0] == faulty["rank_model_l2_sq_after"][0]
+    assert healthy["rank_model_l2_sq_after"][1] != faulty["rank_model_l2_sq_after"][1]
 
 
 def _ipc_tensor(*args):
@@ -1710,7 +1995,7 @@ def test_worker_gathers_full_and_loaded_parameter_traces(monkeypatch):
             ]
 
     monkeypatch.setenv("ARCTIC_INFERENCE_DUMP_PARAM_L2", "1")
-    worker_class = InferenceWorker.__ray_metadata__.modified_class
+    worker_class = InferenceWorker
     result = asyncio.run(
         worker_class.sync_weights_broadcast(
             SimpleNamespace(
@@ -1728,6 +2013,71 @@ def test_worker_gathers_full_and_loaded_parameter_traces(monkeypatch):
     assert result["all_rank_loaded_param_l2"] == [{"weight": 4.0}]
     assert "param_l2" not in result
     assert "loaded_param_l2" not in result
+
+
+def test_broadcast_sync_reports_every_rank_memory(monkeypatch):
+    """One broadcast reply preserves both ranks' peaks and retained memory from this load."""
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    extension = WeightSyncExtension()
+    extension.model_runner = SimpleNamespace(model=nn.Linear(1, 1, bias=False))
+    extension.model_config = SimpleNamespace(quantization=None)
+    extension._get_or_create_broadcast_engine = lambda *args: object()
+    parallel_state = types.ModuleType("vllm.distributed.parallel_state")
+    parallel_state.get_tensor_model_parallel_world_size = lambda: 2
+    parallel_state.get_world_group = lambda: SimpleNamespace(rank=extension.device.index)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", parallel_state)
+
+    gpus = [SimpleNamespace(allocated=100, reserved=120, peak=500, peak_reserved=600) for _ in range(2)]
+
+    def reset(device):
+        gpu = gpus[device.index]
+        gpu.peak, gpu.peak_reserved = gpu.allocated, gpu.reserved
+
+    for api, attr in (("memory_allocated", "allocated"), ("max_memory_allocated", "peak"),
+                      ("memory_reserved", "reserved"), ("max_memory_reserved", "peak_reserved")):
+        monkeypatch.setattr(torch.cuda, api, lambda device, attr=attr: getattr(gpus[device.index], attr))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000 - 80 - gpus[device.index].reserved, 1000))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+
+    def load(model, engine):
+        rank = extension.device.index
+        gpu, transient = gpus[rank], 10 * (rank + 1)
+        gpu.peak = max(gpu.peak, gpu.allocated + transient)
+        gpu.peak_reserved = max(gpu.peak_reserved, gpu.reserved + transient)
+        gpu.allocated += 1
+        gpu.reserved += transient // 2
+        return 1, 4.0, 4.0, {"source.weight": ["weight"]}, []
+
+    extension._load_batched = load
+
+    class FakeLLM:
+        async def collective_rpc(self, method, args):
+            results = []
+            for rank in range(2):
+                extension.device = torch.device("cpu", rank)
+                results.append(getattr(extension, method)(*args))
+            return results
+
+    worker_class = InferenceWorker
+    result = asyncio.run(
+        worker_class.sync_weights_broadcast(
+            SimpleNamespace(llm=FakeLLM(), abort_all_streams=_noop_abort_all_streams), "127.0.0.1", 1234, 1, 3
+        )
+    )
+
+    assert result["rank_memory"] == [
+        {
+            "mem_before_bytes": 100, "mem_peak_bytes": 100 + transient, "mem_after_bytes": 101,
+            "mem_extra_bytes": transient, "mem_reserved_before_bytes": 120,
+            "mem_reserved_peak_bytes": 120 + transient, "mem_reserved_after_bytes": 120 + transient // 2,
+            "device_free_before_bytes": 800, "device_free_after_bytes": 800 - transient // 2, "device_total_bytes": 1000,
+        }
+        for transient in (10, 20)
+    ]
+    rank_zero = result["rank_memory"][0]
+    assert {key: result[key] for key in rank_zero} == rank_zero
 
 
 def test_load_batched_holds_one_rebuilt_oversized_tensor_at_a_time(monkeypatch):
@@ -1795,3 +2145,174 @@ def test_load_batched_holds_one_rebuilt_oversized_tensor_at_a_time(monkeypatch):
 
     assert loaded == 4
     assert peaks == [8, 6, 6]
+
+
+class _TensorParallelExperts(nn.Module):
+    """One tensor-parallel rank of a fused MoE layer whose ``weight_loader`` does what vLLM's per-expert loader does:
+    narrow this rank's slice of one expert's w1, w3 or w2 and copy it into that expert's slot."""
+
+    def __init__(self, experts, inter, hidden, *, tp, rank, gated):
+        super().__init__()
+        self.tp, self.rank = tp, rank
+        self.moe_config = SimpleNamespace(is_act_and_mul=gated)
+        w13_rows = (2 if gated else 1) * inter // tp
+        self.w13_weight = nn.Parameter(torch.zeros(experts, w13_rows, hidden, dtype=torch.bfloat16))
+        self.w2_weight = nn.Parameter(torch.zeros(experts, hidden, inter // tp, dtype=torch.bfloat16))
+
+    def _map_global_expert_id_to_local_expert_id(self, expert_id):
+        return expert_id
+
+    def weight_loader(self, param, loaded, weight_name, shard_id, expert_id, return_success=False):
+        dim = 1 if shard_id == "w2" else 0
+        size = loaded.shape[dim] // self.tp
+        target = param.data[expert_id]
+        if shard_id != "w2":
+            target = target.narrow(0, size if shard_id == "w3" else 0, size)
+        target.copy_(loaded.narrow(dim, self.rank * size, size))
+        return True
+
+
+class _MoEModel(nn.Module):
+    def __init__(self, experts, inter, hidden, *, tp, rank, gated):
+        super().__init__()
+        self.embed = nn.Parameter(torch.zeros(12, hidden, dtype=torch.bfloat16))
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([nn.Module()])
+        self.model.layers[0].mlp = nn.Module()
+        experts = _TensorParallelExperts(experts, inter, hidden, tp=tp, rank=rank, gated=gated)
+        self.model.layers[0].mlp.experts = experts
+
+    def load_weights(self, weights):
+        for name, tensor in weights:
+            self.get_parameter(name).data.copy_(tensor)
+        return {name for name, _ in weights}
+
+
+def _bucketed_receiver(monkeypatch, weights, bucket_size):
+    """A receiving ``NCCLEngine`` fed, bucket by bucket, what the real sender packed from ``weights``."""
+    from arctic_platform.inference.server.weight_sync.engine import NCCLEngine
+
+    class Stream:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(torch.cuda, "Event", Stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: Stream())
+    engines = []
+    for is_sender in (True, False):
+        engine = NCCLEngine.__new__(NCCLEngine)
+        engine.is_sender, engine.device, engine.bucket_size = is_sender, torch.device("cpu"), bucket_size
+        engine._port, engine._nccl_stream = 0, Stream()
+        engine._data_bufs = [torch.zeros(bucket_size, dtype=torch.uint8) for _ in range(2)]
+        engines.append(engine)
+    sender, receiver = engines
+    buckets = []
+    sender._flush_bucket_send = lambda idx, meta, *, is_last, prev_idx: buckets.append(
+        (dict(tensors=[dict(entry) for entry in meta], is_last=is_last), sender._data_bufs[idx].clone())
+    )
+    sender.send_weights(weights)
+    metas = {}
+
+    def recv_pair(idx, stream):
+        metas[idx], data = buckets.pop(0)
+        receiver._data_bufs[idx].copy_(data)
+
+    receiver._recv_pair = recv_pair
+    receiver._parse_meta = metas.__getitem__
+    return receiver
+
+
+def _moe_weights(experts, inter, hidden, *, gated):
+    generator = torch.Generator().manual_seed(0)
+    shapes = {
+        "embed": (12, hidden),
+        "model.layers.0.mlp.experts.w13_weight": (experts, (2 if gated else 1) * inter, hidden),
+        "model.layers.0.mlp.experts.w2_weight": (experts, hidden, inter),
+    }
+    return [(name, torch.randn(shape, generator=generator).to(torch.bfloat16)) for name, shape in shapes.items()]
+
+
+@pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("rank", [0, 1])
+# bf16 [4, 8, 6] w13 is 4 rows of 96 B and [4, 6, 4] w2 4 rows of 48 B: chunks end on rows (96), mid-row (100),
+# mid-element (101), several chunks per row (7), or the bucket holds every tensor whole (1024).
+@pytest.mark.parametrize("bucket_size", [96, 100, 101, 7, 1024])
+def test_load_batched_places_fused_experts_received_in_row_blocks_exactly(monkeypatch, bucket_size, rank, gated):
+    experts, inter, hidden, tp = 4, 4, 6, 2
+    weights = _moe_weights(experts, inter, hidden, gated=gated)
+    model = _MoEModel(experts, inter, hidden, tp=tp, rank=rank, gated=gated)
+
+    loaded, recv_l2_sq, applied_l2_sq, mappings, skipped = WeightSyncExtension._load_batched(
+        SimpleNamespace(device=torch.device("cpu")), model, _bucketed_receiver(monkeypatch, weights, bucket_size)
+    )
+
+    embed, w13, w2 = (tensor for _, tensor in weights)
+    halves = w13.chunk(2, dim=1) if gated else (w13,)
+    expected_w13 = torch.cat([half.chunk(tp, dim=1)[rank] for half in halves], dim=1)
+    layer = model.model.layers[0].mlp.experts
+    assert torch.equal(model.embed, embed)
+    assert torch.equal(layer.w13_weight, expected_w13)
+    assert torch.equal(layer.w2_weight, w2.chunk(tp, dim=2)[rank])
+    assert loaded == 3 and skipped == []
+    assert sorted(mappings) == sorted(name for name, _ in weights)
+    whole = sum(_tensor_l2_sq(tensor) for _, tensor in weights).item()
+    assert recv_l2_sq == pytest.approx(whole, rel=1e-12) and applied_l2_sq == pytest.approx(whole, rel=1e-12)
+
+
+@pytest.mark.parametrize("bucket_size", [6 << 20, (12 << 20) + 1])
+def test_load_batched_never_holds_a_whole_fused_moe_tensor(monkeypatch, bucket_size):
+    """Measure live CPU tensor storage allocated during loading, including misaligned blocks of full rows."""
+    import weakref
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_leaves
+
+    class PeakAllocatedBytes(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.live = self.peak = 0
+            self.tracked: set[int] = set()
+
+        def _release(self, key, nbytes):
+            self.tracked.discard(key)
+            self.live -= nbytes
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            inputs = {id(t.untyped_storage()) for t in tree_leaves((args, kwargs)) if isinstance(t, torch.Tensor)}
+            for tensor in tree_leaves(out):
+                if isinstance(tensor, torch.Tensor) and id(tensor.untyped_storage()) not in inputs | self.tracked:
+                    storage = tensor.untyped_storage()
+                    self.tracked.add(id(storage))
+                    self.live += storage.nbytes()
+                    self.peak = max(self.peak, self.live)
+                    weakref.finalize(storage, self._release, id(storage), storage.nbytes())
+            return out
+
+    experts, inter, hidden = 16, 512, 2048
+    weights = _moe_weights(experts, inter, hidden, gated=True)
+    model = _MoEModel(experts, inter, hidden, tp=8, rank=3, gated=True)
+    receiver = _bucketed_receiver(monkeypatch, weights, bucket_size)
+    w13 = weights[1][1]
+
+    with PeakAllocatedBytes() as allocated:
+        WeightSyncExtension._load_batched(SimpleNamespace(device=torch.device("cpu")), model, receiver)
+
+    row, checksum = w13[0].nbytes, 2 * 8 * (1 << 20)  # one buffered expert row; a float64 copy and square
+    assert w13.nbytes == 16 * row == 64 << 20
+    assert allocated.peak - row - checksum < 1024  # and a few scalars
+
+
+def test_shadow_verifier_receives_fused_experts_whole(monkeypatch):
+    from arctic_platform.debug import weight_sync as evidence
+
+    monkeypatch.setenv(evidence.VERIFY_ENV, "1")
+    weights = _moe_weights(4, 4, 6, gated=True)
+    model = _MoEModel(4, 4, 6, tp=2, rank=0, gated=True)
+    receiver = _bucketed_receiver(monkeypatch, weights, 101)
+    worker = SimpleNamespace(device=torch.device("cpu"))
+    with evidence.maybe_observe_broadcast_load(worker, model, receiver) as verifier:
+        WeightSyncExtension._load_batched(worker, model, receiver)
+    assert verifier.finish()["received"] == {
+        name: {**evidence.tensor_manifest(value), "destinations": [name]} for name, value in weights
+    }

@@ -17,7 +17,7 @@
 
 A preempted request replays its prompt and output as one prefill. In Mamba "align" mode a state exists only where a
 chunk ends or a chunk exports its internal checkpoint, and for a replay neither is guaranteed to land on the prompt's
-checkpoint or on the last retention multiple the decode had crossed. Under sparse retention the next turn then hits
+checkpoint or on the last scheduler boundary the decode had crossed. Under sparse retention the next turn then hits
 an older retained state, or misses.
 
 With ``additional_config={"arctic_resume_prefill_checkpoint": true}`` (for the Arctic inference server, in
@@ -43,17 +43,15 @@ def bind_resume_prefill_checkpoint(scheduler: Any) -> None:
     if not value or scheduler.vllm_config.speculative_config is not None:
         return
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
     coordinator = scheduler.kv_cache_manager.coordinator
     grain = scheduler.hash_block_size if scheduler.mamba_partial_cache_hit else scheduler.block_size
     # A sub-block stop can displace the internal checkpoint that exports the prompt tail.
-    if any(
-        isinstance(manager, MambaManager) and grain < manager.block_size for manager in coordinator.single_type_managers
-    ):
+    mamba_managers = [manager for manager in coordinator.single_type_managers if isinstance(manager, MambaManager)]
+    if not mamba_managers or any(grain < manager.block_size for manager in mamba_managers):
         return
-    interval = coordinator.retention_interval
-    if interval is None:
+    if coordinator.retention_interval is None:
         return
     native = scheduler._mamba_block_aligned_split
 
@@ -62,8 +60,13 @@ def bind_resume_prefill_checkpoint(scheduler: Any) -> None:
         start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
         last = request.num_tokens - 1
         if request.num_tokens > request.num_prompt_tokens and start < last:
-            prompt = get_mamba_prefill_checkpoint_position(request.num_prompt_tokens, grain, False)
-            decoded = last // interval * interval if interval else 0
+            prompt = get_reusable_prefix_length(
+                request.num_prompt_tokens,
+                num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens,
+                alignment_tokens=grain,
+            )
+            # The completion patch retains the latest scheduler-aligned decode state.
+            decoded = last // scheduler.block_size * scheduler.block_size
             stop = max(prompt, decoded) - start
             if 0 < stop < num_new_tokens:
                 return stop

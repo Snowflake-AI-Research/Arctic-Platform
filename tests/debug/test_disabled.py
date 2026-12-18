@@ -13,15 +13,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Disabled essential hooks do not import training stacks or inspect native objects."""
+"""Disabled debug hooks neither load training stacks nor alter native objects."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from arctic_platform.debug import deepspeed_zero_initialization
+from arctic_platform.debug import training
 from arctic_platform.debug import weight_sync
+
+
+@pytest.fixture(autouse=True)
+def disabled_debug(monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith(("ARCTIC_PLATFORM_", "ARCTIC_CORRECTNESS_", "ARCTIC_INFERENCE_WEIGHT_SYNC_")):
+            monkeypatch.delenv(name)
 
 
 def test_debug_imports_do_not_load_optional_training_or_comparison_dependencies():
@@ -41,7 +53,7 @@ class RejectTrainingImports(importlib.abc.MetaPathFinder):
             raise AssertionError(f"eager optional import: {fullname}")
 
 sys.meta_path.insert(0, RejectTrainingImports())
-for name in ("weight_sync", "deepspeed_zero_initialization"):
+for name in ("initialization_memory", "training", "weight_sync", "deepspeed_zero_initialization"):
     importlib.import_module(f"arctic_platform.debug.{name}")
 assert not forbidden.intersection(sys.modules)
 """
@@ -56,10 +68,35 @@ assert not forbidden.intersection(sys.modules)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_disabled_initialization_keeps_config_identity():
+def test_disabled_initialization_and_router_hooks_keep_config_identity():
     config = {"zero_optimization": {"stage": 2}}
     with deepspeed_zero_initialization.maybe_trace_zero_initialization(config, 0) as selected:
         assert selected is config
+    assert training.maybe_configure_router_replay_trace(config, object(), 0) is config
+    assert weight_sync.maybe_configure_broadcast_training(config) is config
+    training.maybe_record_router_replay_received("sample", object())
+    training.maybe_begin_router_replay_call(object(), {}, backward=True)
+    training.maybe_complete_router_replay_call(object())
+
+
+def test_disabled_broadcast_observer_preserves_a_lazy_stream_and_native_result():
+    def stream():
+        raise AssertionError("a disabled observer consumed the stream")
+        yield
+
+    weights = stream()
+    with weight_sync.maybe_observe_broadcast_send(object(), weights, object()) as (observed, evidence):
+        assert observed is weights
+        assert evidence == {}
+    result = {"sent": 1}
+    assert weight_sync.maybe_annotate_weight_sync_result(result, evidence) is result
+    weights.close()
+
+
+def test_disabled_worker_send_observer_does_not_require_an_engine():
+    worker = SimpleNamespace(_weight_sender=None)
+    with weight_sync.maybe_observe_weight_send(worker, object()) as evidence:
+        assert evidence == {}
 
 
 def test_disabled_send_observer_neither_inspects_worker_nor_consumes_weights(monkeypatch):
@@ -75,3 +112,13 @@ def test_disabled_send_observer_neither_inspects_worker_nor_consumes_weights(mon
     result = {"sent": 1}
     assert weight_sync.maybe_annotate_weight_sync_result(result, evidence) is result
     weights.close()
+
+
+def test_debug_config_consumption_does_not_mutate_the_callers_dictionary(monkeypatch):
+    monkeypatch.setenv(weight_sync.VERIFY_ENV, "0")
+    config = {"zero_optimization": {"stage": 2}, weight_sync.TRAINING_OPTION: True}
+    selected = weight_sync.maybe_configure_broadcast_training(config)
+    assert selected == {"zero_optimization": {"stage": 2}}
+    assert config[weight_sync.TRAINING_OPTION] is True
+    assert selected["zero_optimization"] is config["zero_optimization"]
+    assert os.environ[weight_sync.VERIFY_ENV] == "1"
