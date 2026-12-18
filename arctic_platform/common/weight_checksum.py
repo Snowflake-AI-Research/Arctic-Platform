@@ -50,6 +50,12 @@ def tensor_l2_sq(value: torch.Tensor, chunk_numel: int = 1 << 20) -> torch.Tenso
     return total
 
 
+def stage_weight_and_checksum(tensor: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stage once on the sender device and checksum with bounded FP64 scratch."""
+    staged = tensor.detach().contiguous().to(device)
+    return staged, tensor_l2_sq(staged)
+
+
 def _checksums_agree(left: float, right: float, rtol: float) -> bool:
     if not math.isfinite(left) or not math.isfinite(right):
         return False
