@@ -116,11 +116,30 @@ def expects_full_recompute(training_config: dict) -> bool:
     return ac.get("mode") == "full" and int(ac.get("freq", 0)) == 1
 
 
+def routed_experts(model_path: str) -> int:
+    """How many experts the model routes among; 0 for a dense model, which has no routing to replay."""
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    text = getattr(config, "text_config", None) or config
+    for name in ("num_experts", "n_routed_experts", "num_local_experts"):
+        if getattr(text, name, None):
+            return int(getattr(text, name))
+    return 0
+
+
 def _run(ctx) -> TestResult:
     from arctic_platform.debug.training import TRAINING_OPTION
 
     cfg = ctx.cfg
     model_path = cfg.model_name
+    if not routed_experts(model_path):
+        return TestResult(
+            test_id=TEST_ID,
+            config_id=ctx.config_id,
+            outcome=TestOutcome.INAPPLICABLE,
+            summary="router replay applies only to mixture-of-experts models; this model routes no experts",
+        )
     tokenizer = gsm8k.load_tokenizer(model_path)
     pad_id = gsm8k.padding_token_id(tokenizer)
     examples = replay_examples(

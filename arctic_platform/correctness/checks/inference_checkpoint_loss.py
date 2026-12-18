@@ -381,7 +381,9 @@ def _full_model_name(ctx) -> str:
     model_name = ctx.cfg.model_name
     if not isinstance(model_name, str) or not model_name.strip():
         raise ValueError("inference comparison requires a full configured model")
-    if isinstance(getattr(ctx, "client_backend", None), CortexConfig) and model_name.startswith("/"):
+    backend = getattr(ctx, "client_backend", None)
+    # A hosted Cortex service loads models from its catalog; the local DSS gateway loads a local directory.
+    if isinstance(backend, CortexConfig) and model_name.startswith("/") and not is_local_cortex_gateway(backend):
         raise ValueError("Cortex inference requires a full configured model available in its catalog")
     return model_name
 

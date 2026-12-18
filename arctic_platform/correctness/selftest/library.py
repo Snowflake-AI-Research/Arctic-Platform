@@ -31970,6 +31970,37 @@ def test_rl_checks_router_replay_recompute_not_required_without_full_checkpointi
     assert not rl_router_replay.expects_full_recompute({})
 
 
+def test_rl_router_replay_counts_routed_experts_from_the_model_config(tmp_path):
+    shape = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2}
+    dense = tmp_path / "dense"
+    dense.mkdir()
+    (dense / "config.json").write_text(json.dumps({"model_type": "qwen3", **shape, "intermediate_size": 128}))
+    moe = tmp_path / "moe"
+    moe.mkdir()
+    (moe / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_moe", **shape, "num_experts": 8, "num_experts_per_tok": 2})
+    )
+    assert rl_router_replay.routed_experts(str(dense)) == 0
+    assert rl_router_replay.routed_experts(str(moe)) == 8
+
+
+def test_rl_router_replay_is_inapplicable_to_a_dense_model(monkeypatch):
+    monkeypatch.setattr(rl_router_replay, "routed_experts", lambda path: 0)
+    ctx = SimpleNamespace(cfg=SimpleNamespace(model_name="/models/dense"), config_id="dense-rl")
+    assert rl_router_replay._run(ctx).outcome is TestOutcome.INAPPLICABLE
+
+
+def test_rl_inference_accepts_a_local_model_on_the_local_gateway_only():
+    from arctic_platform.client import CortexConfig
+
+    cfg = SimpleNamespace(model_name="/data-fast/base-models/original/Qwen/Qwen3-8B")
+    local = SimpleNamespace(cfg=cfg, client_backend=CortexConfig(base_url="http://127.0.0.1:8000"))
+    assert inference_rl_check._full_model_name(local) == cfg.model_name
+    hosted = SimpleNamespace(cfg=cfg, client_backend=CortexConfig(base_url="https://cortex.example.com"))
+    with pytest.raises(ValueError, match="catalog"):
+        inference_rl_check._full_model_name(hosted)
+
+
 def test_rl_checks_rl_batch_scores_only_answer_predictions():
     batch = rl_batch([[5, 6, 7, 8], [9, 4]], [2, 1], pad_id=0)
     assert batch["kwargs"]["input_ids"].tolist() == [[5, 6, 7, 8], [9, 4, 0, 0]]
@@ -32120,6 +32151,7 @@ def test_rl_checks_router_replay_selects_rows_with_the_configured_minimum(monkey
         calls.append(("examples", actual_tokenizer, rows, minimum_prompt_tokens))
         raise Selected
 
+    monkeypatch.setattr(rl_router_replay, "routed_experts", lambda path: 8)
     monkeypatch.setattr(rl_router_replay.gsm8k, "load_tokenizer", lambda path: tokenizer)
     monkeypatch.setattr(rl_router_replay, "minimum_context_parallel_row_tokens", minimum_context_parallel_row_tokens)
     monkeypatch.setattr(rl_router_replay, "replay_examples", replay_examples)
