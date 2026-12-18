@@ -23,6 +23,7 @@ import logging
 import numbers
 import os
 import socket
+import sys
 import time
 from copy import deepcopy
 from typing import Any
@@ -1559,7 +1560,12 @@ class DeepSpeedWorker:
             self._weight_sender = None
             try:
                 if dist.is_initialized():
-                    dist.destroy_process_group()
+                    ep_v2 = sys.modules.get("arctic_platform.model.implementations.moe.distributed.deepep_v2")
+                    try:
+                        if ep_v2 is not None:
+                            ep_v2.release_buffers()
+                    finally:
+                        dist.destroy_process_group()
             finally:
                 self.engine = None
                 self._gpu_mem_preallocation = None
