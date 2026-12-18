@@ -115,24 +115,16 @@ def hf_export_parameter_name(name: str) -> str | None:
     return name
 
 
-def hf_checkpoint_name_map(model: nn.Module) -> dict[str, str]:
-    """Map exported parameter names onto the names ``save_pretrained`` writes.
-
-    Transformers renames checkpoint keys on load (for example, Transformers 5
-    drops Siglip's ``vision_model`` segment). Weight sync streams live
-    parameters, so it must apply the same reverse renames that saving does.
-    Only names that change are returned. Names consumed by a tensor converter
-    are left alone because they do not map one-to-one.
-    """
+def _hf_reverse_transforms(model: nn.Module) -> tuple[list, list]:
+    """The reverse renamings and tensor converters ``save_pretrained`` applies to this model's keys."""
     from transformers import PreTrainedModel
     from transformers.core_model_loading import PrefixChange
     from transformers.core_model_loading import WeightConverter
     from transformers.core_model_loading import WeightRenaming
-    from transformers.core_model_loading import rename_source_key
 
     base = pretrained_module_for_hf_save(model)
     if not isinstance(base, PreTrainedModel):
-        return {}
+        return [], []
     conversions = getattr(base, "_weight_conversions", None)
     if conversions is None:
         from transformers.conversion_mapping import get_model_conversion_mapping
@@ -144,12 +136,26 @@ def hf_checkpoint_name_map(model: nn.Module) -> dict[str, str]:
             for conversion in get_model_conversion_mapping(base, add_legacy=False)
             if not isinstance(conversion, PrefixChange)
         ]
-    if not conversions:
-        return {}
-
-    reverse = [conversion.reverse_transform() for conversion in conversions[::-1]]
+    reverse = [conversion.reverse_transform() for conversion in (conversions or [])[::-1]]
     renamings = [transform for transform in reverse if isinstance(transform, WeightRenaming)]
     converters = [transform for transform in reverse if isinstance(transform, WeightConverter)]
+    return renamings, converters
+
+
+def hf_checkpoint_name_map(model: nn.Module) -> dict[str, str]:
+    """Map exported parameter names onto the names ``save_pretrained`` writes.
+
+    Transformers renames checkpoint keys on load (for example, Transformers 5
+    drops Siglip's ``vision_model`` segment). Weight sync streams live
+    parameters, so it must apply the same reverse renames that saving does.
+    Only names that change are returned. Names consumed by a tensor converter
+    are left alone because they do not map one-to-one.
+    """
+    from transformers.core_model_loading import rename_source_key
+
+    renamings, converters = _hf_reverse_transforms(model)
+    if not renamings and not converters:
+        return {}
     names: dict[str, str] = {}
     for name, _ in model.named_parameters():
         export_name = hf_export_parameter_name(name)
@@ -190,26 +196,38 @@ def read_checkpoint_weight_names(checkpoint_dir: str) -> set[str]:
         return set()
 
 
-_HF_SYNC_NAME_MAPS: WeakKeyDictionary[nn.Module, tuple[str | None, dict[str, str]]] = WeakKeyDictionary()
+_HF_SYNC_NAME_MAPS: WeakKeyDictionary[nn.Module, tuple[str | None, dict[str, str], dict[str, str]]] = (
+    WeakKeyDictionary()
+)
 
 
-def hf_sync_name_map(model: nn.Module, checkpoint_dir: str | None = None) -> dict[str, str]:
-    """Renames that put generic ``weight_format="hf"`` names in the checkpoint's layout.
+def _per_expert_checkpoint_name(renamed: str, saved: set[str], num_experts: int) -> str | None:
+    """For a fused ``<p>.experts.<w>`` stacked over experts that the checkpoint stores as one
+    ``<p>.experts.<i>.<w>.weight`` per expert (Nemotron-H), that name with ``{}`` for ``i``."""
+    head, _, weight = renamed.rpartition(".")
+    if not head.endswith(".experts") or num_experts < 1:
+        return None
+    pattern = f"{head}.{{}}.{weight}.weight"
+    if pattern.format(0) in saved and pattern.format(num_experts - 1) in saved:
+        return pattern
+    return None
 
-    Starts from :func:`hf_checkpoint_name_map`. With ``checkpoint_dir``, a rename
-    is kept only if the checkpoint has the target name, and a partial translation
-    raises: the hf receiver drops unmatched names silently. Cached per model.
-    """
+
+def _hf_sync_maps(model: nn.Module, checkpoint_dir: str | None) -> tuple[dict[str, str], dict[str, str]]:
     cached = _HF_SYNC_NAME_MAPS.get(model)
     if cached is not None and cached[0] == checkpoint_dir:
-        return cached[1]
+        return cached[1], cached[2]
+
+    from transformers.core_model_loading import rename_source_key
 
     names = hf_checkpoint_name_map(model)
+    splits: dict[str, str] = {}
     saved = read_checkpoint_weight_names(checkpoint_dir) if checkpoint_dir else set()
     if saved:
+        renamings, _ = _hf_reverse_transforms(model)
         renames: dict[str, str] = {}
         unmapped: list[str] = []
-        for name, _ in model.named_parameters():
+        for name, parameter in model.named_parameters():
             export_name = hf_export_parameter_name(name)
             if export_name is None:
                 continue
@@ -219,7 +237,17 @@ def hf_sync_name_map(model: nn.Module, checkpoint_dir: str | None = None) -> dic
                     renames[export_name] = target
             # Tied-embedding checkpoints omit lm_head.
             elif export_name not in saved and export_name != "lm_head.weight":
-                unmapped.append(export_name)
+                renamed, _ = rename_source_key(export_name, renamings, [], reverse=True)
+                shape = getattr(parameter, "ds_shape", None) or parameter.shape
+                pattern = _per_expert_checkpoint_name(renamed, saved, int(shape[0]) if len(shape) == 3 else 0)
+                if pattern is not None:
+                    splits[export_name] = pattern
+                else:
+                    unmapped.append(export_name)
+        if unmapped:
+            # A split is only used when it covers every name the renames miss; otherwise the fused names go out
+            # as they are, as before (Qwen3-MoE's down_proj splits per expert, but its gate_up_proj cannot).
+            splits = {}
         if renames and unmapped:
             raise RuntimeError(
                 f"weight_format='hf' name translation is incomplete: {len(renames)} parameter(s) map onto "
@@ -233,8 +261,33 @@ def hf_sync_name_map(model: nn.Module, checkpoint_dir: str | None = None) -> dic
             len(names),
             *next(iter(names.items())),
         )
-    _HF_SYNC_NAME_MAPS[model] = (checkpoint_dir, names)
-    return names
+    if splits:
+        logger.info(
+            "weight sync: splitting %d fused expert parameter(s) into the checkpoint's per-expert tensors"
+            " (e.g. %s -> %s)",
+            len(splits),
+            *next(iter(splits.items())),
+        )
+    _HF_SYNC_NAME_MAPS[model] = (checkpoint_dir, names, splits)
+    return names, splits
+
+
+def hf_sync_name_map(model: nn.Module, checkpoint_dir: str | None = None) -> dict[str, str]:
+    """Renames that put generic ``weight_format="hf"`` names in the checkpoint's layout.
+
+    Starts from :func:`hf_checkpoint_name_map`. With ``checkpoint_dir``, a rename
+    is kept only if the checkpoint has the target name, and a partial translation
+    raises: the hf receiver drops unmatched names silently. A fused expert parameter
+    the checkpoint stores per expert is split instead (:func:`hf_sync_expert_splits`).
+    Cached per model.
+    """
+    return _hf_sync_maps(model, checkpoint_dir)[0]
+
+
+def hf_sync_expert_splits(model: nn.Module, checkpoint_dir: str | None = None) -> dict[str, str]:
+    """Fused expert parameters (``[experts, ...]``) that ``weight_format="hf"`` sends as the checkpoint's
+    per-expert tensors: export name -> checkpoint name with ``{}`` for the expert index."""
+    return _hf_sync_maps(model, checkpoint_dir)[1]
 
 
 def requires_hf_weight_sync(model: nn.Module, checkpoint_dir: str | None = None) -> bool:
@@ -692,11 +745,14 @@ def _iter_generic_weights(
     if _has_ep_sharded_parameters(model):
         raise RuntimeError("EP-sharded models require an AP weight-export contract")
     names = hf_sync_name_map(model, checkpoint_dir) if weight_format == "hf" else {}
+    splits = hf_sync_expert_splits(model, checkpoint_dir) if weight_format == "hf" else {}
     for name, parameter in model.named_parameters():
+        split = None
         if weight_format == "hf":
             export_name = hf_export_parameter_name(name)
             if export_name is None:
                 continue
+            split = splits.get(export_name)
             export_name = names.get(export_name, export_name)
         else:
             export_name = strip_activation_checkpoint_segments(name)
@@ -710,7 +766,11 @@ def _iter_generic_weights(
             tensor = parameter.data
         if is_master:
             assert tensor is not None
-            yield export_name, tensor
+            if split is not None:
+                for expert in range(tensor.shape[0]):
+                    yield split.format(expert), tensor[expert]
+            else:
+                yield export_name, tensor
 
 
 @maybe_cleanup_broadcast_export
