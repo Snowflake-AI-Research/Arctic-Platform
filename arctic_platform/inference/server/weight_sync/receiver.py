@@ -538,13 +538,17 @@ class _ExpertKernelLayouts:
     sum of squares cannot tell. On a clean exit, each layer the sync wrote reruns its own
     ``process_weights_after_loading``, which converts in place, so captured CUDA graphs keep their addresses. That
     is only right once the sync rewrote every local expert of both weights: converting rows still in kernel layout
-    would permute them twice. A layer on a backend whose layout the receiver cannot redo fails the sync.
+    would permute them twice. A layer on a backend whose layout the receiver cannot redo fails the sync, and a layer
+    placed by EPLB is refused before anything is written (:meth:`refuse_eplb`).
 
     Loads through the experts' ``weight_loader`` are tracked; report whole-parameter writes with :meth:`wrote`::
 
         with _ExpertKernelLayouts(model, device) as layouts:
             view.copy_(tensor)
             layouts.wrote(parameter_name)
+
+    With ``deferred=True`` a clean exit only checks what the sync wrote, and :meth:`redo` converts it later, so a
+    weight-sync verifier can compare the checkpoint-layout bytes the loaders wrote first.
     """
 
     # Backend enum names, from vLLM 0.35 ``convert_to_unquantized_kernel_format`` and the FP8 experts'
@@ -558,10 +562,12 @@ class _ExpertKernelLayouts:
         }
     )
 
-    def __init__(self, model, device):
+    def __init__(self, model, device, *, deferred: bool = False):
         self._device = torch.device(device)
+        self._deferred = deferred
         self._layers: list[dict] = []
         self._by_name: dict[str, tuple[dict, str]] = {}
+        self._written: list[dict] = []
         self.relaid_out = 0
         if not isinstance(model, torch.nn.Module):
             return
@@ -615,7 +621,36 @@ class _ExpertKernelLayouts:
 
         return weight_loader
 
+    @staticmethod
+    def _eplb_slots(module) -> int | None:
+        """The redundant expert slots of *module* if EPLB places its experts, else ``None``."""
+        config = getattr(module, "moe_config", None)
+        physical = getattr(config, "num_experts", None)
+        logical = getattr(config, "num_logical_experts", None)
+        redundant = physical - logical if isinstance(physical, int) and isinstance(logical, int) else 0
+        if redundant or getattr(getattr(config, "moe_parallel_config", None), "enable_eplb", False) is True:
+            return redundant
+        return None
+
+    def refuse_eplb(self) -> None:
+        """Fail, before anything is written, if EPLB places the experts of a layer whose layout must be redone.
+
+        vLLM sizes ``w13_weight`` / ``w2_weight`` by physical slots, replicas included, and EPLB moves logical experts
+        between slots at runtime. A sync places checkpoint experts by their initial slots, so it cannot rewrite every
+        local slot, and redoing the layout of the rest would permute them twice.
+        """
+        placed = [(layer, slots) for layer in self._layers if (slots := self._eplb_slots(layer["module"])) is not None]
+        if placed:
+            layer, slots = placed[0]
+            raise RuntimeError(
+                f"Weight sync does not support EPLB on routed-expert layers whose kernel layout it must redo: "
+                f"{len(placed)} layer(s), e.g. {layer['name']} ({layer['backend']}, {slots} redundant expert slot(s)). "
+                "A sync places checkpoint experts by their initial slots, not where EPLB replicated or moved them. "
+                "Nothing was written; start the engine without EPLB."
+            )
+
     def __enter__(self) -> _ExpertKernelLayouts:
+        self.refuse_eplb()
         for layer in self._layers:
             module = layer["module"]
             loader = module.weight_loader
@@ -695,17 +730,25 @@ class _ExpertKernelLayouts:
                 f"Weight sync rewrote only some local experts of {len(partial)} routed-expert layer(s) whose kernel "
                 f"layout it must redo, so it cannot convert them without permuting the rest twice: {sample}"
             )
+        self._written = written
+        if not self._deferred:
+            self.redo()
+
+    def redo(self) -> int:
+        """Redo the kernel layout of the layers the sync wrote, once; returns how many."""
+        written, self._written = self._written, []
         if written and self._device.type == "cuda":
             torch.cuda.synchronize(self._device)  # engines may write on their own streams
         for layer in written:
             self._redo(layer)
-        self.relaid_out = len(written)
+        self.relaid_out += len(written)
         if written:
             logger.info(
                 "Redid the %s kernel layout of %d routed-expert layer(s) after weight sync",
                 ", ".join(sorted({layer["backend"] for layer in written})),
                 len(written),
             )
+        return len(written)
 
     def _redo(self, layer: dict) -> None:
         module = layer["module"]
@@ -899,6 +942,7 @@ class WeightSyncExtension:
             get_tensor_model_parallel_world_size,
         )
 
+        _ExpertKernelLayouts(self.model_runner.model, self.device).refuse_eplb()
         engine = self._get_or_create_engine(
             master_addr, master_port, bucket_size, reverse,
             engine_attr="_ws_engine", key_attr="_ws_engine_key",
@@ -955,7 +999,7 @@ class WeightSyncExtension:
     # Loading strategies
     # ------------------------------------------------------------------
 
-    def _load_fp8(self, model, engine) -> tuple[int, float]:
+    def _load_fp8(self, model, engine, layouts=None) -> tuple[int, float]:
         from arctic_platform.inference.server.weight_sync.utils import _FP8InplaceUpdater
         from arctic_platform.inference.server.weight_sync.utils import _is_lora_adapter_name
 
@@ -979,7 +1023,7 @@ class WeightSyncExtension:
         loaded = 0
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         is_omitted = _omitted_tower_matcher(model)
-        with _ExpertKernelLayouts(model, self.device):
+        with layouts or _ExpertKernelLayouts(model, self.device):
             for name, tensor in engine.receive_weights():
                 recv_l2_sq.add_(_tensor_l2_sq(tensor))
                 if is_omitted is not None and is_omitted(name):
@@ -1052,6 +1096,7 @@ class WeightSyncExtension:
         self,
         model,
         engine,
+        layouts=None,
     ) -> tuple[int, float, float, dict[str, list[str]], list[str]]:
         """Bucket path for TP=1 non-quantized models.
 
@@ -1061,7 +1106,7 @@ class WeightSyncExtension:
         retain nonlocal expert/pipeline sources; unresolved local names fail.
         """
         if getattr(model, "hf_to_vllm_mapper", None) is not None:
-            return self._load_batched(model, engine)
+            return self._load_batched(model, engine, layouts)
 
         from arctic_platform.inference.server.weight_sync.utils import _DirectParamWriter
 
@@ -1075,7 +1120,7 @@ class WeightSyncExtension:
         source_to_destinations: dict[str, list[str]] = {}
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         applied_source_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
-        with _ExpertKernelLayouts(model, self.device) as layouts:
+        with layouts or _ExpertKernelLayouts(model, self.device) as layouts:
             for name, tensor in engine.receive_weights():
                 source_l2_sq = _tensor_l2_sq(tensor)
                 recv_l2_sq.add_(source_l2_sq)
@@ -1129,6 +1174,7 @@ class WeightSyncExtension:
         self,
         model,
         engine,
+        layouts=None,
     ) -> tuple[int, float, float, dict[str, list[str]], list[str]]:
         """Batched path for TP>1 models (including FP8+TP>1) and HF-named sync.
 
@@ -1168,7 +1214,7 @@ class WeightSyncExtension:
             (), dtype=torch.float64, device=self.device
         )
         rows_received: dict[str, int] = {}
-        with _ExpertKernelLayouts(model, self.device):
+        with layouts or _ExpertKernelLayouts(model, self.device):
             for name, tensor in engine.receive_weights(writer.loads_row_blocks):
                 source_l2_sq = _tensor_l2_sq(tensor)
                 recv_l2_sq.add_(source_l2_sq)
@@ -1295,6 +1341,10 @@ class WeightSyncExtension:
             )
 
         maybe_admit_broadcast_receiver(self, engine_only=engine_only)
+        model = self.model_runner.model
+        # The verifier compares the checkpoint-layout bytes the loaders wrote, so the layout is redone after it.
+        layouts = _ExpertKernelLayouts(model, self.device, deferred=True)
+        layouts.refuse_eplb()
         rank = rank_offset + get_world_group().rank
         engine = self._get_or_create_broadcast_engine(
             master_addr, master_port, rank, world_size, bucket_size,
@@ -1307,7 +1357,6 @@ class WeightSyncExtension:
             }
 
         start = time.time()
-        model = self.model_runner.model
         mem_before = _memory_before(self.device)
 
         # Opt-in weight-sync correctness diagnostic, env-gated (default off).
@@ -1332,11 +1381,11 @@ class WeightSyncExtension:
                     applied_source_l2_sq,
                     source_to_destinations,
                     skipped_source_names,
-                ) = self._load_batched(model, engine)
+                ) = self._load_batched(model, engine, layouts)
         elif self.model_config.quantization:
             path = "fp8"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
-                loaded, recv_l2_sq = self._load_fp8(model, engine)
+                loaded, recv_l2_sq = self._load_fp8(model, engine, layouts)
         elif get_tensor_model_parallel_world_size() == 1:
             path = "direct"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
@@ -1346,7 +1395,7 @@ class WeightSyncExtension:
                     applied_source_l2_sq,
                     source_to_destinations,
                     skipped_source_names,
-                ) = self._load_direct(model, engine)
+                ) = self._load_direct(model, engine, layouts)
         else:
             path = "batched"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
@@ -1356,7 +1405,7 @@ class WeightSyncExtension:
                     applied_source_l2_sq,
                     source_to_destinations,
                     skipped_source_names,
-                ) = self._load_batched(model, engine)
+                ) = self._load_batched(model, engine, layouts)
         refreshed = _refresh_cached_weight_copies(model)
 
         if (
@@ -1422,6 +1471,7 @@ class WeightSyncExtension:
         if recv_l2_sq is not None:
             result["recv_l2_sq"] = recv_l2_sq
         maybe_broadcast_receiver_result(result, verifier, rank=rank)
+        layouts.redo()
         return result
 
     # ------------------------------------------------------------------

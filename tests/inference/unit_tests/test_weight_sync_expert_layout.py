@@ -94,6 +94,9 @@ class _Model(nn.Module):
         self.layers[0].mlp = nn.Module()
         self.layers[0].mlp.experts = experts
 
+    def load_weights(self, weights):
+        raise AssertionError("fused expert names load through the experts' weight_loader")
+
 
 def _checkpoint(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     generator = torch.Generator().manual_seed(seed)
@@ -264,6 +267,79 @@ def test_whole_parameter_writes_match_a_fresh_load(receiver, path):
     getattr(_worker(receiver, model), f"_load_{path}")(model, engine)
 
     _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=5))
+
+
+def _nccl_worker(receiver, monkeypatch, model, engine):
+    """A TP=1 rank-0 receiver on CPU whose NCCL broadcast engine is *engine*."""
+    parallel_state = ModuleType("vllm.distributed.parallel_state")
+    parallel_state.get_tensor_model_parallel_world_size = lambda: 1
+    parallel_state.get_world_group = lambda: SimpleNamespace(rank=0)
+    monkeypatch.setitem(sys.modules, parallel_state.__name__, parallel_state)
+    for name, value in (
+        ("reset_peak_memory_stats", None), ("mem_get_info", (0, 0)), ("memory_allocated", 0), ("memory_reserved", 0)
+    ):
+        monkeypatch.setattr(torch.cuda, name, lambda *args, value=value: value)
+    worker = _worker(receiver, model)
+    worker._get_or_create_broadcast_engine = lambda *args: engine
+    worker._build_result = lambda start, mem_before, path, loaded: {"path": path, "loaded": loaded}
+    return worker
+
+
+@pytest.mark.parametrize("weight_format", ["vllm", "hf"])
+def test_a_verified_broadcast_sync_redoes_the_layout_after_the_verifier(receiver, monkeypatch, weight_format):
+    """The verifier compares each destination with the checkpoint-layout bytes the loaders wrote, so the layout is
+    redone after it finishes; redoing it first reads as a change after verification."""
+    monkeypatch.setenv(evidence.VERIFY_ENV, "1")
+    model = _Model(_fresh(seed=0))
+    w13, w2 = _checkpoint(8)
+    engine = _Engine([(f"{PREFIX}.w13_weight", w13), (f"{PREFIX}.w2_weight", w2)])
+    worker = _nccl_worker(receiver, monkeypatch, model, engine)
+
+    result = worker.sync_weights_broadcast("127.0.0.1", 1234, 0, 2, weight_format=weight_format)
+
+    verification = result["weight_sync_verification"]
+    assert verification["changed_after_verification"] == []
+    assert verification["destinations"] == {
+        f"{PREFIX}.{key}": {"uncovered": 0, "mismatched": 0} for key in ("w13_weight", "w2_weight")
+    }
+    _assert_same_experts(model.layers[0].mlp.experts, _fresh(seed=8))
+
+
+def _placed_by_eplb(experts: _Experts, redundant: int) -> _Experts:
+    experts.moe_config = SimpleNamespace(
+        is_act_and_mul=True,
+        num_experts=EXPERTS + redundant,
+        num_logical_experts=EXPERTS,
+        moe_parallel_config=SimpleNamespace(enable_eplb=True),
+    )
+    return experts
+
+
+@pytest.mark.parametrize("redundant", [2, 0], ids=["redundant-slots", "no-redundant-slots"])
+def test_a_sync_into_experts_placed_by_eplb_is_refused_before_anything_is_written(receiver, redundant):
+    """vLLM sizes the experts by physical slots, replicas included, and EPLB moves experts between them, while a sync
+    places checkpoint experts by their initial slots, so it cannot rewrite every local slot before the redo."""
+    experts = _placed_by_eplb(_fresh(seed=0), redundant)
+    model = _Model(experts)
+    w13, w2 = _checkpoint(9)
+    engine = _Engine([(f"{PREFIX}.w13_weight", w13), (f"{PREFIX}.w2_weight", w2)])
+
+    with pytest.raises(RuntimeError, match=rf"does not support EPLB.*{redundant} redundant expert slot.*Nothing was"):
+        _worker(receiver, model)._load_batched(model, engine)
+
+    _assert_same_experts(experts, _fresh(seed=0))
+    assert "weight_loader" not in experts.__dict__
+
+
+@pytest.mark.parametrize("sync", ["sync_weights", "sync_weights_broadcast"])
+def test_the_engine_setup_refuses_eplb_before_joining_the_nccl_group(receiver, monkeypatch, sync):
+    model = _Model(_placed_by_eplb(_fresh(seed=0), redundant=2))
+    worker = _nccl_worker(receiver, monkeypatch, model, engine=None)
+    worker._get_or_create_engine = lambda *args, **kwargs: pytest.fail("joined the point-to-point group")
+    worker._get_or_create_broadcast_engine = lambda *args: pytest.fail("joined the broadcast group")
+
+    with pytest.raises(RuntimeError, match="does not support EPLB"):
+        getattr(worker, sync)("127.0.0.1", 1234, 0, 2, engine_only=True)
 
 
 def test_a_partial_sync_fails_instead_of_permuting_stale_rows_twice(receiver):
