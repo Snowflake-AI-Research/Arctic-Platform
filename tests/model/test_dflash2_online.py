@@ -22,9 +22,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch import nn
 from pydantic import ValidationError
 from safetensors.torch import load_file
+from torch import nn
 from transformers import Qwen3Config
 from transformers import Qwen3ForCausalLM
 
@@ -33,9 +33,9 @@ from arctic_platform.model import ParallelismConfig
 from arctic_platform.model import Patches
 from arctic_platform.model import build_model
 from arctic_platform.model.implementations.dflash2.online import DFlash2OnlineModel
+from arctic_platform.model.implementations.dflash2.online import build_online_model
 from arctic_platform.model.implementations.dflash2.online import contract_streams
 from arctic_platform.model.implementations.dflash2.online import plain_lm_head
-from arctic_platform.model.implementations.dflash2.online import build_online_model
 from arctic_platform.model.implementations.dflash2.online import trainable_row_mask
 from arctic_platform.rl.processors.dflash2 import _supervised_token_weight
 
@@ -643,3 +643,178 @@ def test_loader_builds_the_expert_parallel_target_with_the_loader_of_its_family(
     assert target_spec.loader_options == {"seq_len": 128}
     assert built["groups"] is groups
     assert all(not p.requires_grad for p in model.target.parameters())
+
+
+# ── A fine-tuned LoRA checkpoint as the frozen target ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def lora_checkpoint(tmp_path):
+    """A weights-only LoRA save: the frozen base at the root and the PEFT pack under ``default/``."""
+    from peft import LoraConfig
+    from peft import get_peft_model
+
+    torch.manual_seed(1)
+    base = Qwen3ForCausalLM(tiny_target_config())
+    base.save_pretrained(tmp_path)
+    adapted = get_peft_model(
+        base,
+        LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"], init_lora_weights=False),
+    )
+    adapted.save_pretrained(tmp_path / "default")
+    ids = torch.randint(0, VOCAB, (1, 12))
+    with torch.no_grad():
+        adapted_logits = adapted.eval()(input_ids=ids).logits
+    return SimpleNamespace(path=tmp_path, ids=ids, adapted_logits=adapted_logits)
+
+
+def _base_logits(checkpoint):
+    base = Qwen3ForCausalLM.from_pretrained(checkpoint.path, dtype=torch.float32).eval()
+    with torch.no_grad():
+        return base(input_ids=checkpoint.ids).logits
+
+
+def test_a_model_without_an_adapter_pack_has_none(tmp_path):
+    from arctic_platform.model.loaders.dflash2 import adapter_pack_of
+
+    assert adapter_pack_of("Qwen/Qwen3-8B") is None
+    assert adapter_pack_of(str(tmp_path)) is None
+
+
+def test_a_dense_lora_checkpoint_is_the_base_with_its_adapter_merged(lora_checkpoint):
+    from arctic_platform.model.loaders.dflash2 import _load_dense_target
+
+    target = _load_dense_target(str(lora_checkpoint.path), torch.float32, None).eval()
+    with torch.no_grad():
+        logits = target(input_ids=lora_checkpoint.ids).logits
+
+    assert not hasattr(target, "peft_config")
+    torch.testing.assert_close(logits, lora_checkpoint.adapted_logits, atol=1e-5, rtol=1e-4)
+    assert not torch.allclose(logits, _base_logits(lora_checkpoint), atol=1e-3)
+
+
+def test_the_pack_config_is_restated_as_a_peft_config(lora_checkpoint):
+    from arctic_platform.model.loaders.dflash2 import adapter_pack_of
+    from arctic_platform.model.loaders.dflash2 import lora_config_of_pack
+
+    config = lora_config_of_pack(adapter_pack_of(str(lora_checkpoint.path)))
+
+    assert config["peft_type"] == "Lora"
+    assert (config["r"], config["lora_alpha"]) == (4, 8)
+    assert sorted(config["target_modules"]) == ["q_proj", "v_proj"]
+    assert "base_model_name_or_path" not in config
+
+
+def test_a_pack_that_is_not_lora_is_refused(tmp_path):
+    from arctic_platform.model.loaders.dflash2 import lora_config_of_pack
+
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"peft_type": "PREFIX_TUNING"}))
+
+    with pytest.raises(ValueError, match="only LoRA is supported"):
+        lora_config_of_pack(str(tmp_path))
+
+
+def test_an_expert_parallel_lora_checkpoint_gets_its_adapter_through_the_targets_own_loader(
+    lora_checkpoint, monkeypatch
+):
+    from arctic_platform.model import loader as loader_module
+    from arctic_platform.model.loader import LoadedModel
+    from arctic_platform.model.loaders import dflash2 as dflash2_loader
+
+    seen = {}
+
+    def stub_loader(ctx):
+        seen["peft"] = ctx.spec.patches.peft
+        return LoadedModel(model=Qwen3ForCausalLM.from_pretrained(lora_checkpoint.path, dtype=torch.float32))
+
+    monkeypatch.setitem(loader_module._LOADERS, "stub_ep", loader_module._LoaderEntry(fn=stub_loader, matches=None))
+    monkeypatch.setattr(dflash2_loader, "resolve_loader_name", lambda spec: "stub_ep")
+    spec = ModelSpec(
+        model_path_or_name=str(lora_checkpoint.path),
+        dtype="float32",
+        loader="dflash2",
+        parallelism=ParallelismConfig(expert_parallel=2),
+        loader_options=dict(draft_config=copy.deepcopy(DRAFT_CONFIG), target={}),
+    )
+    ctx = SimpleNamespace(spec=spec, parallel_groups={})
+
+    target = dflash2_loader._load_expert_parallel_target(ctx, SimpleNamespace(target={})).eval()
+    with torch.no_grad():
+        logits = target(input_ids=lora_checkpoint.ids).logits
+
+    from peft import PeftModel
+
+    assert seen["peft"]["peft_type"] == "Lora" and seen["peft"]["r"] == 4
+    assert not isinstance(target, PeftModel)
+    torch.testing.assert_close(logits, lora_checkpoint.adapted_logits, atol=1e-5, rtol=1e-4)
+    assert any("lora_A" in name for name, _ in target.named_parameters())
+
+
+def _rewrite_pack(lora_checkpoint, rename=lambda key: key, keep=lambda key: True):
+    from safetensors.torch import load_file
+    from safetensors.torch import save_file
+
+    path = lora_checkpoint.path / "default" / "adapter_model.safetensors"
+    tensors = load_file(path)
+    save_file({rename(key): value for key, value in tensors.items() if keep(key)}, path, metadata={"format": "pt"})
+
+
+def test_a_pack_saved_from_the_composite_model_is_applied_to_its_causal_lm(lora_checkpoint):
+    from arctic_platform.model.loaders.dflash2 import _load_dense_target
+
+    # The pack names the decoder model.language_model.*, as a composite checkpoint's adapter does.
+    _rewrite_pack(lora_checkpoint, rename=lambda key: key.replace("model.layers.", "model.language_model.layers.", 1))
+
+    target = _load_dense_target(str(lora_checkpoint.path), torch.float32, None).eval()
+    with torch.no_grad():
+        logits = target(input_ids=lora_checkpoint.ids).logits
+
+    torch.testing.assert_close(logits, lora_checkpoint.adapted_logits, atol=1e-5, rtol=1e-4)
+
+
+def test_a_pack_module_is_found_under_either_naming_of_the_decoder():
+    from arctic_platform.model.loaders.dflash2 import _pack_module_in
+
+    causal = {"model.layers.0.mlp.up_proj"}
+    composite = {"model.language_model.layers.0.mlp.up_proj"}
+
+    assert _pack_module_in("model.layers.0.mlp.up_proj", causal) == "model.layers.0.mlp.up_proj"
+    assert _pack_module_in("model.language_model.layers.0.mlp.up_proj", causal) == "model.layers.0.mlp.up_proj"
+    assert _pack_module_in("model.layers.0.mlp.up_proj", composite) == "model.language_model.layers.0.mlp.up_proj"
+    assert (
+        _pack_module_in("model.language_model.layers.0.mlp.up_proj", composite)
+        == "model.language_model.layers.0.mlp.up_proj"
+    )
+
+
+def test_a_pack_missing_part_of_its_adapter_is_refused_rather_than_half_applied(lora_checkpoint):
+    from arctic_platform.model.loaders.dflash2 import _load_dense_target
+
+    _rewrite_pack(lora_checkpoint, keep=lambda key: "layers.0." not in key)
+
+    with pytest.raises(ValueError, match="does not fit the target.*LoRA tensors it does not hold"):
+        _load_dense_target(str(lora_checkpoint.path), torch.float32, None)
+
+
+def test_a_pack_naming_a_module_the_target_lacks_is_refused(lora_checkpoint):
+    from arctic_platform.model.loaders.dflash2 import _load_dense_target
+
+    _rewrite_pack(lora_checkpoint, rename=lambda key: key.replace("layers.1.", "blocks.1.", 1))
+
+    with pytest.raises(ValueError, match="names a module the target does not have"):
+        _load_dense_target(str(lora_checkpoint.path), torch.float32, None)
+
+
+def test_a_pack_that_does_not_fit_the_target_is_refused(lora_checkpoint):
+    from peft import LoraConfig
+    from peft import get_peft_model
+
+    from arctic_platform.model.loaders.dflash2 import adapter_pack_of
+    from arctic_platform.model.loaders.dflash2 import load_adapter_pack
+
+    other = get_peft_model(
+        Qwen3ForCausalLM(tiny_target_config()), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"])
+    )
+
+    with pytest.raises(ValueError, match="does not fit the target"):
+        load_adapter_pack(other, adapter_pack_of(str(lora_checkpoint.path)))
