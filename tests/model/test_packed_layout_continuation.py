@@ -1066,6 +1066,30 @@ def test_custom_qwen3_5_moe_attention_reads_the_stash(monkeypatch):
         assert calls.pop() == (tokens, stale.tolist(), stale.tolist(), tokens, tokens)
 
 
+def test_qwen3_5_moe_packed_sdpa_segment_split_fails_closed_under_sharing():
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
+
+    def stop(*args, **kwargs):
+        raise _PastSegmentGuard
+
+    fake = SimpleNamespace(
+        config=SimpleNamespace(_attn_implementation="sdpa"),
+        embed_tokens=lambda ids: torch.zeros(*ids.shape, 4),
+        rotary_emb=stop,
+    )
+    batch, groups, _ = _batch()
+    shared, unshared = _layouts(batch, groups)
+    restarting = torch.tensor([[0, 1, 2, 0, 1, 2]])
+    ids = torch.zeros(1, 6, dtype=torch.long)
+    for layout, expected, match in (
+        (shared, ValueError, "Qwen3.5-MoE segment boundaries.*position_ids == 0"),
+        (unshared, _PastSegmentGuard, ""),
+    ):
+        with using_layout(_ap_attention(), layout):
+            with pytest.raises(expected, match=match):
+                Qwen3_5MoeModel.forward(fake, input_ids=ids, position_ids=restarting)
+
+
 @pytest.mark.parametrize(
     "module_path",
     [
