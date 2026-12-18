@@ -718,7 +718,7 @@ def test_pool_refuses_a_media_stream_before_any_worker():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("method", WEIGHT_METHODS[:3])
+@pytest.mark.parametrize("method", WEIGHT_METHODS)
 @pytest.mark.parametrize("strategy, mode", [("drain", "wait"), ("skip", "abort"), ("hotswap", None)])
 def test_drain_and_skip_pause_the_engines_around_the_sync(method, strategy, mode):
     """Calls sent straight to a worker skip the scheduler; only the engine can hold them off."""

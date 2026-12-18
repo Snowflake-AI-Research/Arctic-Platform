@@ -2198,6 +2198,8 @@ class ReplicaPool:
                 elif strategy == "skip":
                     for i in range(n):
                         self._scheduler.cancel_worker_inflight(i)
+                if strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._pause_generation_for_weight_sync(_STRATEGY_ENGINE_PAUSE[strategy], False)
             except BaseException:
                 if strategy == "drain" and not scheduler_was_paused:
                     self._scheduler.resume()
@@ -2237,11 +2239,15 @@ class ReplicaPool:
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            if strategy == "drain" and not scheduler_was_paused:
-                self._scheduler.resume()
-            elif strategy == "skip":
-                for index in available_workers:
-                    self._scheduler.mark_worker_available(index)
+            try:
+                if strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._resume_workers()
+            finally:
+                if strategy == "drain" and not scheduler_was_paused:
+                    self._scheduler.resume()
+                elif strategy == "skip":
+                    for index in available_workers:
+                        self._scheduler.mark_worker_available(index)
 
             per_worker = [
                 {"status": "error", "message": str(r)}
