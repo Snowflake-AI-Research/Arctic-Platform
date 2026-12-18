@@ -65,9 +65,7 @@ def shard_router_replay_keys(
         for window, metadata, group in zip(
             shard[packed_microbatches_key], shard[pack_meta_key], shard["mb_groups"], strict=True
         ):
-            position_ids = packing.batch_tensor(window, "position_ids", min_dims=2)
-            if position_ids is not None and position_ids.ndim == 3:
-                position_ids = position_ids[0]
+            position_ids = packing.row_position_ids(packing.batch_tensor(window, "position_ids", min_dims=2))
             pieces = packing.window_row_pieces(position_ids, metadata, sp_size, sp_rank)
             for row, positions in zip(group, pieces, strict=True):
                 if positions.numel():
