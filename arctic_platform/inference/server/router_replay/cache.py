@@ -432,8 +432,10 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 self._last_touched[sid] = now
             return dict(self._data)
 
-    def discard(self, sample_ids: Iterable[str]) -> int:
-        """Remove entries and suppress late inserts for absent exact ids."""
+    def discard(
+        self, sample_ids: Iterable[str], *, sent_snapshot: dict[str, torch.Tensor] | None = None,
+    ) -> int:
+        """Remove entries and suppress late inserts for absent exact ids. A send consumes only its snapshot."""
         sample_ids = list(sample_ids)
         lock_indexes = sorted(
             {
@@ -452,6 +454,8 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 self._expire_tombstones_locked(now)
                 for sid in sample_ids:
                     if sid in self._data:
+                        if sent_snapshot is not None and self._data[sid] is not sent_snapshot[sid]:
+                            continue
                         self._data.pop(sid)
                         self._remove_metadata_locked(sid)
                         removed += 1
@@ -505,6 +509,8 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
         now: float,
     ) -> tuple[int, list[_EvictionSummary]]:
         events: list[_EvictionSummary] = []
+        if new_bytes > self.max_bytes:
+            return projected, events  # No eviction can make this capture fit.
         if self.ttl_s > 0:
             ttl_event = _EvictionSummary(
                 reason="ttl",

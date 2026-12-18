@@ -94,10 +94,27 @@ def _experts_per_chunk(experts: nn.Module, num_chunks: int):
         return lambda: experts
     accs = {name: _ChunkGradTotal() for name in trainable}
     roots = {name: _ReleaseChunkGrad.apply(p, accs[name]) for name, p in trainable.items()}
+    names_by_id = {id(p): name for name, p in trainable.items()}
+    base = _unwrap_experts(experts)
 
     def chunk_experts():
         views = {name: _AddChunkGrad.apply(root, accs[name]) for name, root in roots.items()}
-        return lambda *args, **kwargs: torch.func.functional_call(experts, views, args, kwargs)
+
+        def call(*args, **kwargs):
+            factors = getattr(base, "_ap_lora_ab", None)
+            if factors is None:
+                return torch.func.functional_call(experts, views, args, kwargs)
+            # Unfused expert LoRA stores direct references that functional_call does not replace.
+            base._ap_lora_ab = {
+                key: (views.get(names_by_id.get(id(a)), a), views.get(names_by_id.get(id(b)), b), rank, scaling)
+                for key, (a, b, rank, scaling) in factors.items()
+            }
+            try:
+                return torch.func.functional_call(experts, views, args, kwargs)
+            finally:
+                base._ap_lora_ab = factors
+
+        return call
 
     return chunk_experts
 
@@ -716,6 +733,23 @@ class TokenChoiceTopKRouter(nn.Module):
         """Route ``ROUTER_REPLAY_FRESH`` tokens in ``routed_experts`` with this router's own gate."""
         self.fresh_replay_routing = True
 
+    def gate_logits(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fp32_logits:
+            # Autocast would run the GEMM in bf16 despite the fp32 operands.
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return F.linear(x.float(), self.gate.weight.float())
+        return self.gate(x)
+
+    def route_scores(self, logits: torch.Tensor) -> torch.Tensor:
+        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
+        if self.score_func == "sigmoid":
+            return torch.sigmoid(logits.to(torch.float32))
+        if self.score_func == "softmax":
+            return F.softmax(logits.to(torch.float32), dim=1)
+        if self.score_func == "sqrtsoftplus":
+            return F.softplus(logits.to(torch.float32)).sqrt()
+        raise NotImplementedError(f"Unknown score function {self.score_func}")
+
     def forward(
         self, x: torch.Tensor, expert_bias: torch.Tensor | None = None, routed_experts: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -723,22 +757,7 @@ class TokenChoiceTopKRouter(nn.Module):
         assert (
             routed_experts is None or routed_experts.shape[-1] == self.top_k
         ), f"routed_experts shape: {routed_experts.shape}, top_k: {self.top_k}"
-        if self.fp32_logits:
-            # Autocast would run the GEMM in bf16 despite the fp32 operands.
-            with torch.autocast(device_type=x.device.type, enabled=False):
-                scores = F.linear(x.float(), self.gate.weight.float())
-        else:
-            scores = self.gate(x)
-
-        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
-        if self.score_func == "sigmoid":
-            scores = torch.sigmoid(scores.to(torch.float32))
-        elif self.score_func == "softmax":
-            scores = F.softmax(scores.to(torch.float32), dim=1)
-        elif self.score_func == "sqrtsoftplus":
-            scores = F.softplus(scores.to(torch.float32)).sqrt()
-        else:
-            raise NotImplementedError(f"Unknown score function {self.score_func}")
+        scores = self.route_scores(self.gate_logits(x))
 
         # top scores shape (bs*slen, top_k)
         # NOTE: The expert_bias is only used for routing. The gating value
@@ -1030,6 +1049,13 @@ class MoE(nn.Module):
             and torch.is_grad_enabled()
             and self.combine_replay is None
         )
+        # Combine replay keeps the chunk collectives out of any checkpoint; the local experts can still recompute.
+        checkpoint_experts = (
+            self.checkpoint_dispatch_chunks
+            and self.deepep_token_chunk_size is not None
+            and torch.is_grad_enabled()
+            and self.combine_replay is not None
+        )
         if self.combine_replay is not None and self.ep_comm_backend in ("uccl", "deepep"):
             self.combine_replay.start()
             combine_kwargs["replay"] = self.combine_replay
@@ -1054,11 +1080,19 @@ class MoE(nn.Module):
             # down projection; combine then only sums.
             scores = dispatch_state.permuted_scores
             call_experts = chunk_experts()
-            routed_output = (
-                call_experts(hidden_states, num_tokens_per_expert, scores)
-                if checkpoint_chunks
-                else self._run_local_routed_experts(hidden_states, num_tokens_per_expert, scores, call_experts)
-            )
+            if checkpoint_chunks:
+                routed_output = call_experts(hidden_states, num_tokens_per_expert, scores)
+            elif checkpoint_experts:
+                routed_output = checkpoint(
+                    self._run_local_routed_experts,
+                    hidden_states,
+                    num_tokens_per_expert,
+                    scores,
+                    call_experts,
+                    use_reentrant=False,
+                )
+            else:
+                routed_output = self._run_local_routed_experts(hidden_states, num_tokens_per_expert, scores, call_experts)
             # Keep combine outside the checkpointed routed-expert region so
             # selective AC only recomputes local expert matmuls.
             return combine_tokens(routed_output, replace(dispatch_state, permuted_scores=None), **combine_kwargs)
