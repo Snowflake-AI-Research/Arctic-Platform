@@ -147,10 +147,11 @@ correctness = [
 
 # qwen3.5 and other models that use GDN attention layers need this for much better perf.
 # Prefix sharing's conv carry and initial_state handoff are verified on GPU on these releases
-# (tests/model/test_gated_delta_continuation_gpu.py; flash-linear-attention 0.6.1 passes too, see
-# VERIFIED_KERNEL_VERSIONS in gated_delta_net.py); flash-linear-attention 0.6.0 pins fla-core==0.6.0.
+# (tests/model/test_gated_delta_continuation_gpu.py passes on flash-linear-attention 0.6.0 and 0.6.1, see
+# VERIFIED_KERNEL_VERSIONS in gated_delta_net.py); flash-linear-attention 0.6.1 pins fla-core==0.6.1 and is the
+# release dss-platform pins.
 gdn = [
-    "flash-linear-attention==0.6.0",
+    "flash-linear-attention==0.6.1",
     "causal-conv1d==1.7.0",
 ]
 
