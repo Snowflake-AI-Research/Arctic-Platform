@@ -15,6 +15,7 @@ from arctic_platform.inference.server.router_replay.all2all import (
     _compute_plan,
     _PerRankManifest,
 )
+from arctic_platform.inference.server.router_replay.cache import RouterReplayCacheFull
 
 
 def _tensor(seq_len: int = 4, n_layers: int = 2, top_k: int = 2, base: int = 1) -> torch.Tensor:
@@ -55,6 +56,51 @@ def test_tx_cache_evicts_lru_when_full(monkeypatch):
     assert "sid-2" in cache
     assert cache.stats()["bytes_in_use"] == bytes_one
     assert cache.stats()["n_evicted_lru"] == 1
+
+
+def test_tx_rejects_an_oversized_capture_without_evicting_an_existing_capture():
+    one = _tensor(seq_len=4).to(torch.uint8)
+    cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=one.numel())
+    cache.put_new("rr1:kept", one)
+
+    with pytest.raises(RouterReplayCacheFull):
+        cache.put_new("rr1:oversized", _tensor(seq_len=5))
+
+    assert cache.held_sample_ids() == ["rr1:kept"]
+    assert torch.equal(cache.get("rr1:kept").tensor(), one)
+
+
+@pytest.mark.parametrize("remove", ["discard", "clear"])
+def test_borrowed_prefix_remains_charged_after_removal(remove):
+    cache = RouterReplayCacheTX("cpu", max_bytes=16)
+    cache.put("parent", torch.zeros((12, 1, 1), dtype=torch.uint8))
+    first = cache.acquire_prefix("parent")
+    second = cache.acquire_prefix("parent")
+    if remove == "discard":
+        cache.discard(["parent"])
+    else:
+        cache.clear()
+    assert cache.stats()["bytes_in_use"] == 12
+    with pytest.raises(RouterReplayCacheFull):
+        cache.put("new", torch.zeros((8, 1, 1), dtype=torch.uint8))
+    cache.release_prefix(first)
+    assert cache.stats()["bytes_in_use"] == 12
+    cache.release_prefix(second)
+    assert cache.stats()["bytes_in_use"] == 0
+    cache.put("new", torch.zeros((8, 1, 1), dtype=torch.uint8))
+    assert cache.stats()["bytes_in_use"] == 8
+
+
+def test_eviction_does_not_free_a_borrowed_prefix(monkeypatch):
+    monkeypatch.setenv("ARCTIC_ROUTER_REPLAY_TX_EVICT_MIN_AGE_S", "0")
+    cache = RouterReplayCacheTX("cpu", max_bytes=8)
+    cache.put("parent", torch.zeros((4, 1, 1), dtype=torch.uint8))
+    prefix = cache.acquire_prefix("parent")
+    cache.put("other", torch.ones((4, 1, 1), dtype=torch.uint8))
+    cache.put("new", torch.ones((4, 1, 1), dtype=torch.uint8))
+    assert "parent" not in cache and cache.stats()["bytes_in_use"] == 8
+    cache.release_prefix(prefix)
+    assert cache.stats()["bytes_in_use"] == 4
 
 
 def test_tx_cache_logs_lru_eviction(monkeypatch, caplog):
@@ -305,8 +351,9 @@ def test_tx_cache_discard_cannot_complete_during_same_id_materialization(
     assert errors == []
     assert not put_thread.is_alive()
     assert not discard_thread.is_alive()
-    assert events == ["materialized", "put_done", "discard_done"]
+    assert events[0] == "materialized" and set(events[1:]) == {"put_done", "discard_done"}
     assert sample_id not in cache
+    assert cache.stats()["n_put"] == 1 and cache.stats()["n_discard"] == 1
     assert cache.stats()["n_evicted_lru"] == 0
 
 

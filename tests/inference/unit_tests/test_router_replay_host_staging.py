@@ -7,6 +7,9 @@ its copy out finished, delivers wrong bytes here as it would on a GPU.
 
 import contextlib
 import itertools
+import weakref
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -122,12 +125,14 @@ def sim(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: send_stream)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: SIM.log.append(("empty_cache",)))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (4096, 1 << 30))
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda *_: 4096)
     return SIM
 
 
 class _PG:
     def __init__(self, peers):
         self.peers = list(peers)
+        self.store = SimpleNamespace(timeout=timedelta(seconds=300), check=lambda keys: False)
 
     def all_gather_obj(self, mine):
         return [mine if m.rank == mine.rank else m for m in self.peers]
@@ -277,10 +282,9 @@ def test_captures_stored_during_a_send_stay_and_the_wire_carries_the_snapshot(si
     group.send(tx)
 
     assert _same_fuses(group.nccl.fuses, expected) and len(group.nccl.fuses) == 3
-    assert sorted(tx.held_sample_ids()) == (["a", "rr1:late"] if send_while_generating else ["rr1:late"])
+    assert sorted(tx.held_sample_ids()) == ["a", "rr1:late"]
     assert torch.equal(tx.get("rr1:late").tensor(), late)
-    if send_while_generating:
-        assert torch.equal(tx.get("a").tensor(), newer)
+    assert torch.equal(tx.get("a").tensor(), newer)
 
 
 @pytest.mark.parametrize("rows", [2, 5], ids=["routing rows only", "wider capture"])
@@ -317,6 +321,39 @@ def test_a_continuation_sends_the_manifest_and_bytes_of_the_flat_capture_it_repl
     (chain_manifest, chain_fuses), (flat_manifest, flat_fuses) = sent
     assert chain_manifest == flat_manifest
     assert _same_fuses(chain_fuses, flat_fuses) and sum(len(f) for f in flat_fuses) == 4
+
+
+def test_gpu_cache_bounds_flattened_captures_across_receivers(sim, monkeypatch):
+    tx = RouterReplayCacheTX("cpu", 1024)
+    tx.put("parent", torch.ones((1, 2, 2), dtype=torch.uint8))
+    tx.put("child", torch.full((1, 2, 2), 2, dtype=torch.uint8), prefix=tx.get("parent"))
+    snapshot = tx.snapshot()
+    group = RouterReplayGroup(
+        role="sender", rank=4, world_size=5, pg=_PG([]), nccl=_NCCL(),
+        device=torch.device("cuda:0"), staging_bytes=16,
+    )
+    manifest = group._build_send_manifest(snapshot, cache_device=group.device)
+    receivers = [_receiver_manifest(i, ["child"]) for i in range(4)]
+    plan, missing = _compute_plan([*receivers, manifest])
+    rounds = _plan_rounds([*receivers, manifest], plan)
+    assert not missing and [sum(op.nbytes for op in ops) for ops in rounds] == [16, 16]
+
+    original = type(snapshot["child"]).tensor
+    flattened = []
+    peak = 0
+
+    def track(capture, *args):
+        nonlocal peak
+        value = original(capture, *args)
+        flattened.append(weakref.ref(value))
+        peak = max(peak, sum(t.nbytes for ref in flattened if (t := ref()) is not None))
+        return value
+
+    monkeypatch.setattr(type(snapshot["child"]), "tensor", track)
+    group.device = torch.device("cpu")
+    group._run_data_exchange_send(rounds, snapshot, budget=manifest.staging_bytes, stage_from_host=False)
+    assert peak == 16
+    assert sum(len(fuse) for fuse in group.nccl.fuses) == 4
 
 
 def test_a_sender_holding_nothing_needed_still_joins_every_fuse(sim):
@@ -427,9 +464,9 @@ def test_budget_comes_from_free_device_memory_unless_set(sim, monkeypatch):
     monkeypatch.delenv("ARCTIC_ROUTER_REPLAY_STAGING_BYTES", raising=False)
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     tx.put("rr1:a", torch.zeros((1, 2, 2), dtype=torch.uint8))
-    auto = RouterReplayGroup(role="sender", rank=1, world_size=2, pg=None, nccl=None, device=torch.device("cuda:0"))
+    auto = RouterReplayGroup(role="sender", rank=1, world_size=2, pg=_PG([]), nccl=None, device=torch.device("cuda:0"))
     explicit = RouterReplayGroup(
-        role="sender", rank=1, world_size=2, pg=None, nccl=None, device=torch.device("cuda:0"), staging_bytes=1234,
+        role="sender", rank=1, world_size=2, pg=_PG([]), nccl=None, device=torch.device("cuda:0"), staging_bytes=1234,
     )
 
     assert auto._build_send_manifest(tx.snapshot(), cache_device=tx.device).staging_bytes == 4096 // 4

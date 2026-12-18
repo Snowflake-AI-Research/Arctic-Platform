@@ -1,5 +1,7 @@
 import logging
 import pickle
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +11,7 @@ from arctic_platform.inference.server.router_replay import (
     RouterReplayCacheTX,
     RouterReplayMissingError,
 )
+from arctic_platform.inference.server.router_replay import all2all
 from arctic_platform.inference.server.router_replay.all2all import (
     RouterReplayGroup,
     _compute_plan,
@@ -61,6 +64,7 @@ class _FakePG:
 
     def __init__(self, peers):
         self._peers = list(peers)
+        self.store = SimpleNamespace(timeout=timedelta(seconds=300), check=lambda keys: False)
 
     def all_gather_obj(self, mine):
         return [mine if m.rank == mine.rank else m for m in self._peers]
@@ -101,6 +105,23 @@ def _group(role, rank, peers, nccl=None, device="cpu", staging_bytes=None):
         device=torch.device(device),
         staging_bytes=staging_bytes,
     )
+
+
+def test_preflight_counts_only_flattened_gpu_captures_with_new_peers():
+    sender = _PerRankManifest(
+        role="sender", rank=1, free_bytes=8, materialized_ids=["child"],
+        supports_materialized_preflight=True,
+    )
+    receiver = _PerRankManifest(role="receiver", rank=0, supports_materialized_preflight=True)
+    rounds = [
+        [all2all._TransferOp(1, 0, "flat", (40,))],
+        [all2all._TransferOp(1, 0, "child", (8,))],
+    ]
+    assert all2all._unfit_senders([receiver, sender], rounds) == []
+    too_large = [[all2all._TransferOp(1, 0, "child", (9,))]]
+    assert all2all._unfit_senders([receiver, sender], too_large)
+    receiver.supports_materialized_preflight = False
+    assert all2all._unfit_senders([receiver, sender], rounds)
 
 
 @pytest.fixture(autouse=True)
@@ -259,6 +280,7 @@ def test_uint16_ids_cross_as_bytes_and_land_exact():
     tx.put("rr1:a", ids)
     sender = _group("sender", 1, [_receiver(0, ["rr1:a"]), _sender(1, [])])
     peers = [_receiver(0, ["rr1:a"]), sender._build_send_manifest(tx.snapshot())]
+    peers[1].supports_completion_barrier = False  # The loopback peer does not run concurrently.
     sender.send(tx)
     [(dst, wire)] = sender.nccl.sent
     rx = RouterReplayCacheRX(device=torch.device("cpu"), max_bytes=1 << 20)
@@ -346,7 +368,8 @@ def test_plan_is_one_round_without_a_budget_or_with_a_peer_that_predates_rounds(
     assert _plan_rounds(manifests, plan) == [plan]
 
 
-def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device():
+def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device(monkeypatch):
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 5678)
     group = _group("sender", 1, [], device="cuda:0", staging_bytes=1234)
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
 
@@ -355,6 +378,7 @@ def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device():
     receiver = _group("receiver", 0, [])._build_recv_manifest([])
 
     assert (host.staging_bytes, on_device.staging_bytes) == (1234, None)
+    assert (host.free_bytes, on_device.free_bytes) == (5678, None)
     assert host.supports_staged_rounds and on_device.supports_staged_rounds
     assert all(m.supports_active_sender_budgets for m in (host, on_device, receiver))
 

@@ -14,14 +14,29 @@
 # limitations under the License.
 
 import os
+from collections.abc import Mapping
 from typing import Any
 
 # import itertools
 import torch
 
 from arctic_platform.common.registry import is_declared_summed_metric
+from arctic_platform.common.training_metrics import fold_metric_pairs
 
 from .server_models import resolve_parallelism_degree
+
+
+def contains_media(batch_data: Any) -> bool:
+    """Whether a batch or a list of microbatches contains media leaves."""
+    from arctic_platform.common.packing import MEDIA_BYTES_KEYS
+    from arctic_platform.common.packing import registered_media_keys
+
+    if isinstance(batch_data, list):
+        return any(contains_media(microbatch) for microbatch in batch_data)
+    if not isinstance(batch_data, Mapping):
+        return False
+    keys = registered_media_keys() | set(MEDIA_BYTES_KEYS.values())
+    return any(batch_data.get(key) is not None for key in keys)
 
 
 def dp_sp_world_size(world_size: int, sp_size: int = 1) -> int:
@@ -293,6 +308,30 @@ def split_dict(d: dict, num_chunks: int) -> list[dict]:
     return [{k: split_vals[k][i] for k in d} for i in range(num_chunks)]
 
 
+def split_media_batch(d: dict, num_chunks: int, spec, spatial_merge_size: int | None) -> list[dict]:
+    """``split_dict`` for a batch whose top-level media leaves follow its rows, by the model's media ``spec``.
+
+    Every other leaf is cut by its first dimension as ``split_dict`` cuts it. The media leaves count patches and
+    items, not rows, so each chunk instead gets the images and videos of its own rows, their row ids renumbered to
+    the chunk (``select_media_rows``).
+    """
+    from arctic_platform.common.packing import batch_num_rows
+    from arctic_platform.common.packing import select_media_rows
+    from arctic_platform.common.packing import split_media
+
+    rest, media = split_media(d, spec=spec)
+    chunks = split_dict(rest, num_chunks)
+    if not media:
+        return chunks
+    n_rows = batch_num_rows(rest)
+    if n_rows is None:
+        raise ValueError("splitting a batch with media needs 2D input_ids to count its rows")
+    for chunk, (start, end) in zip(chunks, _row_bounds(n_rows, num_chunks)):
+        rows = torch.arange(start, end, dtype=torch.long)
+        chunk.update(select_media_rows(media, rows, n_rows, spec=spec, spatial_merge_size=spatial_merge_size))
+    return chunks
+
+
 def _flatten_assignment(assignment: list[list[int]] | None) -> list[int] | None:
     if assignment is None:
         return None
@@ -334,6 +373,28 @@ def reconstruct_position_ids_(batch_data: dict) -> None:
         )
     attention_mask_long = attention_mask.to(torch.long)
     batch_data["position_ids"] = (attention_mask_long.cumsum(dim=-1) - 1).clamp_(min=0) * attention_mask_long
+
+
+def _refuse_media_split(batch_data) -> None:
+    """Refuse to cut a batch with media leaves across DP workers.
+
+    The cutter slices every tensor by its first dimension, but media leaves count patches (``pixel_values``) or
+    items (grids, row ids) rather than rows, and row ids are global to the batch: a cut would hand each worker
+    pixels and grids of other rows. A caller that splits a media batch by its rows first (``select_rows`` and
+    ``select_media_rows`` in ``common.packing``, as a service's dispatch does) sends each worker its own batch.
+    """
+    from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import registered_media_keys
+
+    media_keys = registered_media_keys()
+    microbatches = batch_data if isinstance(batch_data, list) else [batch_data]
+    keys = sorted({key for mb in microbatches if isinstance(mb, dict) for key in mb if key in media_keys})
+    if keys:
+        raise MediaBatchError(
+            f"this server splits a batch across DP workers by its first dimension, which media leaves {keys} do not"
+            " share: split a media batch by its rows before sending it (select_rows and select_media_rows), or use"
+            " one worker"
+        )
 
 
 def sequence_parallel_worker_groups(worker_info: list[dict] | None, num_workers: int, sp_size: int) -> list[list[int]]:
@@ -419,6 +480,8 @@ def _split_batch(
 
     reorder_indices = None
     meta_data = dict(meta_data)
+    if dp_size > 1:
+        _refuse_media_split(batch_data)
     meta_data.update(dp_size=dp_size)
 
     if isinstance(batch_data, list):
@@ -570,21 +633,7 @@ def combine_metric_shards(shards_list: list[dict]) -> dict:
     out: dict = {}
     # First, fold any paired ``.sum`` / ``.tokens`` keys into their base name
     # as a token-weighted global mean.
-    paired_bases: set[str] = set()
-    for k in numeric_totals:
-        if k.endswith(_METRIC_PAIR_SUM_SUFFIX):
-            base = k[: -len(_METRIC_PAIR_SUM_SUFFIX)]
-            tokens_key = base + _METRIC_PAIR_TOKENS_SUFFIX
-            if tokens_key in numeric_totals:
-                paired_bases.add(base)
-
-    for base in paired_bases:
-        sum_total = numeric_totals[base + _METRIC_PAIR_SUM_SUFFIX]
-        tokens_total = numeric_totals[base + _METRIC_PAIR_TOKENS_SUFFIX]
-        # Empty mini-batch (no valid tokens) is logged as 0.0; downstream
-        # reducers (np.mean / np.sum across the 4 mini-batches in the verl
-        # mini-batch loop) handle that case naturally.
-        out[base] = (sum_total / tokens_total) if tokens_total > 0 else 0.0
+    paired_bases = fold_metric_pairs(shards_list, out)
 
     # Then carry over any non-paired numeric keys as a simple mean across
     # the shards that contributed (matches the common case where a metric

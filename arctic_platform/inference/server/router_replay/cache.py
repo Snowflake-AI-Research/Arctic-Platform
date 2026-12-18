@@ -137,7 +137,7 @@ class _EvictionSummary:
 class _RouterReplayCacheBase:
     """Shared put / get / pop / discard / stats backbone.
 
-    A side dict counts the entries holding each chunk, so ``max_bytes``
+    A side dict counts entries and active requests holding each chunk, so ``max_bytes``
     accounting counts a shared chunk once.
     A single ``threading.Lock`` guards the dicts (vLLM async loop + per-step
     NCCL task; contention is low). Tensor copy runs outside the lock.
@@ -148,7 +148,7 @@ class _RouterReplayCacheBase:
         self.max_bytes = int(max_bytes)
         self._lock = threading.Lock()
         self._data: dict[str, ChunkedCapture] = {}
-        self._refs: dict[int, int] = {}  # id(chunk) -> entries holding it; an entry keeps its chunks alive
+        self._refs: dict[int, int] = {}  # id(chunk) -> entries and requests holding it
         self._created_at: dict[str, float] = {}
         self._last_touched: dict[str, float] = {}
         self._bytes_in_use: int = 0
@@ -289,11 +289,11 @@ class _RouterReplayCacheBase:
         """
         with self._lock:
             removed = len(self._data)
+            freed = sum(self._release_locked(capture) for capture in self._data.values())
             self._data.clear()
-            self._refs.clear()
             self._created_at.clear()
             self._last_touched.clear()
-            self._bytes_in_use = 0
+            self._bytes_in_use -= freed
         return removed
 
     # ------------------------------------------------------------------
@@ -427,7 +427,7 @@ class _RouterReplayCacheBase:
             )
 
     def _hold_locked(self, capture: ChunkedCapture) -> int:
-        """One more entry holds each chunk; returns the bytes of chunks no entry held before."""
+        """One more holder per chunk; return the bytes of newly held chunks."""
         added = 0
         for chunk in capture.chunks:
             held = self._refs.get(id(chunk), 0)
@@ -436,7 +436,7 @@ class _RouterReplayCacheBase:
         return added
 
     def _release_locked(self, capture: ChunkedCapture) -> int:
-        """One fewer entry holds each chunk; returns the bytes of chunks no entry holds now."""
+        """One fewer holder per chunk; return the bytes of newly unheld chunks."""
         freed = 0
         for chunk in capture.chunks:
             held = self._refs.pop(id(chunk)) - 1
@@ -483,6 +483,18 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
     def _coerce(self, value: torch.Tensor | np.ndarray, *, non_blocking: bool = True) -> torch.Tensor:
         return super()._coerce(value, non_blocking=non_blocking and not self.send_while_generating)
 
+    def acquire_prefix(self, sample_id: str) -> ChunkedCapture:
+        """Keep a request's prefix counted until it completes, even if its entry is evicted."""
+        with self._lock:
+            capture = self._data[sample_id]
+            self._last_touched[sample_id] = time.monotonic()
+            self._bytes_in_use += self._hold_locked(capture)
+            return capture
+
+    def release_prefix(self, capture: ChunkedCapture) -> None:
+        with self._lock:
+            self._bytes_in_use -= self._release_locked(capture)
+
     def put_new(
         self, sample_id: str, value: torch.Tensor | np.ndarray, *, prefix: ChunkedCapture | None = None
     ) -> None:
@@ -509,11 +521,10 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 self._last_touched[sid] = now
             return dict(self._data)
 
-    def discard(self, sample_ids: Iterable[str], *, snapshot: Mapping[str, ChunkedCapture] | None = None) -> int:
-        """Remove entries and suppress late inserts for absent exact ids.
-
-        With ``snapshot`` (from :meth:`snapshot`), an entry stored under a listed id since then stays.
-        """
+    def discard(
+        self, sample_ids: Iterable[str], *, sent_snapshot: Mapping[str, ChunkedCapture] | None = None,
+    ) -> int:
+        """Remove entries and suppress late inserts for absent exact ids. A send consumes only its snapshot."""
         sample_ids = list(sample_ids)
         lock_indexes = sorted(
             {
@@ -532,7 +543,7 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
                 self._expire_tombstones_locked(now)
                 for sid in sample_ids:
                     if sid in self._data:
-                        if snapshot is not None and self._data[sid] is not snapshot.get(sid):
+                        if sent_snapshot is not None and self._data[sid] is not sent_snapshot.get(sid):
                             continue
                         self._remove_locked(sid)
                         removed += 1
@@ -556,12 +567,12 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
     def clear(self) -> int:
         with self._lock:
             removed = len(self._data)
+            freed = sum(self._release_locked(capture) for capture in self._data.values())
             self._data.clear()
-            self._refs.clear()
             self._created_at.clear()
             self._last_touched.clear()
             self._tombstones.clear()
-            self._bytes_in_use = 0
+            self._bytes_in_use -= freed
         return removed
 
     def _suppress_put_new_locked(self, sample_id: str, now: float) -> bool:
@@ -586,6 +597,8 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
         now: float,
     ) -> tuple[int, list[_EvictionSummary]]:
         events: list[_EvictionSummary] = []
+        if new_bytes > self.max_bytes:
+            return projected, events  # No eviction can make this capture fit.
         if self.ttl_s > 0:
             ttl_event = _EvictionSummary(
                 reason="ttl",

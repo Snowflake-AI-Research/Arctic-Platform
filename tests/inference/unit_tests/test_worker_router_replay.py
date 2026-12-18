@@ -13,12 +13,12 @@ from torch.utils._pytree import tree_leaves
 import arctic_platform.inference.server.worker as worker_module
 from arctic_platform.inference.server import router_replay
 from arctic_platform.inference.server.router_replay import RouterReplayCacheTX
+from arctic_platform.inference.server.engine_builder import _pop_router_replay_engine_kwargs
 from arctic_platform.inference.server.worker import (
     InferenceWorker,
     WorkerLifecycleState,
     _has_string_stop,
     _normalize_stop_token_sequences,
-    _pop_router_replay_engine_kwargs,
     _result_from_output,
 )
 from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
@@ -27,6 +27,35 @@ from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import Request
 
 FORCED_ROUTES_KEY = "dss_router_replay_forced_routes"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_releases_an_evicted_prefix():
+    cache = RouterReplayCacheTX("cpu", max_bytes=16)
+    cache.put("parent", torch.ones((4, 1, 1), dtype=torch.uint8))
+    worker = InferenceWorker()
+    worker.state = WorkerLifecycleState.READY
+    worker._router_replay_tx = cache
+    worker._force_routes_enabled, worker._route_layers = True, 1
+    started = asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    worker._generate_once = generate
+    task = asyncio.create_task(worker.generate(
+        [1, 2, 3, 4, 5],
+        {"max_tokens": 1, "dss_sample_id": "trajectory", "dss_router_replay_id": "child",
+         "extra_args": {"dss_router_replay_prefix_id": "parent"}},
+    ))
+    await asyncio.wait_for(started.wait(), 2)
+    cache.discard(["parent"])
+    assert cache.stats()["bytes_in_use"] == 4
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cache.stats()["bytes_in_use"] == 0
 
 
 class _Cache:
@@ -181,7 +210,7 @@ def test_a_request_naming_its_previous_capture_keeps_those_routes_on_the_positio
     # Turn 1: prompt 3 ids, decodes 2 (capture rows 0-3, decode routes 12, 13 at 2-3). Turn 2 re-prefills rows 2-3,
     # whose block turn 1 never completed, so its engine capture holds its own prefill routes 22, 23 there.
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
     worker._force_routes_enabled, worker._route_layers = True, 1
     engine_params = []
@@ -281,7 +310,7 @@ def test_a_continuation_allocates_for_its_own_rows_and_the_prefix_routing_rows_n
     # A capture of 63 rows per position, 3 of them routing rows: a 16,384-position prefix is 4.1 MB.
     layers, width, prefix_len, own_len = 3, 63, 16384, 256
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 30)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
     worker._force_routes_enabled, worker._route_layers = force_routes, layers
     rows = np.random.default_rng(0).integers(0, 1 << 16, (prefix_len + own_len, width, 2), dtype=np.uint16)
@@ -320,9 +349,12 @@ def test_a_continuation_allocates_for_its_own_rows_and_the_prefix_routing_rows_n
 
 @pytest.mark.parametrize("width", [1, 2], ids=["routes", "routes+further"])  # rows per position; one routes
 @pytest.mark.parametrize("has_parent", [False, True], ids=["first-turn", "continuation"])
-def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent, width):
+def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_parent, width, monkeypatch):
+    import vllm.envs
+
+    monkeypatch.setattr(vllm.envs, "VLLM_USE_FUSED_MOE_GROUPED_TOPK", False)
     ensure_router_replay_vllm_patches()
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state, worker._force_routes_enabled, worker._route_layers = WorkerLifecycleState.READY, True, 1
     cache = worker._router_replay_tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     parent = np.arange(2 * width * 2, dtype=np.uint16).reshape(2, width, 2) + 260
@@ -333,6 +365,8 @@ def test_resumed_decode_replays_only_the_accepted_rows_past_its_actual_hit(has_p
         prompt = prompt_input["prompt_token_ids"]
         req = Request(request_id, prompt, params, None)
         connector = object.__new__(AuxOutputSchedulerConnector)
+        connector._computed_from = {}
+        connector._block_size = connector._hash_block_size = 16
         req.num_computed_tokens = 2
         first = NewRequestData.from_request(req, (), prompt)
         assert not (first.sampling_params.extra_args or {}).get(FORCED_ROUTES_KEY)
@@ -418,7 +452,7 @@ def test_router_replay_staging_bytes_must_be_a_positive_integer(staging_bytes):
 @pytest.mark.parametrize("cache_device,expected", [(None, "cuda:0"), ("cuda", "cuda:0"), ("cpu", "cpu")])
 def test_tx_cache_is_placed_on_the_configured_device(monkeypatch, cache_device, expected):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     router_kwargs = {"router_replay_max_cache_bytes": 1 << 20}
     if cache_device is not None:
         router_kwargs["router_replay_cache_device"] = cache_device
@@ -437,11 +471,13 @@ def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generatin
     loop_ran = threading.Event()
 
     class _Group:
+        device = torch.device("cpu")
+
         def send(self, tx):
             return {"tensors_sent": 0, "loop_ran_during_send": loop_ran.wait(timeout=0.5)}
 
     async def run():
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         engine_kwargs = {"router_replay_cache_device": "cpu"}
         engine_kwargs["router_replay_send_while_generating"] = send_while_generating
         router_kwargs = _pop_router_replay_engine_kwargs(engine_kwargs)
@@ -453,12 +489,12 @@ def test_a_send_while_generating_leaves_the_event_loop_free(send_while_generatin
         await other_work
         return result["loop_ran_during_send"]
 
-    assert asyncio.run(run()) is send_while_generating
+    assert asyncio.run(run()) is True
 
 
 @pytest.mark.asyncio
 async def test_close_waits_for_a_send_even_if_its_caller_is_cancelled():
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker._maybe_init_router_replay_tx(
         {"enable_return_routed_experts": True},
         {"router_replay_cache_device": "cpu", "router_replay_send_while_generating": True},
@@ -473,7 +509,7 @@ async def test_close_waits_for_a_send_even_if_its_caller_is_cancelled():
         assert not closed
         return {"tensors_sent": 0}
 
-    worker._router_replay_group = SimpleNamespace(send=send, close=lambda: closed.append(True))
+    worker._router_replay_group = SimpleNamespace(send=send, close=lambda: closed.append(True), device=torch.device("cpu"))
     replay = asyncio.create_task(worker.send_router_replay())
     try:
         await asyncio.wait_for(started.wait(), 2)
@@ -495,7 +531,7 @@ def test_nccl_init_keeps_a_host_tx_cache_and_its_entries(monkeypatch):
     monkeypatch.setattr(router_replay, "init_router_replay_group", lambda **kw: groups.append(kw) or "group")
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     tx.put("rr1:a", torch.ones(4, 2, 2, dtype=torch.uint8))
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker._router_replay_tx = tx
     worker._router_replay_tx_on_host = True
     worker._router_replay_staging_bytes = 1 << 23

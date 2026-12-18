@@ -129,6 +129,9 @@ class _RecordingScheduler:
         self.paused = False
         self.events.append("scheduler.resume")
 
+    def dead_worker_indices(self):
+        return []
+
     async def drain(self):
         self.events.append("scheduler.drain")
 
@@ -336,12 +339,13 @@ def test_router_replay_after_partial_sleep_failure_leaves_no_engine_frozen():
         (False, True, r"Failed to resume inference workers \[1\]"),
     ],
 )
-def test_router_replay_failure_never_reopens_scheduling_onto_a_frozen_engine(
+def test_router_replay_failure_excludes_workers_that_failed_to_resume(
     freeze_fails, resume_fails, error,
 ):
     async def run():
         events = []
         pool = _recording_pool(events, {"status": "ok"}, {"status": "ok"})
+        pool._scheduler = Scheduler(pool._workers, capacity=1)
         if freeze_fails:
             pool._workers[1].freeze_generation = _failing(events, "freeze_generation", 1)
         if resume_fails:
@@ -354,7 +358,10 @@ def test_router_replay_failure_never_reopens_scheduling_onto_a_frozen_engine(
 
         assert {"resume_generation:0", "resume_generation:1"} <= set(events)
         assert not pool._workers[0].engine_paused
-        assert pool._scheduler.paused is resume_fails
+        assert not pool._scheduler.paused
+        assert pool._scheduler.is_worker_available(0)
+        assert pool._scheduler.is_worker_available(1) is not resume_fails
+        assert pool._scheduler.dead_worker_indices() == []
         sent = any(event.startswith("send_router_replay") for event in events)
         assert sent is not freeze_fails
 
@@ -396,7 +403,7 @@ def test_router_replay_sends_without_waiting_for_inflight_requests():
             worker.abort_stream.remote.assert_not_awaited()
             unary_release.set()
             stream_release.set()
-            assert await asyncio.wait_for(unary, 1) == {"text": "done"}
+            assert await asyncio.wait_for(unary, 1) == {"text": "done", "replica_id": 0}
             assert (await asyncio.wait_for(stream_result, 1))[-1]["type"] == "completed"
         finally:
             unary_release.set()
@@ -443,7 +450,8 @@ def test_router_replay_queues_after_pause_unary_and_streaming_requests():
             await asyncio.wait_for(replay, 1)
 
             assert await asyncio.wait_for(unary, 1) == {
-                "text": "queued request completed"
+                "text": "queued request completed",
+                "replica_id": 0,
             }
             stream_release.set()
             events = await asyncio.wait_for(stream_result, 1)
@@ -506,13 +514,13 @@ def test_a_send_while_generating_dispatches_and_returns_requests_during_the_send
     asyncio.run(run())
 
 
-def test_router_replay_cancellation_waits_for_unsettled_collective():
+@pytest.mark.parametrize("lifecycle_method", ["init_router_replay", "close_router_replay"])
+def test_router_replay_cancellation_waits_for_unsettled_collective(lifecycle_method):
     async def run():
         replay_started = asyncio.Event()
         replay_release = asyncio.Event()
         stream_release = asyncio.Event()
         send_cancelled = asyncio.Event()
-        lifecycle_entered = asyncio.Event()
 
         async def generate(*_):
             return {"text": "done"}
@@ -544,20 +552,20 @@ def test_router_replay_cancellation_waits_for_unsettled_collective():
             assert not replay.done()
             assert not send_cancelled.is_set()
 
-            async def lifecycle_operation():
-                async with pool._lock:
-                    lifecycle_entered.set()
-
-            lifecycle = asyncio.create_task(lifecycle_operation())
-            await asyncio.sleep(0.02)
-            assert not lifecycle_entered.is_set()
+            lifecycle_remote = AsyncMock(return_value={"status": "ok"})
+            getattr(worker, lifecycle_method).remote = lifecycle_remote
+            args = ("127.0.0.1", 1234, 1, 2) if lifecycle_method == "init_router_replay" else ()
+            lifecycle = asyncio.create_task(getattr(pool, lifecycle_method)(*args))
+            worker.discard_router_replay.remote = AsyncMock(return_value={"removed": 1})
+            discarded = await asyncio.wait_for(pool.discard_router_replay(["rr1:a"]), 1)
+            assert discarded["removed"] == 1
+            lifecycle_remote.assert_not_awaited()
 
             replay_release.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(replay, 1)
-            await asyncio.wait_for(lifecycle, 1)
-
-            assert lifecycle_entered.is_set()
+            assert (await asyncio.wait_for(lifecycle, 1))["workers"] == [{"status": "ok"}]
+            lifecycle_remote.assert_awaited_once()
             assert not scheduler.paused
             assert not pool._lock.locked()
             assert not send_cancelled.is_set()

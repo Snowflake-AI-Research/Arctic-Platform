@@ -28,6 +28,7 @@ import functools
 import math
 import types
 from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -274,7 +275,9 @@ def _qsa_indexer_forward(
     global_raw_key = _gather_sequence_no_grad(raw_key, cp_group)
     global_cos = _gather_sequence_no_grad(local_cos[:, -local_sequence_length:].expand(batch_size, -1, -1), cp_group)
     global_sin = _gather_sequence_no_grad(local_sin[:, -local_sequence_length:].expand(batch_size, -1, -1), cp_group)
-    global_positions = _gather_sequence_no_grad(position_ids.expand(batch_size, -1), cp_group)
+    # Packed M-RoPE ids carry the row positions in channel 0; gather those so the windows join on the token axis.
+    text_positions = position_ids[0] if position_ids.ndim == 3 else position_ids
+    global_positions = _gather_sequence_no_grad(text_positions.expand(batch_size, -1), cp_group)
     if cu_seqlens is not None:
         cu_seqlens = _normalize_packed_cu_seqlens(
             cu_seqlens,
@@ -613,6 +616,19 @@ def _qsa_attention_forward(
 def apply_qsa_flex(model: nn.Module, *, fp32_parity: bool = True) -> None:
     """Route every QSA layer through FlexAttention; ``fp32_parity`` rounds rotary, P·V and the gate as vLLM does."""
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionAttention
+
+    attention_types: tuple[type[Any], ...]
+    vision_attention_types: tuple[type[Any], ...]
+    try:
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextAttention
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionAttention
+    except ImportError:
+        attention_types = (Qwen4ExpTextAttention,)
+        vision_attention_types = (Qwen4ExpVisionAttention,)
+    else:
+        attention_types = (Qwen4ExpTextAttention, Qwen4MoeTextAttention)
+        vision_attention_types = (Qwen4ExpVisionAttention, Qwen4MoeVisionAttention)
 
     from arctic_platform.model.implementations.moe.vlm import get_language_model
 
@@ -621,7 +637,8 @@ def apply_qsa_flex(model: nn.Module, *, fp32_parity: bool = True) -> None:
 
     def forward(self, *args, **kwargs):
         positions = kwargs.get("position_ids", args[2] if len(args) > 2 else None)
-        if positions is None:
+        # Three-channel M-RoPE positions are spatial coordinates, not packed row positions.
+        if positions is None or (positions.ndim == 3 and positions.shape[0] == 3):
             input_tensor = kwargs.get("input_ids", args[0] if args else None)
             if input_tensor is None:
                 input_tensor = kwargs["inputs_embeds"]
@@ -629,13 +646,25 @@ def apply_qsa_flex(model: nn.Module, *, fp32_parity: bool = True) -> None:
         if positions.ndim == 3:
             positions = positions[0]
         kwargs["qsa_position_ids"] = positions
+        if getattr(self.config, "model_type", None) == "qwen4_moe_text":
+            mask = kwargs.get("attention_mask", args[1] if len(args) > 1 else None)
+            if not isinstance(mask, dict):
+                masks = {"indexed_attention": mask, "linear_attention": mask}
+                if len(args) > 1:
+                    args = (*args[:1], masks, *args[2:])
+                else:
+                    kwargs["attention_mask"] = masks
         return original_forward(*args, **kwargs)
 
     backbone.forward = types.MethodType(forward, backbone)
     register_qsa_flex_backend()
     patched = 0
     for module in model.modules():
-        if not isinstance(module, Qwen4ExpTextAttention):
+        if isinstance(module, vision_attention_types) and module.config._attn_implementation == _BACKEND:
+            # The config setter copies the QSA backend into the vision config too, but QSA is text-only: the vision
+            # tower runs non-causal full attention per image chunk, and SDPA needs no extra package for that.
+            module.config._attn_implementation = "sdpa"
+        if not isinstance(module, attention_types):
             continue
         module.indexer.requires_grad_(False)
         module.indexer.forward = types.MethodType(_qsa_indexer_forward, module.indexer)
