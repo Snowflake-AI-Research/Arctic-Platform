@@ -1081,9 +1081,12 @@ class ReplicaPool:
             raise RuntimeError("ReplicaPool not initialized")
 
         async with self._stream_lifecycle():
+            # All at once, so a caller that refetches the available replicas after
+            # one is killed never retries on another that is about to go.
+            for idx in range(target_count, len(self._workers)):
+                self._scheduler.mark_worker_unavailable(idx)
             while len(self._workers) > target_count:
                 idx = len(self._workers) - 1
-                self._scheduler.mark_worker_unavailable(idx)
                 try:
                     await self._scheduler.abort_streams(worker_idx=idx)
                     await self._scheduler.drain_worker(idx)
@@ -1491,9 +1494,13 @@ class ReplicaPool:
                 self._scheduler.pause()
                 await self._scheduler.drain()
             try:
+                # Calls sent straight to the workers bypass the scheduler's drain;
+                # preempting them lets the reset succeed while they run.
                 results = await asyncio.gather(
                     *[
-                        worker.reset_prefix_cache.remote(timeout_s, retry_interval_s)
+                        worker.reset_prefix_cache.remote(
+                            timeout_s, retry_interval_s, reset_running_requests=drain
+                        )
                         for worker in self._workers
                     ],
                     return_exceptions=True,

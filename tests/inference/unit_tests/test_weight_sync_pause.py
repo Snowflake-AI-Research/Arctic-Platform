@@ -85,7 +85,7 @@ class _FakeWorker:
         self.events.append("resume_generation")
         return {"status": "resumed"}
 
-    async def _reset_prefix_cache(self, timeout_s: float, retry_interval_s: float):
+    async def _reset_prefix_cache(self, timeout_s: float, retry_interval_s: float, reset_running_requests: bool = False):
         self.events.append(f"reset_prefix_cache:{timeout_s}")
         return {"status": "ok" if self.reset_ok else "failed", "reset_ok": self.reset_ok}
 
