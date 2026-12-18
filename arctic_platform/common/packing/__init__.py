@@ -106,6 +106,7 @@ from .pack import unpack_output
 from .walk import DROP
 from .walk import map_batch_values
 from .windows import cu_seqlens_from_position_ids
+from .windows import row_position_ids
 from .windows import token_shard
 from .windows import token_window
 from .windows import window_cu_seqlens
@@ -148,6 +149,7 @@ __all__ = [
     "register_media_spec",
     "registered_media_keys",
     "registered_media_kinds",
+    "row_position_ids",
     "select_media_rows",
     "select_rows",
     "shard_valid_lengths",
