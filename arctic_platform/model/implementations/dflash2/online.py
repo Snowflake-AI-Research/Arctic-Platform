@@ -24,6 +24,11 @@ hands the model a packed ``[1, T]`` window with ``position_ids`` restarting per 
    SpecForge),
 3. pad the rows into the ``[B, S]`` batch ``OnlineDFlashModel`` expects and call it, and
 4. export the draft the way SpecForge does (``save_pretrained`` + ``apply_legacy_rope_scaling``).
+
+A dense target runs row by row. An expert-parallel target (``packed_target=True``) exchanges tokens between the ranks of
+its expert-parallel group inside every MoE layer, so every rank must run the same layers the same number of times: it
+runs once over the whole packed window (the target tells the rows apart by ``position_ids``) before any row is skipped,
+and its layers' outputs are read with forward hooks.
 """
 
 from __future__ import annotations
@@ -78,11 +83,48 @@ def text_backbone(target: nn.Module) -> nn.Module:
     return getattr(inner, "language_model", inner)
 
 
+def plain_lm_head(head: nn.Module) -> nn.Module:
+    """The target's output projection as a bias-free ``nn.Linear`` over the same weight.
+
+    The draft objective calls the head on hidden states and reads ``head.weight``. A training loader may replace the
+    target's head with a module whose forward also takes labels and returns a loss; this view shares its weight.
+    """
+    if type(head) is nn.Linear:
+        return head
+    weight = head.weight
+    view = nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta")
+    view.weight = weight
+    return view
+
+
+def contract_streams(hidden: torch.Tensor, streams: Optional[int]) -> torch.Tensor:
+    """A layer's output as ``[B, T, H]``: the mean over the residual streams of a hyper-connection model.
+
+    A model with ``streams`` residual streams (GLM-5.3-Flash has four) carries ``[B, T, streams, H]`` between layers.
+    The serving stack captures the mean over the streams for the draft, so training reads the same.
+    """
+    if streams is None:
+        return hidden
+    if hidden.ndim != 4 or hidden.shape[-2] != streams:
+        raise ValueError(f"expected hidden states of shape [B, T, {streams}, H], got {tuple(hidden.shape)}")
+    return hidden.mean(dim=-2)
+
+
 class DFlash2OnlineModel(nn.Module):
-    def __init__(self, target: nn.Module, online_model: OnlineDFlashModel, *, seed: int = 0) -> None:
+    def __init__(
+        self,
+        target: nn.Module,
+        online_model: OnlineDFlashModel,
+        *,
+        seed: int = 0,
+        packed_target: bool = False,
+        streams: Optional[int] = None,
+    ) -> None:
         super().__init__()
         self.target = target
         self.online_model = online_model
+        self.packed_target = packed_target
+        self.streams = streams
         # The DSS worker reads ``model.config`` for a few generic purposes; expose the target's.
         self.config = target.config
         for param in self.target.parameters():
@@ -121,6 +163,31 @@ class DFlash2OnlineModel(nn.Module):
         # ``extract_context_feature`` uses the same offset).
         return torch.cat([out.hidden_states[i + 1] for i in self.draft.target_layer_ids], dim=-1)
 
+    @torch.no_grad()
+    def packed_target_context(self, input_ids: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        """Concatenated outputs of ``target_layer_ids`` over a whole packed ``[1, T]`` window.
+
+        One forward of the target's backbone (no LM head), with a hook on each captured layer. The target separates the
+        packed rows by ``position_ids``, which restart at 0 in each row.
+        """
+        self.target.eval()
+        layers = text_backbone(self.target).layers
+        captured: dict[int, torch.Tensor] = {}
+
+        def keep(index: int):
+            def hook(_module: nn.Module, _args: Any, output: Any) -> None:
+                captured[index] = output[0] if isinstance(output, (tuple, list)) else output
+
+            return hook
+
+        handles = [layers[i].register_forward_hook(keep(i)) for i in self.draft.target_layer_ids]
+        try:
+            self.target.model(input_ids=input_ids, position_ids=position_ids, use_cache=False)
+        finally:
+            for handle in handles:
+                handle.remove()
+        return torch.cat([contract_streams(captured[i], self.streams) for i in self.draft.target_layer_ids], dim=-1)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -138,12 +205,20 @@ class DFlash2OnlineModel(nn.Module):
             position_ids = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
         self._seed_anchor_sampling(input_ids.device)
 
+        # An expert-parallel target runs before any row is skipped: every rank of its group must take part.
+        packed_context = self.packed_target_context(input_ids, position_ids) if self.packed_target else None
+
         rows = []
         for start, end in row_spans(position_ids):
             row_mask = trainable_row_mask(loss_mask[:, start:end])
             if row_mask is None:
                 continue  # no anchor with a supervised successor: this row cannot form a block
-            rows.append((input_ids[:, start:end], row_mask, self.target_context(input_ids[:, start:end])))
+            context = (
+                packed_context[:, start:end]
+                if packed_context is not None
+                else self.target_context(input_ids[:, start:end])
+            )
+            rows.append((input_ids[:, start:end], row_mask, context))
 
         if not rows:
             # No usable row in this window (e.g. a padding window): a zero that stays connected to the draft so every
@@ -254,13 +329,19 @@ def build_online_model(
     selector_stop_gradient: bool = False,
     seed: int = 0,
     init_from: str | Path | None = None,
+    packed_target: bool = False,
 ) -> DFlash2OnlineModel:
-    """Mirror of SpecForge's ``build_dflash_draft`` + ``build_dflash_model`` with the target's own embedding and head."""
+    """Mirror of SpecForge's ``build_dflash_draft`` + ``build_dflash_model`` with the target's own embedding and head.
+
+    ``packed_target`` marks a target that must run once over each packed window (see the module docstring).
+    """
     config = build_draft_config(draft_config)
     head, embed = target.get_output_embeddings(), target.get_input_embeddings()
     if head is None or config.vocab_size != head.weight.shape[0]:
         raise ValueError(f"draft vocab_size={config.vocab_size} does not match the target LM head")
-    check_draft_matches_target(config, text_backbone(target).config)
+    head = plain_lm_head(head)
+    target_text_config = text_backbone(target).config
+    check_draft_matches_target(config, target_text_config)
     config._attn_implementation = attention_backend
 
     torch.manual_seed(seed)
@@ -281,7 +362,13 @@ def build_online_model(
         selector_stop_gradient=selector_stop_gradient,
         teacher_metrics=False,  # needs the target's last hidden state, which is only a diagnostic
     )
-    model = DFlash2OnlineModel(target, online, seed=seed)
+    model = DFlash2OnlineModel(
+        target,
+        online,
+        seed=seed,
+        packed_target=packed_target,
+        streams=getattr(target_text_config, "hc_mult", None),
+    )
     if init_from is not None:
         model.load_draft(init_from)
     return model

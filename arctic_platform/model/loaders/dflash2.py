@@ -16,6 +16,10 @@
 
 ``model_path_or_name`` is the *target* checkpoint. The draft architecture comes from
 ``loader_options.draft_config`` (the content of a DFlash2 draft ``config.json``).
+
+With ``expert_parallel == 1`` the target is a Hugging Face model replicated on every rank. With ``expert_parallel > 1`` it
+is built by the loader Arctic Platform trains that model family with (``loader_options.target`` are that loader's
+options), so its experts are sharded across the expert-parallel group and every optimization of that loader applies.
 """
 
 from __future__ import annotations
@@ -31,9 +35,11 @@ from transformers import AutoModelForCausalLM
 from typing_extensions import Self
 
 from arctic_platform.model.config import ModelSpec
+from arctic_platform.model.config import ParallelismConfig
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import register_loader
+from arctic_platform.model.loader import resolve_loader_name
 
 
 class DFlash2Options(BaseModel):
@@ -67,6 +73,13 @@ class DFlash2Options(BaseModel):
         128, gt=0, description="Blocks per vocabulary-projection chunk (bounds memory)."
     )
     seed: int = Field(0, description="Seed for draft initialization and anchor sampling.")
+    target: dict = Field(
+        default_factory=dict,
+        description=(
+            "``loader_options`` of the loader that builds the frozen target when ``expert_parallel > 1`` (for "
+            "GLM-5.3-Flash, ``glm5_next``'s options). The target takes the spec's dtype, attention and parallelism."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_draft_config(self) -> Self:
@@ -91,8 +104,36 @@ def _validate_spec(spec: ModelSpec) -> None:
     )
     if any(unsupported):
         raise ValueError("the dflash2 loader does not support generic model patches; use loader_options instead")
-    if spec.parallelism.sequence_parallel != 1 or spec.parallelism.expert_parallel != 1:
-        raise ValueError("the dflash2 loader supports data parallelism only (sequence/expert parallel size must be 1)")
+    if spec.parallelism.sequence_parallel != 1:
+        raise ValueError("the dflash2 loader does not support sequence parallelism (its size must be 1)")
+    if spec.parallelism.expert_parallel == 1 and spec.loader_options.get("target"):
+        raise ValueError("loader_options.target applies only with expert_parallel > 1")
+
+
+def _load_expert_parallel_target(ctx: LoaderContext, options: DFlash2Options) -> torch.nn.Module:
+    """The frozen target, built by the loader that trains its model family with expert parallelism."""
+    from arctic_platform.model.factory import build_model
+
+    spec = ctx.spec
+    target_spec = ModelSpec(
+        model_path_or_name=spec.model_path_or_name,
+        dtype=spec.dtype,
+        attn_implementation=spec.attn_implementation,
+        parallelism=ParallelismConfig(
+            expert_parallel=spec.parallelism.expert_parallel,
+            sequence_parallel=spec.parallelism.sequence_parallel,
+        ),
+        loader_options=options.target,
+        loader=resolve_loader_name(
+            ModelSpec.model_construct(model_path_or_name=spec.model_path_or_name, parallelism=spec.parallelism)
+        ),
+    )
+    if target_spec.loader in ("huggingface", "dflash2", "mtp"):
+        raise ValueError(
+            f"no expert-parallel loader matches {spec.model_path_or_name!r}: expert_parallel="
+            f"{spec.parallelism.expert_parallel} needs a model family Arctic Platform trains with expert parallelism"
+        )
+    return build_model(target_spec, parallel_groups=ctx.parallel_groups).model
 
 
 @register_loader("dflash2", options=DFlash2Options, validate_spec=_validate_spec)
@@ -101,11 +142,15 @@ def load_dflash2(ctx: LoaderContext) -> LoadedModel:
 
     options = DFlash2Options.model_validate(ctx.spec.loader_options)
     dtype = getattr(torch, ctx.spec.dtype)
-    target = AutoModelForCausalLM.from_pretrained(
-        ctx.spec.model_path_or_name,
-        dtype=dtype,
-        attn_implementation=ctx.spec.attn_implementation,
-    )
+    packed_target = ctx.spec.parallelism.expert_parallel > 1
+    if packed_target:
+        target = _load_expert_parallel_target(ctx, options)
+    else:
+        target = AutoModelForCausalLM.from_pretrained(
+            ctx.spec.model_path_or_name,
+            dtype=dtype,
+            attn_implementation=ctx.spec.attn_implementation,
+        )
     model = build_online_model(
         target,
         options.draft_config,
@@ -118,5 +163,6 @@ def load_dflash2(ctx: LoaderContext) -> LoadedModel:
         selector_stop_gradient=options.selector_stop_gradient,
         seed=options.seed,
         init_from=options.init_from,
+        packed_target=packed_target,
     )
     return LoadedModel(model=model)

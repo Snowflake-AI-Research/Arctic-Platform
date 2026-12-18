@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 from pydantic import ValidationError
 from safetensors.torch import load_file
 from transformers import Qwen3Config
@@ -31,6 +33,8 @@ from arctic_platform.model import ParallelismConfig
 from arctic_platform.model import Patches
 from arctic_platform.model import build_model
 from arctic_platform.model.implementations.dflash2.online import DFlash2OnlineModel
+from arctic_platform.model.implementations.dflash2.online import contract_streams
+from arctic_platform.model.implementations.dflash2.online import plain_lm_head
 from arctic_platform.model.implementations.dflash2.online import build_online_model
 from arctic_platform.model.implementations.dflash2.online import trainable_row_mask
 from arctic_platform.rl.processors.dflash2 import _supervised_token_weight
@@ -395,7 +399,247 @@ def test_loader_rejects_generic_model_patches(target_dir, patch):
         build_model(loader_spec(target_dir, patches=Patches(**{patch: True})))
 
 
-@pytest.mark.parametrize("parallelism", [dict(sequence_parallel=2), dict(expert_parallel=2)])
-def test_loader_supports_data_parallelism_only(target_dir, parallelism):
-    with pytest.raises((ValidationError, ValueError), match="data parallelism only"):
-        build_model(loader_spec(target_dir, parallelism=ParallelismConfig(**parallelism)))
+def test_loader_does_not_support_sequence_parallelism(target_dir):
+    with pytest.raises((ValidationError, ValueError), match="does not support sequence parallelism"):
+        build_model(loader_spec(target_dir, parallelism=ParallelismConfig(sequence_parallel=2)))
+
+
+def test_loader_takes_target_options_only_with_expert_parallelism(target_dir):
+    with pytest.raises((ValidationError, ValueError), match="applies only with expert_parallel > 1"):
+        loader_spec(target_dir, loader_options=dict(target={"seq_len": 8}))
+
+
+def test_loader_rejects_expert_parallelism_for_a_family_without_an_expert_parallel_loader(target_dir):
+    # A Qwen3 dense target has no expert-parallel loader: the nested lookup falls back to huggingface.
+    spec = loader_spec(target_dir, parallelism=ParallelismConfig(expert_parallel=2))
+    with pytest.raises(ValueError, match="no expert-parallel loader matches"):
+        build_model(spec)
+
+
+# --- expert-parallel target: one packed forward, hooked layers, mean over the residual streams ----------------------
+
+STREAMS = 4
+
+
+class _StreamLayer(nn.Module):
+    """A decoder layer of a hyper-connection model: ``[B, T, streams, H]`` in and out, with the router's top-k beside."""
+
+    def __init__(self, scale: float) -> None:
+        super().__init__()
+        self.scale = scale
+
+    def forward(self, streams, **_):
+        return streams * self.scale + torch.arange(STREAMS, dtype=streams.dtype).view(1, 1, STREAMS, 1), None
+
+
+class _LossHead(nn.Linear):
+    """A training loader's replacement head: its forward takes labels, so the draft objective cannot call it."""
+
+    def forward(self, hidden, labels=None):
+        raise AssertionError("the draft objective must not call the target's own head")
+
+
+class _StreamBackbone(nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(VOCAB, HIDDEN)
+        self.layers = nn.ModuleList(_StreamLayer(1.0 + 0.5 * i) for i in range(config.num_hidden_layers))
+
+
+class _StreamTarget(nn.Module):
+    """The interface of Arctic's GLM-5.3 target: ``target.model`` is the backbone call, its text decoder is
+    ``target.model.language_model``, and the head is the training loader's."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        torch.manual_seed(0)
+        self.config = SimpleNamespace(hidden_size=HIDDEN, num_hidden_layers=4, hc_mult=STREAMS)
+        self.model = nn.Module()
+        self.model.language_model = _StreamBackbone(self.config)
+        self.lm_head = _LossHead(HIDDEN, VOCAB, bias=False)
+        self.calls = []
+        self.layer_outputs = {}
+
+        def keep(index):
+            return lambda _module, _args, output: self.layer_outputs.__setitem__(index, output[0].detach())
+
+        for index, layer in enumerate(self.model.language_model.layers):
+            layer.register_forward_hook(keep(index))
+        self.model.forward = self._backbone_forward
+
+    def _backbone_forward(self, input_ids, position_ids=None, use_cache=None):
+        self.calls.append(dict(input_ids=input_ids.clone(), position_ids=position_ids.clone(), use_cache=use_cache))
+        hidden = self.model.language_model.embed_tokens(input_ids)
+        streams = hidden.unsqueeze(-2).expand(-1, -1, STREAMS, -1)
+        for layer in self.model.language_model.layers:
+            streams, _ = layer(streams)
+        return SimpleNamespace(last_hidden_state=streams.mean(dim=-2))
+
+    def get_input_embeddings(self):
+        return self.model.language_model.embed_tokens
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+
+@pytest.fixture
+def stream_target():
+    return _StreamTarget().eval()
+
+
+@pytest.fixture
+def packed_online(stream_target):
+    return make_online(stream_target, packed_target=True).train()
+
+
+@pytest.fixture
+def hidden_seen_by_specforge(packed_online, monkeypatch):
+    seen = {}
+    original = packed_online.online_model.forward
+
+    def spy(input_ids, hidden_states, loss_mask, **kwargs):
+        seen["hidden_states"] = hidden_states.clone()
+        seen["loss_mask"] = loss_mask.clone()
+        return original(input_ids, hidden_states, loss_mask, **kwargs)
+
+    monkeypatch.setattr(packed_online.online_model, "forward", spy)
+    return seen
+
+
+def test_contract_streams_is_the_mean_over_the_residual_streams():
+    hidden = torch.arange(24, dtype=torch.float32).reshape(1, 2, 3, 4)
+    torch.testing.assert_close(contract_streams(hidden, 3), hidden.mean(dim=-2))
+
+
+def test_contract_streams_leaves_a_model_without_streams_alone():
+    hidden = torch.zeros(1, 2, 4)
+    assert contract_streams(hidden, None) is hidden
+
+
+@pytest.mark.parametrize("shape", [(1, 2, 4), (1, 2, 5, 4)])
+def test_contract_streams_rejects_a_state_without_the_expected_streams(shape):
+    with pytest.raises(ValueError, match="expected hidden states of shape"):
+        contract_streams(torch.zeros(shape), 3)
+
+
+def test_plain_lm_head_shares_the_weight_of_a_head_that_takes_labels(stream_target):
+    head = plain_lm_head(stream_target.lm_head)
+    assert type(head) is nn.Linear
+    assert head.weight is stream_target.lm_head.weight
+    assert head(torch.zeros(2, HIDDEN)).shape == (2, VOCAB)
+
+
+def test_plain_lm_head_keeps_a_plain_linear_head():
+    head = nn.Linear(HIDDEN, VOCAB, bias=False)
+    assert plain_lm_head(head) is head
+
+
+def test_packed_target_reads_the_hooked_layers_of_the_whole_window_once(
+    packed_online, stream_target, hidden_seen_by_specforge
+):
+    window = packed_window(PROMPT_THEN_TWO_TOKEN_RESPONSE, PROMPT_THEN_THREE_TOKEN_RESPONSE)
+    packed_online(**window)
+
+    assert len(stream_target.calls) == 1
+    call = stream_target.calls[0]
+    assert torch.equal(call["input_ids"], window["input_ids"])
+    assert torch.equal(call["position_ids"], window["position_ids"])
+    assert call["use_cache"] is False
+    ids = packed_online.draft.target_layer_ids
+    expected = torch.cat([stream_target.layer_outputs[i].mean(dim=-2) for i in ids], dim=-1)
+    seen = hidden_seen_by_specforge["hidden_states"]
+    # Two rows of four tokens each, no padding: the batch is the window split at the position reset.
+    torch.testing.assert_close(seen[0], expected[0, :4])
+    torch.testing.assert_close(seen[1], expected[0, 4:])
+
+
+def test_packed_target_pads_a_shorter_row_with_zeros_after_its_own_slice(
+    packed_online, stream_target, hidden_seen_by_specforge
+):
+    window = packed_window(PROMPT_THEN_TWO_TOKEN_RESPONSE, LONGER_ROW_WITH_TWO_TOKEN_RESPONSE)
+    packed_online(**window)
+
+    ids = packed_online.draft.target_layer_ids
+    expected = torch.cat([stream_target.layer_outputs[i].mean(dim=-2) for i in ids], dim=-1)[0]
+    seen = hidden_seen_by_specforge["hidden_states"]
+    torch.testing.assert_close(seen[0, :4], expected[:4])
+    assert torch.count_nonzero(seen[0, 4:]) == 0
+    torch.testing.assert_close(seen[1], expected[4:])
+
+
+def test_packed_target_still_runs_when_no_row_can_form_a_block(packed_online, stream_target):
+    # Every rank of the expert-parallel group must run the same layers, including a rank whose window has no row to train.
+    output = packed_online(**packed_window(PROMPT_THEN_ONE_TOKEN_RESPONSE))
+    assert len(stream_target.calls) == 1
+    assert output["loss"].item() == 0.0 and output["loss"].requires_grad
+
+
+def test_packed_target_freezes_the_target_and_trains_the_draft(packed_online, stream_target):
+    output = packed_online(**packed_window(PROMPT_THEN_THREE_TOKEN_RESPONSE, LONGER_ROW_WITH_TWO_TOKEN_RESPONSE))
+    output["loss"].backward()
+    assert all(not p.requires_grad for p in stream_target.parameters())
+    assert all(p.grad is None for p in stream_target.parameters())
+    assert any(p.grad is not None and bool(p.grad.abs().sum() > 0) for p in packed_online.draft.parameters())
+
+
+def test_packed_target_removes_its_hooks_after_each_call(packed_online, stream_target):
+    packed_online(**packed_window(PROMPT_THEN_THREE_TOKEN_RESPONSE))
+    # Only the stub's own recording hook is left on each layer.
+    assert all(len(layer._forward_hooks) == 1 for layer in stream_target.model.language_model.layers)
+
+
+def test_packed_target_removes_its_hooks_when_the_target_fails(packed_online, stream_target, monkeypatch):
+    def fail(**_):
+        raise RuntimeError("target failed")
+
+    monkeypatch.setattr(stream_target.model, "forward", fail)
+    with pytest.raises(RuntimeError, match="target failed"):
+        packed_online(**packed_window(PROMPT_THEN_THREE_TOKEN_RESPONSE))
+    assert all(len(layer._forward_hooks) == 1 for layer in stream_target.model.language_model.layers)
+
+
+def test_a_dense_target_is_not_run_as_one_packed_window(online):
+    assert online.packed_target is False and online.streams is None
+
+
+def test_loader_builds_the_expert_parallel_target_with_the_loader_of_its_family(tmp_path, monkeypatch):
+    from arctic_platform.model import loader as loader_module
+    from arctic_platform.model.loader import LoadedModel
+    from arctic_platform.model.loaders import dflash2 as dflash2_loader
+
+    built = {}
+
+    def stub_loader(ctx):
+        built["spec"] = ctx.spec
+        built["groups"] = ctx.parallel_groups
+        return LoadedModel(model=_StreamTarget())
+
+    monkeypatch.setitem(loader_module._LOADERS, "stub_ep", loader_module._LoaderEntry(fn=stub_loader, matches=None))
+    monkeypatch.setattr(dflash2_loader, "resolve_loader_name", lambda spec: "stub_ep")
+
+    groups = {"ep_group": object()}
+    spec = ModelSpec(
+        model_path_or_name=str(tmp_path),
+        dtype="float32",
+        attn_implementation="stub_attention",
+        loader="dflash2",
+        parallelism=ParallelismConfig(expert_parallel=2),
+        loader_options=dict(
+            draft_config=copy.deepcopy(DRAFT_CONFIG),
+            attention_backend="sdpa",
+            num_anchors=4,
+            target={"seq_len": 128},
+        ),
+    )
+    model = build_model(spec, parallel_groups=groups).model
+
+    assert isinstance(model, DFlash2OnlineModel)
+    assert model.packed_target is True and model.streams == STREAMS
+    target_spec = built["spec"]
+    assert target_spec.loader == "stub_ep"
+    assert target_spec.attn_implementation == "stub_attention" and target_spec.dtype == "float32"
+    assert target_spec.parallelism.expert_parallel == 2
+    assert target_spec.loader_options == {"seq_len": 128}
+    assert built["groups"] is groups
+    assert all(not p.requires_grad for p in model.target.parameters())
