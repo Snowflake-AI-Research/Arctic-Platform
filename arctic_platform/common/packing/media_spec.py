@@ -30,12 +30,18 @@ The Qwen-VL entry: placeholder ids from the config's ``image_token_id`` / ``vide
 ``image_grid_thw`` reach the engine as sent (no M-RoPE positions, no row ids; the model builds its own positions), and
 any other media key is refused for it.
 
-Three model types are registered, each on a forward that reads ``[4, B, T]`` M-RoPE ``position_ids`` and takes
-both ``pixel_values`` and ``pixel_values_videos``: ``qwen4_exp`` and ``qwen3_5_moe`` on their Arctic modeling,
+These model types have a forward that reads ``[4, B, T]`` M-RoPE ``position_ids`` and takes
+both ``pixel_values`` and ``pixel_values_videos``: ``qwen4_exp``, ``qwen4_moe`` and ``qwen3_5_moe`` on Arctic modeling,
 and ``qwen3_5`` on transformers' ``Qwen3_5ForConditionalGeneration`` (loaded via ``AutoModelForImageTextToText``
 in the ``huggingface`` loader with ``DummyVisionForwardMixin`` and ``keep_text_varlen_kwargs_out_of``). Other
 Qwen vision-language model types (``qwen3_vl``, ``qwen3_vl_moe``) are left out for their own change. Spec'd media
 for them would reach a forward that misreads it.
+
+``cosmos3_omni`` is registered on transformers' own forward, for the Cosmos3 reasoner checkpoint: it has no Arctic
+modeling, and transformers' ``Cosmos3OmniForConditionalGeneration`` is a ``Qwen3VLForConditionalGeneration`` with
+nothing added (loaded via ``AutoModelForImageTextToText`` in the ``huggingface`` loader), whose language model,
+``Qwen3VLTextModel``, reads ``[4, B, T]`` positions as a text row over three M-RoPE rows and takes both
+``pixel_values`` and ``pixel_values_videos``.
 """
 
 from __future__ import annotations
@@ -180,8 +186,8 @@ QWEN_VL_MEDIA_SPEC = MediaSpec(
 )
 
 # Model types with the Qwen-VL layout whose forward takes images and videos and reads [4, B, T] M-RoPE positions;
-# see the module docstring.
-QWEN_VL_MODEL_TYPES = ("qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe")
+# cosmos3_omni on transformers' Qwen3-VL forward (Qwen3VLTextModel). See the module docstring.
+QWEN_VL_MODEL_TYPES = ("qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe", "cosmos3_omni")
 
 _MEDIA_SPECS: Dict[str, MediaSpec] = {}
 

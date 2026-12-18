@@ -45,7 +45,7 @@ def test_masks_only_unvalidated_structured_drafts_without_mutating_batch():
 
     grammar = GrammarOutput(["a", "b", "d"], np.zeros((1, 1), dtype=np.int32))
     scheduled = {"a": [10, 11, 12], "b": [20, -1, -1], "d": [-1], "e": [50, 51]}
-    attach_spec_token_ids(grammar, SimpleNamespace(scheduled_spec_decode_tokens=scheduled))
+    grammar = attach_spec_token_ids(grammar, SimpleNamespace(scheduled_spec_decode_tokens=scheduled))
     scheduled["b"][1] = 21
     grammar = pickle.loads(pickle.dumps(grammar))
     masked = mask_unvalidated_drafts_v2(grammar, batch)

@@ -1183,6 +1183,37 @@ class TestGatherTrainingRefs(TestCasePlus):
 
         asyncio.run(_run())
 
+    def test_load_forwards_the_resize_flag_to_every_worker(self):
+        loads = []
+
+        async def _load(path, universal_checkpoint_resize, **conversion):
+            loads.append((path, universal_checkpoint_resize, conversion))
+            return 5
+
+        server = _server([type("W", (), {"load_checkpoint": _Remote(_load)})() for _ in range(2)])
+        for body, resize in (({}, False), ({"universal_checkpoint_resize": True}, True)):
+            loads.clear()
+            out = asyncio.run(server.load_checkpoint(1, {"path": "/ckpt/checkpoint-5", **body}))
+            self.assertEqual(out, {"job_id": 1, "path": "/ckpt/checkpoint-5", "global_step": 5})
+            unset = {"extract_workers": None, "merge_workers": None}
+            self.assertEqual(loads, [("/ckpt/checkpoint-5", resize, unset)] * 2)
+
+    def test_load_forwards_the_converter_worker_counts_to_every_worker(self):
+        loads = []
+
+        async def _load(path, universal_checkpoint_resize, **conversion):
+            loads.append(conversion)
+            return 5
+
+        server = _server([type("W", (), {"load_checkpoint": _Remote(_load)})() for _ in range(2)])
+        body = {
+            "path": "/ckpt/checkpoint-5",
+            "universal_checkpoint_resize": True,
+            "universal_checkpoint_conversion": {"merge_workers": 4},
+        }
+        asyncio.run(server.load_checkpoint(1, body))
+        self.assertEqual(loads, [{"extract_workers": None, "merge_workers": 4}] * 2)
+
     def test_non_sp_destroy_waits_for_inflight_step_without_killing_workers(self):
         async def run():
             hold, started = asyncio.Event(), asyncio.Event()

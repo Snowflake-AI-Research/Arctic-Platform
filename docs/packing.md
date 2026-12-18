@@ -74,7 +74,7 @@ Media leaves ride at the top level only; one inside `context` is refused.
 
 `registered_media_keys()` and `registered_media_kinds()` are the leaves and kinds of every registered spec, for code that has to recognize a media leaf without a model's spec in hand, e.g. to refuse one nested in a sub-dict.
 
-The Qwen-VL entry is registered for `qwen4_exp`, `qwen3_5`, and `qwen3_5_moe`: `qwen4_exp` and `qwen3_5_moe` run on their Arctic modeling and `qwen3_5` runs on transformers' `Qwen3_5ForConditionalGeneration` (loaded via `AutoModelForImageTextToText` in the `huggingface` loader), each reading `[4, B, T]` M-RoPE `position_ids` and both `pixel_values` and `pixel_values_videos`. Other Qwen vision-language model types (`qwen3_vl`, `qwen3_vl_moe`) are left out for their own change. A family with another layout adds its own with `register_media_spec(model_type, spec)`; a model type registered twice is refused.
+The Qwen-VL entry is registered for `qwen4_exp`, `qwen3_5`, and `qwen3_5_moe`: `qwen4_exp` and `qwen3_5_moe` run on their Arctic modeling and `qwen3_5` runs on transformers' `Qwen3_5ForConditionalGeneration` (loaded via `AutoModelForImageTextToText` in the `huggingface` loader), each reading `[4, B, T]` M-RoPE `position_ids` and both `pixel_values` and `pixel_values_videos`. `cosmos3_omni` is registered on transformers' own forward, for the Cosmos3 reasoner checkpoint: it has no Arctic modeling, and transformers' `Cosmos3OmniForConditionalGeneration` is a `Qwen3VLForConditionalGeneration` with nothing added, whose language model, `Qwen3VLTextModel`, reads `[4, B, T]` positions as a text row over three M-RoPE rows. Other Qwen vision-language model types (`qwen3_vl`, `qwen3_vl_moe`) are left out for their own change. A family with another layout adds its own with `register_media_spec(model_type, spec)`; a model type registered twice is refused.
 
 A caller that places media for a model takes its spec from the model's `model_type` (`media_spec_for`), passes it to the helpers above, and checks each item's tokens with `media_token_spans`; `media_spec_for` gives None for a model type with no spec.
 
@@ -83,6 +83,8 @@ A caller that places media for a model takes its spec from the model's `model_ty
 ### Media under context parallelism
 
 A job that takes media says so once, when it builds its engine, alike on every rank: `initialize_training_engine(media_job=True)` (the on-prem worker reads `ds_worker_config["media_job"]`), or `set_media_job(engine, True)` for an engine built otherwise. Only then does a model with `DummyVisionForwardMixin` (`qwen4_exp`, `qwen3_5`, `qwen3_5_moe`) run its dummy vision forward on a text-only microbatch, after the token embedding as the real vision path does, which keeps ZeRO's gradient buckets in step across ranks whose microbatches differ in media. A job that sets nothing trains text-only as before. `run_pipeline` refuses `media_job` on `meta`: the flag is the job's, not a call's.
+
+On-prem training rejects media sent to a text-only job. Video pruning is unsupported for training; set the sampling engine's `video_pruning_rate` to `0` when using its videos for training.
 
 A media call is sharded for CP by window: `token_shard` gives each rank its window with the whole media items in it, and refuses an item that straddles windows. A caller's data plane does the windowing; `run_pipeline` forwards a windowed call as it comes, and the Qwen3.8 CP wrapper (`qwen38/context_parallel.py`) runs it as it does a text-only call.
 

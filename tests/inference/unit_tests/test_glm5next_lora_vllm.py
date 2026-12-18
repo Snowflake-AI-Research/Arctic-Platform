@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import torch
 
-from arctic_platform.inference.vllm.glm5next_lora_model import Glm5NextLoRAForConditionalGeneration
+from vllm.models.glm5next import Glm5NextForConditionalGeneration
 from vllm.config import LoRAConfig, VllmConfig, set_current_vllm_config
 from vllm.config.device import DeviceConfig
 from vllm.lora.layers.column_parallel_linear import MergedColumnParallelLinearWithLoRA
@@ -18,7 +18,7 @@ def test_real_fp8_fused_projection_wraps_with_trainer_slice_shapes(monkeypatch):
     )
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.fp8.init_fp8_linear_kernel",
-        lambda **kwargs: object(),
+        lambda **kwargs: SimpleNamespace(input_quant_key=lambda: None),
     )
     vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
@@ -36,7 +36,7 @@ def test_real_fp8_fused_projection_wraps_with_trainer_slice_shapes(monkeypatch):
         layer,
         1,
         config,
-        Glm5NextLoRAForConditionalGeneration.packed_modules_mapping.get("fused_qkv_a_proj", []),
+        Glm5NextForConditionalGeneration.packed_modules_mapping.get("fused_qkv_a_proj", []),
     )
     assert isinstance(wrapped, MergedColumnParallelLinearWithLoRA)
     assert wrapped.output_slices == (1536, 512)

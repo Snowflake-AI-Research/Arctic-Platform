@@ -29,9 +29,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.model.implementations.gpu.fla_compat import get_rms_norm_gated
+
 try:
     from fla.modules import FusedRMSNormGated
-    from fla.modules.fused_norm_gate import rms_norm_gated as fla_rms_norm_gated
+
+    fla_rms_norm_gated = get_rms_norm_gated()
 except ImportError:
     FusedRMSNormGated = None  # type: ignore
     fla_rms_norm_gated = None  # type: ignore
@@ -268,10 +271,12 @@ def round_gated_norms_once(model: nn.Module) -> int:
     as it is. Models without these GatedDeltaNet layers are left alone.
     """
     gated_delta_net_classes = _resolve(_STOCK_GATED_DELTA_NETS)
+    gated_delta_nets = [module for module in model.modules() if isinstance(module, gated_delta_net_classes)]
+    # Transformers can rebind hub-kernel forwards on train/eval transitions.
+    if gated_delta_nets and getattr(model, "use_kernels", False):
+        model.set_use_kernels(False)
     changed = 0
-    for module in model.modules():
-        if not isinstance(module, gated_delta_net_classes):
-            continue
+    for module in gated_delta_nets:
         norm = module.get_submodule("norm")
         if FusedRMSNormGated is not None and isinstance(norm, FusedRMSNormGated):
             continue

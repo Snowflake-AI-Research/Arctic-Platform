@@ -32,6 +32,7 @@ from arctic_platform.common.glm5next_indexer_replay import sparse_layers
 INDEXER_REPLAY_KEY = "arctic_router_replay_indexer"
 UINT16_MAX = 65535
 MAX_POOL_CODE = 2**17 - 1  # the bit-16 plane
+_CAPTURED_KPOOL_PREFIXES: set[str] = set()
 
 
 def _layout(vllm_config) -> tuple[int, int] | None:
@@ -53,6 +54,19 @@ def _layout(vllm_config) -> tuple[int, int] | None:
 def ensure_glm5next_indexer_replay() -> None:
     from vllm.model_executor.layers.fused_moe import routed_experts_capturer
     from vllm.model_executor.models.utils import extract_layer_index
+    from vllm.platforms import current_platform
+
+    if current_platform.is_cuda():
+        from vllm.models.glm5next.nvidia.specialized_decode.kpool import KpoolStage
+
+        if not getattr(KpoolStage.defers, "_arctic_indexer_replay", False):
+            original_defers = KpoolStage.defers
+
+            def defers(self, layer, *args, **kwargs):
+                return str(layer) not in _CAPTURED_KPOOL_PREFIXES and original_defers(self, layer, *args, **kwargs)
+
+            defers._arctic_indexer_replay = True
+            KpoolStage.defers = defers
 
     if getattr(routed_experts_capturer.bind_routed_experts_capturer, "_arctic_indexer_replay", False):
         return
@@ -84,6 +98,9 @@ def ensure_glm5next_indexer_replay() -> None:
             if layer >= num_layers:  # MTP layers sit past the capture
                 continue
             op = module.indexer_op
+            prefix = getattr(getattr(op, "k_cache", None), "prefix", None)
+            if prefix is not None:
+                _CAPTURED_KPOOL_PREFIXES.add(str(prefix))
             rows, _ = layout
             first_row = num_layers + sparse_layers(module.config).index(layer) * rows
 
