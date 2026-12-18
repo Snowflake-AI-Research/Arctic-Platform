@@ -13,6 +13,7 @@ from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import flashinfer_sparse_mla_plan
 from arctic_platform.inference.vllm import hybrid_state_fixes
+from arctic_platform.inference.vllm import inkling2_expert_lora
 from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
@@ -51,6 +52,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("spec_decode_grammar"),
     )
     monkeypatch.setattr(deepseek_v41_lora, "ensure_deepseek_v41_lora", lambda: calls.append("deepseek_v41_lora"))
+    monkeypatch.setattr(inkling2_expert_lora, "ensure_inkling2_expert_lora", lambda: calls.append("inkling2_expert_lora"))
     monkeypatch.setattr(
         dense_prompt_logprobs,
         "ensure_dense_prompt_logprobs_patch",
@@ -131,6 +133,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "xgrammar",
         "spec_decode_grammar",
         "deepseek_v41_lora",
+        "inkling2_expert_lora",
         "dense_prompt_logprobs",
         "flashinfer_sparse_mla_plan",
         "hybrid_state",
