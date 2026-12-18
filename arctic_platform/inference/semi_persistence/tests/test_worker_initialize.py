@@ -2,8 +2,8 @@
 
 ``server/worker.py`` imports ray, vLLM and half the server package at module
 scope, none of which is installed where these tests run, so it is loaded from
-its file with each of those imports stubbed. ``tests/inference/`` holds the
-fuller worker tests, which need the real packages.
+its file with each of those imports stubbed, as is ``server/engine_builder.py``.
+``tests/inference/`` holds the fuller worker tests, which need the real packages.
 
 semi_p builds its config on the plain path and hands it, with the engine
 kwargs, to ``semip_frontend.restore_and_attach`` where the plain path builds
@@ -28,14 +28,10 @@ import pytest
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _INFERENCE = os.path.dirname(os.path.dirname(_HERE))
 _WORKER = os.path.join(_INFERENCE, "server", "worker.py")
+_ENGINE_BUILDER = os.path.join(_INFERENCE, "server", "engine_builder.py")
 
 _RING = object()
 _ADDRESS_IN_USE = RuntimeError("DistNetworkError: EADDRINUSE address already in use")
-
-
-def _remote(cls):
-    cls.__ray_metadata__ = types.SimpleNamespace(modified_class=cls)
-    return cls
 
 
 def _module(name, **attrs):
@@ -111,13 +107,16 @@ def env(monkeypatch):
     env = _Env()
     noop = lambda *a, **k: None  # noqa: E731
     stubs = {
-        "ray": _module("ray", remote=_remote),
+        "ray": _module("ray"),
         "arctic_platform.inference.envs": _module(
             "envs", arctic_inference_effective_enabled=lambda *a: False),
         "arctic_platform.inference.server.chat": _module(
             "chat", ChatModel=object, resolve_chat_model=noop),
         "arctic_platform.inference.server.metrics": _module(
             "metrics", RingStatLogger=_RING, get_collector=noop),
+        "arctic_platform.inference.server.media_prompts": _module(
+            "media_prompts", add_media_result=noop, is_media_prompt=noop,
+            media_modalities=noop, to_engine_prompt=noop, validate_media_prompt=noop),
         "arctic_platform.inference.server.streaming": _module(
             "streaming", StreamingWorkerMixin=object,
             stream_lifecycle_change=lambda method: method),
@@ -129,8 +128,6 @@ def env(monkeypatch):
             take_dense=noop),
         "arctic_platform.inference.vllm.router_replay": _module(
             "router_replay", FORCED_ROUTES_KEY="forced_routes"),
-        "arctic_platform.inference.vllm.spec_decode_grammar": _module(
-            "spec", ensure_spec_decode_grammar_fix=noop),
         "arctic_platform.inference.vllm.startup_error": _module(
             "startup_error", ENV_VAR="ARCTIC_ENGINE_STARTUP_ERROR_DIR",
             earliest_startup_error=noop),
@@ -153,28 +150,35 @@ def env(monkeypatch):
     stubs["vllm"].plugins = stubs["vllm.plugins"]
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
+    # Registered under its own name, so worker.py's import finds it without running the server package's __init__.
+    builder_spec = importlib.util.spec_from_file_location(
+        "arctic_platform.inference.server.engine_builder", _ENGINE_BUILDER)
+    builder = importlib.util.module_from_spec(builder_spec)
+    monkeypatch.setitem(sys.modules, builder_spec.name, builder)
+    builder_spec.loader.exec_module(builder)
     spec = importlib.util.spec_from_file_location("worker_under_test", _WORKER)
     worker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker)
-    monkeypatch.setattr(worker, "_create_async_engine_args", env.engine_args)
-    monkeypatch.setattr(worker, "_resolve_chat_mode", lambda *a: (None, False))
-    monkeypatch.setattr(worker, "_ensure_router_replay_vllm_patches", noop)
+    monkeypatch.setattr(builder, "_create_async_engine_args", env.engine_args)
+    monkeypatch.setattr(builder, "_resolve_chat_mode", lambda *a: (None, False))
+    monkeypatch.setattr(builder, "_ensure_router_replay_vllm_patches", noop)
     monkeypatch.setattr(
-        worker.InferenceWorker.__ray_metadata__.modified_class,
+        worker.InferenceWorker,
         "_register_router_replay_shm",
         lambda self, kwargs, vllm_config, model_id: env.record("router_replay_shm", model_id))
     monkeypatch.setattr(
-        worker.InferenceWorker.__ray_metadata__.modified_class,
+        worker.InferenceWorker,
         "_maybe_init_router_replay_tx",
         lambda self, kwargs, rr_kwargs=None: env.record(
             "router_replay_tx", bool(kwargs.get("enable_return_routed_experts"))))
     monkeypatch.setenv("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", "0")
+    env.builder = builder
     env.worker = worker
     return env
 
 
 def _initialize(env, **engine_kwargs):
-    worker = env.worker.InferenceWorker.__ray_metadata__.modified_class()
+    worker = env.worker.InferenceWorker()
     asyncio.run(worker.initialize({"model": "/models/qwen", **engine_kwargs},
                                   model_id="job-1"))
     return worker
@@ -253,16 +257,18 @@ def test_semi_p_dumps_without_a_dropped_reasoning_parser(env):
 
 
 def test_semi_p_loads_the_checkpoint_adapter_into_the_restored_engine(
-        env, monkeypatch):
-    async def load(self, lora_path):
-        env.record("load_checkpoint_lora_adapter", self.llm, lora_path)
+        env, monkeypatch, tmp_path):
+    async def load(llm, lora_path):
+        env.record("load_checkpoint_lora_adapter", llm, lora_path)
+        return env.builder.CheckpointLora(int_id=1, name="default", is_3d=False)
 
-    monkeypatch.setattr(env.worker.InferenceWorker.__ray_metadata__.modified_class,
-                        "_load_checkpoint_lora_adapter", load)
-    _initialize(env, semi_p=True, lora_adapter_path="/lora")
+    monkeypatch.setattr(env.builder, "_load_checkpoint_lora", load)
+    (tmp_path / "adapter_config.json").write_text("{}")
+    worker = _initialize(env, semi_p=True, lora_adapter_path=str(tmp_path))
     [(kwargs, _, _)] = env.called("restore_and_attach")
     assert "lora_adapter_path" not in kwargs
-    assert env.called("load_checkpoint_lora_adapter") == [(env.attached, "/lora")]
+    assert env.called("load_checkpoint_lora_adapter") == [(env.attached, str(tmp_path))]
+    assert worker._active_lora_int_id == 1
 
 
 def test_semi_p_serves_router_replay(env):
