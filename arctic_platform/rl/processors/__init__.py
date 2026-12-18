@@ -88,6 +88,7 @@ from .microbatch import _flat2d_mb
 from .microbatch import _is_multi_modal_key
 from .microbatch import _reorder_list
 from .microbatch import split_padded_tensor_dict_into_mb_list
+from .mtp import MTPLoss
 from .packed_reduction import PackedLossReduction
 from .packed_reduction import apply_packed_loss_reduction
 from .packed_reduction import combine_packed_losses
@@ -225,6 +226,7 @@ __all__ = [
     "cortex_grpo_loss",
     "cortex_grpo_mixed_v1_loss",
     "DFlash2Loss",
+    "MTPLoss",
     "cortex_grpo_echo_v1_loss",
     "weighted_logprob_sum",
     "sft_loss",
