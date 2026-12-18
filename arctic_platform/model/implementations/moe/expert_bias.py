@@ -46,6 +46,7 @@ from arctic_platform.common.callbacks import MetricsCallback
 from arctic_platform.common.callbacks import Reduce
 from arctic_platform.common.callbacks import Trainer
 from arctic_platform.model.implementations.moe.layers.moe import MoE
+from arctic_platform.model.loader import FROZEN_ROUTER_ATTR
 from arctic_platform.model.recompute import in_recompute
 from arctic_platform.model.recompute import install_recompute_detector
 
@@ -69,6 +70,15 @@ def biased_moe_layers(model: nn.Module) -> list[tuple[str, MoE, torch.Tensor]]:
     ]
 
 
+def _refuse_frozen_router(name: str, moe: MoE) -> None:
+    """The bias changes which experts the router picks, so updating it would undo ``moe.freeze_router``."""
+    if getattr(moe.router, FROZEN_ROUTER_ATTR, False):
+        raise ValueError(
+            f"{RATE_KEY} > 0 would change {name}'s expert choice through its expert_bias, but moe.freeze_router "
+            "froze its router; set one or the other"
+        )
+
+
 class ExpertLoadCallback(MetricsCallback):
     """Observational: counts routed tokens per expert. ``update_expert_bias`` is the step that uses them."""
 
@@ -84,6 +94,7 @@ class ExpertLoadCallback(MetricsCallback):
 
     def post_init(self, trainer: Trainer) -> None:
         for name, moe, bias in biased_moe_layers(trainer.model):
+            _refuse_frozen_router(name, moe)
             if moe.router.top_k < 2:
                 raise ValueError(f"{RATE_KEY} cannot count {name}: a top-1 replay pad row looks like expert 0")
             if bias.dtype != torch.float32:
@@ -166,7 +177,8 @@ def update_expert_bias(model: nn.Module, load: Mapping[str, Any], rate: float) -
     Returns each layer's new bias. Computed in float64 on the host, so every rank adds the same fp32 step.
     """
     updated = {}
-    for name, _, bias in biased_moe_layers(model):
+    for name, moe, bias in biased_moe_layers(model):
+        _refuse_frozen_router(name, moe)
         counts = torch.as_tensor(np.asarray(load[name]), dtype=torch.float64)
         step = rate * torch.sign(counts.mean() - counts)
         step -= step.mean()
