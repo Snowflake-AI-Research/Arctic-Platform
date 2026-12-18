@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from types import SimpleNamespace
 
@@ -264,6 +265,42 @@ def test_rank_zero_reports_each_gates_drift_from_its_post_init_copy_after_every_
     distance = 2 * loaded[1].norm().item() / loaded.norm().item()
     want = dict(relative_distance=distance, row_cosine_min=-1.0, row_cosine_p05=-0.7)
     assert moved["routers"]["router"] == pytest.approx(want, rel=1e-5)
+
+
+def test_zero_reference_gate_has_finite_drift_and_reports_undefined_relative_change():
+    model = torch.nn.Module()
+    model.add_module("router", TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, "softmax", True, 1.0))
+    torch.nn.init.zeros_(model.router.gate.weight)
+    trainer = SimpleNamespace(model=model, rank=0)
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(trainer)
+
+    hooked.post_step(trainer)
+    still = hooked.pending.pop("router_gate_drift")[1]
+    assert still["routers"]["router"] == dict(relative_distance=0.0, row_cosine_min=1.0, row_cosine_p05=1.0)
+    json.dumps(still, allow_nan=False)
+
+    with torch.no_grad():
+        model.router.gate.weight[1].fill_(1.0)
+    hooked.post_step(trainer)
+    moved = hooked.pending.pop("router_gate_drift")[1]
+    assert moved["routers"]["router"]["relative_distance"] is None
+    assert moved["routers"]["router"]["row_cosine_min"] == 0.0
+    assert moved["routers"]["router"]["row_cosine_p05"] == pytest.approx(0.15)
+    json.dumps(moved, allow_nan=False)
+
+
+def test_unchanged_zero_rows_have_unit_similarity_in_a_nonzero_gate():
+    model = torch.nn.Module()
+    model.add_module("router", TokenChoiceTopKRouter(DIM, EXPERTS, TOP_K, "softmax", True, 1.0))
+    with torch.no_grad():
+        model.router.gate.weight[0].zero_()
+    trainer = SimpleNamespace(model=model, rank=0)
+    hooked = RouterStatsCallback(_training_config(stride=1))
+    hooked.post_init(trainer)
+    hooked.post_step(trainer)
+    drift = hooked.pending["router_gate_drift"][1]["routers"]["router"]
+    assert drift == pytest.approx(dict(relative_distance=0.0, row_cosine_min=1.0, row_cosine_p05=1.0))
 
 
 class _Adapted(torch.nn.Module):

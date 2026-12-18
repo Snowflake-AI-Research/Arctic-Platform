@@ -46,6 +46,7 @@ weight's Frobenius distance from the copy rank 0 took at ``post_init`` relative 
 and 5th percentile (linear interpolation) over experts of the cosine between each expert's row and its copy. The
 copy lives in host memory in the weight's dtype; a trainer that restores a checkpoint after ``post_init`` measures
 from the weights it built the model with. ``steps_since_reference`` counts the ``post_step`` calls since the copy.
+An unchanged zero row has cosine 1; a zero reference gate has relative distance 0 if unchanged and ``None`` otherwise.
 """
 
 from __future__ import annotations
@@ -140,11 +141,19 @@ class RouterStatsCallback(MetricsCallback):
             for _, weight, initial in self._gates:
                 current, reference = weight.float(), initial.to(weight.device).float()
                 cosine = F.cosine_similarity(current, reference, dim=1)
-                distance = torch.linalg.vector_norm(current - reference) / torch.linalg.vector_norm(reference)
-                drift.append(torch.stack([distance, cosine.min(), torch.quantile(cosine, 0.05)]))
+                cosine = cosine.masked_fill((current == 0).all(dim=1) & (reference == 0).all(dim=1), 1.0)
+                reference_norm = torch.linalg.vector_norm(reference)
+                change_norm = torch.linalg.vector_norm(current - reference)
+                zero_reference = reference_norm == 0
+                distance = change_norm / torch.where(zero_reference, torch.ones_like(reference_norm), reference_norm)
+                undefined = zero_reference & (change_norm != 0)
+                drift.append(torch.stack([distance, cosine.min(), torch.quantile(cosine, 0.05), undefined.float()]))
         rows = torch.stack(drift).cpu().tolist()
         names = [name for name, _, _ in self._gates]
-        routers = {name: dict(zip(_DRIFT, row, strict=True)) for name, row in zip(names, rows, strict=True)}
+        routers = {
+            name: dict(zip(_DRIFT, [None if row[3] else row[0], *row[1:3]], strict=True))
+            for name, row in zip(names, rows, strict=True)
+        }
         self.log("router_gate_drift", {"steps_since_reference": self._steps, "routers": routers})
 
     def pre_fwd_bwd_microbatch(self, trainer: Trainer, is_padding: bool) -> None:
