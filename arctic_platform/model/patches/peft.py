@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import threading
+from contextlib import contextmanager
 from typing import Any
+from typing import Literal
 
 import torch
 from torch import nn
@@ -27,6 +30,15 @@ from arctic_platform.common.config import validate_peft_config
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.patch import register_patch
+
+# Tinker-style routed-expert LoRA factor sharing: share the residual-stream
+# side across experts (`A` on gate/up `w1`/`w3`, `B` on down `w2`).
+SHARED_EXPERT_LORA_FACTOR: dict[str, Literal["A", "B"]] = {
+    "w1": "A",
+    "w3": "A",
+    "w2": "B",
+}
+_SHARED_EXPERT_LORA_STATE = threading.local()
 
 
 def is_fp8_lora_dtype(dtype: Any) -> bool:
@@ -40,6 +52,11 @@ def model_has_fp8_weights(model: nn.Module) -> bool:
 def is_peft_lora_param(name: str, param: Any) -> bool:
     """Return whether this is a trainable LoRA A/B adapter parameter."""
     return bool(getattr(param, "requires_grad", False)) and (".lora_A." in name or ".lora_B." in name)
+
+
+def is_shared_expert_lora_param(param: Any) -> bool:
+    """Return whether this parameter is an expert-shared LoRA factor."""
+    return bool(getattr(param, "_ap_shared_expert_lora", False))
 
 
 def cast_trainable_params_off_fp8(model: nn.Module, dtype: torch.dtype | None = None) -> int:
@@ -61,6 +78,135 @@ def cast_lora_adapters_off_fp8(model: nn.Module, dtype: torch.dtype | None = Non
     return cast_trainable_params_off_fp8(model, dtype)
 
 
+@contextmanager
+def _shared_expert_lora_context(enabled: bool):
+    prev_enabled = getattr(_SHARED_EXPERT_LORA_STATE, "enabled", False)
+    prev_count = getattr(_SHARED_EXPERT_LORA_STATE, "wrapped_count", 0)
+    state = {"wrapped_count": 0}
+    _SHARED_EXPERT_LORA_STATE.enabled = enabled
+    _SHARED_EXPERT_LORA_STATE.wrapped_count = 0
+    try:
+        yield state
+        state["wrapped_count"] = _SHARED_EXPERT_LORA_STATE.wrapped_count
+    finally:
+        _SHARED_EXPERT_LORA_STATE.enabled = prev_enabled
+        _SHARED_EXPERT_LORA_STATE.wrapped_count = prev_count
+
+
+def _unpack_shared_expert_ab(
+    module: Any, adapter_name: str, shared_factor: Literal["A", "B"]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    weight_a = module.lora_A[adapter_name].weight
+    weight_b = module.lora_B[adapter_name].weight
+    num_experts = module.num_experts
+    if shared_factor == "A":
+        a_3d = weight_a.unsqueeze(0).expand(num_experts, -1, -1)
+        b_3d = weight_b.reshape(weight_b.shape[0], -1, num_experts).permute(2, 0, 1)
+    else:
+        a_3d = weight_a.reshape(num_experts, -1, weight_a.shape[-1])
+        b_3d = weight_b.unsqueeze(0).expand(num_experts, -1, -1)
+    return a_3d, b_3d
+
+
+def install_shared_expert_lora_support() -> int:
+    """Enable Tinker-style shared LoRA factors on PEFT 3-D expert ParamWrappers."""
+    try:
+        from peft.tuners.lora.layer import ALLOWED_COMPUTE_DTYPES
+        from peft.tuners.lora.layer import ParamWrapper
+    except ImportError:
+        return 0
+    if getattr(ParamWrapper, "_ap_shared_expert_lora_patched", False):
+        return 1
+
+    original_update_layer = ParamWrapper.update_layer
+    original_get_delta_factors = ParamWrapper.get_delta_factors
+    original_get_delta_weight = ParamWrapper.get_delta_weight
+
+    def update_layer(self, adapter_name, r, lora_alpha, config, **kwargs):
+        sharing_enabled = bool(getattr(_SHARED_EXPERT_LORA_STATE, "enabled", False))
+        is_3d_param = getattr(self, "_param_ndim", 0) == 3
+        if sharing_enabled and is_3d_param:
+            parameter_name = getattr(self, "parameter_name", None)
+            if parameter_name not in SHARED_EXPERT_LORA_FACTOR:
+                raise ValueError(
+                    f"share_expert_lora_factors supports only {sorted(SHARED_EXPERT_LORA_FACTOR)}, "
+                    f"got 3-D target parameter {parameter_name!r}"
+                )
+            init_lora_weights = getattr(config, "init_lora_weights", True)
+            if isinstance(init_lora_weights, str) and init_lora_weights.lower() != "gaussian":
+                raise ValueError(f"share_expert_lora_factors does not support init_lora_weights={init_lora_weights!r}")
+
+        original_update_layer(self, adapter_name, r, lora_alpha, config, **kwargs)
+        if not sharing_enabled or not is_3d_param:
+            return
+
+        shared_factor = SHARED_EXPERT_LORA_FACTOR[self.parameter_name]
+        self._ap_shared_expert_factor = shared_factor
+        if shared_factor == "A":
+            old_linear = self.lora_A[adapter_name]
+            new_linear = nn.Linear(self.in_features, r, bias=False, device="meta")
+            new_linear.weight = nn.Parameter(
+                old_linear.weight.detach()[:r].clone(),
+                requires_grad=old_linear.weight.requires_grad,
+            )
+            new_linear.weight._ap_shared_expert_lora = True
+            new_linear.weight._ap_shared_expert_num_local_experts = int(self.num_experts)
+            self.lora_A[adapter_name] = new_linear
+        else:
+            old_linear = self.lora_B[adapter_name]
+            new_linear = nn.Linear(r, self.out_features, bias=old_linear.bias is not None, device="meta")
+            new_linear.weight = nn.Parameter(
+                old_linear.weight.detach()[:, :r].clone(),
+                requires_grad=old_linear.weight.requires_grad,
+            )
+            if old_linear.bias is not None:
+                new_linear.bias = nn.Parameter(
+                    old_linear.bias.detach().clone(),
+                    requires_grad=old_linear.bias.requires_grad,
+                )
+            new_linear.weight._ap_shared_expert_lora = True
+            new_linear.weight._ap_shared_expert_num_local_experts = int(self.num_experts)
+            self.lora_B[adapter_name] = new_linear
+        _SHARED_EXPERT_LORA_STATE.wrapped_count = getattr(_SHARED_EXPERT_LORA_STATE, "wrapped_count", 0) + 1
+
+    def get_delta_factors(self, adapter_name):
+        shared_factor = getattr(self, "_ap_shared_expert_factor", None)
+        if shared_factor is None:
+            return original_get_delta_factors(self, adapter_name)
+        a_3d, b_3d = _unpack_shared_expert_ab(self, adapter_name, shared_factor)
+        if not self._did_swap_in_out_features:
+            lhs, rhs = a_3d.transpose(-2, -1), b_3d.transpose(-2, -1)
+        else:
+            lhs, rhs = b_3d, a_3d
+        param = self.get_param()
+        return lhs.to(param.dtype), rhs.to(param.dtype), self.scaling[adapter_name]
+
+    def get_delta_weight(self, adapter_name, *args, **kwargs):
+        shared_factor = getattr(self, "_ap_shared_expert_factor", None)
+        if shared_factor is None:
+            return original_get_delta_weight(self, adapter_name, *args, **kwargs)
+        a_3d, b_3d = _unpack_shared_expert_ab(self, adapter_name, shared_factor)
+        if not self._did_swap_in_out_features:
+            delta_weight = torch.bmm(a_3d.transpose(-2, -1), b_3d.transpose(-2, -1)) * self.scaling[adapter_name]
+        else:
+            delta_weight = torch.bmm(b_3d, a_3d) * self.scaling[adapter_name]
+        param = self.get_param()
+        if param.dtype in ALLOWED_COMPUTE_DTYPES:
+            delta_weight = delta_weight.to(param.device, param.dtype)
+        else:
+            delta_weight = delta_weight.to(param.device)
+        return delta_weight
+
+    ParamWrapper._ap_update_layer_original = original_update_layer
+    ParamWrapper._ap_get_delta_factors_original = original_get_delta_factors
+    ParamWrapper._ap_get_delta_weight_original = original_get_delta_weight
+    ParamWrapper.update_layer = update_layer
+    ParamWrapper.get_delta_factors = get_delta_factors
+    ParamWrapper.get_delta_weight = get_delta_weight
+    ParamWrapper._ap_shared_expert_lora_patched = True
+    return 1
+
+
 def install_unfused_expert_lora_activation() -> int:
     """Avoid materializing a fused ``[experts, out, in]`` LoRA delta."""
     try:
@@ -70,14 +216,12 @@ def install_unfused_expert_lora_activation() -> int:
     if getattr(ParamWrapper, "_ap_skip_fused_expert_delta", False):
         return 1
 
-    from contextlib import contextmanager
-
     original = ParamWrapper._activate_lora
     ParamWrapper._ap_activate_lora_original = original
 
     @contextmanager
     def activate_lora(self, active_adapters):
-        if getattr(self, "num_experts", 1) > 1:
+        if getattr(self, "num_experts", 1) > 1 or getattr(self, "_param_ndim", 0) == 3:
             yield
             return
         with original(self, active_adapters):
@@ -100,7 +244,9 @@ def attach_unfused_expert_lora_factors(model: nn.Module) -> int:
         if not isinstance(module, ParamWrapper):
             continue
         parameter_name = getattr(module, "parameter_name", None)
-        if parameter_name not in ("w1", "w2", "w3") or getattr(module, "num_experts", 1) <= 1:
+        if parameter_name not in ("w1", "w2", "w3") or (
+            getattr(module, "num_experts", 1) <= 1 and getattr(module, "_param_ndim", 0) != 3
+        ):
             continue
         adapter = getattr(module, "active_adapter", "default")
         if isinstance(adapter, (list, tuple)):
@@ -266,17 +412,29 @@ def apply_peft(
     if peft_config is None:
         return model
 
+    share_expert_lora_factors = peft_config.get("share_expert_lora_factors", False)
+    if not isinstance(share_expert_lora_factors, bool):
+        raise ValueError("peft_config.share_expert_lora_factors must be a bool")
+    if share_expert_lora_factors and not peft_config.get("target_parameters"):
+        raise ValueError("peft_config.share_expert_lora_factors requires non-empty target_parameters")
+
     import peft
 
-    config_class = _resolve_peft_config_class(peft, peft_config)
+    peft_kwargs = {k: v for k, v in peft_config.items() if k != "share_expert_lora_factors"}
+    config_class = _resolve_peft_config_class(peft, peft_kwargs)
     supports_exclude = "exclude_modules" in {field.name for field in dataclasses.fields(config_class)}
-    peft_config = exclude_vision_encoder(model, peft_config, supports_exclude_modules=supports_exclude)
-    config = config_class(**peft_config)
-    if model_has_fp8_weights(model):
-        model = peft.get_peft_model(model, config, autocast_adapter_dtype=False)
-        cast_trainable_params_off_fp8(model, optimization_dtype)
-    else:
-        model = peft.get_peft_model(model, config)
+    peft_kwargs = exclude_vision_encoder(model, peft_kwargs, supports_exclude_modules=supports_exclude)
+    config = config_class(**peft_kwargs)
+    if share_expert_lora_factors:
+        install_shared_expert_lora_support()
+    with _shared_expert_lora_context(share_expert_lora_factors) as shared_state:
+        if model_has_fp8_weights(model):
+            model = peft.get_peft_model(model, config, autocast_adapter_dtype=False)
+            cast_trainable_params_off_fp8(model, optimization_dtype)
+        else:
+            model = peft.get_peft_model(model, config)
+    if share_expert_lora_factors and shared_state["wrapped_count"] == 0:
+        raise ValueError("peft_config.share_expert_lora_factors is True, but no 3-D expert parameters were wrapped")
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
     from arctic_platform.model.patches.tiled_mlp import register_tiled_mlp_peft_parameter_wrappers

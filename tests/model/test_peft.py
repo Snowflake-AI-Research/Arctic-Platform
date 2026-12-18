@@ -521,3 +521,416 @@ def test_the_harness_reads_the_vision_exclusion_as_no_exclusion():
     # Any other exclusion is still one the shared adapter does not support.
     with pytest.raises(ValueError, match="does not support exclude_modules"):
         _topology({**saved, "exclude_modules": saved["exclude_modules"] + r"|(?:(?:.*\.)?down)"})
+
+
+class _TinyGroupedExperts(nn.Module):
+    def __init__(self, num_experts: int, dim: int, hidden: int):
+        super().__init__()
+        self.w1 = nn.Parameter(torch.randn(num_experts, hidden, dim) * 0.1)
+        self.w2 = nn.Parameter(torch.randn(num_experts, dim, hidden) * 0.1)
+        self.w3 = nn.Parameter(torch.randn(num_experts, hidden, dim) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate = torch.einsum("ebd,ehd->ebh", x, self.w1)
+        up = torch.einsum("ebd,ehd->ebh", x, self.w3)
+        hidden = torch.nn.functional.silu(gate) * up
+        return torch.einsum("ebh,edh->ebd", hidden, self.w2)
+
+
+class _TinyDense2D(nn.Module):
+    def __init__(self, dim: int, hidden: int):
+        super().__init__()
+        self.w1 = nn.Parameter(torch.randn(hidden, dim) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.linear(x, self.w1)
+
+
+class _TinySharedExpertModel(nn.Module):
+    def __init__(self, num_experts: int, dim: int, hidden: int):
+        super().__init__()
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.experts = _TinyGroupedExperts(num_experts, dim, hidden)
+        self.dense = _TinyDense2D(dim, hidden)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        q = self.q_proj(x)
+        moe_out = self.experts(q)
+        dense_out = self.dense(q).sum(dim=-1, keepdim=True)
+        return moe_out + dense_out
+
+
+def _find_param_wrappers(model: nn.Module) -> dict[tuple[str, str], nn.Module]:
+    from peft.tuners.lora.layer import ParamWrapper
+
+    found = {}
+    for module_name, module in model.named_modules():
+        if isinstance(module, ParamWrapper):
+            clean = module_name.replace(".base_layer", "")
+            found[(clean, module.parameter_name)] = module
+    return found
+
+
+@pytest.mark.parametrize("num_experts", [1, 4])
+def test_shared_expert_lora_shapes_parity_merge_and_isolation(num_experts: int):
+    from arctic_platform.model.patches.peft import is_shared_expert_lora_param
+
+    torch.manual_seed(123 + num_experts)
+    dim, hidden, rank, alpha = 10, 12, 3, 6
+    base_model = _TinySharedExpertModel(num_experts, dim, hidden)
+    ref_base = copy.deepcopy(base_model)
+
+    peft_cfg = {
+        "peft_type": "LORA",
+        "r": rank,
+        "lora_alpha": alpha,
+        "target_modules": ["q_proj"],
+        "target_parameters": ["experts.w1", "experts.w2", "experts.w3", "dense.w1"],
+        "share_expert_lora_factors": True,
+    }
+    cfg_snapshot = copy.deepcopy(peft_cfg)
+    wrapped = apply_peft(base_model, peft_cfg)
+    assert peft_cfg == cfg_snapshot
+    assert isinstance(wrapped.peft_config["default"], LoraConfig)
+
+    wrappers = _find_param_wrappers(wrapped)
+    w1_wrap = wrappers[("base_model.model.experts", "w1")]
+    w2_wrap = wrappers[("base_model.model.experts", "w2")]
+    w3_wrap = wrappers[("base_model.model.experts", "w3")]
+    dense_wrap = wrappers[("base_model.model.dense", "w1")]
+
+    assert tuple(w1_wrap.lora_A["default"].weight.shape) == (rank, dim)
+    assert tuple(w1_wrap.lora_B["default"].weight.shape) == (hidden, num_experts * rank)
+    assert is_shared_expert_lora_param(w1_wrap.lora_A["default"].weight)
+    assert not is_shared_expert_lora_param(w1_wrap.lora_B["default"].weight)
+
+    assert tuple(w3_wrap.lora_A["default"].weight.shape) == (rank, dim)
+    assert tuple(w3_wrap.lora_B["default"].weight.shape) == (hidden, num_experts * rank)
+    assert is_shared_expert_lora_param(w3_wrap.lora_A["default"].weight)
+    assert not is_shared_expert_lora_param(w3_wrap.lora_B["default"].weight)
+
+    assert tuple(w2_wrap.lora_A["default"].weight.shape) == (num_experts * rank, hidden)
+    assert tuple(w2_wrap.lora_B["default"].weight.shape) == (dim, rank)
+    assert not is_shared_expert_lora_param(w2_wrap.lora_A["default"].weight)
+    assert is_shared_expert_lora_param(w2_wrap.lora_B["default"].weight)
+
+    assert not is_shared_expert_lora_param(dense_wrap.lora_A["default"].weight)
+    assert not is_shared_expert_lora_param(dense_wrap.lora_B["default"].weight)
+    assert tuple(dense_wrap.lora_A["default"].weight.shape) == (rank, dim)
+    assert tuple(dense_wrap.lora_B["default"].weight.shape) == (hidden, rank)
+
+    expert_trainable = sum(
+        p.numel()
+        for w in (w1_wrap, w2_wrap, w3_wrap)
+        for p in (w.lora_A["default"].weight, w.lora_B["default"].weight)
+    )
+    expected_expert_trainable = (
+        (rank * dim + num_experts * hidden * rank)
+        + (rank * dim + num_experts * hidden * rank)
+        + (num_experts * rank * hidden + dim * rank)
+    )
+    assert expert_trainable == expected_expert_trainable
+
+    with torch.no_grad():
+        for name, param in wrapped.named_parameters():
+            if param.requires_grad:
+                param.copy_(torch.randn_like(param) * 0.2)
+
+    ref_wrapped = apply_peft(
+        ref_base,
+        {
+            "peft_type": "LORA",
+            "r": rank,
+            "lora_alpha": alpha,
+            "target_modules": ["q_proj"],
+            "target_parameters": ["experts.w1", "experts.w2", "experts.w3", "dense.w1"],
+            "share_expert_lora_factors": False,
+        },
+    )
+    ref_wrappers = _find_param_wrappers(ref_wrapped)
+    assert tuple(ref_wrappers[("base_model.model.experts", "w1")].lora_A["default"].weight.shape) == (
+        num_experts * rank,
+        dim,
+    )
+    assert tuple(ref_wrappers[("base_model.model.experts", "w2")].lora_B["default"].weight.shape) == (
+        dim,
+        num_experts * rank,
+    )
+    with torch.no_grad():
+        ref_params = dict(ref_wrapped.named_parameters())
+        for name, param in wrapped.named_parameters():
+            if param.requires_grad and "experts" not in name:
+                ref_params[name].copy_(param)
+        for key in ("w1", "w3"):
+            src = wrappers[("base_model.model.experts", key)]
+            dst = ref_wrappers[("base_model.model.experts", key)]
+            a_shared = src.lora_A["default"].weight
+            dst.lora_A["default"].weight.copy_(
+                a_shared.unsqueeze(0).expand(num_experts, -1, -1).reshape(num_experts * rank, dim)
+            )
+            dst.lora_B["default"].weight.copy_(src.lora_B["default"].weight)
+        src_w2 = w2_wrap
+        dst_w2 = ref_wrappers[("base_model.model.experts", "w2")]
+        dst_w2.lora_A["default"].weight.copy_(src_w2.lora_A["default"].weight)
+        b_shared = src_w2.lora_B["default"].weight
+        dst_w2.lora_B["default"].weight.copy_(
+            b_shared.unsqueeze(2).expand(-1, -1, num_experts).reshape(dim, rank * num_experts)
+        )
+
+    x = torch.randn(num_experts, 5, dim)
+    out_shared = wrapped(x)
+    out_ref = ref_wrapped(x)
+    torch.testing.assert_close(out_shared, out_ref, rtol=1e-5, atol=1e-5)
+
+    weight_loss = torch.randn_like(out_shared)
+    (out_shared * weight_loss).sum().backward()
+    (out_ref * weight_loss).sum().backward()
+
+    for key in ("w1", "w3"):
+        src = wrappers[("base_model.model.experts", key)]
+        dst = ref_wrappers[("base_model.model.experts", key)]
+        torch.testing.assert_close(
+            src.lora_A["default"].weight.grad,
+            dst.lora_A["default"].weight.grad.reshape(num_experts, rank, dim).sum(dim=0),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        torch.testing.assert_close(
+            src.lora_B["default"].weight.grad,
+            dst.lora_B["default"].weight.grad,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+    torch.testing.assert_close(
+        w2_wrap.lora_A["default"].weight.grad,
+        dst_w2.lora_A["default"].weight.grad,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    torch.testing.assert_close(
+        w2_wrap.lora_B["default"].weight.grad,
+        dst_w2.lora_B["default"].weight.grad.reshape(dim, rank, num_experts).sum(dim=2),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    orig_w1 = w1_wrap.get_param().detach().clone()
+    orig_w2 = w2_wrap.get_param().detach().clone()
+    wrapped.merge_adapter()
+    with torch.no_grad():
+        merged_out = wrapped(x)
+    torch.testing.assert_close(merged_out, out_shared.detach(), rtol=1e-5, atol=1e-5)
+    wrapped.unmerge_adapter()
+    torch.testing.assert_close(w1_wrap.get_param(), orig_w1, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w2_wrap.get_param(), orig_w2, rtol=1e-5, atol=1e-5)
+
+
+def test_shared_expert_lora_fp8_unfused_output_parity():
+    from peft.tuners.lora.layer import ParamWrapper
+
+    from arctic_platform.model.implementations.fp8 import expert_lora_output
+
+    torch.manual_seed(77)
+    num_experts, dim, hidden, rank = 4, 8, 12, 3
+
+    class Fp8GroupedExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w1 = nn.Parameter(torch.randn(num_experts, hidden, dim).to(torch.float8_e4m3fn), requires_grad=False)
+            self.w2 = nn.Parameter(torch.randn(num_experts, dim, hidden).to(torch.float8_e4m3fn), requires_grad=False)
+            self.w3 = nn.Parameter(torch.randn(num_experts, hidden, dim).to(torch.float8_e4m3fn), requires_grad=False)
+
+    class Tiny(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = Fp8GroupedExperts()
+
+    wrapped = apply_peft(
+        Tiny(),
+        {
+            "peft_type": "LORA",
+            "r": rank,
+            "lora_alpha": 6,
+            "target_modules": [],
+            "target_parameters": ["experts.w1", "experts.w2", "experts.w3"],
+            "share_expert_lora_factors": True,
+        },
+        optimization_dtype=torch.float32,
+    )
+    with torch.no_grad():
+        for p in wrapped.parameters():
+            if p.requires_grad:
+                p.copy_(torch.randn_like(p) * 0.2)
+
+    assert attach_unfused_expert_lora_factors(wrapped) == 3
+    base = wrapped.base_model.model.experts
+    while isinstance(base, ParamWrapper):
+        base = base.get_base_layer()
+
+    wrappers = _find_param_wrappers(wrapped)
+    for key, in_dim in (("w1", dim), ("w3", dim), ("w2", hidden)):
+        delta = wrappers[("base_model.model.experts", key)].get_delta_weight("default").float()
+        assert len(base._ap_lora_ab[key]) == 4
+        for expert_idx in range(num_experts):
+            x = torch.randn(5, in_dim)
+            actual = expert_lora_output(x, fused_delta=None, ab=base._ap_lora_ab[key], expert_idx=expert_idx)
+            expected = torch.nn.functional.linear(x, delta[expert_idx])
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_shared_expert_lora_grouped_rows_parity(monkeypatch):
+    from arctic_platform.model.implementations.fp8 import expert_lora_output
+    from arctic_platform.model.implementations.fp8 import grouped_expert_lora_rows
+
+    def fake_grouped_mm(lhs, rhs, offs):
+        outs = []
+        start = 0
+        for e, end in enumerate(offs.tolist()):
+            if end > start:
+                outs.append(lhs[start:end] @ rhs[e])
+            start = end
+        return torch.cat(outs, dim=0)
+
+    monkeypatch.setattr(torch, "_grouped_mm", fake_grouped_mm)
+
+    torch.manual_seed(91)
+    num_experts, dim, hidden, rank, scaling = 4, 8, 12, 3, 2.0
+    counts = [3, 0, 2, 4]
+    rows = sum(counts)
+    offsets = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+
+    # Shared A (w1/w3)
+    x_in = torch.randn(rows + 2, dim)
+    a_shared = torch.randn(rank, dim)
+    b_per_expert = torch.randn(hidden, num_experts * rank)
+    actual_a = grouped_expert_lora_rows(x_in, (a_shared, b_per_expert, rank, scaling), offsets, rows)
+    start = 0
+    expected_chunks = []
+    for e, c in enumerate(counts):
+        if c:
+            expected_chunks.append(
+                expert_lora_output(
+                    x_in[start : start + c],
+                    fused_delta=None,
+                    ab=(a_shared, b_per_expert, rank, scaling),
+                    expert_idx=e,
+                )
+            )
+        start += c
+    torch.testing.assert_close(actual_a, torch.cat(expected_chunks, dim=0), rtol=1e-5, atol=1e-5)
+
+    # Shared B (w2)
+    x_hid = torch.randn(rows + 2, hidden)
+    a_per_expert = torch.randn(num_experts * rank, hidden)
+    b_shared = torch.randn(dim, rank)
+    actual_b = grouped_expert_lora_rows(x_hid, (a_per_expert, b_shared, rank, scaling), offsets, rows)
+    start = 0
+    expected_chunks = []
+    for e, c in enumerate(counts):
+        if c:
+            expected_chunks.append(
+                expert_lora_output(
+                    x_hid[start : start + c],
+                    fused_delta=None,
+                    ab=(a_per_expert, b_shared, rank, scaling),
+                    expert_idx=e,
+                )
+            )
+        start += c
+    torch.testing.assert_close(actual_b, torch.cat(expected_chunks, dim=0), rtol=1e-5, atol=1e-5)
+
+
+def test_shared_expert_lora_deepspeed_ep_tagging():
+    from arctic_platform.model.implementations.moe.deepspeed_integration import tag_expert_lora_adapters_for_deepspeed
+    from arctic_platform.model.implementations.moe.layers.moe import MoE
+    from arctic_platform.model.patches.peft import is_shared_expert_lora_param
+
+    class FakeMoE(MoE):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.experts = _TinyGroupedExperts(num_experts=2, dim=8, hidden=12)
+
+    class ModelWithMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = FakeMoE()
+
+    wrapped = apply_peft(
+        ModelWithMoE(),
+        {
+            "peft_type": "LORA",
+            "r": 2,
+            "lora_alpha": 4,
+            "target_modules": [],
+            "target_parameters": ["experts.w1", "experts.w2", "experts.w3"],
+            "share_expert_lora_factors": True,
+        },
+    )
+    tagged = tag_expert_lora_adapters_for_deepspeed(wrapped, "ep_size_4")
+    assert tagged == 3
+
+    shared_count = 0
+    sharded_count = 0
+    for _, param in wrapped.named_parameters():
+        if not param.requires_grad:
+            continue
+        if is_shared_expert_lora_param(param):
+            shared_count += 1
+            assert getattr(param, "allreduce", True) is True
+            assert getattr(param, "group_name", None) is None
+            assert getattr(param, "_ap_shared_expert_ep_group_name", None) == "ep_size_4"
+        else:
+            sharded_count += 1
+            assert getattr(param, "allreduce", True) is False
+            assert getattr(param, "group_name", None) == "ep_size_4"
+    assert shared_count == 3
+    assert sharded_count == 3
+
+
+def test_shared_expert_lora_validation_errors():
+    model = _TinySharedExpertModel(num_experts=2, dim=8, hidden=12)
+
+    with pytest.raises(ValueError, match="share_expert_lora_factors must be a bool"):
+        apply_peft(
+            copy.deepcopy(model),
+            {"peft_type": "LORA", "target_parameters": ["experts.w1"], "share_expert_lora_factors": 1},
+        )
+
+    with pytest.raises(ValueError, match="requires non-empty target_parameters"):
+        apply_peft(
+            copy.deepcopy(model),
+            {"peft_type": "LORA", "target_modules": ["q_proj"], "share_expert_lora_factors": True},
+        )
+
+    with pytest.raises(ValueError, match="no 3-D expert parameters were wrapped"):
+        apply_peft(
+            copy.deepcopy(model),
+            {"peft_type": "LORA", "target_parameters": ["dense.w1"], "share_expert_lora_factors": True},
+        )
+
+    class BadExpert(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w4 = nn.Parameter(torch.randn(2, 8, 8))
+
+    class BadModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = BadExpert()
+
+    with pytest.raises(ValueError, match="supports only"):
+        apply_peft(
+            BadModel(),
+            {"peft_type": "LORA", "target_parameters": ["experts.w4"], "share_expert_lora_factors": True},
+        )
+
+    with pytest.raises(ValueError, match="init_lora_weights"):
+        apply_peft(
+            copy.deepcopy(model),
+            {
+                "peft_type": "LORA",
+                "target_parameters": ["experts.w1"],
+                "init_lora_weights": "pissa",
+                "share_expert_lora_factors": True,
+            },
+        )

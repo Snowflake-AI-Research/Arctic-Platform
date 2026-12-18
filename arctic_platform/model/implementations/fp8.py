@@ -469,10 +469,19 @@ def expert_lora_output(
     if x.shape[0] == 0:
         return x.new_zeros(0, weight_b.shape[0])
     # PEFT ParamWrapper layout (``_did_swap_in_out_features``): A is
-    # ``[E * r, in]``, B is ``[out, E * r]``. Same views as
+    # ``[E * r, in]`` (or ``[r, in]`` when shared across experts), B is
+    # ``[out, E * r]`` (or ``[out, r]`` when shared). Same views as
     # ``get_delta_weight``'s ``eoi`` einsum, without allocating ``[E, out, in]``.
-    a_e = weight_a.reshape(weight_a.shape[0] // rank, rank, weight_a.shape[1])[expert_idx]
-    b_e = weight_b.reshape(weight_b.shape[0], rank, weight_b.shape[1] // rank)[:, :, expert_idx]
+    a_e = (
+        weight_a
+        if weight_a.shape[0] == rank
+        else weight_a.reshape(weight_a.shape[0] // rank, rank, weight_a.shape[1])[expert_idx]
+    )
+    b_e = (
+        weight_b
+        if weight_b.shape[1] == rank
+        else weight_b.reshape(weight_b.shape[0], rank, weight_b.shape[1] // rank)[:, :, expert_idx]
+    )
     return F.linear(F.linear(x, a_e), b_e) * scaling
 
 
@@ -480,8 +489,9 @@ def grouped_expert_lora(x: Tensor, ab: tuple[Tensor, Tensor, int, float], offset
     """``scaling * B_e @ A_e @ x_e`` for every expert as two grouped GEMMs.
 
     ``ab`` is PEFT ``ParamWrapper``'s layout (``_did_swap_in_out_features``):
-    ``A`` is ``[E * r, in]`` with expert-major rows and ``B`` is ``[out, E * r]``
-    with rank-major columns -- the same views ``expert_lora_output`` slices.
+    ``A`` is ``[E * r, in]`` with expert-major rows (or ``[r, in]`` when shared)
+    and ``B`` is ``[out, E * r]`` with rank-major columns (or ``[out, r]`` when
+    shared) -- the same views ``expert_lora_output`` slices.
     ``offsets`` is the cumulative token count per expert and ``rows`` its last value;
     only those rows are multiplied and padding rows get zeros.
     """
@@ -494,12 +504,19 @@ def grouped_expert_lora_rows(x: Tensor, ab: tuple[Tensor, Tensor, int, float], o
     The LoRA scale is applied to the rank-``r`` intermediate rather than to the full-width output.
     """
     weight_a, weight_b, rank, scaling = ab
-    experts = weight_a.shape[0] // rank
-    a = weight_a.to(x.dtype).view(experts, rank, weight_a.shape[1]).transpose(-2, -1)
-    b = weight_b.to(x.dtype).view(weight_b.shape[0], rank, experts).permute(2, 1, 0).contiguous()
-    down = torch._grouped_mm(x[:rows], a, offs=offsets)
+    x_rows = x[:rows]
+    if weight_a.shape[0] == rank:
+        down = F.linear(x_rows, weight_a.to(x.dtype))
+    else:
+        experts_a = weight_a.shape[0] // rank
+        a = weight_a.to(x.dtype).view(experts_a, rank, weight_a.shape[1]).transpose(-2, -1)
+        down = torch._grouped_mm(x_rows, a, offs=offsets)
     if scaling != 1.0:
         down = down * scaling
+    if weight_b.shape[1] == rank:
+        return F.linear(down, weight_b.to(x.dtype))
+    experts_b = weight_b.shape[1] // rank
+    b = weight_b.to(x.dtype).view(weight_b.shape[0], rank, experts_b).permute(2, 1, 0).contiguous()
     return torch._grouped_mm(down, b, offs=offsets)
 
 
