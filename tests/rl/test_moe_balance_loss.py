@@ -36,9 +36,12 @@ import torch.nn as nn
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import register_loss_fn
 from arctic_platform.model.config import ActivationCheckpointConfig
+from arctic_platform.model.implementations.deepseek_v4.moe import DeepseekV4HashRouter
 from arctic_platform.model.implementations.moe.layers.lm_head import inject_prime_lm_head
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
+from arctic_platform.model.implementations.moe.layers.moe import _RowScoreSums
+from arctic_platform.model.implementations.moe.layers.moe import arm_balance_stats
 from arctic_platform.model.implementations.qwen35 import model_builder as qwen35_builder
 from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors.grpo import grpo_loss
@@ -352,6 +355,60 @@ def test_zero_score_replay_pad_has_zero_balance_gradient():
     assert math.isfinite(result["avg_loss"])
     assert all(grad.isfinite().all() for grad in grads.values())
     assert grads["model.embed.weight"][pad_id].count_nonzero() == 0
+
+
+def test_underflowed_routed_scores_have_neutral_loss_and_zero_gradient():
+    scores = torch.tensor([[0.0] * 4, [1e-32, 2e-32, 0.0, 0.0], [1e-26, 2e-26, 3e-26, 4e-26]], requires_grad=True)
+    sums = _RowScoreSums.apply(scores, torch.tensor([0, 1, 2]), 4)
+    torch_assert_equal(sums[:2], torch.full((2, 4), 0.25))
+    torch_assert_close(sums[2], torch.tensor([0.1, 0.2, 0.3, 0.4]), rtol=0, atol=1e-7)
+    (sums * torch.arange(4)).sum().backward()
+    torch_assert_equal(scores.grad[:2], torch.zeros((2, 4)))
+    assert scores.grad.isfinite().all()
+    assert scores.grad[2].abs().max() > 0
+
+
+def test_underflowed_routed_token_keeps_grpo_loss_and_gradients_finite():
+    model = _model()
+    with torch.no_grad():
+        model.model.embed.weight.fill_(1.0)
+        _routers(model)[0].gate.weight.fill_(-100.0)
+    result, grads = _run(model, _config(0.5), _call(advantages=torch.zeros(sum(ROWS))))
+    assert math.isfinite(result["avg_loss"])
+    assert all(grad.isfinite().all() for grad in grads.values())
+
+
+def test_hash_router_is_excluded_from_balance_statistics():
+    hash_router = DeepseekV4HashRouter(
+        vocab_size=VOCAB,
+        dim=DIM,
+        num_experts=EXPERTS,
+        top_k=TOP_K,
+        score_func="sqrtsoftplus",
+        route_norm=True,
+        route_scale=1.0,
+    )
+    model = _model()
+    model.model.layers[0].mlp.router = hash_router
+    native_router = _routers(model)[1]
+    rows = (torch.tensor([0]), 1)
+    assert arm_balance_stats(nn.ModuleList([hash_router, native_router]), rows, replay=False) == [native_router]
+    assert hash_router.balance_rows is None
+    with pytest.raises(ValueError, match="score-routed"):
+        arm_balance_stats(nn.ModuleList([hash_router]), rows, replay=False)
+
+    from arctic_platform.model.implementations.moe.layers.moe import collect_balance_stats
+
+    recorded = []
+
+    def collect(routers):
+        recorded.extend(routers)
+        return collect_balance_stats(routers)
+
+    with patch("arctic_platform.model.implementations.moe.layers.lm_head.collect_balance_stats", collect):
+        result, _ = _run(model, _config(0.5))
+    assert recorded == [native_router]
+    assert math.isfinite(result["avg_loss"])
 
 
 def test_replay_only_discards_a_pick_repeated_in_every_slot():

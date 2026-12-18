@@ -231,6 +231,8 @@ slot is a pad row, not a routed token, so replay needs `top_k >= 2`. The loss
 asks the model for the statistics through its `model_forward_callback` (a
 function loss registers one with `register_loss_fn`); models whose routers are
 `TokenChoiceTopKRouter` under the Arctic Platform LM head return them.
+Hash-routed layers are excluded. A token whose score sum is below `1e-30` uses a
+uniform score distribution with zero balance gradient.
 Metrics: `moe_balance_loss_coef`, `moe_balance_loss_sum`,
 `moe_balance_sequence_count`, their ratio `moe_balance_loss`, and
 `loss_term_moe_balance` (`= α · moe_balance_loss_sum / global_batch_size`),

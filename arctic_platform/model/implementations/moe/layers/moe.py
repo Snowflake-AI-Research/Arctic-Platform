@@ -681,14 +681,18 @@ class _RowScoreSums(torch.autograd.Function):
     def forward(ctx, scores: torch.Tensor, rows: torch.Tensor, num_rows: int) -> torch.Tensor:
         # Excluded tokens divide by 1: a pad row's scores can all underflow to 0.
         totals = scores.sum(dim=-1, keepdim=True).masked_fill((rows == num_rows - 1)[:, None], 1.0)
-        ctx.save_for_backward(scores, rows, totals)
-        return scores.new_zeros(num_rows, scores.shape[1]).index_add_(0, rows, scores / totals)
+        underflow = totals < 1e-30
+        totals = totals.masked_fill(underflow, 1.0)
+        ctx.save_for_backward(scores, rows, totals, underflow)
+        normalized = torch.where(underflow, 1.0 / scores.shape[-1], scores / totals)
+        return scores.new_zeros(num_rows, scores.shape[1]).index_add_(0, rows, normalized)
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
-        scores, rows, totals = ctx.saved_tensors
+        scores, rows, totals, underflow = ctx.saved_tensors
         row_grad = grad.index_select(0, rows)
-        return (row_grad - (row_grad * scores).sum(dim=-1, keepdim=True) / totals) / totals, None, None
+        grad_scores = (row_grad - (row_grad * scores).sum(dim=-1, keepdim=True) / totals) / totals
+        return grad_scores.masked_fill(underflow, 0.0), None, None
 
 
 class TokenChoiceTopKRouter(nn.Module):
@@ -704,6 +708,8 @@ class TokenChoiceTopKRouter(nn.Module):
         route_scale (float): Scaling factor applied to the routing scores.
         fp32_logits (bool): Compute the gate GEMM in fp32 from the bf16 operands, as the model's reference does.
     """
+
+    supports_balance_loss = True
 
     def __init__(
         self,
@@ -835,9 +841,12 @@ class TokenChoiceTopKRouter(nn.Module):
 
 def arm_balance_stats(model: nn.Module, rows: tuple[torch.Tensor, int], replay: bool) -> list[TokenChoiceTopKRouter]:
     """Record one model call's statistics. Each checkpoint frame keeps its own row boundaries for backward."""
-    routers = [module for module in model.modules() if isinstance(module, TokenChoiceTopKRouter)]
+    routers = [
+        module for module in model.modules()
+        if isinstance(module, TokenChoiceTopKRouter) and module.supports_balance_loss
+    ]
     if not routers:
-        raise ValueError("MoE balance statistics need routers of type TokenChoiceTopKRouter")
+        raise ValueError("MoE balance statistics need at least one score-routed TokenChoiceTopKRouter")
     if replay and any(router.top_k < 2 for router in routers):
         raise NotImplementedError("MoE balance statistics need top_k >= 2 to tell a replay pad row from a route")
     install_recompute_detector()
