@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Transport-independent comparison of weight-sync parameter checksums."""
+"""Transport-independent comparison of weight-sync checksums."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Hashable
+from collections.abc import Sequence
 from typing import Any
 from typing import NamedTuple
 
@@ -44,6 +46,42 @@ def checksums_close(
     if require_finite and (not math.isfinite(left) or not math.isfinite(right)):
         return False
     return math.isclose(left, right, rel_tol=rel_tol, abs_tol=abs_tol)
+
+
+class ChecksumReceipts:
+    """Compare received checksums as they arrive, retaining mismatches and the largest absolute difference."""
+
+    def __init__(self, reference: float, *, rel_tol: float, abs_tol: float, require_finite: bool = True):
+        self.reference = reference
+        self.rel_tol = rel_tol
+        self.abs_tol = abs_tol
+        self.require_finite = require_finite
+        self.count = 0
+        self.max_abs_diff = 0.0
+        self.mismatched: dict[Hashable, float] = {}
+
+    def add(self, label: Hashable, value: float) -> None:
+        self.count += 1
+        self.max_abs_diff = max(self.max_abs_diff, abs(value - self.reference))
+        if not checksums_close(
+            value, self.reference, rel_tol=self.rel_tol, abs_tol=self.abs_tol, require_finite=self.require_finite
+        ):
+            self.mismatched[label] = value
+
+
+def differing_replica_checksums(rows: Sequence[Sequence[float]]) -> dict[int, dict[float, list[int]]]:
+    """Group differing installed checksums by rank, value, and replica index.
+
+    Callers validate that each value is a finite, non-negative checksum.
+    """
+    if rows and any(len(row) != len(rows[0]) for row in rows):
+        raise ValueError("replica checksum rows must have the same number of ranks")
+    differing: dict[int, dict[float, list[int]]] = {}
+    for rank, values in enumerate(zip(*rows)):
+        if len(set(values)) > 1:
+            for replica, value in enumerate(values):
+                differing.setdefault(rank, {}).setdefault(value, []).append(replica)
+    return differing
 
 
 def match_weight_sync_parameter_checksums(

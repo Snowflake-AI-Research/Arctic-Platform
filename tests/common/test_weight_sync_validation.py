@@ -17,9 +17,11 @@ import math
 
 import pytest
 
+from arctic_platform.common.weight_sync_validation import ChecksumReceipts
 from arctic_platform.common.weight_sync_validation import WeightSyncParameterError
 from arctic_platform.common.weight_sync_validation import checksums_close
 from arctic_platform.common.weight_sync_validation import compare_parameter_checksums
+from arctic_platform.common.weight_sync_validation import differing_replica_checksums
 from arctic_platform.common.weight_sync_validation import match_weight_sync_parameter_checksums
 
 
@@ -72,3 +74,25 @@ def test_checksum_tolerances_and_non_finite_values():
     result = compare_parameter_checksums({"bad": 1.0}, {"bad": math.nan}, rel_tol=1e-6, abs_tol=1e-3)
     assert result.mismatched == ["bad"]
     assert result.max_abs_diff == 0.0 and result.max_rel_diff == 0.0
+
+
+def test_checksum_receipts_report_all_mismatches_and_maximum_difference():
+    receipts = ChecksumReceipts(10.0, rel_tol=0.0, abs_tol=0.01)
+    receipts.add("first", 10.005)
+    receipts.add("second", 9.5)
+    receipts.add("third", 12.0)
+    assert receipts.count == 3
+    assert receipts.max_abs_diff == 2.0
+    assert receipts.mismatched == {"second": 9.5, "third": 12.0}
+
+    nonfinite = ChecksumReceipts(10.0, rel_tol=0.0, abs_tol=0.01, require_finite=False)
+    nonfinite.add(0, math.nan)
+    assert math.isnan(nonfinite.mismatched[0]) and nonfinite.max_abs_diff == 0.0
+
+
+def test_installed_replica_checksums_compare_corresponding_ranks_exactly():
+    near = math.nextafter(1.0, 2.0)
+    assert differing_replica_checksums([[5.0, 1.0], [5.0, near], [5.0, 1.0]]) == {1: {1.0: [0, 2], near: [1]}}
+    assert differing_replica_checksums([[5.0, 1.0], [5.0, 1.0]]) == {}
+    with pytest.raises(ValueError, match="same number of ranks"):
+        differing_replica_checksums([[5.0], [5.0, 1.0]])
