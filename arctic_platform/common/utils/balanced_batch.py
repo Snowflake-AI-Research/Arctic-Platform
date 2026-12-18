@@ -128,16 +128,12 @@ def _assign_prompt_groups(
 ) -> Optional[list[list[int]]]:
     import torch
 
-    response_length = meta.get("max_response_len")
-    max_token_len = meta.get("max_token_len_per_gpu")
+    # ForwardBackwardMeta checked that these keys are present when the request came in.
+    response_length = meta["max_response_len"]
+    max_token_len = meta["max_token_len_per_gpu"]
     max_group = meta.get("zorro_train_max_rollouts")
     if max_group is None:
-        max_group = meta.get("rollout_n")
-    if response_length is None or max_token_len is None or max_group is None:
-        raise ValueError(
-            "ZoRRo balancing requires max_response_len, max_token_len_per_gpu, "
-            "and rollout_n or zorro_train_max_rollouts"
-        )
+        max_group = meta["rollout_n"]
     if not torch.is_tensor(input_ids) or input_ids.ndim != 2 or not torch.is_tensor(attention_mask):
         raise ValueError("ZoRRo balancing requires input_ids and attention_mask")
     groups = prompt_groups(
