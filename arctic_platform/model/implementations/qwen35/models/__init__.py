@@ -98,6 +98,11 @@ _register_flash_vlm(
     "Qwen4ExpForConditionalGenerationPrimeRL",
     "qwen4_exp",
 )
+_register_flash_vlm(
+    "arctic_platform.model.implementations.qwen38.modeling_qwen4_moe",
+    "Qwen4MoeForConditionalGenerationPrimeRL",
+    "qwen4_moe",
+)
 
 
 class AutoModelForCausalLMPrimeRL(_BaseAutoModelClass):
