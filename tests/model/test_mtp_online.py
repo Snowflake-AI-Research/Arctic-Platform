@@ -44,30 +44,28 @@ VOCAB = 64
 HIDDEN = 32
 
 # The 15 tensors a Qwen3.5-family checkpoint carries for its MTP module.
-NATIVE_NAMES = sorted(
-    [
-        "mtp.fc.weight",
-        "mtp.norm.weight",
-        "mtp.pre_fc_norm_embedding.weight",
-        "mtp.pre_fc_norm_hidden.weight",
-        *(
-            f"mtp.layers.0.{name}"
-            for name in (
-                "input_layernorm.weight",
-                "post_attention_layernorm.weight",
-                "mlp.gate_proj.weight",
-                "mlp.up_proj.weight",
-                "mlp.down_proj.weight",
-                "self_attn.q_proj.weight",
-                "self_attn.k_proj.weight",
-                "self_attn.v_proj.weight",
-                "self_attn.o_proj.weight",
-                "self_attn.q_norm.weight",
-                "self_attn.k_norm.weight",
-            )
-        ),
-    ]
-)
+NATIVE_NAMES = sorted([
+    "mtp.fc.weight",
+    "mtp.norm.weight",
+    "mtp.pre_fc_norm_embedding.weight",
+    "mtp.pre_fc_norm_hidden.weight",
+    *(
+        f"mtp.layers.0.{name}"
+        for name in (
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "mlp.gate_proj.weight",
+            "mlp.up_proj.weight",
+            "mlp.down_proj.weight",
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.o_proj.weight",
+            "self_attn.q_norm.weight",
+            "self_attn.k_norm.weight",
+        )
+    ),
+])
 
 # (token ids, platform loss_mask). The mask is prediction aligned: entry i weights the logits at i that predict token
 # i + 1, so a response of tokens [A, B] after two prompt tokens is supervised at [0, 1, 1, 0].
