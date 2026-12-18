@@ -693,3 +693,27 @@ def _sp2_worker(rank, rendezvous, lengths, shared):
 def test_sp2_adapter_matches_sp1_with_segments_crossing_ranks(tmp_path, lengths, shared):
     rendezvous = (tmp_path / "rendezvous").as_uri()
     torch.multiprocessing.spawn(_sp2_worker, args=(rendezvous, lengths, shared), nprocs=2, join=True)
+
+
+def test_context_parallel_backbones_read_their_own_stash_inside_a_sharing_context(verified_kernels, monkeypatch):
+    """Qwen3.8 and GLM-5.3 rebuild global boundaries from gathered positions; another model's layout is not theirs."""
+    from arctic_platform.common.packing.layout import using_layout
+    from arctic_platform.model.implementations.glm53 import context_parallel as glm53_cp
+    from arctic_platform.model.implementations.qwen38 import context_parallel as qwen38_cp
+
+    monkeypatch.setattr(qwen38_cp.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(qwen38_cp, "gather_packed_positions", lambda positions, group: positions)
+    monkeypatch.setattr(glm53_cp, "_gather_sequence_no_grad", lambda tensor, group: tensor)
+    _, sharing = _sharing_rows()
+    positions = sharing.position_ids.unsqueeze(0)
+    qwen38_backbone, glm53_backbone = torch.nn.Module(), torch.nn.Module()
+    qwen38_backbone.forward = lambda *args, **kwargs: None
+    glm53_backbone.forward = lambda *args, **kwargs: None
+    glm53_backbone._cp_world_size, glm53_backbone._cp_group = 1, None
+    qwen38_cp._wrap_backbone_forward(qwen38_backbone, [], "cp-group")
+    glm53_cp._wrap_backbone_forward(glm53_backbone, [])
+    with using_layout(_hybrid(), sharing):
+        with pytest.raises(ValueError, match="no PackedLayout stashed"):
+            qwen38_backbone.forward(position_ids=positions)
+        with pytest.raises(ValueError, match="no PackedLayout stashed"):
+            glm53_backbone.forward(input_ids=positions, position_ids=positions)

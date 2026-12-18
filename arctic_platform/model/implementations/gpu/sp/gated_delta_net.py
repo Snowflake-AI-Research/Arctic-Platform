@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import logging
@@ -1002,6 +1003,7 @@ _SPLIT_PROJECTIONS = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
 _FUSED_PROJECTIONS = ("in_proj_qkvz", "in_proj_ba", "fix_query_key_value_ordering")
 
 
+@functools.cache
 def _installed_version(distribution: str) -> str | None:
     from importlib.metadata import PackageNotFoundError
     from importlib.metadata import version
