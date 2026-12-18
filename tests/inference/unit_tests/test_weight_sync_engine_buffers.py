@@ -376,3 +376,47 @@ def test_receiver_accepts_unaligned_fp32_from_older_sender(monkeypatch):
     received = dict(receiver.receive_weights())["gate"]
     assert torch.equal(received, expected)
     assert received.storage_offset() % expected.element_size() == 0
+
+
+@pytest.mark.parametrize("case", ["nonfinal", "singleton", "split"])
+def test_bucket_metadata_limit(monkeypatch, case):
+    from arctic_platform.inference.server.weight_sync.engine import META_BUF_SIZE, _META_PAYLOAD_LIMIT, _bucket_meta_nbytes
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream())
+    sender = NCCLEngine.__new__(NCCLEngine)
+    sender.is_sender = True
+    sender.device = torch.device("cpu")
+    sender.bucket_size = 2048
+    sender._port = 1234
+    sender._nccl_stream = _FakeStream()
+    sender._data_bufs = [torch.empty(2048, dtype=torch.uint8) for _ in range(2)]
+    sender._meta_bufs = [torch.empty(META_BUF_SIZE, dtype=torch.uint8) for _ in range(2)]
+    delivered = []
+
+    def flush(idx, meta, *, is_last, prev_idx):
+        sender._write_meta(idx, meta, is_last=is_last)
+        delivered.extend(entry["name"] for entry in sender._parse_meta(idx)["tensors"])
+
+    sender._flush_bucket_send = flush
+    if case != "nonfinal":
+        size = 1 if case == "singleton" else sender.bucket_size
+        entry = dict(name="", shape=[size], dtype="torch.bfloat16", offset=0, nbytes=min(2 * size, sender.bucket_size))
+        if case == "split":
+            entry.update(tensor_offset=sender.bucket_size, tensor_nbytes=2 * size)
+        name = "x" * (_META_PAYLOAD_LIMIT - _bucket_meta_nbytes([entry], is_last=True))
+        sender.send_weights([(name, torch.ones(size, dtype=torch.bfloat16))])
+        assert delivered == [name] * (2 if case == "split" else 1)
+        return
+
+    entries = [
+        dict(name=str(i).zfill(4), shape=[1], dtype="torch.bfloat16", offset=2 * i, nbytes=2) for i in range(1024)
+    ]
+    # Fill the metadata exactly with "true", then force a flush with "false".
+    pad, remainder = divmod(_META_PAYLOAD_LIMIT - _bucket_meta_nbytes(entries, is_last=True), len(entries))
+    for i, entry in enumerate(entries):
+        entry["name"] += "x" * (pad + (i < remainder))
+    assert _bucket_meta_nbytes(entries, is_last=True) == _META_PAYLOAD_LIMIT
+    weights = [(e["name"], torch.ones(1, dtype=torch.bfloat16)) for e in entries]
+    weights.append(("extra", torch.zeros(1)))
+    sender.send_weights(weights)
+    assert delivered == [name for name, _ in weights]

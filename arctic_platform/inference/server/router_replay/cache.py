@@ -426,10 +426,7 @@ class RouterReplayCacheTX(_RouterReplayCacheBase):
         Holding these refs ensures a manifest-advertised tensor remains alive
         until the send either completes or fails.
         """
-        now = time.monotonic()
         with self._lock:
-            for sid in self._data:
-                self._last_touched[sid] = now
             return dict(self._data)
 
     def discard(self, sample_ids: Iterable[str]) -> int:

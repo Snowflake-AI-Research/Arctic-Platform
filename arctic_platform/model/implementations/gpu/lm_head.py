@@ -186,7 +186,7 @@ def _get_sequence_chunked_logprob_fn():
         per row of ``hidden``, tiling over (token, vocab) so peak memory is
         ``O(token_chunk_size * vocab_chunk_size)`` instead of ``O(N * V)``.
 
-        The forward caches the per-row log-partition ``logz`` for backward;
+        The forward caches the per-row maximum and relative log normalizer for backward;
         backward then re-materializes logits tile by tile (memory-vs-time
         tradeoff) and assembles
         ``d/d(logits) = grad_logprob * (onehot(target) - softmax(logits))``.
@@ -239,7 +239,8 @@ def _get_sequence_chunked_logprob_fn():
             )
 
             logprobs = torch.empty(n_tokens, device=device, dtype=torch.float32)
-            logz = torch.empty(n_tokens, device=device, dtype=torch.float32)
+            row_max = torch.empty(n_tokens, device=device, dtype=torch.float32)
+            log_norm = torch.empty_like(row_max)
             others_minus_target = torch.empty(n_tokens, device=device, dtype=torch.float32)
 
             for start in range(0, n_tokens, token_chunk_size):
@@ -285,19 +286,19 @@ def _get_sequence_chunked_logprob_fn():
 
                 # log_softmax(x)[t] = -softplus(logsumexp_{j != t}(x) - x[t]). The difference is formed as
                 # (m - x[t]) + log(s): m - x[t] is exactly 0 when the target is the max, whereas m + log(s) would
-                # round at the max logit's scale first. Cache it with logz so backward can rebuild softmax
+                # round at the max logit's scale first. Cache it with the centered normalizer so backward can rebuild softmax
                 # without re-streaming logits.
                 log_s = torch.log(s)
                 others_minus_target_chunk = (m - target_logits) + log_s
-                logz_chunk = torch.logaddexp(m + log_s, target_logits)
                 validate_action_mask_targets(labels_chunk, token_masks, token_start=start, target_logits=target_logits)
-                logz[start:end] = logz_chunk
+                row_max[start:end] = m
+                log_norm[start:end] = torch.logaddexp(log_s, target_logits - m)
                 others_minus_target[start:end] = others_minus_target_chunk
                 logprobs[start:end] = -torch.nn.functional.softplus(others_minus_target_chunk)
 
             # save_for_backward only takes tensors, so signal bias presence via
             # an attribute and append bias to the saved tuple when present.
-            saved: tuple[torch.Tensor, ...] = (hidden, weight, labels, inv_temperature, logz, others_minus_target)
+            saved: tuple[torch.Tensor, ...] = (hidden, weight, labels, inv_temperature, row_max, log_norm, others_minus_target)
             if bias is not None:
                 saved = saved + (bias,)
             ctx.save_for_backward(*saved)
@@ -315,8 +316,8 @@ def _get_sequence_chunked_logprob_fn():
         @staticmethod
         def backward(ctx, grad_logprobs, grad_group_log_probs=None):
             saved = ctx.saved_tensors
-            hidden, weight, labels, inv_temperature, logz, others_minus_target = saved[:6]
-            bias = saved[6] if ctx.has_bias else None
+            hidden, weight, labels, inv_temperature, row_max, log_norm, others_minus_target = saved[:7]
+            bias = saved[7] if ctx.has_bias else None
             token_chunk_size: int = ctx.token_chunk_size
             vocab_chunk_size: int = ctx.vocab_chunk_size
             fp32_lm_head: bool = ctx.fp32_lm_head
@@ -339,7 +340,8 @@ def _get_sequence_chunked_logprob_fn():
                 labels_chunk = labels[start:end]
                 grad_chunk = grad_logprobs[start:end].to(torch.float32)
                 inv_t_chunk = inv_temperature[start:end].to(torch.float32).unsqueeze(-1)
-                logz_chunk = logz[start:end]
+                shift = row_max[start:end, None]
+                norm = log_norm[start:end, None]
                 token_masks = slice_lm_head_action_masks(action_masks, token_start=start, token_end=end)
                 normalizer_gradients = grad_chunk
                 group_gradient_state = None
@@ -368,9 +370,9 @@ def _get_sequence_chunked_logprob_fn():
                         vocab_start=vocab_start,
                         vocab_end=vocab_end,
                     )
-                    # softmax(scaled) recovered from cached logz; this is the
+                    # softmax(scaled) recovered from centered logits; this is the
                     # memory-vs-time tradeoff (recompute logits, skip storing).
-                    probs = torch.exp(scaled_logits - logz_chunk.unsqueeze(-1))
+                    probs = (scaled_logits - shift).sub_(norm).exp_()
 
                     # d log_softmax(z)[t] / d z = onehot(t) - softmax(z).
                     grad_logits = (-normalizer_gradients).unsqueeze(-1) * probs

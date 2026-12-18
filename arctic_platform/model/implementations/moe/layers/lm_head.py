@@ -281,7 +281,8 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         )
         logprobs = torch.empty((n,), device=device, dtype=torch.float32)
         entropy = torch.empty((n,), device=device, dtype=torch.float32)
-        logz = torch.empty((n,), device=device, dtype=torch.float32)
+        row_max = torch.empty((n,), device=device, dtype=torch.float32)
+        log_norm = torch.empty_like(row_max)
         others_minus_target = torch.empty((n,), device=device, dtype=torch.float32)
 
         for start in range(0, n, chunk_size):
@@ -327,12 +328,13 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             logz_chunk = torch.logaddexp(m + log_s, target_logits)
             validate_action_mask_targets(labels_chunk, token_masks, token_start=start, target_logits=target_logits)
             target_exp = torch.exp(target_logits - m)
-            logz[start:end] = logz_chunk
+            row_max[start:end] = m
+            log_norm[start:end] = torch.logaddexp(log_s, target_logits - m)
             others_minus_target[start:end] = others_minus_target_chunk
             logprobs[start:end] = -torch.nn.functional.softplus(others_minus_target_chunk)
             entropy[start:end] = logz_chunk - (t + target_exp * target_logits) / (s + target_exp)
 
-        ctx.save_for_backward(hidden, weight, labels, inv_temperature, logz, others_minus_target)
+        ctx.save_for_backward(hidden, weight, labels, inv_temperature, row_max, log_norm, others_minus_target)
         ctx.action_masks = action_masks
         ctx.chunk_size = chunk_size
         ctx.fp32_lm_head = fp32_lm_head
@@ -353,7 +355,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             grad_entropy == 0.0
         ), "Backward through entropy is not implemented in FusedOutputLinear"
 
-        hidden, weight, labels, inv_temperature, logz, others_minus_target = ctx.saved_tensors
+        hidden, weight, labels, inv_temperature, row_max, log_norm, others_minus_target = ctx.saved_tensors
         action_masks = ctx.action_masks
         chunk_size: int = ctx.chunk_size
         fp32_lm_head: bool = ctx.fp32_lm_head
@@ -375,7 +377,8 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             labels_chunk = labels[start:end]
             grad_chunk = grad_logprobs[start:end].to(torch.float32)
             inv_t_chunk = inv_temperature[start:end].unsqueeze(-1)
-            logz_chunk = logz[start:end]
+            shift = row_max[start:end, None]
+            norm = log_norm[start:end, None]
             token_masks = slice_lm_head_action_masks(action_masks, token_start=start, token_end=end)
             normalizer_gradients = grad_chunk
             group_gradient_state = None
@@ -403,7 +406,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                         vocab_start=vocab_start,
                         vocab_end=vocab_end,
                     )
-                    grad_logits.sub_(logz_chunk.unsqueeze(-1)).exp_()
+                    grad_logits.sub_(shift).sub_(norm).exp_()
                     # Label term without a host sync: each row's target entry is rewritten, and rows whose label is
                     # outside this tile write back the entry they have. At the target, 1 - softmax =
                     # sigmoid(logsumexp_{j != t} - z[t]), which stays nonzero where 1 - exp(z[t] - logz) rounds to 0.
@@ -427,7 +430,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                         vocab_start=vocab_start,
                         vocab_end=vocab_end,
                     )
-                    probs = torch.exp(scaled_logits - logz_chunk.unsqueeze(-1))
+                    probs = (scaled_logits - shift).sub_(norm).exp_()
 
                     grad_logits = (-normalizer_gradients).unsqueeze(-1) * probs
                     rows = ((labels_chunk >= vocab_start) & (labels_chunk < vocab_end)).nonzero().squeeze(-1)
