@@ -31,6 +31,8 @@ from collections.abc import Iterator
 
 import torch
 
+from arctic_platform.common.weight_sync_validation import checksums_close
+
 # Both sides square bit-identical tensors with ``tensor_l2_sq``, so every per-element square is identical. Only the
 # order of the float64 additions can differ (GPU reduction trees, Python sums over chunks / params). Summing n
 # non-negative float64 terms in any order is off by at most (n - 1) * 2**-53 relative. Inside one 2**20-element
@@ -88,9 +90,7 @@ class WeightSyncChecksum:
 
 
 def _checksums_agree(left: float, right: float, rtol: float) -> bool:
-    if not math.isfinite(left) or not math.isfinite(right):
-        return False
-    return math.isclose(left, right, rel_tol=rtol, abs_tol=0.0)
+    return checksums_close(left, right, rel_tol=rtol, abs_tol=0.0)
 
 
 def compare_weight_checksums(
