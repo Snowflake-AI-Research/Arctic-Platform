@@ -15,6 +15,7 @@
 
 """Qwen loader configuration and runtime ownership boundaries."""
 
+import hashlib
 import json
 import sys
 
@@ -25,6 +26,7 @@ from arctic_platform.model import ModelSpec
 from arctic_platform.model import ParallelismConfig
 from arctic_platform.model import Patches
 from arctic_platform.model import build_model
+from arctic_platform.model import ds_worker_moe_model_spec
 from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
 from arctic_platform.testing_utils import TestCasePlus
 from arctic_platform.testing_utils import execute_subprocess_async
@@ -188,6 +190,46 @@ def test_runtime_config_is_derived_from_validated_options():
     assert config.ac.offload_config.keep_last_n == 3
     assert config.debug.num_layers == 4
     assert config.debug.random_init is True
+
+
+def test_reduced_fixture_mtp_roundtrips_prime_rl_worker_options_to_qwen_runtime_config(tmp_path):
+    from arctic_platform.debug.training import ReducedFixtureMTP
+    from arctic_platform.model.implementations.qwen35.deepspeed_integration import _build_model_config
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe_text"}))
+    files = [
+        {"path": "config.json", "size_bytes": 1, "sha256": "1" * 64},
+        {"path": "model.safetensors.index.json", "size_bytes": 2, "sha256": "2" * 64},
+    ]
+    descriptor = {
+        "schema_version": 1,
+        "config_id": "qwen35-reduced-fixture",
+        "fixture_locator": "ap-correctness/qwen35-reduced",
+        "reference_path": "/data-fast/references/qwen35-reduced",
+        "reviewed_hash": "0123456789abcdef",
+        "fixture_sha256": (
+            hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        ),
+        "files": files,
+        "source_checkpoint": "Qwen/Qwen3.5-Source",
+        "num_hidden_layers": 2,
+        "vision_depth": 2,
+        "materialization": "pretrained-prefix-reduction",
+    }
+    worker_config = {
+        "attn_implementation": "sdpa",
+        "ep_size": 2,
+        "prime_rl": {"debug": {"reduced_fixture_mtp": descriptor}},
+    }
+
+    spec = ds_worker_moe_model_spec(str(tmp_path), worker_config)
+    options = Qwen3_5MoeOptions.model_validate(spec.loader_options)
+    runtime = _build_model_config(str(tmp_path), 2, 1, "bfloat16", "sdpa", options)
+
+    assert spec.loader_options["debug"]["reduced_fixture_mtp"] == descriptor
+    assert options.debug is not None
+    assert options.debug.reduced_fixture_mtp == ReducedFixtureMTP.model_validate(descriptor)
+    assert ReducedFixtureMTP.model_validate(runtime.debug.reduced_fixture_mtp).model_dump() == descriptor
 
 
 def test_legacy_qwen_types_are_shared():

@@ -26,6 +26,8 @@ from arctic_platform.common.utils.batch import _split_batch
 from arctic_platform.common.utils.batch import finalize_fwd_bwd_metrics
 from arctic_platform.common.utils.batch import restore_batch_order
 from arctic_platform.common.utils.batch import sequence_parallel_worker_groups
+from arctic_platform.common.utils.server_models import JobConfig
+from arctic_platform.common.utils.server_models import sp_size_from_job_config
 from arctic_platform.model.implementations.gpu.sp.utils import collect_sequence_parallel_results
 from arctic_platform.testing_utils import torch_assert_equal
 
@@ -54,6 +56,38 @@ def _envelope(rows=5):
         "meta": {"drop_position_ids": True, "balance_batch": False},
         "processing": {"loss_fn": "sft_ce"},
     }
+
+
+def test_sp_preparation_resolves_public_worker_alias_without_wire_mutation():
+    request = {"ds_worker_config": {"sp_size": 8}, "ds_config": {"sequence_parallel_size": 8}}
+    original = deepcopy(request)
+    assert sp_size_from_job_config(request) == 8
+    config = JobConfig(model_name="synthetic", **request)
+    assert config.sp_size == 8
+    assert sp_size_from_job_config(config.model_dump()) == 8
+    assert config.model_dump()["ds_worker_config"] == original["ds_worker_config"]
+    assert request == original
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "8"])
+def test_sp_preparation_rejects_invalid_public_worker_alias(value):
+    with pytest.raises(ValueError):
+        JobConfig(model_name="synthetic", ds_worker_config={"sp_size": value})
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"ds_worker_config": {"sp_size": 8, "sequence_parallel": 4}},
+        {"ds_worker_config": {"sp_size": 8, "sequence_parallel_size": 4}},
+        {"ds_worker_config": {"sp_size": 8, "parallelism": {"sequence_parallel": 4}}},
+        {"ds_worker_config": {"sp_size": 8}, "training_config": {"sp_size": 4}},
+        {"ds_worker_config": {"sp_size": 8}, "ds_config": {"sequence_parallel_size": 4}},
+    ],
+)
+def test_sp_preparation_rejects_conflicting_public_worker_alias(other):
+    with pytest.raises(ValueError, match="conflicting"):
+        JobConfig(model_name="synthetic", **other)
 
 
 def test_sp_preparation_group_mapping_uses_ordered_runtime_ranks_not_worker_positions():
@@ -135,6 +169,20 @@ def test_sp_preparation_real_balancer_assigns_logical_groups_and_restores_rows()
     logical = {"input_ids": torch.cat([shards[0]["batch"]["input_ids"], shards[1]["batch"]["input_ids"]])}
     torch_assert_equal(restore_batch_order(logical, reorder)["input_ids"], original["batch"]["input_ids"])
     assert "position_ids" not in source["batch"]
+
+
+def test_sp_preparation_real_balancer_assigns_rows_to_logical_groups():
+    source = _envelope(rows=4)
+    source["meta"]["balance_batch"] = True
+    source["batch"]["attention_mask"] = torch.tensor([[1, 1, 1, 1], [1, 1, 1, 1], [1, 0, 0, 0], [1, 0, 0, 0]])
+    shards, reorder = _split_batch(source, 4, 2, worker_sp_info=_membership())
+    assert reorder is not None
+    assert sorted(reorder) == list(range(4))
+    for first, second in ((0, 2), (1, 3)):
+        torch_assert_equal(shards[first]["batch"]["input_ids"], shards[second]["batch"]["input_ids"])
+        assert shards[first]["batch"]["attention_mask"].sum().item() == 5
+    logical = {"input_ids": torch.cat([shards[0]["batch"]["input_ids"], shards[1]["batch"]["input_ids"]])}
+    torch_assert_equal(restore_batch_order(logical, reorder)["input_ids"], source["batch"]["input_ids"])
 
 
 @pytest.mark.parametrize(

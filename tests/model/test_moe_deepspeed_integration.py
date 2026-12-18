@@ -2092,3 +2092,42 @@ def test_ep_weight_gather_to_cpu_two_rank_gloo(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("use_family_override", [False, True])
+def test_shared_loader_registers_family_hf_export_or_unchanged_default(monkeypatch, use_family_override):
+    from arctic_platform.model.weight_export import weight_export_contract
+
+    model = nn.Module()
+
+    def default_builder(built_model):
+        return iter(())
+
+    def family_builder(built_model):
+        return iter(())
+
+    def sampler_builder(built_model):
+        return iter(())
+
+    adapter = SimpleNamespace(
+        hf_weight_export=family_builder if use_family_override else None,
+        vllm_weight_export=sampler_builder,
+    )
+    monkeypatch.setattr(common, "setup_model_local_no_train", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr(common, "tag_expert_params_for_deepspeed", lambda *_args: 0)
+    monkeypatch.setattr(common, "build_iter_full_hf_weights", default_builder)
+
+    loaded = common.load_moe_model_for_deepspeed(adapter, object(), object(), object(), "ep_size_2")
+
+    assert loaded is model
+    contract = weight_export_contract(model)
+    assert contract is not None
+    assert contract.hf is (family_builder if use_family_override else default_builder)
+    assert contract.vllm is sampler_builder
+
+
+def test_qwen_and_generic_adapters_retain_prediction_weight_export():
+    from arctic_platform.model.implementations.qwen35 import deepspeed_integration as qwen
+
+    assert qwen._adapter().hf_weight_export is qwen._build_iter_full_hf_weights_with_mtp
+    assert qwen._generic_adapter().hf_weight_export is qwen._build_iter_full_hf_weights_with_mtp

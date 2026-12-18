@@ -73,6 +73,7 @@ def test_disabled_engine_hooks_preserve_native_arguments_and_returns(monkeypatch
     built, native_engine, mpu = object(), object(), object()
     calls = []
     monkeypatch.setattr(engine_module, "preserve_fp8_params_through_ds_cast", lambda model: (0, 0))
+    monkeypatch.setattr(engine_module, "is_glm_moe_model", lambda path: False)
     monkeypatch.setattr(engine_module, "build_training_optimizer", lambda *args, **kwargs: built)
     monkeypatch.setattr(engine_module, "optimizer_choice", lambda *args, **kwargs: {"implementation": "test"})
 

@@ -35,6 +35,8 @@ from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
 
+"""New synthetic token-domain controls, not native SP/runtime admission."""
+
 
 def _info(rank=2, ranks=(2, 0), world=4):
     return {

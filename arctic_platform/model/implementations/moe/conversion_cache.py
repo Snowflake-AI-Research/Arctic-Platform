@@ -479,6 +479,7 @@ def _write_conversion_cache(
     *,
     rank: int,
     local_rank: int,
+    convert_checkpoint_fn: Callable | None = None,
     stream_convert_fn: Callable[[Path, Path], None] | None = None,
 ) -> None:
     # A unique workspace avoids pid collisions across nodes and never reclaims another writer's live files.
@@ -566,6 +567,7 @@ def _write_conversion_cache(
     )
     committed = False
     t0 = time.perf_counter()
+    stream_convert_fn = stream_convert_fn or convert_checkpoint_fn
     if stream_convert_fn is not None:
         try:
             stream_convert_fn(source_path, tmp_path)
@@ -628,6 +630,7 @@ def ensure_node_local_conversion_cache(
     *,
     rank: int,
     local_rank: int,
+    convert_checkpoint_fn: Callable | None = None,
     stream_convert_fn: Callable[[Path, Path], None] | None = None,
     attempt_id: str | None = None,
     node_local: bool | None = None,
@@ -724,6 +727,7 @@ def ensure_node_local_conversion_cache(
                     save_state_dict_fn,
                     rank=rank,
                     local_rank=local_rank,
+                    convert_checkpoint_fn=convert_checkpoint_fn,
                     stream_convert_fn=stream_convert_fn,
                 )
             except BaseException as error:

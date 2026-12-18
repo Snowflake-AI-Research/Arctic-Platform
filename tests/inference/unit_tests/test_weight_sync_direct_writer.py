@@ -913,6 +913,32 @@ def test_mapped_direct_loading_keeps_fully_represented_rank_strict():
         receiver._load_direct(model, engine)
 
 
+def test_load_batched_observes_dropped_sources_without_suppressing_native_error(monkeypatch):
+    import contextlib
+
+    from arctic_platform.inference.server.weight_sync import receiver as receiver_module
+
+    observed = []
+
+    @contextlib.contextmanager
+    def observe(verifier, loader, name, value):
+        observed.append(name)
+        yield
+
+    monkeypatch.setattr(receiver_module, "maybe_bind_broadcast_loader", lambda verifier, writer: None)
+    monkeypatch.setattr(receiver_module, "maybe_observe_broadcast_tensor", observe)
+    receiver = SimpleNamespace(
+        device=torch.device("cpu"),
+        parallel_config=SimpleNamespace(enable_expert_parallel=False, pipeline_parallel_size=1),
+    )
+    engine = _FakeEngine([("weight", torch.tensor([2.0])), ("model.layers.0.extra.weight", torch.tensor([3.0]))])
+
+    with pytest.raises(AssertionError, match="model.layers.0.extra.weight"):
+        WeightSyncExtension._load_batched(receiver, _PlacesOnlyWeight(), engine)
+    assert observed == ["weight", "model.layers.0.extra.weight"]
+
+
+
 def test_hf_sync_of_declared_export_buffers_passes_loaded_destination_check(monkeypatch):
     from arctic_platform.model.implementations.moe.deepspeed_integration import build_iter_full_hf_weights
 
@@ -1717,14 +1743,14 @@ def test_broadcast_reports_loaded_validation_applicability(
         model_runner=SimpleNamespace(model=model),
         model_config=SimpleNamespace(quantization=quantization),
         _get_or_create_broadcast_engine=lambda *args: object(),
-        _load_batched=lambda model, engine: (
+        _load_batched=lambda model, engine, *, verifier=None: (
             1,
             4.0,
             4.0,
             {"source.weight": ["weight"]},
             [],
         ),
-        _load_fp8=lambda model, engine: (1, 4.0),
+        _load_fp8=lambda model, engine, verifier=None: (1, 4.0),
         _build_result=lambda *args: {"status": "done"},
     )
 
@@ -1744,6 +1770,7 @@ def test_broadcast_reports_loaded_validation_applicability(
     assert ("loaded_model_l2_sq_after" in result) is applicable
     assert ("loaded_parameter_count" in result) is applicable
     assert ("applied_source_l2_sq" in result) is applicable
+
 
 
 def test_broadcast_distinguishes_full_and_loaded_parameter_traces(monkeypatch):
@@ -1767,7 +1794,7 @@ def test_broadcast_distinguishes_full_and_loaded_parameter_traces(monkeypatch):
         model_runner=SimpleNamespace(model=model),
         model_config=SimpleNamespace(quantization=None),
         _get_or_create_broadcast_engine=lambda *args: object(),
-        _load_batched=lambda model, engine: (
+        _load_batched=lambda model, engine, *, verifier=None: (
             2,
             13.0,
             4.0,
@@ -1792,6 +1819,7 @@ def test_broadcast_distinguishes_full_and_loaded_parameter_traces(monkeypatch):
     assert result["skipped_source_count"] == 1
     assert result["skipped_source_names"] == ["receiver_only.bias"]
     assert result["loaded_destination_trace_collected"] is True
+
 
 
 class _ShardingModel(nn.Module):
@@ -1947,7 +1975,7 @@ def test_sync_refreshes_glm5next_cached_weight_copies(monkeypatch, tmp_path, ent
             update_in_place()
             return names
 
-    def load_batched(model, engine):
+    def load_batched(model, engine, *, verifier=None):
         update_in_place()
         return 4, 0.0, 0.0, {}, []
 
@@ -1975,6 +2003,7 @@ def test_sync_refreshes_glm5next_cached_weight_copies(monkeypatch, tmp_path, ent
     assert kda._merged_conv_weight.data_ptr() == cache_address
     assert torch.equal(indexer._wp_fp32, head_gate()), "sparse indexer still gates with pre-sync weights"
     assert indexer._wp_fp32.data_ptr() == head_gate_address
+
 
 
 async def _noop_abort_all_streams():

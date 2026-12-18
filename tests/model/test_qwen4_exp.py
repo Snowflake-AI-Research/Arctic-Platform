@@ -43,6 +43,11 @@ def _require():
     from arctic_platform.model.implementations.qwen38.modeling_qwen4_exp import Qwen4ExpSparseMoePrimeRL
 
 
+def _tiny_config():
+    _require()
+    return tiny_qwen4_exp_config()
+
+
 def _checkpoint(tmp_path, model_type: str) -> str:
     path = tmp_path / model_type
     path.mkdir()

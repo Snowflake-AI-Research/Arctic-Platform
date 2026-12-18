@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import hashlib
 import importlib
 import json
 import types
@@ -1031,6 +1032,135 @@ def test_glm53_auxiliary_capture_nonmaster_never_opens_source(tmp_path, monkeypa
     assert not hasattr(model, auxiliary_weights.STATE_ATTRIBUTE)
 
 
+def _reviewed_auxiliary_fixture(tmp_path, inventory="absent"):
+    from safetensors.torch import save_file
+
+    original = _auxiliary_checkpoint(tmp_path)
+    tensors = {"model.language_model.layers.0.input_layernorm.weight": torch.zeros(4, dtype=torch.bfloat16)}
+    if inventory != "absent":
+        tensors.update(original)
+    if inventory == "partial":
+        tensors.pop("model.language_model.layers.2.eh_proj.weight")
+    if inventory == "unexpected":
+        tensors["model.language_model.layers.3.enorm.weight"] = torch.ones(4)
+    save_file(tensors, tmp_path / "model-00001.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "model-00001.safetensors")})
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "glm5_next",
+                "text_config": {"model_type": "glm5_next_text", "num_hidden_layers": 2, "num_nextn_predict_layers": 1},
+            }
+        )
+    )
+    files = [
+        {"path": path.name, "size_bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for path in sorted(tmp_path.iterdir())
+    ]
+    request = {
+        "schema_version": 1,
+        "config_id": "glm-reduced-fixture",
+        "fixture_locator": "ap-correctness/glm-reduced",
+        "reference_path": str((tmp_path / "reference").resolve()),
+        "reviewed_hash": "0123456789abcdef",
+        "fixture_sha256": (
+            hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        ),
+        "files": files,
+        "source_checkpoint": "zai-org/GLM-5.3-Flash",
+        "num_hidden_layers": 2,
+        "vision_depth": None,
+        "materialization": "pretrained-prefix-reduction",
+    }
+    config = types.SimpleNamespace(
+        name=request["fixture_locator"], debug=types.SimpleNamespace(reduced_fixture_mtp=request)
+    )
+    return _auxiliary_model(), config, original
+
+
+def test_glm53_unauthorized_reduced_fixture_still_requires_original_auxiliary_weights(tmp_path, monkeypatch):
+    from arctic_platform.debug.training import maybe_capture_reduced_fixture_mtp
+
+    model, config, _ = _reviewed_auxiliary_fixture(tmp_path)
+    config.debug.reduced_fixture_mtp = None
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    with pytest.raises(RuntimeError, match="original prediction layer is incomplete"):
+        maybe_capture_reduced_fixture_mtp(model, tmp_path, config)
+
+
+def test_glm53_authenticated_reduced_fixture_loads_without_auxiliary_but_full_export_remains_strict(
+    tmp_path, monkeypatch
+):
+    from arctic_platform.debug.training import maybe_capture_reduced_fixture_mtp
+    from arctic_platform.model.implementations.glm53 import auxiliary_weights
+
+    model, config, _ = _reviewed_auxiliary_fixture(tmp_path)
+    setattr(model, auxiliary_weights.STATE_ATTRIBUTE, "stale capture")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    maybe_capture_reduced_fixture_mtp(model, tmp_path, config)
+    assert not hasattr(model, auxiliary_weights.STATE_ATTRIBUTE)
+    with pytest.raises(RuntimeError, match="requires captured original prediction layers"):
+        list(auxiliary_weights.iter_preserved_auxiliary_weights(model))
+
+
+def test_glm53_authenticated_complete_auxiliary_inventory_is_preserved(tmp_path, monkeypatch):
+    from arctic_platform.debug.training import maybe_capture_reduced_fixture_mtp
+    from arctic_platform.model.implementations.glm53 import auxiliary_weights
+
+    model, config, original = _reviewed_auxiliary_fixture(tmp_path, "complete")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    maybe_capture_reduced_fixture_mtp(model, tmp_path, config)
+    exported = dict(auxiliary_weights.iter_preserved_auxiliary_weights(model))
+    assert exported.keys() == original.keys()
+    for name, tensor in exported.items():
+        torch_assert_equal(tensor.view(torch.uint8), original[name].view(torch.uint8))
+
+
+@pytest.mark.parametrize("inventory", ["partial", "unexpected"])
+def test_glm53_authenticated_reduced_fixture_rejects_partial_or_unexpected_auxiliary_inventory(
+    tmp_path, monkeypatch, inventory
+):
+    from arctic_platform.debug.training import maybe_capture_reduced_fixture_mtp
+
+    model, config, _ = _reviewed_auxiliary_fixture(tmp_path, inventory)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    with pytest.raises(RuntimeError, match="partial or unexpected GLM"):
+        maybe_capture_reduced_fixture_mtp(model, tmp_path, config)
+
+
+@pytest.mark.parametrize("change", ["bytes", "count", "family"])
+def test_glm53_reduced_fixture_rejects_changed_bytes_or_runtime_configuration(tmp_path, monkeypatch, change):
+    from arctic_platform.debug.training import maybe_capture_reduced_fixture_mtp
+
+    model, config, _ = _reviewed_auxiliary_fixture(tmp_path)
+    if change == "bytes":
+        with (tmp_path / "model-00001.safetensors").open("ab") as stream:
+            stream.write(b"changed")
+    elif change == "count":
+        model.config.text_config.num_nextn_predict_layers = 2
+    else:
+        model.config.text_config.model_type = "other"
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    with pytest.raises(RuntimeError, match="bytes differ|runtime model differs|configured prediction weights"):
+        maybe_capture_reduced_fixture_mtp(model, tmp_path, config)
+
+
+@pytest.mark.parametrize("peer", [["ValueError: peer bytes differ", False], [None, False]])
+def test_glm53_reduced_fixture_peer_failure_or_inventory_disagreement_reaches_every_rank(tmp_path, monkeypatch, peer):
+    from arctic_platform.debug.training import maybe_capture_reduced_fixture_mtp
+
+    model, config, _ = _reviewed_auxiliary_fixture(tmp_path)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda rows, local: rows.__setitem__(slice(None), [local, peer])
+    )
+    with pytest.raises(RuntimeError, match="peer bytes differ|decisions differ"):
+        maybe_capture_reduced_fixture_mtp(model, tmp_path, config)
+
+
 @pytest.mark.parametrize("include_skipped,rank", [(False, 0), (True, 0), (True, 1)])
 def test_glm53_full_hf_export_auxiliary_scope(monkeypatch, include_skipped, rank):
     from arctic_platform.model.implementations.glm53 import deepspeed_integration as glm
@@ -1153,6 +1283,80 @@ def test_glm53_recognizes_packed_hf_checkpoint(suffix):
     keys = dict.fromkeys([f"model.language_model.layers.3.mlp.experts.gate_up_proj{suffix}"])
     assert Glm5NextForConditionalGenerationPrimeRL.is_hf_state_dict(keys)
     assert not Glm5NextForConditionalGenerationPrimeRL.is_prime_state_dict(keys)
+
+
+@pytest.mark.parametrize("cache_scope", ["node-local", "shared"])
+@pytest.mark.parametrize("checkpoint_conversion", [False, True])
+def test_glm_dcp_forwards_optional_checkpoint_converter(monkeypatch, tmp_path, cache_scope, checkpoint_conversion):
+    from arctic_platform.model.implementations.glm52 import model_builder
+
+    source = tmp_path / "source"
+    source.mkdir()
+    destination = tmp_path / "converted"
+    cache_written = False
+    events = []
+
+    class FakePrimeModel:
+        config = types.SimpleNamespace(tie_word_embeddings=False)
+
+        def to_empty(self, *, device):
+            assert device == "cpu"
+
+        def state_dict(self):
+            return {}
+
+        def is_hf_state_dict(self, state):
+            return True
+
+        def is_prime_state_dict(self, state):
+            return True
+
+        def convert_to_prime(self, state):
+            return state
+
+    model = FakePrimeModel()
+    if checkpoint_conversion:
+        model.convert_to_prime_checkpoint = lambda source, destination: None
+    config = types.SimpleNamespace(
+        name=str(source), fsdp_cpu_offload=True, debug=types.SimpleNamespace(random_init=False)
+    )
+    monkeypatch.setattr(model_builder, "PreTrainedModelPrimeRL", FakePrimeModel)
+    monkeypatch.setattr(model_builder.torch.distributed, "barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr(model_builder, "load_state_dict_keys", lambda path: [])
+    monkeypatch.setattr(model_builder, "resolve_conversion_cache_path", lambda *args: destination)
+    monkeypatch.setattr(model_builder, "conversion_cache_is_node_local", lambda path: cache_scope == "node-local")
+    monkeypatch.setattr(model_builder, "conversion_cache_ready", lambda path: cache_written)
+    monkeypatch.setattr(
+        model_builder, "get_world", lambda: types.SimpleNamespace(is_master=True, rank=0, local_rank=0)
+    )
+
+    def convert_cache(source_path, target_path, convert_fn, source_format, target_format, load_fn, save_fn, **kwargs):
+        nonlocal cache_written
+        assert source_path == source and target_path == destination
+        assert convert_fn == model.convert_to_prime
+        assert (source_format, target_format) == ("HF", "PrimeRL")
+        assert load_fn is model_builder.load_state_dict and save_fn is model_builder.save_state_dict
+        assert kwargs == {
+            "rank": 0,
+            "local_rank": 0,
+            "convert_checkpoint_fn": getattr(model, "convert_to_prime_checkpoint", None),
+        }
+        cache_written = True
+        events.append("conversion")
+
+    monkeypatch.setattr(model_builder, "ensure_node_local_conversion_cache", convert_cache)
+    monkeypatch.setattr(model_builder, "_write_conversion_cache", convert_cache)
+    monkeypatch.setattr(model_builder, "HuggingFaceStorageReader", lambda path: path)
+    monkeypatch.setattr(model_builder, "_init_buffers_post_meta", lambda model: None)
+    monkeypatch.setattr(model_builder, "_move_buffers_to_cuda", lambda model, config: None)
+
+    def load(state, *, storage_reader):
+        assert storage_reader == destination.as_posix() and cache_written
+        events.append("load")
+
+    monkeypatch.setattr(model_builder, "dcp_load", load)
+    model_builder.load_dcp_from_hf(model, config, parallel_dims=object())
+    assert events[events.index("conversion") + 1 : events.index("load")] == ["barrier"]
 
 
 @pytest.mark.parametrize("suffix", ["", ".weight"])

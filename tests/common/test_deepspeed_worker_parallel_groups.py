@@ -33,6 +33,8 @@ from arctic_platform.testing_utils import reserve_free_port
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
 
+"""New CPU-only worker construction controls, with no native ranks or model loads."""
+
 
 @pytest.fixture
 def runtime(monkeypatch):
@@ -63,6 +65,25 @@ def runtime(monkeypatch):
 
 def _spec(ep=1, sp=8):
     return SimpleNamespace(parallelism=SimpleNamespace(expert_parallel=ep, sequence_parallel=sp))
+
+
+@pytest.mark.parametrize("job_config", [{}, {"training_config": {}}])
+def test_worker_training_config_without_zero_does_not_insert_accumulation_precision(runtime, job_config):
+    config = {}
+
+    result = runtime.worker.ds_training_config(job_config, config, {})
+
+    assert result is config
+    assert "data_types" not in result
+
+
+@pytest.mark.parametrize("data_types", [{}, {"grad_accum_dtype": "bf16"}, {"grad_accum_dtype": "fp32"}])
+def test_worker_training_config_preserves_explicit_accumulation_precision(runtime, data_types):
+    config = {"data_types": deepcopy(data_types)}
+
+    result = runtime.worker.ds_training_config({}, config, {})
+
+    assert result["data_types"] == data_types
 
 
 def test_worker_groups_derive_actual_host_blocks_and_forward_layout(runtime):

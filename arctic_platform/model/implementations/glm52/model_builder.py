@@ -254,6 +254,86 @@ def _init_random_moe_weights(model: nn.Module, init_std: float) -> None:
         get_logger().info(f"Initialized {count} MoE/LatentMoE modules after random_init")
 
 
+def resolve_weight_source(config: ModelConfig) -> Path:
+    """Return the local checkpoint directory ``config.name`` loads from."""
+    if not Path(config.name).exists():
+        return Path(snapshot_download(repo_id=config.name, repo_type="model"))
+    get_logger().info(
+        f"Loading model weights from path {config.name}, skipping snapshot download. If this is not expected, "
+        f"please remove the directory {config.name} and run again"
+    )
+    return Path(config.name)
+
+
+def prepare_weight_conversion(
+    model: nn.Module, config: ModelConfig, source_path: Path, *, rank: int, local_rank: int
+) -> Path | None:
+    """Fill the converted-weight cache ``model`` loads from and return its path, or None when no conversion applies.
+
+    The distributed load and the per-node preparation that may run before it both call this, so they resolve the
+    same cache path. ``rank`` 0 writes a shared (not node-local) cache; ``local_rank`` 0 writes a node-local one.
+    """
+    if not isinstance(model, PreTrainedModelPrimeRL):
+        return None
+    snapshot_keys = dict.fromkeys(load_state_dict_keys(source_path))
+    model_keys = dict.fromkeys(model.state_dict().keys())
+    if model.is_hf_state_dict(snapshot_keys) and model.is_prime_state_dict(model_keys):
+        fmt, convert_fn, src_fmt, dst_fmt = "prime", model.convert_to_prime, "HF", "PrimeRL"
+    elif model.is_prime_state_dict(snapshot_keys) and model.is_hf_state_dict(model_keys):
+        fmt, convert_fn, src_fmt, dst_fmt = "hf", model.convert_to_hf, "PrimeRL", "HF"
+    else:
+        return None
+
+    convert_checkpoint_fn = getattr(model, f"convert_to_{fmt}_checkpoint", None)
+    get_logger().warning(
+        f"Found {src_fmt} weight format in snapshot state dict and {dst_fmt} weight format in model "
+        "state dict. Trying to auto-convert..."
+    )
+    snapshot_path = resolve_conversion_cache_path(config, source_path, fmt)
+    if conversion_cache_is_node_local(snapshot_path):
+        ensure_node_local_conversion_cache(
+            source_path,
+            snapshot_path,
+            convert_fn,
+            src_fmt,
+            dst_fmt,
+            load_state_dict,
+            save_state_dict,
+            rank=rank,
+            local_rank=local_rank,
+            convert_checkpoint_fn=convert_checkpoint_fn,
+        )
+    elif not conversion_cache_ready(snapshot_path) and rank == 0:
+        _write_conversion_cache(
+            source_path,
+            snapshot_path,
+            convert_fn,
+            src_fmt,
+            dst_fmt,
+            load_state_dict,
+            save_state_dict,
+            rank=rank,
+            local_rank=local_rank,
+            convert_checkpoint_fn=convert_checkpoint_fn,
+        )
+    return snapshot_path
+
+
+def _select_hf_load_source(
+    model: nn.Module, config: ModelConfig, source_path: Path
+) -> tuple[bool, Path | None]:
+    """Select direct HF loading or an existing ready cache before attempting conversion."""
+    if not isinstance(model, PreTrainedModelPrimeRL) or not supports_direct_hf_loading(model):
+        return False, None
+    snapshot_keys = dict.fromkeys(load_state_dict_keys(source_path))
+    model_keys = dict.fromkeys(model.state_dict().keys())
+    if not (model.is_hf_state_dict(snapshot_keys) and model.is_prime_state_dict(model_keys)):
+        return False, None
+    cache_path = resolve_ready_conversion_cache_path(config, source_path, "prime")
+    return cache_path is None, cache_path
+
+
+
 @record_conversion_preparation_failure(distributed=True, heartbeat=False)
 def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
     """Collectively load weights; every rank in the default process group must call.

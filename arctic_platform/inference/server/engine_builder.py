@@ -39,6 +39,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from arctic_platform.debug.inference import maybe_begin_inference_startup_attempt
+from arctic_platform.debug.inference import maybe_finish_inference_startup_attempt
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 from arctic_platform.inference.server.chat import ChatModel, resolve_chat_model
 from arctic_platform.inference.utils import require_supported_vllm_version
@@ -737,7 +739,11 @@ async def _start(
     retry_base_s = _env_float("ARCTIC_VLLM_ENGINE_STARTUP_RETRY_BASE_S", 1.0)
     for attempt in range(1, max_attempts + 1):
         startup_error_dir = _begin_engine_startup_capture()
+        durable_attempt = None
+        outcome = "error"
+        attempt_error = None
         try:
+            durable_attempt = maybe_begin_inference_startup_attempt(attempt)
             attempt_kwargs = dict(engine_kwargs)
             engine_args = _create_async_engine_args(
                 attempt_kwargs,
@@ -788,8 +794,10 @@ async def _start(
             llm = start(vllm_config)
             if inspect.isawaitable(llm):
                 llm = await llm
+            outcome = "ready"
             break
         except BaseException as exc:
+            attempt_error = exc
             if after_failed_attempt is not None:
                 after_failed_attempt()
             if not retry or attempt >= max_attempts or not _is_address_in_use_error(exc):
@@ -810,9 +818,13 @@ async def _start(
                 delay_s,
                 exc_info=True,
             )
+            outcome = "retry"
             await asyncio.sleep(delay_s)
         finally:
-            _end_engine_startup_capture(startup_error_dir)
+            try:
+                maybe_finish_inference_startup_attempt(durable_attempt, outcome, attempt_error)
+            finally:
+                _end_engine_startup_capture(startup_error_dir)
     return _StartedEngine(
         llm=llm,
         vllm_config=vllm_config,

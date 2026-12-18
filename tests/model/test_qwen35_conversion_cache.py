@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import builtins
+import hashlib
 import json
 from pathlib import Path
 
@@ -1422,7 +1423,8 @@ def test_capture_mtp_index_provenance_rejects_generation_mutation(monkeypatch, t
     assert mutated
 
 
-def test_node_local_conversion_uses_checkpoint_callback_and_reuses_ready_cache(tmp_path):
+@pytest.mark.parametrize("callback_name", ["convert_checkpoint_fn", "stream_convert_fn"])
+def test_node_local_conversion_uses_checkpoint_callback_and_reuses_ready_cache(tmp_path, callback_name):
     from arctic_platform.model.implementations.moe import conversion_cache
 
     source = tmp_path / "source"
@@ -1451,7 +1453,7 @@ def test_node_local_conversion_uses_checkpoint_callback_and_reuses_ready_cache(t
             unexpected_bulk_call,
             rank=0,
             local_rank=0,
-            stream_convert_fn=convert_checkpoint,
+            **{callback_name: convert_checkpoint},
         )
 
     assert len(converted) == 1
@@ -1460,7 +1462,8 @@ def test_node_local_conversion_uses_checkpoint_callback_and_reuses_ready_cache(t
 
 
 @pytest.mark.parametrize("failure", ["exception", "missing-index", "missing-shard"])
-def test_checkpoint_callback_failure_never_publishes_cache(tmp_path, failure):
+@pytest.mark.parametrize("callback_name", ["convert_checkpoint_fn", "stream_convert_fn"])
+def test_checkpoint_callback_failure_never_publishes_cache(tmp_path, failure, callback_name):
     from arctic_platform.model.implementations.moe import conversion_cache
 
     source = tmp_path / "source"
@@ -1493,7 +1496,7 @@ def test_checkpoint_callback_failure_never_publishes_cache(tmp_path, failure):
             unexpected_bulk_call,
             rank=0,
             local_rank=0,
-            stream_convert_fn=convert_checkpoint,
+            **{callback_name: convert_checkpoint},
         )
 
     assert not destination.exists()
@@ -2293,3 +2296,309 @@ def test_lazy_preparation_does_not_impose_a_default_startup_deadline(monkeypatch
         sleep=lambda delay: clock.__setitem__(0, clock[0] + delay),
     )
     assert clock[0] == 301
+
+
+def _reduced_fixture_mtp_case(tmp_path, *, mtp_payload=None, config_update=None, model_type="qwen3_5_moe_text"):
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+
+    source = tmp_path / "reduced-fixture"
+    source.mkdir()
+    source_config = {
+        "model_type": "qwen3_5_moe" if model_type == "qwen3_5_moe_text" else "qwen4_exp",
+        "text_config": {
+            "model_type": model_type,
+            "num_hidden_layers": 2,
+            "mtp_num_hidden_layers": 1,
+        },
+        "vision_config": {"depth": 2},
+    }
+    if config_update is not None:
+        config_update(source_config)
+    (source / "config.json").write_text(json.dumps(source_config))
+    tensors = {"model.embed_tokens.weight": torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)}
+    tensors.update(mtp_payload or {})
+    shard_name = "model-00001-of-00001.safetensors"
+    save_file(tensors, source / shard_name, metadata={"format": "pt"})
+    (source / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {name: shard_name for name in tensors}})
+    )
+
+    files = [
+        {
+            "path": path.name,
+            "size_bytes": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for path in sorted(source.iterdir())
+    ]
+    fixture_sha256 = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    request = {
+        "schema_version": 1,
+        "config_id": "qwen35-reduced-fixture",
+        "fixture_locator": "ap-correctness/qwen35-reduced",
+        "reference_path": str((tmp_path / "reviewed-reference").resolve()),
+        "reviewed_hash": "0123456789abcdef",
+        "fixture_sha256": fixture_sha256,
+        "files": files,
+        "source_checkpoint": "Qwen/Qwen3.5-Source",
+        "num_hidden_layers": 2,
+        "vision_depth": 2,
+        "materialization": "pretrained-prefix-reduction",
+    }
+    model = _mtp_model()
+    model.config.text_config.model_type = model_type
+    model.config.text_config.num_hidden_layers = 2
+    config = SimpleNamespace(
+        name=request["fixture_locator"],
+        debug=SimpleNamespace(reduced_fixture_mtp=request),
+    )
+    return model, source, config, request
+
+
+def test_reduced_fixture_mtp_disabled_preserves_native_capture(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+    from arctic_platform.model.implementations.qwen35 import mtp_weights
+
+    model = _mtp_model()
+    preserved = object()
+    model._ap_preserved_mtp_weights = preserved
+    source = tmp_path / "original"
+    calls = []
+    monkeypatch.setattr(
+        mtp_weights,
+        "capture_mtp_weights",
+        lambda captured_model, captured_source: calls.append((captured_model, captured_source)),
+    )
+
+    reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(
+        model,
+        source,
+        SimpleNamespace(name="original", debug=SimpleNamespace(reduced_fixture_mtp=None)),
+    )
+
+    assert calls == []
+    assert model._ap_preserved_mtp_weights is preserved
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_moe_text", "qwen4_exp_text"])
+def test_reduced_fixture_mtp_disabled_keeps_native_deferred_export_failure(monkeypatch, tmp_path, model_type):
+    from types import SimpleNamespace
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+    from arctic_platform.model.implementations.qwen35 import mtp_weights
+
+    model, source, _, _ = _reduced_fixture_mtp_case(tmp_path, model_type=model_type)
+    monkeypatch.setattr(mtp_weights.dist, "is_initialized", lambda: False)
+
+    mtp_weights.capture_mtp_weights(model, source)
+    reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(
+        model,
+        source,
+        SimpleNamespace(name="unrequested-original", debug=SimpleNamespace(reduced_fixture_mtp=None)),
+    )
+    with pytest.raises(RuntimeError, match="missing="):
+        mtp_weights.validate_preserved_mtp_weights(model)
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_moe_text", "qwen4_exp_text"])
+def test_reduced_fixture_mtp_accepts_exact_indexed_absence_but_full_export_remains_strict(
+    monkeypatch, tmp_path, model_type
+):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+    from arctic_platform.model.implementations.qwen35 import deepspeed_integration as qwen
+
+    model, source, config, _ = _reduced_fixture_mtp_case(tmp_path, model_type=model_type)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+
+    assert "_ap_preserved_mtp_weights" not in model.__dict__
+    ordinary = torch.tensor([1.0])
+
+    def ordinary_builder(built_model):
+        assert built_model is model
+
+        def iterator(*, include_skipped=False):
+            assert include_skipped is True
+            yield "model.weight", ordinary
+
+        iterator.weight_names = lambda **kwargs: frozenset({"model.weight"})
+        return iterator
+
+    monkeypatch.setattr(qwen, "_build_iter_full_hf_weights", ordinary_builder)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    iterator = qwen._build_iter_full_hf_weights_with_mtp(model)(include_skipped=True)
+    with pytest.raises(RuntimeError, match="requires captured original MTP weights"):
+        next(iterator)
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_moe_text", "qwen4_exp_text"])
+def test_reduced_fixture_mtp_rejects_runtime_family_mismatch(monkeypatch, tmp_path, model_type):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+
+    model, source, config, _ = _reduced_fixture_mtp_case(tmp_path, model_type=model_type)
+    model.config.text_config.model_type = "qwen4_exp_text" if model_type == "qwen3_5_moe_text" else "qwen3_5_moe_text"
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(RuntimeError, match="runtime model differs"):
+        reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+
+
+@pytest.mark.parametrize("inventory", ["partial", "unexpected"])
+def test_reduced_fixture_mtp_rejects_partial_or_unexpected_mtp_inventory(monkeypatch, tmp_path, inventory):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+
+    payload = _mtp_payload()
+    if inventory == "partial":
+        payload.pop("mtp.fc.weight")
+    else:
+        payload["mtp.unexpected.weight"] = torch.ones(1)
+    model, source, config, _ = _reduced_fixture_mtp_case(tmp_path, mtp_payload=payload)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(RuntimeError, match="partial or unexpected"):
+        reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        (lambda request, config: request.__setitem__("schema_version", 2), "schema_version|Input should be 1"),
+        (lambda request, config: request.__setitem__("config_id", ""), "config_id|at least 1"),
+        (lambda request, config: request.__setitem__("fixture_sha256", "0" * 64), "manifest digest differs"),
+        (lambda request, config: request.__setitem__("num_hidden_layers", 3), "reduced depths differ"),
+        (lambda request, config: setattr(config, "name", "ap-correctness/other"), "locator differs"),
+        (
+            lambda request, config: request["files"][0].__setitem__("path", "../config.json"),
+            "canonical relative file paths",
+        ),
+    ],
+    ids=["schema", "config-id", "digest", "depth", "locator", "path"],
+)
+def test_reduced_fixture_mtp_rejects_invalid_authorization_fields(monkeypatch, tmp_path, change, match):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+
+    model, source, config, request = _reduced_fixture_mtp_case(tmp_path)
+    change(request, config)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(RuntimeError, match=match):
+        reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [("manifest", "inventory differs"), ("config", "family or reduced depths differ")],
+)
+def test_reduced_fixture_mtp_rejects_snapshot_manifest_or_config_mismatch(monkeypatch, tmp_path, change, match):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+
+    if change == "config":
+        model, source, config, _ = _reduced_fixture_mtp_case(
+            tmp_path,
+            config_update=lambda value: value["text_config"].__setitem__("model_type", "other"),
+        )
+    else:
+        model, source, config, _ = _reduced_fixture_mtp_case(tmp_path)
+        (source / "unbound.json").write_text("{}")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(RuntimeError, match=match):
+        reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+
+
+def test_reduced_fixture_mtp_rejects_generation_mutation(monkeypatch, tmp_path):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+
+    model, source, config, _ = _reduced_fixture_mtp_case(tmp_path)
+    index_path = source / "model.safetensors.index.json"
+    replacement = tmp_path / "replacement-index.json"
+    replacement.write_bytes(index_path.read_bytes())
+    real_file_sha = reduced_fixture_mtp._file_sha
+    calls = 0
+
+    def mutate_after_manifest_hash(fd):
+        nonlocal calls
+        digest = real_file_sha(fd)
+        calls += 1
+        if calls == 3:
+            replacement.replace(index_path)
+        return digest
+
+    monkeypatch.setattr(reduced_fixture_mtp, "_file_sha", mutate_after_manifest_hash)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(RuntimeError, match="changed|generation differs"):
+        reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+    assert calls == 3
+
+
+@pytest.mark.parametrize(
+    "peer_result,match",
+    [
+        (["ValueError: peer fixture bytes differ", False], "peer fixture bytes differ"),
+        ([None, False], "decisions differ"),
+    ],
+)
+def test_reduced_fixture_mtp_distributed_peer_failure_or_decision_mismatch_propagates(
+    monkeypatch, tmp_path, peer_result, match
+):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+
+    model, source, config, _ = _reduced_fixture_mtp_case(tmp_path)
+    monkeypatch.setattr(reduced_fixture_mtp, "_authenticate_fixture", lambda *args: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+
+    def all_gather_object(results, local_result):
+        results[:] = [list(local_result), peer_result]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+
+    with pytest.raises(RuntimeError, match=match):
+        reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+
+
+def test_reduced_fixture_mtp_distributed_local_failure_is_gathered_before_raise(monkeypatch, tmp_path):
+    import torch
+
+    from arctic_platform.debug import training as reduced_fixture_mtp
+
+    model, source, config, _ = _reduced_fixture_mtp_case(tmp_path)
+    monkeypatch.setattr(
+        reduced_fixture_mtp,
+        "_authenticate_fixture",
+        lambda *args: (_ for _ in ()).throw(ValueError("local fixture bytes differ")),
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    gathered = []
+
+    def all_gather_object(results, local_result):
+        gathered.append(tuple(local_result))
+        results[:] = [list(local_result), [None, False]]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+
+    with pytest.raises(RuntimeError, match="local fixture bytes differ"):
+        reduced_fixture_mtp.maybe_capture_reduced_fixture_mtp(model, source, config)
+    assert gathered == [("ValueError: local fixture bytes differ", False)]

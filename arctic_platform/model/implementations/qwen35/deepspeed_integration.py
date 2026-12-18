@@ -28,6 +28,8 @@ from .model_builder import (
     configure_moe_ep_backend,
     get_model,
     load_dcp_from_hf,
+    prepare_weight_conversion,
+    resolve_weight_source,
 )
 from arctic_platform.model.implementations.moe.deepspeed_integration import (
     MoEDeepSpeedAdapter,
@@ -46,6 +48,8 @@ from arctic_platform.model.implementations.moe.layers.moe import FeedForward
 from arctic_platform.model.implementations.moe.parallel_dims import ParallelDims
 from arctic_platform.model.implementations.debug.row_invariant_projection import maybe_apply_row_invariant_projections
 from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
+
+from arctic_platform.model.implementations.moe.deepspeed_integration import prepare_moe_weights as _prepare_moe_weights
 
 
 def shared_expert_mlp_forward(feed_forward: FeedForward, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -298,6 +302,8 @@ def _adapter() -> MoEDeepSpeedAdapter:
         build_model_config=_build_model_config,
         vllm_weight_export=_build_iter_full_vllm_weights,
         hf_weight_export=_build_iter_full_hf_weights_with_mtp,
+        resolve_weight_source=resolve_weight_source,
+        prepare_weight_conversion=prepare_weight_conversion,
     )
 
 
@@ -378,6 +384,11 @@ def load_qwen3_5_moe_model(
     return model
 
 
+def prepare_qwen3_5_moe_weights(**kwargs):
+    """Fill the converted-weight cache ``load_qwen3_5_moe_model`` loads from; see ``prepare_moe_weights``."""
+    return _prepare_moe_weights(_adapter(), **kwargs)
+
+
 def _apply_generic_sequence_parallelism(model: nn.Module, sp_size: int, sp_group) -> None:
     if sp_size > 1:
         from arctic_platform.model.implementations.moe.sequence_parallel import (
@@ -452,3 +463,8 @@ def load_generic_moe_model(
     )
     maybe_apply_row_invariant_projections(model, options.model_dump())
     return model
+
+
+def prepare_generic_moe_weights(**kwargs):
+    """Fill the converted-weight cache ``load_generic_moe_model`` loads from; see ``prepare_moe_weights``."""
+    return _prepare_moe_weights(_generic_adapter(), **kwargs)
