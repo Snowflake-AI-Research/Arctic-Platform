@@ -557,7 +557,7 @@ def test_sp1_adapter_runs_the_stock_forward_with_a_cache_and_an_unshared_stash(v
     unshared = PackedLayout.build(layout.row_index.ge(0).long(), [[0], [1]], [0, 0])
     model = _hybrid()
     with using_layout(model, unshared):
-        model.linear_attn(unshared.pack(hidden).unsqueeze(0), **{name: object()})
+        model.linear_attn(unshared.pack(hidden).unsqueeze(0), cu_seq_lens_q=unshared.cu_seqlens, **{name: object()})
     assert model.linear_attn.stock_calls == 1
 
 
