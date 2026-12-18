@@ -25,6 +25,8 @@ from typing import Any
 
 import torch
 
+from arctic_platform.common.request_models import validate_balance_batch
+
 
 @dataclass
 class ForwardBackwardOutput:
@@ -131,8 +133,11 @@ class ArcticTrainingClient:
         # Off by default. The server ignores load_balancer and balances unless
         # balance_batch is false. TRL microbatches are not guaranteed to divide
         # into equal rank bins, so the default keeps arrival order. Opt in only
-        # when every prompt group fits a rank.
-        self.zorro_load_balancer = zorro_load_balancer
+        # when every prompt group fits a rank. It is sent as balance_batch, so
+        # it must be a real boolean: None would balance on the server.
+        if zorro_load_balancer is None:
+            raise ValueError("zorro_load_balancer must be a boolean, got None")
+        self.zorro_load_balancer = validate_balance_batch(zorro_load_balancer, "zorro_load_balancer")
         if zorro_train_enable:
             if not server_side_loss:
                 raise ValueError(
