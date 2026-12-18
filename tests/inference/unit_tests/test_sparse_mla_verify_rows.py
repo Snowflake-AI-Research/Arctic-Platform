@@ -20,10 +20,11 @@ import pytest
 import torch
 from vllm.model_executor.layers.attention import mla_attention
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
-    SparseMLACommonImpl, SparseMLACommonMetadataBuilder,
+    SparseMLACommonMetadataBuilder,
 )
 from vllm.utils import torch_utils
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.ubatch_utils import _slice_input_batch
@@ -63,14 +64,14 @@ def build_on_cpu(common, dcp=8, capture=False):
     builder.model_config = SimpleNamespace(dtype=torch.bfloat16)
     builder.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None, sparse_mla_force_mqa=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp, tensor_parallel_size=8),
     )
     builder.kv_cache_spec = SimpleNamespace(block_size=64)
     builder.use_pcp = builder.use_shardq = False
     builder.dcp_world_size = dcp
     builder.cp_kv_cache_interleave_size = builder.dcp_local_block_size = 4
     builder.dcp_virtual_block_size = 4 * dcp
-    builder.dcp_manager = None
+    builder.dcp_manager = builder.dcp_shardq = None
     builder.topk_mask_workspace = torch.empty(1_200_000, dtype=torch.int32)
     builder.topk_tokens = 2048
     builder._init_reorder_batch_threshold(128, supports_dcp_with_varlen=False)
@@ -81,6 +82,9 @@ def build_on_cpu(common, dcp=8, capture=False):
     builder.req_id_per_token_buffer = torch.empty_like(common._token_to_req_indices_cache)
     builder._context_lens_cpu = torch.empty(common.num_reqs, dtype=torch.int32)
     builder._prefill_backend = SimpleNamespace(prepare_metadata=lambda prefill: None)
+    builder._masked_mha_available = True
+    builder._backend_name = "FLASHMLA_SPARSE"
+    builder.mla_dims = SimpleNamespace(qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128)
     builder.use_fp8_kv_cache = builder.fp8_use_mixed_batch = False
     return builder.build_for_cudagraph_capture(common) if capture else builder.build(0, common)
 
@@ -94,7 +98,7 @@ def test_prefill_selection_uses_request_phase(patch, phase, rejected, dense):
     common = common_metadata([1] + [8] * n, [16] + [0] * (n - 1) + [33], [0] * n + [rejected],
                              [False, *phase] if phase is not None else None)
     metadata = build_on_cpu(common)
-    assert metadata.prefill.use_dense_mha == dense
+    assert (metadata.prefill.route is SparseMLAPrefillRoute.DENSE_MHA) == dense
     assert (metadata.prefill.topk_mask_workspace is not None) == dense
     if rejected:
         assert metadata.prefill.chunked_context.context_lens_list[-1] == 36
@@ -104,7 +108,7 @@ def test_capture_dummy_uses_sparse_path(patch):
     common = common_metadata([8], [33], [3], [False])
     metadata = build_on_cpu(common, capture=True)
     assert metadata.prefill is not None
-    assert not metadata.prefill.use_dense_mha
+    assert metadata.prefill.route is SparseMLAPrefillRoute.SPARSE_MQA
     assert metadata.prefill.topk_mask_workspace is None
 
 
@@ -119,25 +123,19 @@ def test_v2_microbatch_preserves_phase(patch):
     assert sliced.is_prefilling_np.tolist() == [False]
     assert sliced.seq_lens_cpu_upper_bound.tolist() == [44]
     metadata = build_on_cpu(common_metadata([8], [33], [3], sliced.is_prefilling_np.tolist()))
-    assert not metadata.prefill.use_dense_mha
+    assert metadata.prefill.route is SparseMLAPrefillRoute.SPARSE_MQA
     assert metadata.prefill.topk_mask_workspace is None
 
 
-def test_masked_mha_cannot_reenter_for_long_mixed_batch(patch):
+def test_masked_mha_cannot_reenter_for_long_mixed_batch(patch, monkeypatch):
+    monkeypatch.setattr("vllm.model_executor.layers.attention.sparse_mla_attention._use_masked_mha",
+                        lambda **kwargs: True)
     common = common_metadata([8, 7, 4096], [64, 1014, 0], [0, 2, 0], [False, False, True])
     metadata = build_on_cpu(common, dcp=1)
     assert (metadata.num_decodes, metadata.num_prefills) == (1, 2)
     assert metadata.prefill_max_seq_len > metadata.topk_tokens
     assert metadata.prefill.chunked_context.context_lens_list == [1016, 0]
-    layer = SimpleNamespace(
-        hisparse_cache=None, prefill_backend=metadata.prefill.prefill_backend,
-        qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128,
-        attn_backend=SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
-        impl=SimpleNamespace(masked_mha_available=True, dcp_world_size=1,
-                             masked_mha_workspace_fits=SparseMLACommonImpl.masked_mha_workspace_fits),
-        _vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=8),
-                                     attention_config=SimpleNamespace(sparse_mla_force_mqa=False)),
-    )
-    assert not metadata.prefill.use_dense_mha
+    layer = SimpleNamespace()
+    assert metadata.prefill.route is SparseMLAPrefillRoute.SPARSE_MQA
     assert metadata.prefill.topk_mask_workspace is None
     assert not mla_attention.MLAAttention._use_sparse_mha(layer, metadata)

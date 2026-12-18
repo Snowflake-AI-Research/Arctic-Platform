@@ -109,9 +109,9 @@ def context_parallel_causal_convolution(
     cp_context,
 ) -> torch.Tensor:
     """Run FLA causal convolution on an HF-style ``[B, D, T]`` tensor."""
-    from fla.modules.conv import causal_conv1d
+    from arctic_platform.model.implementations.gpu.fla_compat import get_causal_conv1d
 
-    output, _ = causal_conv1d(
+    output, _ = get_causal_conv1d()(
         input_tensor.transpose(1, 2),
         weight=weight,
         bias=bias,
@@ -625,6 +625,36 @@ _KERNEL_DISPATCH = {
 }
 
 
+def _resolve_kernelized_dispatch(module: nn.Module, dispatch: nn.Module, package: str, name: str):
+    """Resolve the implementation captured by Transformers' per-model kernel wrapper."""
+    if getattr(dispatch, "kernel_layer_name", None) != name:
+        return dispatch
+    kernel_funcs = getattr(module, "_kernel_funcs", None)
+    if not isinstance(kernel_funcs, dict):
+        return dispatch
+    private = kernel_funcs.get(name)
+    if not isinstance(private, type(dispatch)):
+        return dispatch
+    forward = getattr(private.forward, "__func__", None)
+    if forward is not type(dispatch).forward:
+        return private.forward
+    try:
+        wrapper = inspect.getclosurevars(forward).nonlocals.get("func")
+        if not inspect.isfunction(wrapper):
+            return dispatch
+        captured = inspect.getclosurevars(wrapper).nonlocals
+    except (TypeError, ValueError):
+        return dispatch
+    if (
+        captured.get("package") != package.split(".")[0]
+        or captured.get("func_name") != name
+        or not captured.get("is_new_implementation")
+    ):
+        return dispatch
+    implementation = captured.get("implementation")
+    return implementation if callable(implementation) else dispatch
+
+
 def _resolve_gated_delta_net_kernel(module: nn.Module, attribute: str):
     kernel = getattr(module, attribute, None) or getattr(module, f"_{attribute}", None)
     if kernel is not None:
@@ -633,6 +663,8 @@ def _resolve_gated_delta_net_kernel(module: nn.Module, attribute: str):
     dispatch_name, package_name, package_attribute = _KERNEL_DISPATCH[attribute]
     implementation = importlib.import_module(type(module).__module__)
     dispatch = getattr(implementation, dispatch_name, None)
+    if isinstance(dispatch, nn.Module):
+        return _resolve_kernelized_dispatch(module, dispatch, package_name, package_attribute)
     if dispatch is None or not hasattr(dispatch, "__wrapped__"):
         return dispatch
     try:
