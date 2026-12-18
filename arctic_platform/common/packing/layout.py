@@ -43,9 +43,10 @@ autograd runs backward, and checkpoint recompute, on its own device threads. So 
 thread may run a model forward while a context is active: code with no module to read
 (``cu_seqlens_from_position_ids``) would hand it the active call's segments.
 
-An unshared layout refuses nothing that runs packed today (padded calls, SP shards, SDPA, caches),
-and it only supplies the segments it knows where the call is exactly the layout's tokens:
-``cu_seqlens_from_position_ids`` returns them for the layout's own positions, and
+An unshared layout refuses nothing that runs packed today (padded calls, SP shards, SDPA, caches)
+except a ``torch.compile``'d model (:func:`require_uncompiled`), and it only supplies the segments it knows
+where the call is exactly the layout's tokens: ``cu_seqlens_from_position_ids`` returns them for the layout's
+own positions, and
 Arctic-Platform SDPA (:func:`dense_causal_attention`) attends within each segment instead of
 across the whole packed call. Other calls behave as they do with no layout.
 
@@ -1059,6 +1060,8 @@ def require_uncompiled(model: torch.nn.Module) -> None:
     A compiled module reads the stash and the layout's ``cu_seqlens`` inside the traced region, where they
     are guarded as constants or force graph breaks; a later call with another layout could then replay a graph
     built from the first one's segments. Compiling under a layout is not verified, so it is refused.
+    Only compilation inside ``model.modules()`` is visible: pass the compiled wrapper, not the original module
+    that ``torch.compile(model)`` wraps.
     """
     compiled = [
         name or type(model).__name__
