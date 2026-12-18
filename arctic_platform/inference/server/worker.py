@@ -22,6 +22,7 @@ from arctic_platform.inference.server.engine_builder import (
     _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
     _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
     _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
+    ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     _finish,
     _pop_semi_p_options,
     _prepare,
@@ -397,19 +398,14 @@ def _maybe_cache_routed_experts(
             f"capture_len={capture_len} expected_capture_len={expected_capture_len} "
             f"capture_shape={list(routed.shape)}"
         )
-    if admitted_prefix is not None:
-        import numpy as np
-
-        routed = np.concatenate([admitted_prefix, routed])
-    elif prefix is not None:
-        import torch
-
-        routed = torch.cat([prefix, torch.as_tensor(routed[prefix_len:]).to(prefix.device, prefix.dtype)])
+    if admitted_prefix is None and prefix is not None:
+        routed = routed[prefix_len:]  # the engine captured the whole prompt; the stored prefix replaces its start
     cache_key = replay_id or sample_id
+    # The entry holds the prefix's chunks by reference and copies only this request's own rows.
     if replay_id is not None and replay_id.startswith("rr1:"):
-        cache_tx.put_new(cache_key, routed)
+        cache_tx.put_new(cache_key, routed, prefix=prefix)
     else:
-        cache_tx.put(cache_key, routed)
+        cache_tx.put(cache_key, routed, prefix=prefix)
     marker = {
         "sample_id": cache_key,
         "replay_id": cache_key,
@@ -422,7 +418,11 @@ def _maybe_cache_routed_experts(
         "prefix_len": prefix_len,
     }
     if return_back_router_info:
-        tensor = routed.detach().cpu() if hasattr(routed, "detach") else routed
+        import torch
+
+        tensor = torch.as_tensor(routed).cpu()
+        if prefix is not None:
+            tensor = torch.cat([*(chunk.cpu() for chunk in prefix.chunks), tensor.to(prefix.dtype)])
         marker.update(
             {
                 "routed_experts": tensor.tolist(),
@@ -530,6 +530,7 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx: Any = None
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
+        self._router_replay_send_task: asyncio.Task | None = None
         self._router_replay_group: Any = None
         self._replica_label: str | None = None
         self._router_replay_shm_entry: dict[str, Any] | None = None
@@ -789,6 +790,9 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx = RouterReplayCacheTX(
             device=tx_device,
             max_bytes=max_bytes,
+            send_while_generating=router_replay_engine_kwargs.get(
+                ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
+            ),
         )
         self._replica_label = f"pid={os.getpid()}"
         logger.info(
@@ -867,7 +871,7 @@ class InferenceWorker(StreamingWorkerMixin):
             grammar_stop_token_ids=grammar_stop_token_ids,
         )
 
-    def _supply_route_history(self, prefix_id: str | None, params: Any) -> Any:
+    def _supply_route_history(self, prefix_id: str | None, params: Any, cache_tx: Any) -> Any:
         """Attach the named capture for the engine to force where it recomputes those positions; return it for the
         completion splice, or None when it is not here. An empty record still tracks the request's own rows."""
         import numpy as np
@@ -875,19 +879,19 @@ class InferenceWorker(StreamingWorkerMixin):
         history, prefix = {"layers": self._route_layers}, None
         if prefix_id is not None:
             try:
-                cached = self._router_replay_tx.get(prefix_id)
+                prefix = cache_tx.acquire_prefix(prefix_id)
             except KeyError:  # another replica served the earlier request, or the cache evicted it
                 pass
-            else:
-                routing_only = cached.shape[1] == self._route_layers
-                # The splice keeps every row and no reference to the cached tensor: a copy of a wider capture, else a
-                # view of the sent bytes.
-                prefix = cached.to("cpu", copy=not routing_only).numpy()
-                history.update(rows=prefix[:, : self._route_layers].tobytes(), dtype=prefix.dtype.str)
-                if routing_only:
-                    prefix = np.frombuffer(history["rows"], prefix.dtype).reshape(prefix.shape)
-                params.routed_experts_prompt_start = len(prefix)
-        params.extra_args = {**(params.extra_args or {}), FORCED_ROUTES_KEY: history}
+        try:
+            if prefix is not None:
+                rows = [chunk[:, : self._route_layers].cpu().numpy() for chunk in prefix.chunks]
+                history.update(rows=b"".join(np.ascontiguousarray(r) for r in rows), dtype=rows[0].dtype.str)
+                params.routed_experts_prompt_start = prefix.shape[0]
+            params.extra_args = {**(params.extra_args or {}), FORCED_ROUTES_KEY: history}
+        except BaseException:
+            if prefix is not None:
+                cache_tx.release_prefix(prefix)
+            raise
         return prefix
 
     async def generate(self, prompt: Any, sampling_params: dict[str, Any]) -> dict[str, Any]:
@@ -964,56 +968,61 @@ class InferenceWorker(StreamingWorkerMixin):
         if router_replay_required and params.routed_experts_prompt_start:
             raise ValueError("A full router-replay capture requires routed_experts_prompt_start=0")
         admitted_prefix = None
+        prefix_cache = self._router_replay_tx
         if router_replay_required and self._force_routes_enabled:
-            admitted_prefix = self._supply_route_history(prefix_replay_id, params)
+            admitted_prefix = self._supply_route_history(prefix_replay_id, params, prefix_cache)
             if admitted_prefix is None:
                 prefix_replay_id = None
-        request_id = str(uuid4())
-        effective_prompt, prompt_token_ids, reasoning_ended = self._prefill_think_for_generation(
-            prompt,
-            enable_thinking=enable_thinking,
-        )
-
-        media = isinstance(effective_prompt, dict)
-        if media:
-            prompt_input: Any = await to_engine_prompt(effective_prompt, self.llm.model_config, self.llm.renderer)
-        elif isinstance(effective_prompt, list):
-            prompt_input = {"prompt_token_ids": effective_prompt}
-        else:
-            prompt_input = effective_prompt
-
-        final_output = await self._generate_once(
-            prompt_input,
-            params,
-            request_id,
-            reasoning_ended=reasoning_ended,
-            lora_request=self._active_lora_request(),
-        )
-        result = _result_from_output(
-            final_output,
-            return_sampled_logprobs_only=return_sampled_logprobs_only,
-            cache_tx=self._router_replay_tx,
-            sample_id=sample_id,
-            replay_id=replay_id,
-            prefix_replay_id=prefix_replay_id,
-            request_id=request_id,
-            replica_label=self._replica_label,
-            return_back_router_info=return_back_router_info,
-            admitted_prefix=admitted_prefix,
-        )
-        if media:
-            add_media_result(result, final_output, request_id)
-        if self._return_reasoning_content:
-            self._apply_reasoning_parser(result, reasoning_ended=reasoning_ended)
-        if return_action_masks:
-            result["action_masks"] = self._replay_action_masks(
-                final_output=final_output,
-                result=result,
-                sampling_params=params,
-                fallback_prompt_token_ids=prompt_token_ids,
-                reasoning_ended=reasoning_ended,
+        try:
+            request_id = str(uuid4())
+            effective_prompt, prompt_token_ids, reasoning_ended = self._prefill_think_for_generation(
+                prompt,
+                enable_thinking=enable_thinking,
             )
-        return result
+
+            media = isinstance(effective_prompt, dict)
+            if media:
+                prompt_input: Any = await to_engine_prompt(effective_prompt, self.llm.model_config, self.llm.renderer)
+            elif isinstance(effective_prompt, list):
+                prompt_input = {"prompt_token_ids": effective_prompt}
+            else:
+                prompt_input = effective_prompt
+
+            final_output = await self._generate_once(
+                prompt_input,
+                params,
+                request_id,
+                reasoning_ended=reasoning_ended,
+                lora_request=self._active_lora_request(),
+            )
+            result = _result_from_output(
+                final_output,
+                return_sampled_logprobs_only=return_sampled_logprobs_only,
+                cache_tx=self._router_replay_tx,
+                sample_id=sample_id,
+                replay_id=replay_id,
+                prefix_replay_id=prefix_replay_id,
+                request_id=request_id,
+                replica_label=self._replica_label,
+                return_back_router_info=return_back_router_info,
+                admitted_prefix=admitted_prefix,
+            )
+            if media:
+                add_media_result(result, final_output, request_id)
+            if self._return_reasoning_content:
+                self._apply_reasoning_parser(result, reasoning_ended=reasoning_ended)
+            if return_action_masks:
+                result["action_masks"] = self._replay_action_masks(
+                    final_output=final_output,
+                    result=result,
+                    sampling_params=params,
+                    fallback_prompt_token_ids=prompt_token_ids,
+                    reasoning_ended=reasoning_ended,
+                )
+            return result
+        finally:
+            if admitted_prefix is not None:
+                prefix_cache.release_prefix(admitted_prefix)
 
     def _apply_reasoning_parser(self, result: dict[str, Any], *, reasoning_ended: bool | None = None) -> None:
         if self._reasoning_parser is None or not result.get("text"):
@@ -1099,6 +1108,7 @@ class InferenceWorker(StreamingWorkerMixin):
         world_size: int,
         is_server: bool = False,
     ) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
         from arctic_platform.inference.server.router_replay import (
@@ -1144,13 +1154,29 @@ class InferenceWorker(StreamingWorkerMixin):
         )
         return {"status": "ok", "rank": rank, "world_size": world_size}
 
+    async def _wait_for_router_replay_send(self) -> None:
+        while self._router_replay_send_task is not None:
+            await asyncio.wait((self._router_replay_send_task,))
+
+    async def _send_router_replay_task(self, group: Any, cache_tx: Any, stream: Any) -> dict[str, Any]:
+        def send() -> dict[str, Any]:
+            if stream is not None:
+                import torch
+
+                torch.cuda.set_stream(stream)
+            return group.send(cache_tx)
+
+        try:
+            return await asyncio.to_thread(send)
+        finally:
+            self._router_replay_send_task = None
+
     async def send_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is None:
             raise RuntimeError("router-replay sender group is not initialized")
         if self._router_replay_tx is None:
             raise RuntimeError("router-replay TX cache is not initialized")
-        import torch
-
         group, cache_tx = self._router_replay_group, self._router_replay_tx
         stream = None
         if group.device.type == "cuda":
@@ -1158,14 +1184,8 @@ class InferenceWorker(StreamingWorkerMixin):
 
             stream = current_stream()
 
-        def send() -> dict[str, Any]:
-            if stream is not None:
-                # vLLM's setter: PyNccl and the exchange's sync stay on the stream the cache's copies are queued on.
-                torch.cuda.set_stream(stream)
-            return group.send(cache_tx)
-
-        # Off the event loop: discards, health checks and metrics are answered while the exchange blocks.
-        result = await asyncio.to_thread(send)
+        self._router_replay_send_task = asyncio.create_task(self._send_router_replay_task(group, cache_tx, stream))
+        result = await asyncio.shield(self._router_replay_send_task)
         result["tx_stats"] = cache_tx.stats()
         return result
 
@@ -1176,6 +1196,7 @@ class InferenceWorker(StreamingWorkerMixin):
         return {"status": "ok", "removed": removed, "tx_stats": self._router_replay_tx.stats()}
 
     async def close_router_replay(self) -> dict[str, Any]:
+        await self._wait_for_router_replay_send()
         if self._router_replay_group is not None:
             self._router_replay_group.close()
             self._router_replay_group = None
