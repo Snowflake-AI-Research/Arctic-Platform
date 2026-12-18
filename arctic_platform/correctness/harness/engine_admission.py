@@ -40,8 +40,6 @@ from arctic_platform.correctness.harness.storage import correctness_environment
 
 RUNTIME_ADMISSION_ENV = "AP_CORRECTNESS_RUNTIME_ADMISSION"
 RUNTIME_ADMISSION_KEY = "correctness_runtime_admission"
-# DSS adds this object to each worker config after admission; it is derived from the model and is not JSON.
-_JOB_MEDIA_KEY = "_job_media"
 _RUNTIME_MODULES = (
     "dss.ray_dss.models",
     "dss.ray_dss.jobs.gpu.training",
@@ -370,7 +368,8 @@ def verify_runtime_node(cfg: dict, admission: dict, host: str, world_size: int, 
     _validate_engine_config(resolved)
     if resolved != admission["runtime_receipts"][host]["resolved"]:
         raise ValueError("final worker engine configuration differs from the admitted request")
-    hashed = {key: value for key, value in cfg.items() if key != _JOB_MEDIA_KEY}
+    # DSS's per-job media spec is not JSON-serializable.
+    hashed = {key: value for key, value in cfg.items() if key != "_job_media"}
     return {
         "host": host,
         "job_id": cfg["job_id"],
@@ -413,7 +412,7 @@ def _final_engine_payload(cfg: dict) -> dict:
     for name in ("master_addr", "master_port", "zone_id", "init_event_url", "worker_event_url", "init_status_url"):
         payload.pop(name, None)
     payload.pop("_sp_model_parallelism_metadata", None)
-    payload.pop(_JOB_MEDIA_KEY, None)
+    payload.pop("_job_media", None)
     return payload
 
 
