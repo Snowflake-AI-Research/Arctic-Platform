@@ -12957,6 +12957,8 @@ def test_dense_collection_new_boundary_real_validator_requires_exact_hostfile_an
     hostfile = tmp_path / "hostfile"
     content = "head slots=8\npeer slots=8\n"
     hostfile.write_text(content)
+    monkeypatch.delenv("DSS_GATEWAY_HOSTFILE", raising=False)
+    monkeypatch.delenv("ARCTIC_HOSTFILE", raising=False)
     monkeypatch.setattr(transfer, "_LOCAL_HOSTFILE", hostfile)
     monkeypatch.setattr(transfer, "_validate_local_node", lambda node, deadline: None)
     nodes = [
@@ -13022,6 +13024,8 @@ def _dense_head_snapshot_case(tmp_path, monkeypatch):
             "hostfile_sha256": hashlib.sha256(content.encode()).hexdigest(),
         },
     }
+    monkeypatch.delenv("DSS_GATEWAY_HOSTFILE", raising=False)
+    monkeypatch.delenv("ARCTIC_HOSTFILE", raising=False)
     monkeypatch.setattr(transfer, "_LOCAL_HOSTFILE", hostfile)
     validated = []
     monkeypatch.setattr(transfer, "_validate_local_node", lambda node, deadline: validated.append(node))
