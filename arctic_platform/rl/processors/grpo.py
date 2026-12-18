@@ -1432,7 +1432,7 @@ def _grpo_context(batch: dict, meta: dict) -> dict:
 
 
 def _request_grpo_contexts(request: dict) -> list[dict]:
-    if "kwargs" in request:
+    if request.get("kwargs"):
         return [{**(request.get("context") or {}), **(request.get("kwargs") or {})}]
     if "batch" in request:
         meta = request.get("meta") or {}
@@ -1440,7 +1440,7 @@ def _request_grpo_contexts(request: dict) -> list[dict]:
         if isinstance(batch, list):
             return [{**meta, **microbatch} for microbatch in batch]
         return [{**meta, **batch}]
-    context = {key: value for key, value in request.items() if key not in {"context", "processing"}}
+    context = {key: value for key, value in request.items() if key not in {"context", "kwargs", "processing"}}
     context.update(request.get("context") or {})
     return [context]
 

@@ -234,7 +234,7 @@ class ScriptedEngine:
 def make_worker(script=THINK_THEN_ANSWER, chat_engine=None, max_model_len=131072):
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state = WorkerLifecycleState.READY
     worker.llm = ScriptedEngine(script, max_model_len)
     worker._stream_sampling_params = lambda params: params
@@ -1003,6 +1003,25 @@ def test_render_checks_the_content_and_grammar_vllm_would_let_through(monkeypatc
             )
         )
     assert (raised.value.code, raised.value.param) == ("invalid_chat_request", "structured_outputs")
+
+
+@pytest.mark.parametrize(
+    "tool_choice,structured_outputs,param",
+    [
+        (None, {"json_object": True}, "structured_outputs"),
+        ("required", None, "tool_choice"),
+        ({"type": "function", "function": {"name": "get_weather"}}, None, "tool_choice"),
+    ],
+)
+def test_muse_rejects_constraints_its_vllm_parsers_do_not_enforce(monkeypatch, tool_choice, structured_outputs, param):
+    engine = _probed_engine(monkeypatch, QWEN3_TOKENS, _qwen3_template, "MuseSparkForConditionalGeneration")
+    fields = {"tools": [{"type": "function", "function": {"name": "get_weather"}}], "tool_choice": tool_choice}
+    if tool_choice is None:
+        fields = {}
+    with pytest.raises(ChatInputError) as raised:
+        asyncio.run(engine.render(chat("Hi", **fields), structured_outputs))
+    assert (raised.value.code, raised.value.param) == ("invalid_chat_request", param)
+    assert engine.probes == 0
 
 
 @pytest.mark.parametrize(

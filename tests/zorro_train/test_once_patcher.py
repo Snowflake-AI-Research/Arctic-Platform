@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -47,6 +48,7 @@ from parameterized import parameterized
 from transformers import AutoModelForCausalLM
 from transformers.utils import is_flash_attn_2_available
 
+from arctic_platform.rl.zorro_train.qwen_attention_patcher import QwenAttentionPatcher
 from arctic_platform.rl.zorro_train.qwen_model_patcher import Qwen3ModelOncePatcher
 from arctic_platform.rl.zorro_train.tests import create_dummy_batch
 from arctic_platform.testing_utils import TestCasePlus
@@ -103,6 +105,19 @@ model_attn_logits_cases = list(
 )
 # Backward compares all three modes on one (model, attn, padding) case — do not parameterize by mode.
 model_attn_pad_cases = list(itertools.product(model_names, attn_implementations, add_padding_modes))
+
+
+class TestLinearAttentionModuleDetection(TestCasePlus):
+    @parameterized.expand(
+        [
+            ("qwen35", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
+            ("qwen3_next", ("in_proj_qkvz", "in_proj_ba", "fix_query_key_value_ordering")),
+        ]
+    )
+    def test_detects_attention_without_instance_kernel_attributes(self, name, projections):
+        # Transformers now keeps the kernels on the defining module instead of each attention instance.
+        module = SimpleNamespace(**{field: None for field in ("out_proj", "conv1d", "layer_idx", *projections)})
+        self.assertTrue(QwenAttentionPatcher._should_patch_module_forward("model.layers.0.linear_attn", module))
 
 
 @functools.lru_cache(maxsize=None)
