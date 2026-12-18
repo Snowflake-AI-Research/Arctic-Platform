@@ -136,6 +136,7 @@ def _patch_qwen3_5_linear_attn_varlen():
         Qwen3_5TextModel,
         apply_mask_to_padding_states,
     )
+    from .models.qwen3_5_moe.modeling_qwen3_5_moe import torch_chunk_gated_delta_rule
 
     if getattr(Qwen3_5GatedDeltaNet.forward, "_prl_varlen_patched", False):
         return
@@ -154,7 +155,7 @@ def _patch_qwen3_5_linear_attn_varlen():
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if self.causal_conv1d_fn is not None:
+        if self.causal_conv1d_fn is not None and mixed_qkv.is_cuda:
             seg_lens = cu_seqlens[1:] - cu_seqlens[:-1]
             seq_idx = torch.repeat_interleave(
                 torch.arange(seg_lens.numel(), dtype=torch.int32, device=hidden_states.device),
@@ -186,11 +187,15 @@ def _patch_qwen3_5_linear_attn_varlen():
 
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        gated_delta_rule = self.chunk_gated_delta_rule
+        if not query.is_cuda and gated_delta_rule is not torch_chunk_gated_delta_rule:
+            # HF's torch fallback does not isolate packed sequences.
+            gated_delta_rule = torch_chunk_gated_delta_rule
         query, key = repeat_query_key_for_value_heads(
-            query, key, self.num_k_heads, self.num_v_heads, self.chunk_gated_delta_rule
+            query, key, self.num_k_heads, self.num_v_heads, gated_delta_rule
         )
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
+        core_attn_out, _ = gated_delta_rule(
             query,
             key,
             value,
