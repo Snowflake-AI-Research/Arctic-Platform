@@ -398,6 +398,11 @@ class Driver:
         """
         return await self._get_pool(model_id).media_modalities()
 
+    async def weight_export_layout(self, model_id: str | None = None) -> str | None:
+        """The export layout a trainer's full-weight sync to the model should use (see
+        ``ReplicaPool.weight_export_layout``): ``"mxfp8"`` for Inkling 2 MXFP8 experts, ``None`` otherwise."""
+        return await self._get_pool(model_id).weight_export_layout()
+
     # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
