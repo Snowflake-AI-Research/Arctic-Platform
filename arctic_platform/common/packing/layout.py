@@ -1188,6 +1188,7 @@ def _hf_prefix_attention(model: torch.nn.Module) -> Iterator[None]:
             raise ValueError(f"{type(module).__name__} does not dispatch through transformers.ALL_ATTENTION_FUNCTIONS")
     saved: list[tuple[str, Any]] = []
     swapped: list[tuple[Any, Callable, Callable]] = []
+    raised = False
     try:
         for impl in sorted({module.config._attn_implementation for module in hf_modules}):
             if impl not in registry:
@@ -1206,6 +1207,9 @@ def _hf_prefix_attention(model: torch.nn.Module) -> Iterator[None]:
             swapped.append((ulysses, core, ulysses.attn))
             registry[impl] = _hf_stash_check_fn(current)
         yield
+    except BaseException:
+        raised = True
+        raise
     finally:
         replaced = False
         for ulysses, core, wrapper in reversed(swapped):
@@ -1216,7 +1220,8 @@ def _hf_prefix_attention(model: torch.nn.Module) -> Iterator[None]:
                 del registry[impl]
             else:
                 registry[impl] = previous
-        if replaced:
+        # An exception already propagating is the cause; replacing it would hide it.
+        if replaced and not raised:
             raise RuntimeError("DeepSpeed Ulysses attention was replaced inside a prefix-sharing context")
 
 

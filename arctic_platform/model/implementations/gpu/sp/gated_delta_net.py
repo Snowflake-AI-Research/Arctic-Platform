@@ -954,6 +954,13 @@ def _module_head_counts(module: nn.Module) -> tuple[int, int]:
 
 
 GATED_DELTA_CHUNK_SIZE = 64
+# Releases tests/model/test_gated_delta_continuation_gpu.py passes on; prefix sharing on any other logs a warning.
+VERIFIED_KERNEL_VERSIONS = {
+    "fla-core": ("0.6.0", "0.6.1"),
+    "flash-linear-attention": ("0.6.0", "0.6.1"),
+    "causal-conv1d": ("1.7.0",),
+}
+_WARNED_KERNEL_VERSIONS: set[tuple[str, str]] = set()
 _SPLIT_PROJECTIONS = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
 _FUSED_PROJECTIONS = ("in_proj_qkvz", "in_proj_ba", "fix_query_key_value_ordering")
 
@@ -966,6 +973,22 @@ def _installed_version(distribution: str) -> str | None:
         return version(distribution)
     except PackageNotFoundError:
         return None
+
+
+def _warn_unverified_kernel_versions() -> None:
+    """Warn once per release when an installed GatedDeltaNet kernel is not one prefix sharing is verified on."""
+    for distribution, verified in VERIFIED_KERNEL_VERSIONS.items():
+        installed = _installed_version(distribution)
+        if installed is None or installed in verified or (distribution, installed) in _WARNED_KERNEL_VERSIONS:
+            continue
+        _WARNED_KERNEL_VERSIONS.add((distribution, installed))
+        logger.warning(
+            "GatedDeltaNet prefix sharing is verified on %s %s, found %s; its conv carry and initial_state "
+            "handoff are unverified on this release until tests/model/test_gated_delta_continuation_gpu.py passes",
+            distribution,
+            " or ".join(verified),
+            installed,
+        )
 
 
 def _kernel_parameters(kernel) -> set[str]:
@@ -988,6 +1011,7 @@ def prefix_continuation_kernel_blocker(causal_convolution, gated_delta_rule) -> 
         )
     if _installed_version("fla-core") is None and _installed_version("flash-linear-attention") is None:
         return "prefix sharing needs flash-linear-attention installed"
+    _warn_unverified_kernel_versions()
     return None
 
 

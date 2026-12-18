@@ -513,6 +513,25 @@ def test_sharing_refuses_fallback_kernels():
             pass
 
 
+def test_unverified_kernel_release_warns_once_and_still_runs(monkeypatch, caplog):
+    def fla_rule(q, k, v, g, beta, *, initial_state=None, output_final_state=False, cu_seqlens=None):
+        pass
+
+    def causal_conv1d_fn(x, weight, bias=None, activation=None, seq_idx=None):
+        pass
+
+    fla_rule.__module__ = "fla.ops.gated_delta_rule.chunk"
+    installed = {"fla-core": "0.6.0", "flash-linear-attention": "0.6.0", "causal-conv1d": "1.8.0"}
+    monkeypatch.setattr(gated_delta_net, "_installed_version", installed.get)
+    monkeypatch.setattr(gated_delta_net, "_WARNED_KERNEL_VERSIONS", set())
+    with caplog.at_level("WARNING", logger=gated_delta_net.__name__):
+        for _ in range(2):
+            assert gated_delta_net.prefix_continuation_kernel_blocker(causal_conv1d_fn, fla_rule) is None
+    warnings = [record.getMessage() for record in caplog.records if record.name == gated_delta_net.__name__]
+    assert len(warnings) == 1
+    assert "verified on causal-conv1d 1.7.0, found 1.8.0" in warnings[0]
+
+
 def _sharing_rows():
     hidden, mask, input_ids = _rows([70, 66], [64], [[0, 1]])
     return hidden, PackedLayout.build(mask, [[0, 1]], [64], input_ids=input_ids)

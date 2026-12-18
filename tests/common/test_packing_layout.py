@@ -1541,6 +1541,31 @@ def test_ulysses_prefix_gather_runs_after_the_all_to_all(monkeypatch, subclass):
     torch_assert_equal(calls[0]["cu_seq_lens_k"], layout.cu_seqlens_k.to(torch.int32))
 
 
+@pytest.mark.parametrize("body_raises", [False, True], ids=["clean-exit", "body-raises"])
+def test_ulysses_attn_replaced_inside_the_context_raises_without_hiding_the_body_error(monkeypatch, body_raises):
+    ulysses_sp = pytest.importorskip("deepspeed.runtime.sequence_parallel.ulysses_sp")
+
+    _, layout = _shared_layout(lengths=(4, 5), shared=3)
+    ulysses = ulysses_sp.UlyssesSPAttentionHF.__new__(ulysses_sp.UlyssesSPAttentionHF)
+    nn.Module.__init__(ulysses)
+
+    def core(*args, **kwargs):
+        return None, None
+
+    ulysses.attn = core
+    full = tuple(torch.randn(1, 2, layout.num_tokens, 4) for _ in range(3))
+    monkeypatch.setitem(
+        ALL_ATTENTION_FUNCTIONS._global_mapping, "flash_attention_2", _ulysses_registry_entry(ulysses, full)
+    )
+    expected = (KeyError, "body error") if body_raises else (RuntimeError, "DeepSpeed Ulysses attention was replaced")
+    with pytest.raises(expected[0], match=expected[1]):
+        with using_layout(Qwen3_5Attention(), layout):
+            ulysses.attn = lambda *args, **kwargs: (None, None)
+            if body_raises:
+                raise KeyError("body error")
+    assert ulysses.attn is core
+
+
 def test_ulysses_entry_still_refuses_an_unstashed_module_in_a_sharing_context(monkeypatch):
     ulysses_sp = pytest.importorskip("deepspeed.runtime.sequence_parallel.ulysses_sp")
 
