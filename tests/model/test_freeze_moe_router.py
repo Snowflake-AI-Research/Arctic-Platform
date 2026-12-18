@@ -29,6 +29,7 @@ from arctic_platform.model import ParallelismConfig
 from arctic_platform.model import Patches
 from arctic_platform.model import build_model
 from arctic_platform.model import dense_model_spec
+from arctic_platform.model import ds_worker_dense_model_spec
 from arctic_platform.model import ds_worker_moe_model_spec
 from arctic_platform.model import freeze_moe_router
 from arctic_platform.model import loader as loader_mod
@@ -290,3 +291,29 @@ class TestWorkerSpecs:
         spec = ds_worker_moe_model_spec(str(tmp_path), config)
         assert spec.loader == "qwen3_5_moe"
         assert spec.loader_options["freeze_moe_router"] is expected
+
+    @pytest.mark.parametrize(
+        "extra, expected",
+        [
+            ({"model_options": {"moe": {"freeze_router": True}}}, True),
+            ({"model_options": {"moe": {"freeze_router": True}}, "freeze_moe_router": True}, True),
+            ({"model_options": {"moe": {"freeze_router": False}}}, False),
+            ({"freeze_moe_router": True}, True),
+            ({"model_options": {"lm_head": {"fp32": True}}}, False),
+            ({}, False),
+        ],
+    )
+    def test_dense_worker_spec_maps_the_model_option(self, extra, expected):
+        config = {"attn_implementation": "sdpa", **extra}
+        spec = ds_worker_dense_model_spec("Qwen/Qwen3.5-35B-A3B", config, dtype="bfloat16", sequence_parallel=1)
+        assert spec.loader == "huggingface"
+        assert spec.patches.freeze_moe_router is expected
+
+    def test_dense_worker_spec_refuses_a_conflicting_flat_key(self):
+        config = {
+            "attn_implementation": "sdpa",
+            "model_options": {"moe": {"freeze_router": True}},
+            "freeze_moe_router": False,
+        }
+        with pytest.raises(ValueError, match="conflicting model_options.moe.freeze_router and freeze_moe_router"):
+            ds_worker_dense_model_spec("Qwen/Qwen3.5-35B-A3B", config, dtype="bfloat16", sequence_parallel=1)
