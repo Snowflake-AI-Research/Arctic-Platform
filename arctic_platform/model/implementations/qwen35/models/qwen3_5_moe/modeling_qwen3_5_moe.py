@@ -1040,6 +1040,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
             and text_position_ids.shape[1] > 1
             and bool((text_position_ids[0, 1:] == 0).any())
         ):
+            require_no_prefix_sharing("Qwen3.5-MoE segment boundaries")
             cu_seqlens, max_seqlen = _cu_seqlens_from_text_positions(text_position_ids)
         else:
             max_seqlen = None
