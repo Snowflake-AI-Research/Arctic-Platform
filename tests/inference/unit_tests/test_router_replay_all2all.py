@@ -259,6 +259,7 @@ def test_uint16_ids_cross_as_bytes_and_land_exact():
     tx.put("rr1:a", ids)
     sender = _group("sender", 1, [_receiver(0, ["rr1:a"]), _sender(1, [])])
     peers = [_receiver(0, ["rr1:a"]), sender._build_send_manifest(tx.snapshot())]
+    peers[1].supports_completion_barrier = False  # The loopback peer does not run concurrently.
     sender.send(tx)
     [(dst, wire)] = sender.nccl.sent
     rx = RouterReplayCacheRX(device=torch.device("cpu"), max_bytes=1 << 20)

@@ -28,18 +28,21 @@ store and aborts its communicator; a watchdog on every other rank sees the key
 (or the exchange's deadline) and aborts its own, which is what returns a
 blocked NCCL call. Every rank still in the exchange then raises
 ``RouterReplayExchangeError`` with the first reason published, and the next
-exchange rebuilds the communicator on every rank. A staging sender whose
-largest round exceeds the device bytes it reported is refused in B, before
-any NCCL op. A group with an older rank runs as before.
+exchange rebuilds the communicator on every rank. A completion barrier keeps
+sender captures when another rank fails before entering it. A staging sender
+whose largest round exceeds the device bytes it reported is refused in B,
+before any NCCL op. A group with an older rank runs as before.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import queue
 import threading
 import time
 import uuid
+import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -70,6 +73,8 @@ _DEFAULT_STAGING_BYTES = 1 << 30
 _FLOOR_BYTES_PER_S = 100 * 1000**2
 # How often a rank in the data phase looks for an abort published by a peer.
 _ABORT_POLL_S = 1.0
+# TCPStore control operations may outlive the store's configured timeout.
+_STORE_OP_TIMEOUT_S = 5.0
 _STORE_UNREACHABLE = "router-replay group's store is unreachable"
 
 Role = Literal["sender", "receiver"]
@@ -100,6 +105,7 @@ class _PerRankManifest:
     ``exchange_token`` (random per call) names this exchange's abort key, and
     ``comm_aborted`` says this rank's communicator was aborted by an earlier
     exchange. A manifest from an older rank unpickles with ``None`` / ``False``.
+    ``supports_completion_barrier`` negotiates the final NCCL collective.
     """
 
     role: Role
@@ -118,6 +124,7 @@ class _PerRankManifest:
     free_bytes: int | None = None
     exchange_token: str | None = None
     comm_aborted: bool = False
+    supports_completion_barrier: bool = False
 
 
 @dataclass(frozen=True)
@@ -349,7 +356,14 @@ class RouterReplayGroup:
         self._setup_s = pg.store.timeout.total_seconds()
         self._abort_lock = threading.Lock()
         self._abort_reason: str | None = None
+        self._abort_started = threading.Event()
+        self._committed = threading.Event()
         self._comm_aborted = False
+        self._store_failed = threading.Event()
+        self._store_requests: queue.Queue[Any] = queue.Queue()
+        self._store_worker: threading.Thread | None = None
+        self._store_worker_lock = threading.Lock()
+        self._store_finalizer: weakref.finalize | None = None
         # Lifetime stats for observability; reset only on close().
         self._n_exchanges = 0
         self._n_rounds = 0
@@ -381,8 +395,8 @@ class RouterReplayGroup:
             raise RuntimeError(f"send() called on role={self.role!r}")
         snapshot = cache_tx.snapshot()
         manifest = self._build_send_manifest(snapshot, cache_device=cache_tx.device)
-        plan, _, rounds, abort_key = self._exchange_manifest(manifest)  # raises on untolerated missing
-        n_sent = self._bounded(abort_key, plan, lambda: self._run_data_exchange_send(rounds, snapshot))
+        plan, _, rounds, abort_key, barrier = self._exchange_manifest(manifest)  # raises on untolerated missing
+        n_sent = self._bounded(abort_key, plan, lambda: self._run_data_exchange_send(rounds, snapshot), barrier=barrier)
         discard_sample_ids = [
             op.sample_id
             for op in plan
@@ -439,7 +453,7 @@ class RouterReplayGroup:
             needed_sample_ids, discard=discard, allow_missing=allow_missing, token_ranges=token_ranges,
         )
         try:
-            plan, missing, rounds, abort_key = self._exchange_manifest(manifest)
+            plan, missing, rounds, abort_key, barrier = self._exchange_manifest(manifest)
         except RouterReplayMissingError:
             self._n_missing_raises += 1
             raise
@@ -450,7 +464,7 @@ class RouterReplayGroup:
                 "sender (allow_missing) ids_head=%s",
                 len(dropped), len(needed_sample_ids), dropped[:8],
             )
-        n_recv = self._bounded(abort_key, plan, lambda: self._run_data_exchange_recv(rounds, cache_rx))
+        n_recv = self._bounded(abort_key, plan, lambda: self._run_data_exchange_recv(rounds, cache_rx), barrier=barrier)
         self._n_exchanges += 1
         self._n_tensors_recv += n_recv
         result = {"tensors_recv": n_recv, "dropped_sample_ids": dropped}
@@ -470,6 +484,8 @@ class RouterReplayGroup:
         if self._closed:
             return
         self._closed = True
+        if self._store_finalizer is not None:
+            self._store_finalizer()
         # Setting to None lets the StatelessProcessGroup drop its TCPStore
         # promptly; NCCLLibrary teardown happens on GC of the comm.
         self.nccl = None
@@ -520,6 +536,7 @@ class RouterReplayGroup:
             free_bytes=_device_free_bytes(self.device) if stages else None,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
+            supports_completion_barrier=True,
         )
 
     def _build_recv_manifest(
@@ -542,19 +559,23 @@ class RouterReplayGroup:
             supports_token_ranges=True,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
+            supports_completion_barrier=True,
         )
 
     def _exchange_manifest(
         self, mine: _PerRankManifest,
-    ) -> tuple[list[_TransferOp], set[str], list[list[_TransferOp]], str | None]:
+    ) -> tuple[list[_TransferOp], set[str], list[list[_TransferOp]], str | None, bool]:
         """Phase A + Phase B: gather manifests, compute plan, raise if missing or unfit.
 
         Returns the plan, the tolerated missing set (empty unless every
         receiver needing a missing sid set ``allow_missing``), the plan
-        split into the rounds Phase C runs, and this exchange's abort key.
+        split into the rounds Phase C runs, the abort key, and whether all
+        ranks support the completion barrier.
         """
         try:
-            all_manifests: list[_PerRankManifest] = self.pg.all_gather_obj(mine)
+            all_manifests: list[_PerRankManifest] = self._store_call(
+                lambda: self.pg.all_gather_obj(mine), timeout=self._setup_s,
+            )
         except Exception as exc:
             # A rank that never sent its manifest: each blocking read already waited the store timeout.
             raise RouterReplayExchangeError("router-replay manifest exchange failed") from exc
@@ -580,30 +601,72 @@ class RouterReplayGroup:
             raise RouterReplayExchangeError("router-replay send refused before any transfer: " + "; ".join(unfit))
         if abort_key is not None and any(m.comm_aborted for m in all_manifests):
             self._rebuild_comm(abort_key)
-        return plan, missing, rounds, abort_key
+        barrier = abort_key is not None and all(m.supports_completion_barrier for m in all_manifests)
+        return plan, missing, rounds, abort_key, barrier
 
     # ------------------------------------------------------------------
     # Failure path: abort, watchdog, rebuild
     # ------------------------------------------------------------------
 
+    def _store_call(self, call: Callable[[], Any], *, timeout: float | None = None) -> Any:
+        """Bound store I/O; a timed-out group must be reinitialized."""
+        result: dict[str, Any] = {}
+        finished = threading.Event()
+        requests = self._store_requests
+        failed = self._store_failed
+
+        def work() -> None:
+            while (request := requests.get()) is not None:
+                operation, completed, output = request
+                try:
+                    if failed.is_set():
+                        raise RuntimeError(_STORE_UNREACHABLE)
+                    output["value"] = operation()
+                except Exception as exc:
+                    output["error"] = exc
+                finally:
+                    completed.set()
+                    del operation, completed, output, request
+
+        with self._store_worker_lock:
+            if self._store_failed.is_set():
+                raise RuntimeError(_STORE_UNREACHABLE)
+            if self._store_worker is None:
+                self._store_worker = threading.Thread(
+                    target=work, name=f"router-replay-store-{self.rank}", daemon=True,
+                )
+                self._store_worker.start()
+                self._store_finalizer = weakref.finalize(self, requests.put, None)
+            self._store_requests.put((call, finished, result))
+        if not finished.wait(min(self._setup_s, _STORE_OP_TIMEOUT_S) if timeout is None else timeout):
+            self._store_failed.set()
+            raise TimeoutError(_STORE_UNREACHABLE)
+        if "error" in result:
+            self._store_failed.set()
+            raise result["error"]
+        return result["value"]
+
     def _published(self, abort_key: str | None) -> str | None:
-        if abort_key is None or not self.pg.store.check([abort_key]):
+        if abort_key is None or not self._store_call(lambda: self.pg.store.check([abort_key])):
             return None
-        return self.pg.store.get(abort_key).decode()
+        return self._store_call(lambda: self.pg.store.get(abort_key)).decode()
 
     def _publish(self, abort_key: str | None, reason: str) -> str:
         """Publish ``reason`` unless a peer published first; return the reason every rank raises with."""
         if abort_key is None:
             return reason
         try:
-            return self.pg.store.compare_set(abort_key, "", reason).decode()
-        except Exception:  # The store lives on rank 0's host; without it the local abort must still run.
+            return self._store_call(lambda: self.pg.store.compare_set(abort_key, "", reason)).decode()
+        except Exception:  # Abort locally if the store is unavailable.
             return _STORE_UNREACHABLE
 
     def _abort(self, abort_key: str | None, reason: str) -> str:
         """Abort this rank's communicator once per exchange; NCCL's abort returns its blocked calls."""
         with self._abort_lock:
+            if self._committed.is_set():
+                return reason
             if self._abort_reason is None:
+                self._abort_started.set()
                 self._abort_reason = self._publish(abort_key, reason)
                 self._comm_aborted = True
                 self._n_aborts += 1
@@ -625,7 +688,7 @@ class RouterReplayGroup:
             try:
                 published = self._published(abort_key)
             except Exception:  # Losing the store ends the exchange.
-                self._abort(abort_key, _STORE_UNREACHABLE)
+                self._abort(None, _STORE_UNREACHABLE)
                 return
             if published is not None:
                 self._abort(None, published)
@@ -638,14 +701,28 @@ class RouterReplayGroup:
                     self.rank, elapsed, deadline_s, max_bytes,
                 )
 
-    def _bounded(self, abort_key: str | None, plan: list[_TransferOp], run: Callable[[], int]) -> int:
+    def _wait_for_completion(self) -> None:
+        if self._abort_started.is_set() or self._abort_reason is not None:
+            raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
+        token = torch.zeros(1, dtype=torch.int32, device=self.device)
+        if self.nccl.all_reduce(token, out_tensor=token) is None:
+            raise RouterReplayExchangeError("router-replay communicator is unavailable")
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+        with self._abort_lock:
+            if self._abort_reason is not None:
+                raise RouterReplayExchangeError(self._abort_reason)
+            self._committed.set()
+
+    def _bounded(
+        self, abort_key: str | None, plan: list[_TransferOp], run: Callable[[], int], *, barrier: bool = False,
+    ) -> int:
         """Run Phase C; on a failure or stall, abort and raise ``RouterReplayExchangeError``.
 
         The deadline is the store timeout plus the bytes of the rank that
         moves the most at the floor rate; a peer's published failure is seen
-        within ``_ABORT_POLL_S``. A rank whose own transfers completed first
-        returns normally. An exchange in which no rank fails runs the same
-        NCCL calls as before.
+        within ``_ABORT_POLL_S``. When all ranks support the completion barrier,
+        none returns successfully until every rank has finished its transfers.
         """
         if abort_key is None:
             return run()
@@ -656,6 +733,8 @@ class RouterReplayGroup:
         max_bytes = max(moved.values(), default=0)
         deadline_s = self._setup_s + max_bytes / _FLOOR_BYTES_PER_S
         self._abort_reason = None
+        self._abort_started.clear()
+        self._committed.clear()
         done = threading.Event()
         watchdog = threading.Thread(
             target=self._watch, args=(done, abort_key, deadline_s, max_bytes),
@@ -664,8 +743,13 @@ class RouterReplayGroup:
         watchdog.start()
         try:
             n = run()
+            if barrier:
+                self._wait_for_completion()
         except Exception as exc:
-            reason = self._abort(abort_key, f"rank {self.rank} failed: {type(exc).__name__}: {exc}")
+            reason = self._abort(
+                None if self._store_failed.is_set() else abort_key,
+                f"rank {self.rank} failed: {type(exc).__name__}: {exc}",
+            )
             raise RouterReplayExchangeError(reason) from exc
         finally:
             done.set()
@@ -751,8 +835,8 @@ class RouterReplayGroup:
                     t = t[op.token_range[0] : op.token_range[1]]
                 staged.append((op, t.to(self.device).contiguous().view(torch.uint8)))
             # vLLM disables a communicator only after its abort finishes: post no round once an abort began.
-            if self._abort_reason is not None:
-                raise RouterReplayExchangeError(self._abort_reason)
+            if self._abort_started.is_set() or self._abort_reason is not None:
+                raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
             # An empty group_start/group_end keeps every rank in step with the
             # NCCL barrier (PyNccl tolerates empty fuses).
             self.nccl.group_start()
@@ -784,8 +868,8 @@ class RouterReplayGroup:
                 for op in ops
                 if op.recv_rank == self.rank
             ]
-            if self._abort_reason is not None:
-                raise RouterReplayExchangeError(self._abort_reason)
+            if self._abort_started.is_set() or self._abort_reason is not None:
+                raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
             self.nccl.group_start()
             for op, dest in dests:
                 if op.token_range is None or dest.numel() > 0:

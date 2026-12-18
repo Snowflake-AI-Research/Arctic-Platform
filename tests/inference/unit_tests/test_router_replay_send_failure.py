@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 from collections import defaultdict, deque
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +45,9 @@ class _Net:
     def __init__(self):
         self.cv = threading.Condition()
         self.wires = defaultdict(deque)  # (src, dst) -> messages in send order
+        self.world_size = 0
+        self.barrier_epoch = 0
+        self.barrier_ranks = set()
 
 
 class _Comm:
@@ -67,6 +71,21 @@ class _Comm:
         if not self.disabled:
             self.trace.append(("recv", src, tensor.numel()))
             self._in.append((src, tensor))
+
+    def all_reduce(self, tensor, out_tensor=None):
+        self.trace.append(("all_reduce", tensor.numel()))
+        with self.net.cv:
+            epoch = self.net.barrier_epoch
+            self.net.barrier_ranks.add(self.rank)
+            if len(self.net.barrier_ranks) == self.net.world_size:
+                self.net.barrier_ranks.clear()
+                self.net.barrier_epoch += 1
+                self.net.cv.notify_all()
+            while self.net.barrier_epoch == epoch and not self.disabled:
+                self.net.cv.wait(0.01)
+            if self.disabled:
+                raise RuntimeError("NCCL error: communicator aborted")
+        return out_tensor if out_tensor is not None else tensor
 
     def group_end(self):
         self.trace.append(("group_end",))
@@ -127,6 +146,7 @@ def _run_all(calls, timeout_s):
 
 def _groups(roles, net, store_timeout_s, comms=None):
     """One real group per rank over a real TCP store; ``comms`` overrides a rank's fake communicator."""
+    net.world_size = len(roles)
     port = _free_port()
     pgs, _ = _run_all(
         {
@@ -171,6 +191,7 @@ def rebuilt(monkeypatch):
 
     def new_communicator(pg, device):
         pg.broadcast_obj("unique-id" if pg.rank == 0 else None, src=0)
+        rebuilt.net.world_size = pg.world_size
         built[pg.rank] = _Comm(rebuilt.net, pg.rank)
         return built[pg.rank]
 
@@ -193,7 +214,7 @@ def _four_ranks(net, store_timeout_s, comms=None):
     return groups, txs, rxs, calls
 
 
-def test_healthy_exchange_runs_the_same_nccl_calls_and_moves_the_same_bytes():
+def test_healthy_exchange_moves_the_expected_bytes_and_runs_completion_barrier():
     net = _Net()
     groups, txs, rxs, calls = _four_ranks(net, store_timeout_s=30)
 
@@ -202,10 +223,10 @@ def test_healthy_exchange_runs_the_same_nccl_calls_and_moves_the_same_bytes():
     assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
     n = 16
     assert [group.nccl.trace for group in groups] == [
-        [("group_start",), ("recv", 3, n), ("recv", 2, n), ("group_end",)],
-        [("group_start",), ("recv", 3, n), ("recv", 2, n), ("group_end",)],
-        [("group_start",), ("send", 0, n), ("send", 1, n), ("group_end",)],
-        [("group_start",), ("send", 0, n), ("send", 1, n), ("group_end",)],
+        [("group_start",), ("recv", 3, n), ("recv", 2, n), ("group_end",), ("all_reduce", 1)],
+        [("group_start",), ("recv", 3, n), ("recv", 2, n), ("group_end",), ("all_reduce", 1)],
+        [("group_start",), ("send", 0, n), ("send", 1, n), ("group_end",), ("all_reduce", 1)],
+        [("group_start",), ("send", 0, n), ("send", 1, n), ("group_end",), ("all_reduce", 1)],
     ]
     for rx, wanted in ((rxs[0], {"rr1:c": 3, "rr1:a": 1}), (rxs[1], {"rr1:d": 4, "rr1:b": 2})):
         for sid, value in wanted.items():
@@ -244,6 +265,200 @@ def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_n
     assert all(group.nccl is rebuilt.built[rank] for rank, group in enumerate(groups))
     assert torch.equal(rxs[0].pop("rr1:c"), torch.full(CAPTURE_SHAPE, 3, dtype=torch.uint8))
     assert [group.stats()["n_comm_rebuilds"] for group in groups] == [1, 1, 1, 1]
+
+
+def test_completed_sender_keeps_its_capture_until_every_rank_succeeds(rebuilt):
+    net = _Net()
+    first_transfer_done = threading.Event()
+
+    class CompletedSender(_Comm):
+        def group_end(self):
+            super().group_end()
+            first_transfer_done.set()
+
+    class FailingSender(_Comm):
+        def group_end(self):
+            assert first_transfer_done.wait(5)
+            raise NCCL_LAUNCH_OOM
+
+    groups = _groups(
+        ["receiver", "receiver", "sender", "sender"], net, store_timeout_s=5,
+        comms={2: CompletedSender(net, 2), 3: FailingSender(net, 3)},
+    )
+    txs = {2: _tx(a=1), 3: _tx(b=2)}
+
+    def calls():
+        return {
+            0: lambda: groups[0].recv(_rx(), needed_sample_ids=["rr1:a"]),
+            1: lambda: groups[1].recv(_rx(), needed_sample_ids=["rr1:b"]),
+            2: lambda: groups[2].send(txs[2]),
+            3: lambda: groups[3].send(txs[3]),
+        }
+
+    outcomes, _ = _run_all(calls(), timeout_s=10)
+    assert all(isinstance(error, RouterReplayExchangeError) for _, error in outcomes.values())
+    assert txs[2].held_sample_ids() == ["rr1:a"]
+    assert txs[3].held_sample_ids() == ["rr1:b"]
+
+    outcomes, _ = _run_all(calls(), timeout_s=10)
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+    assert len(txs[2]) == len(txs[3]) == 0
+
+
+class _UnresponsiveStore:
+    def __init__(self, store):
+        self._store = store
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __getattr__(self, name):
+        if name in ("check", "compare_set"):
+            def block(*_args):
+                self.entered.set()
+                self.release.wait()
+                raise TimeoutError("store stalled")
+
+            return block
+        return getattr(self._store, name)
+
+
+def test_unresponsive_store_cannot_hold_a_completed_exchange(monkeypatch):
+    monkeypatch.setattr(all2all, "_ABORT_POLL_S", 0.01)
+    monkeypatch.setattr(all2all, "_STORE_OP_TIMEOUT_S", 0.1, raising=False)
+    group = _groups(["sender", "receiver"], _Net(), store_timeout_s=2)[0]
+    store = _UnresponsiveStore(group.pg.store)
+    group.pg.store = store
+
+    def run():
+        assert store.entered.wait(1)
+        return 1
+
+    try:
+        outcomes, _ = _run_all({0: lambda: group._bounded("key", [], run)}, timeout_s=2)
+        assert isinstance(outcomes[0][1], RouterReplayExchangeError)
+        assert group.nccl.disabled
+    finally:
+        store.release.set()
+
+
+def test_unresponsive_store_cannot_prevent_a_local_abort(monkeypatch):
+    monkeypatch.setattr(all2all, "_STORE_OP_TIMEOUT_S", 0.1, raising=False)
+    group = _groups(["sender", "receiver"], _Net(), store_timeout_s=2)[0]
+    store = _UnresponsiveStore(group.pg.store)
+    group.pg.store = store
+
+    def fail():
+        raise NCCL_LAUNCH_OOM
+
+    try:
+        outcomes, _ = _run_all({0: lambda: group._bounded("key", [], fail)}, timeout_s=2)
+        assert isinstance(outcomes[0][1], RouterReplayExchangeError)
+        assert group.nccl.disabled
+    finally:
+        store.release.set()
+
+
+def test_unresponsive_manifest_poisoned_group_cannot_be_reused():
+    release = threading.Event()
+    calls = []
+    store = SimpleNamespace(timeout=timedelta(seconds=0.2))
+
+    def gather(_manifest):
+        calls.append(1)
+        release.wait()
+        return []
+
+    group = RouterReplayGroup(
+        role="sender", rank=0, world_size=2, pg=SimpleNamespace(store=store, all_gather_obj=gather),
+        nccl=_Comm(_Net(), 0), device=torch.device("cpu"),
+    )
+    try:
+        for _ in range(2):
+            outcomes, _ = _run_all({0: lambda: group.send(_tx(a=1))}, timeout_s=1)
+            assert isinstance(outcomes[0][1], RouterReplayExchangeError)
+        assert calls == [1]
+        assert group.nccl.trace == []
+    finally:
+        release.set()
+
+
+def test_successful_completion_does_not_create_store_keys():
+    groups = _groups(["receiver", "sender"], _Net(), store_timeout_s=5)
+    key = "test-completion"
+    outcomes, _ = _run_all({
+        rank: lambda group=group: group._bounded(key, [], lambda: 1, barrier=True)
+        for rank, group in enumerate(groups)
+    }, timeout_s=5)
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == {0: "ok", 1: "ok"}
+    assert not groups[0].pg.store.check([key])
+    assert all(group.nccl.trace == [("all_reduce", 1)] for group in groups)
+
+
+def test_a_failure_in_the_completion_barrier_aborts_every_rank():
+    net = _Net()
+
+    class FailingBarrier(_Comm):
+        def all_reduce(self, tensor, out_tensor=None):
+            raise NCCL_LAUNCH_OOM
+
+    groups = _groups(["receiver", "sender"], net, store_timeout_s=2, comms={1: FailingBarrier(net, 1)})
+    outcomes, _ = _run_all({
+        rank: lambda group=group: group._bounded("barrier-failure", [], lambda: 1, barrier=True)
+        for rank, group in enumerate(groups)
+    }, timeout_s=5)
+    assert all(isinstance(error, RouterReplayExchangeError) for _, error in outcomes.values())
+
+
+def test_a_store_failure_after_commit_does_not_undo_a_success(monkeypatch):
+    monkeypatch.setattr(all2all, "_ABORT_POLL_S", 0.01)
+    group = _groups(["sender"], _Net(), store_timeout_s=2)[0]
+    entered, release = threading.Event(), threading.Event()
+
+    def fail_watch(_key):
+        entered.set()
+        assert release.wait(2)
+        raise RuntimeError("store disconnected")
+
+    monkeypatch.setattr(group, "_published", fail_watch)
+
+    def run():
+        assert entered.wait(1)
+        return 1
+
+    outcomes = {}
+    thread = threading.Thread(
+        target=lambda: outcomes.update(_run_all({0: lambda: group._bounded("key", [], run, barrier=True)}, 3)[0]),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert group._committed.wait(2)
+        release.set()
+        thread.join(3)
+        assert outcomes[0] == ("ok", 1)
+        assert not group.nccl.disabled
+    finally:
+        release.set()
+
+
+def test_a_peer_without_completion_barrier_keeps_the_legacy_protocol(monkeypatch):
+    net = _Net()
+    groups = _groups(["receiver", "sender"], net, store_timeout_s=5)
+    build = groups[1]._build_send_manifest
+
+    def legacy_manifest(*args, **kwargs):
+        manifest = build(*args, **kwargs)
+        manifest.supports_completion_barrier = False
+        return manifest
+
+    monkeypatch.setattr(groups[1], "_build_send_manifest", legacy_manifest)
+    tx, rx = _tx(a=1), _rx()
+    outcomes, _ = _run_all({
+        0: lambda: groups[0].recv(rx, needed_sample_ids=["rr1:a"]),
+        1: lambda: groups[1].send(tx),
+    }, timeout_s=5)
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == {0: "ok", 1: "ok"}
+    assert torch.equal(rx.pop("rr1:a"), torch.full(CAPTURE_SHAPE, 1, dtype=torch.uint8))
 
 
 def test_a_rank_stuck_inside_group_end_cannot_hold_its_peers_past_the_deadline():
@@ -433,7 +648,7 @@ class _Engine:
 
 
 def _worker(group, cache_tx):
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.llm = _Engine()
     worker.state = WorkerLifecycleState.READY
     worker._router_replay_group = group
