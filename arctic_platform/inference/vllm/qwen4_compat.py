@@ -1,7 +1,11 @@
 # Copyright 2026 Snowflake Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen4 support added to vLLM after the 0.35 release branch."""
+"""Temporary Qwen4 support for vLLM 0.35.
+
+When vLLM 0.36+ includes the Qwen4 model, config, renderer, and parsers,
+remove this module, qwen4_renderer, qwen4_parser, and their plugin registration.
+"""
 
 from functools import wraps
 
