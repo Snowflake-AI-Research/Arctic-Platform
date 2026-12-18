@@ -167,6 +167,12 @@ def _stream_ended(status: dict, request_id: str) -> bool:
     return status["state"] == "done" and not status["events"]
 
 
+def _universal_conversion(config: ArcticClientConfig) -> dict[str, int] | None:
+    """The converter worker counts the client config fixes, for a load that resizes (``None``: none fixed)."""
+    conversion = config.training.universal_conversion
+    return conversion.model_dump(exclude_none=True) if conversion is not None else None
+
+
 class _ArcticClientCore:
     """Transport + job plumbing shared by every frontend.
 
@@ -323,11 +329,25 @@ class ArcticClient(_ArcticClientCore):
         step: int | None = None,
         checkpoint_id: str | None = None,
         source_job_id: JobId | None = None,
+        universal_checkpoint_resize: bool = False,
     ) -> dict:
-        """Restore weights/optimizer/LR/step: Cortex by ``checkpoint_id``, on-prem by ``path``/``step``."""
+        """Restore weights/optimizer/LR/step: Cortex by ``checkpoint_id``, on-prem by ``path``/``step``.
+
+        On-prem, ``universal_checkpoint_resize=True`` also loads a ZeRO-1/2 checkpoint saved at another DP size by
+        converting it to a DeepSpeed universal checkpoint inside the checkpoint directory first. Rank 0 converts the
+        directory once, as shared by every node, unless the DeepSpeed config sets
+        ``checkpoint.use_node_local_storage``: then each node converts its own copy, so on several nodes each node's
+        copy must hold the whole tag. The setting must match the storage, which is not detected.
+        """
         return self._call(
             load_checkpoint_request(
-                self.jobs, path=path, step=step, checkpoint_id=checkpoint_id, source_job_id=source_job_id
+                self.jobs,
+                path=path,
+                step=step,
+                checkpoint_id=checkpoint_id,
+                source_job_id=source_job_id,
+                universal_checkpoint_resize=universal_checkpoint_resize,
+                universal_conversion=_universal_conversion(self.config),
             )
         )
 
@@ -552,10 +572,17 @@ class AsyncArcticClient(_ArcticClientCore):
         step: int | None = None,
         checkpoint_id: str | None = None,
         source_job_id: JobId | None = None,
+        universal_checkpoint_resize: bool = False,
     ) -> dict:
         return await self._acall(
             load_checkpoint_request(
-                self.jobs, path=path, step=step, checkpoint_id=checkpoint_id, source_job_id=source_job_id
+                self.jobs,
+                path=path,
+                step=step,
+                checkpoint_id=checkpoint_id,
+                source_job_id=source_job_id,
+                universal_checkpoint_resize=universal_checkpoint_resize,
+                universal_conversion=_universal_conversion(self.config),
             )
         )
 

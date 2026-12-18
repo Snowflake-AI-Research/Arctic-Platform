@@ -256,10 +256,10 @@ def _checkpoint_roundtrip_worker(rank: int, rendezvous: str, directory: str, fau
     for name in list(source_state):
         if name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
             table = source_state.pop(name)
-            quotient, remainder = divmod(table.shape[0], 3)
+            rows_per_shard = (table.shape[0] + 2) // 3
             offset = 0
             for index in range(3):
-                rows = quotient + (index < remainder)
+                rows = min(rows_per_shard, table.shape[0] - offset)
                 source_state[f"{name.removesuffix('.weight')}.shard_{index}.weight"] = table[
                     offset : offset + rows
                 ].clone()
@@ -302,7 +302,7 @@ def _checkpoint_roundtrip_worker(rank: int, rendezvous: str, directory: str, fau
             assert fault == "source-removed", str(error)
             message = str(error)
         else:
-            assert fault == "none", "changed source was accepted"
+            assert fault == "none" or rank != 0, "writer accepted a changed source"
             message = None
             if rank == 0:
                 assert set(exported) == set(source_state), {
@@ -318,9 +318,19 @@ def _checkpoint_roundtrip_worker(rank: int, rendezvous: str, directory: str, fau
                 assert exported == {}
         statuses = [None, None]
         dist.all_gather_object(statuses, message)
-        assert statuses[0] == statuses[1], statuses
+        assert statuses[1] is None, statuses
+        assert (statuses[0] is None) == (fault == "none"), statuses
         if fault != "none":
-            assert message is not None
+            success = torch.tensor(int(message is None))
+            dist.all_reduce(success, op=dist.ReduceOp.MIN)
+            assert success.item() == 0, "checkpoint caller lost the writer's failure"
+            # The public checkpoint boundary adapts errors for writer-status callers;
+            # direct family exports must still fail on every rank.
+            with pytest.raises(RuntimeError) as direct_error:
+                list(_adapter().hf_weight_export(model)(include_skipped=True))
+            direct_statuses = [None, None]
+            dist.all_gather_object(direct_statuses, str(direct_error.value))
+            assert direct_statuses[0] == direct_statuses[1], direct_statuses
             return
         dist.barrier()
         # Reload canonical HF shards through the real family converter into a real tiny Qwen3.8 module.
@@ -360,5 +370,5 @@ class TestQwen38CheckpointRoundtrip(TestCasePlus):
     def test_registered_exporter_preserves_shards_and_mtp_across_reload(self):
         self._run("none")
 
-    def test_removed_source_fails_on_both_real_ranks(self):
+    def test_removed_source_propagates_checkpoint_status_and_direct_errors(self):
         self._run("source-removed")

@@ -88,6 +88,10 @@ from .media import media_token_spans
 from .media import select_media_rows
 from .media import split_media
 from .media import window_media
+from .media_bytes import MEDIA_BYTES_KEYS
+from .media_bytes import MediaPreprocessor
+from .media_bytes import MediaProcessing
+from .media_bytes import media_bytes_present
 from .media_spec import IMAGE_MEDIA
 from .media_spec import QWEN_VL_MEDIA_SPEC
 from .media_spec import VIDEO_MEDIA
@@ -115,6 +119,7 @@ from .pack import unpack_output
 from .walk import DROP
 from .walk import map_batch_values
 from .windows import cu_seqlens_from_position_ids
+from .windows import row_position_ids
 from .windows import token_shard
 from .windows import token_window
 from .windows import window_cu_seqlens
@@ -129,8 +134,11 @@ __all__ = [
     "PackedLayout",
     "IMAGE_MEDIA",
     "IMAGE_TOKEN_TYPE",
+    "MEDIA_BYTES_KEYS",
     "MediaBatchError",
     "MediaKind",
+    "MediaPreprocessor",
+    "MediaProcessing",
     "MediaStraddleError",
     "MediaSpec",
     "MROPE_CHANNELS",
@@ -148,6 +156,7 @@ __all__ = [
     "is_loss_weight_key",
     "map_batch_values",
     "media_spec_for",
+    "media_bytes_present",
     "media_token_spans",
     "merged_item_tokens",
     "mrope_position_ids",
@@ -163,6 +172,7 @@ __all__ = [
     "register_media_spec",
     "registered_media_keys",
     "registered_media_kinds",
+    "row_position_ids",
     "select_media_rows",
     "shard_valid_lengths",
     "split_groups_to_count",

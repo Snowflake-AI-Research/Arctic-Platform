@@ -21,6 +21,7 @@ from typing import Any
 from typing import Dict
 from typing import List
 from typing import Optional
+from typing import cast
 
 import torch
 
@@ -135,6 +136,13 @@ def window_cu_seqlens(
     return boundaries
 
 
+def row_position_ids(position_ids: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """Return the row-position channel of packed M-RoPE positions, or the positions unchanged."""
+    if position_ids is not None and position_ids.ndim == 3:
+        return position_ids[0]
+    return position_ids
+
+
 def cu_seqlens_from_position_ids(position_ids: torch.Tensor) -> torch.Tensor:
     """Varlen boundaries of a packed sequence, read back out of its ``position_ids``.
 
@@ -152,8 +160,7 @@ def cu_seqlens_from_position_ids(position_ids: torch.Tensor) -> torch.Tensor:
     """
     if not torch.is_tensor(position_ids) or position_ids.ndim < 1:
         raise ValueError(f"position_ids must be a tensor with at least one dimension, got {position_ids!r}")
-    flat = position_ids[0] if position_ids.ndim == 3 else position_ids
-    flat = flat.reshape(-1)
+    flat = cast(torch.Tensor, row_position_ids(position_ids)).reshape(-1)
     layout = layout_for_position_ids()
     if layout is not None:
         if flat.numel() != layout.num_tokens:
