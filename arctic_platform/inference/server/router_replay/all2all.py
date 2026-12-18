@@ -17,7 +17,9 @@ Run as two collectives with no out-of-band coordination:
                              or, when a sender's TX cache lives in host
                              memory, one fused op per round, each round
                              staging at most ``staging_bytes`` per sender
-                             onto the GPU.
+                             onto the GPU. Such a sender copies through two
+                             reusable pinned chunks on a side stream, so the
+                             copy of round k+1 runs while round k is sent.
 
 TCP/stateless bootstrap mirrors weight_sync's stateless_init_nccl; the only
 new ingredient is the manifest-driven plan.
@@ -52,6 +54,7 @@ import torch
 
 from arctic_platform.inference.server.router_replay.cache import (
     ROUTER_REPLAY_CACHE_DTYPE,
+    ChunkedCapture,
     RouterReplayCacheRX,
     RouterReplayCacheTX,
     RouterReplayDuplicateError,
@@ -67,7 +70,8 @@ logger = logging.getLogger(__name__)
 # integer type, so tensors travel as raw bytes. Training widens to int64 at the
 # model boundary where torch gather/DeepEP dispatch require long indices.
 _ROUTED_EXPERTS_DTYPE = ROUTER_REPLAY_CACHE_DTYPE
-_DEFAULT_STAGING_BYTES = 1 << 30
+# Each pinned staging chunk; two are allocated once per group, whatever the cache holds.
+_PINNED_CHUNK_BYTES = 64 << 20
 # The slowest rate at which the rank moving the most bytes may move them before the exchange is aborted:
 # well below NCCL's slowest transport (sockets) and pageable host-to-device staging.
 _FLOOR_BYTES_PER_S = 100 * 1000**2
@@ -95,9 +99,10 @@ class _PerRankManifest:
     ``supports_allow_missing`` is the capability handshake: this code always
     sets it, while a manifest from a rank running an older planner (which
     raises on any missing sid) unpickles with the ``False`` class default.
-    ``staging_bytes`` is set by a sender whose TX cache is not on the NCCL
-    device: the GPU bytes it can stage per round. ``supports_staged_rounds``
-    is that field's handshake.
+    ``staging_bytes`` bounds each round's temporary GPU storage for host caches
+    and chained GPU captures. ``supports_staged_rounds`` is its handshake.
+    ``supports_active_sender_budgets`` negotiates excluding senders absent
+    from the transfer plan when selecting the shared staging budget.
     ``token_ranges`` lets a receiver ask for one ``[start, end)`` slice of a
     capture's token axis per sid (a sid it omits arrives whole), and
     ``supports_token_ranges`` is that field's handshake.
@@ -121,6 +126,9 @@ class _PerRankManifest:
     supports_staged_rounds: bool = False
     token_ranges: dict[str, tuple[int, int]] | None = None
     supports_token_ranges: bool = False
+    supports_active_sender_budgets: bool = False
+    materialized_ids: list[str] | None = None
+    supports_materialized_preflight: bool = False
     free_bytes: int | None = None
     exchange_token: str | None = None
     comm_aborted: bool = False
@@ -150,6 +158,11 @@ class _TransferOp:
         for dim in self.transfer_shape:
             n *= int(dim)
         return n
+
+    @property
+    def wire_shape(self) -> tuple[int, ...]:
+        """``transfer_shape`` viewed as bytes, as it goes over NCCL."""
+        return (*self.transfer_shape[:-1], self.transfer_shape[-1] * self.dtype.itemsize)
 
 
 def _compute_plan(
@@ -258,13 +271,20 @@ def _plan_rounds(
 
     Pure function of the gathered manifests and the plan, so every rank
     derives the same rounds. When a sender advertised ``staging_bytes``, each
-    sender's ops fill consecutive rounds of at most the smallest advertised
-    budget (a capture larger than the budget goes alone), keeping plan order,
+    sender's ops fill consecutive rounds of at most the smallest participating
+    sender's budget (a capture larger than the budget goes alone), keeping plan order,
     so each sender/receiver pair posts its ops in the same order on both
     sides. With no budget advertised, or a peer whose planner predates rounds
-    (it runs one fused op), the plan is a single round.
+    (it runs one fused op), the plan is a single round. Older peers use all
+    advertised budgets, including those of senders absent from the plan.
     """
-    budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
+    active_senders = {op.sender_rank for op in plan}
+    active_only = all(getattr(m, "supports_active_sender_budgets", False) for m in manifests)
+    budgets = [
+        m.staging_bytes
+        for m in manifests
+        if m.staging_bytes and (not active_only or m.rank in active_senders)
+    ]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
         return [plan]
     budget = min(budgets)
@@ -281,21 +301,83 @@ def _plan_rounds(
     return rounds
 
 
+def _pinned_host_buffer(nbytes: int) -> torch.Tensor:
+    return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+
+
+def _device_buffer(nbytes: int, device: torch.device, copy_stream: Any, send_stream: Any) -> torch.Tensor:
+    with torch.cuda.stream(copy_stream):
+        buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
+    # Allocated on the copy stream and read by the send stream, so a free also waits for the send stream's work.
+    buf.record_stream(send_stream)
+    return buf
+
+
+class _PinnedStager:
+    """Copies host tensors onto the NCCL device through two reusable pinned chunks on a side stream.
+
+    The host fills one chunk while the other's copy to the device runs; a chunk is refilled only once its
+    previous copy has finished. ``stage`` lays the sources' bytes back to back in one device buffer.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.stream = torch.cuda.Stream(device=device)
+        self._chunks = [_pinned_host_buffer(_PINNED_CHUNK_BYTES) for _ in range(2)]
+        self._copied: list[Any] = [None, None]  # event after the last device copy out of each chunk
+        self._next = 0
+
+    def stage(self, sources: Sequence[torch.Tensor], send_stream: Any) -> tuple[torch.Tensor, Any]:
+        """A device buffer holding the flat uint8 ``sources`` back to back, and the event after its last copy."""
+        out = _device_buffer(sum(src.numel() for src in sources), self.device, self.stream, send_stream)
+        at = filled = 0
+        for src in sources:
+            pos = 0
+            while pos < src.numel():
+                chunk = self._chunks[self._next]
+                if filled == 0 and self._copied[self._next] is not None:
+                    self._copied[self._next].synchronize()
+                n = min(src.numel() - pos, chunk.numel() - filled)
+                chunk[filled : filled + n].copy_(src[pos : pos + n])
+                pos, filled = pos + n, filled + n
+                if filled == chunk.numel():
+                    at, filled = self._flush(filled, out, at), 0
+        if filled:
+            at = self._flush(filled, out, at)
+        ready = torch.cuda.Event()
+        ready.record(self.stream)
+        return out, ready
+
+    def _flush(self, n: int, out: torch.Tensor, at: int) -> int:
+        with torch.cuda.stream(self.stream):
+            out[at : at + n].copy_(self._chunks[self._next][:n], non_blocking=True)
+        done = torch.cuda.Event()
+        done.record(self.stream)
+        self._copied[self._next] = done
+        self._next = 1 - self._next
+        return at + n
 def _unfit_senders(
     manifests: Sequence[_PerRankManifest],
     rounds: list[list[_TransferOp]],
 ) -> list[str]:
-    """Each staging sender whose largest round exceeds the free bytes it advertised.
+    """Each sender whose largest temporary round exceeds the free bytes it advertised.
 
     Pure function of the gathered manifests and the rounds, so every rank
     reaches the same verdict before the data transfer. A sender stages a round's
     captures onto its NCCL device at once and frees them after the round.
     """
+    precise = all(getattr(m, "supports_materialized_preflight", False) for m in manifests)
+    materialized = {
+        m.rank: set(m.materialized_ids)
+        for m in manifests
+        if precise and m.materialized_ids is not None
+    }
     peak: Counter[int] = Counter()
     for ops in rounds:
         staged: Counter[int] = Counter()
         for op in ops:
-            staged[op.sender_rank] += op.nbytes
+            if op.sender_rank not in materialized or op.sample_id in materialized[op.sender_rank]:
+                staged[op.sender_rank] += op.nbytes
         for rank, nbytes in staged.items():
             peak[rank] = max(peak[rank], nbytes)
     return [
@@ -344,13 +426,13 @@ class RouterReplayGroup:
         self.pg = pg
         self.nccl = nccl
         self.device = device
-        if staging_bytes is None:
-            staging_bytes = int(
-                os.environ.get("ARCTIC_ROUTER_REPLAY_STAGING_BYTES", str(_DEFAULT_STAGING_BYTES))
-            )
-        if staging_bytes <= 0:
+        if staging_bytes is None and "ARCTIC_ROUTER_REPLAY_STAGING_BYTES" in os.environ:
+            staging_bytes = int(os.environ["ARCTIC_ROUTER_REPLAY_STAGING_BYTES"])
+        if staging_bytes is not None and staging_bytes <= 0:
             raise ValueError(f"router-replay staging_bytes must be positive, got {staging_bytes}")
+        # None sizes each round from the device memory free when the send starts.
         self.staging_bytes = staging_bytes
+        self._stager: _PinnedStager | None = None
         self._closed = False
         # The store timeout bounds each manifest read; it is also the data phase's fixed allowance.
         self._setup_s = pg.store.timeout.total_seconds()
@@ -395,8 +477,16 @@ class RouterReplayGroup:
             raise RuntimeError(f"send() called on role={self.role!r}")
         snapshot = cache_tx.snapshot()
         manifest = self._build_send_manifest(snapshot, cache_device=cache_tx.device)
-        plan, _, rounds, abort_key, barrier = self._exchange_manifest(manifest)  # raises on untolerated missing
-        n_sent = self._bounded(abort_key, plan, lambda: self._run_data_exchange_send(rounds, snapshot), barrier=barrier)
+        stage_from_host = cache_tx.device != self.device
+        plan, _, rounds, abort_key, barrier = self._exchange_manifest(manifest)
+        n_sent = self._bounded(
+            abort_key, plan,
+            lambda: self._run_data_exchange_send(
+                rounds, snapshot, budget=manifest.staging_bytes, stage_from_host=stage_from_host,
+                free_bytes=manifest.free_bytes,
+            ),
+            barrier=barrier,
+        )
         discard_sample_ids = [
             op.sample_id
             for op in plan
@@ -484,6 +574,7 @@ class RouterReplayGroup:
         if self._closed:
             return
         self._closed = True
+        self._stager = None
         if self._store_finalizer is not None:
             self._store_finalizer()
         # Setting to None lets the StatelessProcessGroup drop its TCPStore
@@ -513,7 +604,7 @@ class RouterReplayGroup:
 
     def _build_send_manifest(
         self,
-        snapshot: dict[str, torch.Tensor],
+        snapshot: dict[str, ChunkedCapture],
         *,
         cache_device: torch.device | None = None,
     ) -> _PerRankManifest:
@@ -523,6 +614,11 @@ class RouterReplayGroup:
             shapes[sid] = list(tensor.shape)
             dtypes[sid] = tensor.dtype
         stages = cache_device is not None and torch.device(cache_device) != self.device
+        materialized_ids = (
+            [sid for sid, capture in snapshot.items() if len(capture.chunks) > 1]
+            if not stages and self.device.type == "cuda" else None
+        )
+        flattens = bool(materialized_ids)
         return _PerRankManifest(
             role="sender",
             rank=self.rank,
@@ -530,14 +626,24 @@ class RouterReplayGroup:
             shapes=shapes,
             dtypes=dtypes,
             supports_allow_missing=True,
-            staging_bytes=self.staging_bytes if stages else None,
+            staging_bytes=self._round_budget() if stages or flattens else None,
             supports_staged_rounds=True,
             supports_token_ranges=True,
-            free_bytes=_device_free_bytes(self.device) if stages else None,
+            supports_active_sender_budgets=True,
+            materialized_ids=materialized_ids,
+            supports_materialized_preflight=True,
+            free_bytes=_device_free_bytes(self.device) if stages or flattens else None,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
             supports_completion_barrier=True,
         )
+
+    def _round_budget(self) -> int:
+        if self.staging_bytes is not None:
+            return self.staging_bytes
+        # A staged send holds two rounds on the device at once (one on the wire, one copying in).
+        free, _ = torch.cuda.mem_get_info(self.device)
+        return max(free // 4, 1)
 
     def _build_recv_manifest(
         self,
@@ -557,6 +663,8 @@ class RouterReplayGroup:
             supports_staged_rounds=True,
             token_ranges=None if token_ranges is None else dict(token_ranges),
             supports_token_ranges=True,
+            supports_active_sender_budgets=True,
+            supports_materialized_preflight=True,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
             supports_completion_barrier=True,
@@ -812,7 +920,10 @@ class RouterReplayGroup:
     def _run_data_exchange_send(
         self,
         rounds: list[list[_TransferOp]],
-        snapshot: dict[str, torch.Tensor],
+        snapshot: dict[str, ChunkedCapture],
+        budget: int | None = None,
+        stage_from_host: bool | None = None,
+        free_bytes: int | None = None,
     ) -> int:
         my_rounds = [[op for op in ops if op.sender_rank == self.rank] for ops in rounds]
         # Resolve tensors BEFORE opening any fuse so a stale-manifest miss
@@ -824,15 +935,17 @@ class RouterReplayGroup:
                         f"router-replay: cache.get({op.sample_id!r}) failed during send "
                         f"despite manifest claim; snapshot is inconsistent"
                     )
+        if stage_from_host is None:
+            stage_from_host = budget is not None
+        if stage_from_host and budget is not None and any(my_rounds):
+            return self._send_staged(my_rounds, snapshot, budget, free_bytes)
         n_sent = 0
         for ops in my_rounds:
-            # Host-memory TX tensors are copied onto the NCCL device one round
-            # at a time; each round's copies must stay alive until its sync.
+            # A TX cache on the NCCL device sends its tensors in place (a host
+            # cache takes _send_staged); each round must stay alive until its sync.
             staged = []
             for op in ops:
-                t = snapshot[op.sample_id]
-                if op.token_range is not None:
-                    t = t[op.token_range[0] : op.token_range[1]]
+                t = snapshot[op.sample_id].tensor(*(op.token_range or ()))
                 staged.append((op, t.to(self.device).contiguous().view(torch.uint8)))
             # vLLM disables a communicator only after its abort finishes: post no round once an abort began.
             if self._abort_started.is_set() or self._abort_reason is not None:
@@ -848,13 +961,84 @@ class RouterReplayGroup:
             if staged and self.device.type == "cuda":
                 torch.cuda.current_stream(self.device).synchronize()
             n_sent += len(staged)
+            if staged:
+                del t
+            del staged
         self._n_rounds += len(rounds)
         if len(rounds) > 1:
             logger.info(
-                "router-replay: sent %d tensor(s) in %d staged round(s) staging_bytes=%d",
+                "router-replay: sent %d tensor(s) in %d staged round(s) staging_bytes=%s",
                 n_sent, len(rounds), self.staging_bytes,
             )
         return n_sent
+
+    def _send_staged(
+        self,
+        my_rounds: list[list[_TransferOp]],
+        snapshot: dict[str, ChunkedCapture],
+        budget: int,
+        free_bytes: int | None = None,
+    ) -> int:
+        """Send from a host cache: round k+1 is copied in through pinned chunks while round k is on the wire."""
+        start = time.perf_counter()
+        if self._stager is None:
+            self._stager = _PinnedStager(self.device)
+        nbytes = self._send_pipelined(my_rounds, snapshot, budget, free_bytes)
+        # Every staging buffer died with the call above; give the memory back, as the engine on this GPU can grow
+        # past its plan once it resumes.
+        torch.cuda.empty_cache()
+        n_sent = sum(len(ops) for ops in my_rounds)
+        self._n_rounds += len(my_rounds)
+        logger.info(
+            "router-replay: sent %d tensor(s) in %d staged round(s) staging_bytes=%d bytes=%d seconds=%.3f",
+            n_sent, len(my_rounds), budget, nbytes, time.perf_counter() - start,
+        )
+        return n_sent
+
+    def _send_pipelined(
+        self,
+        my_rounds: list[list[_TransferOp]],
+        snapshot: dict[str, ChunkedCapture],
+        budget: int,
+        free_bytes: int | None = None,
+    ) -> int:
+        send_stream = torch.cuda.current_stream(self.device)
+        sizes = [sum(op.nbytes for op in ops) for ops in my_rounds]
+        previous_sent = None
+        for k, ops in enumerate(my_rounds):
+            if self._abort_started.is_set() or self._abort_reason is not None:
+                raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
+            # Each op's chunks are staged back to back, so the op leaves as one contiguous run of bytes.
+            sources = [piece.reshape(-1) for op in ops for piece in self._wire_pieces(snapshot, op)]
+            buf, ready = self._stager.stage(sources, send_stream)
+            send_stream.wait_event(ready)
+            if self._abort_started.is_set() or self._abort_reason is not None:
+                raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
+            self.nccl.group_start()
+            at = 0
+            for op in ops:
+                end = at + op.nbytes
+                if op.token_range is None or end > at:
+                    self.nccl.send(buf[at:end].view(op.wire_shape), dst=op.recv_rank, stream=send_stream)
+                at = end
+            self.nccl.group_end()
+            del buf  # Queue the allocator's record_stream event before marking this round complete.
+            sent = torch.cuda.Event()
+            sent.record(send_stream)
+            if previous_sent is not None:
+                previous_sent.synchronize()  # round k-1 is off the wire, so the next stage can reuse its memory
+            previous_sent = sent
+            live_limit = min(2 * budget, free_bytes) if free_bytes is not None else 2 * budget
+            if k + 1 < len(my_rounds) and sizes[k] + sizes[k + 1] > live_limit:
+                sent.synchronize()  # an oversize capture: the two rounds do not fit the budget together
+        previous_sent.synchronize()
+        return sum(sizes)
+
+    @staticmethod
+    def _wire_pieces(snapshot: dict[str, ChunkedCapture], op: _TransferOp) -> list[torch.Tensor]:
+        capture = snapshot[op.sample_id]
+        start, end = op.token_range or (0, capture.shape[0])
+        return [piece.view(torch.uint8) for piece in capture.rows(start, end)]
 
     def _run_data_exchange_recv(
         self,
