@@ -17,8 +17,10 @@
 
 Options are ``DFlash2Options`` fields, or a ``ModelSpec`` field the loader accepts: ``attn_implementation`` for
 ``attention.backend``, which sets the frozen target's attention (the draft's own is ``loader_options.attention_backend``),
-and ``dtype`` for ``numerics.optimization_dtype``. The loader rejects every ``Patches`` wrapper and allows data
-parallelism only, so none of the memory and speed options of the full-model loaders apply.
+and ``dtype`` for ``numerics.optimization_dtype``. The loader rejects every ``Patches`` wrapper, so none of the memory and
+speed options of the full-model loaders apply. It runs data parallel, or with expert parallelism when the target is a
+mixture-of-experts model: that target is then built by its own family's loader, and its options (attention, MoE
+communication, kernels) are that loader's, given as ``loader_options.target`` and checked against that loader's profile.
 """
 
 from __future__ import annotations
@@ -63,8 +65,14 @@ def register(registry: Registry) -> None:
             "zorro_train": "the loader rejects `patches.zorro_train`",
         },
         not_applicable={
-            "attention.sparse_mla": "neither the DFlash2 draft nor the target it reads uses sparse MLA attention",
-            "moe.*": "the loader rejects expert parallelism and has no expert options",
+            "attention.sparse_mla": (
+                "the DFlash2 draft does not use sparse MLA attention; a target that does is built by its own "
+                "loader, with that loader's options in `loader_options.target`"
+            ),
+            "moe.*": (
+                "the loader has no expert options of its own: an expert-parallel target takes its loader's, "
+                "in `loader_options.target`, and a dense target has no experts"
+            ),
         },
         registry=registry,
     )

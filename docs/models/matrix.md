@@ -106,7 +106,7 @@ Extends `generic_moe`.
 
 19 of 27 options unsupported.
 
-- `attention.sparse_mla` (n/a): neither the DFlash2 draft nor the target it reads uses sparse MLA attention
+- `attention.sparse_mla` (n/a): the DFlash2 draft does not use sparse MLA attention; a target that does is built by its own loader, with that loader's options in `loader_options.target`
 - `checkpointing.freq` (no): the loader rejects `patches.gradient_checkpointing`
 - `checkpointing.mode` (no): the loader has no activation checkpointing; it rejects `patches.gradient_checkpointing`
 - `checkpointing.offload` (no): the loader rejects `patches.activation_offload`
@@ -117,11 +117,11 @@ Extends `generic_moe`.
 - `lm_head.fp32` (no): the draft objective reads the target's own LM head; the loader rejects `patches.lm_head`
 - `lm_head.token_chunk_size` (no): the loader rejects `patches.lm_head`; `loader_options.objective_chunk_blocks` bounds memory
 - `lm_head.vocab_chunk_size` (no): the loader rejects `patches.lm_head`; `loader_options.objective_chunk_blocks` bounds memory
-- `moe.comm_backend` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.comm_sms` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.comm_token_chunk` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.grouped_mm` (n/a): the loader rejects expert parallelism and has no expert options
-- `moe.sonicmoe` (n/a): the loader rejects expert parallelism and has no expert options
+- `moe.comm_backend` (n/a): the loader has no expert options of its own: an expert-parallel target takes its loader's, in `loader_options.target`, and a dense target has no experts
+- `moe.comm_sms` (n/a): the loader has no expert options of its own: an expert-parallel target takes its loader's, in `loader_options.target`, and a dense target has no experts
+- `moe.comm_token_chunk` (n/a): the loader has no expert options of its own: an expert-parallel target takes its loader's, in `loader_options.target`, and a dense target has no experts
+- `moe.grouped_mm` (n/a): the loader has no expert options of its own: an expert-parallel target takes its loader's, in `loader_options.target`, and a dense target has no experts
+- `moe.sonicmoe` (n/a): the loader has no expert options of its own: an expert-parallel target takes its loader's, in `loader_options.target`, and a dense target has no experts
 - `numerics.fp32_kda` (no): the draft has no KDA layers
 - `numerics.fp32_parity` (no): this loader has no fp32_parity option
 - `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
