@@ -26,6 +26,8 @@ The sampler imports this module, so it must not pull in DeepSpeed or Ray.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
+from collections.abc import Iterator
 
 import torch
 
@@ -54,6 +56,35 @@ def stage_weight_and_checksum(tensor: torch.Tensor, device: torch.device) -> tup
     """Stage once on the sender device and checksum with bounded FP64 scratch."""
     staged = tensor.detach().contiguous().to(device)
     return staged, tensor_l2_sq(staged)
+
+
+class WeightSyncChecksum:
+    """Measure weights as a transport consumes them, with optional per-parameter values.
+
+    The total and per-parameter values describe the weights consumed so far.
+    """
+
+    def __init__(self, device: torch.device, *, collect_per_parameter: bool = False):
+        self.total = torch.zeros((), dtype=torch.float64, device=device)
+        self.collect_per_parameter = collect_per_parameter
+        self._names: list[str] = []
+        self._values: list[torch.Tensor] = []
+
+    def measure(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, tensor in weights:
+            tensor, value = stage_weight_and_checksum(tensor, self.total.device)
+            self.total.add_(value)
+            if self.collect_per_parameter:
+                self._names.append(name)
+                self._values.append(value)
+            yield name, tensor
+            del tensor
+
+    def parameter_l2_sq(self) -> dict[str, float] | None:
+        if not self.collect_per_parameter:
+            return None
+        values = torch.stack(self._values).tolist() if self._values else []
+        return dict(zip(self._names, values))
 
 
 def _checksums_agree(left: float, right: float, rtol: float) -> bool:
