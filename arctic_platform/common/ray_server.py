@@ -49,6 +49,7 @@ from arctic_platform.common.utils.checkpoint import resolve_checkpoint_save_path
 from arctic_platform.common.utils.debug import ProfilerContext
 from arctic_platform.common.utils.debug import pr0
 from arctic_platform.common.utils.ray_pg import ColocatePlacement
+from arctic_platform.common.utils.ray_pg import DEFAULT_BUNDLE_RESOURCES
 from arctic_platform.common.utils.ray_pg import create_colocate_placement
 from arctic_platform.common.utils.ray_pg import pg_scheduling_options
 from arctic_platform.common.utils.server_models import GenerateRequest
@@ -57,6 +58,7 @@ from arctic_platform.common.utils.server_models import LogProbsRequest
 from arctic_platform.common.utils.server_models import WeightSyncRequest
 from arctic_platform.common.utils.server_models import build_model_config
 from arctic_platform.common.utils.server_models import resolve_parallelism_degree
+from arctic_platform.common.worker_cpus import worker_cpu_options
 from arctic_platform.model.implementations.gpu.sp.utils import collect_sequence_parallel_results
 from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_grpo
 
@@ -393,10 +395,18 @@ class ArcticRLRayServerState(ArcticRLServerState):
                 self.ds_master_port if self.ds_master_port is not None else int(os.environ.get("MASTER_PORT", 29500))
             )
 
+            # Claim each worker's CPUs from Ray so other actors stay off them, checked against the cluster first
+            # (a claim no node can satisfy is lowered, with a warning, instead of leaving the actors pending).
+            cpu_options = worker_cpu_options(
+                job_config.model_dump(),
+                gpus,
+                bundle_cpus=DEFAULT_BUNDLE_RESOURCES["CPU"] if colocate and placement else None,
+            )
+
             def actor_options(rank):
                 if colocate and placement:
-                    return _pg_options(bundle_index=rank, fraction_key="training")
-                return dict(num_gpus=1)
+                    return {**_pg_options(bundle_index=rank, fraction_key="training"), **cpu_options}
+                return dict(num_gpus=1, **cpu_options)
 
             self.training_workers = await spawn_and_initialize_workers(
                 gpus, master_port, job_config.model_dump(), actor_options

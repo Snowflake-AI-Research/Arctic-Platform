@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from typing import Any
+from typing import Literal
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -64,6 +65,18 @@ class JobConfig(BaseModel):
     # Meaningful only on a training job.
     cuda_ipc: bool = False
     low_memory: bool = False
+    # Training-worker host settings, read by DeepSpeedWorker.initialize (see docs/sft.md). Declared so they reach the
+    # workers: extra keys are dropped.
+    pin_memory_backend: Literal["torch", "framework"] = "torch"
+    worker_cpus: Literal["auto", "inherit"] | int = "auto"
+    cpu_binding: Literal["numa", "none"] = "numa"
+
+    @field_validator("worker_cpus")
+    @classmethod
+    def _positive_worker_cpus(cls, value: Any) -> Any:
+        if isinstance(value, int) and value <= 0:
+            raise ValueError(f"worker_cpus must be 'auto', 'inherit' or a positive int, got {value}")
+        return value
 
     @field_validator("seed", mode="before")
     @classmethod

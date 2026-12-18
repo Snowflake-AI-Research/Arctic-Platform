@@ -182,9 +182,7 @@ class DeepSpeedWorker:
 
         deepspeed.init_distributed()
         # Before the optimizer starts its thread pool: Ray leaves this actor on one OpenMP thread, unbound.
-        apply_worker_cpus(
-            job_config.get("worker_cpus", "auto"), job_config.get("cpu_binding", "numa"), world_size=self.world_size
-        )
+        apply_worker_cpus(job_config.get("worker_cpus", "auto"), job_config.get("cpu_binding", "numa"))
 
         model_name = job_config["model_name"]
         ds_config = deepcopy(job_config.get("ds_config") or {})

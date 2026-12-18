@@ -36,6 +36,7 @@ import torch
 from transformers import AutoTokenizer
 
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+from arctic_platform.common.worker_cpus import worker_cpu_options
 from arctic_platform.sft.eval import arms as eval_arms
 from arctic_platform.sft.eval.arms import PROBE_STEPS
 from arctic_platform.sft.eval.arms import WARMUP_STEPS
@@ -177,9 +178,12 @@ def _probe_failure(failure: str | None, losses: list, stats: dict | None, max_pe
 def _build_worker(model_name: str, arm: str) -> "ray.actor.ActorHandle":
     # DeepSpeedWorker is a Ray actor. The Ray server creates it with num_gpus=1 per rank.
     ray.init(ignore_reinit_error=True, log_to_driver=True)
-    worker = DeepSpeedWorker.options(num_gpus=1).remote(rank=0, world_size=1, master_port=_free_port())
+    config = job_config(model_name, arm, world_size=1)
+    worker = DeepSpeedWorker.options(num_gpus=1, **worker_cpu_options(config, 1)).remote(
+        rank=0, world_size=1, master_port=_free_port()
+    )
     try:
-        ray.get(worker.initialize.remote(socket.gethostname(), job_config(model_name, arm, world_size=1)))
+        ray.get(worker.initialize.remote(socket.gethostname(), config))
     except Exception:
         ray.kill(worker)  # a failed actor still holds the GPU resource the next build needs
         raise
@@ -218,8 +222,8 @@ def main() -> None:
         "--worker-cpus",
         default="auto",
         help=(
-            "job worker_cpus: CPU-optimizer threads per worker. auto (default) splits the GPU's NUMA-node cores"
-            " among this job's workers on that node, an integer sets the count, inherit keeps the environment"
+            "job worker_cpus: CPUs each worker claims from Ray and runs its CPU optimizer on. auto (default) claims"
+            " its GPU's share of the node, an integer sets the count, inherit claims none and keeps the environment"
         ),
     )
     parser.add_argument(
