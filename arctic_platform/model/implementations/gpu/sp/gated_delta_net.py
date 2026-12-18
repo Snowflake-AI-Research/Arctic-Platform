@@ -1319,9 +1319,9 @@ def apply_gated_delta_net_sequence_parallelism(model: nn.Module, process_group, 
 def apply_gated_delta_net_prefix_continuation(model: nn.Module) -> int:
     """Install the GatedDeltaNet adapter at SP=1 and return the count of adapted modules.
 
-    Calls with no layout stashed, or with a cache, run each module's stock forward. An unshared layout that is
-    exactly the call gives the stock numerics its own segments. Calls under a
-    sharing layout run the packed path in stock numerics (Q/K repeated to the value heads, beta as
+    Calls with no layout stashed, with a cache, or under an unshared layout that is not exactly the call run each
+    module's stock forward. An unshared layout that is exactly the call gives the stock numerics its own segments.
+    A cache under a sharing layout raises. Calls under a sharing layout run the packed path in stock numerics (Q/K repeated to the value heads, beta as
     ``b.sigmoid()`` in ``b``'s dtype, so an fp32 ``in_proj_b`` output hook still applies), with boundaries from
     the layout and each continuation resuming its root.
     """
