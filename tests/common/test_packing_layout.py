@@ -523,6 +523,16 @@ def test_pack_with_layout_needs_a_loss_bound_under_sharing():
     pack_with_layout(batch, unshared, loss=True)
 
 
+def test_a_plan_with_sharing_switched_off_packs_rows_in_row_order():
+    batch = _rows([4, 3, 5, 4])
+    interleaved = PackedLayout.build(batch["attention_mask"], [[0, 2], [1, 3]], [0, 0], batch["position_ids"])
+    identity = PackedLayout.build(batch["attention_mask"], *unshared_groups(4), batch["position_ids"])
+    assert not interleaved.has_sharing
+    torch.testing.assert_close(interleaved.cu_seqlens, identity.cu_seqlens)
+    torch.testing.assert_close(interleaved.src_row, identity.src_row)
+    torch.testing.assert_close(interleaved.pack(batch["input_ids"]), identity.pack(batch["input_ids"]))
+
+
 def test_pack_with_layout_refuses_action_masks_and_differing_embeddings_when_sharing():
     batch, layout = _shared_layout()
     unshared = PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"])
