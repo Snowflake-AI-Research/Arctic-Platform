@@ -29,6 +29,8 @@ the tolerances below); disabling the prefix gather must not. ``test_packed_layou
 import functools
 import importlib
 import threading
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -422,6 +424,40 @@ def _flatten(items):
             yield item
 
 
+_KERNEL_CACHE_HOOKS = ("lazy_import_flash_attention", "_lazy_define_process_function", "_pad_input", "_unpad_input")
+
+
+def _pinned_transformers():
+    """The ``transformers==X`` pin of this checkout's ``[sft]`` extra, or ``None`` outside a checkout."""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    dependencies = tomllib.loads(pyproject.read_text())["project"]["optional-dependencies"]["sft"]
+    return next((dep.split("==", 1)[1] for dep in dependencies if dep.startswith("transformers==")), None)
+
+
+def _kernel_cache_unavailable(reason):
+    """Fail on the pinned transformers, whose kernel cache these tests are written against; skip on any other."""
+    import transformers
+
+    pinned = _pinned_transformers()
+    if transformers.__version__ == pinned:
+        pytest.fail(f"{reason} on the pinned transformers {pinned}; update hf_flash_reference for it")
+    pytest.skip(f"{reason} (transformers {transformers.__version__}, pinned {pinned}); kernel cache layout changed")
+
+
+@pytest.mark.parametrize("installed_is_pinned", [True, False])
+def test_hf_flash_reference_fails_rather_than_skips_on_the_pinned_transformers(monkeypatch, installed_is_pinned):
+    import transformers
+
+    pinned = _pinned_transformers()
+    assert pinned is not None, "pyproject.toml pins no transformers version"
+    monkeypatch.setattr(transformers, "__version__", pinned if installed_is_pinned else f"{pinned}.post999")
+    expected = pytest.fail.Exception if installed_is_pinned else pytest.skip.Exception
+    with pytest.raises(expected, match="no \\['_pad_input'\\]"):
+        _kernel_cache_unavailable("transformers.modeling_flash_attention_utils has no ['_pad_input']")
+
+
 @pytest.fixture
 def hf_flash_reference(monkeypatch):
     """Run transformers' own ``flash_attention_forward`` with only the flash kernels swapped for the CPU reference.
@@ -435,10 +471,9 @@ def hf_flash_reference(monkeypatch):
     from transformers import modeling_flash_attention_utils as fa_utils
     from transformers.integrations.flash_attention import flash_attention_forward
 
-    needed = ("lazy_import_flash_attention", "_lazy_define_process_function", "_pad_input", "_unpad_input")
-    missing = [name for name in needed if not hasattr(fa_utils, name)]
+    missing = [name for name in _KERNEL_CACHE_HOOKS if not hasattr(fa_utils, name)]
     if missing:
-        pytest.skip(f"transformers.modeling_flash_attention_utils has no {missing}; kernel cache layout changed")
+        _kernel_cache_unavailable(f"transformers.modeling_flash_attention_utils has no {missing}")
     calls = []
 
     # ``wraps`` keeps the reference's signature, which transformers inspects to pick the kwargs it forwards.
@@ -460,7 +495,7 @@ def hf_flash_reference(monkeypatch):
     for name, value in cache.items():
         monkeypatch.setattr(fa_utils, name, value, raising=False)
     if varlen not in list(_flatten(fa_utils.lazy_import_flash_attention("flash_attention_2"))):
-        pytest.skip("transformers' lazy_import_flash_attention ignores the seeded kernel cache")
+        _kernel_cache_unavailable("transformers' lazy_import_flash_attention ignores the seeded kernel cache")
     assert ALL_ATTENTION_FUNCTIONS["flash_attention_2"] is flash_attention_forward
     assert "flash_attention_2" not in ALL_ATTENTION_FUNCTIONS._local_mapping
     return SimpleNamespace(forward=flash_attention_forward, calls=calls)
@@ -725,7 +760,7 @@ _IMPLEMENTATIONS = "arctic_platform.model.implementations"
     ],
 )
 def test_position_id_boundary_helper_fails_closed_under_sharing(module_path, name):
-    helper = getattr(pytest.importorskip(module_path), name)
+    helper = getattr(importlib.import_module(module_path), name)
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
     with using_layout(_ap_attention(), shared):
@@ -740,12 +775,8 @@ class _PastSegmentGuard(Exception):
 
 
 def test_qwen3_5_moe_segment_boundaries_come_from_the_stash():
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import (
-            Qwen3_5MoeModel,
-        )
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # A plain import: a regression that breaks it must fail this test, not skip it.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
 
     def first_layer(hidden_states, residual, *, cu_seqlens, max_seqlen, **unused):
         raise _PastSegmentGuard(cu_seqlens.tolist(), max_seqlen)
@@ -852,7 +883,7 @@ def _reference_stock_rule(
 @pytest.fixture
 def gdn_reference(monkeypatch):
     for name in _GDN_MODELS:
-        modeling = pytest.importorskip(f"transformers.models.{name}.modeling_{name}")
+        modeling = importlib.import_module(f"transformers.models.{name}.modeling_{name}")
         monkeypatch.setattr(modeling, "causal_conv1d_fn", _reference_conv)
         monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", _reference_stock_rule)
     kernels = {"causal_conv1d_fn": _reference_conv, "chunk_gated_delta_rule": reference_rule}
@@ -924,13 +955,57 @@ def test_hf_gated_delta_net_without_the_root_handoff_does_not_match(hf_flash_ref
     assert (_run(model, _hf_logits, batch, scored, shared)[0] - rows[0]).abs().max() > 1e-4
 
 
+def test_qwen3_5_with_a_vision_tower_refuses_sharing(hf_flash_reference, gdn_reference):
+    """``load_huggingface`` builds Qwen3.5 checkpoints as ``ForConditionalGeneration``; the vision tower has no path."""
+    from transformers import Qwen3_5Config
+    from transformers import Qwen3_5ForConditionalGeneration
+
+    config = Qwen3_5Config(
+        text_config=dict(
+            vocab_size=VOCAB,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=HEAD_DIM,
+            layer_types=["linear_attention", "full_attention"],
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=4,
+            linear_value_head_dim=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            max_position_embeddings=128,
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=16,
+            num_heads=2,
+            out_hidden_size=32,
+            patch_size=2,
+            spatial_merge_size=1,
+            temporal_patch_size=1,
+            in_channels=3,
+            num_position_embeddings=16,
+        ),
+    )
+    model = _hf_model(Qwen3_5ForConditionalGeneration, config)
+    assert gated_delta_net.apply_gated_delta_net_prefix_continuation(model) == 1
+    batch, groups, scored, (shared, unshared) = _gdn_batch("qwen3_5")
+    with using_layout(model, unshared):
+        pass
+    with pytest.raises(ValueError, match="Qwen3_5VisionAttention"):
+        with using_layout(model, shared):
+            pass
+
+
 def _custom_qwen3_5_moe(monkeypatch):
     monkeypatch.setenv("TILELANG_CACHE_DIR", "/tmp/tilelang-cache")
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import configuration_qwen3_5_moe
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # Plain imports: a regression that breaks them must fail the tests, not skip them.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import configuration_qwen3_5_moe
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
+
     return configuration_qwen3_5_moe, modeling_qwen3_5_moe
 
 
@@ -1036,6 +1111,37 @@ def test_custom_qwen3_5_moe_attention_reads_the_stash(monkeypatch):
         assert calls.pop() == (tokens, stale.tolist(), stale.tolist(), tokens, tokens)
 
 
+def test_qwen3_5_moe_packed_sdpa_segment_split_needs_a_stash_inside_a_sharing_context():
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
+
+    def stop(*args, **kwargs):
+        raise _PastSegmentGuard
+
+    def fake(layout=None):
+        model = SimpleNamespace(
+            config=SimpleNamespace(_attn_implementation="sdpa"),
+            embed_tokens=lambda ids: torch.zeros(*ids.shape, 4),
+            rotary_emb=stop,
+        )
+        if layout is not None:
+            setattr(model, layout_module.LAYOUT_ATTR, layout)
+        return model
+
+    batch, groups, _ = _batch()
+    shared, unshared = _layouts(batch, groups)
+    # Positions that restart inside one row are read as segment boundaries on the packed non-varlen path.
+    restarting = torch.tensor([[0, 1, 2, 0, 1, 2]])
+    ids = torch.zeros(1, 6, dtype=torch.long)
+    with using_layout(_ap_attention(), shared):
+        with pytest.raises(ValueError, match="Qwen3.5-MoE segment boundaries ran with no PackedLayout stashed"):
+            Qwen3_5MoeModel.forward(fake(), input_ids=ids, position_ids=restarting)
+        # A model holding its own unshared stash reads its own positions.
+        with pytest.raises(_PastSegmentGuard):
+            Qwen3_5MoeModel.forward(fake(unshared), input_ids=ids, position_ids=restarting)
+    with pytest.raises(_PastSegmentGuard):
+        Qwen3_5MoeModel.forward(fake(), input_ids=ids, position_ids=restarting)
+
+
 @pytest.mark.parametrize(
     "module_path",
     [
@@ -1051,7 +1157,7 @@ def test_flash_modules_survive_a_flash_attn_cute_that_raises_attribute_error(mon
     import sys
     import types
 
-    stock = pytest.importorskip(module_path)
+    stock = importlib.import_module(module_path)
     # Executing the module again registers its attention classes; keep that out of the real registry.
     monkeypatch.setattr(layout_module, "_NATIVE_PREFIX_ATTENTION", set(layout_module._NATIVE_PREFIX_ATTENTION))
 

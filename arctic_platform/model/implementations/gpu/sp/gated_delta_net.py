@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import logging
@@ -38,6 +39,7 @@ from arctic_platform.common.packing.layout import get_stashed_layout
 from arctic_platform.common.packing.layout import require_stash_inside_context
 
 from ..packing import cu_seqlens_from_position_ids
+from .collectives import gather_packed_positions
 from .collectives import sequence_head_all_to_all
 
 logger = logging.getLogger(__name__)
@@ -122,9 +124,9 @@ def context_parallel_causal_convolution(
     cp_context,
 ) -> torch.Tensor:
     """Run FLA causal convolution on an HF-style ``[B, D, T]`` tensor."""
-    from fla.modules.conv import causal_conv1d
+    from arctic_platform.model.implementations.gpu.fla_compat import get_causal_conv1d
 
-    output, _ = causal_conv1d(
+    output, _ = get_causal_conv1d()(
         input_tensor.transpose(1, 2),
         weight=weight,
         bias=bias,
@@ -398,9 +400,9 @@ def _build_continuation(layout: PackedLayout, kernel_size: int) -> GatedDeltaCon
         carry_index=torch.cat(carry),
         carry_cu_seqlens=F.pad(torch.tensor(carry_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32), (1, 0)),
         keep_index=torch.cat(keep),
-        root_cu_seqlens=layout.cu_seqlens[: num_roots + 1].to(torch.int32),
-        continuation_cu_seqlens=(layout.cu_seqlens[num_roots:] - root_tokens).to(torch.int32),
-        parent=layout.parent[num_roots:].to(torch.long),
+        root_cu_seqlens=layout.cu_seqlens[: num_roots + 1].cpu().to(torch.int32),
+        continuation_cu_seqlens=(layout.cu_seqlens[num_roots:].cpu() - root_tokens).to(torch.int32),
+        parent=layout.parent[num_roots:].cpu().to(torch.long),
         root_tokens=root_tokens,
     )
 
@@ -774,6 +776,8 @@ def head_parallel_gated_delta_rule(
     ``sequence_length * num_heads / sp``; this is not a full-hidden-state
     all-gather.
     """
+    if process_group is None:
+        raise ValueError("head-parallel GatedDeltaNet needs an SP process group; SP=1 runs the SP=1 adapter")
     world_size = dist.get_world_size(process_group)
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise RuntimeError("head-parallel GatedDeltaNet requires q/k/v shaped [B, T, H, D]")
@@ -854,6 +858,10 @@ def head_parallel_gated_delta_rule(
     return output, None
 
 
+# transformers >= 5.25 names the GatedDeltaNet forward's cache argument ``cache``; earlier releases call it
+# ``cache_params``.
+_CACHE_ARGUMENT_NAMES = ("cache", "cache_params")
+
 _KERNEL_DISPATCH = {
     "causal_conv1d_fn": (
         "causal_conv1d_fn",
@@ -868,6 +876,36 @@ _KERNEL_DISPATCH = {
 }
 
 
+def _resolve_kernelized_dispatch(module: nn.Module, dispatch: nn.Module, package: str, name: str):
+    """Resolve the implementation captured by Transformers' per-model kernel wrapper."""
+    if getattr(dispatch, "kernel_layer_name", None) != name:
+        return dispatch
+    kernel_funcs = getattr(module, "_kernel_funcs", None)
+    if not isinstance(kernel_funcs, dict):
+        return dispatch
+    private = kernel_funcs.get(name)
+    if not isinstance(private, type(dispatch)):
+        return dispatch
+    forward = getattr(private.forward, "__func__", None)
+    if forward is not type(dispatch).forward:
+        return private.forward
+    try:
+        wrapper = inspect.getclosurevars(forward).nonlocals.get("func")
+        if not inspect.isfunction(wrapper):
+            return dispatch
+        captured = inspect.getclosurevars(wrapper).nonlocals
+    except (TypeError, ValueError):
+        return dispatch
+    if (
+        captured.get("package") != package.split(".")[0]
+        or captured.get("func_name") != name
+        or not captured.get("is_new_implementation")
+    ):
+        return dispatch
+    implementation = captured.get("implementation")
+    return implementation if callable(implementation) else dispatch
+
+
 def _resolve_gated_delta_net_kernel(module: nn.Module, attribute: str):
     kernel = getattr(module, attribute, None) or getattr(module, f"_{attribute}", None)
     if kernel is not None:
@@ -876,6 +914,8 @@ def _resolve_gated_delta_net_kernel(module: nn.Module, attribute: str):
     dispatch_name, package_name, package_attribute = _KERNEL_DISPATCH[attribute]
     implementation = importlib.import_module(type(module).__module__)
     dispatch = getattr(implementation, dispatch_name, None)
+    if isinstance(dispatch, nn.Module):
+        return _resolve_kernelized_dispatch(module, dispatch, package_name, package_attribute)
     if dispatch is None or not hasattr(dispatch, "__wrapped__"):
         return dispatch
     try:
@@ -955,10 +995,18 @@ def _module_head_counts(module: nn.Module) -> tuple[int, int]:
 
 
 GATED_DELTA_CHUNK_SIZE = 64
+# Releases tests/model/test_gated_delta_continuation_gpu.py passes on; prefix sharing on any other logs a warning.
+VERIFIED_KERNEL_VERSIONS = {
+    "fla-core": ("0.6.0", "0.6.1"),
+    "flash-linear-attention": ("0.6.0", "0.6.1"),
+    "causal-conv1d": ("1.7.0",),
+}
+_WARNED_KERNEL_VERSIONS: set[tuple[str, str]] = set()
 _SPLIT_PROJECTIONS = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
 _FUSED_PROJECTIONS = ("in_proj_qkvz", "in_proj_ba", "fix_query_key_value_ordering")
 
 
+@functools.cache
 def _installed_version(distribution: str) -> str | None:
     from importlib.metadata import PackageNotFoundError
     from importlib.metadata import version
@@ -967,6 +1015,23 @@ def _installed_version(distribution: str) -> str | None:
         return version(distribution)
     except PackageNotFoundError:
         return None
+
+
+def _warn_unverified_kernel_versions() -> None:
+    """Warn once per release when an installed GatedDeltaNet kernel is not one prefix sharing is verified on."""
+    for distribution, verified in VERIFIED_KERNEL_VERSIONS.items():
+        installed = _installed_version(distribution)
+        if installed is None or installed in verified or (distribution, installed) in _WARNED_KERNEL_VERSIONS:
+            continue
+        _WARNED_KERNEL_VERSIONS.add((distribution, installed))
+        logger.warning(
+            "GatedDeltaNet packed calls (prefix sharing, or an unshared layout that is exactly the call) are verified "
+            "on %s %s, found %s; the packed path's conv carry and initial_state handoff are unverified on this "
+            "release until tests/model/test_gated_delta_continuation_gpu.py passes",
+            distribution,
+            " or ".join(verified),
+            installed,
+        )
 
 
 def _kernel_parameters(kernel) -> set[str]:
@@ -989,6 +1054,7 @@ def prefix_continuation_kernel_blocker(causal_convolution, gated_delta_rule) -> 
         )
     if _installed_version("fla-core") is None and _installed_version("flash-linear-attention") is None:
         return "prefix sharing needs flash-linear-attention installed"
+    _warn_unverified_kernel_versions()
     return None
 
 
@@ -1013,13 +1079,20 @@ def gated_delta_net_prefix_continuation_blocker(
     return None
 
 
-def gated_delta_net_prefix_continuation_check(module: nn.Module, causal_convolution, gated_delta_rule):
-    """``check(layout)`` for :data:`~arctic_platform.common.packing.layout.PREFIX_CONTINUATION_ATTR`."""
+def gated_delta_net_prefix_continuation_check(
+    module: nn.Module, causal_convolution, gated_delta_rule, installed_forward=None
+):
+    """``check(layout)`` for :data:`~arctic_platform.common.packing.layout.PREFIX_CONTINUATION_ATTR`.
+
+    ``installed_forward`` is the adapter's forward function. The check carries it as ``installed_forward`` so the
+    caller can refuse a module whose forward another installer replaced after the adapter was installed.
+    """
     kernel_size = int(module.conv_kernel_size)
 
     def check(layout: PackedLayout | None) -> str | None:
         return gated_delta_net_prefix_continuation_blocker(layout, kernel_size, causal_convolution, gated_delta_rule)
 
+    check.installed_forward = installed_forward
     return check
 
 
@@ -1100,11 +1173,22 @@ def _adapt_gated_delta_net_module(
             f"GatedDeltaNet value heads ({num_value_heads}) must be divisible by key heads ({num_key_heads})"
         )
 
+    kernels_ready: list[bool] = []
+
+    def unshared_call_has_kernels() -> bool:
+        # The packed path needs the same kernels a sharing call does (the rule takes cu_seqlens, the convolution
+        # takes seq_idx); without them the stock forward, which has its own fallbacks, runs.
+        if not kernels_ready:
+            kernels_ready.append(
+                prefix_continuation_kernel_blocker(original_causal_convolution, original_gated_delta_rule) is None
+            )
+        return kernels_ready[0]
+
     def forward(self, *args, **kwargs):
         hidden_states = _hidden_states_from_call(args, kwargs)
-        cache_params = kwargs.get("cache_params")
-        if cache_params is None and len(args) > 1:
-            cache_params = args[1]
+        cache = next((kwargs[name] for name in _CACHE_ARGUMENT_NAMES if kwargs.get(name) is not None), None)
+        if cache is None and len(args) > 1:
+            cache = args[1]
         layout = get_sharing_layout(self)
         if layout is None:
             stash = get_stashed_layout(self)
@@ -1114,15 +1198,16 @@ def _adapt_gated_delta_net_module(
                 # exactly this call gives its own segments instead.
                 if (
                     stash is None
-                    or cache_params is not None
+                    or cache is not None
                     or tuple(hidden_states.shape[:2]) != (1, stash.num_tokens)
+                    or not unshared_call_has_kernels()
                 ):
                     return type(self).forward(self, *args, **kwargs)
                 layout = stash
-        if cache_params is not None:
+        if cache is not None:
             raise RuntimeError(
                 "the packed GatedDeltaNet path (sequence parallelism or prefix sharing) is a training path and "
-                "does not support cached recurrent or convolution state"
+                "does not support cached recurrent or convolution state; call the model with use_cache=False"
             )
         # Under a sharing layout the boundaries are the layout's; seq_idx / cu_seq_lens_* the caller passed describe
         # the unshared rows and are not read.
@@ -1184,7 +1269,9 @@ def _adapt_gated_delta_net_module(
     setattr(
         module,
         PREFIX_CONTINUATION_ATTR,
-        gated_delta_net_prefix_continuation_check(module, original_causal_convolution, original_gated_delta_rule),
+        gated_delta_net_prefix_continuation_check(
+            module, original_causal_convolution, original_gated_delta_rule, forward
+        ),
     )
     setattr(module, PREFIX_ALIGNMENT_ATTR, (GATED_DELTA_CHUNK_SIZE, int(module.conv_kernel_size) - 1))
 
@@ -1214,11 +1301,8 @@ def _install_global_boundary_wrapper(model: nn.Module, modules: list, process_gr
                 "rows: recurrent state has to reset at each row boundary, and a rank cannot see those "
                 "boundaries in its own window."
             )
-        world_size = dist.get_world_size(process_group)
-        gathered = [torch.empty_like(position_ids) for _ in range(world_size)]
-        dist.all_gather(gathered, position_ids.contiguous(), group=process_group)
         # SP shards are contiguous in rank order, so concatenation rebuilds the packed call's positions.
-        global_cu_seqlens = cu_seqlens_from_position_ids(torch.cat(gathered, dim=1), stash)
+        global_cu_seqlens = cu_seqlens_from_position_ids(gather_packed_positions(position_ids, process_group), stash)
         for module in modules:
             setattr(module, _GLOBAL_CU_SEQLENS_ATTRIBUTE, global_cu_seqlens)
         return original_forward(*args, **kwargs)
@@ -1267,8 +1351,10 @@ def apply_gated_delta_net_sequence_parallelism(model: nn.Module, process_group, 
 def apply_gated_delta_net_prefix_continuation(model: nn.Module) -> int:
     """Install the GatedDeltaNet adapter at SP=1 and return the count of adapted modules.
 
-    Calls without a sharing :class:`PackedLayout` stashed still run each module's stock forward. Calls under a
-    sharing layout run the packed path in stock numerics (Q/K repeated to the value heads, beta as
+    Calls with no layout stashed, with a cache, or under an unshared layout that is not exactly the call (or when
+    the installed kernels lack ``cu_seqlens`` / ``seq_idx``) run each module's stock forward. An unshared layout
+    that is exactly the call gives the stock numerics its own segments. A cache under a sharing layout raises.
+    Calls under a sharing layout run the packed path in stock numerics (Q/K repeated to the value heads, beta as
     ``b.sigmoid()`` in ``b``'s dtype, so an fp32 ``in_proj_b`` output hook still applies), with boundaries from
     the layout and each continuation resuming its root.
     """
@@ -1284,7 +1370,7 @@ def apply_gated_delta_net_prefix_continuation(model: nn.Module) -> int:
             _adapt_gated_delta_net_module(module, None, fp32_beta=False, stock_numerics=True)
         except RuntimeError as exc:
             # The stock forward still runs; prefix sharing refuses an unadapted GatedDeltaNet.
-            logger.info("GatedDeltaNet %s keeps its stock forward without prefix continuation: %s", name, exc)
+            logger.warning("GatedDeltaNet %s keeps its stock forward without prefix continuation: %s", name, exc)
             continue
         adapted += 1
     return adapted

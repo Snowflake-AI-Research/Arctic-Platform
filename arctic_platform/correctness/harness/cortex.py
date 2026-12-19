@@ -824,16 +824,21 @@ class CorrectnessCortexTransport(CortexTransport):
         import aiohttp
 
         if self._session is None:
-            self._session = aiohttp.ClientSession(headers=self._auth_headers(), trust_env=False)
+            self._session = aiohttp.ClientSession(trust_env=False)
         return self._session
 
     async def _native_http(self, method: str, url: str, **kwargs) -> bytes:
         import aiohttp
 
         session = await self._local_session()
+        # Auth headers go on each request, as in `_send`: the two share one session.
+        # No refresh-and-retry here: this path runs only against the local gateway
+        # (require_local_cortex_gateway), which sends no credentials that can expire.
+        headers = {**(kwargs.pop("headers", None) or {}), **self._auth_headers()}
         async with session.request(
             method,
             url,
+            headers=headers,
             timeout=aiohttp.ClientTimeout(total=self.config.request_timeout),
             allow_redirects=False,
             **kwargs,

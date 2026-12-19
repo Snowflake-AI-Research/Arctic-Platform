@@ -150,7 +150,8 @@ class AfmoeSDPAAttention(AfmoeAttentionBase):
         dropout_p: float = 0.0,
     ) -> torch.Tensor:
         if attention_mask is None:
-            # Packed callers such as ``pad_packed_for_model`` pass no mask; the model's own mask separates packed rows.
+            # With no mask (packed callers such as ``pad_packed_for_model``), an unshared stash that describes the call
+            # keeps its segments apart; with a mask, the model's mask separates rows.
             return dense_causal_attention(
                 type(self).__name__,
                 query_states,
@@ -513,16 +514,13 @@ class AfmoeModel(AfmoePreTrainedModel):
             cu_seqlens = None
             max_seqlen = None
             if not isinstance(causal_mask_mapping := attention_mask, dict):
-                mask_kwargs = {
-                    "config": self.config,
-                    "inputs_embeds": inputs_embeds,
-                    "attention_mask": attention_mask,
-                    "past_key_values": None,
-                    "position_ids": position_ids,
-                }
                 causal_mask_mapping = {
-                    "full_attention": create_causal_mask(**mask_kwargs),
-                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                    "full_attention": create_causal_mask(
+                        self.config, inputs_embeds, attention_mask, None, position_ids=position_ids
+                    ),
+                    "sliding_attention": create_sliding_window_causal_mask(
+                        self.config, inputs_embeds, attention_mask, None, position_ids=position_ids
+                    ),
                 }
 
         hidden_states = inputs_embeds

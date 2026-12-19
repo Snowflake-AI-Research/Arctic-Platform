@@ -37,8 +37,8 @@ from torch.distributed.tensor import DTensor, distribute_tensor
 from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig, PretrainedConfig
 
 from arctic_platform.model.config import ActivationCheckpointConfig
-from arctic_platform.model.implementations.glm53.auxiliary_weights import capture_auxiliary_weights
-from arctic_platform.model.implementations.qwen35.mtp_weights import capture_mtp_weights
+from arctic_platform.model.implementations.debug.config import maybe_truncate_hidden_layers
+from arctic_platform.model.implementations.moe.preserved_weights import capture_prediction_weights
 from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.router_replay_recompute import install_self_router_replay
@@ -136,6 +136,7 @@ def _patch_qwen3_5_linear_attn_varlen():
         Qwen3_5TextModel,
         apply_mask_to_padding_states,
     )
+    from .models.qwen3_5_moe.modeling_qwen3_5_moe import torch_chunk_gated_delta_rule
 
     if getattr(Qwen3_5GatedDeltaNet.forward, "_prl_varlen_patched", False):
         return
@@ -154,7 +155,7 @@ def _patch_qwen3_5_linear_attn_varlen():
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if self.causal_conv1d_fn is not None:
+        if self.causal_conv1d_fn is not None and mixed_qkv.is_cuda:
             seg_lens = cu_seqlens[1:] - cu_seqlens[:-1]
             seq_idx = torch.repeat_interleave(
                 torch.arange(seg_lens.numel(), dtype=torch.int32, device=hidden_states.device),
@@ -186,11 +187,15 @@ def _patch_qwen3_5_linear_attn_varlen():
 
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        gated_delta_rule = self.chunk_gated_delta_rule
+        if not query.is_cuda and gated_delta_rule is not torch_chunk_gated_delta_rule:
+            # HF's torch fallback does not isolate packed sequences.
+            gated_delta_rule = torch_chunk_gated_delta_rule
         query, key = repeat_query_key_for_value_heads(
-            query, key, self.num_k_heads, self.num_v_heads, self.chunk_gated_delta_rule
+            query, key, self.num_k_heads, self.num_v_heads, gated_delta_rule
         )
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
+        core_attn_out, _ = gated_delta_rule(
             query,
             key,
             value,
@@ -414,18 +419,7 @@ def get_model(
 
     logger.debug(f"Loaded model config ({model_config.to_dict()})")
 
-    if config.debug.num_layers is not None:
-        # VLM configs nest num_hidden_layers under text_config
-        target_config = getattr(model_config, "text_config", model_config)
-        num_hidden_layers = min(config.debug.num_layers, target_config.num_hidden_layers)
-        logger.warning(
-            f"Setting the number of layers to {config.debug.num_layers} in the model config. This means "
-            f"{target_config.num_hidden_layers - num_hidden_layers} layers will not be loaded."
-        )
-        target_config.num_hidden_layers = num_hidden_layers
-        # Truncate layer_types too: a strict validator requires num_hidden_layers == len(layer_types).
-        if getattr(target_config, "layer_types", None) is not None:
-            target_config.layer_types = target_config.layer_types[:num_hidden_layers]
+    maybe_truncate_hidden_layers(model_config, config.debug, logger)
 
     # Determine the implementation to use
     custom_vlm_cls = get_custom_vlm_cls(model_config) if is_vlm_arch else None
@@ -562,8 +556,7 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
         )
         snapshot_path = Path(config.name)
 
-    capture_mtp_weights(model, snapshot_path)
-    capture_auxiliary_weights(model, snapshot_path)
+    capture_prediction_weights(model, snapshot_path)
 
     # Dynamically convert between different weight formats if needed.
     conversion = None

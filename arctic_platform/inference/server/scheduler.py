@@ -13,7 +13,13 @@ from typing import Any, Hashable
 
 import ray
 from arctic_platform.inference.server.chat import ChatPrompt
-from arctic_platform.inference.server.streaming import ClientStream, MAX_WORKER_STREAMS, StreamLimits, validate_request
+from arctic_platform.inference.server.media_prompts import is_media_prompt
+from arctic_platform.inference.server.streaming import (
+    MAX_WORKER_STREAMS,
+    ClientStream,
+    RetiredStreams,
+    admit_stream,
+)
 from arctic_platform.inference.server.token_prompts import is_token_tensor
 
 from arctic_platform.inference.server.metrics import RequestRecord, _BoundedDeque
@@ -108,13 +114,22 @@ def _compute_prefix_hash(prompt: Any) -> int:
 
     A tensor prompt hashes its int32 bytes, so the same tokens route the same
     way whatever integer dtype they arrive in. It hashes differently from the
-    same tokens sent as a list.
+    same tokens sent as a list. A media prompt hashes its ``prompt_token_ids``.
     """
     if isinstance(prompt, ChatPrompt):
         # Already validated as plain JSON.
         return hash(json.dumps(asdict(prompt), sort_keys=True))
     if isinstance(prompt, str):
         return hash(prompt)
+    if is_media_prompt(prompt):
+        # Hash the token ids alone: ``tuple(prompt)`` of a dict is its keys, the
+        # same for every media prompt, and the pixels are not hashable here.
+        # Tensor ids hash as their list, so a media prompt routes the same way
+        # whichever form its ids arrive in.
+        token_ids = prompt.get("prompt_token_ids")
+        if is_token_tensor(token_ids):
+            token_ids = token_ids.tolist()
+        return hash(tuple(token_ids if token_ids is not None else ()))
     if is_token_tensor(prompt):
         import torch
 
@@ -156,9 +171,7 @@ class Scheduler:
         self._waiting: deque[_Request] = deque()
         self._next_id = 0
         self._streams = {}
-        self._stream_retired = OrderedDict()
-        # Retired streams whose engine cleanup never confirmed; pruned with _stream_retired.
-        self._stream_retired_unconfirmed = set()
+        self._stream_retired = RetiredStreams()
         self._paused = False
         self._stopped = False
         self._wake = asyncio.Event()
@@ -215,45 +228,20 @@ class Scheduler:
     def stream_generate(self, request_id, prompt, sampling_params=None, *, limits=None, routing_key=None, strict=False):
         if self._stopped:
             raise RuntimeError("Scheduler is stopped")
-        if not isinstance(request_id, str) or not 0 < len(request_id) <= 128:
-            raise ValueError("request_id must contain 1..128 characters")
-        self._prune_retired_streams()
-        if request_id in self._streams or request_id in self._stream_retired:
-            raise ValueError("Duplicate or recently retired request_id")
-        prompt, params = validate_request(prompt, sampling_params)
-        limits = limits or StreamLimits()
-        if not isinstance(limits, StreamLimits):
-            raise TypeError("limits must be StreamLimits")
+        prompt, params, limits = admit_stream(
+            request_id, prompt, sampling_params, limits, (self._streams, self._stream_retired)
+        )
         future = asyncio.get_running_loop().create_future()
         request = self._request(prompt, params, future, routing_key, strict)
         stream = ClientStream(self, request_id, request, params, limits)
         self._streams[request_id] = stream
         return stream
 
-    def _prune_retired_streams(self):
-        cutoff = time.monotonic() - 3600
-        while self._stream_retired:
-            oldest = next(iter(self._stream_retired.values()))
-            if oldest > cutoff and len(self._stream_retired) <= 100000:
-                break
-            request_id, _ = self._stream_retired.popitem(last=False)
-            self._stream_retired_unconfirmed.discard(request_id)
-
-    def _retire_stream(self, request_id, cleanup_unconfirmed=False):
-        self._stream_retired[request_id] = time.monotonic()
-        if cleanup_unconfirmed:
-            self._stream_retired_unconfirmed.add(request_id)
-        self._stream_retired.move_to_end(request_id)
-        self._prune_retired_streams()
-
     async def abort(self, request_id):
-        self._prune_retired_streams()
         stream = self._streams.get(request_id)
         if stream is not None:
             return await stream.abort()
-        if request_id in self._stream_retired_unconfirmed:
-            return {"status": "cleanup_unconfirmed"}
-        return {"status": "already_terminal" if request_id in self._stream_retired else "not_found"}
+        return self._stream_retired.abort_status(request_id)
 
     async def abort_streams(self, worker_idx=None):
         worker = self._workers[worker_idx] if worker_idx is not None else None
@@ -348,6 +336,10 @@ class Scheduler:
         for ws in self._workers:
             if ws.handle is handle and ws.record_death(error):
                 self._notify()
+
+    def dead_worker_indices(self) -> list[int]:
+        """Indices of the workers whose actor or engine died."""
+        return [i for i, ws in enumerate(self._workers) if ws.death is not None]
 
     def mark_worker_unavailable(self, idx: int) -> None:
         self._check_idx(idx)
@@ -555,7 +547,8 @@ class Scheduler:
                 return True
             return False
         try:
-            future = ws.handle.generate.remote(req.prompt, req.sampling_params).as_future()
+            ref = ws.handle.generate.remote(req.prompt, req.sampling_params)
+            future = ref.as_future()
         except Exception as exc:
             ws.active_requests -= 1
             ws.release_key(req)
@@ -563,6 +556,13 @@ class Scheduler:
             return True
         ws.inflight.add(future)
         future.add_done_callback(functools.partial(self._done, req, ws, time.time()))
+
+        def cancel_call(caller: asyncio.Future) -> None:
+            # A weight update may already have cancelled the local wait while the engine is still decoding.
+            if caller.cancelled() and (not future.done() or future.cancelled()):
+                ray.cancel(ref, recursive=False)
+
+        req.future.add_done_callback(cancel_call)
         return True
 
     def _done(self, req: _Request, ws: WorkerState, submitted_time: float, future: asyncio.Future) -> None:
@@ -572,7 +572,9 @@ class Scheduler:
         died = False
         if future.cancelled():
             error: BaseException | None = RuntimeError("Request cancelled for weight update")
-        elif (error := future.exception()) is not None:
+        elif (error := future.exception()) is not None and not (
+            req.future.cancelled() and isinstance(error, ray.exceptions.TaskCancelledError)
+        ):
             logger.warning(
                 "Worker %d generate failed for request %d: %s: %s",
                 req.worker_idx, req.id, type(error).__name__, error, exc_info=error,
@@ -591,6 +593,9 @@ class Scheduler:
         self._drain()
 
     def _finish(self, req: _Request, submitted_time: float, result: Any) -> None:
+        if isinstance(result, dict):
+            # The pool index that served the request: the replica_id of drain_metrics.
+            result["replica_id"] = req.worker_idx
         if not req.future.done():
             req.future.set_result(result)
         if isinstance(result, dict):
@@ -622,7 +627,7 @@ class Scheduler:
           * ``requests``: list of :class:`RequestRecord` dicts (one per
             generation call completed since the last drain).
           * ``replicas``: snapshots, lifetime engine totals, speculative-decoding
-            counters, and replay-cache counters.
+            counters, replay-cache counters, and host memory.
 
         Calling this is idempotent and does not block scheduling.
         """
@@ -645,6 +650,7 @@ class Scheduler:
                 "engine_totals": res.get("engine_totals", {}),
                 "spec_decoding": res.get("spec_decoding", {}),
                 "action_mask_replay_cache": res.get("action_mask_replay_cache", {}),
+                "host_memory": res.get("host_memory", {}),
             })
 
         requests_payload = [r.to_dict() for r in self._request_records.drain()]

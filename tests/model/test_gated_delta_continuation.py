@@ -17,6 +17,9 @@
 
 from __future__ import annotations
 
+import copy
+import types
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -74,6 +77,15 @@ def reference_rule(
         finals.append(state)
     output = torch.stack(outputs).unsqueeze(0).to(v.dtype)
     return output, (torch.stack(finals) if output_final_state else None)
+
+
+def grouped_reference_rule(q, k, v, *args, **kwargs):
+    """``reference_rule`` posing as FLA's chunk rule: the adapter hands it q/k un-repeated, as it does FLA."""
+    assert q.shape[2] < v.shape[2], "q and k were repeated to the value heads"
+    return reference_rule(q, k, v, *args, **kwargs)
+
+
+grouped_reference_rule.__module__ = "fla.ops.gated_delta_rule.chunk"
 
 
 class Mixer(torch.nn.Module):
@@ -300,7 +312,7 @@ class FakeGatedNorm(torch.nn.Module):
 class FakeGatedDeltaNet(torch.nn.Module):
     """Shaped like transformers' Qwen3.5 / Qwen3-Next GatedDeltaNet; the stock forward reads ``cu_seq_lens_q``."""
 
-    def __init__(self, fused=False):
+    def __init__(self, fused=False, grouped_rule=False):
         super().__init__()
         self.conv_kernel_size = KERNEL
         self.num_k_heads, self.num_v_heads = KEY_HEADS, VALUE_HEADS
@@ -320,7 +332,7 @@ class FakeGatedDeltaNet(torch.nn.Module):
         self.norm = FakeGatedNorm()
         self.out_proj = torch.nn.Linear(VALUE_HEADS * VALUE_DIM, HIDDEN, bias=False)
         self.causal_conv1d_fn = None
-        self.chunk_gated_delta_rule = reference_rule
+        self.chunk_gated_delta_rule = grouped_reference_rule if grouped_rule else reference_rule
         self.stock_calls = 0
 
     def fix_query_key_value_ordering(self, qkvz, ba):
@@ -336,6 +348,7 @@ class FakeGatedDeltaNet(torch.nn.Module):
         return q, k, v, z, b.reshape(batch, tokens, VALUE_HEADS), a.reshape(batch, tokens, VALUE_HEADS)
 
     def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
+        kwargs.pop("cache", None)
         self.stock_calls += 1
         batch, tokens, _ = hidden_states.shape
         if hasattr(self, "in_proj_qkvz"):
@@ -366,9 +379,9 @@ class FakeGatedDeltaNet(torch.nn.Module):
 
 
 class FakeHybrid(torch.nn.Module):
-    def __init__(self, fused=False):
+    def __init__(self, fused=False, grouped_rule=False):
         super().__init__()
-        self.linear_attn = FakeGatedDeltaNet(fused)
+        self.linear_attn = FakeGatedDeltaNet(fused, grouped_rule)
 
     def forward(self, hidden_states, **kwargs):
         return self.linear_attn(hidden_states=hidden_states, cache_params=None, attention_mask=None, **kwargs)
@@ -503,6 +516,40 @@ def test_sharing_refuses_an_unadapted_gated_delta_net():
             pass
 
 
+def test_sharing_refuses_a_module_whose_forward_was_replaced_after_the_adapter(verified_kernels):
+    from arctic_platform.common.packing.layout import using_layout
+
+    hidden, mask, input_ids = _rows([70, 66], [64], [[0, 1]])
+    layout = PackedLayout.build(mask, [[0, 1]], [64], input_ids=input_ids)
+    model = _hybrid()
+    with using_layout(model, layout):
+        pass
+    copied = copy.deepcopy(model)
+    with using_layout(copied, layout):
+        pass
+    model.linear_attn.forward = lambda *args, **kwargs: None
+    with pytest.raises(ValueError, match="forward was replaced after the prefix-continuation adapter"):
+        with using_layout(model, layout):
+            pass
+
+
+def test_head_parallel_rule_refuses_no_process_group():
+    q = torch.zeros(1, 4, 2, 3)
+    with pytest.raises(ValueError, match="needs an SP process group"):
+        gated_delta_net.head_parallel_gated_delta_rule(
+            reference_rule,
+            q,
+            q,
+            q,
+            torch.zeros(1, 4, 2),
+            torch.zeros(1, 4, 2),
+            process_group=None,
+            global_cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+            num_key_heads=2,
+            num_value_heads=2,
+        )
+
+
 def test_sharing_refuses_fallback_kernels():
     from arctic_platform.common.packing.layout import using_layout
 
@@ -513,19 +560,82 @@ def test_sharing_refuses_fallback_kernels():
             pass
 
 
+def test_unverified_kernel_release_warns_once_and_still_runs(monkeypatch, caplog):
+    def fla_rule(q, k, v, g, beta, *, initial_state=None, output_final_state=False, cu_seqlens=None):
+        pass
+
+    def causal_conv1d_fn(x, weight, bias=None, activation=None, seq_idx=None):
+        pass
+
+    fla_rule.__module__ = "fla.ops.gated_delta_rule.chunk"
+    installed = {"fla-core": "0.6.0", "flash-linear-attention": "0.6.0", "causal-conv1d": "1.8.0"}
+    monkeypatch.setattr(gated_delta_net, "_installed_version", installed.get)
+    monkeypatch.setattr(gated_delta_net, "_WARNED_KERNEL_VERSIONS", set())
+    with caplog.at_level("WARNING", logger=gated_delta_net.__name__):
+        for _ in range(2):
+            assert gated_delta_net.prefix_continuation_kernel_blocker(causal_conv1d_fn, fla_rule) is None
+    warnings = [record.getMessage() for record in caplog.records if record.name == gated_delta_net.__name__]
+    assert len(warnings) == 1
+    assert "verified on causal-conv1d 1.7.0, found 1.8.0" in warnings[0]
+
+
 def _sharing_rows():
     hidden, mask, input_ids = _rows([70, 66], [64], [[0, 1]])
     return hidden, PackedLayout.build(mask, [[0, 1]], [64], input_ids=input_ids)
 
 
-def test_sp1_adapter_refuses_cached_state_under_a_sharing_layout(verified_kernels):
+@pytest.mark.parametrize("name", ["cache", "cache_params"])
+def test_sp1_adapter_refuses_cached_state_under_a_sharing_layout(verified_kernels, name):
     from arctic_platform.common.packing.layout import using_layout
 
     hidden, layout = _sharing_rows()
     model = _hybrid()
     with using_layout(model, layout):
         with pytest.raises(RuntimeError, match="cached recurrent"):
-            model.linear_attn(layout.pack(hidden).unsqueeze(0), cache_params=object())
+            model.linear_attn(layout.pack(hidden).unsqueeze(0), **{name: object()})
+
+
+@pytest.mark.parametrize("name", ["cache", "cache_params"])
+def test_sp1_adapter_runs_the_stock_forward_with_a_cache_and_an_unshared_stash(verified_kernels, name):
+    from arctic_platform.common.packing.layout import using_layout
+
+    hidden, layout = _sharing_rows()
+    unshared = PackedLayout.build(layout.row_index.ge(0).long(), [[0], [1]], [0, 0])
+    model = _hybrid()
+    with using_layout(model, unshared):
+        model.linear_attn(unshared.pack(hidden).unsqueeze(0), cu_seq_lens_q=unshared.cu_seqlens, **{name: object()})
+    assert model.linear_attn.stock_calls == 1
+
+
+def test_sp1_adapter_runs_the_stock_forward_on_an_unshared_call_when_the_kernels_cannot_continue(monkeypatch):
+    from arctic_platform.common.packing.layout import using_layout
+
+    hidden, layout = _sharing_rows()
+    unshared = PackedLayout.build(layout.row_index.ge(0).long(), [[0], [1]], [0, 0])
+    packed = unshared.pack(hidden).unsqueeze(0)
+    model = _hybrid()
+    reason = "prefix sharing needs causal-conv1d's causal_conv1d_fn with seq_idx"
+    monkeypatch.setattr(gated_delta_net, "prefix_continuation_kernel_blocker", lambda conv, rule: reason)
+    with using_layout(model, unshared):
+        model.linear_attn(packed, cu_seq_lens_q=unshared.cu_seqlens)
+    assert model.linear_attn.stock_calls == 1
+
+
+@pytest.mark.parametrize("model_name", ["qwen3_5", "qwen3_5_moe", "qwen3_next"])
+def test_adapter_reads_the_cache_argument_name_the_installed_transformers_uses(model_name):
+    import importlib
+    import inspect
+
+    from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _CACHE_ARGUMENT_NAMES
+
+    modeling = importlib.import_module(f"transformers.models.{model_name}.modeling_{model_name}")
+    (cls,) = [
+        value for name, value in vars(modeling).items() if name.endswith("GatedDeltaNet") and isinstance(value, type)
+    ]
+    forward = cls.forward
+    # The first parameter after hidden_states carries the cache; a rename the adapter does not read would
+    # let a cached call take the packed path.
+    assert list(inspect.signature(forward).parameters)[2] in _CACHE_ARGUMENT_NAMES
 
 
 def test_sp1_adapter_without_a_stash_refuses_inside_another_models_sharing_context(verified_kernels):
@@ -571,7 +681,56 @@ def test_sp_boundary_wrapper_reads_its_own_stash_inside_another_sharing_context(
             backbone.forward(position_ids=positions)
 
 
-def _sp2_worker(rank, rendezvous, lengths, shared):
+def test_context_parallel_backbones_use_their_own_stash_for_global_boundaries(verified_kernels, monkeypatch):
+    """The positive path: a backbone with its own unshared stash, inside another model's sharing context."""
+    from arctic_platform.common.packing.layout import using_layout
+    from arctic_platform.model.implementations.glm53 import context_parallel as glm53_cp
+    from arctic_platform.model.implementations.moe import sequence_parallel as moe_sp
+    from arctic_platform.model.implementations.qwen38 import context_parallel as qwen38_cp
+
+    monkeypatch.setattr(qwen38_cp.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(qwen38_cp, "gather_packed_positions", lambda positions, group: positions)
+    monkeypatch.setattr(qwen38_cp, "build_gated_delta_net_cp_context", lambda **kwargs: None)
+    monkeypatch.setattr(moe_sp, "gather_packed_positions", lambda positions, group: positions)
+    monkeypatch.setattr(glm53_cp, "_gather_sequence_no_grad", lambda tensor, group: tensor)
+    _, sharing = _sharing_rows()
+    # Positions that do not start at 0, so only the stash gives the right segments.
+    own = PackedLayout.build(
+        torch.ones(2, 3, dtype=torch.long), [[0], [1]], [0, 0], torch.tensor([[5, 6, 7], [2, 3, 4]])
+    )
+    positions = own.position_ids.unsqueeze(0)
+    expected = own.cu_seqlens.int()
+
+    qwen38_backbone, qwen38_linear = torch.nn.Module(), torch.nn.Module()
+    qwen38_linear.conv_kernel_size = 4
+    qwen38_backbone.forward = lambda *args, **kwargs: None
+    qwen38_cp._wrap_backbone_forward(qwen38_backbone, [qwen38_linear], "cp-group")
+
+    glm53_backbone, glm53_module = torch.nn.Module(), torch.nn.Module()
+    glm53_backbone.forward = lambda *args, **kwargs: None
+    glm53_backbone._cp_world_size, glm53_backbone._cp_group = 1, None
+    glm53_cp._wrap_backbone_forward(glm53_backbone, [glm53_module])
+
+    moe_backbone, moe_softmax, moe_linear = torch.nn.Module(), torch.nn.Module(), torch.nn.Module()
+    moe_backbone.forward = types.MethodType(
+        moe_sp._make_backbone_sp_forward(lambda **kwargs: None, "sp-group", [moe_softmax], [moe_linear], []),
+        moe_backbone,
+    )
+
+    with using_layout(_hybrid(), sharing):
+        with using_layout(qwen38_backbone, own):
+            qwen38_backbone.forward(position_ids=positions)
+        with using_layout(glm53_backbone, own):
+            glm53_backbone.forward(input_ids=positions, position_ids=positions)
+        with using_layout(moe_backbone, own):
+            moe_backbone.forward(position_ids=positions)
+    torch.testing.assert_close(getattr(qwen38_linear, qwen38_cp._GLOBAL_CU_SEQLENS).int(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(getattr(glm53_module, glm53_cp._GLOBAL_CU_SEQLENS).int(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(moe_softmax._sp_cu_seqlens.int(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(moe_linear._dss_sp_global_cu_seqlens.int(), expected, rtol=0, atol=0)
+
+
+def _sp2_worker(rank, rendezvous, lengths, shared, fused, stock_numerics):
     """SP=2 adapter vs the SP=1 adapter on the whole packed call: outputs and parameter gradients summed over ranks."""
     from datetime import timedelta
 
@@ -591,15 +750,21 @@ def _sp2_worker(rank, rendezvous, lengths, shared):
         torch.manual_seed(2)
         weight = torch.randn(1, layout.num_tokens, HIDDEN, dtype=torch.float64)
 
-        reference = _hybrid()
+        torch.manual_seed(1)
+        reference = FakeHybrid(fused, grouped_rule=not stock_numerics).double()
+        gated_delta_net._adapt_gated_delta_net_module(
+            reference.linear_attn, None, fp32_beta=False, stock_numerics=stock_numerics
+        )
         with using_layout(reference, layout):
             want = reference(packed, cu_seq_lens_q=layout.cu_seqlens)
             want_grads = _grads(reference, [want[0]], [weight[0]])
 
         torch.manual_seed(1)
-        model = FakeHybrid().double()
+        model = FakeHybrid(fused, grouped_rule=not stock_numerics).double()
         group = dist.group.WORLD
-        gated_delta_net._adapt_gated_delta_net_module(model.linear_attn, group, fp32_beta=False, stock_numerics=True)
+        gated_delta_net._adapt_gated_delta_net_module(
+            model.linear_attn, group, fp32_beta=False, stock_numerics=stock_numerics
+        )
         gated_delta_net._install_global_boundary_wrapper(model, [model.linear_attn], group)
         window = slice(rank * layout.num_tokens // 2, (rank + 1) * layout.num_tokens // 2)
         with using_layout(model, layout):
@@ -626,6 +791,35 @@ def _sp2_worker(rank, rendezvous, lengths, shared):
     [([70, 66, 72], 64), ([104, 94], 64), ([70, 66], 0)],
     ids=["root-crosses-ranks", "continuation-crosses-ranks", "unshared-row-crosses-ranks"],
 )
-def test_sp2_adapter_matches_sp1_with_segments_crossing_ranks(tmp_path, lengths, shared):
+@pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
+@pytest.mark.parametrize("stock_numerics", [True, False], ids=["stock-numerics", "grouped-heads"])
+def test_sp2_adapter_matches_sp1_with_segments_crossing_ranks(tmp_path, lengths, shared, fused, stock_numerics):
+    """``grouped-heads`` is production SP>1 (FLA-style rule, no Q/K repeat); ``stock-numerics`` is the SP=1 adapter."""
     rendezvous = (tmp_path / "rendezvous").as_uri()
-    torch.multiprocessing.spawn(_sp2_worker, args=(rendezvous, lengths, shared), nprocs=2, join=True)
+    torch.multiprocessing.spawn(
+        _sp2_worker, args=(rendezvous, lengths, shared, fused, stock_numerics), nprocs=2, join=True
+    )
+
+
+def test_context_parallel_backbones_read_their_own_stash_inside_a_sharing_context(verified_kernels, monkeypatch):
+    """Qwen3.8 and GLM-5.3 rebuild global boundaries from gathered positions; another model's layout is not theirs."""
+    from arctic_platform.common.packing.layout import using_layout
+    from arctic_platform.model.implementations.glm53 import context_parallel as glm53_cp
+    from arctic_platform.model.implementations.qwen38 import context_parallel as qwen38_cp
+
+    monkeypatch.setattr(qwen38_cp.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(qwen38_cp, "gather_packed_positions", lambda positions, group: positions)
+    monkeypatch.setattr(glm53_cp, "_gather_sequence_no_grad", lambda tensor, group: tensor)
+    _, sharing = _sharing_rows()
+    positions = sharing.position_ids.unsqueeze(0)
+    qwen38_backbone, glm53_backbone = torch.nn.Module(), torch.nn.Module()
+    qwen38_backbone.forward = lambda *args, **kwargs: None
+    glm53_backbone.forward = lambda *args, **kwargs: None
+    glm53_backbone._cp_world_size, glm53_backbone._cp_group = 1, None
+    qwen38_cp._wrap_backbone_forward(qwen38_backbone, [], "cp-group")
+    glm53_cp._wrap_backbone_forward(glm53_backbone, [])
+    with using_layout(_hybrid(), sharing):
+        with pytest.raises(ValueError, match="no PackedLayout stashed"):
+            qwen38_backbone.forward(position_ids=positions)
+        with pytest.raises(ValueError, match="no PackedLayout stashed"):
+            glm53_backbone.forward(input_ids=positions, position_ids=positions)
