@@ -17,6 +17,7 @@
 
 import ast
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -276,7 +277,9 @@ def test_router_observer_close_failure_cannot_prevent_native_worker_destroy(_con
     source = Path(__file__).resolve().parents[2] / "arctic_platform/common/deepspeed_worker.py"
     worker_class = next(node for node in ast.parse(source.read_text()).body if isinstance(node, ast.ClassDef))
     method = next(node for node in worker_class.body if isinstance(node, ast.FunctionDef) and node.name == "destroy")
+    monkeypatch.delitem(sys.modules, "arctic_platform.model.implementations.moe.distributed.deepep_v2", raising=False)
     namespace = {
+        "sys": sys,
         "maybe_finish_router_replay_after_destroy": evidence.maybe_finish_router_replay_after_destroy,
         "dist": SimpleNamespace(is_initialized=lambda: True, destroy_process_group=lambda: events.append("group")),
     }

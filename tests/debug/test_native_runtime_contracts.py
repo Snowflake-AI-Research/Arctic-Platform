@@ -98,7 +98,7 @@ def test_native_loader_has_no_reduced_fixture_dependency():
         assert "reduced_fixture_mtp" not in (ROOT / relative).read_text()
 
 
-@pytest.mark.parametrize("failure", ["sender", "group", None])
+@pytest.mark.parametrize("failure", ["sender", "buffers", "group", None])
 def test_worker_destroy_keeps_native_cleanup_on_each_failure(monkeypatch, failure):
     events = []
     error = RuntimeError("native cleanup failure")
@@ -108,7 +108,10 @@ def test_worker_destroy_keeps_native_cleanup_on_each_failure(monkeypatch, failur
         if failure == phase:
             raise error
 
+    module = SimpleNamespace(release_buffers=lambda: cleanup("buffers"))
+    monkeypatch.setitem(sys.modules, "arctic_platform.model.implementations.moe.distributed.deepep_v2", module)
     namespace = {
+        "sys": sys,
         "maybe_finish_router_replay_after_destroy": training.maybe_finish_router_replay_after_destroy,
         "maybe_release_lora_worker": lambda worker: None,
         "dist": SimpleNamespace(
@@ -128,7 +131,7 @@ def test_worker_destroy_keeps_native_cleanup_on_each_failure(monkeypatch, failur
         assert raised.value is error
     else:
         assert destroy(worker)
-    assert events == ["sender", "group"]
+    assert events == ["sender", "buffers", "group"]
     assert worker._weight_sender is worker.engine is worker._gpu_mem_preallocation is None
 
 
