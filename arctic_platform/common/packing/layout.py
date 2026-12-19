@@ -423,6 +423,10 @@ class PackedLayout:
             roots.append((rows[0], 0, n, -1))
             for row in rows:
                 conts.append((row, n, int(cols[row].numel()), parent))
+        if not conts:
+            # Nothing shares (every group is a singleton or has sharing switched off): rows keep their own order, so
+            # an unshared layout packs as pack_microbatch does whatever order the plan listed the groups in.
+            roots.sort(key=lambda root: root[0])
         segments = roots + conts
         lengths = torch.tensor([end - start for _, start, end, _ in segments], dtype=torch.int32)
         cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
