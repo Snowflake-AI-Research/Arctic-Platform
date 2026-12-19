@@ -1065,7 +1065,7 @@ class MoE(nn.Module):
             and torch.is_grad_enabled()
             and self.combine_replay is not None
         )
-        if self.combine_replay is not None and self.ep_comm_backend in ("uccl", "deepep"):
+        if self.combine_replay is not None and self.ep_comm_backend in ("uccl", "deepep", "deepep_v2"):
             self.combine_replay.start()
             combine_kwargs["replay"] = self.combine_replay
 
