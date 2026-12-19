@@ -430,6 +430,21 @@ def video_as_frames(
         )
     if not all(_is_bytes(video) for video in videos):
         raise ValueError("a video served as frames must be sent as encoded bytes")
+    uuids = prompt.get("multi_modal_uuids")
+    served_uuids = dict(uuids) if uuids is not None else None
+    image_uuids = None
+    if served_uuids is not None:
+        for modality, items in (("image", images), ("video", videos)):
+            values = served_uuids.pop(modality, None)
+            if values is None:
+                continue
+            values = [values] if isinstance(values, str) else list(values)
+            if len(values) != len(items):
+                raise ValueError(
+                    f"multi_modal_uuids[{modality!r}] has {len(values)} entries for {len(items)} items"
+                )
+            if modality == "image":
+                image_uuids = iter(values)
     decoded = decode_media({**prompt, "multi_modal_data": {"video": videos}}, media_io_kwargs)
     frames = [_video_frames(item, index) for index, item in enumerate(decoded["multi_modal_data"]["video"])]
 
@@ -438,17 +453,26 @@ def video_as_frames(
 
     ids: list[int] = []
     ordered: list[Any] = []
+    ordered_uuids: list[Any] = []
     next_image, next_video = iter(images), iter(frames)
     for token in token_ids:
         if token == video_token_id:
             pngs, indices, fps = next(next_video)
             ids.extend(frames_prompt_ids(indices, fps, image_token_id, encode))
             ordered.extend(pngs)
+            if image_uuids is not None:
+                ordered_uuids.extend([None] * len(pngs))
         else:
             ids.append(token)
             if token == image_token_id:
                 ordered.append(next(next_image))
+                if image_uuids is not None:
+                    ordered_uuids.append(next(image_uuids))
     served = {**prompt, "prompt_token_ids": ids, "multi_modal_data": {**media, "image": ordered}}
+    if served_uuids is not None:
+        if image_uuids is not None:
+            served_uuids["image"] = ordered_uuids
+        served["multi_modal_uuids"] = served_uuids
     return decode_media(served, media_io_kwargs)
 
 
