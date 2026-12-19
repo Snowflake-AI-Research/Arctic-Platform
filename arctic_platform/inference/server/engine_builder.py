@@ -865,15 +865,45 @@ def _reasoning_parser(reasoning_parser_name: str | None, llm: Any) -> Any:
 
 
 async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
+    from safetensors import safe_open
     from vllm.lora.request import LoRARequest
 
+    from arctic_platform.common.peft import expert_lora_refusal
+    from arctic_platform.common.peft import predates_served_expert_layout
+    from arctic_platform.common.peft import unbound_lora_refusal
+    from arctic_platform.inference.server.weight_sync.receiver import is_3d_lora_weight
+
+    served_path, served_dir = await _served_checkpoint_lora_path(llm, lora_path)
+    weights_path = os.path.join(served_path, "adapter_model.safetensors")
     cfg_path = os.path.join(lora_path, "adapter_config.json")
+    names: list[str] = []
+    if os.path.isfile(weights_path):
+        with safe_open(weights_path, framework="pt") as handle:
+            names = list(handle.keys())
+    support_per_rank = await llm.collective_rpc("served_expert_lora_support")
+    inkling2 = str(support_per_rank[0].get("architecture") or "").startswith("Inkling2")
+    if inkling2:
+        stale = predates_served_expert_layout(names)
+        if stale:
+            raise RuntimeError(
+                f"LoRA adapter {lora_path} predates the served Inkling 2 expert layout (tensor {stale} is PEFT's "
+                "nested expert name, not experts.w13_weight / experts.w2_weight): re-save it from the trainer "
+                "checkpoint with the current save_peft_adapters"
+            )
+    # Refuse before add_lora: vLLM's own error for experts that take no LoRA only lists the expected modules.
+    for rank_support in support_per_rank:
+        refusal = expert_lora_refusal(lora_path, names, rank_support)
+        if refusal:
+            raise RuntimeError(refusal)
     is_3d = False
-    if os.path.isfile(cfg_path):
+    if inkling2 and names:
+        # The 3D layout is LoRA weight sync's call on the same tensor names, not target_parameters: Inkling 2 serves
+        # its experts under its own names (w13_weight / w2_weight), 3D tensors in 2D mode.
+        is_3d = is_3d_lora_weight(names)
+    elif os.path.isfile(cfg_path):
         with open(cfg_path) as f:
             adapter_cfg = json.load(f)
         is_3d = bool(isinstance(adapter_cfg, dict) and adapter_cfg.get("target_parameters"))
-    served_path, served_dir = await _served_checkpoint_lora_path(llm, lora_path)
     request = LoRARequest(
         lora_name="default",
         lora_int_id=1,
@@ -887,11 +917,9 @@ async def _load_checkpoint_lora(llm: Any, lora_path: str) -> CheckpointLora:
     # vLLM only checks leaf names on load; a module that matches no served layer is silently dropped.
     unbound_per_rank = await llm.collective_rpc("unbound_lora_modules", args=(1,))
     never_bound = set.intersection(*(set(names) for names in unbound_per_rank)) if unbound_per_rank else set()
-    if never_bound:
-        raise RuntimeError(
-            f"LoRA adapter {lora_path} has {len(never_bound)} module(s) that match no served module, "
-            f"e.g. {sorted(never_bound)[:3]}"
-        )
+    refusal = unbound_lora_refusal(lora_path, never_bound)
+    if refusal:
+        raise RuntimeError(refusal)
     if served_dir is not None:
         # vLLM may reload the adapter from here after an LRU eviction, so it lives as long as the engine.
         weakref.finalize(llm, served_dir.cleanup)
@@ -906,18 +934,66 @@ async def _served_checkpoint_lora_path(
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    from arctic_platform.common.peft import INKLING2_EXPERT_LORA_METADATA
+    from arctic_platform.common.peft import inkling2_served_lora_tensors
+    from arctic_platform.common.peft import reshape_expert_lora
+
     weights_path = os.path.join(lora_path, "adapter_model.safetensors")
     if not os.path.isfile(weights_path):
         return lora_path, None
     with safe_open(weights_path, framework="pt") as handle:
         names = list(handle.keys())
+        metadata = handle.metadata() or {}
+        expert_map_json = metadata.pop(INKLING2_EXPERT_LORA_METADATA, None)
+        tensors = None
+        if expert_map_json is not None:
+            expert_map = json.loads(expert_map_json)
+            if not isinstance(expert_map, dict) or not set(expert_map).issubset(names):
+                raise ValueError(f"Invalid Inkling 2 expert adapter metadata in {lora_path}")
+            unpacked = {}
+            for name in names:
+                tensor = handle.get_tensor(name)
+                if name in expert_map:
+                    entry = expert_map[name]
+                    if (
+                        not isinstance(entry, list)
+                        or len(entry) != 3
+                        or not isinstance(entry[0], str)
+                        or entry[1] not in ("A", "B")
+                        or type(entry[2]) is not int
+                        or entry[2] <= 0
+                    ):
+                        raise ValueError(f"Invalid Inkling 2 expert adapter mapping for {name}")
+                    export_name, kind, rank = entry
+                    tensor = reshape_expert_lora(tensor, kind, rank, label=name)
+                else:
+                    export_name = name
+                if export_name in unpacked:
+                    raise ValueError(f"Inkling 2 expert adapter names collide: {export_name}")
+                unpacked[export_name] = tensor
+            tensors = dict(inkling2_served_lora_tensors(unpacked.items()))
+            names = list(tensors)
         served = (await llm.collective_rpc("served_lora_names", args=(names,)))[0]
-        if served == names:
+        if served == names and tensors is None:
             return lora_path, None
-        tensors = {served_name: handle.get_tensor(name) for name, served_name in zip(names, served)}
-        metadata = handle.metadata()
+        if len(served) != len(names) or len(set(served)) != len(served):
+            raise ValueError(f"Checkpoint LoRA names collide when remapped for {lora_path}")
+        tensors = {
+            served_name: tensors[name] if tensors is not None else handle.get_tensor(name)
+            for name, served_name in zip(names, served)
+        }
     served_dir = tempfile.TemporaryDirectory(prefix="arctic-checkpoint-lora-")
-    shutil.copy(os.path.join(lora_path, "adapter_config.json"), served_dir.name)
+    config_path = os.path.join(lora_path, "adapter_config.json")
+    if expert_map_json is None:
+        shutil.copy(config_path, served_dir.name)
+    else:
+        with open(config_path) as f:
+            config = json.load(f)
+        config["target_modules"] = sorted(
+            {name.split(".lora_", 1)[0].rsplit(".", 1)[-1] for name in tensors if ".lora_" in name}
+        )
+        with open(os.path.join(served_dir.name, "adapter_config.json"), "w") as f:
+            json.dump(config, f, indent=2, sort_keys=True)
     save_file(tensors, os.path.join(served_dir.name, "adapter_model.safetensors"), metadata=metadata)
     logger.info("Remapped checkpoint LoRA adapter %s to served module names under %s", lora_path, served_dir.name)
     return served_dir.name, served_dir

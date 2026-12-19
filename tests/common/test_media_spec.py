@@ -77,8 +77,15 @@ def test_cosmos3_omni_gets_the_qwen_vl_spec():
     assert spec.kind("video") is VIDEO_MEDIA
 
 
-def test_only_the_qwen_vl_model_types_have_a_spec():
-    assert set(media_spec_module._MEDIA_SPECS) == {"qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe", "cosmos3_omni"}
+def test_only_the_qwen_vl_model_types_and_inkling2_have_a_spec():
+    assert set(media_spec_module._MEDIA_SPECS) == {
+        "qwen4_exp",
+        "qwen4_moe",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "cosmos3_omni",
+        "inkling2",
+    }
 
 
 def test_cosmos3_omni_ids_and_merge_from_its_config_json():
