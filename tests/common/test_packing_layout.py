@@ -1092,6 +1092,18 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
     for wrapped in (model, Wrapper(model)):
         require_prefix_continuation(wrapped)
 
+    # A registered model beside an unregistered one in the same wrapper does not vouch for its sibling.
+    class DraftModel(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.attn = FlashAttention()
+
+    pair = nn.ModuleDict({"target": model, "draft": DraftModel(PretrainedConfig())})
+    with pytest.raises(ValueError, match="DraftModel .model not yet verified end to end"):
+        require_prefix_continuation(pair)
+
 
 def test_custom_qwen3_5_moe_is_a_verified_prefix_sharing_model():
     # A plain import: a regression that breaks it must fail this test, not skip it.

@@ -271,8 +271,8 @@ class PackedLayout:
 
     Construct with :meth:`build`; activate with :func:`using_layout`. Do not infer these
     boundaries from ``position_ids == 0``. All index tensors are built on CPU; move them
-    with :meth:`to`. Sequence-parallel shards and padded calls cannot use a layout (see
-    the module docstring).
+    with :meth:`to`. Padded calls cannot use a sharing layout; under sequence parallelism the layout
+    describes the whole call (see the module docstring).
 
     Attributes:
         cu_seqlens: Int32 ``[num_segments + 1]`` exclusive prefix sums of packed query tokens.
@@ -1348,13 +1348,20 @@ def register_prefix_sharing_model(cls: _ModuleType) -> _ModuleType:
 def _unverified_native_model(model: torch.nn.Module, mixers: list[torch.nn.Module]) -> str | None:
     from transformers import PreTrainedModel
 
-    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``; the outermost one inside it decides.
-    pretrained = next((m for m in model.modules() if isinstance(m, PreTrainedModel)), None)
-    if pretrained is None or not any(type(m) in _NATIVE_PREFIX_ATTENTION for m in mixers):
+    native = {id(m) for m in mixers if type(m) in _NATIVE_PREFIX_ATTENTION}
+    if not native:
         return None
-    if any(type(module) in _PREFIX_SHARING_MODELS for module in pretrained.modules()):
-        return None
-    return f"{type(pretrained).__name__} (model not yet verified end to end with prefix sharing)"
+    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``. Every outermost ``PreTrainedModel`` inside it
+    # that holds an Arctic-Platform attention must be registered, so a sibling model cannot ride on another's entry.
+    pretrained = [m for m in model.modules() if isinstance(m, PreTrainedModel)]
+    nested = {id(inner) for outer in pretrained for inner in outer.modules() if inner is not outer}
+    for outer in (m for m in pretrained if id(m) not in nested):
+        inside = list(outer.modules())
+        if not any(id(m) in native for m in inside):
+            continue
+        if not any(type(m) in _PREFIX_SHARING_MODELS for m in inside):
+            return f"{type(outer).__name__} (model not yet verified end to end with prefix sharing)"
+    return None
 
 
 def register_hf_prefix_attention(*class_names: str) -> None:
