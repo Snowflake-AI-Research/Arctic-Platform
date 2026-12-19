@@ -61,6 +61,7 @@ _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY = "router_replay_max_cache_bytes"
 _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY = "router_replay_cache_device"
 _ROUTER_REPLAY_CACHE_DEVICES = ("cuda", "cpu")
 _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY = "router_replay_staging_bytes"
+ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY = "router_replay_send_while_generating"
 _ADDRESS_IN_USE_MARKERS = (
     "eaddrinuse",
     "address already in use",
@@ -462,6 +463,7 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
         _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
         _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
+        ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     ):
         if key in engine_kwargs:
             out[key] = engine_kwargs.pop(key)
@@ -470,6 +472,12 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         raise ValueError(
             f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY} must be one of "
             f"{list(_ROUTER_REPLAY_CACHE_DEVICES)}, got {device!r}"
+        )
+    send_while_generating = out.get(ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False)
+    if not isinstance(send_while_generating, bool) or (send_while_generating and device != "cpu"):
+        raise ValueError(
+            f"{ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY} must be a bool, and true only with "
+            f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY}='cpu'; got {send_while_generating!r} with {device!r}"
         )
     staging_bytes = out.get(_ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY)
     if staging_bytes is not None:
@@ -926,18 +934,66 @@ async def _served_checkpoint_lora_path(
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    from arctic_platform.common.peft import INKLING2_EXPERT_LORA_METADATA
+    from arctic_platform.common.peft import inkling2_served_lora_tensors
+    from arctic_platform.common.peft import reshape_expert_lora
+
     weights_path = os.path.join(lora_path, "adapter_model.safetensors")
     if not os.path.isfile(weights_path):
         return lora_path, None
     with safe_open(weights_path, framework="pt") as handle:
         names = list(handle.keys())
+        metadata = handle.metadata() or {}
+        expert_map_json = metadata.pop(INKLING2_EXPERT_LORA_METADATA, None)
+        tensors = None
+        if expert_map_json is not None:
+            expert_map = json.loads(expert_map_json)
+            if not isinstance(expert_map, dict) or not set(expert_map).issubset(names):
+                raise ValueError(f"Invalid Inkling 2 expert adapter metadata in {lora_path}")
+            unpacked = {}
+            for name in names:
+                tensor = handle.get_tensor(name)
+                if name in expert_map:
+                    entry = expert_map[name]
+                    if (
+                        not isinstance(entry, list)
+                        or len(entry) != 3
+                        or not isinstance(entry[0], str)
+                        or entry[1] not in ("A", "B")
+                        or type(entry[2]) is not int
+                        or entry[2] <= 0
+                    ):
+                        raise ValueError(f"Invalid Inkling 2 expert adapter mapping for {name}")
+                    export_name, kind, rank = entry
+                    tensor = reshape_expert_lora(tensor, kind, rank, label=name)
+                else:
+                    export_name = name
+                if export_name in unpacked:
+                    raise ValueError(f"Inkling 2 expert adapter names collide: {export_name}")
+                unpacked[export_name] = tensor
+            tensors = dict(inkling2_served_lora_tensors(unpacked.items()))
+            names = list(tensors)
         served = (await llm.collective_rpc("served_lora_names", args=(names,)))[0]
-        if served == names:
+        if served == names and tensors is None:
             return lora_path, None
-        tensors = {served_name: handle.get_tensor(name) for name, served_name in zip(names, served)}
-        metadata = handle.metadata()
+        if len(served) != len(names) or len(set(served)) != len(served):
+            raise ValueError(f"Checkpoint LoRA names collide when remapped for {lora_path}")
+        tensors = {
+            served_name: tensors[name] if tensors is not None else handle.get_tensor(name)
+            for name, served_name in zip(names, served)
+        }
     served_dir = tempfile.TemporaryDirectory(prefix="arctic-checkpoint-lora-")
-    shutil.copy(os.path.join(lora_path, "adapter_config.json"), served_dir.name)
+    config_path = os.path.join(lora_path, "adapter_config.json")
+    if expert_map_json is None:
+        shutil.copy(config_path, served_dir.name)
+    else:
+        with open(config_path) as f:
+            config = json.load(f)
+        config["target_modules"] = sorted(
+            {name.split(".lora_", 1)[0].rsplit(".", 1)[-1] for name in tensors if ".lora_" in name}
+        )
+        with open(os.path.join(served_dir.name, "adapter_config.json"), "w") as f:
+            json.dump(config, f, indent=2, sort_keys=True)
     save_file(tensors, os.path.join(served_dir.name, "adapter_model.safetensors"), metadata=metadata)
     logger.info("Remapped checkpoint LoRA adapter %s to served module names under %s", lora_path, served_dir.name)
     return served_dir.name, served_dir

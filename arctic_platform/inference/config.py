@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from arctic_platform.inference.envs import arctic_inference_effective_enabled
 
 _QUANT_SUFFIXES = re.compile(r"-(FP8|NVFP4|FP4)$", re.IGNORECASE)
+ENGINE_STEP_PROFILE_MAX_STEPS = 100
 
 
 def normalize_model_name(name: str) -> str:
@@ -26,6 +27,15 @@ def normalize_model_name(name: str) -> str:
 class GPUType(str, Enum):
     H200 = "H200"
     B200 = "B200"
+
+
+class EngineStepProfile(BaseModel):
+    """Record a bounded window of rank-0 engine steps."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_step: int = Field(ge=1)
+    num_steps: int = Field(ge=1, le=ENGINE_STEP_PROFILE_MAX_STEPS)
 
 
 class ModelConfig(BaseModel):
@@ -118,6 +128,15 @@ class ModelConfig(BaseModel):
     # reset), and drain/skip/hotswap/engine_only syncs issue no pause, so
     # this has no effect on them either. Not an AsyncEngineArgs field.
     clear_cache_on_weight_sync: bool = Field(default=True, exclude=True)
+    engine_step_profile: EngineStepProfile | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def validate_engine_step_profile(self) -> ModelConfig:
+        if "engine_step_profile" in self.extra_engine_kwargs:
+            raise ValueError("set engine_step_profile on ModelConfig, outside extra_engine_kwargs")
+        if self.engine_step_profile is not None and self.semi_p:
+            raise ValueError("engine_step_profile cannot be combined with semi_p")
+        return self
 
     @model_validator(mode="after")
     def validate_sequence_parallelism(self) -> ModelConfig:

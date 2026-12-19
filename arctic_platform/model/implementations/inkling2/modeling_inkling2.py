@@ -54,8 +54,6 @@ from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
 from arctic_platform.model.implementations.moe.layers.moe import _maybe_to_local
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 
-_EXPERT_LORA_NAME = re.compile(r"(.*\.experts)\.(w[123])\.lora_([AB])\.weight")
-
 
 def rms_norm(x, weight, eps):
     """FP32 ``x / rms(x) * weight``; ``weight=None`` normalizes only."""
@@ -883,26 +881,9 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         ``w2_weight``. The ``w1`` and ``w3`` adapters merge into one ``w13_weight`` adapter of twice the rank whose
         output rows interleave gate and up like the base weight.
         """
-        pending = {}
-        for name, tensor in tensors:
-            match = _EXPERT_LORA_NAME.fullmatch(name)
-            if match is None:
-                yield name, tensor
-                continue
-            prefix, projection, kind = match.groups()
-            if projection == "w2":
-                yield f"{prefix}.w2_weight.lora_{kind}.weight", tensor
-                continue
-            factors = pending.setdefault(prefix, {})
-            factors[projection, kind] = tensor
-            if len(factors) == 4:
-                factors = pending.pop(prefix)
-                rank = factors["w1", "A"].shape[1]
-                gate, up = F.pad(factors["w1", "B"], (0, rank)), F.pad(factors["w3", "B"], (rank, 0))
-                yield f"{prefix}.w13_weight.lora_A.weight", torch.cat((factors["w1", "A"], factors["w3", "A"]), 1)
-                yield f"{prefix}.w13_weight.lora_B.weight", torch.stack((gate, up), 2).flatten(1, 2)
-        if pending:
-            raise ValueError(f"Inkling2 expert LoRA needs adapters on both w1 and w3: {sorted(pending)}")
+        from arctic_platform.common.peft import inkling2_served_lora_tensors
+
+        yield from inkling2_served_lora_tensors(tensors)
 
     def set_weight_export_layout(self, layout):
         """Pick what the ``hf`` export (sync and weights-only save) emits.

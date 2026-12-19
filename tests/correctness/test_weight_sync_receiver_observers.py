@@ -258,8 +258,9 @@ def test_native_loader_dispatch_survives_removing_observations(
     worker._get_or_create_broadcast_engine = lambda *args: engine
     worker._build_result = lambda *args: {"status": "done", "path": args[2], "loaded": args[3]}
 
-    def load(actual_model, actual_engine):
+    def load(actual_model, actual_engine, layouts):
         assert actual_model is model and actual_engine is engine
+        assert isinstance(layouts, receiver._ExpertKernelLayouts)
         calls.append(path)
         return (1, 25.0) if path == "fp8" else (1, 25.0, 25.0, {"weight": ["weight"]}, [])
 

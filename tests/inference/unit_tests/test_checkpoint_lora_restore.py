@@ -24,6 +24,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
+from arctic_platform.common.peft import INKLING2_EXPERT_LORA_METADATA
 from arctic_platform.common.peft import expert_lora_refusal
 from arctic_platform.inference.server import engine_builder
 from arctic_platform.inference.server.weight_sync.receiver import WeightSyncExtension
@@ -118,6 +119,21 @@ def test_checkpoint_lora_adapter_loads_under_served_names(tmp_path):
         assert json.load(f)["target_modules"] == ["q_proj"]
     assert loaded_lora.int_id == 1
     assert loaded_lora.served_dir.name == request.lora_path
+
+
+@pytest.mark.parametrize("entry", [None, ["mapped", "A", 0], ["mapped", "C", 8]])
+def test_checkpoint_lora_rejects_invalid_expert_mapping(tmp_path, entry):
+    adapter_dir = _pack(tmp_path)
+    save_file(
+        {TEXT_ONLY_NAME: torch.ones(2, 2)},
+        str(adapter_dir / "adapter_model.safetensors"),
+        metadata={"format": "pt", INKLING2_EXPERT_LORA_METADATA: json.dumps({TEXT_ONLY_NAME: entry})},
+    )
+    engine = _Engine(unbound_per_rank=[[]])
+
+    with pytest.raises(ValueError, match="Invalid Inkling 2 expert adapter mapping"):
+        asyncio.run(engine_builder._load_checkpoint_lora(engine, str(adapter_dir)))
+    assert engine.requests == []
 
 
 def test_the_remapped_adapter_lives_as_long_as_the_engine(tmp_path):

@@ -231,6 +231,19 @@ def write_checkpoint(path, config, tensors):
 _INKLING2_VLLM_LORA = "vllm.models.inkling2.nvidia.lora"
 
 
+def _served_adapter_path(adapter_dir):
+    import asyncio
+
+    from arctic_platform.inference.server.engine_builder import _served_checkpoint_lora_path
+
+    class Engine:
+        async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+            assert method == "served_lora_names"
+            return [list(args[0])]
+
+    return asyncio.run(_served_checkpoint_lora_path(Engine(), str(adapter_dir)))
+
+
 def _vllm_lora_pack_loader():
     """vLLM's checkpoint LoRA load (``worker_manager._load_adapter``) of a pack, against Inkling 2's served modules.
 
@@ -281,12 +294,13 @@ def _vllm_lora_pack_loader():
                 expected.append(module)
         import vllm.lora.lora_model as lora_model_module
 
+        served_path, served_dir = _served_adapter_path(adapter_dir)
         pin_memory, lora_model_module.PIN_MEMORY = lora_model_module.PIN_MEMORY, False  # CPU host: nothing to pin.
         try:
             return LoRAModel.from_local_checkpoint(
-                str(adapter_dir),
+                served_path,
                 set(expected),
-                peft_helper=PEFTHelper.from_local_dir(str(adapter_dir), 4096),
+                peft_helper=PEFTHelper.from_local_dir(served_path, 4096),
                 lora_model_id=1,
                 device="cpu",
                 dtype=torch.float32,
@@ -294,6 +308,8 @@ def _vllm_lora_pack_loader():
             )
         finally:
             lora_model_module.PIN_MEMORY = pin_memory
+            if served_dir is not None:
+                served_dir.cleanup()
 
     return load
 
@@ -644,21 +660,72 @@ class TestInkling2Training(TestCasePlus):
         save_peft_adapters(model, str(checkpoint_dir))
         return checkpoint_dir / PEFT_ADAPTER_DIRNAME, synced
 
+    @require_vllm
     def test_checkpoint_lora_pack_is_the_adapter_lora_sync_serves(self):
-        """The saved expert LoRA pack holds the tensors LoRA weight sync sends, so vLLM serves both alike."""
+        """The sampler materializes the same expert tensors that LoRA weight sync sends."""
+        import shutil
+
         from safetensors.torch import load_file
 
         adapter_dir, synced = self._saved_and_synced_expert_lora()
-        saved = load_file(str(adapter_dir / "adapter_model.safetensors"))
+        copied = Path(self.get_auto_remove_tmp_dir())
+        for filename in ("adapter_config.json", "adapter_model.safetensors"):
+            shutil.copy2(adapter_dir / filename, copied / filename)
+        served_path, served_dir = _served_adapter_path(copied)
+        self.assertIsNotNone(served_dir)
+        self.addCleanup(served_dir.cleanup)
+        saved = load_file(str(Path(served_path) / "adapter_model.safetensors"))
         self.assertEqual(set(saved), set(synced))
         for name, tensor in synced.items():
             torch_assert_equal(saved[name], tensor.to(saved[name].dtype))
         self.assertIn("base_model.model.model.layers.0.mlp.experts.w13_weight.lora_A.weight", saved)
         # No PEFT ParamWrapper nests: vLLM's checkpoint validator skips base_layer names and refuses the rest.
         self.assertFalse(any(".base_layer." in name for name in saved))
-        with open(adapter_dir / "adapter_config.json") as f:
+        with open(Path(served_path) / "adapter_config.json") as f:
             target_modules = json.load(f)["target_modules"]
         self.assertLessEqual({"w13_weight", "w2_weight", "wq_du", "wv_dv"}, set(target_modules))
+
+    def test_checkpoint_lora_pack_round_trips_expert_adapters_through_peft(self):
+        from peft import PeftModel
+        from peft.tuners.lora.layer import ParamWrapper
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+        from arctic_platform.model import PEFT_ADAPTER_DIRNAME
+        from arctic_platform.model import save_peft_adapters
+
+        set_seed(8)
+        model = apply_peft(tiny_model(), EXPERT_LORA)
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                if ".lora_B." in name:
+                    parameter.normal_()
+        layers = model.base_model.model.model.layers
+        layers[0] = checkpoint_wrapper(layers[0])
+        checkpoint_dir = Path(self.get_auto_remove_tmp_dir())
+        save_peft_adapters(model, str(checkpoint_dir))
+        restored = PeftModel.from_pretrained(tiny_model(), str(checkpoint_dir / PEFT_ADAPTER_DIRNAME))
+        original = {
+            name.replace("._checkpoint_wrapped_module", ""): m.get_delta_weight("default")
+            for name, m in model.named_modules()
+            if isinstance(m, ParamWrapper)
+        }
+        loaded = {
+            name: m.get_delta_weight("default") for name, m in restored.named_modules() if isinstance(m, ParamWrapper)
+        }
+        self.assertTrue(original)
+        self.assertEqual(original.keys(), loaded.keys())
+        for name in original:
+            self.assertGreater(original[name].norm().item(), 0)
+            torch_assert_equal(original[name], loaded[name])
+        original_factors = {
+            name.replace("._checkpoint_wrapped_module", ""): p
+            for name, p in model.named_parameters()
+            if ".lora_" in name
+        }
+        loaded_factors = {name: p for name, p in restored.named_parameters() if ".lora_" in name}
+        self.assertEqual(original_factors.keys(), loaded_factors.keys())
+        for name in original_factors:
+            torch_assert_equal(original_factors[name], loaded_factors[name])
 
     @require_vllm
     def test_checkpoint_lora_loads_the_adapter_lora_sync_serves(self):

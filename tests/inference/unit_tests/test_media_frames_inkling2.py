@@ -243,6 +243,42 @@ def test_images_and_videos_keep_their_order(monkeypatch, opencv):
     assert [int(_frames(g)[0, 0, 0]) for g in (got[1], got[2], got[4])] == [0, 1, 0]
 
 
+def test_image_uuids_follow_images_and_video_frames_are_hashed(monkeypatch, opencv):
+    _Loaders({VIDEO: _clip(2)}).install(monkeypatch)
+    prompt = {
+        "prompt_token_ids": [VIDEO_PAD, IMAGE_MARKER],
+        "multi_modal_data": {"image": [PNG], "video": [VIDEO]},
+        "multi_modal_uuids": {"image": "image-id", "video": ["video-id"]},
+    }
+
+    sent = _run(prompt)
+
+    assert sent["multi_modal_uuids"] == {"image": [None, None, "image-id"]}
+    assert prompt["multi_modal_uuids"] == {"image": "image-id", "video": ["video-id"]}
+
+
+def test_video_only_uuid_is_not_forwarded_to_image_frames(monkeypatch, opencv):
+    _Loaders({VIDEO: _clip(2)}).install(monkeypatch)
+    sent = _run({
+        "prompt_token_ids": [VIDEO_PAD],
+        "multi_modal_data": {"video": [VIDEO]},
+        "multi_modal_uuids": {"video": "video-id"},
+    })
+    assert sent["multi_modal_uuids"] == {}
+
+
+@pytest.mark.parametrize("uuids", [{"image": ["one", "two"]}, {"video": ["one", "two"]}])
+def test_mismatched_media_uuids_are_refused(monkeypatch, opencv, uuids):
+    _Loaders({VIDEO: _clip(2)}).install(monkeypatch)
+    prompt = {
+        "prompt_token_ids": [IMAGE_MARKER, VIDEO_PAD],
+        "multi_modal_data": {"image": [PNG], "video": [VIDEO]},
+        "multi_modal_uuids": uuids,
+    }
+    with pytest.raises(ValueError, match="multi_modal_uuids.*entries"):
+        _run(prompt)
+
+
 @pytest.mark.parametrize("failure", [ValueError("bad clip"), OSError("bad clip")])
 def test_a_video_that_does_not_decode_is_the_callers_and_reaches_nothing(monkeypatch, opencv, failure):
     loaders = _Loaders({VIDEO: failure}).install(monkeypatch)

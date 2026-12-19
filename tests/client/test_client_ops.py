@@ -743,6 +743,31 @@ class TestCortexModelOptions:
         assert "prime_rl" not in training
 
 
+class TestCortexRejectsLogProb:
+    """Cortex has no log-prob sub-job: the config refuses one before CreateJob would."""
+
+    @pytest.mark.parametrize("fields", [dict(log_prob_gpus=1), dict(log_prob_job_id="job-1:log_probability:0")])
+    def test_log_prob_is_refused(self, fields):
+        from arctic_platform.client import CortexConfig
+
+        with pytest.raises(ValueError, match="Cortex has no log-prob sub-job; set log_prob_gpus=0"):
+            ArcticClientConfig(
+                model_name="m", training_gpus=1, backend=CortexConfig(base_url="https://x", pat="y"), **fields
+            )
+
+    def test_to_cortex_sends_no_log_probability_sub_job(self):
+        from arctic_platform.client import CortexConfig
+
+        cfg = ArcticClientConfig(
+            model_name="m", training_gpus=1, sampling_gpus=1, backend=CortexConfig(base_url="https://x", pat="y")
+        )
+        assert [sub["job_type"] for sub in cfg.to_cortex()] == ["sampling", "training"]
+
+    def test_on_prem_keeps_its_log_prob_engine(self):
+        cfg = ArcticClientConfig(model_name="m", training_gpus=1, log_prob_gpus=1)
+        assert cfg.to_onprem("log_prob")["job_type"] == "log_prob"
+
+
 class TestCortexNoopOffload:
     """``to_cortex`` drops ``offload_*: {device: none}`` from the forwarded
     ds_config. Cortex builds the optimizer from the lifted typed ``optimizer``

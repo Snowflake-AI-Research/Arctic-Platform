@@ -16,7 +16,56 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+INKLING2_EXPERT_LORA_METADATA = "arctic_inkling2_expert_lora_v1"
+_INKLING2_EXPERT_LORA_NAME = re.compile(r"(.*\.experts)\.(w[123])\.lora_([AB])\.weight")
+
+
+def reshape_expert_lora(local: Any, kind: str, rank: int, *, label: str) -> Any:
+    """Unflatten PEFT's expert factors to per-expert matrices."""
+    if kind not in ("A", "B"):
+        raise ValueError(f"kind must be 'A' or 'B', got {kind!r} ({label})")
+    if rank <= 0:
+        raise ValueError(f"expert LoRA rank must be positive, got {rank} ({label})")
+    if local.ndim != 2:
+        raise ValueError(f"expected expert LoRA to be 2-D flat, got {tuple(local.shape)} ({label})")
+    if kind == "A":
+        if local.shape[0] % rank:
+            raise ValueError(f"lora_A dim0={local.shape[0]} not divisible by r={rank} ({label})")
+        return local.view(local.shape[0] // rank, rank, local.shape[1])
+    if local.shape[1] % rank:
+        raise ValueError(f"lora_B dim1={local.shape[1]} not divisible by r={rank} ({label})")
+    return local.view(local.shape[0], rank, local.shape[1] // rank).permute(2, 0, 1).contiguous()
+
+
+def inkling2_served_lora_tensors(tensors):
+    """Pack Inkling 2's gate and up expert factors into vLLM's interleaved layout."""
+    import torch
+    import torch.nn.functional as F
+
+    pending = {}
+    for name, tensor in tensors:
+        match = _INKLING2_EXPERT_LORA_NAME.fullmatch(name)
+        if match is None:
+            yield name, tensor
+            continue
+        prefix, projection, kind = match.groups()
+        if projection == "w2":
+            yield f"{prefix}.w2_weight.lora_{kind}.weight", tensor
+            continue
+        factors = pending.setdefault(prefix, {})
+        factors[projection, kind] = tensor
+        if len(factors) == 4:
+            factors = pending.pop(prefix)
+            rank = factors["w1", "A"].shape[1]
+            gate, up = F.pad(factors["w1", "B"], (0, rank)), F.pad(factors["w3", "B"], (rank, 0))
+            yield f"{prefix}.w13_weight.lora_A.weight", torch.cat((factors["w1", "A"], factors["w3", "A"]), 1)
+            yield f"{prefix}.w13_weight.lora_B.weight", torch.stack((gate, up), 2).flatten(1, 2)
+    if pending:
+        raise ValueError(f"Inkling2 expert LoRA needs adapters on both w1 and w3: {sorted(pending)}")
+
 
 PEFT_LORA_DEFAULT_R = 8
 PEFT_LORA_DEFAULT_ALPHA = 8

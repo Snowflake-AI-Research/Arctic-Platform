@@ -413,6 +413,23 @@ def _wire(tensors, form, prefix=HF_PREFIX):
     return [(f"{prefix}.{n}", t) for n, t in tensors.items()]
 
 
+@pytest.mark.parametrize("path", ["batched", "fp8"])
+def test_mxfp8_sync_refuses_an_unhandled_kernel_layout(path):
+    from types import SimpleNamespace
+
+    receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
+    tensors = _checkpoint(torch.Generator().manual_seed(8))
+    model = _Model()
+    model.experts.quant_method = SimpleNamespace(fp8_backend=SimpleNamespace(name="FLASHINFER_CUTLASS"))
+    layouts = receiver._ExpertKernelLayouts(model, "cpu", deferred=True)
+    worker = _fp8_receiver(model)
+
+    with pytest.raises(RuntimeError, match="backend re-lays them out"):
+        getattr(worker, f"_load_{path}")(
+            model, _Engine(_wire(tensors, "mxfp8")), layouts, w13_interleaved=True
+        )
+
+
 @pytest.mark.parametrize("prefix", [HF_PREFIX, CKPT_PREFIX], ids=["vllm_names", "checkpoint_names"])
 @pytest.mark.parametrize("form", ["hf", "mxfp8"])
 def test_load_fp8_lays_interleaved_w13_out_as_the_samplers_gate_and_up(form, prefix):
