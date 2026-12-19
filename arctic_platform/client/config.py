@@ -175,6 +175,25 @@ class SamplingConfig(BaseModel):
     )
 
 
+class UniversalConversionConfig(BaseModel):
+    """Worker counts of the ``ds_to_universal`` conversion a ``universal_checkpoint_resize`` load runs on each node.
+
+    Both default to ``None``: the converter sizes each count from its node's CPUs and free host memory, which can
+    differ between nodes and leave the slowest one setting the load time. Set a count to fix it on every node.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    extract_workers: int | None = Field(
+        None, ge=1, description="Processes extracting ZeRO optimizer shards; each takes one shard."
+    )
+    merge_workers: int | None = Field(
+        None,
+        ge=1,
+        description="Processes merging one parameter at a time; each holds about four fp32 copies of the largest one.",
+    )
+
+
 class TrainingConfig(BaseModel):
     """On-prem training job: the DeepSpeed engine config + job settings.
 
@@ -229,6 +248,14 @@ class TrainingConfig(BaseModel):
         ),
     )
 
+    universal_conversion: UniversalConversionConfig | None = Field(
+        None,
+        description=(
+            "Worker counts of the checkpoint conversion a universal_checkpoint_resize load runs on each node. "
+            "None sizes them per node from its CPUs and free host memory."
+        ),
+    )
+
     _validate_peft = field_validator("peft")(validate_peft_config)
 
     @model_validator(mode="after")
@@ -269,6 +296,16 @@ class ArcticClientConfig(BaseModel):
     training_job_id: JobId | None = None
     sampling_job_id: JobId | None = None
     log_prob_job_id: JobId | None = None
+
+    @model_validator(mode="after")
+    def _check_cortex_has_no_log_prob(self) -> Self:
+        if isinstance(self.backend, CortexConfig) and (self.log_prob_gpus > 0 or self.log_prob_job_id is not None):
+            raise ValueError(
+                "Cortex has no log-prob sub-job; set log_prob_gpus=0 and leave log_prob_job_id unset. "
+                "Policy log-probs use the training forward. Reference-model log-probs (KL to a frozen "
+                "reference) are not available on Cortex. See docs/cortex-integration.md."
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_backend_supports_peft(self) -> Self:
@@ -336,8 +373,6 @@ class ArcticClientConfig(BaseModel):
         subs: list[dict[str, Any]] = []
         if self.sampling_gpus > 0:
             subs.append(self._cortex_inference_sub_job("sampling", self.sampling_gpus))
-        if self.log_prob_gpus > 0:
-            subs.append(self._cortex_inference_sub_job("log_probability", self.log_prob_gpus))
         if self.training_gpus > 0:
             subs.append(self._cortex_training_sub_job())
         return subs
@@ -381,13 +416,21 @@ class ArcticClientConfig(BaseModel):
         if worker.get("attn_implementation"):
             training["attn_implementation"] = worker["attn_implementation"]
         # Neutrino-only engine knobs ride along in ds_worker_config; on-prem ignores them.
-        for key in ("ep_size", "mb_spec", "router_replay"):
+        for key in ("ep_size", "mb_spec", "router_replay", "universal_checkpoint_resize"):
             if key in worker:
                 training[key] = deepcopy(worker[key])
         if ds:
             training["ds_config"] = _without_noop_offload(ds)
         if self.training.peft:
             training["peft_config"] = self.training.peft
+        conversion = self.training.universal_conversion
+        if conversion is not None:
+            if not training.get("universal_checkpoint_resize"):
+                raise ValueError(
+                    "training.universal_conversion applies to a universal_checkpoint_resize load; on Cortex set "
+                    "ds_worker_config.universal_checkpoint_resize=true with it"
+                )
+            training["universal_checkpoint_conversion"] = conversion.model_dump(exclude_none=True)
         return self._cortex_sub_job("training", {"training_config": training})
 
     def _cortex_inference_sub_job(self, job_type: str, n_gpus: int) -> dict[str, Any]:

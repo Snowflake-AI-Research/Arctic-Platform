@@ -197,7 +197,7 @@ def _legacy_owned_gateways() -> list[tuple[dict, str]]:
             checkout = (directory / "cwd").resolve()
             log_path = Path(os.readlink(directory / "fd" / "1"))
             if (
-                not (checkout / "skills" / "correctness" / "SKILL.md").is_file()
+                not (checkout / ".agents" / "skills" / "correctness" / "SKILL.md").is_file()
                 or not log_path.is_relative_to(checkout)
                 or log_path.name != "gateway.log"
                 or os.readlink(directory / "fd" / "2") != str(log_path)

@@ -32,6 +32,8 @@ from weakref import WeakKeyDictionary
 import torch
 import torch.nn as nn
 
+from arctic_platform.common.peft import INKLING2_EXPERT_LORA_METADATA
+from arctic_platform.common.peft import reshape_expert_lora as _reshape_expert_lora_for_ep
 from arctic_platform.debug.weight_sync import maybe_bind_broadcast_trainer_inventory
 from arctic_platform.debug.weight_sync import maybe_cleanup_broadcast_export
 from arctic_platform.debug.weight_sync import maybe_complete_broadcast_trainer_inventory
@@ -43,6 +45,13 @@ WeightIteratorBuilder = Callable[[nn.Module], Callable[..., WeightIterator]]
 PEFT_ADAPTER_DIRNAME = "default"
 
 logger = logging.getLogger(__name__)
+
+
+class CollectiveWeightExportError(RuntimeError):
+    """A shared export failure with no remaining live-weight gathers.
+
+    Raise only after every rank has received the failure at a safe stream boundary.
+    """
 
 
 @dataclass(frozen=True)
@@ -403,7 +412,8 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
     """Collectively write a PEFT adapter pack under ``checkpoint_dir/default``.
 
     The layout is ``PeftModel.save_pretrained``'s: the ``default`` adapter in that directory, any other adapter in a
-    subdirectory named after it.
+    subdirectory named after it. Inkling 2 expert mapping is stored in safetensors metadata so the sampler can
+    build its fused layout from the same PEFT-compatible pack.
     """
     if not is_peft_model(model):
         return
@@ -418,8 +428,11 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
     adapter_dir = os.path.join(checkpoint_dir, PEFT_ADAPTER_DIRNAME)
     os.makedirs(adapter_dir, exist_ok=True)
     model.save_pretrained(adapter_dir, state_dict=state, safe_serialization=True, save_embedding_layers=False)
-    # The sampler loads this pack into vLLM as is, so families whose served module names differ rename here.
+    # Families whose served module names differ rename here.
     rename = getattr(type(_family_model_for_export(model)), "vllm_lora_name", None) or (lambda name: name)
+    # Families that serve their experts in their own adapter layout get the tensors LoRA weight sync sends.
+    convert = getattr(type(_family_model_for_export(model)), "vllm_lora_tensors", None)
+    experts = _saved_param_wrapper_expert_loras(model) if convert is not None else {}
     # PEFT must select against live wrapped names before we make the pack portable.
     for adapter_name in model.peft_config:
         output_dir = adapter_dir if adapter_name == "default" else os.path.join(adapter_dir, adapter_name)
@@ -428,17 +441,37 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
             metadata = handle.metadata()
             saved_names = list(handle.keys())
             portable = {}
+            peft_tensors = {}
+            expert_map = {}
             renamed = False
             for name in saved_names:
                 unwrapped = strip_activation_checkpoint_segments(name)
-                export_name = rename(unwrapped)
+                tensor = handle.get_tensor(name)
+                if unwrapped in peft_tensors:
+                    raise ValueError(f"PEFT checkpoint names collide after unwrapping: {unwrapped}")
+                peft_tensors[unwrapped] = tensor
+                expert = experts.get((adapter_name, unwrapped))
+                if expert is None:
+                    export_name = rename(unwrapped)
+                else:
+                    prefix, weight_name, kind, lora_rank = expert
+                    export_name = rename(_expert_lora_vllm_key(prefix, weight_name, kind))
+                    expert_map[unwrapped] = [export_name, kind, lora_rank]
+                    tensor = _reshape_expert_lora_for_ep(tensor, kind, lora_rank, label=unwrapped)
                 renamed = renamed or export_name != unwrapped
                 if export_name in portable:
                     raise ValueError(f"PEFT checkpoint names collide after unwrapping: {export_name}")
-                portable[export_name] = handle.get_tensor(name)
+                portable[export_name] = tensor
         if len(portable) == 0:
             raise ValueError(f"PEFT saved an empty adapter: {adapter_name}")
-        if list(portable) == saved_names:
+        if convert is not None:
+            dict(convert(portable.items()))  # Validate the served expert layout before saving.
+            # Preserve PEFT's nested factors and enough information to rebuild the served layout later.
+            portable = peft_tensors
+            renamed = False
+            if expert_map:
+                metadata = {**(metadata or {}), INKLING2_EXPERT_LORA_METADATA: json.dumps(expert_map, sort_keys=True)}
+        if list(portable) == saved_names and not expert_map:
             continue
         with TemporaryDirectory(prefix=".adapter-", dir=output_dir) as temporary_dir:
             temporary_path = os.path.join(temporary_dir, "adapter_model.safetensors")
@@ -532,20 +565,6 @@ _EXPERT_W_TO_VLLM_PROJ = {
 }
 
 
-def _reshape_expert_lora_for_ep(local: torch.Tensor, kind: str, rank: int, *, label: str) -> torch.Tensor:
-    if kind not in ("A", "B"):
-        raise ValueError(f"kind must be 'A' or 'B', got {kind!r} ({label})")
-    if local.ndim != 2:
-        raise ValueError(f"expected expert LoRA to be 2-D flat, got {tuple(local.shape)} ({label})")
-    if kind == "A":
-        if local.shape[0] % rank:
-            raise ValueError(f"lora_A dim0={local.shape[0]} not divisible by r={rank} ({label})")
-        return local.view(local.shape[0] // rank, rank, local.shape[1])
-    if local.shape[1] % rank:
-        raise ValueError(f"lora_B dim1={local.shape[1]} not divisible by r={rank} ({label})")
-    return local.view(local.shape[0], rank, local.shape[1] // rank).permute(2, 0, 1).contiguous()
-
-
 def _expert_lora_vllm_key(experts_prefix: str, weight_name: str, kind: str) -> str:
     if weight_name not in _EXPERT_W_TO_VLLM_PROJ:
         raise ValueError(f"unknown expert LoRA parameter {weight_name!r}")
@@ -598,13 +617,47 @@ def _iter_param_wrapper_expert_loras(model: nn.Module):
                 yield experts_prefix, weight_name, kind, weight, rank
 
 
+def _saved_param_wrapper_expert_loras(model: nn.Module) -> dict[tuple[str, str], tuple[str, str, str, int]]:
+    """``(adapter, name PEFT saves)`` of each expert LoRA factor -> ``(experts prefix, w*, kind, r)`` as synced."""
+    try:
+        from peft.tuners.lora.layer import ParamWrapper
+    except ImportError:
+        return {}
+    found = {}
+    for module_name, module in model.named_modules():
+        if not isinstance(module, ParamWrapper):
+            continue
+        weight_name = getattr(module, "parameter_name", None)
+        experts_prefix = strip_activation_checkpoint_segments(module_name).replace(".base_layer", "")
+        if weight_name not in _EXPERT_W_TO_VLLM_PROJ or not (
+            experts_prefix.endswith(".experts") or experts_prefix == "experts"
+        ):
+            continue
+        saved_module = strip_activation_checkpoint_segments(module_name)
+        for kind, bucket in (("A", module.lora_A), ("B", module.lora_B)):
+            for adapter_name in bucket or ():
+                rank = _peft_adapter_rank(model, f"lora_{kind}.{adapter_name}.weight")
+                found[adapter_name, f"{saved_module}.lora_{kind}.weight"] = (experts_prefix, weight_name, kind, rank)
+    return found
+
+
 def iter_lora_weights(
     model: nn.Module,
     *,
     is_master: bool,
     is_zero3: bool,
 ) -> WeightIterator:
-    """Yield vLLM LoRA tensors; every rank participates in EP gathers."""
+    """Yield vLLM LoRA tensors; every rank participates in EP gathers.
+
+    Families whose served adapter layout differs (e.g. packed expert projections) convert the master's stream with
+    a ``vllm_lora_tensors`` class method.
+    """
+    tensors = _iter_lora_tensors(model, is_master=is_master, is_zero3=is_zero3)
+    convert = getattr(type(_family_model_for_export(model)), "vllm_lora_tensors", None)
+    yield from tensors if convert is None else convert(tensors)
+
+
+def _iter_lora_tensors(model: nn.Module, *, is_master: bool, is_zero3: bool) -> WeightIterator:
     if is_zero3:
         raise NotImplementedError("weight_format='lora' does not support ZeRO-3")
     if not is_peft_model(model):
@@ -714,6 +767,10 @@ def iter_model_weights(
 
     ``include_skipped=True`` exports the unmerged PEFT base for a weights-only checkpoint.
     Other full-weight streams refuse trainable LoRA adapters; synchronize those with ``weight_format="lora"``.
+    For checkpoint streams, coordinated sidecar failures raise only on the writer;
+    peers terminate before any further gathers. The checkpoint caller must propagate
+    the writer's status collectively after draining the stream. Ordinary export or
+    collective failures still raise locally and require caller-owned group abort.
     """
     if weight_format not in ("hf", "vllm", "lora"):
         raise ValueError(f"weight_format must be 'hf', 'vllm', or 'lora'; got {weight_format!r}")
@@ -733,7 +790,14 @@ def iter_model_weights(
         if is_zero3:
             raise NotImplementedError(f"weight_format={weight_format!r} does not support ZeRO-3")
         iterator = builder(_family_model_for_export(model))
-        yield from (iterator(include_skipped=True) if weight_format == "hf" and include_skipped else iterator())
+        try:
+            yield from (iterator(include_skipped=True) if weight_format == "hf" and include_skipped else iterator())
+        except CollectiveWeightExportError:
+            if is_master or not include_skipped:
+                raise
+            # The failure was shared before/after all live gathers. Let checkpoint
+            # peers reach the caller's shared writer-status barrier.
+            return
         maybe_complete_broadcast_trainer_inventory(model, is_master=is_master)
         return
 
