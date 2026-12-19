@@ -24,7 +24,8 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
 from arctic_platform.inference.vllm.required_patches import apply_required_vllm_patches
@@ -49,13 +50,14 @@ def _cache(dcp, retention=None):
         num_blocks=128,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["mla"], MLAAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32)
-            ),
-            KVCacheGroupSpec(
-                ["mamba"],
-                MambaSpec(block_size=BLOCK, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
-            ),
+            KVCacheGroup.from_layers({"mla": KVCacheLayerConfig(
+                FullAttentionManager.config(),
+                MLAAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32),
+            )}),
+            KVCacheGroup.from_layers({"mamba": KVCacheLayerConfig(
+                MambaManager.config(enable_prefix_caching=True),
+                MambaSpec(block_size=BLOCK, shapes=((1,),), dtypes=(torch.float32,)),
+            )}),
         ],
         prefix_cache_retention_interval=retention,
     )
@@ -93,7 +95,7 @@ def _finish(dcp, prompt_len, output_len, capture=False, retention=None):
     manager = _cache(dcp, retention)
     scheduler = _scheduler(manager, dcp)
     scheduler.connector = None
-    scheduler.aux_output_connector = AuxOutputSchedulerConnector(manager) if capture else None
+    scheduler.aux_output_connector = AuxOutputSchedulerConnector(manager, num_objects=1024) if capture else None
     first = _request("first", list(range(prompt_len)))
     first.status = RequestStatus.RUNNING
     while first.num_computed_tokens < prompt_len:

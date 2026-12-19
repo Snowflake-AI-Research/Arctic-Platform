@@ -160,7 +160,11 @@ Want another framework? Open an issue describing the integration points you need
 
 Requires Python 3.12 or later. On-prem training and sampling need Linux and
 NVIDIA GPUs with CUDA. On `main`, `[sft]` requires `torch>=2.9` and `[rl]` pins
-`vllm==0.34.0`; check `pyproject.toml` for the pins in a given release.
+`vllm==0.35.0`; check `pyproject.toml` for the pins in a given release. For pip
+installs of `[inference]` or `[rl]`, install PyTorch first and use
+`--no-build-isolation` to build kvcached. pip installs kvcached from PyPI, which
+does not yet support vLLM 0.35; uv installs the pinned adapter commit from
+`[tool.uv.sources]`.
 
 | Extra | You get |
 |---|---|

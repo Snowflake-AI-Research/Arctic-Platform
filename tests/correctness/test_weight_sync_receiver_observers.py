@@ -168,6 +168,40 @@ def test_native_tensor_writes_survive_removing_observations(receiver, monkeypatc
         assert model.calls[0][0][0] == "weight" and model.calls[0][0][1] is value
 
 
+def test_omitted_tower_survives_removing_observations(receiver, monkeypatch):
+    class MissingTower(torch.nn.Module):
+        stage_name = "vision_tower"
+
+    _module(monkeypatch, "vllm.model_executor.models.utils", StageMissingLayer=MissingTower)
+    model = _Model()
+    model.visual = MissingTower()
+
+    class Writer:
+        def __init__(self, model, device):
+            pass
+
+        def destination_name(self, name):
+            return None
+
+        def loads_row_blocks(self, name):
+            return False
+
+    _module(
+        monkeypatch,
+        "arctic_platform.inference.server.weight_sync.utils",
+        _ShardAwareFusedWriter=Writer,
+        _is_lora_adapter_name=lambda name: False,
+    )
+
+    class Engine:
+        def receive_weights(self, in_row_blocks=None):
+            yield "visual.weight", torch.tensor([3.0])
+            yield "weight", torch.tensor([3.0, 4.0])
+
+    result = _worker(receiver, model)._load_batched(model, Engine())
+    assert result == (2, 34.0, 25.0, {"weight": ["weight"]}, ["visual.weight"])
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_native_fp8_feed_survives_removing_observations(receiver, monkeypatch, failure):
     model = _Model()
@@ -224,8 +258,9 @@ def test_native_loader_dispatch_survives_removing_observations(
     worker._get_or_create_broadcast_engine = lambda *args: engine
     worker._build_result = lambda *args: {"status": "done", "path": args[2], "loaded": args[3]}
 
-    def load(actual_model, actual_engine):
+    def load(actual_model, actual_engine, layouts):
         assert actual_model is model and actual_engine is engine
+        assert isinstance(layouts, receiver._ExpertKernelLayouts)
         calls.append(path)
         return (1, 25.0) if path == "fp8" else (1, 25.0, 25.0, {"weight": ["weight"]}, [])
 

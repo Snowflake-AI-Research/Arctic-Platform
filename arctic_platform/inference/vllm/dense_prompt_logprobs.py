@@ -52,9 +52,8 @@ Everything this module assumes about vLLM, so an upgrade is mechanical. Line
 numbers are from vLLM 0.30; the names have been stable since v0.10.0.
 
 1. ``vllm.v1.engine.logprobs.LogprobsProcessor``
-   - A plain ``@dataclass`` (no ``slots``), so we can tag instances with
-     :data:`_WANTS_DENSE_ATTR`. **If vLLM ever adds ``slots=True`` the tag stops
-     working** and we would need a side table keyed by ``id(processor)``.
+   - A slotted ``@dataclass``; dense requests use a subclass with a class-level
+     :data:`_WANTS_DENSE_ATTR` marker.
    - ``from_new_request(cls, tokenizer, request)`` is where the request -- and
      therefore ``sampling_params.extra_args`` -- is visible. The processor keeps
      no reference to the request afterwards, which is why the decision has to be
@@ -301,16 +300,13 @@ def ensure_dense_prompt_logprobs_patch() -> None:
     original_from_new_request = LogprobsProcessor.from_new_request
     original_update = LogprobsProcessor._update_prompt_logprobs
 
+    class DenseLogprobsProcessor(LogprobsProcessor):
+        __slots__ = ()
+        _dss_wants_dense_prompt_logprobs = True
+
     def from_new_request(cls, tokenizer, request):
-        # The request is only in scope here; the processor does not keep it.
-        # Decide now and record the answer on the instance.
-        processor = original_from_new_request(tokenizer, request)
-        setattr(
-            processor,
-            _WANTS_DENSE_ATTR,
-            wants_dense(getattr(request, "sampling_params", None)),
-        )
-        return processor
+        target = DenseLogprobsProcessor if wants_dense(getattr(request, "sampling_params", None)) else cls
+        return original_from_new_request.__func__(target, tokenizer, request)
 
     def _update_prompt_logprobs_dense(self, prompt_logprobs_tensors):
         if not getattr(self, _WANTS_DENSE_ATTR, False):

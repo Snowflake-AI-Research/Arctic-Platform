@@ -114,6 +114,8 @@ def _forward(monkeypatch, q, topk_buffer, latents, dcp_size, dcp_rank, cache_dty
     config.compilation_config.static_forward_context["layer"] = SimpleNamespace(
         prefill_backend=None,
         dcp_manager=Mock(spec=MLADCPManager),
+        get_attn_backend=lambda: backend,
+        impl=SimpleNamespace(masked_mha_available=False),
     )
     with set_current_vllm_config(config):
         group = AttentionGroup(backend, ["layer"], spec, kv_cache_group_id=0)

@@ -25,6 +25,7 @@ from vllm.plugins import load_general_plugins
 class VerifyProbe:
     def install_verify_probe(self):
         from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonMetadataBuilder
+        from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
         original = SparseMLACommonMetadataBuilder.build
         counts = {"verify": 0, "unsafe": 0, "overbound": 0}
@@ -40,7 +41,8 @@ class VerifyProbe:
                     excess = (common_attn_metadata.seq_lens_cpu_upper_bound[rows]
                               - common_attn_metadata.seq_lens[rows].cpu())
                     counts["overbound"] += int((excess > 0).any())
-                    if metadata.prefill.use_dense_mha or metadata.prefill.topk_mask_workspace is not None:
+                    if (metadata.prefill.route != SparseMLAPrefillRoute.SPARSE_MQA
+                            or metadata.prefill.topk_mask_workspace is not None):
                         counts["unsafe"] += 1
             return metadata
 
