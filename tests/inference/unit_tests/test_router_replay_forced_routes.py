@@ -28,6 +28,13 @@ from arctic_platform.inference.vllm.forced_routes import ForcedRoutes, bind_rout
 E, K, D = 16, 4, 8  # experts, top-k, hidden width
 
 
+@pytest.fixture(autouse=True)
+def cpu_grouped_topk(monkeypatch):
+    import vllm.envs
+
+    monkeypatch.setattr(vllm.envs, "VLLM_USE_FUSED_MOE_GROUPED_TOPK", False)
+
+
 def _router(bias):
     # Grouped top-k with one group: sigmoid scores, a correction bias, renormalised, scaled.
     return GroupedTopKRouter(
@@ -343,7 +350,7 @@ def _two_turns(engine, between=None, skip_reads=False):
         return await asyncio.gather(request("a2", 3, "a1"), request("b2", 3, "b1"), request("c", 3), engine.run(5))
 
     a2, b2, c, _ = asyncio.run(turns())
-    returned = {name: cache.get(f"rr1:{name}").numpy() for name in prompts if f"rr1:{name}" in cache}
+    returned = {name: cache.get(f"rr1:{name}").tensor().numpy() for name in prompts if f"rr1:{name}" in cache}
     markers = {name: result["router_replay"] for name, result in [("a2", a2), ("b2", b2), ("c", c)]}
     return returned, {name: engine.finished[tuple(prompt)] for name, prompt in prompts.items()}, markers
 

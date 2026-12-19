@@ -61,6 +61,7 @@ _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY = "router_replay_max_cache_bytes"
 _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY = "router_replay_cache_device"
 _ROUTER_REPLAY_CACHE_DEVICES = ("cuda", "cpu")
 _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY = "router_replay_staging_bytes"
+ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY = "router_replay_send_while_generating"
 _ADDRESS_IN_USE_MARKERS = (
     "eaddrinuse",
     "address already in use",
@@ -462,6 +463,7 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         _ROUTER_REPLAY_MAX_CACHE_BYTES_ENGINE_KEY,
         _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
         _ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY,
+        ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY,
     ):
         if key in engine_kwargs:
             out[key] = engine_kwargs.pop(key)
@@ -470,6 +472,12 @@ def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str,
         raise ValueError(
             f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY} must be one of "
             f"{list(_ROUTER_REPLAY_CACHE_DEVICES)}, got {device!r}"
+        )
+    send_while_generating = out.get(ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False)
+    if not isinstance(send_while_generating, bool) or (send_while_generating and device != "cpu"):
+        raise ValueError(
+            f"{ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY} must be a bool, and true only with "
+            f"{_ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY}='cpu'; got {send_while_generating!r} with {device!r}"
         )
     staging_bytes = out.get(_ROUTER_REPLAY_STAGING_BYTES_ENGINE_KEY)
     if staging_bytes is not None:
@@ -682,6 +690,30 @@ def _start_async_llm(vllm_config: Any) -> Any:
     return AsyncLLM.from_vllm_config(vllm_config, stat_loggers=[RingStatLogger])
 
 
+def _auto_text_only(vllm_config: Any, engine_kwargs: Mapping[str, Any]) -> bool:
+    # vLLM 0.35 registers a Rust-only processor for this architecture. Other
+    # architectures, and explicit multimodal choices, keep vLLM's defaults.
+    if any(key in engine_kwargs for key in ("language_model_only", "limit_mm_per_prompt", "enable_mm_embeds")):
+        return False
+    model_config = vllm_config.model_config
+    if getattr(model_config, "architecture", None) != "Glm5NextForConditionalGeneration":
+        return False
+    from vllm import envs
+
+    if envs.VLLM_USE_RUST_FRONTEND:
+        return False
+    return _uses_rust_only_glm_processor(model_config)
+
+
+def _uses_rust_only_glm_processor(model_config: Any) -> bool:
+    from vllm.model_executor.model_loader import get_model_architecture
+    from vllm.models.glm5next.common.multimodal import Glm5NextProfilingProcessor
+
+    model_cls, _ = get_model_architecture(model_config)
+    processor = getattr(getattr(model_cls, "_processor_factory", None), "processor", None)
+    return processor is Glm5NextProfilingProcessor
+
+
 async def _start(
     prepared: _PreparedEngine,
     *,
@@ -724,6 +756,22 @@ async def _start(
                 )
                 # Recorded on the caller's PreparedEngine too, so a later attempt keeps the reasoner dropped.
                 prepared.reasoning_parser_name = None
+                engine_args = _create_async_engine_args(
+                    attempt_kwargs,
+                    enable_arctic_patches=prepared.arctic_enabled,
+                )
+                vllm_config = engine_args.create_engine_config(**config_kwargs)
+            if _auto_text_only(vllm_config, engine_kwargs):
+                logger.info(
+                    "GLM-5.3 multimodal preprocessing needs the Rust frontend; "
+                    "starting this engine in text-only mode"
+                )
+                if engine_kwargs.get("media_io_kwargs") == {"video": {"backend": "pynvvideocodec"}}:
+                    # DSS's default decoder would otherwise reserve GPU memory for unused video.
+                    engine_kwargs.pop("media_io_kwargs")
+                    attempt_kwargs.pop("media_io_kwargs", None)
+                attempt_kwargs["language_model_only"] = True
+                engine_kwargs["language_model_only"] = True
                 engine_args = _create_async_engine_args(
                     attempt_kwargs,
                     enable_arctic_patches=prepared.arctic_enabled,

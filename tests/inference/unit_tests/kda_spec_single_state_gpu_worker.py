@@ -45,13 +45,13 @@ class KDAProbe:
             manager.run_fullgraph = graph
 
     def probe(self):
-        from vllm.v1.kv_cache_interface import MambaSpec, iter_layer_specs
+        from vllm.v1.kv_cache_interface import MambaSpec
 
         groups = []
         for group in self.model_runner.kv_cache_config.kv_cache_groups:
-            specs = list(iter_layer_specs(group.kv_cache_spec))
+            specs = list(group.kv_cache_specs.values())
             if specs and isinstance(specs[0], MambaSpec):
-                groups.append([spec.num_speculative_blocks for spec in specs])
+                groups.append([group.manager_config.params.num_speculative_blocks])
         return {"runner": type(self.model_runner).__module__, "groups": groups, **self._kda_counts}
 
 
