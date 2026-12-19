@@ -1022,8 +1022,9 @@ def _warn_unverified_kernel_versions() -> None:
             continue
         _WARNED_KERNEL_VERSIONS.add((distribution, installed))
         logger.warning(
-            "GatedDeltaNet prefix sharing is verified on %s %s, found %s; its conv carry and initial_state "
-            "handoff are unverified on this release until tests/model/test_gated_delta_continuation_gpu.py passes",
+            "GatedDeltaNet packed calls (prefix sharing, or an unshared layout that is exactly the call) are verified "
+            "on %s %s, found %s; the packed path's conv carry and initial_state handoff are unverified on this "
+            "release until tests/model/test_gated_delta_continuation_gpu.py passes",
             distribution,
             " or ".join(verified),
             installed,

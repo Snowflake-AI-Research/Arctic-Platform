@@ -635,7 +635,7 @@ def test_sp_boundary_wrapper_reads_its_own_stash_inside_another_sharing_context(
             backbone.forward(position_ids=positions)
 
 
-def _sp2_worker(rank, rendezvous, lengths, shared, fused):
+def _sp2_worker(rank, rendezvous, lengths, shared, fused, stock_numerics):
     """SP=2 adapter vs the SP=1 adapter on the whole packed call: outputs and parameter gradients summed over ranks."""
     from datetime import timedelta
 
@@ -655,7 +655,11 @@ def _sp2_worker(rank, rendezvous, lengths, shared, fused):
         torch.manual_seed(2)
         weight = torch.randn(1, layout.num_tokens, HIDDEN, dtype=torch.float64)
 
-        reference = _hybrid(fused)
+        torch.manual_seed(1)
+        reference = FakeHybrid(fused).double()
+        gated_delta_net._adapt_gated_delta_net_module(
+            reference.linear_attn, None, fp32_beta=False, stock_numerics=stock_numerics
+        )
         with using_layout(reference, layout):
             want = reference(packed, cu_seq_lens_q=layout.cu_seqlens)
             want_grads = _grads(reference, [want[0]], [weight[0]])
@@ -663,7 +667,9 @@ def _sp2_worker(rank, rendezvous, lengths, shared, fused):
         torch.manual_seed(1)
         model = FakeHybrid(fused).double()
         group = dist.group.WORLD
-        gated_delta_net._adapt_gated_delta_net_module(model.linear_attn, group, fp32_beta=False, stock_numerics=True)
+        gated_delta_net._adapt_gated_delta_net_module(
+            model.linear_attn, group, fp32_beta=False, stock_numerics=stock_numerics
+        )
         gated_delta_net._install_global_boundary_wrapper(model, [model.linear_attn], group)
         window = slice(rank * layout.num_tokens // 2, (rank + 1) * layout.num_tokens // 2)
         with using_layout(model, layout):
@@ -691,9 +697,13 @@ def _sp2_worker(rank, rendezvous, lengths, shared, fused):
     ids=["root-crosses-ranks", "continuation-crosses-ranks", "unshared-row-crosses-ranks"],
 )
 @pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
-def test_sp2_adapter_matches_sp1_with_segments_crossing_ranks(tmp_path, lengths, shared, fused):
+@pytest.mark.parametrize("stock_numerics", [True, False], ids=["stock-numerics", "grouped-heads"])
+def test_sp2_adapter_matches_sp1_with_segments_crossing_ranks(tmp_path, lengths, shared, fused, stock_numerics):
+    """``grouped-heads`` is production SP>1 (no Q/K repeat); ``stock-numerics`` is the SP=1 adapter."""
     rendezvous = (tmp_path / "rendezvous").as_uri()
-    torch.multiprocessing.spawn(_sp2_worker, args=(rendezvous, lengths, shared, fused), nprocs=2, join=True)
+    torch.multiprocessing.spawn(
+        _sp2_worker, args=(rendezvous, lengths, shared, fused, stock_numerics), nprocs=2, join=True
+    )
 
 
 def test_context_parallel_backbones_read_their_own_stash_inside_a_sharing_context(verified_kernels, monkeypatch):

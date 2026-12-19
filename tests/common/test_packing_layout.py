@@ -1648,6 +1648,18 @@ def test_ulysses_prefix_gather_runs_after_the_all_to_all(monkeypatch, subclass):
     torch_assert_equal(calls[0]["cu_seq_lens_k"], layout.cu_seqlens_k.to(torch.int32))
 
 
+def test_a_registry_entry_closing_over_ulysses_that_is_not_the_verified_wrapper_is_refused():
+    from deepspeed.runtime.sequence_parallel import ulysses_sp
+
+    ulysses = ulysses_sp.UlyssesSPAttentionHF.__new__(ulysses_sp.UlyssesSPAttentionHF)
+
+    def look_alike(module, query, key, value, attention_mask, *args, **kwargs):
+        return ulysses
+
+    with pytest.raises(ValueError, match="not the uattn_wrapper"):
+        layout_module._ulysses_attention(look_alike)
+
+
 @pytest.mark.parametrize("body_raises", [False, True], ids=["clean-exit", "body-raises"])
 def test_ulysses_attn_replaced_inside_the_context_raises_without_hiding_the_body_error(monkeypatch, body_raises):
     ulysses_sp = pytest.importorskip("deepspeed.runtime.sequence_parallel.ulysses_sp")
