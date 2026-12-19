@@ -659,6 +659,7 @@ class TestInkling2Training(TestCasePlus):
         save_peft_adapters(model, str(checkpoint_dir))
         return checkpoint_dir / PEFT_ADAPTER_DIRNAME, synced
 
+    @require_vllm
     def test_checkpoint_lora_pack_is_the_adapter_lora_sync_serves(self):
         """The sampler materializes the same expert tensors that LoRA weight sync sends."""
         import shutil
