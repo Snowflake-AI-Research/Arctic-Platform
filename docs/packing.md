@@ -104,7 +104,7 @@ Rows that share a prompt can share one packed copy of it. `PackedLayout.build(at
 A model call runs inside `using_layout(model, layout)`, which stashes the layout on every submodule. Mixers read their boundaries from the stash rather than from `position_ids == 0`, since a continuation's positions do not restart at 0. A call holds one of three kinds of layout:
 
 - `None`: every mixer keeps its stock path. Like a model with no layout, Arctic-Platform and Hugging Face attention under it run only while no sharing context is active (eager attention bypasses `transformers`' attention registry, so nothing guards it).
-- Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does. Arctic-Platform attention reads the layout's segments, as does the SP=1 GatedDeltaNet adapter when the call is exactly the layout's tokens; Hugging Face attention still reads boundaries from positions that restart at 0, as it does for any packed batch.
+- Unshared: every row is its own root (`unshared_groups(B)`). The call packs as `pack_microbatch` does. Arctic-Platform flash attention uses the `cu_seqlens` its model passes, as with no layout. `cu_seqlens_from_position_ids` (for the layout's own positions), Arctic-Platform SDPA and the SP=1 GatedDeltaNet adapter (when the call is exactly the layout's tokens) read the layout's segments; Hugging Face attention still reads boundaries from positions that restart at 0, as it does for any packed batch.
 - Sharing: at least one group of two or more rows has `shared > 0`. `has_sharing` is computed per call: a call whose groups are all singletons is unshared.
 
 Sharing is fail-closed:

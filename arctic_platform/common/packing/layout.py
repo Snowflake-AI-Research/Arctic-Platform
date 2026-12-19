@@ -1341,9 +1341,10 @@ def register_native_prefix_attention(cls: _ModuleType) -> _ModuleType:
 def register_prefix_sharing_model(cls: _ModuleType) -> _ModuleType:
     """Accept registered native attention inside ``cls``, a model verified end to end with prefix sharing.
 
-    A ``transformers`` model whose mixers include a registered native attention class shares prefixes only if it
-    contains a module of a registered model type: the attention layer being verified does not cover the model's own
-    forward (positions, masks, boundaries). Matched by exact type.
+    A ``transformers`` model whose mixers include a registered native attention class shares prefixes only if the
+    innermost ``PreTrainedModel`` around each such attention is itself a registered type: the attention layer being
+    verified does not cover the model's own forward (positions, masks, boundaries), and a sibling or nested model is
+    not covered by another's entry. Matched by exact type.
     """
     _PREFIX_SHARING_MODELS.add(cls)
     return cls
