@@ -32,6 +32,8 @@ from weakref import WeakKeyDictionary
 import torch
 import torch.nn as nn
 
+from arctic_platform.common.peft import INKLING2_EXPERT_LORA_METADATA
+from arctic_platform.common.peft import reshape_expert_lora as _reshape_expert_lora_for_ep
 from arctic_platform.debug.weight_sync import maybe_bind_broadcast_trainer_inventory
 from arctic_platform.debug.weight_sync import maybe_cleanup_broadcast_export
 from arctic_platform.debug.weight_sync import maybe_complete_broadcast_trainer_inventory
@@ -410,7 +412,8 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
     """Collectively write a PEFT adapter pack under ``checkpoint_dir/default``.
 
     The layout is ``PeftModel.save_pretrained``'s: the ``default`` adapter in that directory, any other adapter in a
-    subdirectory named after it.
+    subdirectory named after it. Inkling 2 expert mapping is stored in safetensors metadata so the sampler can
+    build its fused layout from the same PEFT-compatible pack.
     """
     if not is_peft_model(model):
         return
@@ -425,7 +428,7 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
     adapter_dir = os.path.join(checkpoint_dir, PEFT_ADAPTER_DIRNAME)
     os.makedirs(adapter_dir, exist_ok=True)
     model.save_pretrained(adapter_dir, state_dict=state, safe_serialization=True, save_embedding_layers=False)
-    # The sampler loads this pack into vLLM as is, so families whose served module names differ rename here.
+    # Families whose served module names differ rename here.
     rename = getattr(type(_family_model_for_export(model)), "vllm_lora_name", None) or (lambda name: name)
     # Families that serve their experts in their own adapter layout get the tensors LoRA weight sync sends.
     convert = getattr(type(_family_model_for_export(model)), "vllm_lora_tensors", None)
@@ -438,16 +441,22 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
             metadata = handle.metadata()
             saved_names = list(handle.keys())
             portable = {}
+            peft_tensors = {}
+            expert_map = {}
             renamed = False
             for name in saved_names:
                 unwrapped = strip_activation_checkpoint_segments(name)
                 tensor = handle.get_tensor(name)
+                if unwrapped in peft_tensors:
+                    raise ValueError(f"PEFT checkpoint names collide after unwrapping: {unwrapped}")
+                peft_tensors[unwrapped] = tensor
                 expert = experts.get((adapter_name, unwrapped))
                 if expert is None:
                     export_name = rename(unwrapped)
                 else:
                     prefix, weight_name, kind, lora_rank = expert
                     export_name = rename(_expert_lora_vllm_key(prefix, weight_name, kind))
+                    expert_map[unwrapped] = [export_name, kind, lora_rank]
                     tensor = _reshape_expert_lora_for_ep(tensor, kind, lora_rank, label=unwrapped)
                 renamed = renamed or export_name != unwrapped
                 if export_name in portable:
@@ -456,10 +465,13 @@ def save_peft_adapters(model: nn.Module, checkpoint_dir: str, *, is_zero3: bool 
         if len(portable) == 0:
             raise ValueError(f"PEFT saved an empty adapter: {adapter_name}")
         if convert is not None:
-            converted = dict(convert(portable.items()))
-            renamed = renamed or list(converted) != list(portable)
-            portable = converted
-        if list(portable) == saved_names:
+            dict(convert(portable.items()))  # Validate the served expert layout before saving.
+            # Preserve PEFT's nested factors and enough information to rebuild the served layout later.
+            portable = peft_tensors
+            renamed = False
+            if expert_map:
+                metadata = {**(metadata or {}), INKLING2_EXPERT_LORA_METADATA: json.dumps(expert_map, sort_keys=True)}
+        if list(portable) == saved_names and not expert_map:
             continue
         with TemporaryDirectory(prefix=".adapter-", dir=output_dir) as temporary_dir:
             temporary_path = os.path.join(temporary_dir, "adapter_model.safetensors")
@@ -551,20 +563,6 @@ _EXPERT_W_TO_VLLM_PROJ = {
     "w2": "down_proj",
     "w3": "up_proj",
 }
-
-
-def _reshape_expert_lora_for_ep(local: torch.Tensor, kind: str, rank: int, *, label: str) -> torch.Tensor:
-    if kind not in ("A", "B"):
-        raise ValueError(f"kind must be 'A' or 'B', got {kind!r} ({label})")
-    if local.ndim != 2:
-        raise ValueError(f"expected expert LoRA to be 2-D flat, got {tuple(local.shape)} ({label})")
-    if kind == "A":
-        if local.shape[0] % rank:
-            raise ValueError(f"lora_A dim0={local.shape[0]} not divisible by r={rank} ({label})")
-        return local.view(local.shape[0] // rank, rank, local.shape[1])
-    if local.shape[1] % rank:
-        raise ValueError(f"lora_B dim1={local.shape[1]} not divisible by r={rank} ({label})")
-    return local.view(local.shape[0], rank, local.shape[1] // rank).permute(2, 0, 1).contiguous()
 
 
 def _expert_lora_vllm_key(experts_prefix: str, weight_name: str, kind: str) -> str:
