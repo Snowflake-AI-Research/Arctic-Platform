@@ -577,8 +577,9 @@ class RouterReplayGroup:
         self._stager = None
         if self._store_finalizer is not None:
             self._store_finalizer()
-        # Setting to None lets the StatelessProcessGroup drop its TCPStore
-        # promptly; NCCLLibrary teardown happens on GC of the comm.
+        # PyNcclCommunicator has no finalizer: a comm left to GC keeps its connections open.
+        if not self._comm_aborted:
+            self.nccl.destroy()
         self.nccl = None
         self.pg = None
 

@@ -78,6 +78,10 @@ class _FakeNCCL:
         self.sent = []
         self.fuses = 0
         self.ops_per_fuse = []
+        self.destroyed = 0
+
+    def destroy(self):
+        self.destroyed += 1
 
     def group_start(self):
         self.fuses += 1
@@ -105,6 +109,21 @@ def _group(role, rank, peers, nccl=None, device="cpu", staging_bytes=None):
         device=torch.device(device),
         staging_bytes=staging_bytes,
     )
+
+
+def test_close_destroys_the_communicator_once():
+    # Re-initialization closes the old group before building a new one; a comm left to GC stays open.
+    peers = [_PerRankManifest(role="sender", rank=0)]
+    nccl = _FakeNCCL()
+    group = _group("sender", 0, peers, nccl=nccl)
+    group.close()
+    group.close()
+    assert nccl.destroyed == 1
+    aborted = _FakeNCCL()
+    group = _group("sender", 0, peers, nccl=aborted)
+    group._abort(None, "a peer failed")  # an abort has already destroyed it
+    group.close()
+    assert aborted.destroyed == 1
 
 
 def test_preflight_counts_only_flattened_gpu_captures_with_new_peers():
