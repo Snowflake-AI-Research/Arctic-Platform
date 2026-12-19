@@ -1410,6 +1410,9 @@ def _prefix_continuation_blocker(module: torch.nn.Module, layout: PackedLayout |
     name = type(module).__name__
     check = _prefix_continuation_check(module)
     if check is not None:
+        installed = getattr(check, "installed_forward", None)
+        if installed is not None and getattr(module.__dict__.get("forward"), "__func__", None) is not installed:
+            return f"{name} (its forward was replaced after the prefix-continuation adapter was installed)"
         reason = check(layout)
         return None if reason is None else f"{name} ({reason})"
     if type(module) in _NATIVE_PREFIX_ATTENTION:

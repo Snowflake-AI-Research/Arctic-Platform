@@ -775,6 +775,8 @@ def head_parallel_gated_delta_rule(
     ``sequence_length * num_heads / sp``; this is not a full-hidden-state
     all-gather.
     """
+    if process_group is None:
+        raise ValueError("head-parallel GatedDeltaNet needs an SP process group; SP=1 runs the SP=1 adapter")
     world_size = dist.get_world_size(process_group)
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise RuntimeError("head-parallel GatedDeltaNet requires q/k/v shaped [B, T, H, D]")
@@ -1076,13 +1078,20 @@ def gated_delta_net_prefix_continuation_blocker(
     return None
 
 
-def gated_delta_net_prefix_continuation_check(module: nn.Module, causal_convolution, gated_delta_rule):
-    """``check(layout)`` for :data:`~arctic_platform.common.packing.layout.PREFIX_CONTINUATION_ATTR`."""
+def gated_delta_net_prefix_continuation_check(
+    module: nn.Module, causal_convolution, gated_delta_rule, installed_forward=None
+):
+    """``check(layout)`` for :data:`~arctic_platform.common.packing.layout.PREFIX_CONTINUATION_ATTR`.
+
+    ``installed_forward`` is the adapter's forward function. The check carries it as ``installed_forward`` so the
+    caller can refuse a module whose forward another installer replaced after the adapter was installed.
+    """
     kernel_size = int(module.conv_kernel_size)
 
     def check(layout: PackedLayout | None) -> str | None:
         return gated_delta_net_prefix_continuation_blocker(layout, kernel_size, causal_convolution, gated_delta_rule)
 
+    check.installed_forward = installed_forward
     return check
 
 
@@ -1259,7 +1268,9 @@ def _adapt_gated_delta_net_module(
     setattr(
         module,
         PREFIX_CONTINUATION_ATTR,
-        gated_delta_net_prefix_continuation_check(module, original_causal_convolution, original_gated_delta_rule),
+        gated_delta_net_prefix_continuation_check(
+            module, original_causal_convolution, original_gated_delta_rule, forward
+        ),
     )
 
 

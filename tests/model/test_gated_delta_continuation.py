@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import copy
 import types
 
 import pytest
@@ -513,6 +514,40 @@ def test_sharing_refuses_an_unadapted_gated_delta_net():
     with pytest.raises(ValueError, match="FakeGatedDeltaNet"):
         with using_layout(FakeHybrid().double(), layout):
             pass
+
+
+def test_sharing_refuses_a_module_whose_forward_was_replaced_after_the_adapter(verified_kernels):
+    from arctic_platform.common.packing.layout import using_layout
+
+    hidden, mask, input_ids = _rows([70, 66], [64], [[0, 1]])
+    layout = PackedLayout.build(mask, [[0, 1]], [64], input_ids=input_ids)
+    model = _hybrid()
+    with using_layout(model, layout):
+        pass
+    copied = copy.deepcopy(model)
+    with using_layout(copied, layout):
+        pass
+    model.linear_attn.forward = lambda *args, **kwargs: None
+    with pytest.raises(ValueError, match="forward was replaced after the prefix-continuation adapter"):
+        with using_layout(model, layout):
+            pass
+
+
+def test_head_parallel_rule_refuses_no_process_group():
+    q = torch.zeros(1, 4, 2, 3)
+    with pytest.raises(ValueError, match="needs an SP process group"):
+        gated_delta_net.head_parallel_gated_delta_rule(
+            reference_rule,
+            q,
+            q,
+            q,
+            torch.zeros(1, 4, 2),
+            torch.zeros(1, 4, 2),
+            process_group=None,
+            global_cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+            num_key_heads=2,
+            num_value_heads=2,
+        )
 
 
 def test_sharing_refuses_fallback_kernels():
