@@ -22,6 +22,7 @@ vLLM release:
   speculative rows
 * https://github.com/vllm-project/vllm/pull/56524: reallocated Mamba state
   blocks are not zeroed
+
 """
 
 from itertools import product as iprod
@@ -34,7 +35,6 @@ from vllm.v1.attention.backends.gdn_attn import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
-    SingleTypeKVCacheManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
@@ -64,40 +64,9 @@ class GDNAttentionMetadataBuilderPatch(
         return _sanitize_stale_gdn_metadata(metadata)
 
 
-class SingleTypeKVCacheManagerPatch(
-        ArcticPatch[SingleTypeKVCacheManager]):
-
-    _orig_init = SingleTypeKVCacheManager.__init__
-
-    def __init__(
-        self,
-        kv_cache_spec,
-        block_pool,
-        enable_caching,
-        kv_cache_group_id,
-        scheduler_block_size,
-        dcp_world_size=1,
-        pcp_world_size=1,
-        needs_kv_cache_zeroing=False,
-        max_admission_blocks_per_request=None,
-    ):
-        self._orig_init(
-            kv_cache_spec,
-            block_pool,
-            enable_caching,
-            kv_cache_group_id,
-            scheduler_block_size,
-            dcp_world_size,
-            pcp_world_size,
-            needs_kv_cache_zeroing,
-            max_admission_blocks_per_request,
-        )
-        if isinstance(kv_cache_spec, MambaSpec):
-            self._record_new_block_ids = needs_kv_cache_zeroing
-
-
 class MambaManagerPatch(ArcticPatch[MambaManager]):
 
+    zeroes_new_blocks = True
     _orig_allocate_new_blocks = MambaManager.allocate_new_blocks
 
     def allocate_new_blocks(
@@ -106,8 +75,7 @@ class MambaManagerPatch(ArcticPatch[MambaManager]):
         num_tokens: int,
         num_tokens_main_model: int,
     ):
-        if (self.mamba_cache_mode != "align"
-                or not self._record_new_block_ids):
+        if not self.prefix_caching or not self._record_new_block_ids:
             return self._orig_allocate_new_blocks(
                 request_id, num_tokens, num_tokens_main_model)
 
@@ -267,7 +235,6 @@ def apply_hybrid_state_fixes() -> None:
         return
 
     GDNAttentionMetadataBuilderPatch.apply_patch()
-    SingleTypeKVCacheManagerPatch.apply_patch()
     MambaManagerPatch.apply_patch()
     KVBlockZeroerPatch.apply_patch()
     _PATCHED = True

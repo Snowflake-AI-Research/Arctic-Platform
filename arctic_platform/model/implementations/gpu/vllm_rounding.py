@@ -29,19 +29,23 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-try:
-    import triton
-    from fla.modules import FusedRMSNormGated
-    from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel
-    from fla.modules.fused_norm_gate import rms_norm_gated as fla_rms_norm_gated
-    from fla.modules.l2norm import l2norm_fwd_kernel
+from arctic_platform.model.implementations.gpu.fla_compat import get_norm_fwd_kernels
+from arctic_platform.model.implementations.gpu.fla_compat import get_rms_norm_gated
 
-    # Pin one entry from each menu so autotuning cannot change the row reduction order.
-    layer_norm_gated_fwd_kernel.fn.configs = [triton.Config({"BT": 16}, num_warps=4)]
-    l2norm_fwd_kernel.configs = [triton.Config({"BT": 16}, num_warps=4)]
+try:
+    from fla.modules import FusedRMSNormGated
+
+    fla_rms_norm_gated = get_rms_norm_gated()
 except ImportError:
     FusedRMSNormGated = None  # type: ignore
     fla_rms_norm_gated = None  # type: ignore
+else:
+    import triton
+
+    # Pin one entry from each menu so autotuning cannot change the row reduction order.
+    _gated_fwd, _l2_fwd = get_norm_fwd_kernels()
+    _gated_fwd.fn.configs = [triton.Config({"BT": 16}, num_warps=4)]
+    _l2_fwd.configs = [triton.Config({"BT": 16}, num_warps=4)]
 
 # The transformers GatedDeltaNet output norms whose forward normalizes in fp32, rounds to the input dtype, multiplies by
 # the weight in the input dtype and rounds again; and the GatedDeltaNet layers that hold them as ``norm``.
@@ -50,6 +54,7 @@ _STOCK_GATED_NORMS = (
     ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", "Qwen3_5MoeRMSNormGated"),
     ("transformers.models.qwen3_next.modeling_qwen3_next", "Qwen3NextRMSNormGated"),
     ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpTextRMSNormGated"),
+    ("transformers.models.qwen4_moe.modeling_qwen4_moe", "Qwen4MoeTextRMSNormGated"),
 )
 _STOCK_GATED_DELTA_NETS = (
     ("transformers.models.qwen3_5.modeling_qwen3_5", "Qwen3_5GatedDeltaNet"),
@@ -274,10 +279,12 @@ def round_gated_norms_once(model: nn.Module) -> int:
     as it is. Models without these GatedDeltaNet layers are left alone.
     """
     gated_delta_net_classes = _resolve(_STOCK_GATED_DELTA_NETS)
+    gated_delta_nets = [module for module in model.modules() if isinstance(module, gated_delta_net_classes)]
+    # Transformers can rebind hub-kernel forwards on train/eval transitions.
+    if gated_delta_nets and getattr(model, "use_kernels", False):
+        model.set_use_kernels(False)
     changed = 0
-    for module in model.modules():
-        if not isinstance(module, gated_delta_net_classes):
-            continue
+    for module in gated_delta_nets:
         norm = module.get_submodule("norm")
         if FusedRMSNormGated is not None and isinstance(norm, FusedRMSNormGated):
             continue

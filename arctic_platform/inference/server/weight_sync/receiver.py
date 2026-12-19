@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Callable
 
 import torch
 
@@ -43,13 +44,70 @@ from arctic_platform.debug.weight_sync import maybe_observe_fused_expert_loras
 from arctic_platform.debug.weight_sync import maybe_observe_lora_build
 from arctic_platform.debug.weight_sync import maybe_record_built_lora_factors
 from arctic_platform.debug.weight_sync import maybe_record_lora_remapping
+from arctic_platform.inference.server import engine_step_profile
 from arctic_platform.inference.utils import require_supported_vllm_version
 
 logger = logging.getLogger(__name__)
 
 
+def _omitted_tower_matcher(model) -> Callable[[str], bool] | None:
+    if not isinstance(model, torch.nn.Module):
+        return None
+    try:
+        from vllm.model_executor.models.utils import StageMissingLayer
+    except ImportError:
+        return None
+
+    prefixes = tuple(
+        name + "."
+        for name, module in model.named_modules()
+        if name and isinstance(module, StageMissingLayer)
+        and module.stage_name.endswith("_tower")
+    )
+    if not prefixes:
+        return None
+
+    from arctic_platform.inference.server.weight_sync.utils import _is_lora_adapter_name
+
+    mapper = getattr(model, "hf_to_vllm_mapper", None)
+    map_name = getattr(mapper, "map_name", None) or getattr(mapper, "_map_name", None)
+
+    def is_omitted(name: str) -> bool:
+        if _is_lora_adapter_name(name):
+            return False
+        if name.startswith(prefixes):
+            return True
+        mapped = map_name(name) if callable(map_name) else None
+        return isinstance(mapped, str) and mapped.startswith(prefixes)
+
+    return is_omitted
+
+
+def _ignore_omitted_weight(name, tensor) -> None:
+    pass
+
+
+def maybe_record_omitted_weight(verifier, name, tensor) -> None:
+    with maybe_observe_broadcast_tensor(verifier, _ignore_omitted_weight, name, tensor):
+        pass
+    if verifier is not None:
+        verifier.received[name]["omitted_tower"] = True
+
+
 def _weight_sync_names_are_strict() -> bool:
     return os.environ.get("ARCTIC_WEIGHT_SYNC_STRICT_NAMES", "1") != "0"
+
+
+def _rank_holds_part_of_the_model(extension) -> bool:
+    """Whether vLLM places some of this model's parameters only on other ranks of the replica.
+
+    Expert parallelism leaves experts another rank owns, and pipeline parallelism leaves layers another stage owns,
+    out of ``model.load_weights`` on this rank. Under tensor parallelism alone every rank holds a shard of every
+    parameter, so a source with no destination is a dropped tensor.
+    """
+    parallel = getattr(extension, "parallel_config", None)
+    expert_parallel = bool(getattr(parallel, "enable_expert_parallel", False))
+    return expert_parallel or getattr(parallel, "pipeline_parallel_size", 1) > 1
 
 
 def _model_parameter_l2(
@@ -85,12 +143,13 @@ def _model_parameter_l2(
             loaded_l2_sq.add_(value)
             found.add(name)
 
+    if loaded_destinations is not None:
+        found.update(name for name, _ in model.named_buffers() if name in loaded_destinations)
     missing = loaded_destinations - found if loaded_destinations is not None else set()
     if missing:
         sample = sorted(missing)[:8]
         raise RuntimeError(
-            "Weight sync resolved destination names that are not model parameters: "
-            f"{sample}"
+            f"Weight sync resolved destination names that are not model parameters or registered buffers: {sample}"
         )
 
     param_l2 = None
@@ -178,6 +237,57 @@ def _loaded_destination_names(
         for destinations in source_to_destinations.values()
         for destination in destinations
     }
+
+
+def _split_glm53_indexer_weight(model, name: str, tensor: torch.Tensor):
+    """Expand a fused wire weight when vLLM stores the two indexer projections separately."""
+    suffix = ".indexer.wk_weights_proj.weight"
+    if not name.endswith(suffix):
+        return None
+
+    from arctic_platform.inference.server.weight_sync.utils import _canonical_name
+    from vllm.models.glm5next.common.attention import Indexer
+
+    source = _canonical_name(name)
+    mapper = getattr(model, "hf_to_vllm_mapper", None)
+    map_name = getattr(mapper, "map_name", None) or getattr(mapper, "_map_name", None)
+    mapped = map_name(source) if callable(map_name) else source
+    if not isinstance(mapped, str) or not mapped.endswith(suffix):
+        return None
+    try:
+        indexer = model.get_submodule(mapped.removesuffix(".wk_weights_proj.weight"))
+    except AttributeError:
+        return None
+    if not isinstance(indexer, Indexer):
+        return None
+    fused = getattr(indexer, "wk_weights_proj", None)
+    wk = getattr(getattr(indexer, "wk", None), "weight", None)
+    gate = getattr(getattr(indexer, "weights_proj", None), "weight", None)
+    if (isinstance(getattr(fused, "weight", None), torch.nn.Parameter)
+            or not isinstance(wk, torch.nn.Parameter) or not isinstance(gate, torch.nn.Parameter)):
+        return None
+    if wk.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return None
+    expected = (wk.shape[0] + gate.shape[0], *wk.shape[1:])
+    if tuple(gate.shape[1:]) != tuple(wk.shape[1:]) or tuple(tensor.shape) != expected:
+        raise ValueError(f"{name}: expected fused indexer shape {expected}, got {tuple(tensor.shape)}")
+    parameter_names = {id(param): key for key, param in model.named_parameters()}
+    if id(wk) not in parameter_names or id(gate) not in parameter_names:
+        return None
+    wk_weight, gate_weight = tensor.split((wk.shape[0], gate.shape[0]), dim=0)
+    base = source.removesuffix("wk_weights_proj.weight")
+    weights = [(base + "wk.weight", wk_weight), (base + "weights_proj.weight", gate_weight)]
+    return weights, {parameter_names[id(wk)], parameter_names[id(gate)]}
+
+
+def _load_sync_weight(model, name: str, tensor: torch.Tensor):
+    split = _split_glm53_indexer_weight(model, name, tensor)
+    loaded = model.load_weights(split[0] if split is not None else [(name, tensor)])
+    if split is not None:
+        destinations = {loaded} if isinstance(loaded, str) else set(loaded or ())
+        if not split[1].issubset(destinations):
+            raise RuntimeError(f"{name}: indexer loader omitted destinations {sorted(split[1] - destinations)}")
+    return loaded
 
 
 def _served_lm_module_prefix(model) -> str:
@@ -332,21 +442,47 @@ def _build_lora_model(
             "Packed %d fused expert LoRA layer(s) via pack_moe_stacked",
             packed_layers,
         )
-    # 3D only for single-nest experts.base_layer (not ParamWrapper nests / 2D).
-    has_double_base_nest = any(".base_layer.base_layer." in name for name in tensors)
-    has_3d_gate_up = any(".experts.base_layer." in name for name in tensors)
+    if is_3d_lora_weight(tensors):
+        lora_model.is_3d_lora_weight = True
+    return lora_model
+
+
+def is_3d_lora_weight(names) -> bool:
+    """Whether adapter tensor ``names`` are PEFT 3D MoE ones, for ``LoRARequest.is_3d_lora_weight``.
+
+    3D only for single-nest experts.base_layer (not ParamWrapper nests / 2D).
+    """
+    names = list(names)
+    has_double_base_nest = any(".base_layer.base_layer." in name for name in names)
+    has_3d_gate_up = any(".experts.base_layer." in name for name in names)
     has_per_expert_2d = any(
         (".experts." in name)
         and any(f".{p}." in name for p in ("gate_proj", "down_proj", "up_proj"))
-        for name in tensors
+        for name in names
     )
-    if (
-        has_3d_gate_up
-        and not has_double_base_nest
-        and not has_per_expert_2d
-    ):
-        lora_model.is_3d_lora_weight = True
-    return lora_model
+    return has_3d_gate_up and not has_double_base_nest and not has_per_expert_2d
+
+
+def _unbound_lora_modules(adapter_manager, lora_model) -> list[str]:
+    """Modules of ``lora_model`` that no served LoRA layer of ``adapter_manager`` reads."""
+    if not lora_model.loras:
+        return []
+    return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+
+
+def _experts_without_lora(model) -> list[tuple[str, str]]:
+    """``(module, expert precision)`` for each served MoE whose experts set ``supports_lora`` False."""
+    found = []
+    for name, module in model.named_modules() if model is not None else ():
+        experts = getattr(module, "experts", None)
+        if isinstance(experts, torch.nn.Module) and getattr(experts, "supports_lora", True) is False:
+            if hasattr(experts, "nvfp4"):
+                precision = "NVFP4" if experts.nvfp4 else "MXFP8"
+            else:
+                weight = getattr(experts, "w13_weight", None)
+                precision = str(getattr(weight, "dtype", "unknown")).removeprefix("torch.")
+            found.append((name, precision))
+    return found
 
 
 def _install_lora_adapter(adapter_manager, lora_model, lora_int_id: int) -> tuple[bool, bool]:
@@ -383,18 +519,7 @@ def _refuse_synced_host_resident_params(model) -> None:
 
 
 def _refresh_cached_weight_copies(model) -> int:
-    """Rebuild the weight copies vLLM GLM-5.3 caches on its first forward from the synced parameters.
-
-    ``Glm5NextLinearAttention._forward`` (vLLM 0.31/0.32 ``glm5next/common/kda.py``) concatenates
-    the three conv weights once and reuses that copy, so a sync never reaches the convolution; the
-    sparse indexer (``glm5next/common/attention.py``) keeps an fp32 transpose of its head-gate rows.
-    Copied in place under inference mode: CUDA graphs may hold their addresses, and they are inference tensors.
-    Returns how many caches were refreshed; a GLM-5.3 sampler reporting 0 after its first forward means
-    vLLM renamed them and the refresh no longer applies.
-
-    Every sync of base weights ends here, so this is also where one that wrote a semi_p host-resident
-    parameter fails (``_refuse_synced_host_resident_params``).
-    """
+    """Refresh GLM's cached convolution and indexer weights in place after sync."""
     _refuse_synced_host_resident_params(model)
     refreshed = 0
     with torch.inference_mode():
@@ -408,7 +533,285 @@ def _refresh_cached_weight_copies(model) -> int:
             if head_gate is not None:
                 head_gate.copy_(module.wk_weights_proj.weight[module.head_dim :].t())
                 refreshed += 1
+            fused = getattr(module, "wk_weights_proj", None)
+            refresh = getattr(module, "refresh_derived_weights", None)
+            if getattr(fused, "_gate_weight_fp32", None) is not None and callable(refresh):
+                refresh()
+                refreshed += 1
     return refreshed
+
+
+class _RecordingViews(dict):
+    """Parameter views that report each name looked up, for a receive that names nothing it wrote."""
+
+    def __init__(self, views: dict[str, torch.Tensor], on_get):
+        super().__init__(views)
+        self._on_get = on_get
+
+    def get(self, key, default=None):
+        view = super().get(key, default)
+        if view is not None:
+            self._on_get(key)
+        return view
+
+
+class _ExpertKernelLayouts:
+    """Redo the kernel layout vLLM gives routed-expert weights after loading, for the layers a sync rewrote.
+
+    Some MoE backends re-lay out ``w13_weight`` / ``w2_weight`` in place after loading and keep their checkpoint
+    shapes (vLLM 0.35 ``convert_to_unquantized_kernel_format``: FlashInfer TRT-LLM shuffles rows into its block
+    layout, FlashInfer CUTLASS swaps the halves of ``w13``, FlashInfer CuTe-DSL interleaves them, AITER shuffles).
+    A sync writes checkpoint-layout bytes into that storage, which the kernel then reads as scrambled experts; a
+    sum of squares cannot tell. On a clean exit, each layer the sync wrote reruns its own
+    ``process_weights_after_loading``, which converts in place, so captured CUDA graphs keep their addresses. That
+    is only right once the sync rewrote every local expert of both weights: converting rows still in kernel layout
+    would permute them twice. A layer on a backend whose layout the receiver cannot redo fails the sync, and a layer
+    placed by EPLB is refused before anything is written (:meth:`refuse_eplb`).
+
+    Loads through the experts' ``weight_loader`` are tracked; report whole-parameter writes with :meth:`wrote`::
+
+        with _ExpertKernelLayouts(model, device) as layouts:
+            view.copy_(tensor)
+            layouts.wrote(parameter_name)
+
+    With ``deferred=True`` a clean exit only checks what the sync wrote, and :meth:`redo` converts it later, so a
+    weight-sync verifier can compare the checkpoint-layout bytes the loaders wrote first.
+    """
+
+    # Backend enum names, from vLLM 0.35 ``convert_to_unquantized_kernel_format`` and the FP8 experts'
+    # ``prepare_fp8_weights``.
+    _KEPT = frozenset({"TRITON", "BATCHED_TRITON", "XPU"})
+    _REDONE = frozenset({"FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "FLASHINFER_CUTEDSL", "AITER"})
+    _FP8_RELAID = frozenset(
+        {
+            "FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "FLASHINFER_MOE_EP_CUTEDSL", "MARLIN", "HUMMING", "AITER",
+            "AITER_MXFP8", "CPU", "CPU_W8A8",
+        }
+    )
+
+    def __init__(self, model, device, *, deferred: bool = False):
+        self._device = torch.device(device)
+        self._deferred = deferred
+        self._layers: list[dict] = []
+        self._by_name: dict[str, tuple[dict, str]] = {}
+        self._written: list[dict] = []
+        self.relaid_out = 0
+        if not isinstance(model, torch.nn.Module):
+            return
+        for name, module in model.named_modules():
+            backend = self._relaid_backend(module)
+            if backend is not None:
+                self._layers.append(
+                    dict(name=name, module=module, backend=backend, experts={}, whole=set(), loaders={}, own=None)
+                )
+        if not self._layers:
+            return
+        by_param = {
+            id(getattr(layer["module"], key)): (layer, key)
+            for layer in self._layers
+            for key in ("w13_weight", "w2_weight")
+        }
+        for name, param in model.named_parameters():
+            if id(param) in by_param:
+                self._by_name[name] = by_param[id(param)]
+
+    @classmethod
+    def _relaid_backend(cls, module) -> str | None:
+        """The backend name if vLLM re-lays out *module*'s expert weights after loading, else ``None``."""
+        if not (
+            hasattr(module, "w13_weight")
+            and hasattr(module, "w2_weight")
+            and hasattr(module, "_map_global_expert_id_to_local_expert_id")
+            and callable(getattr(module, "weight_loader", None))
+        ):
+            return None
+        method = getattr(module, "quant_method", None)
+        method = getattr(method, "old_quant_method", method)  # vLLM's LoRA wrapper keeps the real method here
+        unquantized = getattr(method, "unquantized_backend", None)
+        if unquantized is not None:
+            return None if unquantized.name in cls._KEPT else unquantized.name
+        fp8 = getattr(method, "fp8_backend", None)
+        if fp8 is not None and fp8.name in cls._FP8_RELAID:
+            return f"FP8 {fp8.name}"
+        return None
+
+    def _tracking_loader(self, layer: dict, loader):
+        module = layer["module"]
+
+        def weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, *args, **kwargs):
+            result = loader(param, loaded_weight, weight_name, shard_id, expert_id, *args, **kwargs)
+            key = "w13_weight" if param is module.w13_weight else "w2_weight" if param is module.w2_weight else None
+            local = module._map_global_expert_id_to_local_expert_id(expert_id)
+            if key is not None and result is not False and local != -1:
+                layer["experts"].setdefault((key, shard_id), set()).add(local)
+            return result
+
+        return weight_loader
+
+    @staticmethod
+    def _eplb_slots(module) -> int | None:
+        """The redundant expert slots of *module* if EPLB places its experts, else ``None``."""
+        config = getattr(module, "moe_config", None)
+        physical = getattr(config, "num_experts", None)
+        logical = getattr(config, "num_logical_experts", None)
+        redundant = physical - logical if isinstance(physical, int) and isinstance(logical, int) else 0
+        if redundant or getattr(getattr(config, "moe_parallel_config", None), "enable_eplb", False) is True:
+            return redundant
+        return None
+
+    def refuse_eplb(self) -> None:
+        """Fail, before anything is written, if EPLB places the experts of a layer whose layout must be redone.
+
+        vLLM sizes ``w13_weight`` / ``w2_weight`` by physical slots, replicas included, and EPLB moves logical experts
+        between slots at runtime. A sync places checkpoint experts by their initial slots, so it cannot rewrite every
+        local slot, and redoing the layout of the rest would permute them twice.
+        """
+        placed = [(layer, slots) for layer in self._layers if (slots := self._eplb_slots(layer["module"])) is not None]
+        if placed:
+            layer, slots = placed[0]
+            raise RuntimeError(
+                f"Weight sync does not support EPLB on routed-expert layers whose kernel layout it must redo: "
+                f"{len(placed)} layer(s), e.g. {layer['name']} ({layer['backend']}, {slots} redundant expert slot(s)). "
+                "A sync places checkpoint experts by their initial slots, not where EPLB replicated or moved them. "
+                "Nothing was written; start the engine without EPLB."
+            )
+
+    def __enter__(self) -> _ExpertKernelLayouts:
+        self.refuse_eplb()
+        for layer in self._layers:
+            module = layer["module"]
+            loader = module.weight_loader
+            tracking = self._tracking_loader(layer, loader)
+            for name, param in module.named_parameters(recurse=False):
+                if getattr(param, "weight_loader", None) == loader:
+                    layer["loaders"][name] = param.weight_loader
+                    param.weight_loader = tracking
+            layer["own"] = module.__dict__.get("weight_loader")
+            module.weight_loader = tracking
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        for layer in self._layers:
+            module = layer["module"]
+            for name, loader in layer["loaders"].items():
+                getattr(module, name).weight_loader = loader
+            if layer["own"] is None:
+                del module.weight_loader
+            else:
+                module.weight_loader = layer["own"]
+        if exc_type is None:
+            self._finish()
+        return False
+
+    def wrote(self, name: str | None) -> None:
+        """Record that a sync overwrote the whole parameter *name* in checkpoint layout."""
+        hit = self._by_name.get(name)
+        if hit is not None:
+            layer, key = hit
+            layer["whole"].add(key)
+
+    def recording(self, views: dict[str, torch.Tensor], writer) -> dict[str, torch.Tensor]:
+        """*views* reporting each lookup as a write to ``writer.get_destination(name)``."""
+        if not self._layers:
+            return views
+        return _RecordingViews(views, lambda name: self.wrote(writer.get_destination(name)))
+
+    def refuse(self, path: str) -> None:
+        """Fail a load *path* that cannot track what it writes, if any expert layout needs redoing."""
+        if self._layers:
+            sample = ", ".join(f"{layer['name']} ({layer['backend']})" for layer in self._layers[:3])
+            raise RuntimeError(
+                f"{path} weight sync cannot redo the kernel layout vLLM gives {len(self._layers)} routed-expert "
+                f"layer(s) after loading, e.g. {sample}; start the engine with moe_backend='triton'"
+            )
+
+    @staticmethod
+    def _missing(layer: dict) -> list[str]:
+        module = layer["module"]
+        experts = module.w13_weight.shape[0]
+        gated = getattr(getattr(module, "moe_config", None), "is_act_and_mul", True)
+        missing = []
+        for key, shards in (("w13_weight", ("w1", "w3") if gated else ("w1",)), ("w2_weight", ("w2",))):
+            if key in layer["whole"]:
+                continue
+            for shard in shards:
+                written = len(layer["experts"].get((key, shard), ()))
+                if written < experts:
+                    missing.append(f"{key} {shard} {written}/{experts}")
+        return missing
+
+    def _finish(self) -> None:
+        written = [layer for layer in self._layers if layer["whole"] or layer["experts"]]
+        refused = [layer for layer in written if layer["backend"] not in self._REDONE]
+        if refused:
+            sample = ", ".join(f"{layer['name']} ({layer['backend']})" for layer in refused[:3])
+            raise RuntimeError(
+                f"Weight sync wrote checkpoint-layout experts into {len(refused)} routed-expert layer(s) whose MoE "
+                f"backend re-lays them out after loading, which the receiver cannot redo, e.g. {sample}; the "
+                "inference model now serves scrambled experts. Start the engine with moe_backend='triton'."
+            )
+        partial = [(layer, missing) for layer in written if (missing := self._missing(layer))]
+        if partial:
+            sample = "; ".join(f"{layer['name']}: {', '.join(missing)}" for layer, missing in partial[:3])
+            raise RuntimeError(
+                f"Weight sync rewrote only some local experts of {len(partial)} routed-expert layer(s) whose kernel "
+                f"layout it must redo, so it cannot convert them without permuting the rest twice: {sample}"
+            )
+        self._written = written
+        if not self._deferred:
+            self.redo()
+
+    def redo(self) -> int:
+        """Redo the kernel layout of the layers the sync wrote, once; returns how many."""
+        written, self._written = self._written, []
+        if written and self._device.type == "cuda":
+            torch.cuda.synchronize(self._device)  # engines may write on their own streams
+        for layer in written:
+            self._redo(layer)
+        self.relaid_out += len(written)
+        if written:
+            logger.info(
+                "Redid the %s kernel layout of %d routed-expert layer(s) after weight sync",
+                ", ".join(sorted({layer["backend"] for layer in written})),
+                len(written),
+            )
+        return len(written)
+
+    def _redo(self, layer: dict) -> None:
+        module = layer["module"]
+        addresses = (module.w13_weight.data_ptr(), module.w2_weight.data_ptr())
+        samples = [
+            (expert, module.w13_weight[expert].clone(), module.w2_weight[expert].clone())
+            for expert in sorted({0, module.w13_weight.shape[0] - 1})
+        ]
+        with torch.no_grad():
+            module.quant_method.process_weights_after_loading(module)
+        if (module.w13_weight.data_ptr(), module.w2_weight.data_ptr()) != addresses:
+            raise RuntimeError(
+                f"Redoing the expert layout of {layer['name']} moved its weights; captured CUDA graphs still read "
+                "the old storage"
+            )
+        self._check_layout(layer, samples)
+
+    @staticmethod
+    def _check_layout(layer: dict, samples: list) -> None:
+        """Compare sampled experts, element by element, with vLLM's conversion of what the sync wrote."""
+        from vllm.model_executor.layers.fused_moe.oracle.unquantized import convert_to_unquantized_kernel_format
+
+        module = layer["module"]
+        method = getattr(module.quant_method, "old_quant_method", module.quant_method)
+        for expert, w13, w2 in samples:
+            expected_w13, expected_w2 = convert_to_unquantized_kernel_format(
+                method.unquantized_backend, module.moe_config, w13[None], w2[None]
+            )
+            if not (
+                torch.equal(module.w13_weight[expert], expected_w13.reshape(w13.shape))
+                and torch.equal(module.w2_weight[expert], expected_w2.reshape(w2.shape))
+            ):
+                raise RuntimeError(
+                    f"Expert {expert} of {layer['name']} does not hold the {layer['backend']} kernel layout of the "
+                    "weights the sync wrote"
+                )
 
 
 def _ensure_engine_process_vllm_patches() -> None:
@@ -428,6 +831,15 @@ def _ensure_engine_process_vllm_patches() -> None:
 _ensure_engine_process_vllm_patches()
 
 
+def _memory_before(device) -> dict[str, int]:
+    """Reset the peak counters and read this GPU's memory as a load starts (see ``_build_result``)."""
+    torch.cuda.reset_peak_memory_stats(device)
+    free, _ = torch.cuda.mem_get_info(device)
+    return dict(
+        allocated=torch.cuda.memory_allocated(device), reserved=torch.cuda.memory_reserved(device), free=free,
+    )
+
+
 class WeightSyncExtension:
     """vLLM worker extension for NCCL weight sync.
 
@@ -438,6 +850,30 @@ class WeightSyncExtension:
     def _arl_cuda_sync(self) -> dict:
         torch.cuda.synchronize(self.device)
         return {"status": "ok"}
+
+    # These never raise: one rank's exception would leave the other ranks' replies unread by collective_rpc.
+    def start_engine_step_profile(self, start_step: int, num_steps: int) -> bool:
+        try:
+            return engine_step_profile.start(self, start_step, num_steps)
+        except Exception:
+            logger.warning("engine step profile: could not start the trace on rank %d", self.rank, exc_info=True)
+            return False
+
+    def take_engine_step_profile(self) -> dict[str, bytes] | None:
+        try:
+            return engine_step_profile.take(self)
+        except Exception:
+            logger.warning("engine step profile: could not collect trace files on rank %d", self.rank, exc_info=True)
+            return {}
+
+    def ack_engine_step_profile(self, names: list[str]) -> bool:
+        try:
+            engine_step_profile.ack(self, names)
+            return True
+        except Exception:
+            logger.warning("engine step profile: could not remove acknowledged files on rank %d", self.rank,
+                           exc_info=True)
+            return False
 
     def cleanup_router_replay_shm(self) -> dict:
         return {
@@ -495,11 +931,16 @@ class WeightSyncExtension:
 
         return engine
 
-    def _build_result(self, start: float, mem_before: int, path: str, loaded: int) -> dict:
-        """Synchronize CUDA and return timing / memory metrics."""
+    def _build_result(self, start: float, mem_before: dict[str, int], path: str, loaded: int) -> dict:
+        """Synchronize CUDA and return timing / memory metrics.
+
+        Allocated and reserved bytes come from PyTorch's caching allocator; the device's free bytes also count
+        memory outside it (CUDA context, NCCL, other processes). Free bytes at the peak are not sampled.
+        """
         torch.cuda.synchronize(self.device)
         peak_mem = torch.cuda.max_memory_allocated(self.device)
         mem_after = torch.cuda.memory_allocated(self.device)
+        free_after, total = torch.cuda.mem_get_info(self.device)
         elapsed = time.time() - start
 
         return {
@@ -507,10 +948,16 @@ class WeightSyncExtension:
             "params_loaded": loaded,
             "elapsed": elapsed,
             "update_path": path,
-            "mem_before_bytes": mem_before,
+            "mem_before_bytes": mem_before["allocated"],
             "mem_peak_bytes": peak_mem,
             "mem_after_bytes": mem_after,
-            "mem_extra_bytes": peak_mem - mem_before,
+            "mem_extra_bytes": peak_mem - mem_before["allocated"],
+            "mem_reserved_before_bytes": mem_before["reserved"],
+            "mem_reserved_peak_bytes": torch.cuda.max_memory_reserved(self.device),
+            "mem_reserved_after_bytes": torch.cuda.memory_reserved(self.device),
+            "device_free_before_bytes": mem_before["free"],
+            "device_free_after_bytes": free_after,
+            "device_total_bytes": total,
         }
 
     # ------------------------------------------------------------------
@@ -546,6 +993,7 @@ class WeightSyncExtension:
             get_tensor_model_parallel_world_size,
         )
 
+        _ExpertKernelLayouts(self.model_runner.model, self.device).refuse_eplb()
         engine = self._get_or_create_engine(
             master_addr, master_port, bucket_size, reverse,
             engine_attr="_ws_engine", key_attr="_ws_engine_key",
@@ -556,8 +1004,7 @@ class WeightSyncExtension:
 
         start = time.time()
         model = self.model_runner.model
-        torch.cuda.reset_peak_memory_stats(self.device)
-        mem_before = torch.cuda.memory_allocated(self.device)
+        mem_before = _memory_before(self.device)
 
         tp = get_tensor_model_parallel_world_size()
 
@@ -603,32 +1050,65 @@ class WeightSyncExtension:
     # Loading strategies
     # ------------------------------------------------------------------
 
-    def _load_fp8(self, model, engine) -> tuple[int, float]:
+    def _load_fp8(self, model, engine, layouts=None) -> tuple[int, float]:
         from arctic_platform.inference.server.weight_sync.utils import _FP8InplaceUpdater
+        from arctic_platform.inference.server.weight_sync.utils import _is_lora_adapter_name
 
         updater = _FP8InplaceUpdater(
-            model, self.model_config.dtype, self.device,
+            model,
+            self.model_config.dtype,
+            self.device,
+            source_config=getattr(self.model_config, "hf_config", None),
         )
         verifier = maybe_current_broadcast_verifier()
-        replay = maybe_bind_fp8_updater(verifier, updater, lambda: _FP8InplaceUpdater(model, self.model_config.dtype, self.device))
+        replay = maybe_bind_fp8_updater(
+            verifier,
+            updater,
+            lambda: _FP8InplaceUpdater(
+                model,
+                self.model_config.dtype,
+                self.device,
+                source_config=getattr(self.model_config, "hf_config", None),
+            ),
+        )
         loaded = 0
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
-        for name, tensor in engine.receive_weights():
-            recv_l2_sq.add_(_tensor_l2_sq(tensor))
-            try:
-                with maybe_observe_fp8_tensor(verifier, updater, replay, name, tensor):
-                    updater.feed(name, tensor)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"FP8 weight sync failed for {name!r} with shape "
-                    f"{tuple(tensor.shape)} and dtype {tensor.dtype}"
-                ) from exc
-            loaded += 1
-            del tensor  # a rebuilt oversized tensor must not outlive its load
-        if updater.pending:
-            logger.warning(
-                "FP8 updater has %d incomplete modules", updater.pending,
+        is_omitted = _omitted_tower_matcher(model)
+        with layouts or _ExpertKernelLayouts(model, self.device):
+            for name, tensor in engine.receive_weights():
+                recv_l2_sq.add_(_tensor_l2_sq(tensor))
+                if is_omitted is not None and is_omitted(name):
+                    maybe_record_omitted_weight(verifier, name, tensor)
+                    loaded += 1
+                    del tensor
+                    continue
+                try:
+                    with maybe_observe_fp8_tensor(verifier, updater, replay, name, tensor):
+                        updater.feed(name, tensor)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"FP8 weight sync failed for {name!r} with shape "
+                        f"{tuple(tensor.shape)} and dtype {tensor.dtype}"
+                    ) from exc
+                loaded += 1
+                del tensor  # a rebuilt oversized tensor must not outlive its load
+        unplaced = list(updater.unplaced)
+        if unplaced:
+            adapters = [name for name in unplaced if _is_lora_adapter_name(name)]
+            sample = "\n".join(f"  - {n}" for n in unplaced[:10])
+            more = f"\n  ... and {len(unplaced) - 10} more" if len(unplaced) > 10 else ""
+            message = (
+                f"Weight sync (_load_fp8) received {len(unplaced)}/{loaded} tensor(s) that reached no vLLM "
+                f"parameter; the inference model keeps stale values for them.\n\nSample names:\n{sample}{more}"
             )
+            if adapters:
+                message += (
+                    f"\n\n{len(adapters)} of them are LoRA adapter tensors, which have no full-weight destination: "
+                    "vLLM serves adapters through its LoRA manager, which weight_format='lora' loads."
+                )
+            raise RuntimeError(message)
+        if updater.pending:
+            raise RuntimeError(f"FP8 updater has {updater.pending} incomplete modules; inference weights remain stale")
         return loaded, recv_l2_sq.item()
 
     def _load_direct_zero_copy(self, model, engine) -> int:
@@ -647,7 +1127,13 @@ class WeightSyncExtension:
             if v is not None:
                 param_views[name] = v
 
-        result = engine.receive_weights_direct(param_views)
+        is_omitted = _omitted_tower_matcher(model)
+        with _ExpertKernelLayouts(model, self.device) as layouts:
+            views = layouts.recording(param_views, writer)
+            result = (
+                engine.receive_weights_direct(views, is_omitted=is_omitted)
+                if is_omitted is not None else engine.receive_weights_direct(views)
+            )
         orphan_count = int(result.get("orphan", 0))
         if orphan_count:
             raise AssertionError(
@@ -661,14 +1147,18 @@ class WeightSyncExtension:
         self,
         model,
         engine,
+        layouts=None,
     ) -> tuple[int, float, float, dict[str, list[str]], list[str]]:
         """Bucket path for TP=1 non-quantized models.
 
-        Copies from the engine's bucket buffer into pre-computed parameter views.
+        Uses the model loader for mapped names, otherwise pre-computed views.
         Returns the received count, all-byte and applied-source squared-L2
-        norms, canonical destination mapping, and skipped names. Direct loading
-        never skips a source: unresolved names fail after the receive completes.
+        norms, canonical destination mapping, and skipped names. Mapped loaders
+        retain nonlocal expert/pipeline sources; unresolved local names fail.
         """
+        if getattr(model, "hf_to_vllm_mapper", None) is not None:
+            return self._load_batched(model, engine, layouts)
+
         from arctic_platform.inference.server.weight_sync.utils import _DirectParamWriter
 
         writer = _DirectParamWriter(model, self.device)
@@ -676,20 +1166,38 @@ class WeightSyncExtension:
         maybe_bind_broadcast_loader(verifier, writer)
         loaded = 0
         orphans: list[str] = []
+        skipped_source_names: list[str] = []
+        is_omitted = _omitted_tower_matcher(model)
         source_to_destinations: dict[str, list[str]] = {}
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
-        for name, tensor in engine.receive_weights():
-            recv_l2_sq.add_(_tensor_l2_sq(tensor))
-            view = writer.get_view(name)
-            destination = writer.get_destination(name)
-            if view is not None and destination is not None:
-                with maybe_observe_broadcast_tensor(verifier, lambda _, value: view.copy_(value), name, tensor):
-                    view.copy_(tensor)
-                source_to_destinations[name] = [destination]
-            else:
-                orphans.append(name)
-            loaded += 1
-            del tensor  # a rebuilt oversized tensor must not outlive its load
+        applied_source_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
+        with layouts or _ExpertKernelLayouts(model, self.device) as layouts:
+            for name, tensor in engine.receive_weights():
+                source_l2_sq = _tensor_l2_sq(tensor)
+                recv_l2_sq.add_(source_l2_sq)
+                if is_omitted is not None and is_omitted(name):
+                    maybe_record_omitted_weight(verifier, name, tensor)
+                    skipped_source_names.append(name)
+                    loaded += 1
+                    del tensor
+                    continue
+                view = writer.get_view(name)
+                destination = writer.get_destination(name)
+                if view is not None and destination is not None:
+                    with maybe_observe_broadcast_tensor(verifier, lambda _, value: view.copy_(value), name, tensor):
+                        view.copy_(tensor)
+                    layouts.wrote(destination)
+                    source_to_destinations[name] = [destination]
+                    applied_source_l2_sq.add_(source_l2_sq)
+                elif _split_glm53_indexer_weight(model, name, tensor) is not None:
+                    with maybe_observe_broadcast_tensor(verifier, lambda source, value: _load_sync_weight(model, source, value), name, tensor):
+                        destinations = _load_sync_weight(model, name, tensor)
+                    source_to_destinations[name] = sorted(set(destinations))
+                    applied_source_l2_sq.add_(source_l2_sq)
+                else:
+                    orphans.append(name)
+                loaded += 1
+                del tensor  # a rebuilt oversized tensor must not outlive its load
 
         if orphans:
             sample = "\n".join(f"  - {n}" for n in orphans[:10])
@@ -708,21 +1216,24 @@ class WeightSyncExtension:
         return (
             loaded,
             received_value,
-            received_value,
+            applied_source_l2_sq.item(),
             source_to_destinations,
-            [],
+            skipped_source_names,
         )
 
     def _load_batched(
         self,
         model,
         engine,
+        layouts=None,
     ) -> tuple[int, float, float, dict[str, list[str]], list[str]]:
         """Batched path for TP>1 models (including FP8+TP>1) and HF-named sync.
 
-        Each received tensor is a full (un-sharded) weight.  Most params are
-        handed to ``model.load_weights``, which does TP slicing, HF ->
-        vLLM-internal name/shape conversion, and quantization.
+        Each received tensor is a full (un-sharded) weight, except that a fused
+        MoE tensor larger than the bucket arrives in consecutive blocks of whole
+        experts, so no rank allocates it whole.  Most params are handed to
+        ``model.load_weights``, which does TP slicing, HF -> vLLM-internal
+        name/shape conversion, and quantization.
 
         The vLLM-*fused* families that ``model.load_weights`` cannot place when
         fed already-fused names (Gated DeltaNet ``in_proj_qkvz``/``in_proj_ba``
@@ -731,55 +1242,84 @@ class WeightSyncExtension:
         ``weight_loader`` to shard correctly.  Non-fused names fall through
         untouched, so the HF-named (``weight_format="hf"``) path is unaffected.
 
-        Returns the received count, all-byte and applied-source squared-L2
-        norms, canonical destination mapping, and skipped source names.
+        Returns the received count, all-byte and applied-parameter-source
+        squared-L2 norms, canonical destination mapping, and skipped sources.
+        Registered buffers are loaded and mapped but excluded from parameter norms.
+
+        A source with no destination fails after the receive completes, as in :meth:`_load_direct`, unless this rank
+        holds only part of the model (see :func:`_rank_holds_part_of_the_model`); there it is returned as skipped.
         """
-        from arctic_platform.inference.server.weight_sync.utils import (
-            _ShardAwareFusedWriter,
-        )
+        from arctic_platform.inference.server.weight_sync.utils import _is_lora_adapter_name
+        from arctic_platform.inference.server.weight_sync.utils import _ShardAwareFusedWriter
 
         writer = _ShardAwareFusedWriter(model, self.device)
         verifier = maybe_current_broadcast_verifier()
         maybe_bind_broadcast_loader(verifier, writer)
         duplicating_mappers = _shard_duplicating_mappers(model)
-        loaded = 0
         source_to_destinations: dict[str, list[str]] = {}
         skipped_source_names: list[str] = []
+        is_omitted = _omitted_tower_matcher(model)
         param_names = {pname for pname, _ in model.named_parameters()}
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
         applied_source_l2_sq = torch.zeros(
             (), dtype=torch.float64, device=self.device
         )
-        for name, tensor in engine.receive_weights():
-            source_l2_sq = _tensor_l2_sq(tensor)
-            recv_l2_sq.add_(source_l2_sq)
-            destination = writer.destination_name(name)
-            copies = 1
-            if destination is not None:
-                with maybe_observe_broadcast_tensor(verifier, writer.feed, name, tensor):
-                    writer.feed(name, tensor)
-                destinations = [destination]
-            else:
-                copies = _loaded_copies(duplicating_mappers, name)
-                with maybe_observe_broadcast_tensor(verifier, lambda source, value: model.load_weights([(source, value)]), name, tensor):
-                    loaded_names = model.load_weights([(name, tensor)])
-                if isinstance(loaded_names, str):
-                    destinations = [loaded_names]
+        rows_received: dict[str, int] = {}
+        with layouts or _ExpertKernelLayouts(model, self.device):
+            for name, tensor in engine.receive_weights(writer.loads_row_blocks):
+                source_l2_sq = _tensor_l2_sq(tensor)
+                recv_l2_sq.add_(source_l2_sq)
+                if is_omitted is not None and is_omitted(name):
+                    maybe_record_omitted_weight(verifier, name, tensor)
+                    skipped_source_names.append(name)
+                    del tensor
+                    continue
+                destination = writer.destination_name(name)
+                copies = 1
+                if destination is not None:
+                    first_row = rows_received.get(name, 0)
+                    rows_received[name] = first_row + tensor.shape[0]
+                    with maybe_observe_broadcast_tensor(verifier, writer.feed, name, tensor):
+                        writer.feed(name, tensor, first_row)
+                    destinations = [destination]
                 else:
-                    destinations = sorted(set(loaded_names or ()))
-            destinations = _canonicalize_destinations(destinations, param_names)
-            if destinations:
-                source_to_destinations[name] = destinations
-                applied_source_l2_sq.add_(source_l2_sq * copies)
-            else:
-                skipped_source_names.append(name)
-            loaded += 1
-            del tensor  # a rebuilt oversized tensor must not outlive its load
-        if skipped_source_names:
+                    copies = _loaded_copies(duplicating_mappers, name)
+                    with maybe_observe_broadcast_tensor(verifier, lambda source, value: _load_sync_weight(model, source, value), name, tensor):
+                        loaded_names = _load_sync_weight(model, name, tensor)
+                    if isinstance(loaded_names, str):
+                        destinations = [loaded_names]
+                    else:
+                        destinations = sorted(set(loaded_names or ()))
+                destinations = _canonicalize_destinations(destinations, param_names)
+                if destinations:
+                    source_to_destinations[name] = destinations
+                    if any(destination in param_names for destination in destinations):
+                        applied_source_l2_sq.add_(source_l2_sq * copies)
+                else:
+                    skipped_source_names.append(name)
+                del tensor  # a rebuilt oversized tensor must not outlive its load
+        loaded = len(source_to_destinations) + len(skipped_source_names)
+        unexpected = [name for name in skipped_source_names if is_omitted is None or not is_omitted(name)]
+        if unexpected and not _rank_holds_part_of_the_model(self):
+            sample = "\n".join(f"  - {n}" for n in unexpected[:10])
+            more = f"\n  ... and {len(unexpected) - 10} more" if len(unexpected) > 10 else ""
+            message = (
+                f"Weight sync (_load_batched) received {len(unexpected)}/{loaded} tensor(s) whose names "
+                "have no destination in the model loader -- they were dropped on the floor, which corrupts the "
+                f"inference model.\n\nSample orphan names:\n{sample}{more}"
+            )
+            adapters = [name for name in unexpected if _is_lora_adapter_name(name)]
+            if adapters:
+                message += (
+                    f"\n\n{len(adapters)} of them are LoRA adapter tensors, which have no full-weight destination: "
+                    "vLLM serves adapters through its LoRA manager, which weight_format='lora' loads."
+                )
+            raise AssertionError(message)
+        if unexpected:
             logger.warning(
                 "Weight sync skipped %d/%d received source tensor(s) because "
                 "model.load_weights reported no destination on this rank",
-                len(skipped_source_names),
+                len(unexpected),
                 loaded,
             )
         return (
@@ -852,6 +1392,10 @@ class WeightSyncExtension:
             )
 
         maybe_admit_broadcast_receiver(self, engine_only=engine_only)
+        model = self.model_runner.model
+        # The verifier compares the checkpoint-layout bytes the loaders wrote, so the layout is redone after it.
+        layouts = _ExpertKernelLayouts(model, self.device, deferred=True)
+        layouts.refuse_eplb()
         rank = rank_offset + get_world_group().rank
         engine = self._get_or_create_broadcast_engine(
             master_addr, master_port, rank, world_size, bucket_size,
@@ -864,9 +1408,7 @@ class WeightSyncExtension:
             }
 
         start = time.time()
-        model = self.model_runner.model
-        torch.cuda.reset_peak_memory_stats(self.device)
-        mem_before = torch.cuda.memory_allocated(self.device)
+        mem_before = _memory_before(self.device)
 
         # Opt-in weight-sync correctness diagnostic, env-gated (default off).
         from arctic_platform.inference import envs
@@ -890,11 +1432,11 @@ class WeightSyncExtension:
                     applied_source_l2_sq,
                     source_to_destinations,
                     skipped_source_names,
-                ) = self._load_batched(model, engine)
+                ) = self._load_batched(model, engine, layouts)
         elif self.model_config.quantization:
             path = "fp8"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
-                loaded, recv_l2_sq = self._load_fp8(model, engine)
+                loaded, recv_l2_sq = self._load_fp8(model, engine, layouts)
         elif get_tensor_model_parallel_world_size() == 1:
             path = "direct"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
@@ -904,7 +1446,7 @@ class WeightSyncExtension:
                     applied_source_l2_sq,
                     source_to_destinations,
                     skipped_source_names,
-                ) = self._load_direct(model, engine)
+                ) = self._load_direct(model, engine, layouts)
         else:
             path = "batched"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
@@ -914,7 +1456,7 @@ class WeightSyncExtension:
                     applied_source_l2_sq,
                     source_to_destinations,
                     skipped_source_names,
-                ) = self._load_batched(model, engine)
+                ) = self._load_batched(model, engine, layouts)
         refreshed = _refresh_cached_weight_copies(model)
 
         if (
@@ -980,6 +1522,7 @@ class WeightSyncExtension:
         if recv_l2_sq is not None:
             result["recv_l2_sq"] = recv_l2_sq
         maybe_broadcast_receiver_result(result, verifier, rank=rank)
+        layouts.redo()
         return result
 
     # ------------------------------------------------------------------
@@ -1012,7 +1555,17 @@ class WeightSyncExtension:
         lora_model = adapter_manager.get_adapter(lora_int_id)
         if lora_model is None:
             raise RuntimeError(f"LoRA adapter id {lora_int_id} is not registered")
-        return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+        return _unbound_lora_modules(adapter_manager, lora_model)
+
+    def served_expert_lora_support(self) -> dict:
+        """The served model and its MoE modules whose experts take no LoRA, as ``(module, precision)`` pairs."""
+        model = getattr(self.model_runner, "model", None)
+        model_config = getattr(self, "model_config", None)
+        return {
+            "model": getattr(model_config, "served_model_name", None) or getattr(model_config, "model", None),
+            "architecture": type(model).__name__ if model is not None else None,
+            "experts_without_lora": _experts_without_lora(model),
+        }
 
     def sync_lora_weights_broadcast(
         self,
@@ -1064,8 +1617,7 @@ class WeightSyncExtension:
             replaced = bool(adapter_manager.remove_adapter(lora_int_id))
             torch.cuda.empty_cache()
 
-        torch.cuda.reset_peak_memory_stats(self.device)
-        mem_before = torch.cuda.memory_allocated(self.device)
+        mem_before = _memory_before(self.device)
 
         # receive_weights() yields views into reusable NCCL buffers. Keep a
         # permanent copy before the next bucket reuses them. CPU staging avoids
@@ -1122,6 +1674,9 @@ class WeightSyncExtension:
         result["lora_sync_staging"] = staging
         result["lora_evict_first"] = evict_first
         result["is_3d_lora_weight"] = bool(getattr(lora_model, "is_3d_lora_weight", False))
+        # vLLM's activate_adapter binds only wrapped modules and drops the rest without an error. A module another
+        # rank serves (pipeline stages) is unbound here, so the replica fails the sync on the ranks' intersection.
+        result["lora_unbound_modules"] = _unbound_lora_modules(adapter_manager, lora_model)
         result["recv_l2_sq"] = recv_l2_sq.item()
 
         # Free 2×bucket staging; keep the NCCL communicator for the next sync.
@@ -1171,12 +1726,12 @@ class WeightSyncExtension:
             return {"status": "engine_ready", "rank": 1, "world_size": 2}
 
         start = time.time()
-        torch.cuda.reset_peak_memory_stats(self.device)
-        mem_before = torch.cuda.memory_allocated(self.device)
+        mem_before = _memory_before(self.device)
 
         all_weights = [(n, t.cpu()) for n, t in engine.receive_weights()]
         loaded = len(all_weights)
-        spec_model.load_weights(all_weights)
+        with _ExpertKernelLayouts(spec_model, self.device):
+            spec_model.load_weights(all_weights)
         refreshed = _refresh_cached_weight_copies(spec_model)
 
         result = self._build_result(start, mem_before, "batched", loaded)
@@ -1247,8 +1802,7 @@ class WeightSyncExtension:
 
         start = time.time()
         model = self.model_runner.model
-        torch.cuda.reset_peak_memory_stats(self.device)
-        mem_before = torch.cuda.memory_allocated(self.device)
+        mem_before = _memory_before(self.device)
 
         names = ipc_payload["names"]
         self._validate_weight_sync_names(model, names, context="cuda_ipc")
@@ -1261,17 +1815,18 @@ class WeightSyncExtension:
         loaded = 0
         missing = []
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
-        for name, handle_dict in zip(names, handles_list):
-            if physical_gpu_id not in handle_dict:
-                missing.append(name)
-                continue
-            func, args = handle_dict[physical_gpu_id]
-            args_list = list(args)
-            args_list[6] = device_index
-            src_tensor = func(*args_list)
-            recv_l2_sq.add_(_tensor_l2_sq(src_tensor))
-            model.load_weights([(name, src_tensor)])
-            loaded += 1
+        with _ExpertKernelLayouts(model, self.device):
+            for name, handle_dict in zip(names, handles_list):
+                if physical_gpu_id not in handle_dict:
+                    missing.append(name)
+                    continue
+                func, args = handle_dict[physical_gpu_id]
+                args_list = list(args)
+                args_list[6] = device_index
+                src_tensor = func(*args_list)
+                recv_l2_sq.add_(_tensor_l2_sq(src_tensor))
+                model.load_weights([(name, src_tensor)])
+                loaded += 1
 
         if loaded != len(names):
             raise RuntimeError(
@@ -1299,6 +1854,7 @@ class WeightSyncExtension:
 
         start = time.time()
         model = self.model_runner.model
+        _ExpertKernelLayouts(model, self.device).refuse("Streamed CUDA IPC")
         self._offloaded_state = {}
 
         names = ipc_payload["names"]
@@ -1350,18 +1906,18 @@ class WeightSyncExtension:
         """``recv_l2_sq`` squares each full tensor on the GPU, before ``model.load_weights``."""
         start = time.time()
         model = self.model_runner.model
-        torch.cuda.reset_peak_memory_stats(self.device)
-        mem_before = torch.cuda.memory_allocated(self.device)
+        mem_before = _memory_before(self.device)
         self._validate_weight_sync_names(model, (name for name, _ in weights), context="cpu_to_gpu")
         self._offloaded_state = {}
 
         loaded = 0
         recv_l2_sq = torch.zeros((), dtype=torch.float64, device=self.device)
-        for name, cpu_tensor in weights:
-            tensor = cpu_tensor.to(self.device)
-            recv_l2_sq.add_(_tensor_l2_sq(tensor))
-            model.load_weights([(name, tensor)])
-            loaded += 1
+        with _ExpertKernelLayouts(model, self.device):
+            for name, cpu_tensor in weights:
+                tensor = cpu_tensor.to(self.device)
+                recv_l2_sq.add_(_tensor_l2_sq(tensor))
+                model.load_weights([(name, tensor)])
+                loaded += 1
 
         refreshed = _refresh_cached_weight_copies(model)
         torch.cuda.synchronize()

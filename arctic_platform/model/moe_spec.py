@@ -105,7 +105,7 @@ def moe_model_spec(
     if tiled_mlp_token_chunk_size is not None:
         config["tiled_mlp_token_chunk_size"] = tiled_mlp_token_chunk_size
     model_type = hf_text_model_type(model_name)
-    if model_type in {"inkling_mm_model", "inkling_text"}:
+    if model_type in {"inkling_mm_model", "inkling_text", "inkling2"}:
         config.setdefault("fused_cross_entropy", False)
     config["fused_cross_entropy"] = effective_fused_cross_entropy(config)
     validate_lm_head_fused_ce_config(config)
@@ -172,6 +172,7 @@ def ds_worker_moe_model_spec(model_name: str, ds_worker_config: dict) -> ModelSp
         "comm_sms": "deepep_num_sms",
         "comm_token_chunk": "deepep_token_chunk_size",
         "grouped_mm": "moe_use_grouped_mm",
+        "freeze_router": "freeze_moe_router",
     }
     if set(moe) - moe_keys.keys():
         raise ValueError("unsupported expert-parallel worker moe options")

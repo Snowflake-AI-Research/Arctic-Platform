@@ -82,6 +82,8 @@ def receiver(request, monkeypatch):
     namespace["_FUSED_EXPERT_PROJS"] = ("w1", "w2", "w3")
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *args: None)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *args: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (0, 0))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     return SimpleNamespace(**namespace)
 
@@ -109,7 +111,7 @@ class _Engine:
     def __init__(self, value):
         self.value = value
 
-    def receive_weights(self):
+    def receive_weights(self, in_row_blocks=None):
         yield "weight", self.value
 
 
@@ -140,7 +142,10 @@ def test_native_tensor_writes_survive_removing_observations(receiver, monkeypatc
         def destination_name(self, name):
             return "weight" if path == "fused" else None
 
-        def feed(self, name, tensor):
+        def loads_row_blocks(self, name):
+            return False
+
+        def feed(self, name, tensor, first_row=0):
             writes.append((name, tensor))
             self.model.weight.copy_(tensor)
 
@@ -149,6 +154,7 @@ def test_native_tensor_writes_survive_removing_observations(receiver, monkeypatc
         "arctic_platform.inference.server.weight_sync.utils",
         _DirectParamWriter=Writer,
         _ShardAwareFusedWriter=Writer,
+        _is_lora_adapter_name=lambda name: pytest.fail(f"Unexpected unplaced tensor: {name}"),
     )
     worker = _worker(receiver, model)
     result = (worker._load_direct if path == "direct" else worker._load_batched)(model, _Engine(value))
@@ -162,6 +168,40 @@ def test_native_tensor_writes_survive_removing_observations(receiver, monkeypatc
         assert model.calls[0][0][0] == "weight" and model.calls[0][0][1] is value
 
 
+def test_omitted_tower_survives_removing_observations(receiver, monkeypatch):
+    class MissingTower(torch.nn.Module):
+        stage_name = "vision_tower"
+
+    _module(monkeypatch, "vllm.model_executor.models.utils", StageMissingLayer=MissingTower)
+    model = _Model()
+    model.visual = MissingTower()
+
+    class Writer:
+        def __init__(self, model, device):
+            pass
+
+        def destination_name(self, name):
+            return None
+
+        def loads_row_blocks(self, name):
+            return False
+
+    _module(
+        monkeypatch,
+        "arctic_platform.inference.server.weight_sync.utils",
+        _ShardAwareFusedWriter=Writer,
+        _is_lora_adapter_name=lambda name: False,
+    )
+
+    class Engine:
+        def receive_weights(self, in_row_blocks=None):
+            yield "visual.weight", torch.tensor([3.0])
+            yield "weight", torch.tensor([3.0, 4.0])
+
+    result = _worker(receiver, model)._load_batched(model, Engine())
+    assert result == (2, 34.0, 25.0, {"weight": ["weight"]}, ["visual.weight"])
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_native_fp8_feed_survives_removing_observations(receiver, monkeypatch, failure):
     model = _Model()
@@ -170,8 +210,9 @@ def test_native_fp8_feed_survives_removing_observations(receiver, monkeypatch, f
 
     class Updater:
         pending = 0
+        unplaced = ()
 
-        def __init__(self, model, dtype, device):
+        def __init__(self, model, dtype, device, *, source_config=None):
             pass
 
         def feed(self, name, tensor):
@@ -180,7 +221,12 @@ def test_native_fp8_feed_survives_removing_observations(receiver, monkeypatch, f
                 raise ValueError("native quantizer failed")
             model.weight.copy_(tensor)
 
-    _module(monkeypatch, "arctic_platform.inference.server.weight_sync.utils", _FP8InplaceUpdater=Updater)
+    _module(
+        monkeypatch,
+        "arctic_platform.inference.server.weight_sync.utils",
+        _FP8InplaceUpdater=Updater,
+        _is_lora_adapter_name=lambda name: pytest.fail(f"Unexpected unplaced tensor: {name}"),
+    )
     worker = _worker(receiver, model)
     if failure:
         with pytest.raises(RuntimeError, match="FP8 weight sync failed") as caught:
@@ -212,8 +258,9 @@ def test_native_loader_dispatch_survives_removing_observations(
     worker._get_or_create_broadcast_engine = lambda *args: engine
     worker._build_result = lambda *args: {"status": "done", "path": args[2], "loaded": args[3]}
 
-    def load(actual_model, actual_engine):
+    def load(actual_model, actual_engine, layouts):
         assert actual_model is model and actual_engine is engine
+        assert isinstance(layouts, receiver._ExpertKernelLayouts)
         calls.append(path)
         return (1, 25.0) if path == "fp8" else (1, 25.0, 25.0, {"weight": ["weight"]}, [])
 
@@ -329,6 +376,41 @@ def test_native_lora_sync_survives_removing_observations(receiver, monkeypatch, 
         assert result["lora_added"] and result["lora_activated"] and result["lora_replaced"]
         assert "weight_sync_verification" not in result
         assert events == (["remove", "build"] if evict_first else ["build", "remove"]) + ["add", "activate", "release"]
+
+
+def test_lora_sync_reports_synced_modules_that_bind_no_served_layer(receiver, monkeypatch):
+    """vLLM's activate_adapter binds only wrapped modules; the rank reports the ones it dropped."""
+    model = _Model()
+    worker = _worker(receiver, model)
+    engine = _Engine(torch.tensor([3.0, 4.0]))
+    engine.release_staging_buffers = lambda: None
+    expert = "model.layers.0.mlp_w13"
+    adapter = SimpleNamespace(loras={"model.layers.0.attn.qkvr": object(), expert: object()})
+    worker._get_or_create_broadcast_engine = lambda *args: engine
+    worker._lora_adapter_manager = lambda: SimpleNamespace(
+        remove_adapter=lambda adapter_id: True,
+        add_adapter=lambda actual: True,
+        activate_adapter=lambda adapter_id: True,
+        modules={"model.layers.0.attn.qkvr": object()},
+    )
+    worker._build_result = lambda *args: {"status": "done"}
+    monkeypatch.setitem(
+        worker.sync_lora_weights_broadcast.__func__.__globals__, "_build_lora_model", lambda **kwargs: adapter
+    )
+    _module(monkeypatch, "vllm.distributed.parallel_state", get_world_group=lambda: SimpleNamespace(rank=0))
+    _module(monkeypatch, "vllm.utils.platform_utils", is_pin_memory_available=lambda: False)
+    config = {
+        "peft_type": "Lora",
+        "task_type": "CAUSAL_LM",
+        "r": 2,
+        "lora_alpha": 2,
+        "bias": "none",
+        "target_modules": ["qkvr", "w13_weight"],
+    }
+
+    result = worker.sync_lora_weights_broadcast("localhost", 12345, 1, 2, 7, "adapter", config)
+
+    assert result["lora_unbound_modules"] == [expert]
 
 
 @pytest.mark.parametrize("failure", [False, True])

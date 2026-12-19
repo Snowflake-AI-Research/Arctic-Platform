@@ -69,7 +69,10 @@ def _require_cached_hf_model(repo_id: str) -> None:
     from huggingface_hub import snapshot_download
 
     try:
-        snapshot_download(repo_id, local_files_only=True)
+        snapshot_download(
+            repo_id, local_files_only=True,
+            allow_patterns=["*.json", "*.safetensors", "*.bin", "*.model", "tokenizer.*", "*.jinja"],
+        )
     except Exception:
         pytest.skip(f"{repo_id} is not available in the local Hugging Face cache")
 

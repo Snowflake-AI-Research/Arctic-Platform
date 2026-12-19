@@ -98,7 +98,7 @@ permissive because RL needs both exemptions.
 | `step(learning_rate=None)` | One optimizer update. LR is normally server-authoritative (set at engine init from `ds_config` + scheduler); an unset value is omitted from the wire. Returns optimizer `metrics` (at least `grad_norm`). |
 | `train_step(batch, processing=None)` | `fwd_bwd` + `step` with one merged `metrics` dict (same contract as RL `update_actor`: step first, then fwd_bwd keys win). |
 | `save_checkpoint(path=..., step=..., export_hf=...)` | Save (inherited unchanged from `ArcticClient`, so pass these by keyword). `path` overrides the job's `checkpoint_path` when given. |
-| `load_checkpoint(path=None, step=None)` | Restore weights/optimizer/LR/step. |
+| `load_checkpoint(path=None, step=None, universal_checkpoint_resize=False)` | Restore weights/optimizer/LR/step. `universal_checkpoint_resize=True` also loads a ZeRO-1/2 checkpoint saved at another DP size, through a DeepSpeed universal checkpoint. |
 | `generate(prompts, ...)` / `sync_weights()` | Sampling ops; require `sampling_gpus > 0`. |
 | `reconnect_config()` | Config that reattaches to these jobs (job ids set). |
 | `shutdown()` | Tear down transport / local server. |

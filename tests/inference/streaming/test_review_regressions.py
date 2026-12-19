@@ -18,7 +18,7 @@ from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifec
 
 
 def local_worker():
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state = WorkerLifecycleState.READY
     worker.llm = FakeEngine()
     worker._stream_sampling_params = lambda params: params
@@ -296,8 +296,8 @@ def test_review_retired_cache_evicts_instead_of_blocking_admission():
     async def scenario():
         scheduler = Scheduler([MagicMock()], capacity=1024)
         now = time.monotonic()
-        scheduler._stream_retired.update(
-            (f"old-{index}", now) for index in range(100000)
+        scheduler._stream_retired._ended.update(
+            (f"old-{index}", (now, False)) for index in range(100000)
         )
         try:
             stream = scheduler.stream_generate("new", "prompt")
@@ -315,8 +315,8 @@ def test_review_retired_cache_evicts_instead_of_blocking_admission():
 def test_retired_ids_expire_without_changing_active_admission():
     async def scenario():
         scheduler = Scheduler([MagicMock()], capacity=1024)
-        scheduler._stream_retired["expired"] = time.monotonic() - 3601
-        scheduler._stream_retired["recent"] = time.monotonic()
+        scheduler._stream_retired._ended["expired"] = (time.monotonic() - 3601, False)
+        scheduler._stream_retired._ended["recent"] = (time.monotonic(), False)
         try:
             assert (await scheduler.abort("expired"))["status"] == "not_found"
             assert (await scheduler.abort("recent"))["status"] == "already_terminal"
