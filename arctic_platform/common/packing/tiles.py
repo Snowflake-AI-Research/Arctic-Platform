@@ -70,10 +70,12 @@ def check_tile_processing(processing: Any) -> None:
     """Refuse the sampler's media settings (a ``MediaProcessing``) the tiling cannot apply as the sampler does.
 
     Inkling 2's processor takes no ``mm_processor_kwargs`` (vLLM's ``get_supported_mm_processor_kwargs`` is empty)
-    and no video; of ``media_io_kwargs`` only the image keys that leave its pixels unchanged pass.
+    and no video; video decoding settings do not affect image tiles.
     """
     refused = [f"mm_processor_kwargs[{key!r}]" for key in sorted(processing.mm_processor_kwargs or {})]
     for modality, settings in sorted((processing.media_io_kwargs or {}).items()):
+        if modality == "video":
+            continue
         if modality != "image":
             if settings:
                 refused.append(f"media_io_kwargs[{modality!r}]")

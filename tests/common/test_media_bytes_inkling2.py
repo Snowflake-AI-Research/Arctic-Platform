@@ -185,11 +185,20 @@ def test_media_io_kwargs_that_leave_the_sampler_pixels_unchanged_are_taken(model
     torch_assert_equal(out["pixel_values"], _expected_tiles(pixels))
 
 
+@pytest.mark.parametrize("video_io", [{"backend": "pynvvideocodec"}, {"num_frames": 8, "video_backend": "opencv"}])
+def test_video_io_settings_do_not_change_image_tiles(model_path, video_io):
+    pixels, data = _png(41, 79)
+    out = MediaPreprocessor(
+        model_path, SPEC, MediaProcessing(media_io_kwargs={"video": video_io}), dtype=torch.float32
+    )({"image_bytes": [data], "image_row_ids": torch.tensor([0])})
+    torch_assert_equal(out["pixel_values"], _expected_tiles(pixels))
+
+
 @pytest.mark.parametrize(
     "processing, named",
     [
         (MediaProcessing(media_io_kwargs={"image": {"max_side": 512}}), r"media_io_kwargs\['image'\]\['max_side'\]"),
-        (MediaProcessing(media_io_kwargs={"video": {"num_frames": 8}}), r"media_io_kwargs\['video'\]"),
+        (MediaProcessing(media_io_kwargs={"audio": {"sample_rate": 16000}}), r"media_io_kwargs\['audio'\]"),
         (MediaProcessing(mm_processor_kwargs={"max_pixels": 1 << 20}), r"mm_processor_kwargs\['max_pixels'\]"),
     ],
 )
