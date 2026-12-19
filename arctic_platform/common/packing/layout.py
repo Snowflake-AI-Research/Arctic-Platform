@@ -1351,15 +1351,17 @@ def _unverified_native_model(model: torch.nn.Module, mixers: list[torch.nn.Modul
     native = {id(m) for m in mixers if type(m) in _NATIVE_PREFIX_ATTENTION}
     if not native:
         return None
-    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``. Every outermost ``PreTrainedModel`` inside it
-    # that holds an Arctic-Platform attention must be registered, so a sibling model cannot ride on another's entry.
+    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``. Every Arctic-Platform attention inside some
+    # ``PreTrainedModel`` must also sit inside a registered model type, so neither a sibling model nor a nested
+    # draft/MTP model can ride on another's entry.
     pretrained = [m for m in model.modules() if isinstance(m, PreTrainedModel)]
-    nested = {id(inner) for outer in pretrained for inner in outer.modules() if inner is not outer}
-    for outer in (m for m in pretrained if id(m) not in nested):
-        inside = list(outer.modules())
-        if not any(id(m) in native for m in inside):
+    verified = {
+        id(inner) for outer in model.modules() if type(outer) in _PREFIX_SHARING_MODELS for inner in outer.modules()
+    }
+    for outer in pretrained:
+        if id(outer) in verified:
             continue
-        if not any(type(m) in _PREFIX_SHARING_MODELS for m in inside):
+        if any(id(m) in native and id(m) not in verified for m in outer.modules()):
             return f"{type(outer).__name__} (model not yet verified end to end with prefix sharing)"
     return None
 

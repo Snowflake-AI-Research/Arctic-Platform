@@ -1104,6 +1104,18 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
     with pytest.raises(ValueError, match="DraftModel .model not yet verified end to end"):
         require_prefix_continuation(pair)
 
+    # Nor does it vouch for an unregistered model nested inside it (a draft or MTP head).
+    class Target(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = TinyModel(config)
+            self.draft = DraftModel(config)
+
+    with pytest.raises(ValueError, match="Target .model not yet verified end to end"):
+        require_prefix_continuation(Target(PretrainedConfig()))
+
 
 def test_custom_qwen3_5_moe_is_a_verified_prefix_sharing_model():
     # A plain import: a regression that breaks it must fail this test, not skip it.

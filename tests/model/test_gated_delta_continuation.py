@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import types
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -633,6 +635,55 @@ def test_sp_boundary_wrapper_reads_its_own_stash_inside_another_sharing_context(
         torch.testing.assert_close(layer._dss_sp_global_cu_seqlens, own.cu_seqlens.int(), rtol=0, atol=0)
         with pytest.raises(ValueError, match="no PackedLayout stashed"):
             backbone.forward(position_ids=positions)
+
+
+def test_context_parallel_backbones_use_their_own_stash_for_global_boundaries(verified_kernels, monkeypatch):
+    """The positive path: a backbone with its own unshared stash, inside another model's sharing context."""
+    from arctic_platform.common.packing.layout import using_layout
+    from arctic_platform.model.implementations.glm53 import context_parallel as glm53_cp
+    from arctic_platform.model.implementations.moe import sequence_parallel as moe_sp
+    from arctic_platform.model.implementations.qwen38 import context_parallel as qwen38_cp
+
+    monkeypatch.setattr(qwen38_cp.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(qwen38_cp, "gather_packed_positions", lambda positions, group: positions)
+    monkeypatch.setattr(qwen38_cp, "build_gated_delta_net_cp_context", lambda **kwargs: None)
+    monkeypatch.setattr(moe_sp, "gather_packed_positions", lambda positions, group: positions)
+    monkeypatch.setattr(glm53_cp, "_gather_sequence_no_grad", lambda tensor, group: tensor)
+    _, sharing = _sharing_rows()
+    # Positions that do not start at 0, so only the stash gives the right segments.
+    own = PackedLayout.build(
+        torch.ones(2, 3, dtype=torch.long), [[0], [1]], [0, 0], torch.tensor([[5, 6, 7], [2, 3, 4]])
+    )
+    positions = own.position_ids.unsqueeze(0)
+    expected = own.cu_seqlens.int()
+
+    qwen38_backbone, qwen38_linear = torch.nn.Module(), torch.nn.Module()
+    qwen38_linear.conv_kernel_size = 4
+    qwen38_backbone.forward = lambda *args, **kwargs: None
+    qwen38_cp._wrap_backbone_forward(qwen38_backbone, [qwen38_linear], "cp-group")
+
+    glm53_backbone, glm53_module = torch.nn.Module(), torch.nn.Module()
+    glm53_backbone.forward = lambda *args, **kwargs: None
+    glm53_backbone._cp_world_size, glm53_backbone._cp_group = 1, None
+    glm53_cp._wrap_backbone_forward(glm53_backbone, [glm53_module])
+
+    moe_backbone, moe_softmax, moe_linear = torch.nn.Module(), torch.nn.Module(), torch.nn.Module()
+    moe_backbone.forward = types.MethodType(
+        moe_sp._make_backbone_sp_forward(lambda **kwargs: None, "sp-group", [moe_softmax], [moe_linear], []),
+        moe_backbone,
+    )
+
+    with using_layout(_hybrid(), sharing):
+        with using_layout(qwen38_backbone, own):
+            qwen38_backbone.forward(position_ids=positions)
+        with using_layout(glm53_backbone, own):
+            glm53_backbone.forward(input_ids=positions, position_ids=positions)
+        with using_layout(moe_backbone, own):
+            moe_backbone.forward(position_ids=positions)
+    torch.testing.assert_close(getattr(qwen38_linear, qwen38_cp._GLOBAL_CU_SEQLENS).int(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(getattr(glm53_module, glm53_cp._GLOBAL_CU_SEQLENS).int(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(moe_softmax._sp_cu_seqlens.int(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(moe_linear._dss_sp_global_cu_seqlens.int(), expected, rtol=0, atol=0)
 
 
 def _sp2_worker(rank, rendezvous, lengths, shared, fused, stock_numerics):
