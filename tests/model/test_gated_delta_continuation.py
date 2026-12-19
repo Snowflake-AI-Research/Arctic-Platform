@@ -78,6 +78,15 @@ def reference_rule(
     return output, (torch.stack(finals) if output_final_state else None)
 
 
+def grouped_reference_rule(q, k, v, *args, **kwargs):
+    """``reference_rule`` posing as FLA's chunk rule: the adapter hands it q/k un-repeated, as it does FLA."""
+    assert q.shape[2] < v.shape[2], "q and k were repeated to the value heads"
+    return reference_rule(q, k, v, *args, **kwargs)
+
+
+grouped_reference_rule.__module__ = "fla.ops.gated_delta_rule.chunk"
+
+
 class Mixer(torch.nn.Module):
     """The token-mixing part of a GatedDeltaNet layer, on packed ``[1, T, HIDDEN]`` hidden states."""
 
@@ -302,7 +311,7 @@ class FakeGatedNorm(torch.nn.Module):
 class FakeGatedDeltaNet(torch.nn.Module):
     """Shaped like transformers' Qwen3.5 / Qwen3-Next GatedDeltaNet; the stock forward reads ``cu_seq_lens_q``."""
 
-    def __init__(self, fused=False):
+    def __init__(self, fused=False, grouped_rule=False):
         super().__init__()
         self.conv_kernel_size = KERNEL
         self.num_k_heads, self.num_v_heads = KEY_HEADS, VALUE_HEADS
@@ -322,7 +331,7 @@ class FakeGatedDeltaNet(torch.nn.Module):
         self.norm = FakeGatedNorm()
         self.out_proj = torch.nn.Linear(VALUE_HEADS * VALUE_DIM, HIDDEN, bias=False)
         self.causal_conv1d_fn = None
-        self.chunk_gated_delta_rule = reference_rule
+        self.chunk_gated_delta_rule = grouped_reference_rule if grouped_rule else reference_rule
         self.stock_calls = 0
 
     def fix_query_key_value_ordering(self, qkvz, ba):
@@ -369,9 +378,9 @@ class FakeGatedDeltaNet(torch.nn.Module):
 
 
 class FakeHybrid(torch.nn.Module):
-    def __init__(self, fused=False):
+    def __init__(self, fused=False, grouped_rule=False):
         super().__init__()
-        self.linear_attn = FakeGatedDeltaNet(fused)
+        self.linear_attn = FakeGatedDeltaNet(fused, grouped_rule)
 
     def forward(self, hidden_states, **kwargs):
         return self.linear_attn(hidden_states=hidden_states, cache_params=None, attention_mask=None, **kwargs)
@@ -707,7 +716,7 @@ def _sp2_worker(rank, rendezvous, lengths, shared, fused, stock_numerics):
         weight = torch.randn(1, layout.num_tokens, HIDDEN, dtype=torch.float64)
 
         torch.manual_seed(1)
-        reference = FakeHybrid(fused).double()
+        reference = FakeHybrid(fused, grouped_rule=not stock_numerics).double()
         gated_delta_net._adapt_gated_delta_net_module(
             reference.linear_attn, None, fp32_beta=False, stock_numerics=stock_numerics
         )
@@ -716,7 +725,7 @@ def _sp2_worker(rank, rendezvous, lengths, shared, fused, stock_numerics):
             want_grads = _grads(reference, [want[0]], [weight[0]])
 
         torch.manual_seed(1)
-        model = FakeHybrid(fused).double()
+        model = FakeHybrid(fused, grouped_rule=not stock_numerics).double()
         group = dist.group.WORLD
         gated_delta_net._adapt_gated_delta_net_module(
             model.linear_attn, group, fp32_beta=False, stock_numerics=stock_numerics
@@ -750,7 +759,7 @@ def _sp2_worker(rank, rendezvous, lengths, shared, fused, stock_numerics):
 @pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
 @pytest.mark.parametrize("stock_numerics", [True, False], ids=["stock-numerics", "grouped-heads"])
 def test_sp2_adapter_matches_sp1_with_segments_crossing_ranks(tmp_path, lengths, shared, fused, stock_numerics):
-    """``grouped-heads`` is production SP>1 (no Q/K repeat); ``stock-numerics`` is the SP=1 adapter."""
+    """``grouped-heads`` is production SP>1 (FLA-style rule, no Q/K repeat); ``stock-numerics`` is the SP=1 adapter."""
     rendezvous = (tmp_path / "rendezvous").as_uri()
     torch.multiprocessing.spawn(
         _sp2_worker, args=(rendezvous, lengths, shared, fused, stock_numerics), nprocs=2, join=True

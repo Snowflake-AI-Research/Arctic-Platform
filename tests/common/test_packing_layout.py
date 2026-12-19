@@ -1084,7 +1084,7 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
 
     model = TinyForCausalLM(PretrainedConfig())
     for wrapped in (model, Wrapper(model), Wrapper(Wrapper(model))):
-        with pytest.raises(ValueError, match="TinyForCausalLM .model not yet verified end to end"):
+        with pytest.raises(ValueError, match="TinyModel .model not yet verified end to end"):
             require_prefix_continuation(wrapped)
     # Harnesses that wrap the layer in a plain module are not models and keep the layer's own check.
     require_prefix_continuation(nn.Sequential(FlashAttention()))
@@ -1113,7 +1113,7 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
             self.model = TinyModel(config)
             self.draft = DraftModel(config)
 
-    with pytest.raises(ValueError, match="Target .model not yet verified end to end"):
+    with pytest.raises(ValueError, match="DraftModel .model not yet verified end to end"):
         require_prefix_continuation(Target(PretrainedConfig()))
 
 
@@ -1661,7 +1661,7 @@ def test_ulysses_prefix_gather_runs_after_the_all_to_all(monkeypatch, subclass):
 
 
 def test_a_registry_entry_closing_over_ulysses_that_is_not_the_verified_wrapper_is_refused():
-    from deepspeed.runtime.sequence_parallel import ulysses_sp
+    ulysses_sp = pytest.importorskip("deepspeed.runtime.sequence_parallel.ulysses_sp")
 
     ulysses = ulysses_sp.UlyssesSPAttentionHF.__new__(ulysses_sp.UlyssesSPAttentionHF)
 

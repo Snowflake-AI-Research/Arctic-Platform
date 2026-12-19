@@ -52,7 +52,10 @@ across the whole packed call, and the SP=1 GatedDeltaNet adapter resets its stat
 behave as they do with no layout.
 
 Every model that runs while a sharing context is active needs its own :func:`using_layout` (an
-unshared layout is fine). Arctic-Platform attention (flash or SDPA), the GatedDeltaNet adapters,
+unshared layout is fine), and it must read its boundaries from that stash. Arctic-Platform models that
+derive them with ``get_cu_seqlens_from_position_ids`` (Qwen3-MoE, GLM-4-MoE, MiniMax-M2, NemotronH, AFMoE)
+do not, so they cannot run inside another call's sharing context: run such calls one after the other.
+Arctic-Platform attention (flash or SDPA), the GatedDeltaNet adapters,
 and Hugging Face attention that dispatches through ``transformers``' registry (every
 implementation but eager) raise with no stash then, because ``cu_seqlens_from_position_ids``
 would hand them the sharing call's segments. With nested contexts the loss and position-id guards
@@ -969,7 +972,8 @@ def _unstashed_error(name: str) -> ValueError:
         f"{name} ran with no PackedLayout stashed while a prefix-sharing using_layout context is active in this "
         "process; "
         "the active layout's segments may have reached it through cu_seqlens_from_position_ids. Wrap this "
-        "model in its own using_layout (an unshared layout is fine)"
+        "model in its own using_layout (an unshared layout is fine; a model that derives boundaries from "
+        "position_ids without its stash cannot run inside the sharing context, so run it after that call)"
     )
 
 
@@ -1351,18 +1355,20 @@ def _unverified_native_model(model: torch.nn.Module, mixers: list[torch.nn.Modul
     native = {id(m) for m in mixers if type(m) in _NATIVE_PREFIX_ATTENTION}
     if not native:
         return None
-    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``. Every Arctic-Platform attention inside some
-    # ``PreTrainedModel`` must also sit inside a registered model type, so neither a sibling model nor a nested
-    # draft/MTP model can ride on another's entry.
+    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``. Each Arctic-Platform attention inside one is
+    # judged by its innermost ``PreTrainedModel``, which must be a registered type: neither a sibling model nor a
+    # draft/MTP model nested in a registered one can ride on another's entry. An attention outside any
+    # ``PreTrainedModel`` (a plain harness) is not checked, and ``using_layout`` must be entered on the whole model:
+    # on a submodule it sees only the ``PreTrainedModel`` ancestors inside that submodule.
+    innermost: dict[int, torch.nn.Module] = {}
     pretrained = [m for m in model.modules() if isinstance(m, PreTrainedModel)]
-    verified = {
-        id(inner) for outer in model.modules() if type(outer) in _PREFIX_SHARING_MODELS for inner in outer.modules()
-    }
-    for outer in pretrained:
-        if id(outer) in verified:
-            continue
-        if any(id(m) in native and id(m) not in verified for m in outer.modules()):
-            return f"{type(outer).__name__} (model not yet verified end to end with prefix sharing)"
+    for outer in sorted(pretrained, key=lambda m: sum(1 for _ in m.modules()), reverse=True):
+        for inner in outer.modules():
+            if id(inner) in native:
+                innermost[id(inner)] = outer
+    for owner in innermost.values():
+        if type(owner) not in _PREFIX_SHARING_MODELS:
+            return f"{type(owner).__name__} (model not yet verified end to end with prefix sharing)"
     return None
 
 
