@@ -171,7 +171,7 @@ def test_admission_accepts_what_the_manifest_and_config_support():
     "request_, reason",
     [
         (JobRequest(sp_size=3), "has 4 heads, not divisible by sp_size 3"),
-        (JobRequest(sp_size=4), "has 2 heads, not divisible by sp_size 4"),
+        (JobRequest(sp_size=8), "has 4 heads, not divisible by sp_size 8"),
         (JobRequest(ep_size=3), "4 experts are not divisible by ep_size 3"),
         (JobRequest(ep_size=8), "exceeds max_expert_parallel 4"),
         (JobRequest(peft=True), "does not declare peft"),
@@ -252,9 +252,9 @@ def test_sampler_launch_applies_requirements_and_the_prefix_caching_rule():
         max_num_seqs=16,
         tensor_parallel_size=2,
         enforce_eager=True,
-        reasoning_parser="toy",
         enable_prefix_caching=False,
     )
+    assert launch.reasoning_parser == "toy"
     assert launch.env == {"VLLM_USE_V2_MODEL_RUNNER": "1"}
     # vLLM turns prefix caching on by default; a sampler that does not declare it is launched with it off.
     replay = sampler_launch(PLUGIN, JobRequest(job_type="sampling", router_replay=True))
@@ -406,3 +406,39 @@ def test_a_failure_reports_where_plugin_code_raised_and_what_the_tier_checks():
     report = conformance.format_results([conformance.TierResult("static", "PASS"), result])
     assert "RuntimeError: shapes cannot be multiplied" in report and "checks: packed rows" in report
     assert report.endswith("1 passed, 1 failed, 0 skipped")
+
+
+def test_builtin_manifest_and_registry():
+    from arctic_platform.model_plugin import builtin_plugins
+    from arctic_platform.model_plugin import resolve_plugin
+
+    builtin = PluginManifest.model_validate(_manifest(name="builtin/acme_v1"))
+    assert builtin.is_builtin is True
+    assert PLUGIN.manifest.is_builtin is False
+
+    builtins = builtin_plugins()
+    assert "builtin/muse_glimmer" in builtins
+    assert resolve_plugin("muse_glimmer") is builtins["builtin/muse_glimmer"]
+    assert resolve_plugin("muse_glimmer_text") is builtins["builtin/muse_glimmer"]
+    assert resolve_plugin("nonexistent_model_type_xyz") is None
+
+
+def test_attention_kv_head_replication_admission():
+    # ToyHybridMoE has 4 Q heads, 2 KV heads, and 4 recurrence heads: sp_size=4 is admitted via KV replication.
+    config = ToyHybridMoEConfig()
+    check_job_request(PLUGIN, config, JobRequest(sp_size=4))
+
+    # Incompatible KV replication: 12 Q heads, 4 KV heads with sp_size=6 (6 % 4 != 0).
+    from arctic_platform.model_plugin import AttentionMixer
+    from arctic_platform.model_plugin import ParallelismInfo
+
+    mixer = AttentionMixer("full_attention")
+    info = ParallelismInfo(layer_types=("full_attention",), heads={"full_attention": (12, 4)})
+    mixer.validate_sp(info, 2)
+    mixer.validate_sp(info, 4)
+    with pytest.raises(ValueError, match="incompatible with sp_size 6"):
+        mixer.validate_sp(info, 6)
+    # 32 Q heads, 2 KV heads (Muse Glimmer): sp_size=2, 4, 8 all valid.
+    glimmer_info = ParallelismInfo(layer_types=("full_attention",), heads={"full_attention": (32, 2)})
+    for sp in (2, 4, 8):
+        mixer.validate_sp(glimmer_info, sp)

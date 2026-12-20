@@ -13,9 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The platform's attention core, which plugin attention blocks inherit instead of writing their own."""
+"""The platform's attention core, which contract attention blocks inherit instead of writing their own."""
 
 from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -24,6 +28,27 @@ from torch import nn
 from arctic_platform.model_plugin.interfaces import SequenceMixingModule
 from arctic_platform.model_plugin.parallel import FULL_SHARD
 from arctic_platform.model_plugin.parallel import HeadShard
+
+_FLASH_VARLEN_FUNC: Callable[..., Any] | None = None
+_FLASH_PROBED = False
+
+
+def _get_flash_varlen_func() -> Callable[..., Any] | None:
+    """Lazily locate FlashAttention-3 or FlashAttention-2 varlen kernel if installed."""
+    global _FLASH_VARLEN_FUNC, _FLASH_PROBED
+    if _FLASH_PROBED:
+        return _FLASH_VARLEN_FUNC
+    _FLASH_PROBED = True
+    for module_name in ("flash_attn_interface", "flash_attn"):
+        try:
+            module = __import__(module_name, fromlist=["flash_attn_varlen_func"])
+            fn = getattr(module, "flash_attn_varlen_func", None)
+            if callable(fn):
+                _FLASH_VARLEN_FUNC = fn
+                break
+        except Exception:
+            continue
+    return _FLASH_VARLEN_FUNC
 
 
 def segment_of(cu_seqlens: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -34,6 +59,37 @@ def segment_of(cu_seqlens: torch.Tensor, positions: torch.Tensor) -> torch.Tenso
 def segment_ids(cu_seqlens: torch.Tensor, length: int) -> torch.Tensor:
     """The packed-row index of each of the first ``length`` tokens."""
     return segment_of(cu_seqlens, torch.arange(length, device=cu_seqlens.device))
+
+
+def _flash_varlen_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    scale: float,
+    sliding_window: int | None = None,
+) -> torch.Tensor:
+    fn = _get_flash_varlen_func()
+    assert fn is not None
+    cu = cu_seqlens.to(device=q.device, dtype=torch.int32).contiguous()
+    max_seqlen = int((cu[1:] - cu[:-1]).max().item()) if cu.numel() > 1 else 0
+    kwargs: dict[str, Any] = {"causal": True, "softmax_scale": scale}
+    if sliding_window is not None:
+        kwargs["window_size"] = (sliding_window - 1, 0)
+    out = fn(q[0].contiguous(), k[0].contiguous(), v[0].contiguous(), cu, cu, max_seqlen, max_seqlen, **kwargs)
+    if isinstance(out, tuple):
+        out = out[0]
+    return out.unsqueeze(0)
+
+
+def _use_flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    if os.environ.get("AP_PLUGIN_EAGER_ATTENTION", "0") == "1":
+        return False
+    if not (q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype):
+        return False
+    if q.shape[0] != 1 or q.shape[1] == 0 or q.shape[-1] > 256:
+        return False
+    return _get_flash_varlen_func() is not None
 
 
 def varlen_causal_attention(
@@ -47,10 +103,14 @@ def varlen_causal_attention(
     """Causal attention within each packed row. ``q`` is ``[1, T, H, D]``; ``k``/``v`` are ``[1, T, Hkv, D]``.
 
     With ``sliding_window`` a token attends to itself and the ``sliding_window - 1`` tokens before it.
+    On CUDA with BF16/FP16 and FlashAttention-3/2 installed, dispatches to the O(T)-memory varlen kernel;
+    otherwise runs the exact SDPA reference.
     """
     length, heads, kv_heads = q.shape[1], q.shape[2], k.shape[2]
     if heads % kv_heads != 0:
         raise ValueError(f"{heads} query heads are not a multiple of {kv_heads} key/value heads")
+    if _use_flash_attention(q, k, v):
+        return _flash_varlen_causal_attention(q, k, v, cu_seqlens, scale=scale, sliding_window=sliding_window)
     k = k.repeat_interleave(heads // kv_heads, dim=2)
     v = v.repeat_interleave(heads // kv_heads, dim=2)
     rows = segment_ids(cu_seqlens, length)
@@ -65,12 +125,13 @@ def varlen_causal_attention(
 
 
 class AttentionModule(nn.Module, SequenceMixingModule):
-    """Base class for a plugin's full-attention block.
+    """Base class for a model's attention block.
 
     A subclass sets ``ap_layer_type``, ``num_heads``, ``num_kv_heads``, ``head_dim`` and optionally
     ``sliding_window``, computes q/k/v (including any positional encoding) from its local tokens, and calls
     ``self.mix(q, k, v, cu_seqlens=cu_seqlens)``. It must not override :meth:`mix`: the platform owns that core,
-    swaps in its fused kernels, and makes it sequence-parallel.
+    swaps in its fused FlashAttention varlen kernels on GPU, and makes it sequence-parallel (including KV-head
+    replication when ``sp_size > num_kv_heads``).
     """
 
     ap_layer_type: str

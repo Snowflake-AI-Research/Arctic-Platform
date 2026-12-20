@@ -207,11 +207,14 @@ def _hint(tier: str) -> str:
 
 
 _PLATFORM_DIR = str(Path(__file__).resolve().parents[1])
+_MODEL_IMPLEMENTATIONS_DIR = str(Path(__file__).resolve().parents[1] / "model" / "implementations")
 _FRAME = re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+), in (?P<function>\S+)')
 
 
 def _is_plugin_file(path: str) -> bool:
     resolved = str(Path(path).resolve())
+    if resolved.startswith(_MODEL_IMPLEMENTATIONS_DIR):
+        return True
     return not resolved.startswith(_PLATFORM_DIR) and "site-packages" not in resolved and "/lib/python" not in resolved
 
 
@@ -258,14 +261,30 @@ def build_fixture(plugin: ModelPlugin, spec: ConformanceSpec, device: Device = "
     return config, model
 
 
+def _vocab_size(config: Any) -> int:
+    """Text vocabulary size for standalone text configs and composite VLM configs (``text_config``)."""
+    vocab = getattr(config, "vocab_size", None)
+    if vocab is not None:
+        return int(vocab)
+    get_text = getattr(config, "get_text_config", None)
+    if callable(get_text):
+        vocab = getattr(get_text(), "vocab_size", None)
+        if vocab is not None:
+            return int(vocab)
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None and getattr(text_config, "vocab_size", None) is not None:
+        return int(text_config.vocab_size)
+    raise ValueError(f"{type(config).__name__} defines no vocab_size")
+
+
 def fixture_sequences(
     config: Any, spec: ConformanceSpec, offset: int = 0, device: Device = "cpu"
 ) -> list[torch.Tensor]:
     """The fixture's rows, drawn on CPU so they are the same on every device."""
+    vocab_size = _vocab_size(config)
     generator = torch.Generator().manual_seed(spec.seed + 1000 + offset)
     return [
-        torch.randint(0, config.vocab_size, (length,), generator=generator).to(device)
-        for length in spec.sequence_lengths
+        torch.randint(0, vocab_size, (length,), generator=generator).to(device) for length in spec.sequence_lengths
     ]
 
 
@@ -327,11 +346,12 @@ def private_imports(plugin: ModelPlugin) -> list[str]:
 
 def check_static(plugin: ModelPlugin, spec: ConformanceSpec) -> None:
     plugin.manifest.check_contract()
-    private = private_imports(plugin)
-    if len(private) > 0:
-        raise AssertionError(
-            f"import the platform only from {PUBLIC_API}; these imports use other modules: " + "; ".join(private)
-        )
+    if not plugin.manifest.is_builtin:
+        private = private_imports(plugin)
+        if len(private) > 0:
+            raise AssertionError(
+                f"import the platform only from {PUBLIC_API}; these imports use other modules: " + "; ".join(private)
+            )
     config, model = build_fixture(plugin, spec)
     info = plugin.parallelism(config)
     bind_layers(model, plugin, info)
@@ -592,8 +612,9 @@ def check_weights_directory(plugin: ModelPlugin, path: str | Path) -> None:
         raise AssertionError(f"the tokenizer does not load without remote code: {error}") from error
     if tokenizer.eos_token_id is None:
         raise AssertionError("the tokenizer defines no EOS token")
-    if len(tokenizer) > config.vocab_size:
-        raise AssertionError(f"the tokenizer has {len(tokenizer)} tokens but the model only {config.vocab_size}")
+    vocab_size = _vocab_size(config)
+    if len(tokenizer) > vocab_size:
+        raise AssertionError(f"the tokenizer has {len(tokenizer)} tokens but the model only {vocab_size}")
 
 
 def check_rl_step(plugin: ModelPlugin, spec: ConformanceSpec, device: Device = "cpu") -> None:

@@ -91,6 +91,14 @@ class SamplerSpec(BaseModel):
     tool_call_parser: str | None = None
     model_runner: Literal["v1", "v2"] | None = Field(None, description="The vLLM model runner the model needs.")
     chat_parser: str | None = Field(None, description="'module:Class' that parses this model's chat output.")
+    reasoning_efforts: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional reasoning-effort alias map (e.g. minimal -> low, max -> xhigh) for chat templates.",
+    )
+    thinking_optional: bool = Field(
+        False,
+        description="Whether chat mode can disable thinking (reasoning_effort='none').",
+    )
 
     @model_validator(mode="after")
     def _check(self) -> SamplerSpec:
@@ -164,7 +172,7 @@ class CheckpointSpec(BaseModel):
 class PluginManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(pattern=r"^custom/[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*$")
+    name: str = Field(pattern=r"^(?:custom/[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*|builtin/[a-z0-9][a-z0-9._-]*)$")
     version: str
     contract: str = Field(pattern=r"^\d+\.\d+$")
     runtime_release: str
@@ -200,6 +208,11 @@ class PluginManifest(BaseModel):
         if not self.capabilities.sampling and self.sampler is not None:
             raise ValueError("a [sampler] table requires capabilities.sampling = true")
         return self
+
+    @property
+    def is_builtin(self) -> bool:
+        """Whether this manifest describes a first-party in-tree model rather than an external plugin package."""
+        return self.name.startswith("builtin/")
 
     def check_contract(self, supported: str = CONTRACT_VERSION) -> None:
         """Refuse a manifest written against a different major contract version."""

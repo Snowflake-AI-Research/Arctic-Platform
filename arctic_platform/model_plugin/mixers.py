@@ -27,6 +27,7 @@ from torch import nn
 from arctic_platform.model_plugin.attention import AttentionModule
 from arctic_platform.model_plugin.interfaces import SequenceMixingModule
 from arctic_platform.model_plugin.parallel import head_parallel
+from arctic_platform.model_plugin.parallel import head_parallel_attention
 
 if TYPE_CHECKING:
     from arctic_platform.model_plugin.plugin import ParallelismInfo
@@ -84,6 +85,31 @@ class HeadParallelMixer:
 
 
 class AttentionMixer(HeadParallelMixer):
-    """The platform mixer behind ``layer_types.<name> = "platform:attention"``."""
+    """The platform mixer behind ``layer_types.<name> = "platform:attention"``.
+
+    Allows ``sp_size`` above ``num_key_value_heads`` by replicating KV heads across SP ranks whenever
+    ``num_attention_heads % sp_size == 0`` and ``sp_size % num_key_value_heads == 0``.
+    """
 
     module_class = AttentionModule
+
+    def validate_sp(self, info: ParallelismInfo, sp_size: int) -> None:
+        if self.layer_type not in info.heads:
+            super().validate_sp(info, sp_size)
+            return
+        counts = info.heads[self.layer_type]
+        if len(counts) != 2:
+            super().validate_sp(info, sp_size)
+            return
+        q_heads, kv_heads = counts
+        if q_heads % sp_size != 0:
+            raise ValueError(f"layer type {self.layer_type!r} has {q_heads} heads, not divisible by sp_size {sp_size}")
+        if kv_heads % sp_size != 0 and not (
+            sp_size > kv_heads and sp_size % kv_heads == 0 and q_heads % kv_heads == 0
+        ):
+            raise ValueError(
+                f"layer type {self.layer_type!r} has {kv_heads} KV heads, incompatible with sp_size {sp_size}"
+            )
+
+    def apply_sequence_parallel(self, module: nn.Module, group) -> None:
+        head_parallel_attention(cast(SequenceMixingModule, module), group)

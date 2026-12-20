@@ -67,14 +67,18 @@ from arctic_platform.model_plugin.parallel import SequenceWindow
 from arctic_platform.model_plugin.parallel import combine_tokens
 from arctic_platform.model_plugin.parallel import gather_sequence
 from arctic_platform.model_plugin.parallel import gather_tokens
+from arctic_platform.model_plugin.parallel import head_parallel_attention
 from arctic_platform.model_plugin.parallel import previous_tokens
 from arctic_platform.model_plugin.parallel import sequence_start
 from arctic_platform.model_plugin.plugin import ENTRY_POINT_GROUP
 from arctic_platform.model_plugin.plugin import ModelPlugin
 from arctic_platform.model_plugin.plugin import ParallelismInfo
+from arctic_platform.model_plugin.plugin import builtin_plugins
 from arctic_platform.model_plugin.plugin import discover_plugins
 from arctic_platform.model_plugin.plugin import load_plugin
 from arctic_platform.model_plugin.plugin import plugin_for_model_type
+from arctic_platform.model_plugin.plugin import register_builtin
+from arctic_platform.model_plugin.plugin import resolve_plugin
 from arctic_platform.model_plugin.recompute import apply_activation_checkpointing
 from arctic_platform.model_plugin.recompute import in_recompute
 from arctic_platform.model_plugin.routing import choose_experts
@@ -87,6 +91,7 @@ __all__ = [
     "AttentionMixer",
     "AttentionModule",
     "build",
+    "builtin_plugins",
     "Capabilities",
     "CausalLM",
     "cast_model",
@@ -105,6 +110,7 @@ __all__ = [
     "FULL_WINDOW",
     "gather_sequence",
     "gather_tokens",
+    "head_parallel_attention",
     "HeadParallelMixer",
     "HeadShard",
     "in_recompute",
@@ -125,6 +131,8 @@ __all__ = [
     "plugin_for_model_type",
     "PluginManifest",
     "previous_tokens",
+    "register_builtin",
+    "resolve_plugin",
     "RoutedModule",
     "ROUTER_REPLAY_FRESH",
     "sampler_launch",

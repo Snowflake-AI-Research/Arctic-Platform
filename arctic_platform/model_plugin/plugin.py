@@ -161,9 +161,46 @@ def load_plugin(target: str) -> ModelPlugin:
     return plugin
 
 
-def discover_plugins() -> dict[str, ModelPlugin]:
-    """Every installed plugin, keyed by manifest name."""
-    plugins: dict[str, ModelPlugin] = {}
+_BUILTIN_PLUGINS: dict[str, ModelPlugin] = {}
+_BUILTINS_LOADED = False
+
+
+def register_builtin(plugin: ModelPlugin) -> ModelPlugin:
+    """Register a first-party in-tree model written against the shared contract (``builtin/<family>``)."""
+    if not plugin.manifest.is_builtin:
+        raise ValueError(f"register_builtin requires a builtin/<family> manifest name, got {plugin.manifest.name!r}")
+    plugin.manifest.check_contract()
+    plugin.layer_mixers()
+    if plugin.register is not None:
+        plugin.register()
+    existing = _BUILTIN_PLUGINS.get(plugin.manifest.name)
+    if existing is not None and existing is not plugin:
+        raise ValueError(f"two builtin models are named {plugin.manifest.name}")
+    _BUILTIN_PLUGINS[plugin.manifest.name] = plugin
+    return plugin
+
+
+def _ensure_builtins_loaded() -> None:
+    global _BUILTINS_LOADED
+    if _BUILTINS_LOADED:
+        return
+    _BUILTINS_LOADED = True
+    try:
+        importlib.import_module("arctic_platform.model.implementations.builtin_contracts")
+    except ModuleNotFoundError as error:
+        if error.name != "arctic_platform.model.implementations.builtin_contracts":
+            raise
+
+
+def builtin_plugins() -> dict[str, ModelPlugin]:
+    """Every first-party in-tree model registered on the shared contract, keyed by manifest name."""
+    _ensure_builtins_loaded()
+    return dict(_BUILTIN_PLUGINS)
+
+
+def discover_plugins(*, include_builtin: bool = False) -> dict[str, ModelPlugin]:
+    """Installed entry-point plugins, plus in-tree builtin contract models when ``include_builtin=True``."""
+    plugins: dict[str, ModelPlugin] = builtin_plugins() if include_builtin else {}
     for entry in entry_points(group=ENTRY_POINT_GROUP):
         plugin = load_plugin(entry.value)
         if plugin.manifest.name in plugins:
@@ -177,4 +214,18 @@ def plugin_for_model_type(model_type: str, plugins: Mapping[str, ModelPlugin]) -
     if len(matches) != 1:
         names = sorted(plugin.manifest.name for plugin in matches)
         raise ValueError(f"model_type {model_type!r} must match exactly one plugin, matched {names}")
+    return matches[0]
+
+
+def resolve_plugin(model_type: str, *, include_builtin: bool = True) -> ModelPlugin | None:
+    """Resolve the single registered 1P builtin or 3P plugin serving ``model_type``, or ``None`` if unregistered."""
+    if not model_type:
+        return None
+    plugins = discover_plugins(include_builtin=include_builtin)
+    matches = [plugin for plugin in plugins.values() if model_type in plugin.manifest.hf_model_types]
+    if len(matches) == 0:
+        return None
+    if len(matches) > 1:
+        names = sorted(plugin.manifest.name for plugin in matches)
+        raise ValueError(f"model_type {model_type!r} matches multiple contract models: {names}")
     return matches[0]

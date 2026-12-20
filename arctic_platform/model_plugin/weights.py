@@ -23,6 +23,7 @@ import logging
 import re
 from collections.abc import Iterable
 from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -278,7 +279,7 @@ def read_stamp(path: str | Path) -> dict[str, str]:
 
 
 def iter_checkpoint_layers(
-    path: str | Path, layer_of, skip: set[str] = frozenset()
+    path: str | Path, layer_of, skip: AbstractSet[str] = frozenset()
 ) -> Iterator[tuple[int, dict[str, torch.Tensor]]]:
     """A checkpoint's tensors one decoder layer at a time, reading only that layer from disk, except ``skip``.
     ``layer_of(name)`` gives a checkpoint name's decoder layer, or -1."""
@@ -334,10 +335,11 @@ def require_declared_dtype(plugin: ModelPlugin, path: str | Path, skip: set[str]
         )
 
 
-def _quantized_tensors(path: str | Path, skip: set[str]) -> list[str]:
+def _quantized_tensors(path: str | Path, skip: AbstractSet[str]) -> list[str]:
     from safetensors import safe_open
 
-    found, by_file = [], {}
+    found: list[str] = []
+    by_file: dict[Path, list[str]] = {}
     for name, file in checkpoint_files(path).items():
         if name not in skip:
             by_file.setdefault(file, []).append(name)
@@ -347,7 +349,7 @@ def _quantized_tensors(path: str | Path, skip: set[str]) -> list[str]:
     return found
 
 
-def checkpoint_dtype(path: str | Path, skip: set[str] = frozenset()) -> torch.dtype | None:
+def checkpoint_dtype(path: str | Path, skip: AbstractSet[str] = frozenset()) -> torch.dtype | None:
     """The floating dtype holding most of a checkpoint's elements, read from safetensors headers; ``None`` if the
     checkpoint has no floating tensors."""
     from safetensors import safe_open

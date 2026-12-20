@@ -118,6 +118,44 @@ def head_parallel(module: SequenceMixingModule, group) -> None:
     setattr(module, "mix", mix)  # on the instance: this module, this group
 
 
+def head_parallel_attention(module: SequenceMixingModule, group) -> None:
+    """Run attention ``module.mix(q, k, v, ...)`` head-parallel across ``group``, replicating KV heads when
+    ``sp_size > num_kv_heads`` and ``sp_size % num_kv_heads == 0``.
+
+    In backward, autograd sums gradients across the replicated KV heads back to each rank's local K/V projections,
+    matching unsharded grouped-query attention.
+    """
+    core = module.mix
+    size = group_size(group)
+    shard = HeadShard(group_rank(group), size)
+
+    def mix(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        shard: HeadShard = shard,
+        **state,
+    ):
+        kv_heads = k.shape[2]
+        if kv_heads < size:
+            if size % kv_heads != 0 or q.shape[2] % kv_heads != 0:
+                raise ValueError(
+                    f"cannot replicate {kv_heads} KV heads across sp_size {size} for {q.shape[2]} query heads"
+                )
+            rep = size // kv_heads
+            k = k.repeat_interleave(rep, dim=2)
+            v = v.repeat_interleave(rep, dim=2)
+        local = (seq_to_heads(group, q), seq_to_heads(group, k), seq_to_heads(group, v))
+        out = core(*local, cu_seqlens=cu_seqlens, shard=shard, **state)
+        if isinstance(out, tuple):
+            return (heads_to_seq(group, out[0]), *out[1:])
+        return heads_to_seq(group, out)
+
+    setattr(module, "mix", mix)
+
+
 class _GatherStack(torch.autograd.Function):
     @staticmethod
     def forward(ctx, group, tensor):
