@@ -110,6 +110,16 @@ def _w13_interleaved(w13_layout: str | None) -> bool:
     return w13_layout == "interleaved"
 
 
+def _loads_through_inkling2(model) -> bool:
+    """Whether *model* is vLLM's Inkling 2, whose own loader takes only a whole checkpoint: every receive into it goes
+    through the batched path's ``Inkling2SyncLoader``, whatever the sampler's quantization or the wire format."""
+    if type(model).__name__ != "Inkling2ForConditionalGeneration":
+        return False
+    from arctic_platform.inference.server.weight_sync.inkling2 import is_inkling2_model
+
+    return is_inkling2_model(model)
+
+
 def _form_name(dtype) -> str:
     """How a refusal names a received expert tensor's form: ``bf16 (bfloat16)``, ``mxfp8 (float8_e4m3fn)``, ..."""
     name = str(dtype).removeprefix("torch.")
@@ -1036,7 +1046,16 @@ class WeightSyncExtension:
         recv_l2_sq: float | None = None
         applied_source_l2_sq: float | None = None
         skipped_source_names: list[str] | None = None
-        if self.model_config.quantization:
+        if _loads_through_inkling2(model):
+            path = "batched"
+            (
+                loaded,
+                recv_l2_sq,
+                applied_source_l2_sq,
+                _,
+                skipped_source_names,
+            ) = self._load_batched(model, engine)
+        elif self.model_config.quantization:
             path = "fp8"
             loaded, recv_l2_sq = self._load_fp8(model, engine)
         elif tp == 1 and direct_mode:
@@ -1552,7 +1571,7 @@ class WeightSyncExtension:
         skipped_source_names: list[str] | None = None
         self._sync_w13_interleaved = _w13_interleaved(w13_layout)
         self._sync_w13_halves = w13_layout == "halves"
-        if weight_format == "hf":
+        if weight_format == "hf" or _loads_through_inkling2(model):
             path = "batched"
             with maybe_observe_broadcast_load(self, model, engine) as verifier:
                 (

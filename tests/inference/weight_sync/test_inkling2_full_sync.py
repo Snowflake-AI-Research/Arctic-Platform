@@ -403,6 +403,46 @@ def test_load_batched_hands_the_declared_w13_layout_to_the_inkling2_loader(tp, h
         assert torch.equal(value.view(torch.uint8), expected[key].view(torch.uint8)), key
 
 
+@pytest.mark.parametrize("entry", ["p2p", "broadcast_vllm"])
+def test_every_quantized_receive_of_an_inkling2_sampler_takes_its_loader(tp, humming, entry, monkeypatch):
+    """Point-to-point and non-hf broadcast receives into a quantized Inkling 2 go through the Inkling 2 loader too:
+    the FP8 path would call vLLM's whole-checkpoint loader, which fails on Humming's emptied experts."""
+    from types import SimpleNamespace
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
+    tp(0, 2)
+    model = _fresh(_checkpoint(1), process=True)
+    model.load_weights = lambda weights: pytest.fail("vLLM's whole-checkpoint loader was called")
+    new = _checkpoint(2)
+    sent = [(name, tensor) for name, tensor in new.items() if not name.endswith("#bf16")]
+    extension = object.__new__(receiver.WeightSyncExtension)
+    extension.device = torch.device("cpu")
+    extension.model_config = SimpleNamespace(dtype=torch.bfloat16, hf_config=None, quantization="inkling2")
+    extension.model_runner = SimpleNamespace(model=model)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: SimpleNamespace(rank=0), raising=False)
+    monkeypatch.setattr(receiver, "_memory_before", lambda device: {})
+    monkeypatch.setattr(receiver, "maybe_admit_broadcast_receiver", lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(
+        extension, "_build_result", lambda start, mem, path, loaded: {"update_path": path, "params_loaded": loaded},
+        raising=False,
+    )
+    if entry == "p2p":
+        monkeypatch.setattr(extension, "_get_or_create_engine", lambda *a, **k: _BlockEngine(sent), raising=False)
+        result = extension.sync_weights("127.0.0.1", 0, 1, 2)
+    else:
+        monkeypatch.setattr(
+            extension, "_get_or_create_broadcast_engine", lambda *a, **k: _BlockEngine(sent), raising=False
+        )
+        result = extension.sync_weights_broadcast("127.0.0.1", 0, 1, 2, weight_format="vllm")
+    assert result["update_path"] == "batched" and result["params_loaded"] == len(sent)
+    expected = _served(_fresh(new, process=True))
+    for key, value in _served(model).items():
+        assert torch.equal(value.view(torch.uint8), expected[key].view(torch.uint8)), key
+
+
 def _trainer_export(layout):
     """The tiny trainer's real ``hf`` sync export (gate and experts of layers 0-1) in *layout*, in send order
     (``fixtures/make_inkling2_export.py``)."""
