@@ -17,7 +17,8 @@
 
 Given a request's DP shards, :func:`plan_request_calls` plans each shard's calls with
 :func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls. A shard carries its
-calls under :data:`CALL_PLAN_KEY`.
+calls under :data:`CALL_PLAN_KEY` (the server sets it and the worker reads it, as the next PR wires up;
+:func:`require_unpacked_request` and :func:`request_prompt_group_ids` are likewise its entry points).
 
 A call's token budget is the job's ``mb_spec.max_tokens_per_mb``, else the request's ``max_token_len_per_gpu``,
 else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls, as many as the worker made
@@ -36,7 +37,9 @@ import torch
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import shared_lengths
+from arctic_platform.common.packing.groups import token_validity_mask
 from arctic_platform.common.packing.layout import is_loss_weight_key
+from arctic_platform.common.utils.balanced_batch import id_groups
 
 CALL_PLAN_KEY = "_arctic_platform_model_calls"
 
@@ -60,14 +63,15 @@ def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], 
             if int(budget) <= 0:
                 raise ValueError(f"a model call's token budget must be positive, got {budget}")
             return int(budget), 0
-    return None, max(1, int(settings.gradient_accumulation_steps))
+    steps = int(settings.gradient_accumulation_steps)
+    if steps < 1:
+        raise ValueError(f"gradient_accumulation_steps must be at least 1, got {steps}")
+    return None, steps
 
 
 def _valid_mask(batch: dict) -> torch.Tensor:
-    mask = batch.get("attention_mask")
-    if not torch.is_tensor(mask) or mask.ndim != 2:
-        raise ValueError("planning model calls needs a [B, S] attention_mask on the batch")
-    return mask.bool()
+    """The ``[B, S]`` real-token mask, read as DP balancing reads it: ``attention_mask``, else ``position_ids``."""
+    return token_validity_mask(batch).bool()
 
 
 def first_weighted_positions(batch: dict) -> Optional[list[int]]:
@@ -95,18 +99,16 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
 
 
 def prompt_groups(batch: dict) -> Optional[list[list[int]]]:
-    """Rows per ``prompt_group_ids`` value, else per identical ``prompts`` row, in first-seen order; ``None`` if
-    the batch has neither."""
-    ids = batch.get("prompt_group_ids")
-    if torch.is_tensor(ids) and ids.ndim == 1:
-        keys = [int(value) for value in ids.tolist()]
-    else:
-        prompts = batch.get("prompts")
-        if not torch.is_tensor(prompts) or prompts.ndim != 2:
-            return None
-        keys = [tuple(row) for row in prompts.tolist()]
+    """Rows per ``prompt_group_ids`` value (one id per row, as the DP cut reads them), else per identical ``prompts``
+    row, in first-seen order; ``None`` if the batch has neither."""
+    prompts = batch.get("prompts")
+    if not torch.is_tensor(prompts) or prompts.ndim != 2:
+        return id_groups(batch.get("prompt_group_ids"), int(_valid_mask(batch).shape[0]))
+    by_ids = id_groups(batch.get("prompt_group_ids"), int(prompts.shape[0]))
+    if by_ids is not None:
+        return by_ids
     grouped: dict = {}
-    for row, key in enumerate(keys):
+    for row, key in enumerate(tuple(row) for row in prompts.tolist()):
         grouped.setdefault(key, []).append(row)
     return list(grouped.values())
 

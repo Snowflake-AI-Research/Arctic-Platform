@@ -33,9 +33,11 @@ The contract, in the order the pieces get used:
    ``token_budget_microbatch_groups(batch, max_tokens_per_mb, min_groups)`` applies the pair to a whole batch,
    then ``costliest_first``.
    ``costliest_first`` reorders a plan's calls by estimated cost, so call ``k`` lines up across DP shards.
-   ``plan_calls`` is the same plan for a whole request with prompt prefixes shared: it bills a shared group's
-   unique tokens, copies the root into every call that holds a fragment of a split group, and gives every shard
-   the same call count, padding with zero-loss repeats where a shard runs out of things to split.
+   ``plan_calls`` plans a whole request with prompt prefixes shared. Without sharing it is that plan, except that a
+   row with no valid tokens never gets a call of its own: it rides in another call as ``empty_rows`` and packs
+   nothing. With sharing it bills a shared group's unique tokens and copies the root into every call that holds a
+   fragment of a split group. Every shard gets the same call count, padded with zero-loss repeats where a shard
+   runs out of things to split.
 2. ``pack_microbatch(data)`` turns that group's valid tokens into one ``[1, T, ...]`` model call plus a
    ``PackMetadata`` recording where each row lives. Padding is gone: ``T`` is the sum of the rows' real lengths.
 3. ``pad_packed_microbatch(packed, metadata, multiple)`` right-pads ``T`` to a multiple, which a token-axis split

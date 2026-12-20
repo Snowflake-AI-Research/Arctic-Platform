@@ -25,6 +25,7 @@ from arctic_platform.common.call_plan import first_weighted_positions
 from arctic_platform.common.call_plan import plan_request_calls
 from arctic_platform.common.call_plan import prompt_groups
 from arctic_platform.common.call_plan import request_prompt_group_ids
+from arctic_platform.common.call_plan import require_unpacked_request
 from arctic_platform.common.call_plan import shard_sharing
 from arctic_platform.common.packing import prefix_sharing_alignment
 from arctic_platform.common.packing.layout import PREFIX_ALIGNMENT_ATTR
@@ -58,6 +59,8 @@ def test_budget_is_the_job_budget_then_the_request_budget_then_gas_calls():
     assert call_budget(CallPlanSettings(gradient_accumulation_steps=3), {}) == (None, 3)
     with pytest.raises(ValueError, match="positive"):
         call_budget(CallPlanSettings(), {"max_token_len_per_gpu": 0})
+    with pytest.raises(ValueError, match="at least 1"):
+        call_budget(CallPlanSettings(gradient_accumulation_steps=0), {})
 
 
 def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell():
@@ -80,6 +83,15 @@ def test_prompt_groups_come_from_group_ids_else_identical_prompts():
     assert prompt_groups({**batch, "prompt_group_ids": ids}) == [[0, 2], [1, 3]]
     assert request_prompt_group_ids(batch).tolist() == [0, 0, 1, 0]
     assert prompt_groups({"attention_mask": batch["attention_mask"]}) is None
+    # Ids that are not one per row name no groups, as the DP cut reads them; the prompts decide instead.
+    assert prompt_groups({**batch, "prompt_group_ids": torch.tensor([7, 8])}) == [[0, 1, 3], [2]]
+    assert prompt_groups({"attention_mask": batch["attention_mask"], "prompt_group_ids": ids}) == [[0, 2], [1, 3]]
+
+
+def test_a_packed_request_is_refused():
+    require_unpacked_request({"max_token_len_per_gpu": 8})
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        require_unpacked_request({"cu_seqlens": [0, 4]})
 
 
 def test_a_group_shares_its_agreed_unread_prefix_rounded_to_the_chunk():
@@ -138,6 +150,20 @@ def test_request_plan_gives_every_shard_gas_calls_without_a_budget():
     assert [call.is_padding for call in plans[1]] == [False, True]
     assert sorted(row for call in plans[0] for row in call.rows) == [0, 1, 2]
     assert not any(call.has_sharing for plan in plans for call in plan)
+
+
+def test_request_plan_reads_row_lengths_off_position_ids_when_there_is_no_attention_mask():
+    positions = torch.tensor([[0, 1, 2, 3, 0, 0], [0, 1, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5]])
+    plans = plan_request_calls([{"position_ids": positions}], {"max_token_len_per_gpu": 6}, CallPlanSettings())
+    assert sorted(call.tokens for call in plans[0]) == [6, 6]
+
+
+def test_request_plan_balances_a_shared_prompt_over_gas_calls_without_a_budget():
+    prompt = list(range(1, 9))
+    shards = [_verl_batch([prompt] * 16, [[20 + row] for row in range(16)])]
+    plans = plan_request_calls(shards, {}, CallPlanSettings(gradient_accumulation_steps=4, prefix_sharing=True))
+    assert [len(call.rows) for call in plans[0]] == [4] * 4
+    assert not any(call.is_padding for call in plans[0])
 
 
 def test_request_plan_balances_tokens_over_gas_calls_without_a_budget():

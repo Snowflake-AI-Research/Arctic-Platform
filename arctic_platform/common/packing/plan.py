@@ -17,7 +17,9 @@
 
 A plan is a pure function of the rows' valid lengths, their prompt groups and each group's shared length, so
 every rank derives the identical plan from the identical inputs without communicating. Without sharing it is
-exactly :func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`.
+:func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`'s plan, except that a row with no
+valid tokens never gets a call of its own (see :class:`PlannedCall`): ``token_budget_groups`` gives one to such a
+row when every call is already over the budget, a call with nothing to run.
 
 A shared group is placed whole when it fits the budget, billed for its unique tokens: the root once plus every
 row's continuation. A group that does not fit is cut into fragments, and every fragment holds its own copy of the
@@ -51,9 +53,12 @@ class CallGroup:
 class PlannedCall:
     """One packed model call of a shard.
 
-    ``groups`` are in shard-row terms. :meth:`local_groups` gives them as indices into ``rows``, which is what
-    :meth:`PackedLayout.build` takes for the call's selected rows. A padding call repeats ``source_index``'s rows
-    with its loss zeroed, so a shard with less work still enters every collective its peers do.
+    ``groups`` are in shard-row terms and hold only rows with valid tokens. :attr:`rows` selects those rows, and
+    :meth:`local_groups` gives the groups as indices into it, which is what :meth:`PackedLayout.build` takes for the
+    selected rows. ``empty_rows`` are the call's rows with no valid tokens: nothing is packed for them (``build``
+    refuses an empty row), so the executor leaves their outputs at the pad value. A padding call repeats
+    ``source_index``'s rows with its loss zeroed, so a shard with less work still enters every collective its peers
+    do.
     """
 
     groups: tuple[CallGroup, ...]
@@ -61,10 +66,17 @@ class PlannedCall:
     source_index: int
     is_padding: bool = False
     is_boundary: bool = False
+    empty_rows: tuple[int, ...] = ()
 
     @property
     def rows(self) -> tuple[int, ...]:
+        """The rows to pack, ascending: the rows with valid tokens."""
         return tuple(sorted(row for group in self.groups for row in group.rows))
+
+    @property
+    def all_rows(self) -> tuple[int, ...]:
+        """Every row the call accounts for, packed or empty, ascending."""
+        return tuple(sorted(self.rows + self.empty_rows))
 
     @property
     def has_sharing(self) -> bool:
@@ -168,7 +180,8 @@ def _first_fit_decreasing(units: Sequence[CallGroup], lengths: Sequence[int], bu
     """Largest unit first; a unit larger than the budget gets a call of its own. Mirrors ``token_budget_groups``.
 
     An all-pad row adds no tokens, so where every call is already over the budget it joins the first one rather than
-    a call of its own, which would have nothing to run.
+    a call of its own, which would have nothing to run. That is the one place the plan differs from
+    ``token_budget_groups``.
     """
     order = sorted(range(len(units)), key=lambda index: _unit_tokens(units[index], lengths), reverse=True)
     calls: List[List[CallGroup]] = []
@@ -220,9 +233,11 @@ def _split_to_count(calls: List[List[CallGroup]], lengths: Sequence[int], target
     """Split calls until there are ``target``, as ``split_groups_to_count`` does for rows.
 
     The call holding the most tokens gives up its largest unit. A call with one unit that holds tokens, a shared
-    group, gives up the row with the longest continuation instead, which keeps the rest shared; once a group is
-    down to one row it is unshared. All-pad rows stay where they are, so no split leaves a call with no tokens to
-    run. Splitting never raises a call's token count, so the budget still holds.
+    group, is cut into pieces of about equal length instead, each with its own copy of the root: as many as there
+    are calls still owed when no other call can split, else two. A group split again and again so comes out even
+    rather than peeling a row at a time; a piece of one row is unshared.
+    All-pad rows stay where they are, so no split leaves a call with no tokens to run. Splitting never raises a
+    call's token count, so the budget still holds.
     """
     if target < len(calls):
         raise ValueError(f"cannot reduce {len(calls)} call(s) to {target}")
@@ -248,10 +263,17 @@ def _split_to_count(calls: List[List[CallGroup]], lengths: Sequence[int], target
             result.append([unit])
             continue
         (group,) = real
-        row = max(group.rows, key=lambda r: lengths[r])
-        rest = tuple(r for r in group.rows if r != row)
-        call[call.index(group)] = CallGroup(rows=rest, shared=group.shared if len(rest) > 1 else 0)
-        result.append([_single(row)])
+        # Alone, the group makes every call still owed at once; beside other splittable calls it makes one.
+        pieces = min(len(group.rows), target - len(result) + 1) if len(splittable) == 1 else 2
+        bins: List[List[int]] = [[] for _ in range(pieces)]
+        loads = [0] * pieces
+        for row in sorted(group.rows, key=lambda r: lengths[r], reverse=True):
+            side = min(range(pieces), key=lambda i: loads[i])
+            bins[side].append(row)
+            loads[side] += lengths[row]
+        fragments = [CallGroup(rows=tuple(sorted(b)), shared=group.shared if len(b) > 1 else 0) for b in bins]
+        call[call.index(group)] = fragments[0]
+        result.extend([fragment] for fragment in fragments[1:])
     return _sorted_calls(result)
 
 
@@ -302,13 +324,16 @@ def plan_shard_calls(
     if min_calls > len(calls):
         calls = _split_to_count(calls, lengths, min_calls)
     calls = _costliest_first(calls, lengths, budget)
-    planned = [
-        PlannedCall(groups=tuple(call), tokens=_call_tokens(call, lengths), source_index=index)
-        for index, call in enumerate(calls)
-    ]
-    covered = sorted(row for call in planned for row in call.rows)
+    planned = []
+    for index, call in enumerate(calls):
+        packed = tuple(unit for unit in call if _unit_tokens(unit, lengths) > 0)
+        empty = tuple(sorted(row for unit in call if _unit_tokens(unit, lengths) == 0 for row in unit.rows))
+        planned.append(
+            PlannedCall(groups=packed, tokens=_call_tokens(call, lengths), source_index=index, empty_rows=empty)
+        )
+    covered = sorted(row for call in planned for row in call.all_rows)
     if covered != list(range(len(lengths))):
-        raise ValueError(f"planned calls must partition rows [0, {len(lengths)}), got {[c.rows for c in planned]}")
+        raise ValueError(f"planned calls must partition rows [0, {len(lengths)}), got {[c.all_rows for c in planned]}")
     return planned
 
 
@@ -335,6 +360,7 @@ def schedule_calls(calls: Sequence[PlannedCall], call_count: Optional[int] = Non
                 source_index=min(index, last),
                 is_padding=index > last,
                 is_boundary=index == count - 1,
+                empty_rows=source.empty_rows,
             )
         )
     return scheduled
