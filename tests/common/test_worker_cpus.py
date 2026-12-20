@@ -200,6 +200,25 @@ def test_the_ray_claim_sets_the_cores_and_the_gpu_picks_the_slice():
     assert plan.cpus == tuple(range(24, 36)) + tuple(range(120, 132))
 
 
+def test_a_rebuilt_worker_with_no_claim_keeps_its_static_share(monkeypatch):
+    # Rebuilt while its predecessor still holds the CPUs: auto claims nothing and Ray reports its default of 1 CPU.
+    plan = _plan(omp="1", ray_cpus=1.0, index=1, count=4)
+    assert plan.threads == 12
+    assert plan.cpus == tuple(range(12, 24)) + tuple(range(108, 120))
+
+
+def test_a_rebuilt_worker_keeps_the_threads_the_launch_asked_for_on_as_many_cores():
+    plan = _plan(omp="48", ray_cpus=1.0, index=0, count=4)  # OMP_NUM_THREADS=48 numactl ... launch
+    assert plan.threads == 48
+    assert len(plan.cpus) == 96
+
+
+def test_an_explicit_count_binds_that_many_cores():
+    plan = _plan(worker_cpus=20, index=0, count=4)
+    assert plan.threads == 20
+    assert len(plan.cpus) == 40
+
+
 def test_a_claim_beyond_the_numa_node_is_capped_by_it():
     plan = _plan(omp="192", ray_cpus=192.0)  # one visible GPU: Ray grants the whole node's CPUs
     assert plan.threads == 48

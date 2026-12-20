@@ -20,8 +20,9 @@ CPU Adam) runs on one thread: 10-138 s per step on 4B-32B models against 1-6 s w
 The job options here give each worker its share of those cores:
 
 - ``worker_cpus``: ``"auto"`` (default) claims the worker's GPU's share of the node's logical CPUs from Ray and runs one
-  thread per physical core of that claim (capped by the GPU's NUMA node); an integer claims and runs that many;
-  ``"inherit"`` claims none and leaves the inherited environment alone.
+  thread per physical core of its binding: at least the GPU's share of its NUMA node, more when the claim covers more
+  (capped by the node); an integer claims and runs that many; ``"inherit"`` claims none and leaves the inherited
+  environment alone.
 - ``cpu_binding``: ``"numa"`` (default) pins each worker to cores on its GPU's NUMA node, the slice at its GPU's position
   among that node's GPUs (so workers on different GPUs do not overlap), and prefers that node for its memory
   (preferred, not bound, so host offload can still use other nodes); ``"none"`` only sets threads.
@@ -153,29 +154,36 @@ def plan_worker_cpus(
     ``node_cores`` are the physical cores of the GPU's NUMA node; the worker's GPU is number ``gpu_index`` of the
     ``gpus_on_node`` GPUs on it. ``ray_cpus`` is the actor's Ray CPU claim, which Ray also writes into
     ``OMP_NUM_THREADS``; an inherited value equal to it (or to Ray's unclaimed default of 1) is not a user choice.
+
+    The binding covers the largest of: the GPU's static share of its NUMA node, the cores a larger Ray claim covers (one
+    visible GPU claims the whole node), and the requested thread count (``worker_cpus`` or a user-set
+    ``OMP_NUM_THREADS``), capped by the node. A claim never shrinks it below the static share: a worker rebuilt while
+    its predecessor still holds the CPUs claims little or nothing, and Ray then reports its default of 1 CPU.
     """
     check_worker_cpus_options(worker_cpus, cpu_binding)
     if worker_cpus == "inherit":
         return CpuPlan(None, None, None, "inherit")
     ray_defaults = {"", "1"} | ({str(int(ray_cpus))} if ray_cpus else set())
+    if isinstance(worker_cpus, int):
+        requested = worker_cpus
+    elif inherited_omp is not None and inherited_omp not in ray_defaults:
+        requested = int(inherited_omp)
+    else:
+        requested = 0
 
     share: list[tuple[int, ...]] = []
     if numa_node is not None and node_cores:
         per_core = len(node_cores[0])
-        if isinstance(worker_cpus, int):
-            want = worker_cpus
-        elif ray_cpus:
-            want = int(ray_cpus) // per_core
-        else:
-            want = len(node_cores) // max(1, gpus_on_node)
+        want = len(node_cores) // max(1, gpus_on_node)
+        want = max(want, int(ray_cpus or 0) // per_core, requested)
         want = min(max(1, want), len(node_cores))
         start = min(gpu_index * want, len(node_cores) - want)
         share = node_cores[start : start + want]
 
     if isinstance(worker_cpus, int):
         threads, reason = worker_cpus, "worker_cpus"
-    elif inherited_omp is not None and inherited_omp not in ray_defaults:
-        threads, reason = int(inherited_omp), "inherited OMP_NUM_THREADS"
+    elif requested:
+        threads, reason = requested, "inherited OMP_NUM_THREADS"
     elif share:
         threads, reason = len(share), f"{len(share)} of {len(node_cores)} cores on NUMA node {numa_node}"
     else:
