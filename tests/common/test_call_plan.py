@@ -20,10 +20,10 @@ import torch
 from torch import nn
 
 from arctic_platform.common.call_plan import CallPlanSettings
+from arctic_platform.common.call_plan import batch_prompt_groups
 from arctic_platform.common.call_plan import call_budget
 from arctic_platform.common.call_plan import first_weighted_positions
 from arctic_platform.common.call_plan import plan_request_calls
-from arctic_platform.common.call_plan import prompt_groups
 from arctic_platform.common.call_plan import request_prompt_group_ids
 from arctic_platform.common.call_plan import require_unpacked_request
 from arctic_platform.common.call_plan import shard_sharing
@@ -83,14 +83,29 @@ def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell
 
 def test_prompt_groups_come_from_group_ids_else_identical_prompts():
     batch = _verl_batch([[1, 2], [1, 2], [3], [1, 2]], [[4], [5], [6], [7]])
-    assert prompt_groups(batch) == [[0, 1, 3], [2]]
+    assert batch_prompt_groups(batch) == [[0, 1, 3], [2]]
     ids = torch.tensor([7, 8, 7, 8])
-    assert prompt_groups({**batch, "prompt_group_ids": ids}) == [[0, 2], [1, 3]]
+    assert batch_prompt_groups({**batch, "prompt_group_ids": ids}) == [[0, 2], [1, 3]]
     assert request_prompt_group_ids(batch).tolist() == [0, 0, 1, 0]
-    assert prompt_groups({"attention_mask": batch["attention_mask"]}) is None
+    assert batch_prompt_groups({"attention_mask": batch["attention_mask"]}) is None
     # Ids that are not one per row name no groups, as the DP cut reads them; the prompts decide instead.
-    assert prompt_groups({**batch, "prompt_group_ids": torch.tensor([7, 8])}) == [[0, 1, 3], [2]]
-    assert prompt_groups({"attention_mask": batch["attention_mask"], "prompt_group_ids": ids}) == [[0, 2], [1, 3]]
+    assert batch_prompt_groups({**batch, "prompt_group_ids": torch.tensor([7, 8])}) == [[0, 1, 3], [2]]
+    assert batch_prompt_groups({"attention_mask": batch["attention_mask"], "prompt_group_ids": ids}) == [
+        [0, 2],
+        [1, 3],
+    ]
+
+
+def test_zero_width_prompts_name_no_groups_and_no_read_positions():
+    # TRL's wire shape: [B, 0] prompts beside a [B, S] loss mask.
+    mask = torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 0], [1, 1, 1, 0, 0, 0]])
+    batch = {"input_ids": torch.ones_like(mask), "attention_mask": mask, "prompts": mask[:, :0]}
+    assert batch_prompt_groups(batch) is None
+    loss_mask = torch.zeros_like(mask)
+    loss_mask[:, 2:] = 1
+    with_ids = {**batch, "loss_mask": loss_mask, "prompt_group_ids": torch.tensor([0, 0, 1])}
+    assert first_weighted_positions(with_ids) == [2, 2, 2]
+    assert shard_sharing(with_ids, SHARING) == ([[0, 1], [2]], [2, 0])
 
 
 def test_a_packed_request_is_refused():

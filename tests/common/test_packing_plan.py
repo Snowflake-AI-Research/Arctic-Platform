@@ -247,6 +247,16 @@ def test_no_budget_splits_one_shared_group_evenly():
     assert max(call.tokens for call in plan) <= 1.15 * min(call.tokens for call in plan)
 
 
+def test_no_budget_cuts_a_dominant_shared_group_so_no_call_is_wider_than_unshared():
+    lengths = [1100] * 16 + [1000] * 3
+    groups = [list(range(16)), [16], [17], [18]]
+    (shared,) = plan_calls([lengths], None, shard_prompt_groups=[groups], shard_shared=[[100, 0, 0, 0]], min_calls=4)
+    (unshared,) = plan_calls([lengths], None, min_calls=4)
+    assert len(shared) == 4
+    assert max(call.tokens for call in shared) <= max(call.tokens for call in unshared)
+    assert sum(call.has_sharing for call in shared) >= 3
+
+
 def test_a_budgeted_split_of_one_shared_group_comes_out_even_too():
     lengths = [100] * 12
     calls = plan_shard_calls(lengths, 10_000, prompt_groups=[list(range(12))], shared=[90], min_calls=3)

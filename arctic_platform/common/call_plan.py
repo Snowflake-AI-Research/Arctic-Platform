@@ -16,14 +16,13 @@
 """The on-prem server's model-call plan: every DP shard's packed calls for one request, planned together.
 
 Given a request's DP shards, :func:`plan_request_calls` plans each shard's calls with
-:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls. The server
-attaches a shard's calls under :data:`CALL_PLAN_KEY` and the worker runs them; neither is wired to this module yet.
-:func:`require_unpacked_request` and :func:`request_prompt_group_ids` are the server's other entry points.
+:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls. A shard's calls
+travel under :data:`CALL_PLAN_KEY`. :func:`require_unpacked_request` and :func:`request_prompt_group_ids` are the
+server's other entry points.
 
 A call's token budget is the job's ``mb_spec.max_tokens_per_mb``, else the request's ``max_token_len_per_gpu``,
-else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls, as many as the worker made
-before planning existed. With ``prefix_sharing`` on, rows of one prompt group store their common prompt once per
-call.
+else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls. With ``prefix_sharing`` on,
+rows of one prompt group store their common prompt once per call.
 """
 
 from __future__ import annotations
@@ -94,18 +93,30 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
         scored = (labels != IGNORE_INDEX) & valid
         at = (torch.where(scored, order, lengths[:, None]).min(-1).values - 1).clamp(min=0)
         first = at if first is None else torch.minimum(first, at)
-    prompts = batch.get("prompts")
-    if torch.is_tensor(prompts) and prompts.ndim == 2 and int(prompts.shape[1]) <= int(valid.shape[1]):
+    prompts = _prompts(batch)
+    if prompts is not None and int(prompts.shape[1]) <= int(valid.shape[1]):
         at = (valid[:, : int(prompts.shape[1])].sum(-1) - 1).clamp(min=0)
         first = at if first is None else torch.minimum(first, at)
     return None if first is None else [int(value) for value in first.tolist()]
 
 
-def prompt_groups(batch: dict) -> Optional[list[list[int]]]:
-    """Rows per ``prompt_group_ids`` value (one id per row, as the DP cut reads them), else per identical ``prompts``
-    row, in first-seen order; ``None`` if the batch has neither."""
+def _prompts(batch: dict) -> Optional[torch.Tensor]:
+    """verl's left-padded ``[B, P]`` prompts; ``None`` when absent or zero-width (TRL sends ``[B, 0]``)."""
     prompts = batch.get("prompts")
-    if not torch.is_tensor(prompts) or prompts.ndim != 2:
+    if torch.is_tensor(prompts) and prompts.ndim == 2 and int(prompts.shape[1]) > 0:
+        return prompts
+    return None
+
+
+def batch_prompt_groups(batch: dict) -> Optional[list[list[int]]]:
+    """Rows per ``prompt_group_ids`` value (one id per row, as the DP cut reads them), else per identical ``prompts``
+    row, in first-seen order; ``None`` if the batch has neither.
+
+    verl's ``prompts`` are the first ``prompt_len`` columns of ``input_ids``, so this groups a verl batch as
+    :func:`~arctic_platform.common.utils.balanced_batch.prompt_groups` does.
+    """
+    prompts = _prompts(batch)
+    if prompts is None:
         return id_groups(batch.get("prompt_group_ids"), int(token_validity_mask(batch).bool().shape[0]))
     by_ids = id_groups(batch.get("prompt_group_ids"), int(prompts.shape[0]))
     if by_ids is not None:
@@ -147,7 +158,7 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     ``routed_experts`` too, since the root is one row's: the worker refuses a shared prefix whose positions differ
     and unshares one whose routes differ, which would pack more than the plan billed.
     """
-    groups = prompt_groups(batch)
+    groups = batch_prompt_groups(batch)
     first = first_weighted_positions(batch)
     input_ids = batch.get("input_ids")
     if groups is None or first is None or not torch.is_tensor(input_ids):
@@ -198,7 +209,7 @@ def plan_request_calls(shards: Sequence[dict], meta: dict, settings: CallPlanSet
 
 def request_prompt_group_ids(batch: dict) -> Optional[torch.Tensor]:
     """``[B]`` prompt-group ids for the DP cut to keep groups whole, or ``None`` when the batch names no groups."""
-    groups = prompt_groups(batch)
+    groups = batch_prompt_groups(batch)
     if groups is None:
         return None
     ids = torch.empty(sum(len(rows) for rows in groups), dtype=torch.long)

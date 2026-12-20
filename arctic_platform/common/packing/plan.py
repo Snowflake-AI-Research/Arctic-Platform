@@ -143,6 +143,17 @@ def _fragments(rows: Sequence[int], shared: int, lengths: Sequence[int], budget:
     return pieces + [_single(row) for row in alone]
 
 
+def _even_pieces(rows: Sequence[int], shared: int, lengths: Sequence[int], pieces: int) -> List[CallGroup]:
+    """Cut a shared group into ``pieces`` fragments of about equal length, each with its own copy of the root."""
+    bins: List[List[int]] = [[] for _ in range(pieces)]
+    loads = [0] * pieces
+    for row in sorted(rows, key=lambda r: lengths[r], reverse=True):
+        side = min(range(pieces), key=lambda i: loads[i])
+        bins[side].append(row)
+        loads[side] += lengths[row]
+    return [CallGroup(rows=tuple(sorted(b)), shared=shared if len(b) > 1 else 0) for b in bins]
+
+
 def _units(
     lengths: Sequence[int],
     prompt_groups: Optional[Sequence[Sequence[int]]],
@@ -220,6 +231,30 @@ def _balance_to_count(units: Sequence[CallGroup], lengths: Sequence[int], count:
     return _sorted_calls(calls)
 
 
+def _balance_without_widening(units: Sequence[CallGroup], lengths: Sequence[int], count: int) -> List[List[CallGroup]]:
+    """:func:`_balance_to_count`, with no call wider than the unshared rows balanced the same way.
+
+    A whole shared group is coarse, so balancing groups can leave one call far wider than balancing rows would.
+    While the widest call is wider than that, its largest shared group (else the largest anywhere) is halved, each
+    half keeping its own root.
+    Halving every group down to single rows gives back the unshared balance, so the loop ends.
+    """
+    rows = [_single(row) for row in range(len(lengths))]
+    widest = max(_call_tokens(call, lengths) for call in _balance_to_count(rows, lengths, count))
+    units = list(units)
+    while True:
+        calls = _balance_to_count(units, lengths, count)
+        call = max(calls, key=lambda c: _call_tokens(c, lengths))
+        shared = [unit for unit in units if unit.is_shared]
+        if _call_tokens(call, lengths) <= widest or not shared:
+            return calls
+        # The widest call's own group first; a call of single rows is widened by groups placed elsewhere.
+        shared = [unit for unit in call if unit.is_shared] or shared
+        group = max(shared, key=lambda unit: _unit_tokens(unit, lengths))
+        units.remove(group)
+        units = sorted(units + _even_pieces(group.rows, group.shared, lengths, 2), key=lambda unit: unit.rows[0])
+
+
 def _first_row(units: Sequence[CallGroup]) -> int:
     return min(row for unit in units for row in unit.rows)
 
@@ -265,13 +300,7 @@ def _split_to_count(calls: List[List[CallGroup]], lengths: Sequence[int], target
         (group,) = real
         # Alone, the group makes every call still owed at once; beside other splittable calls it makes one.
         pieces = min(len(group.rows), target - len(result) + 1) if len(splittable) == 1 else 2
-        bins: List[List[int]] = [[] for _ in range(pieces)]
-        loads = [0] * pieces
-        for row in sorted(group.rows, key=lambda r: lengths[r], reverse=True):
-            side = min(range(pieces), key=lambda i: loads[i])
-            bins[side].append(row)
-            loads[side] += lengths[row]
-        fragments = [CallGroup(rows=tuple(sorted(b)), shared=group.shared if len(b) > 1 else 0) for b in bins]
+        fragments = _even_pieces(group.rows, group.shared, lengths, pieces)
         call[call.index(group)] = fragments[0]
         result.extend([fragment] for fragment in fragments[1:])
     return _sorted_calls(result)
@@ -318,7 +347,7 @@ def plan_shard_calls(
     budget = sum(lengths) if max_tokens_per_mb is None else max_tokens_per_mb
     units = _units(lengths, prompt_groups, shared, budget)
     if max_tokens_per_mb is None:
-        calls = _balance_to_count(units, lengths, min_calls)
+        calls = _balance_without_widening(units, lengths, min_calls)
     else:
         calls = _first_fit_decreasing(units, lengths, budget)
     if min_calls > len(calls):
@@ -378,7 +407,8 @@ def plan_calls(
 
     The count is the largest any shard needs on its own, or ``min_calls`` if that is more; a shard that needs fewer
     splits to reach it and pads only when it runs out of things to split. Splitting unshared rows keeps the tokens
-    the same; cutting a shared group bills its root once more per piece, traded for a narrower widest call. ``max_tokens_per_mb=None`` gives every shard ``min_calls`` calls of about equal tokens.
+    the same; cutting a shared group bills its root once more per piece, traded for a narrower widest call.
+    ``max_tokens_per_mb=None`` gives every shard ``min_calls`` calls of about equal tokens.
     """
     n_shards = len(shard_lengths)
     groups_of = shard_prompt_groups or [None] * n_shards
