@@ -33,6 +33,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from arctic_platform.model.implementations.vllm_aligned import lora as lora_module
 from arctic_platform.model.implementations.vllm_aligned import ops
 
 
@@ -389,6 +390,11 @@ def _spec(path, **patches):
         ({"compile": {}}, "remove compile"),
         ({"lm_head": None}, "needs patches.lm_head.token_chunk_size"),
         ({"dtype": "float32"}, "requires dtype bfloat16"),
+        ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "lora_dropout": 0.05}}, "no dropout"),
+        ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "use_dora": True}}, "use_dora"),
+        ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["embed_tokens"]}}, "target_modules among"),
+        ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": "q_proj|v_proj"}}, "target_modules among"),
+        ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "bias": "all"}}, "bias='none'"),
     ],
 )
 def test_the_loader_refuses_what_the_aligned_forward_cannot_honour(tmp_path, monkeypatch, overrides, message):
@@ -442,6 +448,110 @@ def test_lm_head_fp32_selects_the_fp32_head(tmp_path, monkeypatch):
     lm_head = {"fp32": True, "token_chunk_size": 8, "vocab_chunk_size": 64}
     loaded = load_huggingface(LoaderContext(spec=_spec(path, lm_head=lm_head)))
     assert loaded.model._vllm_aligned_lm_head_fp32 is True
+
+
+def test_the_loader_accepts_a_lora_adapter_the_sampler_serves_as_the_forward_computes_it(tmp_path, monkeypatch):
+    from arctic_platform.model.loader import LoaderContext
+    from arctic_platform.model.loaders.huggingface import load_huggingface
+
+    monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    path = _saved_tiny_qwen3(tmp_path)
+    peft = {"peft_type": "LORA", "r": 4, "lora_alpha": 8, "target_modules": "all-linear", "lora_dropout": 0.0}
+    assert load_huggingface(LoaderContext(spec=_spec(path, peft=peft))).model._vllm_aligned is True
+
+
+def test_lora_with_a_tensor_parallel_sampler_is_refused(tmp_path, monkeypatch):
+    from arctic_platform.model.loader import LoaderContext
+    from arctic_platform.model.loaders.huggingface import load_huggingface
+
+    monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    spec = _spec(_saved_tiny_qwen3(tmp_path), peft={"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"]})
+    spec = spec.model_copy(update={"loader_options": {"vllm_aligned": True, "vllm_aligned_tensor_parallel": 2}})
+    with pytest.raises(ValueError, match="tensor parallelism 1 only"):
+        load_huggingface(LoaderContext(spec=spec))
+
+
+def _fake_add_lora_kernel(y, x, served):
+    """vLLM's shrink and expand, exactly: each output slice gains ``x @ A.T @ B.T``."""
+    out, offset = y.clone(), 0
+    for a, b in served:
+        out[:, offset : offset + b.shape[0]] += (x @ a.t()) @ b.t()
+        offset += b.shape[0]
+    return out
+
+
+def _tiny_qwen3_with_lora(target_modules):
+    """A tiny Qwen3 under a PEFT LoRA adapter whose A and B are both random (PEFT starts B at zero)."""
+    peft = pytest.importorskip("peft")
+    config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=target_modules, lora_dropout=0.0,
+                             init_lora_weights=False)  # fmt: skip
+    torch.manual_seed(3)
+    return peft.get_peft_model(_tiny_qwen3(), config)
+
+
+@pytest.mark.parametrize("targets", [sorted(lora_module.DENSE_TARGETS), ["q_proj", "v_proj", "down_proj"]])
+def test_the_aligned_forward_adds_the_adapter_as_the_stock_peft_model_does(fake_vllm, monkeypatch, targets):
+    from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
+
+    monkeypatch.setattr(lora_module, "add_lora_kernel", _fake_add_lora_kernel)
+    stock = _tiny_qwen3_with_lora(targets)
+    aligned = copy.deepcopy(stock)
+    apply_vllm_aligned(aligned.get_base_model(), kv_block_size=4, token_chunk_size=7)
+    sequences = _sequences(stock.config.vocab_size)
+    input_ids, position_ids, labels = _packed(sequences)
+    torch.manual_seed(2)
+    token_weights = torch.randn(input_ids.shape[1], dtype=torch.float64)
+
+    out = aligned.get_base_model()(
+        input_ids=input_ids, position_ids=position_ids, labels=labels, dss_compute_logprobs=True
+    )
+    expected = _stock_logprobs(stock, sequences)
+    assert _relative_error(out["logprobs"][0].double(), expected.double()) < 1e-5
+
+    (out["logprobs"][0].double() * token_weights).sum().backward()
+    (expected.double() * token_weights).sum().backward()
+    stock_grads = dict(stock.named_parameters())
+    trained = [(name, p) for name, p in aligned.named_parameters() if p.requires_grad]
+    assert trained and all("lora_" in name for name, _ in trained)
+    for name, parameter in trained:
+        assert parameter.grad is not None, name
+        assert _relative_error(parameter.grad, stock_grads[name].grad) < 1e-4, name
+
+
+def test_the_served_factors_are_cast_to_the_model_dtype_then_scaled():
+    torch.manual_seed(0)
+    a, b = torch.randn(4, 8), torch.randn(6, 4)
+    served_a, served_b = lora_module._served(a, b, 0.37, torch.bfloat16)
+    assert torch.equal(served_a, a.to(torch.bfloat16))
+    assert torch.equal(served_b, b.to(torch.bfloat16) * 0.37)
+
+
+def test_the_adapter_backward_in_row_pieces_is_the_whole_one(monkeypatch):
+    torch.manual_seed(0)
+    x = torch.randn(7, 8, dtype=torch.float64, requires_grad=True)
+    factors = [torch.randn(4, 8, dtype=torch.float64, requires_grad=True) for _ in range(2)]
+    factors = [factors[0], torch.randn(5, 4, dtype=torch.float64, requires_grad=True),
+               factors[1], torch.randn(3, 4, dtype=torch.float64, requires_grad=True)]  # fmt: skip
+    monkeypatch.setattr(lora_module, "add_lora_kernel", _fake_add_lora_kernel)
+    grad = torch.randn(7, 8, dtype=torch.float64)
+
+    def gradients(rows):
+        monkeypatch.setattr(lora_module, "_BACKWARD_ROWS", rows)
+        for tensor in (x, *factors):
+            tensor.grad = None
+        lora_module._AddLoRA.apply(torch.zeros(7, 8, dtype=torch.float64), x, (0.5, 2.0), *factors).backward(grad)
+        return [tensor.grad.clone() for tensor in (x, *factors)]
+
+    # The backward computes in fp32, so pieces sum A's and B's gradients over rows in another order.
+    whole, pieces = gradients(1 << 20), gradients(3)
+    for a, b in zip(whole, pieces):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+    expected = torch.cat(
+        [(x @ factors[0].t()) @ (factors[1] * 0.5).t(), (x @ factors[2].t()) @ (factors[3] * 2.0).t()], -1
+    )
+    reference = torch.autograd.grad((expected * grad).sum(), (x, *factors))
+    for actual, wanted in zip(whole, reference):
+        torch.testing.assert_close(actual, wanted, rtol=1e-5, atol=1e-5)
 
 
 _HAS_CUDA_AND_VLLM = torch.cuda.is_available() and importlib.util.find_spec("vllm") is not None

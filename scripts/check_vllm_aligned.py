@@ -31,6 +31,10 @@ so only a run on GPUs shows a kernel whose numbers changed or started to depend 
 Half the prompts are longer than the step's token budget, so their prefills are cut, and the requests outnumber the
 engine's sequence slots, so some prompts are prefilled in a step where others are mid-decode and some in a step that
 only prefills.
+
+With ``--lora-rank R`` (dense Qwen3) both sides also serve a random LoRA adapter of rank ``R`` on every projection, the
+engine through its LoRA kernels with ``max_lora_rank`` ``--max-lora-rank``, the trainer as the PEFT model a LoRA
+training job holds.
 """
 
 from __future__ import annotations
@@ -68,6 +72,25 @@ def _sampler_settings(tensor_parallel: int) -> tuple[dict[str, str], dict]:
     return env, {**config, **extra}
 
 
+def make_adapter(model: str, out: str, args: argparse.Namespace) -> None:
+    """A random PEFT LoRA adapter on every projection: ``A`` as PEFT starts it, ``B`` small but nonzero."""
+    import torch
+    from peft import LoraConfig
+    from peft import get_peft_model
+    from transformers import AutoModelForCausalLM
+
+    torch.manual_seed(0)
+    base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16)
+    targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    config = LoraConfig(r=args.lora_rank, lora_alpha=2 * args.lora_rank, target_modules=targets, lora_dropout=0.0)
+    peft_model = get_peft_model(base, config)
+    with torch.no_grad():
+        for name, parameter in peft_model.named_parameters():
+            if "lora_B" in name:
+                parameter.normal_(std=0.01)
+    peft_model.save_pretrained(out)
+
+
 def sample(model: str, out: str, args: argparse.Namespace) -> None:
     env, engine = _sampler_settings(args.tensor_parallel)
     os.environ.update(env)
@@ -80,6 +103,7 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
     from vllm import LLM
     from vllm import SamplingParams
 
+    lora = dict(enable_lora=True, max_lora_rank=args.max_lora_rank, max_loras=1) if args.adapter else {}
     llm = LLM(
         model=model,
         max_model_len=args.max_model_len,
@@ -88,6 +112,7 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
         gpu_memory_utilization=0.85,
         seed=0,
         **engine,
+        **lora,
     )
     tokenizer = llm.get_tokenizer()
     texts = QUESTIONS + [PASSAGE * PASSAGE_REPEATS + question for question in QUESTIONS]
@@ -101,10 +126,16 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
         for text in texts
     ]
     params = SamplingParams(temperature=1.0, max_tokens=args.max_tokens, logprobs=0, n=args.samples, seed=0)
+    lora_request = None
+    if args.adapter:
+        from vllm.lora.request import LoRARequest
+
+        lora_request = LoRARequest("check", 1, args.adapter)
     rows = []
-    for prompt, result in zip(
-        prompts, llm.generate([{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False)
-    ):
+    results = llm.generate(
+        [{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False, lora_request=lora_request
+    )
+    for prompt, result in zip(prompts, results):
         for output in result.outputs:
             rows.append(
                 {
@@ -148,6 +179,10 @@ def score(model: str, rows_path: str, out: str, args: argparse.Namespace) -> Non
     with open(rows_path) as f:
         rows = json.load(f)
     loaded = _load_matching_model(model, args.tensor_parallel)
+    if args.adapter:
+        from peft import PeftModel
+
+        loaded = PeftModel.from_pretrained(loaded, args.adapter).get_base_model()
     takes_loss_mask = getattr(loaded, "_vllm_aligned_takes_loss_mask", False)
 
     def forward(batch: list[dict]) -> torch.Tensor:
@@ -215,10 +250,18 @@ def main() -> int:
     parser.add_argument("--call-tokens", type=int, default=32768, help="tokens per trainer model call")
     parser.add_argument("--tensor-parallel", type=int, default=1,
                         help="the sampler's tensor-parallel size, which the trainer emulates (dense models)")  # fmt: skip
-    parser.add_argument("--stage", choices=["sample", "score"], help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--lora-rank", type=int, default=0, help="serve a random LoRA adapter of this rank (dense Qwen3)"
+    )
+    parser.add_argument("--max-lora-rank", type=int, default=64, help="the engine's max_lora_rank")
+    parser.add_argument("--stage", choices=["adapter", "sample", "score"], help=argparse.SUPPRESS)
+    parser.add_argument("--adapter", help=argparse.SUPPRESS)
     parser.add_argument("--rows", help=argparse.SUPPRESS)
     parser.add_argument("--out", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.stage == "adapter":
+        make_adapter(args.models[0], args.out, args)
+        return 0
     if args.stage == "sample":
         sample(args.models[0], args.out, args)
         return 0
@@ -227,12 +270,19 @@ def main() -> int:
         return 0
 
     passthrough = [f"--{name.replace('_', '-')}={getattr(args, name)}" for name in (
-        "samples", "max_tokens", "max_num_seqs", "max_batched_tokens", "max_model_len", "call_tokens", "tensor_parallel")]  # fmt: skip
+        "samples", "max_tokens", "max_num_seqs", "max_batched_tokens", "max_model_len", "call_tokens", "tensor_parallel",
+        "lora_rank", "max_lora_rank")]  # fmt: skip
     failed = []
     with tempfile.TemporaryDirectory() as scratch:
         for index, model in enumerate(args.models):
             rows, result = os.path.join(scratch, f"{index}.rows.json"), os.path.join(scratch, f"{index}.json")
-            for stage, extra in (("sample", ["--out", rows]), ("score", ["--rows", rows, "--out", result])):
+            stages = [("sample", ["--out", rows]), ("score", ["--rows", rows, "--out", result])]
+            if args.lora_rank:
+                adapter = os.path.join(scratch, f"{index}.adapter")
+                stages = [("adapter", ["--out", adapter])] + [
+                    (stage, extra + ["--adapter", adapter]) for stage, extra in stages
+                ]
+            for stage, extra in stages:
                 command = [sys.executable, os.path.abspath(__file__), model, f"--stage={stage}", *extra, *passthrough]
                 if subprocess.run(command).returncode != 0:
                     print(f"FAIL {model}: the {stage} process failed", flush=True)

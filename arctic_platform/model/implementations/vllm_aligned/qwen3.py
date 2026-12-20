@@ -27,6 +27,7 @@ What the sampler does, and what is reproduced here:
 * q and k are normalized per head, then rotated with a cos/sin cache built as vLLM builds it;
 * Qwen2 (``model_type="qwen2"``) is the same sequence without the q/k norms, with the q/k/v biases added inside the
   matmul's fp32 accumulator, as vLLM's batch-invariant ``aten::linear`` does;
+* a PEFT LoRA adapter on any projection adds its update after the matmul with vLLM's LoRA kernels (``lora``);
 * attention reads a paged KV cache through the sampler's FlashAttention entry point with ``num_splits=1``;
 * the log-probability of each label comes from the LM-head matmul over vLLM's padded vocabulary and Model Runner
   V2's token-logprob kernel.
@@ -41,6 +42,7 @@ import types
 import torch
 import torch.nn as nn
 
+from arctic_platform.model.implementations.vllm_aligned import lora
 from arctic_platform.model.implementations.vllm_aligned import moe
 from arctic_platform.model.implementations.vllm_aligned import ops
 
@@ -160,6 +162,9 @@ def _decoder_layer_forward(
         torch.cat((attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight), dim=0),
         _concatenated(attn.q_proj.bias, attn.k_proj.bias, attn.v_proj.bias),
     )
+    qkv = lora.add_lora(
+        qkv, x, (attn.q_proj, attn.k_proj, attn.v_proj), (geometry.q_size, geometry.kv_size, geometry.kv_size)
+    )
     q, k, v = qkv.split((geometry.q_size, geometry.kv_size, geometry.kv_size), dim=-1)
     if geometry.qk_norm:
         q = ops.rms_norm(
@@ -184,8 +189,12 @@ def _decoder_layer_forward(
         scale=geometry.scale,
         fa_version=geometry.fa_version(),
     )
-    attn_out = ops.row_parallel_linear(
-        attn_out.reshape(num_tokens, geometry.q_size), attn.o_proj.weight, geometry.tensor_parallel
+    attn_out = attn_out.reshape(num_tokens, geometry.q_size)
+    attn_out = lora.add_lora(
+        ops.row_parallel_linear(attn_out, attn.o_proj.weight, geometry.tensor_parallel),
+        attn_out,
+        (attn.o_proj,),
+        (attn.o_proj.weight.shape[0],),
     )
     residual = hidden_states + attn_out
 
@@ -197,7 +206,12 @@ def _decoder_layer_forward(
 
 def _dense_mlp(mlp, x: torch.Tensor, tensor_parallel: int = 1) -> torch.Tensor:
     gate_up = ops.linear(x, torch.cat((mlp.gate_proj.weight, mlp.up_proj.weight), dim=0))
-    return ops.row_parallel_linear(ops.silu_and_mul(gate_up), mlp.down_proj.weight, tensor_parallel)
+    gate_up = lora.add_lora(
+        gate_up, x, (mlp.gate_proj, mlp.up_proj), (mlp.gate_proj.weight.shape[0], mlp.up_proj.weight.shape[0])
+    )
+    hidden = ops.silu_and_mul(gate_up)
+    out = ops.row_parallel_linear(hidden, mlp.down_proj.weight, tensor_parallel)
+    return lora.add_lora(out, hidden, (mlp.down_proj,), (mlp.down_proj.weight.shape[0],))
 
 
 def _model_forward(

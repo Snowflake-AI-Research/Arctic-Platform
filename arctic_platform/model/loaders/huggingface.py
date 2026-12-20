@@ -80,7 +80,9 @@ class HuggingfaceOptions(BaseModel):
             " patches.lm_head.fp32 computes fp32 logits as a batch-invariant sampler with vllm_config.fp32_lm_head"
             " does, and takes their gradient in fp32. The dense Qwen3.5 family (GatedDeltaNet hybrids) is covered too"
             " (see arctic_platform.model.implementations.vllm_aligned.qwen3_5), and Nemotron-H at TP 1 (Mamba-2/MoE"
-            " hybrids, see arctic_platform.model.implementations.vllm_aligned.nemotron_h). Requires"
+            " hybrids, see arctic_platform.model.implementations.vllm_aligned.nemotron_h). A LoRA adapter"
+            " (patches.peft) is covered on the dense Qwen2 and Qwen3 families with a sampler at TP 1, computed as vLLM"
+            " serves the synced adapter (see arctic_platform.model.implementations.vllm_aligned.lora). Requires"
             " patches.lm_head.token_chunk_size,"
             " which bounds the LM-head rows held at once, and rejects the other kernel patches and sequence"
             " parallelism."
@@ -155,11 +157,19 @@ def _check_vllm_aligned_spec(ctx: LoaderContext) -> tuple[str, int, bool]:
         "compile": patches.compile,
         "tiled_mlp": patches.tiled_mlp,
         "zorro_train": patches.zorro_train,
-        "peft": patches.peft,
     }
     requested = sorted(name for name, value in unsupported.items() if value)
     if requested:
         raise ValueError(f"vllm_aligned replaces the forward those patches change; remove {', '.join(requested)}")
+    if patches.peft:
+        from arctic_platform.model.implementations.vllm_aligned import lora
+
+        if family != "qwen3" or getattr(text_config, "model_type", None) not in {"qwen2", "qwen3"}:
+            raise ValueError("vllm_aligned supports LoRA on the dense Qwen3 family only")
+        tensor_parallel = HuggingfaceOptions.model_validate(spec.loader_options).vllm_aligned_tensor_parallel
+        if tensor_parallel != 1:
+            raise ValueError("vllm_aligned supports LoRA with a sampler at tensor parallelism 1 only")
+        lora.check_peft_config(patches.peft)
     if patches.lm_head is None or patches.lm_head.token_chunk_size is None:
         raise ValueError(
             "vllm_aligned computes logprobs inside the model and needs patches.lm_head.token_chunk_size, which also"
