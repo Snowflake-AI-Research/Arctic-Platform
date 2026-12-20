@@ -32,6 +32,7 @@ Per decoder layer:
   (``fused_sigmoid_gating_delta_rule_update``) over each decoded token, ``fused_gdn_gated_rms_norm`` and the output
   projection;
 * MLP: the concatenated gate/up projection, ``silu_and_mul`` and the down projection;
+* a PEFT LoRA adapter on any projection adds its update after the matmul with vLLM's LoRA kernels (``lora``);
 * the sampled token's logprob: Model Runner V2's ``compute_token_logprobs``.
 
 A GatedDeltaNet layer does not compute a prompt token and a decoded token the same way, so the forward has to know
@@ -62,6 +63,7 @@ import torch
 
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
+from arctic_platform.model.implementations.vllm_aligned import lora
 from arctic_platform.model.implementations.vllm_aligned import moe
 from arctic_platform.model.implementations.vllm_aligned import ops
 from arctic_platform.model.implementations.vllm_aligned.turn_plan import PLAN_KWARG
@@ -812,8 +814,16 @@ def _gated_delta_net(layer: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> 
     """
     dims = _GdnDims(layer.num_k_heads, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim, layer.activation)
     tokens = hidden.shape[0]
-    mixed_qkvz = ops.linear(hidden, torch.cat((layer.in_proj_qkv.weight, layer.in_proj_z.weight)))
-    ba = ops.linear(hidden, torch.cat((layer.in_proj_b.weight, layer.in_proj_a.weight)))
+    mixed_qkvz = lora.add_lora(
+        ops.linear(hidden, torch.cat((layer.in_proj_qkv.weight, layer.in_proj_z.weight))),
+        hidden,
+        ((layer.in_proj_qkv, (dims.key_dim, dims.key_dim, dims.value_dim)), (layer.in_proj_z, (dims.value_dim,))),
+    )
+    ba = lora.add_lora(
+        ops.linear(hidden, torch.cat((layer.in_proj_b.weight, layer.in_proj_a.weight))),
+        hidden,
+        ((layer.in_proj_b, (dims.num_v_heads,)), (layer.in_proj_a, (dims.num_v_heads,))),
+    )
     mixed_qkv, z = mixed_qkvz.split([2 * dims.key_dim + dims.value_dim, dims.value_dim], dim=-1)
     z = z.reshape(tokens, dims.num_v_heads, dims.head_v_dim)
     b, a = ba.chunk(2, dim=-1)
@@ -846,8 +856,12 @@ def _gated_delta_net(layer: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> 
     else:
         core = _GatedDeltaNetCore.apply(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
     core = _to_tokens(group, core)
-    normed = _GatedRMSNorm.apply(core, z, layer.norm.weight, layer.layer_norm_epsilon)
-    return ops.row_parallel_linear(normed.flatten(-2), layer.out_proj.weight, ctx.geometry.tensor_parallel)
+    normed = _GatedRMSNorm.apply(core, z, layer.norm.weight, layer.layer_norm_epsilon).flatten(-2)
+    return lora.add_lora(
+        ops.row_parallel_linear(normed, layer.out_proj.weight, ctx.geometry.tensor_parallel),
+        normed,
+        ((layer.out_proj, (layer.out_proj.weight.shape[0],)),),
+    )
 
 
 def _full_attention(attn: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> torch.Tensor:
@@ -855,7 +869,11 @@ def _full_attention(attn: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> to
     tokens = hidden.shape[0]
     q_size = geometry.num_heads * geometry.head_dim
     kv_size = geometry.num_kv_heads * geometry.head_dim
-    qkv = ops.linear(hidden, torch.cat((attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight)))
+    qkv = lora.add_lora(
+        ops.linear(hidden, torch.cat((attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight))),
+        hidden,
+        ((attn.q_proj, (q_size * 2,)), (attn.k_proj, (kv_size,)), (attn.v_proj, (kv_size,))),
+    )
     q_gate, key, value = qkv.split([q_size * 2, kv_size, kv_size], dim=-1)
     query, key, gate = _QKNormRopeGate.apply(
         q_gate, key, attn.q_norm.weight, attn.k_norm.weight, ctx.cos_sin_cache, ctx.rope_positions, geometry
@@ -873,12 +891,25 @@ def _full_attention(attn: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> to
     out = ops.paged_attention(query, key, value, ctx.layout, scale=geometry.head_dim**-0.5, fa_version=ctx.fa_version)
     out = _to_tokens(ctx.sp_group, out).reshape(tokens, q_size)
     out = _SigmoidGateMul.apply(out.contiguous(), gate)
-    return ops.row_parallel_linear(out, attn.o_proj.weight, geometry.tensor_parallel)
+    return lora.add_lora(
+        ops.row_parallel_linear(out, attn.o_proj.weight, geometry.tensor_parallel),
+        out,
+        ((attn.o_proj, (attn.o_proj.weight.shape[0],)),),
+    )
 
 
 def _mlp(mlp: Any, hidden: torch.Tensor, tensor_parallel: int) -> torch.Tensor:
-    gate_up = ops.linear(hidden, torch.cat((mlp.gate_proj.weight, mlp.up_proj.weight)))
-    return ops.row_parallel_linear(ops.silu_and_mul(gate_up), mlp.down_proj.weight, tensor_parallel)
+    gate_up = lora.add_lora(
+        ops.linear(hidden, torch.cat((mlp.gate_proj.weight, mlp.up_proj.weight))),
+        hidden,
+        ((mlp.gate_proj, (mlp.gate_proj.weight.shape[0],)), (mlp.up_proj, (mlp.up_proj.weight.shape[0],))),
+    )
+    activated = ops.silu_and_mul(gate_up)
+    return lora.add_lora(
+        ops.row_parallel_linear(activated, mlp.down_proj.weight, tensor_parallel),
+        activated,
+        ((mlp.down_proj, (mlp.down_proj.weight.shape[0],)),),
+    )
 
 
 def _decoder_layer(layer: Any, hidden: torch.Tensor, residual: torch.Tensor | None, ctx: _ForwardContext):

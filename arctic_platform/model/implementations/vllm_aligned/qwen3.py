@@ -163,7 +163,9 @@ def _decoder_layer_forward(
         _concatenated(attn.q_proj.bias, attn.k_proj.bias, attn.v_proj.bias),
     )
     qkv = lora.add_lora(
-        qkv, x, (attn.q_proj, attn.k_proj, attn.v_proj), (geometry.q_size, geometry.kv_size, geometry.kv_size)
+        qkv,
+        x,
+        ((attn.q_proj, (geometry.q_size,)), (attn.k_proj, (geometry.kv_size,)), (attn.v_proj, (geometry.kv_size,))),
     )
     q, k, v = qkv.split((geometry.q_size, geometry.kv_size, geometry.kv_size), dim=-1)
     if geometry.qk_norm:
@@ -193,8 +195,7 @@ def _decoder_layer_forward(
     attn_out = lora.add_lora(
         ops.row_parallel_linear(attn_out, attn.o_proj.weight, geometry.tensor_parallel),
         attn_out,
-        (attn.o_proj,),
-        (attn.o_proj.weight.shape[0],),
+        ((attn.o_proj, (attn.o_proj.weight.shape[0],)),),
     )
     residual = hidden_states + attn_out
 
@@ -207,11 +208,11 @@ def _decoder_layer_forward(
 def _dense_mlp(mlp, x: torch.Tensor, tensor_parallel: int = 1) -> torch.Tensor:
     gate_up = ops.linear(x, torch.cat((mlp.gate_proj.weight, mlp.up_proj.weight), dim=0))
     gate_up = lora.add_lora(
-        gate_up, x, (mlp.gate_proj, mlp.up_proj), (mlp.gate_proj.weight.shape[0], mlp.up_proj.weight.shape[0])
+        gate_up, x, ((mlp.gate_proj, (mlp.gate_proj.weight.shape[0],)), (mlp.up_proj, (mlp.up_proj.weight.shape[0],)))
     )
     hidden = ops.silu_and_mul(gate_up)
     out = ops.row_parallel_linear(hidden, mlp.down_proj.weight, tensor_parallel)
-    return lora.add_lora(out, hidden, (mlp.down_proj,), (mlp.down_proj.weight.shape[0],))
+    return lora.add_lora(out, hidden, ((mlp.down_proj, (mlp.down_proj.weight.shape[0],)),))
 
 
 def _model_forward(

@@ -31,12 +31,15 @@ import torch
 
 # The projections a dense Qwen3 decoder layer runs through vLLM's LoRA layers.
 DENSE_TARGETS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"})
+# A Qwen3.5 GatedDeltaNet layer's too: vLLM packs in_proj_qkv/in_proj_z and in_proj_b/in_proj_a.
+QWEN3_5_TARGETS = DENSE_TARGETS | {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"}
 # Rows per piece of the backward's fp32 temporaries.
 _BACKWARD_ROWS = 4096
 
 
-def check_peft_config(peft_config: dict[str, Any]) -> None:
-    """Refuse a PEFT config whose adapter vLLM would not serve as :func:`add_lora` computes it."""
+def check_peft_config(peft_config: dict[str, Any], targets: frozenset[str] = DENSE_TARGETS) -> None:
+    """Refuse a PEFT config whose adapter vLLM would not serve as :func:`add_lora` computes it; ``targets`` are the
+    modules the model's aligned forward adds an adapter to."""
     if str(peft_config.get("peft_type", "")).upper() != "LORA":
         raise ValueError(f"vllm_aligned supports LoRA adapters only, got peft_type={peft_config.get('peft_type')!r}")
     if float(peft_config.get("lora_dropout") or 0.0) != 0.0:
@@ -50,13 +53,12 @@ def check_peft_config(peft_config: dict[str, Any]) -> None:
         raise ValueError(f"vllm_aligned does not support these LoRA options: {', '.join(requested)}")
     if peft_config.get("bias", "none") != "none":
         raise ValueError("vllm_aligned serves LoRA factors only: set bias='none'")
-    targets = peft_config.get("target_modules")
-    if targets == "all-linear":
+    requested = peft_config.get("target_modules")
+    if requested == "all-linear":
         return
-    if isinstance(targets, str) or not targets or not set(targets) <= DENSE_TARGETS:
+    if isinstance(requested, str) or not requested or not set(requested) <= targets:
         raise ValueError(
-            f"vllm_aligned supports LoRA target_modules among {sorted(DENSE_TARGETS)} (or 'all-linear'), got"
-            f" {targets!r}"
+            f"vllm_aligned supports LoRA target_modules among {sorted(targets)} (or 'all-linear'), got {requested!r}"
         )
 
 
@@ -151,15 +153,15 @@ class _AddLoRA(torch.autograd.Function):
         return grad_out, grad_x, None, *grads
 
 
-def add_lora(
-    y: torch.Tensor, x: torch.Tensor, modules: tuple[Any, ...], output_slices: tuple[int, ...]
-) -> torch.Tensor:
-    """``y``, the output of a projection over ``modules`` concatenated along their outputs (``output_slices`` wide),
-    with their LoRA adapters' update added as vLLM adds it; ``y`` itself when none has one.
+def add_lora(y: torch.Tensor, x: torch.Tensor, groups: tuple[tuple[Any, tuple[int, ...]], ...]) -> torch.Tensor:
+    """``y``, the output of a projection over the modules of ``groups`` concatenated along their outputs, with their
+    LoRA adapters' update added as vLLM adds it; ``y`` itself when none has one.
 
-    A module without an adapter in a merged projection gets zero factors, as in vLLM's stacked buffers.
+    Each group is a module and the widths of vLLM's output slices it covers, in order. A module covering several
+    slices (``in_proj_qkv`` covers q, k and v of ``in_proj_qkvz``) gives each its ``A`` and its rows of ``B``, as
+    vLLM expands a packed adapter; a module without an adapter gives zero factors, as in vLLM's stacked buffers.
     """
-    adapters = [adapter(module) for module in modules]
+    adapters = [adapter(module) for module, _ in groups]
     present = [found for found in adapters if found is not None]
     if not present:
         return y
@@ -168,13 +170,16 @@ def add_lora(
         raise NotImplementedError("vllm_aligned covers one LoRA rank across a merged projection")
     factors: list[torch.Tensor] = []
     scalings: list[float] = []
-    for found, width in zip(adapters, output_slices):
+    for found, (_, widths) in zip(adapters, groups):
         if found is None:
             a = x.new_zeros(rank, x.shape[1], dtype=present[0][0].dtype)
-            found = (a, a.new_zeros(width, rank), 1.0)
+            found = (a, a.new_zeros(sum(widths), rank), 1.0)
         a, b, scaling = found
-        if b.shape[0] != width:
-            raise ValueError(f"a LoRA B with {b.shape[0]} rows on a {width}-wide output slice")
-        factors += [a, b]
-        scalings.append(scaling)
+        if b.shape[0] != sum(widths):
+            raise ValueError(f"a LoRA B with {b.shape[0]} rows on {sum(widths)} output columns")
+        start = 0
+        for width in widths:
+            factors += [a, b[start : start + width]]
+            scalings.append(scaling)
+            start += width
     return _AddLoRA.apply(y, x, tuple(scalings), *factors)

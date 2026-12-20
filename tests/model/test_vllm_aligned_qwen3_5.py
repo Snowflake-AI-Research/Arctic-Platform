@@ -23,6 +23,7 @@ the LM head. The gradient test checks that the per-operator backward gives the s
 
 from __future__ import annotations
 
+import copy
 import itertools
 import types
 
@@ -32,6 +33,7 @@ import torch.nn.functional as F
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 
+from arctic_platform.model.implementations.vllm_aligned import lora
 from arctic_platform.model.implementations.vllm_aligned import ops
 from arctic_platform.model.implementations.vllm_aligned import qwen3_5
 
@@ -690,6 +692,69 @@ def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, mo
         for name, grad in stock_grads.items()
     }
     assert max(worst.values()) < 1e-4, sorted(worst.items(), key=lambda kv: -kv[1])[:5]
+
+
+def _fake_add_lora_kernel(y, x, served):
+    """vLLM's LoRA shrink and expand, exactly: each output slice gains ``x @ A.T @ B.T``."""
+    out, offset = y.clone(), 0
+    for a, b in served:
+        out[:, offset : offset + b.shape[0]] += (x @ a.t()) @ b.t()
+        offset += b.shape[0]
+    return out
+
+
+@pytest.mark.parametrize(
+    "targets, checkpoint",
+    [(sorted(lora.QWEN3_5_TARGETS), True), (sorted(lora.QWEN3_5_TARGETS), False), (["in_proj_qkv", "o_proj"], True)],
+)
+def test_lora_logprobs_and_gradients_are_the_stock_peft_models(fake_vllm, monkeypatch, targets, checkpoint):
+    import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
+
+    peft = pytest.importorskip("peft")
+    monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", modeling.torch_recurrent_gated_delta_rule)
+    monkeypatch.setattr(lora, "add_lora_kernel", _fake_add_lora_kernel)
+    config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=targets, lora_dropout=0.0, init_lora_weights=False)
+    torch.manual_seed(5)
+    stock = peft.get_peft_model(_model(), config)
+    aligned = copy.deepcopy(stock)
+    if checkpoint:
+        aligned.get_base_model().gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    _enable_aligned(aligned.get_base_model(), monkeypatch)
+    torch.manual_seed(3)
+    sequences = [torch.randint(0, 97, (n,)) for n in (11, 7, 9)]
+    weights = [torch.linspace(0.5, 1.5, seq.numel()) for seq in sequences]
+    input_ids, labels, positions, cu_seqlens, loss_mask = _packed(sequences, [4, None, 1])
+
+    _stock_weighted_loss(stock, sequences, weights).backward()
+    out = aligned.get_base_model()(
+        input_ids=input_ids,
+        position_ids=positions,
+        labels=labels,
+        dss_compute_logprobs=True,
+        cu_seq_lens_q=cu_seqlens,
+        vllm_aligned_loss_mask=loss_mask,
+    )["logprobs"][0]
+    (out * torch.cat(weights)).sum().backward()
+
+    stock_grads = {name: p.grad for name, p in stock.named_parameters() if p.grad is not None}
+    aligned_grads = {name: p.grad for name, p in aligned.named_parameters() if p.grad is not None}
+    assert aligned_grads.keys() == stock_grads.keys() and all("lora_" in name for name in stock_grads)
+    worst = {
+        name: float((aligned_grads[name] - grad).abs().max() / grad.abs().max().clamp_min(1e-12))
+        for name, grad in stock_grads.items()
+    }
+    assert max(worst.values()) < 1e-4, sorted(worst.items(), key=lambda kv: -kv[1])[:5]
+
+
+def test_lora_targets_cover_the_gated_delta_net_projections_and_not_the_conv():
+    adapter = {"peft_type": "LORA", "r": 4, "target_modules": ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"]}
+    lora.check_peft_config(
+        {**adapter, "target_modules": [*adapter["target_modules"], "out_proj"]}, lora.QWEN3_5_TARGETS
+    )
+    with pytest.raises(ValueError, match="target_modules among"):
+        lora.check_peft_config({**adapter, "target_modules": ["conv1d"]}, lora.QWEN3_5_TARGETS)
+    with pytest.raises(ValueError, match="target_modules among"):
+        lora.check_peft_config(adapter)
 
 
 def _fake_moe_topk(x, logits, top_k, renormalize):

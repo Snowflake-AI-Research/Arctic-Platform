@@ -32,9 +32,9 @@ Half the prompts are longer than the step's token budget, so their prefills are 
 engine's sequence slots, so some prompts are prefilled in a step where others are mid-decode and some in a step that
 only prefills.
 
-With ``--lora-rank R`` (dense Qwen3) both sides also serve a random LoRA adapter of rank ``R`` on every projection, the
-engine through its LoRA kernels with ``max_lora_rank`` ``--max-lora-rank``, the trainer as the PEFT model a LoRA
-training job holds.
+With ``--lora-rank R`` (dense Qwen3 and Qwen3.5) both sides also serve a random LoRA adapter of rank ``R`` on every
+projection, the engine through its LoRA kernels with ``max_lora_rank`` ``--max-lora-rank``, the trainer as the PEFT
+model a LoRA training job holds.
 """
 
 from __future__ import annotations
@@ -73,22 +73,38 @@ def _sampler_settings(tensor_parallel: int) -> tuple[dict[str, str], dict]:
 
 
 def make_adapter(model: str, out: str, args: argparse.Namespace) -> None:
-    """A random PEFT LoRA adapter on every projection: ``A`` as PEFT starts it, ``B`` small but nonzero."""
+    """A random PEFT LoRA adapter on every projection the matching forward covers: ``A`` as PEFT starts it, ``B``
+    small but nonzero. ``out/trainer`` holds it as the trainer's text model names it, ``out/vllm`` as the engine's
+    architecture does: a multimodal checkpoint keeps its text layers under ``model.language_model``."""
     import torch
     from peft import LoraConfig
     from peft import get_peft_model
+    from safetensors.torch import load_file
+    from safetensors.torch import save_file
+    from transformers import AutoConfig
     from transformers import AutoModelForCausalLM
 
+    from arctic_platform.model.implementations.vllm_aligned import lora
+
     torch.manual_seed(0)
+    config = AutoConfig.from_pretrained(model)
+    model_type = getattr(config.get_text_config(), "model_type", None)
+    targets = sorted(lora.QWEN3_5_TARGETS if model_type == "qwen3_5_text" else lora.DENSE_TARGETS)
     base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16)
-    targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-    config = LoraConfig(r=args.lora_rank, lora_alpha=2 * args.lora_rank, target_modules=targets, lora_dropout=0.0)
-    peft_model = get_peft_model(base, config)
+    adapter = LoraConfig(r=args.lora_rank, lora_alpha=2 * args.lora_rank, target_modules=targets, lora_dropout=0.0)
+    peft_model = get_peft_model(base, adapter)
     with torch.no_grad():
         for name, parameter in peft_model.named_parameters():
             if "lora_B" in name:
                 parameter.normal_(std=0.01)
-    peft_model.save_pretrained(out)
+    peft_model.save_pretrained(os.path.join(out, "trainer"))
+    peft_model.save_pretrained(os.path.join(out, "vllm"))
+    if getattr(config, "text_config", None) is not None:
+        path = os.path.join(out, "vllm", "adapter_model.safetensors")
+        tensors = load_file(path)
+        prefix = "base_model.model.model."
+        save_file({prefix + "language_model." + k[len(prefix) :] if k.startswith(prefix) else k: v
+                   for k, v in tensors.items()}, path)  # fmt: skip
 
 
 def sample(model: str, out: str, args: argparse.Namespace) -> None:
@@ -130,7 +146,7 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
     if args.adapter:
         from vllm.lora.request import LoRARequest
 
-        lora_request = LoRARequest("check", 1, args.adapter)
+        lora_request = LoRARequest("check", 1, os.path.join(args.adapter, "vllm"))
     rows = []
     results = llm.generate(
         [{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False, lora_request=lora_request
@@ -182,7 +198,7 @@ def score(model: str, rows_path: str, out: str, args: argparse.Namespace) -> Non
     if args.adapter:
         from peft import PeftModel
 
-        loaded = PeftModel.from_pretrained(loaded, args.adapter).get_base_model()
+        loaded = PeftModel.from_pretrained(loaded, os.path.join(args.adapter, "trainer")).get_base_model()
     takes_loss_mask = getattr(loaded, "_vllm_aligned_takes_loss_mask", False)
 
     def forward(batch: list[dict]) -> torch.Tensor:
@@ -251,7 +267,7 @@ def main() -> int:
     parser.add_argument("--tensor-parallel", type=int, default=1,
                         help="the sampler's tensor-parallel size, which the trainer emulates (dense models)")  # fmt: skip
     parser.add_argument(
-        "--lora-rank", type=int, default=0, help="serve a random LoRA adapter of this rank (dense Qwen3)"
+        "--lora-rank", type=int, default=0, help="serve a random LoRA adapter of this rank (dense Qwen3 and Qwen3.5)"
     )
     parser.add_argument("--max-lora-rank", type=int, default=64, help="the engine's max_lora_rank")
     parser.add_argument("--stage", choices=["adapter", "sample", "score"], help=argparse.SUPPRESS)
