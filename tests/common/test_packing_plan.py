@@ -183,6 +183,8 @@ def test_plan_rejects_bad_groups():
         plan_shard_calls([10, 10], 100, prompt_groups=[[0, 1]], shared=None)
     with pytest.raises(ValueError, match="non-negative"):
         plan_shard_calls([10, -1], 100)
+    with pytest.raises(ValueError, match="need the prompt groups"):
+        plan_shard_calls([10, 10], 100, shared=[5])
 
 
 def test_all_pad_row_rides_in_a_call_but_is_never_packed_or_shared():

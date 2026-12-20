@@ -21,8 +21,9 @@ travel under :data:`CALL_PLAN_KEY`. :func:`require_unpacked_request` and :func:`
 server's other entry points.
 
 A call's token budget is the job's ``mb_spec.max_tokens_per_mb``, else the request's ``max_token_len_per_gpu``,
-else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls. With ``prefix_sharing`` on,
-rows of one prompt group store their common prompt once per call.
+else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls. The bundled verl and TRL clients
+send ``max_token_len_per_gpu`` on every request (TRL's defaults to 4096), so without a job budget their calls are
+sized by it. With ``prefix_sharing`` on, rows of one prompt group store their common prompt once per call.
 """
 
 from __future__ import annotations
@@ -55,6 +56,10 @@ class CallPlanSettings:
     prefix_chunk: Optional[int] = None
     min_shared: int = 1
 
+    def __post_init__(self):
+        if int(self.gradient_accumulation_steps) < 1:
+            raise ValueError(f"gradient_accumulation_steps must be at least 1, got {self.gradient_accumulation_steps}")
+
 
 def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], int]:
     """``(max_tokens_per_mb, min_calls)`` for one request; a ``None`` budget plans ``min_calls`` calls."""
@@ -63,10 +68,7 @@ def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], 
             if int(budget) <= 0:
                 raise ValueError(f"a model call's token budget must be positive, got {budget}")
             return int(budget), 0
-    steps = int(settings.gradient_accumulation_steps)
-    if steps < 1:
-        raise ValueError(f"gradient_accumulation_steps must be at least 1, got {steps}")
-    return None, steps
+    return None, int(settings.gradient_accumulation_steps)
 
 
 def first_weighted_positions(batch: dict) -> Optional[list[int]]:

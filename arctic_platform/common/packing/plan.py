@@ -19,7 +19,9 @@ A plan is a pure function of the rows' valid lengths, their prompt groups and ea
 every rank derives the identical plan from the identical inputs without communicating. Without sharing it is
 :func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`'s plan, except that a row with no
 valid tokens never gets a call of its own (see :class:`PlannedCall`): ``token_budget_groups`` gives one to such a
-row when every call is already over the budget, a call with nothing to run.
+row when every call is already over the budget, a call with nothing to run. ``groups.py`` keeps that row planner
+for DSS's sequence-parallel dispatch; the two must place unshared rows alike, which
+``test_unshared_plan_is_todays_token_budget_plan`` checks.
 
 A shared group is placed whole when it fits the budget, billed for its unique tokens: the root once plus every
 row's continuation. A group that does not fit is cut into fragments, and every fragment holds its own copy of the
@@ -162,6 +164,8 @@ def _units(
 ) -> List[CallGroup]:
     n_rows = len(lengths)
     if prompt_groups is None:
+        if shared is not None:
+            raise ValueError("shared lengths need the prompt groups they belong to")
         return [_single(row) for row in range(n_rows)]
     if shared is None or len(shared) != len(prompt_groups):
         raise ValueError("shared lengths must give one value per prompt group")
@@ -411,8 +415,8 @@ def plan_calls(
     ``max_tokens_per_mb=None`` gives every shard ``min_calls`` calls of about equal tokens.
     """
     n_shards = len(shard_lengths)
-    groups_of = shard_prompt_groups or [None] * n_shards
-    shared_of = shard_shared or [None] * n_shards
+    groups_of = [None] * n_shards if shard_prompt_groups is None else shard_prompt_groups
+    shared_of = [None] * n_shards if shard_shared is None else shard_shared
     if len(groups_of) != n_shards or len(shared_of) != n_shards:
         raise ValueError("shard_prompt_groups and shard_shared need one entry per shard")
     own = [
