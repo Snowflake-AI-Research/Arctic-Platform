@@ -122,6 +122,9 @@ def gather_packed_positions(position_ids: torch.Tensor, group) -> torch.Tensor:
             "packed position_ids must be [batch, sequence] or 4-channel M-RoPE [4, batch, sequence], "
             f"got {tuple(position_ids.shape)}"
         )
-    gathered = [torch.empty_like(position_ids) for _ in range(dist.get_world_size(group))]
+    world_size = dist.get_world_size(group)
+    if world_size == 1:
+        return position_ids.contiguous()
+    gathered = [torch.empty_like(position_ids) for _ in range(world_size)]
     dist.all_gather(gathered, position_ids.contiguous(), group=group)
     return torch.cat(gathered, dim=-1)
