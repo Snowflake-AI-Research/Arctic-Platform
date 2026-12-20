@@ -33,6 +33,11 @@ import torch
 DENSE_TARGETS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"})
 # A Qwen3.5 GatedDeltaNet layer's too: vLLM packs in_proj_qkv/in_proj_z and in_proj_b/in_proj_a.
 QWEN3_5_TARGETS = DENSE_TARGETS | {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"}
+# Options the sampler doesn't serve: LoRA weight sync accepts only r, lora_alpha, dropout, bias and the targets
+# (normalize_lora_peft_config), and the matching forwards read adapters from target modules, not target_parameters.
+_UNSERVED_OPTIONS = (
+    "use_dora", "lora_bias", "modules_to_save", "target_parameters", "rank_pattern", "alpha_pattern", "use_rslora"
+)  # fmt: skip
 # Rows per piece of the backward's fp32 temporaries.
 _BACKWARD_ROWS = 4096
 
@@ -44,21 +49,18 @@ def check_peft_config(peft_config: dict[str, Any], targets: frozenset[str] = DEN
         raise ValueError(f"vllm_aligned supports LoRA adapters only, got peft_type={peft_config.get('peft_type')!r}")
     if float(peft_config.get("lora_dropout") or 0.0) != 0.0:
         raise ValueError("vllm_aligned reproduces the sampler, which applies no dropout: set lora_dropout to 0")
-    unsupported = {
-        name: peft_config.get(name)
-        for name in ("use_dora", "lora_bias", "modules_to_save", "target_parameters", "rank_pattern", "alpha_pattern")
-    }
-    requested = sorted(name for name, value in unsupported.items() if value)
+    requested = sorted(name for name in _UNSERVED_OPTIONS if peft_config.get(name))
     if requested:
         raise ValueError(f"vllm_aligned does not support these LoRA options: {', '.join(requested)}")
     if peft_config.get("bias", "none") != "none":
         raise ValueError("vllm_aligned serves LoRA factors only: set bias='none'")
-    requested = peft_config.get("target_modules")
-    if requested == "all-linear":
+    target_modules = peft_config.get("target_modules")
+    if target_modules == "all-linear":
         return
-    if isinstance(requested, str) or not requested or not set(requested) <= targets:
+    if isinstance(target_modules, str) or not target_modules or not set(target_modules) <= targets:
         raise ValueError(
-            f"vllm_aligned supports LoRA target_modules among {sorted(targets)} (or 'all-linear'), got {requested!r}"
+            f"vllm_aligned supports LoRA target_modules among {sorted(targets)} (or 'all-linear'), got"
+            f" {target_modules!r}"
         )
 
 

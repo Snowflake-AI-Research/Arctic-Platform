@@ -395,6 +395,7 @@ def _spec(path, **patches):
         ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["embed_tokens"]}}, "target_modules among"),
         ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": "q_proj|v_proj"}}, "target_modules among"),
         ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "bias": "all"}}, "bias='none'"),
+        ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "use_rslora": True}}, "use_rslora"),
     ],
 )
 def test_the_loader_refuses_what_the_aligned_forward_cannot_honour(tmp_path, monkeypatch, overrides, message):
