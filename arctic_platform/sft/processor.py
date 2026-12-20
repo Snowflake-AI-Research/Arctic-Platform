@@ -26,10 +26,12 @@ The GRPO ``run_pipeline`` path is intentionally not reused: it requires a
 
 from __future__ import annotations
 
+import contextlib
 from functools import partial
 from typing import Any
 
 import torch
+from torch import nn
 
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import _resolve_fn
@@ -48,6 +50,54 @@ from arctic_platform.common.utils.tiled_logits import tiled_logprobs_entropy_fro
 # full-logits path (``sft_ce_loss``); ``compute`` / ``memory`` compute the CE
 # from hidden states without materializing the full ``[B, S, V]`` logits.
 SFT_CE_LOGITS_OPTIMIZATIONS = {"none", "compute", "memory"}
+
+
+class _LastHiddenCapture:
+    """Keep only the base model's final hidden state for the hidden-state CE, instead of every layer's.
+
+    ``output_hidden_states=True`` makes Transformers record each decoder layer's output and return the tuple; those are
+    the per-layer activations that activation checkpointing and offload exist to drop, so they stay on the GPU until the
+    loss is done (about ``layers x tokens x hidden x 2`` bytes: 76 GiB for Qwen3-8B at 278K tokens). A forward hook on
+    the base model (``model.<base_model_prefix>``) takes its ``last_hidden_state`` (post final norm, the same tensor as
+    ``hidden_states[-1]``) and nothing else. ``active`` is False when the engine's model has no such base module; the
+    caller then falls back to ``output_hidden_states=True``.
+    """
+
+    def __init__(self, engine) -> None:
+        model = getattr(engine, "module", engine)
+        prefix = getattr(model, "base_model_prefix", None)
+        base = getattr(model, prefix, None) if prefix else None
+        self._base = base if isinstance(base, nn.Module) else None
+        self._handle = None
+        self.hidden: torch.Tensor | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._base is not None
+
+    def _hook(self, _module, _args, output) -> None:
+        hidden = output[0] if isinstance(output, tuple) else getattr(output, "last_hidden_state", None)
+        if torch.is_tensor(hidden) and hidden.dim() == 3:
+            self.hidden = hidden
+
+    def __enter__(self) -> "_LastHiddenCapture":
+        if self._base is not None:
+            self._handle = self._base.register_forward_hook(self._hook)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._handle is not None:
+            self._handle.remove()
+            self._handle = None
+
+    def take(self) -> torch.Tensor:
+        """The captured final hidden state; releases the reference so the loss owns it."""
+        hidden, self.hidden = self.hidden, None
+        if hidden is None:
+            raise RuntimeError(
+                f"{type(self._base).__name__} did not return a [B, S, H] last_hidden_state for the hidden-state CE"
+            )
+        return hidden
 
 
 def _require_labels(batch: dict, who: str) -> torch.Tensor:
@@ -337,10 +387,13 @@ def run_sft_pipeline(
 
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
     model_kwargs = _build_sft_model_kwargs(batch, meta, labels, omit_labels)
+    # The last-layer hidden state (post-final-norm) comes from a hook on the base model, so Transformers does not keep
+    # every layer's output; only a model without a base module falls back to ``output_hidden_states=True``.
+    capture = _LastHiddenCapture(engine) if hidden_ce else None
     if hidden_ce:
-        # Request last-layer hidden states (post-final-norm) and keep only the
-        # last token's logits so HF doesn't project the whole sequence to vocab.
-        model_kwargs["output_hidden_states"] = True
+        if not capture.active:
+            model_kwargs["output_hidden_states"] = True
+        # Keep only the last token's logits so HF doesn't project the whole sequence to vocab.
         model_kwargs["logits_to_keep"] = 1
     packed = _batch_is_packed(batch, meta)
     if packed:
@@ -365,7 +418,7 @@ def run_sft_pipeline(
             torch.cuda.synchronize()
 
     _cuda_sync()
-    with sft_profile.timed("fwd"):
+    with sft_profile.timed("fwd"), capture or contextlib.nullcontext():
         if backward is False:
             engine.eval()
             with torch.no_grad():
@@ -379,7 +432,7 @@ def run_sft_pipeline(
         # Tiled / chunked CE straight from hidden states — the full logits are
         # never materialized (memory) or never fully softmaxed at once (compute).
         hf_model = getattr(engine, "module", engine)
-        hidden = outputs.hidden_states[-1]
+        hidden = capture.take() if capture.active else outputs.hidden_states[-1]
         with sft_profile.timed("loss"):
             ce_sum, n_valid = sft_ce_sum_from_hidden(
                 hf_model, hidden, labels.to(hidden.device), mode=logits_opt, peak_mem_gib=peak_mem_gib

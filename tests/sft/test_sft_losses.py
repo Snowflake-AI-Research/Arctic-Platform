@@ -23,6 +23,7 @@ import math
 from types import SimpleNamespace
 
 import torch
+from torch import nn
 
 from arctic_platform.common.chunked_cross_entropy import chunked_causal_lm_loss
 from arctic_platform.common.registry import LOSS_FNS
@@ -364,6 +365,57 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
         self.assertEqual(calls["mode"], "memory")
         self.assertTrue(engine.last_kwargs.get("output_hidden_states"))
         self.assertEqual(engine.last_kwargs.get("logits_to_keep"), 1)
+
+    def test_captures_only_the_last_hidden_state_when_the_model_has_a_base_module(self):
+        class Base(nn.Module):
+            def forward(self, input_ids):
+                return SimpleNamespace(last_hidden_state=torch.ones(*input_ids.shape, 4))
+
+        class Causal(nn.Module):
+            base_model_prefix = "model"
+
+            def __init__(self):
+                super().__init__()
+                self.model = Base()
+
+            def forward(self, **kwargs):
+                self.seen = kwargs
+                hidden = self.model(kwargs["input_ids"]).last_hidden_state
+                return SimpleNamespace(loss=None, logits=torch.zeros(*hidden.shape[:2], 8), hidden_states=None)
+
+        class Engine(_StubEngine):
+            def __init__(self):
+                super().__init__()
+                self.module = Causal()
+
+            def __call__(self, **kwargs):
+                return self.module(**kwargs)
+
+        engine, seen = Engine(), {}
+        import arctic_platform.sft.processor as proc
+
+        orig = proc.sft_ce_sum_from_hidden
+
+        def spy(model, hidden, labels, *, mode, peak_mem_gib):
+            seen["hidden"] = hidden
+            return hidden.sum() * 0 + 1.0, 3
+
+        proc.sft_ce_sum_from_hidden = spy
+        try:
+            run_sft_pipeline(
+                engine,
+                self._batch(),
+                meta={},
+                processing={"loss_fn": "sft_ce", "config": {"logits_optimization": "memory"}},
+                device="cpu",
+                backward=False,
+            )
+        finally:
+            proc.sft_ce_sum_from_hidden = orig
+        self.assertNotIn("output_hidden_states", engine.module.seen)  # no per-layer outputs requested
+        self.assertEqual(engine.module.seen.get("logits_to_keep"), 1)
+        self.assertEqual(tuple(seen["hidden"].shape[-1:]), (4,))
+        self.assertEqual(len(engine.module.model._forward_hooks), 0)  # the capture hook is removed
 
     def test_none_keeps_full_logits_path(self):
         engine = _StubEngine()
