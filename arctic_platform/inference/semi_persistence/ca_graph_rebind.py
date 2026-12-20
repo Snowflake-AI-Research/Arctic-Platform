@@ -385,7 +385,7 @@ def install_inkling2_ar_refusal() -> dict:
         return out
     out["suppress"] = True
     try:
-        from vllm.models.inkling2.ops import allreduce as ink2_ar
+        from vllm.models.inkling2.nvidia.ops import allreduce as ink2_ar
         workspace_cls = ink2_ar.Inkling2AllReduceWorkspace
     except Exception as exc:  # noqa: BLE001 - only the inkling-2 fork has it
         out["err"] = f"{type(exc).__name__}: {exc}"
@@ -411,7 +411,7 @@ def restore_inkling2_ar_refusal() -> None:
     if not _ink2_ar["active"]:
         return
     try:
-        from vllm.models.inkling2.ops import allreduce as ink2_ar
+        from vllm.models.inkling2.nvidia.ops import allreduce as ink2_ar
         ink2_ar.Inkling2AllReduceWorkspace.create = _ink2_ar["orig"]
     except Exception:  # noqa: BLE001
         pass

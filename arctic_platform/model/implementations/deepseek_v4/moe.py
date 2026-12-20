@@ -166,6 +166,8 @@ def _mxfp4_scale(num_experts: int, rows: int, cols: int) -> nn.Parameter:
 class DeepseekV4HashRouter(TokenChoiceTopKRouter):
     """Selection is ``tid2eid[token_id]``; the gate still scores those experts."""
 
+    supports_balance_loss = False
+
     def __init__(self, *, vocab_size: int, **router_kwargs) -> None:
         super().__init__(**router_kwargs)
         self.register_buffer("tid2eid", torch.zeros(vocab_size, self.top_k, dtype=torch.long), persistent=True)

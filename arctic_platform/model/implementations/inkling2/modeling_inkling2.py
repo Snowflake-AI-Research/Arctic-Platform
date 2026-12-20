@@ -17,11 +17,11 @@
 
 Module and parameter names follow the official checkpoint (``model.llm.`` becomes ``model.``), except the routed
 experts, which use AP's ``w1``/``w3``/``w2`` for the checkpoint's interleaved ``w13_weight`` and ``w2_weight``.
+A config with a ``vision_config`` adds the vision tower at ``model.visual`` (``vision_inkling2.py``).
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from dataclasses import field
 
@@ -38,6 +38,10 @@ from arctic_platform.model.implementations.fp8 import grouped_expert_lora_rows
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
 from arctic_platform.model.implementations.inkling2.configuration_inkling2 import Inkling2TextConfig
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2LayerScale
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionConfig
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionEmbeddings
+from arctic_platform.model.implementations.inkling2.vision_inkling2 import Inkling2VisionTower
 from arctic_platform.model.implementations.inkling.attention import relative_attention
 from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeRL
 from arctic_platform.model.implementations.moe.distributed.ep_backend import uses_dispatch_ep
@@ -45,8 +49,7 @@ from arctic_platform.model.implementations.moe.layers.moe import GroupedExperts
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
 from arctic_platform.model.implementations.moe.layers.moe import _maybe_to_local
-
-_EXPERT_LORA_NAME = re.compile(r"(.*\.experts)\.(w[123])\.lora_([AB])\.weight")
+from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 
 
 def rms_norm(x, weight, eps):
@@ -514,7 +517,13 @@ class Inkling2AttnRes(nn.Module):
         self.output_query = nn.Parameter(torch.zeros(hidden, dtype=torch.float32))
 
 
-class Inkling2TextModel(nn.Module):
+class Inkling2TextModel(DummyVisionForwardMixin, nn.Module):
+    """The decoder, with the vision tower at ``visual`` when the config has a ``vision_config``.
+
+    Its own forward stands in for ``DummyVisionForwardMixin.forward``: images merge after the embedding norm, and in
+    a job that takes media a text-only training batch adds a zero from a one-tile tower call there instead.
+    """
+
     _sp_group = None
 
     def __init__(self, config):
@@ -525,6 +534,66 @@ class Inkling2TextModel(nn.Module):
         self.layers = nn.ModuleList(Inkling2DecoderLayer(config, index) for index in range(config.num_hidden_layers))
         self.attn_res = Inkling2AttnRes(config)
         self.norm = Inkling2RMSNorm(config.hidden_size, config.rms_norm_eps)
+        vision = getattr(config, "vision_config", None)
+        if vision is not None:
+            self.visual = Inkling2VisionTower(Inkling2VisionConfig.from_dict(vision, config.hidden_size))
+
+    def dummy_vision_input(self):
+        """One image of one tile."""
+        config = self.visual.config
+        reference = self.visual.proj_in.weight
+        side = config.adapter_merge_size * config.native_patch_size
+        pixel_values = reference.new_zeros(1, side * side * config.num_channels)
+        return {"pixel_values": pixel_values, "image_grid_thw": torch.tensor([[1, 1, 1]])}
+
+    def _merge_images(self, hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids, token_offset=None):
+        """``hidden`` with the vision tower's outputs at the image pads, in order.
+
+        The pads are the image tokens of ``mm_token_type_ids`` when given, else the ``image_token_id`` tokens. The
+        tower's outputs replace the normalized token embeddings as they are: the embedding norm covers text only.
+
+        ``token_offset`` (``[1]``, from a sequence-parallel window whose images may cross its boundaries,
+        ``window_offset_key``) is how many of the first image's tokens sit before this window: the pads take the
+        tower's outputs from that row on, and the last image's rows past the window are dropped. Every rank that
+        holds part of an image encodes it whole, but only the rows its pads take reach the loss, so each image
+        row's gradient comes from the one rank that holds its pad, as with an image in a single window.
+        """
+        if getattr(self, "visual", None) is None:
+            raise ValueError("Inkling2 got pixel_values, but its config has no vision_config")
+        if image_grid_thw is None:
+            raise ValueError("Inkling2 pixel_values need their image_grid_thw")
+        if mm_token_type_ids is not None:
+            pads = mm_token_type_ids.reshape(hidden.shape[:2]) == 1
+        elif input_ids is not None:
+            pads = input_ids.reshape(hidden.shape[:2]) == self.config.image_token_id
+        else:
+            raise ValueError("Inkling2 images need input_ids or mm_token_type_ids to place them")
+        features = self.visual(pixel_values, image_grid_thw)
+        count = int(pads.sum())
+        if token_offset is not None:
+            offset = int(token_offset.reshape(-1)[0])
+            if offset < 0 or offset + count > features.shape[0] or offset >= int(image_grid_thw[0].prod()):
+                raise ValueError(
+                    f"Inkling2 images: {count} image pad tokens from token {offset} of {features.shape[0]} image"
+                    " tokens"
+                )
+            features = features[offset : offset + count]
+        if count != features.shape[0]:
+            raise ValueError(f"Inkling2 images: {count} image pad tokens for {features.shape[0]} image tokens")
+        return hidden.masked_scatter(pads[..., None].to(hidden.device), features.to(hidden.dtype))
+
+    def _check_no_images(self, input_ids, image_grid_thw, mm_token_type_ids):
+        """Zero tiles are no images: refuse a call that still has images in its grids or pads."""
+        if image_grid_thw is not None and image_grid_thw.numel() and int(image_grid_thw.prod(-1).sum()):
+            raise ValueError(f"Inkling2 images: no pixel_values for image_grid_thw {image_grid_thw.tolist()}")
+        if mm_token_type_ids is not None:
+            count = int((mm_token_type_ids == 1).sum())
+        elif input_ids is not None:
+            count = int((input_ids == self.config.image_token_id).sum())
+        else:
+            count = 0
+        if count:
+            raise ValueError(f"Inkling2 images: {count} image pad tokens for 0 image tokens")
 
     def _batch(self, hidden, attention_mask, position_ids):
         size, length = hidden.shape[:2]
@@ -566,12 +635,32 @@ class Inkling2TextModel(nn.Module):
             sp_group=group,
         )
 
-    def forward(self, input_ids=None, attention_mask=None, position_ids=None, inputs_embeds=None):
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        inputs_embeds=None,
+        pixel_values=None,
+        image_grid_thw=None,
+        mm_token_type_ids=None,
+        image_window_token_offset=None,
+    ):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         if attention_mask is not None and (not torch.is_tensor(attention_mask) or attention_mask.ndim != 2):
             raise ValueError("Inkling2 requires a two-dimensional padding mask")
         hidden = self.embed_norm(inputs_embeds)
+        if pixel_values is not None and pixel_values.shape[0] == 0:
+            self._check_no_images(input_ids, image_grid_thw, mm_token_type_ids)
+            pixel_values = image_grid_thw = None
+        if pixel_values is not None:
+            hidden = self._merge_images(
+                hidden, input_ids, pixel_values, image_grid_thw, mm_token_type_ids, image_window_token_offset
+            )
+        elif getattr(self, "visual", None) is not None and self._needs_dummy_vision_forward({}):
+            zero = self.visual(**self.dummy_vision_input()).sum() * 0
+            hidden = hidden + zero.to(hidden.dtype)
         batch = self._batch(hidden, attention_mask, position_ids)
         queries = self.attn_res
         blocks, partial = [], hidden
@@ -632,6 +721,16 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         elif isinstance(module, GroupedExperts):
             for parameter in (module.w1, module.w2, module.w3):
                 nn.init.normal_(parameter, std=std)
+        elif isinstance(module, nn.LayerNorm):
+            nn.init.ones_(module.weight)
+            nn.init.zeros_(module.bias)
+        elif isinstance(module, Inkling2VisionEmbeddings):
+            for parameter in (module.position_embedding, module.class_embedding, module.cls_position_embedding):
+                nn.init.normal_(parameter, std=std)
+        elif isinstance(module, Inkling2LayerScale):
+            nn.init.constant_(module.gamma, 0.1)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            nn.init.zeros_(module.bias)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -673,6 +772,10 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
+            pixel_values=kwargs.pop("pixel_values", None),
+            image_grid_thw=kwargs.pop("image_grid_thw", None),
+            mm_token_type_ids=kwargs.pop("mm_token_type_ids", None),
+            image_window_token_offset=kwargs.pop("image_window_token_offset", None),
         )
         chunk_size = self._inkling2_lm_head_token_chunk_size
         if chunk_size is None:
@@ -750,6 +853,8 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         for module in self.modules():
             if isinstance(module, Inkling2MoE):
                 module.tokens_per_expert.zero_()
+            elif isinstance(module, Inkling2VisionTower):
+                module.init_buffers_post_meta()
 
     @staticmethod
     def vllm_lora_tensors(tensors):
@@ -759,26 +864,9 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         ``w2_weight``. The ``w1`` and ``w3`` adapters merge into one ``w13_weight`` adapter of twice the rank whose
         output rows interleave gate and up like the base weight.
         """
-        pending = {}
-        for name, tensor in tensors:
-            match = _EXPERT_LORA_NAME.fullmatch(name)
-            if match is None:
-                yield name, tensor
-                continue
-            prefix, projection, kind = match.groups()
-            if projection == "w2":
-                yield f"{prefix}.w2_weight.lora_{kind}.weight", tensor
-                continue
-            factors = pending.setdefault(prefix, {})
-            factors[projection, kind] = tensor
-            if len(factors) == 4:
-                factors = pending.pop(prefix)
-                rank = factors["w1", "A"].shape[1]
-                gate, up = F.pad(factors["w1", "B"], (0, rank)), F.pad(factors["w3", "B"], (rank, 0))
-                yield f"{prefix}.w13_weight.lora_A.weight", torch.cat((factors["w1", "A"], factors["w3", "A"]), 1)
-                yield f"{prefix}.w13_weight.lora_B.weight", torch.stack((gate, up), 2).flatten(1, 2)
-        if pending:
-            raise ValueError(f"Inkling2 expert LoRA needs adapters on both w1 and w3: {sorted(pending)}")
+        from arctic_platform.common.peft import inkling2_served_lora_tensors
+
+        yield from inkling2_served_lora_tensors(tensors)
 
     @classmethod
     def convert_layer_to_hf(cls, state_dict, layer_idx):

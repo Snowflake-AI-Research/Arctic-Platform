@@ -24,6 +24,8 @@ from arctic_platform.model.implementations.gpu.lm_head import validate_lm_head_t
 from arctic_platform.model.implementations.gpu.packing import IGNORE_INDEX
 
 from ..logging_utils import get_logger
+from .moe import arm_balance_stats
+from .moe import collect_balance_stats
 
 
 class PrimeLmOutput(TypedDict, total=False):
@@ -34,6 +36,7 @@ class PrimeLmOutput(TypedDict, total=False):
     entropy: Tensor | None
     loss: Tensor | None
     group_log_probs: Tensor | None
+    moe_balance_stats: tuple[Tensor, Tensor, Tensor] | None
 
 
 def _zero_lm_head_loss(hidden_states: Tensor, weight: Tensor) -> Tensor:
@@ -585,6 +588,7 @@ def _patch_model_forward(model: nn.Module) -> None:
         dss_force_zero_loss: bool = False,
         use_cache: bool | None = None,
         group_token_ids: torch.Tensor | None = None,
+        moe_balance_rows: tuple[torch.Tensor, int] | None = None,
         **kwargs: object,
     ) -> PrimeLmOutput:
         if use_cache not in (None, False):
@@ -601,12 +605,24 @@ def _patch_model_forward(model: nn.Module) -> None:
             if inner_model_accepts_kwargs
             else {key: value for key, value in kwargs.items() if key in inner_model_kwarg_names}
         )
-        outputs = self.model(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            **inner_kwargs,
+        routers = (
+            arm_balance_stats(self, moe_balance_rows, inner_kwargs.get("routed_experts") is not None)
+            if moe_balance_rows is not None
+            else ()
         )
+        try:
+            outputs = self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                **inner_kwargs,
+            )
+            if routers:
+                balance_stats = collect_balance_stats(routers)
+        finally:
+            for router in routers:
+                router.balance_rows = None
+                router.balance_stats.clear()
         hidden_states = outputs.last_hidden_state
 
         # Slice hidden states for logits_to_keep, which is either a count of trailing columns or a 1D integer
@@ -641,13 +657,16 @@ def _patch_model_forward(model: nn.Module) -> None:
                 )
             group_token_ids = group_token_ids.reshape(int(hidden_states.shape[0]), int(hidden_states.shape[1]), -1)
             lm_head_kwargs["group_token_ids"] = group_token_ids[:, slice_indices]
-        return self.lm_head(
+        output = self.lm_head(
             hidden_states[:, slice_indices, :],
             inherit_lm_head_target_validation(labels, labels[:, slice_indices]) if labels is not None else None,
             temperature=slice_temperature_for_logits_to_keep(temperature, slice_indices),
             dss_force_zero_loss=dss_force_zero_loss,
             **lm_head_kwargs,
         )
+        if routers:
+            output["moe_balance_stats"] = balance_stats
+        return output
 
     # Bind the new forward to the model
     model.forward = types.MethodType(new_forward, model)

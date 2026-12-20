@@ -24,6 +24,7 @@ from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import packed_kv_pages
 from arctic_platform.inference.vllm import prefill_chunk_report
 from arctic_platform.inference.vllm import required_patches
+from arctic_platform.inference.vllm import resume_prefill_checkpoint
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
 from arctic_platform.inference.vllm import sparse_topk_order
@@ -118,6 +119,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("mamba_completion_refresh"),
     )
     monkeypatch.setattr(
+        resume_prefill_checkpoint,
+        "ensure_resume_prefill_checkpoint",
+        lambda: calls.append("resume_prefill_checkpoint"),
+    )
+    monkeypatch.setattr(
         kda_spec_single_state,
         "ensure_kda_spec_single_state_patch",
         lambda: calls.append("kda_spec_single_state"),
@@ -155,6 +161,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",
+        "resume_prefill_checkpoint",
         "kda_spec_single_state",
         "qwen_vl_video_wrapper",
         "glm5_batch_invariance",
