@@ -437,7 +437,9 @@ class Buffer:
             8: Config(Buffer.num_sms, 4, 256, 6, 128),
             16: Config(Buffer.num_sms, 4, 288, 12, 512 if Buffer._is_efa() else 128),
             24: Config(Buffer.num_sms, 1, 288, 8, 128),
-            32: Config(Buffer.num_sms, 1, 288, 8, 512 if Buffer._is_efa() else 128),
+            # On EFA a ring wider than 16 writes lets a sender run past the 16 sequence numbers of the tail update;
+            # 128 / 8 keeps a full ring within them, as the EP32 dispatch ring does.
+            32: Config(Buffer.num_sms, 1, 288, 8, 128),
             64: Config(Buffer.num_sms, 1, 288, 20, 128),
             128: Config(Buffer.num_sms, 1, 560, 12, 128),
             144: Config(Buffer.num_sms, 2, 720, 8, 128),
