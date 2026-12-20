@@ -646,7 +646,7 @@ def _placeholder_ids(hf_config: Any) -> dict[str, int]:
     from arctic_platform.common.packing.media_spec import config_placeholder_ids, media_spec_for
 
     model_type = getattr(hf_config, "model_type", None) or ""
-    if model_type == "muse_spark":
+    if model_type in ("muse_spark", "muse_glimmer"):
         # vLLM expands <|patch|> and <|video|>, named by these config fields.
         return config_placeholder_ids(hf_config)
     spec = media_spec_for(model_type)
