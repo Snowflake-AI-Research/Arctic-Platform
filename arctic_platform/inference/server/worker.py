@@ -521,6 +521,11 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
         return f"failed: {exc!r}"
 
 
+def _w13_layout_rpc_kwargs(w13_layout: str | None) -> dict[str, Any]:
+    """``collective_rpc`` keywords carrying the sender's ``w13_layout``, only when it declares one."""
+    return {} if w13_layout is None else {"kwargs": {"w13_layout": w13_layout}}
+
+
 def _serves_quantized_inkling2(model_config: Any) -> bool:
     """Whether the engine's model config is vLLM's Inkling 2 with quantized (NVFP4 / MXFP8) routed experts."""
     hf_config = getattr(model_config, "hf_config", None)
@@ -1493,12 +1498,14 @@ class InferenceWorker(StreamingWorkerMixin):
         engine_only: bool = False,
         direct_mode: bool = False,
         reverse: bool = False,
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         """Receive + load weights on all TP workers via a single call."""
         results = await self.llm.collective_rpc(
             "sync_weights",
             args=(master_addr, master_port, rank_offset, world_size,
                   bucket_size, engine_only, direct_mode, reverse),
+            **_w13_layout_rpc_kwargs(w13_layout),
         )
         return _with_rank_recv_l2_sq(results)
 
@@ -1512,6 +1519,7 @@ class InferenceWorker(StreamingWorkerMixin):
         bucket_size: int = 256 * 1024 * 1024,
         engine_only: bool = False,
         weight_format: str = "vllm",
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         """Receive + load weights on all TP workers via NCCL broadcast (rank 0 = trainer).
 
@@ -1526,6 +1534,7 @@ class InferenceWorker(StreamingWorkerMixin):
             "sync_weights_broadcast",
             args=(master_addr, master_port, rank_offset, world_size,
                   bucket_size, engine_only, weight_format),
+            **_w13_layout_rpc_kwargs(w13_layout),
         )
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
         if not results:
