@@ -184,6 +184,29 @@ def test_default_layout_is_unchanged_bf16():
         model.set_weight_export_layout("nvfp4")
 
 
+@pytest.mark.parametrize("layout", [None, "bf16"])
+def test_jobs_export_the_layout_vllm_serves_unless_told_otherwise(tmp_path, layout):
+    """A job's model (built from ``Inkling2Options``) exports the official layout by default, so its weights-only
+    saves load in vLLM, whose Inkling 2 loader refuses BF16 experts; ``"bf16"`` is an explicit choice."""
+    from arctic_platform.model.implementations.inkling2.deepspeed_integration import _adapter_for_inkling2
+    from arctic_platform.model.loaders.inkling2 import Inkling2Options
+
+    config = tiny_config()
+    tensors = official_checkpoint(config, torch.Generator().manual_seed(9))
+    runtime = SimpleNamespace(name=write_checkpoint(tmp_path, config, tensors), ep=1, moe_use_grouped_mm=False)
+    options = Inkling2Options() if layout is None else Inkling2Options(weight_export_layout=layout)
+    model = _adapter_for_inkling2(options).get_model(runtime, device=torch.device("meta"), dtype=torch.bfloat16)
+    load_weights(model, runtime, None, device="cpu")
+    exported, names = export(model)
+    if layout is None:
+        assert names == tensors.keys()
+        for name, value in tensors.items():
+            assert_same_bits(exported[name], value, name)
+    else:
+        assert "model.layers.0.mlp.experts.w13_weight" in names
+        assert not any(name.startswith("model.llm.") or name.endswith("_scale") for name in names)
+
+
 MXFP8_QUANTIZATION = {"quant_method": "mxfp8", "fmt": "e4m3", "weight_block_size": [1, 32]}
 
 
