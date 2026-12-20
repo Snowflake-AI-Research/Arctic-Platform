@@ -48,9 +48,14 @@ MARKERS = (3, 11)
 TEXT_HIDDEN = 64
 
 
+# Float64: the windows sum gradients in another order than one rank does, and AdamW's first step moves a weight by
+# lr * sign(grad), so float32 reorder noise (larger on some BLAS builds) would flip near-zero gradients' updates.
+DTYPE = torch.float64
+
+
 def tower_model():
     torch.manual_seed(0)
-    model = vision_model(swa_num_attention_heads=4).train()
+    model = vision_model(swa_num_attention_heads=4).to(DTYPE).train()
     set_media_job(model, True)
     return model
 
@@ -62,11 +67,11 @@ def row(seed):
     ids[0, list(MARKERS)] = MARKER
     for pads in PADS.values():
         ids[0, list(pads)] = IMAGE_TOKEN
-    return ids, random_tiles(ROW_GRIDS, seed=seed).flatten(1), ROW_GRIDS
+    return ids, random_tiles(ROW_GRIDS, seed=seed).flatten(1).to(DTYPE), ROW_GRIDS
 
 
 def loss_weights(seed):
-    return torch.randn(1, LENGTH, TEXT_HIDDEN, generator=torch.Generator().manual_seed(100 + seed))
+    return torch.randn(1, LENGTH, TEXT_HIDDEN, generator=torch.Generator().manual_seed(100 + seed), dtype=DTYPE)
 
 
 def window(ids, tiles, grids, sp_size, sp_rank):
@@ -161,15 +166,12 @@ def test_tower_gradients_reduce_to_the_single_rank_ones(world, sp_size, tmp_path
     assert any(name.startswith("proj_") for name in expected_grads)
     for rank, result in enumerate(results):
         for name, grad in result["grads"].items():
-            # Float32 gradients summed over a different order of tokens and ranks; a norm weight's gradient sums over
-            # every token and reaches ~70, where a few ulps are already over 1e-5 (seen: 1.1e-5 absolute, at most
-            # 2.4e-6 relative). rtol=1e-5 is that few-ulp reorder noise, not a looser claim.
-            torch_assert_close(grad, expected_grads[name], rtol=1e-5, atol=1e-5, msg=f"rank {rank} {name}")
+            # Float64 gradients summed in another order of tokens and ranks; a norm weight's gradient reaches ~70.
+            torch_assert_close(grad, expected_grads[name], rtol=1e-10, atol=1e-10, msg=f"rank {rank} {name}")
         # Replicas stay equal after the optimizer step, and equal the single-rank step.
         assert result["replicas_equal"]
         for name, weight in result["weights"].items():
-            # Weights of order 1 after one step: float32 rounding only, so no relative tolerance.
-            torch_assert_close(weight, expected_weights[name], rtol=0, atol=1e-5, msg=f"rank {rank} {name}")
+            torch_assert_close(weight, expected_weights[name], rtol=0, atol=1e-10, msg=f"rank {rank} {name}")
 
 
 def test_full_weight_training_trains_the_tower():
