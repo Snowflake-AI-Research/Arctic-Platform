@@ -703,18 +703,25 @@ def _fake_add_lora_kernel(y, x, served):
     return out
 
 
+_EXPERTS = ("experts.gate_up_proj", "experts.down_proj")  # PEFT nests down_proj outermost, as vLLM reads it
+
+
 @pytest.mark.parametrize(
-    "targets, checkpoint, moe",
+    "targets, checkpoint, moe, parameters",
     [
-        (sorted(lora.QWEN3_5_TARGETS), True, False),
-        (sorted(lora.QWEN3_5_TARGETS), False, False),
-        (["in_proj_qkv", "o_proj"], True, False),
-        (sorted(lora.QWEN3_5_TARGETS), True, True),
-        (sorted(lora.QWEN3_5_TARGETS), False, True),
+        (sorted(lora.QWEN3_5_TARGETS), True, False, ()),
+        (sorted(lora.QWEN3_5_TARGETS), False, False, ()),
+        (["in_proj_qkv", "o_proj"], True, False, ()),
+        (sorted(lora.QWEN3_5_TARGETS), True, True, ()),
+        (sorted(lora.QWEN3_5_TARGETS), False, True, ()),
+        (sorted(lora.QWEN3_5_TARGETS), True, True, _EXPERTS),
+        ([], False, True, _EXPERTS),
     ],
 )
-def test_lora_logprobs_and_gradients_are_the_stock_peft_models(fake_vllm, monkeypatch, targets, checkpoint, moe):
-    """On the MoE model the MLP targets are the shared expert's; the router and the routed experts take none."""
+def test_lora_logprobs_and_gradients_are_the_stock_peft_models(
+    fake_vllm, monkeypatch, targets, checkpoint, moe, parameters
+):
+    """On the MoE model the MLP targets are the shared expert's, and ``parameters`` the routed experts'."""
     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
     import transformers.models.qwen3_5_moe.modeling_qwen3_5_moe as moe_modeling
 
@@ -724,7 +731,9 @@ def test_lora_logprobs_and_gradients_are_the_stock_peft_models(fake_vllm, monkey
     monkeypatch.setattr(ops, "moe_topk", _fake_moe_topk)
     monkeypatch.setattr(ops, "moe_experts", _fake_moe_experts)
     monkeypatch.setattr(lora, "add_lora_kernel", _fake_add_lora_kernel)
-    config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=targets, lora_dropout=0.0, init_lora_weights=False)
+    extra = {"target_parameters": list(parameters)} if parameters else {}
+    config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=targets, lora_dropout=0.0, init_lora_weights=False,
+                             **extra)  # fmt: skip
     torch.manual_seed(5)
     stock = peft.get_peft_model(_moe_model() if moe else _model(), config)
     aligned = copy.deepcopy(stock)
@@ -750,7 +759,8 @@ def test_lora_logprobs_and_gradients_are_the_stock_peft_models(fake_vllm, monkey
     stock_grads = {name: p.grad for name, p in stock.named_parameters() if p.grad is not None}
     aligned_grads = {name: p.grad for name, p in aligned.named_parameters() if p.grad is not None}
     assert aligned_grads.keys() == stock_grads.keys() and all("lora_" in name for name in stock_grads)
-    assert not moe or any("shared_expert.down_proj.lora_" in name for name in stock_grads)
+    assert not (moe and targets) or any("shared_expert.down_proj.lora_" in name for name in stock_grads)
+    assert not parameters or any(".experts." in name for name in stock_grads)
     worst = {
         name: float((aligned_grads[name] - grad).abs().max() / grad.abs().max().clamp_min(1e-12))
         for name, grad in stock_grads.items()
@@ -777,13 +787,26 @@ def _fake_moe_topk(x, logits, top_k, renormalize):
     return weights, ids.to(torch.int32)
 
 
-def _fake_moe_experts(x, weights, ids, w13, w2, top_k):
-    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots."""
+def _expert_update(x, a, b):
+    """Each token's ``x @ A.T @ B.T`` with its expert's factors, ``a [tokens, rank, in]`` and ``b [tokens, out, rank]``."""
+    return torch.einsum("tor,tr->to", b, torch.einsum("tri,ti->tr", a, x))
+
+
+def _fake_moe_experts(x, weights, ids, w13, w2, top_k, activation="silu", lora=None):
+    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots; with
+    ``lora``, each projection's update added after its matmul, as vLLM's LoRA experts add it."""
     out = torch.zeros_like(x)
     for slot in range(top_k):
         expert = ids[:, slot].long()
-        gate, up = torch.einsum("th,tih->ti", x, w13[expert]).chunk(2, dim=-1)
-        down = torch.einsum("ti,thi->th", torch.nn.functional.silu(gate) * up, w2[expert])
+        gate_up = torch.einsum("th,tih->ti", x, w13[expert])
+        if lora is not None:
+            updates = [_expert_update(x, a[expert], b[expert]) for a, b in zip(lora[0], lora[1])]
+            gate_up = gate_up + torch.cat(updates, dim=-1)
+        gate, up = gate_up.chunk(2, dim=-1)
+        hidden = torch.nn.functional.silu(gate) * up
+        down = torch.einsum("ti,thi->th", hidden, w2[expert])
+        if lora is not None:
+            down = down + _expert_update(hidden, lora[2][expert], lora[3][expert])
         out = out + weights[:, slot : slot + 1].to(x.dtype) * down
     return out
 

@@ -37,7 +37,8 @@ add + RMSNorm. What the sampler does, and what is reproduced here:
 * attention: one q/k/v matmul, no rotary embedding, the sampler's FlashAttention over a paged cache whose page is
   the hybrid page vLLM sets so that one attention page holds a Mamba state;
 * a PEFT LoRA adapter on the attention, the Mamba input projection or a relu2 MLP (dense or shared expert) adds its
-  update after the matmul with vLLM's LoRA kernels (``lora``). The router and the routed experts take none.
+  update after the matmul with vLLM's LoRA kernels (``lora``); one on the routed experts (``target_parameters``) is
+  added inside the fused experts, as vLLM's LoRA experts add it. The router takes none.
 
 The prompt of a row ends after its first trained position (``labels != -100``, or the loss mask): what comes before
 was prefilled, the rest decoded.
@@ -428,20 +429,23 @@ def _grouped_topk(x: torch.Tensor, logits: torch.Tensor, bias: torch.Tensor, g: 
 
 def _moe(mixer: Any, x: torch.Tensor, ctx: _ForwardContext) -> torch.Tensor:
     g = ctx.geometry
-    gate, experts = mixer.gate, mixer.experts
+    gate, (experts, factors) = mixer.gate, lora.expert_adapters(mixer.experts)
     bias = gate.e_score_correction_bias.float()
     with torch.no_grad():
         logits = ops._fp32_logits_linear()(x, gate.weight.to(x.dtype))
         weights, ids = _grouped_topk(x, logits, bias, g)
+        served = None
+        if factors:
+            served = lora.expert_lora(factors, "up_proj", experts.up_proj.shape[0], x.dtype, gated=False)
         routed = ops.moe_experts(x, weights, ids, experts.up_proj.to(x.dtype), experts.down_proj.to(x.dtype),
-                                 g.top_k, activation="relu2_no_mul")  # fmt: skip
+                                 g.top_k, activation="relu2_no_mul", lora=served)  # fmt: skip
         routed = routed * g.routed_scaling_factor
     if torch.is_grad_enabled():
         ids = ids.long()
         scores = torch.sigmoid(F.linear(x.float(), gate.weight.float())).gather(1, ids)
         if g.norm_topk_prob:
             scores = scores / scores.sum(dim=-1, keepdim=True)
-        reference = experts(x, ids, (scores * g.routed_scaling_factor).to(x.dtype))
+        reference = mixer.experts(x, ids, (scores * g.routed_scaling_factor).to(x.dtype))
         routed = routed + (reference - reference.detach())
     return _relu2_mlp(mixer.shared_experts, x) + routed
 

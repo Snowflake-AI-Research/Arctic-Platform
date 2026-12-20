@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -356,20 +357,65 @@ def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediat
 
 
 def moe_experts(x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor,
-                top_k: int, activation: str = "silu") -> torch.Tensor:  # fmt: skip
+                top_k: int, activation: str = "silu", lora: Any = None) -> torch.Tensor:  # fmt: skip
     """vLLM's unquantized routed experts at TP 1: its Triton fused-MoE kernel (``gate``/``up`` rows of ``w13``
     ``[E, 2I, H]``, ``w2 [E, H, I]``) with the routing weights applied on the output, then ``moe_sum`` over each
     token's ``top_k`` slots, in bf16. Batch-invariant mode fixes the kernel's tile config. No autograd.
 
     ``activation`` is vLLM's ``MoEActivation`` value; a non-gated one (``"relu2_no_mul"``, Nemotron-H) takes ``w13``
-    as the up projection alone, ``[E, I, H]``."""
+    as the up projection alone, ``[E, I, H]``. ``lora``, a routed-expert adapter as ``lora.expert_lora`` serves it,
+    is added inside the kernel as vLLM's LoRA experts add it: each projection's update right after its matmul, the
+    down projection's scaled by the routing weight."""
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
     num_experts, rows, hidden = w13.shape
     intermediate = rows // 2 if MoEActivation(activation).is_gated else rows
     kernel, moe_activation = _triton_fused_experts(num_experts, top_k, hidden, intermediate, x.device, activation)
+    if lora is not None:
+        context = _moe_lora_context(lora, x.shape[0], top_k, x.device)
+        kernel.fused_experts.set_lora_context(context)
+        if hasattr(kernel.prepare_finalize, "set_lora_context"):
+            kernel.prepare_finalize.set_lora_context(context)
     return kernel.apply(x.contiguous(), w13, w2, weights, ids, activation=moe_activation,
                         global_num_experts=num_experts, expert_map=None, apply_router_weight_on_input=False)  # fmt: skip
+
+
+# The LoRA token-mapping wrapper per device, with the token count it holds.
+_PUNICA: dict[torch.device, tuple[int, Any]] = {}
+
+
+def _moe_lora_context(lora: Any, tokens: int, top_k: int, device: torch.device) -> Any:
+    """vLLM's ``MoELoRAContext`` for one adapter in slot 0 with every token on it, as the engine builds it for
+    ``max_loras=1``. The stacked factors take the adapter's own rank: a rank zero-padded to the engine's
+    ``max_lora_rank`` gives the same bits."""
+    import vllm.envs as envs
+    from vllm.config.lora import LoRAConfig
+    from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
+    from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
+
+    capacity, punica = _PUNICA.get(device, (0, None))
+    if capacity < tokens:
+        capacity = max(tokens, 65536)
+        punica = PunicaWrapperGPU(capacity, 256, device, lora_config=LoRAConfig(max_lora_rank=64, max_loras=1))
+        _PUNICA[device] = (capacity, punica)
+    punica.token_mapping_meta.prepare_tensors(torch.zeros(tokens, dtype=torch.int32, device=device))
+    w13_a, w13_b, w2_a, w2_b = lora
+    return MoELoRAContext(
+        w13_lora_a_stacked=tuple(a.unsqueeze(0) for a in w13_a),
+        w13_lora_b_stacked=tuple(b.unsqueeze(0) for b in w13_b),
+        w2_lora_a_stacked=(w2_a.unsqueeze(0),),
+        w2_lora_b_stacked=(w2_b.unsqueeze(0),),
+        adapter_enabled=torch.tensor([1, 0], dtype=torch.int32, device=device),
+        max_loras=1,
+        top_k=top_k,
+        w13_num_slices=len(w13_a),
+        fully_sharded=False,
+        tp_rank=0,
+        tp_size=1,
+        local_num_experts=w2_a.shape[0],
+        punica_wrapper=punica,
+        use_tuned_config=bool(envs.VLLM_TUNED_CONFIG_FOLDER),
+    )
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, fused: bool) -> torch.Tensor:

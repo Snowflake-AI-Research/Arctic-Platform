@@ -32,8 +32,9 @@ Half the prompts are longer than the step's token budget, so their prefills are 
 engine's sequence slots, so some prompts are prefilled in a step where others are mid-decode and some in a step that
 only prefills.
 
-With ``--lora-rank R`` both sides also serve a random LoRA adapter of rank ``R`` on every projection outside the
-router and the routed experts, the engine through its LoRA kernels with ``max_lora_rank`` ``--max-lora-rank``, the
+With ``--lora-rank R`` both sides also serve a random LoRA adapter of rank ``R`` on every projection but a MoE
+router, a MoE model's routed experts included (``target_parameters``, which the engine serves in vLLM's mixed MoE LoRA
+format as a sampling job does), the engine through its LoRA kernels with ``max_lora_rank`` ``--max-lora-rank``, the
 trainer as the PEFT model a LoRA training job holds.
 """
 
@@ -89,14 +90,24 @@ def make_adapter(model: str, out: str, args: argparse.Namespace) -> None:
     families = {"qwen3_moe": lora.QWEN3_MOE_TARGETS, "qwen3_5_text": lora.QWEN3_5_TARGETS,
                 "qwen3_5_moe_text": lora.QWEN3_5_TARGETS, "nemotron_h": lora.NEMOTRON_H_TARGETS}  # fmt: skip
     targets = sorted(families.get(model_type, lora.DENSE_TARGETS))
+    experts = {"qwen3_moe": lora.QWEN_MOE_EXPERT_PARAMETERS, "qwen3_5_moe_text": lora.QWEN_MOE_EXPERT_PARAMETERS,
+               "nemotron_h": lora.NEMOTRON_H_EXPERT_PARAMETERS}.get(model_type, frozenset())  # fmt: skip
+    # PEFT nests the wrappers in this order; vLLM reads the outermost one as the down projection.
+    parameters = sorted(experts - {"experts.down_proj"}) + sorted(experts & {"experts.down_proj"})
     base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16)
-    adapter = LoraConfig(r=args.lora_rank, lora_alpha=2 * args.lora_rank, target_modules=targets, lora_dropout=0.0)
+    adapter = LoraConfig(r=args.lora_rank, lora_alpha=2 * args.lora_rank, target_modules=targets, lora_dropout=0.0,
+                         **({"target_parameters": parameters} if parameters else {}))  # fmt: skip
     peft_model = get_peft_model(base, adapter)
     with torch.no_grad():
         for name, parameter in peft_model.named_parameters():
             if "lora_B" in name:
                 parameter.normal_(std=0.01)
     peft_model.save_pretrained(out)
+
+
+def _adapter_config(adapter: str) -> dict:
+    with open(os.path.join(adapter, "adapter_config.json")) as f:
+        return json.load(f)
 
 
 def sample(model: str, out: str, args: argparse.Namespace) -> None:
@@ -112,6 +123,10 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
     from vllm import SamplingParams
 
     lora = dict(enable_lora=True, max_lora_rank=args.max_lora_rank, max_loras=1) if args.adapter else {}
+    # A sampling job serves a routed-expert (target_parameters) adapter in vLLM's mixed MoE LoRA format.
+    experts = bool(args.adapter and _adapter_config(args.adapter).get("target_parameters"))
+    if experts:
+        lora["enable_mixed_moe_lora_format"] = True
     llm = LLM(
         model=model,
         max_model_len=args.max_model_len,
@@ -138,7 +153,7 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
     if args.adapter:
         from vllm.lora.request import LoRARequest
 
-        lora_request = LoRARequest("check", 1, args.adapter)
+        lora_request = LoRARequest("check", 1, args.adapter, is_3d_lora_weight=experts)
     rows = []
     results = llm.generate(
         [{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False, lora_request=lora_request

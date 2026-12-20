@@ -141,13 +141,26 @@ def _fake_moe_topk(x, logits, top_k, renormalize):
     return weights, ids.to(torch.int32)
 
 
-def _fake_moe_experts(x, weights, ids, w13, w2, top_k):
-    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots."""
+def _expert_update(x, a, b):
+    """Each token's ``x @ A.T @ B.T`` with its expert's factors, ``a [tokens, rank, in]`` and ``b [tokens, out, rank]``."""
+    return torch.einsum("tor,tr->to", b, torch.einsum("tri,ti->tr", a, x))
+
+
+def _fake_moe_experts(x, weights, ids, w13, w2, top_k, activation="silu", lora=None):
+    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots; with
+    ``lora``, each projection's update added after its matmul, as vLLM's LoRA experts add it."""
     out = torch.zeros_like(x)
     for slot in range(top_k):
         expert = ids[:, slot].long()
-        gate, up = torch.einsum("th,tih->ti", x, w13[expert]).chunk(2, dim=-1)
-        down = torch.einsum("ti,thi->th", torch.nn.functional.silu(gate) * up, w2[expert])
+        gate_up = torch.einsum("th,tih->ti", x, w13[expert])
+        if lora is not None:
+            updates = [_expert_update(x, a[expert], b[expert]) for a, b in zip(lora[0], lora[1])]
+            gate_up = gate_up + torch.cat(updates, dim=-1)
+        gate, up = gate_up.chunk(2, dim=-1)
+        hidden = torch.nn.functional.silu(gate) * up
+        down = torch.einsum("ti,thi->th", hidden, w2[expert])
+        if lora is not None:
+            down = down + _expert_update(hidden, lora[2][expert], lora[3][expert])
         out = out + weights[:, slot : slot + 1].to(x.dtype) * down
     return out
 
@@ -166,7 +179,8 @@ def fake_vllm(monkeypatch):
     _FakeFaUtils.calls.clear()
 
 
-def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_embeddings=False, arch="qwen3"):
+def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_embeddings=False, arch="qwen3",
+                moe_intermediate=16):  # fmt: skip
     """A tiny Qwen3; with ``arch="qwen2"`` a tiny Qwen2 (q/k/v biases, made nonzero here, and no q/k norms); with
     ``arch="qwen3_moe"`` a tiny Qwen3-MoE (4 experts, 2 per token, the router made nonzero here)."""
     from transformers import Qwen2Config
@@ -190,7 +204,7 @@ def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_e
     if arch == "qwen2":
         config, model_class = Qwen2Config(**dims), Qwen2ForCausalLM
     elif arch == "qwen3_moe":
-        moe = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, norm_topk_prob=True)
+        moe = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=moe_intermediate, norm_topk_prob=True)
         config, model_class = Qwen3MoeConfig(head_dim=8, **moe, **dims), Qwen3MoeForCausalLM
     else:
         config, model_class = Qwen3Config(head_dim=8, **dims), Qwen3ForCausalLM
@@ -396,6 +410,10 @@ def _spec(path, **patches):
         ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": "q_proj|v_proj"}}, "target_modules among"),
         ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "bias": "all"}}, "bias='none'"),
         ({"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "use_rslora": True}}, "use_rslora"),
+        (
+            {"peft": {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj"], "target_parameters": ["mlp.weight"]}},
+            "routed experts of a MoE model only",
+        ),
     ],
 )
 def test_the_loader_refuses_what_the_aligned_forward_cannot_honour(tmp_path, monkeypatch, overrides, message):
@@ -474,6 +492,28 @@ def test_lora_on_a_moe_model_refuses_the_router_and_the_experts(tmp_path, monkey
         load_huggingface(LoaderContext(spec=_spec(path, peft=peft)))
 
 
+def test_a_routed_expert_adapter_needs_both_projections(tmp_path, monkeypatch):
+    from arctic_platform.model.loader import LoaderContext
+    from arctic_platform.model.loaders.huggingface import load_huggingface
+
+    monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    path = _saved_tiny_qwen3(tmp_path, arch="qwen3_moe")
+    peft = {"peft_type": "LORA", "r": 4, "target_modules": [], "target_parameters": ["experts.gate_up_proj"]}
+    with pytest.raises(ValueError, match="together"):
+        load_huggingface(LoaderContext(spec=_spec(path, peft=peft)))
+
+
+def test_the_loader_accepts_a_routed_expert_adapter(tmp_path, monkeypatch):
+    from arctic_platform.model.loader import LoaderContext
+    from arctic_platform.model.loaders.huggingface import load_huggingface
+
+    monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    path = _saved_tiny_qwen3(tmp_path, arch="qwen3_moe")
+    peft = {"peft_type": "LORA", "r": 4, "lora_alpha": 8, "target_modules": ["q_proj"],
+            "target_parameters": ["experts.gate_up_proj", "experts.down_proj"]}  # fmt: skip
+    assert load_huggingface(LoaderContext(spec=_spec(path, peft=peft))).model._vllm_aligned is True
+
+
 def test_the_loader_accepts_a_lora_adapter_on_a_moe_models_attention(tmp_path, monkeypatch):
     from arctic_platform.model.loader import LoaderContext
     from arctic_platform.model.loaders.huggingface import load_huggingface
@@ -504,28 +544,38 @@ def _fake_add_lora_kernel(y, x, served):
     return out
 
 
-def _tiny_qwen3_with_lora(target_modules, arch="qwen3"):
-    """A tiny Qwen3 under a PEFT LoRA adapter whose A and B are both random (PEFT starts B at zero)."""
+def _tiny_qwen3_with_lora(target_modules, arch="qwen3", target_parameters=()):
+    """A tiny Qwen3 under a PEFT LoRA adapter whose A and B are both random (PEFT starts B at zero). Its experts'
+    intermediate size, 12, keeps a routed-expert adapter's factors from fitting transposed."""
     peft = pytest.importorskip("peft")
+    extra = {"target_parameters": list(target_parameters)} if target_parameters else {}
     config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=target_modules, lora_dropout=0.0,
-                             init_lora_weights=False)  # fmt: skip
+                             init_lora_weights=False, **extra)  # fmt: skip
     torch.manual_seed(3)
-    return peft.get_peft_model(_tiny_qwen3(arch=arch), config)
+    return peft.get_peft_model(_tiny_qwen3(arch=arch, moe_intermediate=12), config)
+
+
+# PEFT nests the wrappers in list order; vLLM reads the outermost one as the down projection.
+_EXPERT_PARAMETERS = ("experts.gate_up_proj", "experts.down_proj")
 
 
 @pytest.mark.parametrize(
-    "targets, arch",
+    "targets, arch, parameters",
     [
-        (sorted(lora_module.DENSE_TARGETS), "qwen3"),
-        (["q_proj", "v_proj", "down_proj"], "qwen3"),
-        (sorted(lora_module.QWEN3_MOE_TARGETS), "qwen3_moe"),
+        (sorted(lora_module.DENSE_TARGETS), "qwen3", ()),
+        (["q_proj", "v_proj", "down_proj"], "qwen3", ()),
+        (sorted(lora_module.QWEN3_MOE_TARGETS), "qwen3_moe", ()),
+        (sorted(lora_module.QWEN3_MOE_TARGETS), "qwen3_moe", _EXPERT_PARAMETERS),
+        ([], "qwen3_moe", _EXPERT_PARAMETERS),
     ],
 )
-def test_the_aligned_forward_adds_the_adapter_as_the_stock_peft_model_does(fake_vllm, monkeypatch, targets, arch):
+def test_the_aligned_forward_adds_the_adapter_as_the_stock_peft_model_does(
+    fake_vllm, monkeypatch, targets, arch, parameters
+):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
     monkeypatch.setattr(lora_module, "add_lora_kernel", _fake_add_lora_kernel)
-    stock = _tiny_qwen3_with_lora(targets, arch)
+    stock = _tiny_qwen3_with_lora(targets, arch, parameters)
     aligned = copy.deepcopy(stock)
     apply_vllm_aligned(aligned.get_base_model(), kv_block_size=4, token_chunk_size=7)
     sequences = _sequences(stock.config.vocab_size)
@@ -544,6 +594,7 @@ def test_the_aligned_forward_adds_the_adapter_as_the_stock_peft_model_does(fake_
     stock_grads = dict(stock.named_parameters())
     trained = [(name, p) for name, p in aligned.named_parameters() if p.requires_grad]
     assert trained and all("lora_" in name for name, _ in trained)
+    assert not parameters or any(".experts." in name for name, _ in trained)
     for name, parameter in trained:
         assert parameter.grad is not None, name
         assert _relative_error(parameter.grad, stock_grads[name].grad) < 1e-4, name

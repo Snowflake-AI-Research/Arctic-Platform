@@ -82,8 +82,8 @@ class HuggingfaceOptions(BaseModel):
             " (see arctic_platform.model.implementations.vllm_aligned.qwen3_5), and Nemotron-H at TP 1 (Mamba-2/MoE"
             " hybrids, see arctic_platform.model.implementations.vllm_aligned.nemotron_h). A LoRA adapter"
             " (patches.peft) is covered on the Qwen2, Qwen3 and Qwen3.5 families with a sampler at TP 1, and on the"
-            " Qwen MoE and Nemotron-H models outside the router and the routed experts, as vLLM serves the synced"
-            " adapter (see arctic_platform.model.implementations.vllm_aligned.lora). Requires"
+            " Qwen MoE and Nemotron-H models outside the router, the routed experts included (target_parameters), as"
+            " vLLM serves the synced adapter (see arctic_platform.model.implementations.vllm_aligned.lora). Requires"
             " patches.lm_head.token_chunk_size,"
             " which bounds the LM-head rows held at once, and rejects the other kernel patches and sequence"
             " parallelism."
@@ -179,8 +179,17 @@ def _check_vllm_aligned_spec(ctx: LoaderContext) -> tuple[str, int, bool]:
         tensor_parallel = HuggingfaceOptions.model_validate(spec.loader_options).vllm_aligned_tensor_parallel
         if tensor_parallel != 1:
             raise ValueError("vllm_aligned supports LoRA with a sampler at tensor parallelism 1 only")
-        has_experts = model_type in {"qwen3_moe", "qwen3_5_moe_text", "nemotron_h"}
-        lora.check_peft_config(patches.peft, targets[model_type], all_linear=not has_experts)
+        expert_parameters = {
+            "qwen3_moe": lora.QWEN_MOE_EXPERT_PARAMETERS,
+            "qwen3_5_moe_text": lora.QWEN_MOE_EXPERT_PARAMETERS,
+            "nemotron_h": lora.NEMOTRON_H_EXPERT_PARAMETERS,
+        }.get(model_type)
+        lora.check_peft_config(
+            patches.peft,
+            targets[model_type],
+            all_linear=expert_parameters is None,
+            expert_parameters=expert_parameters,
+        )
     if patches.lm_head is None or patches.lm_head.token_chunk_size is None:
         raise ValueError(
             "vllm_aligned computes logprobs inside the model and needs patches.lm_head.token_chunk_size, which also"

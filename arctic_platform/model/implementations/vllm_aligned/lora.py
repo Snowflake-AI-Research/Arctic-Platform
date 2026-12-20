@@ -39,21 +39,30 @@ QWEN3_5_TARGETS = DENSE_TARGETS | {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_
 # A Nemotron-H model's attention, Mamba-2 in_proj and relu2 MLPs (dense and shared experts). PEFT refuses the Mamba
 # out_proj and conv1d, whose weights the stock Mamba kernel reads directly.
 NEMOTRON_H_TARGETS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "up_proj", "down_proj"})
+# A PEFT target_parameters adapter on the routed experts: vLLM serves one on the first projection and the down
+# projection together.
+QWEN_MOE_EXPERT_PARAMETERS = frozenset({"experts.gate_up_proj", "experts.down_proj"})
+NEMOTRON_H_EXPERT_PARAMETERS = frozenset({"experts.up_proj", "experts.down_proj"})
 # Options the sampler doesn't serve: LoRA weight sync accepts only r, lora_alpha, dropout, bias and the targets
-# (normalize_lora_peft_config), and the matching forwards read adapters from target modules, not target_parameters.
+# (normalize_lora_peft_config).
 _UNSERVED_OPTIONS = (
-    "use_dora", "lora_bias", "modules_to_save", "target_parameters", "rank_pattern", "alpha_pattern", "use_rslora"
+    "use_dora", "lora_bias", "modules_to_save", "rank_pattern", "alpha_pattern", "use_rslora"
 )  # fmt: skip
 # Rows per piece of the backward's fp32 temporaries.
 _BACKWARD_ROWS = 4096
 
 
 def check_peft_config(
-    peft_config: dict[str, Any], targets: frozenset[str] = DENSE_TARGETS, *, all_linear: bool = True
+    peft_config: dict[str, Any],
+    targets: frozenset[str] = DENSE_TARGETS,
+    *,
+    all_linear: bool = True,
+    expert_parameters: frozenset[str] | None = None,
 ) -> None:
     """Refuse a PEFT config whose adapter vLLM would not serve as :func:`add_lora` computes it; ``targets`` are the
     modules the model's aligned forward adds an adapter to. ``all_linear=False`` refuses ``"all-linear"``, which on
-    a MoE model also adapts the router, the routed experts or the shared expert's gate."""
+    a MoE model also adapts the router, the routed experts or the shared expert's gate. ``expert_parameters`` are the
+    routed experts' ``target_parameters`` a MoE model accepts, all of them together; ``None`` refuses any."""
     if str(peft_config.get("peft_type", "")).upper() != "LORA":
         raise ValueError(f"vllm_aligned supports LoRA adapters only, got peft_type={peft_config.get('peft_type')!r}")
     if float(peft_config.get("lora_dropout") or 0.0) != 0.0:
@@ -63,8 +72,18 @@ def check_peft_config(
         raise ValueError(f"vllm_aligned does not support these LoRA options: {', '.join(requested)}")
     if peft_config.get("bias", "none") != "none":
         raise ValueError("vllm_aligned serves LoRA factors only: set bias='none'")
+    target_parameters = peft_config.get("target_parameters") or []
+    if target_parameters and expert_parameters is None:
+        raise ValueError("vllm_aligned supports target_parameters on the routed experts of a MoE model only")
+    if target_parameters and set(target_parameters) != expert_parameters:
+        raise ValueError(
+            f"vllm_aligned supports target_parameters {sorted(expert_parameters or ())} together, as vLLM serves a"
+            f" routed-expert adapter, got {target_parameters!r}"
+        )
     target_modules = peft_config.get("target_modules")
     if target_modules == "all-linear" and all_linear:
+        return
+    if not target_modules and target_parameters:
         return
     if isinstance(target_modules, str) or not target_modules or not set(target_modules) <= targets:
         alternative = " (or 'all-linear')" if all_linear else ""
@@ -93,6 +112,51 @@ def _served(a: torch.Tensor, b: torch.Tensor, scaling: float, dtype: torch.dtype
     """The factors as vLLM holds them: cast to the model dtype, then ``B`` scaled in that dtype."""
     b = b.to(dtype)
     return a.to(dtype).contiguous(), (b if scaling == 1 else b * scaling).contiguous()
+
+
+def expert_adapters(experts: Any) -> tuple[Any, dict[str, tuple[torch.Tensor, torch.Tensor, float]]]:
+    """The routed experts module under PEFT's ``ParamWrapper`` nest, and the active ``(A, B, scaling)`` of each
+    wrapped parameter, outermost first; no wrappers give ``experts`` itself and no factors."""
+    factors = {}
+    module = experts
+    while getattr(module, "parameter_name", None) is not None and hasattr(module, "base_layer"):
+        found = adapter(module)
+        if found is not None:
+            factors[module.parameter_name] = found
+        module = module.base_layer
+    return module, factors
+
+
+ExpertLoRA = tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor]
+
+
+def expert_lora(
+    factors: dict[str, tuple[torch.Tensor, torch.Tensor, float]],
+    first: str,
+    num_experts: int,
+    dtype: torch.dtype,
+    *,
+    gated: bool,
+) -> ExpertLoRA:
+    """A routed-expert adapter as vLLM serves it with ``enable_mixed_moe_lora_format`` (the sampling job's setting for
+    ``target_parameters``): per expert ``A [experts, rank, in]`` and ``B [experts, out, rank]`` (PEFT's
+    ``get_delta_factors`` layout), cast and scaled as :func:`_served` gives them. A gated MoE's first projection is two
+    slices, its gate and up halves of ``B``, each with ``A``. Returns the first projection's ``A`` and ``B`` per slice
+    and the down projection's ``A`` and ``B``."""
+    if list(factors) != ["down_proj", first]:
+        raise NotImplementedError(
+            f"vllm_aligned covers a routed-expert adapter on {first} and down_proj with down_proj's outermost, which"
+            f" is how vLLM reads PEFT's nest; got {list(factors)}"
+        )
+
+    def per_expert(a: torch.Tensor, b: torch.Tensor, scaling: float) -> tuple[torch.Tensor, torch.Tensor]:
+        a, b = _served(a, b, scaling, dtype)
+        return a.reshape(num_experts, -1, a.shape[-1]), b.reshape(b.shape[0], -1, num_experts).permute(2, 0, 1)
+
+    first_a, first_b = per_expert(*factors[first])
+    down_a, down_b = per_expert(*factors["down_proj"])
+    slices = first_b.chunk(2, dim=1) if gated else (first_b,)
+    return (first_a,) * len(slices), tuple(b.contiguous() for b in slices), down_a, down_b.contiguous()
 
 
 def _lora_ops():
