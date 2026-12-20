@@ -68,6 +68,14 @@ def materialize(model: nn.Module, device: str | torch.device, dtype: torch.dtype
         for name, tensor in [*model.named_parameters(), *model.named_buffers()]
         if vars(tensor)
     }
+    if dtype is not None:
+        # Cast on meta BEFORE allocating real storage so a BF16 model allocates 2 bytes/param instead of 4 + 2.
+        cast_model(model, dtype)
+        own_attributes = {
+            name: dict(vars(tensor))
+            for name, tensor in [*model.named_parameters(), *model.named_buffers()]
+            if vars(tensor)
+        }
     model.to_empty(device=device)
     for first, *others in aliases.values():
         for name in others:

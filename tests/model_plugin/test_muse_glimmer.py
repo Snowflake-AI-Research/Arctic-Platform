@@ -13,21 +13,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""End-to-end tests for first-party Muse Glimmer on the shared model contract (CPU, GPU, DeepSpeed, vLLM)."""
+"""End-to-end tests for first-party Muse Glimmer on the shared model contract (CPU, SFT, RL, SP GRPO, DeepSpeed, vLLM)."""
 
 from __future__ import annotations
 
+import copy
 import os
+import tempfile
 from functools import partial
 from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 
+from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.config import ModelSpec
+from arctic_platform.model.config import ParallelismConfig
+from arctic_platform.model.dense_spec import ds_worker_dense_model_spec
 from arctic_platform.model.factory import build_model
 from arctic_platform.model.implementations.muse_glimmer import PLUGIN
+from arctic_platform.model.implementations.muse_glimmer.weights import convert_layer_to_hf
 from arctic_platform.model.loader import resolve_loader_name
+from arctic_platform.model.loaders.contract import ContractModelAdapter
+from arctic_platform.model.weight_export import supports_weight_format
+from arctic_platform.model.weight_export import weight_export_contract
 from arctic_platform.model_plugin import conformance
 from arctic_platform.model_plugin.admission import JobRequest
 from arctic_platform.model_plugin.attention import varlen_causal_attention
@@ -36,6 +46,7 @@ from arctic_platform.model_plugin.host import next_token_labels
 from arctic_platform.model_plugin.host import pack_sequences
 from arctic_platform.model_plugin.host import prepare_model
 from arctic_platform.model_plugin.host import token_logprobs
+from arctic_platform.model_plugin.launch import spawn_ranks
 from arctic_platform.model_plugin.sampler import sampler_launch
 from arctic_platform.model_plugin.weights import iter_hf_weights
 from arctic_platform.model_plugin.weights import save_hf_checkpoint
@@ -56,13 +67,8 @@ SPEC_PATH = (
 )
 
 
-def test_muse_glimmer_passes_conformance_including_sp4_kv_replication():
-    """All CPU conformance tiers pass, including SP=4 over 2 KV heads (KV-head replication)."""
-    assert conformance.main(["--plugin", TARGET, "--spec", str(SPEC_PATH)]) == 0
-
-
-def test_muse_glimmer_loads_via_model_contract_loader(tmp_path):
-    """Production ``build_model(ModelSpec)`` auto-selects ``model_contract`` and preserves pass-through vision weights."""
+def _save_fixture_with_vision(tmp_path: Path):
+    from safetensors import safe_open
     from safetensors.torch import save_file
 
     spec = conformance.load_conformance_spec(SPEC_PATH)
@@ -70,41 +76,338 @@ def test_muse_glimmer_loads_via_model_contract_loader(tmp_path):
     ckpt = tmp_path / "muse_glimmer_ckpt"
     save_hf_checkpoint(model, PLUGIN, config, ckpt)
 
-    # Inject a pass-through vision tensor into the checkpoint and verify it round-trips untouched.
     vision_key = "model.vision_tower.ln_pre.weight"
     vision_tensor = torch.arange(16, dtype=torch.float32)
-    from safetensors import safe_open
-
-    existing = {}
     with safe_open(str(ckpt / "model.safetensors"), framework="pt") as f:
-        for k in f.keys():
-            existing[k] = f.get_tensor(k)
+        existing = {k: f.get_tensor(k) for k in f.keys()}
     existing[vision_key] = vision_tensor
     save_file(existing, str(ckpt / "model.safetensors"))
+    return spec, config, model, ckpt, vision_key, vision_tensor
 
-    model_spec = ModelSpec(
-        model_path_or_name=str(ckpt),
+
+def test_muse_glimmer_passes_conformance_including_sp4_kv_replication():
+    """All CPU conformance tiers pass, including SP=4 over 2 KV heads (KV-head replication)."""
+    assert conformance.main(["--plugin", TARGET, "--spec", str(SPEC_PATH)]) == 0
+
+
+def test_muse_glimmer_production_sft_pipeline_and_weight_export(tmp_path):
+    """Production ``ds_worker_dense_model_spec`` -> ``build_model`` -> ``run_sft_pipeline`` (``sft`` + ``sft_ce``)
+    matches Hugging Face ``MuseGlimmerForConditionalGeneration`` exactly and preserves pass-through vision weights."""
+    from safetensors import safe_open
+    from transformers import MuseGlimmerForConditionalGeneration as HFMuse
+
+    from arctic_platform.sft.processor import run_sft_pipeline
+
+    spec, config, raw_model, ckpt, vision_key, vision_tensor = _save_fixture_with_vision(tmp_path)
+
+    # ds_worker_dense_model_spec auto-detects the builtin contract checkpoint without manual loader overrides.
+    model_spec = ds_worker_dense_model_spec(
+        str(ckpt),
+        {"attn_implementation": "sdpa", "enable_gradient_checkpointing": True, "fused_lm_head_token_chunk_size": 4},
         dtype="float32",
-        loader_options={"activation_checkpointing": True},
+        sequence_parallel=1,
     )
+    assert model_spec.loader == "model_contract"
     assert resolve_loader_name(model_spec) == "model_contract"
+
     loaded = build_model(model_spec)
+    adapter = loaded.model
+    assert isinstance(adapter, ContractModelAdapter)
     assert "gradient_checkpointing" in loaded.applied_patches
-    assert getattr(loaded.model, "_ap_plugin") is PLUGIN
+    assert supports_weight_format(adapter, "hf")
+    assert supports_weight_format(adapter, "vllm")
+    export_contract = weight_export_contract(adapter)
+    assert export_contract is not None and export_contract.hf is not None and export_contract.vllm is not None
+    vllm_names = {k for k, _ in export_contract.vllm(adapter)()}
+    assert "model.language_model.embed_tokens.weight" in vllm_names
+    assert "lm_head.weight" in vllm_names
+    assert vision_key not in vllm_names
 
-    # Verify loaded model reproduces identical logits and exports the pass-through vision tensor verbatim.
-    seqs = conformance.fixture_sequences(config, spec)
-    input_ids, position_ids = pack_sequences(seqs)
+    # Build HF reference with identical weights (eager attention).
+    hf_cfg = copy.deepcopy(config)
+    hf_cfg._attn_implementation = "eager"
+    hf_cfg.text_config._attn_implementation = "eager"
+    hf_ref = HFMuse(hf_cfg).float().eval()
+    hf_ref.load_state_dict(convert_layer_to_hf(raw_model.state_dict(), -1, config), strict=False)
+
+    # Compare run_sft_pipeline (loss_fn="sft" AND loss_fn="sft_ce" compute mode) against stock HF forward loss.
+    seq = conformance.fixture_sequences(config, spec)[0].unsqueeze(0)
+    pos = torch.arange(seq.shape[1]).unsqueeze(0)
+    labels = seq.clone()
     with torch.no_grad():
-        h_orig = forward(model, input_ids, position_ids)
-        h_load = forward(loaded.model, input_ids, position_ids)
-    torch.testing.assert_close(h_load, h_orig, rtol=0, atol=1e-6)
+        hf_loss = hf_ref(input_ids=seq, labels=labels, use_cache=False).loss.item()
 
+    sft_out = run_sft_pipeline(
+        adapter,
+        {"input_ids": seq, "position_ids": pos, "labels": labels},
+        {},
+        {"loss_fn": "sft", "config": {}},
+        device="cpu",
+        backward=False,
+    )
+    assert abs(sft_out["avg_loss"] - hf_loss) < 1e-5, f"sft={sft_out['avg_loss']} vs hf={hf_loss}"
+
+    sft_ce_out = run_sft_pipeline(
+        adapter,
+        {"input_ids": seq, "position_ids": pos, "labels": labels},
+        {},
+        {"loss_fn": "sft_ce", "config": {"logits_optimization": "compute"}},
+        device="cpu",
+        backward=False,
+    )
+    assert abs(sft_ce_out["avg_loss"] - hf_loss) < 1e-5, f"sft_ce={sft_ce_out['avg_loss']} vs hf={hf_loss}"
+
+    # save_pretrained exports a valid stamped HF checkpoint preserving pass-through vision tensors verbatim.
     exported = tmp_path / "exported"
-    save_hf_checkpoint(loaded.model, PLUGIN, config, exported)
+    adapter.save_pretrained(exported)
     with safe_open(str(exported / "model.safetensors"), framework="pt") as f:
         assert vision_key in f.keys()
         torch.testing.assert_close(f.get_tensor(vision_key), vision_tensor, rtol=0, atol=0)
+
+
+def test_muse_glimmer_production_rl_pipeline_parity(tmp_path):
+    """Production ``run_pipeline`` (``compute_logprobs`` + ``grpo``) on ``ContractModelAdapter`` matches unsharded."""
+    from arctic_platform.rl.processors import run_pipeline
+
+    spec, config, raw_model, ckpt, _, _ = _save_fixture_with_vision(tmp_path)
+    loaded = build_model(
+        ModelSpec(
+            model_path_or_name=str(ckpt),
+            dtype="float32",
+            loader="model_contract",
+            loader_options={"fused_lm_head_token_chunk_size": 4},
+        )
+    )
+    adapter = loaded.model
+    seqs = conformance.fixture_sequences(config, spec)
+    input_ids, position_ids = pack_sequences(seqs)
+    labels = next_token_labels(input_ids, position_ids)
+    mask = (labels != -100).float()
+
+    with torch.no_grad():
+        expected_lp = token_logprobs(raw_model, forward(raw_model, input_ids, position_ids), labels, chunk_size=4)
+
+    cu = cu_seqlens_from_position_ids(position_ids)
+    adv = torch.linspace(-1.0, 1.0, labels.shape[1]).unsqueeze(0)
+    old_lp = expected_lp.detach() + 0.01
+    processing = {"post": ["compute_logprobs"], "loss_fn": "grpo", "config": {"loss_agg_mode": "token-mean"}}
+
+    # Mode A: chunked dss_compute_logprobs=True (never materializes full [1, T, V] logits).
+    batch_chunked = {
+        "input_ids": input_ids,
+        "position_ids": position_ids,
+        "labels": labels,
+        "dss_compute_logprobs": True,
+        "loss_mask": mask,
+        "advantages": adv,
+        "old_log_probs_shifted": old_lp,
+    }
+    res_chunked = run_pipeline(
+        adapter,
+        (),
+        batch_chunked,
+        {"cu_seqlens": cu, "dp_size": 1, "batch_num_tokens": int(mask.sum().item())},
+        processing,
+        "cpu",
+        backward=False,
+        pack=False,
+        return_tensors=True,
+    )
+    torch.testing.assert_close(res_chunked["batch"]["logprobs"], expected_lp, rtol=0, atol=1e-5)
+
+    # Mode B: standard logits path (labels on meta, compute_logprobs_post computes from logits).
+    batch_logits = {
+        "input_ids": input_ids,
+        "position_ids": position_ids,
+        "loss_mask": mask,
+        "advantages": adv,
+        "old_log_probs_shifted": old_lp,
+    }
+    res_logits = run_pipeline(
+        adapter,
+        (),
+        batch_logits,
+        {"cu_seqlens": cu, "labels": labels, "dp_size": 1, "batch_num_tokens": int(mask.sum().item())},
+        processing,
+        "cpu",
+        backward=False,
+        pack=False,
+        return_tensors=True,
+    )
+    torch.testing.assert_close(res_logits["batch"]["logprobs"], expected_lp, rtol=0, atol=1e-5)
+
+
+def _sp_grpo_worker(rank: int, world: int, rendezvous: str, ckpt: str, sp_size: int, odd: bool):
+    import deepspeed
+    from deepspeed.utils import safe_get_full_grad
+
+    from arctic_platform.model.implementations.gpu.sp import utils as sp_utils
+    from arctic_platform.model.parallel.groups import setup_parallel_groups
+    from arctic_platform.rl.processors import run_pipeline
+
+    torch.cuda.set_device(rank)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world)
+    deepspeed.init_distributed(dist_backend="nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world)
+    try:
+        mpu, sp_group, _, sp_rank = setup_parallel_groups(sp_size, ep_size=1, world_size=world, gpus_per_node=world)
+        sp_ranks = list(dist.get_process_group_ranks(sp_group))
+        sp_info = {
+            "rank": rank,
+            "world_size": world,
+            "sp_size": sp_size,
+            "sp_rank": sp_rank,
+            "sp_ranks": sp_ranks,
+        }
+
+        # Build unsharded reference on rank 0 (same weights, fp32) and production SP adapter on all ranks.
+        ref_model = build_model(
+            ModelSpec(
+                model_path_or_name=ckpt,
+                dtype="float32",
+                loader="model_contract",
+                loader_options={"activation_checkpointing": True, "fused_lm_head_token_chunk_size": 4},
+            ),
+            parallel_groups={"device": torch.device(f"cuda:{rank}")},
+        ).model
+
+        sp_model = build_model(
+            ModelSpec(
+                model_path_or_name=ckpt,
+                dtype="float32",
+                loader="model_contract",
+                parallelism=ParallelismConfig(sequence_parallel=sp_size),
+                loader_options={"activation_checkpointing": True, "fused_lm_head_token_chunk_size": 4},
+            ),
+            parallel_groups={"sp_group": sp_group, "device": torch.device(f"cuda:{rank}")},
+        ).model
+
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": 1,
+            "gradient_clipping": 0,
+            "sequence_parallel_size": sp_size,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {"stage": 2, "reduce_scatter": True},
+        }
+        engine, *_ = deepspeed.initialize(
+            model=sp_model,
+            optimizer=torch.optim.AdamW(sp_model.parameters(), lr=1e-3),
+            mpu=mpu,
+            config=ds_config,
+        )
+        sp_utils.verify_sequence_parallel_reduction(engine, sp_info=sp_info, sp_group=sp_group)
+        engine.set_gradient_accumulation_boundary(True)
+
+        full = {
+            "input_ids": torch.tensor(
+                [[3, 7, 11, 15, 19, 23], [4, 8, 12, 16, 20, 24], [5, 9, 13, 17, 21, 25], [6, 10, 14, 18, 22, 26]],
+                device=f"cuda:{rank}",
+            ),
+            "attention_mask": torch.ones(4, 6, dtype=torch.long, device=f"cuda:{rank}"),
+            "loss_mask": torch.tensor([[1, 1, 1, 1, 1, 0]] * 4, dtype=torch.float32, device=f"cuda:{rank}"),
+            "advantages": torch.tensor(
+                [[0.5] * 6, [-1.0] * 6, [1.5] * 6, [-0.5] * 6], dtype=torch.float32, device=f"cuda:{rank}"
+            ),
+            "old_log_probs_shifted": torch.full((4, 6), -4.0, dtype=torch.float32, device=f"cuda:{rank}"),
+        }
+        if odd:
+            # Make packed length unaligned to sp_size=4 (24 - 3 = 21 tokens -> alignment padding tail on last SP rank).
+            full["attention_mask"][0, 5] = 0
+            full["attention_mask"][2, 4:] = 0
+            full["loss_mask"][0, 4:] = 0
+            full["loss_mask"][2, 3:] = 0
+
+        active_tokens = int(full["loss_mask"].sum().item())
+        singleton = {"rank": 0, "world_size": 1, "sp_size": 1, "sp_rank": 0, "sp_ranks": [0]}
+        _, packed, _, cu, _ = sp_utils.prepare_token_partition(full, sp_info=singleton)
+        processing = {"post": ["compute_logprobs"], "loss_fn": "grpo", "config": {"loss_agg_mode": "token-mean"}}
+
+        class _RefEngine:
+            def __init__(self, m):
+                self.module = m
+
+            def train(self):
+                return self.module.train()
+
+            def eval(self):
+                return self.module.eval()
+
+            def __call__(self, *a, **kw):
+                return self.module(*a, **kw)
+
+            def backward(self, loss, *, scale_wrt_gas):
+                assert scale_wrt_gas is False
+                loss.backward()
+
+        # Unsharded baseline (chunked dss_compute_logprobs on the packed full batch).
+        baseline_batch = {**packed, "dss_compute_logprobs": True}
+        baseline = run_pipeline(
+            _RefEngine(ref_model),
+            (),
+            baseline_batch,
+            {"cu_seqlens": cu, "dp_size": 1, "batch_num_tokens": active_tokens},
+            processing,
+            f"cuda:{rank}",
+            pack=False,
+            backward=True,
+        )
+
+        # Production SP GRPO via run_sequence_parallel_grpo!
+        dp_size = world // sp_size
+        replica = sp_ranks[0] // sp_size
+        rows = 4 // dp_size
+        shard_batch = {k: v[replica * rows : (replica + 1) * rows] for k, v in full.items()}
+        candidate = sp_utils.run_sequence_parallel_grpo(
+            engine,
+            shard_batch,
+            {"dp_size": dp_size, "batch_num_tokens": active_tokens},
+            processing,
+            f"cuda:{rank}",
+            sp_info=sp_info,
+            sp_group=sp_group,
+        )
+
+        avg_loss = torch.tensor(candidate["avg_loss"] / world, device=f"cuda:{rank}")
+        dist.all_reduce(avg_loss)
+        torch.testing.assert_close(
+            avg_loss, torch.tensor(baseline["avg_loss"], device=f"cuda:{rank}"), rtol=0, atol=1e-5
+        )
+
+        for (name, param), (_, expected) in zip(sp_model.named_parameters(), ref_model.named_parameters()):
+            full_grad = safe_get_full_grad(param)
+            torch.testing.assert_close(full_grad, expected.grad, rtol=0, atol=1e-4, msg=lambda m, n=name: f"{n}: {m}")
+
+        expected_norm = torch.linalg.vector_norm(torch.cat([p.grad.flatten() for p in ref_model.parameters()]))
+        engine.step()
+        torch.testing.assert_close(
+            torch.as_tensor(engine.optimizer._global_grad_norm, device=f"cuda:{rank}", dtype=expected_norm.dtype),
+            expected_norm,
+            rtol=0,
+            atol=1e-4,
+        )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@require_deepspeed
+@require_torch_multi_gpu
+@pytest.mark.integration
+@pytest.mark.usefixtures("without_session_process_group")
+@pytest.mark.parametrize("sp_size,odd", [(2, False), (4, False), (4, True)])
+def test_muse_glimmer_production_sp_grpo_parity_gpu(tmp_path, sp_size, odd):
+    """Production ``run_sequence_parallel_grpo`` + DeepSpeed ZeRO-2 ``mpu`` + ``verify_sequence_parallel_reduction``
+    matches unsharded loss, every parameter gradient, and global grad norm at SP=2 and SP=4 (even & odd tokens)."""
+    _, _, _, ckpt, _, _ = _save_fixture_with_vision(tmp_path)
+    with tempfile.TemporaryDirectory() as directory:
+        spawn_ranks(
+            _sp_grpo_worker,
+            args=(4, str(Path(directory) / "rendezvous"), str(ckpt), sp_size, odd),
+            nprocs=4,
+            timeout=180,
+        )
 
 
 @require_torch_gpu
@@ -145,6 +448,9 @@ def test_muse_glimmer_deepspeed_sp_and_zero3_gpu(sp):
 def test_muse_glimmer_rl_loop_with_vllm_sampler(tmp_path):
     """3-step RL loop with vLLM's built-in MuseGlimmerForConditionalGeneration: sample, parity, GRPO, live sync."""
     pytest.importorskip("vllm")
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from transformers import MuseGlimmerForConditionalGeneration as HFMuse
     from vllm import LLM
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
@@ -205,11 +511,6 @@ def test_muse_glimmer_rl_loop_with_vllm_sampler(tmp_path):
     ckpt = tmp_path / "muse_glimmer_vllm"
     save_hf_checkpoint(model, PLUGIN, config, ckpt)
     _save_tokenizer(ckpt, config.text_config.vocab_size)
-    # Include the tiny vision tower weights (as in a real VLM checkpoint) so vLLM initializes the full VLM.
-    from safetensors import safe_open
-    from safetensors.torch import save_file
-    from transformers import MuseGlimmerForConditionalGeneration as HFMuse
-
     hf_vision = HFMuse(config).to(dtype=torch.bfloat16).state_dict()
     with safe_open(str(ckpt / "model.safetensors"), framework="pt") as f:
         merged = {k: f.get_tensor(k) for k in f.keys()}
@@ -284,7 +585,6 @@ def test_muse_glimmer_rl_loop_with_vllm_sampler(tmp_path):
             loss.backward()
             optimizer.step()
 
-            # Verify training actually moved the policy before syncing to vLLM.
             with torch.no_grad():
                 moved = (
                     (token_logprobs(model, forward(model, input_ids, position_ids), labels)[mask] - old[mask])

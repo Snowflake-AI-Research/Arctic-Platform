@@ -91,11 +91,30 @@ def iter_hf_weights(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Full tensors under Hugging Face names, one decoder layer at a time.
 
-    Expert-parallel shards are gathered first, so every rank of ``ep_group`` must iterate. ``for_sampler`` drops
-    tensors marked ``weight_sync=False``. Every tensor keeps its own dtype, so an fp32-marked tensor of a bf16 model
-    streams, and is saved, as fp32.
+    Handles both unsharded/ZeRO-0/1/2 models and ZeRO-3 partitioned models (gathering one decoder layer at a time via
+    ``deepspeed.zero.GatheredParameters``), plus expert-parallel shards over ``ep_group``. Every rank must iterate.
+    ``for_sampler`` drops tensors marked ``weight_sync=False``. Every tensor keeps its own dtype.
     """
     skipped = (weight_sync_skipped(model) if for_sampler else set()) | set(tied_aliases(model))
+    has_zero3 = any(hasattr(param, "ds_id") for param in model.parameters())
+    if has_zero3:
+        import deepspeed
+
+        by_layer: dict[int, list[tuple[str, torch.Tensor]]] = {}
+        for name, tensor in model.state_dict(keep_vars=True).items():
+            if name in skipped:
+                continue
+            by_layer.setdefault(layer_index(name), []).append((name, tensor))
+        for index in sorted(by_layer, key=lambda i: (i < 0, i)):
+            items = by_layer[index]
+            zero3_params = [t for _, t in items if hasattr(t, "ds_id")]
+            with deepspeed.zero.GatheredParameters(zero3_params, enabled=len(zero3_params) > 0):
+                layer = {name: _full_tensor(tensor, ep_group).clone() for name, tensor in items}
+            if plugin.convert_layer_to_hf is not None:
+                layer = plugin.convert_layer_to_hf(layer, index, model.config)
+            yield from layer.items()
+        return
+
     groups: dict[int, dict[str, torch.Tensor]] = {}
     for name, tensor in model.state_dict(keep_vars=True).items():
         if name in skipped:
@@ -209,11 +228,18 @@ def save_hf_checkpoint(
     class from; a config built in code, rather than loaded from a checkpoint, has none."""
     from safetensors.torch import save_file
 
-    weights = {
-        name: tensor.contiguous()
-        for name, tensor in iter_hf_weights(model, plugin, for_sampler=False, ep_group=ep_group)
-    }
-    if ep_group is not None and dist.get_rank(ep_group) != 0:
+    has_zero3 = any(hasattr(param, "ds_id") for param in model.parameters())
+    if ep_group is not None:
+        is_writer = dist.get_rank(ep_group) == 0
+    elif has_zero3 and dist.is_available() and dist.is_initialized():
+        is_writer = dist.get_rank() == 0
+    else:
+        is_writer = True
+    weights: dict[str, torch.Tensor] = {}
+    for name, tensor in iter_hf_weights(model, plugin, for_sampler=False, ep_group=ep_group):
+        if is_writer:
+            weights[name] = tensor.detach().cpu().contiguous()
+    if not is_writer:
         return
     # Read before writing anything, so exporting over the source directory is safe.
     weights.update(_read_tensors(getattr(model, PASSTHROUGH_ATTR, {})))

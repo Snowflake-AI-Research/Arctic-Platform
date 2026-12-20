@@ -247,26 +247,58 @@ def compute_logits(model: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     return model.lm_head(hidden)
 
 
-def _chunk_logprobs(model: nn.Module, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+def _chunk_logprobs(
+    model: nn.Module,
+    hidden: torch.Tensor,
+    labels: torch.Tensor,
+    temperature: torch.Tensor | None = None,
+) -> torch.Tensor:
     valid = labels != IGNORE_INDEX
     logits = compute_logits(model, hidden).float()
+    if temperature is not None:
+        logits = logits / temperature.to(device=logits.device, dtype=torch.float32)
     picked = torch.log_softmax(logits, dim=-1).gather(-1, labels.clamp(min=0).unsqueeze(-1)).squeeze(-1)
     return picked * valid
 
 
 def token_logprobs(
-    model: nn.Module, hidden: torch.Tensor, labels: torch.Tensor, *, chunk_size: int = DEFAULT_LOGPROB_CHUNK
+    model: nn.Module,
+    hidden: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    chunk_size: int = DEFAULT_LOGPROB_CHUNK,
+    temperature: float | torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Per-token log-probabilities ``[1, T]`` of ``labels`` from hidden states ``[1, T, D]``; zero where a label is
+    """Per-token log-probabilities ``[B, T]`` of ``labels`` from hidden states ``[B, T, D]``; zero where a label is
     ``IGNORE_INDEX``.
 
     Logits are computed ``chunk_size`` tokens at a time and recomputed in backward, so at most one chunk's logits
-    exist at once, in forward or backward.
+    exist at once, in forward or backward. Optional ``temperature`` (scalar or ``[B, T]``) divides logits before
+    ``log_softmax``.
     """
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    temp_tensor: torch.Tensor | None = None
+    if temperature is not None:
+        if isinstance(temperature, torch.Tensor):
+            temp_tensor = temperature.to(device=hidden.device, dtype=torch.float32)
+            if temp_tensor.ndim == 2:
+                temp_tensor = temp_tensor.unsqueeze(-1)
+        elif float(temperature) != 1.0:
+            temp_tensor = torch.tensor(float(temperature), device=hidden.device, dtype=torch.float32)
     if hidden.shape[1] <= chunk_size:
-        return _chunk_logprobs(model, hidden, labels)
+        return _chunk_logprobs(model, hidden, labels, temp_tensor)
     # One split, so backward assembles the hidden-state gradient once instead of zero-filling it per chunk.
-    chunks = zip(hidden.split(chunk_size, dim=1), labels.split(chunk_size, dim=1))
-    return torch.cat([checkpoint(_chunk_logprobs, model, h, y, use_reentrant=False) for h, y in chunks], dim=1)
+    h_chunks = hidden.split(chunk_size, dim=1)
+    y_chunks = labels.split(chunk_size, dim=1)
+    if temp_tensor is not None and temp_tensor.ndim == 3 and temp_tensor.shape[1] == hidden.shape[1]:
+        t_chunks: list[torch.Tensor | None] = list(temp_tensor.split(chunk_size, dim=1))
+    else:
+        t_chunks = [temp_tensor] * len(h_chunks)
+    return torch.cat(
+        [
+            checkpoint(_chunk_logprobs, model, h, y, t, use_reentrant=False)
+            for h, y, t in zip(h_chunks, y_chunks, t_chunks)
+        ],
+        dim=1,
+    )

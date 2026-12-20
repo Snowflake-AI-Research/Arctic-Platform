@@ -299,10 +299,21 @@ def initialize_training_engine(
             marked_fp32,
             int(bool(getattr(DeepSpeedEngine, "_ap_fp8_param_cast_guard", False))),
         )
+    from contextlib import nullcontext
+
     import deepspeed
 
+    binding = getattr(model, "_ap_binding", None)
+    moe_ctx: Any
+    if ep_size > 1 and binding is not None and len(getattr(binding, "experts", ())) > 0:
+        from arctic_platform.model_plugin.deepspeed_engine import _declared_moe_layers
+
+        moe_ctx = _declared_moe_layers(model, [binding.info.num_experts] * len(binding.experts))
+    else:
+        moe_ctx = nullcontext()
+
     init_kwargs = {"mpu": mpu} if mpu is not None else {}
-    with maybe_trace_zero_initialization(ds_config, rank) as init_config:
+    with maybe_trace_zero_initialization(ds_config, rank) as init_config, moe_ctx:
         if built is not None:
             engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=init_config, **init_kwargs)
         else:

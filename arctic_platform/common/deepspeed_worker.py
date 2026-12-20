@@ -239,7 +239,7 @@ class DeepSpeedWorker:
             spec = ds_worker_moe_model_spec(model_name, {**ds_worker_config, "debug": debug})
         else:
             model_provider = ds_worker_config.get("model_provider", "huggingface")
-            if model_provider not in {"huggingface", "liger"}:
+            if model_provider not in {"huggingface", "liger", "model_contract"}:
                 raise ValueError(f"on-prem dense training does not support model_provider={model_provider!r}")
             spec = ds_worker_dense_model_spec(
                 model_name,
@@ -253,6 +253,11 @@ class DeepSpeedWorker:
         if not job_config.get("full_determinism", False) and full_determinism_enabled(training_config):
             maybe_partial_determinism_support(model_name, spec.attn_implementation, training_config)
         parallel_groups = self._setup_model_parallel_groups(spec, ds_config, ds_worker_config)
+        if spec.loader == "model_contract":
+            parallel_groups = dict(parallel_groups or {})
+            parallel_groups["device"] = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+            if (ds_config.get("zero_optimization") or {}).get("stage") == 3 and ep_size == 1:
+                parallel_groups["zero3_config"] = ds_config
         loaded = (
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)
         )
@@ -999,7 +1004,18 @@ class DeepSpeedWorker:
         """
         import os
 
+        from arctic_platform.model.loaders.contract import ContractModelAdapter
+
         hf_dir = os.path.join(checkpoint_dir, "hf")
+        if isinstance(self.engine.module, ContractModelAdapter):
+            if self.rank == 0:
+                os.makedirs(hf_dir, exist_ok=True)
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
+            self.engine.module.save_pretrained(hf_dir)
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
+            return hf_dir if self.rank == 0 else None
         if self.rank == 0:
             os.makedirs(hf_dir, exist_ok=True)
             model = self.engine.module
@@ -1070,6 +1086,13 @@ class DeepSpeedWorker:
         return True
 
     def get_weights(self) -> list[tuple[str, torch.Tensor]]:
+        from arctic_platform.model.weight_export import weight_export_contract
+
+        contract = weight_export_contract(self.engine.module)
+        if contract is not None and (contract.vllm is not None or contract.hf is not None):
+            builder = contract.vllm or contract.hf
+            assert builder is not None
+            return list(builder(self.engine.module)())
         weights = []
         for n, p in self.engine.module.named_parameters():
             if hasattr(p, "ds_id"):
