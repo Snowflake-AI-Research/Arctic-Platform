@@ -17,6 +17,7 @@ from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
+from arctic_platform.inference.vllm import non_gated_moe_lora
 from arctic_platform.inference.vllm import packed_kv_pages
 from arctic_platform.inference.vllm import required_patches
 from arctic_platform.inference.vllm import resume_prefill_checkpoint
@@ -52,6 +53,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("spec_decode_grammar"),
     )
     monkeypatch.setattr(deepseek_v41_lora, "ensure_deepseek_v41_lora", lambda: calls.append("deepseek_v41_lora"))
+    monkeypatch.setattr(non_gated_moe_lora, "ensure_non_gated_moe_lora", lambda: calls.append("non_gated_moe_lora"))
     monkeypatch.setattr(
         dense_prompt_logprobs,
         "ensure_dense_prompt_logprobs_patch",
@@ -137,6 +139,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "xgrammar",
         "spec_decode_grammar",
         "deepseek_v41_lora",
+        "non_gated_moe_lora",
         "dense_prompt_logprobs",
         "flashinfer_sparse_mla_plan",
         "hybrid_state",
