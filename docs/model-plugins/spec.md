@@ -342,7 +342,7 @@ max_num_seqs = 64
 
 | Field | Rule |
 |---|---|
-| `name` | MUST match `custom/<org>/<model>`. Unique per account. |
+| `name` | MUST match `custom/<org>/<model>` (3P external plugin) or `builtin/<family>` (1P in-tree model; see [first-party-onboarding.md](first-party-onboarding.md)). Unique per account / tree. |
 | `contract` | MUST have the same major version as the platform's contract. A different major version is refused. |
 | `layer_types` | MUST list every value in your config's `layer_types`. Values are `platform:attention`, `plugin`, or `none` for decoder layers with no sequence mixer (an MLP or MoE block only). The toy example names that layer type `moe`, as transformers does; it is unrelated to the toy's `mlp_types` value `moe`. |
 | `capabilities` | A job that needs an undeclared capability is rejected at admission. Declare only what passes conformance. |
