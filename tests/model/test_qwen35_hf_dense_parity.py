@@ -42,6 +42,7 @@ import textwrap
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
@@ -762,14 +763,28 @@ def _sequence_parallel_forward_backward(model: nn.Module):
     return hidden.detach(), grads
 
 
+@pytest.fixture
+def cpu_single_rank_group(single_rank_group):
+    """A one-rank group that can gather CPU tensors.
+
+    On a GPU box the session's default group is NCCL, which has no CPU backend, so it cannot gather the CPU position
+    ids these tests run on; a gloo group over the same single rank can.
+    """
+    group = dist.new_group(ranks=[0], backend="gloo")
+    try:
+        yield group
+    finally:
+        dist.destroy_process_group(group)
+
+
 @pytest.mark.parametrize("mode", ["fp32-parity", "fp32-residual"])
-def test_compiled_checkpointed_layers_with_sequence_parallelism_match_eager(monkeypatch, single_rank_group, mode):
+def test_compiled_checkpointed_layers_with_sequence_parallelism_match_eager(monkeypatch, cpu_single_rank_group, mode):
     # The wrapper binds the forwards it replaces to their model, so each model is built and wrapped on its own.
     reference_model, compiled_model = (
         _sequence_parallel(
             monkeypatch,
             _graph_break_model(monkeypatch, mode, "in-attention", sequence_parallel=True),
-            single_rank_group,
+            cpu_single_rank_group,
             fp32_beta=True,
         )
         for _ in range(2)
