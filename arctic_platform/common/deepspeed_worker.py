@@ -253,7 +253,7 @@ class DeepSpeedWorker:
         if not job_config.get("full_determinism", False) and full_determinism_enabled(training_config):
             maybe_partial_determinism_support(model_name, spec.attn_implementation, training_config)
         parallel_groups = self._setup_model_parallel_groups(spec, ds_config, ds_worker_config)
-        if spec.loader == "model_contract":
+        if getattr(spec, "loader", None) == "model_contract":
             parallel_groups = dict(parallel_groups or {})
             parallel_groups["device"] = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
             if (ds_config.get("zero_optimization") or {}).get("stage") == 3 and ep_size == 1:
