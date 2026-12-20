@@ -81,8 +81,9 @@ class HuggingfaceOptions(BaseModel):
             " does, and takes their gradient in fp32. The dense Qwen3.5 family (GatedDeltaNet hybrids) is covered too"
             " (see arctic_platform.model.implementations.vllm_aligned.qwen3_5), and Nemotron-H at TP 1 (Mamba-2/MoE"
             " hybrids, see arctic_platform.model.implementations.vllm_aligned.nemotron_h). A LoRA adapter"
-            " (patches.peft) is covered on the dense Qwen2, Qwen3 and Qwen3.5 families with a sampler at TP 1, as vLLM"
-            " serves the synced adapter (see arctic_platform.model.implementations.vllm_aligned.lora). Requires"
+            " (patches.peft) is covered on the Qwen2, Qwen3 and Qwen3.5 families with a sampler at TP 1, and on the"
+            " Qwen MoE and Nemotron-H models outside the router and the routed experts, as vLLM serves the synced"
+            " adapter (see arctic_platform.model.implementations.vllm_aligned.lora). Requires"
             " patches.lm_head.token_chunk_size,"
             " which bounds the LM-head rows held at once, and rejects the other kernel patches and sequence"
             " parallelism."
@@ -164,14 +165,22 @@ def _check_vllm_aligned_spec(ctx: LoaderContext) -> tuple[str, int, bool]:
     if patches.peft:
         from arctic_platform.model.implementations.vllm_aligned import lora
 
-        targets = {"qwen2": lora.DENSE_TARGETS, "qwen3": lora.DENSE_TARGETS, "qwen3_5_text": lora.QWEN3_5_TARGETS}
+        targets = {
+            "qwen2": lora.DENSE_TARGETS,
+            "qwen3": lora.DENSE_TARGETS,
+            "qwen3_moe": lora.QWEN3_MOE_TARGETS,
+            "qwen3_5_text": lora.QWEN3_5_TARGETS,
+            "qwen3_5_moe_text": lora.QWEN3_5_TARGETS,
+            "nemotron_h": lora.NEMOTRON_H_TARGETS,
+        }
         model_type = getattr(text_config, "model_type", None)
         if model_type not in targets:
-            raise ValueError("vllm_aligned supports LoRA on the dense Qwen3 and Qwen3.5 families only")
+            raise ValueError("vllm_aligned supports LoRA on the Qwen3, Qwen3.5, Qwen MoE and Nemotron-H families only")
         tensor_parallel = HuggingfaceOptions.model_validate(spec.loader_options).vllm_aligned_tensor_parallel
         if tensor_parallel != 1:
             raise ValueError("vllm_aligned supports LoRA with a sampler at tensor parallelism 1 only")
-        lora.check_peft_config(patches.peft, targets[model_type])
+        has_experts = model_type in {"qwen3_moe", "qwen3_5_moe_text", "nemotron_h"}
+        lora.check_peft_config(patches.peft, targets[model_type], all_linear=not has_experts)
     if patches.lm_head is None or patches.lm_head.token_chunk_size is None:
         raise ValueError(
             "vllm_aligned computes logprobs inside the model and needs patches.lm_head.token_chunk_size, which also"

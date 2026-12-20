@@ -362,8 +362,8 @@ def test_the_trainer_environment_must_not_disable_batch_invariance(monkeypatch):
     assert ops.os.environ[ops.BATCH_INVARIANT_ENV] == "1"
 
 
-def _saved_tiny_qwen3(path, *, vocab_size=128):
-    model = _tiny_qwen3(vocab_size=vocab_size, dtype=torch.bfloat16)
+def _saved_tiny_qwen3(path, *, vocab_size=128, arch="qwen3"):
+    model = _tiny_qwen3(vocab_size=vocab_size, dtype=torch.bfloat16, arch=arch)
     model.save_pretrained(path)
     return path
 
@@ -461,6 +461,29 @@ def test_the_loader_accepts_a_lora_adapter_the_sampler_serves_as_the_forward_com
     assert load_huggingface(LoaderContext(spec=_spec(path, peft=peft))).model._vllm_aligned is True
 
 
+@pytest.mark.parametrize("target_modules", ["all-linear", ["q_proj", "gate"], ["q_proj", "down_proj"]])
+def test_lora_on_a_moe_model_refuses_the_router_and_the_experts(tmp_path, monkeypatch, target_modules):
+    """PEFT puts ``down_proj`` (and ``gate_proj``, ``up_proj``) on Qwen3-MoE's fused routed experts."""
+    from arctic_platform.model.loader import LoaderContext
+    from arctic_platform.model.loaders.huggingface import load_huggingface
+
+    monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    path = _saved_tiny_qwen3(tmp_path, arch="qwen3_moe")
+    peft = {"peft_type": "LORA", "r": 4, "target_modules": target_modules}
+    with pytest.raises(ValueError, match="target_modules among"):
+        load_huggingface(LoaderContext(spec=_spec(path, peft=peft)))
+
+
+def test_the_loader_accepts_a_lora_adapter_on_a_moe_models_attention(tmp_path, monkeypatch):
+    from arctic_platform.model.loader import LoaderContext
+    from arctic_platform.model.loaders.huggingface import load_huggingface
+
+    monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    path = _saved_tiny_qwen3(tmp_path, arch="qwen3_moe")
+    peft = {"peft_type": "LORA", "r": 4, "lora_alpha": 8, "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"]}
+    assert load_huggingface(LoaderContext(spec=_spec(path, peft=peft))).model._vllm_aligned is True
+
+
 def test_lora_with_a_tensor_parallel_sampler_is_refused(tmp_path, monkeypatch):
     from arctic_platform.model.loader import LoaderContext
     from arctic_platform.model.loaders.huggingface import load_huggingface
@@ -481,21 +504,28 @@ def _fake_add_lora_kernel(y, x, served):
     return out
 
 
-def _tiny_qwen3_with_lora(target_modules):
+def _tiny_qwen3_with_lora(target_modules, arch="qwen3"):
     """A tiny Qwen3 under a PEFT LoRA adapter whose A and B are both random (PEFT starts B at zero)."""
     peft = pytest.importorskip("peft")
     config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=target_modules, lora_dropout=0.0,
                              init_lora_weights=False)  # fmt: skip
     torch.manual_seed(3)
-    return peft.get_peft_model(_tiny_qwen3(), config)
+    return peft.get_peft_model(_tiny_qwen3(arch=arch), config)
 
 
-@pytest.mark.parametrize("targets", [sorted(lora_module.DENSE_TARGETS), ["q_proj", "v_proj", "down_proj"]])
-def test_the_aligned_forward_adds_the_adapter_as_the_stock_peft_model_does(fake_vllm, monkeypatch, targets):
+@pytest.mark.parametrize(
+    "targets, arch",
+    [
+        (sorted(lora_module.DENSE_TARGETS), "qwen3"),
+        (["q_proj", "v_proj", "down_proj"], "qwen3"),
+        (sorted(lora_module.QWEN3_MOE_TARGETS), "qwen3_moe"),
+    ],
+)
+def test_the_aligned_forward_adds_the_adapter_as_the_stock_peft_model_does(fake_vllm, monkeypatch, targets, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
     monkeypatch.setattr(lora_module, "add_lora_kernel", _fake_add_lora_kernel)
-    stock = _tiny_qwen3_with_lora(targets)
+    stock = _tiny_qwen3_with_lora(targets, arch)
     aligned = copy.deepcopy(stock)
     apply_vllm_aligned(aligned.get_base_model(), kv_block_size=4, token_chunk_size=7)
     sequences = _sequences(stock.config.vocab_size)

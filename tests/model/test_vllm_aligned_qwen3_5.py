@@ -704,18 +704,29 @@ def _fake_add_lora_kernel(y, x, served):
 
 
 @pytest.mark.parametrize(
-    "targets, checkpoint",
-    [(sorted(lora.QWEN3_5_TARGETS), True), (sorted(lora.QWEN3_5_TARGETS), False), (["in_proj_qkv", "o_proj"], True)],
+    "targets, checkpoint, moe",
+    [
+        (sorted(lora.QWEN3_5_TARGETS), True, False),
+        (sorted(lora.QWEN3_5_TARGETS), False, False),
+        (["in_proj_qkv", "o_proj"], True, False),
+        (sorted(lora.QWEN3_5_TARGETS), True, True),
+        (sorted(lora.QWEN3_5_TARGETS), False, True),
+    ],
 )
-def test_lora_logprobs_and_gradients_are_the_stock_peft_models(fake_vllm, monkeypatch, targets, checkpoint):
+def test_lora_logprobs_and_gradients_are_the_stock_peft_models(fake_vllm, monkeypatch, targets, checkpoint, moe):
+    """On the MoE model the MLP targets are the shared expert's; the router and the routed experts take none."""
     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
+    import transformers.models.qwen3_5_moe.modeling_qwen3_5_moe as moe_modeling
 
     peft = pytest.importorskip("peft")
     monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", modeling.torch_recurrent_gated_delta_rule)
+    monkeypatch.setattr(moe_modeling, "torch_chunk_gated_delta_rule", moe_modeling.torch_recurrent_gated_delta_rule)
+    monkeypatch.setattr(ops, "moe_topk", _fake_moe_topk)
+    monkeypatch.setattr(ops, "moe_experts", _fake_moe_experts)
     monkeypatch.setattr(lora, "add_lora_kernel", _fake_add_lora_kernel)
     config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=targets, lora_dropout=0.0, init_lora_weights=False)
     torch.manual_seed(5)
-    stock = peft.get_peft_model(_model(), config)
+    stock = peft.get_peft_model(_moe_model() if moe else _model(), config)
     aligned = copy.deepcopy(stock)
     if checkpoint:
         aligned.get_base_model().gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -739,6 +750,7 @@ def test_lora_logprobs_and_gradients_are_the_stock_peft_models(fake_vllm, monkey
     stock_grads = {name: p.grad for name, p in stock.named_parameters() if p.grad is not None}
     aligned_grads = {name: p.grad for name, p in aligned.named_parameters() if p.grad is not None}
     assert aligned_grads.keys() == stock_grads.keys() and all("lora_" in name for name in stock_grads)
+    assert not moe or any("shared_expert.down_proj.lora_" in name for name in stock_grads)
     worst = {
         name: float((aligned_grads[name] - grad).abs().max() / grad.abs().max().clamp_min(1e-12))
         for name, grad in stock_grads.items()

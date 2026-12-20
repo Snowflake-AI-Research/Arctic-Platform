@@ -32,9 +32,9 @@ Half the prompts are longer than the step's token budget, so their prefills are 
 engine's sequence slots, so some prompts are prefilled in a step where others are mid-decode and some in a step that
 only prefills.
 
-With ``--lora-rank R`` (dense Qwen3 and Qwen3.5) both sides also serve a random LoRA adapter of rank ``R`` on every
-projection, the engine through its LoRA kernels with ``max_lora_rank`` ``--max-lora-rank``, the trainer as the PEFT
-model a LoRA training job holds.
+With ``--lora-rank R`` both sides also serve a random LoRA adapter of rank ``R`` on every projection outside the
+router and the routed experts, the engine through its LoRA kernels with ``max_lora_rank`` ``--max-lora-rank``, the
+trainer as the PEFT model a LoRA training job holds.
 """
 
 from __future__ import annotations
@@ -86,7 +86,9 @@ def make_adapter(model: str, out: str, args: argparse.Namespace) -> None:
     torch.manual_seed(0)
     config = AutoConfig.from_pretrained(model)
     model_type = getattr(config.get_text_config(), "model_type", None)
-    targets = sorted(lora.QWEN3_5_TARGETS if model_type == "qwen3_5_text" else lora.DENSE_TARGETS)
+    families = {"qwen3_moe": lora.QWEN3_MOE_TARGETS, "qwen3_5_text": lora.QWEN3_5_TARGETS,
+                "qwen3_5_moe_text": lora.QWEN3_5_TARGETS, "nemotron_h": lora.NEMOTRON_H_TARGETS}  # fmt: skip
+    targets = sorted(families.get(model_type, lora.DENSE_TARGETS))
     base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16)
     adapter = LoraConfig(r=args.lora_rank, lora_alpha=2 * args.lora_rank, target_modules=targets, lora_dropout=0.0)
     peft_model = get_peft_model(base, adapter)
@@ -256,9 +258,7 @@ def main() -> int:
     parser.add_argument("--call-tokens", type=int, default=32768, help="tokens per trainer model call")
     parser.add_argument("--tensor-parallel", type=int, default=1,
                         help="the sampler's tensor-parallel size, which the trainer emulates (dense models)")  # fmt: skip
-    parser.add_argument(
-        "--lora-rank", type=int, default=0, help="serve a random LoRA adapter of this rank (dense Qwen3 and Qwen3.5)"
-    )
+    parser.add_argument("--lora-rank", type=int, default=0, help="serve a random LoRA adapter of this rank")
     parser.add_argument("--max-lora-rank", type=int, default=64, help="the engine's max_lora_rank")
     parser.add_argument("--stage", choices=["adapter", "sample", "score"], help=argparse.SUPPRESS)
     parser.add_argument("--adapter", help=argparse.SUPPRESS)

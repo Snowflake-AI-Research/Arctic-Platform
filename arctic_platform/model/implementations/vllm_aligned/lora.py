@@ -31,8 +31,14 @@ import torch
 
 # The projections a dense Qwen3 decoder layer runs through vLLM's LoRA layers.
 DENSE_TARGETS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"})
-# A Qwen3.5 GatedDeltaNet layer's too: vLLM packs in_proj_qkv/in_proj_z and in_proj_b/in_proj_a.
+# A Qwen3-MoE model's attention: PEFT puts gate_proj, up_proj and down_proj on its fused routed experts.
+QWEN3_MOE_TARGETS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj"})
+# A Qwen3.5 GatedDeltaNet layer's too: vLLM packs in_proj_qkv/in_proj_z and in_proj_b/in_proj_a. On Qwen3.5-MoE the
+# MLP projections are the shared expert's.
 QWEN3_5_TARGETS = DENSE_TARGETS | {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"}
+# A Nemotron-H model's attention, Mamba-2 in_proj and relu2 MLPs (dense and shared experts). PEFT refuses the Mamba
+# out_proj and conv1d, whose weights the stock Mamba kernel reads directly.
+NEMOTRON_H_TARGETS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "up_proj", "down_proj"})
 # Options the sampler doesn't serve: LoRA weight sync accepts only r, lora_alpha, dropout, bias and the targets
 # (normalize_lora_peft_config), and the matching forwards read adapters from target modules, not target_parameters.
 _UNSERVED_OPTIONS = (
@@ -42,9 +48,12 @@ _UNSERVED_OPTIONS = (
 _BACKWARD_ROWS = 4096
 
 
-def check_peft_config(peft_config: dict[str, Any], targets: frozenset[str] = DENSE_TARGETS) -> None:
+def check_peft_config(
+    peft_config: dict[str, Any], targets: frozenset[str] = DENSE_TARGETS, *, all_linear: bool = True
+) -> None:
     """Refuse a PEFT config whose adapter vLLM would not serve as :func:`add_lora` computes it; ``targets`` are the
-    modules the model's aligned forward adds an adapter to."""
+    modules the model's aligned forward adds an adapter to. ``all_linear=False`` refuses ``"all-linear"``, which on
+    a MoE model also adapts the router, the routed experts or the shared expert's gate."""
     if str(peft_config.get("peft_type", "")).upper() != "LORA":
         raise ValueError(f"vllm_aligned supports LoRA adapters only, got peft_type={peft_config.get('peft_type')!r}")
     if float(peft_config.get("lora_dropout") or 0.0) != 0.0:
@@ -55,12 +64,12 @@ def check_peft_config(peft_config: dict[str, Any], targets: frozenset[str] = DEN
     if peft_config.get("bias", "none") != "none":
         raise ValueError("vllm_aligned serves LoRA factors only: set bias='none'")
     target_modules = peft_config.get("target_modules")
-    if target_modules == "all-linear":
+    if target_modules == "all-linear" and all_linear:
         return
     if isinstance(target_modules, str) or not target_modules or not set(target_modules) <= targets:
+        alternative = " (or 'all-linear')" if all_linear else ""
         raise ValueError(
-            f"vllm_aligned supports LoRA target_modules among {sorted(targets)} (or 'all-linear'), got"
-            f" {target_modules!r}"
+            f"vllm_aligned supports LoRA target_modules among {sorted(targets)}{alternative}, got {target_modules!r}"
         )
 
 

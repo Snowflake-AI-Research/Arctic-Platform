@@ -35,7 +35,9 @@ add + RMSNorm. What the sampler does, and what is reproduced here:
   ``routed_scaling_factor`` in bf16, plus the shared ``relu2`` MLP. The gradient is the stock experts' at the experts
   vLLM chose, with the stock router's renormalized sigmoid scores;
 * attention: one q/k/v matmul, no rotary embedding, the sampler's FlashAttention over a paged cache whose page is
-  the hybrid page vLLM sets so that one attention page holds a Mamba state.
+  the hybrid page vLLM sets so that one attention page holds a Mamba state;
+* a PEFT LoRA adapter on the attention, the Mamba input projection or a relu2 MLP (dense or shared expert) adds its
+  update after the matmul with vLLM's LoRA kernels (``lora``). The router and the routed experts take none.
 
 The prompt of a row ends after its first trained position (``labels != -100``, or the loss mask): what comes before
 was prefilled, the rest decoded.
@@ -51,6 +53,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from arctic_platform.model.implementations.vllm_aligned import lora
 from arctic_platform.model.implementations.vllm_aligned import ops
 
 SUPPORTED_MODEL_TYPES = frozenset({"nemotron_h"})
@@ -393,6 +396,10 @@ class _GatedNorm(torch.autograd.Function):
 def _mamba(mixer: Any, x: torch.Tensor, ctx: _ForwardContext) -> torch.Tensor:
     g = ctx.geometry
     projected = ops.linear(x, mixer.in_proj.weight)
+    # vLLM's in_proj is five output slices (z, x, B, C, dt), each with the adapter's A and its rows of B.
+    groups_state = g.n_groups * g.state_size
+    slices = (g.intermediate, g.intermediate, groups_state, groups_state, g.mamba_heads)
+    projected = lora.add_lora(projected, x, ((mixer.in_proj, slices),))
     gate, xbc, dt = projected.split((g.intermediate, g.conv_dim, g.mamba_heads), dim=-1)
     y = _MambaCore.apply(xbc, dt, mixer.conv1d.weight, mixer.conv1d.bias, mixer.A_log, mixer.D, mixer.dt_bias, g,
                          ctx.mamba)  # fmt: skip
@@ -400,7 +407,10 @@ def _mamba(mixer: Any, x: torch.Tensor, ctx: _ForwardContext) -> torch.Tensor:
 
 
 def _relu2_mlp(mlp: Any, x: torch.Tensor) -> torch.Tensor:
-    return ops.linear(ops.relu_squared(ops.linear(x, mlp.up_proj.weight)), mlp.down_proj.weight)
+    up = lora.add_lora(ops.linear(x, mlp.up_proj.weight), x, ((mlp.up_proj, (mlp.up_proj.weight.shape[0],)),))
+    hidden = ops.relu_squared(up)
+    out = ops.linear(hidden, mlp.down_proj.weight)
+    return lora.add_lora(out, hidden, ((mlp.down_proj, (mlp.down_proj.weight.shape[0],)),))
 
 
 def _grouped_topk(x: torch.Tensor, logits: torch.Tensor, bias: torch.Tensor, g: _Geometry):
@@ -441,12 +451,16 @@ def _attention(mixer: Any, x: torch.Tensor, ctx: _ForwardContext) -> torch.Tenso
     num_tokens = x.shape[0]
     q_size, kv_size = g.num_heads * g.head_dim, g.num_kv_heads * g.head_dim
     qkv = ops.linear(x, torch.cat((mixer.q_proj.weight, mixer.k_proj.weight, mixer.v_proj.weight), dim=0))
+    qkv = lora.add_lora(qkv, x, ((mixer.q_proj, (q_size,)), (mixer.k_proj, (kv_size,)), (mixer.v_proj, (kv_size,))))
     q, k, v = qkv.split((q_size, kv_size, kv_size), dim=-1)
     out = ops.paged_attention(q.reshape(num_tokens, g.num_heads, g.head_dim),
                               k.reshape(num_tokens, g.num_kv_heads, g.head_dim),
                               v.reshape(num_tokens, g.num_kv_heads, g.head_dim), ctx.attention,
                               scale=g.head_dim**-0.5, fa_version=ctx.fa_version)  # fmt: skip
-    return ops.linear(out.reshape(num_tokens, q_size), mixer.o_proj.weight)
+    attn = out.reshape(num_tokens, q_size)
+    return lora.add_lora(
+        ops.linear(attn, mixer.o_proj.weight), attn, ((mixer.o_proj, (mixer.o_proj.weight.shape[0],)),)
+    )
 
 
 _MIXERS = {"mamba": _mamba, "moe": _moe, "attention": _attention, "mlp": lambda m, x, ctx: _relu2_mlp(m, x)}
