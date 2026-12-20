@@ -671,10 +671,11 @@ def _gate_up(generator):
 
 
 @pytest.mark.parametrize("form", ["hf", "mxfp8"])
-@pytest.mark.parametrize("route", ["load_batched", "load_fp8", "p2p_sync_weights"])
+@pytest.mark.parametrize("route", ["load_batched", "load_fp8", "p2p_sync_weights", "broadcast_hf"])
 def test_gate_up_w13_of_another_moe_model_loads_as_on_the_base(route, form, monkeypatch):
     """Without an interleaved layout from the sender (``model.llm.*`` names, ``w13_layout``), a ``w13_weight`` on an
-    MXFP8 ``RoutedExperts`` sampler goes to the fused writer as [gate | up], values and scales byte exact."""
+    MXFP8 ``RoutedExperts`` sampler goes to the fused writer as [gate | up], values and scales byte exact. An hf
+    broadcast says nothing about the layout by its format alone."""
     from types import SimpleNamespace
 
     receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
@@ -690,6 +691,22 @@ def test_gate_up_w13_of_another_moe_model_loads_as_on_the_base(route, form, monk
         assert skipped == []
     elif route == "load_fp8":
         loaded, _ = _fp8_receiver(model)._load_fp8(model, _Engine(sent))
+    elif route == "broadcast_hf":
+        import vllm.distributed.parallel_state as parallel_state
+
+        extension = _fp8_receiver(model)
+        monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+        monkeypatch.setattr(parallel_state, "get_world_group", lambda: SimpleNamespace(rank=0), raising=False)
+        monkeypatch.setattr(receiver, "_memory_before", lambda device: {})
+        monkeypatch.setattr(receiver, "maybe_admit_broadcast_receiver", lambda *args, **kwargs: None, raising=False)
+        monkeypatch.setattr(
+            extension, "_get_or_create_broadcast_engine", lambda *args, **kwargs: _Engine(sent), raising=False
+        )
+        monkeypatch.setattr(
+            extension, "_build_result", lambda start, mem, path, loaded: {"update_path": path, "params_loaded": loaded},
+            raising=False,
+        )
+        loaded = extension.sync_weights_broadcast("127.0.0.1", 0, 1, 2, weight_format="hf")["params_loaded"]
     else:
         extension = _fp8_receiver(model)
         monkeypatch.setattr(extension, "_get_or_create_engine", lambda *args, **kwargs: _Engine(sent), raising=False)

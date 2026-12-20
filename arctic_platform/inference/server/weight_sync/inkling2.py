@@ -16,6 +16,10 @@ once a layer's four expert tensors are complete they are written where the forwa
   module's own loaders (row shuffle and scale swizzle), into the same storage.
 
 BF16 experts (the trainer's ``"bf16"`` export layout) are quantized on receive one block of local experts at a time.
+
+A routed ``w13`` arrives in the checkpoint's interleaved gate/up rows, Inkling 2's form in both export layouts, unless
+its sender declares vLLM's [gate | up] halves (``w13_halves``, a sync's ``w13_layout="halves"``); those are
+re-interleaved on receive.
 """
 
 from __future__ import annotations
@@ -65,10 +69,11 @@ class Inkling2SyncLoader:
     layer's experts arrived only in part.
     """
 
-    def __init__(self, model: nn.Module):
+    def __init__(self, model: nn.Module, *, w13_halves: bool = False):
         if not is_inkling2_model(model):
             raise TypeError(f"{type(model).__name__} is not vLLM's Inkling2ForConditionalGeneration")
         self._model = model
+        self._w13_halves = w13_halves
         self._params: dict[str, nn.Parameter] = dict(model.named_parameters())
         self._renames = type(model)._renames
         self._shards = type(model)._shards
@@ -192,6 +197,8 @@ class Inkling2SyncLoader:
         leaves = [leaf, leaf + "_scale"] if bf16 else [leaf]
         if hi > lo:
             local = tensor[lo - first_row : hi - first_row]
+            if self._w13_halves and projection == "w13_weight":
+                local = _interleave_halves(local)
             if bf16:
                 from arctic_platform.common.mxfp8 import encode_mxfp8
 
@@ -254,6 +261,14 @@ class Inkling2SyncLoader:
             f"{module.num_experts} local experts); a layer's experts are applied only with all of "
             f"{', '.join(_LEAVES)}"
         )
+
+
+def _interleave_halves(w13: torch.Tensor) -> torch.Tensor:
+    """``[gate | up]`` halves ``[E, 2I, ...]`` as the checkpoint's interleaved rows (gate 0::2, up 1::2); FP8 values
+    move as raw bytes."""
+    raw = w13.view(torch.uint8) if w13.element_size() == 1 else w13
+    gate, up = raw.chunk(2, dim=1)
+    return torch.stack((gate, up), dim=2).flatten(1, 2).view(w13.dtype)
 
 
 def _refresh_humming(prefix: str, module: nn.Module, staged: dict[str, torch.Tensor]) -> None:

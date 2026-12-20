@@ -102,7 +102,9 @@ def _w13_interleaved(w13_layout: str | None) -> bool:
     """Whether a sync's fused ``experts.w13_weight`` rows are the checkpoint's interleaved gate/up, as its sender says.
 
     ``"halves"`` is vLLM's [gate | up]; ``None`` says nothing, which the expert loader takes as [gate | up] and an
-    MXFP8 parameter without a loader refuses. ``model.llm.*`` names are interleaved whatever this says."""
+    MXFP8 parameter without a loader refuses. Inkling 2's loader takes a w13 as its own interleaved form unless the
+    sender says ``"halves"``; elsewhere ``model.llm.*`` (Inkling 2 checkpoint) names are interleaved whatever this says.
+    """
     if w13_layout not in (None, "halves", "interleaved"):
         raise ValueError(f"w13_layout must be 'interleaved', 'halves' or None; got {w13_layout!r}")
     return w13_layout == "interleaved"
@@ -1306,16 +1308,16 @@ class WeightSyncExtension:
         from arctic_platform.inference.server.weight_sync.utils import _ShardAwareFusedWriter
 
         writer = _ShardAwareFusedWriter(model, self.device)
+        if w13_interleaved is None:
+            w13_interleaved = getattr(self, "_sync_w13_interleaved", False)
+        w13_halves = not w13_interleaved and getattr(self, "_sync_w13_halves", False)
         # vLLM's Inkling 2 loader takes only a whole checkpoint; this one loads the synced subset.
         inkling2 = None
         if type(model).__name__ == "Inkling2ForConditionalGeneration":
             from arctic_platform.inference.server.weight_sync.inkling2 import Inkling2SyncLoader
             from arctic_platform.inference.server.weight_sync.inkling2 import is_inkling2_model
 
-            inkling2 = Inkling2SyncLoader(model) if is_inkling2_model(model) else None
-        if w13_interleaved is None:
-            w13_interleaved = getattr(self, "_sync_w13_interleaved", False)
-        w13_halves = not w13_interleaved and getattr(self, "_sync_w13_halves", False)
+            inkling2 = Inkling2SyncLoader(model, w13_halves=w13_halves) if is_inkling2_model(model) else None
         mxfp8_experts = None  # built on the first expert source
         refuse_unplaced = not _rank_holds_part_of_the_model(self)
         verifier = maybe_current_broadcast_verifier()
@@ -1497,10 +1499,10 @@ class WeightSyncExtension:
           ``vllm_model.named_parameters()``
         - ``"hf"``: tensor names match the HuggingFace checkpoint layout
 
-        ``w13_layout`` is the layout of a fused ``experts.w13_weight``: ``"interleaved"`` (the checkpoint's gate/up
-        rows interleaved) or ``"halves"`` (vLLM's [gate | up]). By default it is interleaved for ``"hf"`` (an hf
-        export carries a fused w13 only as a checkpoint that fuses it, such as Inkling 2's) and [gate | up] otherwise;
-        ``model.llm.*`` (Inkling 2 checkpoint) names are interleaved on every path.
+        ``w13_layout`` is the sender's layout of a fused ``experts.w13_weight``: ``"interleaved"`` (the checkpoint's
+        gate/up rows interleaved) or ``"halves"`` (vLLM's [gate | up]); see :func:`_w13_interleaved`. The format
+        alone says nothing about it: unsaid, the expert loader takes a w13 as [gate | up], and Inkling 2's loader as
+        its own interleaved form.
 
         When ``envs.ARCTIC_INFERENCE_DUMP_PARAM_L2`` is set, the result also
         includes full-model and loaded-only per-parameter L2 values, the
@@ -1548,7 +1550,7 @@ class WeightSyncExtension:
         applied_source_l2_sq: float | None = None
         source_to_destinations: dict[str, list[str]] | None = None
         skipped_source_names: list[str] | None = None
-        self._sync_w13_interleaved = _w13_interleaved(w13_layout or ("interleaved" if weight_format == "hf" else None))
+        self._sync_w13_interleaved = _w13_interleaved(w13_layout)
         self._sync_w13_halves = w13_layout == "halves"
         if weight_format == "hf":
             path = "batched"

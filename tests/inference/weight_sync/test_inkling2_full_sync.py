@@ -233,9 +233,17 @@ def _served(model):
     return out
 
 
-def _sync(model, checkpoint, block=3, bf16=False):
+def _halves(checkpoint):
+    """*checkpoint* with every w13 (values, scales and BF16) in vLLM's [gate | up] halves instead of interleaved."""
+    return {
+        name: torch.cat((tensor[:, 0::2], tensor[:, 1::2]), dim=1) if ".w13_weight" in name else tensor
+        for name, tensor in checkpoint.items()
+    }
+
+
+def _sync(model, checkpoint, block=3, bf16=False, w13_halves=False):
     """Feed the tensors layer by layer as the broadcast receiver yields them: experts in blocks of whole experts."""
-    loader = Inkling2SyncLoader(model)
+    loader = Inkling2SyncLoader(model, w13_halves=w13_halves)
     for name, tensor in checkpoint.items():
         if name.endswith("#bf16") != bf16 or (bf16 and name.endswith("_scale")):
             continue
@@ -270,6 +278,19 @@ def test_unprocessed_experts_load_through_the_module_loaders(tp):
     model = _fresh(_checkpoint(1), process=False)
     _sync(model, _checkpoint(2))
     expected = _served(_fresh(_checkpoint(2), process=False))
+    for key, value in _served(model).items():
+        assert torch.equal(value.view(torch.uint8), expected[key].view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("process", [True, False], ids=["humming", "module-loaders"])
+@pytest.mark.parametrize("bf16", [False, True], ids=["mxfp8-wire", "bf16-wire"])
+def test_a_w13_its_sender_declares_as_halves_is_re_interleaved(tp, humming, process, bf16):
+    """A sender that declares vLLM's [gate | up] halves (``w13_layout="halves"``) gets the same served experts, values
+    and scales, as one sending the checkpoint's interleaved rows."""
+    tp(1, 2)
+    model = _fresh(_checkpoint(1), process=process)
+    _sync(model, _halves(_checkpoint(2)), bf16=bf16, w13_halves=True)
+    expected = _served(_fresh(_checkpoint(2), process=process))
     for key, value in _served(model).items():
         assert torch.equal(value.view(torch.uint8), expected[key].view(torch.uint8)), key
 
@@ -353,6 +374,30 @@ def test_load_batched_syncs_an_inkling2_sampler(tp, humming):
     assert skipped == [] and set(mappings) == {name for name, _ in sent} and loaded == len(sent)
     assert all(engine.blocks[name] == EXPERTS for name, _ in sent[1:])
     assert torch.equal(model.model.layers[0].mlp.gate.weight, gate)
+    expected = _served(_fresh(new, process=True))
+    for key, value in _served(model).items():
+        assert torch.equal(value.view(torch.uint8), expected[key].view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("w13_layout", [None, "interleaved", "halves"])
+def test_load_batched_hands_the_declared_w13_layout_to_the_inkling2_loader(tp, humming, w13_layout):
+    """The batched receive passes the sender's declared layout to the Inkling 2 loader; unsaid, a w13 is Inkling 2's
+    own interleaved form."""
+    from types import SimpleNamespace
+
+    receiver = pytest.importorskip("arctic_platform.inference.server.weight_sync.receiver")
+    tp(0, 2)
+    model = _fresh(_checkpoint(1), process=True)
+    new = _checkpoint(2)
+    sent = _halves(new) if w13_layout == "halves" else new
+    extension = SimpleNamespace(
+        device=torch.device("cpu"),
+        _sync_w13_interleaved=receiver._w13_interleaved(w13_layout),
+        _sync_w13_halves=w13_layout == "halves",
+    )
+    receiver.WeightSyncExtension._load_batched(
+        extension, model, _BlockEngine([(name, tensor) for name, tensor in sent.items() if not name.endswith("#bf16")])
+    )
     expected = _served(_fresh(new, process=True))
     for key, value in _served(model).items():
         assert torch.equal(value.view(torch.uint8), expected[key].view(torch.uint8)), key
