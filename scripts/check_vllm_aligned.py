@@ -74,13 +74,10 @@ def _sampler_settings(tensor_parallel: int) -> tuple[dict[str, str], dict]:
 
 def make_adapter(model: str, out: str, args: argparse.Namespace) -> None:
     """A random PEFT LoRA adapter on every projection the matching forward covers: ``A`` as PEFT starts it, ``B``
-    small but nonzero. ``out/trainer`` holds it as the trainer's text model names it, ``out/vllm`` as the engine's
-    architecture does: a multimodal checkpoint keeps its text layers under ``model.language_model``."""
+    small but nonzero."""
     import torch
     from peft import LoraConfig
     from peft import get_peft_model
-    from safetensors.torch import load_file
-    from safetensors.torch import save_file
     from transformers import AutoConfig
     from transformers import AutoModelForCausalLM
 
@@ -97,14 +94,7 @@ def make_adapter(model: str, out: str, args: argparse.Namespace) -> None:
         for name, parameter in peft_model.named_parameters():
             if "lora_B" in name:
                 parameter.normal_(std=0.01)
-    peft_model.save_pretrained(os.path.join(out, "trainer"))
-    peft_model.save_pretrained(os.path.join(out, "vllm"))
-    if getattr(config, "text_config", None) is not None:
-        path = os.path.join(out, "vllm", "adapter_model.safetensors")
-        tensors = load_file(path)
-        prefix = "base_model.model.model."
-        save_file({prefix + "language_model." + k[len(prefix) :] if k.startswith(prefix) else k: v
-                   for k, v in tensors.items()}, path)  # fmt: skip
+    peft_model.save_pretrained(out)
 
 
 def sample(model: str, out: str, args: argparse.Namespace) -> None:
@@ -146,7 +136,7 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
     if args.adapter:
         from vllm.lora.request import LoRARequest
 
-        lora_request = LoRARequest("check", 1, os.path.join(args.adapter, "vllm"))
+        lora_request = LoRARequest("check", 1, args.adapter)
     rows = []
     results = llm.generate(
         [{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False, lora_request=lora_request
@@ -198,7 +188,7 @@ def score(model: str, rows_path: str, out: str, args: argparse.Namespace) -> Non
     if args.adapter:
         from peft import PeftModel
 
-        loaded = PeftModel.from_pretrained(loaded, os.path.join(args.adapter, "trainer")).get_base_model()
+        loaded = PeftModel.from_pretrained(loaded, args.adapter).get_base_model()
     takes_loss_mask = getattr(loaded, "_vllm_aligned_takes_loss_mask", False)
 
     def forward(batch: list[dict]) -> torch.Tensor:
