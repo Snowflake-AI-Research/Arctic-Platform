@@ -75,8 +75,16 @@ def test_group_too_big_for_one_call_copies_its_root_into_every_fragment():
             assert group.is_shared == (len(group.rows) > 1)
     shared_fragments = [group for call in calls for group in call.groups if group.is_shared]
     assert len(shared_fragments) >= 2
-    roots_billed = sum(group.shared for group in shared_fragments)
-    assert roots_billed == 90 * len(shared_fragments)
+    for call in calls:
+        billed = sum(
+            (
+                group.shared + sum(lengths[row] - group.shared for row in group.rows)
+                if group.is_shared
+                else sum(lengths[row] for row in group.rows)
+            )
+            for group in call.groups
+        )
+        assert call.tokens == billed
 
 
 def test_row_too_long_for_a_root_and_its_continuation_is_left_unshared():

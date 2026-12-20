@@ -16,9 +16,9 @@
 """The on-prem server's model-call plan: every DP shard's packed calls for one request, planned together.
 
 Given a request's DP shards, :func:`plan_request_calls` plans each shard's calls with
-:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls. A shard carries its
-calls under :data:`CALL_PLAN_KEY` (the server sets it and the worker reads it, as the next PR wires up;
-:func:`require_unpacked_request` and :func:`request_prompt_group_ids` are likewise its entry points).
+:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls. The server
+attaches a shard's calls under :data:`CALL_PLAN_KEY` and the worker runs them; neither is wired to this module yet.
+:func:`require_unpacked_request` and :func:`request_prompt_group_ids` are the server's other entry points.
 
 A call's token budget is the job's ``mb_spec.max_tokens_per_mb``, else the request's ``max_token_len_per_gpu``,
 else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls, as many as the worker made
@@ -34,6 +34,7 @@ from typing import Sequence
 
 import torch
 
+from arctic_platform.common.packing import IGNORE_INDEX
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import shared_lengths
@@ -69,19 +70,16 @@ def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], 
     return None, steps
 
 
-def _valid_mask(batch: dict) -> torch.Tensor:
-    """The ``[B, S]`` real-token mask, read as DP balancing reads it: ``attention_mask``, else ``position_ids``."""
-    return token_validity_mask(batch).bool()
-
-
 def first_weighted_positions(batch: dict) -> Optional[list[int]]:
     """Each row's first position, in valid-token order, whose output a loss or caller reads; ``None`` if unknown.
 
-    That is the first nonzero cell of any loss mask (:func:`is_loss_weight_key`), which is in the predict-next frame,
-    and, with verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). A
-    row with neither reads nothing before its end.
+    That is the first nonzero cell of any loss mask (:func:`is_loss_weight_key`), which is in the predict-next frame;
+    one before the first scored ``labels`` cell, which is right whether the labels are shifted (logit ``t - 1``
+    scores ``labels[t]``) or already aligned to their logit, where it shares one token less than it could; and, with
+    verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). A row with
+    none of them reads nothing before its end. A batch with none of them at all gives ``None``, and shares nothing.
     """
-    valid = _valid_mask(batch)
+    valid = token_validity_mask(batch).bool()
     order = valid.long().cumsum(-1) - 1
     lengths = valid.sum(-1)
     first = None
@@ -91,6 +89,11 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
             weighted = weights.bool() & valid
             at = torch.where(weighted, order, lengths[:, None]).min(-1).values
             first = at if first is None else torch.minimum(first, at)
+    labels = batch.get("labels")
+    if torch.is_tensor(labels) and tuple(labels.shape) == tuple(valid.shape):
+        scored = (labels != IGNORE_INDEX) & valid
+        at = (torch.where(scored, order, lengths[:, None]).min(-1).values - 1).clamp(min=0)
+        first = at if first is None else torch.minimum(first, at)
     prompts = batch.get("prompts")
     if torch.is_tensor(prompts) and prompts.ndim == 2 and int(prompts.shape[1]) <= int(valid.shape[1]):
         at = (valid[:, : int(prompts.shape[1])].sum(-1) - 1).clamp(min=0)
@@ -103,7 +106,7 @@ def prompt_groups(batch: dict) -> Optional[list[list[int]]]:
     row, in first-seen order; ``None`` if the batch has neither."""
     prompts = batch.get("prompts")
     if not torch.is_tensor(prompts) or prompts.ndim != 2:
-        return id_groups(batch.get("prompt_group_ids"), int(_valid_mask(batch).shape[0]))
+        return id_groups(batch.get("prompt_group_ids"), int(token_validity_mask(batch).bool().shape[0]))
     by_ids = id_groups(batch.get("prompt_group_ids"), int(prompts.shape[0]))
     if by_ids is not None:
         return by_ids
@@ -149,7 +152,7 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     input_ids = batch.get("input_ids")
     if groups is None or first is None or not torch.is_tensor(input_ids):
         return None, None
-    valid = _valid_mask(batch)
+    valid = token_validity_mask(batch).bool()
     lengths = [int(n) for n in valid.sum(-1).tolist()]
     per_token = [input_ids] + [
         value
@@ -183,7 +186,7 @@ def require_unpacked_request(meta: dict) -> None:
 def plan_request_calls(shards: Sequence[dict], meta: dict, settings: CallPlanSettings) -> list[list[PlannedCall]]:
     """Every shard's call schedule for one request; ``shards`` are the per-worker ``[B, S]`` batches."""
     require_unpacked_request(meta)
-    lengths = [[int(n) for n in _valid_mask(shard).sum(-1).tolist()] for shard in shards]
+    lengths = [[int(n) for n in token_validity_mask(shard).bool().sum(-1).tolist()] for shard in shards]
     budget, min_calls = call_budget(settings, meta)
     groups = shared = None
     if settings.prefix_sharing:

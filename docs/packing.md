@@ -138,6 +138,7 @@ Context rules:
 - With no budget (`max_tokens_per_mb=None`) every shard gets exactly `min_calls` token-balanced calls, the gradient-accumulation count.
 - `prefix_sharing_alignment(model)` combines what each GatedDeltaNet mixer advertises through `PREFIX_ALIGNMENT_ATTR`: the least common multiple of the chunks and the largest minimum. Pass them to `shared_lengths` so a planned root is always a multiple of 64 and at least `kernel_size - 1`, which the per-layout GatedDeltaNet checks require.
 - `common/call_plan.py` turns a request into those inputs. Row lengths come from `token_validity_mask`, as DP balancing reads them. A group's shared length is also capped by the tokens its rows agree on (`input_ids`, `position_ids`, replayed `routed_experts`) and by one short of its shortest row, so every row keeps a continuation. A request that arrives packed (`cu_seqlens` on its meta) is refused.
+- A row's read positions come from its loss masks, one before its first scored `labels` cell, and verl's `prompts`; a batch with none of these shares nothing. A shard with no row that has valid tokens is refused, since it has no call to run in step with its peers; DP balancing can produce one when a request's all-pad rows land together, and the request then fails rather than running a call with nothing in it.
 
 ## What a worker receives
 

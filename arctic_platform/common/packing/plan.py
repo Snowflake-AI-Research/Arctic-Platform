@@ -377,8 +377,8 @@ def plan_calls(
     """Every shard's call schedule for one request: the same call count on every shard, padding where short.
 
     The count is the largest any shard needs on its own, or ``min_calls`` if that is more; a shard that needs fewer
-    splits to reach it, which costs nothing because the tokens are the same, and pads only when it runs out of things
-    to split. ``max_tokens_per_mb=None`` gives every shard ``min_calls`` calls of about equal tokens.
+    splits to reach it and pads only when it runs out of things to split. Splitting unshared rows keeps the tokens
+    the same; cutting a shared group bills its root once more per piece, traded for a narrower widest call. ``max_tokens_per_mb=None`` gives every shard ``min_calls`` calls of about equal tokens.
     """
     n_shards = len(shard_lengths)
     groups_of = shard_prompt_groups or [None] * n_shards

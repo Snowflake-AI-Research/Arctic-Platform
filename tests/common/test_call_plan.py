@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The server's request-wide model-call plan: budget, sharing, and what ``_split_batch`` attaches to each shard."""
+"""The request-wide model-call plan: budget, sharing, and every shard's call schedule."""
 
 import pytest
 import torch
@@ -74,6 +74,11 @@ def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell
     assert first_weighted_positions({**batch, "attention_mask_copy": loss_mask}) == [2, 1]
     del batch["prompts"]
     assert first_weighted_positions(batch) is None
+    # One before the first scored label: right for shifted labels, one token short for aligned ones.
+    labels = torch.full_like(batch["attention_mask"], -100)
+    labels[0, 3] = 8
+    labels[1, 2] = 8
+    assert first_weighted_positions({**batch, "labels": labels}) == [2, 0]
 
 
 def test_prompt_groups_come_from_group_ids_else_identical_prompts():
