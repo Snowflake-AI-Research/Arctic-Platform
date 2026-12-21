@@ -146,6 +146,89 @@ def validate_lm_head_targets(labels_flat, *, vocab_size: int) -> None:
         )
 
 
+def _is_peft_lora_linear(module) -> bool:
+    """Return whether ``module`` is a PEFT LoRA linear wrapper with adapter tables."""
+    return (
+        hasattr(module, "lora_A")
+        and hasattr(module, "lora_B")
+        and hasattr(module, "active_adapters")
+        and hasattr(module, "scaling")
+        and hasattr(module, "lora_dropout")
+        and (hasattr(module, "get_base_layer") or hasattr(module, "base_layer"))
+    )
+
+
+def active_lm_head_lora_parameters(lm_head) -> tuple[torch.Tensor, ...]:
+    """Return active unmerged LoRA parameter tensors on ``lm_head`` (empty if none)."""
+    if not _is_peft_lora_linear(lm_head):
+        return ()
+    if getattr(lm_head, "disable_adapters", False) or getattr(lm_head, "merged", False):
+        return ()
+    params: list[torch.Tensor] = []
+    for active_adapter in lm_head.active_adapters:
+        if active_adapter not in lm_head.lora_A or active_adapter not in lm_head.lora_B:
+            continue
+        lora_a = lm_head.lora_A[active_adapter]
+        lora_b = lm_head.lora_B[active_adapter]
+        params.append(lora_a.weight)
+        params.append(lora_b.weight)
+        if getattr(lora_b, "bias", None) is not None:
+            params.append(lora_b.bias)
+    return tuple(params)
+
+
+def extract_lm_head_lora_terms(lm_head, hidden_flat, *, vocab_limit: int | None = None):
+    """Extract base ``(weight, bias)`` and active low-rank ``((z, B), ...)`` terms from ``lm_head``.
+
+    For each active unmerged LoRA adapter, ``z = lora_A(dropout(x)) * scaling`` has shape ``[N, r]`` and
+    ``B = lora_B.weight[:vocab_limit]`` has shape ``[V, r]``. Computing ``z`` once outside the chunked autograd
+    ``Function`` keeps a single dropout mask across forward and backward and delegates ``lora_A`` / ``hidden``
+    gradients to standard PyTorch autograd, while letting the chunked kernel compute ``z @ B.T`` per tile without
+    ever materializing ``[N, V]`` logits or ``[V, H]`` adapter deltas.
+    """
+    if not _is_peft_lora_linear(lm_head):
+        weight = lm_head.weight[:vocab_limit] if vocab_limit is not None else lm_head.weight
+        bias = getattr(lm_head, "bias", None)
+        if bias is not None and vocab_limit is not None:
+            bias = bias[:vocab_limit]
+        return weight, bias, ()
+
+    base_layer = lm_head.get_base_layer() if hasattr(lm_head, "get_base_layer") else lm_head.base_layer
+    base_weight = base_layer.weight[:vocab_limit] if vocab_limit is not None else base_layer.weight
+    combined_bias = getattr(base_layer, "bias", None)
+    if combined_bias is not None and vocab_limit is not None:
+        combined_bias = combined_bias[:vocab_limit]
+
+    if getattr(lm_head, "disable_adapters", False):
+        if getattr(lm_head, "merged", False):
+            lm_head.unmerge()
+        return base_weight, combined_bias, ()
+    if getattr(lm_head, "merged", False):
+        return base_weight, combined_bias, ()
+
+    lora_terms: list[tuple[torch.Tensor, torch.Tensor]] = []
+    lora_variant = getattr(lm_head, "lora_variant", {}) or {}
+    for active_adapter in lm_head.active_adapters:
+        if active_adapter not in lm_head.lora_A:
+            continue
+        if active_adapter in lora_variant:
+            raise NotImplementedError(
+                f"LoRA variant for adapter {active_adapter!r} is not supported on chunked lm_head"
+            )
+        lora_a = lm_head.lora_A[active_adapter]
+        lora_b = lm_head.lora_B[active_adapter]
+        dropout = lm_head.lora_dropout[active_adapter]
+        scaling = lm_head.scaling[active_adapter]
+        x_lora = lm_head._cast_input_dtype(hidden_flat, lora_a.weight.dtype)
+        z = lora_a(dropout(x_lora)) * scaling
+        b_weight = lora_b.weight[:vocab_limit] if vocab_limit is not None else lora_b.weight
+        lora_terms.append((z, b_weight))
+        if getattr(lora_b, "bias", None) is not None:
+            b_bias = (lora_b.bias[:vocab_limit] if vocab_limit is not None else lora_b.bias) * scaling
+            combined_bias = b_bias if combined_bias is None else (combined_bias + b_bias)
+    return base_weight, combined_bias, tuple(lora_terms)
+
+
 # TODO: replace ``SequenceChunkedLogProbFn`` with an OSS kernel such as
 # LigerFusedLinearCrossEntropy once it is a viable drop-in for DSS per-token
 # logprob output.
@@ -206,6 +289,7 @@ def _get_sequence_chunked_logprob_fn():
             action_masks=None,
             group_token_ids=None,
             softcap=None,
+            *lora_flat,
         ):
             if hidden.dim() != 2 or weight.dim() != 2:
                 raise ValueError(
@@ -224,6 +308,23 @@ def _get_sequence_chunked_logprob_fn():
                 raise ValueError("hidden/weight H mismatch")
             if token_chunk_size <= 0 or vocab_chunk_size <= 0:
                 raise ValueError("chunk sizes must be positive")
+            if len(lora_flat) % 2 != 0:
+                raise ValueError("lora_flat must contain alternating (z, b) tensor pairs")
+            lora_pairs = tuple((lora_flat[i], lora_flat[i + 1]) for i in range(0, len(lora_flat), 2))
+            for z_tensor, b_tensor in lora_pairs:
+                if z_tensor.dim() != 2 or b_tensor.dim() != 2:
+                    raise ValueError(
+                        f"expected lora (z [N,r], b [V,r]), got {tuple(z_tensor.shape)} and {tuple(b_tensor.shape)}"
+                    )
+                if (
+                    z_tensor.shape[0] != n_tokens
+                    or b_tensor.shape[0] != vocab_size
+                    or z_tensor.shape[1] != b_tensor.shape[1]
+                ):
+                    raise ValueError(
+                        f"lora shape mismatch: z={tuple(z_tensor.shape)}, b={tuple(b_tensor.shape)} "
+                        f"for N={n_tokens}, V={vocab_size}"
+                    )
 
             device = hidden.device
             labels = labels.to(torch.long)
@@ -263,8 +364,18 @@ def _get_sequence_chunked_logprob_fn():
                         logits_chunk = hidden_chunk.float() @ weight_chunk.float().t()
                     else:
                         logits_chunk = hidden_chunk @ weight_chunk.t()
+                    for z_tensor, b_tensor in lora_pairs:
+                        z_chunk = z_tensor[start:end]
+                        b_chunk = b_tensor[vocab_start:vocab_end]
+                        if fp32_lm_head:
+                            logits_chunk = logits_chunk + (z_chunk.float() @ b_chunk.float().t())
+                        else:
+                            logits_chunk = logits_chunk + (z_chunk.to(b_chunk.dtype) @ b_chunk.t())
                     if bias is not None:
-                        logits_chunk = logits_chunk + bias[vocab_start:vocab_end].to(logits_chunk.dtype)
+                        bias_chunk = bias[vocab_start:vocab_end]
+                        logits_chunk = logits_chunk + (
+                            bias_chunk.float() if fp32_lm_head else bias_chunk.to(logits_chunk.dtype)
+                        )
                     capped_logits, _ = softcap_logits(logits_chunk.to(torch.float32), softcap)
                     scaled_logits = capped_logits * inv_t_chunk
                     apply_lm_head_action_masks_(
@@ -296,12 +407,15 @@ def _get_sequence_chunked_logprob_fn():
                 logprobs[start:end] = -torch.nn.functional.softplus(others_minus_target_chunk)
 
             # save_for_backward only takes tensors, so signal bias presence via
-            # an attribute and append bias to the saved tuple when present.
+            # an attribute and append bias and LoRA tensors to the saved tuple.
             saved: tuple[torch.Tensor, ...] = (hidden, weight, labels, inv_temperature, logz, others_minus_target)
             if bias is not None:
                 saved = saved + (bias,)
+            if lora_flat:
+                saved = saved + tuple(lora_flat)
             ctx.save_for_backward(*saved)
             ctx.has_bias = bias is not None
+            ctx.num_lora_pairs = len(lora_pairs)
             ctx.action_masks = action_masks
             ctx.token_chunk_size = token_chunk_size
             ctx.vocab_chunk_size = vocab_chunk_size
@@ -316,7 +430,12 @@ def _get_sequence_chunked_logprob_fn():
         def backward(ctx, grad_logprobs, grad_group_log_probs=None):
             saved = ctx.saved_tensors
             hidden, weight, labels, inv_temperature, logz, others_minus_target = saved[:6]
-            bias = saved[6] if ctx.has_bias else None
+            offset = 6
+            bias = saved[offset] if ctx.has_bias else None
+            if ctx.has_bias:
+                offset += 1
+            num_lora_pairs: int = ctx.num_lora_pairs
+            lora_pairs = tuple((saved[offset + 2 * i], saved[offset + 2 * i + 1]) for i in range(num_lora_pairs))
             token_chunk_size: int = ctx.token_chunk_size
             vocab_chunk_size: int = ctx.vocab_chunk_size
             fp32_lm_head: bool = ctx.fp32_lm_head
@@ -328,10 +447,24 @@ def _get_sequence_chunked_logprob_fn():
             vocab_size = weight.shape[0]
 
             # Sum the tiles in fp32 even when the projection runs in bf16: a bf16 running sum rounds once per
-            # tile. We cast back to input dtypes once on return.
-            grad_hidden = torch.zeros_like(hidden, dtype=torch.float32)
-            grad_weight = torch.zeros_like(weight, dtype=torch.float32)
-            grad_bias = torch.zeros_like(bias, dtype=torch.float32) if bias is not None else None
+            # tile. Skip buffers and GEMMs for frozen inputs (e.g. frozen base weight when training lm_head LoRA).
+            need_hidden = ctx.needs_input_grad[0]
+            need_weight = ctx.needs_input_grad[1]
+            need_bias = bias is not None and ctx.needs_input_grad[4]
+            need_lora_z = tuple(ctx.needs_input_grad[11 + 2 * i] for i in range(num_lora_pairs))
+            need_lora_b = tuple(ctx.needs_input_grad[11 + 2 * i + 1] for i in range(num_lora_pairs))
+
+            grad_hidden = torch.zeros_like(hidden, dtype=torch.float32) if need_hidden else None
+            grad_weight = torch.zeros_like(weight, dtype=torch.float32) if need_weight else None
+            grad_bias = torch.zeros_like(bias, dtype=torch.float32) if need_bias else None
+            grad_zs = [
+                torch.zeros_like(lora_pairs[i][0], dtype=torch.float32) if need_lora_z[i] else None
+                for i in range(num_lora_pairs)
+            ]
+            grad_bs = [
+                torch.zeros_like(lora_pairs[i][1], dtype=torch.float32) if need_lora_b[i] else None
+                for i in range(num_lora_pairs)
+            ]
 
             for start in range(0, n_tokens, token_chunk_size):
                 end = min(start + token_chunk_size, n_tokens)
@@ -356,9 +489,18 @@ def _get_sequence_chunked_logprob_fn():
                     h_proj = hidden_chunk.float() if fp32_lm_head else hidden_chunk
                     w_proj = weight_chunk.float() if fp32_lm_head else weight_chunk
                     logits_chunk = h_proj @ w_proj.t()
+                    for z_tensor, b_tensor in lora_pairs:
+                        z_chunk = z_tensor[start:end]
+                        b_chunk = b_tensor[vocab_start:vocab_end]
+                        if fp32_lm_head:
+                            logits_chunk = logits_chunk + (z_chunk.float() @ b_chunk.float().t())
+                        else:
+                            logits_chunk = logits_chunk + (z_chunk.to(b_chunk.dtype) @ b_chunk.t())
                     if bias is not None:
                         bias_chunk = bias[vocab_start:vocab_end]
-                        logits_chunk = logits_chunk + (bias_chunk.float() if fp32_lm_head else bias_chunk)
+                        logits_chunk = logits_chunk + (
+                            bias_chunk.float() if fp32_lm_head else bias_chunk.to(logits_chunk.dtype)
+                        )
                     capped_logits, squashed = softcap_logits(logits_chunk.to(torch.float32), softcap)
                     scaled_logits = capped_logits * inv_t_chunk
                     apply_lm_head_action_masks_(
@@ -395,15 +537,43 @@ def _get_sequence_chunked_logprob_fn():
                     if squashed is not None:
                         grad_logits = grad_logits * (1 - squashed * squashed)
 
-                    grad_logits_proj = grad_logits.to(w_proj.dtype)
-                    grad_hidden[start:end].add_(grad_logits_proj @ w_proj)
-                    grad_weight[vocab_start:vocab_end].add_(grad_logits_proj.t() @ h_proj)
+                    if need_hidden or need_weight:
+                        grad_logits_proj = grad_logits.to(w_proj.dtype)
+                        if need_hidden:
+                            assert grad_hidden is not None
+                            grad_hidden[start:end].add_(grad_logits_proj @ w_proj)
+                        if need_weight:
+                            assert grad_weight is not None
+                            grad_weight[vocab_start:vocab_end].add_(grad_logits_proj.t() @ h_proj)
                     if grad_bias is not None:
                         grad_bias[vocab_start:vocab_end].add_(grad_logits.sum(dim=0))
+                    for i, (z_tensor, b_tensor) in enumerate(lora_pairs):
+                        if not (need_lora_z[i] or need_lora_b[i]):
+                            continue
+                        z_chunk = z_tensor[start:end]
+                        b_chunk = b_tensor[vocab_start:vocab_end]
+                        b_proj = b_chunk.float() if fp32_lm_head else b_chunk
+                        z_proj = z_chunk.float() if fp32_lm_head else z_chunk.to(b_proj.dtype)
+                        grad_logits_lora = (
+                            grad_logits
+                            if (fp32_lm_head or b_proj.dtype == torch.float32)
+                            else grad_logits.to(b_proj.dtype)
+                        )
+                        if need_lora_z[i]:
+                            assert grad_zs[i] is not None
+                            grad_zs[i][start:end].add_(grad_logits_lora @ b_proj)
+                        if need_lora_b[i]:
+                            assert grad_bs[i] is not None
+                            grad_bs[i][vocab_start:vocab_end].add_(grad_logits_lora.t() @ z_proj)
+
+            grad_lora: list[torch.Tensor | None] = []
+            for i, (z_tensor, b_tensor) in enumerate(lora_pairs):
+                grad_lora.append(grad_zs[i].to(z_tensor.dtype) if grad_zs[i] is not None else None)
+                grad_lora.append(grad_bs[i].to(b_tensor.dtype) if grad_bs[i] is not None else None)
 
             return (
-                grad_hidden.to(hidden.dtype),
-                grad_weight.to(weight.dtype),
+                grad_hidden.to(hidden.dtype) if grad_hidden is not None else None,
+                grad_weight.to(weight.dtype) if grad_weight is not None else None,
                 None,
                 None,
                 grad_bias.to(bias.dtype) if grad_bias is not None else None,
@@ -413,6 +583,7 @@ def _get_sequence_chunked_logprob_fn():
                 None,
                 None,
                 None,
+                *grad_lora,
             )
 
     return SequenceChunkedLogProbFn
@@ -502,6 +673,7 @@ def chunked_lm_head_logprobs(
     action_masks=None,
     group_token_ids=None,
     softcap: float | None = None,
+    lora_terms=(),
 ):
     """Per-token and optional grouped log probabilities via tiled matmuls.
 
@@ -509,6 +681,8 @@ def chunked_lm_head_logprobs(
     a 1-D token axis. When ``group_token_ids`` is present, returns
     ``(logprobs [B,S], group_log_probs [B,S,M+1])``. ``softcap`` applies
     Gemma's ``final_logit_softcapping`` to the logits before temperature.
+    ``lora_terms`` is an optional sequence of ``(z [B*S, r], B [V, r])`` pairs
+    from active unmerged LoRA adapters on ``lm_head``.
     """
     import torch
 
@@ -543,6 +717,10 @@ def chunked_lm_head_logprobs(
     )
 
     inv_temperature = inv_temperature_for_tokens(temperature, batch_size, seq_len, hidden_states.device)
+    flat_lora_args = []
+    for z_tensor, b_tensor in lora_terms:
+        flat_lora_args.append(z_tensor.reshape(n_tokens, -1).contiguous())
+        flat_lora_args.append(b_tensor)
 
     fn = _get_sequence_chunked_logprob_fn()
     outputs = fn.apply(
@@ -557,6 +735,7 @@ def chunked_lm_head_logprobs(
         lm_head_action_masks,
         group_token_ids,
         float(softcap) if softcap else None,
+        *flat_lora_args,
     )
     if group_token_ids is None:
         return outputs.reshape(batch_size, seq_len)
@@ -712,12 +891,16 @@ def enable_chunked_lm_head_logprobs(
         if group_token_ids is not None:
             group_token_ids = group_token_ids[:, slice_indices]
 
+        base_weight, combined_bias, lora_terms = extract_lm_head_lora_terms(
+            self.lm_head,
+            hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous(),
+        )
         outputs = {
             "logprobs": chunked_lm_head_logprobs(
                 hidden_states,
-                self.lm_head.weight,
+                base_weight,
                 labels,
-                bias=getattr(self.lm_head, "bias", None),
+                bias=combined_bias,
                 temperature=temperature,
                 token_chunk_size=self._dss_chunked_lm_head_token_chunk_size,
                 vocab_chunk_size=self._dss_chunked_lm_head_vocab_chunk_size,
@@ -725,6 +908,7 @@ def enable_chunked_lm_head_logprobs(
                 action_masks=action_masks,
                 group_token_ids=group_token_ids,
                 softcap=self._dss_chunked_lm_head_softcap,
+                lora_terms=lora_terms,
             )
         }
         if group_token_ids is not None:
@@ -762,7 +946,10 @@ def enable_fp32_lm_head(model) -> None:
     lm_head = getattr(model, "lm_head", None)
     if lm_head is None:
         raise ValueError("fp32_lm_head requires model.lm_head")
-    old_forward = lm_head.forward
+    target = (
+        lm_head.get_base_layer() if _is_peft_lora_linear(lm_head) and hasattr(lm_head, "get_base_layer") else lm_head
+    )
+    old_forward = target.forward
 
     def fp32_forward(self, hidden_states):
         bias = getattr(self, "bias", None)
@@ -772,8 +959,9 @@ def enable_fp32_lm_head(model) -> None:
             bias.float() if bias is not None else None,
         )
 
-    lm_head.forward = types.MethodType(fp32_forward, lm_head)
-    lm_head._dss_fp32_lm_head_old_forward = old_forward
+    target.forward = types.MethodType(fp32_forward, target)
+    target._dss_fp32_lm_head_old_forward = old_forward
+    target._dss_fp32_lm_head = True
     lm_head._dss_fp32_lm_head = True
 
     liger_module = _liger_patched_module(model)

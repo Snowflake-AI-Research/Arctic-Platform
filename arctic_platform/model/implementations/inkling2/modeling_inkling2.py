@@ -739,11 +739,22 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
         return self.lm_head
 
     def _logits(self, hidden):
+        from arctic_platform.model.implementations.gpu.lm_head import extract_lm_head_lora_terms
+
         vocab = self.config.unpadded_vocab_size or self.vocab_size
-        weight = self.lm_head.weight[:vocab]
-        if self._inkling2_fp32_lm_head:
-            hidden, weight = hidden.float(), weight.float()
-        return softcap(F.linear(hidden, weight).float(), self.config.final_logit_softcapping)
+        hidden_flat = hidden.reshape(-1, hidden.shape[-1]).contiguous()
+        weight, bias, lora_terms = extract_lm_head_lora_terms(self.lm_head, hidden_flat, vocab_limit=vocab)
+        h_in, w_in = (hidden.float(), weight.float()) if self._inkling2_fp32_lm_head else (hidden, weight)
+        logits = F.linear(h_in, w_in)
+        for z_tensor, b_tensor in lora_terms:
+            z_reshaped = z_tensor.reshape(*hidden.shape[:-1], -1)
+            if self._inkling2_fp32_lm_head:
+                logits = logits + F.linear(z_reshaped.float(), b_tensor.float())
+            else:
+                logits = logits + F.linear(z_reshaped.to(b_tensor.dtype), b_tensor)
+        if bias is not None:
+            logits = logits + (bias.float() if self._inkling2_fp32_lm_head else bias.to(logits.dtype))
+        return softcap(logits.float(), self.config.final_logit_softcapping)
 
     def forward(
         self,
@@ -817,11 +828,19 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
             temperature = slice_temperature_for_logits_to_keep(temperature, columns)
             if group_token_ids is not None:
                 group_token_ids = group_token_ids[:, columns]
+        from arctic_platform.model.implementations.gpu.lm_head import extract_lm_head_lora_terms
+
         vocab = self.config.unpadded_vocab_size or self.vocab_size
+        base_weight, combined_bias, lora_terms = extract_lm_head_lora_terms(
+            self.lm_head,
+            hidden.reshape(-1, hidden.shape[-1]).contiguous(),
+            vocab_limit=vocab,
+        )
         logprobs = chunked_lm_head_logprobs(
             hidden,
-            self.lm_head.weight[:vocab],
+            base_weight,
             labels,
+            bias=combined_bias,
             token_chunk_size=chunk_size,
             vocab_chunk_size=8192,
             fp32_lm_head=self._inkling2_fp32_lm_head,
@@ -829,6 +848,7 @@ class Inkling2ForCausalLMPrimeRL(PreTrainedModelPrimeRL, GenerationMixin):
             action_masks=action_masks if dss_compute_logprobs else None,
             group_token_ids=group_token_ids if dss_compute_logprobs else None,
             softcap=self.config.final_logit_softcapping,
+            lora_terms=lora_terms,
         )
         if dss_compute_logprobs:
             if group_token_ids is not None:

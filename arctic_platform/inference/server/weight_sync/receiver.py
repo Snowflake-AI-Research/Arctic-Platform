@@ -329,6 +329,9 @@ def _remap_lora_key(name: str, served_prefix: str) -> str:
         if body.startswith(trainer_root):
             body = served_prefix + body[len(trainer_root):]
             break
+    else:
+        if served_prefix.endswith("model.") and body.startswith("lm_head."):
+            body = served_prefix[: -len("model.")] + body
     return head + body
 
 
