@@ -33,6 +33,7 @@ One rerank call is one Cortex generate request with one prompt per document (or 
 
 import asyncio
 import math
+import signal
 import time
 import uuid
 from pathlib import Path
@@ -496,13 +497,27 @@ class RerankerProxy:
             await self._cancel_created_job()
 
 
+async def serve(proxy: RerankerProxy) -> None:
+    """Run the proxy until SIGINT or SIGTERM, then cancel the job it created."""
+    # Installed here rather than left to Python: a process started in the background of a
+    # non-interactive shell inherits SIGINT ignored, and SIGTERM would kill it without the cancel.
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, task.cancel)
+    await proxy.run()
+
+
 def main() -> None:
     from prime_rl.utils.config import cli
     from prime_rl.utils.process import set_proc_title
 
     config = cli(CortexRerankerProxyConfig)
     set_proc_title("Reranker")
-    asyncio.run(RerankerProxy(config).run())
+    try:
+        asyncio.run(serve(RerankerProxy(config)))
+    except asyncio.CancelledError:
+        pass
 
 
 if __name__ == "__main__":

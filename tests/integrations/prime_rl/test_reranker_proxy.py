@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
+import signal
 
 import aiohttp
 import jinja2
@@ -39,6 +41,7 @@ from arctic_platform.integrations.prime_rl.reranker import RerankRenderer
 from arctic_platform.integrations.prime_rl.reranker import RerankRequestError
 from arctic_platform.integrations.prime_rl.reranker import next_token_score
 from arctic_platform.integrations.prime_rl.reranker import reranker_job_body
+from arctic_platform.integrations.prime_rl.reranker import serve
 from arctic_platform.integrations.prime_rl.reranker import sigmoid
 from arctic_platform.integrations.prime_rl.reranker import truncate
 from arctic_platform.testing_utils import get_unique_port_number
@@ -391,6 +394,23 @@ def test_job_body_serves_the_staged_weights_with_an_fp32_lm_head():
         "inference_config"
     ]["vllm_config"]
     assert vllm_config["extra_engine_kwargs"] == {"max_num_batched_tokens": 32768, "dtype": "float32"}
+
+
+def test_sigterm_stops_the_proxy_through_its_cleanup():
+    cleaned_up = []
+
+    class Proxy:
+        async def run(self) -> None:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)  # the job cancel awaits too
+                cleaned_up.append(True)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(serve(Proxy()))
+    assert cleaned_up == [True]
 
 
 def test_config_needs_exactly_one_job_source():
