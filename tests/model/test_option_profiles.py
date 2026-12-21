@@ -113,7 +113,10 @@ LOADER_FIELD_OVERRIDES: dict[str, dict[str, str | None]] = {
     "glm5_next": {"attention.sparse_mla": "ModelSpec.attn_implementation"},
     "inkling": {"peft": "ModelSpec.patches.peft", "checkpointing.targets": None},
     "inkling2": {"peft": "ModelSpec.patches.peft", "checkpointing.targets": None},
-    "model_contract": {"checkpointing.freq": "activation_checkpointing"},
+    "model_contract": {
+        "checkpointing.freq": "activation_checkpointing",
+        "peft": "peft",
+    },
 }
 
 _MODEL_SPEC_PREFIX = "ModelSpec."
@@ -147,7 +150,10 @@ _LOADER_OPTIONS_PREFIX = "loader_options."
 
 def _huggingface_field_exists(path: str | None) -> bool:
     if path is not None and path.startswith(_LOADER_OPTIONS_PREFIX):
-        return _field_exists(loader_mod._LOADERS[HUGGINGFACE].options, path.removeprefix(_LOADER_OPTIONS_PREFIX))
+        return _field_exists(
+            loader_mod._LOADERS[HUGGINGFACE].options,
+            path.removeprefix(_LOADER_OPTIONS_PREFIX),
+        )
     return _field_exists(ModelSpec, path)
 
 
@@ -211,7 +217,10 @@ def test_supports_exactly_when_loader_field_exists(name):
 @pytest.mark.parametrize("name", sorted(loader_mod._LOADERS))
 def test_attention_backend_is_supported_through_model_spec(name):
     """Every loader accepts ``ModelSpec.attn_implementation``."""
-    assert _mapped_path(name, "attention.backend") in ("attn_implementation", "ModelSpec.attn_implementation")
+    assert _mapped_path(name, "attention.backend") in (
+        "attn_implementation",
+        "ModelSpec.attn_implementation",
+    )
     assert settle(name)["attention.backend"].status == SUPPORTS
 
 

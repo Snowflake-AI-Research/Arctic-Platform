@@ -66,17 +66,35 @@ def test_toy_manifest_is_valid_and_on_contract():
         (dict(name="toy-hybrid-moe"), "String should match pattern"),
         (dict(layer_types={"full_attention": "vendor:attention"}), "must be one of"),
         (dict(sampler=None), "requires a [sampler] table"),
-        (dict(capabilities=dict(expert_parallel=False, max_expert_parallel=2)), "requires expert_parallel"),
-        (dict(capabilities=dict(training=False, sampling=False)), "training, sampling or both"),
+        (
+            dict(capabilities=dict(expert_parallel=False, max_expert_parallel=2)),
+            "requires expert_parallel",
+        ),
+        (
+            dict(capabilities=dict(training=False, sampling=False)),
+            "training, sampling or both",
+        ),
         (dict(unknown_key=1), "Extra inputs are not permitted"),
-        (dict(sublayer_types={"conv": "plugin"}), "in both layer_types and sublayer_types"),
+        (
+            dict(sublayer_types={"conv": "plugin"}),
+            "in both layer_types and sublayer_types",
+        ),
         (dict(sublayer_types={"k_conv": "none"}), "must be one of"),
         (
-            dict(checkpoint=dict(layer_pattern=r"^model\.layers\."), sampler=PLUGIN.manifest.sampler.model_dump()),
+            dict(
+                checkpoint=dict(layer_pattern=r"^model\.layers\."),
+                sampler=PLUGIN.manifest.sampler.model_dump(),
+            ),
             "exactly one group",
         ),
-        (dict(profiles={"p": {"inference": {"tokenizer_mode": "slow"}}}), "sets sampler requirements"),
-        (dict(sampler=dict(vllm_architecture="A", env={"X": "1"})), "Extra inputs are not permitted"),
+        (
+            dict(profiles={"p": {"inference": {"tokenizer_mode": "slow"}}}),
+            "sets sampler requirements",
+        ),
+        (
+            dict(sampler=dict(vllm_architecture="A", env={"X": "1"})),
+            "Extra inputs are not permitted",
+        ),
     ],
 )
 def test_manifest_rejects(overrides, message):
@@ -160,10 +178,19 @@ def test_binding_rejects_a_layer_type_on_a_module_without_mix():
 def test_admission_accepts_what_the_manifest_and_config_support():
     config = ToyHybridMoEConfig()
     check_job_request(PLUGIN, config, JobRequest(sp_size=2, ep_size=4, router_replay=True))
-    check_job_request(PLUGIN, config, JobRequest(job_type="sampling", inference=dict(tensor_parallel_size=2)))
+    check_job_request(
+        PLUGIN,
+        config,
+        JobRequest(job_type="sampling", inference=dict(tensor_parallel_size=2)),
+    )
     check_job_request(PLUGIN, config, JobRequest(sp_size=2, options=dict(short_conv_kernel="loop")))
     # A job may restate a requirement, and tunes everything else.
-    tunables = dict(enforce_eager=True, max_num_seqs=8, gpu_memory_utilization=0.5, max_model_len=4096)
+    tunables = dict(
+        enforce_eager=True,
+        max_num_seqs=8,
+        gpu_memory_utilization=0.5,
+        max_model_len=4096,
+    )
     check_job_request(PLUGIN, config, JobRequest(job_type="sampling", inference=tunables))
 
 
@@ -176,15 +203,31 @@ def test_admission_accepts_what_the_manifest_and_config_support():
         (JobRequest(ep_size=8), "exceeds max_expert_parallel 4"),
         (JobRequest(peft=True), "does not declare peft"),
         (
-            JobRequest(job_type="sampling", router_replay=True, inference=dict(enable_prefix_caching=0)),
+            JobRequest(
+                job_type="sampling",
+                router_replay=True,
+                inference=dict(enable_prefix_caching=0),
+            ),
             "needs prefix caching on",
         ),
-        (JobRequest(job_type="sampling", inference=dict(enforce_eager=False)), "the plugin requires True"),
-        (JobRequest(job_type="sampling", inference=dict(model_runner="v2")), "set only by the plugin's manifest"),
+        (
+            JobRequest(job_type="sampling", inference=dict(enforce_eager=False)),
+            "the plugin requires True",
+        ),
+        (
+            JobRequest(job_type="sampling", inference=dict(model_runner="v2")),
+            "set only by the plugin's manifest",
+        ),
         (JobRequest(profile="h100"), "has no profile 'h100'"),
         (JobRequest(options=dict(kernel="fast")), "has no options \\['kernel'\\]"),
-        (JobRequest(options=dict(short_conv_kernel="tiled")), "Input should be 'loop' or 'fused'"),
-        (JobRequest(sp_size=2, options=dict(short_conv_kernel="fused")), "cannot run with sequence parallelism"),
+        (
+            JobRequest(options=dict(short_conv_kernel="tiled")),
+            "Input should be 'loop' or 'fused'",
+        ),
+        (
+            JobRequest(sp_size=2, options=dict(short_conv_kernel="fused")),
+            "cannot run with sequence parallelism",
+        ),
     ],
 )
 def test_admission_rejects(request_, reason):
@@ -205,7 +248,9 @@ def test_admission_checks_the_config_not_just_the_manifest():
 def test_discovery_by_entry_point(monkeypatch):
     entry = SimpleNamespace(value="toy_hybrid_moe:PLUGIN")
     monkeypatch.setattr(
-        plugin_module, "entry_points", lambda group: [entry] if group == "arctic_platform.model_plugins" else []
+        plugin_module,
+        "entry_points",
+        lambda group: [entry] if group == "arctic_platform.model_plugins" else [],
     )
     plugins = discover_plugins()
     assert list(plugins) == ["custom/example/toy-hybrid-moe"]
@@ -230,7 +275,11 @@ def test_sublayers_are_bound_and_counted_like_layers():
 
 def test_admission_reads_config_dependent_constraints_from_the_plugin():
     with pytest.raises(AdmissionError, match="does not implement attention_value_conv"):
-        check_job_request(PLUGIN, ToyHybridMoEConfig(attention_value_conv=True), JobRequest(job_type="sampling"))
+        check_job_request(
+            PLUGIN,
+            ToyHybridMoEConfig(attention_value_conv=True),
+            JobRequest(job_type="sampling"),
+        )
 
 
 def test_sampler_launch_applies_requirements_and_the_prefix_caching_rule():
@@ -269,7 +318,11 @@ def test_router_replay_capture_needs_a_sampler_that_declares_prefix_caching():
     with pytest.raises(AdmissionError, match="router replay capture needs prefix caching"):
         check_job_request(plugin, config, JobRequest(job_type="sampling", router_replay=True))
     with pytest.raises(AdmissionError, match="does not declare prefix_caching"):
-        check_job_request(plugin, config, JobRequest(job_type="sampling", inference=dict(enable_prefix_caching=True)))
+        check_job_request(
+            plugin,
+            config,
+            JobRequest(job_type="sampling", inference=dict(enable_prefix_caching=True)),
+        )
 
 
 def test_marks_resolve_outer_to_inner_and_feed_the_platform_attributes():
@@ -285,7 +338,10 @@ def test_marks_resolve_outer_to_inner_and_feed_the_platform_attributes():
     from arctic_platform.model_plugin import skip_weight_sync
 
     assert marks.KEEP_FP32_ATTR == KEEP_FP32_ATTR
-    model = nn.Sequential(nn.Linear(4, 4), mark(nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4)), dtype="fp32"))
+    model = nn.Sequential(
+        nn.Linear(4, 4),
+        mark(nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4)), dtype="fp32"),
+    )
     mark(model[1][1], weight_decay=True)
     mark(model[0], lora_target=True)
     skip_weight_sync(model[1][1].weight)
@@ -329,7 +385,13 @@ def test_marks_follow_tied_weights_and_survive_the_meta_build():
         tensor_marks(tied)
 
     with torch.device("meta"):
-        model = nn.ModuleDict(dict(embed=nn.Embedding(8, 4), head=nn.Linear(4, 8, bias=False), out=nn.Linear(4, 4)))
+        model = nn.ModuleDict(
+            dict(
+                embed=nn.Embedding(8, 4),
+                head=nn.Linear(4, 8, bias=False),
+                out=nn.Linear(4, 4),
+            )
+        )
     model.head.weight = model.embed.weight
     mark(model.out.weight, dtype="fp32")
     materialize(model, "cpu", torch.bfloat16)
@@ -367,8 +429,14 @@ def test_static_tier_refuses_platform_imports_outside_the_public_api(tmp_path, m
     from private_import_plugin import build
 
     plugin = dataclasses.replace(PLUGIN, build_model=build)
-    with pytest.raises(AssertionError, match=r"modeling\.py:2: arctic_platform\.model_plugin\.attention"):
-        conformance.check_static(plugin, conformance.load_conformance_spec(TOY_PLUGIN_ROOT / "conformance.toml"))
+    with pytest.raises(
+        AssertionError,
+        match=r"modeling\.py:2: arctic_platform\.model_plugin\.attention",
+    ):
+        conformance.check_static(
+            plugin,
+            conformance.load_conformance_spec(TOY_PLUGIN_ROOT / "conformance.toml"),
+        )
 
 
 def _toy_spec():
@@ -442,3 +510,248 @@ def test_attention_kv_head_replication_admission():
     glimmer_info = ParallelismInfo(layer_types=("full_attention",), heads={"full_attention": (32, 2)})
     for sp in (2, 4, 8):
         mixer.validate_sp(glimmer_info, sp)
+
+
+def test_builtin_manifest_discovery_and_optional_runtime_release():
+    """``builtin/*`` manifests omit ``runtime_release``, declare ``[media]`` & ``vllm_architectures``,
+    and load via ``builtin_manifests()`` without importing torch."""
+    import subprocess
+    import sys
+
+    from arctic_platform.model_plugin.manifest import PluginManifest
+    from arctic_platform.model_plugin.manifest import builtin_manifests
+
+    manifests = builtin_manifests()
+    assert "builtin/muse_glimmer" in manifests
+    mg = manifests["builtin/muse_glimmer"]
+    assert mg.is_builtin is True
+    assert mg.runtime_release is None
+    assert mg.sampler is not None
+    assert "MuseGlimmerForConditionalGeneration" in mg.sampler.all_vllm_architectures
+    assert mg.media is not None
+    assert mg.media.image_token_id_field == "image_token_id"
+    assert mg.media.video_token_id_field == "video_token_id"
+
+    # custom/* manifests MUST still require runtime_release.
+    custom_no_rel = _manifest(name="custom/acme/v1")
+    custom_no_rel.pop("runtime_release", None)
+    with pytest.raises(ValidationError, match="runtime_release"):
+        PluginManifest.model_validate(custom_no_rel)
+
+    # Importing builtin_manifests() in a clean interpreter must NOT import torch.
+    code = (
+        "import sys; "
+        "from arctic_platform.model_plugin.manifest import builtin_manifests; "
+        "ms = builtin_manifests(); "
+        "assert 'builtin/muse_glimmer' in ms; "
+        "assert 'torch' not in sys.modules, 'torch was imported!'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+    assert proc.returncode == 0
+
+
+def test_auto_inferred_parallelism_matches_declared():
+    """``infer_parallelism()`` derives layer_types, heads, sliding windows, and moe_layers on meta device."""
+    from arctic_platform.model.implementations.muse_glimmer import PLUGIN as MG_PLUGIN
+    from arctic_platform.model_plugin import infer_parallelism
+
+    # Muse Glimmer declares no manual parallelism() function — resolve_parallelism infers it automatically.
+    assert MG_PLUGIN.parallelism is None
+    mg_cfg = MG_PLUGIN.config_class()
+    mg_info = MG_PLUGIN.resolve_parallelism(mg_cfg)
+    assert len(mg_info.layer_types) == mg_cfg.text_config.num_hidden_layers
+    assert mg_info.heads["full_attention"] == (
+        mg_cfg.text_config.num_attention_heads,
+        mg_cfg.text_config.num_key_value_heads,
+    )
+    assert mg_info.moe_layers == ()
+
+    # For ToyHybridMoE, auto-inferred parallelism matches its manually declared parallelism() info.
+    toy_cfg = ToyHybridMoEConfig()
+    inferred = infer_parallelism(PLUGIN, toy_cfg)
+    declared = PLUGIN.parallelism(toy_cfg)
+    assert inferred.layer_types == declared.layer_types
+    assert inferred.moe_layers == declared.moe_layers
+    assert inferred.heads["full_attention"] == declared.heads["full_attention"]
+
+
+def test_generalized_head_parallel_replicate_smaller_heads():
+    """``head_parallel(..., replicate_smaller_heads=True)`` replicates smaller head counts cleanly (SP=1 no-op)."""
+    import torch
+
+    from arctic_platform.model_plugin.parallel import head_parallel
+
+    class _DummyMixer(torch.nn.Module):
+        ap_layer_type = "full_attention"
+
+        def mix(self, q, k, v, *, cu_seqlens, shard=None):
+            return q + k.mean(dim=2, keepdim=True) + v.mean(dim=2, keepdim=True)
+
+    mod = _DummyMixer()
+    q = torch.randn(1, 8, 4, 4)
+    k = torch.randn(1, 8, 2, 4)
+    v = torch.randn(1, 8, 2, 4)
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+    ref = mod.mix(q, k, v, cu_seqlens=cu)
+    head_parallel(mod, None, replicate_smaller_heads=True)
+    out = mod.mix(q, k, v, cu_seqlens=cu)
+    torch.testing.assert_close(out, ref)
+
+
+def test_linear_logit_transform_parity_cpu_and_cuda():
+    """``LinearLogitTransform`` matches eager ``compute_logits`` on both CPU and CUDA vocab-tiled paths."""
+    import os
+
+    import torch
+
+    from arctic_platform.model_plugin.host import token_logprobs
+
+    class _ScaledModel(torch.nn.Module):
+        def __init__(self, hidden=32, vocab=64, scale=0.5, softcap=15.0):
+            super().__init__()
+            self.lm_head = torch.nn.Linear(hidden, vocab, bias=False)
+            self.ap_logit_scale = scale
+            self.ap_logit_softcap = softcap
+
+        def compute_logits(self, hidden):
+            logits = self.lm_head(hidden).float() * self.ap_logit_scale
+            return self.ap_logit_softcap * torch.tanh(logits / self.ap_logit_softcap)
+
+    torch.manual_seed(0)
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        dtype = torch.bfloat16 if dev == "cuda" else torch.float32
+        model = _ScaledModel().to(device=dev, dtype=dtype)
+        h = torch.randn(1, 16, 32, device=dev, dtype=dtype, requires_grad=True)
+        labels = torch.randint(0, 64, (1, 16), device=dev)
+        labels[0, -1] = -100
+
+        lp_fast = token_logprobs(model, h, labels, chunk_size=8)
+        (-lp_fast.sum()).backward()
+        gh_fast = h.grad.clone()
+        gw_fast = model.lm_head.weight.grad.clone()
+
+        h.grad = None
+        model.lm_head.weight.grad = None
+        prev = os.environ.get("AP_PLUGIN_EAGER_LOGPROBS")
+        os.environ["AP_PLUGIN_EAGER_LOGPROBS"] = "1"
+        try:
+            lp_eager = token_logprobs(model, h, labels, chunk_size=8)
+            (-lp_eager.sum()).backward()
+        finally:
+            if prev is None:
+                os.environ.pop("AP_PLUGIN_EAGER_LOGPROBS", None)
+            else:
+                os.environ["AP_PLUGIN_EAGER_LOGPROBS"] = prev
+
+        atol = 5e-2 if dev == "cuda" else 1e-5
+        torch.testing.assert_close(lp_fast.detach(), lp_eager.detach(), atol=atol, rtol=atol)
+        torch.testing.assert_close(gh_fast, h.grad, atol=atol, rtol=atol)
+        torch.testing.assert_close(gw_fast, model.lm_head.weight.grad, atol=atol, rtol=atol)
+
+
+def test_grouped_swiglu_experts_parity_cpu_and_cuda():
+    """``grouped_swiglu_experts`` matches per-expert loop in forward and backward on CPU and CUDA BF16."""
+    import torch
+    import torch.nn.functional as F
+
+    from arctic_platform.model_plugin.experts import ExpertShard
+    from arctic_platform.model_plugin.experts import grouped_swiglu_experts
+
+    def _loop(tokens, selected, weights, w1, w2, w3, shard):
+        out = torch.zeros_like(tokens)
+        for local in range(shard.per_rank):
+            tok_idx, k_idx = (selected == shard.start + local).nonzero(as_tuple=True)
+            if tok_idx.numel() == 0:
+                continue
+            x = tokens[tok_idx]
+            y = F.linear(F.silu(F.linear(x, w1[local])) * F.linear(x, w3[local]), w2[local])
+            out.index_add_(
+                0,
+                tok_idx,
+                (y.float() * weights[tok_idx, k_idx].float().unsqueeze(-1)).to(out.dtype),
+            )
+        return out
+
+    torch.manual_seed(7)
+    for dev, dtype, atol in [("cpu", torch.float32, 1e-5)] + (
+        [("cuda", torch.bfloat16, 2e-2)] if torch.cuda.is_available() else []
+    ):
+        e, t, d, inter, k = 8, 32, 16, 24, 2
+        shard = ExpertShard(rank=1, size=2, num_experts=e)
+        x = torch.randn(t, d, device=dev, dtype=dtype, requires_grad=True)
+        w1 = (torch.randn(shard.per_rank, inter, d, device=dev, dtype=dtype) * 0.1).detach().requires_grad_(True)
+        w2 = (torch.randn(shard.per_rank, d, inter, device=dev, dtype=dtype) * 0.1).detach().requires_grad_(True)
+        w3 = (torch.randn(shard.per_rank, inter, d, device=dev, dtype=dtype) * 0.1).detach().requires_grad_(True)
+        sel = torch.randint(0, e, (t, k), device=dev)
+        wts = torch.softmax(torch.randn(t, k, device=dev), dim=-1).to(dtype).detach().requires_grad_(True)
+        go = torch.randn(t, d, device=dev, dtype=dtype)
+
+        y_fast = grouped_swiglu_experts(x, sel, wts, w1, w2, w3, shard=shard)
+        y_fast.backward(go)
+        grads_fast = [p.grad.clone() for p in (x, wts, w1, w2, w3)]
+
+        for p in (x, wts, w1, w2, w3):
+            p.grad = None
+        y_ref = _loop(x, sel, wts, w1, w2, w3, shard)
+        y_ref.backward(go)
+
+        torch.testing.assert_close(y_fast.detach(), y_ref.detach(), atol=atol, rtol=atol)
+        for gf, gr in zip(grads_fast, (x.grad, wts.grad, w1.grad, w2.grad, w3.grad)):
+            torch.testing.assert_close(gf, gr, atol=atol, rtol=atol)
+
+
+def test_streaming_sharded_save_hf_checkpoint_with_passthrough_and_inplace_overwrite(
+    tmp_path,
+):
+    """Streaming ``save_hf_checkpoint`` flushes shards incrementally, preserves pass-through tensors,
+    and safely overwrites the source directory in place."""
+    import json
+
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from arctic_platform.model_plugin.plugin import ModelPlugin
+    from arctic_platform.model_plugin.weights import load_hf_checkpoint
+    from arctic_platform.model_plugin.weights import save_hf_checkpoint
+
+    torch.manual_seed(0)
+    cfg = ToyHybridMoEConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=4)
+    model = PLUGIN.build_model(cfg)
+    src = tmp_path / "ckpt"
+    save_hf_checkpoint(model, PLUGIN, cfg, src, max_shard_bytes=4096)
+    shards = sorted(src.glob("model-*.safetensors"))
+    assert len(shards) >= 2, f"expected multiple shards, got {shards}"
+    assert (src / "model.safetensors.index.json").is_file()
+
+    # Add a pass-through non-language tensor file and update the index, then load & save in-place.
+    pt_tensor = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    save_file({"vision_tower.proj.weight": pt_tensor}, src / "vision.safetensors")
+    index = json.loads((src / "model.safetensors.index.json").read_text())
+    index["weight_map"]["vision_tower.proj.weight"] = "vision.safetensors"
+    (src / "model.safetensors.index.json").write_text(json.dumps(index))
+
+    pt_plugin = ModelPlugin(
+        manifest=PLUGIN.manifest,
+        config_class=PLUGIN.config_class,
+        build_model=PLUGIN.build_model,
+        mixers=PLUGIN.mixers,
+        expert_layer=PLUGIN.expert_layer,
+        parallelism=PLUGIN.parallelism,
+        convert_layer_to_prime=PLUGIN.convert_layer_to_prime,
+        convert_layer_to_hf=PLUGIN.convert_layer_to_hf,
+        passthrough=lambda _cfg: ("vision_tower.*",),
+    )
+    _, loaded = load_hf_checkpoint(pt_plugin, src)
+    # Overwrite ``src`` IN PLACE — streaming pass-through must not clobber source files before reading!
+    save_hf_checkpoint(loaded, pt_plugin, cfg, src, max_shard_bytes=4096)
+
+    reloaded = {}
+    for shard in sorted(src.glob("*.safetensors")):
+        with safe_open(shard, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                reloaded[k] = f.get_tensor(k)
+    assert "vision_tower.proj.weight" in reloaded
+    torch.testing.assert_close(reloaded["vision_tower.proj.weight"], pt_tensor)
+    assert len(sorted(src.glob("model-*.safetensors"))) >= 2

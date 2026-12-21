@@ -91,6 +91,7 @@ def test_run_conformance_reports_every_tier():
         ("dtype_marks", "PASS"),
         ("checkpoint_and_sync", "PASS"),
         ("rl_step", "PASS"),
+        ("production_adapter", "PASS"),
         ("router_replay", "PASS"),
     ]
 
@@ -132,7 +133,11 @@ def test_new_layer_count_and_pattern_needs_no_code_change():
             )
         )
     )
-    for check in (conformance.check_static, conformance.check_reference_parity, conformance.check_packing):
+    for check in (
+        conformance.check_static,
+        conformance.check_reference_parity,
+        conformance.check_packing,
+    ):
         check(PLUGIN, spec)
 
 
@@ -147,7 +152,10 @@ def test_logprobs_go_through_the_models_softcapping_compute_logits():
         expected = torch.log_softmax(capped, -1).gather(-1, labels.clamp(min=0)[..., None])[..., 0] * (labels >= 0)
         for chunk in (3, 1000):
             torch.testing.assert_close(
-                token_logprobs(model, hidden, labels, chunk_size=chunk), expected, rtol=0, atol=1e-6
+                token_logprobs(model, hidden, labels, chunk_size=chunk),
+                expected,
+                rtol=0,
+                atol=1e-6,
             )
 
 
@@ -184,7 +192,9 @@ def _gather_worker(rank, init_file):
         torch.distributed.destroy_process_group()
 
 
-def test_gather_sequence_gives_each_rank_its_slice_of_the_whole_sequence_gradient(tmp_path):
+def test_gather_sequence_gives_each_rank_its_slice_of_the_whole_sequence_gradient(
+    tmp_path,
+):
     torch.multiprocessing.spawn(_gather_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2)
 
 
@@ -195,7 +205,10 @@ def test_choose_experts_replays_ids_and_routes_fresh_ones_itself():
     scores = torch.tensor([[0.1, 0.5, 0.4], [0.7, 0.2, 0.1]])
     assert choose_experts(scores, 1).tolist() == [[1], [0]]
     assert choose_experts(scores, 1, torch.tensor([[2], [ROUTER_REPLAY_FRESH]])).tolist() == [[2], [0]]
-    assert choose_experts(scores, 1, bias=torch.tensor([0.0, 0.0, 1.0])).tolist() == [[2], [2]]
+    assert choose_experts(scores, 1, bias=torch.tensor([0.0, 0.0, 1.0])).tolist() == [
+        [2],
+        [2],
+    ]
 
 
 class _JitteryRecomputeMoE(modeling.ToyMoE):
@@ -232,7 +245,10 @@ def test_recompute_replays_its_forwards_routing_even_if_the_router_would_choose_
     conformance.apply_activation_checkpointing(model)
     input_ids, position_ids = pack_sequences(conformance.fixture_sequences(config, SPEC))
     loss = conformance._token_loss(
-        model, forward(model, input_ids, position_ids), next_token_labels(input_ids, position_ids), SPEC
+        model,
+        forward(model, input_ids, position_ids),
+        next_token_labels(input_ids, position_ids),
+        SPEC,
     )
     with pytest.raises(torch.utils.checkpoint.CheckpointError, match="different number of tensors"):
         loss.backward()
@@ -251,7 +267,10 @@ def test_pending_forwards_recompute_with_their_own_routing():
     for model in (plain, checkpointed):
         losses = [
             conformance._token_loss(
-                model, forward(model, input_ids, position_ids, routed_experts=replay), labels, SPEC
+                model,
+                forward(model, input_ids, position_ids, routed_experts=replay),
+                labels,
+                SPEC,
             )
             for replay in (routing, shifted)
         ]
@@ -271,7 +290,10 @@ def test_moe_without_a_route_method_fails_binding():
     config = ToyHybridMoEConfig(**SPEC.fixture)
     model = modeling.ToyHybridMoEForCausalLM(config)
     model.model.layers[1].mlp.__class__ = NoRoute
-    with pytest.raises(ValueError, match=r"NoRoute has no route\(tokens, routed=None\); MoE modules must route"):
+    with pytest.raises(
+        ValueError,
+        match=r"NoRoute has no route\(tokens, routed=None\); MoE modules must route",
+    ):
         conformance.prepare_model(model, PLUGIN, config)
 
     class NoRoutedParameter(modeling.ToyMoE):
@@ -294,9 +316,18 @@ def test_preparing_twice_wraps_routing_once():
 
 def test_layers_with_no_sequence_mixer_bind_and_parallelize():
     spec = SPEC.model_copy(
-        update=dict(fixture=dict(SPEC.fixture, layer_types=["linear_attention", "moe", "conv", "full_attention"]))
+        update=dict(
+            fixture=dict(
+                SPEC.fixture,
+                layer_types=["linear_attention", "moe", "conv", "full_attention"],
+            )
+        )
     )
-    for check in (conformance.check_static, conformance.check_reference_parity, conformance.check_packing):
+    for check in (
+        conformance.check_static,
+        conformance.check_reference_parity,
+        conformance.check_packing,
+    ):
         check(PLUGIN, spec)
     conformance.check_parallel(TARGET, spec, "sp+ep", 2)  # one spawn covers both: the gloo ranks are the slow part
 
@@ -353,7 +384,13 @@ def test_recurrence_that_ignores_row_boundaries_fails_packing():
     real_mix = modeling.ToyRecurrence.mix
 
     def one_row(self, u, g, *, cu_seqlens, shard=modeling.FULL_SHARD):
-        return real_mix(self, u, g, cu_seqlens=torch.tensor([0, u.shape[1]], dtype=cu_seqlens.dtype), shard=shard)
+        return real_mix(
+            self,
+            u,
+            g,
+            cu_seqlens=torch.tensor([0, u.shape[1]], dtype=cu_seqlens.dtype),
+            shard=shard,
+        )
 
     with patch.object(modeling.ToyRecurrence, "mix", one_row):
         with pytest.raises(AssertionError, match="packed vs alone"):
@@ -364,7 +401,12 @@ def test_convolution_that_ignores_row_boundaries_fails_packing():
     real_mix = modeling.ToyShortConv.mix
 
     def one_row(self, u, *, cu_seqlens, shard=modeling.FULL_WINDOW):
-        return real_mix(self, u, cu_seqlens=torch.tensor([0, 10**6], dtype=cu_seqlens.dtype), shard=shard)
+        return real_mix(
+            self,
+            u,
+            cu_seqlens=torch.tensor([0, 10**6], dtype=cu_seqlens.dtype),
+            shard=shard,
+        )
 
     with patch.object(modeling.ToyShortConv, "mix", one_row):
         with pytest.raises(AssertionError, match="packed vs alone"):
@@ -373,7 +415,11 @@ def test_convolution_that_ignores_row_boundaries_fails_packing():
 
 def test_router_that_ignores_replay_fails_router_replay():
     real_route = modeling.ToyMoE.route
-    with patch.object(modeling.ToyMoE, "route", lambda self, tokens, routed=None: real_route(self, tokens)):
+    with patch.object(
+        modeling.ToyMoE,
+        "route",
+        lambda self, tokens, routed=None: real_route(self, tokens),
+    ):
         with pytest.raises(AssertionError, match="routed_experts is ignored"):
             conformance.check_router_replay(PLUGIN, SPEC)
 
@@ -420,9 +466,16 @@ def test_sampler_stream_maps_onto_the_vllm_model():
         target = sampler_target(name)
         shards[target.param].add((target.shard, target.expert))
     experts = range(config.num_experts)
-    assert shards["model.layers.0.recurrence.in_gate_proj.weight"] == {(0, None), (1, None)}
+    assert shards["model.layers.0.recurrence.in_gate_proj.weight"] == {
+        (0, None),
+        (1, None),
+    }
     assert shards["model.layers.2.conv.in_gate_proj.weight"] == {(0, None), (1, None)}
-    assert shards["model.layers.1.self_attn.qkv_proj.weight"] == {("q", None), ("k", None), ("v", None)}
+    assert shards["model.layers.1.self_attn.qkv_proj.weight"] == {
+        ("q", None),
+        ("k", None),
+        ("v", None),
+    }
     assert shards["model.layers.1.mlp.experts.routed_experts.w13_weight"] == {
         (s, e) for s in ("w1", "w3") for e in experts
     }
@@ -438,7 +491,10 @@ def _save_tokenizer(path: Path, vocab_size: int) -> None:
     from tokenizers import pre_tokenizers
     from transformers import PreTrainedTokenizerFast
 
-    vocab = {f"t{i}": i for i in range(vocab_size - 2)} | {"<unk>": vocab_size - 2, "</s>": vocab_size - 1}
+    vocab = {f"t{i}": i for i in range(vocab_size - 2)} | {
+        "<unk>": vocab_size - 2,
+        "</s>": vocab_size - 1,
+    }
     tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
     PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>", eos_token="</s>").save_pretrained(path)
@@ -475,7 +531,9 @@ class TestCheckpointLayout(TestCasePlus):
         with self.assertRaisesRegex(AssertionError, "model_type 'qwen3'"):
             conformance.check_weights_directory(PLUGIN, path)
 
-    def test_passthrough_tensors_are_kept_out_of_the_model_and_copied_into_every_export(self):
+    def test_passthrough_tensors_are_kept_out_of_the_model_and_copied_into_every_export(
+        self,
+    ):
         from safetensors.torch import load_file
         from safetensors.torch import save_file
 
@@ -485,7 +543,11 @@ class TestCheckpointLayout(TestCasePlus):
         config = ToyHybridMoEConfig(**SPEC.fixture)
         source = Path(self.get_auto_remove_tmp_dir_str())
         save_hf_checkpoint(
-            cast_model(PLUGIN.build_model(config), torch.bfloat16), PLUGIN, config, source, max_shard_bytes=8192
+            cast_model(PLUGIN.build_model(config), torch.bfloat16),
+            PLUGIN,
+            config,
+            source,
+            max_shard_bytes=8192,
         )
         _save_tokenizer(source, config.vocab_size)
         # An MTP head and a vision tower the trainer does not use; the tower is fp32 and outweighs the bf16 model.
@@ -538,7 +600,9 @@ class TestCheckpointLayout(TestCasePlus):
 
         def to_prime(state, index, config):
             return PLUGIN.convert_layer_to_prime(
-                {name.replace("model.language_model.", "model.", 1): t for name, t in state.items()}, index, config
+                {name.replace("model.language_model.", "model.", 1): t for name, t in state.items()},
+                index,
+                config,
             )
 
         seen: set[int] = set()
@@ -581,15 +645,24 @@ class TestCheckpointLayout(TestCasePlus):
         save_hf_checkpoint(PLUGIN.build_model(config), PLUGIN, config, source)
         # An MTP layer stored right after the last decoder layer, as GLM checkpoints do.
         mtp = {f"model.layers.{config.num_hidden_layers}.eh_proj.weight": torch.randn(4, 4)}
-        save_file(load_file(str(source / CHECKPOINT_FILE)) | mtp, str(source / CHECKPOINT_FILE))
+        save_file(
+            load_file(str(source / CHECKPOINT_FILE)) | mtp,
+            str(source / CHECKPOINT_FILE),
+        )
         with self.assertRaisesRegex(ValueError, "match no trainer tensor"):
             load_hf_checkpoint(PLUGIN, source)
-        plugin = dataclasses.replace(PLUGIN, passthrough=lambda cfg: [rf"model\.layers\.{cfg.num_hidden_layers}\."])
+        plugin = dataclasses.replace(
+            PLUGIN,
+            passthrough=lambda cfg: [rf"model\.layers\.{cfg.num_hidden_layers}\."],
+        )
         _, model = load_hf_checkpoint(plugin, source)
         exported = Path(self.get_auto_remove_tmp_dir_str())
         save_hf_checkpoint(model, plugin, config, exported)
         self.assertTrue(
-            torch.equal(load_file(str(exported / CHECKPOINT_FILE))[next(iter(mtp))], next(iter(mtp.values())))
+            torch.equal(
+                load_file(str(exported / CHECKPOINT_FILE))[next(iter(mtp))],
+                next(iter(mtp.values())),
+            )
         )
 
     def test_quantized_source_checkpoints_load_dequantized_and_export_unquantized(self):
@@ -648,7 +721,8 @@ class TestCheckpointLayout(TestCasePlus):
     def test_checkpoint_from_another_plugin_is_refused(self):
         path = self._weights_directory()
         other = dataclasses.replace(
-            PLUGIN, manifest=PLUGIN.manifest.model_copy(update=dict(name="custom/other/model"))
+            PLUGIN,
+            manifest=PLUGIN.manifest.model_copy(update=dict(name="custom/other/model")),
         )
         with self.assertRaisesRegex(ValueError, "was written by plugin custom/example/toy-hybrid-moe"):
             load_hf_checkpoint(other, path)
