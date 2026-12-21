@@ -7,7 +7,7 @@ How much of each built-in model implementation in `arctic_platform/model/impleme
 1. **The model math fits.** Attention variants, linear attention, short convolutions, hyper-connections, qk-norms, partial and NoPE rotary, sigmoid and biased routing, shared experts, muP and softcapping all land in plugin code or existing hooks. The gaps are mostly platform performance and scale features.
 2. **The cheapest contract gaps are now closed.** Checkpoint naming (the first blocker for 7 of 13), cross-layer state under sequence parallelism, config-derived pass-through, quantized source checkpoints, mixer-less layers and per-token routing context were added after the survey. Scores show both the survey and the current contract; the remaining extensions are open for discussion.
 3. **The platform must expose its fast paths.** Fused attention behind the platform core, DeepEP with a grouped-GEMM experts core, and sharded checkpoint loading decide whether a plugin is competitive, and whether models above about 60B load at all.
-4. **Nothing runs in production yet.** No loader or training-service path uses the plugin API. Three families pass as plugins functionally at small sizes, but only through the reference host.
+4. **Update (landed in this PR):** Production wiring (`model_contract` loader + `ContractModelAdapter` + `WeightExportContract`), FlashAttention-3/FA2 varlen, KV-head replication SP (`head_parallel(..., replicate_smaller_heads=True)`), `grouped_swiglu_experts` (`torch._grouped_mm`), `nccl`/`deepep`/`uccl` EP dispatch (`StackedExpertLayer.dispatch` / `ep_comm_backend`), vocab-tiled `LinearLogitTransform` LM head, first-class LoRA/PEFT (`peft.py` + `peft_lora` tier), constant-memory streaming sharded export, and `VisionEncoder`/`inputs_embeds` hooks are now implemented and validated end-to-end on real 29.6B `Muse-Glimmer-30B` (8×H200 up to 256K context; see [first-party-onboarding.md](first-party-onboarding.md)). The per-implementation table below preserves the original survey baseline transparently.
 
 ## Per implementation
 
@@ -51,26 +51,27 @@ A **plugin extension** is a hook worth adding to the contract; a **platform capa
 
 ### Platform capabilities
 
-| Gap | What | Needed by | Note |
+| Gap | What | Needed by | Status in this PR |
 |---|---|---|---|
-| Production wiring | No loader or training-service path uses the plugin API yet. Every verdict here is about the contract, not a running job. | all | Comes first |
-| Fused attention behind the platform core | AttentionModule.mix is a reference SDPA with a dense T x T mask (4 GiB per layer at 64K tokens); FlashAttention varlen and sliding window are not swapped in. | all attention families | Promised by spec §7.3 |
-| Fast expert parallelism | DeepEP/UCCL dispatch and a grouped-GEMM or SonicMoE experts core behind StackedExpertLayer. Today EP is all-gather plus all-reduce. | all MoE families | Spec §16 Q1 |
-| Sharded checkpoint load | Each rank reads only its expert slice. At survey time every rank allocated the full model first, which ruled out models above about 60B. | `glm4_moe`, `minimax_m2`, qwen3_moe 235B, afmoe Large | Addressed after the survey: `load_sharded_hf_checkpoint` allocates only each rank's experts (EP) or ZeRO-3 partition (dense); the per-model rows below predate it |
-| KV-head replication in SP | Allow sp above the KV-head count in the platform attention mixer. | `qwen3_moe`, `afmoe`, `qwen35` |  |
-| Platform attention variants | Sparse MLA, DeepSeek V4 sparse attention and FP8 indexers as platform-owned kernels a plugin can call. | `deepseek_v4`, `deepseek_v41`, `glm52`, `glm53` |  |
-| Triton kernels for recurrent layers | Causal convolution and Mamba2 SSD without precompiled wheels. | `qwen35`, `nemotron_h`, `glm53` |  |
-| Sampler router replay for hybrids | vLLM 0.33 captures routing only with prefix caching on, so stateful layers need align-mode state caching. | `qwen35`, `qwen38`, `nemotron_h`, `inkling`, `glm53` | Contract path added (admission, launch, example); real hybrid layers may still need the platform's vLLM state fixes |
-| LM head, weight sync, offload | Vocabulary tiling and fused cross-entropy, packed vLLM weight transport, activation CPU offload. | all | Performance |
-| FP8 storage and GEMMs | An fp8 dtype mark and platform fp8 linear for frozen bases. | `deepseek_v4`, `deepseek_v41`, `glm52`, `glm53`, `qwen35` | Mostly with LoRA |
+| Production wiring | Loader, SFT/RL/SP GRPO, DeepSpeedWorker, and WeightExportContract integration. | all | **Addressed:** `model_contract` loader + `ContractModelAdapter` + `production_adapter` & `production_sp_grpo` conformance tiers |
+| Fused attention behind the platform core | FlashAttention varlen and sliding window behind `AttentionModule.mix`. | all attention families | **Addressed:** FA3/FA2 varlen behind `AttentionModule.mix` + `bf16_flash_parity` CUDA conformance tier |
+| Fast expert parallelism | DeepEP/UCCL/NCCL all-to-all dispatch and grouped-GEMM experts core behind `StackedExpertLayer`. | all MoE families | **Addressed:** `grouped_swiglu_experts` (`torch._grouped_mm`, 15.05× faster on 64-expert H200) + `StackedExpertLayer(dispatch="all_gather"|"nccl"|"deepep"|"uccl")` / `ep_comm_backend` (bit-exact `0.00000` diff on 2×H200) |
+| Sharded checkpoint load & streaming export | Rank-local meta allocation on load and constant-memory streaming sharded export. | `glm4_moe`, `minimax_m2`, `qwen3_moe` 235B, `afmoe` Large | **Addressed:** `load_sharded_hf_checkpoint` + cast-on-meta `materialize()` + constant-memory streaming `save_hf_checkpoint` |
+| KV-head replication in SP | Allow `sp_size > num_key_value_heads` in `AttentionMixer` and custom head-parallel mixers. | `qwen3_moe`, `afmoe`, `qwen35`, `muse_glimmer` | **Addressed:** generalized `head_parallel(..., replicate_smaller_heads=True)` (validated up to SP=8 over 2 KV heads) |
+| LM head vocabulary tiling | Vocab-tiled streaming log-sum-exp composing with output scaling and softcapping. | all | **Addressed:** `LinearLogitTransform` → `chunked_lm_head_logprobs` (halves peak LM-head VRAM at 262K vocab); activation CPU offload remains future work |
+| Platform attention variants | Sparse MLA, DeepSeek V4 sparse attention and FP8 indexers as platform-owned kernels a plugin can call. | `deepseek_v4`, `deepseek_v41`, `glm52`, `glm53` | Future |
+| Triton kernels for recurrent layers | Causal convolution and Mamba2 SSD without precompiled wheels. | `qwen35`, `nemotron_h`, `glm53` | Future |
+| Sampler router replay for hybrids | vLLM 0.33+ captures routing with prefix caching on; stateful layers need align-mode state caching. | `qwen35`, `qwen38`, `nemotron_h`, `inkling`, `glm53` | Contract path added (admission, launch, example, `--vllm` `sampler_parity`); real hybrid layers may still need vLLM state fixes |
+| FP8 storage and GEMMs | An fp8 dtype mark and platform fp8 linear for frozen bases. | `deepseek_v4`, `deepseek_v41`, `glm52`, `glm53`, `qwen35` | Future (mostly with quantized-base LoRA) |
 
-### Out of scope for 1.x
+### Out of scope / partial for 1.x
 
-| Gap | What | Needed by | Note |
+| Gap | What | Needed by | Status in this PR |
 |---|---|---|---|
-| LoRA | Including expert LoRA; plugin LoRA targets are recorded with mark(lora_target=True) but not used. | `qwen3_moe`, `glm4_moe`, `minimax_m2`, `afmoe`, `qwen35`, `inkling`, `glm52`, `glm53`, `deepseek_v4`, `deepseek_v41` |  |
-| Custom objectives and composite models | Draft-model training over a frozen target. | `dflash2` |  |
-| Multimodal training, TP, PP | Vision towers ride along as pass-through tensors; they are not trained. | `qwen35`, `qwen38`, `deepseek_v41`, `glm53` |  |
+| LoRA (`peft`) | Adapter injection on `mark(mod, lora_target=True)`, merged HF/vLLM export, `peft_lora` tier. | `qwen3_moe`, `glm4_moe`, `minimax_m2`, `afmoe`, `qwen35`, `inkling`, `glm52`, `glm53`, `deepseek_v4`, `deepseek_v41`, `muse_glimmer` | **Addressed for linear modules** (`peft.py`, `peft_lora` tier, validated on 29.6B Muse-Glimmer up to 256K); stacked-expert LoRA remains future |
+| Multimodal training | Day-0 vision pass-through + Day-1 `VisionEncoder` / `inputs_embeds` hooks. | `qwen35`, `qwen38`, `deepseek_v41`, `glm53`, `muse_glimmer` | **Contract hooks added** (`VisionEncoder`, `inputs_embeds`, `[media]` manifest); full VLM packing/vision-tower recipes remain per-model |
+| Custom objectives and composite models | Draft-model training over a frozen target. | `dflash2` | Out of scope for 1.x |
+| Trainer TP / PP | Training parallelism is ZeRO DP + SP + EP. | — | Out of scope for 1.x |
 
 ## Evidence by implementation
 

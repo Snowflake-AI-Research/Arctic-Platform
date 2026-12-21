@@ -343,12 +343,14 @@ max_num_seqs = 64
 | Field | Rule |
 |---|---|
 | `name` | MUST match `custom/<org>/<model>` (3P external plugin) or `builtin/<family>` (1P in-tree model; see [first-party-onboarding.md](first-party-onboarding.md)). Unique per account / tree. |
+| `runtime_release` | Required for `custom/*` external plugins; optional for in-tree `builtin/*` models (which ship with the platform). |
 | `contract` | MUST have the same major version as the platform's contract. A different major version is refused. |
 | `layer_types` | MUST list every value in your config's `layer_types`. Values are `platform:attention`, `plugin`, or `none` for decoder layers with no sequence mixer (an MLP or MoE block only). The toy example names that layer type `moe`, as transformers does; it is unrelated to the toy's `mlp_types` value `moe`. |
 | `capabilities` | A job that needs an undeclared capability is rejected at admission. Declare only what passes conformance. |
 | `max_expert_parallel` | Only with `expert_parallel = true`. |
 | `sublayer_types` | MUST list every sub-layer type in `ParallelismInfo.sublayers`. Names MUST NOT repeat `layer_types`. |
-| `sampler` | Present exactly when `capabilities.sampling = true`. Its requirements are typed fields; there is no way to set environment variables. |
+| `sampler` | Present exactly when `capabilities.sampling = true`. Its requirements are typed fields (including optional `vllm_architectures` aliases, `reasoning_parser`, `tool_call_parser`, `reasoning_efforts`, and `thinking_optional`, which auto-populate `CHAT_MODELS` for `builtin/*` models via torch-free `builtin_manifests()`); there is no way to set environment variables. |
+| `media` | Optional multimodal declaration (`image_token_id_field`, `video_token_id_field`, `spatial_merge_size_field`) used to auto-derive inference media placeholder IDs for `builtin/*` VLM manifests. |
 | `checkpoint.layer_pattern` | Regex whose one group is a checkpoint tensor's decoder-layer index; default `^model\.layers\.(\d+)\.`. |
 | `checkpoint.passthrough` | Regexes, matched at the start of a tensor name, for checkpoint tensors the trainer does not load (§7.9). |
 | `checkpoint.dtype` | The dtype the model trains and exports in; required when the source checkpoint is quantized (§7.9). |
@@ -368,8 +370,10 @@ in `arctic_platform.model_plugin.interfaces`, with its full signature and obliga
 
 | Your module | Protocol | Hooks | Required | Section |
 |---|---|---|---|---|
-| The trainer model | `CausalLM` | `config`, `lm_head`, `forward(input_ids, position_ids, *, cu_seqlens)` | Always | §7.2 |
-| The trainer model | `ComputesLogits` | `compute_logits(hidden)` | For an output transform | §7.2 |
+| The trainer model | `CausalLM` | `config`, `lm_head`, `forward(input_ids, position_ids, *, cu_seqlens)` (optional `inputs_embeds`, `pixel_values`, `image_grid_thw`) | Always | §7.2 |
+| The trainer model | `LinearLogitTransform` | `ap_logit_scale`, `ap_logit_softcap` | Declarative output scale / tanh softcap (composes with vocab-tiled CUDA CE) | §7.2 |
+| The trainer model | `ComputesLogits` | `compute_logits(hidden)` | Arbitrary custom output transform | §7.2 |
+| Optional multimodal encoder | `VisionEncoder` | `image_token_id`, `video_token_id`, `encode_media(pixel_values, grid_thw)` | Day-1 VLM training beyond pass-through | §7.2 |
 | A module with computed buffers | `InitializesBuffers` | `ap_init_buffers()` | If it has non-checkpointed buffers | §7.2 |
 | A layer or sub-layer with a mixer | `SequenceMixingModule` | `ap_layer_type`, `mix(*tensors, cu_seqlens, shard)` | Every one; `AttentionModule` supplies `mix` | §7.3 |
 | An MoE block | `RoutedModule` | `route(tokens, routed=None)` | Every expert layer | §7.6, §7.7 |
@@ -392,7 +396,7 @@ PLUGIN = ModelPlugin(
     manifest=load_manifest(Path(__file__).with_name("manifest.toml")),
     config_class=AcmeHybridConfig,          # transformers.PretrainedConfig subclass
     build_model=AcmeHybridForCausalLM,      # (config, options) -> trainer model, a CausalLM
-    parallelism=parallelism,                # config -> ParallelismInfo
+    parallelism=parallelism,                # optional: omit to auto-infer via infer_parallelism() on meta device
     mixers={"linear_attention": AcmeRecurrenceMixer()},
     expert_layer=AcmeExpertLayer(),         # None for dense models
     convert_layer_to_hf=convert_layer_to_hf,       # None if trainer and checkpoint tensors already match
@@ -418,7 +422,7 @@ with its own reasons, before any GPU is allocated.
 | Config | The model MUST keep its config as `model.config`. |
 | Names | Decoder layer `i`'s parameters and buffers MUST be under `model.layers.<i>.`. Embeddings, final norm and head live outside. |
 | Forward | `model(input_ids, position_ids, *, cu_seqlens)` returns the final hidden states `[1, T_local, D]`. |
-| Logits | The platform turns hidden states into log-probabilities a chunk of tokens at a time, recomputing each chunk in backward: full logits of a 256K-token row over a 152K vocabulary would take ~159 GB. It calls `model.compute_logits(hidden_chunk)` if defined, else `model.lm_head(hidden_chunk)`. Override it for output transforms such as muP output scaling or logit softcapping. |
+| Logits | The platform turns hidden states into log-probabilities without materializing `[T, V]` full logits. On CUDA (non-ZeRO-3), models with a plain `lm_head` or declaring `LinearLogitTransform` (`ap_logit_scale`, `ap_logit_softcap`) automatically dispatch to vocab-tiled streaming log-sum-exp (`chunked_lm_head_logprobs`, BF16 Tensor-Core GEMM with FP32 softcap/log-softmax/gradient accumulation). Models requiring arbitrary non-linear transforms implement `ComputesLogits.compute_logits(hidden_chunk)` for token-chunked recomputation. |
 | Meta-device build | The platform builds the model on the meta device and allocates it with `to_empty`. A module whose buffers are not in the checkpoint (a rotary `inv_freq`, counters) MUST implement `ap_init_buffers()`, which recomputes them; the platform calls it on every module after `to_empty`. |
 | Inputs | `input_ids` and `position_ids` are this rank's `[1, T_local]` shard of a packed batch. `cu_seqlens` describes the full batch. |
 | Routing | Model code never carries routing. Each MoE module routes through its `route` method (§7.6); the platform replays and collects routing there, by decoder-layer index. |
@@ -491,6 +495,11 @@ heads interact, are written the same way.
 
 ### 7.4 Parallelism info
 
+`ModelPlugin.parallelism` is optional: when omitted, `plugin.resolve_parallelism(config)` runs `infer_parallelism()` on
+the `meta` device to derive `layer_types`, attention/mixer `heads`, `sliding_windows`, `moe_layers`, `num_experts`, and
+`top_k` directly from the model's `SequenceMixingModule` and `ExpertLayer` bindings. Supply an explicit function only
+when a custom mixer needs extra metadata beyond what the meta model exposes:
+
 ```python
 def parallelism(config) -> ParallelismInfo:
     return ParallelismInfo(
@@ -523,8 +532,10 @@ sequenceDiagram
     Note over R0,R1: finish: token-wise, local tokens, all heads
 ```
 
-Requirements: every head count your core exchanges MUST divide by `sp_size`, which admission checks. The packed
-length MUST divide by `sp_size`; the platform pads to make it so.
+Requirements: for head-parallel mixers, `head_parallel(module, group, replicate_smaller_heads=True)` (used by
+`AttentionMixer` and available to custom mixers) splits any head count divisible by `sp_size` and evenly replicates
+smaller head counts when `sp_size % num_heads == 0` (so narrow-GQA models with 2 KV heads scale cleanly to `sp_size = 4, 8`).
+Admission checks compatibility before job launch. The packed length MUST divide by `sp_size`; the platform pads to make it so.
 
 A halo policy instead keeps every rank on its own tokens and borrows only the tokens its window reaches back to:
 
@@ -615,9 +626,14 @@ shared experts and any router bias stay replicated. Write your own `ExpertLayer`
 policy; the platform can likewise replace the token exchange behind `experts_core`, for example with DeepEP's
 all-to-all on GPU, without changing your model code.
 
-On GPU the platform's own MoE layer, with DeepEP/UCCL dispatch, grouped GEMM and SonicMoE kernels, uses the same
-stacked layout and router-replay semantics. A plugin whose routing it can express SHOULD use it. The example plugin
-carries its own small MoE so that it runs on CPU.
+**Fast MoE primitives included in `arctic_platform.model_plugin.experts`:**
+- **`grouped_swiglu_experts(tokens, selected, weights, w1, w2, w3, *, shard)`** executes 3 fused `torch._grouped_mm`
+  calls on CUDA BF16/FP16 (with an exact CPU/fp32 fallback), delivering ~15× speedup over per-expert Python loops on
+  64-expert H200 workloads.
+- **`StackedExpertLayer(dispatch="all_gather" | "nccl" | "deepep" | "uccl")`** (also overridable at job time via
+  `ModelContractOptions.ep_comm_backend`) routes `experts_core` through either `all_gather` (default, CPU & GPU) or
+  the platform's differentiable all-to-all / DeepEP / UCCL token dispatch/combine engines ($O(T \cdot k / 	ext{EP})$
+  communication) with bit-exact forward and backward parity and zero plugin model changes.
 
 ### 7.7 Router replay
 
@@ -674,6 +690,7 @@ Conversion and loading:
 - **Loading at scale.** No rank allocates the whole model. Under expert parallelism the model is built on the meta device and its experts sharded there, so each rank allocates only its own experts and the replicated weights. A dense model loads under ZeRO-3, which partitions every parameter across the ranks as it is built. Either way the checkpoint is read one decoder layer at a time, and your converter sees whole layers (`load_sharded_hf_checkpoint`). DeepSpeed does not support ZeRO-3 with mixture of experts, so an MoE model relies on expert parallelism to fit, and its dense part is replicated on every rank.
 - **Tied tensors.** A parameter registered under several names, such as an `lm_head.weight` tied to `model.embed_tokens.weight`, is one tensor: checkpoints and the weight stream carry it once, under its first name, as Hugging Face's tied checkpoints do, and loading accepts a checkpoint that sets it under any of its names.
 - **Pass-through tensors.** Checkpoint tensors your trainer does not use, such as multi-token-prediction heads or a vision tower when training text, are declared as regexes in the manifest's `[checkpoint] passthrough` (matched at the start of the name). They are not loaded, do not count toward the checkpoint's dtype, are copied unchanged into every exported checkpoint, and never reach the sampler. Patterns that depend on the config, such as MTP layers stored after the last decoder layer at `model.layers.{num_hidden_layers + k}`, come from the plugin's `passthrough(config)`. Any other checkpoint tensor the model does not account for is still refused.
+- **Constant-memory streaming sharded export.** `save_hf_checkpoint(..., max_shard_bytes=...)` streams decoder layers one at a time, flushing each shard to disk as soon as it reaches `max_shard_bytes` and streaming pass-through tensors directly from source safetensors files (with atomic staging when overwriting the source directory in place), keeping host RAM flat even for 60–400 GB checkpoints.
 - Checkpoints the platform writes carry a **plugin stamp** in their safetensors metadata (`arctic_plugin`, `arctic_plugin_version`, `arctic_plugin_contract`). A checkpoint stamped by a different plugin is refused at load. A different version of the same plugin loads and is logged.
 - **Dtypes.** Store weights in the dtype you want served, usually bf16. The platform builds your model in `[checkpoint] dtype` if declared, else in the dtype that holds most of a checkpoint's elements, before loading it, so a save and reload is exact. The trainer computes in the job's dtype and keeps fp32 master weights in the optimizer. Tensors that must stay fp32, such as routers or statistics, are marked `dtype="fp32"` (below); checkpoints and the weight stream then carry mixed dtypes.
 
@@ -687,7 +704,7 @@ replaces, and moving a model between devices replaces buffer objects.
 | `dtype="fp32"` | Stays fp32 when the model is cast to bf16 (feeds the platform's keep-fp32 flag) | Casting the model's dtype |
 | `weight_sync=False` | Kept in checkpoints, left out of the stream to the sampler. `skip_weight_sync(x)` is an alias. | Streaming weights |
 | `weight_decay` | Whether the optimizer's weight decay applies; by default to parameters with two or more dimensions | Building optimizer groups |
-| `lora_target=True` | Modules only: gets LoRA adapters, named for vLLM through your Hugging Face-to-vLLM name map. Recorded now; plugin LoRA is not supported yet (§13). | Setting up LoRA |
+| `lora_target=True` | Modules only: automatically receives LoRA adapters via `apply_lora()` when `capabilities.peft = true` and `peft` config is supplied; `iter_merged_hf_weights()` exports clean non-destructive merged HF/vLLM weights and `save_lora_adapter()` writes adapter checkpoints. | Setting up LoRA (`peft.py`) |
 | `frozen=True` | Not trained | Building optimizer groups |
 
 ### 7.10 RL step and weight sync
@@ -793,16 +810,19 @@ device, so allocate its tensors on the input's device.
 | packing | Packed rows give the same logits **and gradients** as each row run alone | State leaking across row boundaries |
 | log-prob chunking | Log-probs computed `logprob_chunk` tokens at a time, through `compute_logits`, equal one pass over the row, values and gradients, within `chunking` | A `compute_logits` that is not token-wise, chunk-boundary bugs |
 | activation checkpointing | With every decoder layer checkpointed, logits, gradients and buffers are unchanged | Side effects that run twice, non-recomputable layers |
-| meta build | Built on the meta device, `to_empty`, `ap_init_buffers` and loaded from a checkpoint, every buffer and the logits equal a normal build exactly | Non-checkpointed buffers left uninitialized |
+| meta build | Built on the meta device, `materialize` (cast on `meta` before `to_empty` within 2.2× BF16 GPU allocation budget), `ap_init_buffers`, and loaded from checkpoint: every buffer and logits equal a normal build | Non-checkpointed buffers left uninitialized, FP32+BF16 load VRAM spike |
 | dtype marks | Under a bf16 build, `dtype="fp32"` tensors stay fp32 and the rest are bf16; the weight stream and a checkpoint carry the mixed dtypes and reload exactly | Marks lost on cast, dtype-unsafe export or load |
-| checkpoint and sync | Single-file and sharded save → reload reproduce logits exactly; the checkpoint carries this plugin's stamp; the sampler stream equals the checkpoint minus skipped tensors | Lossy or asymmetric converters, broken sharding, missing tensors |
+| checkpoint and sync | Single-file and streaming sharded save → reload reproduce logits exactly; the checkpoint carries this plugin's stamp; the sampler stream equals the checkpoint minus skipped tensors | Lossy or asymmetric converters, broken sharding, missing tensors |
 | RL step | A GRPO step (the platform's `grpo_loss`) on packed rows equals the same step on padded rows, for loss and every gradient | Masking and packing bugs in the training path |
+| production adapter | Loading via `build_model(ModelSpec(loader="model_contract"))` matches across `run_sft_pipeline` (`sft` & `sft_ce`), `run_pipeline` (GRPO), and `WeightExportContract(hf, vllm)` | Production adapter drift, missing export contracts, SFT/RL wiring bugs |
+| peft lora (`capabilities.peft = true`) | `apply_lora` freezes base weights, matches exact base logits at zero-init, trains only LoRA weights, exports non-destructive merged HF weights matching live PEFT logits, and saves `adapter_config.json` | Missing `lora_target` marks, leaked base grads, view-aliasing on unmerge |
 | router replay | Replaying captured routing reproduces logits exactly; all-`ROUTER_REPLAY_FRESH` does too; forcing other experts changes the output | A router that ignores replay |
-| SP, EP, SP+EP | On 2+ gloo ranks, sharded logits and every gradient equal the unsharded model's. Under EP, the exported weight stream equals the unsharded model's. SP+EP runs with activation checkpointing on. | Wrong head slicing, a missing or wrong halo, global vs local boundaries, wrong expert offsets, missing gradient paths, expert shards exported out of order, collectives that break under recompute |
-| RL training (`--device cuda`, 4 GPUs, DeepSpeed) | Three GRPO steps under DeepSpeed ZeRO-1 with AdamW, on two data-parallel replicas of `sp_sizes[0]` sequence-parallel ranks, with `ep_sizes[0]`-way expert parallelism, activation checkpointing and router replay: after every step the loss and every parameter equal the same steps of the unsharded model | Wrong gradient scaling across data, sequence and expert parallelism, optimizer state on sharded experts, router replay that drifts over steps |
+| SP, EP, SP+EP | On 2+ ranks (gloo on CPU, NCCL on CUDA), sharded logits and every gradient equal the unsharded model's. Under EP, the exported weight stream equals the unsharded model's. SP+EP runs with activation checkpointing on. | Wrong head slicing, KV-replication mismatch, missing halo, wrong expert offsets, broken recompute collectives |
+| bf16 flash parity (`--device cuda`) | CUDA BF16 FlashAttention varlen + vocab-tiled `chunked_lm_head_logprobs` matches eager SDPA + eager logits on both forward log-probs and every parameter gradient | Fast-kernel numeric divergence, softcap/scale mismatch in vocab-tiled CE |
+| RL training & ZeRO-3 (`--device cuda`, DeepSpeed) | Multi-GPU GRPO steps under DeepSpeed ZeRO-1 (DP×SP×EP) and ZeRO-3 (dense SP) with AdamW, activation checkpointing, and router replay match unsharded steps on loss and every parameter | Wrong gradient scaling across DP/SP/EP, ZeRO-3 gather/partition bugs |
+| production SP GRPO (`--device cuda`, multi-GPU) | Real `run_sequence_parallel_grpo` + ZeRO-2 `mpu` + `verify_sequence_parallel_reduction` with odd unaligned sequence lengths matches unsharded `run_pipeline` on loss and every gradient | `_TokenLocalEngine` alignment padding bugs, SP gradient reduction drift |
 | weights directory (`--weights`) | Your real weights directory has a matching config, every tensor with the model's name and shape (checked on the meta device, so no GPU or full load), and a tokenizer that loads without remote code | Truncated or mismatched checkpoints, missing index shards, tokenizer problems |
-| sampler log-prob parity (GPU) | After a weight sync, sampler log-probs match trainer log-probs within the calibrated tolerance | Wrong vLLM name map, fused-shard order, sampler numerics |
-| real-weights step (GPU) | One training step on your real weights and declared profile, save, and reload | Memory and scale issues the tiny fixture hides |
+| sampler parity (`--device cuda --vllm`) | Boots vLLM via `sampler_launch`, checks trainer-vs-vLLM log-prob parity, runs a GRPO step, live-syncs weights, resets prefix cache, and re-verifies parity | Wrong vLLM name map, fused-shard order, sampler numerics, stale prefix cache |
 
 **Tolerances.** All comparisons use `rtol = 0` and an absolute tolerance from `conformance.toml`. CPU tiers run in fp32
 on a tiny fixture, where `1e-5` is typical; justify anything looser in the file. GPU tolerances are calibrated per
@@ -853,7 +873,8 @@ sp2               FAIL  rank 1: AssertionError: sp logits: shapes (1, 8, 64) vs 
 | `--json` | Print one JSON object per tier (`tier`, `status`, `detail`, `location`, `hint`, `traceback`), for scripts and coding agents. |
 | `--timeout SECONDS` | Kill a parallel tier's ranks after this long and fail the tier; default 600. |
 | `--weights DIR` | Also check a real weights directory (§10). |
-| `--device cuda` | Run the tiers on GPUs; parallel tiers use one GPU per rank over NCCL. |
+| `--device cuda` | Run the tiers on GPUs (`bf16_flash_parity`, DeepSpeed `rl_training` / `rl_training_zero3`, `production_sp_grpo`, and NCCL parallel tiers). |
+| `--vllm` | With `--device cuda`, also run the end-to-end `sampler_parity` tier against vLLM (`sampler_launch`, GRPO step, live weight sync). |
 
 ---
 
@@ -906,12 +927,12 @@ can prove every tensor the trainer streams has exactly one destination before an
 
 ---
 
-## 13. Not in scope for contract 1.0
+## 13. Not in scope for contract 1.x
 
 - Tensor parallelism in the trainer. Training parallelism is ZeRO data parallelism, sequence parallelism and expert parallelism.
-- Pipeline parallelism, multimodal encoders, and custom optimizers or loss functions inside the plugin.
-- ZoRRo prompt deduplication and other model-specific trainer patches.
-- LoRA for plugin models (`peft`). The flag exists, but no conformance tier covers it yet.
+- Pipeline parallelism and custom optimizers or loss functions inside the plugin.
+- ZoRRo prompt deduplication and other legacy HF monkey-patches.
+- Stacked-expert LoRA and quantized-base (FP8/MXFP4) frozen LoRA (standard linear LoRA is supported and verified via `peft_lora`).
 - CUDA graphs for plugin stateful layers in vLLM, unless they are registered as custom ops.
 
 ---
@@ -1069,9 +1090,9 @@ The test suite also feeds conformance deliberately broken variants and checks th
 
 ## 16. Open questions for review
 
-1. Should a plugin be allowed to use the platform's GPU MoE layer directly through the API, so customers get its grouped GEMM and SonicMoE kernels as well as DeepEP dispatch behind `experts_core`?
+1. ~~Should a plugin be allowed to use the platform's GPU MoE layer directly through the API (grouped GEMM + DeepEP dispatch behind `experts_core`)?~~ **Implemented:** `grouped_swiglu_experts` (`torch._grouped_mm`) and `StackedExpertLayer(dispatch="all_gather"|"nccl"|"deepep"|"uccl")` / `ep_comm_backend` are now part of the contract API; SonicMoE remains a follow-up.
 2. Which GPU tolerance policy suits RL customers best for sampler log-prob parity: a fixed bound, or calibration against a known-good model of similar size?
-3. Should `peft` (LoRA) get its own conformance tier in 1.0, including expert LoRA?
+3. ~~Should `peft` (LoRA) get its own conformance tier?~~ **Implemented for linear modules:** `peft.py` + `peft_lora` tier are live; stacked-expert LoRA remains open for 1.2.
 4. Is a per-plugin `max_sequence_length` or memory profile needed in the manifest for admission, beyond `profiles`?
 5. Should the contract ask stateful sampler layers for prefill checkpoints (`MambaBase.get_prefill_checkpoint_alignment`), so prompts that share only part of a cached prompt hit the cache (§7.7)?
-6. Should the plugin kit ship a local GPU smoke test (load in vLLM, sync weights, compare trainer and sampler log-probs) and let Arctic Platform's on-prem trainer run plugin models, so customers can test the GPU tiers before submitting?
+6. ~~Should the kit ship a local GPU vLLM smoke test and wire plugin models into the on-prem trainer?~~ **Implemented:** `conformance --device cuda --vllm` (`sampler_parity`) and production `ContractModelAdapter` (`model_contract` loader + `production_adapter` / `production_sp_grpo` tiers) are now live.
