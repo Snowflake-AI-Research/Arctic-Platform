@@ -20,8 +20,7 @@ every rank derives the identical plan from the identical inputs without communic
 :func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`'s plan, except that a row with no
 valid tokens never gets a call of its own (see :class:`PlannedCall`): ``token_budget_groups`` gives one to such a
 row when every call is already over the budget, a call with nothing to run. ``groups.py`` keeps that row planner
-for DSS's sequence-parallel dispatch; the two must place unshared rows alike, which
-``test_unshared_plan_is_todays_token_budget_plan`` checks.
+for DSS's sequence-parallel dispatch, and the two place unshared rows alike.
 
 A shared group is placed whole when it fits the budget, billed for its unique tokens: the root once plus every
 row's continuation. A group that does not fit is cut into fragments, and every fragment holds its own copy of the
@@ -246,17 +245,37 @@ def _balance_without_widening(units: Sequence[CallGroup], lengths: Sequence[int]
     rows = [_single(row) for row in range(len(lengths))]
     widest = max(_call_tokens(call, lengths) for call in _balance_to_count(rows, lengths, count))
     units = list(units)
+    whole = {unit.rows: unit for unit in units if unit.is_shared}
     while True:
         calls = _balance_to_count(units, lengths, count)
         call = max(calls, key=lambda c: _call_tokens(c, lengths))
         shared = [unit for unit in units if unit.is_shared]
         if _call_tokens(call, lengths) <= widest or not shared:
-            return calls
+            return _rejoined(calls, whole)
         # The widest call's own group first; a call of single rows is widened by groups placed elsewhere.
         shared = [unit for unit in call if unit.is_shared] or shared
         group = max(shared, key=lambda unit: _unit_tokens(unit, lengths))
         units.remove(group)
         units = sorted(units + _even_pieces(group.rows, group.shared, lengths, 2), key=lambda unit: unit.rows[0])
+
+
+def _rejoined(calls: Sequence[Sequence[CallGroup]], whole: dict) -> List[List[CallGroup]]:
+    """Pieces of one group that landed in the same call become one group again, which stores the root once."""
+    owner = {row: rows for rows in whole for row in rows}
+    result = []
+    for call in calls:
+        kept: List[CallGroup] = []
+        pieces: dict = {}
+        for unit in call:
+            if unit.rows[0] in owner:
+                pieces.setdefault(owner[unit.rows[0]], []).append(unit)
+            else:
+                kept.append(unit)
+        for rows, parts in pieces.items():
+            merged = tuple(sorted(row for part in parts for row in part.rows))
+            kept.append(parts[0] if len(parts) == 1 else CallGroup(rows=merged, shared=whole[rows].shared))
+        result.append(kept)
+    return _sorted_calls(result)
 
 
 def _first_row(units: Sequence[CallGroup]) -> int:

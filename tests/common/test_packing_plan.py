@@ -249,6 +249,13 @@ def test_no_budget_splits_one_shared_group_evenly():
     assert max(call.tokens for call in plan) <= 1.15 * min(call.tokens for call in plan)
 
 
+def test_no_budget_halves_of_one_group_in_the_same_call_share_their_root_again():
+    # Unshared, the two cheapest rows would sit together in a 24-token call; as a group they cost 2 + 6 + 14.
+    plan = plan_shard_calls([8, 29, 22, 16], None, prompt_groups=[[0, 1, 2, 3]], shared=[2], min_calls=3)
+    assert [(call.rows, call.tokens) for call in plan] == [((1,), 29), ((2,), 22), ((0, 3), 22)]
+    assert [group.shared for group in plan[-1].groups] == [2]
+
+
 def test_no_budget_cuts_a_dominant_shared_group_so_no_call_is_wider_than_unshared():
     lengths = [1100] * 16 + [1000] * 3
     groups = [list(range(16)), [16], [17], [18]]

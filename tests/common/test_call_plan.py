@@ -125,19 +125,25 @@ def test_a_group_shares_its_agreed_unread_prefix_rounded_to_the_chunk():
     assert shard_sharing({**disagree, "prompt_group_ids": ids}, SHARING) == ([[0, 1], [2]], [4, 0])
 
 
-@pytest.mark.parametrize("key", ["position_ids", "routed_experts"])
-def test_a_group_shares_only_the_prefix_its_positions_and_routes_agree_on(key):
+@pytest.mark.parametrize("key", ["position_ids", "routed_experts", "inputs_embeds"])
+def test_a_group_shares_only_the_prefix_its_positions_routes_and_embeddings_agree_on(key):
     prompt = list(range(10, 20))
     batch = _verl_batch([prompt, prompt, [1, 2, 3]], [[30, 31], [40], [50]])
     mask = batch["attention_mask"]
     positions = (mask.cumsum(-1) - 1).clamp(min=0) * mask
-    agreeing = positions if key == "position_ids" else positions[..., None, None].expand(-1, -1, 2, 3)
+    agreeing = {
+        "position_ids": positions,
+        "routed_experts": positions[..., None, None].expand(-1, -1, 2, 3),
+        "inputs_embeds": positions[..., None].expand(-1, -1, 4).float(),
+    }[key]
     assert shard_sharing({**batch, key: agreeing}, SHARING) == ([[0, 1], [2]], [9, 0])
     value = agreeing.clone()
     if key == "position_ids":
         value[1, mask[1].nonzero()[6:].flatten()] += 1
-    else:
+    elif key == "routed_experts":
         value[1, mask[1].nonzero()[6, 0], 1, 2] = 99
+    else:
+        value[1, mask[1].nonzero()[6, 0], 2] = 99
     assert shard_sharing({**batch, key: value}, SHARING) == ([[0, 1], [2]], [6, 0])
 
 

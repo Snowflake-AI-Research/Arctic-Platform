@@ -16,14 +16,13 @@
 """The on-prem server's model-call plan: every DP shard's packed calls for one request, planned together.
 
 Given a request's DP shards, :func:`plan_request_calls` plans each shard's calls with
-:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls. A shard's calls
-travel under :data:`CALL_PLAN_KEY`. :func:`require_unpacked_request` and :func:`request_prompt_group_ids` are the
-server's other entry points.
+:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls.
+:func:`require_unpacked_request` and :func:`request_prompt_group_ids` are the other entry points.
 
 A call's token budget is the job's ``mb_spec.max_tokens_per_mb``, else the request's ``max_token_len_per_gpu``,
-else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls. The bundled verl and TRL clients
-send ``max_token_len_per_gpu`` on every request (TRL's defaults to 4096), so without a job budget their calls are
-sized by it. With ``prefix_sharing`` on, rows of one prompt group store their common prompt once per call.
+else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls. A client that sends
+``max_token_len_per_gpu`` on every request therefore never reaches that count. With ``prefix_sharing`` on, rows of
+one prompt group store their common prompt once per call.
 """
 
 from __future__ import annotations
@@ -38,11 +37,10 @@ from arctic_platform.common.packing import IGNORE_INDEX
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import shared_lengths
+from arctic_platform.common.packing.groups import shard_valid_lengths
 from arctic_platform.common.packing.groups import token_validity_mask
 from arctic_platform.common.packing.layout import is_loss_weight_key
 from arctic_platform.common.utils.balanced_batch import id_groups
-
-CALL_PLAN_KEY = "_arctic_platform_model_calls"
 
 
 @dataclass(frozen=True)
@@ -156,9 +154,9 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     A group shares the valid tokens before its earliest read position, cut to the tokens all its rows agree on and
     to one short of its shortest row, so every row keeps a continuation, then rounded down to
     ``settings.prefix_chunk``; below ``settings.min_shared`` it shares nothing. All-pad rows take no part: they leave
-    the group's sharing to the rows that have tokens. Rows must agree on ``position_ids`` and replayed
-    ``routed_experts`` too, since the root is one row's: the worker refuses a shared prefix whose positions differ
-    and unshares one whose routes differ, which would pack more than the plan billed.
+    the group's sharing to the rows that have tokens. Rows must agree on ``position_ids``, ``inputs_embeds``
+    and replayed ``routed_experts`` too, since the root is one row's: the worker refuses a shared prefix whose
+    positions or embeddings differ and unshares one whose routes differ, which would pack more than the plan billed.
     """
     groups = batch_prompt_groups(batch)
     first = first_weighted_positions(batch)
@@ -166,10 +164,10 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     if groups is None or first is None or not torch.is_tensor(input_ids):
         return None, None
     valid = token_validity_mask(batch).bool()
-    lengths = [int(n) for n in valid.sum(-1).tolist()]
+    lengths = shard_valid_lengths(batch)
     per_token = [input_ids] + [
         value
-        for value in (_per_token(batch, key, valid) for key in ("position_ids", "routed_experts"))
+        for value in (_per_token(batch, key, valid) for key in ("position_ids", "routed_experts", "inputs_embeds"))
         if value is not None
     ]
     reads = list(first)
@@ -199,7 +197,7 @@ def require_unpacked_request(meta: dict) -> None:
 def plan_request_calls(shards: Sequence[dict], meta: dict, settings: CallPlanSettings) -> list[list[PlannedCall]]:
     """Every shard's call schedule for one request; ``shards`` are the per-worker ``[B, S]`` batches."""
     require_unpacked_request(meta)
-    lengths = [[int(n) for n in token_validity_mask(shard).bool().sum(-1).tolist()] for shard in shards]
+    lengths = [shard_valid_lengths(shard) for shard in shards]
     budget, min_calls = call_budget(settings, meta)
     groups = shared = None
     if settings.prefix_sharing:
