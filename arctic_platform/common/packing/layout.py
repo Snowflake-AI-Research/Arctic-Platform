@@ -105,6 +105,7 @@ ids disagree on the prefix are not shared.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import math
 import re
@@ -178,44 +179,21 @@ def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
     return (first_weighted // chunk) * chunk
 
 
-def active_layout_requires_token_mean(loss_agg_mode: str) -> None:
-    """Refuse any ``loss_agg_mode`` but token-mean while a sharing layout is active."""
-    if prefix_sharing_active() and loss_agg_mode != "token-mean":
-        raise ValueError(f"prefix sharing only supports loss_agg_mode='token-mean'; got {loss_agg_mode!r}")
+_SEGMENTS_FROM_POSITIONS = (
+    "it infers segments from position_ids == 0, which splits a continuation from its root; "
+    "read the active PackedLayout instead"
+)
 
 
-def active_layout_requires_token_level_importance_sampling() -> None:
-    """Refuse sequence-level importance sampling while a sharing layout is active.
+def require_no_prefix_sharing(what: str, because: str = _SEGMENTS_FROM_POSITIONS) -> None:
+    """Raise while a sharing layout is active: ``what`` cannot run under prefix sharing, for ``because``.
 
-    A sequence's mean ratio and advantage are taken over the loss tokens inside the caller's ``cu_seqlens``
-    segments. Under a layout those segments are the layout's attention segments, not loss rows, and nothing
-    yet ties a caller's ``cu_seqlens`` to them, so a mismatch would average over the wrong rows without an error.
+    The one refusal for every sharing-unsupported path: a loss mode other than token-mean, a per-sequence reduction
+    over the caller's ``cu_seqlens`` (those segments are attention segments under a layout, not loss rows), and a
+    helper that infers segments from ``position_ids``.
     """
     if prefix_sharing_active():
-        raise ValueError("prefix sharing only supports importance_sampling_level='token'; got 'sequence'")
-
-
-def require_no_packed_per_sequence_reduction(what: str) -> None:
-    """Refuse a per-sequence reduction over the caller's ``cu_seqlens`` while a sharing layout is active.
-
-    Every such reduction (sequence statistics of a ratio mask, ECHO observation counts, sequence-level importance
-    sampling) sums loss tokens inside the caller's segments. Under a layout those segments are the layout's
-    attention segments, not loss rows, and nothing yet ties a caller's ``cu_seqlens`` to them.
-    """
-    if prefix_sharing_active():
-        raise ValueError(
-            f"prefix sharing does not support {what}: it reduces over the caller's cu_seqlens segments, which "
-            "under a layout are attention segments, not loss rows"
-        )
-
-
-def require_no_prefix_sharing(what: str) -> None:
-    """Raise if any active layout shares: ``what`` infers segments from ``position_ids == 0``."""
-    if prefix_sharing_active():
-        raise ValueError(
-            f"{what} infers segments from position_ids == 0, which splits a continuation from its root "
-            "under prefix sharing; read the active PackedLayout instead"
-        )
+        raise ValueError(f"prefix sharing does not support {what}: {because}")
 
 
 def _valid_prefix(values: Tensor, attention_mask: Tensor, row: int, n: int) -> Tensor:
@@ -473,6 +451,20 @@ class PackedLayout:
     @cached_property
     def num_tokens(self) -> int:
         return int(self.cu_seqlens[-1])
+
+    def describes(self, rows: int, tokens: int, position_ids: Tensor | None = None) -> bool:
+        """Whether a call of ``rows`` batch rows and ``tokens`` tokens is exactly the call this layout packed.
+
+        The one rule for "this stash describes this call": one row of the layout's ``num_tokens`` tokens, so a padded
+        call, a sequence-parallel shard or another model's batch is not it. With ``position_ids`` (flat) the call's
+        positions must also be the layout's own.
+        """
+        if rows != 1 or tokens != self.num_tokens:
+            return False
+        if position_ids is None:
+            return True
+        own = self.position_ids.to(device=position_ids.device, dtype=position_ids.dtype)
+        return position_ids.numel() == self.num_tokens and torch.equal(own, position_ids.reshape(-1))
 
     @cached_property
     def segment_bounds(self) -> list[tuple[int, int]]:
@@ -831,10 +823,7 @@ def layout_for_own_positions(layout: PackedLayout | None, flat_position_ids: Ten
     """
     if layout is None or layout.has_sharing:
         return layout
-    if flat_position_ids.numel() != layout.num_tokens:
-        return None
-    own = layout.position_ids.to(device=flat_position_ids.device, dtype=flat_position_ids.dtype)
-    return layout if torch.equal(own, flat_position_ids) else None
+    return layout if layout.describes(1, flat_position_ids.numel(), flat_position_ids) else None
 
 
 def layout_for_position_ids(flat_position_ids: Tensor) -> PackedLayout | None:
@@ -993,9 +982,8 @@ def require_dense_attention_layout(name: str, layout: PackedLayout | None) -> No
     It masks one causal rectangle per batch row and has no K/V gather, so it cannot continue a shared root. With no
     stash inside a sharing context it may be running another call's batch. An unshared stash changes nothing.
     """
+    require_stash_inside_context(name, layout)
     if layout is None:
-        if prefix_sharing_active():
-            raise _unstashed_error(name)
         return
     if layout.has_sharing:
         raise ValueError(
@@ -1024,8 +1012,7 @@ def dense_causal_attention(
     describes_call = (
         layout is not None
         and layout.num_segments > 1
-        and query.shape[0] == 1
-        and tokens == layout.num_tokens
+        and layout.describes(query.shape[0], tokens)
         and key.shape[2] == value.shape[2] == tokens
     )
     if not describes_call:
@@ -1061,8 +1048,7 @@ def prefix_varlen_args(
     call's, so this raises. With a sharing stash, segments come from the layout and each continuation's K/V is its
     parent root followed by itself.
     """
-    if layout is None and prefix_sharing_active():
-        raise _unstashed_error("attention")
+    require_stash_inside_context("attention", layout)
     if layout is None or not layout.has_sharing:
         return k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen
     if k.ndim != 3:
@@ -1079,13 +1065,21 @@ def prefix_varlen_args(
     return k.index_select(0, idx), v.index_select(0, idx), cu_q, cu_k, layout.max_len_q, layout.max_len_k
 
 
-def _installed_version(distribution: str) -> tuple[int, int] | None:
+@functools.cache
+def installed_version(distribution: str) -> str | None:
+    """The installed release of ``distribution``, or ``None`` if it is not installed. Read once per process."""
     from importlib.metadata import PackageNotFoundError
     from importlib.metadata import version
 
     try:
-        raw = version(distribution)
+        return version(distribution)
     except PackageNotFoundError:
+        return None
+
+
+def _installed_version(distribution: str) -> tuple[int, int] | None:
+    raw = installed_version(distribution)
+    if raw is None:
         return None
     match = re.match(r"(\d+)\.(\d+)", raw)
     if match is None:
@@ -1170,8 +1164,7 @@ def _hf_prefix_attention_fn(orig: Callable, impl: str = "flash_attention_2") -> 
     def prefix_attention(module, query, key, value, attention_mask, *args, **kwargs):
         layout = get_stashed_layout(module)
         name = type(module).__name__
-        if layout is None and prefix_sharing_active():
-            raise _unstashed_error(name)
+        require_stash_inside_context(name, layout)
         if layout is None or not layout.has_sharing:
             return orig(module, query, key, value, attention_mask, *args, **kwargs)
         if impl not in _HF_FLASH_KERNELS:
@@ -1209,8 +1202,7 @@ def _hf_stash_check_fn(orig: Callable) -> Callable:
     """Pass ``orig`` through, raising for a module with no stash while a sharing context is active."""
 
     def stash_check(module, *args, **kwargs):
-        if get_stashed_layout(module) is None and prefix_sharing_active():
-            raise _unstashed_error(type(module).__name__)
+        require_stash_inside_context(type(module).__name__, get_stashed_layout(module))
         return orig(module, *args, **kwargs)
 
     setattr(stash_check, _HF_PREFIX_MARK, True)

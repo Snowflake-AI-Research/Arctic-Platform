@@ -75,13 +75,10 @@ from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
 from .layout import LOSS_WEIGHT_KEYS
 from .layout import PackedLayout
-from .layout import active_layout_requires_token_level_importance_sampling
-from .layout import active_layout_requires_token_mean
 from .layout import is_loss_weight_key
 from .layout import pack_with_layout
 from .layout import prefix_sharing_alignment
 from .layout import require_identical_prefixes
-from .layout import require_no_packed_per_sequence_reduction
 from .layout import require_no_prefix_sharing
 from .layout import require_prefix_continuation
 from .layout import require_router_replay_decision
@@ -160,8 +157,6 @@ __all__ = [
     "MROPE_CHANNELS",
     "QWEN_VL_MEDIA_SPEC",
     "ROW_BROADCAST_KEYS",
-    "active_layout_requires_token_level_importance_sampling",
-    "active_layout_requires_token_mean",
     "batch_input_ids",
     "batch_num_rows",
     "batch_position_ids",
@@ -185,7 +180,6 @@ __all__ = [
     "plan_shard_calls",
     "prefix_sharing_alignment",
     "require_identical_prefixes",
-    "require_no_packed_per_sequence_reduction",
     "require_no_prefix_sharing",
     "require_prefix_continuation",
     "require_router_replay_decision",

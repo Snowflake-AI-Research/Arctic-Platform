@@ -559,8 +559,7 @@ class Qwen3_5MoeGatedSDPAAttention(Qwen3_5MoeGatedAttentionBase):
         describes_call = (
             layout is not None
             and layout.num_segments > 1
-            and query_states.shape[0] == 1
-            and query_states.shape[2] == layout.num_tokens
+            and layout.describes(query_states.shape[0], query_states.shape[2])
         )
         if cu_seqlens is not None and cu_seqlens.numel() > 2 and not describes_call:
             # Boundaries read from the call's own positions (no stash describes it): one causal mask per segment.
