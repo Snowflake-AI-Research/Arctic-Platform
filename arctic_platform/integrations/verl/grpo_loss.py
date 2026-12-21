@@ -35,7 +35,7 @@ from typing import Optional
 
 import torch
 
-from arctic_platform.common.packing.layout import active_layout_requires_token_mean
+from arctic_platform.common.packing.layout import require_no_prefix_sharing
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
@@ -165,7 +165,8 @@ def agg_loss(
         loss: `a scalar torch.Tensor`
             aggregated loss
     """
-    active_layout_requires_token_mean(loss_agg_mode)
+    if loss_agg_mode != "token-mean":
+        require_no_prefix_sharing(f"loss_agg_mode={loss_agg_mode!r}", "only 'token-mean' is supported")
     if loss_agg_mode == "token-mean":
         if batch_num_tokens is None:
             if dp_size > 1:

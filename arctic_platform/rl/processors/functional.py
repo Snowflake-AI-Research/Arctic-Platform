@@ -32,9 +32,7 @@ import torch.distributed as dist
 import torch.distributed.nn.functional as dist_autograd
 from deepspeed.utils import groups
 
-from arctic_platform.common.packing.layout import active_layout_requires_token_level_importance_sampling
-from arctic_platform.common.packing.layout import active_layout_requires_token_mean
-from arctic_platform.common.packing.layout import require_no_packed_per_sequence_reduction
+from arctic_platform.common.packing.layout import require_no_prefix_sharing
 
 _GLOBAL_LOSS_SCALE_KEYS = ("dp_size", "batch_num_tokens", "global_batch_size")
 
@@ -122,7 +120,11 @@ def _packed_per_sequence_sums(
             "cu_seqlens must be a 1-D integer tensor with at least two boundary entries, "
             f"got shape {tuple(cu_seqlens.shape)} dtype {cu_seqlens.dtype}."
         )
-    require_no_packed_per_sequence_reduction("per-sequence sums over packed tokens")
+    require_no_prefix_sharing(
+        "per-sequence sums over packed tokens",
+        "they reduce over the caller's cu_seqlens segments, which under a layout are attention segments, not loss "
+        "rows, and nothing yet ties a caller's cu_seqlens to them",
+    )
     device = values[0].device
     cu_seqlens = cu_seqlens.to(device)
     if int(cu_seqlens[0].item()) != 0:
@@ -317,7 +319,8 @@ def agg_loss(
     DeepSpeed's DP gradient averaging. Under sequence parallelism, packed
     segment boundaries must cover each token window with one segment per row.
     """
-    active_layout_requires_token_mean(loss_agg_mode)
+    if loss_agg_mode != "token-mean":
+        require_no_prefix_sharing(f"loss_agg_mode={loss_agg_mode!r}", "only 'token-mean' is supported")
     _validate_loss_denominators(batch_num_tokens, global_batch_size)
     if loss_scale_factor is not None and (
         isinstance(loss_scale_factor, bool) or not isinstance(loss_scale_factor, Integral) or loss_scale_factor < 1
@@ -688,7 +691,6 @@ def _compute_sequence_level_ratio_and_advantages(
     row the window never reaches -- so the per-sequence vectors align elementwise across
     ranks and reduce as they are.
     """
-    active_layout_requires_token_level_importance_sampling()
     sp_group = _get_sequence_parallel_group()
     if log_ratio.ndim == 1:
         if cu_seqlens is None:
