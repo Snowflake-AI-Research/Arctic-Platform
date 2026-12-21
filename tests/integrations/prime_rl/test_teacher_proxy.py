@@ -90,7 +90,7 @@ class FakeCortexSampler:
         sampler = self
 
         class Transport:
-            async def aclose(self) -> None:
+            def close(self) -> None:
                 sampler.closed = True
 
         return Transport()

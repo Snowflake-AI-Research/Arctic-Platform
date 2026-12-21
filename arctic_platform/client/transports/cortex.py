@@ -285,6 +285,13 @@ def _is_transient(exc: BaseException) -> bool:
     return False
 
 
+def _is_transient_poll(exc: BaseException) -> bool:
+    """`_is_transient`, plus a reply cut off mid-body, which only a read may re-send."""
+    import aiohttp
+
+    return _is_transient(exc) or isinstance(exc, aiohttp.ClientPayloadError)
+
+
 def _is_job_not_found(exc: BaseException) -> bool:
     import aiohttp
 
@@ -322,6 +329,10 @@ _NO_REPLAY = _SendPolicy(retry_on=_is_connect_error)
 _QUICK_READ = _SendPolicy(max_retries=0, timeout=30.0)
 # A newly created job may briefly be absent from the read path.
 _JOB_VISIBILITY_READ = _SendPolicy(retry_on=_is_transient_during_job_visibility)
+# Polling a submitted request reads it and never re-runs it. The zone keeps a chunked
+# result's pages, addressed by cursor, until the last one is read, so a page whose
+# reply was truncated in transit is read again with the same cursor.
+_POLL = _SendPolicy(retry_on=_is_transient_poll)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -705,7 +716,8 @@ class CortexTransport(Transport):
         cursor: str | None = None
         while time.monotonic() < deadline:
             url, params = self._request_url(request_id, cursor)
-            action, value = _poll_progress(await self._send("GET", url, params=params), chunks, request_id)
+            reply = await self._send("GET", url, params=params, policy=_POLL)
+            action, value = _poll_progress(reply, chunks, request_id)
             if action == "done":
                 return chunks, value
             if action == "drain":
