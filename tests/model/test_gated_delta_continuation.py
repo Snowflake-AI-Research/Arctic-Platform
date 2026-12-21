@@ -569,7 +569,7 @@ def test_unverified_kernel_release_warns_once_and_still_runs(monkeypatch, caplog
 
     fla_rule.__module__ = "fla.ops.gated_delta_rule.chunk"
     installed = {"fla-core": "0.6.0", "flash-linear-attention": "0.6.0", "causal-conv1d": "1.8.0"}
-    monkeypatch.setattr(gated_delta_net, "_installed_version", installed.get)
+    monkeypatch.setattr(gated_delta_net, "installed_version", installed.get)
     monkeypatch.setattr(gated_delta_net, "_WARNED_KERNEL_VERSIONS", set())
     with caplog.at_level("WARNING", logger=gated_delta_net.__name__):
         for _ in range(2):

@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import functools
 import importlib
 import inspect
 import logging
@@ -35,6 +34,7 @@ from arctic_platform.common.packing.layout import PREFIX_CONTINUATION_ATTR
 from arctic_platform.common.packing.layout import PackedLayout
 from arctic_platform.common.packing.layout import get_sharing_layout
 from arctic_platform.common.packing.layout import get_stashed_layout
+from arctic_platform.common.packing.layout import installed_version
 from arctic_platform.common.packing.layout import require_stash_inside_context
 
 from ..packing import cu_seqlens_from_position_ids
@@ -1005,21 +1005,10 @@ _SPLIT_PROJECTIONS = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
 _FUSED_PROJECTIONS = ("in_proj_qkvz", "in_proj_ba", "fix_query_key_value_ordering")
 
 
-@functools.cache
-def _installed_version(distribution: str) -> str | None:
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version
-
-    try:
-        return version(distribution)
-    except PackageNotFoundError:
-        return None
-
-
 def _warn_unverified_kernel_versions() -> None:
     """Warn once per release when an installed GatedDeltaNet kernel is not one prefix sharing is verified on."""
     for distribution, verified in VERIFIED_KERNEL_VERSIONS.items():
-        installed = _installed_version(distribution)
+        installed = installed_version(distribution)
         if installed is None or installed in verified or (distribution, installed) in _WARNED_KERNEL_VERSIONS:
             continue
         _WARNED_KERNEL_VERSIONS.add((distribution, installed))
@@ -1051,7 +1040,7 @@ def prefix_continuation_kernel_blocker(causal_convolution, gated_delta_rule) -> 
         return (
             "prefix sharing needs causal-conv1d's causal_conv1d_fn with seq_idx; the torch fallback ignores boundaries"
         )
-    if _installed_version("fla-core") is None and _installed_version("flash-linear-attention") is None:
+    if installed_version("fla-core") is None and installed_version("flash-linear-attention") is None:
         return "prefix sharing needs flash-linear-attention installed"
     _warn_unverified_kernel_versions()
     return None
@@ -1198,7 +1187,7 @@ def _adapt_gated_delta_net_module(
                 if (
                     stash is None
                     or cache is not None
-                    or tuple(hidden_states.shape[:2]) != (1, stash.num_tokens)
+                    or not stash.describes(*hidden_states.shape[:2])
                     or not unshared_call_has_kernels()
                 ):
                     return type(self).forward(self, *args, **kwargs)
