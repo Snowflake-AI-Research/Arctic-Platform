@@ -974,9 +974,15 @@ def _local_manifest(root, deadline, fingerprints=None):
     return manifest
 
 
+def _local_hostfile():
+    """The hostfile the owned gateway also reads: DSS_GATEWAY_HOSTFILE or ARCTIC_HOSTFILE, else /job/hostfile."""
+    configured = os.environ.get("DSS_GATEWAY_HOSTFILE") or os.environ.get("ARCTIC_HOSTFILE")
+    return Path(configured) if configured else _LOCAL_HOSTFILE
+
+
 def _local_hostfile_identity():
     """Permit only the allocation's prescribed link, not arbitrary file aliases."""
-    hostfile = _LOCAL_HOSTFILE
+    hostfile = _local_hostfile()
     original = hostfile.lstat()
     link = None
     target = hostfile
