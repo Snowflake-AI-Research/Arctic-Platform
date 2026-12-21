@@ -147,6 +147,19 @@ def test_a_group_shares_only_the_prefix_its_positions_routes_and_embeddings_agre
     assert shard_sharing({**batch, key: value}, SHARING) == ([[0, 1], [2]], [6, 0])
 
 
+def test_prompts_that_are_not_the_leading_columns_leave_the_row_reading_from_its_start():
+    # Left-aligned rows: the prompt starts at column 0, so ``prompts`` no longer says where it ends.
+    prompts = torch.tensor([[0, 0, 11, 12, 13]] * 2)
+    batch = {
+        "input_ids": torch.tensor([[11, 12, 13, 30, 31, 0], [11, 12, 13, 40, 0, 0]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]]),
+        "prompts": prompts,
+        "prompt_group_ids": torch.tensor([0, 0]),
+    }
+    assert first_weighted_positions(batch) == [0, 0]
+    assert shard_sharing(batch, SHARING) == ([[0, 1]], [0])
+
+
 def test_an_all_pad_row_leaves_its_group_sharing_to_the_rows_with_tokens():
     prompt = list(range(10, 20))
     batch = _verl_batch([prompt, prompt, prompt], [[30], [40], [50]])

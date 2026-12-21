@@ -75,8 +75,11 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
     That is the first nonzero cell of any loss mask (:func:`is_loss_weight_key`), which is in the predict-next frame;
     one before the first scored ``labels`` cell, which is right whether the labels are shifted (logit ``t - 1``
     scores ``labels[t]``) or already aligned to their logit, where it shares one token less than it could; and, with
-    verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). A row with
-    none of them reads nothing before its end. A batch with none of them at all gives ``None``, and shares nothing.
+    verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). The prompts
+    count only where they are the leading columns of ``input_ids``, as verl sends them; on a row whose tokens are
+    left-aligned instead (its prompt starts at column 0 and the padding is gone) the prompt's end is unknown, so the
+    row reads from its first token. A row with none of them reads nothing before its end. A batch with none of them
+    at all gives ``None``, and shares nothing.
     """
     valid = token_validity_mask(batch).bool()
     order = valid.long().cumsum(-1) - 1
@@ -93,9 +96,11 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
         scored = (labels != IGNORE_INDEX) & valid
         at = (torch.where(scored, order, lengths[:, None]).min(-1).values - 1).clamp(min=0)
         first = at if first is None else torch.minimum(first, at)
-    prompts = _prompts(batch)
-    if prompts is not None and int(prompts.shape[1]) <= int(valid.shape[1]):
-        at = (valid[:, : int(prompts.shape[1])].sum(-1) - 1).clamp(min=0)
+    prompts, input_ids = _prompts(batch), batch.get("input_ids")
+    if prompts is not None and torch.is_tensor(input_ids) and int(prompts.shape[1]) <= int(valid.shape[1]):
+        head = valid[:, : int(prompts.shape[1])]
+        leading = ((input_ids[:, : int(prompts.shape[1])] == prompts) | ~head).all(-1)
+        at = torch.where(leading, (head.sum(-1) - 1).clamp(min=0), torch.zeros_like(lengths))
         first = at if first is None else torch.minimum(first, at)
     return None if first is None else [int(value) for value in first.tolist()]
 
@@ -155,8 +160,10 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     to one short of its shortest row, so every row keeps a continuation, then rounded down to
     ``settings.prefix_chunk``; below ``settings.min_shared`` it shares nothing. All-pad rows take no part: they leave
     the group's sharing to the rows that have tokens. Rows must agree on ``position_ids``, ``inputs_embeds``
-    and replayed ``routed_experts`` too, since the root is one row's: the worker refuses a shared prefix whose
-    positions or embeddings differ and unshares one whose routes differ, which would pack more than the plan billed.
+    and ``routed_experts`` too, since the root is one row's: the worker refuses a shared prefix whose positions or
+    embeddings differ and unshares one whose routes differ, which would pack more than the plan billed. Only keys the
+    shard carries are checked; replayed routes reach the worker after the plan is made, so a group whose routes
+    differ there is unshared and its call can run over the budget.
     """
     groups = batch_prompt_groups(batch)
     first = first_weighted_positions(batch)

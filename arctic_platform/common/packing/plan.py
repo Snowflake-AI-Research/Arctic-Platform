@@ -20,7 +20,7 @@ every rank derives the identical plan from the identical inputs without communic
 :func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`'s plan, except that a row with no
 valid tokens never gets a call of its own (see :class:`PlannedCall`): ``token_budget_groups`` gives one to such a
 row when every call is already over the budget, a call with nothing to run. ``groups.py`` keeps that row planner
-for DSS's sequence-parallel dispatch, and the two place unshared rows alike.
+for DSS's sequence-parallel dispatch; apart from that row the two place unshared rows alike.
 
 A shared group is placed whole when it fits the budget, billed for its unique tokens: the root once plus every
 row's continuation. A group that does not fit is cut into fragments, and every fragment holds its own copy of the
