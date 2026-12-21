@@ -44,6 +44,7 @@ from arctic_platform.debug.weight_sync import maybe_observe_fused_expert_loras
 from arctic_platform.debug.weight_sync import maybe_observe_lora_build
 from arctic_platform.debug.weight_sync import maybe_record_built_lora_factors
 from arctic_platform.debug.weight_sync import maybe_record_lora_remapping
+from arctic_platform.inference.server import engine_step_profile
 from arctic_platform.inference.utils import require_supported_vllm_version
 
 logger = logging.getLogger(__name__)
@@ -441,21 +442,47 @@ def _build_lora_model(
             "Packed %d fused expert LoRA layer(s) via pack_moe_stacked",
             packed_layers,
         )
-    # 3D only for single-nest experts.base_layer (not ParamWrapper nests / 2D).
-    has_double_base_nest = any(".base_layer.base_layer." in name for name in tensors)
-    has_3d_gate_up = any(".experts.base_layer." in name for name in tensors)
+    if is_3d_lora_weight(tensors):
+        lora_model.is_3d_lora_weight = True
+    return lora_model
+
+
+def is_3d_lora_weight(names) -> bool:
+    """Whether adapter tensor ``names`` are PEFT 3D MoE ones, for ``LoRARequest.is_3d_lora_weight``.
+
+    3D only for single-nest experts.base_layer (not ParamWrapper nests / 2D).
+    """
+    names = list(names)
+    has_double_base_nest = any(".base_layer.base_layer." in name for name in names)
+    has_3d_gate_up = any(".experts.base_layer." in name for name in names)
     has_per_expert_2d = any(
         (".experts." in name)
         and any(f".{p}." in name for p in ("gate_proj", "down_proj", "up_proj"))
-        for name in tensors
+        for name in names
     )
-    if (
-        has_3d_gate_up
-        and not has_double_base_nest
-        and not has_per_expert_2d
-    ):
-        lora_model.is_3d_lora_weight = True
-    return lora_model
+    return has_3d_gate_up and not has_double_base_nest and not has_per_expert_2d
+
+
+def _unbound_lora_modules(adapter_manager, lora_model) -> list[str]:
+    """Modules of ``lora_model`` that no served LoRA layer of ``adapter_manager`` reads."""
+    if not lora_model.loras:
+        return []
+    return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+
+
+def _experts_without_lora(model) -> list[tuple[str, str]]:
+    """``(module, expert precision)`` for each served MoE whose experts set ``supports_lora`` False."""
+    found = []
+    for name, module in model.named_modules() if model is not None else ():
+        experts = getattr(module, "experts", None)
+        if isinstance(experts, torch.nn.Module) and getattr(experts, "supports_lora", True) is False:
+            if hasattr(experts, "nvfp4"):
+                precision = "NVFP4" if experts.nvfp4 else "MXFP8"
+            else:
+                weight = getattr(experts, "w13_weight", None)
+                precision = str(getattr(weight, "dtype", "unknown")).removeprefix("torch.")
+            found.append((name, precision))
+    return found
 
 
 def _install_lora_adapter(adapter_manager, lora_model, lora_int_id: int) -> tuple[bool, bool]:
@@ -823,6 +850,30 @@ class WeightSyncExtension:
     def _arl_cuda_sync(self) -> dict:
         torch.cuda.synchronize(self.device)
         return {"status": "ok"}
+
+    # These never raise: one rank's exception would leave the other ranks' replies unread by collective_rpc.
+    def start_engine_step_profile(self, start_step: int, num_steps: int) -> bool:
+        try:
+            return engine_step_profile.start(self, start_step, num_steps)
+        except Exception:
+            logger.warning("engine step profile: could not start the trace on rank %d", self.rank, exc_info=True)
+            return False
+
+    def take_engine_step_profile(self) -> dict[str, bytes] | None:
+        try:
+            return engine_step_profile.take(self)
+        except Exception:
+            logger.warning("engine step profile: could not collect trace files on rank %d", self.rank, exc_info=True)
+            return {}
+
+    def ack_engine_step_profile(self, names: list[str]) -> bool:
+        try:
+            engine_step_profile.ack(self, names)
+            return True
+        except Exception:
+            logger.warning("engine step profile: could not remove acknowledged files on rank %d", self.rank,
+                           exc_info=True)
+            return False
 
     def cleanup_router_replay_shm(self) -> dict:
         return {
@@ -1504,7 +1555,17 @@ class WeightSyncExtension:
         lora_model = adapter_manager.get_adapter(lora_int_id)
         if lora_model is None:
             raise RuntimeError(f"LoRA adapter id {lora_int_id} is not registered")
-        return sorted(set(lora_model.loras) - set(adapter_manager.modules))
+        return _unbound_lora_modules(adapter_manager, lora_model)
+
+    def served_expert_lora_support(self) -> dict:
+        """The served model and its MoE modules whose experts take no LoRA, as ``(module, precision)`` pairs."""
+        model = getattr(self.model_runner, "model", None)
+        model_config = getattr(self, "model_config", None)
+        return {
+            "model": getattr(model_config, "served_model_name", None) or getattr(model_config, "model", None),
+            "architecture": type(model).__name__ if model is not None else None,
+            "experts_without_lora": _experts_without_lora(model),
+        }
 
     def sync_lora_weights_broadcast(
         self,
@@ -1613,6 +1674,9 @@ class WeightSyncExtension:
         result["lora_sync_staging"] = staging
         result["lora_evict_first"] = evict_first
         result["is_3d_lora_weight"] = bool(getattr(lora_model, "is_3d_lora_weight", False))
+        # vLLM's activate_adapter binds only wrapped modules and drops the rest without an error. A module another
+        # rank serves (pipeline stages) is unbound here, so the replica fails the sync on the ranks' intersection.
+        result["lora_unbound_modules"] = _unbound_lora_modules(adapter_manager, lora_model)
         result["recv_l2_sq"] = recv_l2_sq.item()
 
         # Free 2×bucket staging; keep the NCCL communicator for the next sync.

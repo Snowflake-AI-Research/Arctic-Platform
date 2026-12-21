@@ -17,6 +17,7 @@ import ray
 
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
 
+from arctic_platform.inference.server.action_mask_replay import parser_content_span
 from arctic_platform.inference.server.chat import ChatModel
 from arctic_platform.inference.server.engine_builder import (
     _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
@@ -105,6 +106,17 @@ def _clear_ray_blanked_cuda_visible_devices() -> bool:
     return True
 
 
+def _raise_on_unbound_synced_lora(results: list[Any], lora_name: str, lora_int_id: int) -> None:
+    """Fail a LoRA sync whose adapter has modules no rank's served LoRA layers read (vLLM drops them silently)."""
+    from arctic_platform.common.peft import unbound_lora_refusal
+
+    per_rank = [set(r.get("lora_unbound_modules") or ()) for r in results if isinstance(r, dict)]
+    never_bound = set.intersection(*per_rank) if per_rank else set()
+    refusal = unbound_lora_refusal(f"{lora_name!r} (id {lora_int_id})", never_bound)
+    if refusal:
+        raise RuntimeError(f"LoRA weight sync failed: {refusal}")
+
+
 def _with_rank_recv_l2_sq(results: list[Any]) -> dict[str, Any]:
     """Rank 0's weight-load result, plus every TP rank's ``recv_l2_sq``.
 
@@ -159,16 +171,6 @@ def _extract_reasoning_content(parser: Any, text: str, *, reasoning_ended: bool 
     return reasoning, content or ""
 
 
-def _find_last_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int | None:
-    if not needle or len(needle) > len(haystack):
-        return None
-    needle_len = len(needle)
-    for start in range(len(haystack) - needle_len, -1, -1):
-        if list(haystack[start : start + needle_len]) == list(needle):
-            return start
-    return None
-
-
 def _split_reasoning_content_token_ids(
     parser: Any,
     token_ids: Sequence[int],
@@ -183,15 +185,11 @@ def _split_reasoning_content_token_ids(
     if reasoning_ended is True:
         return None, ids
 
-    extract_content_ids = getattr(parser, "extract_content_ids", None)
-    if callable(extract_content_ids):
-        content_ids = [int(token_id) for token_id in extract_content_ids(ids)]
-        if content_ids:
-            start = _find_last_subsequence(ids, content_ids)
-            if start is not None:
-                return ids[:start] or None, ids[start : start + len(content_ids)]
-
-    return None, ids
+    span = parser_content_span(parser, ids)
+    if span is None:
+        return None, ids
+    start, end = span
+    return ids[:start] or None, ids[start:end]
 
 
 def _serialize_logprobs_position(pos_data: dict | None) -> dict[int, dict] | None:
@@ -522,6 +520,8 @@ class InferenceWorker(StreamingWorkerMixin):
         # whether the records land anywhere you collect.
         logger.info("InferenceWorker logging: %s", _ensure_actor_logging())
         self.llm = None
+        self._engine_step_profile_files: dict[str, bytes] | None = None
+        self._engine_step_profile_task: asyncio.Task | None = None
         self.state = WorkerLifecycleState.UNINITIALIZED
         self._reasoning_parser: Any = None
         self._chat_only_reasoner = False
@@ -605,6 +605,7 @@ class InferenceWorker(StreamingWorkerMixin):
         # Semi-persistence: restore a pre-warmed CRIU image instead of a cold
         # vLLM load; if set, _start restores where it would build.
         semi_p, semi_p_agents = _pop_semi_p_options(engine_kwargs)
+        profile = engine_kwargs.pop("engine_step_profile", None)
 
         from arctic_platform.inference.semi_persistence import matched_baseline
         if not semi_p and matched_baseline.requested():
@@ -620,12 +621,42 @@ class InferenceWorker(StreamingWorkerMixin):
                 return restore_and_attach(engine_kwargs, semi_p_agents, vllm_config)
         else:
             start = _start_async_llm
+        profile_enabled = False
+        profile_dir = None
+
+        def before_start(attempt_kwargs, vllm_config):
+            nonlocal profile_enabled, profile_dir
+            self._register_router_replay_shm(attempt_kwargs, vllm_config, model_id)
+            profile_enabled = False
+            if profile is None:
+                return
+            if semi_p or attempt_kwargs.get("worker_extension_cls") != (
+                "arctic_platform.inference.server.weight_sync.WeightSyncExtension"
+            ):
+                logger.warning("engine step profile: unsupported engine or worker extension; profiling disabled")
+                return
+            try:
+                from arctic_platform.inference.server import engine_step_profile
+                profile_dir = tempfile.mkdtemp(prefix="arctic-engine-step-profile-")
+                vllm_config.profiler_config = engine_step_profile.profiler_config(profile_dir)
+                profile_enabled = True
+            except Exception:
+                if profile_dir is not None:
+                    with contextlib.suppress(OSError):
+                        os.rmdir(profile_dir)
+                logger.warning("engine step profile: could not configure profiler", exc_info=True)
+
+        def after_failed_attempt():
+            self._cleanup_registered_router_replay_shm()
+            if profile_dir is not None:
+                with contextlib.suppress(OSError):
+                    os.rmdir(profile_dir)
+
         started = await _start(
             prepared,
             start=start,
-            before_start=lambda attempt_kwargs, vllm_config: self._register_router_replay_shm(
-                attempt_kwargs, vllm_config, model_id),
-            after_failed_attempt=self._cleanup_registered_router_replay_shm,
+            before_start=before_start,
+            after_failed_attempt=after_failed_attempt,
             # The restore retries its own ports, so another attempt would only repeat a whole restore.
             retry=not semi_p,
         )
@@ -647,6 +678,14 @@ class InferenceWorker(StreamingWorkerMixin):
             self._active_lora_name = built.checkpoint_lora.name
             self._active_lora_is_3d = built.checkpoint_lora.is_3d
             self._served_checkpoint_lora_dir = built.checkpoint_lora.served_dir
+        if profile_enabled:
+            try:
+                profile_started = await self.llm.collective_rpc(
+                    "start_engine_step_profile", args=(profile["start_step"], profile["num_steps"]))
+                if profile_started and profile_started[0]:
+                    self._engine_step_profile_task = asyncio.create_task(self._take_engine_step_profile())
+            except Exception:
+                logger.warning("engine step profile: could not start trace", exc_info=True)
         self.state = WorkerLifecycleState.READY
         logger.info("Worker %d initialized: model=%s", os.getpid(), engine_kwargs.get("model"))
 
@@ -982,7 +1021,9 @@ class InferenceWorker(StreamingWorkerMixin):
 
             media = isinstance(effective_prompt, dict)
             if media:
-                prompt_input: Any = await to_engine_prompt(effective_prompt, self.llm.model_config, self.llm.renderer)
+                prompt_input: Any = await to_engine_prompt(
+                    effective_prompt, self.llm.model_config, self.llm.renderer, get_tokenizer=self.llm.get_tokenizer
+                )
             elif isinstance(effective_prompt, list):
                 prompt_input = {"prompt_token_ids": effective_prompt}
             else:
@@ -1038,12 +1079,43 @@ class InferenceWorker(StreamingWorkerMixin):
         reasoning_token_ids, content_token_ids = _split_reasoning_content_token_ids(
             self._reasoning_parser,
             result.get("token_ids") or [],
-            reasoning_ended=reasoning_ended,
+            # Text the parser kept whole as content (e.g. a lone </think>) keeps all its ids as content.
+            reasoning_ended=reasoning_ended or (reasoning is None and content == result["text"]),
         )
         result["reasoning"] = reasoning
         result["content"] = content
         result["reasoning_token_ids"] = reasoning_token_ids
         result["content_token_ids"] = content_token_ids
+
+    async def _take_engine_step_profile(self) -> None:
+        """Wait for rank 0's profiling session to end, then hold its files for the next drain_metrics."""
+        from arctic_platform.inference.server import engine_step_profile
+        failures = 0
+        while True:
+            try:
+                files = (await self.llm.collective_rpc("take_engine_step_profile"))[0]
+                failures = 0
+            except Exception:
+                failures += 1
+                if failures >= engine_step_profile.TAKE_RETRIES:
+                    logger.warning("engine step profile: could not take the trace from rank 0", exc_info=True)
+                    return
+                await asyncio.sleep(engine_step_profile.POLL_S)
+                continue
+            if files is not None:
+                break
+            await asyncio.sleep(engine_step_profile.POLL_S)
+        if not files:
+            logger.warning("engine step profile: the session ended without files (see rank 0's profiler warning)")
+        else:
+            logger.info("engine step profile: %s", {name: len(data) for name, data in files.items()})
+            self._engine_step_profile_files = files
+        try:
+            acknowledged = await self.llm.collective_rpc("ack_engine_step_profile", args=(list(files),))
+            if not acknowledged or not acknowledged[0]:
+                logger.warning("engine step profile: files remain on rank 0 after failed acknowledgement")
+        except Exception:
+            logger.warning("engine step profile: files remain on rank 0 after failed acknowledgement", exc_info=True)
 
     async def is_healthy(self) -> bool:
         if self.llm is not None and self.state == WorkerLifecycleState.READY:
@@ -1076,7 +1148,7 @@ class InferenceWorker(StreamingWorkerMixin):
             action_mask_replay_cache_stats,
         )
 
-        return {
+        payload = {
             "pid": os.getpid(),
             "snapshots": get_collector().drain_snapshots(),
             "engine_totals": get_collector().totals(),
@@ -1084,6 +1156,10 @@ class InferenceWorker(StreamingWorkerMixin):
             "action_mask_replay_cache": action_mask_replay_cache_stats(),
             "host_memory": _host_memory(),
         }
+        if self._engine_step_profile_files is not None:
+            payload["engine_step_profile"] = self._engine_step_profile_files
+            self._engine_step_profile_files = None
+        return payload
 
     def num_waiting_reqs(self) -> int:
         return get_collector().num_waiting_reqs
@@ -1471,6 +1547,7 @@ class InferenceWorker(StreamingWorkerMixin):
         )
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
         if not engine_only:
+            _raise_on_unbound_synced_lora(results, lora_name, lora_int_id)
             self._active_lora_int_id = lora_int_id
             self._active_lora_name = lora_name
             self._active_lora_is_3d = bool(
@@ -1573,6 +1650,8 @@ class InferenceWorker(StreamingWorkerMixin):
         return results[0] if results else {}
 
     def shutdown(self) -> None:
+        if self._engine_step_profile_task is not None:
+            self._engine_step_profile_task.cancel()
         self._cleanup_registered_router_replay_shm()
         if self.llm is not None:
             # semi_p engine holds an out-of-process Instance; tear it down.

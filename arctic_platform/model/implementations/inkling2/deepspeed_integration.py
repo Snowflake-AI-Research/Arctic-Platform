@@ -40,6 +40,9 @@ def get_model(config, device=torch.device("cpu"), dtype=torch.bfloat16):
     text["use_grouped_mm"] = config.moe_use_grouped_mm and dtype == torch.bfloat16
     text["inkling2_attention_query_chunk_size"] = getattr(config, "attention_query_chunk_size", 2048)
     text["_name_or_path"] = config.name
+    if raw.get("vision_config") is not None:
+        text["vision_config"] = raw["vision_config"]
+        text["image_token_id"] = raw.get("image_token_id", text.get("image_token_id", 200054))
     hf_config = Inkling2TextConfig(**text)
     if hf_config.n_routed_experts % config.ep:
         raise ValueError("Inkling2 expert count must be divisible by expert_parallel")

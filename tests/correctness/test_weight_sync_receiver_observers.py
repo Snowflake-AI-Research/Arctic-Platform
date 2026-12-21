@@ -378,6 +378,41 @@ def test_native_lora_sync_survives_removing_observations(receiver, monkeypatch, 
         assert events == (["remove", "build"] if evict_first else ["build", "remove"]) + ["add", "activate", "release"]
 
 
+def test_lora_sync_reports_synced_modules_that_bind_no_served_layer(receiver, monkeypatch):
+    """vLLM's activate_adapter binds only wrapped modules; the rank reports the ones it dropped."""
+    model = _Model()
+    worker = _worker(receiver, model)
+    engine = _Engine(torch.tensor([3.0, 4.0]))
+    engine.release_staging_buffers = lambda: None
+    expert = "model.layers.0.mlp_w13"
+    adapter = SimpleNamespace(loras={"model.layers.0.attn.qkvr": object(), expert: object()})
+    worker._get_or_create_broadcast_engine = lambda *args: engine
+    worker._lora_adapter_manager = lambda: SimpleNamespace(
+        remove_adapter=lambda adapter_id: True,
+        add_adapter=lambda actual: True,
+        activate_adapter=lambda adapter_id: True,
+        modules={"model.layers.0.attn.qkvr": object()},
+    )
+    worker._build_result = lambda *args: {"status": "done"}
+    monkeypatch.setitem(
+        worker.sync_lora_weights_broadcast.__func__.__globals__, "_build_lora_model", lambda **kwargs: adapter
+    )
+    _module(monkeypatch, "vllm.distributed.parallel_state", get_world_group=lambda: SimpleNamespace(rank=0))
+    _module(monkeypatch, "vllm.utils.platform_utils", is_pin_memory_available=lambda: False)
+    config = {
+        "peft_type": "Lora",
+        "task_type": "CAUSAL_LM",
+        "r": 2,
+        "lora_alpha": 2,
+        "bias": "none",
+        "target_modules": ["qkvr", "w13_weight"],
+    }
+
+    result = worker.sync_lora_weights_broadcast("localhost", 12345, 1, 2, 7, "adapter", config)
+
+    assert result["lora_unbound_modules"] == [expert]
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_broadcast_observer_resets_context_after_native_failure(monkeypatch, failure):
     sentinel = object()

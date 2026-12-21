@@ -41,11 +41,14 @@ timestamp text before it. An item's span runs from its first token to its last, 
 images and videos, and the window holds all of the item's placeholder tokens to scatter them into. An item whose
 span crosses a window boundary is refused, because each window would get all of its pixels but only part of its
 placeholder tokens. A caller avoids that by moving the boundary off the item: pad or reorder the text before it
-so that the item starts in the window it ends in.
+so that the item starts in the window it ends in. A spec with ``items_may_cross_windows`` (Inkling 2) accepts the
+crossing instead: each window gets every item it holds any token of, whole, and ``window_offset_key(kind)`` says
+how many tokens of its first item sit before the window.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 from typing import Dict
 from typing import List
@@ -61,6 +64,7 @@ from .errors import MediaStraddleError
 from .media_spec import MediaKind
 from .media_spec import MediaSpec
 from .media_spec import registered_media_keys
+from .media_spec import window_offset_key
 from .mrope import TEXT_TOKEN_TYPE
 from .mrope import VIDEO_TOKEN_TYPE
 from .mrope import check_grid_thw
@@ -128,10 +132,16 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spati
     Grids have to pass ``check_grid_thw`` at ``spatial_merge_size`` (integer sizes of at least 1, ``h`` and ``w``
     divisible by the merge, one frame per image, a bounded patch count), row ids have to be integers naming rows
     in order, and the values have to hold exactly the patches the grids describe. Media needs the merge size.
+
+    For a spec with a ``pixel_row_width``, floating-point values are pixel rows and have to be that wide
+    (``values.shape[1:]`` multiplied out). Integer values are patch numbers -- a caller that holds the pixels once
+    and moves only the numbers through these helpers, gathering the pixels afterwards -- and have to be
+    ``[patches, 1]``, one number per patch; their width is not checked against ``pixel_row_width``.
     """
     kinds = _present_kinds(media, spec)
     if not kinds:
         return
+    spatial_merge_size = spec.checked_merge_size(spatial_merge_size)
     if spatial_merge_size is None:
         raise ValueError("checking media needs the model's spatial_merge_size to check its grids")
     for kind in kinds:
@@ -162,7 +172,28 @@ def check_media(media: Mapping[str, Any], n_rows: int, *, spec: MediaSpec, spati
             raise MediaBatchError(
                 f"{kind.values_key} has {int(values.shape[0]) if values.ndim else 0} patches but "
                 f"{kind.grid_key} describes {patches}"
+                + _for_model(spec)
             )
+        if spec.pixel_row_width is None:
+            continue
+        if is_integer_tensor(values):
+            # Patch numbers standing in for the pixels: one per patch, gathered back into pixel rows later.
+            if values.ndim != 2 or int(values.shape[1]) != 1:
+                raise MediaBatchError(
+                    f"{spec.label} expects integer {kind.values_key} to be patch numbers, one per {kind.name} "
+                    f"token ([patches, 1]), got shape {tuple(values.shape)}"
+                )
+        else:
+            width = math.prod(int(size) for size in values.shape[1:])
+            if values.ndim < 2 or width != spec.pixel_row_width:
+                raise MediaBatchError(
+                    f"{spec.label} expects {kind.values_key} rows of {spec.pixel_row_width} values (one per "
+                    f"{kind.name} token), got shape {tuple(values.shape)}"
+                )
+
+
+def _for_model(spec: MediaSpec) -> str:
+    return f" ({spec.name})" if spec.name else ""
 
 
 def select_media_rows(
@@ -219,8 +250,11 @@ def media_token_spans(
     """
     if kind not in spec.kinds:
         raise ValueError(f"{kind.name} media is not one of the spec's kinds {list(spec.modalities)}")
-    check_media(media, int(cu_seqlens.numel()) - 1, spec=spec, spatial_merge_size=spatial_merge_size)
-    return _token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec)
+    merge_size = spec.checked_merge_size(spatial_merge_size)
+    check_media(media, int(cu_seqlens.numel()) - 1, spec=spec, spatial_merge_size=merge_size)
+    if merge_size is None:
+        raise ValueError("placing media tokens needs the model's spatial_merge_size to expand its grids")
+    return _token_spans(media, kind, mm_token_type_ids, cu_seqlens, merge_size, spec)
 
 
 def _token_spans(
@@ -240,6 +274,7 @@ def _token_spans(
         raise MediaBatchError(
             f"the packed call has {int(positions.numel())} {kind.name} tokens but {kind.grid_key} expands to "
             f"{int(token_counts.sum())} at spatial_merge_size {spatial_merge_size}"
+            + _for_model(spec)
         )
     spans = torch.zeros(int(grid.shape[0]), 2, dtype=torch.long)
     offset = 0
@@ -315,10 +350,15 @@ def window_media(
     """The media one ``[start, end)`` token window needs: every item whose span sits inside it, whole.
 
     An item whose span straddles a window boundary -- some of its tokens before it and some at or after it -- is
-    refused with a ``MediaStraddleError`` naming the item, its span and the boundary. ``boundaries`` are the token
-    offsets where the call's windows meet, so that every window of one call refuses the same straddle; they
-    default to this window's own ``start`` and ``end``. To avoid a straddle, move the boundary off the item: pad or
-    reorder the text before the item so it lands wholly in one window.
+    refused with a ``MediaStraddleError`` naming the item, its span and the boundary, unless the spec's
+    ``items_may_cross_windows`` is set. ``boundaries`` are the token offsets where the call's windows meet, so that
+    every window of one call refuses the same straddle; they default to this window's own ``start`` and ``end``. To
+    avoid a straddle, move the boundary off the item: pad or reorder the text before the item so it lands wholly in
+    one window.
+
+    With ``items_may_cross_windows`` set, nothing is refused: the window gets every item with a token in it, whole,
+    and ``window_offset_key(kind)`` holds ``[1]``, how many of its first item's tokens sit before ``start`` (0 when
+    that item starts inside the window or the window has none), so the model can take that item's rows from there.
 
     A kind with no item in the window keeps its keys, with zero items, so every window of a call carries the
     same set of leaves. The media is checked first (``check_media``) against the call's rows.
@@ -326,6 +366,7 @@ def window_media(
     kinds = _present_kinds(media, spec)
     if not kinds:
         return dict(media)
+    spatial_merge_size = spec.checked_merge_size(spatial_merge_size)
     if spatial_merge_size is None:
         raise ValueError("splitting a call that carries media needs spatial_merge_size to locate media tokens")
     if mm_token_type_ids is None:
@@ -337,11 +378,16 @@ def window_media(
     for kind in kinds:
         values, grid, row_ids = (media[key] for key in kind.keys)
         spans = _token_spans(media, kind, mm_token_type_ids, cu_seqlens, spatial_merge_size, spec)
-        for item, (start, end) in enumerate(spans.tolist()):
-            for cut in cuts:
-                if start < cut < end:
-                    raise MediaStraddleError(kind.name, item, (start, end), cut)
-        inside = torch.nonzero((spans[:, 0] >= window_start) & (spans[:, 1] <= window_end)).flatten()
+        if spec.items_may_cross_windows:
+            inside = torch.nonzero((spans[:, 0] < window_end) & (spans[:, 1] > window_start)).flatten()
+            offset = max(window_start - int(spans[inside[0], 0]), 0) if inside.numel() else 0
+            result[window_offset_key(kind)] = torch.tensor([offset], dtype=torch.long)
+        else:
+            for item, (start, end) in enumerate(spans.tolist()):
+                for cut in cuts:
+                    if start < cut < end:
+                        raise MediaStraddleError(kind.name, item, (start, end), cut)
+            inside = torch.nonzero((spans[:, 0] >= window_start) & (spans[:, 1] <= window_end)).flatten()
         patch_counts = _patch_counts(grid)
         patch_starts = torch.cumsum(patch_counts, dim=0) - patch_counts
         patch_index = (
