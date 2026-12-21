@@ -138,7 +138,9 @@ class FakeTraining:
         self.calls: list[tuple[Any, ...]] = []
         self.jobs = SimpleNamespace(require=lambda kind: f"{job_id}:{kind}:0")
         self.transport = self
-        self.session = SimpleNamespace(close=lambda: None)
+
+    def close(self) -> None:
+        pass
 
     def fwd_bwd(self, payload: dict, processing: dict, router_replay: dict | None = None) -> dict:
         if self.fail_at is not None and sum(call[0] == "fwd_bwd" for call in self.calls) + 1 == self.fail_at:
@@ -187,10 +189,7 @@ class FakeSampler:
 
     def __init__(self, training: FakeTraining) -> None:
         self.training = training
-        self.transport = SimpleNamespace(aclose=self.aclose)
-
-    async def aclose(self) -> None:
-        pass
+        self.transport = SimpleNamespace(close=lambda: None)
 
     async def generate(self, prompts, *, sampling_params, routing_key) -> list[dict]:
         [token_ids] = prompts
@@ -358,7 +357,7 @@ def test_a_resumed_worker_loads_and_syncs_before_serving(worker_module, load_con
     async def noop(*args, **kwargs) -> None:
         return None
 
-    sampler = SimpleNamespace(transport=SimpleNamespace(aclose=noop))
+    sampler = SimpleNamespace(transport=SimpleNamespace(close=lambda: None))
     worker.client_config = lambda: None
     worker.renderer_for = lambda key: None
     monkeypatch.setattr(w, "ArcticRLClient", lambda client_config: training)
