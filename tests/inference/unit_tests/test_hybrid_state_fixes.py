@@ -180,3 +180,120 @@ def test_packed_attention_zeroes_only_selected_manager_block():
     expected = torch.ones_like(packed)
     expected[1, :1] = 0
     torch.testing.assert_close(packed, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("blocks_before_tail", [40, 41])
+@pytest.mark.parametrize("scheduler_blocks", [1, 2, 3])
+@pytest.mark.parametrize("hash_lookahead", [0, 7])
+@pytest.mark.parametrize("completion_refresh", [False, True])
+def test_resend_hits_replay_boundary_with_unequal_blocks(
+    blocks_before_tail, scheduler_blocks, hash_lookahead, completion_refresh,
+):
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, get_reusable_prefix_length
+    from vllm.v1.request import Request
+
+    from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
+    from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
+
+    apply_hybrid_state_fixes()
+    if completion_refresh:
+        ensure_mamba_completion_refresh()
+    init_none_hash(sha256)
+    block, budget, num_spec = 16, 96, 7
+    scheduler_block = scheduler_blocks * block
+    prompt = list(range(1000, 1000 + block * blocks_before_tail + 5))
+    attention = AttentionSpec(block_size=block, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    state = MambaSpec(block_size=block, shapes=((1, 1),), dtypes=(torch.float32,))
+    window = AttentionSpec(block_size=scheduler_block, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    groups = [
+        KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(attention)}),
+        KVCacheGroup.from_layers({"state": MambaManager.layer_config(
+            state, enable_prefix_caching=True, num_speculative_blocks=num_spec,
+        )}),
+        KVCacheGroup.from_layers({"window": SlidingWindowManager.layer_config(window, sliding_window=4 * block)}),
+    ]
+    manager = KVCacheManager(
+        KVCacheConfig(num_blocks=4096, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=0),
+        max_model_len=8192, scheduler_block_size=scheduler_block, hash_block_size=block,
+        num_hash_lookahead_tokens=hash_lookahead, enable_caching=True,
+    )
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.block_size = scheduler_block
+    scheduler.cache_config = SimpleNamespace(block_size=block)
+    scheduler.hash_block_size = block
+    scheduler.num_hash_lookahead_tokens = hash_lookahead
+    scheduler.max_num_scheduled_tokens = budget
+    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
+    scheduler.mamba_partial_cache_hit = False
+    scheduler.mamba_shared_prefix_checkpoint = False
+    scheduler.mamba_has_prefill_checkpoint_blocks = False
+    scheduler.mamba_prefill_checkpoint_alignment = None
+    assert not manager.coordinator.enable_partial_hash_hits
+
+    def send(request_id):
+        params = SamplingParams(max_tokens=1)
+        params.update_from_generation_config({}, eos_token_id=0)
+        request = Request(
+            request_id=request_id, prompt_token_ids=prompt, mm_features=None, sampling_params=params,
+            pooling_params=None, block_hasher=get_request_block_hasher(block, sha256, hash_lookahead),
+        )
+        hit_blocks, hit, _ = manager.get_computed_blocks(request)
+        local = hit
+        while request.num_computed_tokens < request.num_tokens:
+            n = scheduler._mamba_block_aligned_split(
+                request, min(request.num_tokens - request.num_computed_tokens - local, budget), local,
+            )
+            assert n > 0
+            assert manager.allocate_slots(
+                request, n, num_new_computed_tokens=local,
+                new_computed_blocks=hit_blocks if local else None, num_lookahead_tokens=num_spec,
+            ) is not None
+            request.num_computed_tokens += local + n
+            local = 0
+            manager.new_step_starts()
+        manager.free(request)
+        manager.new_step_starts()
+        return hit
+
+    replay_boundary = get_reusable_prefix_length(len(prompt), hash_lookahead, alignment_tokens=scheduler_block)
+    assert [send(f"send{i}") for i in range(3)] == [0, replay_boundary, replay_boundary]
+
+
+@pytest.mark.parametrize(
+    "partial, scheduler_block, tokens, lookahead, computed, local, external, size, expected",
+    [
+        (False, 32, 661, 0, 576, 0, 0, 80, 64),
+        (True, 32, 661, 0, 576, 0, 0, 80, 80),
+        (False, 16, 661, 0, 576, 0, 0, 80, 80),
+        (False, 32, 645, 0, 576, 0, 0, 69, 69),
+        (False, 32, 661, 0, 600, 10, 10, 36, 20),
+        (False, 32, 645, 7, 576, 0, 0, 64, 32),
+    ],
+)
+def test_replay_boundary_split_preserves_other_scheduler_cases(
+    partial, scheduler_block, tokens, lookahead, computed, local, external, size, expected,
+):
+    from arctic_platform.inference.vllm.hybrid_state_fixes import SchedulerPatch
+
+    calls = []
+
+    def original(*args):
+        calls.append(args)
+        return size
+
+    scheduler = SimpleNamespace(
+        _orig_replay_boundary_split=original,
+        mamba_partial_cache_hit=partial,
+        block_size=scheduler_block,
+        cache_config=SimpleNamespace(block_size=16),
+        num_hash_lookahead_tokens=lookahead,
+    )
+    request = SimpleNamespace(num_computed_tokens=computed, num_prompt_tokens=tokens, num_tokens=tokens)
+    assert SchedulerPatch._mamba_block_aligned_split(scheduler, request, size, local, external) == expected
+    assert calls == [(request, size, local, external)]
