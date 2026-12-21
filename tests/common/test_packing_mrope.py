@@ -25,6 +25,7 @@ import torch
 from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.common.packing import mrope_position_ids
+from arctic_platform.common.packing import row_position_ids
 from arctic_platform.common.packing import vision_position_ids
 
 
@@ -34,6 +35,15 @@ def _cu(*lengths):
 
 def _types(*values):
     return torch.tensor([values])
+
+
+def test_row_position_ids_preserve_plain_positions_and_select_channel_zero():
+    positions = torch.tensor([[0, 1, 0, 1]])
+    mrope = torch.stack([positions, positions + 10, positions + 20, positions + 30])
+    assert row_position_ids(None) is None
+    assert row_position_ids(positions) is positions
+    torch.testing.assert_close(row_position_ids(mrope), positions, rtol=0, atol=0)
+    assert cu_seqlens_from_position_ids(mrope).tolist() == [0, 2, 4]
 
 
 def test_text_only_row_is_arange_on_every_channel():

@@ -32,9 +32,11 @@ The contract, in the order the pieces get used:
    ``token_budget_microbatch_groups(batch, max_tokens_per_mb, min_groups)`` applies the pair to a whole batch,
    then ``costliest_first``.
    ``costliest_first`` reorders a plan's calls by estimated cost, so call ``k`` lines up across DP shards.
-   ``plan_calls`` is the same plan for a whole request with prompt prefixes shared: it bills a shared group's
-   unique tokens, copies the root into every call that holds a fragment of a split group, and gives every shard
-   the same call count, padding with zero-loss repeats where a shard runs out of things to split.
+   ``plan_calls`` plans a whole request with prompt prefixes shared. Without sharing it is that plan, except that a
+   row with no valid tokens never gets a call of its own: it rides in another call as ``empty_rows`` and packs
+   nothing. With sharing it bills a shared group's unique tokens and copies the root into every call that holds a
+   fragment of a split group. Every shard gets the same call count, padded with zero-loss repeats where a shard
+   runs out of things to split.
 2. ``pack_microbatch(data)`` turns that group's valid tokens into one ``[1, T, ...]`` model call plus a
    ``PackMetadata`` recording where each row lives. Padding is gone: ``T`` is the sum of the rows' real lengths.
 3. ``pad_packed_microbatch(packed, metadata, multiple)`` right-pads ``T`` to a multiple, which a token-axis split
@@ -72,12 +74,14 @@ from .groups import token_budget_microbatch_groups
 from .groups import token_validity_mask
 from .layout import LOSS_WEIGHT_KEYS
 from .layout import PackedLayout
+from .layout import active_layout_requires_token_level_importance_sampling
 from .layout import active_layout_requires_token_mean
 from .layout import is_loss_weight_key
 from .layout import pack_with_layout
 from .layout import prefix_sharing_alignment
 from .layout import require_bottom_right_causal_flash
 from .layout import require_identical_prefixes
+from .layout import require_no_packed_per_sequence_reduction
 from .layout import require_no_prefix_sharing
 from .layout import require_prefix_continuation
 from .layout import require_router_replay_decision
@@ -92,6 +96,10 @@ from .media import media_token_spans
 from .media import select_media_rows
 from .media import split_media
 from .media import window_media
+from .media_bytes import MEDIA_BYTES_KEYS
+from .media_bytes import MediaPreprocessor
+from .media_bytes import MediaProcessing
+from .media_bytes import media_bytes_present
 from .media_spec import IMAGE_MEDIA
 from .media_spec import QWEN_VL_MEDIA_SPEC
 from .media_spec import VIDEO_MEDIA
@@ -125,6 +133,7 @@ from .plan import shared_lengths
 from .walk import DROP
 from .walk import map_batch_values
 from .windows import cu_seqlens_from_position_ids
+from .windows import row_position_ids
 from .windows import token_shard
 from .windows import token_window
 from .windows import window_cu_seqlens
@@ -141,13 +150,17 @@ __all__ = [
     "PlannedCall",
     "IMAGE_MEDIA",
     "IMAGE_TOKEN_TYPE",
+    "MEDIA_BYTES_KEYS",
     "MediaBatchError",
     "MediaKind",
+    "MediaPreprocessor",
+    "MediaProcessing",
     "MediaStraddleError",
     "MediaSpec",
     "MROPE_CHANNELS",
     "QWEN_VL_MEDIA_SPEC",
     "ROW_BROADCAST_KEYS",
+    "active_layout_requires_token_level_importance_sampling",
     "active_layout_requires_token_mean",
     "batch_input_ids",
     "batch_num_rows",
@@ -160,6 +173,7 @@ __all__ = [
     "is_loss_weight_key",
     "map_batch_values",
     "media_spec_for",
+    "media_bytes_present",
     "media_token_spans",
     "merged_item_tokens",
     "mrope_position_ids",
@@ -172,6 +186,7 @@ __all__ = [
     "prefix_sharing_alignment",
     "require_bottom_right_causal_flash",
     "require_identical_prefixes",
+    "require_no_packed_per_sequence_reduction",
     "require_no_prefix_sharing",
     "require_prefix_continuation",
     "require_router_replay_decision",
@@ -180,6 +195,7 @@ __all__ = [
     "register_media_spec",
     "registered_media_keys",
     "registered_media_kinds",
+    "row_position_ids",
     "select_media_rows",
     "shard_valid_lengths",
     "shared_lengths",

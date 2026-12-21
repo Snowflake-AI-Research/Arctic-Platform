@@ -57,9 +57,11 @@ def _rms_norm_reference_order_forward(self, hidden_states: Tensor) -> Tensor:
 def _rms_norm_gated_forward(self, hidden_states: Tensor, gate: Tensor | None = None) -> Tensor:
     if not hidden_states.is_cuda or gate is None:
         return type(self).forward(self, hidden_states, gate)
-    from fla.modules.fused_norm_gate import rms_norm_gated
+    from arctic_platform.model.implementations.gpu.fla_compat import get_rms_norm_gated
 
-    return rms_norm_gated(hidden_states, gate, self.weight, None, activation="sigmoid", eps=self.variance_epsilon)
+    return get_rms_norm_gated()(
+        hidden_states, gate, self.weight, None, activation="sigmoid", eps=self.variance_epsilon
+    )
 
 
 def fuse_glm5_next_norms(model: nn.Module, *, fp32_parity: bool = True) -> dict[str, int]:

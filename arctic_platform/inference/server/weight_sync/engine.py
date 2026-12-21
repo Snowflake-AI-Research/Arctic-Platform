@@ -476,6 +476,8 @@ class NCCLEngine:
     def receive_weights_direct(
         self,
         param_views: dict[str, torch.Tensor],
+        *,
+        is_omitted: Callable[[str], bool] | None = None,
     ) -> dict:
         """Receive weights directly into pre-computed parameter views.
 
@@ -561,7 +563,7 @@ class NCCLEngine:
                                 f"incompatible with sender.shape="
                                 f"{tuple(sender_tensor.shape)}"
                             )
-                    else:
+                    elif is_omitted is None or not is_omitted(name):
                         orphan += 1
                 loaded += 1
 

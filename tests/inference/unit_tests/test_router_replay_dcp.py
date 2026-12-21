@@ -34,6 +34,5 @@ def test_routed_expert_capture_with_decode_context_parallelism():
         with pytest.raises(ValueError, match=message):
             VllmConfig._verify_aux_output_compatibility(_capture_config(decode_context_parallel_size=2, **parallel))
     config.kv_transfer_config = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both")
-    with pytest.raises(ValueError, match="NixlConnector"):
-        VllmConfig._verify_aux_output_compatibility(config)
+    VllmConfig._verify_aux_output_compatibility(config)
     assert config.parallel_config.decode_context_parallel_size == 8

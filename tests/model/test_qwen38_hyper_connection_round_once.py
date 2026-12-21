@@ -65,9 +65,9 @@ def test_forward_rounds_once(hc_count):
 def test_forward_matches_vllm_kernels_bit_for_bit():
     vllm_hc = pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.hc")
     x, gate, block, logits = (tensor.detach() for tensor in _inputs())
-    torch.testing.assert_close(hc.gate_mix(x, gate, HC), vllm_hc._hc_gate_mix(x, gate, HC), rtol=0, atol=0)
+    torch.testing.assert_close(hc.gate_mix(x, gate, HC), vllm_hc.hc_gate_mix(x, gate, HC), rtol=0, atol=0)
     torch.testing.assert_close(
-        hc.combine(x, block, logits, HC), vllm_hc._hc_combine(x, block, logits, HC), rtol=0, atol=0
+        hc.combine(x, block, logits, HC), vllm_hc.hc_combine(x, block, logits, HC), rtol=0, atol=0
     )
 
 

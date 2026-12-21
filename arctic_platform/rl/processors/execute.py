@@ -40,6 +40,8 @@ import torch
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import PlannedCall
 from arctic_platform.common.packing import pack_with_layout
+from arctic_platform.common.packing import registered_media_keys
+from arctic_platform.common.packing import select_media_rows
 from arctic_platform.common.packing import select_rows
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.groups import batch_input_ids
@@ -49,12 +51,17 @@ from arctic_platform.rl.utils.batch import detensorize
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
+from .media import has_media
+from .media import media_with_row_ids
+from .media import packed_media_kwargs
+from .media import split_engine_media
 from .packed_reduction import PackedLossReduction
 from .packed_reduction import apply_packed_loss_reduction
 from .packed_reduction import combine_packed_losses
 from .packed_reduction import combine_packed_metrics
 from .packed_reduction import resolve_packed_loss_reduction
 from .pipeline import _ENGINE_FWD_KEYS
+from .pipeline import _row_boundary_kwargs
 from .pipeline import run_pipeline
 from .pipeline import validate_packed_call
 
@@ -83,6 +90,10 @@ def _squeezed(value: Any) -> Any:
     if torch.is_tensor(value) and value.ndim >= 2 and value.shape[0] == 1:
         return value.squeeze(0)
     return value
+
+
+def _to_device(value: Any, device: torch.device | str) -> Any:
+    return value.to(device) if torch.is_tensor(value) else value
 
 
 def _response_windows(selected: dict, layout: PackedLayout) -> dict:
@@ -176,6 +187,9 @@ def pack_call(
     row_action_masks: list | None = None,
     loss: bool = False,
     label_shift: int = 0,
+    engine=None,
+    media: dict | None = None,
+    media_spec: tuple | None = None,
 ) -> PackedCall:
     """Select ``call``'s rows from the shard ``batch`` and pack them with their layout.
 
@@ -185,6 +199,12 @@ def pack_call(
     the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
     batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
     :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).
+
+    ``media`` is the shard's row-owned media (:func:`~.media.split_engine_media`, taken off ``batch``, with its row
+    ids) and ``media_spec`` the spec that places it. The call takes the media its rows own and the spec's M-RoPE
+    ``position_ids`` over the packed call, which replace the layout's. A sharing call refuses media: a shared root
+    belongs to several rows. With ``engine``, a call of several rows also gets the varlen row boundaries a model
+    that reads them asks for (``_takes_packed_row_boundaries``).
     """
     input_ids = batch_input_ids(batch)
     if input_ids is None or "attention_mask" not in batch:
@@ -209,6 +229,17 @@ def pack_call(
     model_batch = {key: value for key, value in packed.items() if key not in _ENGINE_FWD_KEYS or key in batch}
     model_batch["position_ids"] = packed["position_ids"]
     model_batch.setdefault("use_cache", False)
+    if has_media(media or {}):
+        if call.has_sharing:
+            raise ValueError("media under prefix sharing is not supported yet; turn prefix sharing off")
+        spec, spatial_merge_size = media_spec
+        rows_media = select_media_rows(media, rows, n_rows, spec=spec, spatial_merge_size=spatial_merge_size)
+        media_kwargs = packed_media_kwargs(
+            rows_media, packed.get("mm_token_type_ids"), layout.cu_seqlens.cpu(), spec, spatial_merge_size
+        )
+        model_batch.update({key: _to_device(value, device) for key, value in media_kwargs.items()})
+    if engine is not None and not call.has_sharing:
+        model_batch.update(_row_boundary_kwargs(engine, layout.cu_seqlens, device))
     context = {**meta, **{key: _squeezed(value) for key, value in packed.items()}}
     if torch.is_tensor(selected.get("prompts")):
         windows = _response_windows(selected, layout)
@@ -280,11 +311,29 @@ def execute_calls(
 
     batch = dict(batch)
     row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
+    # Media leaves count patches and items, not rows or tokens: each call takes the media its rows own.
+    batch, media, media_spec = split_engine_media(engine, batch)
+    if has_media(media):
+        media = media_with_row_ids(media, n_rows, *media_spec)
+    elif sent := sorted(registered_media_keys().intersection(batch)):
+        model_type = getattr(getattr(_model(engine), "config", None), "model_type", None)
+        raise ValueError(
+            f"model_type {model_type!r} has no media spec, so packed calls cannot tell which row owns {sent}: "
+            "give the model type a media spec (register_media_spec), or run the request unpacked"
+        )
     packed: dict[int, PackedCall] = {}
     for call in calls:
         if call.source_index not in packed:
             packed[call.source_index] = pack_call(
-                batch, meta, call, device, row_action_masks=row_masks, loss=loss_object is not None
+                batch,
+                meta,
+                call,
+                device,
+                row_action_masks=row_masks,
+                loss=loss_object is not None,
+                engine=engine,
+                media=media,
+                media_spec=media_spec,
             )
     if sorted(packed) != list(range(len(packed))):
         raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
