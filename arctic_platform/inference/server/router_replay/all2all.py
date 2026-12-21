@@ -317,19 +317,27 @@ class _PinnedStager:
     """Copies host tensors onto the NCCL device through two reusable pinned chunks on a side stream.
 
     The host fills one chunk while the other's copy to the device runs; a chunk is refilled only once its
-    previous copy has finished. ``stage`` lays the sources' bytes back to back in one device buffer.
+    previous copy has finished. ``stage`` lays the sources' bytes back to back in one of two device buffers that
+    the rounds of a send reuse, so a send allocates per pipeline slot rather than per round.
     """
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.stream = torch.cuda.Stream(device=device)
         self._chunks = [_pinned_host_buffer(_PINNED_CHUNK_BYTES) for _ in range(2)]
+        self._slabs: list[torch.Tensor | None] = [None, None]  # device staging per pipeline slot
         self._copied: list[Any] = [None, None]  # event after the last device copy out of each chunk
         self._next = 0
 
-    def stage(self, sources: Sequence[torch.Tensor], send_stream: Any) -> tuple[torch.Tensor, Any]:
-        """A device buffer holding the flat uint8 ``sources`` back to back, and the event after its last copy."""
-        out = _device_buffer(sum(src.numel() for src in sources), self.device, self.stream, send_stream)
+    def stage(self, sources: Sequence[torch.Tensor], send_stream: Any, slot: int) -> tuple[torch.Tensor, Any]:
+        """Slot ``slot``'s device buffer holding the flat uint8 ``sources`` back to back, and the event after its
+        last copy. The caller stages into a slot only once the round last sent from it is off the wire."""
+        nbytes = sum(src.numel() for src in sources)
+        slab = self._slabs[slot]
+        if slab is None or slab.numel() < nbytes:
+            self._slabs[slot] = None  # free the smaller buffer before the larger one allocates
+            slab = self._slabs[slot] = _device_buffer(nbytes, self.device, self.stream, send_stream)
+        out = slab[:nbytes]
         at = filled = 0
         for src in sources:
             pos = 0
@@ -347,6 +355,10 @@ class _PinnedStager:
         ready = torch.cuda.Event()
         ready.record(self.stream)
         return out, ready
+
+    def release(self) -> None:
+        """Drop both device buffers, so the send's staging memory can go back to the engine."""
+        self._slabs = [None, None]
 
     def _flush(self, n: int, out: torch.Tensor, at: int) -> int:
         with torch.cuda.stream(self.stream):
@@ -983,8 +995,11 @@ class RouterReplayGroup:
         start = time.perf_counter()
         if self._stager is None:
             self._stager = _PinnedStager(self.device)
-        nbytes = self._send_pipelined(my_rounds, snapshot, budget, free_bytes)
-        # Every staging buffer died with the call above; give the memory back, as the engine on this GPU can grow
+        try:
+            nbytes = self._send_pipelined(my_rounds, snapshot, budget, free_bytes)
+        finally:
+            self._stager.release()  # an aborted send must not keep its staging memory either
+        # Every staging buffer is released; give the memory back, as the engine on this GPU can grow
         # past its plan once it resumes.
         torch.cuda.empty_cache()
         n_sent = sum(len(ops) for ops in my_rounds)
@@ -1010,7 +1025,8 @@ class RouterReplayGroup:
                 raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
             # Each op's chunks are staged back to back, so the op leaves as one contiguous run of bytes.
             sources = [piece.reshape(-1) for op in ops for piece in self._wire_pieces(snapshot, op)]
-            buf, ready = self._stager.stage(sources, send_stream)
+            # Round k reuses round k-2's slot; the previous iteration waited for round k-2 to leave the wire.
+            buf, ready = self._stager.stage(sources, send_stream, slot=k % 2)
             send_stream.wait_event(ready)
             if self._abort_started.is_set() or self._abort_reason is not None:
                 raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
