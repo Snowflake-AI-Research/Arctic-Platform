@@ -46,8 +46,6 @@ from arctic_platform.common.packing import skip_share_if_router_disagree
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import LAYOUT_ATTR
 from arctic_platform.common.packing.layout import _scoring_positions
-from arctic_platform.common.packing.layout import active_layout_requires_token_level_importance_sampling
-from arctic_platform.common.packing.layout import active_layout_requires_token_mean
 from arctic_platform.common.packing.layout import get_active_packed_layout
 from arctic_platform.common.packing.layout import get_stashed_layout
 from arctic_platform.common.packing.layout import layout_for_position_ids
@@ -669,12 +667,15 @@ def test_router_replay_must_be_explicit_for_moe():
 
 
 def test_token_mean_required_when_sharing():
+    from arctic_platform.rl.processors.functional import agg_loss
+
+    loss_mat, loss_mask = torch.ones(2, 3), torch.ones(2, 3, dtype=torch.bool)
     _, layout = _shared_layout()
     with using_layout(FlashAttention(), layout):
-        active_layout_requires_token_mean("token-mean")
+        agg_loss(loss_mat, loss_mask, "token-mean")
         with pytest.raises(ValueError, match="token-mean"):
-            active_layout_requires_token_mean("seq-mean-token-sum")
-    active_layout_requires_token_mean("seq-mean-token-sum")
+            agg_loss(loss_mat, loss_mask, "seq-mean-token-sum")
+    agg_loss(loss_mat, loss_mask, "seq-mean-token-sum")
 
 
 def test_sequence_level_importance_sampling_refused_when_sharing():
@@ -688,11 +689,10 @@ def test_sequence_level_importance_sampling_refused_when_sharing():
     unshared = PackedLayout.build(_rows([4, 4])["attention_mask"], [[0], [1]], [0, 0], _rows([4, 4])["position_ids"])
     assert not unshared.has_sharing
     _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
-    active_layout_requires_token_level_importance_sampling()
     with using_layout(FlashAttention(), unshared):
         _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
     with using_layout(FlashAttention(), shared):
-        with pytest.raises(ValueError, match="importance_sampling_level='token'"):
+        with pytest.raises(ValueError, match="per-sequence sums over packed tokens"):
             _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
     _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
 
@@ -788,12 +788,21 @@ def test_prefix_varlen_args_refuses_tokens_the_layout_does_not_hold():
         prefix_varlen_args(gathered, gathered, None, None, layout)
 
 
-def test_installed_version_parses_major_minor(monkeypatch):
+@pytest.fixture
+def uncached_versions():
+    """``installed_version`` reads each distribution once per process; a test that fakes the metadata starts clean."""
+    layout_module.installed_version.cache_clear()
+    yield
+    layout_module.installed_version.cache_clear()
+
+
+def test_installed_version_parses_major_minor(monkeypatch, uncached_versions):
     import importlib.metadata
 
     monkeypatch.setattr(importlib.metadata, "version", lambda _: "2.8.3.post1")
     assert _INSTALLED_VERSION("flash_attn") == (2, 8)
     monkeypatch.setattr(importlib.metadata, "version", lambda _: "dev")
+    layout_module.installed_version.cache_clear()
     with pytest.raises(ValueError, match="cannot parse the installed flash_attn version 'dev'"):
         _INSTALLED_VERSION("flash_attn")
 
@@ -838,7 +847,7 @@ def test_fa4_varlen_backward_is_told_from_the_importable_flash_attn_cute(monkeyp
     assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
 
 
-def test_installed_version_is_none_for_a_missing_package(monkeypatch):
+def test_installed_version_is_none_for_a_missing_package(monkeypatch, uncached_versions):
     import importlib.metadata
 
     def missing(_):
@@ -883,6 +892,8 @@ def test_package_exports_the_layout_api():
 
 
 def test_nested_unshared_context_keeps_sharing_guards():
+    from arctic_platform.rl.processors.functional import agg_loss
+
     batch, outer = _shared_layout()
     packed = pack_with_layout(batch, outer, label_shift=0)
     inner = PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"])
@@ -899,7 +910,7 @@ def test_nested_unshared_context_keeps_sharing_guards():
             with pytest.raises(ValueError, match="position_ids == 0"):
                 require_no_prefix_sharing("helper")
             with pytest.raises(ValueError, match="token-mean"):
-                active_layout_requires_token_mean("seq-mean-token-sum")
+                agg_loss(torch.ones(2, 3), torch.ones(2, 3, dtype=torch.bool), "seq-mean-token-sum")
             # Either layout's segments could be the wrong call's, so neither is returned.
             with pytest.raises(ValueError, match="nested using_layout contexts"):
                 cu_seqlens_from_position_ids(packed["position_ids"])
@@ -908,7 +919,7 @@ def test_nested_unshared_context_keeps_sharing_guards():
                 cu_seqlens_from_position_ids(packed["position_ids"])
     with using_layout(other, inner):
         require_no_prefix_sharing("helper")
-        active_layout_requires_token_mean("seq-mean-token-sum")
+        agg_loss(torch.ones(2, 3), torch.ones(2, 3, dtype=torch.bool), "seq-mean-token-sum")
         torch_assert_equal(cu_seqlens_from_position_ids(torch.zeros(1, 8, dtype=torch.long)), inner.cu_seqlens)
 
 
