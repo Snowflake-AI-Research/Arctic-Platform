@@ -22,10 +22,20 @@ policy version through the filesystem broadcast handshake. Behind it, generation
 on the Cortex sampling sub-job, and each step is one forward-backward plus an
 optimizer step on the training sub-job, followed by a weight sync to the sampler.
 
-A weight sync pauses the sampler's in-flight generations, swaps the weights and resumes
-them, keeping the prefix cache, as the native inference server's pause/update/resume
-does. The orchestrator's own pause/update/resume sequence is only a barrier here: its
-``/update_weights`` returns once the offered version is live on the sampler.
+A weight sync pauses the sampler's in-flight generations (``pause`` strategy, ``keep``
+mode), swaps the weights and resumes them. The pause also clears the sampler's prefix
+cache, which preempts the in-flight generations: each keeps the tokens it has generated
+and re-prefills them under the new weights before it continues. That is what the native
+inference server does under ``orchestrator.recompute_kv_on_update``; the worker reports
+the sampler's ``clear_cache`` as ``weight_sync/clear_cache`` and fails a run that sets it
+when the sampler reports a sync that kept the cache. The orchestrator's own
+pause/update/resume sequence is only a barrier here: its ``/update_weights`` returns once
+the offered version is live on the sampler.
+
+With router replay (``trainer.enable_router_replay``) every generation of the token route
+is captured under its own replay id, each turn of a rollout continuing the capture of the
+previous one, and each training row replays the capture of its last turn (see ``replay.py``).
+The chat-completions route serves evals and captures nothing.
 """
 
 import asyncio
@@ -38,14 +48,6 @@ from typing import Any
 
 import orjson
 from aiohttp import web
-from prime_rl import monitors
-from prime_rl.transports.batch import MicroBatch
-from prime_rl.transports.batch import setup_batch_receiver
-from prime_rl.transports.weights.base import FINISHED_MARKER
-from prime_rl.transports.weights.base import RECEIVER_READY_MARKER
-from prime_rl.transports.weights.base import SENDER_READY_MARKER
-from prime_rl.transports.weights.base import STARTED_MARKER
-from prime_rl.transports.weights.base import prune_broadcasts_beyond
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps
@@ -62,6 +64,11 @@ from arctic_platform.client import ArcticRLClient
 from arctic_platform.client import AsyncArcticRLClient
 from arctic_platform.client.requests import sync_weights_request
 
+from ._prime_rl import SAMPLE_LINE
+from ._prime_rl import STABLE_MARKER
+from ._prime_rl import Monitors
+from ._prime_rl import adv_tau
+from ._prime_rl import batch_receiver
 from .checkpoint import append_record
 from .checkpoint import checkpoint_due
 from .checkpoint import checkpoint_record
@@ -74,8 +81,22 @@ from .loss import check_teacher_term
 from .loss import grpo_processing
 from .loss import with_teacher_tau
 from .payload import build_fwd_bwd_payload
+from .payload import split_batch
+from .payload import trainable
+from .replay import REPLAY_ID_PREFIX
+from .replay import REPLAY_MARKER_KEY
+from .replay import RouterReplayLedger
+from .replay import Turn
+from .replay import replay_meta
 from .serving import CortexActivity
 from .serving import arctic_client_config
+
+if not SAMPLE_LINE:
+    from prime_rl.transports.weights.base import FINISHED_MARKER
+    from prime_rl.transports.weights.base import RECEIVER_READY_MARKER
+    from prime_rl.transports.weights.base import SENDER_READY_MARKER
+    from prime_rl.transports.weights.base import STARTED_MARKER
+    from prime_rl.transports.weights.base import prune_broadcasts_beyond
 
 SESSION_ID_HEADER = "X-Session-ID"
 WEIGHT_DIR_PATTERN = re.compile(r"^step_(\d+)$")
@@ -87,6 +108,10 @@ ORCHESTRATOR_STATE_TIMEOUT = 600.0
 DROPPED_SAMPLING_KEYS = frozenset(
     {"return_token_ids", "return_tokens_as_token_ids", "routed_experts_prompt_start", "cache_salt", "priority"}
 )
+# Generations whose routing one discard request drops.
+DISCARD_CHUNK = 1024
+# Discard superseded captures as soon as this many are pending, rather than at the end of the step.
+DISCARD_EAGERLY = 64
 CHAT_SAMPLING_KEYS = (
     "temperature",
     "top_p",
@@ -153,14 +178,64 @@ def sanitize_sampling_params(sampling_params: dict[str, Any], *, prompt_len: int
     return params
 
 
+def replay_stop_params(params: dict[str, Any], tokenizer: Any) -> dict[str, Any]:
+    """A routing capture ends at a token boundary: Cortex stops a replayed generation at the token
+    sequences of its string stops (``dss_stop_token_sequences``)."""
+    stops = params.get("stop")
+    stops = [stops] if isinstance(stops, str) else [stop for stop in stops or [] if isinstance(stop, str)]
+    if not stops:
+        return {}
+    return {"dss_stop_token_sequences": [tokenizer.encode(stop, add_special_tokens=False) for stop in stops]}
+
+
+def cleared_cache(result: Any) -> bool | None:
+    """Whether a weight sync's pause cleared the sampler's prefix cache: the ``clear_cache`` the sampler
+    reports for each of its targets. None when the result reports none."""
+    found: list[bool] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            if isinstance(value.get("clear_cache"), bool):
+                found.append(value["clear_cache"])
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(result)
+    return all(found) if found else None
+
+
+def unmatched_replay(length: int) -> tuple[str, dict[str, Any]]:
+    """The replay id and capture record of a best-effort row the sampler holds no capture for: Cortex
+    finds no routing under the id and routes the row with the trainer's gate."""
+    replay_id = f"{REPLAY_ID_PREFIX}{uuid.uuid4().hex}-unmatched"
+    meta = {
+        "sample_id": replay_id,
+        "replay_id": replay_id,
+        "trajectory_id": replay_id,
+        "request_id": "unmatched",
+        "replica": "unmatched",
+        "prompt_len": length,
+        "generation_len": 0,
+        "capture_len": length - 1,
+    }
+    return replay_id, meta
+
+
 class CortexWorker:
     def __init__(self, config: CortexWorkerConfig) -> None:
         self.config = config
         self.cortex = config.cortex
         self.trainer = config.trainer
         self.model_name = self.trainer.model.name
-        self.output_dir = self.trainer.output_dir
+        self.output_dir = config.run_dir or self.trainer.output_dir
         self.logger = setup_logger(self.trainer.log.level, json_logging=self.trainer.log.json_logging)
+        self.monitors = Monitors()
+        self.replay = RouterReplayLedger(config.router_replay_horizon) if self.trainer.enable_router_replay else None
+        self.discarding: asyncio.Task | None = None
+        self.discard_lock = asyncio.Lock()
 
         # The first step this worker trains: a resumed worker serves the checkpoint's policy from the start.
         self.start_step = config.resume.step + 1 if config.resume is not None else 1
@@ -185,7 +260,10 @@ class CortexWorker:
 
     # ── sampling ─────────────────────────────────────────────────────────
 
-    async def generate(self, prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None) -> dict:
+    async def generate(
+        self, prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None, *, replay: bool = False
+    ) -> dict:
+        """One generation. ``replay`` captures its routing for router replay, when the run replays."""
         if len(prompt_ids) >= self.config.max_model_len:
             raise web.HTTPBadRequest(
                 text=(
@@ -196,13 +274,53 @@ class CortexWorker:
         params = sanitize_sampling_params(
             sampling_params, prompt_len=len(prompt_ids), max_model_len=self.config.max_model_len
         )
+        turn = None
+        if replay and self.replay is not None:
+            turn = self.replay.start(prompt_ids, routing_key)
+            params["dss_sample_id"] = turn.trajectory_id
+            params["dss_router_replay_id"] = turn.replay_id
+            if turn.prefix_id is not None:
+                params["extra_args"] = {
+                    **(params.get("extra_args") or {}),
+                    "dss_router_replay_prefix_id": turn.prefix_id,
+                }
+            params.update(replay_stop_params(params, self.tokenizer))
+            # The prefix capture lives on the replica that served the trajectory's previous turn.
+            routing_key = turn.trajectory_id
         # One prompt per request: the sampler schedules prompts individually, so a request carrying
         # several would hold its finished generations until the last one is scheduled and done.
-        async with self.cortex_request():
-            results = await self.sampler.generate([prompt_ids], sampling_params=[params], routing_key=[routing_key])
-        if len(results) != 1:
-            raise RuntimeError(f"Cortex generate returned {len(results)} results for one prompt")
+        try:
+            async with self.cortex_request():
+                results = await self.sampler.generate(
+                    [prompt_ids], sampling_params=[params], routing_key=[routing_key]
+                )
+            if len(results) != 1:
+                raise RuntimeError(f"Cortex generate returned {len(results)} results for one prompt")
+        except BaseException:
+            if turn is not None:
+                self.replay.forget(turn)
+            raise
+        if turn is not None:
+            self.record_capture(turn, prompt_ids, results[0])
         return results[0]
+
+    def record_capture(self, turn: Turn, prompt_ids: list[int], result: dict[str, Any]) -> None:
+        """Keep the sampler's capture of a generation for the row that will replay it. A result without
+        a valid capture record leaves its row without routing (see ``match_replay``)."""
+        assert self.replay is not None
+        completion = completion_token_ids(result)
+        try:
+            meta = replay_meta(result, turn.replay_id, len(prompt_ids), len(completion))
+        except ValueError as error:
+            if not self.replay.missing_records:
+                self.logger.warning(f"Router replay cannot replay a generation: {error}")
+            self.replay.missing_records += 1
+            self.replay.forget(turn)
+            return
+        prefix_len = result[REPLAY_MARKER_KEY].get("prefix_len")
+        self.replay.record(turn, prompt_ids, completion, meta, step=self.last_synced_step, prefix_len=prefix_len)
+        if len(self.replay.discarded) >= DISCARD_EAGERLY and self.discarding is None:
+            self.discarding = asyncio.create_task(self.discard_pending(), name="router-replay-discard")
 
     async def handle_generate(self, request: web.Request) -> web.Response:
         body = await request.json(loads=orjson.loads)
@@ -210,7 +328,7 @@ class CortexWorker:
             raise web.HTTPBadRequest(text="Cortex sampling serves text-only prompts.")
         prompt_ids = [int(token_id) for token_id in body["token_ids"]]
         result = await self.generate(
-            prompt_ids, body.get("sampling_params") or {}, request.headers.get(SESSION_ID_HEADER)
+            prompt_ids, body.get("sampling_params") or {}, request.headers.get(SESSION_ID_HEADER), replay=True
         )
         token_ids = completion_token_ids(result)
         logprobs = sampled_logprobs(result, token_ids)
@@ -375,16 +493,37 @@ class CortexWorker:
         """Push the training weights to the sampler. Caller holds the training lock.
 
         Only the weight-sync operation: the client's sync_weights() also resets the prefix
-        cache, which first waits for every in-flight generation to finish."""
+        cache, which first waits for every in-flight generation to finish. The operation's own
+        pause already clears it (see the module docstring)."""
         start = time.perf_counter()
-        await self.training_op(self.training.transport.call, sync_weights_request(self.training.jobs))
-        return {"time/sync_weights": time.perf_counter() - start}
+        result = await self.training_op(self.training.transport.call, sync_weights_request(self.training.jobs))
+        metrics = {"time/sync_weights": time.perf_counter() - start}
+        cleared = cleared_cache(result)
+        if cleared is not None:
+            metrics["weight_sync/clear_cache"] = float(cleared)
+        if cleared is False and self.config.recompute_kv_on_update:
+            raise RuntimeError(
+                "orchestrator.recompute_kv_on_update is set, but the sampler kept its prefix cache across the "
+                "weight sync, so in-flight generations continue on KV of the previous policy: unset it, or run "
+                "a Cortex build whose weight sync clears the cache."
+            )
+        return metrics
 
     async def offer(self, step: int, *, sync: bool) -> dict[str, float]:
         """Run the trainer side of the broadcast handshake for policy v{step}."""
         step_dir = get_step_path(get_broadcast_dir(self.output_dir), step)
         shutil.rmtree(step_dir, ignore_errors=True)
         step_dir.mkdir(parents=True)
+        if SAMPLE_LINE:
+            # The orchestrator waits for the committed step, then runs pause / update / resume.
+            timings = await self.sync_weights() if sync else {}
+            async with self.synced:
+                self.last_synced_step = step
+                self.synced.notify_all()
+            if step > 0:
+                (step_dir / STABLE_MARKER).touch()
+            self.prune_broadcasts(step)
+            return timings
         (step_dir / SENDER_READY_MARKER).touch()
         deadline = time.monotonic() + self.trainer.weight_broadcast.timeout
         while not (step_dir / RECEIVER_READY_MARKER).exists():
@@ -399,13 +538,16 @@ class CortexWorker:
             self.last_synced_step = step
             self.synced.notify_all()
         (step_dir / FINISHED_MARKER).touch()
-        broadcast_dir = get_broadcast_dir(self.output_dir)
-        for old_step in get_all_ckpt_steps(broadcast_dir):
-            if old_step < step - 1:
-                shutil.rmtree(get_step_path(broadcast_dir, old_step), ignore_errors=True)
+        self.prune_broadcasts(step)
         return timings
 
-    async def receive_batch(self) -> list[MicroBatch]:
+    def prune_broadcasts(self, step: int) -> None:
+        broadcast_dir = get_broadcast_dir(self.output_dir)
+        for old_step in get_all_ckpt_steps(broadcast_dir):
+            if old_step < step - 1 or old_step > step:
+                shutil.rmtree(get_step_path(broadcast_dir, old_step), ignore_errors=True)
+
+    async def receive_batch(self) -> list[Any]:
         # Poll rather than block a thread on the transport, so shutdown never waits on it.
         while not self.receiver.can_receive():
             await asyncio.sleep(0.2)
@@ -463,31 +605,50 @@ class CortexWorker:
     async def train(self) -> None:
         components = self.config.loss_components
         teacher_term = "ref_kl" in components
-        processing = grpo_processing(self.trainer.loss, components=components, ref_kl=self.cortex.training.ref_kl)
+        processing = grpo_processing(
+            self.trainer.loss,
+            components=components,
+            ref_kl=self.cortex.training.ref_kl,
+            engine_options=self.cortex.engine_options,
+        )
         min_rows = self.cortex.training.num_gpus // self.cortex.training.sp_size
         # Only the MoE provider's chunked LM head takes a per-token temperature kwarg.
         include_temperature = self.cortex.training.moe
+        # Per-request replay ids ("rr1:...") need the version-1 identity protocol.
+        router_replay = (
+            {"sampling_job_id": self.training.jobs.sampling, "identity_version": 1}
+            if self.replay is not None
+            else None
+        )
         startup_version = self.start_step - 1
         # Like the native trainer: stale broadcasts of a longer crashed run would steer the orchestrator.
-        prune_broadcasts_beyond(self.output_dir, startup_version)
+        if SAMPLE_LINE:
+            self.prune_broadcasts(startup_version)
+        else:
+            prune_broadcasts_beyond(self.output_dir, startup_version)
         self.logger.info(f"Offering the startup policy (v{startup_version}), which the sampler already serves")
         await self.offer(startup_version, sync=False)
 
         step = self.start_step
         while self.trainer.max_steps is None or step <= self.trainer.max_steps:
             step_start = time.perf_counter()
-            micro_batches = await self.receive_batch()
+            batch = await self.receive_batch()
             wait_for_batch = time.perf_counter() - step_start
 
             t0 = time.perf_counter()
+            rows = trainable(await asyncio.to_thread(split_batch, batch))
+            del batch
+            replay_stats = self.match_replay(rows) if self.replay is not None else {}
             payload, batch_stats = await asyncio.to_thread(
                 build_fwd_bwd_payload,
-                micro_batches,
-                adv_tau=self.trainer.loss.adv_tau,
+                rows,
+                adv_tau=adv_tau(self.trainer.loss),
                 min_rows=min_rows,
                 include_temperature=include_temperature,
                 teacher_term=teacher_term,
+                router_replay=self.replay is not None,
             )
+            del rows
             payload_time = time.perf_counter() - t0
             step_processing = (
                 with_teacher_tau(processing, batch_stats["loss/teacher_tau"]) if teacher_term else processing
@@ -495,7 +656,9 @@ class CortexWorker:
 
             async with self.training_lock:
                 t0 = time.perf_counter()
-                fwd_bwd = await self.training_op(self.training.fwd_bwd, payload, processing=step_processing)
+                fwd_bwd = await self.training_op(
+                    self.training.fwd_bwd, payload, processing=step_processing, router_replay=router_replay
+                )
                 fwd_bwd_time = time.perf_counter() - t0
                 del payload
                 teacher_metrics = (
@@ -512,9 +675,12 @@ class CortexWorker:
                 if checkpoint_due(step, self.cortex.checkpoint.interval, self.trainer.max_steps):
                     sync_timings.update(await self.save_checkpoint(step))
 
+            if self.replay is not None:
+                await self.discard_replay(self.replay.take_discards(step))
             metrics = step_metrics(fwd_bwd, optim_step)
             metrics.update(teacher_metrics)
             metrics.update(batch_stats)
+            metrics.update(replay_stats)
             metrics.update(sync_timings)
             metrics.update(
                 {
@@ -527,7 +693,7 @@ class CortexWorker:
                     "step": step,
                 }
             )
-            await monitors.log(metrics, step=step)
+            await self.monitors.log(metrics, step=step)
             self.logger.success(
                 f"Step {step} | {metrics['time/step']:.1f}s | Loss {metrics.get('loss/mean', float('nan')):.4f} | Grad"
                 f" norm {metrics.get('optim/grad_norm', float('nan')):.4f} |"
@@ -535,6 +701,53 @@ class CortexWorker:
                 " tokens"
             )
             step += 1
+
+    # ── router replay ────────────────────────────────────────────────────
+
+    def match_replay(self, rows: list) -> dict[str, float]:
+        """Give every row the capture it replays. A strict run fails on a row no capture of this
+        worker covers; a best-effort one routes it with the trainer's gate."""
+        assert self.replay is not None
+        matched = self.replay.match([row.input_ids for row in rows])
+        unmatched = sum(capture is None for capture in matched)
+        if unmatched and self.cortex.router_replay.mode == "strict":
+            records = (
+                f" {self.replay.missing_records} generation(s) came back without a valid router-replay record."
+                if self.replay.missing_records
+                else ""
+            )
+            raise RuntimeError(
+                f"{unmatched} of {len(rows)} training samples match no capture of the sampler, so router replay "
+                "has no routing for them: their tokens are not the prompt plus completion of one generation of "
+                f"the token route, or its capture expired.{records} Set cortex.router_replay.mode = 'best_effort' "
+                "to route such samples with the trainer's own gate."
+            )
+        for row, capture in zip(rows, matched):
+            if capture is not None:
+                row.replay_id, row.replay_meta = capture.replay_id, capture.meta
+            else:
+                row.replay_id, row.replay_meta = unmatched_replay(len(row.input_ids))
+        return {
+            "router_replay/unmatched_samples": float(unmatched),
+            "router_replay/prefix_misses": float(self.replay.prefix_misses),
+            "router_replay/missing_records": float(self.replay.missing_records),
+        }
+
+    async def discard_pending(self) -> None:
+        """Discard the captures no row replays any more (superseded or failed generations)."""
+        assert self.replay is not None
+        try:
+            await self.discard_replay(self.replay.take_discards())
+        except Exception as error:
+            self.logger.warning(f"Could not discard superseded router-replay routing: {error!r}")
+        finally:
+            self.discarding = None
+
+    async def discard_replay(self, sample_ids: list[str]) -> None:
+        async with self.discard_lock:
+            for start in range(0, len(sample_ids), DISCARD_CHUNK):
+                async with self.cortex_request():
+                    await self.sampler.router_replay_discard(sample_ids[start : start + DISCARD_CHUNK])
 
     # ── keepalive ────────────────────────────────────────────────────────
 
@@ -554,18 +767,19 @@ class CortexWorker:
         self.training = await asyncio.to_thread(ArcticRLClient, client_config)
         self.sampler = await asyncio.to_thread(AsyncArcticRLClient, client_config)
         self.tokenizer = await asyncio.to_thread(load_tokenizer, self.model_name)
+        if self.config.chat_template is not None:
+            self.tokenizer.chat_template = read_chat_template(self.config.chat_template)
         self.renderers: dict[bytes, Renderer] = {}
         self.renderer_for(None)
-        self.receiver = setup_batch_receiver(self.output_dir, 0, self.start_step, self.trainer.rollout_transport)
+        self.receiver = batch_receiver(self.output_dir, self.start_step, self.trainer.rollout_transport)
+        if self.replay is not None:
+            self.logger.info("Bootstrapping router replay from the sampling sub-job")
+            await self.training_op(
+                self.training.bootstrap_router_replay, self.cortex.router_replay.training_cache_bytes
+            )
         if self.config.resume is not None:
             await self.restore()
-        await monitors.setup(
-            producer="trainer",
-            wandb=self.trainer.monitors.wandb,
-            file=self.trainer.monitors.file,
-            output_dir=self.output_dir,
-            run_config=self.config,
-        )
+        await self.monitors.setup(self.trainer, output_dir=self.output_dir, run_config=self.config)
 
         runner = web.AppRunner(self.app(), access_log=None)
         await runner.setup()
@@ -588,16 +802,32 @@ class CortexWorker:
             finally:
                 for task in [train, *background]:
                     task.cancel()
-                await monitors.finalize()
+                await self.monitors.finalize()
             # Like a native run's inference server, keep serving until the launcher stops this
             # process after the orchestrator exits: the orchestrator applies the final policy here.
             await asyncio.Event().wait()
         finally:
             await runner.cleanup()
+            if self.replay is not None:
+                if self.discarding is not None:
+                    self.discarding.cancel()
+                try:
+                    await self.discard_replay(self.replay.take_all())
+                except Exception as error:
+                    self.logger.warning(f"Could not discard the remaining router-replay routing: {error!r}")
             # Close the HTTP sessions only: the clients' shutdown() cancels the Cortex job,
             # which belongs to the launcher.
             await self.sampler.transport.aclose()
             self.training.transport.session.close()
+
+
+def read_chat_template(chat_template: str) -> str:
+    """A chat template, or the file holding one, as prime-rl's tokenizer setup reads it."""
+    path = Path(chat_template)
+    try:
+        return path.read_text() if path.is_file() else chat_template
+    except OSError:
+        return chat_template
 
 
 def step_metrics(fwd_bwd: dict[str, Any], optim_step: dict[str, Any]) -> dict[str, float]:

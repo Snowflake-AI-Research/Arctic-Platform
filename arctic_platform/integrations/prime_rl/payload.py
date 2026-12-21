@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Orchestrator micro batches -> one Cortex forward-backward payload.
+"""Orchestrator batches -> one Cortex forward-backward payload.
 
-The orchestrator packs several samples into each micro batch, aligned per token at
-the token's own position. Cortex packs on its side and wants one sample per row,
+On the micro-batch line the orchestrator packs several samples into each micro batch,
+aligned per token at the token's own position; on the sample line it ships one training
+sample per branch. Cortex packs on its side and wants one sample per row,
 left-aligned (padding at the tail), with the loss tensors in its shifted alignment:
 ``tensor[:, i]`` scores ``input_ids[:, i + 1]``.
 
@@ -26,39 +27,97 @@ Tokens of the rl component carry their task advantage; tokens of the ref_kl comp
 skips them (see ``loss.py``).
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import torch
-from prime_rl.transports.batch import MicroBatch
 
 
 @dataclass
-class _Sample:
+class Sample:
+    """One branch of the batch, as one Cortex row."""
+
     input_ids: np.ndarray
     rl_mask: np.ndarray
     ref_kl_mask: np.ndarray
     advantages: np.ndarray
     inference_logprobs: np.ndarray
     ref_logprobs: np.ndarray | None
+    replay_id: str | None = None
+    """The router-replay id of the capture the row's tokens are, when the run replays routing."""
+    replay_meta: dict[str, Any] | None = None
+    """The sampler's record of that capture (``rr_replay_meta``)."""
 
     @property
     def loss_mask(self) -> np.ndarray:
         return self.rl_mask | self.ref_kl_mask
 
 
-def _unsupported(micro_batch: MicroBatch) -> str | None:
-    if micro_batch.mm_refs is not None or micro_batch.mm_token_type_ids is not None:
+def _unsupported(micro_batch: Any) -> str | None:
+    if getattr(micro_batch, "mm_refs", None) is not None or micro_batch.mm_token_type_ids is not None:
         return "multimodal samples"
-    if micro_batch.sampling_mask is not None:
+    if getattr(micro_batch, "mm_kwargs", None) is not None:
+        return "multimodal samples"
+    if getattr(micro_batch, "sampling_mask", None) is not None:
         return "sampling-mask replay (top-p/top-k truncated sampling)"
     if micro_batch.ce_weights is not None and any(micro_batch.ce_weights):
         return "the ce loss component"
+    jpc_weights = getattr(micro_batch, "jpc_weights", None)
+    if jpc_weights is not None and any(jpc_weights):
+        return "the jpc loss component"
     return None
 
 
-def _split_samples(micro_batch: MicroBatch) -> list[_Sample]:
+def _training_sample(sample: Any) -> SimpleNamespace:
+    """A sample-line ``TrainingSample`` as a one-sample micro batch, the way prime-rl's trainer packs it."""
+    if sample.old_values is not None or sample.token_advantages is not None or sample.token_rewards is not None:
+        raise ValueError("Cortex training does not support PPO samples (value-model advantages).")
+    if any(weight != 1.0 for weight in sample.sequence_loss_weights):
+        raise ValueError("Cortex training does not support per-sequence loss weights.")
+    mask = list(sample.mask)
+    if sample.advantages is not None:
+        advantages = list(sample.advantages)
+    elif sample.advantage is not None:
+        advantages = [float(sample.advantage) if keep else 0.0 for keep in mask]
+    else:
+        rl_weights = sample.rl_weights
+        if any(mask) if rl_weights is None else any(m and w != 0 for m, w in zip(mask, rl_weights)):
+            raise ValueError(f"A sample of env {sample.env_name!r} has rl tokens but no advantages.")
+        advantages = [0.0] * len(sample.token_ids)
+    return SimpleNamespace(
+        input_ids=sample.token_ids,
+        loss_mask=mask,
+        advantages=advantages,
+        inference_logprobs=sample.logprobs,
+        temperatures=sample.temperatures,
+        sequence_lengths=[len(sample.token_ids)],
+        ref_logprobs=sample.ref_logprobs,
+        rl_weights=sample.rl_weights,
+        ce_weights=sample.ce_weights,
+        ref_kl_weights=sample.ref_kl_weights,
+        jpc_weights=sample.jpc_weights,
+        mm_kwargs=sample.mm_kwargs,
+        mm_token_type_ids=sample.mm_token_type_ids,
+    )
+
+
+def split_batch(batch: Sequence[Any]) -> list[Sample]:
+    """The rows of one step's batch: micro batches (micro-batch line) or training samples (sample line)."""
+    rows = []
+    for item in batch:
+        if isinstance(item, Sample):
+            rows.append(item)
+        elif hasattr(item, "sequence_lengths"):
+            rows.extend(_split_samples(item))
+        else:
+            rows.extend(_split_samples(_training_sample(item)))
+    return rows
+
+
+def _split_samples(micro_batch: Any) -> list[Sample]:
     if (feature := _unsupported(micro_batch)) is not None:
         raise ValueError(f"Cortex training does not support {feature}.")
     loss_mask = np.asarray(micro_batch.loss_mask, dtype=bool)
@@ -91,7 +150,7 @@ def _split_samples(micro_batch: MicroBatch) -> list[_Sample]:
     inference_logprobs = np.asarray(micro_batch.inference_logprobs, dtype=np.float32)
     bounds = np.cumsum([0, *micro_batch.sequence_lengths])
     return [
-        _Sample(
+        Sample(
             input_ids[start:end],
             rl_mask[start:end],
             ref_kl_mask[start:end],
@@ -103,19 +162,31 @@ def _split_samples(micro_batch: MicroBatch) -> list[_Sample]:
     ]
 
 
+def trainable(samples: list[Sample]) -> list[Sample]:
+    """The samples that predict a loss token: one whose only trainable token is its first is dropped."""
+    return [sample for sample in samples if sample.loss_mask[1:].any()]
+
+
 def build_fwd_bwd_payload(
-    micro_batches: list[MicroBatch],
+    batch: Sequence[Any],
     *,
     adv_tau: float,
     min_rows: int,
     include_temperature: bool = True,
     teacher_term: bool = False,
+    router_replay: bool = False,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """The forward-backward payload of one training step, and batch statistics.
 
+    ``batch`` holds micro batches, training samples or ``Sample`` rows (see ``split_batch``).
     A sample whose only trainable token is its first predicts nothing and is dropped.
     Cortex hands every data-parallel rank at least one row, so short batches are
     padded to ``min_rows`` with one-token rows that carry no loss.
+
+    ``router_replay`` adds each row's replay id (``rr_sample_ids``) and the sampler's record of its
+    capture (``rr_replay_meta``), which every row must carry, and has Cortex discard the routing once
+    it is used (``rr_discard``). A padded row has no captured routing, so a replaying batch must fill
+    ``min_rows`` itself.
 
     ``include_temperature`` adds the per-token temperature tensor the MoE provider's chunked
     LM head requires; the default (dense) provider's forward takes no such kwarg, so pass False.
@@ -127,11 +198,17 @@ def build_fwd_bwd_payload(
     normalization, a batch mixing them scales rl advantages by ``N / n_rl`` and the teacher
     term by ``N / n_ref_kl``, ``N`` being the union's token count.
     """
-    samples = [
-        sample for micro_batch in micro_batches for sample in _split_samples(micro_batch) if sample.loss_mask[1:].any()
-    ]
+    samples = trainable(split_batch(batch))
     if not samples:
         raise ValueError("The training batch has no trainable tokens.")
+    if router_replay:
+        if any(sample.replay_id is None or sample.replay_meta is None for sample in samples):
+            raise ValueError("Router replay needs the replay id and capture record of every row.")
+        if len(samples) < min_rows:
+            raise ValueError(
+                f"A router-replay step needs at least {min_rows} trainable samples, one per data-parallel rank "
+                f"of the training sub-job, got {len(samples)}: padded rows have no captured routing."
+            )
     if not teacher_term and any(sample.ref_kl_mask[1:].any() for sample in samples):
         raise ValueError("The batch has ref_kl tokens, but the run enables no teacher term.")
 
@@ -179,7 +256,11 @@ def build_fwd_bwd_payload(
     }
     if teacher_term:
         context["teacher_log_probs_shifted"] = torch.from_numpy(teacher_log_probs)
-    payload = {"args": (), "kwargs": kwargs, "context": context}
+    payload: dict[str, Any] = {"args": (), "kwargs": kwargs, "context": context}
+    if router_replay:
+        payload["rr_sample_ids"] = [sample.replay_id for sample in samples]
+        payload["rr_replay_meta"] = [dict(sample.replay_meta) for sample in samples]
+        payload["rr_discard"] = True
     stats = {
         "batch/num_samples": float(len(samples)),
         "batch/num_tokens": float(attention_mask[: len(samples)].sum()),
