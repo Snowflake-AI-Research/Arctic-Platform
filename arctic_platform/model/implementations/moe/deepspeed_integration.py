@@ -899,6 +899,27 @@ def build_iter_full_hf_weights(model: nn.Module):
     return iterator
 
 
+def _configure_fp32_swiglu_gate_grad(model: nn.Module, *, use_sonicmoe: bool) -> None:
+    from arctic_platform.model.implementations.moe.layers.moe import BCFeedForward
+    from arctic_platform.model.implementations.moe.layers.moe import FeedForward
+    from arctic_platform.model.implementations.moe.layers.moe import GroupedExperts
+    from arctic_platform.model.implementations.moe.layers.moe import MoE
+
+    modules = tuple(model.modules())
+    supported = (BCFeedForward, FeedForward, GroupedExperts)
+    if use_sonicmoe:
+        raise ValueError("fp32_swiglu_gate_grad does not support SonicMoE")
+    if any(isinstance(m, MoE) and not isinstance(m.experts, GroupedExperts) for m in modules):
+        raise ValueError("fp32_swiglu_gate_grad does not support this model's expert implementation")
+    if not any(isinstance(m, GroupedExperts) for m in modules):
+        raise ValueError("fp32_swiglu_gate_grad requires gated grouped experts")
+    if any(isinstance(m, supported) and m.fp8_block_size is not None for m in modules):
+        raise ValueError("fp32_swiglu_gate_grad does not support FP8 experts")
+    for module in modules:
+        if isinstance(module, supported):
+            module.fp32_swiglu_gate_grad = True
+
+
 def setup_model_local_no_train(
     adapter: MoEDeepSpeedAdapter,
     config: Any,
@@ -916,6 +937,8 @@ def setup_model_local_no_train(
         device=torch.device("meta"),
         dtype=adapter.dtype_map[config.optimization_dtype],
     )
+    if getattr(config, "fp32_swiglu_gate_grad", False):
+        _configure_fp32_swiglu_gate_grad(model, use_sonicmoe=config.moe_use_sonicmoe)
     adapter.configure_moe_ep_backend(model, config)
     adapter.configure_family_backend(config)
 
