@@ -30,6 +30,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 
 from arctic_platform.common.packing import mrope_position_ids
+from arctic_platform.common.packing import plan_calls
 from arctic_platform.model import ModelSpec
 from arctic_platform.model import ParallelismConfig
 from arctic_platform.model import Patches
@@ -44,6 +45,7 @@ from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qw
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loaders.huggingface import load_huggingface
 from arctic_platform.model.patches.utils import transformer_layers
+from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
@@ -450,18 +452,15 @@ def test_image_and_video_run_pipeline_matches_direct_forward(tmp_path, varlen_li
         with_kwargs=True,
     )
     try:
-        result = run_pipeline(
-            model,
-            (),
-            batch,
-            {"pad_token_id": PAD_TOKEN_ID},
-            PROCESSING,
-            "cpu",
-            backward=False,
-            pack=pack,
-            max_tokens_per_mb=10240,
-            return_tensors=True,
-        )
+        meta = {"pad_token_id": PAD_TOKEN_ID}
+        if pack:
+            lengths = batch["attention_mask"].sum(-1).tolist()
+            (calls,) = plan_calls([lengths], 10240)
+            result = execute_calls(
+                model, batch, meta, PROCESSING, calls, backward=False, device="cpu", return_tensors=True
+            )
+        else:
+            result = run_pipeline(model, (), batch, meta, PROCESSING, "cpu", backward=False, return_tensors=True)
     finally:
         vision_handle.remove()
 
