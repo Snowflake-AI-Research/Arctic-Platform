@@ -237,6 +237,30 @@ def test_unshared_execute_matches_todays_worker(gas):
     _assert_same(engine, ref_engine)
 
 
+def test_an_all_pad_row_rides_along_and_comes_back_as_pad():
+    """The planner keeps an all-pad row out of every call (``empty_rows``): its outputs are pad, the rest are unchanged."""
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    rows = int(batch["input_ids"].shape[0])
+    empty = 2
+    padded = {key: value.clone() if torch.is_tensor(value) else value for key, value in batch.items()}
+    for key in ("input_ids", "attention_mask", "position_ids", "loss_mask"):
+        padded[key][empty] = 0
+    kept = torch.tensor([row for row in range(rows) if row != empty])
+    plan = _plan(padded)
+    assert any(empty in call.empty_rows for call in plan)
+    assert all(empty not in call.rows for call in plan)
+
+    engine, result = _execute(padded, plan)
+    reference_engine, reference = _execute(select_rows(padded, kept, rows), _plan(select_rows(padded, kept, rows)))
+
+    assert result["batch"]["logprobs"].shape[0] == rows
+    assert torch.all(result["batch"]["logprobs"][empty] == META["pad_token_id"])
+    torch_assert_close(result["batch"]["logprobs"][kept], reference["batch"]["logprobs"], atol=ATOL, rtol=0)
+    torch_assert_close(torch.tensor(result["avg_loss"]), torch.tensor(reference["avg_loss"]), atol=ATOL, rtol=0)
+    for name, grad in reference_engine.grads().items():
+        torch_assert_close(engine.grads()[name], grad, atol=ATOL, rtol=0)
+
+
 def test_sharing_matches_no_sharing():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     shared_plan = _plan(batch, groups, first_weighted)

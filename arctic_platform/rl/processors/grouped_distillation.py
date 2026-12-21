@@ -32,6 +32,7 @@ from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
 from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.common.utils.batch import metric_is_summed
+from arctic_platform.rl.processors.base_loss import CONTEXT_WINS_LOSS_SCALE
 
 from .base_loss import PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
@@ -45,7 +46,6 @@ from .functional import canonicalize_loss_mask
 from .functional import resolve_global_loss_scale
 from .grpo import _CORTEX_GRPO_VARIANT
 from .grpo import _raise_synchronized_validation_error
-from .grpo import _request_grpo_contexts
 from .grpo import _validate_plain_grpo_context
 
 _DISTILLATION_METRICS = (
@@ -920,7 +920,9 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
 
     name = "grpo"
     grpo_variant = _CORTEX_GRPO_VARIANT
-    capabilities = frozenset({REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG})
+    capabilities = frozenset(
+        {REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG, CONTEXT_WINS_LOSS_SCALE}
+    )
     metric_names = _GRPO_DISTILLATION_METRICS
 
     def requires_loss_mask_normalization(self) -> bool:
@@ -943,9 +945,7 @@ class GRPOGroupedDistillationLoss(_GroupedLossCallbacks, BaseLoss):
 
     def batching_callback(self, request: dict) -> None:
         callback = getattr(LOSS_FNS[self.name], BATCHING_CALLBACK_ATTR, None)
-        request_contexts = _request_grpo_contexts(request)
-        has_policy_request = any(torch.is_tensor(context.get("input_ids")) for context in request_contexts)
-        if callback is not None and has_policy_request:
+        if callback is not None:
             callback(_policy_request(request))
         processing = request.get("processing")
         if not isinstance(processing, dict):

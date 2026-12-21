@@ -589,8 +589,8 @@ def _patch_model_forward(model: nn.Module) -> None:
     ) -> PrimeLmOutput:
         if use_cache not in (None, False):
             raise ValueError("use_cache=True is not supported by the custom MoE LM head")
-        # For VLM with images, don't create position_ids - let model compute MRoPE internally
-        is_multimodal = kwargs.get("pixel_values") is not None
+        # For VLM with images or videos, don't create position_ids - let model compute MRoPE internally
+        is_multimodal = kwargs.get("pixel_values") is not None or kwargs.get("pixel_values_videos") is not None
         if position_ids is None and not is_multimodal:
             reference_tensor = input_ids if input_ids is not None else inputs_embeds
             if reference_tensor is None:
