@@ -18,23 +18,39 @@
 from __future__ import annotations
 
 import random
+import shutil
 from pathlib import Path
 
+import orjson
 import pytest
 
+from arctic_platform.integrations.prime_rl import checkpoint
+from arctic_platform.integrations.prime_rl import rl
 from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.checkpoint import CHECKPOINTS_FILE
 from arctic_platform.integrations.prime_rl.checkpoint import ORCHESTRATOR_STATE
+from arctic_platform.integrations.prime_rl.checkpoint import PROGRESS_FILE
+from arctic_platform.integrations.prime_rl.checkpoint import SNAPSHOTS_DIR
 from arctic_platform.integrations.prime_rl.checkpoint import SUPERSEDED_CHECKPOINTS_FILE
+from arctic_platform.integrations.prime_rl.checkpoint import TRAIN_SOURCE_FILE
 from arctic_platform.integrations.prime_rl.checkpoint import CheckpointRecordError
+from arctic_platform.integrations.prime_rl.checkpoint import OrchestratorStateChanged
 from arctic_platform.integrations.prime_rl.checkpoint import append_record
 from arctic_platform.integrations.prime_rl.checkpoint import check_record
 from arctic_platform.integrations.prime_rl.checkpoint import checkpoint_due
 from arctic_platform.integrations.prime_rl.checkpoint import checkpoint_record
+from arctic_platform.integrations.prime_rl.checkpoint import clean_orphaned_snapshots
 from arctic_platform.integrations.prime_rl.checkpoint import clean_orphaned_state
+from arctic_platform.integrations.prime_rl.checkpoint import orchestrator_state_dir
 from arctic_platform.integrations.prime_rl.checkpoint import orchestrator_state_path
+from arctic_platform.integrations.prime_rl.checkpoint import orchestrator_state_ready
+from arctic_platform.integrations.prime_rl.checkpoint import probe_drift
+from arctic_platform.integrations.prime_rl.checkpoint import prune_candidates
 from arctic_platform.integrations.prime_rl.checkpoint import read_records
+from arctic_platform.integrations.prime_rl.checkpoint import record_files
+from arctic_platform.integrations.prime_rl.checkpoint import restore_orchestrator_state
 from arctic_platform.integrations.prime_rl.checkpoint import select_record
+from arctic_platform.integrations.prime_rl.checkpoint import sha256_file
 from arctic_platform.integrations.prime_rl.checkpoint import snapshot_dir
 from arctic_platform.integrations.prime_rl.checkpoint import snapshot_orchestrator_state
 from arctic_platform.integrations.prime_rl.checkpoint import supersede_records
@@ -153,7 +169,9 @@ def test_an_incomplete_record_is_rejected(tmp_path, missing):
 
 def test_a_record_whose_orchestrator_state_changed_or_went_missing_is_rejected(tmp_path):
     record = save(tmp_path, 10)
-    state = tmp_path / record["orchestrator"]["path"]
+    state_dir, files = record_files(record["orchestrator"])
+    [name] = files
+    state = tmp_path / state_dir / name
     state.write_bytes(b"another trajectory")
     with pytest.raises(CheckpointRecordError, match="changed since the save"):
         check(record, tmp_path)
@@ -235,3 +253,197 @@ def test_the_orchestrator_resumes_from_the_snapshot(tmp_path):
     assert resume.dir_step == 10
     assert (progress.total_tokens, progress.total_samples, progress.total_problems) == (1234, 56, 7)
     assert restored.rng.random() == expected
+
+
+DONE = "DONE"
+
+
+def orchestrator_saves(run_dir: Path, step: int, tag: str = "", *, done: bool = True) -> Path:
+    """An orchestrator save that ends with a done marker: the marker goes first, then both files, then it
+    stands again."""
+    state_dir = orchestrator_state_dir(run_dir, step)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / DONE).unlink(missing_ok=True)
+    (state_dir / TRAIN_SOURCE_FILE).write_bytes(f"deck {step}{tag}".encode())
+    (state_dir / PROGRESS_FILE).write_bytes(f"progress {step}{tag}".encode())
+    if done:
+        (state_dir / DONE).touch()
+    return state_dir
+
+
+def save_both(run_dir: Path, step: int) -> dict:
+    """The worker's checkpoint of ``step`` against an orchestrator that saves both files and a marker."""
+    orchestrator_saves(run_dir, step)
+    record = checkpoint_record(
+        step,
+        "resumable",
+        {"stage_path": f"@S/jobs/JOB_1/checkpoints/cp_{step:08x}-0000-0000-0000-000000000000/"},
+        job_id="JOB_1",
+        shape=SHAPE,
+        orchestrator=snapshot_orchestrator_state(run_dir, step, DONE),
+    )
+    append_record(run_dir, record)
+    return record
+
+
+def test_the_snapshot_copies_every_file_of_the_step_with_its_sha(tmp_path):
+    record = save_both(tmp_path, 10)
+    state_dir, files = record_files(record["orchestrator"])
+    assert state_dir == f"{SNAPSHOTS_DIR}/step_10/orchestrator"
+    assert sorted(files) == [PROGRESS_FILE, TRAIN_SOURCE_FILE]
+    for name, sha in files.items():
+        assert sha == sha256_file(orchestrator_state_dir(tmp_path, 10) / name)
+        assert (tmp_path / state_dir / name).read_bytes() == (orchestrator_state_dir(tmp_path, 10) / name).read_bytes()
+    assert not list((tmp_path / SNAPSHOTS_DIR).glob(".tmp_*"))
+    assert check(record, tmp_path, require_train_source=True)
+
+
+def test_the_state_of_a_step_is_ready_once_its_marker_stands(tmp_path):
+    orchestrator_saves(tmp_path, 10, done=False)
+    assert not orchestrator_state_ready(tmp_path, 10, DONE)
+    assert orchestrator_state_ready(tmp_path, 10, None), "without a marker progress.pt is the signal"
+    (orchestrator_state_dir(tmp_path, 10) / DONE).touch()
+    assert orchestrator_state_ready(tmp_path, 10, DONE)
+
+
+@pytest.mark.parametrize("rewrite", ["files", "marker"])
+def test_a_rewrite_during_the_copy_raises_and_leaves_no_copy(tmp_path, monkeypatch, rewrite):
+    orchestrator_saves(tmp_path, 10)
+    copy = shutil.copyfile
+
+    def copyfile(source, target):
+        copy(source, target)
+        if rewrite == "files":
+            orchestrator_saves(tmp_path, 10, " moved on")
+        else:
+            (orchestrator_state_dir(tmp_path, 10) / DONE).unlink(missing_ok=True)
+
+    monkeypatch.setattr(checkpoint.shutil, "copyfile", copyfile)
+    with pytest.raises(OrchestratorStateChanged, match="rewrote its state of step 10"):
+        snapshot_orchestrator_state(tmp_path, 10, DONE)
+    assert list((tmp_path / SNAPSHOTS_DIR).iterdir()) == []
+
+
+def test_a_changed_or_missing_train_source_is_refused(tmp_path):
+    record = save_both(tmp_path, 10)
+    state_dir, _ = record_files(record["orchestrator"])
+    (tmp_path / state_dir / TRAIN_SOURCE_FILE).write_bytes(b"another deck")
+    with pytest.raises(CheckpointRecordError, match="train_source.pt changed since the save"):
+        check(record, tmp_path)
+    legacy = save(tmp_path, 20)
+    assert check(legacy, tmp_path)
+    with pytest.raises(CheckpointRecordError, match="has no train_source.pt"):
+        check(legacy, tmp_path, require_train_source=True)
+
+
+def test_restore_puts_both_files_back_with_the_marker(tmp_path):
+    record = save_both(tmp_path, 10)
+    # The orchestrator moved on, and died rewriting step 10 on its way out.
+    state_dir = orchestrator_saves(tmp_path, 10, " moved on", done=False)
+    (state_dir / f"{PROGRESS_FILE}.x.tmp").write_bytes(b"torn")
+    assert restore_orchestrator_state(tmp_path, record, DONE) == state_dir
+    assert sorted(path.name for path in state_dir.iterdir()) == [DONE, PROGRESS_FILE, TRAIN_SOURCE_FILE]
+    assert (state_dir / TRAIN_SOURCE_FILE).read_bytes() == b"deck 10"
+    assert (state_dir / PROGRESS_FILE).read_bytes() == b"progress 10"
+    assert [path.name for path in state_dir.parent.iterdir()] == ["orchestrator"]
+
+
+def test_restore_refuses_a_corrupted_copy_and_keeps_the_state_in_place(tmp_path):
+    record = save_both(tmp_path, 10)
+    state_dir, _ = record_files(record["orchestrator"])
+    (tmp_path / state_dir / PROGRESS_FILE).write_bytes(b"bit rot")
+    orchestrator_saves(tmp_path, 10, " left")
+    with pytest.raises(CheckpointRecordError, match="progress.pt changed since the save"):
+        restore_orchestrator_state(tmp_path, record, DONE)
+    target = orchestrator_state_dir(tmp_path, 10)
+    assert (target / PROGRESS_FILE).read_bytes() == b"progress 10 left"
+    assert [path.name for path in target.parent.iterdir()] == ["orchestrator"]
+
+
+def test_a_torn_last_line_is_ignored_and_dropped_by_the_next_append(tmp_path):
+    first, second = save(tmp_path, 10), save(tmp_path, 20)
+    line = orjson.dumps({**second, "step": 30})
+    with open(tmp_path / CHECKPOINTS_FILE, "ab") as file:
+        file.write(line[: len(line) // 2])
+    assert read_records(tmp_path) == [first, second]
+    third = save(tmp_path, 40)
+    assert read_records(tmp_path) == [first, second, third]
+    assert (tmp_path / CHECKPOINTS_FILE).read_bytes().count(b"\n") == 3
+
+
+def test_a_corrupt_committed_line_is_an_error(tmp_path):
+    save(tmp_path, 10)
+    with open(tmp_path / CHECKPOINTS_FILE, "ab") as file:
+        file.write(b"{not json\n")
+    save(tmp_path, 20)
+    with pytest.raises(CheckpointRecordError, match="Line 2 of .* is not a checkpoint record"):
+        read_records(tmp_path)
+
+
+KILL_POINTS = {
+    # Where the worker dies in its checkpoint of step 20, and the step a resume then picks.
+    "during the Cortex save": 10,
+    "while copying the orchestrator state": 10,
+    "after the copy, before the record": 10,
+    "while appending the record": 10,
+    "after the record": 20,
+}
+
+
+@pytest.mark.parametrize("kill_point", KILL_POINTS)
+def test_a_kill_at_each_point_of_a_checkpoint_resumes_from_the_last_committed_record(tmp_path, kill_point):
+    output_dir = tmp_path
+    run_dir = output_dir / "run_default"
+    save_both(run_dir, 10)
+    orchestrator_saves(run_dir, 20)
+    if kill_point == "while copying the orchestrator state":
+        staging = run_dir / SNAPSHOTS_DIR / ".tmp_step_20_abc" / "orchestrator"
+        staging.mkdir(parents=True)
+        (staging / TRAIN_SOURCE_FILE).write_bytes(b"deck 2")
+    elif kill_point != "during the Cortex save":
+        orchestrator = snapshot_orchestrator_state(run_dir, 20, DONE)
+        record = checkpoint_record(20, "resumable", {"checkpoint_id": "cp_20"}, job_id="JOB_1", shape=SHAPE)
+        record["orchestrator"] = orchestrator
+        line = orjson.dumps(record) + b"\n"
+        if kill_point == "while appending the record":
+            with open(run_dir / CHECKPOINTS_FILE, "ab") as file:
+                file.write(line[: len(line) // 2])
+        elif kill_point == "after the record":
+            append_record(run_dir, record)
+    # The orchestrator ran ahead of the worker before the run died.
+    orchestrator_saves(run_dir, 30)
+
+    # The launcher's resume: pick the record, drop what lies past it, restore the state, clean orphans.
+    record = select_record(read_records(run_dir), "latest")
+    step = KILL_POINTS[kill_point]
+    assert record["step"] == step
+    assert check(record, run_dir, require_train_source=True)
+    rl.drop_state_past(run_dir, step, output_dir)
+    restore_orchestrator_state(run_dir, record, DONE)
+    clean_orphaned_snapshots(run_dir)
+
+    kept = [f"step_{saved}" for saved in (10, 20) if saved <= step]
+    assert sorted(path.name for path in (run_dir / SNAPSHOTS_DIR).iterdir()) == kept
+    assert sorted(path.name for path in orchestrator_state_dir(run_dir, 0).parent.parent.iterdir()) == kept
+    state_dir = orchestrator_state_dir(run_dir, step)
+    assert (state_dir / TRAIN_SOURCE_FILE).read_bytes() == f"deck {step}".encode()
+    assert (state_dir / DONE).exists()
+
+    # The resumed run's next checkpoint commits cleanly after whatever the crash left.
+    save_both(run_dir, step + 10)
+    assert [saved["step"] for saved in read_records(run_dir)] == sorted({10, step, step + 10})
+
+
+def test_prune_keeps_the_last_resumable_steps_the_interval_and_the_latest():
+    records = [{"step": step, "orchestrator": {"dir": "d", "files": {}}} for step in range(10, 101, 10)]
+    records.append({"step": 110, "orchestrator": None})
+    pruned = [record["step"] for record in prune_candidates(records, keep_last=2, keep_interval=40)]
+    assert pruned == [10, 20, 30, 50, 60, 70]
+    assert prune_candidates(records, keep_last=None, keep_interval=None) == []
+    assert [record["step"] for record in prune_candidates(records, keep_last=20, keep_interval=None)] == []
+
+
+def test_probe_drift_compares_the_positions_both_probes_score():
+    assert probe_drift([None, -1.0, -2.0], [None, -1.5, -2.0]) == (0.25, 0.5)
+    with pytest.raises(ValueError, match="score 2 and 3 positions"):
+        probe_drift([None, -1.0], [None, -1.0, -2.0])
