@@ -28,6 +28,7 @@ import numpy as np
 import pytest
 from pydantic_config.cli import ConfigFileError
 
+from arctic_platform.integrations.prime_rl import jobs as jobs_module
 from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.config import CortexWorkerConfig
 from arctic_platform.integrations.prime_rl.jobs import job_body
@@ -445,3 +446,35 @@ def test_the_weight_sync_reports_whether_it_cleared_the_cache(worker_module, loa
     worker = make_worker(worker_module, monkeypatch, load_config(replay_dict))
     worker.training.sync_result = {"targets": [{"recv": {"clear_cache": False}}]}
     assert asyncio.run(worker.sync_weights())["weight_sync/clear_cache"] == 0.0
+
+
+class RecordingLogger:
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str]] = []
+
+    def __getattr__(self, level: str):
+        return lambda message: self.records.append((level, message))
+
+
+def test_the_first_weight_sync_logs_the_cache_answer(worker_module, load_config, replay_dict, monkeypatch):
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict), recompute_kv_on_update=True)
+    worker.logger = RecordingLogger()
+    worker.training.sync_result = {"targets": [{"recv": {"clear_cache": True}}]}
+    asyncio.run(worker.sync_weights())
+    asyncio.run(worker.sync_weights())
+    assert worker.logger.records == [("info", "The weight sync cleared the sampler's prefix cache")]
+    # A sampler that does not say leaves recompute_kv_on_update unchecked, which the worker warns about once.
+    worker = make_worker(worker_module, monkeypatch, load_config(replay_dict), recompute_kv_on_update=True)
+    worker.logger = RecordingLogger()
+    worker.training.sync_result = {"status": "ok"}
+    asyncio.run(worker.sync_weights())
+    asyncio.run(worker.sync_weights())
+    [(level, message)] = worker.logger.records
+    assert level == "warning" and "recompute_kv_on_update cannot be checked" in message
+
+
+def test_a_job_that_terminates_before_running_fails_the_wait(monkeypatch):
+    cortex_jobs = object.__new__(jobs_module.CortexJobs)
+    monkeypatch.setattr(cortex_jobs, "get", lambda job_id: {"status": "TERMINATED", "sub_jobs": []}, raising=False)
+    with pytest.raises(RuntimeError, match="ended terminated before running"):
+        cortex_jobs.wait_running("JOB", timeout=60.0)

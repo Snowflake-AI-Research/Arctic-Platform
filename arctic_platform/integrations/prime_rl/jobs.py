@@ -43,7 +43,7 @@ from .config import CortexConnectionConfig
 from .config import CortexRLConfig
 from .config import CortexTeacherConfig
 
-JOB_TERMINAL_STATES = ("failed", "done", "cancelled", "canceled")
+JOB_TERMINAL_STATES = ("failed", "done", "completed", "terminated", "cancelled", "canceled")
 SUB_JOB_TYPES = ("training", "sampling")
 
 
@@ -117,8 +117,6 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             if model.ac_offloading is not None:
                 ac_config["offload_config"] = {"enabled": True}
             training_config["ac_config"] = ac_config
-        if config.freeze_router:
-            training_config["model_options"] = {"moe": {"freeze_router": True}}
     else:
         # Dense model on Cortex's default provider: the model forward returns logits, so GRPO's
         # compute_logprobs needs no MoE/ep/sp block, no chunked LM head, and no per-token temperature.
@@ -126,6 +124,16 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             training_config["model_provider"] = training.model_provider
         if model.ac is not None:
             training_config["activation_checkpointing"] = True
+        if config.fp32_lm_head:
+            training_config["fp32_lm_head"] = True
+    model_options: dict[str, Any] = {}
+    if config.freeze_router:
+        model_options["moe"] = {"freeze_router": True}
+    if config.fp32_lm_head:
+        # Cortex builds without model_options read the fp32_lm_head fields set above instead.
+        model_options["lm_head"] = {"fp32": True}
+    if model_options:
+        training_config["model_options"] = model_options
     if config.trainer.enable_router_replay:
         training_config["router_replay"] = {
             "enabled": True,
@@ -142,28 +150,46 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
 
 
 def _sampling_sub_job(
-    model_name: str, seq_len: int, num_gpus: int, gpu_memory_utilization: float, vllm_config: dict[str, Any]
+    config: CortexRLConfig,
+    model_name: str,
+    seq_len: int,
+    num_gpus: int,
+    gpu_memory_utilization: float,
+    vllm_config: dict[str, Any],
 ) -> dict[str, Any]:
+    """A sampling sub-job with the run's LM head and recurrent-state cache: Cortex copies neither from the
+    training sub-job, and a teacher's job has none."""
+    inference_config: dict[str, Any] = {
+        "max_seq_len": seq_len,
+        "n_gpus": num_gpus,
+        "gpu_memory_utilization": gpu_memory_utilization,
+        "vllm_config": {
+            "max_model_len": seq_len,
+            "gpu_memory_utilization": gpu_memory_utilization,
+            **vllm_config,
+        },
+    }
+    if config.fp32_lm_head:
+        # vllm_config.fp32_lm_head is the spelling of Cortex builds without model_options.
+        inference_config["model_options"] = {"lm_head": {"fp32": True}}
+        inference_config["vllm_config"]["fp32_lm_head"] = True
+    if config.cortex.mamba_cache_dtype != "auto":
+        inference_config["vllm_config"]["extra_engine_kwargs"] = {
+            **(vllm_config.get("extra_engine_kwargs") or {}),
+            "mamba_cache_dtype": config.cortex.mamba_cache_dtype,
+        }
     return {
         "job_type": "sampling",
         "model_name": model_name,
         "dtype": "bfloat16",
-        "inference_config": {
-            "max_seq_len": seq_len,
-            "n_gpus": num_gpus,
-            "gpu_memory_utilization": gpu_memory_utilization,
-            "vllm_config": {
-                "max_model_len": seq_len,
-                "gpu_memory_utilization": gpu_memory_utilization,
-                **vllm_config,
-            },
-        },
+        "inference_config": inference_config,
     }
 
 
 def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     sampling = config.cortex.sampling
     sub_job = _sampling_sub_job(
+        config,
         config.orchestrator.model.name,
         config.orchestrator.seq_len,
         sampling.num_gpus,
@@ -178,7 +204,10 @@ def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     return sub_job
 
 
-def _with_debug(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
+def _with_job_settings(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:
+    body["idle_timeout_seconds"] = config.cortex.job_idle_timeout()
+    if config.cortex.hardware is not None:
+        body["hardware"] = config.cortex.hardware
     if config.cortex.image_tag is not None:
         body["debug"] = {"job": {"image_tag": config.cortex.image_tag}}
     return body
@@ -190,7 +219,7 @@ def job_body(config: CortexRLConfig, *, load_optimizer_states: bool = True) -> d
     training = training_sub_job(config)
     if not load_optimizer_states:
         training["training_config"]["load_optimizer_states"] = False
-    return _with_debug({"sub_job_configs": [training, sampling_sub_job(config)]}, config)
+    return _with_job_settings({"sub_job_configs": [training, sampling_sub_job(config)]}, config)
 
 
 def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> dict[str, Any]:
@@ -198,6 +227,7 @@ def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> di
     imported weights."""
     assert teacher.model is not None, "an attached teacher has no job body"
     sub_job = _sampling_sub_job(
+        config,
         teacher.model,
         config.teacher_max_seq_len(teacher),
         teacher.num_gpus,
@@ -211,7 +241,7 @@ def teacher_job_body(config: CortexRLConfig, teacher: CortexTeacherConfig) -> di
             "checkpoint_id": teacher.checkpoint_id,
             "source_job_id": teacher.source_job_id,
         }
-    return _with_debug({"sub_job_configs": [sub_job]}, config)
+    return _with_job_settings({"sub_job_configs": [sub_job]}, config)
 
 
 def _is_transient(error: BaseException) -> bool:
