@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from typing import Literal
 from typing import cast
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn.functional as F
@@ -19,6 +20,9 @@ from ..config import EPCommBackend
 from ..distributed.combine_replay import CombineReplay
 from ..distributed.ep_backend import get_ep_comm_module
 from ..distributed.ep_backend import uses_dispatch_ep
+from ...gpu.router_replay_recompute import _checkpoint_contexts
+from ...gpu.router_replay_recompute import _in_recompute as in_recompute
+from ...gpu.router_replay_recompute import _install_recompute_detector as install_recompute_detector
 from ...kernels.sonic_experts import sonic_routed_experts
 from ...kernels.sonic_experts import sonic_routed_experts_applicable
 from ..routing_weights import apply_routing_weights
@@ -90,10 +94,27 @@ def _experts_per_chunk(experts: nn.Module, num_chunks: int):
         return lambda: experts
     accs = {name: _ChunkGradTotal() for name in trainable}
     roots = {name: _ReleaseChunkGrad.apply(p, accs[name]) for name, p in trainable.items()}
+    names_by_id = {id(p): name for name, p in trainable.items()}
+    base = _unwrap_experts(experts)
 
     def chunk_experts():
         views = {name: _AddChunkGrad.apply(root, accs[name]) for name, root in roots.items()}
-        return lambda *args, **kwargs: torch.func.functional_call(experts, views, args, kwargs)
+
+        def call(*args, **kwargs):
+            factors = getattr(base, "_ap_lora_ab", None)
+            if factors is None:
+                return torch.func.functional_call(experts, views, args, kwargs)
+            # Unfused expert LoRA stores direct references that functional_call does not replace.
+            base._ap_lora_ab = {
+                key: (views.get(names_by_id.get(id(a)), a), views.get(names_by_id.get(id(b)), b), rank, scaling)
+                for key, (a, b, rank, scaling) in factors.items()
+            }
+            try:
+                return torch.func.functional_call(experts, views, args, kwargs)
+            finally:
+                base._ap_lora_ab = factors
+
+        return call
 
     return chunk_experts
 
@@ -159,21 +180,45 @@ class MoEArgs:
     fp8_block_size: int | None = None
     """HF finegrained-FP8 tile size. None means weights are not stored as FP8."""
     swiglu_limit: float | None = None
+    fp32_swiglu_gate_grad: bool = False
 
 
 class _ExpertSwiGLU(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, gate, up):
-        silu = F.silu(gate)
-        ctx.save_for_backward(gate, up, silu)
-        return silu * up
+    generate_vmap_rule = True
 
     @staticmethod
-    def backward(ctx, grad):
+    def forward(gate, up):
+        silu = F.silu(gate)
+        return silu * up, silu
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        gate, up = inputs
+        _, silu = output
+        ctx.mark_non_differentiable(silu)
+        ctx.save_for_backward(gate, up, silu)
+        ctx.save_for_forward(gate, up)
+
+    @staticmethod
+    def jvp(ctx, gate_tangent, up_tangent):
+        gate, up = ctx.saved_tensors
+        sigmoid = gate.sigmoid()
+        silu_tangent = gate_tangent * sigmoid * (1.0 + gate * (1.0 - sigmoid))
+        gate_term = silu_tangent * up
+        return gate_term + F.silu(gate) * up_tangent, None
+
+    @staticmethod
+    def backward(ctx, grad, _silu_grad):
         gate, up, silu = ctx.saved_tensors
         if torch.is_grad_enabled():
             silu = F.silu(gate)
-        elif gate.is_cuda and gate.shape == up.shape and not torch.compiler.is_compiling():
+        if (
+            not torch.is_grad_enabled()
+            and gate.is_cuda
+            and gate.shape == up.shape
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+        ):
             from arctic_platform.model.implementations.kernels.fused_swiglu import swiglu_backward
 
             return swiglu_backward(gate, up, grad, limit=None, silu=silu)
@@ -181,17 +226,35 @@ class _ExpertSwiGLU(torch.autograd.Function):
         return grad_gate.to(gate.dtype), grad * silu
 
 
+class _CompiledExpertSwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate, up):
+        ctx.save_for_backward(gate, up)
+        return F.silu(gate) * up
+
+    @staticmethod
+    def backward(ctx, grad):
+        gate, up = ctx.saved_tensors
+        grad_gate = torch.ops.aten.silu_backward(grad.float() * up.float(), gate.float())
+        return grad_gate.to(gate.dtype), grad * F.silu(gate)
+
+
 def _apply_swiglu(
     gate: torch.Tensor,
     up: torch.Tensor,
     limit: float | None,
+    fp32_gate_grad: bool = False,
 ) -> torch.Tensor:
     if limit is not None:
         gate = gate.clamp(max=limit)
         up = up.clamp(min=-limit, max=limit)
     # Keep the rounded SiLU used by the forward and up gradient, but form the gate gradient in FP32.
-    if gate.dtype == up.dtype == torch.bfloat16:
-        return _ExpertSwiGLU.apply(gate, up)
+    if fp32_gate_grad and gate.dtype == up.dtype == torch.bfloat16:
+        if torch.compiler.is_compiling():
+            if torch._C._are_functorch_transforms_active():
+                raise RuntimeError("fp32_swiglu_gate_grad does not support torch.func transforms under torch.compile")
+            return _CompiledExpertSwiGLU.apply(gate, up)
+        return _ExpertSwiGLU.apply(gate, up)[0]
     return F.silu(gate) * up
 
 
@@ -224,9 +287,10 @@ class FeedForward(nn.Module):
         self.w2 = make_linear(hidden_dim, dim, fp8_block_size=fp8_block_size)
         self.w3 = make_linear(dim, hidden_dim, fp8_block_size=fp8_block_size)
         self.swiglu_limit = swiglu_limit
+        self.fp32_swiglu_gate_grad = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(_apply_swiglu(self.w1(x), self.w3(x), self.swiglu_limit))
+        return self.w2(_apply_swiglu(self.w1(x), self.w3(x), self.swiglu_limit, self.fp32_swiglu_gate_grad))
 
     def init_weights(self, init_std: float = 0.02):
         if self.fp8_block_size is not None:
@@ -247,6 +311,7 @@ class BCFeedForward(nn.Module):
         super().__init__()
         self.fp8_block_size = fp8_block_size
         self.swiglu_limit = swiglu_limit
+        self.fp32_swiglu_gate_grad = False
         if fp8_block_size is not None:
             self.w1 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.float8_e4m3fn))
             self.w2 = nn.Parameter(torch.empty(dim, hidden_dim, dtype=torch.float8_e4m3fn))
@@ -298,11 +363,12 @@ class BCFeedForward(nn.Module):
                 fp8_linear_with_lora_delta(x, w1, s1, self.fp8_block_size, d1),
                 fp8_linear_with_lora_delta(x, w3, s3, self.fp8_block_size, d3),
                 self.swiglu_limit,
+                self.fp32_swiglu_gate_grad,
             )
             return fp8_linear_with_lora_delta(h, w2, s2, self.fp8_block_size, d2)
         gate = torch.matmul(x, self.w1.T)
         up = torch.matmul(x, self.w3.T)
-        return torch.matmul(_apply_swiglu(gate, up, self.swiglu_limit), self.w2.T)
+        return torch.matmul(_apply_swiglu(gate, up, self.swiglu_limit, self.fp32_swiglu_gate_grad), self.w2.T)
 
     def init_weights(self, init_std: float):
         if self.fp8_block_size is not None:
@@ -322,6 +388,7 @@ def _run_experts_for_loop_impl(
     num_tokens_per_expert: torch.Tensor,
     swiglu_limit: float | None = None,
     scores: torch.Tensor | None = None,
+    fp32_swiglu_gate_grad: bool = False,
 ) -> torch.Tensor:
     # NOTE: this would incur a synchronization between device and host
     num_tokens_per_expert = num_tokens_per_expert.tolist()
@@ -340,7 +407,7 @@ def _run_experts_for_loop_impl(
     for expert_idx, x_expert in enumerate(x):
         gate = torch.matmul(x_expert, w1[expert_idx].transpose(-2, -1))
         up = torch.matmul(x_expert, w3[expert_idx].transpose(-2, -1))
-        h = _apply_swiglu(gate, up, swiglu_limit)
+        h = _apply_swiglu(gate, up, swiglu_limit, fp32_swiglu_gate_grad)
         if scores is None:
             h = torch.matmul(h, w2[expert_idx].transpose(-2, -1))
         # h shape (tokens_per_expert(varying), dim)
@@ -393,6 +460,7 @@ def _run_experts_grouped_mm_impl(
     num_tokens_per_expert: torch.Tensor,
     swiglu_limit: float | None = None,
     scores: torch.Tensor | None = None,
+    fp32_swiglu_gate_grad: bool = False,
 ) -> torch.Tensor:
     offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
     # grouped mm between a 2D tensor and a 3D tensor
@@ -401,7 +469,7 @@ def _run_experts_grouped_mm_impl(
 
     gate = torch._grouped_mm(x.bfloat16(), w1.bfloat16().transpose(-2, -1), offs=offsets)
     up = torch._grouped_mm(x.bfloat16(), w3.bfloat16().transpose(-2, -1), offs=offsets)
-    h = _apply_swiglu(gate, up, swiglu_limit)
+    h = _apply_swiglu(gate, up, swiglu_limit, fp32_swiglu_gate_grad)
     if scores is not None:
         return weighted_down_projection(h, w2.bfloat16(), offsets, scores).type_as(x)
     out = torch._grouped_mm(h, w2.bfloat16().transpose(-2, -1), offs=offsets).type_as(x)
@@ -451,6 +519,7 @@ class GroupedExperts(nn.Module):
         self.fp8_block_size = fp8_block_size
         # Set by MoE: BF16 experts weight each row from the down projection's FP32 accumulator.
         self.fp32_routed_weighting = False
+        self.fp32_swiglu_gate_grad = False
         if fp8_block_size is not None:
             self.w1 = nn.Parameter(torch.empty(num_experts, hidden_dim, dim, dtype=torch.float8_e4m3fn))
             self.w2 = nn.Parameter(torch.empty(num_experts, dim, hidden_dim, dtype=torch.float8_e4m3fn))
@@ -595,7 +664,7 @@ class GroupedExperts(nn.Module):
                 lora = self._grouped_lora_fn(x, num_tokens_per_expert, ab, (d1, d2, d3))
                 gate = grouped_fp8_mm(x, w1, s1, num_tokens_per_expert, self.fp8_block_size) + lora(x, "w1", d1)
                 up = grouped_fp8_mm(x, w3, s3, num_tokens_per_expert, self.fp8_block_size) + lora(x, "w3", d3)
-                h = _apply_swiglu(gate, up, self.swiglu_limit)
+                h = _apply_swiglu(gate, up, self.swiglu_limit, self.fp32_swiglu_gate_grad)
                 out = grouped_fp8_mm(h, w2, s2, num_tokens_per_expert, self.fp8_block_size) + lora(h, "w2", d2)
                 return out if scores is None else apply_routing_weights(out, scores)
             counts = num_tokens_per_expert.tolist()
@@ -621,7 +690,7 @@ class GroupedExperts(nn.Module):
                     ab.get("w3"),
                     i,
                 )
-                he = _apply_swiglu(gate, up, self.swiglu_limit)
+                he = _apply_swiglu(gate, up, self.swiglu_limit, self.fp32_swiglu_gate_grad)
                 outs.append(
                     fp8_linear_with_expert_lora(
                         he,
@@ -641,8 +710,12 @@ class GroupedExperts(nn.Module):
         w2 = _maybe_to_local(self.w2)
         w3 = _maybe_to_local(self.w3)
         if self.use_grouped_mm:
-            return _run_experts_grouped_mm_impl(w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores)
-        return _run_experts_for_loop_impl(w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores)
+            return _run_experts_grouped_mm_impl(
+                w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores, self.fp32_swiglu_gate_grad
+            )
+        return _run_experts_for_loop_impl(
+            w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores, self.fp32_swiglu_gate_grad
+        )
 
     def forward(
         self,
@@ -674,6 +747,29 @@ class GroupedExperts(nn.Module):
         nn.init.trunc_normal_(self.w3, mean=0.0, std=init_std)
 
 
+class _RowScoreSums(torch.autograd.Function):
+    """``out[r] = Σ_{t: rows[t] = r} scores[t] / Σ_j scores[t, j]``; the last row collects excluded tokens and is
+    discarded. Backward keeps ``scores``, which the score function already holds, the row index and the token sums,
+    rather than a second [tokens, experts] tensor."""
+
+    @staticmethod
+    def forward(ctx, scores: torch.Tensor, rows: torch.Tensor, num_rows: int) -> torch.Tensor:
+        # Excluded tokens divide by 1: a pad row's scores can all underflow to 0.
+        totals = scores.sum(dim=-1, keepdim=True).masked_fill((rows == num_rows - 1)[:, None], 1.0)
+        underflow = totals < 1e-30
+        totals = totals.masked_fill(underflow, 1.0)
+        ctx.save_for_backward(scores, rows, totals, underflow)
+        normalized = torch.where(underflow, 1.0 / scores.shape[-1], scores / totals)
+        return scores.new_zeros(num_rows, scores.shape[1]).index_add_(0, rows, normalized)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        scores, rows, totals, underflow = ctx.saved_tensors
+        row_grad = grad.index_select(0, rows)
+        grad_scores = (row_grad - (row_grad * scores).sum(dim=-1, keepdim=True) / totals) / totals
+        return grad_scores.masked_fill(underflow, 0.0), None, None
+
+
 class TokenChoiceTopKRouter(nn.Module):
     """This class implements token-choice routing. In token-choice top-K routing, each token is
         routed to top K experts based on the router scores.
@@ -687,6 +783,8 @@ class TokenChoiceTopKRouter(nn.Module):
         route_scale (float): Scaling factor applied to the routing scores.
         fp32_logits (bool): Compute the gate GEMM in fp32 from the bf16 operands, as the model's reference does.
     """
+
+    supports_balance_loss = True
 
     def __init__(
         self,
@@ -708,10 +806,30 @@ class TokenChoiceTopKRouter(nn.Module):
         self.route_scale = route_scale
         # Off unless the caller opts in via enable_fresh_replay_routing(); otherwise replay stays gather-only.
         self.fresh_replay_routing = False
+        self.balance_rows: tuple[torch.Tensor, int] | None = None
+        self.balance_stats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._balance_checkpoint_rows: WeakKeyDictionary | None = None
 
     def enable_fresh_replay_routing(self) -> None:
         """Route ``ROUTER_REPLAY_FRESH`` tokens in ``routed_experts`` with this router's own gate."""
         self.fresh_replay_routing = True
+
+    def gate_logits(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fp32_logits:
+            # Autocast would run the GEMM in bf16 despite the fp32 operands.
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return F.linear(x.float(), self.gate.weight.float())
+        return self.gate(x)
+
+    def route_scores(self, logits: torch.Tensor) -> torch.Tensor:
+        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
+        if self.score_func == "sigmoid":
+            return torch.sigmoid(logits.to(torch.float32))
+        if self.score_func == "softmax":
+            return F.softmax(logits.to(torch.float32), dim=1)
+        if self.score_func == "sqrtsoftplus":
+            return F.softplus(logits.to(torch.float32)).sqrt()
+        raise NotImplementedError(f"Unknown score function {self.score_func}")
 
     def forward(
         self, x: torch.Tensor, expert_bias: torch.Tensor | None = None, routed_experts: torch.Tensor | None = None
@@ -720,22 +838,7 @@ class TokenChoiceTopKRouter(nn.Module):
         assert (
             routed_experts is None or routed_experts.shape[-1] == self.top_k
         ), f"routed_experts shape: {routed_experts.shape}, top_k: {self.top_k}"
-        if self.fp32_logits:
-            # Autocast would run the GEMM in bf16 despite the fp32 operands.
-            with torch.autocast(device_type=x.device.type, enabled=False):
-                scores = F.linear(x.float(), self.gate.weight.float())
-        else:
-            scores = self.gate(x)
-
-        # By default, sigmoid or softmax is performed in float32 to avoid loss explosion
-        if self.score_func == "sigmoid":
-            scores = torch.sigmoid(scores.to(torch.float32))
-        elif self.score_func == "softmax":
-            scores = F.softmax(scores.to(torch.float32), dim=1)
-        elif self.score_func == "sqrtsoftplus":
-            scores = F.softplus(scores.to(torch.float32)).sqrt()
-        else:
-            raise NotImplementedError(f"Unknown score function {self.score_func}")
+        scores = self.route_scores(self.gate_logits(x))
 
         # top scores shape (bs*slen, top_k)
         # NOTE: The expert_bias is only used for routing. The gating value
@@ -758,6 +861,18 @@ class TokenChoiceTopKRouter(nn.Module):
         else:
             top_scores, selected_experts_indices = torch.topk(scores, k=self.top_k, dim=1)
 
+        if self._balance_checkpoint_rows is not None:
+            # Self replay first probes topk, then runs the actual router with its picks.
+            if routed_experts is not None or not getattr(self, "_self_replay_wrapped", False):
+                balance_rows = self.balance_rows
+                for frame, recomputing, _ in _checkpoint_contexts():
+                    if recomputing:
+                        balance_rows = self._balance_checkpoint_rows.get(frame)
+                    elif balance_rows is not None:
+                        self._balance_checkpoint_rows[frame] = balance_rows
+                if balance_rows is not None:
+                    self._record_balance_stats(scores, selected_experts_indices, *balance_rows)
+
         if self.route_norm:
             denominator = top_scores.sum(dim=-1, keepdim=True) + 1e-20
             top_scores = top_scores / denominator
@@ -773,8 +888,56 @@ class TokenChoiceTopKRouter(nn.Module):
 
         return top_scores, selected_experts_indices, num_tokens_per_expert
 
+    def _record_balance_stats(
+        self, scores: torch.Tensor, selected: torch.Tensor, rows: torch.Tensor, num_rows: int
+    ) -> None:
+        """Per packed row: its routed tokens' normalized scores summed per expert (fp32, with gradient), their picks
+        per expert, and their count. A replay pad row repeats one expert in every slot, so it is not a routed token.
+        The activation-checkpoint recompute runs the same ops, so both passes save the same tensors, and records
+        nothing."""
+        if self.top_k > 1:
+            rows = torch.where((selected[:, 1:] != selected[:, :1]).any(dim=1), rows, num_rows)
+        score_sums = _RowScoreSums.apply(scores, rows, num_rows + 1)
+        with torch.no_grad():
+            picks = scores.new_zeros((num_rows + 1) * self.num_experts).index_add_(
+                0,
+                (rows[:, None] * self.num_experts + selected).reshape(-1),
+                scores.new_ones(selected.numel()),
+            )
+            tokens = scores.new_zeros(num_rows + 1).index_add_(0, rows, scores.new_ones(rows.shape[0]))
+        if not in_recompute():
+            self.balance_stats.append(
+                (score_sums[:num_rows], picks.view(num_rows + 1, self.num_experts)[:num_rows], tokens[:num_rows])
+            )
+
     def init_weights(self, init_std: float):
         nn.init.trunc_normal_(self.gate.weight, mean=0.0, std=init_std)
+
+
+def arm_balance_stats(model: nn.Module, rows: tuple[torch.Tensor, int], replay: bool) -> list[TokenChoiceTopKRouter]:
+    """Record one model call's statistics. Each checkpoint frame keeps its own row boundaries for backward."""
+    routers = [
+        module for module in model.modules()
+        if isinstance(module, TokenChoiceTopKRouter) and module.supports_balance_loss
+    ]
+    if not routers:
+        raise ValueError("MoE balance statistics need at least one score-routed TokenChoiceTopKRouter")
+    if replay and any(router.top_k < 2 for router in routers):
+        raise NotImplementedError("MoE balance statistics need top_k >= 2 to tell a replay pad row from a route")
+    install_recompute_detector()
+    for router in routers:
+        if router._balance_checkpoint_rows is None:
+            router._balance_checkpoint_rows = WeakKeyDictionary()
+        router.balance_rows = rows
+    return routers
+
+
+def collect_balance_stats(routers: list[TokenChoiceTopKRouter]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The armed routers' statistics of one model call, stacked over router calls: ``[L, B, E]``, ``[L, B, E]``,
+    ``[L, B]``."""
+    records = [record for router in routers for record in router.balance_stats]
+    score_sums, picks, tokens = (torch.stack(values) for values in zip(*records))
+    return score_sums, picks, tokens
 
 
 # NOTE: the reason we make this a stateless module is to support
@@ -826,6 +989,9 @@ class MoE(nn.Module):
     def __init__(self, moe_args: MoEArgs, dim: int, hidden_dim: int):
         super().__init__()
 
+        if moe_args.fp32_swiglu_gate_grad and (moe_args.fp8_block_size is not None or moe_args.use_sonicmoe):
+            raise ValueError("fp32_swiglu_gate_grad does not support FP8 experts or SonicMoE")
+
         num_experts = moe_args.num_experts
         self.experts = GroupedExperts(
             dim=dim,
@@ -868,6 +1034,9 @@ class MoE(nn.Module):
             raise ValueError("fp32_routed_weighting weights BF16 experts; FP8 experts weight their BF16 output")
         self.fp32_routed_weighting = moe_args.fp32_routed_weighting
         self.experts.fp32_routed_weighting = moe_args.fp32_routed_weighting
+        self.experts.fp32_swiglu_gate_grad = moe_args.fp32_swiglu_gate_grad
+        if self.shared_expert is not None:
+            self.shared_expert.fp32_swiglu_gate_grad = moe_args.fp32_swiglu_gate_grad
         self.deepep_token_chunk_size: int | None = None
 
         # define fields for auxiliary-loss-free load balancing (https://arxiv.org/abs/2408.15664)
@@ -899,6 +1068,8 @@ class MoE(nn.Module):
         self.deepep_token_chunk_size = chunk_size
 
     def set_use_sonicmoe(self, enabled: bool) -> None:
+        if enabled and getattr(self.experts, "fp32_swiglu_gate_grad", False):
+            raise ValueError("fp32_swiglu_gate_grad does not support SonicMoE")
         self.use_sonicmoe = enabled
 
     def _run_local_routed_experts(
@@ -970,6 +1141,13 @@ class MoE(nn.Module):
             and torch.is_grad_enabled()
             and self.combine_replay is None
         )
+        # Combine replay keeps the chunk collectives out of any checkpoint; the local experts can still recompute.
+        checkpoint_experts = (
+            self.checkpoint_dispatch_chunks
+            and self.deepep_token_chunk_size is not None
+            and torch.is_grad_enabled()
+            and self.combine_replay is not None
+        )
         if self.combine_replay is not None and self.ep_comm_backend in ("uccl", "deepep"):
             self.combine_replay.start()
             combine_kwargs["replay"] = self.combine_replay
@@ -994,11 +1172,19 @@ class MoE(nn.Module):
             # down projection; combine then only sums.
             scores = dispatch_state.permuted_scores
             call_experts = chunk_experts()
-            routed_output = (
-                call_experts(hidden_states, num_tokens_per_expert, scores)
-                if checkpoint_chunks
-                else self._run_local_routed_experts(hidden_states, num_tokens_per_expert, scores, call_experts)
-            )
+            if checkpoint_chunks:
+                routed_output = call_experts(hidden_states, num_tokens_per_expert, scores)
+            elif checkpoint_experts:
+                routed_output = checkpoint(
+                    self._run_local_routed_experts,
+                    hidden_states,
+                    num_tokens_per_expert,
+                    scores,
+                    call_experts,
+                    use_reentrant=False,
+                )
+            else:
+                routed_output = self._run_local_routed_experts(hidden_states, num_tokens_per_expert, scores, call_experts)
             # Keep combine outside the checkpointed routed-expert region so
             # selective AC only recomputes local expert matmuls.
             return combine_tokens(routed_output, replace(dispatch_state, permuted_scores=None), **combine_kwargs)

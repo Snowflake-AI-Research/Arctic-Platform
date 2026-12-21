@@ -26,6 +26,9 @@ from typing import Sequence
 
 import torch
 
+from .media import select_media_rows
+from .media import split_media
+from .media_spec import MediaSpec
 from .walk import map_batch_values
 
 
@@ -100,19 +103,34 @@ def token_validity_mask(batch: Dict[str, Any]) -> torch.Tensor:
     raise ValueError("token-budget grouping requires a 2D attention_mask or 2D position_ids to find real tokens")
 
 
-def select_rows(batch: Dict[str, Any], index: torch.Tensor, n_rows: int) -> Dict[str, Any]:
+def select_rows(
+    batch: Dict[str, Any],
+    index: torch.Tensor,
+    n_rows: int,
+    *,
+    spec: Optional[MediaSpec] = None,
+    spatial_merge_size: Optional[int] = None,
+) -> Dict[str, Any]:
     """Take the rows named by ``index``, in that order, from every row-aligned leaf of ``batch``.
 
     A leaf counts as row-aligned when its first dimension is ``n_rows``; anything else -- a scalar, a config
-    value, a tensor of another shape -- is carried through untouched.
+    value, a tensor of another shape -- is carried through untouched. Media leaves (``pixel_values`` and the
+    rest, see ``media.py``) are matched by the keys of the model's media ``spec`` instead, since their first
+    dimension counts patches or images: each row's media follows it, and the row ids are renumbered to the new
+    order. A batch carrying media needs its ``spec`` and ``spatial_merge_size``, to check it (``check_media``).
     """
+    rest, media = split_media(batch, spec=spec)
 
     def selected(_key: str, value: Any) -> Any:
         if torch.is_tensor(value) and value.ndim >= 1 and int(value.shape[0]) == n_rows:
             return value.index_select(0, index.to(value.device))
         return value
 
-    return map_batch_values(batch, selected)
+    result = map_batch_values(rest, selected)
+    if media:
+        assert spec is not None, "split_media refuses media leaves without a spec"
+        result.update(select_media_rows(media, index, n_rows, spec=spec, spatial_merge_size=spatial_merge_size))
+    return result
 
 
 def singleton_microbatch_groups(n_rows: int) -> List[List[int]]:
@@ -186,6 +204,31 @@ def split_groups_to_count(
     return sorted(sorted(group) for group in result)
 
 
+def costliest_first(
+    groups: Sequence[Sequence[int]],
+    valid_lengths: Sequence[int],
+    max_tokens_per_mb: int,
+) -> List[List[int]]:
+    """``groups`` in execution order: estimated call cost, highest first, with each group's rows ascending.
+
+    Every rank of a request runs call ``k`` together and meets its peers at a collective spanning data-parallel
+    shards, so call ``k`` takes as long as the slowest shard's ``k``-th call. Running each shard's costliest call
+    first lines call ``k`` up across shards; ascending row order instead pairs one shard's longest call with
+    another's shortest whenever their rows arrive in a different order. A group costs its tokens for the
+    per-token work plus ``sum(len**2) / max_tokens_per_mb`` for attention. Ties keep the order of the groups'
+    first rows, so the result is still a pure function of the lengths and every rank derives the same plan.
+    """
+    if max_tokens_per_mb <= 0:
+        raise ValueError(f"max_tokens_per_mb must be positive, got {max_tokens_per_mb}")
+
+    def scaled_cost(group: Sequence[int]) -> int:
+        lengths = [int(valid_lengths[row]) for row in group]
+        return sum(lengths) * max_tokens_per_mb + sum(length * length for length in lengths)
+
+    ordered = [sorted(int(row) for row in group) for group in groups]
+    return sorted(ordered, key=lambda group: (-scaled_cost(group), group[0]))
+
+
 def token_budget_microbatch_groups(
     batch: Dict[str, Any],
     max_tokens_per_mb: int,
@@ -195,7 +238,9 @@ def token_budget_microbatch_groups(
     """Token-budget row groups for one shard, in the order they will be executed.
 
     ``min_groups`` raises the group count to a request-wide schedule, splitting groups rather than adding calls
-    that do no work; a shard with too few rows to reach it comes back short.
+    that do no work; a shard with too few rows to reach it comes back short. The last step is
+    ``costliest_first``, so a test that compares this plan to dispatch is comparing execution order, not row
+    order.
     """
     valid_lengths = shard_valid_lengths(batch)
     n_rows = len(valid_lengths)
@@ -205,6 +250,7 @@ def token_budget_microbatch_groups(
     groups = token_budget_groups(valid_lengths, max_tokens_per_mb)
     if min_groups > len(groups):
         groups = split_groups_to_count(groups, valid_lengths, min_groups)
+    groups = costliest_first(groups, valid_lengths, max_tokens_per_mb)
 
     covered = sorted(int(row) for group in groups for row in group)
     if covered != list(range(n_rows)):
@@ -216,8 +262,11 @@ def split_microbatches(
     tensor_dict: Dict,
     groups: Sequence[Sequence[int]],
     n_rows: int,
+    *,
+    spec: Optional[MediaSpec] = None,
+    spatial_merge_size: Optional[int] = None,
 ) -> MicrobatchSplit:
-    """Apply a shared row plan and return the inverse row order."""
+    """Apply a shared row plan and return the inverse row order; the media arguments are as in ``select_rows``."""
     forward_order = [int(row) for group in groups for row in group]
     if sorted(forward_order) != list(range(n_rows)):
         raise ValueError(f"microbatch groups must partition rows [0, {n_rows}), got {groups}")
@@ -225,7 +274,7 @@ def split_microbatches(
     mbs: List[Dict] = []
     for group in groups:
         index = torch.as_tensor([int(row) for row in group], dtype=torch.long)
-        mbs.append(select_rows(tensor_dict, index, n_rows))
+        mbs.append(select_rows(tensor_dict, index, n_rows, spec=spec, spatial_merge_size=spatial_merge_size))
 
     restore_order = None
     if forward_order != list(range(n_rows)):

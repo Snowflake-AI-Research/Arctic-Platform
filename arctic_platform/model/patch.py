@@ -29,7 +29,8 @@ Patch = Callable[[nn.Module, LoaderContext], nn.Module | None]
 
 
 # Canonical order (every registered patch must appear here).
-# Kernel swaps run first, model features before forward replacement, and PEFT wraps last.
+# Kernel swaps run first, model features before forward replacement, and PEFT wraps last; freezing the MoE router
+# follows PEFT so it also freezes any adapter PEFT put on the router.
 # Note: ZoRRo's patched forward does not call `_gradient_checkpointing_func`, so GC
 # under ZoRRo is a no-op for activation savings (same as the old inline worker path).
 PATCH_ORDER: tuple[str, ...] = (
@@ -41,6 +42,7 @@ PATCH_ORDER: tuple[str, ...] = (
     "lm_head",
     "zorro_train",
     "peft",
+    "freeze_moe_router",
 )
 
 _PATCHES: dict[str, Patch] = {}
