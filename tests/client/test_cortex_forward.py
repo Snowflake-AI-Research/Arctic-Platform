@@ -58,7 +58,6 @@ from arctic_platform.client.transports.cortex import CortexTransport
 
 JOB = "job-1"
 TRAINING = f"{JOB}:training:0"
-LOG_PROB = f"{JOB}:log_probability:0"
 BATCH_IDS = [[1, 2, 3]]
 
 
@@ -106,7 +105,7 @@ class FakeSend:
 def _transport(result: dict | None = None) -> tuple[CortexTransport, FakeSend]:
     transport = CortexTransport(CortexConfig(base_url="http://gs.test"))
     transport.job_id = JOB
-    transport.jobs = JobHandles(training=TRAINING, log_prob=LOG_PROB)
+    transport.jobs = JobHandles(training=TRAINING)
     send = FakeSend(result or {})
     transport._send = send  # type: ignore[method-assign]
     return transport, send
@@ -216,18 +215,17 @@ class TestForwardSubJobRouting:
 
         assert send.envelopes[0]["sub_job_id"] == TRAINING
 
-    def test_reference_model_routes_to_log_prob(self):
-        """Reference log-probs must name the log_prob sub-job.
+    def test_reference_model_has_no_sub_job(self):
+        """Cortex has no log-prob sub-job, so a reference forward fails before sending.
 
-        Cortex answers that with Unimplemented today, since its zone serves
-        forward on training only. Sending the hint anyway is the point: dropping
-        it would quietly score against the current policy instead, which reads as
-        a plausible number rather than an error.
+        Routing it to training would quietly score against the current policy,
+        which reads as a plausible number rather than an error.
         """
         transport, send = _transport()
-        transport.call(fwd_no_grad_request(transport.jobs, _batch(), reference_model=True))
+        with pytest.raises(ValueError, match="No log_prob job initialized"):
+            fwd_no_grad_request(transport.jobs, _batch(), reference_model=True)
 
-        assert send.envelopes[0]["sub_job_id"] == LOG_PROB
+        assert send.posts == []
 
     def test_forward_backward_carries_no_routing_hint(self):
         """forward-backward is unambiguously training; its URL is unchanged."""

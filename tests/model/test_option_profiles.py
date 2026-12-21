@@ -55,6 +55,7 @@ HUGGINGFACE_FIELDS: dict[str, str | None] = {
     "liger": "patches.liger",
     "moe.grouped_mm": None,
     "moe.sonicmoe": None,
+    "moe.freeze_router": "patches.freeze_moe_router",
     "moe.comm_backend": None,
     "moe.comm_sms": None,
     "moe.comm_token_chunk": None,
@@ -87,6 +88,7 @@ LOADER_OPTION_FIELDS: dict[str, str | None] = {
     "liger": None,
     "moe.grouped_mm": "moe_use_grouped_mm",
     "moe.sonicmoe": "moe_use_sonicmoe",
+    "moe.freeze_router": "freeze_moe_router",
     "moe.comm_backend": "ep_comm_backend",
     "moe.comm_sms": "deepep_num_sms",
     "moe.comm_token_chunk": "deepep_token_chunk_size",
@@ -110,6 +112,7 @@ LOADER_OPTION_FIELDS: dict[str, str | None] = {
 LOADER_FIELD_OVERRIDES: dict[str, dict[str, str | None]] = {
     "glm5_next": {"attention.sparse_mla": "ModelSpec.attn_implementation"},
     "inkling": {"peft": "ModelSpec.patches.peft", "checkpointing.targets": None},
+    "inkling2": {"peft": "ModelSpec.patches.peft", "checkpointing.targets": None},
 }
 
 _MODEL_SPEC_PREFIX = "ModelSpec."

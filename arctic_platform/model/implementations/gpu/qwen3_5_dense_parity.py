@@ -62,7 +62,7 @@ from arctic_platform.model.implementations.gpu.vllm_rounding import FusedAddRMSN
 from arctic_platform.model.implementations.gpu.vllm_rounding import FusedAddRMSNormFp32Residual
 from arctic_platform.model.implementations.gpu.vllm_rounding import rope_rotary_slice_fp32
 
-VERIFIED_TRANSFORMERS_VERSION = "5.20.2"
+VERIFIED_TRANSFORMERS_VERSION = "5.25.0"
 
 # The Hugging Face model types of the dense Qwen3.5 family, for a loader that checks before loading weights.
 QWEN3_5_DENSE_MODEL_TYPES = ("qwen3_5", "qwen3_5_text")
@@ -72,11 +72,11 @@ QWEN3_5_DENSE_MODEL_TYPES = ("qwen3_5", "qwen3_5_text")
 # because the fused norm reproduces its (1 + weight) scaling and reads its ``eps``; ``Qwen3_5GatedDeltaNet.forward``
 # because the beta hook relies on ``b`` being used only for the beta gate.
 _STOCK_SOURCE_SHA256: dict[str, str] = {
-    "Qwen3_5TextModel.forward": "8059c2ff169e914a0fe184fbb24a45129a5d75f91594165130532be9d337d8da",
-    "Qwen3_5DecoderLayer.forward": "07a700417d4e0eaec79fb27d09a86a053928f62197d228ab4c64b903eb344d5a",
-    "Qwen3_5Attention.forward": "282e26183eb923131affae687e924eab5cda69c6128b4956a76ecc2230bec424",
+    "Qwen3_5TextModel.forward": "20ac3657b06d94b764ae723ddeaa2b054ab256d62144a14b612cc579be80cb32",
+    "Qwen3_5DecoderLayer.forward": "bd67ed7f636b82cb17eb001fba8e39fd3cbbbb2be7d87803717053e008e01489",
+    "Qwen3_5Attention.forward": "97f8a0908727422d70edba0a67340ec6896aaeba15aaf0ab83d0232e6ec82336",
     "apply_rotary_pos_emb": "ab8feb64f19555713efc4c559ce306b35205b1197f8431784585999d9a5b6662",
-    "Qwen3_5GatedDeltaNet.forward": "bd25761e1031fff0f6b24115dff8175ee9c8fb585287a4026b73a12bb0b5d816",
+    "Qwen3_5GatedDeltaNet.forward": "a43ffe9ab7f49c754f21c6964ab6241adc5594a087f81211ea152d554b1f3c55",
     "Qwen3_5RMSNorm.forward": "350041feaa40063352594579e212741fdff004594990c36162458d778dae1a9e",
 }
 
@@ -140,6 +140,12 @@ def _check_functions(functions: dict[str, Callable[..., Any]]) -> None:
         _fail(f"the installed transformers {transformers.__version__} has different source for {', '.join(changed)}")
     replaced = []
     for name, function in sorted(functions.items()):
+        # The patched attention always binds its own fp32 rotation, even after Liger rebinding.
+        if name == "apply_rotary_pos_emb" and function.__module__ == "liger_kernel.transformers.rope":
+            from liger_kernel.transformers.rope import liger_rotary_pos_emb
+
+            if function is liger_rotary_pos_emb:
+                continue
         if _digest(inspect.getsource(function)) != _STOCK_SOURCE_SHA256[name]:
             original = inspect.unwrap(function)
             replaced.append(f"{name} by {original.__module__}.{original.__qualname__}")
@@ -155,7 +161,7 @@ def _class_functions(
         "Qwen3_5DecoderLayer.forward": decoder_layer_class.forward,
         "Qwen3_5Attention.forward": attention_class.forward,
         # The rotary function the attention forward resolves at call time, which the patch rebinds.
-        "apply_rotary_pos_emb": attention_class.forward.__globals__["apply_rotary_pos_emb"],
+        "apply_rotary_pos_emb": inspect.unwrap(attention_class.forward).__globals__["apply_rotary_pos_emb"],
         "Qwen3_5GatedDeltaNet.forward": gated_delta_net_class.forward,
     }
 
@@ -263,6 +269,8 @@ def _fp32_rope_forward(stock: types.FunctionType) -> types.FunctionType:
     another dict holds, which fails with a NameError. So the copy gets its own code object, the same bytecode under
     a distinct qualified name, and all layers share its globals.
     """
+    if "apply_rotary_pos_emb" not in stock.__globals__:
+        stock = inspect.unwrap(stock)
     module_globals = dict(stock.__globals__)
     module_globals["apply_rotary_pos_emb"] = _apply_rotary_pos_emb_fp32
     code = stock.__code__.replace(co_qualname=f"{stock.__qualname__}_with_fp32_rope")
@@ -286,7 +294,7 @@ def _decoder_layer_forward(
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.LongTensor | None = None,
-    past_key_values=None,
+    cache=None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(branch_output, residual)``.
@@ -308,17 +316,17 @@ def _decoder_layer_forward(
     if self.block_type == "linear_attention":
         hidden_states = self.linear_attn(
             hidden_states=hidden_states,
-            cache_params=past_key_values,
+            cache=cache,
             attention_mask=attention_mask,
             **kwargs,
         )
-    elif self.block_type == "full_attention":
+    else:
         # Self Attention
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             position_embeddings=position_embeddings,
             **kwargs,
         )
@@ -336,7 +344,7 @@ def _text_model_forward_body(
     input_ids=None,
     attention_mask=None,
     position_ids=None,
-    past_key_values=None,
+    cache=None,
     inputs_embeds=None,
     use_cache=None,
     **kwargs,
@@ -356,12 +364,12 @@ def _text_model_forward_body(
     if inputs_embeds is None:
         inputs_embeds = self.embed_tokens(input_ids)
 
-    if use_cache and past_key_values is None:
-        past_key_values = modeling.DynamicCache(config=self.config)
+    if use_cache and cache is None:
+        cache = modeling.DynamicCache(config=self.config)
 
     # the hard coded `4` is for text, temporal, height and width.
     if position_ids is None:
-        past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+        past_seen_tokens = cache.get_seq_length() if cache is not None else 0
         position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
         position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
     elif position_ids.ndim == 2:
@@ -379,7 +387,7 @@ def _text_model_forward_body(
             "config": self.config,
             "inputs_embeds": inputs_embeds,
             "attention_mask": attention_mask,
-            "past_key_values": past_key_values,
+            "cache": cache,
             "position_ids": text_position_ids,
         }
         # Create the masks
@@ -399,7 +407,7 @@ def _text_model_forward_body(
             position_embeddings=position_embeddings,
             attention_mask=causal_mask_mapping[self.config.layer_types[i]],
             position_ids=text_position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             use_cache=use_cache,
             **kwargs,
         )
@@ -409,15 +417,37 @@ def _text_model_forward_body(
     else:
         hidden_states, _ = _fused_add_rms_norm(self.norm, hidden_states, residual)
 
-    return modeling.Qwen3_5ModelOutputWithPast(
+    return modeling.BaseModelOutputWithPast(
         last_hidden_state=hidden_states,
-        past_key_values=past_key_values,
+        cache=cache,
     )
+
+
+def _checkpointed_decoder_layer_forward(self, *args, **kwargs):
+    # Transformers 5.25 checkpoints forward, which the instance patch replaces.
+    if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+        disabled = []
+        if kwargs.get("use_cache"):
+            kwargs["use_cache"] = False
+            disabled.append("use_cache=False")
+        if not self._can_checkpoint_with_cache:
+            for name in ("cache", "layer_past"):
+                if kwargs.get(name) is not None:
+                    kwargs[name] = None
+                    disabled.append(f"{name}=None")
+        if disabled:
+            modeling.logger.warning_once(
+                f"Caching is incompatible with gradient checkpointing in {self.__class__.__name__}. "
+                f"Setting {', '.join(disabled)}."
+            )
+        return self._gradient_checkpointing_func(functools.partial(_decoder_layer_forward, self, **kwargs), *args)
+    return _decoder_layer_forward(self, *args, **kwargs)
 
 
 def _text_model_forward():
     """``_text_model_forward_body`` under the stock forward's decorators."""
-    return modeling.merge_with_config_defaults(modeling.capture_outputs(_text_model_forward_body))
+    body = modeling.deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")(_text_model_forward_body)
+    return modeling.merge_with_config_defaults(modeling.capture_outputs(body))
 
 
 def _text_models(model: nn.Module) -> list[nn.Module]:
@@ -436,11 +466,14 @@ def apply_fp32_parity(model: nn.Module, *, sequence_parallel: bool, fp32_residua
     for text_model in text_models:
         _check_text_model(text_model)
     text_model_forward = _text_model_forward()
+    decoder = modeling.deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")(
+        _checkpointed_decoder_layer_forward
+    )
     for text_model in text_models:
         for norm in _norms(text_model):
             setattr(norm, _NORM_EPSILON_ATTRIBUTE, _norm_epsilon(norm))
         for layer in text_model.layers:
-            layer.forward = types.MethodType(_decoder_layer_forward, layer)
+            layer.forward = types.MethodType(decoder, layer)
             setattr(layer, _FP32_RESIDUAL_ATTRIBUTE, fp32_residual)
             if layer.block_type == "full_attention":
                 attention_forward = _fp32_rope_forward(type(layer.self_attn).forward)

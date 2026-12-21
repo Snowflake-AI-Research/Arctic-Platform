@@ -14,6 +14,7 @@ def _new_worker(worker_cls):
     worker._grammar_stop_token_ids = ()
     worker._stream_cleanup_failed = False
     worker._engine_streams = {}
+    worker._engine_step_profile_files = None
     return worker
 
 
@@ -256,7 +257,7 @@ def test_action_mask_cache_stats_reach_scheduler_metrics(monkeypatch):
         spec_decoding_totals=lambda: {},
     )
     monkeypatch.setattr(worker_module, "get_collector", lambda: collector)
-    WorkerClass = worker_module.InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = worker_module.InferenceWorker
     worker = _new_worker(WorkerClass)
     worker_metrics = worker.drain_metrics()
     assert worker_metrics["action_mask_replay_cache"] == expected
@@ -289,6 +290,7 @@ def test_vllm_qwen_parser_natively_ends_reasoning_at_tool_call():
     parser_engine._reasoning_start_token_id = 10
     parser_engine._reasoning_end_token_id = 11
     parser_engine._reasoning_end_token_ids = frozenset({11, 13})
+    parser_engine._reasoning_boundary_token_ids = frozenset({10, 11, 13})
     parser_engine._tool_call_token_id = 13
     parser_engine._tool_call_end_token_id = 14
     parser_engine._turn_boundary_token_ids = frozenset()
@@ -363,7 +365,7 @@ def test_worker_coerces_guided_json_for_vllm():
 def test_worker_prefills_think_for_thinking_request():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     async def fake_generate_once(
@@ -406,7 +408,7 @@ def test_worker_prefills_think_for_thinking_request():
 def test_worker_prefills_think_without_structured_outputs():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     async def fake_generate_once(
@@ -435,7 +437,7 @@ def test_worker_prefills_think_without_structured_outputs():
 def test_worker_preserves_renderer_prefilled_think_for_thinking_request():
     from arctic_platform.inference.server.worker import InferenceWorker
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     worker_instance = _new_worker(WorkerClass)
     worker_instance._reasoning_parser = SimpleNamespace(
         start_token_id=10,
@@ -456,7 +458,7 @@ def test_worker_preserves_renderer_prefilled_think_for_thinking_request():
 def test_worker_disables_reasoning_for_structured_nothink_request():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     async def fake_generate_once(
@@ -494,7 +496,7 @@ def test_worker_disables_reasoning_for_structured_nothink_request():
 def test_worker_uses_parser_without_returning_reasoning_or_masks():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
 
     async def fake_generate_once(*args, **kwargs):
         choice = SimpleNamespace(text="<think>r</think>{}", token_ids=[1], finish_reason="stop", logprobs=None)
@@ -527,7 +529,7 @@ def test_worker_replays_action_masks_with_raw_completion_token_ids(monkeypatch):
     from arctic_platform.inference.server import action_mask_replay
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
 
     def fake_build_action_masks_for_output(**kwargs):
@@ -1087,7 +1089,7 @@ def test_worker_returns_action_masks_from_server_replay(monkeypatch):
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
     _install_fake_replay(monkeypatch)
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     captured = {}
     expected_masks = {
         "seq_len": 3,
@@ -1138,7 +1140,7 @@ def test_worker_returns_action_masks_from_server_replay(monkeypatch):
 def test_worker_can_return_reasoning_fields_when_enabled():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
 
     async def fake_generate_once(*args, **kwargs):
         choice = SimpleNamespace(text="<think>r</think>{}", token_ids=[1], finish_reason="stop", logprobs=None)
@@ -1169,7 +1171,7 @@ def test_worker_can_return_reasoning_fields_when_enabled():
 def test_worker_returns_reasoning_and_content_token_ids_when_enabled():
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
 
     async def fake_generate_once(*args, **kwargs):
         choice = SimpleNamespace(text="<think>r</think>{}", token_ids=[10, 12, 11, 5, 6], finish_reason="stop", logprobs=None)
@@ -1202,6 +1204,123 @@ class _VocabTokenizer(_FakeTokenizer):
         return {"<think>": 10, "</think>": 11, "r": 12, "<tool_call>": 13, "</tool_call>": 14}
 
 
+@pytest.mark.parametrize("kind", ["structural_tag", "regex"])
+def test_replay_advances_implicit_end_without_applying_grammar_to_it(monkeypatch, kind):
+    from vllm.reasoning import ReasoningParserManager
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    compiled = _FakeCompiledGrammar(allowed=[{7, 13}, {7}])
+    monkeypatch.setattr(replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, kind, 0))
+    ids = [12, 13, 7]
+    manager = StructuredOutputManager.__new__(StructuredOutputManager)
+    manager.enable_in_reasoning = False
+    manager._get_reasoner = lambda _request: parser
+    request = SimpleNamespace(structured_output_request=SimpleNamespace(reasoning_ended=False))
+    assert manager._get_constraint_bounds(request, ids) == (1, 2)
+
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1], completion_token_ids=ids, text="r<tool_call>ok",
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == [3]
+    assert masks["set_modes_allow"] == [True]
+    assert masks["token_ids"] == [7]
+
+
+@pytest.mark.parametrize(
+    ("ids", "text", "positions", "set_indices", "modes", "offsets", "tokens"),
+    [
+        ([12, 12], "rr", [1, 2], [0, 0], [False], [0, 1], [13]),
+        ([12, 11, 7], "r</think>ok", [1, 2, 3], [0, 0, 1], [False, True], [0, 1, 2], [13, 7]),
+    ],
+)
+def test_replay_masks_invalid_implicit_end_while_reasoning(
+    monkeypatch, ids, text, positions, set_indices, modes, offsets, tokens,
+):
+    from vllm.reasoning import ReasoningParserManager
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    compiled = _FakeCompiledGrammar(allowed=[{7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1], completion_token_ids=ids, text=text,
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == positions
+    assert masks["set_indices"] == set_indices
+    assert masks["set_modes_allow"] == modes
+    assert masks["set_offsets"] == offsets
+    assert masks["token_ids"] == tokens
+
+
+def test_replay_masks_only_the_implicit_end_tokens_the_grammar_rejects(monkeypatch):
+    from vllm.parser.engine.parser_engine import ReasoningEnd
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = SimpleNamespace(
+        implicit_reasoning_end_token_ids=frozenset({13, 14}),
+        find_reasoning_end=lambda _ids: ReasoningEnd(1, True),
+        is_reasoning_end=lambda _ids: False,
+    )
+    compiled = _FakeCompiledGrammar(allowed=[{7, 13}, {7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1], completion_token_ids=[12, 13, 7], text="r<tool_call>ok",
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == [1, 2, 3]
+    assert masks["set_modes_allow"] == [False, True]
+    assert masks["set_offsets"] == [0, 1, 2]
+    assert masks["token_ids"] == [14, 7]
+
+
+def test_replay_rejects_a_sampled_implicit_end_forbidden_by_the_grammar(monkeypatch):
+    from vllm.reasoning import ReasoningParserManager
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    compiled = _FakeCompiledGrammar(allowed=[{7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    with pytest.raises(replay.ActionMaskReplayError, match="forbidden reasoning end id 13"):
+        replay.build_action_masks_for_output(
+            prompt_token_ids=[1], completion_token_ids=[12, 13], text="r<tool_call>",
+            sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+            reasoning_parser=parser, reasoning_ended=False,
+        )
+
+
+def test_replay_finds_a_reasoning_end_split_between_prompt_and_completion(monkeypatch):
+    replay = _install_fake_replay(monkeypatch)
+    parser = SimpleNamespace(
+        find_reasoning_end=lambda _ids: None,
+        is_reasoning_end=lambda _ids: False,
+        is_reasoning_end_streaming=lambda ids, _delta: ids[-2:] == [10, 11],
+    )
+    compiled = _FakeCompiledGrammar(allowed=[{7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1, 10], completion_token_ids=[11, 7], text="</think>ok",
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == [3]
+    assert masks["token_ids"] == [7]
+
+
 @pytest.mark.parametrize(
     ("token_ids", "text", "reasoning", "content", "reasoning_token_ids", "content_token_ids"),
     [
@@ -1221,7 +1340,7 @@ def test_worker_splits_token_ids_at_the_first_reasoning_end(
     from arctic_platform.inference.server.action_mask_replay import _content_token_span
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
 
     async def fake_generate_once(*args, **kwargs):
         choice = SimpleNamespace(text=text, token_ids=token_ids, finish_reason="stop", logprobs=None)
@@ -1254,7 +1373,7 @@ def test_worker_keeps_marker_only_text_and_its_ids_as_content():
 
     parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
     result = {"text": "</think>", "token_ids": [11]}
-    InferenceWorker.__ray_metadata__.modified_class._apply_reasoning_parser(
+    InferenceWorker._apply_reasoning_parser(
         SimpleNamespace(_reasoning_parser=parser), result
     )
 
@@ -1273,7 +1392,7 @@ def test_worker_preserves_multitoken_reasoning_end():
     parser = ReasoningParserManager.get_reasoning_parser("plamo3")(tokenizer)
     ids = [12, *tokenizer.encode(END_THINK), 7]
     result = {"text": f"r{END_THINK}ok", "token_ids": ids}
-    InferenceWorker.__ray_metadata__.modified_class._apply_reasoning_parser(
+    InferenceWorker._apply_reasoning_parser(
         SimpleNamespace(_reasoning_parser=parser), result
     )
 
@@ -1320,7 +1439,7 @@ def test_reasoning_ended_forces_text_content_when_parser_returns_reasoning():
 
 
 def test_reasoning_parser_reaches_vllm_structured_outputs_config():
-    from arctic_platform.inference.server.worker import _create_async_engine_args
+    from arctic_platform.inference.server.engine_builder import _create_async_engine_args
 
     args = _create_async_engine_args(
         {
@@ -1343,13 +1462,12 @@ def test_reasoning_parser_reaches_vllm_structured_outputs_config():
 def test_worker_does_not_inject_resolve_reasoning_parser_plugin(monkeypatch):
     from arctic_platform.inference.server.worker import InferenceWorker
 
-    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    WorkerClass = InferenceWorker
     worker_instance = _new_worker(WorkerClass)
     worker_instance._return_reasoning_content = False
     worker_instance._cleanup_registered_router_replay_shm = lambda: None
     worker_instance._register_router_replay_shm = lambda *_args, **_kwargs: None
     worker_instance._maybe_init_router_replay_tx = lambda *_args, **_kwargs: None
-    worker_instance._maybe_init_reasoning_parser = lambda *_args, **_kwargs: None
 
     class FakeEngineArgs:
         def __init__(self, kwargs):
@@ -1377,7 +1495,8 @@ def test_worker_does_not_inject_resolve_reasoning_parser_plugin(monkeypatch):
         def from_vllm_config(cls, *_args, **_kwargs):
             return object()
 
-    monkeypatch.setattr("arctic_platform.inference.server.worker._create_async_engine_args", fake_create_async_engine_args)
+    monkeypatch.setattr("arctic_platform.inference.server.engine_builder._create_async_engine_args", fake_create_async_engine_args)
+    monkeypatch.setattr("arctic_platform.inference.server.engine_builder._reasoning_parser", lambda *_args: None)
     monkeypatch.setattr("vllm.v1.engine.async_llm.AsyncLLM", FakeAsyncLLM)
 
     import asyncio

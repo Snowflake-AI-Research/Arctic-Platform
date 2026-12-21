@@ -12,7 +12,7 @@ from arctic_platform.inference.server.replica_pool import ReplicaPool
 from arctic_platform.inference.server.scheduler import _compute_prefix_hash
 from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+WorkerClass = InferenceWorker
 
 START, END = 10, 11
 

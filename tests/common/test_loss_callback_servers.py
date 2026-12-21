@@ -263,7 +263,8 @@ def _assert_response(response, events):
     assert response["metrics"]["callback_probe_sum"] == 3.0
 
 
-def test_ray_forward_backward_runs_loss_callbacks_around_real_split(monkeypatch):
+@pytest.mark.parametrize("extra", [{}, {"batch": {}}], ids=["kwargs", "kwargs_with_batch"])
+def test_ray_forward_backward_runs_loss_callbacks_around_real_split(monkeypatch, extra):
     import arctic_platform.common.ray_server as ray_server
 
     events = []
@@ -281,7 +282,7 @@ def test_ray_forward_backward_runs_loss_callbacks_around_real_split(monkeypatch)
     server.training_workers = [type("Worker", (), {"forward_backward": Remote(index)})() for index in range(2)]
     monkeypatch.setattr(ray_server.ray, "get", lambda refs: refs)
 
-    response = asyncio.run(server.forward_backward(1, _request()))
+    response = asyncio.run(server.forward_backward(1, {**_request(), **extra}))
 
     _assert_response(response, events)
 
@@ -308,6 +309,41 @@ def test_ray_forward_runs_loss_callbacks_around_real_split(monkeypatch):
 
     _assert_response(response, events)
     assert response["batch"]["output"].shape == (4, 2)
+
+
+@pytest.mark.parametrize("backward", [False, True])
+@pytest.mark.parametrize("media_key", ["pixel_values", "pixel_values_videos", "image_bytes", "video_bytes"])
+@pytest.mark.parametrize("as_microbatches", [False, True])
+def test_ray_training_refuses_undeclared_media_before_dispatch(backward, media_key, as_microbatches):
+    import arctic_platform.common.ray_server as ray_server
+
+    server = _training_server(ray_server)
+    server.jobs = {1: {"job_type": "training", "sp_size": 1}}
+    server.training_workers = [object(), object()]
+    if as_microbatches:
+        request = {"batch": [{"input_ids": torch.ones(1, 2)}, {media_key: [1]}], "meta": {}, "processing": {}}
+    else:
+        request = _request()
+        request["kwargs"][media_key] = [1]
+
+    with pytest.raises(ValueError, match="initialized without media.*media_job=True"):
+        asyncio.run((server.forward_backward if backward else server.forward)(1, request))
+
+    server.jobs[1]["media_job"] = True
+    server._validate_training_media(1, request)
+
+
+def test_ray_forward_rejects_weights_outside_the_dispatched_envelope():
+    import arctic_platform.common.ray_server as ray_server
+
+    server = _training_server(ray_server)
+    server.jobs = {1: {"job_type": "training"}}
+    server.training_workers = [object()]
+    request = _request()
+    request["processing"] = {"loss_fn": "weighted_cross_entropy"}
+    request["logprob_weights_shifted"] = request["context"]["loss_mask"].float()
+    with pytest.raises(ValueError, match="requires context.*logprob_weights_shifted"):
+        asyncio.run(server.forward(1, request))
 
 
 class _GroupedPolicyEngine:
