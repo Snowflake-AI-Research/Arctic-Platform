@@ -78,6 +78,9 @@ def _contract_model_spec(
     token_chunk = training_options.get("fused_lm_head_token_chunk_size")
     if isinstance(token_chunk, int) and token_chunk > 0:
         loader_opts["fused_lm_head_token_chunk_size"] = token_chunk
+    peft_cfg = training_options.get("peft_config")
+    if peft_cfg is not None:
+        loader_opts["peft"] = peft_cfg
     return ModelSpec(
         model_path_or_name=model_path,
         dtype=dtype,

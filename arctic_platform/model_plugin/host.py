@@ -22,6 +22,7 @@ order inside its DeepSpeed workers.
 from __future__ import annotations
 
 import inspect
+import os
 from collections import Counter
 from dataclasses import dataclass
 from dataclasses import field
@@ -35,6 +36,7 @@ from arctic_platform.common.packing import IGNORE_INDEX
 from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.model_plugin.experts import EXPERT_PARALLEL_SIZE_ATTR
 from arctic_platform.model_plugin.interfaces import ComputesLogits
+from arctic_platform.model_plugin.interfaces import LinearLogitTransform
 from arctic_platform.model_plugin.interfaces import RoutedModule
 from arctic_platform.model_plugin.interfaces import SequenceMixingModule
 from arctic_platform.model_plugin.marks import apply_marks
@@ -129,6 +131,7 @@ def prepare_model(
     sp_group=None,
     ep_group=None,
     ep_group_name: str | None = None,
+    ep_comm_backend: str | None = None,
 ) -> LayerBinding:
     """Bind the model's layers, install platform routing on its expert layers, and apply the requested sequence and
     expert parallelism. Call it on every model the platform runs, with or without parallelism.
@@ -137,7 +140,7 @@ def prepare_model(
     by default ``ep_size_<ep>``, the name DeepSpeed registers an expert-parallel degree under. Run the model under
     DeepSpeed with :func:`~arctic_platform.model_plugin.deepspeed_engine.initialize_deepspeed`.
     """
-    info = plugin.parallelism(config)
+    info = plugin.resolve_parallelism(config)
     binding = bind_layers(model, plugin, info)
     modules = dict(model.named_modules())
     tape = getattr(model, ROUTING_TAPE_ATTR, None) or RoutingTape()
@@ -166,7 +169,15 @@ def prepare_model(
             module = modules[path]
             num_experts = expert_layer.num_experts(module)
             names = list(expert_layer.expert_parameters(module))
-            expert_layer.apply_expert_parallel(module, ep_group)
+            if ep_comm_backend is not None and hasattr(expert_layer, "dispatch"):
+                prev_dispatch = expert_layer.dispatch
+                expert_layer.dispatch = ep_comm_backend  # type: ignore[misc]
+                try:
+                    expert_layer.apply_expert_parallel(module, ep_group)
+                finally:
+                    expert_layer.dispatch = prev_dispatch  # type: ignore[misc]
+            else:
+                expert_layer.apply_expert_parallel(module, ep_group)
             for name, param in expert_layer.expert_parameters(module).items():
                 if name not in names or param.shape[0] * ep_size != num_experts:
                     raise ValueError(
@@ -198,6 +209,7 @@ def forward(
     sp_group=None,
     routed_experts: dict[int, torch.Tensor] | None = None,
     return_routing: bool = False,
+    inputs_embeds: torch.Tensor | None = None,
 ):
     """Run a packed ``[1, T]`` batch, passing each rank its sequence shard and the full sequence's boundaries.
 
@@ -214,8 +226,12 @@ def forward(
         tape.replay = {layer: shard_sequence(ids, sp_group, dim=0) for layer, ids in (routed_experts or {}).items()}
         tape.readout = {}
     try:
+        extra = {"inputs_embeds": shard_sequence(inputs_embeds, sp_group)} if inputs_embeds is not None else {}
         hidden = model(
-            shard_sequence(input_ids, sp_group), shard_sequence(position_ids, sp_group), cu_seqlens=cu_seqlens
+            shard_sequence(input_ids, sp_group),
+            shard_sequence(position_ids, sp_group),
+            cu_seqlens=cu_seqlens,
+            **extra,
         )
         routing = tape.readout if tape is not None else None
     finally:
@@ -261,23 +277,63 @@ def _chunk_logprobs(
     return picked * valid
 
 
+DEFAULT_VOCAB_CHUNK = 32768
+
+
+def _can_use_vocab_tiled_lm_head(model: nn.Module, hidden: torch.Tensor) -> tuple[bool, float, float | None]:
+    """Whether ``model`` can dispatch ``token_logprobs`` to vocab-tiled ``chunked_lm_head_logprobs`` on CUDA."""
+    if os.environ.get("AP_PLUGIN_EAGER_LOGPROBS", "0") == "1" or not hidden.is_cuda:
+        return False, 1.0, None
+    lm_head = getattr(model, "lm_head", None)
+    if not isinstance(lm_head, nn.Linear) or lm_head.bias is not None:
+        return False, 1.0, None
+    # Under ZeRO-3, lm_head.weight is partitioned and gathered via nn.Linear forward hooks inside _chunk_logprobs.
+    if hasattr(lm_head.weight, "ds_id"):
+        return False, 1.0, None
+    if isinstance(model, LinearLogitTransform):
+        return True, float(model.ap_logit_scale), model.ap_logit_softcap
+    if not isinstance(model, ComputesLogits):
+        return True, 1.0, None
+    return False, 1.0, None
+
+
 def token_logprobs(
     model: nn.Module,
     hidden: torch.Tensor,
     labels: torch.Tensor,
     *,
     chunk_size: int = DEFAULT_LOGPROB_CHUNK,
+    vocab_chunk_size: int = DEFAULT_VOCAB_CHUNK,
     temperature: float | torch.Tensor | None = None,
+    fp32_lm_head: bool = False,
 ) -> torch.Tensor:
     """Per-token log-probabilities ``[B, T]`` of ``labels`` from hidden states ``[B, T, D]``; zero where a label is
     ``IGNORE_INDEX``.
 
-    Logits are computed ``chunk_size`` tokens at a time and recomputed in backward, so at most one chunk's logits
-    exist at once, in forward or backward. Optional ``temperature`` (scalar or ``[B, T]``) divides logits before
-    ``log_softmax``.
+    On CUDA, models implementing :class:`LinearLogitTransform` (or using a plain linear ``lm_head``) without ZeRO-3
+    partitioning dispatch to vocab-tiled streaming log-sum-exp (``chunked_lm_head_logprobs``), never materializing a
+    ``[chunk_size, vocab_size]`` logits tensor. Otherwise logits are computed ``chunk_size`` tokens at a time via
+    ``compute_logits`` and recomputed in backward.
     """
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    use_tiled, logit_scale, logit_softcap = _can_use_vocab_tiled_lm_head(model, hidden)
+    if use_tiled:
+        from arctic_platform.model.implementations.gpu.lm_head import chunked_lm_head_logprobs
+
+        scaled_hidden = hidden * logit_scale if logit_scale != 1.0 else hidden
+        lm_head = getattr(model, "lm_head")
+        lps = chunked_lm_head_logprobs(
+            scaled_hidden,
+            lm_head.weight,
+            labels,
+            temperature=temperature,
+            token_chunk_size=chunk_size,
+            vocab_chunk_size=min(vocab_chunk_size, int(lm_head.weight.shape[0])),
+            fp32_lm_head=fp32_lm_head,
+            softcap=logit_softcap,
+        )
+        return lps * (labels != IGNORE_INDEX)
     temp_tensor: torch.Tensor | None = None
     if temperature is not None:
         if isinstance(temperature, torch.Tensor):

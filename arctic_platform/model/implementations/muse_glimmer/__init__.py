@@ -13,7 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""First-party Muse Glimmer architecture on the shared model contract (no separate plugin package)."""
+"""First-party Muse Glimmer architecture on the shared model contract (no separate plugin package).
+
+``ParallelismInfo``, ``CHAT_MODELS``, and ``media_prompts`` placeholder IDs are all auto-derived from the model tree
+and ``manifest.toml``.
+"""
 
 from __future__ import annotations
 
@@ -22,28 +26,14 @@ from pathlib import Path
 from transformers import MuseGlimmerConfig
 
 from arctic_platform.model_plugin import ModelPlugin
-from arctic_platform.model_plugin import ParallelismInfo
 from arctic_platform.model_plugin import load_manifest
 from arctic_platform.model_plugin import register_builtin
 
-from .modeling import FULL_ATTENTION
-from .modeling import SLIDING_ATTENTION
 from .modeling import MuseGlimmerForConditionalGeneration
 from .modeling import text_config_of
 from .reference import reference_forward
 from .weights import convert_layer_to_hf
 from .weights import convert_layer_to_prime
-
-
-def parallelism(config: MuseGlimmerConfig) -> ParallelismInfo:
-    """Layer kinds and GQA head counts (KV-head replication allows SP > num_key_value_heads)."""
-    tc = text_config_of(config)
-    layer_types = tuple(tc.layer_types or ())
-    heads: dict[str, tuple[int, ...]] = {}
-    for kind in (SLIDING_ATTENTION, FULL_ATTENTION):
-        if kind in layer_types:
-            heads[kind] = (tc.num_attention_heads, tc.num_key_value_heads)
-    return ParallelismInfo(layer_types=layer_types, heads=heads)
 
 
 def validate(request, config: MuseGlimmerConfig, options: None) -> list[str]:
@@ -64,7 +54,6 @@ PLUGIN = register_builtin(
         manifest=load_manifest(Path(__file__).with_name("manifest.toml")),
         config_class=MuseGlimmerConfig,
         build_model=MuseGlimmerForConditionalGeneration,
-        parallelism=parallelism,
         convert_layer_to_hf=convert_layer_to_hf,
         convert_layer_to_prime=convert_layer_to_prime,
         reference_forward=reference_forward,
@@ -72,4 +61,4 @@ PLUGIN = register_builtin(
     )
 )
 
-__all__ = ["MuseGlimmerForConditionalGeneration", "PLUGIN", "parallelism", "validate"]
+__all__ = ["MuseGlimmerForConditionalGeneration", "PLUGIN", "validate"]

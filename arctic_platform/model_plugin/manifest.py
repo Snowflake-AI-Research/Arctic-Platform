@@ -13,10 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The plugin manifest: what a model plugin declares about itself before any of its code runs."""
+"""The model contract manifest: what a 1P builtin model or 3P plugin declares before any model code runs.
+
+Deliberately imports only stdlib and ``pydantic`` (never ``torch`` or ``transformers``) so light-import callers such as
+``arctic_platform.inference.server.chat``, ``media_prompts``, and the option registry can derive serving metadata from
+in-tree ``builtin/<family>`` manifests as a single source of truth.
+"""
 
 from __future__ import annotations
 
+import functools
 import re
 import tomllib
 from pathlib import Path
@@ -36,7 +42,7 @@ NO_MIXER = "none"  # a layer type whose decoder layers have no sequence-mixing m
 
 
 class Capabilities(BaseModel):
-    """Features the plugin supports. A job asking for an undeclared feature is rejected at admission."""
+    """Features the model supports. A job asking for an undeclared feature is rejected at admission."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -72,19 +78,25 @@ SAMPLER_REQUIREMENTS = (
 
 
 class SamplerSpec(BaseModel):
-    """How the sampler (vLLM) serves this architecture: its capabilities, and the settings it requires."""
+    """How the sampler (vLLM) serves this architecture: its capabilities, chat parsers, and engine requirements."""
 
     model_config = ConfigDict(extra="forbid")
 
     vllm_architecture: str
+    vllm_architectures: list[str] = Field(
+        default_factory=list,
+        description="Optional alias vLLM architecture class names (e.g. causal-LM counterpart of a VLM).",
+    )
     vllm_plugin: str | None = Field(None, description="'module:function' that registers the vLLM model class.")
     tensor_parallel: bool = False
     speculative_decoding: bool = False
     prefix_caching: bool = Field(
-        False, description="The sampler is correct with prefix caching on; off, the platform launches it off."
+        False,
+        description="The sampler is correct with prefix caching on; off, the platform launches it off.",
     )
     enforce_eager: bool = Field(
-        False, description="Run without CUDA graphs: required when a stateful layer is not a registered custom op."
+        False,
+        description="Run without CUDA graphs: required when a stateful layer is not a registered custom op.",
     )
     tokenizer_mode: str | None = None
     reasoning_parser: str | None = None
@@ -108,6 +120,15 @@ class SamplerSpec(BaseModel):
                 raise ValueError(f"{name} must be 'module:attribute', got {value!r}")
         return self
 
+    @property
+    def all_vllm_architectures(self) -> tuple[str, ...]:
+        """Primary ``vllm_architecture`` followed by any unique aliases in ``vllm_architectures``."""
+        seen = [self.vllm_architecture]
+        for arch in self.vllm_architectures:
+            if arch not in seen:
+                seen.append(arch)
+        return tuple(seen)
+
     def requirements(self) -> dict[str, Any]:
         """The engine settings this sampler requires, by name; ``enforce_eager`` only when it is required."""
         required = {name: getattr(self, name) for name in SAMPLER_REQUIREMENTS if getattr(self, name) is not None}
@@ -116,8 +137,47 @@ class SamplerSpec(BaseModel):
         return required
 
 
+class MediaManifestSpec(BaseModel):
+    """Declarative multimodal token-placeholder metadata for VLMs, consumed by inference ``media_prompts``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    image_token_id_field: str | None = Field(
+        None,
+        description="Attribute on HF config giving the image placeholder token id (e.g. 'image_token_id').",
+    )
+    video_token_id_field: str | None = Field(
+        None,
+        description="Attribute on HF config giving the video placeholder token id (e.g. 'video_token_id').",
+    )
+    spatial_merge_size_field: str | None = Field(
+        None,
+        description=(
+            "Dotted attribute path on HF config giving spatial merge factor (e.g. 'vision_config.merge_size')."
+        ),
+    )
+
+    def placeholder_ids(self, hf_config: Any) -> dict[str, int]:
+        """Resolve ``{modality: placeholder_token_id}`` from ``hf_config`` without importing torch."""
+        out: dict[str, int] = {}
+        for modality, field_path in (
+            ("image", self.image_token_id_field),
+            ("video", self.video_token_id_field),
+        ):
+            if not field_path:
+                continue
+            value: Any = hf_config
+            for attr in field_path.split("."):
+                value = value.get(attr) if isinstance(value, dict) else getattr(value, attr, None)
+                if value is None:
+                    break
+            if isinstance(value, int) and not isinstance(value, bool):
+                out[modality] = value
+        return out
+
+
 class CheckpointSpec(BaseModel):
-    """How the plugin's Hugging Face checkpoints name their tensors, and which ones the trainer does not use."""
+    """How checkpoints name their tensors, and which ones the trainer passes through untouched."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -125,7 +185,7 @@ class CheckpointSpec(BaseModel):
         None,
         description=(
             "The dtype the trainer builds, trains and exports the model in. Required when the source "
-            "checkpoint stores quantized tensors (FP8, packed MXFP4), which the plugin's converter dequantizes; by "
+            "checkpoint stores quantized tensors (FP8, packed MXFP4), which the converter dequantizes; by "
             "default, the floating dtype holding most of the checkpoint's elements."
         ),
     )
@@ -136,7 +196,6 @@ class CheckpointSpec(BaseModel):
             "match are outside decoder layers (layer -1)."
         ),
     )
-
     passthrough: list[str] = Field(
         default_factory=list,
         description=(
@@ -175,19 +234,29 @@ class PluginManifest(BaseModel):
     name: str = Field(pattern=r"^(?:custom/[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*|builtin/[a-z0-9][a-z0-9._-]*)$")
     version: str
     contract: str = Field(pattern=r"^\d+\.\d+$")
-    runtime_release: str
+    runtime_release: str | None = Field(
+        None,
+        description="Required for external 3P plugins (custom/*); optional for in-tree 1P models (builtin/*).",
+    )
     hf_model_types: list[str] = Field(min_length=1)
     layer_types: dict[str, str] = Field(min_length=1)
     sublayer_types: dict[str, str] = Field(default_factory=dict)
     capabilities: Capabilities = Field(default_factory=Capabilities)
     sampler: SamplerSpec | None = None
+    media: MediaManifestSpec | None = None
     checkpoint: CheckpointSpec = Field(default_factory=CheckpointSpec)
     profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check(self) -> PluginManifest:
+        if not self.is_builtin and not self.runtime_release:
+            raise ValueError("external custom/* plugins must declare runtime_release")
         for table, entries, allowed in (
-            ("layer_types", self.layer_types, (PLATFORM_ATTENTION, PLUGIN_MIXER, NO_MIXER)),
+            (
+                "layer_types",
+                self.layer_types,
+                (PLATFORM_ATTENTION, PLUGIN_MIXER, NO_MIXER),
+            ),
             ("sublayer_types", self.sublayer_types, (PLATFORM_ATTENTION, PLUGIN_MIXER)),
         ):
             for layer_type, source in entries.items():
@@ -225,3 +294,23 @@ class PluginManifest(BaseModel):
 def load_manifest(path: str | Path) -> PluginManifest:
     with open(path, "rb") as f:
         return PluginManifest.model_validate(tomllib.load(f))
+
+
+@functools.lru_cache(maxsize=1)
+def builtin_manifests() -> dict[str, PluginManifest]:
+    """Load every in-tree ``arctic_platform/model/implementations/*/manifest.toml`` without importing torch.
+
+    Single source of truth for light-import serving registries (``CHAT_MODELS``, ``media_prompts``).
+    """
+    impl_root = Path(__file__).resolve().parents[1] / "model" / "implementations"
+    found: dict[str, PluginManifest] = {}
+    if not impl_root.is_dir():
+        return found
+    for manifest_path in sorted(impl_root.glob("*/manifest.toml")):
+        manifest = load_manifest(manifest_path)
+        if not manifest.is_builtin:
+            raise ValueError(f"{manifest_path} is in-tree but name {manifest.name!r} is not builtin/<family>")
+        if manifest.name in found:
+            raise ValueError(f"duplicate builtin manifest name {manifest.name!r}")
+        found[manifest.name] = manifest
+    return found

@@ -17,9 +17,13 @@ import itertools
 import json
 import logging
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any
+from typing import Callable
+from typing import Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +118,7 @@ CHAT_MODELS = MappingProxyType(
             "glm47",
             "glm47",
             thinking_optional=True,
-            reasoning_efforts=MappingProxyType(
-                {"minimal": "low", "low": "high", "medium": "high", "xhigh": "max"}
-            ),
+            reasoning_efforts=MappingProxyType({"minimal": "low", "low": "high", "medium": "high", "xhigh": "max"}),
         ),
         # GLM-4.5 to 4.7; vLLM's glm45 parsers are the glm47 ones.
         "Glm4MoeForCausalLM": ChatModel("glm47", "glm47", thinking_optional=True),
@@ -150,18 +152,31 @@ CHAT_MODELS = MappingProxyType(
             "musespark",
             reasoning_efforts=MappingProxyType({"minimal": "low", "max": "xhigh"}),
         ),
-        "MuseGlimmerForConditionalGeneration": ChatModel(
-            "muse_glimmer",
-            "muse_glimmer",
-            reasoning_efforts=MappingProxyType({"minimal": "low", "max": "xhigh"}),
-        ),
-        "MuseGlimmerForCausalLM": ChatModel(
-            "muse_glimmer",
-            "muse_glimmer",
-            reasoning_efforts=MappingProxyType({"minimal": "low", "max": "xhigh"}),
-        ),
     }
 )
+
+
+def _builtin_contract_chat_models() -> dict[str, ChatModel]:
+    """Derive ``ChatModel`` entries from in-tree ``builtin/*`` manifests (single source of truth, torch-free)."""
+    from arctic_platform.model_plugin.manifest import builtin_manifests
+
+    derived: dict[str, ChatModel] = {}
+    for manifest in builtin_manifests().values():
+        sampler = manifest.sampler
+        if sampler is None or (sampler.reasoning_parser is None and sampler.tool_call_parser is None):
+            continue
+        chat_model = ChatModel(
+            sampler.reasoning_parser,
+            sampler.tool_call_parser,
+            thinking_optional=sampler.thinking_optional,
+            reasoning_efforts=MappingProxyType(dict(sampler.reasoning_efforts)),
+        )
+        for arch in sampler.all_vllm_architectures:
+            derived[arch] = chat_model
+    return derived
+
+
+CHAT_MODELS = MappingProxyType({**_builtin_contract_chat_models(), **CHAT_MODELS})
 
 
 def resolve_chat_model(architecture, *, reasoning_parser=None, tool_call_parser=None):
@@ -205,7 +220,8 @@ def without_tool_parser(parser_cls):
 
 def has_chat_template(renderer, tokenizer, model_config, *, harmony):
     """Whether vLLM finds a chat template to render this model's prompts with."""
-    from vllm.renderers.hf import HfRenderer, resolve_chat_template
+    from vllm.renderers.hf import HfRenderer
+    from vllm.renderers.hf import resolve_chat_template
 
     if harmony or not isinstance(renderer, HfRenderer):
         # Harmony and the other renderers (DeepSeek-V4's) build prompts in code.
@@ -267,9 +283,7 @@ def validate_chat_prompt(prompt):
         or any(not isinstance(tool, dict) for tool in tools)
     ):
         raise ValueError(f"tools must be a list of 1..{MAX_CHAT_TOOLS} objects")
-    if tool_choice is not None and not (
-        tool_choice in ("none", "auto", "required") or isinstance(tool_choice, dict)
-    ):
+    if tool_choice is not None and not (tool_choice in ("none", "auto", "required") or isinstance(tool_choice, dict)):
         raise ValueError("tool_choice must be none, auto, required or a named tool")
     if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
         raise ValueError("parallel_tool_calls must be a boolean")
@@ -284,8 +298,10 @@ def check_chat_input(prompt, structured_outputs=None):
     Content must be a string or a list of text parts. A forced tool call has its
     own grammar, and vLLM would silently drop a JSON format given with one.
     """
-    if structured_outputs is not None and prompt.tools and (
-        prompt.tool_choice == "required" or isinstance(prompt.tool_choice, dict)
+    if (
+        structured_outputs is not None
+        and prompt.tools
+        and (prompt.tool_choice == "required" or isinstance(prompt.tool_choice, dict))
     ):
         raise ChatInputError("invalid_chat_request", "structured_outputs")
     for index, message in enumerate(prompt.messages):
@@ -293,8 +309,7 @@ def check_chat_input(prompt, structured_outputs=None):
         if content is None or isinstance(content, str):
             continue
         if not isinstance(content, list) or any(
-            not isinstance(part, str)
-            and not (isinstance(part, dict) and part.get("type") in TEXT_PART_TYPES)
+            not isinstance(part, str) and not (isinstance(part, dict) and part.get("type") in TEXT_PART_TYPES)
             for part in content
         ):
             raise ChatInputError("invalid_chat_request", f"messages[{index}].content")
@@ -345,18 +360,14 @@ def structural_tokens(tokenizer, renders):
             spans.append((start, start + len(sentinel)))
         # What lies between the previous message's text and a user message's.
         user_openers = [
-            (spans[index - 1][1], spans[index][0])
-            for index, (role, _) in enumerate(PROBE_MESSAGES)
-            if role == "user"
+            (spans[index - 1][1], spans[index][0]) for index, (role, _) in enumerate(PROBE_MESSAGES) if role == "user"
         ]
         for token_id, piece, end in zip(token_ids, pieces, ends):
             start = end - len(piece)
             if token_id not in added or any(s < end and start < e for s, e in spans):
                 continue
             structural.add(token_id)
-            if not added[token_id][1] and any(
-                after <= start and end <= before for after, before in user_openers
-            ):
+            if not added[token_id][1] and any(after <= start and end <= before for after, before in user_openers):
                 plain_turn_opener = True
     return structural, plain_turn_opener
 
@@ -522,13 +533,10 @@ class ChatEngine:
                 # The table can only narrow what the template does: GLM-5.3
                 # shares GLM-5.2's architecture but always opens <think>.
                 logger.warning(
-                    "The chat template opens reasoning despite enable_thinking=False; "
-                    "refusing reasoning_effort='none'"
+                    "The chat template opens reasoning despite enable_thinking=False; refusing reasoning_effort='none'"
                 )
                 self.chat_model = replace(self.chat_model, thinking_optional=False)
-            self.guard = SpecialTokenGuard.from_tokenizer(
-                self.tokenizer, await self._render_probe_settings()
-            )
+            self.guard = SpecialTokenGuard.from_tokenizer(self.tokenizer, await self._render_probe_settings())
         except Exception as exc:
             logger.warning(
                 "Chat template probe failed (%s); chat rejects text spelling any added "
@@ -591,8 +599,7 @@ class ChatEngine:
         also leave the reasoner's start marker open.
         """
         on, off = [
-            await self._render_probe(chat_template_kwargs={"enable_thinking": enable})
-            for enable in (True, False)
+            await self._render_probe(chat_template_kwargs={"enable_thinking": enable}) for enable in (True, False)
         ]
         if on != off or self.parser_cls is None:
             return False
@@ -646,7 +653,8 @@ class ChatEngine:
         from jinja2 import TemplateError
         from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
         from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-        from vllm.exceptions import ChatTemplateResolutionError, VLLMClientError
+        from vllm.exceptions import ChatTemplateResolutionError
+        from vllm.exceptions import VLLMClientError
         from vllm.renderers.inputs.preprocess import extract_prompt_len
 
         check_chat_input(prompt, structured_outputs)
@@ -673,15 +681,11 @@ class ChatEngine:
             "tools": prompt.tools,
             "tool_choice": prompt.tool_choice,
             "parallel_tool_calls": prompt.parallel_tool_calls,
-            "reasoning_effort": self.chat_model.template_reasoning_effort(
-                prompt.reasoning_effort
-            ),
+            "reasoning_effort": self.chat_model.template_reasoning_effort(prompt.reasoning_effort),
             "structured_outputs": structured_outputs,
         }
         try:
-            request = ChatCompletionRequest(
-                **{key: value for key, value in fields.items() if value is not None}
-            )
+            request = ChatCompletionRequest(**{key: value for key, value in fields.items() if value is not None})
             result = await self.online.render_chat(request)
         except ChatTemplateResolutionError:
             # The model has no chat template (for these tools): not the client's fault.
@@ -693,7 +697,8 @@ class ChatEngine:
             if parameter in ("input_tokens", "input_text"):
                 raise ChatInputError("context_length_exceeded", "messages") from None
             raise ChatInputError(
-                "invalid_chat_request", parameter if isinstance(parameter, str) else None
+                "invalid_chat_request",
+                parameter if isinstance(parameter, str) else None,
             ) from None
         if isinstance(result, ErrorResponse):
             raise ChatInputError("invalid_chat_request", result.error.param)
@@ -704,12 +709,12 @@ class ChatEngine:
         # Without tools, tool-call markup the model writes is content, as OpenAI returns it.
         parser_cls = self.parser_cls if request.tools else without_tool_parser(self.parser_cls)
         if parser_cls is None:
+
             def new_parser():
                 return None
+
         else:
-            chat_template_kwargs = request.build_chat_params(
-                None, "auto"
-            ).chat_template_kwargs
+            chat_template_kwargs = request.build_chat_params(None, "auto").chat_template_kwargs
 
             def new_parser():
                 return parser_cls(
@@ -725,9 +730,7 @@ class ChatEngine:
                 generate_kwargs["reasoning_ended"] = probe.is_reasoning_end(
                     list(engine_input.get("prompt_token_ids") or ())
                 )
-                generate_kwargs["reasoning_parser_kwargs"] = {
-                    "chat_template_kwargs": chat_template_kwargs
-                }
+                generate_kwargs["reasoning_parser_kwargs"] = {"chat_template_kwargs": chat_template_kwargs}
 
         return RenderedChat(
             engine_input=engine_input,
@@ -821,12 +824,20 @@ class ChatOutput:
                     # gpt-oss's parser can't split one; it counts as reasoning.
                     pass
             events.append(
-                {"type": "reasoning_delta", "choice_index": index, "token_count": token_count}
+                {
+                    "type": "reasoning_delta",
+                    "choice_index": index,
+                    "token_count": token_count,
+                }
             )
         if content:
             events.append(self._content(index, content, text, token_ids, logprobs))
         for call in tool_calls:
-            event = {"type": "tool_call_delta", "choice_index": index, "index": call.index}
+            event = {
+                "type": "tool_call_delta",
+                "choice_index": index,
+                "index": call.index,
+            }
             function = getattr(call, "function", None)
             if call.id is not None:
                 event["id"] = call.id
@@ -855,11 +866,7 @@ class ChatOutput:
 
     def finish_reason(self, index, reason):
         # As OpenAI and vllm serve do, a named tool_choice finishes with "stop".
-        if (
-            reason == "stop"
-            and self.called_tools[index]
-            and not isinstance(self.rendered.tool_choice, dict)
-        ):
+        if reason == "stop" and self.called_tools[index] and not isinstance(self.rendered.tool_choice, dict):
             return "tool_calls"
         return reason
 

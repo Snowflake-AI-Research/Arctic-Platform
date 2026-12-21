@@ -94,7 +94,7 @@ class ModelPlugin:
     manifest: PluginManifest
     config_class: Any
     build_model: Callable[[Any, Any], nn.Module]
-    parallelism: Callable[[Any], ParallelismInfo]
+    parallelism: Callable[[Any], ParallelismInfo] | None = None
     mixers: Mapping[str, Mixer] = field(default_factory=dict)
     expert_layer: ExpertLayer | None = None
     convert_layer_to_hf: LayerConverter | None = None
@@ -105,9 +105,16 @@ class ModelPlugin:
     validate: Validator | None = None
     passthrough: Callable[[Any], Iterable[str]] | None = None
 
+    def resolve_parallelism(self, config: Any, options: Any = None) -> ParallelismInfo:
+        """Return ``ParallelismInfo`` via explicit ``self.parallelism(config)`` or auto-inferred from a meta build."""
+        if self.parallelism is not None:
+            return self.parallelism(config)
+        return infer_parallelism(self, config, options)
+
     def is_passthrough(self, name: str, config: Any) -> bool:
         """Whether checkpoint tensor ``name`` is passed through: the manifest's patterns, plus any this plugin
-        derives from ``config`` (for example MTP layers stored after the last decoder layer)."""
+        derives from ``config`` (for example MTP layers stored after the last decoder layer).
+        """
         derived = self.passthrough(config) if self.passthrough is not None else ()
         return self.manifest.checkpoint.is_passthrough(name) or any(re.match(pattern, name) for pattern in derived)
 
@@ -144,6 +151,69 @@ class ModelPlugin:
         if len(extra) > 0:
             raise ValueError(f"plugin supplies mixers for layer types missing from its manifest: {sorted(extra)}")
         return resolved
+
+
+def infer_parallelism(plugin: ModelPlugin, config: Any, options: Any = None) -> ParallelismInfo:
+    """Auto-infer ``ParallelismInfo`` by building the model on ``meta`` (zero memory) and inspecting its hooks."""
+    from collections import Counter
+
+    from arctic_platform.model_plugin.attention import AttentionModule
+    from arctic_platform.model_plugin.interfaces import StackedMoEModule
+
+    parsed = plugin.parse_options(options)
+    with torch.device("meta"):
+        model = plugin.build_model(config, parsed)
+
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    if layers is None:
+        raise ValueError(
+            f"{plugin.manifest.name}: cannot infer ParallelismInfo without model.model.layers; supply parallelism="
+        )
+    sublayer_types = set(plugin.manifest.sublayer_types)
+    no_mixer_types = [k for k, v in plugin.manifest.layer_types.items() if v == NO_MIXER]
+    layer_types: list[str] = []
+    sublayers: Counter[str] = Counter()
+    heads: dict[str, tuple[int, ...]] = {}
+    moe_layers: list[int] = []
+    num_experts = 0
+    top_k = 0
+
+    for idx, layer in enumerate(layers):
+        found_layer_type: str | None = None
+        for mod in layer.modules():
+            lt = getattr(mod, "ap_layer_type", None)
+            if lt is not None:
+                if lt in sublayer_types:
+                    sublayers[lt] += 1
+                else:
+                    found_layer_type = lt
+                if isinstance(mod, AttentionModule):
+                    heads[lt] = (int(mod.num_heads), int(mod.num_kv_heads))
+            if plugin.expert_layer is not None and plugin.expert_layer.is_instance(mod):
+                moe_layers.append(idx)
+                num_experts = int(plugin.expert_layer.num_experts(mod))
+                top_k = int(getattr(mod, "top_k", 0) or getattr(config, "num_experts_per_tok", 0))
+            elif plugin.expert_layer is None and isinstance(mod, StackedMoEModule):
+                moe_layers.append(idx)
+                num_experts = int(mod.num_experts)
+                top_k = int(getattr(mod, "top_k", 0) or getattr(config, "num_experts_per_tok", 0))
+        if found_layer_type is None:
+            if len(no_mixer_types) == 1:
+                found_layer_type = no_mixer_types[0]
+            else:
+                raise ValueError(
+                    f"{plugin.manifest.name}: layer {idx} has no ap_layer_type module; supply parallelism="
+                )
+        layer_types.append(found_layer_type)
+
+    return ParallelismInfo(
+        layer_types=tuple(layer_types),
+        sublayers=dict(sublayers),
+        heads=heads,
+        moe_layers=tuple(moe_layers),
+        num_experts=num_experts,
+        top_k=top_k,
+    )
 
 
 def load_plugin(target: str) -> ModelPlugin:

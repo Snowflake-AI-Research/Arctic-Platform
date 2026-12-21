@@ -63,7 +63,8 @@ def layer_index(name: str) -> int:
 
 def tied_aliases(model: nn.Module) -> dict[str, str]:
     """Every later name of a tied parameter, mapped to its first name: ``{"lm_head.weight": "model.embed_tokens.weight"}``
-    for tied embeddings. Checkpoints carry a tied tensor once, under its first name, as Hugging Face's do."""
+    for tied embeddings. Checkpoints carry a tied tensor once, under its first name, as Hugging Face's do.
+    """
     first: dict[int, str] = {}
     aliases = {}
     for name, param in model.named_parameters(remove_duplicate=False):
@@ -144,10 +145,14 @@ def _local_experts(model: nn.Module, layer: dict[str, torch.Tensor], ep_group) -
 
 
 def _load_layers(
-    model: nn.Module, plugin: ModelPlugin, layers: Iterable[tuple[int, dict[str, torch.Tensor]]], ep_group=None
+    model: nn.Module,
+    plugin: ModelPlugin,
+    layers: Iterable[tuple[int, dict[str, torch.Tensor]]],
+    ep_group=None,
 ) -> None:
     """Load one decoder layer at a time, so peak extra memory is one layer. Every trainer tensor must be set; a tied
-    tensor is set by any of its names. With ``ep_group``, expert tensors are cut to this rank's experts first."""
+    tensor is set by any of its names. With ``ep_group``, expert tensors are cut to this rank's experts first.
+    """
     expected = set(model.state_dict())
     aliases = tied_aliases(model)
     loaded: set[str] = set()
@@ -221,11 +226,13 @@ def save_hf_checkpoint(
     ep_group=None,
     max_shard_bytes: int | None = None,
 ) -> None:
-    """Write ``config.json`` and safetensors under Hugging Face names, split into shards of at most
-    ``max_shard_bytes`` with a ``model.safetensors.index.json``, each stamped with the plugin that wrote it.
+    """Write ``config.json`` and safetensors under Hugging Face names, streaming shards of at most
+    ``max_shard_bytes`` with a ``model.safetensors.index.json``, each stamped with the contract that wrote it.
 
-    ``config.json``'s ``architectures`` is the manifest's ``sampler.vllm_architecture``, which vLLM resolves the model
-    class from; a config built in code, rather than loaded from a checkpoint, has none."""
+    With ``max_shard_bytes`` set, each shard is flushed to disk as decoder layers stream in, keeping host memory
+    bounded to one shard plus one decoder layer even for 60B-800B models.
+    """
+    from safetensors import safe_open
     from safetensors.torch import save_file
 
     has_zero3 = any(hasattr(param, "ds_id") for param in model.parameters())
@@ -235,38 +242,95 @@ def save_hf_checkpoint(
         is_writer = dist.get_rank() == 0
     else:
         is_writer = True
-    weights: dict[str, torch.Tensor] = {}
+
+    path = Path(path)
+    passthrough_files: dict[str, str] = dict(getattr(model, PASSTHROUGH_ATTR, {}))
+    stamp = checkpoint_stamp(plugin)
+
+    # When exporting in-place over the directory holding pass-through source files, read them before overwriting.
+    resolved_target = path.resolve()
+    in_place_passthrough = is_writer and any(
+        Path(src).resolve().parent == resolved_target for src in passthrough_files.values()
+    )
+    preloaded_passthrough = _read_tensors(passthrough_files) if in_place_passthrough else None
+
+    if is_writer:
+        path.mkdir(parents=True, exist_ok=True)
+        sampler = plugin.manifest.sampler
+        if sampler is not None and not getattr(config, "architectures", None):
+            config = copy.copy(config)
+            config.architectures = [sampler.vllm_architecture]
+        config.save_pretrained(path)
+
+    # Stream tensors into bounded shards (or one shard when max_shard_bytes is None).
+    shard_buf: dict[str, torch.Tensor] = {}
+    shard_bytes = 0
+    total_bytes = 0
+    temp_shards: list[tuple[Path, list[str]]] = []
+
+    def _flush() -> None:
+        nonlocal shard_buf, shard_bytes
+        if not shard_buf:
+            return
+        idx = len(temp_shards) + 1
+        tmp_path = path / f".tmp-shard-{idx:05d}.safetensors"
+        save_file(shard_buf, str(tmp_path), metadata=stamp)
+        temp_shards.append((tmp_path, list(shard_buf.keys())))
+        shard_buf = {}
+        shard_bytes = 0
+
+    def _push(name: str, tensor: torch.Tensor) -> None:
+        nonlocal shard_bytes, total_bytes
+        cpu_t = tensor.detach().cpu().contiguous()
+        nbytes = cpu_t.numel() * cpu_t.element_size()
+        if max_shard_bytes is not None and len(shard_buf) > 0 and shard_bytes + nbytes > max_shard_bytes:
+            _flush()
+        shard_buf[name] = cpu_t
+        shard_bytes += nbytes
+        total_bytes += nbytes
+
     for name, tensor in iter_hf_weights(model, plugin, for_sampler=False, ep_group=ep_group):
         if is_writer:
-            weights[name] = tensor.detach().cpu().contiguous()
+            _push(name, tensor)
     if not is_writer:
         return
-    # Read before writing anything, so exporting over the source directory is safe.
-    weights.update(_read_tensors(getattr(model, PASSTHROUGH_ATTR, {})))
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-    sampler = plugin.manifest.sampler
-    if sampler is not None and not getattr(config, "architectures", None):
-        config = copy.copy(config)
-        config.architectures = [sampler.vllm_architecture]
-    config.save_pretrained(path)
-    stamp = checkpoint_stamp(plugin)
-    shards = _shards(weights, max_shard_bytes)
-    weight_map = {}
-    if len(shards) == 1:
-        save_file(shards[0], str(path / CHECKPOINT_FILE), metadata=stamp)
-        weight_map = dict.fromkeys(shards[0], CHECKPOINT_FILE)
+
+    if preloaded_passthrough is not None:
+        for name, tensor in preloaded_passthrough.items():
+            _push(name, tensor)
+    elif passthrough_files:
+        by_file: dict[str, list[str]] = {}
+        for name, src in passthrough_files.items():
+            by_file.setdefault(src, []).append(name)
+        for src, names in sorted(by_file.items()):
+            with safe_open(src, framework="pt") as f:
+                for name in names:
+                    _push(name, f.get_tensor(name))
+    _flush()
+
+    weight_map: dict[str, str] = {}
+    if len(temp_shards) == 1:
+        tmp_path, keys = temp_shards[0]
+        final_path = path / CHECKPOINT_FILE
+        tmp_path.replace(final_path)
+        weight_map = dict.fromkeys(keys, CHECKPOINT_FILE)
     else:
-        for number, shard in enumerate(shards, start=1):
-            file_name = f"model-{number:05d}-of-{len(shards):05d}.safetensors"
-            save_file(shard, str(path / file_name), metadata=stamp)
-            weight_map.update(dict.fromkeys(shard, file_name))
-        total = sum(tensor.numel() * tensor.element_size() for tensor in weights.values())
-        index = {"metadata": {"total_size": total, **stamp}, "weight_map": weight_map}
+        n_shards = len(temp_shards)
+        for number, (tmp_path, keys) in enumerate(temp_shards, start=1):
+            file_name = f"model-{number:05d}-of-{n_shards:05d}.safetensors"
+            tmp_path.replace(path / file_name)
+            weight_map.update(dict.fromkeys(keys, file_name))
+        index = {
+            "metadata": {"total_size": total_bytes, **stamp},
+            "weight_map": weight_map,
+        }
         (path / INDEX_FILE).write_text(json.dumps(index, indent=2) + "\n")
     # Later exports copy pass-through tensors from this one, so the source checkpoint need not outlive the run.
-    passthrough = getattr(model, PASSTHROUGH_ATTR, {})
-    setattr(model, PASSTHROUGH_ATTR, {name: str(path / weight_map[name]) for name in passthrough})
+    setattr(
+        model,
+        PASSTHROUGH_ATTR,
+        {name: str(path / weight_map[name]) for name in passthrough_files},
+    )
 
 
 def _read_tensors(files: dict[str, str]) -> dict[str, torch.Tensor]:
@@ -340,7 +404,8 @@ _SAFETENSORS_FLOAT_DTYPES = {
 
 def _check_layer_pattern(outside: Iterable[str]) -> None:
     """Refuse decoder-layer-looking names outside every decoder layer: a layer_pattern that does not match the
-    checkpoint would otherwise load the whole model as one group, and the converter would see no layer index."""
+    checkpoint would otherwise load the whole model as one group, and the converter would see no layer index.
+    """
     layered = sorted(name for name in outside if _LOOKS_LAYERED.search(name))
     if len(layered) > 0:
         raise ValueError(
@@ -403,6 +468,7 @@ def load_sharded_hf_checkpoint(
     sp_group=None,
     ep_group=None,
     ep_group_name: str | None = None,
+    ep_comm_backend: str | None = None,
     zero3_config: dict | None = None,
     options: Any = None,
     device: str | torch.device = "cpu",
@@ -425,9 +491,24 @@ def load_sharded_hf_checkpoint(
             raise ValueError(
                 "ZeRO-3 cannot partition an expert-parallel model: DeepSpeed does not support MoE with it"
             )
-        return _load_zero3(plugin, path, sp_group=sp_group, zero3_config=zero3_config, options=options, device=device)
+        return _load_zero3(
+            plugin,
+            path,
+            sp_group=sp_group,
+            zero3_config=zero3_config,
+            options=options,
+            device=device,
+        )
     config, model, dtype, passthrough = _checkpoint_model(plugin, path, options)
-    binding = prepare_model(model, plugin, config, sp_group=sp_group, ep_group=ep_group, ep_group_name=ep_group_name)
+    binding = prepare_model(
+        model,
+        plugin,
+        config,
+        sp_group=sp_group,
+        ep_group=ep_group,
+        ep_group_name=ep_group_name,
+        ep_comm_backend=ep_comm_backend,
+    )
     model = materialize(model, device, dtype)
     layers = iter_checkpoint_layers(path, plugin.manifest.checkpoint.layer_of, skip=set(passthrough))
     _load_layers(model, plugin, layers, ep_group=ep_group)
@@ -435,14 +516,25 @@ def load_sharded_hf_checkpoint(
     return config, model, binding
 
 
-def _load_zero3(plugin: ModelPlugin, path: str | Path, *, sp_group, zero3_config: dict, options: Any, device):
+def _load_zero3(
+    plugin: ModelPlugin,
+    path: str | Path,
+    *,
+    sp_group,
+    zero3_config: dict,
+    options: Any,
+    device,
+):
     import deepspeed
 
     from arctic_platform.model_plugin.host import prepare_model
     from arctic_platform.model_plugin.marks import tensor_marks
 
     config, _, dtype, passthrough = _checkpoint_model(plugin, path, options)
-    with torch.device(device), deepspeed.zero.Init(config_dict_or_path=zero3_config, dtype=dtype):
+    with (
+        torch.device(device),
+        deepspeed.zero.Init(config_dict_or_path=zero3_config, dtype=dtype),
+    ):
         model = build(plugin, config, options)
     marks = tensor_marks(model)
     fp32 = sorted(name for name, _ in model.named_parameters() if marks[name].dtype == "fp32")
@@ -507,7 +599,11 @@ def _checkpoint_model(plugin: ModelPlugin, path: str | Path, options: Any):
 
 
 def load_hf_checkpoint(
-    plugin: ModelPlugin, path: str | Path, *, options: Any = None, device: str | torch.device = "cpu"
+    plugin: ModelPlugin,
+    path: str | Path,
+    *,
+    options: Any = None,
+    device: str | torch.device = "cpu",
 ) -> tuple[Any, nn.Module]:
     """Build the trainer model from ``config.json`` on the meta device, allocate it on ``device`` in the dtype the
         checkpoint stores, and load the checkpoint into it layer by layer. Building on the meta device is what the

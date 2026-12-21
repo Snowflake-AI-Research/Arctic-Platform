@@ -66,7 +66,7 @@ def check_job_request(plugin: ModelPlugin, config: Any, request: JobRequest) -> 
     """Raise :class:`AdmissionError` listing every reason ``request`` cannot run on ``plugin`` with ``config``."""
     capabilities = plugin.manifest.capabilities
     sampler = plugin.manifest.sampler
-    info = plugin.parallelism(config)
+    info = plugin.resolve_parallelism(config)
     reasons: list[str] = []
 
     if request.job_type == "training" and not capabilities.training:

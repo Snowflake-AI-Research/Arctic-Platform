@@ -25,11 +25,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import Protocol
 from typing import cast
 from typing import runtime_checkable
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from arctic_platform.model_plugin.marks import MARKS_ATTR
@@ -109,26 +111,156 @@ def shard_experts(module: nn.Module, names: list[str], group) -> None:
         setattr(owner, attribute, local)
 
 
-def expert_parallel(module: StackedMoEModule, group, names: list[str], num_experts: int) -> None:
+EPDispatchBackend = Literal["all_gather", "nccl", "deepep", "uccl"]
+
+
+def expert_parallel(
+    module: StackedMoEModule,
+    group,
+    names: list[str],
+    num_experts: int,
+    *,
+    dispatch: EPDispatchBackend = "all_gather",
+) -> None:
     """Shard ``module``'s stacked experts and run its ``experts_core`` expert-parallel across ``group``.
 
-    Each rank keeps its block of experts. The wrapped core receives every rank's tokens, expert ids and gate
-    weights, computes only this rank's experts (told by an :class:`ExpertShard`), and the ranks' partial outputs
-    are summed back to the rank that owns each token.
+    ``dispatch="all_gather"`` (default) all-gathers tokens across the EP group and reduce-scatters partial outputs —
+    works on CPU Gloo and CUDA NCCL with zero extra dependencies.
+    ``dispatch="nccl" | "deepep" | "uccl"`` routes only the tokens assigned to each rank's local experts using the
+    platform's differentiable all-to-all / DeepEP / UCCL communicators (``O(T * k / EP)`` traffic instead of
+    ``O(T * EP)``) while preserving exact ``experts_core`` semantics and backward gradients.
     """
+    if dispatch not in ("all_gather", "nccl", "deepep", "uccl"):
+        raise ValueError(
+            f"unsupported EP dispatch backend {dispatch!r}; expected 'all_gather', 'nccl', 'deepep', or 'uccl'"
+        )
     shard = ExpertShard(group_rank(group), group_size(group), num_experts)
     shard_experts(cast(nn.Module, module), names, group)
     core = module.experts_core
 
-    def experts_core(
-        tokens: torch.Tensor, selected: torch.Tensor, weights: torch.Tensor, *, shard: ExpertShard = shard
-    ) -> torch.Tensor:
-        partial = core(
-            gather_tokens(group, tokens), gather_tokens(group, selected), gather_tokens(group, weights), shard=shard
-        )
-        return combine_tokens(group, partial)
+    if dispatch == "all_gather":
+
+        def experts_core(
+            tokens: torch.Tensor,
+            selected: torch.Tensor,
+            weights: torch.Tensor,
+            *,
+            shard: ExpertShard = shard,
+        ) -> torch.Tensor:
+            partial = core(
+                gather_tokens(group, tokens),
+                gather_tokens(group, selected),
+                gather_tokens(group, weights),
+                shard=shard,
+            )
+            return combine_tokens(group, partial)
+
+    else:
+        from arctic_platform.model.implementations.moe.distributed.ep_backend import get_ep_comm_module
+
+        comm = get_ep_comm_module(dispatch)
+
+        def experts_core(
+            tokens: torch.Tensor,
+            selected: torch.Tensor,
+            weights: torch.Tensor,
+            *,
+            shard: ExpertShard = shard,
+        ) -> torch.Tensor:
+            pending = comm.dispatch_tokens_async(
+                tokens,
+                selected,
+                weights,
+                num_experts,
+                group,
+                score_before_experts=False,
+            )
+            dispatched, counts, state = comm.finalize_dispatch_tokens(pending)
+            if dispatched.shape[0] > 0:
+                local_ids = torch.repeat_interleave(
+                    torch.arange(
+                        shard.start,
+                        shard.start + shard.per_rank,
+                        device=dispatched.device,
+                        dtype=selected.dtype,
+                    ),
+                    counts.to(dtype=torch.long),
+                ).unsqueeze(1)
+                unit_weights = torch.ones(
+                    (dispatched.shape[0], 1),
+                    device=dispatched.device,
+                    dtype=weights.dtype,
+                )
+                local_out = core(dispatched, local_ids, unit_weights, shard=shard)
+            else:
+                local_out = dispatched
+            return comm.combine_tokens(local_out, state)
 
     setattr(module, "experts_core", experts_core)  # on the instance: this module's experts, this group
+
+
+def grouped_swiglu_experts(
+    tokens: torch.Tensor,
+    selected: torch.Tensor,
+    weights: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    *,
+    shard: ExpertShard,
+) -> torch.Tensor:
+    """Fast SwiGLU routed-expert core over stacked weights ``w1/w3 [E_local, I, D]`` and ``w2 [E_local, D, I]``.
+
+    On CUDA BF16/FP16, packs tokens assigned to local experts ``[shard.start, shard.start + shard.per_rank)`` and
+    executes three fused ``torch._grouped_mm`` calls instead of a Python per-expert loop. Falls back cleanly to
+    per-expert ``F.linear`` on CPU or fp32.
+    """
+    out = torch.zeros_like(tokens)
+    per_rank = shard.per_rank
+    if tokens.shape[0] == 0 or per_rank == 0:
+        return out
+
+    flat_ids = selected.reshape(-1)
+    local_mask = (flat_ids >= shard.start) & (flat_ids < shard.start + per_rank)
+    if not bool(local_mask.any().item()):
+        return out
+
+    top_k = selected.shape[1]
+    hit_positions = local_mask.nonzero(as_tuple=False).squeeze(-1)
+    token_idx = hit_positions // top_k
+    local_expert = flat_ids[hit_positions] - shard.start
+    hit_weights = weights.reshape(-1)[hit_positions]
+
+    order = torch.argsort(local_expert, stable=True)
+    sorted_experts = local_expert[order]
+    sorted_tokens = token_idx[order]
+    sorted_weights = hit_weights[order]
+    counts = torch.bincount(sorted_experts, minlength=per_rank)
+
+    x_packed = tokens[sorted_tokens]
+    use_grouped_mm = (
+        x_packed.is_cuda
+        and x_packed.dtype in (torch.bfloat16, torch.float16)
+        and w1.dtype == x_packed.dtype
+        and hasattr(torch, "_grouped_mm")
+    )
+    if use_grouped_mm:
+        offsets = counts.cumsum(dim=0, dtype=torch.int32)
+        gate = torch._grouped_mm(x_packed, w1.transpose(-2, -1), offs=offsets)
+        up = torch._grouped_mm(x_packed, w3.transpose(-2, -1), offs=offsets)
+        y_packed = torch._grouped_mm(F.silu(gate) * up, w2.transpose(-2, -1), offs=offsets)
+    else:
+        chunks = x_packed.split(counts.tolist(), dim=0)
+        parts = []
+        for idx, chunk in enumerate(chunks):
+            if chunk.shape[0] == 0:
+                continue
+            parts.append(F.linear(F.silu(F.linear(chunk, w1[idx])) * F.linear(chunk, w3[idx]), w2[idx]))
+        y_packed = torch.cat(parts, dim=0)
+
+    weighted = (y_packed.float() * sorted_weights.float().unsqueeze(-1)).to(out.dtype)
+    out.index_add_(0, sorted_tokens, weighted)
+    return out
 
 
 class StackedExpertLayer:
@@ -140,12 +272,21 @@ class StackedExpertLayer:
 
     module_class: type[nn.Module] = nn.Module
     expert_names: tuple[str, ...] = ()
+    dispatch: EPDispatchBackend = "all_gather"
 
-    def __init__(self, module_class: type[nn.Module] | None = None, expert_names: tuple[str, ...] | None = None):
+    def __init__(
+        self,
+        module_class: type[nn.Module] | None = None,
+        expert_names: tuple[str, ...] | None = None,
+        *,
+        dispatch: EPDispatchBackend | None = None,
+    ):
         if module_class is not None:
             self.module_class = module_class
         if expert_names is not None:
             self.expert_names = expert_names
+        if dispatch is not None:
+            self.dispatch = dispatch
         if len(self.expert_names) == 0:
             raise ValueError("a stacked expert layer needs at least one expert tensor name")
 
@@ -159,4 +300,10 @@ class StackedExpertLayer:
         return {name: module.get_parameter(name) for name in self.expert_names}
 
     def apply_expert_parallel(self, module: nn.Module, group) -> None:
-        expert_parallel(cast("StackedMoEModule", module), group, list(self.expert_names), self.num_experts(module))
+        expert_parallel(
+            cast("StackedMoEModule", module),
+            group,
+            list(self.expert_names),
+            self.num_experts(module),
+            dispatch=self.dispatch,
+        )

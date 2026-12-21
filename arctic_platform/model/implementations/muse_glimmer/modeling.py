@@ -23,7 +23,10 @@ Matches Hugging Face ``MuseGlimmerForConditionalGeneration`` and vLLM's built-in
   platform's ``AttentionModule`` core (FlashAttention-3 varlen on CUDA BF16 + Ulysses SP with KV-head replication);
 - weightless fp32 per-head QK-norm + query pre-scale ``qk_scale_factor`` before RoPE;
 - per-head sigmoid attention output gate (``self_attn.gate_proj``) reading the pre-attention normalized hidden state;
-- SwiGLU MLP and ``compute_logits`` with ``output_multiplier`` + ``final_logit_softcapping``.
+- SwiGLU MLP with ``mark(..., lora_target=True)`` for first-class PEFT/LoRA support;
+- ``ComputesLogits`` + ``LinearLogitTransform`` (``output_multiplier`` + ``final_logit_softcapping``), automatically
+  composing with vocab-tiled ``chunked_lm_head_logprobs`` on CUDA;
+- optional ``inputs_embeds`` and ``VisionEncoder`` hook for Day-1 multimodal VLM training.
 """
 
 from __future__ import annotations
@@ -38,13 +41,17 @@ from arctic_platform.model_plugin import AttentionModule
 from arctic_platform.model_plugin import CausalLM
 from arctic_platform.model_plugin import ComputesLogits
 from arctic_platform.model_plugin import InitializesBuffers
+from arctic_platform.model_plugin import LinearLogitTransform
+from arctic_platform.model_plugin import VisionEncoder
 from arctic_platform.model_plugin import mark
 
 SLIDING_ATTENTION = "sliding_attention"
 FULL_ATTENTION = "full_attention"
 
 
-def text_config_of(config: MuseGlimmerConfig | MuseGlimmerTextConfig) -> MuseGlimmerTextConfig:
+def text_config_of(
+    config: MuseGlimmerConfig | MuseGlimmerTextConfig,
+) -> MuseGlimmerTextConfig:
     """Unwrap ``text_config`` from a composite ``MuseGlimmerConfig``, or return a standalone text config."""
     if isinstance(config, MuseGlimmerTextConfig):
         return config
@@ -59,7 +66,13 @@ def head_dim_of(config: MuseGlimmerTextConfig) -> int:
 class MuseGlimmerRMSNorm(nn.Module):
     """RMSNorm in fp32 with optional learned scale (weight initialized to ones, no +1 offset)."""
 
-    def __init__(self, hidden_size: int | None = None, eps: float = 1e-6, *, with_scale: bool = True):
+    def __init__(
+        self,
+        hidden_size: int | None = None,
+        eps: float = 1e-6,
+        *,
+        with_scale: bool = True,
+    ):
         super().__init__()
         self.eps = eps
         self.with_scale = with_scale
@@ -128,7 +141,13 @@ class MuseGlimmerRotaryEmbedding(nn.Module, InitializesBuffers):
 class MuseGlimmerNormedEmbedding(nn.Embedding):
     """Token embedding followed by weightless fp32 RMSNorm (matches HF ``MuseGlimmerTextNormedEmbedding``)."""
 
-    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int | None, eps: float):
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        padding_idx: int | None,
+        eps: float,
+    ):
         super().__init__(num_embeddings, embedding_dim, padding_idx=padding_idx)
         self.embed_norm = MuseGlimmerRMSNorm(eps=eps, with_scale=False)
 
@@ -150,11 +169,42 @@ class MuseGlimmerAttention(AttentionModule):
         self.sliding_window = config.sliding_window if self.ap_layer_type == SLIDING_ATTENTION else None
         self.qk_scale_factor = float(config.qk_scale_factor)
 
-        self.q_proj = nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias)
-        self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias)
-        self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias)
-        self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=config.attention_bias)
-        self.gate_proj = nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.q_proj = mark(
+            nn.Linear(
+                config.hidden_size,
+                self.num_heads * self.head_dim,
+                bias=config.attention_bias,
+            ),
+            lora_target=True,
+        )
+        self.k_proj = mark(
+            nn.Linear(
+                config.hidden_size,
+                self.num_kv_heads * self.head_dim,
+                bias=config.attention_bias,
+            ),
+            lora_target=True,
+        )
+        self.v_proj = mark(
+            nn.Linear(
+                config.hidden_size,
+                self.num_kv_heads * self.head_dim,
+                bias=config.attention_bias,
+            ),
+            lora_target=True,
+        )
+        self.o_proj = mark(
+            nn.Linear(
+                self.num_heads * self.head_dim,
+                config.hidden_size,
+                bias=config.attention_bias,
+            ),
+            lora_target=True,
+        )
+        self.gate_proj = mark(
+            nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=False),
+            lora_target=True,
+        )
         self.qk_norm = MuseGlimmerRMSNorm(eps=config.rms_norm_eps, with_scale=False)
 
         assert config.layer_rope_theta is not None
@@ -180,9 +230,18 @@ class MuseGlimmerAttention(AttentionModule):
 class MuseGlimmerMLP(nn.Module):
     def __init__(self, config: MuseGlimmerTextConfig):
         super().__init__()
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.gate_proj = mark(
+            nn.Linear(config.hidden_size, config.intermediate_size, bias=False),
+            lora_target=True,
+        )
+        self.up_proj = mark(
+            nn.Linear(config.hidden_size, config.intermediate_size, bias=False),
+            lora_target=True,
+        )
+        self.down_proj = mark(
+            nn.Linear(config.intermediate_size, config.hidden_size, bias=False),
+            lora_target=True,
+        )
         self.act_fn = ACT2FN[config.hidden_activation]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -208,36 +267,67 @@ class MuseGlimmerModel(nn.Module):
     def __init__(self, config: MuseGlimmerTextConfig):
         super().__init__()
         self.embed_tokens = MuseGlimmerNormedEmbedding(
-            config.vocab_size, config.hidden_size, config.pad_token_id, config.rms_norm_eps
+            config.vocab_size,
+            config.hidden_size,
+            config.pad_token_id,
+            config.rms_norm_eps,
         )
         self.layers = nn.ModuleList(MuseGlimmerDecoderLayer(config, i) for i in range(config.num_hidden_layers))
         self.norm = MuseGlimmerRMSNorm(config.hidden_size, eps=config.rms_norm_eps, with_scale=True)
 
 
-class MuseGlimmerForConditionalGeneration(nn.Module, CausalLM, ComputesLogits):
-    """Muse Glimmer trainer model on the shared contract: returns hidden states; logits carry multiplier + softcap."""
+class MuseGlimmerForConditionalGeneration(nn.Module, CausalLM, ComputesLogits, LinearLogitTransform):
+    """Muse Glimmer trainer model on the shared contract: returns hidden states, exposes declarative logit scaling &
+    softcapping for vocab-tiled CE, supports LoRA targets, and accepts optional ``inputs_embeds`` for VLM training.
+    """
 
-    def __init__(self, config: MuseGlimmerConfig | MuseGlimmerTextConfig, options: None = None):
+    def __init__(
+        self,
+        config: MuseGlimmerConfig | MuseGlimmerTextConfig,
+        options: None = None,
+        *,
+        vision_encoder: VisionEncoder | None = None,
+    ):
         super().__init__()
         self.config = config
         self.text_config = text_config_of(config)
+        self.ap_logit_scale = float(self.text_config.output_multiplier)
+        self.ap_logit_softcap = (
+            float(self.text_config.final_logit_softcapping)
+            if self.text_config.final_logit_softcapping is not None
+            else None
+        )
         self.model = MuseGlimmerModel(self.text_config)
         self.lm_head = nn.Linear(self.text_config.hidden_size, self.text_config.vocab_size, bias=False)
         if self.text_config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
+        self.vision_encoder = vision_encoder
 
     def forward(
-        self, input_ids: torch.Tensor, position_ids: torch.Tensor, *, cu_seqlens: torch.Tensor
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        h = self.model.embed_tokens(input_ids)
+        if inputs_embeds is not None:
+            h = inputs_embeds
+        else:
+            h = self.model.embed_tokens(input_ids)
+        if pixel_values is not None and image_grid_thw is not None and self.vision_encoder is not None:
+            vis = self.vision_encoder.encode_media(pixel_values, image_grid_thw).to(device=h.device, dtype=h.dtype)
+            img_mask = (input_ids == self.vision_encoder.image_token_id).unsqueeze(-1)
+            h = h.masked_scatter(img_mask, vis)
         for layer in self.model.layers:
             h = layer(h, position_ids, cu_seqlens)
         return self.model.norm(h)
 
     def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         logits = self.lm_head(hidden)
-        logits = logits * self.text_config.output_multiplier
-        cap = self.text_config.final_logit_softcapping
-        if cap is not None:
-            logits = torch.tanh(logits / cap) * cap
+        logits = logits * self.ap_logit_scale
+        if self.ap_logit_softcap is not None:
+            logits = torch.tanh(logits / self.ap_logit_softcap) * self.ap_logit_softcap
         return logits
