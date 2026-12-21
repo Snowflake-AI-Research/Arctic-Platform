@@ -17,7 +17,9 @@
 
 Pack/unpack gathers from one source row per packed token so a shared position is not
 last-write-wins and is not gradient-counted once per row. ``layout.cu_seqlens`` are
-attention segments, not loss rows. Sharing-on supports token-mean loss aggregation only.
+attention segments, not loss rows. Sharing-on supports token-mean loss aggregation and token-level reductions
+only (no per-sequence sums over ``cu_seqlens``). Any non-``None`` layout, shared or not, refuses a model with
+``torch.compile``'d modules.
 
 Lifetime: :func:`using_layout` is the only way to activate a layout. It must wrap forward,
 loss, and backward of one model call. Entering with a sharing layout validates every
@@ -42,14 +44,18 @@ autograd runs backward, and checkpoint recompute, on its own device threads. So 
 thread may run a model forward while a context is active: code with no module to read
 (``cu_seqlens_from_position_ids``) would hand it the active call's segments.
 
-An unshared layout refuses nothing that runs packed today (padded calls, SP shards, SDPA, caches),
-and it only supplies the segments it knows where the call is exactly the layout's tokens:
-``cu_seqlens_from_position_ids`` returns them for the layout's own positions, and
-Arctic-Platform SDPA (:func:`dense_causal_attention`) attends within each segment instead of
-across the whole packed call. Other calls behave as they do with no layout.
+An unshared layout refuses nothing that runs packed today (padded calls, SP shards, SDPA, caches)
+except a ``torch.compile``'d model (:func:`require_uncompiled`), and it only supplies the segments it knows
+where the call is exactly the layout's tokens: ``cu_seqlens_from_position_ids`` returns them for the layout's
+own positions, Arctic-Platform SDPA (:func:`dense_causal_attention`) attends within each segment instead of
+across the whole packed call, and the SP=1 GatedDeltaNet adapter resets its state at each segment. Other calls
+behave as they do with no layout.
 
 Every model that runs while a sharing context is active needs its own :func:`using_layout` (an
-unshared layout is fine). Arctic-Platform attention (flash or SDPA), the GatedDeltaNet adapters,
+unshared layout is fine), and it must read its boundaries from that stash. Arctic-Platform models that
+derive them with ``get_cu_seqlens_from_position_ids`` (Qwen3-MoE, GLM-4-MoE, MiniMax-M2, NemotronH, AFMoE)
+do not, so they cannot run inside another call's sharing context: run such calls one after the other.
+Arctic-Platform attention (flash or SDPA), the GatedDeltaNet adapters,
 and Hugging Face attention that dispatches through ``transformers``' registry (every
 implementation but eager) raise with no stash then, because ``cu_seqlens_from_position_ids``
 would hand them the sharing call's segments. With nested contexts the loss and position-id guards
@@ -99,6 +105,7 @@ ids disagree on the prefix are not shared.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import math
 import re
@@ -159,7 +166,10 @@ def is_loss_weight_key(key: str) -> bool:
 
 
 def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
-    """Share unweighted predict-next positions, optionally rounded down to a GDN chunk."""
+    """Share unweighted predict-next positions, optionally rounded down to a multiple of ``chunk``.
+
+    ``chunk`` is GatedDeltaNet's chunk size: its shared roots must be a multiple of it.
+    """
     if first_weighted < 0:
         raise ValueError(f"first_weighted must be >= 0, got {first_weighted}")
     if chunk is None:
@@ -169,19 +179,21 @@ def shared_prefix_length(first_weighted: int, chunk: int | None = None) -> int:
     return (first_weighted // chunk) * chunk
 
 
-def active_layout_requires_token_mean(loss_agg_mode: str) -> None:
-    """Refuse any ``loss_agg_mode`` but token-mean while a sharing layout is active."""
-    if prefix_sharing_active() and loss_agg_mode != "token-mean":
-        raise ValueError(f"prefix sharing only supports loss_agg_mode='token-mean'; got {loss_agg_mode!r}")
+_SEGMENTS_FROM_POSITIONS = (
+    "it infers segments from position_ids == 0, which splits a continuation from its root; "
+    "read the active PackedLayout instead"
+)
 
 
-def require_no_prefix_sharing(what: str) -> None:
-    """Raise if any active layout shares: ``what`` infers segments from ``position_ids == 0``."""
+def require_no_prefix_sharing(what: str, because: str = _SEGMENTS_FROM_POSITIONS) -> None:
+    """Raise while a sharing layout is active: ``what`` cannot run under prefix sharing, for ``because``.
+
+    The one refusal for every sharing-unsupported path: a loss mode other than token-mean, a per-sequence reduction
+    over the caller's ``cu_seqlens`` (those segments are attention segments under a layout, not loss rows), and a
+    helper that infers segments from ``position_ids``.
+    """
     if prefix_sharing_active():
-        raise ValueError(
-            f"{what} infers segments from position_ids == 0, which splits a continuation from its root "
-            "under prefix sharing; read the active PackedLayout instead"
-        )
+        raise ValueError(f"prefix sharing does not support {what}: {because}")
 
 
 def _valid_prefix(values: Tensor, attention_mask: Tensor, row: int, n: int) -> Tensor:
@@ -244,8 +256,8 @@ class PackedLayout:
 
     Construct with :meth:`build`; activate with :func:`using_layout`. Do not infer these
     boundaries from ``position_ids == 0``. All index tensors are built on CPU; move them
-    with :meth:`to`. Sequence-parallel shards and padded calls cannot use a layout (see
-    the module docstring).
+    with :meth:`to`. Padded calls cannot use a sharing layout; under sequence parallelism the layout
+    describes the whole call (see the module docstring).
 
     Attributes:
         cu_seqlens: Int32 ``[num_segments + 1]`` exclusive prefix sums of packed query tokens.
@@ -395,6 +407,10 @@ class PackedLayout:
             roots.append((rows[0], 0, n, -1))
             for row in rows:
                 conts.append((row, n, int(cols[row].numel()), parent))
+        if not conts:
+            # Nothing shares (every group is a singleton or has sharing switched off): rows keep their own order, so
+            # an unshared layout packs as pack_microbatch does whatever order the plan listed the groups in.
+            roots.sort(key=lambda root: root[0])
         segments = roots + conts
         lengths = torch.tensor([end - start for _, start, end, _ in segments], dtype=torch.int32)
         cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
@@ -434,6 +450,20 @@ class PackedLayout:
     @cached_property
     def num_tokens(self) -> int:
         return int(self.cu_seqlens[-1])
+
+    def describes(self, rows: int, tokens: int, position_ids: Tensor | None = None) -> bool:
+        """Whether a call of ``rows`` batch rows and ``tokens`` tokens is exactly the call this layout packed.
+
+        The one rule for "this stash describes this call": one row of the layout's ``num_tokens`` tokens, so a padded
+        call, a sequence-parallel shard or another model's batch is not it. With ``position_ids`` (flat) the call's
+        positions must also be the layout's own.
+        """
+        if rows != 1 or tokens != self.num_tokens:
+            return False
+        if position_ids is None:
+            return True
+        own = self.position_ids.to(device=position_ids.device, dtype=position_ids.dtype)
+        return position_ids.numel() == self.num_tokens and torch.equal(own, position_ids.reshape(-1))
 
     @cached_property
     def segment_bounds(self) -> list[tuple[int, int]]:
@@ -572,7 +602,8 @@ def pack_with_layout(
     must be the batch the layout was built from: the same valid cells, the layout's positions
     (which replace the batch's, on the device of ``input_ids``, else of ``position_ids``, else of
     the layout; the mask is dropped from the packed batch, so it does not say where the call runs), and,
-    when the layout shares, tokens that agree on every shared cell. ``position_ids`` of any other
+    when the layout shares, tokens (and ``inputs_embeds``) that agree on every shared cell. A sharing layout also
+    refuses ``action_masks``, whose flat positions assume rows packed back to back. ``position_ids`` of any other
     shape (such as multi-axis RoPE positions) are refused, and so is a batch that carries media leaves
     (``media_spec.py``): their leading dimension counts patches or images, and a layout does not renumber
     their row ids.
@@ -580,6 +611,11 @@ def pack_with_layout(
     sent = sorted(registered_media_keys().intersection(_batch_keys(data)))
     if sent:
         raise MediaBatchError(f"media leaves {sent} cannot be packed with a PackedLayout; use pack_microbatch")
+    if layout.has_sharing and "action_masks" in _batch_keys(data):
+        raise ValueError(
+            "action_masks cannot be packed with a sharing PackedLayout: their positions assume rows packed back "
+            "to back, and a layout stores roots first and a shared prefix once; use pack_microbatch"
+        )
     if label_shift not in (None, 0, 1):
         raise ValueError(f"label_shift must be 0 or 1, got {label_shift}")
     batch_size, sequence_length = layout.row_index.shape
@@ -598,6 +634,12 @@ def pack_with_layout(
         if key in ("attention_mask", "position_ids", "input_ids") and torch.is_tensor(value):
             if tuple(value.shape) == (batch_size, sequence_length):
                 identity.setdefault(key, []).append(value)
+        if (
+            key == "inputs_embeds"
+            and torch.is_tensor(value)
+            and tuple(value.shape[:2]) == (batch_size, sequence_length)
+        ):
+            identity.setdefault(key, []).append(value)
         if key == "attention_mask":
             return DROP
         if key == "routed_experts" and torch.is_tensor(value):
@@ -706,6 +748,16 @@ def _require_batch_matches_layout(layout: PackedLayout, identity: Dict[str, list
             raise ValueError(
                 f"the batch's input_ids differ across rows on a shared prefix cell ({_first_cell(mismatch)})"
             )
+    for embeds in identity.get("inputs_embeds", []) if layout.has_sharing else []:
+        valid_here = valid.to(embeds.device)
+        mismatch = torch.zeros_like(valid_here)
+        mismatch[valid_here] = (
+            (layout.pack(embeds)[row_index[valid].to(embeds.device)] != embeds[valid_here]).flatten(1).any(1)
+        )
+        if mismatch.any():
+            raise ValueError(
+                f"the batch's inputs_embeds differ across rows on a shared prefix cell ({_first_cell(mismatch)})"
+            )
 
 
 def _require_routed_experts_match(layout: PackedLayout, routed: Sequence[Tensor]) -> None:
@@ -770,10 +822,7 @@ def layout_for_own_positions(layout: PackedLayout | None, flat_position_ids: Ten
     """
     if layout is None or layout.has_sharing:
         return layout
-    if flat_position_ids.numel() != layout.num_tokens:
-        return None
-    own = layout.position_ids.to(device=flat_position_ids.device, dtype=flat_position_ids.dtype)
-    return layout if torch.equal(own, flat_position_ids) else None
+    return layout if layout.describes(1, flat_position_ids.numel(), flat_position_ids) else None
 
 
 def layout_for_position_ids(flat_position_ids: Tensor) -> PackedLayout | None:
@@ -860,6 +909,8 @@ def using_layout(model: torch.nn.Module, layout: PackedLayout | None) -> Iterato
     gather for ``use_reentrant=True`` (``transformers<5`` ``gradient_checkpointing_enable()``
     default); :meth:`PackedLayout.unpack` raises on the latter only if the loss flows through it.
     """
+    if layout is not None:
+        require_uncompiled(model)
     if layout is not None and layout.has_sharing:
         require_prefix_continuation(model, layout)
         require_router_replay_decision(model, layout)
@@ -913,7 +964,8 @@ def _unstashed_error(name: str) -> ValueError:
         f"{name} ran with no PackedLayout stashed while a prefix-sharing using_layout context is active in this "
         "process; "
         "the active layout's segments may have reached it through cu_seqlens_from_position_ids. Wrap this "
-        "model in its own using_layout (an unshared layout is fine)"
+        "model in its own using_layout (an unshared layout is fine; a model that derives boundaries from "
+        "position_ids without its stash cannot run inside the sharing context, so run it after that call)"
     )
 
 
@@ -929,9 +981,8 @@ def require_dense_attention_layout(name: str, layout: PackedLayout | None) -> No
     It masks one causal rectangle per batch row and has no K/V gather, so it cannot continue a shared root. With no
     stash inside a sharing context it may be running another call's batch. An unshared stash changes nothing.
     """
+    require_stash_inside_context(name, layout)
     if layout is None:
-        if prefix_sharing_active():
-            raise _unstashed_error(name)
         return
     if layout.has_sharing:
         raise ValueError(
@@ -960,8 +1011,7 @@ def dense_causal_attention(
     describes_call = (
         layout is not None
         and layout.num_segments > 1
-        and query.shape[0] == 1
-        and tokens == layout.num_tokens
+        and layout.describes(query.shape[0], tokens)
         and key.shape[2] == value.shape[2] == tokens
     )
     if not describes_call:
@@ -997,8 +1047,7 @@ def prefix_varlen_args(
     call's, so this raises. With a sharing stash, segments come from the layout and each continuation's K/V is its
     parent root followed by itself.
     """
-    if layout is None and prefix_sharing_active():
-        raise _unstashed_error("attention")
+    require_stash_inside_context("attention", layout)
     if layout is None or not layout.has_sharing:
         return k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen
     if k.ndim != 3:
@@ -1015,13 +1064,21 @@ def prefix_varlen_args(
     return k.index_select(0, idx), v.index_select(0, idx), cu_q, cu_k, layout.max_len_q, layout.max_len_k
 
 
-def _installed_version(distribution: str) -> tuple[int, int] | None:
+@functools.cache
+def installed_version(distribution: str) -> str | None:
+    """The installed release of ``distribution``, or ``None`` if it is not installed. Read once per process."""
     from importlib.metadata import PackageNotFoundError
     from importlib.metadata import version
 
     try:
-        raw = version(distribution)
+        return version(distribution)
     except PackageNotFoundError:
+        return None
+
+
+def _installed_version(distribution: str) -> tuple[int, int] | None:
+    raw = installed_version(distribution)
+    if raw is None:
         return None
     match = re.match(r"(\d+)\.(\d+)", raw)
     if match is None:
@@ -1040,6 +1097,28 @@ def _flash_kernel(module: torch.nn.Module) -> int:
     if type(module) in _NATIVE_PREFIX_ATTENTION:
         return module._flash_attn_version
     return _HF_FLASH_KERNELS[module.config._attn_implementation]
+
+
+def require_uncompiled(model: torch.nn.Module) -> None:
+    """Raise if any submodule of ``model`` is ``torch.compile``'d (``Module.compile`` or ``torch.compile(module)``).
+
+    A compiled module reads the stash and the layout's ``cu_seqlens`` inside the traced region, where they
+    are guarded as constants or force graph breaks; a later call with another layout could then replay a graph
+    built from the first one's segments. Compiling under a layout is not verified, so it is refused.
+    Only compilation inside ``model.modules()`` is visible: pass the compiled wrapper, not the original module
+    that ``torch.compile(model)`` wraps.
+    """
+    compiled = [
+        name or type(model).__name__
+        for name, module in model.named_modules()
+        if type(module).__name__ == "OptimizedModule" or module.__dict__.get("_compiled_call_impl") is not None
+    ]
+    if compiled:
+        raise ValueError(
+            f"using_layout does not support torch.compile'd modules ({', '.join(compiled[:3])}"
+            f"{', ...' if len(compiled) > 3 else ''}): a compiled graph can replay another call's segments. "
+            "Run the layout call on an uncompiled model"
+        )
 
 
 def require_bottom_right_causal_flash(model: torch.nn.Module) -> None:
@@ -1084,8 +1163,7 @@ def _hf_prefix_attention_fn(orig: Callable, impl: str = "flash_attention_2") -> 
     def prefix_attention(module, query, key, value, attention_mask, *args, **kwargs):
         layout = get_stashed_layout(module)
         name = type(module).__name__
-        if layout is None and prefix_sharing_active():
-            raise _unstashed_error(name)
+        require_stash_inside_context(name, layout)
         if layout is None or not layout.has_sharing:
             return orig(module, query, key, value, attention_mask, *args, **kwargs)
         if impl not in _HF_FLASH_KERNELS:
@@ -1123,8 +1201,7 @@ def _hf_stash_check_fn(orig: Callable) -> Callable:
     """Pass ``orig`` through, raising for a module with no stash while a sharing context is active."""
 
     def stash_check(module, *args, **kwargs):
-        if get_stashed_layout(module) is None and prefix_sharing_active():
-            raise _unstashed_error(type(module).__name__)
+        require_stash_inside_context(type(module).__name__, get_stashed_layout(module))
         return orig(module, *args, **kwargs)
 
     setattr(stash_check, _HF_PREFIX_MARK, True)
@@ -1191,6 +1268,7 @@ def _hf_prefix_attention(model: torch.nn.Module) -> Iterator[None]:
             raise ValueError(f"{type(module).__name__} does not dispatch through transformers.ALL_ATTENTION_FUNCTIONS")
     saved: list[tuple[str, Any]] = []
     swapped: list[tuple[Any, Callable, Callable]] = []
+    raised = False
     try:
         for impl in sorted({module.config._attn_implementation for module in hf_modules}):
             if impl not in registry:
@@ -1209,6 +1287,9 @@ def _hf_prefix_attention(model: torch.nn.Module) -> Iterator[None]:
             swapped.append((ulysses, core, ulysses.attn))
             registry[impl] = _hf_stash_check_fn(current)
         yield
+    except BaseException:
+        raised = True
+        raise
     finally:
         replaced = False
         for ulysses, core, wrapper in reversed(swapped):
@@ -1219,7 +1300,8 @@ def _hf_prefix_attention(model: torch.nn.Module) -> Iterator[None]:
                 del registry[impl]
             else:
                 registry[impl] = previous
-        if replaced:
+        # An exception already propagating is the cause; replacing it would hide it.
+        if replaced and not raised:
             raise RuntimeError("DeepSpeed Ulysses attention was replaced inside a prefix-sharing context")
 
 
@@ -1254,9 +1336,10 @@ def register_native_prefix_attention(cls: _ModuleType) -> _ModuleType:
 def register_prefix_sharing_model(cls: _ModuleType) -> _ModuleType:
     """Accept registered native attention inside ``cls``, a model verified end to end with prefix sharing.
 
-    A ``transformers`` model whose mixers include a registered native attention class shares prefixes only if it
-    contains a module of a registered model type: the attention layer being verified does not cover the model's own
-    forward (positions, masks, boundaries). Matched by exact type.
+    A ``transformers`` model whose mixers include a registered native attention class shares prefixes only if the
+    innermost ``PreTrainedModel`` around each such attention is itself a registered type: the attention layer being
+    verified does not cover the model's own forward (positions, masks, boundaries), and a sibling or nested model is
+    not covered by another's entry. Matched by exact type.
     """
     _PREFIX_SHARING_MODELS.add(cls)
     return cls
@@ -1265,13 +1348,24 @@ def register_prefix_sharing_model(cls: _ModuleType) -> _ModuleType:
 def _unverified_native_model(model: torch.nn.Module, mixers: list[torch.nn.Module]) -> str | None:
     from transformers import PreTrainedModel
 
-    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``; the outermost one inside it decides.
-    pretrained = next((m for m in model.modules() if isinstance(m, PreTrainedModel)), None)
-    if pretrained is None or not any(type(m) in _NATIVE_PREFIX_ATTENTION for m in mixers):
+    native = {id(m) for m in mixers if type(m) in _NATIVE_PREFIX_ATTENTION}
+    if not native:
         return None
-    if any(type(module) in _PREFIX_SHARING_MODELS for module in pretrained.modules()):
-        return None
-    return f"{type(pretrained).__name__} (model not yet verified end to end with prefix sharing)"
+    # A wrapper (``PeftModel``, an engine) is not a ``PreTrainedModel``. Each Arctic-Platform attention inside one is
+    # judged by its innermost ``PreTrainedModel``, which must be a registered type: neither a sibling model nor a
+    # draft/MTP model nested in a registered one can ride on another's entry. An attention outside any
+    # ``PreTrainedModel`` (a plain harness) is not checked, and ``using_layout`` must be entered on the whole model:
+    # on a submodule it sees only the ``PreTrainedModel`` ancestors inside that submodule.
+    innermost: dict[int, torch.nn.Module] = {}
+    pretrained = [m for m in model.modules() if isinstance(m, PreTrainedModel)]
+    for outer in sorted(pretrained, key=lambda m: sum(1 for _ in m.modules()), reverse=True):
+        for inner in outer.modules():
+            if id(inner) in native:
+                innermost[id(inner)] = outer
+    for owner in innermost.values():
+        if type(owner) not in _PREFIX_SHARING_MODELS:
+            return f"{type(owner).__name__} (model not yet verified end to end with prefix sharing)"
+    return None
 
 
 def register_hf_prefix_attention(*class_names: str) -> None:
@@ -1326,6 +1420,9 @@ def _prefix_continuation_blocker(module: torch.nn.Module, layout: PackedLayout |
     name = type(module).__name__
     check = _prefix_continuation_check(module)
     if check is not None:
+        installed = getattr(check, "installed_forward", None)
+        if installed is not None and getattr(module.__dict__.get("forward"), "__func__", None) is not installed:
+            return f"{name} (its forward was replaced after the prefix-continuation adapter was installed)"
         reason = check(layout)
         return None if reason is None else f"{name} ({reason})"
     if type(module) in _NATIVE_PREFIX_ATTENTION:
