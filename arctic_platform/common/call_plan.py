@@ -57,6 +57,8 @@ class CallPlanSettings:
     def __post_init__(self):
         if int(self.gradient_accumulation_steps) < 1:
             raise ValueError(f"gradient_accumulation_steps must be at least 1, got {self.gradient_accumulation_steps}")
+        if self.prefix_chunk is not None and int(self.prefix_chunk) <= 0:
+            raise ValueError(f"prefix_chunk must be positive, got {self.prefix_chunk}")
         if self.max_tokens_per_mb is not None and int(self.max_tokens_per_mb) <= 0:
             raise ValueError(f"max_tokens_per_mb must be positive, got {self.max_tokens_per_mb}")
 

@@ -61,6 +61,8 @@ def test_budget_is_the_job_budget_then_the_request_budget_then_gas_calls():
         call_budget(CallPlanSettings(), {"max_token_len_per_gpu": 0})
     with pytest.raises(ValueError, match="max_tokens_per_mb must be positive"):
         CallPlanSettings(max_tokens_per_mb=0)
+    with pytest.raises(ValueError, match="prefix_chunk must be positive"):
+        CallPlanSettings(prefix_sharing=True, prefix_chunk=0)
     with pytest.raises(ValueError, match="at least 1"):
         CallPlanSettings(gradient_accumulation_steps=0, max_tokens_per_mb=4096)
 

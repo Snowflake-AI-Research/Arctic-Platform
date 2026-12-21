@@ -167,7 +167,10 @@ def _units(
             raise ValueError("shared lengths need the prompt groups they belong to")
         return [_single(row) for row in range(n_rows)]
     if shared is None or len(shared) != len(prompt_groups):
-        raise ValueError("shared lengths must give one value per prompt group")
+        raise ValueError(
+            f"shared lengths must give one value per prompt group, got {None if shared is None else len(shared)} "
+            f"for {len(prompt_groups)} groups"
+        )
     covered = sorted(int(row) for rows in prompt_groups for row in rows)
     if covered != list(range(n_rows)):
         raise ValueError(f"prompt groups must partition rows [0, {n_rows}), got {list(map(list, prompt_groups))}")
@@ -437,7 +440,10 @@ def plan_calls(
     groups_of = [None] * n_shards if shard_prompt_groups is None else shard_prompt_groups
     shared_of = [None] * n_shards if shard_shared is None else shard_shared
     if len(groups_of) != n_shards or len(shared_of) != n_shards:
-        raise ValueError("shard_prompt_groups and shard_shared need one entry per shard")
+        raise ValueError(
+            f"shard_prompt_groups and shard_shared need one entry per shard, got {len(groups_of)} and {len(shared_of)}"
+            f" for {n_shards} shards"
+        )
     own = [
         plan_shard_calls(lengths, max_tokens_per_mb, prompt_groups=groups, shared=shared, min_calls=min_calls)
         for lengths, groups, shared in zip(shard_lengths, groups_of, shared_of)
