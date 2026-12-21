@@ -760,6 +760,22 @@ def test_muse_glimmer_lora_end_to_end_via_dense_model_spec_and_export(tmp_path):
     adapter_dir = save_lora_adapter(adapter.inner, tmp_path / "lora_adapter")
     assert (adapter_dir / "adapter_config.json").is_file()
 
+    # Streaming full merged HF checkpoint export through adapter.save_pretrained(...) must also strip LoRA keys
+    # and reload cleanly into a plain non-PEFT contract model matching the live PEFT logits.
+    merged_dir = tmp_path / "merged_hf"
+    adapter.save_pretrained(merged_dir, max_shard_bytes=16384)
+    reloaded = build_model(
+        ModelSpec(model_path_or_name=str(merged_dir), dtype="float32", loader="model_contract"),
+        parallel_groups={"device": torch.device("cpu")},
+    ).model
+    with torch.no_grad():
+        torch.testing.assert_close(
+            reloaded(input_ids=ids, position_ids=pos).logits,
+            adapter(input_ids=ids, position_ids=pos).logits,
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
 
 def test_muse_glimmer_multimodal_inputs_embeds_and_vision_encoder(tmp_path):
     """ContractModelAdapter and MuseGlimmer accept ``inputs_embeds`` and scatter ``VisionEncoder.encode_media``

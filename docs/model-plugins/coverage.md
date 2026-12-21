@@ -1,6 +1,6 @@
 # Model plugin coverage of the built-in implementations
 
-How much of each built-in model implementation in `arctic_platform/model/implementations` (main @ `75cd04e`, 13 implementations) could be delivered as a customer model plugin under contract draft 1.1 ([spec](spec.md)), and what each one is missing. Median coverage: **75%** with the current contract (70% at survey time).
+How much of each built-in model implementation in `arctic_platform/model/implementations` (main @ `75cd04e`, 13 implementations) could be delivered as a customer model plugin under contract draft 1.1 ([spec](spec.md); see [feature-coverage.md](feature-coverage.md) for the code-backed production feature-readiness deep dive), and what each one is missing. Median coverage: **75%** with the current contract (70% at survey time).
 
 ## What the survey shows
 

@@ -5,6 +5,7 @@
 | Status | **Draft for review and sign-off.** Interfaces may change until contract 1.0 is frozen. |
 | Contract version | 1.1 (draft) |
 | Reference implementation | [`arctic_platform/model_plugin/`](../../arctic_platform/model_plugin/) |
+| Companion docs | [Production feature-coverage deep dive](feature-coverage.md) · [First-party onboarding & benchmarks](first-party-onboarding.md) · [Built-in architecture survey](coverage.md) |
 | Example plugins | [`examples/model_plugins/olmo2/`](../../examples/model_plugins/olmo2/): the minimal dense plugin, the template to start from (§3)<br/>[`examples/model_plugins/olmoe/`](../../examples/model_plugins/olmoe/): the same plus mixture of experts, expert parallelism, router replay and converters (§14.1)<br/>[`examples/model_plugins/lfm2/`](../../examples/model_plugins/lfm2/): a new layer type, a gated short convolution, and tied embeddings (§14.2)<br/>[`examples/model_plugins/gpt_oss/`](../../examples/model_plugins/gpt_oss/): mixture of experts with the plugin's own attention core, learned sinks (§14.3)<br/>[`examples/model_plugins/toy_hybrid_moe/`](../../examples/model_plugins/toy_hybrid_moe/): every part of the contract, including new layer types and a custom vLLM model (§14.4) |
 
 These examples, and the trainer models they implement, are new to the platform. All but the toy are served by vLLM's

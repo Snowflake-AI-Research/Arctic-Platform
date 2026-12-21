@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | **Proposal + production integration** (validated end-to-end on `meta-models/Muse-Glimmer-30B` up to 256K context on 8×H200 — full-param, LoRA, streaming export, chat/multimodal serving) |
-| Builds on | [Model plugin specification (draft 1.1)](spec.md) · [Built-in coverage survey](coverage.md) |
+| Builds on | [Model plugin specification (draft 1.1)](spec.md) · [Production feature-coverage deep dive](feature-coverage.md) · [Built-in architecture survey](coverage.md) |
 | Reference 1P model | [`arctic_platform/model/implementations/muse_glimmer/`](../../arctic_platform/model/implementations/muse_glimmer/) |
 | Production bridge | [`arctic_platform/model/loaders/contract.py`](../../arctic_platform/model/loaders/contract.py) (`ContractModelAdapter`, `WeightExportContract`) |
 | Agent skill | [`.agents/skills/onboard-model/SKILL.md`](../../.agents/skills/onboard-model/SKILL.md) |

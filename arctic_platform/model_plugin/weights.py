@@ -244,7 +244,8 @@ def save_hf_checkpoint(
         is_writer = True
 
     path = Path(path)
-    passthrough_files: dict[str, str] = dict(getattr(model, PASSTHROUGH_ATTR, {}))
+    base_model = model.get_base_model() if callable(getattr(model, "get_base_model", None)) else model
+    passthrough_files: dict[str, str] = dict(getattr(base_model, PASSTHROUGH_ATTR, {}))
     stamp = checkpoint_stamp(plugin)
 
     # When exporting in-place over the directory holding pass-through source files, read them before overwriting.
@@ -289,7 +290,13 @@ def save_hf_checkpoint(
         shard_bytes += nbytes
         total_bytes += nbytes
 
-    for name, tensor in iter_hf_weights(model, plugin, for_sampler=False, ep_group=ep_group):
+    if callable(getattr(model, "merge_adapter", None)) and callable(getattr(model, "unmerge_adapter", None)):
+        from arctic_platform.model_plugin.peft import iter_merged_hf_weights
+
+        weight_iter = iter_merged_hf_weights(model, plugin, for_sampler=False, ep_group=ep_group)
+    else:
+        weight_iter = iter_hf_weights(model, plugin, for_sampler=False, ep_group=ep_group)
+    for name, tensor in weight_iter:
         if is_writer:
             _push(name, tensor)
     if not is_writer:
@@ -327,7 +334,7 @@ def save_hf_checkpoint(
         (path / INDEX_FILE).write_text(json.dumps(index, indent=2) + "\n")
     # Later exports copy pass-through tensors from this one, so the source checkpoint need not outlive the run.
     setattr(
-        model,
+        base_model,
         PASSTHROUGH_ATTR,
         {name: str(path / weight_map[name]) for name in passthrough_files},
     )
