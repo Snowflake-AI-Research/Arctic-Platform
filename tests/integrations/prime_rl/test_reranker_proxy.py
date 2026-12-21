@@ -224,6 +224,24 @@ def test_a_rerank_client_payload_is_scored_in_one_cortex_request():
     assert body["usage"]["total_tokens"] == sum(map(len, prompts))
 
 
+def test_a_split_call_scores_as_one_request():
+    sampler = FakeCortexSampler()
+    documents = DOCS + ["Lyon is in France.", "Paris, Texas."]
+
+    async def roundtrip():
+        async with ProxyServer(sampler) as server:
+            server.proxy.reranker.max_prompts_per_request = 4
+            return server, *(await post(server, client_payload("What is the capital of France?", documents, 0)))
+
+    server, status, body = asyncio.run(roundtrip())
+    assert status == 200
+    assert [len(prompts) for prompts, _, _ in sampler.calls] == [4, 2]
+    for item in body["results"]:
+        assert item["relevance_score"] == pytest.approx(
+            expected_score(server, "What is the capital of France?", documents[item["index"]]), abs=1e-12
+        )
+
+
 def test_prompts_render_as_the_model_card():
     renderer = RerankRenderer(FakeTokenizer(), CHAT_TEMPLATE.read_text())
     query, document = "How do I create a stream?", "CREATE STREAM s ON TABLE t;"
@@ -363,13 +381,16 @@ def test_job_body_serves_the_staged_weights_with_an_fp32_lm_head():
     assert body["hardware"] == "H200"
     assert body["idle_timeout_seconds"] == 3600
     assert body["comment"] == "rerank-test"
+    # bf16 by default: the checkpoint's own dtype, as vLLM serves it by default.
     assert "extra_engine_kwargs" not in inference["vllm_config"]
 
-    fp32 = reranker.model_copy(update={"dtype": "float32", "vllm_config": {"extra_engine_kwargs": {"seed": 1}}})
+    fp32 = reranker.model_copy(
+        update={"dtype": "float32", "vllm_config": {"extra_engine_kwargs": {"max_num_batched_tokens": 32768}}}
+    )
     vllm_config = reranker_job_body(CortexConfig(idle_timeout_seconds=3600), fp32)["sub_job_configs"][0][
         "inference_config"
     ]["vllm_config"]
-    assert vllm_config["extra_engine_kwargs"] == {"seed": 1, "dtype": "float32"}
+    assert vllm_config["extra_engine_kwargs"] == {"max_num_batched_tokens": 32768, "dtype": "float32"}
 
 
 def test_config_needs_exactly_one_job_source():

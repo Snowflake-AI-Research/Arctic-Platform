@@ -27,7 +27,8 @@ position (``logprob_token_ids``), and computes the score from them. Top-k log-pr
 irrelevant document "yes" is usually far outside the top 20. The job must run with the fp32 LM head:
 bf16 logits are 0.06-0.125 apart at the magnitudes involved, up to about 0.025 in score.
 
-One rerank call is one Cortex generate request with one prompt per document.
+One rerank call is one Cortex generate request with one prompt per document (or several, sent together, with
+``max_prompts_per_request``); at most ``max_concurrency`` calls are in flight, the rest wait in arrival order.
 """
 
 import asyncio
@@ -105,12 +106,21 @@ class CortexRerankerConfig(BaseConfig):
     """Compute the created job's logits in fp32. Without it scores drift by up to about 0.025."""
 
     dtype: str | None = None
-    """Engine dtype of the created job. None runs the checkpoint's bf16, as vLLM serves the reranker (scores
-    within about 0.02 of an fp32 model); ``float32`` comes about ten times closer at about a third of the
-    throughput. The sampling sub-job's own ``dtype`` does not reach the engine."""
+    """Engine dtype of the created job (vLLM's ``dtype``). None runs the checkpoint's own bf16, as
+    vLLM serves the reranker by default. ``float32`` scores about 10x closer to an fp32 model
+    (within about 6e-3, against 0.07) at about a third of the throughput. The sampling sub-job's own
+    ``dtype`` does not reach the engine."""
 
     max_concurrency: int = Field(32, ge=1)
     """Rerank calls the proxy keeps in flight on the sampling job."""
+
+    max_prompts_per_request: int | None = Field(None, ge=1)
+    """Split a rerank call into Cortex generate requests of at most this many prompts, sent together.
+    None sends one request per call."""
+
+    poll_interval: float | None = Field(None, gt=0)
+    """Seconds before the first poll of a generate request; later polls back off 1.25x up to 6 s. None keeps
+    the Cortex transport's 0.5 s. A call takes 0.3-2 s, so the first polls set most of its latency."""
 
     comment: str | None = None
     """Comment on the created job, to find it in job listings."""
@@ -314,16 +324,24 @@ class RerankerProxy:
         # The engine's default logprobs_mode (raw_logprobs) reports these before any sampling parameter.
         return {"max_tokens": 1, "temperature": 1.0, "logprob_token_ids": [self.renderer.yes, self.renderer.no]}
 
-    async def score_ids(self, prompts: list[list[int]]) -> list[float]:
-        """The score of every rendered prompt, from one Cortex generate request."""
-        async with self.slots, self.activity.request():
-            params = self.score_params
-            results = await self.sampler.generate(
-                prompts, sampling_params=[dict(params) for _ in prompts], routing_key=[None] * len(prompts)
-            )
+    async def _generate(self, prompts: list[list[int]]) -> list[dict]:
+        params = self.score_params
+        results = await self.sampler.generate(
+            prompts, sampling_params=[dict(params) for _ in prompts], routing_key=[None] * len(prompts)
+        )
         if len(results) != len(prompts):
             raise RuntimeError(f"Cortex generate returned {len(results)} results for {len(prompts)} prompts")
-        return [next_token_score(result, self.renderer.yes, self.renderer.no) for result in results]
+        return results
+
+    async def score_ids(self, prompts: list[list[int]]) -> list[float]:
+        """The score of every rendered prompt, from one Cortex generate request (or several of at most
+        ``max_prompts_per_request`` prompts)."""
+        size = self.reranker.max_prompts_per_request or len(prompts)
+        async with self.slots, self.activity.request():
+            parts = await asyncio.gather(
+                *(self._generate(prompts[start : start + size]) for start in range(0, len(prompts), size))
+            )
+        return [next_token_score(result, self.renderer.yes, self.renderer.no) for part in parts for result in part]
 
     def prompts(self, body: dict[str, Any]) -> tuple[list[str], list[list[int]]]:
         query = body.get("query")
@@ -438,6 +456,8 @@ class RerankerProxy:
         )
         self.logger.info(f"Attaching reranker {self.reranker.name} to Cortex sub-job {client_config.sampling_job_id}")
         self.sampler = await asyncio.to_thread(AsyncArcticRLClient, client_config)
+        if self.reranker.poll_interval is not None:
+            self.sampler.transport.poll_interval = self.reranker.poll_interval
 
     async def _cancel_created_job(self) -> None:
         if self.created_job_id is None or self.config.cortex.keep_job:
