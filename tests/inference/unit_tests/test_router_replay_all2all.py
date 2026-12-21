@@ -503,29 +503,47 @@ def test_empty_whole_capture_keeps_legacy_nccl_schedule(legacy_role):
         assert nccl._recv_values == []
 
 
+
+class _SendStream:
+    """A send stream whose NCCL sends read their buffer only when the stream gets past them.
+
+    A send is queued; synchronizing an event recorded on this stream reads every send queued before it, so a buffer
+    overwritten before its round's event is synchronized goes out with the overwritten bytes.
+    """
+
+    def __init__(self):
+        self.queued, self.read = [], 0
+        self.wire = []
+
+    def synchronize(self):
+        self.read_to(len(self.queued))
+
+    def wait_event(self, event):
+        pass
+
+    def read_to(self, n):
+        for i in range(self.read, n):
+            dst, tensor = self.queued[i]
+            self.wire.append((dst, tensor.clone()))
+            self.queued[i] = None  # a finished send no longer holds its buffer
+        self.read = max(self.read, n)
+
+
+class _StreamNCCL(_FakeNCCL):
+    def send(self, tensor, dst, stream=None):
+        stream.queued.append((dst, tensor))
+        self.ops_per_fuse[-1].append(("send", dst, tensor.numel()))
+
+
 @pytest.fixture
 def host_staging(monkeypatch):
     """A staged send's CUDA streams, events, pinned chunks and device buffers, run on the host.
 
-    ``allocations`` counts the device buffers allocated; ``live_bytes()`` is the bytes of them still alive.
+    The copy stream runs at once; the send stream is a ``_SendStream``. ``allocations`` counts device buffers,
+    ``peak`` is the most bytes of them alive at once and ``live_bytes()`` those alive now.
     """
-
-    class _Stream:
-        def synchronize(self):
-            pass
-
-        def wait_event(self, event):
-            pass
-
-    class _Event:
-        def record(self, stream=None):
-            pass
-
-        def synchronize(self):
-            pass
-
     empty, live = torch.empty, weakref.WeakSet()
-    state = SimpleNamespace(allocations=0, live_bytes=lambda: sum(t.nbytes for t in live))
+    state = SimpleNamespace(peak=0, allocations=0, free=1 << 30, live_bytes=lambda: sum(t.nbytes for t in live))
 
     def on_device(*args, device=None, **kwargs):
         if device is None or torch.device(device).type != "cuda":
@@ -533,52 +551,84 @@ def host_staging(monkeypatch):
         buf = empty(*args, **kwargs)
         live.add(buf)
         state.allocations += 1
+        state.peak = max(state.peak, state.live_bytes())
         return buf
 
-    stream = _Stream()
+    class _CopyStream:
+        def synchronize(self):
+            pass
+
+    class _Event:
+        def record(self, stream=None):
+            self.stream, self.at = stream, len(stream.queued) if isinstance(stream, _SendStream) else 0
+
+        def synchronize(self):
+            if isinstance(self.stream, _SendStream):
+                self.stream.read_to(self.at)
+
+    send_stream = _SendStream()
     monkeypatch.setattr(torch, "empty", on_device)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: stream)
-    monkeypatch.setattr(torch.cuda, "Stream", lambda *_a, **_k: stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: send_stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *_a, **_k: _CopyStream())
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "Event", _Event)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a: (1 << 30, 1 << 31))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a: (state.free, 1 << 31))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a: 0)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *_a: 0)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None, raising=False)
     monkeypatch.setattr(all2all, "_pinned_host_buffer", lambda nbytes: torch.zeros(nbytes, dtype=torch.uint8))
     monkeypatch.setattr(all2all, "_PINNED_CHUNK_BYTES", 8)  # several chunk flushes per round
+    state.send_stream = send_stream
     return state
 
 
-def _staged_send(captures, budget):
-    """Send ``captures`` from a host TX cache through a sender whose NCCL device is ``cuda:0``."""
+def _staged_send(staging, lengths, budget):
+    """Send captures of ``lengths`` positions (4 bytes each) from a host TX cache through a sender whose NCCL device
+    is ``cuda:0``; returns the captures in send order and what left on the wire, in order."""
+    captures = {
+        f"rr1:{i}": (torch.arange(n * 4) + 11 * i).to(torch.uint8).reshape(n, 2, 2) for i, n in enumerate(lengths)
+    }
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
     for sid, capture in captures.items():
         tx.put(sid, capture)
-    sender = _group("sender", 1, [_receiver(0, list(captures)), _sender(1, [])], device="cuda:0", staging_bytes=budget)
+    peers = [_receiver(0, list(captures)), _sender(1, [])]
+    sender = _group("sender", 1, peers, _StreamNCCL(), device="cuda:0", staging_bytes=budget)
     assert sender.send(tx) == {"tensors_sent": len(captures)}
-    return sender
+    wire = [tensor.reshape(-1).tolist() for _, tensor in staging.send_stream.wire]
+    return [capture.reshape(-1).tolist() for capture in captures.values()], wire, sender
 
 
 def test_a_staged_send_reuses_two_device_buffers_however_many_rounds_it_sends(host_staging):
-    captures = {f"rr1:{i}": torch.full((4, 2, 2), i, dtype=torch.uint8) for i in range(8)}
-    sender = _staged_send(captures, budget=32)
+    captures, wire, sender = _staged_send(host_staging, [4] * 8, budget=32)
 
     assert sender.stats()["n_rounds"] == 4  # two 16-byte captures per round
     assert host_staging.allocations == 2  # one buffer per pipeline slot, not one per round
     assert host_staging.live_bytes() == 0  # and the send hands both back
-    assert [wire.reshape(-1).tolist() for _, wire in sender.nccl.sent] == [
-        capture.reshape(-1).tolist() for capture in captures.values()
-    ]
+    assert wire == captures  # no round's buffer was overwritten before its send was read
 
 
-def test_staged_rounds_of_different_sizes_leave_exact_through_reused_buffers(host_staging):
-    lengths = [1, 4, 2, 4, 1, 3, 4, 2, 1]  # rounds shrink and grow, so a reused buffer is sliced and regrown
-    captures = {
-        f"rr1:{i}": (torch.arange(n * 4) + 11 * i).to(torch.uint8).reshape(n, 2, 2) for i, n in enumerate(lengths)
-    }
-    sender = _staged_send(captures, budget=24)
+def _per_round_peak(sender, limit):
+    """The device bytes the per-round allocation held at most: two adjacent rounds while they fit the limit, else
+    each round alone (the send waits for the first)."""
+    sizes = [sum(n for _, _, n in ops) for ops in sender.nccl.ops_per_fuse]
+    pairs = [a + b if a + b <= limit else max(a, b) for a, b in zip(sizes, sizes[1:])]
+    return max(pairs or sizes)
 
-    sent = {i: wire.reshape(-1).tolist() for i, (_, wire) in enumerate(sender.nccl.sent)}
-    assert sent == {i: capture.reshape(-1).tolist() for i, capture in enumerate(captures.values())}
+
+@pytest.mark.parametrize(
+    ("lengths", "budget", "free"),
+    [
+        ([1, 4, 2, 4, 1, 3, 4, 2, 1], 24, 1 << 30),  # rounds shrink and grow: buffers are sliced and regrown
+        ([16, 16, 24], 96, 1 << 30),  # rounds of 64, 64, 96 bytes: the 96-byte round replaces a 64-byte buffer
+        ([24, 24], 64, 1 << 30),  # two captures over the budget: each is sent alone
+        ([24, 10, 16, 24], 80, 1 << 30),  # a slot keeps 96 bytes while it stages 64: the next pair must not overlap
+        ([24, 24], 96, 128),  # free memory, not the budget, keeps two 96-byte rounds apart
+    ],
+)
+def test_staged_rounds_leave_exact_and_never_hold_more_than_per_round_buffers_did(host_staging, lengths, budget, free):
+    host_staging.free = free
+    captures, wire, sender = _staged_send(host_staging, lengths, budget)
+
+    assert wire == captures
+    assert host_staging.peak <= _per_round_peak(sender, min(2 * budget, free))
