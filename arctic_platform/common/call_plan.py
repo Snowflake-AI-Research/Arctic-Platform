@@ -57,16 +57,20 @@ class CallPlanSettings:
     def __post_init__(self):
         if int(self.gradient_accumulation_steps) < 1:
             raise ValueError(f"gradient_accumulation_steps must be at least 1, got {self.gradient_accumulation_steps}")
+        if self.max_tokens_per_mb is not None and int(self.max_tokens_per_mb) <= 0:
+            raise ValueError(f"max_tokens_per_mb must be positive, got {self.max_tokens_per_mb}")
 
 
 def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], int]:
     """``(max_tokens_per_mb, min_calls)`` for one request; a ``None`` budget plans ``min_calls`` calls."""
-    for budget in (settings.max_tokens_per_mb, meta.get("max_token_len_per_gpu")):
-        if budget is not None:
-            if int(budget) <= 0:
-                raise ValueError(f"a model call's token budget must be positive, got {budget}")
-            return int(budget), 0
-    return None, int(settings.gradient_accumulation_steps)
+    if settings.max_tokens_per_mb is not None:
+        return int(settings.max_tokens_per_mb), 0
+    budget = meta.get("max_token_len_per_gpu")
+    if budget is None:
+        return None, int(settings.gradient_accumulation_steps)
+    if int(budget) <= 0:
+        raise ValueError(f"max_token_len_per_gpu must be positive, got {budget}")
+    return int(budget), 0
 
 
 def first_weighted_positions(batch: dict) -> Optional[list[int]]:
