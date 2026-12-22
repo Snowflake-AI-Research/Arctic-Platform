@@ -53,6 +53,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
     from arctic_platform.inference.vllm.layer_digest import ensure_layer_digest
     from arctic_platform.inference.vllm.mamba_batch_invariance import ensure_mamba_batch_invariance
+    from arctic_platform.inference.vllm.inkling2_batch_invariance import ensure_inkling2_batch_invariance
     from arctic_platform.inference.vllm.qwen4_batch_invariance import ensure_qwen4_batch_invariance
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
     from arctic_platform.inference.vllm.moe_tile_configs import ensure_moe_stock_tile_configs
@@ -95,6 +96,7 @@ def apply_required_vllm_patches() -> None:
         ensure_gdn_batch_invariance,
         ensure_mamba_batch_invariance,
         ensure_qwen4_batch_invariance,
+        ensure_inkling2_batch_invariance,
         ensure_moe_stock_tile_configs,
         ensure_cublaslt_linear,
         ensure_aligned_prefill_chunks,
