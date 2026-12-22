@@ -87,12 +87,25 @@ def hub_mode() -> bool:
 
 
 def hub_settings(cfg: Any) -> HubSettings:
+    cap = _positive_env("HARBOR_MAX_CONCURRENT_ROLLOUTS", int)
     return HubSettings(
         model_name=cfg.trainer.policy.model.path,
         organization=os.environ.get("HARBOR_HUB_ORG") or None,
         agent=os.environ.get("HARBOR_AGENT") or DEFAULT_HUB_AGENT,
         max_turns=int(cfg.generator.max_turns),
+        agent_timeout_multiplier=_positive_env("HARBOR_AGENT_TIMEOUT_MULTIPLIER", float),
+        **({"max_concurrent_rollouts": cap} if cap is not None else {}),
     )
+
+
+def _positive_env(name: str, kind: type) -> Any:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    value = kind(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
 
 
 def _prepare_task_fn() -> Any:
@@ -139,6 +152,7 @@ def _experiment_cls():
                 model_name=cfg.trainer.policy.model.path,
                 max_model_len=max_model_len,
                 default_max_tokens=cfg.generator.sampling_params.max_generate_length,
+                template_kwargs=dict(cfg.generator.chat_template_kwargs or {}),
             )
             self.sampling_proxy.start()
             if hub_mode():

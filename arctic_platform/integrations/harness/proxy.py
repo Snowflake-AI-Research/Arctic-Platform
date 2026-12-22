@@ -85,8 +85,11 @@ class ChatCompletionsProxy:
         host: str = "127.0.0.1",
         port: int = 0,
         parse_tool_calls: Callable[[str], tuple[str | None, list[dict[str, Any]]]] | None = None,
+        template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self._generate_fn = generate_fn
+        # Chat template arguments for agents that can't send ``chat_template_kwargs``; a request's own win.
+        self._template_kwargs = dict(template_kwargs or {})
         self._tokenizer = tokenizer
         self._model_name = model_name
         self._max_model_len = max_model_len
@@ -139,7 +142,9 @@ class ChatCompletionsProxy:
         app.router.add_get("/health", self._health)
         app.router.add_get("/v1/models", self._models)
         app.router.add_get("/r/{routing_key}/v1/models", self._models)
-        self._runner = web.AppRunner(app, access_log=None)
+        # An agent that gives up on a turn (its own timeout, a cancelled rollout) cancels the generation, so the
+        # sampler isn't left decoding for nobody and the undelivered turn isn't recorded.
+        self._runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
@@ -222,8 +227,11 @@ class ChatCompletionsProxy:
         return self._tokenizer.encode(text, add_special_tokens=False)
 
     def sampling_params(self, body: dict[str, Any], prompt_len: int) -> dict[str, Any]:
+        # The trainer's per-turn budget also caps what an agent asks for; it bounds the sequences trained on, and a
+        # turn the agent abandons keeps decoding on the sampler until it ends.
         requested = body.get("max_completion_tokens") or body.get("max_tokens") or self._default_max_tokens
-        params: dict[str, Any] = dict(max_tokens=min(int(requested), self._max_model_len - prompt_len))
+        max_tokens = min(int(requested), self._default_max_tokens, self._max_model_len - prompt_len)
+        params: dict[str, Any] = dict(max_tokens=max_tokens)
         for key in ("temperature", "top_p", "top_k", "stop", "seed"):
             if body.get(key) is not None:
                 params[key] = body[key]
@@ -238,6 +246,8 @@ class ChatCompletionsProxy:
             return _error(400, "only n=1 is supported")
         if "messages" not in body:
             return _error(400, "messages is required")
+        if self._template_kwargs:
+            body["chat_template_kwargs"] = {**self._template_kwargs, **(body.get("chat_template_kwargs") or {})}
 
         routing_key = request.match_info.get("routing_key") or "_default"
         async with self._key_lock(routing_key):

@@ -31,6 +31,7 @@ from aiohttp import web
 from arctic_platform.integrations.harbor.hub import HarborHubGenerator
 from arctic_platform.integrations.harbor.hub import HubError
 from arctic_platform.integrations.harbor.hub import HubSettings
+from arctic_platform.integrations.harbor.hub import _Slots
 from arctic_platform.integrations.harbor.hub import job_config
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import relative_target
@@ -376,6 +377,85 @@ def test_a_job_hub_refuses_fails_the_step_without_reruns(proxy, tmp_path):
     assert hub.submits == 2
 
 
+def test_an_agent_that_hangs_up_cancels_its_generation():
+    started, cancelled = threading.Event(), threading.Event()
+
+    async def generate(prompt_ids, params, routing_key):
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    server = ChatCompletionsProxy(
+        generate_fn=generate, tokenizer=_Tokenizer(), model_name="m", max_model_len=4096, default_max_tokens=64
+    )
+    server.start()
+    try:
+        key = server.issue("r1")
+
+        async def hang_up():
+            import aiohttp
+
+            async with aiohttp.ClientSession() as session:
+                request = session.post(
+                    f"{server.url_for('r1')}/chat/completions",
+                    json=dict(messages=[dict(role="user", content="hi")], stream=True),
+                    headers=dict(Authorization=f"Bearer {key}"),
+                )
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(request, timeout=0.5)
+
+        asyncio.run(hang_up())
+        assert started.wait(5) and cancelled.wait(5)
+        assert server.episodes("r1") == []
+    finally:
+        server.stop()
+
+
+def test_the_proxy_fills_in_template_arguments_the_agent_left_out():
+    seen = []
+
+    class Recording(_Tokenizer):
+        def apply_chat_template(self, messages, **kwargs):
+            seen.append({k: v for k, v in kwargs.items() if k == "enable_thinking"})
+            return super().apply_chat_template(messages, **kwargs)
+
+    async def generate(prompt_ids, params, routing_key):
+        return dict(token_ids=[ord("x")], finish_reason="stop")
+
+    server = ChatCompletionsProxy(
+        generate_fn=generate,
+        tokenizer=Recording(),
+        model_name="m",
+        max_model_len=4096,
+        default_max_tokens=64,
+        template_kwargs=dict(enable_thinking=False),
+    )
+    server.start()
+    try:
+        key = server.issue("r1")
+
+        async def ask(body):
+            import aiohttp
+
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{server.url_for('r1')}/chat/completions", json=body, headers=dict(Authorization=f"Bearer {key}")
+                ) as response:
+                    assert response.status == 200
+
+        hi = [dict(role="user", content="hi")]
+        asyncio.run(ask(dict(messages=hi)))
+        assert seen and all(s == dict(enable_thinking=False) for s in seen)
+        seen.clear()
+        asyncio.run(ask(dict(messages=hi, chat_template_kwargs=dict(enable_thinking=True))))
+        assert seen and all(s == dict(enable_thinking=True) for s in seen)
+    finally:
+        server.stop()
+
+
 def test_close_cancels_unfinished_jobs(proxy, tmp_path):
     hub = FakeHub(["hang", "hang"])
     generator = _generator(proxy, hub, tmp_path)
@@ -444,6 +524,30 @@ def test_job_config_matches_the_hub_wire_format():
         n_concurrent_trials=4,
         retry=dict(max_retries=0),
     )
+
+
+def test_jobs_wait_for_room_under_the_rollout_cap():
+    slots, running, seen = _Slots(8), [0], []
+
+    async def job(n):
+        async with slots.hold(n):
+            running[0] += n
+            seen.append((n, running[0]))
+            await asyncio.sleep(0.01)
+            running[0] -= n
+
+    async def main():
+        await asyncio.gather(*(job(4) for _ in range(6)), job(12))
+
+    asyncio.run(main())
+    assert max(r for n, r in seen if n == 4) == 8
+    assert [r for n, r in seen if n == 12] == [12]  # too big for the cap, so it ran alone
+
+
+def test_job_config_scales_the_agent_timeout_only_when_asked():
+    settings = HubSettings(model_name="m", agent_timeout_multiplier=4.0)
+    assert job_config(settings, "a/x", 1)["agent_timeout_multiplier"] == 4.0
+    assert "agent_timeout_multiplier" not in job_config(HubSettings(model_name="m"), "a/x", 1)
 
 
 @pytest.mark.parametrize("target", ["https://evil/v1", "//evil/v1", "/v1/../admin", "v1/chat"])

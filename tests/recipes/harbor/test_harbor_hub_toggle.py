@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -39,6 +40,19 @@ def test_downloaded_registry_tasks_can_run_in_either_mode(tmp_path: Path) -> Non
     assert rows.loc["fix-git", "harbor_hub_task"] == "terminal-bench/fix-git"
     assert rows.loc["fix-git", "harbor_task_dir"] == str(published)
     assert pd.isna(rows.loc["my-task", "harbor_hub_task"])
+
+
+def test_held_out_hub_tasks_are_evaluated_and_never_trained(monkeypatch) -> None:
+    prep = _load_prepare_data()
+    published = [dict(task=f"org/t{i}", ref=f"sha256:{i}") for i in range(20)]
+    monkeypatch.setattr(prep, "hub_dataset_tasks", lambda dataset: list(published))
+    train, val = prep.build_hub("org/set", num_eval_tasks=5, num_train_tasks=8, seed=3)
+    assert len(val) == 5 and len(train) == 8
+    assert not set(val["harbor_hub_task"]) & set(train["harbor_hub_task"])
+    again, _ = prep.build_hub("org/set", num_eval_tasks=5, num_train_tasks=8, seed=3)
+    assert list(again["harbor_hub_task"]) == list(train["harbor_hub_task"])
+    with pytest.raises(SystemExit, match="not both"):
+        prep.build_hub("org/set", "org/other", num_eval_tasks=5)
 
 
 def test_hub_tasks_come_from_every_data_file(tmp_path: Path) -> None:
@@ -88,6 +102,18 @@ def test_hub_mode_refuses_settings_it_cannot_honor(monkeypatch, name, value, mes
     assert entrypoint.hub_mode()
     with pytest.raises(SystemExit, match=message):
         entrypoint.check_harbor_env()
+
+
+def test_hub_runs_cap_rollouts_in_flight_unless_told_otherwise(monkeypatch) -> None:
+    cfg = SimpleNamespace(
+        trainer=SimpleNamespace(policy=SimpleNamespace(model=SimpleNamespace(path="Qwen/Qwen3.5-4B"))),
+        generator=SimpleNamespace(max_turns=4),
+    )
+    for unset in ("HARBOR_MAX_CONCURRENT_ROLLOUTS", "HARBOR_AGENT_TIMEOUT_MULTIPLIER", "HARBOR_AGENT"):
+        monkeypatch.delenv(unset, raising=False)
+    assert entrypoint.hub_settings(cfg).max_concurrent_rollouts == 64
+    monkeypatch.setenv("HARBOR_MAX_CONCURRENT_ROLLOUTS", "16")
+    assert entrypoint.hub_settings(cfg).max_concurrent_rollouts == 16
 
 
 def test_hub_mode_accepts_a_registered_agent(monkeypatch) -> None:
