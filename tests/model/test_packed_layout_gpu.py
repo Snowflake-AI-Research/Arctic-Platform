@@ -19,6 +19,10 @@ Two rows share a 5-token prefix. Each attention module runs once on the packed l
 and once row by row; continuation outputs, parameter gradients and the shared root's hidden gradient (the sum of
 both rows' prefix gradients) must agree within bf16 noise. A kernel whose package is not installed skips its
 cases; one that is installed but broken fails them.
+
+Hugging Face Qwen3 and Qwen3-MoE run through transformers' own ``flash_attention_forward`` on the same kernels, with
+the prefix K/V gather of ``_hf_prefix_attention_fn``: share-on, share-off and row-by-row runs must agree, and the
+same model with the gather disabled must not.
 """
 
 from importlib.metadata import PackageNotFoundError
@@ -26,10 +30,16 @@ from importlib.metadata import version as installed_version
 
 import pytest
 import torch
+from transformers import Qwen3Config
+from transformers import Qwen3ForCausalLM
+from transformers import Qwen3MoeConfig
+from transformers import Qwen3MoeForCausalLM
 
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import layout as layout_module
+from arctic_platform.common.packing import pack_with_layout
 from arctic_platform.common.packing import using_layout
+from arctic_platform.common.packing.layout import unshared_groups
 from arctic_platform.model.implementations.afmoe.modeling_afmoe import AfmoeAttentionConfig
 from arctic_platform.model.implementations.afmoe.modeling_afmoe import AfmoeFlashAttention
 from arctic_platform.model.implementations.layers.attn import AttentionConfig
@@ -166,3 +176,152 @@ def test_real_flash_prefix_continuation_matches_per_row(kind, version, sliding_w
     assert _relative_error(packed_hidden_grad[0, :PROMPT_LEN], root_want) < SUMMED_GRAD_REL
     assert packed_hidden_grad[1, :PROMPT_LEN].abs().max() == 0  # the root's gradient lands on the group's first row
     assert _relative_error(packed_hidden_grad[:, PROMPT_LEN:], ref_hidden_grad[:, PROMPT_LEN:]) < CONTINUATION_GRAD_REL
+
+
+HF_VOCAB = 64
+HF_LENGTHS = [9, 8, 10, 7]  # rows 0-2 share a PROMPT_LEN-token prompt; row 3 is its own group
+HF_GROUPS = [[0, 1, 2], [3]]
+HF_IMPLEMENTATIONS = {2: "flash_attention_2", 3: "flash_attention_3", 4: "flash_attention_4"}
+# bf16 model, float32 log-probs and loss. Measured on H200 for FA2/3/4, Qwen3 and Qwen3-MoE: share-off and share-on
+# log-probs are bit-identical to the per-row run, and parameter gradients are within 6.6e-3 relative, because the
+# runs sum bf16 gradients in another order. Disabling the prefix gather moved log-probs by 4.5 to 5.4 and gradients
+# by more than 150% relative.
+HF_LOGPROB_ATOL = 1e-3
+HF_GRAD_REL = 2e-2
+HF_BROKEN_LOGPROB_MIN = 1.0
+# At transformers' default 0.02 the logits are near uniform and disabling the gather moved log-probs by only 0.36 to
+# 0.64; 0.2 gives O(1) logits.
+HF_INIT_RANGE = 0.2
+
+
+def _hf_batch(device):
+    width = max(HF_LENGTHS)
+    ids = torch.randint(1, HF_VOCAB, (len(HF_LENGTHS), width))
+    mask = torch.zeros(len(HF_LENGTHS), width, dtype=torch.long)
+    for row, length in enumerate(HF_LENGTHS):
+        mask[row, :length] = 1
+    ids[1:3, :PROMPT_LEN] = ids[0, :PROMPT_LEN]
+    ids = ids * mask
+    positions = torch.arange(width).expand_as(mask) * mask
+    scored = mask.clone()
+    scored[:, :PROMPT_LEN] = 0
+    batch = {"input_ids": ids, "attention_mask": mask, "position_ids": positions}
+    layout_kwargs = {"router_replay": False}
+    shared = PackedLayout.build(
+        mask,
+        HF_GROUPS,
+        [PROMPT_LEN - 1 if len(rows) > 1 else 0 for rows in HF_GROUPS],
+        positions,
+        input_ids=ids,
+        **layout_kwargs,
+    )
+    unshared = PackedLayout.build(mask, *unshared_groups(len(HF_LENGTHS)), positions, **layout_kwargs)
+    assert shared.has_sharing and not unshared.has_sharing
+    to_device = {key: value.to(device) for key, value in batch.items()}
+    return to_device, scored.to(device), shared.to(device), unshared.to(device)
+
+
+def _hf_model(kind, implementation, device, initializer_range=HF_INIT_RANGE):
+    common = dict(
+        initializer_range=initializer_range,
+        vocab_size=HF_VOCAB,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=HEAD_DIM,
+        max_position_embeddings=64,
+        use_cache=False,
+    )
+    if kind == "qwen3_moe":
+        config = Qwen3MoeConfig(
+            **common, moe_intermediate_size=64, num_experts=4, num_experts_per_tok=2, experts_implementation="eager"
+        )
+        cls = Qwen3MoeForCausalLM
+    else:
+        config, cls = Qwen3Config(**common), Qwen3ForCausalLM
+    set_seed(0)
+    model = cls(config).to(device=device, dtype=torch.bfloat16)
+    # Built on transformers' default attention, then dispatched to the flash entry under test, as a recipe that loads
+    # with attn_implementation=flash_attention_N does.
+    model.config._attn_implementation = implementation
+    model.train()
+    return model
+
+
+def _hf_response_logprobs(logits_rows, batch, scored):
+    logprobs = torch.log_softmax(logits_rows[:, :-1].float(), dim=-1)
+    logprobs = logprobs.gather(-1, batch["input_ids"][:, 1:, None]).squeeze(-1)
+    return logprobs[scored[:, 1:].bool()]
+
+
+def _hf_run(model, batch, scored, layout=None):
+    """Token-mean NLL over response tokens; forward, loss and backward all inside ``using_layout``."""
+    model.zero_grad(set_to_none=True)
+    if layout is None:
+        width = batch["input_ids"].shape[1]
+        rows = []
+        for row, length in enumerate(HF_LENGTHS):
+            ids = batch["input_ids"][row : row + 1, :length]
+            out = model(input_ids=ids, position_ids=batch["position_ids"][row : row + 1, :length]).logits[0]
+            rows.append(torch.cat([out, out.new_zeros(width - length, HF_VOCAB)]))
+        logprobs = _hf_response_logprobs(torch.stack(rows), batch, scored)
+        (-logprobs.mean()).backward()
+    else:
+        packed = pack_with_layout({**batch, "loss_mask": scored}, layout)
+        with using_layout(model, layout):
+            logits = model(input_ids=packed["input_ids"], position_ids=packed["position_ids"]).logits[0]
+            logprobs = _hf_response_logprobs(layout.unpack(logits), batch, scored)
+            (-logprobs.mean()).backward()
+    grads = {name: p.grad.detach().float() for name, p in model.named_parameters() if p.grad is not None}
+    return logprobs.detach(), grads
+
+
+def _hf_assert_runs_match(got, want, label):
+    torch_assert_close(got[0], want[0], rtol=0, atol=HF_LOGPROB_ATOL, msg=f"{label} logprobs")
+    assert got[1].keys() == want[1].keys(), label
+    for name, grad in want[1].items():
+        assert torch.isfinite(got[1][name]).all(), f"{label} {name}"
+        assert _relative_error(got[1][name], grad) < HF_GRAD_REL, f"{label} {name}"
+
+
+def _no_prefix_gather(orig, impl="flash_attention_2"):
+    """The registry wrapper with the K/V gather dropped: each continuation sees only its own keys."""
+
+    def prefix_attention(module, query, key, value, attention_mask, *args, **kwargs):
+        layout = layout_module.get_stashed_layout(module)
+        if layout is None or not layout.has_sharing:
+            return orig(module, query, key, value, attention_mask, *args, **kwargs)
+        cu = layout.cu_seqlens.to(device=query.device, dtype=torch.int32)
+        kwargs.update(cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=layout.max_len_q, max_length_k=layout.max_len_q)
+        return orig(module, query, key, value, None, **kwargs)
+
+    setattr(prefix_attention, layout_module._HF_PREFIX_MARK, True)
+    return prefix_attention
+
+
+@require_torch_gpu
+@pytest.mark.parametrize("kind", ["qwen3", "qwen3_moe"])
+@pytest.mark.parametrize("version", [2, 3, 4])
+def test_real_flash_hf_prefix_attention_matches_share_off_and_rows(monkeypatch, kind, version):
+    device = "cuda"
+    distribution = DISTRIBUTIONS[version]
+    if not _installed(distribution):
+        pytest.skip(f"{distribution} is not installed")
+    if version == 4:
+        assert (
+            layout_module._fa4_varlen_backward_available()
+        ), "flash-attn-4 is installed but flash_attn.cute is not it"
+    set_seed(1)
+    batch, scored, shared, unshared = _hf_batch(device)
+    model = _hf_model(kind, HF_IMPLEMENTATIONS[version], device)
+
+    rows = _hf_run(model, batch, scored)
+    _hf_assert_runs_match(_hf_run(model, batch, scored, unshared), rows, "share-off")
+    _hf_assert_runs_match(_hf_run(model, batch, scored, shared), rows, "share-on")
+
+    # Negative control: the same comparison misses by far more than bf16 noise once the gather is gone.
+    monkeypatch.setattr(layout_module, "_hf_prefix_attention_fn", _no_prefix_gather)
+    broken = _hf_run(model, batch, scored, shared)
+    assert (broken[0] - rows[0]).abs().max() > HF_BROKEN_LOGPROB_MIN

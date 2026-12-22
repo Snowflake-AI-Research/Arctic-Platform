@@ -217,6 +217,18 @@ class _ParkedReader:
         return reader.dequeue(*args, **kwargs)
 
 
+def _follow_proc_reader(proc, mq):
+    """Make *mq*'s ``dequeue`` read from whatever ``proc.rpc_broadcast_mq`` is.
+
+    vLLM 0.35's ``worker_busy_loop`` binds the broadcast reader to a local
+    before it loops, so replacing the attribute alone never reaches the loop.
+    The redirect stays for the life of the process: after an unpark the loop
+    still holds this object, and must reach the new reader through it.
+    """
+    mq.dequeue = lambda *args, **kwargs: proc.rpc_broadcast_mq.dequeue(
+        *args, **kwargs)
+
+
 def park_rank(worker, unpark_dir):
     """``collective_rpc`` target: park this rank after it acks."""
     proc = _worker_proc()
@@ -224,6 +236,7 @@ def park_rank(worker, unpark_dir):
         raise RuntimeError(f"rank {proc.rank} is already parked")
     latch = _AckLatch(proc.worker_response_mq)
     proc.worker_response_mq = latch
+    _follow_proc_reader(proc, proc.rpc_broadcast_mq)
     proc.rpc_broadcast_mq = _ParkedReader(proc, unpark_dir, latch)
     return {"rank": proc.rank, "pid": os.getpid()}
 
