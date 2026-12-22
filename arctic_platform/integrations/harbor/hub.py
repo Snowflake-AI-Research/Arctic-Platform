@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import math
@@ -148,6 +149,8 @@ class HubSettings:
     hub_url: str = HUB_URL
     # Scales each task's [agent] timeout_sec. Tasks written for API models can time a self-hosted policy out.
     agent_timeout_multiplier: float | None = None
+    # Hub's relay refuses a session's model calls with 429 once too many are pending, and the agent then gives up.
+    max_concurrent_rollouts: int | None = None
 
     def __post_init__(self) -> None:
         if ":" in self.agent:
@@ -589,6 +592,30 @@ class _Group:
     instance_id: str
 
 
+class _Slots:
+    """Admits whole jobs while their rollouts fit under ``limit``; a job larger than ``limit`` runs alone."""
+
+    def __init__(self, limit: int | None) -> None:
+        self._limit = limit
+        self._used = 0
+        self._changed = asyncio.Condition()
+
+    @contextlib.asynccontextmanager
+    async def hold(self, n: int):
+        if self._limit is None:
+            yield
+            return
+        async with self._changed:
+            await self._changed.wait_for(lambda: self._used == 0 or self._used + n <= self._limit)
+            self._used += n
+        try:
+            yield
+        finally:
+            async with self._changed:
+                self._used -= n
+                self._changed.notify_all()
+
+
 class HarborHubGenerator:
     """SkyRL ``GeneratorInterface`` that runs each prompt group as one Harbor Hub job.
 
@@ -630,6 +657,7 @@ class HarborHubGenerator:
         self._keys: dict[str, str] = {}
         self._finished: set[str] = set()
         self._active_jobs: set[str] = set()
+        self._slots = _Slots(settings.max_concurrent_rollouts)
 
     def start(self) -> None:
         """Connect to Hub's relay. Call before the first step so a refused key fails early."""
@@ -721,7 +749,8 @@ class HarborHubGenerator:
         last_error = "no rollout ran"
         while True:
             try:
-                finished = await self._run_job(group, n - len(rollouts), name)
+                async with self._slots.hold(n - len(rollouts)):
+                    finished = await self._run_job(group, n - len(rollouts), name)
             except HubError as exc:
                 if exc.refused:
                     raise
