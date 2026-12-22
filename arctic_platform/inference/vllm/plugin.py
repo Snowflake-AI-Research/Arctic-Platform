@@ -30,6 +30,10 @@ def arctic_inference_plugin():
     if not envs.ARCTIC_INFERENCE_SKIP_VERSION_CHECK:
         require_supported_vllm_version("Arctic Inference plugin")
 
+    from arctic_platform.inference.vllm.qwen4_compat import ensure_qwen4_compat
+
+    ensure_qwen4_compat()
+
     from arctic_platform.inference.vllm.required_patches import (
         apply_required_vllm_patches,
     )

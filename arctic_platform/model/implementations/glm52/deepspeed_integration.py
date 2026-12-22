@@ -34,6 +34,8 @@ from .model_builder import (
 def shared_expert_bc_mlp_forward(
     feed_forward: BCFeedForward, hidden_states: torch.Tensor
 ) -> torch.Tensor:
+    if feed_forward.fp32_swiglu_gate_grad:
+        return BCFeedForward.forward(feed_forward, hidden_states)
     gate = torch.matmul(hidden_states, feed_forward.w1.T)
     up = torch.matmul(hidden_states, feed_forward.w3.T)
     return torch.matmul(F.silu(gate) * up, feed_forward.w2.T)
@@ -77,6 +79,7 @@ def _build_model_config(
         reduce_dtype=options.reduce_dtype,
         moe_use_grouped_mm=options.moe_use_grouped_mm,
         moe_use_sonicmoe=options.moe_use_sonicmoe,
+        fp32_swiglu_gate_grad=options.fp32_swiglu_gate_grad,
         ac=options.ac_config,
         fused_lm_head_token_chunk_size=options.fused_lm_head_token_chunk_size,
         fp32_lm_head=options.fp32_lm_head,

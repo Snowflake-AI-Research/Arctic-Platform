@@ -23,6 +23,7 @@ from arctic_platform.model.implementations.debug.gpu_memory import allocate_gpu_
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import freeze_fp8_weights_and_scales
+from arctic_platform.model.loader import freeze_moe_router
 from arctic_platform.model.loader import select_loader
 from arctic_platform.model.patch import apply_patches
 
@@ -33,6 +34,9 @@ def build_model(spec: ModelSpec, parallel_groups: Any | None = None) -> LoadedMo
     ctx = LoaderContext(spec=spec, parallel_groups=parallel_groups)
     loaded = select_loader(ctx)(ctx)
     apply_patches(loaded, ctx)
+    # The custom MoE loaders' options models validate the key; the huggingface loader takes the patch instead.
+    if spec.loader_options.get("freeze_moe_router", False):
+        freeze_moe_router(loaded.model)
     freeze_fp8_weights_and_scales(loaded.model)
     if allocation is not None:
         # An ordinary attribute stays live but is neither checkpointed nor moved by model.to().

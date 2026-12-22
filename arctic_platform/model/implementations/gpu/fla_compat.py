@@ -33,3 +33,9 @@ def get_causal_conv1d():
 
 def get_rms_norm_gated():
     return _import_fla_module("fla.modules.norm.fused_norm_gate", "fla.modules.fused_norm_gate").rms_norm_gated
+
+
+def get_norm_fwd_kernels():
+    gated = _import_fla_module("fla.modules.norm.fused_norm_gate", "fla.modules.fused_norm_gate")
+    l2 = _import_fla_module("fla.modules.norm.l2norm", "fla.modules.l2norm")
+    return gated.layer_norm_gated_fwd_kernel, l2.l2norm_fwd_kernel

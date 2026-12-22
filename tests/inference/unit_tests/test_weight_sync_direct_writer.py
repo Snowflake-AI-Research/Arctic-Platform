@@ -1717,14 +1717,14 @@ def test_broadcast_reports_loaded_validation_applicability(
         model_runner=SimpleNamespace(model=model),
         model_config=SimpleNamespace(quantization=quantization),
         _get_or_create_broadcast_engine=lambda *args: object(),
-        _load_batched=lambda model, engine: (
+        _load_batched=lambda model, engine, layouts=None: (
             1,
             4.0,
             4.0,
             {"source.weight": ["weight"]},
             [],
         ),
-        _load_fp8=lambda model, engine: (1, 4.0),
+        _load_fp8=lambda model, engine, layouts=None: (1, 4.0),
         _build_result=lambda *args: {"status": "done"},
     )
 
@@ -1767,7 +1767,7 @@ def test_broadcast_distinguishes_full_and_loaded_parameter_traces(monkeypatch):
         model_runner=SimpleNamespace(model=model),
         model_config=SimpleNamespace(quantization=None),
         _get_or_create_broadcast_engine=lambda *args: object(),
-        _load_batched=lambda model, engine: (
+        _load_batched=lambda model, engine, layouts=None: (
             2,
             13.0,
             4.0,
@@ -1834,8 +1834,8 @@ def _broadcast_replica(monkeypatch, fault):
             _get_or_create_broadcast_engine=lambda *args: SimpleNamespace(receive_weights=lambda *a: iter(weights)),
             _build_result=lambda *args: {"status": "done"},
         )
-        extension._load_batched = lambda model, engine, ext=extension: WeightSyncExtension._load_batched(
-            ext, model, engine
+        extension._load_batched = lambda model, engine, layouts=None, ext=extension: WeightSyncExtension._load_batched(
+            ext, model, engine, layouts
         )
         ranks.append(WeightSyncExtension.sync_weights_broadcast(extension, "127.0.0.1", 1234, 1, 5))
 
@@ -1947,7 +1947,7 @@ def test_sync_refreshes_glm5next_cached_weight_copies(monkeypatch, tmp_path, ent
             update_in_place()
             return names
 
-    def load_batched(model, engine):
+    def load_batched(model, engine, layouts=None):
         update_in_place()
         return 4, 0.0, 0.0, {}, []
 
@@ -2041,7 +2041,7 @@ def test_broadcast_sync_reports_every_rank_memory(monkeypatch):
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
 
-    def load(model, engine):
+    def load(model, engine, layouts=None):
         rank = extension.device.index
         gpu, transient = gpus[rank], 10 * (rank + 1)
         gpu.peak = max(gpu.peak, gpu.allocated + transient)
