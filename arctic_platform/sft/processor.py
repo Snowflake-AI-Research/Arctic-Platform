@@ -41,6 +41,7 @@ from arctic_platform.common.packing import IGNORE_INDEX
 from arctic_platform.common.packing.layout import is_loss_weight_key
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import NORMALIZES_BY_REQUEST_TOKENS
+from arctic_platform.common.registry import REFUSES_ACTION_MASKS
 from arctic_platform.common.registry import _resolve_fn
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
@@ -372,6 +373,7 @@ def _paired_loss_metrics(loss_sum: float, tokens: float) -> dict:
     packed_loss_reduction=_sft_packed_reduction,
     model_call_runner=_run_sft_call,
 )
+@declare_loss_capabilities(REFUSES_ACTION_MASKS)
 def sft_loss(
     model_outputs: dict,
     batch: dict,
@@ -419,13 +421,21 @@ LOGIT_LOSS_FNS = {"sft_ce"}
 SFT_LOSS_FNS = {"sft", "sft_ce"}
 
 
+def refuse_action_masks(batch: dict, meta: dict) -> None:
+    """Refuse vocabulary ``action_masks`` that constrain a position: :func:`run_sft_pipeline` does not apply them."""
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+
+    if constrains_any_row(batch.get("action_masks")) or constrains_any_row(meta.get("action_masks")):
+        raise ValueError("run_sft_pipeline does not apply vocabulary action_masks, so the loss would ignore them")
+
+
 @register_loss_fn(
     "sft_ce",
     batching_callback=sft_batching_callback,
     validation_callback=_validate_sft_call,
     model_call_runner=_run_sft_ce_call,
 )
-@declare_loss_capabilities(NORMALIZES_BY_REQUEST_TOKENS)
+@declare_loss_capabilities(NORMALIZES_BY_REQUEST_TOKENS, REFUSES_ACTION_MASKS)
 def sft_ce_loss(
     model_outputs: dict,
     batch: dict,
@@ -618,6 +628,21 @@ def _build_sft_model_kwargs(batch: dict, meta: dict, labels: torch.Tensor, need_
     return model_kwargs
 
 
+def _refuse_media(batch: dict) -> None:
+    """Refuse a batch with media leaves: this pipeline gives the model text inputs only."""
+    from arctic_platform.common.packing import MEDIA_BYTES_KEYS
+    from arctic_platform.common.packing import MediaBatchError
+    from arctic_platform.common.packing import registered_media_keys
+
+    media_keys = registered_media_keys() | set(MEDIA_BYTES_KEYS.values())
+    keys = sorted(key for key in batch if key in media_keys and batch[key] is not None)
+    if keys:
+        raise MediaBatchError(
+            f"run_sft_pipeline gives the model text inputs only, so media leaves {keys} would be dropped and their"
+            " placeholder tokens trained as text"
+        )
+
+
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_sft_pipeline(
     engine,
@@ -643,9 +668,11 @@ def run_sft_pipeline(
     batch passes ``attention_mask`` instead; only a direct caller sends one, since planned calls are always packed.
     No GRPO packing/unpad pipeline — SFT stays on the plain HF causal-LM surface. ``backward="loss_only"`` returns
     the loss tensor as ``"loss_tensor"`` for the caller's scaled backward.
+    A batch with media leaves is refused (``MediaBatchError``): the model gets text inputs only.
     """
     from arctic_platform import sft_profile
 
+    _refuse_media(batch)
     see_memory_usage("run_sft_pipeline start", force=True)
     loss_fn_name = processing.get("loss_fn", "sft")
     config = processing.get("config", {}) or {}
@@ -675,6 +702,7 @@ def run_sft_pipeline(
     need_logits = forward == "logits" and not hidden_ce
     omit_labels = need_logits or hidden_ce
 
+    refuse_action_masks(batch, meta)
     labels = _require_labels(batch, "run_sft_pipeline (SFT wire batch)")
     model_kwargs = _build_sft_model_kwargs(batch, meta, labels, omit_labels)
     if hidden_ce:

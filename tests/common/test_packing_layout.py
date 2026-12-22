@@ -23,6 +23,7 @@ Arctic-Platform and Hugging Face attention modules.
 import sys
 import threading
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -32,6 +33,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from arctic_platform.common.packing import IGNORE_INDEX
+from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import cu_seqlens_from_position_ids
 from arctic_platform.common.packing import layout as layout_module
@@ -44,11 +46,13 @@ from arctic_platform.common.packing import shared_prefix_length
 from arctic_platform.common.packing import skip_share_if_router_disagree
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import LAYOUT_ATTR
-from arctic_platform.common.packing.layout import active_layout_requires_token_mean
+from arctic_platform.common.packing.layout import _scoring_positions
 from arctic_platform.common.packing.layout import dense_causal_attention
 from arctic_platform.common.packing.layout import get_active_packed_layout
 from arctic_platform.common.packing.layout import get_stashed_layout
+from arctic_platform.common.packing.layout import layout_for_position_ids
 from arctic_platform.common.packing.layout import prefix_varlen_args
+from arctic_platform.common.packing.layout import register_hf_prefix_attention
 from arctic_platform.common.packing.layout import register_native_prefix_attention
 from arctic_platform.common.packing.layout import require_dense_attention_layout
 from arctic_platform.common.packing.layout import unshared_groups
@@ -59,6 +63,9 @@ from arctic_platform.testing_utils import torch_assert_equal
 
 # float64 attention on CPU: different segment lengths change only the softmax reduction order.
 F64_ATOL = 1e-12
+# The autouse fixture below replaces it; this is the real one.
+_INSTALLED_VERSION = layout_module._installed_version
+_FA4_VARLEN_BACKWARD_AVAILABLE = layout_module._fa4_varlen_backward_available
 
 
 @pytest.fixture(autouse=True)
@@ -123,6 +130,17 @@ def _rows(lengths, pad=None, left_pad=0):
         "labels": labels,
         "attention_mask": mask,
     }
+
+
+def test_pack_with_layout_refuses_media_leaves():
+    # A media leaf's leading dimension counts patches or images, so the [B, S] rule could mis-slice it, and a
+    # layout does not renumber the row ids of its items.
+    batch, layout = _shared_layout(lengths=(4, 4))
+    pixels = torch.zeros(2, 4)
+    with pytest.raises(MediaBatchError, match="pixel_values"):
+        pack_with_layout({**batch, "pixel_values": pixels}, layout, label_shift=0)
+    with pytest.raises(MediaBatchError, match="pixel_values"):
+        pack_with_layout({**batch, "context": {"pixel_values": pixels}}, layout, label_shift=0)
 
 
 def _shared_layout(lengths=(4, 4), shared=3, **build_kwargs):
@@ -271,6 +289,37 @@ def test_build_refuses_multi_plane_positions():
     mask = torch.ones(2, 3, dtype=torch.long)
     with pytest.raises(ValueError, match="mrope"):
         PackedLayout.build(mask, *unshared_groups(2), position_ids=torch.zeros(3, 2, 3, dtype=torch.long))
+
+
+@pytest.mark.parametrize(
+    ("groups", "shared", "match"),
+    [
+        ([[0, 1]], [1, 1], "same length, got 1 and 2"),
+        ([[0]], [0], r"partition the batch rows 0\.\.1, got rows \[0\]"),
+        ([[0, 1], [1]], [0, 0], r"got rows \[0, 1, 1\]"),
+        ([[0, 1], []], [1, 1], r"groups \[1\] are empty"),
+        ([[0, 1]], [-1], r"must be >= 0, got -1 for group \[0, 1\]"),
+        ([[0], [1]], [5, 0], r"shared length 5 exceeds the valid tokens of group \[0\] \(lengths \[4\]\)"),
+        ([[0, 1]], [3], r"at least one continuation token in every row of group \[0, 1\] \(lengths \[4, 3\]\)"),
+        # With several rows the prefix check reads the rows first, so it reports the row.
+        ([[0, 1]], [9], r"shared length 9 exceeds row 0's 4 valid tokens"),
+    ],
+)
+def test_build_refuses_a_malformed_plan(groups, shared, match):
+    batch = _rows([4, 3])
+    batch["input_ids"][1, :3] = batch["input_ids"][0, :3]
+    with pytest.raises(ValueError, match=match):
+        PackedLayout.build(
+            batch["attention_mask"], groups, shared, batch["position_ids"], input_ids=batch["input_ids"]
+        )
+
+
+def test_build_refuses_a_missing_input_ids_and_misshapen_position_ids():
+    batch = _rows([4, 4])
+    with pytest.raises(ValueError, match="input_ids are required when sharing a prefix"):
+        PackedLayout.build(batch["attention_mask"], [[0, 1]], [3], batch["position_ids"])
+    with pytest.raises(ValueError, match=r"position_ids must be \[B, S\]=\(2, 4\), got \(2, 3\)"):
+        PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"][:, :3])
 
 
 def test_layout_compares_by_identity():
@@ -424,7 +473,9 @@ def test_pack_with_layout_refuses_loss_weight_on_shared_cells():
     for key in ("loss_mask", "response_mask", "sft_mask", "echo_observation_mask", "kd_mask", "completion_mask"):
         weighted = loss_mask.clone()
         weighted[1, 0] = 1
-        with pytest.raises(ValueError, match="shared prefix"):
+        with pytest.raises(
+            ValueError, match=rf"{key} is nonzero on a shared prefix position \(row 1, column 0, and 0"
+        ):
             pack_with_layout({**batch, "context": {key: weighted}}, layout)
     weighted = loss_mask.clone().float()
     weighted[0, 2] = 0.5
@@ -435,6 +486,18 @@ def test_pack_with_layout_refuses_loss_weight_on_shared_cells():
     pack_with_layout({**batch, "loss_mask": torch.ones(2, 5, dtype=torch.long)}, unshared)
 
 
+def test_pack_with_layout_checks_loss_weights_with_trailing_dimensions():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    del batch["labels"]
+    loss_mask = torch.zeros(2, 5, 1, dtype=torch.long)
+    loss_mask[:, 3:, 0] = batch["attention_mask"][:, 3:]
+    pack_with_layout({**batch, "loss_mask": loss_mask}, layout)
+    loss_mask[1, 0, 0] = 1
+    # The mask is packed with the batch, so a nonzero weight on a shared cell must not pass unchecked.
+    with pytest.raises(ValueError, match=r"loss_mask is nonzero on a shared prefix position \(row 1, column 0"):
+        pack_with_layout({**batch, "loss_mask": loss_mask}, layout)
+
+
 def test_pack_with_layout_checks_labels_in_their_scoring_frame():
     batch, layout = _shared_layout(lengths=(5, 4))
     loss_mask = torch.zeros(2, 5, dtype=torch.long)
@@ -443,10 +506,12 @@ def test_pack_with_layout_checks_labels_in_their_scoring_frame():
     labels = batch["labels"]
     assert (labels[:, :3] == IGNORE_INDEX).all() and (labels[:, 3] != IGNORE_INDEX).all()
     pack_with_layout(batch, layout, label_shift=0)
-    with pytest.raises(ValueError, match="shared prefix"):
+    with pytest.raises(ValueError, match="the logit scoring labels is nonzero on a shared prefix position"):
         pack_with_layout(batch, layout, label_shift=1)
     with pytest.raises(ValueError, match="label_shift"):
         pack_with_layout(batch, layout)
+    with pytest.raises(ValueError, match="label_shift must be 0 or 1, got 2"):
+        pack_with_layout(batch, layout, label_shift=2)
     shifted = labels.clone()
     shifted[:, 3] = IGNORE_INDEX
     pack_with_layout({**batch, "labels": shifted}, layout, label_shift=1)
@@ -477,14 +542,97 @@ def test_pack_with_layout_needs_a_loss_bound_under_sharing():
     pack_with_layout(batch, unshared, loss=True)
 
 
-def test_pack_with_layout_puts_position_ids_on_the_input_ids_device(monkeypatch):
+def test_a_plan_with_sharing_switched_off_packs_rows_in_row_order():
+    batch = _rows([4, 3, 5, 4])
+    interleaved = PackedLayout.build(batch["attention_mask"], [[0, 2], [1, 3]], [0, 0], batch["position_ids"])
+    identity = PackedLayout.build(batch["attention_mask"], *unshared_groups(4), batch["position_ids"])
+    assert not interleaved.has_sharing
+    torch.testing.assert_close(interleaved.cu_seqlens, identity.cu_seqlens)
+    torch.testing.assert_close(interleaved.src_row, identity.src_row)
+    torch.testing.assert_close(interleaved.pack(batch["input_ids"]), identity.pack(batch["input_ids"]))
+
+
+def test_pack_with_layout_refuses_action_masks_and_differing_embeddings_when_sharing():
+    batch, layout = _shared_layout()
+    unshared = PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"])
+    action_masks = {"positions": torch.zeros(1, dtype=torch.long), "seq_len": 8}
+    pack_with_layout({**batch, "action_masks": action_masks}, unshared, label_shift=0)
+    with pytest.raises(ValueError, match="action_masks cannot be packed"):
+        pack_with_layout({**batch, "action_masks": action_masks}, layout, label_shift=0)
+
+    embeds = torch.randn(2, 4, 5)
+    embeds[1, :3] = embeds[0, :3]
+    no_ids = {key: value for key, value in batch.items() if key != "input_ids"}
+    pack_with_layout({**no_ids, "inputs_embeds": embeds}, layout, label_shift=0)
+    pack_with_layout({**no_ids, "inputs_embeds": torch.randn(2, 4, 5)}, unshared, label_shift=0)
+    embeds[1, 1] += 1.0
+    with pytest.raises(ValueError, match="inputs_embeds differ across rows on a shared prefix cell"):
+        pack_with_layout({**no_ids, "inputs_embeds": embeds}, layout, label_shift=0)
+
+
+def test_pack_with_layout_puts_position_ids_on_the_batch_device(monkeypatch):
     batch, layout = _shared_layout()
     assert layout.position_ids.device.type == "cpu"
     # The token-identity check reads values, which a meta tensor has none of.
     monkeypatch.setattr(layout_module, "_require_batch_matches_layout", lambda *_: None)
     packed = pack_with_layout({**batch, "input_ids": batch["input_ids"].to("meta")}, layout, label_shift=0)
     assert packed["position_ids"].device.type == "meta"
+    # Without input_ids (an inputs_embeds call) the batch's position_ids say where the call runs.
+    no_ids = {key: value for key, value in batch.items() if key != "input_ids"}
+    packed = pack_with_layout({**no_ids, "position_ids": batch["position_ids"].to("meta")}, layout, label_shift=0)
+    assert packed["position_ids"].device.type == "meta"
+    # The attention mask is dropped from the packed batch, so it does not decide the device.
+    only_mask = {key: value for key, value in no_ids.items() if key != "position_ids"}
+    packed = pack_with_layout(
+        {**only_mask, "attention_mask": batch["attention_mask"].to("meta")}, layout, label_shift=0
+    )
+    assert packed["position_ids"].device.type == "cpu"
     assert pack_with_layout(batch, layout, label_shift=0)["position_ids"].device.type == "cpu"
+
+
+@pytest.mark.parametrize("label_shift", [0, 1])
+def test_scoring_positions_moves_labels_onto_the_logits_that_score_them(label_shift):
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(20):
+        valid = torch.rand(5, 9, generator=generator) > 0.4  # any pattern: left, right or scattered padding
+        scored = torch.rand(5, 9, generator=generator) > 0.5
+        want = torch.zeros_like(scored)
+        for row in range(5):
+            cols = valid[row].nonzero().flatten()
+            if label_shift == 0:
+                want[row] = scored[row]
+            else:
+                want[row, cols[:-label_shift]] = scored[row, cols[label_shift:]]
+        assert torch.equal(_scoring_positions(scored, valid, label_shift), want)
+
+
+def test_pack_with_layout_writes_positions_where_the_batch_keeps_them():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    nested = {key: value for key, value in batch.items() if key != "position_ids"}
+    nested["context"] = {"position_ids": batch["position_ids"]}
+    packed = pack_with_layout(nested, layout, label_shift=0)
+    assert "position_ids" not in packed
+    torch_assert_equal(packed["context"]["position_ids"], layout.position_ids.unsqueeze(0))
+
+
+def test_pack_with_layout_checks_every_copy_of_an_identity_key():
+    batch, layout = _shared_layout(lengths=(5, 4))
+    ids = batch["input_ids"].clone()
+    ids[1, 0] += 1
+    # The copy the walk meets first is the wrong one; a correct copy after it must not hide it.
+    with pytest.raises(ValueError, match=r"input_ids .*\(row 1, column 0, and 0 more\)"):
+        pack_with_layout(
+            {**batch, "input_ids": ids, "context": {"input_ids": batch["input_ids"]}}, layout, label_shift=0
+        )
+    with pytest.raises(ValueError, match=r"position_ids .*\(row 0, column 0, and 8 more\)"):
+        pack_with_layout(
+            {**batch, "position_ids": batch["position_ids"] + 1, "context": {"position_ids": batch["position_ids"]}},
+            layout,
+            label_shift=0,
+        )
+    wrong = {"context": {"input_ids": ids}}
+    with pytest.raises(ValueError, match=r"input_ids .*\(row 1, column 0, and 0 more\)"):
+        pack_with_layout({**batch, **wrong}, layout, label_shift=0)
 
 
 def test_pack_with_layout_requires_the_batch_it_was_built_from():
@@ -492,13 +640,17 @@ def test_pack_with_layout_requires_the_batch_it_was_built_from():
     pack_with_layout(batch, layout, label_shift=0)
     mask = batch["attention_mask"].clone()
     mask[1, 3] = 0
-    with pytest.raises(ValueError, match="attention_mask"):
+    with pytest.raises(ValueError, match=r"attention_mask .*\(row 1, column 3, and 0 more\)"):
         pack_with_layout({**batch, "attention_mask": mask}, layout, label_shift=0)
-    with pytest.raises(ValueError, match="position_ids"):
+    with pytest.raises(ValueError, match=r"position_ids .*\(row 0, column 0, and 8 more\)"):
         pack_with_layout({**batch, "position_ids": batch["position_ids"] + 1}, layout, label_shift=0)
+    # Multi-axis (mrope) positions would be replaced by the layout's 1-D positions.
+    for positions in (batch["position_ids"].unsqueeze(-1).expand(-1, -1, 3), batch["position_ids"].expand(3, -1, -1)):
+        with pytest.raises(ValueError, match=r"position_ids must be \[B, S\]"):
+            pack_with_layout({**batch, "position_ids": positions}, layout, label_shift=0)
     ids = batch["input_ids"].clone()
     ids[1, 0] += 1
-    with pytest.raises(ValueError, match="input_ids"):
+    with pytest.raises(ValueError, match=r"input_ids .*\(row 1, column 0, and 0 more\)"):
         pack_with_layout({**batch, "input_ids": ids}, layout, label_shift=0)
     # Continuation tokens are each row's own.
     ids = batch["input_ids"].clone()
@@ -513,10 +665,17 @@ def test_router_replay_must_be_explicit_for_moe():
     assert opted_out.router_replay is False
     _, replayed = _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long))
     assert replayed.router_replay is True and replayed.has_sharing
-    with pytest.raises(ValueError, match="router_replay=False"):
+    # Replayed routes that differ on the shared prefix turn the group's sharing off inside build.
+    disagreeing = torch.zeros(2, 4, 2, dtype=torch.long)
+    disagreeing[1, 1, 0] = 5
+    _, skipped = _shared_layout(routed_experts=disagreeing)
+    assert skipped.router_replay is True and not skipped.has_sharing
+    with pytest.raises(ValueError, match="routed_experts were passed with router_replay=False"):
         _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long), router_replay=False)
     with pytest.raises(ValueError, match="needs routed_experts"):
         _shared_layout(router_replay=True)
+    with pytest.raises(ValueError, match=r"routed_experts must be \[B, S, \.\.\.\], got \(2, 3, 2\)"):
+        _shared_layout(routed_experts=torch.zeros(2, 3, 2, dtype=torch.long))
 
     with pytest.raises(ValueError, match="MoE model"):
         with using_layout(MoeModel(), unstated):
@@ -529,12 +688,81 @@ def test_router_replay_must_be_explicit_for_moe():
 
 
 def test_token_mean_required_when_sharing():
+    from arctic_platform.rl.processors.functional import agg_loss
+
+    loss_mat, loss_mask = torch.ones(2, 3), torch.ones(2, 3, dtype=torch.bool)
     _, layout = _shared_layout()
     with using_layout(FlashAttention(), layout):
-        active_layout_requires_token_mean("token-mean")
+        agg_loss(loss_mat, loss_mask, "token-mean")
         with pytest.raises(ValueError, match="token-mean"):
-            active_layout_requires_token_mean("seq-mean-token-sum")
-    active_layout_requires_token_mean("seq-mean-token-sum")
+            agg_loss(loss_mat, loss_mask, "seq-mean-token-sum")
+    agg_loss(loss_mat, loss_mask, "seq-mean-token-sum")
+
+
+def test_sequence_level_importance_sampling_refused_when_sharing():
+    from arctic_platform.rl.processors.functional import _compute_sequence_level_ratio_and_advantages
+
+    log_ratio = torch.zeros(6)
+    advantages = torch.ones(6)
+    loss_mask = torch.ones(6, dtype=torch.bool)
+    cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
+    _, shared = _shared_layout()
+    unshared = PackedLayout.build(_rows([4, 4])["attention_mask"], [[0], [1]], [0, 0], _rows([4, 4])["position_ids"])
+    assert not unshared.has_sharing
+    _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+    with using_layout(FlashAttention(), unshared):
+        _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+    with using_layout(FlashAttention(), shared):
+        with pytest.raises(ValueError, match="per-sequence sums over packed tokens"):
+            _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+    _compute_sequence_level_ratio_and_advantages(log_ratio, advantages, loss_mask, cu_seqlens)
+
+
+def test_per_sequence_sums_over_cu_seqlens_refused_when_sharing():
+    from arctic_platform.rl.processors.functional import _packed_per_sequence_sums
+
+    values = torch.ones(6)
+    cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
+    _, shared = _shared_layout()
+    unshared = PackedLayout.build(_rows([4, 4])["attention_mask"], [[0], [1]], [0, 0], _rows([4, 4])["position_ids"])
+    _packed_per_sequence_sums(cu_seqlens, values)
+    with using_layout(FlashAttention(), unshared):
+        _packed_per_sequence_sums(cu_seqlens, values)
+    with using_layout(FlashAttention(), shared):
+        with pytest.raises(ValueError, match="per-sequence sums over packed tokens"):
+            _packed_per_sequence_sums(cu_seqlens, values)
+    _packed_per_sequence_sums(cu_seqlens, values)
+
+
+@pytest.mark.parametrize("how", ["module-compile", "torch-compile-wrapper"])
+@pytest.mark.parametrize("sharing", [True, False])
+def test_using_layout_refuses_a_compiled_module(how, sharing):
+    _, shared = _shared_layout()
+    layout = (
+        shared
+        if sharing
+        else PackedLayout.build(_rows([4, 4])["attention_mask"], [[0], [1]], [0, 0], _rows([4, 4])["position_ids"])
+    )
+    assert layout.has_sharing is sharing
+    model = nn.Sequential(FlashAttention(), nn.Linear(2, 2))
+    if how == "module-compile":
+        model[1].compile()
+        target = model
+    else:
+        target = torch.compile(model)  # lazy: nothing is traced until the first call
+    with pytest.raises(ValueError, match="torch.compile'd modules"):
+        with using_layout(target, layout):
+            pytest.fail("the context must not open")
+    assert get_active_packed_layout() is None
+    # No layout does not read the stash, so a compiled model may enter with None.
+    with using_layout(target, None):
+        pass
+
+
+def test_using_layout_accepts_an_uncompiled_module():
+    _, shared = _shared_layout()
+    with using_layout(FlashAttention(), shared):
+        pass
 
 
 def test_agg_loss_rejects_seq_mean_under_sharing_layout():
@@ -572,7 +800,137 @@ def test_cu_seqlens_from_position_ids_uses_active_layout():
     require_no_prefix_sharing("helper")
 
 
+def test_prefix_varlen_args_refuses_tokens_the_layout_does_not_hold():
+    _, layout = _shared_layout()
+    k = torch.zeros(layout.num_tokens, 2, 4)
+    gathered, *_ = prefix_varlen_args(k, k, None, None, layout)
+    assert gathered.shape[0] == layout.kv_index.numel()
+    with pytest.raises(ValueError, match=r"expects \[T, H, D\], got \(1, 5, 2, 4\)"):
+        prefix_varlen_args(k[None], k[None], None, None, layout)
+    total = layout.kv_index.numel()
+    with pytest.raises(ValueError, match=f"expects 5 packed K/V tokens, got {total} / {total} .already gathered"):
+        prefix_varlen_args(gathered, gathered, None, None, layout)
+
+
+@pytest.fixture
+def uncached_versions():
+    """``installed_version`` reads each distribution once per process; a test that fakes the metadata starts clean."""
+    layout_module.installed_version.cache_clear()
+    yield
+    layout_module.installed_version.cache_clear()
+
+
+def test_installed_version_parses_major_minor(monkeypatch, uncached_versions):
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "2.8.3.post1")
+    assert _INSTALLED_VERSION("flash_attn") == (2, 8)
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "dev")
+    layout_module.installed_version.cache_clear()
+    with pytest.raises(ValueError, match="cannot parse the installed flash_attn version 'dev'"):
+        _INSTALLED_VERSION("flash_attn")
+
+
+def test_fa4_varlen_backward_is_told_from_the_importable_flash_attn_cute(monkeypatch):
+    """flash-attn-4's varlen function takes ``max_seqlen_k``; flash_attn 2.8's bundled copy, a broken or no import does not."""
+    import importlib.abc
+    import importlib.util
+    import types
+
+    parent = types.ModuleType("flash_attn")
+    parent.__path__ = []
+    monkeypatch.setitem(sys.modules, "flash_attn", parent)
+
+    def serve(varlen):
+        cute = types.ModuleType("flash_attn.cute")
+        cute.flash_attn_varlen_func = varlen
+        monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=None, max_seqlen_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is True
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+    serve(lambda q, k, v, cu_seqlens_q=None, cu_seqlens_k=None: None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", None)
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+
+    class Broken(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            raise AttributeError("module 'cutlass.cute.core' has no attribute 'ThrMma'")
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            return importlib.util.spec_from_loader(name, Broken()) if name == "flash_attn.cute" else None
+
+    monkeypatch.delitem(sys.modules, "flash_attn.cute")
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    assert _FA4_VARLEN_BACKWARD_AVAILABLE() is False
+
+
+def test_installed_version_is_none_for_a_missing_package(monkeypatch, uncached_versions):
+    import importlib.metadata
+
+    def missing(_):
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    assert _INSTALLED_VERSION("flash_attn_3") is None
+
+
+def test_unpack_backward_hook_accepts_a_copy_of_the_active_layout():
+    x, _, layout, _ = _attention_batch()
+    copy = layout.to("cpu")
+    assert copy is not layout
+    module = FlashAttention().double()
+    for entered, unpacked in ((layout, copy), (copy, layout)):
+        h = x.clone().requires_grad_(True)
+        with using_layout(module, entered):
+            out = module(entered.pack(h), entered.cu_seqlens, entered.max_len_q)
+            unpacked.unpack(out).sum().backward()
+        assert h.grad is not None
+    out = module(layout.pack(x.clone().requires_grad_(True)), layout.cu_seqlens, layout.max_len_q)
+    with pytest.raises(RuntimeError, match="after its using_layout exited"):
+        copy.unpack(out).sum().backward()
+
+
+def test_reference_kernel_refuses_arguments_it_does_not_model():
+    q = torch.zeros(4, 2, 8)
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    flash_attn_varlen_reference(q, q, q, cu, cu, causal=True, dropout_p=0.0, deterministic=True)
+    with pytest.raises(ValueError, match="dropout_p=0.1"):
+        flash_attn_varlen_reference(q, q, q, cu, cu, dropout_p=0.1)
+    with pytest.raises(TypeError, match="alibi_slopes"):
+        flash_attn_varlen_reference(q, q, q, cu, cu, alibi_slopes=None)
+
+
+def test_package_exports_the_layout_api():
+    import arctic_platform.common.packing as packing
+
+    for name in ("LOSS_WEIGHT_KEYS", "PackedLayout", "pack_with_layout", "unshared_groups", "using_layout"):
+        assert getattr(packing, name) is getattr(layout_module, name)
+        assert name in packing.__all__
+
+
+def test_layout_describes_only_the_call_it_packed():
+    rows = _rows([4, 3])
+    layout = PackedLayout.build(rows["attention_mask"], [[0], [1]], [0, 0], rows["position_ids"])
+    assert layout.describes(1, 7)
+    assert not layout.describes(2, 7) and not layout.describes(1, 8) and not layout.describes(1, 6)
+    assert layout.describes(1, 7, layout.position_ids)
+    assert layout.describes(1, 7, layout.position_ids.reshape(1, -1).to(torch.int32))
+    assert not layout.describes(1, 7, layout.position_ids + 1)
+    assert not layout.describes(1, 7, layout.position_ids[:-1])
+    assert layout_module.layout_for_own_positions(layout, layout.position_ids) is layout
+    assert layout_module.layout_for_own_positions(layout, layout.position_ids + 1) is None
+
+
 def test_nested_unshared_context_keeps_sharing_guards():
+    from arctic_platform.rl.processors.functional import agg_loss
+
     batch, outer = _shared_layout()
     packed = pack_with_layout(batch, outer, label_shift=0)
     inner = PackedLayout.build(batch["attention_mask"], *unshared_groups(2), batch["position_ids"])
@@ -580,12 +938,16 @@ def test_nested_unshared_context_keeps_sharing_guards():
     with using_layout(model, outer):
         with using_layout(model, outer):
             torch_assert_equal(cu_seqlens_from_position_ids(packed["position_ids"]), outer.cu_seqlens)
+        # A .to() copy is the same call's layout; its segments are returned, not refused.
+        with using_layout(model, outer.to("cpu")) as copy:
+            torch_assert_equal(cu_seqlens_from_position_ids(packed["position_ids"]), outer.cu_seqlens)
+            assert layout_for_position_ids(packed["position_ids"].flatten()) is copy
         with using_layout(other, inner):
             assert get_active_packed_layout() is inner
             with pytest.raises(ValueError, match="position_ids == 0"):
                 require_no_prefix_sharing("helper")
             with pytest.raises(ValueError, match="token-mean"):
-                active_layout_requires_token_mean("seq-mean-token-sum")
+                agg_loss(torch.ones(2, 3), torch.ones(2, 3, dtype=torch.bool), "seq-mean-token-sum")
             # Either layout's segments could be the wrong call's, so neither is returned.
             with pytest.raises(ValueError, match="nested using_layout contexts"):
                 cu_seqlens_from_position_ids(packed["position_ids"])
@@ -597,7 +959,7 @@ def test_nested_unshared_context_keeps_sharing_guards():
     expected = cu_seqlens_from_position_ids(positions)
     with using_layout(other, inner):
         require_no_prefix_sharing("helper")
-        active_layout_requires_token_mean("seq-mean-token-sum")
+        agg_loss(torch.ones(2, 3), torch.ones(2, 3, dtype=torch.bool), "seq-mean-token-sum")
         torch_assert_equal(cu_seqlens_from_position_ids(positions), expected)
 
 
@@ -671,7 +1033,7 @@ def test_using_layout_is_owned_by_one_thread():
             assert get_active_packed_layout() is layout
 
 
-def test_require_prefix_continuation_rejects_unsupported_mixers():
+def test_require_prefix_continuation_rejects_unsupported_mixers(monkeypatch):
     class Qwen3NextGatedDeltaNet(nn.Module):
         pass
 
@@ -713,6 +1075,10 @@ def test_require_prefix_continuation_rejects_unsupported_mixers():
         require_prefix_continuation(Qwen3Attention(sliding_window=4))
     with pytest.raises(ValueError, match="Qwen2Attention"):
         require_prefix_continuation(Qwen2Attention())
+    # Hugging Face attentions opt in by class name.
+    monkeypatch.setattr(layout_module, "_HF_PREFIX_ATTENTION", set(layout_module._HF_PREFIX_ATTENTION))
+    register_hf_prefix_attention("Qwen2Attention")
+    require_prefix_continuation(Qwen2Attention())
     for impl in ("flash_attention_3", "flash_attention_4"):
         require_prefix_continuation(Qwen3Attention(impl=impl))
     with pytest.raises(ValueError, match="needs flash_attention_2, flash_attention_3 or flash_attention_4"):
@@ -724,6 +1090,10 @@ def test_require_prefix_continuation_rejects_unsupported_mixers():
         module = FlashAttention()
         module._flash_attn_version = version
         require_prefix_continuation(module)
+    undeclared = FlashAttention()
+    undeclared._flash_attn_version = None
+    with pytest.raises(ValueError, match="no _flash_attn_version"):
+        require_prefix_continuation(undeclared)
     unknown = FlashAttention()
     unknown._flash_attn_version = 5
     with pytest.raises(ValueError, match="flash-attn 5"):
@@ -757,7 +1127,7 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
 
     model = TinyForCausalLM(PretrainedConfig())
     for wrapped in (model, Wrapper(model), Wrapper(Wrapper(model))):
-        with pytest.raises(ValueError, match="TinyForCausalLM .model not yet verified end to end"):
+        with pytest.raises(ValueError, match="TinyModel .model not yet verified end to end"):
             require_prefix_continuation(wrapped)
     # Harnesses that wrap the layer in a plain module are not models and keep the layer's own check.
     require_prefix_continuation(nn.Sequential(FlashAttention()))
@@ -765,13 +1135,68 @@ def test_native_attention_shares_only_inside_a_verified_model(monkeypatch):
     for wrapped in (model, Wrapper(model)):
         require_prefix_continuation(wrapped)
 
+    # A registered model beside an unregistered one in the same wrapper does not vouch for its sibling.
+    class DraftModel(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.attn = FlashAttention()
+
+    pair = nn.ModuleDict({"target": model, "draft": DraftModel(PretrainedConfig())})
+    with pytest.raises(ValueError, match="DraftModel .model not yet verified end to end"):
+        require_prefix_continuation(pair)
+
+    # Nor does it vouch for an unregistered model nested inside it (a draft or MTP head).
+    class Target(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = TinyModel(config)
+            self.draft = DraftModel(config)
+
+    with pytest.raises(ValueError, match="DraftModel .model not yet verified end to end"):
+        require_prefix_continuation(Target(PretrainedConfig()))
+
 
 def test_custom_qwen3_5_moe_is_a_verified_prefix_sharing_model():
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # A plain import: a regression that breaks it must fail this test, not skip it.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
+
     assert modeling_qwen3_5_moe.Qwen3_5MoeModel in layout_module._PREFIX_SHARING_MODELS
+
+
+def test_pack_with_layout_refuses_routed_experts_that_do_not_match_the_layout():
+    batch, replayed = _shared_layout(routed_experts=torch.zeros(2, 4, 2, dtype=torch.long))
+    routed = torch.zeros(2, 4, 2, dtype=torch.long)
+    pack_with_layout({**batch, "routed_experts": routed}, replayed, label_shift=0)
+    with pytest.raises(ValueError, match="layout was built with routed_experts but the batch carries none"):
+        pack_with_layout(batch, replayed, label_shift=0)
+    with pytest.raises(ValueError, match=r"routed_experts must be \[B, S, \.\.\.\]=\(2, 4\), got \(2, 3, 2\)"):
+        pack_with_layout({**batch, "routed_experts": routed[:, :3]}, replayed, label_shift=0)
+    _, opted_out = _shared_layout(router_replay=False)
+    with pytest.raises(
+        ValueError, match="batch carries routed_experts but the layout was built with router_replay=False"
+    ):
+        pack_with_layout({**batch, "routed_experts": routed}, opted_out, label_shift=0)
+    _, unstated = _shared_layout()
+    with pytest.raises(ValueError, match="PackedLayout.build was not given them"):
+        pack_with_layout({**batch, "routed_experts": routed}, unstated, label_shift=0)
+
+
+def test_moe_models_are_detected_by_class_name_or_config():
+    class Block(nn.Module):
+        def __init__(self, **config):
+            super().__init__()
+            self.config = SimpleNamespace(**config)
+
+    assert layout_module.is_moe_model(MoeModel())
+    assert layout_module.is_moe_model(Block(num_experts=8))
+    assert layout_module.is_moe_model(Block(n_routed_experts=4))
+    # Zero experts, a bool and a non-integer do not make a model MoE.
+    for config in ({"num_experts": 0}, {"num_experts": True}, {"num_experts": None}, {}):
+        assert not layout_module.is_moe_model(Block(**config))
 
 
 def test_sharing_refuses_state_space_and_conv_mixers():
@@ -933,6 +1358,20 @@ def test_using_layout_refuses_an_out_of_order_exit():
     second.__exit__(None, None, None)
     assert get_active_packed_layout() is None
     assert all(LAYOUT_ATTR not in module.__dict__ for module in [*model.modules(), *other.modules()])
+
+
+def test_out_of_order_exit_keeps_the_exception_in_flight():
+    _, layout = _shared_layout()
+    model, other = FlashAttention(), FlashAttention()
+    first, second = using_layout(model, layout), using_layout(other, layout)
+    first.__enter__()
+    second.__enter__()
+    error = KeyError("boom")
+    # The exception propagates unchanged (False: not suppressed) instead of an ordering RuntimeError.
+    assert first.__exit__(KeyError, error, error.__traceback__) is False
+    assert get_stashed_layout(other) is layout and LAYOUT_ATTR not in model.__dict__
+    second.__exit__(None, None, None)
+    assert get_active_packed_layout() is None
 
 
 def test_using_layout_restores_after_exception():
@@ -1262,6 +1701,43 @@ def test_ulysses_prefix_gather_runs_after_the_all_to_all(monkeypatch, subclass):
     assert calls[0]["q"] == tokens and calls[0]["k"] == layout.kv_index.numel()
     torch_assert_equal(calls[0]["cu_seq_lens_q"], layout.cu_seqlens.to(torch.int32))
     torch_assert_equal(calls[0]["cu_seq_lens_k"], layout.cu_seqlens_k.to(torch.int32))
+
+
+def test_a_registry_entry_closing_over_ulysses_that_is_not_the_verified_wrapper_is_refused():
+    ulysses_sp = pytest.importorskip("deepspeed.runtime.sequence_parallel.ulysses_sp")
+
+    ulysses = ulysses_sp.UlyssesSPAttentionHF.__new__(ulysses_sp.UlyssesSPAttentionHF)
+
+    def look_alike(module, query, key, value, attention_mask, *args, **kwargs):
+        return ulysses
+
+    with pytest.raises(ValueError, match="not the uattn_wrapper"):
+        layout_module._ulysses_attention(look_alike)
+
+
+@pytest.mark.parametrize("body_raises", [False, True], ids=["clean-exit", "body-raises"])
+def test_ulysses_attn_replaced_inside_the_context_raises_without_hiding_the_body_error(monkeypatch, body_raises):
+    ulysses_sp = pytest.importorskip("deepspeed.runtime.sequence_parallel.ulysses_sp")
+
+    _, layout = _shared_layout(lengths=(4, 5), shared=3)
+    ulysses = ulysses_sp.UlyssesSPAttentionHF.__new__(ulysses_sp.UlyssesSPAttentionHF)
+    nn.Module.__init__(ulysses)
+
+    def core(*args, **kwargs):
+        return None, None
+
+    ulysses.attn = core
+    full = tuple(torch.randn(1, 2, layout.num_tokens, 4) for _ in range(3))
+    monkeypatch.setitem(
+        ALL_ATTENTION_FUNCTIONS._global_mapping, "flash_attention_2", _ulysses_registry_entry(ulysses, full)
+    )
+    expected = (KeyError, "body error") if body_raises else (RuntimeError, "DeepSpeed Ulysses attention was replaced")
+    with pytest.raises(expected[0], match=expected[1]):
+        with using_layout(Qwen3_5Attention(), layout):
+            ulysses.attn = lambda *args, **kwargs: (None, None)
+            if body_raises:
+                raise KeyError("body error")
+    assert ulysses.attn is core
 
 
 def test_ulysses_entry_still_refuses_an_unstashed_module_in_a_sharing_context(monkeypatch):

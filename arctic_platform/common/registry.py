@@ -38,6 +38,7 @@ LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
 # here rather than with the other capability names in ``rl.processors.base_loss`` so the SFT losses can declare it
 # without importing ``rl.processors``, which imports them.
 NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
+REFUSES_ACTION_MASKS = "refuses_action_masks"
 
 # Metric names a loss fn declared additive via ``register_loss_fn(...,
 # summed_metrics=...)``. Flat union rather than per-loss-fn: the reducers in

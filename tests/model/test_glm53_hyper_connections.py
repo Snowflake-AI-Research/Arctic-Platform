@@ -19,8 +19,32 @@ from __future__ import annotations
 import pytest
 import torch
 
+from arctic_platform.testing_utils import require_torch_gpu
+
 pytest.importorskip("transformers.models.glm5_next")
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused mHC runs on CUDA")
+
+
+def test_fused_mhc_reads_hugging_face_norm_epsilon_on_cpu(monkeypatch):
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextHyperConnection
+
+    from arctic_platform.model.implementations.glm53 import hyper_connections as hc
+
+    config = Glm5NextTextConfig(hidden_size=16, rms_norm_eps=0.03125)
+    module = Glm5NextTextHyperConnection(config)
+    seen = []
+
+    class LogitsReached(Exception):
+        pass
+
+    def capture_logits(x, fn, epsilon):
+        seen.append(epsilon)
+        raise LogitsReached
+
+    monkeypatch.setattr(hc._HcLogitsFn, "apply", capture_logits)
+    with pytest.raises(LogitsReached):
+        hc.hyper_connection(module, torch.zeros(1, 2, config.hc_mult, config.hidden_size))
+    assert seen == [config.rms_norm_eps]
 
 
 def _rel(a, b):
@@ -52,6 +76,7 @@ def _site(module, streams, sublayer_weight, fused: bool):
 
 
 # Training keeps fn in BF16 and base/scale in FP32 (keeps_fp32_parameter).
+@require_torch_gpu
 @pytest.mark.parametrize("fn_dtype", [torch.float32, torch.bfloat16], ids=["fp32-fn", "bf16-fn"])
 @pytest.mark.parametrize("trainable", [False, True])
 @pytest.mark.parametrize("tokens", [1, 513])
