@@ -57,6 +57,7 @@ class SyncWeightsRequest(BaseModel):
     engine_only: bool = False
     direct_mode: bool = False
     reverse: bool = False
+    w13_layout: Literal["interleaved", "halves"] | None = None
 
     # Legacy flat fields
     master_addr: str | None = None
@@ -141,7 +142,10 @@ async def weights_info_endpoint(model_id: str | None = None):
 @app.post("/sync_weights")
 async def sync_weights_endpoint(request: SyncWeightsRequest):
     try:
-        return await backend.sync_weights(**request.model_dump())
+        kwargs = request.model_dump()
+        if kwargs["w13_layout"] is None:
+            del kwargs["w13_layout"]
+        return await backend.sync_weights(**kwargs)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

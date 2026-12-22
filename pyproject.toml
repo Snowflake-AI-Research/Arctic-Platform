@@ -195,6 +195,7 @@ sft = [
     "nvidia-ml-py",
     # 0.20+ imports EmbeddingParallel only when a tensor-parallel LoRA module is present.
     "peft>=0.21.2,<0.22",
+    "pillow>=10.1",  # Inkling 2 image tiling (common/packing/tiles.py) reads Image.has_transparency_data
     "psutil",
     "ray",
     "safetensors",
@@ -210,6 +211,7 @@ inference = [
     "fastapi",
     # uv installs the vLLM 0.35 adapter from [tool.uv.sources]; pip installs PyPI kvcached.
     "kvcached>=0.1.6",
+    "pillow>=10.1",  # media prompt decoding and Inkling 2 image tiling (Image.has_transparency_data)
     "pydantic>=2.0",
     "ray",
     "tqdm",
