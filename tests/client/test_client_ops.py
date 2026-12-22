@@ -989,9 +989,9 @@ class TestCortexSharedHelper:
 
         from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
 
-        # Row 0 is full width; row 1 carries one leading pad column.
-        ids = torch.tensor([[1, 2, 3, 4], [0, 9, 7, 8]])
-        attn = torch.tensor([[1, 1, 1, 1], [0, 1, 1, 1]])
+        # Row 0 is full width; row 1 carries two leading pad columns.
+        ids = torch.tensor([[1, 2, 3, 4], [0, 0, 7, 8]])
+        attn = torch.tensor([[1, 1, 1, 1], [0, 0, 1, 1]])
         adv = torch.tensor([[0.0, 0.0, 0.5, 0.5], [0.0, 0.0, -0.25, -0.25]])
         resp_mask = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]])
 
@@ -1007,16 +1007,14 @@ class TestCortexSharedHelper:
             },
         )
 
-        assert torch.equal(out["kwargs"]["input_ids"], torch.tensor([[1, 2, 3, 4], [9, 7, 8, 0]]))
-        assert torch.equal(out["kwargs"]["attention_mask"], torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0]]))
-        # Column t scores input_ids[t + 1], so the mask sits one column before each scored token.
+        assert torch.equal(out["kwargs"]["input_ids"], torch.tensor([[1, 2, 3, 4], [7, 8, 0, 0]]))
+        assert torch.equal(out["kwargs"]["attention_mask"], torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]]))
+        # The scored tokens and their advantages must have moved with the ids.
         loss_mask, moved_adv = out["context"]["loss_mask"], out["context"]["advantages"]
-        assert loss_mask.tolist() == [[False, True, True, False], [True, True, False, False]]
-        assert out["kwargs"]["input_ids"][1][1:][loss_mask[1][:-1]].tolist() == [7, 8]
+        assert out["kwargs"]["input_ids"][1][loss_mask[1]].tolist() == [7, 8]
         assert moved_adv[1][loss_mask[1]].tolist() == [-0.25, -0.25]
-        # Row 0 was already aligned, so only the frame shift applies.
+        # Row 0 was already aligned and must be untouched.
         assert out["kwargs"]["input_ids"][0].tolist() == [1, 2, 3, 4]
-        assert out["kwargs"]["input_ids"][0][1:][loss_mask[0][:-1]].tolist() == [3, 4]
         assert moved_adv[0][loss_mask[0]].tolist() == [0.5, 0.5]
         # No advantage may survive on a padding column.
         assert torch.equal((moved_adv != 0), loss_mask)
@@ -1027,10 +1025,10 @@ class TestCortexSharedHelper:
 
         from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
 
-        ids = torch.tensor([[1, 2, 3, 4], [0, 9, 7, 8]])
-        attn = torch.tensor([[1, 1, 1, 1], [0, 1, 1, 1]])
+        ids = torch.tensor([[1, 2, 3, 4], [0, 0, 7, 8]])
+        attn = torch.tensor([[1, 1, 1, 1], [0, 0, 1, 1]])
         resp_mask = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]])
-        old = torch.tensor([[0.0, -0.1, -0.2, 0.0], [0.0, -0.7, -0.8, 0.0]], dtype=torch.float64)
+        old = torch.tensor([[0.0, 0.0, -0.1, -0.2], [0.0, 0.0, -0.7, -0.8]], dtype=torch.float64)
         out = to_cortex_fwd_bwd_payload(
             {
                 "batch": {
@@ -1079,6 +1077,63 @@ class TestCortexSharedHelper:
 
         assert out["kwargs"]["input_ids"] is ids
         assert out["kwargs"]["attention_mask"] is attn
+
+    def test_skyrl_scored_tokens_move_to_the_column_that_predicts_them(self):
+        """Column t scores input_ids[t + 1]. SkyRL marks the scored token itself, so its mask and advantages
+        move one column earlier; a caller already in that frame, like Tinker, is sent as it is."""
+        import torch
+
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        def batch():
+            return {
+                "batch": {
+                    "input_ids": torch.tensor([[1, 2, 3, 4], [0, 9, 7, 8]]),
+                    "attention_mask": torch.tensor([[1, 1, 1, 1], [0, 1, 1, 1]]),
+                    "advantages": torch.tensor([[0.0, 0.0, 0.5, 0.5], [0.0, 0.0, -0.25, -0.25]]),
+                    "response_mask": torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]]),
+                },
+                "meta": {},
+            }
+
+        out = to_cortex_fwd_bwd_payload(batch(), marks_scored_tokens=True)
+        ids, mask, adv = out["kwargs"]["input_ids"], out["context"]["loss_mask"], out["context"]["advantages"]
+        assert ids.tolist() == [[1, 2, 3, 4], [9, 7, 8, 0]]
+        assert mask.tolist() == [[False, True, True, False], [True, True, False, False]]
+        assert ids[0][1:][mask[0][:-1]].tolist() == [3, 4]
+        assert ids[1][1:][mask[1][:-1]].tolist() == [7, 8]
+        assert adv.tolist() == [[0.0, 0.5, 0.5, 0.0], [-0.25, -0.25, 0.0, 0.0]]
+
+        unshifted = to_cortex_fwd_bwd_payload(batch())["context"]["loss_mask"]
+        assert unshifted.tolist() == [[False, False, True, True], [False, True, True, False]]
+
+    @pytest.mark.asyncio
+    async def test_skyrl_dispatch_sends_scored_tokens_in_cortex_frame(self):
+        import torch
+
+        from arctic_platform.integrations._cortex_dispatch import _CortexClientShim
+
+        sent = {}
+
+        class _Client:
+            async def fwd_bwd(self, payload):
+                sent.update(payload)
+                return {}
+
+        dispatch = _CortexClientShim.__new__(_CortexClientShim)
+        dispatch._client = _Client()
+        await dispatch.fwd_bwd(
+            {
+                "batch": {
+                    "input_ids": torch.tensor([[1, 2, 3, 4]]),
+                    "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+                    "advantages": torch.tensor([[0.0, 0.0, 1.0, 1.0]]),
+                    "response_mask": torch.tensor([[0, 0, 1, 1]]),
+                },
+                "meta": {},
+            }
+        )
+        assert sent["context"]["loss_mask"].tolist() == [[False, True, True, False]]
 
     def test_processing_matches_jae_cookbook_contract(self):
         """The wire contract mirrors ``cortex-client/recipes/rl_loop.py``:

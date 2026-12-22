@@ -244,6 +244,7 @@ def to_cortex_fwd_bwd_payload(
     *,
     processing: dict | None = None,
     old_log_probs_shifted: torch.Tensor | None = None,
+    marks_scored_tokens: bool = False,
 ) -> dict:
     """Reshape a SkyRL fwd_bwd payload into Cortex's wire shape.
 
@@ -256,8 +257,9 @@ def to_cortex_fwd_bwd_payload(
 
     Requires ``loss_mask`` or ``response_mask``; falling back to
     ``attention_mask`` would train on prompt tokens. The mask and
-    ``advantages`` mark the scored tokens themselves and are sent one column
-    earlier, in the frame Cortex scores in.
+    ``advantages`` are taken to be in the frame Cortex scores in, as Tinker's
+    are. SkyRL's mark the scored tokens themselves; with
+    ``marks_scored_tokens`` they are sent one column earlier.
 
     Non-ZoRRo rows are left-aligned on the way out (see :func:`_left_align_batch`).
     Cortex's packer rejects any other layout. ZoRRo rows stay in the client
@@ -319,7 +321,9 @@ def to_cortex_fwd_bwd_payload(
     for k in ("position_ids", "labels"):
         if k in tensors:
             forwarded[k] = tensors[k]
-    scored = {"advantages": _to_prediction_frame(advantages), "loss_mask": _to_prediction_frame(loss_mask)}
+    if marks_scored_tokens:
+        advantages, loss_mask = _to_prediction_frame(advantages), _to_prediction_frame(loss_mask)
+    scored = {"advantages": advantages, "loss_mask": loss_mask}
     if old_log_probs_shifted is not None:
         scored["old_log_probs_shifted"] = old_log_probs_shifted.to(torch.float32)
     forwarded, scored, attention_mask = _left_align_batch(forwarded, attention_mask, scored)
