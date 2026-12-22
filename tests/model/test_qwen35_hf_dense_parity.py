@@ -975,8 +975,11 @@ def test_loader_applies_the_patch_only_when_the_option_is_on(monkeypatch, loader
     assert loaded.model is model
     assert getattr(model.model, "_arctic_fp32_parity", False) is patched
     if not patched:
-        # Off installs nothing but the output norms that round once: the model is otherwise the stock one.
-        assert _instance_forwards(model) == [f"model.layers.{i}.linear_attn.norm" for i in range(3)]
+        # Off installs only the output norms that round once and the SP=1 GatedDeltaNet adapter, which runs the stock
+        # forward unless a layout is stashed: the model is otherwise the stock one.
+        assert _instance_forwards(model) == [
+            name for i in range(3) for name in (f"model.layers.{i}.linear_attn", f"model.layers.{i}.linear_attn.norm")
+        ]
         assert _beta_hooks(model) == 0
         expected_output, expected_grads = _forward_backward(_rounded_norms(_tiny_model()))
         _assert_same_run(*_forward_backward(model), expected_output, expected_grads)
