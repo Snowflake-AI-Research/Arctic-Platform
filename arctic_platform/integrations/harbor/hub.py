@@ -149,8 +149,9 @@ class HubSettings:
     hub_url: str = HUB_URL
     # Scales each task's [agent] timeout_sec. Tasks written for API models can time a self-hosted policy out.
     agent_timeout_multiplier: float | None = None
-    # Hub's relay refuses a session's model calls with 429 once too many are pending, and the agent then gives up.
-    max_concurrent_rollouts: int | None = None
+    # Hub's relay refuses a session's model calls with 429 once about 130 are pending, and the agent then gives up,
+    # so the rollout scores 0 without the policy having answered. None admits every job at once.
+    max_concurrent_rollouts: int | None = 64
 
     def __post_init__(self) -> None:
         if ":" in self.agent:

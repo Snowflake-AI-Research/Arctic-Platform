@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -101,6 +102,18 @@ def test_hub_mode_refuses_settings_it_cannot_honor(monkeypatch, name, value, mes
     assert entrypoint.hub_mode()
     with pytest.raises(SystemExit, match=message):
         entrypoint.check_harbor_env()
+
+
+def test_hub_runs_cap_rollouts_in_flight_unless_told_otherwise(monkeypatch) -> None:
+    cfg = SimpleNamespace(
+        trainer=SimpleNamespace(policy=SimpleNamespace(model=SimpleNamespace(path="Qwen/Qwen3.5-4B"))),
+        generator=SimpleNamespace(max_turns=4),
+    )
+    for unset in ("HARBOR_MAX_CONCURRENT_ROLLOUTS", "HARBOR_AGENT_TIMEOUT_MULTIPLIER", "HARBOR_AGENT"):
+        monkeypatch.delenv(unset, raising=False)
+    assert entrypoint.hub_settings(cfg).max_concurrent_rollouts == 64
+    monkeypatch.setenv("HARBOR_MAX_CONCURRENT_ROLLOUTS", "16")
+    assert entrypoint.hub_settings(cfg).max_concurrent_rollouts == 16
 
 
 def test_hub_mode_accepts_a_registered_agent(monkeypatch) -> None:
