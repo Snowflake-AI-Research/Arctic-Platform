@@ -46,6 +46,7 @@ NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
 # The loss reads a request's per-token tensors in the frame the request declares (``loss_frame``), including
 # ``token_aligned``. Every other loss reads the predict-next frame and refuses a ``token_aligned`` declaration.
 READS_DECLARED_LOSS_FRAME = "reads_declared_loss_frame"
+CONTEXT_WINS_LOSS_SCALE = "context_wins_loss_scale"
 _LOSS_OBJECT_KEY = "_arctic_platform_loss_object"
 
 

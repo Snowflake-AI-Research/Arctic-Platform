@@ -82,8 +82,8 @@ def _build_iter_full_hf_weights_with_auxiliary(model: nn.Module):
     ordinary = qwen_ds._build_iter_full_hf_weights(model)
 
     def iterator(*, include_skipped: bool = False):
-        preserved = (
-            prepare_preserved_weights_for_export(
+        if include_skipped:
+            preserved = prepare_preserved_weights_for_export(
                 model,
                 iter_preserved_auxiliary_weights,
                 description="GLM prediction layers",
@@ -91,19 +91,8 @@ def _build_iter_full_hf_weights_with_auxiliary(model: nn.Module):
                 names=preserved_auxiliary_names,
                 live_names=lambda: ordinary.weight_names(include_skipped=True),
             )
-            if include_skipped
-            else None
-        )
-        emitted = set()
-        collision = False
-        for name, tensor in ordinary(include_skipped=include_skipped):
-            emitted.add(name)
-            collision = collision or (preserved is not None and name in preserved.names)
-            if not collision:
-                yield name, tensor
-            del tensor
-        if preserved is not None:
-            yield from finish_preserved_weight_export(preserved, emitted, description="GLM prediction")
+            yield from finish_preserved_weight_export(preserved, description="GLM prediction")
+        yield from ordinary(include_skipped=include_skipped)
 
     def weight_names(*, include_skipped: bool = False):
         names = ordinary.weight_names(include_skipped=include_skipped)

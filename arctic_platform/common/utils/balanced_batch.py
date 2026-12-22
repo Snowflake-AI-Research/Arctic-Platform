@@ -75,7 +75,7 @@ def _assign_whole_groups(costs: Sequence[int], prompt_group_ids, num_shards: int
     ids do not give one value per row, or when the groups cannot fill equal
     rank bins. A group is never split across ranks here.
     """
-    groups = _id_groups(prompt_group_ids, len(costs))
+    groups = id_groups(prompt_group_ids, len(costs))
     if groups is None:
         return None
     group_costs = [sum(costs[row] for row in group) for group in groups]
@@ -85,7 +85,7 @@ def _assign_whole_groups(costs: Sequence[int], prompt_group_ids, num_shards: int
         return None
 
 
-def _id_groups(prompt_group_ids, num_rows: int) -> Optional[list[list[int]]]:
+def id_groups(prompt_group_ids, num_rows: int) -> Optional[list[list[int]]]:
     """Rows per id in first-seen order, or ``None`` unless the ids are one per row."""
     import torch
 
@@ -354,7 +354,7 @@ def prompt_groups(
     if response_length < 0 or response_length > seq_len:
         raise ValueError(f"response_length={response_length} is outside sequence width {seq_len}")
     prompt_len = seq_len - response_length
-    groups = _id_groups(prompt_group_ids, int(batch_size))
+    groups = id_groups(prompt_group_ids, int(batch_size))
     if groups is None:
         prompts = input_ids[:, :prompt_len]
         grouped_prompts: dict[tuple, list[int]] = {}

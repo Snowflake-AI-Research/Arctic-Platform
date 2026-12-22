@@ -227,7 +227,7 @@ def test_glm53_kda_convolution_shards_select_matching_qkv_channels(monkeypatch):
                     num_value_heads=num_heads,
                     key_head_dim=head_dim,
                     value_head_dim=head_dim,
-                    process_group=None,
+                    process_group="cp-group",  # ``None`` is SP=1; dist is patched to report two ranks
                 )
             )
 

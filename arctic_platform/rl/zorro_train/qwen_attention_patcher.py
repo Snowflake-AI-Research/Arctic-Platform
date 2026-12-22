@@ -118,12 +118,7 @@ class QwenAttentionPatcher(ModuleReconstructionPatcher):
 
     @staticmethod
     def _is_linear_attn_module(module):
-        if not (
-            hasattr(module, "out_proj")
-            and hasattr(module, "conv1d")
-            and hasattr(module, "chunk_gated_delta_rule")
-            and hasattr(module, "layer_idx")
-        ):
+        if not (hasattr(module, "out_proj") and hasattr(module, "conv1d") and hasattr(module, "layer_idx")):
             return False
         qwen35_scheme = all(hasattr(module, name) for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"))
         qwen3_next_scheme = (
@@ -612,11 +607,17 @@ class QwenAttentionPatcher(ModuleReconstructionPatcher):
 
         mixed_qkv_with_prefix = torch.cat([conv_prefix, mixed_qkv], dim=-1)
 
-        if module.causal_conv1d_fn is not None:
-            mixed_qkv_conv = module.causal_conv1d_fn(
-                x=mixed_qkv_with_prefix,
-                weight=module.conv1d.weight.squeeze(1),
-                bias=module.conv1d.bias,
+        # New Transformers versions expose kernels on the defining module, not the attention instance.
+        src_mod = sys.modules[type(module).__module__]
+        causal_conv1d_fn = getattr(module, "causal_conv1d_fn", getattr(src_mod, "causal_conv1d_fn", None))
+        chunk_gated_delta_rule = getattr(module, "chunk_gated_delta_rule", None) or getattr(
+            src_mod, "torch_chunk_gated_delta_rule"
+        )
+        if causal_conv1d_fn is not None:
+            mixed_qkv_conv = causal_conv1d_fn(
+                mixed_qkv_with_prefix,
+                module.conv1d.weight.squeeze(1),
+                module.conv1d.bias,
                 activation=module.activation,
                 seq_idx=None,
             )
@@ -637,10 +638,10 @@ class QwenAttentionPatcher(ModuleReconstructionPatcher):
         beta = b.sigmoid()
         g = -module.A_log.float().exp() * F.softplus(a.float() + module.dt_bias)
         query, key = repeat_query_key_for_value_heads(
-            query, key, module.num_k_heads, module.num_v_heads, module.chunk_gated_delta_rule
+            query, key, module.num_k_heads, module.num_v_heads, chunk_gated_delta_rule
         )
 
-        core_attn_out, last_recurrent_state = module.chunk_gated_delta_rule(
+        core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
             query,
             key,
             value,

@@ -31,6 +31,13 @@ from tenacity import retry_if_exception
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential_jitter
 
+from arctic_platform.client.credentials import CredentialProvider
+from arctic_platform.client.credentials import CredentialRefreshError
+from arctic_platform.client.credentials import StaticPatProvider
+from arctic_platform.client.credentials import is_auth_expired
+from arctic_platform.client.credentials import json_body
+from arctic_platform.client.credentials import worth_checking_for_expiry
+
 from .config import CortexConnectionConfig
 from .config import CortexRLConfig
 
@@ -160,21 +167,41 @@ class CortexJobs:
         pat = os.environ.get(connection.pat_env_var)
         if not pat:
             raise ValueError(f"Cortex needs a programmatic access token in ${connection.pat_env_var}.")
+        self.credentials: CredentialProvider = StaticPatProvider(pat)
         self.prefix = (
             f"https://{connection.host}/api/v2/databases/{connection.database}"
             f"/schemas/{connection.schema_name}/{connection.endpoint}"
         )
-        self.client = httpx.Client(
-            headers={
-                "Authorization": f"Bearer {pat}",
-                "X-Snowflake-Authorization-Token-Type": "PROGRAMMATIC_ACCESS_TOKEN",
-            },
-            timeout=request_timeout,
-        )
+        # Auth headers go on each request, from the provider, not on the client.
+        self.client = httpx.Client(timeout=request_timeout)
 
     def _send(self, method: str, path: str, *, retry_on=_is_transient, **kwargs: Any) -> dict[str, Any]:
+        # An expired token is a sign-in rejection before the request reaches the
+        # training service, so the server did no work and one auth retry is safe on
+        # every call, create included. It is separate from the transient retries
+        # below and happens at most once per call, so it can never loop.
+        refreshed = False
+
+        def exchange(auth: dict[str, str]) -> httpx.Response:
+            headers = {**(kwargs.get("headers") or {}), **auth}
+            return self.client.request(method, f"{self.prefix}{path}", **{**kwargs, "headers": headers})
+
         def attempt() -> dict[str, Any]:
-            response = self.client.request(method, f"{self.prefix}{path}", **kwargs)
+            nonlocal refreshed
+            sent = self.credentials.headers()
+            response = exchange(sent)
+            if (
+                not refreshed
+                and worth_checking_for_expiry(self.credentials, response.status_code, len(response.content))
+                and is_auth_expired(
+                    response.status_code, json_body(response.headers.get("content-type"), response.content)
+                )
+            ):
+                refreshed = True
+                try:
+                    response = exchange(self.credentials.refresh(sent))
+                except CredentialRefreshError:
+                    pass  # nothing else to try: the original answer stands
             if response.is_error:
                 # Carry the server's reason (e.g. a model-catalog rejection) into the error.
                 raise httpx.HTTPStatusError(

@@ -40,6 +40,8 @@ def test_fused_index_scores_match_the_fp32_formula():
     assert torch.allclose(scores[finite], expected[finite], rtol=1e-5, atol=1e-5)
 
 
+# FlashInfer's first top-k JIT build takes about ten minutes on a fresh H200 image.
+@pytest.mark.timeout(900)
 def test_selections_from_the_fused_scorer_match_the_pytorch_path(monkeypatch):
     from arctic_platform.model.implementations.qwen38 import qsa_index_scores as fused_module
     from arctic_platform.model.implementations.qwen38.qsa_flex import select_qsa_token_ids

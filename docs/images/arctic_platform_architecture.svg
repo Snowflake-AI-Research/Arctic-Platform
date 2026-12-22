@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 850" width="1200" height="850" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">Arctic Platform architecture</title>
+  <desc id="d">The open-source cortex-training repository holds the Python SDK, the CLI and terminal UI, the model catalog and recipes. The SDK, CLI and quickstart recipes call the managed Cortex Training service directly; framework recipes such as Tinker and Harbor go through the open-source Arctic Platform client, as does your own framework or training loop. The client reaches the managed Cortex Training service through its Cortex transport or your own GPU cluster through its on-prem transport. Both run the same open-source Arctic Platform engine: training, sampling, and models and losses, with NCCL or CUDA-IPC weight sync from training to sampling.</desc>
+
+  <defs>
+    <marker id="aSnow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#29B5E8"/>
+    </marker>
+    <marker id="aMid" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#11567F"/>
+    </marker>
+    <marker id="aGray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5B5B5B"/>
+    </marker>
+  </defs>
+
+  <!-- Opaque card so the image reads on light and dark GitHub themes -->
+  <rect x="0" y="0" width="1200" height="850" rx="14" fill="#FFFFFF"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="848.5" rx="13.5" fill="none" stroke="#D5DCE3" stroke-width="1.5"/>
+
+  <!-- ================= Cortex Training repository (open source) ================= -->
+  <rect x="32" y="24" width="548" height="196" rx="12" fill="#FFFFFF" stroke="#29B5E8" stroke-width="2.5"/>
+  <text x="52" y="60" font-size="22" font-weight="700" fill="#11567F">Cortex Training</text>
+  <rect x="320" y="40" width="240" height="28" rx="14" fill="#FF9F36"/>
+  <text x="440" y="59.5" font-size="15" font-weight="700" text-anchor="middle" fill="#000000">OPEN SOURCE · APACHE-2.0</text>
+
+  <g>
+    <rect x="52" y="82" width="250" height="56" rx="8" fill="#E9F7FD" stroke="#BFE8F7"/>
+    <text x="68" y="108" font-size="17" font-weight="700" fill="#11567F">Python SDK</text>
+    <text x="68" y="128" font-size="15" fill="#5B5B5B">job · checkpoint · log APIs</text>
+
+    <rect x="310" y="82" width="250" height="56" rx="8" fill="#E9F7FD" stroke="#BFE8F7"/>
+    <text x="326" y="108" font-size="17" font-weight="700" fill="#11567F">CLI &amp; terminal UI</text>
+    <text x="326" y="128" font-size="15" fill="#5B5B5B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cortex-training · ct</text>
+
+    <rect x="52" y="146" width="250" height="56" rx="8" fill="#E9F7FD" stroke="#BFE8F7"/>
+    <text x="68" y="172" font-size="17" font-weight="700" fill="#11567F">Model catalog</text>
+    <text x="68" y="192" font-size="15" fill="#5B5B5B">configs per model &amp; GPU</text>
+
+    <rect x="310" y="146" width="250" height="56" rx="8" fill="#E9F7FD" stroke="#BFE8F7"/>
+    <text x="326" y="172" font-size="17" font-weight="700" fill="#11567F">Recipes</text>
+    <text x="326" y="192" font-size="15" fill="#5B5B5B">quickstarts · Tinker · Harbor</text>
+  </g>
+
+  <!-- ================= Your framework or loop ================= -->
+  <rect x="620" y="24" width="548" height="116" rx="12" fill="#F7F8FA" stroke="#8A94A0" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="640" y="60" font-size="22" font-weight="700" fill="#000000">Your framework or training loop</text>
+  <g font-size="15" font-weight="600" fill="#000000">
+    <rect x="640" y="80" width="66" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="673" y="101" text-anchor="middle">SkyRL</text>
+    <rect x="714" y="80" width="52" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="740" y="101" text-anchor="middle">verl</text>
+    <rect x="774" y="80" width="50" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="799" y="101" text-anchor="middle">TRL</text>
+    <rect x="832" y="80" width="66" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="865" y="101" text-anchor="middle">Tinker</text>
+    <rect x="906" y="80" width="80" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="946" y="101" text-anchor="middle">prime-rl</text>
+    <rect x="994" y="80" width="70" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="1029" y="101" text-anchor="middle">Harbor</text>
+    <rect x="1072" y="80" width="76" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="1110" y="101" text-anchor="middle">custom</text>
+  </g>
+
+  <!-- framework -> client -->
+  <path d="M894 140 L894 174" stroke="#5B5B5B" stroke-width="3" fill="none" marker-end="url(#aGray)"/>
+  <!-- recipes -> client -->
+  <path d="M560 174 L592 174 L592 250 L616 250" stroke="#29B5E8" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#aSnow)"/>
+
+  <!-- ================= Arctic Platform client (open source) ================= -->
+  <rect x="620" y="178" width="548" height="150" rx="12" fill="#FFFFFF" stroke="#29B5E8" stroke-width="2.5"/>
+  <path d="M620 228 L620 190 A12 12 0 0 1 632 178 L1156 178 A12 12 0 0 1 1168 190 L1168 228 Z" fill="#29B5E8"/>
+  <text x="640" y="211" font-size="22" font-weight="700" fill="#000000">Arctic Platform client</text>
+  <rect x="908" y="189" width="240" height="28" rx="14" fill="#FF9F36"/>
+  <text x="1028" y="208.5" font-size="15" font-weight="700" text-anchor="middle" fill="#000000">OPEN SOURCE · APACHE-2.0</text>
+  <g font-size="14" font-weight="600" fill="#11567F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+    <rect x="640" y="242" width="76" height="30" rx="6" fill="#E9F7FD"/><text x="678" y="262" text-anchor="middle">fwd_bwd</text>
+    <rect x="724" y="242" width="50" height="30" rx="6" fill="#E9F7FD"/><text x="749" y="262" text-anchor="middle">step</text>
+    <rect x="782" y="242" width="84" height="30" rx="6" fill="#E9F7FD"/><text x="824" y="262" text-anchor="middle">generate</text>
+    <rect x="874" y="242" width="118" height="30" rx="6" fill="#E9F7FD"/><text x="933" y="262" text-anchor="middle">sync_weights</text>
+    <rect x="1000" y="242" width="148" height="30" rx="6" fill="#E9F7FD"/><text x="1074" y="262" text-anchor="middle">save_checkpoint</text>
+  </g>
+  <text x="640" y="306" font-size="16" fill="#5B5B5B">One op surface · framework adapters · two transports</text>
+
+  <!-- SDK & CLI -> service (direct) -->
+  <path d="M306 138 L306 396" stroke="#11567F" stroke-width="3" fill="none" marker-end="url(#aMid)"/>
+  <rect x="156" y="284" width="300" height="30" rx="15" fill="#FFFFFF" stroke="#11567F" stroke-width="1.5"/>
+  <text x="306" y="304.5" font-size="15" font-weight="600" text-anchor="middle" fill="#11567F">SDK, CLI &amp; quickstarts call directly</text>
+
+  <!-- client -> service (Cortex transport) -->
+  <path d="M700 328 L700 362 L490 362 L490 396" stroke="#29B5E8" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#aSnow)"/>
+  <rect x="520" y="348" width="150" height="28" rx="14" fill="#FFFFFF" stroke="#29B5E8" stroke-width="1.5"/>
+  <text x="595" y="367.5" font-size="15" font-weight="600" text-anchor="middle" fill="#11567F">Cortex transport</text>
+
+  <!-- client -> cluster (on-prem transport) -->
+  <path d="M1040 328 L1040 396" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#aSnow)"/>
+  <rect x="955" y="336" width="170" height="28" rx="14" fill="#FFFFFF" stroke="#29B5E8" stroke-width="1.5"/>
+  <text x="1040" y="355.5" font-size="15" font-weight="600" text-anchor="middle" fill="#11567F">On-prem transport</text>
+
+  <!-- ================= Cortex Training service (managed) ================= -->
+  <rect x="32" y="400" width="548" height="168" rx="12" fill="#FFFFFF" stroke="#11567F" stroke-width="2.5"/>
+  <path d="M32 448 L32 412 A12 12 0 0 1 44 400 L568 400 A12 12 0 0 1 580 412 L580 448 Z" fill="#11567F"/>
+  <text x="52" y="431" font-size="22" font-weight="700" fill="#FFFFFF">Cortex Training service</text>
+  <rect x="340" y="410" width="224" height="28" rx="14" fill="#FFFFFF"/>
+  <text x="452" y="429.5" font-size="15" font-weight="700" text-anchor="middle" fill="#11567F">MANAGED BY SNOWFLAKE</text>
+  <g font-size="14" font-weight="600" fill="#11567F">
+    <rect x="52" y="464" width="150" height="32" rx="16" fill="#FFFFFF" stroke="#9DB8C8"/><text x="127" y="485" text-anchor="middle">Snowflake PAT auth</text>
+    <rect x="210" y="464" width="176" height="32" rx="16" fill="#FFFFFF" stroke="#9DB8C8"/><text x="298" y="485" text-anchor="middle">Serverless scheduling</text>
+    <rect x="394" y="464" width="166" height="32" rx="16" fill="#FFFFFF" stroke="#9DB8C8"/><text x="477" y="485" text-anchor="middle">Checkpoints · deploy</text>
+  </g>
+  <g font-size="16" font-weight="700" fill="#11567F">
+    <rect x="52" y="508" width="250" height="42" rx="8" fill="#D3F0F3" stroke="#71D3DC" stroke-width="2"/>
+    <text x="177" y="535" text-anchor="middle">Training sub-jobs</text>
+    <rect x="310" y="508" width="250" height="42" rx="8" fill="#D3F0F3" stroke="#71D3DC" stroke-width="2"/>
+    <text x="435" y="535" text-anchor="middle">Sampling sub-jobs</text>
+  </g>
+
+  <!-- ================= Your GPU cluster ================= -->
+  <rect x="620" y="400" width="548" height="168" rx="12" fill="#F7F8FA" stroke="#8A94A0" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="640" y="432" font-size="22" font-weight="700" fill="#000000">Your GPU cluster</text>
+  <text x="1148" y="432" font-size="16" text-anchor="end" fill="#5B5B5B">self-hosted</text>
+  <g font-size="15" font-weight="600" fill="#000000">
+    <rect x="640" y="464" width="250" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="765" y="485" text-anchor="middle">Ray cluster</text>
+    <rect x="898" y="464" width="250" height="32" rx="16" fill="#FFFFFF" stroke="#C5CCD4"/><text x="1023" y="485" text-anchor="middle">Your NVIDIA GPUs</text>
+  </g>
+  <g font-size="16" font-weight="700" fill="#000000">
+    <rect x="640" y="508" width="250" height="42" rx="8" fill="#ECEFF2" stroke="#C5CCD4"/>
+    <text x="765" y="535" text-anchor="middle">Training workers</text>
+    <rect x="898" y="508" width="250" height="42" rx="8" fill="#ECEFF2" stroke="#C5CCD4"/>
+    <text x="1023" y="535" text-anchor="middle">Sampling workers</text>
+  </g>
+
+  <!-- runtimes -> engine -->
+  <path d="M306 568 L306 614" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#aSnow)"/>
+  <rect x="320" y="577" width="56" height="28" rx="14" fill="#FFFFFF" stroke="#29B5E8" stroke-width="1.5"/>
+  <text x="348" y="596.5" font-size="15" font-weight="600" text-anchor="middle" fill="#11567F">runs</text>
+  <path d="M894 568 L894 614" stroke="#29B5E8" stroke-width="3" fill="none" marker-end="url(#aSnow)"/>
+  <rect x="908" y="577" width="56" height="28" rx="14" fill="#FFFFFF" stroke="#29B5E8" stroke-width="1.5"/>
+  <text x="936" y="596.5" font-size="15" font-weight="600" text-anchor="middle" fill="#11567F">runs</text>
+
+  <!-- ================= Arctic Platform engine (open source) ================= -->
+  <rect x="32" y="618" width="1136" height="208" rx="12" fill="#FFFFFF" stroke="#29B5E8" stroke-width="2.5"/>
+  <path d="M32 668 L32 630 A12 12 0 0 1 44 618 L1156 618 A12 12 0 0 1 1168 630 L1168 668 Z" fill="#29B5E8"/>
+  <text x="52" y="651" font-size="22" font-weight="700" fill="#000000">Arctic Platform engine</text>
+  <rect x="908" y="629" width="240" height="28" rx="14" fill="#FF9F36"/>
+  <text x="1028" y="648.5" font-size="15" font-weight="700" text-anchor="middle" fill="#000000">OPEN SOURCE · APACHE-2.0</text>
+
+  <!-- Training -->
+  <rect x="56" y="684" width="320" height="122" rx="10" fill="#E9F7FD" stroke="#BFE8F7"/>
+  <text x="76" y="714" font-size="20" font-weight="700" fill="#11567F">Training</text>
+  <text x="76" y="739" font-size="16" fill="#000000">DeepSpeed · LoRA</text>
+  <text x="76" y="761" font-size="16" fill="#000000">SFT and RL losses</text>
+  <rect x="72" y="772" width="118" height="26" rx="6" fill="#FFFFFF" stroke="#29B5E8"/>
+  <text x="131" y="790" font-size="15" font-weight="700" text-anchor="middle" fill="#11567F">ZoRRo Train</text>
+
+  <!-- weight sync -->
+  <path d="M378 744 L502 744" stroke="#11567F" stroke-width="3" fill="none" marker-end="url(#aMid)"/>
+  <text x="441" y="732" font-size="15" font-weight="700" text-anchor="middle" fill="#11567F">weight sync</text>
+  <text x="441" y="766" font-size="15" text-anchor="middle" fill="#11567F">NCCL · CUDA-IPC</text>
+
+  <!-- Sampling -->
+  <rect x="506" y="684" width="320" height="122" rx="10" fill="#E9F7FD" stroke="#BFE8F7"/>
+  <text x="526" y="714" font-size="20" font-weight="700" fill="#11567F">Sampling</text>
+  <text x="526" y="739" font-size="16" fill="#000000">vLLM + Arctic Inference</text>
+  <text x="526" y="761" font-size="16" fill="#000000">Router replay</text>
+  <rect x="522" y="772" width="146" height="26" rx="6" fill="#FFFFFF" stroke="#29B5E8"/>
+  <text x="595" y="790" font-size="15" font-weight="700" text-anchor="middle" fill="#11567F">ZoRRo Inference</text>
+
+  <!-- Models -->
+  <rect x="850" y="684" width="294" height="122" rx="10" fill="#E9F7FD" stroke="#BFE8F7"/>
+  <text x="870" y="714" font-size="20" font-weight="700" fill="#11567F">Models &amp; losses</text>
+  <text x="870" y="739" font-size="16" fill="#000000">Native MoE &amp; hybrid attention</text>
+  <text x="870" y="761" font-size="16" fill="#000000">Hugging Face loader</text>
+  <text x="870" y="783" font-size="16" fill="#000000">Packing · custom losses</text>
+</svg>
