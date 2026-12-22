@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import pytest
 import torch
 
@@ -615,6 +617,30 @@ def test_kda_steps_resume_from_the_providers_state_and_run_one_token_chunks_as_d
         (False, b, [0, 4], [2], [True], [(2, (0, 8))], []),
         (True, [18, 19], [0, 2], [2], [True], [], []),
     ]
+
+
+@pytest.mark.parametrize("decoded", [2, 5, 8])
+def test_a_span_resuming_at_its_providers_decode_run_end_starts_from_the_runs_last_inputs(decoded):
+    """The provider decodes ``decoded`` tokens beside a span decoding 8 (the call's length bucket); a span resuming at
+    the end of that decode run convolves the provider's last inputs, as the exact backward's reference does."""
+    pytest.importorskip("vllm.model_executor.layers.mamba.ops.causal_conv1d")
+    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("vLLM's conv kernels are Triton: run on a GPU or with TRITON_INTERPRET=1")
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_conv_kernel
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_steps_layout
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next_backward import ref_causal_conv_silu
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    end = 4 + decoded
+    spans = [(0, [(False, 0, 4), (True, 4, end)], None),
+             (end, [(False, 0, 4), (True, 4, 12)], None),
+             (end + 12, [(False, 0, 3)], (0, end))]  # fmt: skip
+    layout = _kda_steps_layout(spans, device)
+    torch.manual_seed(0)
+    qkv, weight = torch.randn(end + 15, 6, device=device), torch.randn(6, 4, device=device)
+    cu = torch.tensor([0, end, end + 12, end + 15], device=device)
+    out = _kda_conv_kernel(qkv, weight, layout=layout)
+    assert torch.allclose(out, ref_causal_conv_silu(qkv, weight, cu, layout=layout), atol=1e-5)
 
 
 def test_turn_layout_reads_cached_pages_from_their_writer_and_resumes_its_state():

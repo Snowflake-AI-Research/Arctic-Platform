@@ -250,10 +250,14 @@ def _kda_conv_kernel(qkv: torch.Tensor, conv_weight: torch.Tensor, *, layout: An
             conv_states[slot] = saved[key]
         x = qkv[step.rows]
         if step.decode:
+            # The kernel saves a correct window only for a piece as long as max_query_len, and overwrites x with its
+            # outputs: take each slot's window after the step from the inputs first.
+            after = _last_inputs(conv_states[step.slots], x, step.cu)
             # The length bound is a compile-time constant of the kernel; bucketing it bounds the recompiles.
             conv[step.rows] = causal_conv1d_update(x, conv_states, conv_weight, None, activation="silu",
                                                    conv_state_indices=step.slots, query_start_loc=step.cu,
                                                    max_query_len=_length_bucket(step.max_len))  # fmt: skip
+            conv_states[step.slots] = after
         else:
             conv[step.rows] = causal_conv1d_fn(x.transpose(0, 1), conv_weight, None, activation="silu",
                                                conv_states=conv_states, has_initial_state=step.has_initial_state,
@@ -261,6 +265,17 @@ def _kda_conv_kernel(qkv: torch.Tensor, conv_weight: torch.Tensor, *, layout: An
         for slot, key in step.exports:
             saved[key] = conv_states[slot].clone()
     return conv
+
+
+def _last_inputs(windows: torch.Tensor, x: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:
+    """Each piece's conv window after its tokens ``x[cu[i]:cu[i + 1]]``: the last ``W - 1`` of its window before
+    (``windows [pieces, C, W - 1]``) followed by its inputs, copied as they are."""
+    width = windows.shape[-1]
+    starts, ends = cu[:-1].long(), cu[1:].long()
+    at = torch.arange(width, device=x.device)
+    rows = ends[:, None] - width + at  # [pieces, W - 1] packed rows of the window's inputs
+    earlier = windows.gather(2, (rows - starts[:, None] + width).clamp(0, width - 1)[:, None].expand_as(windows))
+    return torch.where((rows >= starts[:, None])[:, None], x[rows.clamp(min=0)].transpose(1, 2), earlier)
 
 
 def _kda_core_kernel(q, k, v, g, beta, a_log, dt_bias, *, layout: Any, lower_bound: float,
