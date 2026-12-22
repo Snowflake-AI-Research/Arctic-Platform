@@ -17,15 +17,20 @@
 
 The flash kernels are replaced by ``flash_attn_varlen_reference`` (pure torch, bottom-right causal), so these
 tests check the wiring -- which K/V each continuation sees, which segments the model uses, what the layout
-stash does across checkpoint recompute -- not the CUDA kernels. Kernel numerics are the on-prem gate's job.
+stash does across checkpoint recompute -- not the CUDA kernels. Kernel numerics need a GPU and are covered by
+``test_packed_layout_gpu.py``.
 Hugging Face models run transformers' own ``flash_attention_forward``; only the kernels it imports are swapped.
 
 Each model call runs three ways on one batch: prefix sharing on, a sharing-off layout, and every row on its own.
-Response log-probs and every parameter gradient must agree in float64; disabling the prefix gather must not.
+Response log-probs and every parameter gradient must agree (the model is float64 except inside the RMSNorms, see
+the tolerances below); disabling the prefix gather must not. ``test_packed_layout_gpu.py`` runs the real kernels.
 """
 
 import functools
 import importlib
+import threading
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +47,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import layout as layout_module
 from arctic_platform.common.packing import pack_with_layout
+from arctic_platform.common.packing import prefix_sharing_alignment
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import _hf_prefix_attention_fn
 from arctic_platform.common.packing.layout import unshared_groups
@@ -64,12 +70,14 @@ from tests.model.test_gated_delta_continuation import reference_rule
 PROMPT_LEN = 5
 VOCAB = 48
 HEAD_DIM = 8
-# float64 end to end: segment lengths differ between the three runs, which only reorders reductions (~1e-15
-# relative). 1e-10 is far below any real wiring error, which moves log-probs by >1e-3 (see the negative control).
+# float64 throughout except inside the RMSNorms (below): segment lengths differ between the three runs, which only
+# reorders reductions (~1e-15 relative). 1e-10 is far below any real wiring error, which moves log-probs by >1e-3
+# (see the negative control).
 F64_ATOL = 1e-10
 # Share-on gradients only. Both RMSNorm implementations normalize in float32 and cast back, so the root's K
 # gradient, which sums every row's contribution before that cast, is rounded to float32 once instead of once per
-# row: |diff| <= 2**-24 * |grad|, and grads here are <= 0.5. Dropping the gather is off by > 1e-3.
+# row: |diff| <= 2**-24 * |grad|, which stays far below 1e-7 for the small gradients here. Dropping the gather is off
+# by > 1e-3 (see the negative controls).
 SHARED_GRAD_ATOL = 1e-7
 
 
@@ -310,6 +318,30 @@ def test_fa4_gets_max_seqlen_only_under_sharing():
     assert calls[1] == {**calls[0], "max_seqlen_q": 3, "max_seqlen_k": 3}
 
 
+@pytest.mark.parametrize("kind", ["ap", "afmoe"])
+def test_fa4_modules_pass_max_seqlen_only_under_sharing(kind):
+    """The module wires ``sharing`` from the stashed layout into the FA4 call, not just the helper."""
+    set_seed(2)
+    batch, groups, _ = _batch()
+    shared, unshared = _layouts(batch, groups)
+    module = _ap_attention(None, kind).double()
+    module._flash_attn_version = 4
+    calls = []
+
+    def fa4(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    module._flash_attn_call = fa4
+    for layout in (unshared, shared):
+        packed = pack_with_layout(batch, layout)
+        hidden = torch.randn(1, layout.num_tokens, 32, dtype=torch.float64)
+        with using_layout(module, layout):
+            module(hidden, _rope(packed["position_ids"]), cu_seqlens=layout.cu_seqlens, max_seqlen=layout.max_len_q)
+    assert "max_seqlen_q" not in calls[0] and "max_seqlen_k" not in calls[0]
+    assert calls[1]["max_seqlen_q"] == shared.max_len_q and calls[1]["max_seqlen_k"] == shared.max_len_k
+
+
 def test_ap_sdpa_is_rejected_under_sharing():
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
@@ -393,6 +425,40 @@ def _flatten(items):
             yield item
 
 
+_KERNEL_CACHE_HOOKS = ("lazy_import_flash_attention", "_lazy_define_process_function", "_pad_input", "_unpad_input")
+
+
+def _pinned_transformers():
+    """The ``transformers==X`` pin of this checkout's ``[sft]`` extra, or ``None`` outside a checkout."""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    dependencies = tomllib.loads(pyproject.read_text())["project"]["optional-dependencies"]["sft"]
+    return next((dep.split("==", 1)[1] for dep in dependencies if dep.startswith("transformers==")), None)
+
+
+def _kernel_cache_unavailable(reason):
+    """Fail on the pinned transformers, whose kernel cache these tests are written against; skip on any other."""
+    import transformers
+
+    pinned = _pinned_transformers()
+    if transformers.__version__ == pinned:
+        pytest.fail(f"{reason} on the pinned transformers {pinned}; update hf_flash_reference for it")
+    pytest.skip(f"{reason} (transformers {transformers.__version__}, pinned {pinned}); kernel cache layout changed")
+
+
+@pytest.mark.parametrize("installed_is_pinned", [True, False])
+def test_hf_flash_reference_fails_rather_than_skips_on_the_pinned_transformers(monkeypatch, installed_is_pinned):
+    import transformers
+
+    pinned = _pinned_transformers()
+    assert pinned is not None, "pyproject.toml pins no transformers version"
+    monkeypatch.setattr(transformers, "__version__", pinned if installed_is_pinned else f"{pinned}.post999")
+    expected = pytest.fail.Exception if installed_is_pinned else pytest.skip.Exception
+    with pytest.raises(expected, match="no \\['_pad_input'\\]"):
+        _kernel_cache_unavailable("transformers.modeling_flash_attention_utils has no ['_pad_input']")
+
+
 @pytest.fixture
 def hf_flash_reference(monkeypatch):
     """Run transformers' own ``flash_attention_forward`` with only the flash kernels swapped for the CPU reference.
@@ -406,10 +472,9 @@ def hf_flash_reference(monkeypatch):
     from transformers import modeling_flash_attention_utils as fa_utils
     from transformers.integrations.flash_attention import flash_attention_forward
 
-    needed = ("lazy_import_flash_attention", "_lazy_define_process_function", "_pad_input", "_unpad_input")
-    missing = [name for name in needed if not hasattr(fa_utils, name)]
+    missing = [name for name in _KERNEL_CACHE_HOOKS if not hasattr(fa_utils, name)]
     if missing:
-        pytest.skip(f"transformers.modeling_flash_attention_utils has no {missing}; kernel cache layout changed")
+        _kernel_cache_unavailable(f"transformers.modeling_flash_attention_utils has no {missing}")
     calls = []
 
     # ``wraps`` keeps the reference's signature, which transformers inspects to pick the kwargs it forwards.
@@ -431,7 +496,7 @@ def hf_flash_reference(monkeypatch):
     for name, value in cache.items():
         monkeypatch.setattr(fa_utils, name, value, raising=False)
     if varlen not in list(_flatten(fa_utils.lazy_import_flash_attention("flash_attention_2"))):
-        pytest.skip("transformers' lazy_import_flash_attention ignores the seeded kernel cache")
+        _kernel_cache_unavailable("transformers' lazy_import_flash_attention ignores the seeded kernel cache")
     assert ALL_ATTENTION_FUNCTIONS["flash_attention_2"] is flash_attention_forward
     assert "flash_attention_2" not in ALL_ATTENTION_FUNCTIONS._local_mapping
     return SimpleNamespace(forward=flash_attention_forward, calls=calls)
@@ -568,8 +633,87 @@ def test_hf_sliding_window_fails_closed(hf_flash_reference):
         # One dropout mask on a shared root would stand in for every row's own.
         with pytest.raises(ValueError, match="dropout"):
             wrapper(attention, q, k, k, None, dropout=0.1)
+        with pytest.raises(ValueError, match="keyword arguments after attention_mask"):
+            wrapper(attention, q, k, k, None, 0.0)
+        with pytest.raises(ValueError, match="attention_mask=None"):
+            wrapper(attention, q, k, k, torch.ones(1, shared.num_tokens))
+        with pytest.raises(ValueError, match=r"packed \[1, H, T, D\] queries, got \(4,"):
+            wrapper(attention, q[0], k, k, None)
         with pytest.raises(ValueError, match="needs a flash attention implementation, got 'sdpa'"):
             _hf_prefix_attention_fn(hf_flash_reference.forward, "sdpa")(attention, q, k, k, None)
+
+
+def test_hf_registry_scoping_refuses_what_it_cannot_scope(monkeypatch):
+    import sys
+
+    import transformers.modeling_utils as modeling_utils
+
+    batch, groups, _ = _batch()
+    shared, _ = _layouts(batch, groups)
+    model = _hf_model(Qwen3ForCausalLM, _hf_config(Qwen3Config))
+
+    def refuses(match):
+        with pytest.raises(ValueError, match=match):
+            with using_layout(model, shared):
+                pass
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "transformers.modeling_utils", None)
+        refuses("needs transformers' AttentionInterface")
+    with monkeypatch.context() as patch:
+        patch.setattr(modeling_utils, "ALL_ATTENTION_FUNCTIONS", SimpleNamespace())
+        refuses("has no per-instance mapping")
+    with monkeypatch.context() as patch:
+        # A registry the model's own module does not dispatch through cannot scope its attention.
+        patch.setattr(modeling_utils, "ALL_ATTENTION_FUNCTIONS", SimpleNamespace(_local_mapping={}))
+        refuses("Qwen3Attention does not dispatch through transformers.ALL_ATTENTION_FUNCTIONS")
+    with monkeypatch.context() as patch:
+        patch.setattr(type(ALL_ATTENTION_FUNCTIONS), "__contains__", lambda self, key: False)
+        refuses("attention implementation 'flash_attention_2' is not registered with transformers")
+    # Every refusal left the process as it found it: no stash, no active layout, no wrapper, no owning thread.
+    assert all(layout_module.LAYOUT_ATTR not in module.__dict__ for module in model.modules())
+    assert layout_module.get_active_packed_layout() is None
+    assert "flash_attention_2" not in ALL_ATTENTION_FUNCTIONS._local_mapping
+    errors = []
+
+    def other_thread():
+        try:
+            with using_layout(
+                nn.Linear(1, 1), PackedLayout.build(torch.ones(1, 2, dtype=torch.long), *unshared_groups(1))
+            ):
+                pass
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=other_thread)
+    worker.start()
+    worker.join()
+    assert not errors
+
+
+def test_hf_kernel_generation_comes_from_the_attention_implementation(monkeypatch):
+    """A Hugging Face model on FA3 needs the FA3 package, whatever flash-attn 2 is installed."""
+    batch, groups, _ = _batch()
+    shared, _ = _layouts(batch, groups)
+    model = _hf_model(Qwen3ForCausalLM, _hf_config(Qwen3Config))
+    model.config._attn_implementation = "flash_attention_3"
+    monkeypatch.setattr(layout_module, "_installed_version", {"flash_attn": (2, 8)}.get)
+    with pytest.raises(ValueError, match="needs the flash_attn_3 package"):
+        with using_layout(model, shared):
+            pass
+
+
+def test_hf_registry_scoping_restores_an_entry_the_user_registered(monkeypatch):
+    """A user's own override of an attention implementation survives the context, wrapper and all."""
+    batch, groups, _ = _batch()
+    shared, _ = _layouts(batch, groups)
+    model = _hf_model(Qwen3ForCausalLM, _hf_config(Qwen3Config))
+    override = lambda *args, **kwargs: None  # noqa: E731
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._local_mapping, "flash_attention_2", override)
+    with using_layout(model, shared):
+        wrapped = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
+        assert wrapped is not override and getattr(wrapped, layout_module._HF_PREFIX_MARK)
+    assert ALL_ATTENTION_FUNCTIONS["flash_attention_2"] is override
 
 
 @pytest.mark.parametrize("impl", ["flash_attention_2", "sdpa"])
@@ -604,31 +748,27 @@ def test_hf_qwen3_moe_needs_router_replay_decision(hf_flash_reference):
     _assert_runs_match(_run(model, _hf_logits, batch, scored, shared), rows, SHARED_GRAD_ATOL)
 
 
-def test_position_id_boundary_helpers_fail_closed_under_sharing():
-    try:
-        from arctic_platform.model.implementations.deepseek_v4.modeling_deepseek_v4 import (
-            _seq_lens_from_position_ids as v4_seq_lens,
-        )
-        from arctic_platform.model.implementations.deepseek_v4.sequence import (
-            get_cu_seqlens_from_position_ids as v4_cu,
-        )
-        from arctic_platform.model.implementations.deepseek_v41.modeling_deepseek_v41 import (
-            _seq_lens_from_position_ids as v41_seq_lens,
-        )
-        from arctic_platform.model.implementations.dflash2.online import row_spans
-    except ImportError as exc:
-        pytest.skip(f"DeepSeek/DFlash2 helpers unavailable: {exc}")
+_IMPLEMENTATIONS = "arctic_platform.model.implementations"
+
+
+@pytest.mark.parametrize(
+    ("module_path", "name"),
+    [
+        (f"{_IMPLEMENTATIONS}.deepseek_v4.modeling_deepseek_v4", "_seq_lens_from_position_ids"),
+        (f"{_IMPLEMENTATIONS}.deepseek_v4.sequence", "get_cu_seqlens_from_position_ids"),
+        (f"{_IMPLEMENTATIONS}.deepseek_v41.modeling_deepseek_v41", "_seq_lens_from_position_ids"),
+        (f"{_IMPLEMENTATIONS}.dflash2.online", "row_spans"),
+    ],
+)
+def test_position_id_boundary_helper_fails_closed_under_sharing(module_path, name):
+    helper = getattr(importlib.import_module(module_path), name)
     batch, groups, _ = _batch()
     shared, unshared = _layouts(batch, groups)
-    positions = pack_with_layout(batch, shared)["position_ids"]
-    helpers = (v4_cu, v4_seq_lens, v41_seq_lens, row_spans)
     with using_layout(_ap_attention(), shared):
-        for helper in helpers:
-            with pytest.raises(ValueError, match="position_ids == 0"):
-                helper(positions)
+        with pytest.raises(ValueError, match="position_ids == 0"):
+            helper(pack_with_layout(batch, shared)["position_ids"])
     with using_layout(_ap_attention(), unshared):
-        for helper in helpers:
-            helper(pack_with_layout(batch, unshared)["position_ids"])
+        helper(pack_with_layout(batch, unshared)["position_ids"])
 
 
 class _PastSegmentGuard(Exception):
@@ -636,12 +776,8 @@ class _PastSegmentGuard(Exception):
 
 
 def test_qwen3_5_moe_segment_boundaries_come_from_the_stash():
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import (
-            Qwen3_5MoeModel,
-        )
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # A plain import: a regression that breaks it must fail this test, not skip it.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
 
     def first_layer(hidden_states, residual, *, cu_seqlens, max_seqlen, **unused):
         raise _PastSegmentGuard(cu_seqlens.tolist(), max_seqlen)
@@ -748,7 +884,7 @@ def _reference_stock_rule(
 @pytest.fixture
 def gdn_reference(monkeypatch):
     for name in _GDN_MODELS:
-        modeling = pytest.importorskip(f"transformers.models.{name}.modeling_{name}")
+        modeling = importlib.import_module(f"transformers.models.{name}.modeling_{name}")
         monkeypatch.setattr(modeling, "causal_conv1d_fn", _reference_conv)
         monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", _reference_stock_rule)
     kernels = {"causal_conv1d_fn": _reference_conv, "chunk_gated_delta_rule": reference_rule}
@@ -820,13 +956,57 @@ def test_hf_gated_delta_net_without_the_root_handoff_does_not_match(hf_flash_ref
     assert (_run(model, _hf_logits, batch, scored, shared)[0] - rows[0]).abs().max() > 1e-4
 
 
+def test_qwen3_5_with_a_vision_tower_refuses_sharing(hf_flash_reference, gdn_reference):
+    """``load_huggingface`` builds Qwen3.5 checkpoints as ``ForConditionalGeneration``; the vision tower has no path."""
+    from transformers import Qwen3_5Config
+    from transformers import Qwen3_5ForConditionalGeneration
+
+    config = Qwen3_5Config(
+        text_config=dict(
+            vocab_size=VOCAB,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=HEAD_DIM,
+            layer_types=["linear_attention", "full_attention"],
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=4,
+            linear_value_head_dim=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            max_position_embeddings=128,
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=16,
+            num_heads=2,
+            out_hidden_size=32,
+            patch_size=2,
+            spatial_merge_size=1,
+            temporal_patch_size=1,
+            in_channels=3,
+            num_position_embeddings=16,
+        ),
+    )
+    model = _hf_model(Qwen3_5ForConditionalGeneration, config)
+    assert gated_delta_net.apply_gated_delta_net_prefix_continuation(model) == 1
+    batch, groups, scored, (shared, unshared) = _gdn_batch("qwen3_5")
+    with using_layout(model, unshared):
+        pass
+    with pytest.raises(ValueError, match="Qwen3_5VisionAttention"):
+        with using_layout(model, shared):
+            pass
+
+
 def _custom_qwen3_5_moe(monkeypatch):
     monkeypatch.setenv("TILELANG_CACHE_DIR", "/tmp/tilelang-cache")
-    try:
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import configuration_qwen3_5_moe
-        from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
-    except ImportError as exc:
-        pytest.skip(f"Qwen3.5-MoE model unavailable: {exc}")
+    # Plain imports: a regression that breaks them must fail the tests, not skip them.
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import configuration_qwen3_5_moe
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
+
     return configuration_qwen3_5_moe, modeling_qwen3_5_moe
 
 
@@ -852,6 +1032,7 @@ def test_custom_qwen3_5_moe_gated_delta_net_continues_shared_prefixes(gdn_refere
     )
     set_seed(5)
     module = modeling.Qwen3_5MoeGatedDeltaNet(config)
+    assert prefix_sharing_alignment(module) == (64, config.linear_conv_kernel_dim - 1)
     # Qwen3_5MoeRMSNormGated normalizes in float32, which rounds the row and packed runs differently (~1e-8).
     module.norm = _Float64GatedNorm(module.head_v_dim)
     module.double()
@@ -930,3 +1111,77 @@ def test_custom_qwen3_5_moe_attention_reads_the_stash(monkeypatch):
         with using_layout(_ap_attention(), unshared):
             flash._attention_core(SimpleNamespace(_compute_attention=compute, **stash), q, k, k, stale, tokens)
         assert calls.pop() == (tokens, stale.tolist(), stale.tolist(), tokens, tokens)
+
+
+def test_qwen3_5_moe_packed_sdpa_segment_split_needs_a_stash_inside_a_sharing_context():
+    from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
+
+    def stop(*args, **kwargs):
+        raise _PastSegmentGuard
+
+    def fake(layout=None):
+        model = SimpleNamespace(
+            config=SimpleNamespace(_attn_implementation="sdpa"),
+            embed_tokens=lambda ids: torch.zeros(*ids.shape, 4),
+            rotary_emb=stop,
+        )
+        if layout is not None:
+            setattr(model, layout_module.LAYOUT_ATTR, layout)
+        return model
+
+    batch, groups, _ = _batch()
+    shared, unshared = _layouts(batch, groups)
+    # Positions that restart inside one row are read as segment boundaries on the packed non-varlen path.
+    restarting = torch.tensor([[0, 1, 2, 0, 1, 2]])
+    ids = torch.zeros(1, 6, dtype=torch.long)
+    with using_layout(_ap_attention(), shared):
+        with pytest.raises(ValueError, match="Qwen3.5-MoE segment boundaries ran with no PackedLayout stashed"):
+            Qwen3_5MoeModel.forward(fake(), input_ids=ids, position_ids=restarting)
+        # A model holding its own unshared stash reads its own positions.
+        with pytest.raises(_PastSegmentGuard):
+            Qwen3_5MoeModel.forward(fake(unshared), input_ids=ids, position_ids=restarting)
+    with pytest.raises(_PastSegmentGuard):
+        Qwen3_5MoeModel.forward(fake(), input_ids=ids, position_ids=restarting)
+
+
+@pytest.mark.parametrize(
+    "module_path",
+    [
+        "arctic_platform.model.implementations.layers.attn",
+        "arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe",
+    ],
+)
+def test_flash_modules_survive_a_flash_attn_cute_that_raises_attribute_error(monkeypatch, module_path):
+    """flash_attn 2.8's bundled ``flash_attn.cute`` raises AttributeError against a newer cutlass DSL."""
+    import importlib
+    import importlib.abc
+    import importlib.util
+    import sys
+    import types
+
+    stock = importlib.import_module(module_path)
+    # Executing the module again registers its attention classes; keep that out of the real registry.
+    monkeypatch.setattr(layout_module, "_NATIVE_PREFIX_ATTENTION", set(layout_module._NATIVE_PREFIX_ATTENTION))
+
+    class BrokenCute(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            raise AttributeError("module 'cutlass.cute.core' has no attribute 'ThrMma'")
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name == "flash_attn.cute":
+                return importlib.util.spec_from_loader(name, BrokenCute())
+            return None
+
+    parent = types.ModuleType("flash_attn")
+    parent.__path__ = []
+    monkeypatch.setitem(sys.modules, "flash_attn", parent)
+    monkeypatch.delitem(sys.modules, "flash_attn.cute", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    spec = importlib.util.spec_from_file_location(stock.__name__, stock.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh.flash_attn_4_varlen_func is None

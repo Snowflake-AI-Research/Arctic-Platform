@@ -18,11 +18,12 @@ Sequence parallelism of one registers replicated expert groups only. Above one, 
 DeepSpeed sequence-parallel model-parallel unit and the expert groups for the orthogonal, node-local,
 decoupled, and host-complete layouts. The caller supplies ``gpus_per_node``; this module does not read
 placement from the environment. :func:`register_hf_ulysses` registers DeepSpeed's Hugging Face Ulysses attention
-for sequence parallelism with expert parallelism off; the Liger adapter and Ulysses subclasses stay with the caller.
+for sequence parallelism with expert parallelism off; the Liger adapter stays with the caller.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from types import SimpleNamespace
 from typing import Any
@@ -85,6 +86,110 @@ def sp_result(sp_mpu) -> "SPGroups":
     )
 
 
+def _attention_config_holder(model_name_or_path: str):
+    """Hand DeepSpeed the text config, flagged when its head shape varies per layer."""
+    from transformers import AutoConfig
+
+    text_config = AutoConfig.from_pretrained(model_name_or_path).get_text_config()
+    return SimpleNamespace(
+        config=text_config,
+        per_layer_attention=_relax_global_attention_attrs(text_config),
+    )
+
+
+def _relax_global_attention_attrs(text_config) -> bool:
+    """Let DeepSpeed read a representative head shape from a per-layer config.
+
+    Gemma 4 raises ``AmbiguousGlobalPerLayerAttributeError`` on ``head_dim`` and
+    ``num_key_value_heads`` because those differ between sliding and full layers.
+    The global values (sliding, on Gemma 4 31B) are enough to construct Ulysses;
+    ``HeterogeneousUlyssesSPAttentionHF`` replaces them on each forward.
+    """
+    try:
+        # A missing head_dim stays a miss so DeepSpeed can fall back to hidden_size // num_attention_heads.
+        getattr(text_config, "head_dim", None)
+        getattr(text_config, "num_key_value_heads", None)
+    except Exception as exc:
+        if type(exc).__name__ != "AmbiguousGlobalPerLayerAttributeError":
+            raise
+        text_config.allow_global_per_layer_attribute_access = True
+        return True
+    return False
+
+
+def _validate_per_layer_kv_heads(text_config, sp_size: int) -> None:
+    """Require every layer's KV heads to scatter or replicate across SP ranks."""
+    per_layer = getattr(text_config, "per_layer_config", None)
+    if per_layer is None:
+        return
+    layers = per_layer.values() if isinstance(per_layer, dict) else per_layer
+    for layer_idx, layer_config in enumerate(layers):
+        kv_heads = getattr(layer_config, "num_key_value_heads", None)
+        if not isinstance(kv_heads, int):
+            continue
+        if kv_heads % sp_size == 0 or sp_size % kv_heads == 0:
+            continue
+        raise ValueError(
+            f"sp_size ({sp_size}) and layer {layer_idx} num_key_value_heads ({kv_heads}) "
+            "must divide one another: Ulysses must either scatter KV heads evenly across "
+            "SP ranks or replicate each KV head to an integer number of SP ranks."
+        )
+
+
+def _register_ulysses(
+    holder,
+    *,
+    core_attn_implementation: str,
+    sp_size: int,
+    micro_batch_size: int,
+    heterogeneous: bool,
+):
+    """Register DeepSpeed Ulysses, using per-layer head geometry when layers differ."""
+    import deepspeed.runtime.sequence_parallel.ulysses_sp as ulysses_mod
+    from deepspeed.runtime.sequence_parallel.ulysses_sp import UlyssesSPAttentionHF
+
+    register_kwargs = dict(
+        model_name_or_path=holder,
+        core_attn_implementation=core_attn_implementation,
+        sequence_parallel_size=sp_size,
+        micro_batch_size=micro_batch_size,
+        seq_length_is_variable=True,
+    )
+    if not heterogeneous:
+        return UlyssesSPAttentionHF.register_with_transformers(**register_kwargs)
+
+    from arctic_platform.model.implementations.gpu.sp.heterogeneous_ulysses import HeterogeneousUlyssesSPAttentionHF
+
+    # register_with_transformers constructs the module-global class, not ``cls``.
+    original = ulysses_mod.UlyssesSPAttentionHF
+    ulysses_mod.UlyssesSPAttentionHF = HeterogeneousUlyssesSPAttentionHF
+    try:
+        return HeterogeneousUlyssesSPAttentionHF.register_with_transformers(**register_kwargs)
+    finally:
+        ulysses_mod.UlyssesSPAttentionHF = original
+
+
+@contextlib.contextmanager
+def _reuse_initialized_sequence_parallel_groups(sp_size: int):
+    """Let Ulysses registration adopt sequence-parallel groups ``setup_parallel_groups`` already built.
+
+    DeepSpeed's registration builds its own groups and asserts none exist, but a worker creates them first so the
+    expert-parallel topology can see them. While they exist, registration keeps them instead of building a second set.
+    """
+    if sp_mpu._SEQUENCE_PARALLEL_GROUP is None:
+        yield
+        return
+    built = sp_mpu.get_sequence_parallel_world_size()
+    if built != sp_size:
+        raise RuntimeError(f"sequence-parallel groups of size {built} already exist; Ulysses needs sp_size={sp_size}")
+    original = sp_mpu.initialize_sequence_parallel
+    sp_mpu.initialize_sequence_parallel = lambda sequence_parallel_size: None
+    try:
+        yield
+    finally:
+        sp_mpu.initialize_sequence_parallel = original
+
+
 def register_hf_ulysses(
     model_name_or_path: Any,
     *,
@@ -92,27 +197,33 @@ def register_hf_ulysses(
     sp_size: int,
     micro_batch_size: int,
 ) -> SPGroups:
-    """Register DeepSpeed's ``UlyssesSPAttentionHF`` with transformers and return its sequence-parallel groups.
+    """Register Hugging Face Ulysses attention and return its sequence-parallel groups.
 
-    ``model_name_or_path`` is a checkpoint path, whose text config gives the head shape (a vision-language
-    config's top level has none), or an object with a ``config``. Prefix sharing supports this registration and
-    refuses subclasses of ``UlyssesSPAttentionHF``.
+    A path resolves to the model's text config. Config holders can be passed directly.
+    Models with per-layer head geometry use the heterogeneous Ulysses adapter, which prefix sharing refuses; prefix
+    sharing supports the plain ``UlyssesSPAttentionHF`` registration.
     """
-    from deepspeed.runtime.sequence_parallel.ulysses_sp import UlyssesSPAttentionHF
-
     if sp_size <= 1:
         raise ValueError(f"Hugging Face Ulysses needs sp_size > 1, got {sp_size}")
     if isinstance(model_name_or_path, str):
-        from transformers import AutoConfig
-
-        model_name_or_path = SimpleNamespace(config=AutoConfig.from_pretrained(model_name_or_path).get_text_config())
-    provider_mpu = UlyssesSPAttentionHF.register_with_transformers(
-        model_name_or_path=model_name_or_path,
-        core_attn_implementation=core_attn_implementation,
-        sequence_parallel_size=sp_size,
-        micro_batch_size=micro_batch_size,
-        seq_length_is_variable=True,
-    )
+        holder = _attention_config_holder(model_name_or_path)
+    else:
+        holder = model_name_or_path
+        config = getattr(holder, "config", None)
+        heterogeneous = _relax_global_attention_attrs(config) if config is not None else False
+        if heterogeneous:
+            holder = SimpleNamespace(config=config, per_layer_attention=True)
+    heterogeneous = bool(getattr(holder, "per_layer_attention", False))
+    if heterogeneous:
+        _validate_per_layer_kv_heads(holder.config, sp_size)
+    with _reuse_initialized_sequence_parallel_groups(sp_size):
+        provider_mpu = _register_ulysses(
+            holder,
+            core_attn_implementation=core_attn_implementation,
+            sp_size=sp_size,
+            micro_batch_size=micro_batch_size,
+            heterogeneous=heterogeneous,
+        )
     if provider_mpu is None:
         raise RuntimeError(
             f"DeepSpeed UlyssesSPAttentionHF registration returned no sequence-parallel MPU for sp_size={sp_size}"

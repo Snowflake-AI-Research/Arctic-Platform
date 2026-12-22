@@ -155,3 +155,34 @@ def test_register_hf_ulysses_refuses_sp1_and_a_missing_mpu(monkeypatch):
     monkeypatch.setattr(UlyssesSPAttentionHF, "register_with_transformers", staticmethod(lambda **kwargs: None))
     with pytest.raises(RuntimeError, match="no sequence-parallel MPU"):
         parallel_groups.register_hf_ulysses(holder, core_attn_implementation="sdpa", sp_size=2, micro_batch_size=1)
+
+
+def test_register_hf_ulysses_adopts_sequence_parallel_groups_that_already_exist(monkeypatch):
+    from deepspeed.runtime.sequence_parallel.ulysses_sp import UlyssesSPAttentionHF
+
+    initialized = []
+    mpu = SimpleNamespace(
+        _SEQUENCE_PARALLEL_GROUP="group",
+        get_sequence_parallel_group=lambda: "group",
+        get_sequence_parallel_world_size=lambda: 2,
+        get_sequence_parallel_rank=lambda: 1,
+        initialize_sequence_parallel=lambda **kwargs: initialized.append(kwargs),
+    )
+    monkeypatch.setattr(parallel_groups, "sp_mpu", mpu)
+    original = mpu.initialize_sequence_parallel
+
+    def register(**kwargs):
+        # DeepSpeed's registration calls this, and would assert on the groups the worker already built.
+        parallel_groups.sp_mpu.initialize_sequence_parallel(sequence_parallel_size=2)
+        return mpu
+
+    monkeypatch.setattr(UlyssesSPAttentionHF, "register_with_transformers", staticmethod(register))
+    holder = SimpleNamespace(config=SimpleNamespace())
+    groups = parallel_groups.register_hf_ulysses(
+        holder, core_attn_implementation="flash_attention_2", sp_size=2, micro_batch_size=1
+    )
+    assert groups == SPGroups(mpu, "group", 2, 1)
+    assert initialized == []
+    assert mpu.initialize_sequence_parallel is original
+    with pytest.raises(RuntimeError, match="groups of size 2 already exist"):
+        parallel_groups.register_hf_ulysses(holder, core_attn_implementation="sdpa", sp_size=4, micro_batch_size=1)

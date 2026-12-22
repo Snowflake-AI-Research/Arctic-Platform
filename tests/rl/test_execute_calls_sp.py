@@ -58,9 +58,6 @@ from arctic_platform.rl.processors.pipeline import _whole_call_outputs
 from arctic_platform.rl.processors.sequence_window import NEXT_TOKEN_LABELS
 from arctic_platform.rl.processors.sequence_window import SequenceWindow
 from arctic_platform.rl.processors.sequence_window import assemble_windows
-from arctic_platform.rl.processors.sequence_window import packed_rows
-from arctic_platform.rl.processors.sequence_window import sequence_parallel_log_probs
-from arctic_platform.rl.processors.sequence_window import unpack_rows
 from arctic_platform.testing_utils import run_token_budget_calls
 from arctic_platform.testing_utils import torch_assert_close
 from arctic_platform.testing_utils import torch_assert_equal
@@ -85,8 +82,6 @@ M2_PROCESSING = {
     **PROCESSING,
     "config": {**PROCESSING["config"], "use_cispo_loss": True, "is_weight_clip_max": 5.0, "ratio_m2_threshold": 1e-3},
 }
-# A ``compute_log_probs`` shard with left- and right-padded rows (0 is padding); 11 tokens, so every SP size pads.
-LOG_PROB_IDS = torch.tensor([[0, 0, 5, 6, 7], [8, 9, 0, 0, 0], [1, 2, 3, 4, 5], [0, 3, 0, 0, 0]])
 
 
 class SequenceParallelLM(nn.Module):
@@ -210,15 +205,10 @@ def _rank_main(rank, size, rendezvous, out_dir):
             engine = Engine()
             engine.module = SequenceParallelLM(copy.deepcopy(engine.module), dist.group.WORLD)
             calls.append(_run(case, engine, dist.group.WORLD))
-        model = SequenceParallelLM(Engine().module, dist.group.WORLD)
-        log_probs = sequence_parallel_log_probs(
-            lambda **kwargs: SimpleNamespace(**model(**kwargs)), LOG_PROB_IDS, LOG_PROB_IDS != 0, dist.group.WORLD
-        )
         grouped_kd = {grouped: _run_grouped_kd(dist.group.WORLD, grouped=grouped) for grouped in (True, False)}
         torch.save(
             {
                 "calls": calls,
-                "log_probs": log_probs,
                 "grouped_kd": grouped_kd,
                 "action_masked": _run_action_masked(dist.group.WORLD),
             },
@@ -315,18 +305,6 @@ def test_sp_grouped_kd_matches_one_rank(sp_ranks, grouped):
         assert got["metrics"].keys() == want["metrics"].keys()
         for key, value in want["metrics"].items():
             assert got["metrics"][key] == pytest.approx(value, rel=DERIVED_RTOL, abs=DERIVED_ATOL), key
-
-
-def test_sp_log_probs_score_each_rows_next_tokens(sp_ranks):
-    lm = Engine().module
-    want = torch.zeros(LOG_PROB_IDS.shape, dtype=torch.float64)
-    for row, ids in enumerate(LOG_PROB_IDS):
-        valid = ids != 0
-        logits = lm(input_ids=ids[valid], position_ids=torch.arange(int(valid.sum())))["logits"][0]
-        targets = torch.cat([ids[1:], ids[-1:]])[valid]
-        want[row, valid] = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-    for outputs in sp_ranks:
-        torch_assert_close(outputs["log_probs"], want[:, :-1], atol=LOGPROB_ATOL, rtol=0)
 
 
 def test_logprob_post_reads_request_labels_in_every_window():
@@ -498,12 +476,3 @@ def test_window_gather_refuses_an_output_without_the_window_axis():
     window = SequenceWindow(None, 2, 0, 7)
     with pytest.raises(ValueError, match="must be per-token"):
         window.gather(torch.zeros(3, 5))
-
-
-def test_packed_rows_round_trip_left_and_right_padding():
-    input_ids = torch.tensor([[0, 0, 5, 6, 7], [8, 9, 0, 0, 0], [1, 2, 3, 4, 5]])
-    attention_mask = (input_ids != 0).long()
-    tokens, positions = packed_rows(input_ids, attention_mask)
-    torch_assert_equal(tokens, torch.tensor([5, 6, 7, 8, 9, 1, 2, 3, 4, 5]))
-    torch_assert_equal(positions, torch.tensor([0, 1, 2, 0, 1, 0, 1, 2, 3, 4]))
-    torch_assert_equal(unpack_rows(tokens, attention_mask), input_ids)

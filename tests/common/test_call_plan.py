@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The server's request-wide model-call plan: budget, sharing, and what ``_split_batch`` attaches to each shard."""
+"""The request-wide model-call plan: budget, sharing, and every shard's call schedule."""
 
 import pytest
 import torch
@@ -21,11 +21,12 @@ from torch import nn
 
 from arctic_platform.common.call_plan import CALL_PLAN_KEY
 from arctic_platform.common.call_plan import CallPlanSettings
+from arctic_platform.common.call_plan import batch_prompt_groups
 from arctic_platform.common.call_plan import call_budget
 from arctic_platform.common.call_plan import first_weighted_positions
 from arctic_platform.common.call_plan import plan_request_calls
-from arctic_platform.common.call_plan import prompt_groups
 from arctic_platform.common.call_plan import request_prompt_group_ids
+from arctic_platform.common.call_plan import require_unpacked_request
 from arctic_platform.common.call_plan import shard_sharing
 from arctic_platform.common.packing import prefix_sharing_alignment
 from arctic_platform.common.packing.layout import PREFIX_ALIGNMENT_ATTR
@@ -58,8 +59,14 @@ def test_budget_is_the_job_budget_then_the_request_budget_then_gas_calls():
     assert call_budget(CallPlanSettings(max_tokens_per_mb=4096), {"max_token_len_per_gpu": 2048}) == (4096, 0)
     assert call_budget(CallPlanSettings(), {"max_token_len_per_gpu": 2048}) == (2048, 0)
     assert call_budget(CallPlanSettings(gradient_accumulation_steps=3), {}) == (None, 3)
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ValueError, match="max_token_len_per_gpu must be positive"):
         call_budget(CallPlanSettings(), {"max_token_len_per_gpu": 0})
+    with pytest.raises(ValueError, match="max_tokens_per_mb must be positive"):
+        CallPlanSettings(max_tokens_per_mb=0)
+    with pytest.raises(ValueError, match="prefix_chunk must be positive"):
+        CallPlanSettings(prefix_sharing=True, prefix_chunk=0)
+    with pytest.raises(ValueError, match="at least 1"):
+        CallPlanSettings(gradient_accumulation_steps=0, max_tokens_per_mb=4096)
 
 
 def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell():
@@ -73,15 +80,44 @@ def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell
     assert first_weighted_positions({**batch, "attention_mask_copy": loss_mask}) == [2, 1]
     del batch["prompts"]
     assert first_weighted_positions(batch) is None
+    # One before the first scored label: right for shifted labels, one token short for aligned ones.
+    labels = torch.full_like(batch["attention_mask"], -100)
+    labels[0, 3] = 8
+    labels[1, 2] = 8
+    assert first_weighted_positions({**batch, "labels": labels}) == [2, 0]
 
 
 def test_prompt_groups_come_from_group_ids_else_identical_prompts():
     batch = _verl_batch([[1, 2], [1, 2], [3], [1, 2]], [[4], [5], [6], [7]])
-    assert prompt_groups(batch) == [[0, 1, 3], [2]]
+    assert batch_prompt_groups(batch) == [[0, 1, 3], [2]]
     ids = torch.tensor([7, 8, 7, 8])
-    assert prompt_groups({**batch, "prompt_group_ids": ids}) == [[0, 2], [1, 3]]
+    assert batch_prompt_groups({**batch, "prompt_group_ids": ids}) == [[0, 2], [1, 3]]
     assert request_prompt_group_ids(batch).tolist() == [0, 0, 1, 0]
-    assert prompt_groups({"attention_mask": batch["attention_mask"]}) is None
+    assert batch_prompt_groups({"attention_mask": batch["attention_mask"]}) is None
+    # Ids that are not one per row name no groups, as the DP cut reads them; the prompts decide instead.
+    assert batch_prompt_groups({**batch, "prompt_group_ids": torch.tensor([7, 8])}) == [[0, 1, 3], [2]]
+    assert batch_prompt_groups({"attention_mask": batch["attention_mask"], "prompt_group_ids": ids}) == [
+        [0, 2],
+        [1, 3],
+    ]
+
+
+def test_zero_width_prompts_name_no_groups_and_no_read_positions():
+    # TRL's wire shape: [B, 0] prompts beside a [B, S] loss mask.
+    mask = torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 0], [1, 1, 1, 0, 0, 0]])
+    batch = {"input_ids": torch.ones_like(mask), "attention_mask": mask, "prompts": mask[:, :0]}
+    assert batch_prompt_groups(batch) is None
+    loss_mask = torch.zeros_like(mask)
+    loss_mask[:, 2:] = 1
+    with_ids = {**batch, "loss_mask": loss_mask, "prompt_group_ids": torch.tensor([0, 0, 1])}
+    assert first_weighted_positions(with_ids) == [2, 2, 2]
+    assert shard_sharing(with_ids, SHARING) == ([[0, 1], [2]], [2, 0])
+
+
+def test_a_packed_request_is_refused():
+    require_unpacked_request({"max_token_len_per_gpu": 8})
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        require_unpacked_request({"cu_seqlens": [0, 4]})
 
 
 def test_a_group_shares_its_agreed_unread_prefix_rounded_to_the_chunk():
@@ -95,20 +131,39 @@ def test_a_group_shares_its_agreed_unread_prefix_rounded_to_the_chunk():
     assert shard_sharing({**disagree, "prompt_group_ids": ids}, SHARING) == ([[0, 1], [2]], [4, 0])
 
 
-@pytest.mark.parametrize("key", ["position_ids", "routed_experts"])
-def test_a_group_shares_only_the_prefix_its_positions_and_routes_agree_on(key):
+@pytest.mark.parametrize("key", ["position_ids", "routed_experts", "inputs_embeds"])
+def test_a_group_shares_only_the_prefix_its_positions_routes_and_embeddings_agree_on(key):
     prompt = list(range(10, 20))
     batch = _verl_batch([prompt, prompt, [1, 2, 3]], [[30, 31], [40], [50]])
     mask = batch["attention_mask"]
     positions = (mask.cumsum(-1) - 1).clamp(min=0) * mask
-    agreeing = positions if key == "position_ids" else positions[..., None, None].expand(-1, -1, 2, 3)
+    agreeing = {
+        "position_ids": positions,
+        "routed_experts": positions[..., None, None].expand(-1, -1, 2, 3),
+        "inputs_embeds": positions[..., None].expand(-1, -1, 4).float(),
+    }[key]
     assert shard_sharing({**batch, key: agreeing}, SHARING) == ([[0, 1], [2]], [9, 0])
     value = agreeing.clone()
     if key == "position_ids":
         value[1, mask[1].nonzero()[6:].flatten()] += 1
-    else:
+    elif key == "routed_experts":
         value[1, mask[1].nonzero()[6, 0], 1, 2] = 99
+    else:
+        value[1, mask[1].nonzero()[6, 0], 2] = 99
     assert shard_sharing({**batch, key: value}, SHARING) == ([[0, 1], [2]], [6, 0])
+
+
+def test_prompts_that_are_not_the_leading_columns_leave_the_row_reading_from_its_start():
+    # Left-aligned rows: the prompt starts at column 0, so ``prompts`` no longer says where it ends.
+    prompts = torch.tensor([[0, 0, 11, 12, 13]] * 2)
+    batch = {
+        "input_ids": torch.tensor([[11, 12, 13, 30, 31, 0], [11, 12, 13, 40, 0, 0]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]]),
+        "prompts": prompts,
+        "prompt_group_ids": torch.tensor([0, 0]),
+    }
+    assert first_weighted_positions(batch) == [0, 0]
+    assert shard_sharing(batch, SHARING) == ([[0, 1]], [0])
 
 
 def test_an_all_pad_row_leaves_its_group_sharing_to_the_rows_with_tokens():
@@ -140,6 +195,20 @@ def test_request_plan_gives_every_shard_gas_calls_without_a_budget():
     assert [call.is_padding for call in plans[1]] == [False, True]
     assert sorted(row for call in plans[0] for row in call.rows) == [0, 1, 2]
     assert not any(call.has_sharing for plan in plans for call in plan)
+
+
+def test_request_plan_reads_row_lengths_off_position_ids_when_there_is_no_attention_mask():
+    positions = torch.tensor([[0, 1, 2, 3, 0, 0], [0, 1, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5]])
+    plans = plan_request_calls([{"position_ids": positions}], {"max_token_len_per_gpu": 6}, CallPlanSettings())
+    assert sorted(call.tokens for call in plans[0]) == [6, 6]
+
+
+def test_request_plan_balances_a_shared_prompt_over_gas_calls_without_a_budget():
+    prompt = list(range(1, 9))
+    shards = [_verl_batch([prompt] * 16, [[20 + row] for row in range(16)])]
+    plans = plan_request_calls(shards, {}, CallPlanSettings(gradient_accumulation_steps=4, prefix_sharing=True))
+    assert [len(call.rows) for call in plans[0]] == [4] * 4
+    assert not any(call.is_padding for call in plans[0])
 
 
 def test_request_plan_balances_tokens_over_gas_calls_without_a_budget():
@@ -188,10 +257,10 @@ def test_sharing_job_keeps_each_prompt_group_on_one_shard():
     prompts = [[1, 2, 3]] * 2 + [[4, 5]] * 2 + [[6]] * 2 + [[7, 8, 9, 10]] * 2
     responses = [[11] * n for n in (1, 9, 2, 8, 3, 7, 4, 6)]
     unshared, _ = _split_batch(_request(_verl_batch(prompts, responses)), 2, call_plan=CallPlanSettings())
-    assert any(len(rows) == 1 for shard in unshared for rows in prompt_groups(shard["batch"]))
+    assert any(len(rows) == 1 for shard in unshared for rows in batch_prompt_groups(shard["batch"]))
     shards, _ = _split_batch(_request(_verl_batch(prompts, responses)), 2, call_plan=SHARING)
     for shard in shards:
-        groups = prompt_groups(shard["batch"])
+        groups = batch_prompt_groups(shard["batch"])
         assert all(len(rows) == 2 for rows in groups)
         assert any(call.has_sharing for call in shard[CALL_PLAN_KEY])
 
