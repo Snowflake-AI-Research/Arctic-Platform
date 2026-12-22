@@ -31,6 +31,7 @@ from aiohttp import web
 from arctic_platform.integrations.harbor.hub import HarborHubGenerator
 from arctic_platform.integrations.harbor.hub import HubError
 from arctic_platform.integrations.harbor.hub import HubSettings
+from arctic_platform.integrations.harbor.hub import _Slots
 from arctic_platform.integrations.harbor.hub import job_config
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import relative_target
@@ -481,6 +482,24 @@ def test_job_config_matches_the_hub_wire_format():
         n_concurrent_trials=4,
         retry=dict(max_retries=0),
     )
+
+
+def test_jobs_wait_for_room_under_the_rollout_cap():
+    slots, running, seen = _Slots(8), [0], []
+
+    async def job(n):
+        async with slots.hold(n):
+            running[0] += n
+            seen.append((n, running[0]))
+            await asyncio.sleep(0.01)
+            running[0] -= n
+
+    async def main():
+        await asyncio.gather(*(job(4) for _ in range(6)), job(12))
+
+    asyncio.run(main())
+    assert max(r for n, r in seen if n == 4) == 8
+    assert [r for n, r in seen if n == 12] == [12]  # too big for the cap, so it ran alone
 
 
 def test_job_config_scales_the_agent_timeout_only_when_asked():
