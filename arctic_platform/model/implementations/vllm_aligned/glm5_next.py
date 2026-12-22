@@ -55,6 +55,7 @@ from typing import Callable
 import torch
 
 from arctic_platform.model.implementations.vllm_aligned import ops
+from arctic_platform.model.implementations.vllm_aligned.moe import full_experts as _full
 
 FP8_BLOCK = 128  # block-FP8 weight block (rows and columns)
 
@@ -919,28 +920,6 @@ def shared_expert_partials(ffn: Any, x: torch.Tensor, swiglu_limit: float, tp: i
 def shared_expert_mlp(ffn: Any, x: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
     """:func:`shared_expert_partials` at TP 1."""
     return shared_expert_partials(ffn, x, swiglu_limit)[0]
-
-
-def _full(tensor: torch.Tensor, num_experts: int, ep_group: Any = None) -> torch.Tensor:
-    """All ``num_experts`` experts of an expert-parallel weight: a ``DTensor``'s full value, or the ranks' local
-    slices (contiguous expert blocks, as DeepSpeed holds them) gathered in rank order over ``ep_group``.
-
-    vLLM at TP 1 sums a token's top-k expert outputs in one kernel; splitting that sum over expert-parallel ranks
-    would round differently, so every rank runs all of a token's experts on the gathered weights.
-    """
-    full_tensor = getattr(tensor, "full_tensor", None)
-    if callable(full_tensor):
-        return full_tensor()
-    if tensor.shape[0] == num_experts:
-        return tensor
-    if ep_group is None:
-        raise ValueError(f"the aligned MoE needs the expert-parallel group to gather {num_experts} experts")
-    world = torch.distributed.get_world_size(ep_group)
-    if tensor.shape[0] * world != num_experts:
-        raise ValueError(f"{tensor.shape[0]} local experts on {world} ranks do not make {num_experts}")
-    gathered = tensor.new_empty((num_experts, *tensor.shape[1:]))
-    torch.distributed.all_gather_into_tensor(gathered, tensor.contiguous(), group=ep_group)
-    return gathered
 
 
 def _triton_experts(num_experts: int, top_k: int, hidden: int, intermediate: int, swiglu_limit: float, w13_scale,

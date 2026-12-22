@@ -28,6 +28,7 @@ The logprobs are the sampler's values; their gradient is the stock model's (its 
 
 from __future__ import annotations
 
+import inspect
 import types
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -41,7 +42,7 @@ from arctic_platform.model.implementations.vllm_aligned import qwen3
 from arctic_platform.model.implementations.vllm_aligned import qwen3_5
 from arctic_platform.model.implementations.vllm_aligned.turn_plan import PLAN_KWARG
 
-SUPPORTED_MODEL_TYPES = frozenset({"qwen4_moe_text", "qwen4_exp_text"})
+SUPPORTED_MODEL_TYPES = frozenset({"qwen4_moe_text"})
 LOSS_MASK_KWARG = qwen3_5.LOSS_MASK_KWARG
 
 # vLLM pads the merged down/injection weight to a multiple of 16 rows: the padding sets cuBLASLt's GEMM shape.
@@ -299,6 +300,7 @@ class Qwen4Geometry:
     hc_count: int
     hc_lowrank: int
     eps: float
+    num_experts: int
     top_k: int
     norm_topk_prob: bool
     ngram_size: int
@@ -315,7 +317,8 @@ class Qwen4Geometry:
         mrope = rope.get("mrope_section")
         return cls(
             hc_count=config.hc_count, hc_lowrank=config.hc_lowrank, eps=config.rms_norm_eps,
-            top_k=config.num_experts_per_tok, norm_topk_prob=bool(config.norm_topk_prob), ngram_size=config.ngram_size,
+            num_experts=config.num_experts, top_k=config.num_experts_per_tok,
+            norm_topk_prob=bool(config.norm_topk_prob), ngram_size=config.ngram_size,
             rotary_dim=int(config.head_dim * rope.get("partial_rotary_factor", 1.0)),
             rope_theta=float(rope["rope_theta"]), max_position=config.max_position_embeddings,
             conv_width=config.linear_conv_kernel_dim, prefill_chunk=int(prefill_chunk),
@@ -338,15 +341,17 @@ def _gated_residual(module: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tens
     return module.hc_norm.weight, down, module.input_mix_weight_up.weight
 
 
-def _moe_block(mlp: Any) -> Any:
+def _moe_block(mlp: Any, num_experts: int, ep_group: Any = None) -> Any:
     """The MoE block in transformers' layout for :func:`moe.sparse_moe_block`; the PrimeRL block's router, grouped
-    experts (``w1`` gate, ``w3`` up, ``w2`` down) and shared expert map onto it."""
+    experts (``w1`` gate, ``w3`` up, ``w2`` down, gathered over the expert-parallel group) and shared expert map onto
+    it."""
     if not hasattr(mlp, "router"):
         return mlp
     experts, shared = mlp.experts, mlp.qwen_shared_expert
+    w1, w2, w3 = (moe.full_experts(weight, num_experts, ep_group) for weight in (experts.w1, experts.w2, experts.w3))
     return SimpleNamespace(
         gate=mlp.router.gate,
-        experts=SimpleNamespace(gate_up_proj=torch.cat((experts.w1, experts.w3), dim=1), down_proj=experts.w2),
+        experts=SimpleNamespace(gate_up_proj=torch.cat((w1, w3), dim=1), down_proj=w2),
         shared_expert=SimpleNamespace(gate_proj=shared.w1, up_proj=shared.w3, down_proj=shared.w2),
         shared_expert_gate=mlp.shared_expert_gate,
     )
@@ -382,13 +387,27 @@ def _cos_sin_cache(model: Any, geometry: Qwen4Geometry, dtype: torch.dtype, devi
     return cache
 
 
-def _ple(module: Any, hidden: torch.Tensor, token_ids: torch.Tensor, spans, geometry: Qwen4Geometry) -> torch.Tensor:
+def _ngram_embeddings(embedding: Any, token_ids: torch.Tensor, positions: torch.Tensor, spans) -> torch.Tensor:
+    """Each token's hashed n-gram rows, its context starting at its sequence's start (vLLM pads it with EOS).
+
+    The PrimeRL embedding keeps packed sequences apart by their positions; its table can be sharded across the
+    expert-parallel ranks, whose lookups exchange rows, so every rank makes one lookup. transformers' embedding is
+    looked up a sequence at a time.
+    """
+    if "position_ids" in inspect.signature(embedding.forward).parameters:
+        return embedding(token_ids[None], None, position_ids=positions[None])[0]
+    return torch.cat([embedding(token_ids[None, start:end], None)[0] for start, end, _ in spans])
+
+
+def _ple(module: Any, hidden: torch.Tensor, token_ids: torch.Tensor, positions: torch.Tensor, spans,
+         geometry: Qwen4Geometry) -> torch.Tensor:  # fmt: skip
     kv_weight = torch.cat((module.key_proj.weight, module.value_proj.weight))
+    embeddings = _ngram_embeddings(module.ple_embedding, token_ids, positions, spans)
     out = []
     for start, end, _ in spans:
-        embeddings = module.ple_embedding(token_ids[None, start:end], None)[0]
-        out.append(ple(hidden[start:end], embeddings, kv_weight, module.norm_key.weight, module.norm_query.weight,
-                       module.norm_conv.weight, geometry.eps, module.conv1d.weight, geometry.ngram_size))  # fmt: skip
+        out.append(ple(hidden[start:end], embeddings[start:end], kv_weight, module.norm_key.weight,
+                       module.norm_query.weight, module.norm_conv.weight, geometry.eps, module.conv1d.weight,
+                       geometry.ngram_size))  # fmt: skip
     return torch.cat(out)
 
 
@@ -429,7 +448,7 @@ def sampler_hidden(model: Any, token_ids: torch.Tensor, positions: torch.Tensor,
             if block_output is not None:
                 hidden = combine(hidden, block_output, injection, g.hc_count)
                 block_output = injection = None
-            hidden = _ple(layer.ple, hidden, token_ids, spans, g)
+            hidden = _ple(layer.ple, hidden, token_ids, positions, spans, g)
         norm, down, up = _gated_residual(layer.attn_hyper_connection)
         if block_output is None:
             hidden, block_input, injection = mix(hidden, norm, down, up, **hc)
@@ -441,8 +460,9 @@ def sampler_hidden(model: Any, token_ids: torch.Tensor, positions: torch.Tensor,
             attention = _qsa(layer.self_attn, block_input, positions, spans, cos_sin_cache, g)
         norm, down, up = _gated_residual(layer.mlp_hyper_connection)
         hidden, block_input, injection = combine_and_mix(hidden, attention, injection, norm, down, up, **hc)
-        block_output = moe.sparse_moe_block(_moe_block(layer.mlp), block_input, g.top_k, g.norm_topk_prob,
-                                            qwen3._dense_mlp)  # fmt: skip
+        mlp = _moe_block(layer.mlp, g.num_experts, model._vllm_aligned_ep_group)
+        block_output = moe.sparse_moe_block(mlp, block_input, g.top_k, g.norm_topk_prob, qwen3._dense_mlp)
+        del mlp
     norm, down, up = _gated_residual(lm.hyper_connection_mixer)
     return combine_and_mix(hidden, block_output, injection, norm, down, up, **hc)[1]
 
@@ -462,17 +482,29 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
 
 
 def _reference_logprobs(model: Any, input_ids, position_ids, labels, temperature, kwargs) -> torch.Tensor:
-    """The stock model's logprobs, with their gradient: the PrimeRL model computes them itself; a transformers model
-    from its logits."""
+    """The stock model's logprobs, with their gradient: the PrimeRL model's own when its LM head computes them (a
+    fused head), else from its logits; a transformers model's from its logits."""
     if getattr(model, "_vllm_aligned_stock_logprobs", False):
         out = model._vllm_aligned_stock_forward(input_ids=input_ids, position_ids=position_ids, labels=labels,
                                                 temperature=temperature, dss_compute_logprobs=True, **kwargs)  # fmt: skip
-        return out["logprobs"].reshape(-1).float()
-    logits = model._vllm_aligned_stock_forward(input_ids=input_ids, position_ids=position_ids, **kwargs).logits
+        if out.get("logprobs") is not None:
+            return out["logprobs"].reshape(-1).float()
+        logits = out["logits"]
+    else:
+        logits = model._vllm_aligned_stock_forward(input_ids=input_ids, position_ids=position_ids, **kwargs).logits
     logprobs = torch.log_softmax(logits.reshape(-1, logits.shape[-1]).float() / temperature, dim=-1)
     flat = labels.reshape(-1)
     picked = logprobs.gather(1, flat.clamp(min=0)[:, None])[:, 0]
     return torch.where(flat == -100, 0.0, picked)
+
+
+def _check_no_adapters(model: Any) -> None:
+    """The aligned forward reads base weights only: refuse a PEFT-wrapped model rather than drop its adapters."""
+    if getattr(model, "_vllm_aligned_adapters_checked", False):
+        return
+    if any(hasattr(module, "lora_A") for module in model.modules()):
+        raise ValueError("the vLLM-aligned Qwen4 forward does not cover LoRA adapters")
+    model._vllm_aligned_adapters_checked = True
 
 
 def _causal_lm_forward(
@@ -505,6 +537,7 @@ def _causal_lm_forward(
         raise ValueError("the vLLM-aligned Qwen4 logprobs score every position; logits_to_keep is not supported")
     if labels is None or input_ids is None:
         raise ValueError("dss_compute_logprobs requires input_ids and labels")
+    _check_no_adapters(self)
     if position_ids is None:
         position_ids = torch.arange(input_ids.shape[-1], device=input_ids.device).expand_as(input_ids)
     labels = labels.to(input_ids.device)
@@ -519,9 +552,10 @@ def _causal_lm_forward(
 
 
 def apply_vllm_aligned_qwen4(model: Any, *, token_chunk_size: int, lm_head_fp32: bool = False,
-                             prefill_chunk: int = 0) -> None:  # fmt: skip
+                             prefill_chunk: int = 0, ep_group: Any = None) -> None:  # fmt: skip
     """Make a Qwen4-Exp model's ``dss_compute_logprobs`` forward compute the batch-invariant vLLM sampler's logprobs
-    (tensor parallelism 1, all experts local); their gradient is the stock model's, straight-through.
+    (tensor parallelism 1); their gradient is the stock model's, straight-through. With experts sharded over
+    ``ep_group`` every rank gathers a layer's experts and runs all of its tokens' experts, as vLLM's one kernel does.
 
     ``lm_head_fp32`` computes fp32 logits as the sampler's batch-invariant fp32 LM head does. ``prefill_chunk`` is the
     sampler's ``ARCTIC_PREFILL_CHUNK_ALIGN`` with ``max_num_batched_tokens`` set to it: prompts are then prefilled that
@@ -540,6 +574,7 @@ def apply_vllm_aligned_qwen4(model: Any, *, token_chunk_size: int, lm_head_fp32:
     model._vllm_aligned_geometry = Qwen4Geometry.from_config(config, prefill_chunk=prefill_chunk)
     model._vllm_aligned_token_chunk_size = int(token_chunk_size)
     model._vllm_aligned_lm_head_fp32 = bool(lm_head_fp32)
+    model._vllm_aligned_ep_group = ep_group
     model._vllm_aligned_stock_forward = model.forward
     model._vllm_aligned_stock_logprobs = hasattr(type(model), "_decoder_prime_type")
     model._vllm_aligned_takes_loss_mask = True

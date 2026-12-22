@@ -78,7 +78,7 @@ def test_primerl_moe_maps_onto_the_transformers_layout():
     gate, shared_gate = object(), object()
     mlp = types.SimpleNamespace(router=types.SimpleNamespace(gate=gate), experts=experts, qwen_shared_expert=shared,
                                 shared_expert_gate=shared_gate)  # fmt: skip
-    view = qwen4_exp._moe_block(mlp)
+    view = qwen4_exp._moe_block(mlp, num_experts=3)
     assert view.gate is gate and view.shared_expert_gate is shared_gate
     assert torch.equal(view.experts.gate_up_proj, torch.cat((experts.w1, experts.w3), dim=1))
     assert view.experts.down_proj is experts.w2
@@ -86,7 +86,38 @@ def test_primerl_moe_maps_onto_the_transformers_layout():
         shared.w1, shared.w3, shared.w2,
     )  # fmt: skip
     transformers_block = types.SimpleNamespace(gate=gate)
-    assert qwen4_exp._moe_block(transformers_block) is transformers_block
+    assert qwen4_exp._moe_block(transformers_block, num_experts=3) is transformers_block
+    with pytest.raises(ValueError, match="expert-parallel group"):
+        qwen4_exp._moe_block(mlp, num_experts=6)
+
+
+class _NgramEmbedding:
+    def __init__(self, takes_positions: bool):
+        self.calls = []
+        if takes_positions:
+            self.forward = self._forward_with_positions
+        else:
+            self.forward = self._forward
+
+    def _forward(self, input_ids, cache):
+        self.calls.append(input_ids.shape[1])
+        return input_ids[..., None].float()
+
+    def _forward_with_positions(self, input_ids, cache, position_ids=None):
+        assert position_ids is not None
+        return self._forward(input_ids, cache)
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+
+def test_ngram_lookup_is_one_call_when_the_embedding_takes_positions():
+    tokens, positions, spans = torch.arange(7), torch.tensor([0, 1, 2, 0, 1, 2, 3]), [(0, 3, 3), (3, 7, 2)]
+    primerl, stock = _NgramEmbedding(True), _NgramEmbedding(False)
+    expected = tokens[:, None].float()
+    assert torch.equal(qwen4_exp._ngram_embeddings(primerl, tokens, positions, spans), expected)
+    assert torch.equal(qwen4_exp._ngram_embeddings(stock, tokens, positions, spans), expected)
+    assert primerl.calls == [7] and stock.calls == [3, 4]
 
 
 def _config(**overrides):
@@ -96,13 +127,13 @@ def _config(**overrides):
 
 def test_supported_config():
     qwen4_exp.check_supported_config(_config())
-    qwen4_exp.check_supported_config(_config(model_type="qwen4_exp_text"))
 
 
 @pytest.mark.parametrize(
     "overrides, message",
     [
         (dict(model_type="qwen3_5_moe_text"), "covers"),
+        (dict(model_type="qwen4_exp_text"), "covers"),
         (dict(hc_per_branch_norm=False), "per-stream"),
         (dict(indexer_kv_heads=2), "indexer key head"),
         (dict(moe_backend="mega_moe"), "mega-MoE"),
@@ -111,6 +142,16 @@ def test_supported_config():
 def test_unsupported_configs_are_refused(overrides, message):
     with pytest.raises(ValueError, match=message):
         qwen4_exp.check_supported_config(_config(**overrides))
+
+
+def test_peft_adapters_are_refused():
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    model[0].lora_A = torch.nn.ModuleDict()
+    with pytest.raises(ValueError, match="LoRA"):
+        qwen4_exp._check_no_adapters(model)
+    plain = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    qwen4_exp._check_no_adapters(plain)
+    assert plain._vllm_aligned_adapters_checked
 
 
 def test_reference_logprobs_from_transformers_logits():
@@ -141,12 +182,22 @@ def test_reference_logprobs_from_the_primerl_forward():
     assert seen["dss_compute_logprobs"] and seen["temperature"] == 0.7 and seen["cu_seq_lens_q"] == "cu"
 
 
+def test_reference_logprobs_from_the_primerl_logits_without_a_fused_head():
+    logits = torch.randn(1, 3, 5)
+    model = types.SimpleNamespace(_vllm_aligned_stock_logprobs=True,
+                                  _vllm_aligned_stock_forward=lambda **kwargs: {"logits": logits})  # fmt: skip
+    labels = torch.tensor([[4, -100, 1]])
+    got = qwen4_exp._reference_logprobs(model, torch.zeros(1, 3, dtype=torch.long), None, labels, 1.0, {})
+    expected = torch.log_softmax(logits[0], dim=-1)[torch.arange(3), labels[0].clamp(min=0)]
+    assert torch.allclose(got, torch.where(labels[0] == -100, 0.0, expected))
+
+
 def test_the_aligned_logprobs_take_the_stock_gradient(monkeypatch):
     value = torch.tensor([-1.0, -2.0, 0.0])
     reference = torch.tensor([-1.5, -2.5, 0.0], requires_grad=True)
     monkeypatch.setattr(qwen4_exp, "aligned_logprobs", lambda *args, **kwargs: value)
     monkeypatch.setattr(qwen4_exp, "_reference_logprobs", lambda *args: reference)
-    model = types.SimpleNamespace()
+    model = types.SimpleNamespace(_vllm_aligned_adapters_checked=True)
     out = qwen4_exp._causal_lm_forward(model, input_ids=torch.zeros(1, 3, dtype=torch.long),
                                        labels=torch.tensor([[1, 2, -100]]), dss_compute_logprobs=True)  # fmt: skip
     assert torch.equal(out["logprobs"].detach(), value.view(1, 3))
