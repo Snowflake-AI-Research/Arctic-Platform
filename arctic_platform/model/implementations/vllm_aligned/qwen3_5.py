@@ -680,22 +680,30 @@ class _GatedDeltaNetCore(torch.autograd.Function):
         return (*grads, None, None)
 
 
-def _gated_rms_norm_reference(core, z, weight, eps):
+def _gated_rms_norm_reference(core, z, weight, eps, activation="silu"):
     hidden = core.float()
     hidden = hidden * torch.rsqrt(hidden.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
-    return (hidden * torch.nn.functional.silu(z.float())).to(core.dtype)
+    gate = torch.sigmoid(z.float()) if activation == "sigmoid" else torch.nn.functional.silu(z.float())
+    return (hidden * gate).to(core.dtype)
+
+
+def _output_gate_activation(norm: Any) -> str:
+    """The gated norm's activation, as vLLM reads it (``output_gate_type``; Qwen3.5 gates with SiLU, Qwen4 with a
+    sigmoid)."""
+    activation = getattr(norm, "activation", "silu")
+    return "silu" if activation == "swish" else activation
 
 
 class _GatedRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, core, z, weight, eps):
+    def forward(ctx, core, z, weight, eps, activation="silu"):
         ctx.save_for_backward(core, z, weight)
-        ctx.eps = eps
+        ctx.eps, ctx.activation = eps, activation
         tokens, heads, dim = core.shape
         out = torch.empty((tokens, heads * dim), dtype=core.dtype, device=core.device)
         _gated_rms_norm()(
             x=core.reshape(tokens, heads * dim).contiguous(), z=z.reshape(tokens, heads * dim), weight=weight, out=out,
-            eps=eps, num_v_heads=heads, head_v_dim=dim, norm_before_gate=True, activation="silu",
+            eps=eps, num_v_heads=heads, head_v_dim=dim, norm_before_gate=True, activation=activation,
         )  # fmt: skip
         return out.view(tokens, heads, dim)
 
@@ -703,9 +711,9 @@ class _GatedRMSNorm(torch.autograd.Function):
     def backward(ctx, grad_out):
         with torch.enable_grad():
             leaves = [tensor.detach().requires_grad_(True) for tensor in ctx.saved_tensors]
-            out = _gated_rms_norm_reference(*leaves, ctx.eps)
+            out = _gated_rms_norm_reference(*leaves, ctx.eps, ctx.activation)
             grads = torch.autograd.grad(out, leaves, grad_out)
-        return (*grads, None)
+        return (*grads, None, None)
 
 
 class _SigmoidGateMul(torch.autograd.Function):
@@ -856,7 +864,9 @@ def _gated_delta_net(layer: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> 
     else:
         core = _GatedDeltaNetCore.apply(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
     core = _to_tokens(group, core)
-    normed = _GatedRMSNorm.apply(core, z, layer.norm.weight, layer.layer_norm_epsilon).flatten(-2)
+    normed = _GatedRMSNorm.apply(
+        core, z, layer.norm.weight, layer.layer_norm_epsilon, _output_gate_activation(layer.norm)
+    ).flatten(-2)
     return lora.add_lora(
         ops.row_parallel_linear(normed, layer.out_proj.weight, ctx.geometry.tensor_parallel),
         normed,
