@@ -758,6 +758,7 @@ def destroy(monkeypatch):
             "_nccl_abort_comms_concurrent": lambda targets: verdict,
             "_abort_torch_process_groups": lambda: None,
             "_clear_fd_backed_nccl_env": lambda: None,
+            "_clear_vllm_group_caches": lambda: [],
             "_PG_ABORTED": False})
         return ns, pynccl
 

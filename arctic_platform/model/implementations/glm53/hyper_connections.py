@@ -524,7 +524,9 @@ def hyper_connection(hc: nn.Module, streams: Tensor) -> tuple[Tensor, Tensor, Te
     """``Glm5NextTextHyperConnection.forward`` with fused stream passes: ``(post, comb, collapsed)``."""
     batch, length, hc_mult, hidden = streams.shape
     x = streams.reshape(batch * length, hc_mult, hidden).contiguous()
-    logits = _HcLogitsFn.apply(x.view(batch * length, hc_mult * hidden), hc.fn.float().contiguous(), hc.input_norm.eps)
+    logits = _HcLogitsFn.apply(
+        x.view(batch * length, hc_mult * hidden), hc.fn.float().contiguous(), hc.input_norm.variance_epsilon
+    )
     pre, post, comb = _HcGatesFn.apply(
         logits.contiguous(),
         hc.base.float().contiguous(),

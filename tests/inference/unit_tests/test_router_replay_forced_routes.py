@@ -28,6 +28,13 @@ from arctic_platform.inference.vllm.forced_routes import ForcedRoutes, bind_rout
 E, K, D = 16, 4, 8  # experts, top-k, hidden width
 
 
+@pytest.fixture(autouse=True)
+def cpu_grouped_topk(monkeypatch):
+    import vllm.envs
+
+    monkeypatch.setattr(vllm.envs, "VLLM_USE_FUSED_MOE_GROUPED_TOPK", False)
+
+
 def _router(bias):
     # Grouped top-k with one group: sigmoid scores, a correction bias, renormalised, scaled.
     return GroupedTopKRouter(
@@ -309,7 +316,7 @@ class _ToyEngine:
 def _two_turns(engine, between=None, skip_reads=False):
     """Run two continuations and one independent request through InferenceWorker.generate."""
     cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     worker.state, worker._router_replay_tx, worker._replica_label = WorkerLifecycleState.READY, cache, "replica-a"
     worker._route_layers = L
     forced_routes.ensure_forced_routes_patch()

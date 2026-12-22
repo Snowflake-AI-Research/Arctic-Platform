@@ -16,7 +16,7 @@
 
 The PyTorch composition launches two clamps, a SiLU and a product, and autograd keeps their intermediates; at the
 256K routed-expert batch each is a full pass over ``[rows, hidden]``. Math runs in FP32 per element; gradients pass
-the clamps where ``torch.clamp``'s do (bounds inclusive).
+the clamps where the installed ``torch.clamp`` does.
 """
 
 import torch
@@ -24,6 +24,18 @@ import triton
 import triton.language as tl
 
 _BLOCK = 2048
+
+
+def _clamp_bounds_are_inclusive() -> bool:
+    # PyTorch builds differ at exact clamp bounds. Probe once on CPU, outside any
+    # caller's inference/grad mode, and specialize both SwiGLU backward kernels.
+    with torch.inference_mode(False), torch.enable_grad():
+        value = torch.tensor(1.0, device="cpu", dtype=torch.float32, requires_grad=True)
+        (gradient,) = torch.autograd.grad(value.clamp(max=1.0), value)
+    return bool(gradient.item())
+
+
+_CLAMP_BOUNDS_INCLUSIVE = _clamp_bounds_are_inclusive()
 
 
 @triton.jit
@@ -40,7 +52,16 @@ def _swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, n, limit, HAS_LIMIT: tl.conste
 
 @triton.jit
 def _swiglu_bwd_kernel(
-    gate_ptr, up_ptr, grad_ptr, dgate_ptr, dup_ptr, n, limit, HAS_LIMIT: tl.constexpr, BLOCK: tl.constexpr
+    gate_ptr,
+    up_ptr,
+    grad_ptr,
+    dgate_ptr,
+    dup_ptr,
+    n,
+    limit,
+    HAS_LIMIT: tl.constexpr,
+    CLAMP_BOUNDS_INCLUSIVE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
@@ -48,8 +69,12 @@ def _swiglu_bwd_kernel(
     u = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     dh = tl.load(grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     if HAS_LIMIT:
-        pass_g = g <= limit
-        pass_u = (u >= -limit) & (u <= limit)
+        if CLAMP_BOUNDS_INCLUSIVE:
+            pass_g = g <= limit
+            pass_u = (u >= -limit) & (u <= limit)
+        else:
+            pass_g = g < limit
+            pass_u = (u > -limit) & (u < limit)
         g = tl.minimum(g, limit)
         u = tl.minimum(tl.maximum(u, -limit), limit)
     s = tl.sigmoid(g)
@@ -93,6 +118,7 @@ class _SwiGLUFn(torch.autograd.Function):
                 n,
                 0.0 if limit is None else float(limit),
                 HAS_LIMIT=limit is not None,
+                CLAMP_BOUNDS_INCLUSIVE=_CLAMP_BOUNDS_INCLUSIVE,
                 BLOCK=_BLOCK,
             )
         return dgate, dup, None

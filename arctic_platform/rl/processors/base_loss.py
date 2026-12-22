@@ -43,6 +43,7 @@ PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG = "preserves_explicit_loss_scale_config"
 # The loss divides by a request-wide token count from meta, so each model call's loss is already its share of the
 # request's and the calls' losses add up without a packed reduction, however many calls a token budget cuts.
 NORMALIZES_BY_REQUEST_TOKENS = "normalizes_by_request_tokens"
+CONTEXT_WINS_LOSS_SCALE = "context_wins_loss_scale"
 _LOSS_OBJECT_KEY = "_arctic_platform_loss_object"
 
 
