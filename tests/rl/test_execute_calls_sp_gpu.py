@@ -45,6 +45,7 @@ pytestmark = [
 LOGPROB_ATOL = 0.1
 LOSS_RTOL = 0.05
 GRAD_COSINE = 0.98
+GRAD_NORM_RTOL = 0.05
 BUDGETS = (24, 4096)
 
 
@@ -183,3 +184,7 @@ def test_qwen3_planned_calls_under_ulysses_match_one_rank(one_rank, two_ranks, b
     for name, grad in want["grads"].items():
         cosine = torch.nn.functional.cosine_similarity(summed[name].flatten(), grad.flatten(), dim=0)
         assert cosine > GRAD_COSINE, (name, float(cosine))
+    # Direction alone would pass a gradient counted once per rank; the norm does not.
+    norm = torch.sqrt(sum((grad**2).sum() for grad in want["grads"].values()))
+    summed_norm = torch.sqrt(sum((grad**2).sum() for grad in summed.values()))
+    assert float(summed_norm / norm) == pytest.approx(1.0, rel=GRAD_NORM_RTOL)
