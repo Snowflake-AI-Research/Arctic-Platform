@@ -1,0 +1,52 @@
+# First-party in-tree model contract for Meta Muse Glimmer (e.g. meta-models/Muse-Glimmer-30B).
+# Single source of truth: CHAT_MODELS, media_prompts, model_contract loader, and ParallelismInfo are derived here.
+
+name = "builtin/muse_glimmer"
+version = "0.1.0"
+contract = "1.1"
+hf_model_types = ["muse_glimmer", "muse_glimmer_text"]
+
+[layer_types]
+sliding_attention = "platform:attention"
+full_attention = "platform:attention"
+
+[capabilities]
+training = true
+sampling = true
+packing = true
+sequence_parallel = true
+peft = true
+
+[sampler]
+vllm_architecture = "MuseGlimmerForConditionalGeneration"
+vllm_architectures = ["MuseGlimmerForCausalLM"]
+tensor_parallel = true
+prefix_caching = true
+reasoning_parser = "muse_glimmer"
+tool_call_parser = "muse_glimmer"
+thinking_optional = false
+
+[sampler.reasoning_efforts]
+minimal = "low"
+max = "xhigh"
+
+[media]
+image_token_id_field = "image_token_id"
+video_token_id_field = "video_token_id"
+spatial_merge_size_field = "vision_config.merge_size"
+
+[checkpoint]
+layer_pattern = "^model\\.language_model\\.layers\\.(\\d+)\\."
+passthrough = [
+    "^model\\.vision_tower\\.",
+    "^model\\.vision_adapter\\.",
+    "^model\\.vision_projection\\.",
+]
+
+[profiles.h200-training-full]
+n_gpus = 8
+sp_size = 4
+
+[profiles.h200-training-full.inference]
+tensor_parallel_size = 2
+max_num_seqs = 64

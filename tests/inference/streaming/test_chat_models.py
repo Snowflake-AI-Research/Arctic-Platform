@@ -48,6 +48,8 @@ LOADER_ARCHITECTURES = {
     "deepseek_v41": {"DeepseekV41ForCausalLM"},
     # The frozen target is any model the other loaders list; the loader trains the draft.
     "dflash2": {"DFlash2DraftModel"},
+    # First-party in-tree contract models (arctic_platform/model/implementations/* on model_plugin).
+    "model_contract": {"MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM"},
 }
 # Trainable architectures deliberately left without chat mode, with the reason.
 TRAINED_WITHOUT_CHAT: dict[str, str] = {
@@ -128,6 +130,8 @@ def test_every_trainable_architecture_has_a_chat_decision():
         ("InklingForConditionalGeneration", "inkling", "inkling", True),
         ("Inkling2ForConditionalGeneration", "inkling", "inkling", True),
         ("MuseSparkForConditionalGeneration", "musespark", "musespark", False),
+        ("MuseGlimmerForConditionalGeneration", "muse_glimmer", "muse_glimmer", False),
+        ("MuseGlimmerForCausalLM", "muse_glimmer", "muse_glimmer", False),
     ],
 )
 def test_catalog_architectures_get_their_parsers(
@@ -207,6 +211,9 @@ def test_a_family_without_a_reasoner_takes_every_reasoning_effort():
         ("MuseSparkForConditionalGeneration", "minimal", "low"),
         ("MuseSparkForConditionalGeneration", "high", "high"),
         ("MuseSparkForConditionalGeneration", "max", "xhigh"),
+        ("MuseGlimmerForConditionalGeneration", "minimal", "low"),
+        ("MuseGlimmerForConditionalGeneration", "high", "high"),
+        ("MuseGlimmerForConditionalGeneration", "max", "xhigh"),
     ],
 )
 def test_reasoning_effort_reaches_the_template_as_the_family_names_it(
@@ -259,6 +266,8 @@ TEMPLATE_EFFORTS = {
     "InklingForConditionalGeneration": REASONING_EFFORTS,
     "Inkling2ForConditionalGeneration": REASONING_EFFORTS,
     "MuseSparkForConditionalGeneration": {"low", "medium", "high", "xhigh"},
+    "MuseGlimmerForConditionalGeneration": {"low", "medium", "high", "xhigh"},
+    "MuseGlimmerForCausalLM": {"low", "medium", "high", "xhigh"},
     "Qwen3ForCausalLM": ANY,
     "Qwen3MoeForCausalLM": ANY,
     "Qwen3_5ForCausalLM": {"low", "medium", "xhigh"},

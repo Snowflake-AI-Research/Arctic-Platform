@@ -20,6 +20,8 @@ with its ``training_config``; the on-prem worker calls it through ``ds_worker_de
 
 from __future__ import annotations
 
+import json
+import os
 from typing import Any
 
 from arctic_platform.model.config import ModelSpec
@@ -41,6 +43,61 @@ _ZORRO_TRAIN_KEYS = (
 )
 
 
+def _is_local_contract_model(model_path: str) -> bool:
+    """Whether a local checkpoint's ``config.json`` matches a registered 1P/3P contract model (no network calls)."""
+    config_path = os.path.join(model_path, "config.json")
+    if not os.path.isfile(config_path):
+        return False
+    try:
+        with open(config_path) as f:
+            raw = json.load(f)
+    except Exception:
+        return False
+    from arctic_platform.model_plugin.plugin import resolve_plugin
+
+    model_type = str(raw.get("model_type") or "")
+    text_cfg = raw.get("text_config")
+    text_type = str(text_cfg.get("model_type") or "") if isinstance(text_cfg, dict) else ""
+    return (resolve_plugin(model_type) or resolve_plugin(text_type)) is not None
+
+
+def _contract_model_spec(
+    *,
+    model_path: str,
+    dtype: str,
+    attn_implementation: str | None,
+    sequence_parallel: int,
+    training_options: dict,
+    debug: dict | None = None,
+) -> ModelSpec:
+    loader_opts: dict[str, Any] = {
+        "activation_checkpointing": bool(training_options.get("activation_checkpointing", False)),
+    }
+    if "fp32_lm_head" in training_options:
+        loader_opts["fp32_lm_head"] = bool(training_options["fp32_lm_head"])
+    token_chunk = training_options.get("fused_lm_head_token_chunk_size")
+    if isinstance(token_chunk, int) and token_chunk > 0:
+        loader_opts["fused_lm_head_token_chunk_size"] = token_chunk
+    ep_comm = training_options.get("ep_comm_backend")
+    if ep_comm is not None:
+        loader_opts["ep_comm_backend"] = ep_comm
+    peft_cfg = training_options.get("peft_config")
+    if peft_cfg is not None:
+        loader_opts["peft"] = peft_cfg
+    plugin_opts = training_options.get("plugin_options")
+    if plugin_opts is not None:
+        loader_opts["plugin_options"] = dict(plugin_opts)
+    return ModelSpec(
+        model_path_or_name=model_path,
+        dtype=dtype,
+        attn_implementation=attn_implementation,
+        loader="model_contract",
+        parallelism=ParallelismConfig(sequence_parallel=sequence_parallel),
+        loader_options=loader_opts,
+        **({"debug": debug} if debug else {}),
+    )
+
+
 def dense_model_spec(
     *,
     model_path: str,
@@ -60,7 +117,17 @@ def dense_model_spec(
     ``training_options`` are rejected so a misplaced key cannot change numerics
     silently. ``zorro_train`` and ``debug`` are set on the spec only when given.
     """
-    import arctic_platform.model.loaders  # noqa: F401  # registers the huggingface loader
+    import arctic_platform.model.loaders  # noqa: F401  # registers the huggingface & model_contract loaders
+
+    if training_options.get("model_provider") == "model_contract" or _is_local_contract_model(model_path):
+        return _contract_model_spec(
+            model_path=model_path,
+            dtype=dtype,
+            attn_implementation=attn_implementation,
+            sequence_parallel=sequence_parallel,
+            training_options=training_options,
+            debug=debug,
+        )
 
     misplaced = [name for name in _LOADER_OPTION_KEYS_IN_TRAINING if name in training_options]
     if misplaced:

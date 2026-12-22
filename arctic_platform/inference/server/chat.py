@@ -154,6 +154,29 @@ CHAT_MODELS = MappingProxyType(
 )
 
 
+def _builtin_contract_chat_models() -> dict[str, ChatModel]:
+    """Derive ``ChatModel`` entries from in-tree ``builtin/*`` manifests (single source of truth, torch-free)."""
+    from arctic_platform.model_plugin.manifest import builtin_manifests
+
+    derived: dict[str, ChatModel] = {}
+    for manifest in builtin_manifests().values():
+        sampler = manifest.sampler
+        if sampler is None or (sampler.reasoning_parser is None and sampler.tool_call_parser is None):
+            continue
+        chat_model = ChatModel(
+            sampler.reasoning_parser,
+            sampler.tool_call_parser,
+            thinking_optional=sampler.thinking_optional,
+            reasoning_efforts=MappingProxyType(dict(sampler.reasoning_efforts)),
+        )
+        for arch in sampler.all_vllm_architectures:
+            derived[arch] = chat_model
+    return derived
+
+
+CHAT_MODELS = MappingProxyType({**_builtin_contract_chat_models(), **CHAT_MODELS})
+
+
 def resolve_chat_model(architecture, *, reasoning_parser=None, tool_call_parser=None):
     """Chat settings for an architecture, with explicit parser names taking precedence.
 

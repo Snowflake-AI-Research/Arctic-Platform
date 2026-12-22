@@ -203,6 +203,20 @@ def sft_ce_sum_from_hidden(
     valid = shift_labels != -100
     safe_labels = shift_labels.clamp_min(0)
 
+    from arctic_platform.model_plugin.host import token_logprobs
+    from arctic_platform.model_plugin.interfaces import ComputesLogits
+
+    if isinstance(model, ComputesLogits):
+        vocab_size = getattr(model.config, "vocab_size", None)
+        if vocab_size is None:
+            vocab_size = model.config.get_text_config().vocab_size
+        chunk_rows = logits_chunk_rows(vocab_size, peak_mem_gib)
+        fp32_head = bool(getattr(getattr(model, "_ap_options", None), "fp32_lm_head", False))
+        logprobs = token_logprobs(model, shift_hidden, shift_labels, chunk_size=chunk_rows, fp32_lm_head=fp32_head)
+        ce_sum = -(logprobs * valid.to(logprobs.dtype)).sum()
+        n_valid = int(valid.sum().item())
+        return ce_sum, n_valid
+
     if mode == "compute":
         logprobs, _ = chunked_logprobs_entropy_from_hidden(
             model,

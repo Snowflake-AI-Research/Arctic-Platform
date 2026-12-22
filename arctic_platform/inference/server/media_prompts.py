@@ -649,5 +649,10 @@ def _placeholder_ids(hf_config: Any) -> dict[str, int]:
     if model_type == "muse_spark":
         # vLLM expands <|patch|> and <|video|>, named by these config fields.
         return config_placeholder_ids(hf_config)
+    from arctic_platform.model_plugin.manifest import builtin_manifests
+
+    for manifest in builtin_manifests().values():
+        if model_type in manifest.hf_model_types and manifest.media is not None:
+            return manifest.media.placeholder_ids(hf_config)
     spec = media_spec_for(model_type)
     return spec.sampling_placeholder_ids(hf_config) if spec is not None else {}
