@@ -165,16 +165,6 @@ class ContractModelAdapter(nn.Module, ComputesLogits):
     def get_output_embeddings(self) -> nn.Module:
         return self.lm_head
 
-    @property
-    def ap_logit_scale(self) -> float:
-        base = unwrap_contract_model(self.inner)
-        return float(getattr(base, "ap_logit_scale", 1.0))
-
-    @property
-    def ap_logit_softcap(self) -> float | None:
-        base = unwrap_contract_model(self.inner)
-        return getattr(base, "ap_logit_softcap", None)
-
     def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         return _contract_compute_logits(unwrap_contract_model(self.inner), hidden)
 

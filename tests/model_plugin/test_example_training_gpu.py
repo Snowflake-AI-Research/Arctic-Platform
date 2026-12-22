@@ -44,7 +44,7 @@ def test_example_trains_under_deepspeed_with_sp_and_ep(example):
     plugin = load_plugin(target)
     capabilities = plugin.manifest.capabilities
     config = plugin.config_class(**spec.fixture)
-    has_experts = len(plugin.parallelism(config).moe_layers) > 0
+    has_experts = len(plugin.resolve_parallelism(config).moe_layers) > 0
     sp = spec.sp_sizes[0] if capabilities.sequence_parallel and spec.sp_sizes else 1
     ep = spec.ep_sizes[0] if capabilities.expert_parallel and has_experts and spec.ep_sizes else 1
     conformance.check_rl_training(target, spec, sp, ep, timeout=300)

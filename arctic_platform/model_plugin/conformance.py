@@ -203,6 +203,12 @@ TIER_HINTS = {
         " SequenceWindow) or global cu_seqlens"
     ),
     "ep": "expert-parallel ranks match the unsharded model; usually experts_core not offsetting by shard.start",
+    "rl_training": (
+        "multi-step DeepSpeed ZeRO-1 GRPO training (DP x SP x EP) matches unsharded AdamW on loss and every parameter"
+    ),
+    "rl_training_zero3": (
+        "multi-step DeepSpeed ZeRO-3 GRPO training matches unsharded AdamW on loss and every parameter"
+    ),
     "production_adapter": (
         "the model loads through build_model(ModelSpec(loader='model_contract')) and matches across run_sft_pipeline "
         "(sft & sft_ce), run_pipeline (GRPO), and WeightExportContract"
@@ -395,6 +401,14 @@ def check_static(plugin: ModelPlugin, spec: ConformanceSpec) -> None:
                 mixer.validate_sp(info, size)
     if info.moe_layers and plugin.expert_layer is None:
         raise AssertionError("the config has expert layers but the plugin has no expert_layer")
+    if plugin.manifest.capabilities.peft:
+        from arctic_platform.model_plugin.marks import lora_target_modules
+
+        if len(lora_target_modules(model)) == 0:
+            raise AssertionError(
+                "manifest declares capabilities.peft = true but the model marks no modules with mark(...,"
+                " lora_target=True)"
+            )
 
 
 def check_reference_parity(plugin: ModelPlugin, spec: ConformanceSpec, device: Device = "cpu") -> None:

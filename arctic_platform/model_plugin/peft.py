@@ -33,11 +33,25 @@ from arctic_platform.model_plugin.weights import iter_hf_weights
 
 
 def unwrap_contract_model(model: nn.Module) -> nn.Module:
-    """Return the underlying contract ``CausalLM`` inside a PEFT wrapper, or ``model`` if unwrapped."""
-    get_base = getattr(model, "get_base_model", None)
-    if callable(get_base):
-        return get_base()
-    return model
+    """Unwrap DeepSpeed/DDP ``.module``, ``ContractModelAdapter.inner``, and PEFT wrappers to the base ``CausalLM``."""
+    cur: Any = model
+    seen: set[int] = set()
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        get_base = getattr(cur, "get_base_model", None)
+        if callable(get_base):
+            cur = get_base()
+            continue
+        inner = getattr(cur, "inner", None)
+        if isinstance(inner, nn.Module) and hasattr(cur, "_ap_plugin"):
+            cur = inner
+            continue
+        mod = getattr(cur, "module", None)
+        if isinstance(mod, nn.Module) and not isinstance(cur, nn.Module):
+            cur = mod
+            continue
+        break
+    return cur
 
 
 def apply_lora(

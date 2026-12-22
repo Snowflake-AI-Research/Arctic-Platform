@@ -9,7 +9,7 @@ implementation for, and vLLM serves with its built-in `Olmo2ForCausalLM`. It is 
 | `olmo2_plugin/manifest.toml` | One layer type on the platform's attention core, and vLLM's built-in architecture |
 | `olmo2_plugin/modeling.py` | The trainer model, named like the Hugging Face checkpoint, so no converters |
 | `olmo2_plugin/reference.py` | The conformance oracle: Hugging Face's own `Olmo2ForCausalLM` with the same weights |
-| `olmo2_plugin/__init__.py` | The `ModelPlugin`: config class, model, parallelism info, reference, admission checks |
+| `olmo2_plugin/__init__.py` | The `ModelPlugin`: config class, model, reference, admission checks (`ParallelismInfo` is auto-inferred) |
 | `conformance.toml` | The tiny fixture conformance runs |
 
 Run its conformance tiers on CPU from the repository root:

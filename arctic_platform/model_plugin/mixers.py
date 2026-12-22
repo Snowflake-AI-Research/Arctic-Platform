@@ -27,7 +27,6 @@ from torch import nn
 from arctic_platform.model_plugin.attention import AttentionModule
 from arctic_platform.model_plugin.interfaces import SequenceMixingModule
 from arctic_platform.model_plugin.parallel import head_parallel
-from arctic_platform.model_plugin.parallel import head_parallel_attention
 
 if TYPE_CHECKING:
     from arctic_platform.model_plugin.plugin import ParallelismInfo
@@ -112,4 +111,4 @@ class AttentionMixer(HeadParallelMixer):
             )
 
     def apply_sequence_parallel(self, module: nn.Module, group) -> None:
-        head_parallel_attention(cast(SequenceMixingModule, module), group)
+        head_parallel(cast(SequenceMixingModule, module), group, replicate_smaller_heads=True)

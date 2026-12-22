@@ -37,10 +37,12 @@ from arctic_platform.model_plugin import ComputesLogits
 from arctic_platform.model_plugin import ExpertShard
 from arctic_platform.model_plugin import HeadShard
 from arctic_platform.model_plugin import InitializesBuffers
+from arctic_platform.model_plugin import LinearLogitTransform
 from arctic_platform.model_plugin import SequenceMixingModule
 from arctic_platform.model_plugin import SequenceWindow
 from arctic_platform.model_plugin import StackedMoEModule
 from arctic_platform.model_plugin import choose_experts
+from arctic_platform.model_plugin import grouped_swiglu_experts
 from arctic_platform.model_plugin import in_recompute
 from arctic_platform.model_plugin import mark
 from arctic_platform.model_plugin import segment_ids
@@ -316,18 +318,11 @@ class ToyMoE(nn.Module, StackedMoEModule):
     def experts_core(
         self, tokens: torch.Tensor, selected: torch.Tensor, weights: torch.Tensor, *, shard: ExpertShard | None = None
     ) -> torch.Tensor:
-        """Sum over each token's chosen experts that ``shard`` holds; local expert ``i`` is ``shard.start + i``."""
+        """Sum over each token's chosen experts that ``shard`` holds using fused ``torch._grouped_mm`` on CUDA."""
         shard = shard or ExpertShard.full(self.num_experts)
-        out = torch.zeros_like(tokens)
-        for local in range(shard.per_rank):
-            rows, slots = (selected == shard.start + local).nonzero(as_tuple=True)
-            if rows.numel() == 0:
-                continue
-            x = tokens[rows]
-            hidden = F.silu(x @ self.experts.w1[local].T) * (x @ self.experts.w3[local].T)
-            contribution = (hidden @ self.experts.w2[local].T) * weights[rows, slots, None].to(x.dtype)
-            out = out.index_add(0, rows, contribution)
-        return out
+        return grouped_swiglu_experts(
+            tokens, selected, weights, self.experts.w1, self.experts.w2, self.experts.w3, shard=shard
+        )
 
 
 class ToyShortConv(nn.Module, SequenceMixingModule):
@@ -393,13 +388,16 @@ class ToyHybridMoEModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
 
-class ToyHybridMoEForCausalLM(nn.Module, CausalLM, ComputesLogits):
-    """Returns final hidden states; the platform turns them into log-probabilities chunk by chunk through
-    :meth:`compute_logits`."""
+class ToyHybridMoEForCausalLM(nn.Module, CausalLM, ComputesLogits, LinearLogitTransform):
+    """Returns final hidden states; exposes ``LinearLogitTransform`` for vocab-tiled CE on CUDA."""
 
     def __init__(self, config: ToyHybridMoEConfig, options: ToyOptions | None = None):
         super().__init__()
         self.config = config
+        self.ap_logit_scale = 1.0
+        self.ap_logit_softcap = (
+            float(config.final_logit_softcapping) if config.final_logit_softcapping is not None else None
+        )
         self.model = ToyHybridMoEModel(config, options or ToyOptions())
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 

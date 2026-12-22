@@ -29,6 +29,7 @@ live in the [project README](../README.md).
 | [**Long-sequence tuning**](long-seqlen-tuning-guide.md) | Memory controls, tuning order, measured ceilings, and allocator diagnostics across `arctic-platform` and `dss-platform` |
 | [**Model plugins**](model-plugins/spec.md) | Draft contract for bringing a new architecture as a plugin: manifest, hooks, SP/EP, weight sync, conformance |
 | [**1P model onboarding**](model-plugins/first-party-onboarding.md) | Adapting the shared contract for first-party Day-0/Day-1 model onboarding (validated on Muse-Glimmer-30B) |
+| [**Model contract feature coverage**](model-plugins/feature-coverage.md) | Code-backed production readiness scorecard, streaming export/LoRA/MoE proofs, 18-tier matrix, and honest gaps |
 
 ## Quick paths
 

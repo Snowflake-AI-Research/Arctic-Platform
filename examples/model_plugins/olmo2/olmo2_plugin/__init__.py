@@ -26,20 +26,10 @@ from pathlib import Path
 from transformers import Olmo2Config
 
 from arctic_platform.model_plugin import ModelPlugin
-from arctic_platform.model_plugin import ParallelismInfo
 from arctic_platform.model_plugin import load_manifest
 
-from .modeling import FULL_ATTENTION
 from .modeling import Olmo2ForCausalLM
 from .reference import reference_forward
-
-
-def parallelism(config: Olmo2Config) -> ParallelismInfo:
-    """Every decoder layer is attention; under sequence parallelism both head counts must divide by ``sp_size``."""
-    return ParallelismInfo(
-        layer_types=(FULL_ATTENTION,) * config.num_hidden_layers,
-        heads={FULL_ATTENTION: (config.num_attention_heads, config.num_key_value_heads)},
-    )
 
 
 def validate(request, config: Olmo2Config, options: None) -> list[str]:
@@ -59,7 +49,6 @@ PLUGIN = ModelPlugin(
     manifest=load_manifest(Path(__file__).with_name("manifest.toml")),
     config_class=Olmo2Config,  # transformers already registers it: no `register` needed
     build_model=Olmo2ForCausalLM,
-    parallelism=parallelism,
     reference_forward=reference_forward,
     validate=validate,
 )

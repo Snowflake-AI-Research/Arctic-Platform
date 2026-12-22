@@ -58,8 +58,8 @@ class Marks(BaseModel):
     weight_decay: bool | None = None
     """Whether the optimizer decays this parameter; by default, parameters with two or more dimensions."""
     lora_target: bool = False
-    """The module is a LoRA target (modules only). Plugin LoRA is not supported yet (``peft``); this records the
-    targets, whose adapters will reach vLLM under the plugin's Hugging Face-to-vLLM name map."""
+    """The module is a LoRA target (modules only), consumed by :func:`~arctic_platform.model_plugin.peft.apply_lora`
+    when ``capabilities.peft = true``."""
     frozen: bool = False
     """The parameter is not trained."""
 
@@ -172,5 +172,5 @@ def optimizer_groups(model: nn.Module) -> list[dict]:
 
 
 def lora_target_modules(model: nn.Module) -> list[str]:
-    """Paths of the modules marked ``lora_target``. Recorded only: plugin LoRA is not supported yet."""
+    """Paths of the modules marked ``lora_target``, used by :func:`~arctic_platform.model_plugin.peft.apply_lora`."""
     return sorted(path for path, module in model.named_modules() if getattr(module, MARKS_ATTR, {}).get("lora_target"))

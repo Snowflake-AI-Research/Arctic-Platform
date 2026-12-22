@@ -150,14 +150,13 @@ class Olmo2ForCausalLM(nn.Module, CausalLM):
 architecture, it is the natural one: `reference.py` loads the trainer's weights into transformers'
 `Olmo2ForCausalLM` and returns its logits.
 
-**4. Export the plugin object** (§7.1). A dense model needs five fields:
+**4. Export the plugin object** (§7.1). A dense model needs only four fields (`parallelism` is auto-inferred on `meta` via `infer_parallelism()`):
 
 ```python
 PLUGIN = ModelPlugin(
     manifest=load_manifest(Path(__file__).with_name("manifest.toml")),
     config_class=Olmo2Config,             # transformers' own config class
     build_model=Olmo2ForCausalLM,
-    parallelism=parallelism,              # every layer is attention, with these head counts
     reference_forward=reference_forward,
     validate=validate,                    # optional: refuse config features the model does not implement
 )
@@ -179,6 +178,7 @@ meta_build                PASS
 dtype_marks               PASS
 checkpoint_and_sync       PASS
 rl_step                   PASS
+production_adapter        PASS
 sp2                       PASS
 ```
 
@@ -187,13 +187,14 @@ Add each one only when the model needs it:
 
 | Your model has | Add | Spec | Example |
 |---|---|---|---|
-| Mixture of experts, with expert parallelism and router replay | `route`, `experts_core` and an expert layer | §7.6, §7.7 | `olmoe`: `OlmoeSparseMoeBlock`, `StackedExpertLayer` |
+| Mixture of experts, with expert parallelism, grouped GEMM, and router replay | `route`, `experts_core` (using `grouped_swiglu_experts`), and `StackedExpertLayer(dispatch=...)` | §7.6, §7.7 | `olmoe`: `OlmoeSparseMoeBlock`, `StackedExpertLayer` |
 | Trainer tensors laid out differently from the checkpoint, such as stacked experts | `convert_layer_to_hf` and `convert_layer_to_prime` | §7.9 | `olmoe`: `weights.py` |
 | A sequence mixer that is not attention (recurrence, state space, convolution) | A core `mix` and a mixer | §7.3, §7.5 | `lfm2`: `Lfm2ShortConv`; `toy_hybrid_moe`: `ToyRecurrence`, `ToyShortConv` (halo policy) |
 | An attention variant the platform's core does not cover, such as learned sinks | Its own core `mix`, on the head-parallel policy | §7.3 | `gpt_oss`: `GptOssAttention` |
 | Tied input and output embeddings | Share the weight in `build_model`; checkpoints store it once | §7.9 | `lfm2` |
 | An architecture vLLM does not implement | A vLLM model and its entry point | §7.10, §7.11 | `toy_hybrid_moe`: `vllm_model.py` |
-| An output transform, such as logit softcapping | `compute_logits` | §7.2 | `toy_hybrid_moe`: `ToyHybridMoEForCausalLM` |
+| An output transform, such as logit scaling / softcapping | `LinearLogitTransform` (vocab-tiled CUDA CE) and/or `ComputesLogits.compute_logits` | §7.2 | `muse_glimmer`, `toy_hybrid_moe` |
+| First-class LoRA / PEFT | `mark(..., lora_target=True)` and `capabilities.peft = true` | §7.9 | `muse_glimmer` |
 | Job-time choices, such as a kernel | `options` and `validate` | §7.1 | `toy_hybrid_moe`: `options.py` |
 
 ---

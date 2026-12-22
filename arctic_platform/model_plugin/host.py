@@ -43,6 +43,7 @@ from arctic_platform.model_plugin.marks import apply_marks
 from arctic_platform.model_plugin.mixers import Mixer
 from arctic_platform.model_plugin.parallel import group_size
 from arctic_platform.model_plugin.parallel import shard_sequence
+from arctic_platform.model_plugin.peft import unwrap_contract_model
 from arctic_platform.model_plugin.plugin import ModelPlugin
 from arctic_platform.model_plugin.plugin import ParallelismInfo
 from arctic_platform.model_plugin.routing import ROUTING_TAPE_ATTR
@@ -218,7 +219,7 @@ def forward(
     ``[1, T_local, D]``, and with ``return_routing`` also the ``[T_local, top_k]`` experts each expert layer chose;
     turn hidden states into log-probabilities with :func:`token_logprobs`, or into logits with :func:`compute_logits`.
     """
-    tape = getattr(getattr(model, "module", model), ROUTING_TAPE_ATTR, None)
+    tape = getattr(unwrap_contract_model(model), ROUTING_TAPE_ATTR, None)
     if tape is None and (routed_experts is not None or return_routing):
         raise ValueError("routing replay and readout need a model prepared with prepare_model")
     cu_seqlens = cu_seqlens_from_position_ids(position_ids)
@@ -258,9 +259,10 @@ DEFAULT_LOGPROB_CHUNK = 4096
 def compute_logits(model: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     """Logits of ``hidden`` ``[..., D]``: the model's ``compute_logits`` if it is :class:`ComputesLogits` (output
     scaling, logit softcapping), else ``lm_head(hidden)``."""
-    if isinstance(model, ComputesLogits):
-        return model.compute_logits(hidden)
-    return model.lm_head(hidden)
+    base = unwrap_contract_model(model)
+    if isinstance(base, ComputesLogits):
+        return base.compute_logits(hidden)
+    return base.lm_head(hidden)  # type: ignore[operator]
 
 
 def _chunk_logprobs(
@@ -284,15 +286,16 @@ def _can_use_vocab_tiled_lm_head(model: nn.Module, hidden: torch.Tensor) -> tupl
     """Whether ``model`` can dispatch ``token_logprobs`` to vocab-tiled ``chunked_lm_head_logprobs`` on CUDA."""
     if os.environ.get("AP_PLUGIN_EAGER_LOGPROBS", "0") == "1" or not hidden.is_cuda:
         return False, 1.0, None
-    lm_head = getattr(model, "lm_head", None)
+    base = unwrap_contract_model(model)
+    lm_head = getattr(base, "lm_head", None)
     if not isinstance(lm_head, nn.Linear) or lm_head.bias is not None:
         return False, 1.0, None
     # Under ZeRO-3, lm_head.weight is partitioned and gathered via nn.Linear forward hooks inside _chunk_logprobs.
     if hasattr(lm_head.weight, "ds_id"):
         return False, 1.0, None
-    if isinstance(model, LinearLogitTransform):
-        return True, float(model.ap_logit_scale), model.ap_logit_softcap
-    if not isinstance(model, ComputesLogits):
+    if isinstance(base, LinearLogitTransform):
+        return True, float(base.ap_logit_scale), base.ap_logit_softcap
+    if not isinstance(base, ComputesLogits):
         return True, 1.0, None
     return False, 1.0, None
 
@@ -322,7 +325,7 @@ def token_logprobs(
         from arctic_platform.model.implementations.gpu.lm_head import chunked_lm_head_logprobs
 
         scaled_hidden = hidden * logit_scale if logit_scale != 1.0 else hidden
-        lm_head = getattr(model, "lm_head")
+        lm_head = getattr(unwrap_contract_model(model), "lm_head")
         lps = chunked_lm_head_logprobs(
             scaled_hidden,
             lm_head.weight,

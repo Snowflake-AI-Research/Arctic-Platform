@@ -35,6 +35,7 @@ from arctic_platform.model_plugin import ExpertShard
 from arctic_platform.model_plugin import InitializesBuffers
 from arctic_platform.model_plugin import StackedMoEModule
 from arctic_platform.model_plugin import choose_experts
+from arctic_platform.model_plugin import grouped_swiglu_experts
 from arctic_platform.model_plugin import mark
 
 FULL_ATTENTION = "full_attention"
@@ -146,17 +147,11 @@ class OlmoeSparseMoeBlock(nn.Module, StackedMoEModule):
     def experts_core(
         self, tokens: torch.Tensor, selected: torch.Tensor, weights: torch.Tensor, *, shard: ExpertShard | None = None
     ) -> torch.Tensor:
-        """Sum over each token's chosen experts that ``shard`` holds; local expert ``i`` is ``shard.start + i``."""
+        """Sum over each token's chosen experts that ``shard`` holds using fused ``torch._grouped_mm`` on CUDA."""
         shard = shard or ExpertShard.full(self.num_experts)
-        out = torch.zeros_like(tokens)
-        for local in range(shard.per_rank):
-            rows, slots = (selected == shard.start + local).nonzero(as_tuple=True)
-            if rows.numel() == 0:
-                continue
-            x = tokens[rows]
-            hidden = F.silu(x @ self.experts.w1[local].T) * (x @ self.experts.w3[local].T)
-            out = out.index_add(0, rows, (hidden @ self.experts.w2[local].T) * weights[rows, slots, None])
-        return out
+        return grouped_swiglu_experts(
+            tokens, selected, weights, self.experts.w1, self.experts.w2, self.experts.w3, shard=shard
+        )
 
 
 class OlmoeDecoderLayer(nn.Module):

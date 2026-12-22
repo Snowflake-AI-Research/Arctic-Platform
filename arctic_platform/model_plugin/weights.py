@@ -204,19 +204,6 @@ def _safetensors_dtype(name: str) -> torch.dtype:
     }.get(name, torch.float32)
 
 
-def _shards(weights: dict[str, torch.Tensor], max_shard_bytes: int | None) -> list[dict[str, torch.Tensor]]:
-    shards: list[dict[str, torch.Tensor]] = [{}]
-    size = 0
-    for name, tensor in weights.items():
-        nbytes = tensor.numel() * tensor.element_size()
-        if max_shard_bytes is not None and len(shards[-1]) > 0 and size + nbytes > max_shard_bytes:
-            shards.append({})
-            size = 0
-        shards[-1][name] = tensor
-        size += nbytes
-    return shards
-
-
 def save_hf_checkpoint(
     model: nn.Module,
     plugin: ModelPlugin,

@@ -755,3 +755,47 @@ def test_streaming_sharded_save_hf_checkpoint_with_passthrough_and_inplace_overw
     assert "vision_tower.proj.weight" in reloaded
     torch.testing.assert_close(reloaded["vision_tower.proj.weight"], pt_tensor)
     assert len(sorted(src.glob("model-*.safetensors"))) >= 2
+
+
+def test_nonlinear_computes_logits_never_bypassed_by_adapter_or_peft():
+    """A model with an arbitrary non-linear ``ComputesLogits`` (NOT ``LinearLogitTransform``) keeps calling
+    ``compute_logits`` even when wrapped in ``ContractModelAdapter``."""
+    import torch
+
+    from arctic_platform.model.loaders.contract import ContractModelAdapter
+    from arctic_platform.model.loaders.contract import ModelContractOptions
+    from arctic_platform.model_plugin import ComputesLogits
+    from arctic_platform.model_plugin.host import LayerBinding
+    from arctic_platform.model_plugin.host import _can_use_vocab_tiled_lm_head
+    from arctic_platform.model_plugin.host import compute_logits
+    from arctic_platform.model_plugin.host import token_logprobs
+    from arctic_platform.model_plugin.plugin import ParallelismInfo
+
+    class _NonLinearHead(torch.nn.Module, ComputesLogits):
+        def __init__(self):
+            super().__init__()
+            self.config = ToyHybridMoEConfig(vocab_size=32, hidden_size=16)
+            self.lm_head = torch.nn.Linear(16, 32, bias=False)
+            self.logit_bias = torch.nn.Parameter(torch.linspace(-1.0, 1.0, 32))
+
+        def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(hidden) + self.logit_bias
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    inner = _NonLinearHead().to(dev)
+    adapter = ContractModelAdapter(
+        inner,
+        plugin=PLUGIN,
+        binding=LayerBinding(info=ParallelismInfo(layer_types=())),
+        options=ModelContractOptions(),
+    )
+    h = torch.randn(1, 8, 16, device=dev)
+    labels = torch.randint(0, 32, (1, 8), device=dev)
+
+    # MUST NOT dispatch to vocab-tiled linear kernel because inner is NOT a LinearLogitTransform.
+    assert _can_use_vocab_tiled_lm_head(adapter, h)[0] is False
+    torch.testing.assert_close(compute_logits(adapter, h), inner.compute_logits(h))
+    expected_lp = (
+        torch.log_softmax(inner.compute_logits(h).float(), dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    )
+    torch.testing.assert_close(token_logprobs(adapter, h, labels), expected_lp, atol=1e-5, rtol=1e-5)
