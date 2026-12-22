@@ -676,6 +676,9 @@ class DeepSpeedWorker:
 
         if self.sp_size > 1 and not self._sp_planned:
             return self._forward_sequence_parallel(batch, backward)
+        sp_info = self.get_sequence_parallel_info() if self.sp_size > 1 else None
+        if sp_info is not None and backward:
+            verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
         pr0(f"_forward_maybe_backward mode: {backward=}")
         PROFILE = False
         # if backward:
@@ -734,9 +737,11 @@ class DeepSpeedWorker:
                 tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
             )
         outputs = self._finish_forward(tag, pipeline_outputs, PROFILE)
-        if self.sp_size > 1:
+        if sp_info is not None:
+            if self.get_sequence_parallel_info() != sp_info:
+                raise RuntimeError("SP worker membership changed during model execution")
             # Every rank of an SP group returns the group's whole result; the server keeps one per group.
-            outputs["_sequence_parallel_info"] = self.get_sequence_parallel_info()
+            outputs["_sequence_parallel_info"] = sp_info
         return outputs
 
     def _execute_planned_calls(

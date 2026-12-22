@@ -830,19 +830,23 @@ def test_server_asks_rank_zero_for_the_settings_once_per_job():
     assert asyncio.run(server._call_plan_settings(2, [object()])) is None
 
 
-def _planned_sp_worker(engine):
+def _planned_sp_worker(engine, monkeypatch):
     worker = _worker(engine)
     worker.world_size, worker.sp_size, worker.sp_group = 2, 2, object()
     worker._sp_planned = True
     info = {"rank": 0, "world_size": 2, "sp_size": 2, "sp_rank": 0, "sp_ranks": [0, 1]}
     worker.get_sequence_parallel_info = lambda: dict(info)
+    worker.verified = []
+    monkeypatch.setattr(
+        deepspeed_worker, "verify_sequence_parallel_reduction", lambda engine, **kwargs: worker.verified.append(kwargs)
+    )
     return worker, info
 
 
-def test_a_sequence_parallel_worker_reports_settings_only_when_it_runs_planned_calls():
+def test_a_sequence_parallel_worker_reports_settings_only_when_it_runs_planned_calls(monkeypatch):
     from arctic_platform.common.call_plan import CallPlanSettings
 
-    worker, _ = _planned_sp_worker(_Engine())
+    worker, _ = _planned_sp_worker(_Engine(), monkeypatch)
     assert worker.call_plan_settings() == CallPlanSettings(gradient_accumulation_steps=2)
     worker._sp_planned = False
     assert worker.call_plan_settings() is None
@@ -855,7 +859,7 @@ def test_a_planned_sequence_parallel_worker_runs_its_windows_and_names_its_group
 
     request = _rows_request(3)
     (request[CALL_PLAN_KEY],) = plan_calls([[2, 2, 2]], 4)
-    worker, info = _planned_sp_worker(_BoundaryEngine())
+    worker, info = _planned_sp_worker(_BoundaryEngine(), monkeypatch)
     groups = []
     monkeypatch.setattr(
         processors,
@@ -870,18 +874,23 @@ def test_a_planned_sequence_parallel_worker_runs_its_windows_and_names_its_group
 
     assert groups == [worker.sp_group]
     assert response["_sequence_parallel_info"] == info
+    assert worker.verified == [{"sp_info": info, "sp_group": worker.sp_group}]
+    # A forward-only request needs no gradient reduction.
+    worker.verified.clear()
+    worker.forward_no_grad(request)
+    assert worker.verified == []
 
 
-def test_a_planned_sequence_parallel_worker_refuses_a_request_without_planned_calls():
-    worker, _ = _planned_sp_worker(_BoundaryEngine())
+def test_a_planned_sequence_parallel_worker_refuses_a_request_without_planned_calls(monkeypatch):
+    worker, _ = _planned_sp_worker(_BoundaryEngine(), monkeypatch)
     microbatches = _rows_request(1)
     microbatches["batch"] = [dict(microbatches["batch"]), dict(microbatches["batch"])]
     with pytest.raises(ValueError, match="runs planned calls only"):
         worker.forward_backward(microbatches)
 
 
-def test_an_unplanned_sequence_parallel_worker_keeps_the_model_specific_route():
-    worker, _ = _planned_sp_worker(_BoundaryEngine())
+def test_an_unplanned_sequence_parallel_worker_keeps_the_model_specific_route(monkeypatch):
+    worker, _ = _planned_sp_worker(_BoundaryEngine(), monkeypatch)
     worker._sp_planned = False
     routed = []
     worker._forward_sequence_parallel = lambda batch, backward: routed.append(backward) or {}
