@@ -435,8 +435,8 @@ def test_flash_moe_weights_the_down_projection_accumulator_before_rounding(
     hidden = []
     swiglu = moe._apply_swiglu
 
-    def routed_hidden(gate, up, limit):  # the down projection's input; shared experts run after the combine
-        output = swiglu(gate, up, limit)
+    def routed_hidden(gate, up, limit, fp32_gate_grad=False):  # shared experts run after the combine
+        output = swiglu(gate, up, limit, fp32_gate_grad)
         if not dispatch.received:
             hidden.append(output)
         return output
