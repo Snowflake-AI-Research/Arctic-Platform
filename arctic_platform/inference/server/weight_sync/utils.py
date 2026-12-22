@@ -1140,8 +1140,8 @@ class _MXFP8ExpertFallback:
     same name and shape, or refused with an error naming MXFP8. Inactive (loads nothing) on any other sampler.
 
     A w13's gate/up layout is taken only from what the sender says, never from the values: checkpoint-interleaved
-    (gate 0::2, up 1::2) for a ``model.llm.*`` name (Inkling 2's checkpoint form) or ``w13_interleaved`` (an hf
-    broadcast, or ``w13_layout="interleaved"``), vLLM's [gate | up] for ``w13_halves`` (``w13_layout="halves"``).
+    (gate 0::2, up 1::2) for ``w13_interleaved`` or an unspecified ``model.llm.*`` name, vLLM's [gate | up] for
+    ``w13_halves`` (``w13_layout="halves"``).
     The expert loader gets any other w13 as sent, as on the base. A parameter without a loader holds vLLM's
     [gate | up], as the fused writer fills it: an interleaved w13 is de-interleaved into it, a [gate | up] one is
     copied as sent, and one whose sender said neither is refused naming ``w13_layout``.
@@ -1184,7 +1184,7 @@ class _MXFP8ExpertFallback:
 
     def interleaved(self, name: str) -> bool:
         """Whether the sender marks *name* (a w13 value or scale) as the checkpoint's interleaved gate/up rows."""
-        return self._w13_interleaved or name.startswith("model.llm.")
+        return self._w13_interleaved or (not self._w13_halves and name.startswith("model.llm."))
 
     def takes(self, name: str, writer=None) -> bool:
         """Whether *name* is an expert tensor whose destination parameter is MXFP8.
@@ -1259,7 +1259,7 @@ class _MXFP8ExpertFallback:
 
         The loader knows the sampler's own w13 layout, so it is given the checkpoint's form (gate/up interleaved,
         E4M3 + UE8M0 scales). A BF16 tensor is quantized and sent with its scales; the load counts only when the
-        loader placed the scales too, so no BF16 load leaves stale MXFP8 scales behind. A renamed w13 goes under its
+        loader placed the scales too, so no BF16 load leaves stale MXFP8 scales behind. A w13 goes under its
         checkpoint name only in the checkpoint's interleaved rows: as sent when its sender says interleaved,
         re-interleaved when it says [gate | up] halves, and not at all when it says neither.
         """
@@ -1270,12 +1270,17 @@ class _MXFP8ExpertFallback:
         if not callable(getattr(self._model, "load_weights", None)):
             return []
         offers = {}
+        is_w13 = name.removesuffix("_scale").endswith("w13_weight")
         if checkpoint != name:
-            if not name.removesuffix("_scale").endswith("w13_weight") or self.interleaved(name):
+            if not is_w13 or self.interleaved(name):
                 offers[checkpoint] = tensor
             elif self._w13_halves:
                 offers[checkpoint] = _w13_as_interleaved(tensor)
-        offers[name] = tensor
+            offers[name] = tensor
+        elif name.startswith("model.llm.") and is_w13 and self._w13_halves:
+            offers[name] = _w13_as_interleaved(tensor)
+        else:
+            offers[name] = tensor
         if quantize:
             values, scales = encode_mxfp8(tensor)
         # A load of values without their scales (or the reverse) does not count. The in-place copy that follows
@@ -1399,8 +1404,9 @@ def _w13_as_halves(w13: torch.Tensor) -> torch.Tensor:
 
 def _w13_as_interleaved(w13: torch.Tensor) -> torch.Tensor:
     """``[gate | up]`` halves ``[E, 2I, ...]`` as the checkpoint's interleaved rows (gate 0::2, up 1::2)."""
-    gate, up = w13.chunk(2, dim=1)
-    return torch.stack((gate, up), dim=2).flatten(1, 2)
+    raw = w13.view(torch.uint8) if w13.dtype == torch.float8_e4m3fn else w13
+    gate, up = raw.chunk(2, dim=1)
+    return torch.stack((gate, up), dim=2).flatten(1, 2).view(w13.dtype)
 
 
 # ---------------------------------------------------------------------------

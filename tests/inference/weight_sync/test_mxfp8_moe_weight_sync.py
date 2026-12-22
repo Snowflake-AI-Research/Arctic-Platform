@@ -22,6 +22,7 @@ from torch import nn
 from arctic_platform.common.mxfp8 import MXFP8_BLOCK
 from arctic_platform.common.mxfp8 import decode_mxfp8
 from arctic_platform.inference.server.weight_sync.utils import _ShardAwareFusedWriter
+from arctic_platform.testing_utils import require_torch_gpu
 
 EXPERTS, INTER, HIDDEN = 4, 32, 64
 PREFIX = "model.layers.0.mlp.experts"
@@ -283,14 +284,16 @@ def test_mxfp8_in_place_copy_lays_a_marked_w13_out_as_gate_and_up(form, served):
     _assert_holds(model.experts, _as_halves(trained))
 
 
-def test_mxfp8_in_place_copy_takes_a_w13_the_sender_says_is_gate_and_up_as_sent():
+@pytest.mark.parametrize("prefix", [HF_PREFIX, CKPT_PREFIX], ids=["hf_name", "checkpoint_name"])
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+def test_mxfp8_in_place_copy_takes_a_w13_the_sender_says_is_gate_and_up_as_sent(prefix, form):
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     served = _as_halves(_checkpoint(torch.Generator().manual_seed(4)))
     trained = _moved(served, torch.Generator().manual_seed(7))
     model = _Sampler(checkpoint_loader=False, held=served)
     fallback = _MXFP8ExpertFallback(model, w13_halves=True)
-    for name, tensor in _sent(trained, "hf").items():
+    for name, tensor in _wire(trained, form, prefix):
         assert fallback.load(name, tensor)
     _assert_holds(model.experts, trained)
 
@@ -736,15 +739,16 @@ def test_w13_layout_takes_only_the_known_layouts():
 
 @pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
 @pytest.mark.parametrize("form", ["hf", "mxfp8"])
-def test_checkpoint_loader_gets_a_halves_w13_re_interleaved(form, halves):
-    """A w13 sent as [gate | up] (``w13_layout="halves"``) under an hf name reaches the checkpoint loader in the
+@pytest.mark.parametrize("prefix", [HF_PREFIX, CKPT_PREFIX], ids=["hf_name", "checkpoint_name"])
+def test_checkpoint_loader_gets_a_halves_w13_re_interleaved(form, halves, prefix):
+    """A w13 sent as [gate | up] (``w13_layout="halves"``) reaches the checkpoint loader in the
     checkpoint's interleaved rows: values and scales exact, gate and up each in their own rows."""
     from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
 
     tensors = _checkpoint(torch.Generator().manual_seed(18))
     model = _Sampler(halves=halves)
     fallback = _MXFP8ExpertFallback(model, w13_halves=True)
-    for name, tensor in _wire(_as_halves(tensors), form):
+    for name, tensor in _wire(_as_halves(tensors), form, prefix):
         assert fallback.load(name, tensor)
     _assert_holds(model.experts, _as_halves(tensors) if halves else tensors)
     held = model.experts.w13_weight.view(torch.uint8)
@@ -752,6 +756,36 @@ def test_checkpoint_loader_gets_a_halves_w13_re_interleaved(form, halves):
     sent = _as_halves(tensors)["w13_weight"].view(torch.uint8)
     assert torch.equal(gate, sent[:, :INTER]) and torch.equal(up, sent[:, INTER:])
     assert {name for name, _ in model.offered} >= {f"{CKPT_PREFIX}.w13_weight"}
+
+
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+@pytest.mark.parametrize("path", ["batched", "fp8"])
+def test_checkpoint_named_halves_load_correctly_into_fused_experts(form, path):
+    """An explicit halves layout overrides checkpoint names, including for scales and expert blocks."""
+    tensors = _as_halves(_checkpoint(torch.Generator().manual_seed(22)))
+    model = _Model()
+    extension = _fp8_receiver(model)
+    extension._sync_w13_halves = True
+    sent = _wire(tensors, form, CKPT_PREFIX)
+    engine = _BlockEngine(sent) if path == "batched" else _Engine(sent)
+
+    result = getattr(extension, f"_load_{path}")(model, engine)
+
+    assert result[0] == len(sent)
+    _assert_holds(model.experts, tensors)
+
+
+@pytest.mark.parametrize("form", ["hf", "mxfp8"])
+@require_torch_gpu
+def test_checkpoint_named_halves_load_through_a_gpu_checkpoint_loader(form):
+    from arctic_platform.inference.server.weight_sync.utils import _MXFP8ExpertFallback
+
+    tensors = _checkpoint(torch.Generator().manual_seed(23))
+    model = _Sampler().cuda()
+    fallback = _MXFP8ExpertFallback(model, w13_halves=True)
+    for name, tensor in _wire(_as_halves(tensors), form, CKPT_PREFIX):
+        assert fallback.load(name, tensor.cuda())
+    _assert_holds(model.experts, {name: tensor.cuda() for name, tensor in tensors.items()})
 
 
 def test_checkpoint_loader_is_not_offered_a_w13_whose_sender_names_no_layout():
@@ -772,7 +806,10 @@ def test_checkpoint_loader_is_not_offered_a_w13_whose_sender_names_no_layout():
 @pytest.mark.parametrize("halves", [False, True], ids=["interleaved_sampler", "halves_sampler"])
 @pytest.mark.parametrize("form", ["hf", "mxfp8"])
 @pytest.mark.parametrize("entry", ["p2p_sync_weights", "broadcast_vllm", "broadcast_hf"])
-def test_a_halves_w13_reaches_a_checkpoint_loader_sampler_exactly_on_every_entry(entry, form, halves, monkeypatch):
+@pytest.mark.parametrize("prefix", [HF_PREFIX, CKPT_PREFIX], ids=["hf_name", "checkpoint_name"])
+def test_a_halves_w13_reaches_a_checkpoint_loader_sampler_exactly_on_every_entry(
+    entry, form, halves, prefix, monkeypatch
+):
     """``sync_weights`` and ``sync_weights_broadcast`` (vllm and hf format) with ``w13_layout="halves"``: the
     receiver loads the [gate | up] w13 into a checkpoint-loader sampler exactly, in the sampler's own layout."""
     from types import SimpleNamespace
@@ -784,7 +821,7 @@ def test_a_halves_w13_reaches_a_checkpoint_loader_sampler_exactly_on_every_entry
     tensors = _checkpoint(torch.Generator().manual_seed(21))
     model = _Sampler(halves=halves)
     extension = _fp8_receiver(model)
-    sent = _wire(_as_halves(tensors), form)
+    sent = _wire(_as_halves(tensors), form, prefix)
     monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: SimpleNamespace(rank=0), raising=False)
     monkeypatch.setattr(receiver, "_memory_before", lambda device: {})

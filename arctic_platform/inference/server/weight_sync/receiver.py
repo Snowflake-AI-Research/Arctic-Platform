@@ -103,7 +103,7 @@ def _w13_interleaved(w13_layout: str | None) -> bool:
 
     ``"halves"`` is vLLM's [gate | up]; ``None`` says nothing, which the expert loader takes as [gate | up] and an
     MXFP8 parameter without a loader refuses. Inkling 2's loader takes a w13 as its own interleaved form unless the
-    sender says ``"halves"``; elsewhere ``model.llm.*`` (Inkling 2 checkpoint) names are interleaved whatever this says.
+    sender says ``"halves"``; elsewhere ``model.llm.*`` names default to interleaved unless the sender says otherwise.
     """
     if w13_layout not in (None, "halves", "interleaved"):
         raise ValueError(f"w13_layout must be 'interleaved', 'halves' or None; got {w13_layout!r}")
