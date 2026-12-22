@@ -92,7 +92,18 @@ def hub_settings(cfg: Any) -> HubSettings:
         organization=os.environ.get("HARBOR_HUB_ORG") or None,
         agent=os.environ.get("HARBOR_AGENT") or DEFAULT_HUB_AGENT,
         max_turns=int(cfg.generator.max_turns),
+        agent_timeout_multiplier=_agent_timeout_multiplier(),
     )
+
+
+def _agent_timeout_multiplier() -> float | None:
+    raw = os.environ.get("HARBOR_AGENT_TIMEOUT_MULTIPLIER", "").strip()
+    if not raw:
+        return None
+    value = float(raw)
+    if value <= 0:
+        raise ValueError("HARBOR_AGENT_TIMEOUT_MULTIPLIER must be positive")
+    return value
 
 
 def _prepare_task_fn() -> Any:

@@ -483,6 +483,12 @@ def test_job_config_matches_the_hub_wire_format():
     )
 
 
+def test_job_config_scales_the_agent_timeout_only_when_asked():
+    settings = HubSettings(model_name="m", agent_timeout_multiplier=4.0)
+    assert job_config(settings, "a/x", 1)["agent_timeout_multiplier"] == 4.0
+    assert "agent_timeout_multiplier" not in job_config(HubSettings(model_name="m"), "a/x", 1)
+
+
 @pytest.mark.parametrize("target", ["https://evil/v1", "//evil/v1", "/v1/../admin", "v1/chat"])
 def test_relay_targets_cannot_leave_the_rollout_url(target):
     with pytest.raises(ValueError):
