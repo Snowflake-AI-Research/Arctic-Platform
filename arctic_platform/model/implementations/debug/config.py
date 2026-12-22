@@ -117,6 +117,14 @@ def gradient_norms_per_param(training_config: Mapping[str, Any]) -> bool:
     return value
 
 
+def weight_sync_trace_enabled(training_config: Mapping[str, Any]) -> bool:
+    """Return whether to collect per-parameter weight-sync diagnostics."""
+    value = training_debug_config(training_config).get("weight_sync_trace", False)
+    if not isinstance(value, bool):
+        raise TypeError(f"weight_sync_trace in the training debug config must be a bool, got {type(value).__name__}")
+    return value
+
+
 _TRAINING_DEBUG_OPTION_KEYS = {
     "fp32_precision",
     "full_determinism_must_comply",
@@ -125,6 +133,7 @@ _TRAINING_DEBUG_OPTION_KEYS = {
     "router_stats_call_stride",
     "router_stats_sample_stride",
     "router_tokens_per_expert",
+    "weight_sync_trace",
 }
 
 
