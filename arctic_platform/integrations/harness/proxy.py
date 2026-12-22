@@ -90,8 +90,11 @@ class ChatCompletionsProxy:
         host: str = "127.0.0.1",
         port: int = 0,
         parse_tool_calls: Callable[[str], tuple[str | None, list[dict[str, Any]]]] | None = None,
+        template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self._generate_fn = generate_fn
+        # Chat template arguments for agents that can't send ``chat_template_kwargs``; a request's own win.
+        self._template_kwargs = dict(template_kwargs or {})
         self._tokenizer = tokenizer
         self._model_name = model_name
         self._max_model_len = max_model_len
@@ -249,6 +252,8 @@ class ChatCompletionsProxy:
             return _error(400, "only n=1 is supported")
         if "messages" not in body:
             return _error(400, "messages is required")
+        if self._template_kwargs:
+            body["chat_template_kwargs"] = {**self._template_kwargs, **(body.get("chat_template_kwargs") or {})}
 
         routing_key = request.match_info.get("routing_key") or "_default"
         async with self._key_lock(routing_key):

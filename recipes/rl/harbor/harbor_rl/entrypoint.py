@@ -82,6 +82,17 @@ def harbor_verifier_env() -> dict[str, str]:
     return env
 
 
+def chat_template_kwargs() -> dict[str, Any]:
+    """``HARBOR_CHAT_TEMPLATE_KWARGS`` (a JSON object), the chat template arguments for agents that don't send any."""
+    raw = os.environ.get("HARBOR_CHAT_TEMPLATE_KWARGS", "").strip()
+    if not raw:
+        return {}
+    kwargs = json.loads(raw)
+    if not isinstance(kwargs, dict):
+        raise ValueError(f"HARBOR_CHAT_TEMPLATE_KWARGS must be a JSON object, got {raw!r}")
+    return kwargs
+
+
 def hub_mode() -> bool:
     return (os.environ.get("HARBOR_ENV") or DEFAULT_HARBOR_ENV).strip().lower() == HUB_ENV
 
@@ -151,6 +162,7 @@ def _experiment_cls():
                 model_name=cfg.trainer.policy.model.path,
                 max_model_len=max_model_len,
                 default_max_tokens=cfg.generator.sampling_params.max_generate_length,
+                template_kwargs=chat_template_kwargs(),
             )
             self.sampling_proxy.start()
             if hub_mode():

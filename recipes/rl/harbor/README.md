@@ -172,6 +172,8 @@ Hub runs a limited number of rollouts at once per organization (about 100 for ou
 
 A task's `[agent] timeout_sec` is usually set for a fast API model. A thinking policy sharing its sampling engines with a full step of rollouts can run past it, and the Hub then scores the rollout 0 as an `AgentTimeoutError` whatever the answer would have been. `HARBOR_AGENT_TIMEOUT_MULTIPLIER` scales every task's agent timeout, like `harbor run --agent-timeout-multiplier`; `reasoning-gym` tasks give the agent 120 seconds, and `HARBOR_AGENT_TIMEOUT_MULTIPLIER=5` gives it ten minutes.
 
+Hub agents such as `pi` don't send `chat_template_kwargs`, so Qwen models think before every turn. `HARBOR_CHAT_TEMPLATE_KWARGS` is a JSON object the proxy uses for any template argument a request leaves out; `'{"enable_thinking": false}'` turns thinking off. On `Qwen/Qwen3.5-4B`, `reasoning-gym` rollouts went from a median of 169 seconds to 93, of which about 45 is the Hub sandbox starting and the agent installing.
+
 ## Two Ways to Customize Your Training Run
 
 ### Option A: Use the `cortex-training-rl` Skill
