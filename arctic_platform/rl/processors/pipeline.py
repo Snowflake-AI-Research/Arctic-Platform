@@ -57,6 +57,7 @@ from numbers import Real
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 # Shared registries live in arctic_platform.common.registry (used by RL + SFT).
 from arctic_platform.common.registry import LOSS_FNS  # noqa: F401  # re-exported
@@ -79,6 +80,10 @@ from arctic_platform.rl.utils.debug import see_memory_usage
 
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
+from .media import check_prepacked_media
+from .media import has_media
+from .media import split_engine_media
+from .media import unpadded_media_kwargs
 from .packed_reduction import metric_is_summed  # noqa: F401  # re-exported
 
 try:
@@ -90,6 +95,7 @@ except ImportError:
 
 # Model-forward keys only. Loss tensors live in batch/meta and must not reach engine().
 # Posts and losses still receive the full batch/meta dicts.
+# mm_token_type_ids is read to build position_ids, not forwarded to the engine.
 _ENGINE_FWD_KEYS = frozenset(
     {
         "input_ids",
@@ -104,6 +110,8 @@ _ENGINE_FWD_KEYS = frozenset(
         "routed_experts",
         "pixel_values",
         "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
         "dss_compute_logprobs",
         # Packed/varlen flash-attn aliases (``cu_seqlens`` itself stays blocked).
         "cu_seq_lens_q",
@@ -452,6 +460,38 @@ def _engine_rank(engine) -> Any:
     return getattr(engine, "global_rank", 0)
 
 
+def packed_row_boundaries(cu_seqlens: torch.Tensor, device: torch.device | str) -> dict[str, Any]:
+    """The varlen model inputs that tell a packed ``[1, T]`` call's layers where its rows (``cu_seqlens``) start.
+
+    ``cu_seq_lens_*`` / ``max_length_*`` for attention and GatedDeltaNet's chunked rule, ``seq_idx`` (each token's
+    row) for its convolution: without them a linear-attention layer carries state from one row into the next.
+    """
+    cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32)
+    lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.long)
+    max_seqlen = int(lens.max().item())
+    seq_idx = torch.repeat_interleave(torch.arange(lens.numel(), device=cu_seqlens.device, dtype=torch.int32), lens)
+    return {
+        "cu_seq_lens_q": cu_seqlens,
+        "cu_seq_lens_k": cu_seqlens,
+        "max_length_q": max_seqlen,
+        "max_length_k": max_seqlen,
+        "seq_idx": seq_idx.unsqueeze(0),
+    }
+
+
+def _row_boundary_kwargs(engine, cu_seqlens: torch.Tensor, device) -> dict:
+    """``packed_row_boundaries`` of a call of more than one row, for a model that reads them; else nothing.
+
+    A model whose layers carry state along the sequence (qwen4_exp's GatedDeltaNet) needs them to keep its packed
+    rows apart, and says so with ``_takes_packed_row_boundaries``; another model may not take them.
+    """
+    if int(cu_seqlens.numel()) <= 2:
+        return {}
+    if not getattr(getattr(engine, "module", engine), "_takes_packed_row_boundaries", False):
+        return {}
+    return packed_row_boundaries(cu_seqlens, device)
+
+
 # PROFILER_TYPE = "c"
 # PROFILER_TYPE = "torch"
 PROFILER_TYPE = "none"
@@ -670,6 +710,11 @@ def run_pipeline(
         )
     if "cu_seqlens" in batch:
         raise ValueError("cu_seqlens is meta-only; do not put it on batch")
+    if "media_job" in meta:
+        raise ValueError(
+            "media_job is the job's, not a call's: set it once when the engine is built"
+            " (initialize_training_engine(media_job=True), or set_media_job(engine, True)), not on meta"
+        )
 
     batch = dict(batch)
     meta = _call_meta(batch, meta)
@@ -688,11 +733,13 @@ def run_pipeline(
 
     # --- forward ---
     pack_with_unpad = True  # XXX: make configurable?
+    unpadded_media_rows = False
     already_packed = "cu_seqlens" in meta
     if already_packed:
         # execute_calls and DSS dispatch already flattened sequences.
         # Unpad expects attention_mask / prompts that packed mb_kwargs omit.
         pack_with_unpad = False
+        batch = check_prepacked_media(engine, batch, len(meta["cu_seqlens"]) - 1)
 
     # XXX: could the zorro parts be folded back into the model? this will also change when we start packing on the client side
     zorro_train_enable = meta.get("zorro_train_enable", False)
@@ -726,7 +773,18 @@ def run_pipeline(
         attention_mask_2d_bool = batch["attention_mask"].bool()
         if batch.get("action_masks") is not None:
             batch["action_masks"] = _pack_row_action_masks(batch["action_masks"], attention_mask_2d_bool)
+        # Media leaves count patches and items, not tokens: keep them out of the shape-based flatten. With no media,
+        # or a model with no media spec, media rides with the batch as before media specs.
+        batch, media, media_spec = split_engine_media(engine, batch)
         batch = padded_tensor_2d_dict_to_unpadded_tensor_1d_dict(batch, attention_mask_2d_bool)
+        if has_media(media):
+            lens = attention_mask_2d_bool.sum(dim=1, dtype=torch.int32)
+            cu_seqlens = F.pad(torch.cumsum(lens, dim=0, dtype=torch.int32), (1, 0))
+            batch.update(unpadded_media_kwargs(media, media_spec, cu_seqlens, batch.get("mm_token_type_ids")))
+            batch.update(_row_boundary_kwargs(engine, cu_seqlens, batch["input_ids"].device))
+            # As on the packed path: with a cache, qwen4_exp's PLE ignores the row restarts in position_ids.
+            batch.setdefault("use_cache", False)
+            unpadded_media_rows = True
 
     log_dp_shard_tokens(
         rank,
@@ -742,6 +800,10 @@ def run_pipeline(
         # Zorro reads calculate_entropy from engine kwargs. Loss tensors stay
         # on batch and meta for posts and losses.
         fwd_kwargs = _engine_forward_kwargs(batch, meta)
+        if unpadded_media_rows:
+            # The unpadded [1, N] mask is all ones. Passed on, it stops the model from reading the row restarts
+            # in position_ids, and rows attend across each other; the packed path forwards no mask either.
+            fwd_kwargs.pop("attention_mask", None)
         output_keys = ["logits", "logprobs", "entropy", "loss"]
         if loss_object is not None:
             context = {**meta, **batch}

@@ -12,7 +12,7 @@ processes, so everything lives in one file.
 Verification: after an identity weight sync the acceptance rate must
 remain above a minimum threshold, proving the drafter is still working.
 The acceptance rate is collected via a file-based accumulator in the
-patched ``SpecDecodingStats.observe_draft`` (env ``SPEC_DEC_STATS_FILE``).
+patched ``SpecDecodingStats.observe_draft_stats_per_req``.
 
 Single-node run:
     python tests/unit_tests/test_spec_weight_sync.py
@@ -91,7 +91,7 @@ _cumulative: dict[str, int] = {"drafts": 0, "draft_tokens": 0, "accepted_tokens"
 
 
 def _install_stats_hook(path: str):
-    """Monkey-patch observe_draft to write cumulative stats to *path*.
+    """Monkey-patch draft stats to write cumulative counts to *path*.
 
     Must be called after ``vllm.plugins.load_general_plugins()`` (so the
     Arctic patches are in place) and before ``LLM(...)`` (so the engine
@@ -102,17 +102,17 @@ def _install_stats_hook(path: str):
     reset_stats_file(path)
 
     from vllm.v1.spec_decode.metrics import SpecDecodingStats
-    _prev = SpecDecodingStats.observe_draft
+    _prev = SpecDecodingStats.observe_draft_stats_per_req
 
-    def _hooked(self, num_draft_tokens, num_accepted_tokens):
-        _prev(self, num_draft_tokens, num_accepted_tokens)
+    def _hooked(self, num_draft_tokens, num_accepted_tokens, num_verified_tokens):
+        _prev(self, num_draft_tokens, num_accepted_tokens, num_verified_tokens)
         _cumulative["drafts"] += 1
         _cumulative["draft_tokens"] += num_draft_tokens
         _cumulative["accepted_tokens"] += num_accepted_tokens
         with open(_stats_file, "w") as f:
             json.dump(_cumulative, f)
 
-    SpecDecodingStats.observe_draft = _hooked
+    SpecDecodingStats.observe_draft_stats_per_req = _hooked
 
 
 def read_acceptance_rate(path: str) -> float | None:
@@ -227,6 +227,7 @@ def main() -> int:
         speculative_config=SPEC_CONFIG,
         worker_extension_cls="arctic_platform.inference.server.weight_sync.WeightSyncExtension",
         max_model_len=16384,
+        gpu_memory_utilization=0.75,
         disable_log_stats=False,
         seed=0,
     )
@@ -256,27 +257,33 @@ def main() -> int:
     else:
         senders = _launch_senders_local(spec_path)
 
-    time.sleep(5)
-    for i, p in enumerate(senders):
-        if p.poll() is not None:
-            print("FAIL: sender %d exited early (rc=%s)" % (i, p.returncode),
-                  file=sys.stderr)
-            for s in senders:
-                s.kill()
-            del llm
-            return 1
+    try:
+        time.sleep(5)
+        for i, p in enumerate(senders):
+            if p.poll() is not None:
+                raise RuntimeError("sender %d exited early (rc=%s)" % (i, p.returncode))
 
-    # --- receive weights ---
-    print("[test] calling sync_spec_weights (master_addr=%s)" % master_addr)
-    t0 = time.time()
-    results = llm.llm_engine.engine_core.collective_rpc(
-        "sync_spec_weights",
-        args=(master_addr, BASE_PORT, 1, 2, bucket_size),
-    )
-    print("[test] sync done in %.2fs: %s" % (time.time() - t0, results))
+        # --- receive weights ---
+        print("[test] calling sync_spec_weights (master_addr=%s)" % master_addr)
+        t0 = time.time()
+        results = llm.llm_engine.engine_core.collective_rpc(
+            "sync_spec_weights",
+            args=(master_addr, BASE_PORT, 1, 2, bucket_size),
+        )
+        print("[test] sync done in %.2fs: %s" % (time.time() - t0, results))
 
-    for p in senders:
-        p.wait(timeout=120)
+        for p in senders:
+            if p.wait(timeout=120) != 0:
+                raise RuntimeError("sender exited with rc=%s" % p.returncode)
+    finally:
+        for p in senders:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
 
     # --- generate after sync and check acceptance rate ---
     reset_stats_file(stats_file)
@@ -290,6 +297,9 @@ def main() -> int:
     # --- verify ---
     if not results or results[0].get("status") != "done":
         print("FAIL: sync_spec_weights: %s" % results, file=sys.stderr)
+        return 1
+    if after != baseline:
+        print("FAIL: generation changed after identity weight sync", file=sys.stderr)
         return 1
 
     if rate_before is not None and rate_after is not None:

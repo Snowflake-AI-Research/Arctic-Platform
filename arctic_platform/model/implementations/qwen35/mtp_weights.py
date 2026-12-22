@@ -31,6 +31,8 @@ from arctic_platform.model.implementations.moe.preserved_weights import (
 )
 from arctic_platform.model.implementations.moe.preserved_weights import open_preserved_weight
 from arctic_platform.model.implementations.moe.preserved_weights import read_preserved_weight
+from arctic_platform.model.implementations.moe.preserved_weights import warn_unavailable_prediction_weights
+from arctic_platform.model.weight_export import CollectiveWeightExportError
 
 _STATE_ATTRIBUTE = "_ap_preserved_mtp_weights"
 _FAILURE_ATTRIBUTE = "_ap_preserved_mtp_failure"
@@ -152,6 +154,8 @@ def capture_mtp_weights(model: nn.Module, source_path: Path) -> None:
         dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
         setattr(model, _FAILURE_ATTRIBUTE, failure[0])
+        if is_master:
+            warn_unavailable_prediction_weights(source_path, "Qwen MTP weights", failure[0])
         return
     if is_master:
         setattr(model, _STATE_ATTRIBUTE, tuple(sorted(preserved, key=lambda weight: weight.name)))
@@ -177,33 +181,21 @@ def prepare_preserved_weights_for_export(model: nn.Module, iterator, *, descript
     if distributed:
         dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
-        raise RuntimeError(f"Cannot export preserved {description}: {failure[0]}") from cause
+        raise CollectiveWeightExportError(f"Cannot export preserved {description}: {failure[0]}") from cause
     return weights
 
 
-def finish_preserved_weight_export(preserved, emitted: set[str], *, description: str):
-    """Finish sidecar status collectively, including a started rank-zero iterator's early close.
+def finish_preserved_weight_export(preserved, *, description: str):
+    """Stream rank zero's sidecar, then share its status collectively, including an early close.
 
-    Every rank must fully drain the entire export iterator, or all ranks must abort before the sidecar stage.
-    Closing an unstarted generator does not run its finally block; rank-local cancellation during the live
-    collective stream cannot be recovered here and requires whole-process-group abort by the caller.
+    Call this before the ordinary export: ranks outside rank zero's expert replica finish that export at once
+    and would otherwise wait in this default-group broadcast for rank zero's whole write.
+    Closing an unstarted generator does not run its finally block.
     """
     distributed = dist.is_initialized()
     is_master = not distributed or dist.get_rank() == 0
     failure: list[str | None] = [None]
     cause = None
-    if is_master:
-        try:
-            collisions = preserved.names & emitted
-            if collisions:
-                raise RuntimeError(f"{description} tensor collides with live HF export: {sorted(collisions)}")
-        except Exception as exc:
-            cause = exc
-            failure[0] = f"{type(exc).__name__}: {exc}"
-    if distributed:
-        dist.broadcast_object_list(failure, src=0)
-    if failure[0] is not None:
-        raise RuntimeError(f"Cannot finish preserved {description} export: {failure[0]}") from cause
     try:
         if is_master:
             for name, tensor in preserved.weights:
@@ -216,13 +208,9 @@ def finish_preserved_weight_export(preserved, emitted: set[str], *, description:
             raise
     finally:
         if distributed:
-            try:
-                dist.broadcast_object_list(failure, src=0)
-            except Exception:
-                if cause is None:
-                    raise
+            dist.broadcast_object_list(failure, src=0)
     if failure[0] is not None:
-        raise RuntimeError(f"Cannot finish preserved {description} export: {failure[0]}") from cause
+        raise CollectiveWeightExportError(f"Cannot finish preserved {description} export: {failure[0]}") from cause
 
 
 def preserved_mtp_names(model: nn.Module):

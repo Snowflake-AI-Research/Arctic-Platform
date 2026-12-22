@@ -569,7 +569,7 @@ These are the things this design does not settle and should not pretend to.
 
 1. **What exactly does `vllm_child` accept?** Section 4's projection is a rule
    with a hole in it. Needs reading `vllm_child.py`'s engine construction and
-   comparing against `worker.py`'s `AsyncEngineArgs` path, then writing the
+   comparing against the `AsyncEngineArgs` path (`engine_builder._create_async_engine_args`), then writing the
    whitelist against that rather than against a guess.
 2. **Is the `generate()` warm-up load-bearing?** vLLM captures CUDA graphs
    during engine init, so the generation is probably a smoke test rather than a
@@ -614,7 +614,7 @@ following hit, with coherent output and clean teardown every time. `qwen_35b`
 Three things only running it could have found, all fixed here:
 
 1. **`fp32_lm_head` aborted the first attempt.** It is a `ModelConfig` field
-   (`server/config.py:50`, default `False`) that dss serializes into
+   (`arctic_platform/inference/config.py`, default `False`) that dss serializes into
    `engine_kwargs`, not something any job JSON sets. The cold path absorbs it by
    routing to `Fp32LmHeadAsyncEngineArgs`, and pops `forest_cascade_attn_configs`
    separately -- both *after* the semi_p early return, so semi-p had never met
@@ -677,10 +677,10 @@ Concrete values, so they can be argued with rather than rediscovered:
   download), `_DUMP_LOCK_POLL_S = 5`, `_DUMP_LOCK_GRACE_S = 30` for a lockfile
   that is still empty. Timeout raises and names the file to remove.
 - **Retry.** `_TIME_WAIT_S = 60` plus 15s headroom, `_RESTORE_RETRY_SLEEP_S = 10`.
-  `_is_address_in_use` tries `worker.py`'s `_is_address_in_use_error` first and
-  falls back to matching `"address already in use"` in `str(exc)`, because the
-  `Instance` surfaces a worker-side failure as `RuntimeError(...)` carrying
-  CRIU's stderr as text with no `__cause__` to walk. Which of the two fires is
+  `_is_address_in_use` tries `engine_builder.py`'s `_is_address_in_use_error`
+  first and falls back to matching `"address already in use"` in `str(exc)`,
+  because the `Instance` surfaces a worker-side failure as `RuntimeError(...)`
+  carrying CRIU's stderr as text with no `__cause__` to walk. Which of the two fires is
   worth checking on the first real collision.
 - **Dump smoke generation.** `_DUMP_PROMPT` with `max_tokens=32,
   temperature=0.0, ignore_eos=True`.
