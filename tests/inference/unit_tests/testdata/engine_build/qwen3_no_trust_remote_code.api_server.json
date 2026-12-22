@@ -1,0 +1,52 @@
+{
+ "active_lora": [
+  null,
+  null,
+  false
+ ],
+ "additional_config": {},
+ "architecture": "Qwen3ForCausalLM",
+ "arctic_patches_applied": false,
+ "chat_model": {
+  "reasoning_efforts": {},
+  "reasoning_parser": "qwen3",
+  "recognized_efforts": [],
+  "thinking_optional": true,
+  "tool_call_parser": "hermes"
+ },
+ "chat_only_reasoner": true,
+ "distributed_executor_backend": "uni",
+ "dtype": "torch.bfloat16",
+ "enable_chunked_prefill": true,
+ "enable_expert_parallel": false,
+ "enable_prefix_caching": true,
+ "enforce_eager": false,
+ "engine_calls": [],
+ "fp32_lm_head_enabled": false,
+ "gpu_memory_utilization": 0.5,
+ "grammar_stop_token_ids": [
+  151643,
+  151645
+ ],
+ "hf_overrides": {},
+ "hf_text_max_position_embeddings": 40960,
+ "kv_cache_dtype": "auto",
+ "lora": null,
+ "max_model_len": 4096,
+ "max_num_batched_tokens": 8192,
+ "max_num_seqs": 1024,
+ "quantization": null,
+ "reasoning_parser": null,
+ "return_reasoning_content": false,
+ "seed": 0,
+ "speculative_config": null,
+ "stat_loggers": [
+  "RingStatLogger"
+ ],
+ "structured_outputs_enable_in_reasoning": false,
+ "structured_outputs_enabled_in_reasoning": false,
+ "structured_outputs_reasoning_parser": "qwen3",
+ "tensor_parallel_size": 1,
+ "trust_remote_code": false,
+ "worker_extension_cls": "arctic_platform.inference.server.weight_sync.WeightSyncExtension"
+}

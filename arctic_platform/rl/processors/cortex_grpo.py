@@ -38,6 +38,7 @@ import torch
 
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
+from arctic_platform.rl.processors.base_loss import CONTEXT_WINS_LOSS_SCALE
 from arctic_platform.rl.processors.base_loss import PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG
 from arctic_platform.rl.processors.base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
 from arctic_platform.rl.processors.functional import resolve_global_loss_scale
@@ -74,7 +75,9 @@ def _cortex_distributed_config(config: dict, batch: dict, meta: dict) -> tuple[d
 
 
 @register_loss_fn("grpo", **_grpo_registration(_CORTEX_GRPO_VARIANT, _validate_plain_grpo_context))
-@declare_loss_capabilities(REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG)
+@declare_loss_capabilities(
+    REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG, CONTEXT_WINS_LOSS_SCALE
+)
 def cortex_grpo_loss(
     model_outputs: dict,
     batch: dict,
@@ -93,7 +96,9 @@ def cortex_grpo_loss(
     "grpo_mixed_v1",
     **_grpo_registration(_CORTEX_GRPO_VARIANT, _validate_mixed_grpo_context, mixed=True),
 )
-@declare_loss_capabilities(REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG)
+@declare_loss_capabilities(
+    REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG, CONTEXT_WINS_LOSS_SCALE
+)
 def cortex_grpo_mixed_v1_loss(
     model_outputs: dict,
     batch: dict,
@@ -112,7 +117,9 @@ def cortex_grpo_mixed_v1_loss(
     **_grpo_registration(_CORTEX_GRPO_VARIANT, _validate_echo_grpo_context, echo=True),
     summed_metrics=ECHO_SUMMED_METRICS,
 )
-@declare_loss_capabilities(REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG)
+@declare_loss_capabilities(
+    REQUIRES_ALIGNED_TOKEN_LOGPROBS, PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG, CONTEXT_WINS_LOSS_SCALE
+)
 def cortex_grpo_echo_v1_loss(
     model_outputs: dict,
     batch: dict,

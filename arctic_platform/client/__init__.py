@@ -20,6 +20,7 @@ from arctic_platform.client.config import CortexConfig
 from arctic_platform.client.config import OnPremConfig
 from arctic_platform.client.config import SamplingConfig
 from arctic_platform.client.config import TrainingConfig
+from arctic_platform.client.config import UniversalConversionConfig
 from arctic_platform.client.rl import ArcticRLClient
 from arctic_platform.client.rl import AsyncArcticRLClient
 from arctic_platform.client.sft import ArcticSFTClient
@@ -46,6 +47,7 @@ __all__ = [
     "SamplingConfig",
     "TrainingConfig",
     "Transport",
+    "UniversalConversionConfig",
     "make_transport",
     "unresolved_ops",
 ]

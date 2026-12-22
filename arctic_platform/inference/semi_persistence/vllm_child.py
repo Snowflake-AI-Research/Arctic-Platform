@@ -1014,43 +1014,57 @@ def _semip_restore_weights(worker):
     db = getattr(worker, "_semip_double_buffer", None)
     pool = (ThreadPoolExecutor(max_workers=db["threads"])
             if db is not None else None)
-    torch.cuda.synchronize()
-    gpu_buf = torch.empty(cs, dtype=torch.uint8, device=worker.device)
-    loaded = 0
-    fill_s = h2d_s = scatter_s = 0.0
+    # vLLM's extensible KV cache caps torch's allocator at what serving needs
+    # (set_per_process_memory_fraction), and the cap outlives sleep and CRIU.
+    # The staging buffer is sized against driver-free memory with the KV cache
+    # unmapped, so it can exceed the cap; lift it for the copy, as vLLM's own
+    # kv_cache_lent_for_weight_update does, and put it back once the buffer is
+    # returned to the driver.
+    kv_cache = getattr(getattr(worker, "model_runner", None), "extensible_kv_cache", None)
+    torch_cap = getattr(kv_cache, "torch_memory_limit", None)
+    if torch_cap is not None:
+        kv_cache.set_torch_memory_limit(None)
     try:
-        for chunk_lo, chunk_hi, members in plan:
-            n = chunk_hi - chunk_lo
-            t0 = time.perf_counter()
-            if db is not None:
-                fill, _ = _semip_double_buffer_h2d(db, buf[chunk_lo:chunk_hi], gpu_buf[:n], pool)
-                fill_s += fill
-            else:
-                gpu_buf[:n].copy_(buf[chunk_lo:chunk_hi], non_blocking=True)
-            torch.cuda.synchronize()
-            t1 = time.perf_counter()
-            for name, off, nbytes, dtype, shape in members:
-                start = off - chunk_lo
-                src = gpu_buf[start:start + nbytes].view(dtype).reshape(shape)
-                targets[name].copy_(src)
-                loaded += 1
-            torch.cuda.synchronize()
-            h2d_s += t1 - t0
-            scatter_s += time.perf_counter() - t1
+        torch.cuda.synchronize()
+        gpu_buf = torch.empty(cs, dtype=torch.uint8, device=worker.device)
+        loaded = 0
+        fill_s = h2d_s = scatter_s = 0.0
+        try:
+            for chunk_lo, chunk_hi, members in plan:
+                n = chunk_hi - chunk_lo
+                t0 = time.perf_counter()
+                if db is not None:
+                    fill, _ = _semip_double_buffer_h2d(db, buf[chunk_lo:chunk_hi], gpu_buf[:n], pool)
+                    fill_s += fill
+                else:
+                    gpu_buf[:n].copy_(buf[chunk_lo:chunk_hi], non_blocking=True)
+                torch.cuda.synchronize()
+                t1 = time.perf_counter()
+                for name, off, nbytes, dtype, shape in members:
+                    start = off - chunk_lo
+                    src = gpu_buf[start:start + nbytes].view(dtype).reshape(shape)
+                    targets[name].copy_(src)
+                    loaded += 1
+                torch.cuda.synchronize()
+                h2d_s += t1 - t0
+                scatter_s += time.perf_counter() - t1
+        finally:
+            if pool is not None:
+                pool.shutdown()
+        gpu_buf.storage().resize_(0)
+        del gpu_buf
     finally:
-        if pool is not None:
-            pool.shutdown()
-    gpu_buf.storage().resize_(0)
-    del gpu_buf
-    # Return the staging buffer to the CUDA *driver*, not just to torch's
-    # caching allocator.  resize_(0)/free only hands the ~cs-byte block back
-    # to torch's pool (cudaMalloc arena); it stays reserved from the driver's
-    # point of view.  The next step, wake_up(["kv_cache"]), maps the KV cache
-    # via vLLM's cumem allocator (cuMemCreate/cuMemMap), which allocates from
-    # driver-free memory -- so a torch-cached staging block (up to the full
-    # 50+ GiB weight size at chunk_size == total) starves it and the KV map
-    # OOMs.  empty_cache() releases torch's cached blocks so cumem can map.
-    torch.cuda.empty_cache()
+        # Return the staging buffer to the CUDA *driver*, not just to torch's
+        # caching allocator.  resize_(0)/free only hands the ~cs-byte block back
+        # to torch's pool (cudaMalloc arena); it stays reserved from the driver's
+        # point of view.  The next step, wake_up(["kv_cache"]), maps the KV cache
+        # via vLLM's cumem allocator (cuMemCreate/cuMemMap), which allocates from
+        # driver-free memory -- so a torch-cached staging block (up to the full
+        # 50+ GiB weight size at chunk_size == total) starves it and the KV map
+        # OOMs.  empty_cache() releases torch's cached blocks so cumem can map.
+        torch.cuda.empty_cache()
+        if torch_cap is not None:
+            kv_cache.set_torch_memory_limit(torch_cap)
     return {"bytes": total_bytes, "loaded": loaded,
             "n_chunks": len(plan), "chunk_size": cs,
             "staging": "double_buffer" if db is not None else "direct",
@@ -2471,6 +2485,34 @@ def _process_group_holders(limit=12):
     return found
 
 
+# vLLM functools caches keyed on a process group or GroupCoordinator. An entry
+# keeps the group, and across nodes its TCPStore sockets, alive past the
+# teardown, and ``_process_group_holders`` cannot see it: the cache key is a
+# tuple of untracked pybind objects, which the GC stops tracking.
+_VLLM_GROUP_CACHES = (
+    ("vllm.distributed.device_communicators.nvlink_fabric",
+     "get_symmetric_memory_topology"),
+    ("vllm.v1.attention.ops.cp_common", "_symm_mem_spans_group"),
+)
+
+
+def _clear_vllm_group_caches():
+    """Empty vLLM's per-group caches so the torn-down groups can be freed.
+
+    Only modules already imported are touched: one that was never imported has
+    no entries, and importing it here would run its NVML setup into the image.
+    Returns the names of the caches cleared.
+    """
+    cleared = []
+    for module, name in _VLLM_GROUP_CACHES:
+        clear = getattr(getattr(sys.modules.get(module), name, None),
+                        "cache_clear", None)
+        if clear is not None:
+            clear()
+            cleared.append(name)
+    return cleared
+
+
 def _destroy_nccl(worker):
     """Tear down NCCL process groups before checkpoint.  No-op at TP1.
 
@@ -2616,7 +2658,10 @@ def _destroy_nccl(worker):
         # rather than a failure to report.
         pass
     _clear_fd_backed_nccl_env()
+    _cleared_caches = _clear_vllm_group_caches()
     if _multinode:
+        print(f"[semip-exp] rank {getattr(worker, 'rank', '?')} cleared vLLM "
+              f"group caches: {_cleared_caches}", flush=True)
         import gc
         gc.collect()
         _port = int(getattr(worker.vllm_config.parallel_config,
@@ -3844,6 +3889,7 @@ def _semip_serve_core(core, input_address, output_address):
     output socket threads.  The front end binds both addresses; the input
     thread connects and sends the ready message the front end waits for.
     """
+    import collections
     import queue
     import threading
 
@@ -3869,6 +3915,8 @@ def _semip_serve_core(core, input_address, output_address):
     core.enable_fault_tolerance = False
     # vLLM 0.33 reads it for every ADD (pause_generation/resume_scheduler set it).
     core.reject_new_requests = False
+    # vLLM 0.34's busy loop drains it before it polls the input queue.
+    core._deferred_inputs = collections.deque()
     core.model_executor.register_failure_callback(
         lambda: core.input_queue.put_nowait(
             (EngineCoreRequestType.EXECUTOR_FAILED, b"")))
@@ -4856,7 +4904,24 @@ def vllm_child_loop(pipe_conn, instance_id, gpus, model_dir=None,
                     apply_required_vllm_patches)
                 apply_required_vllm_patches()
                 from vllm import LLM
-                llm = LLM(**vllm_config)
+                # TP1 has no SemipGPUWorker, so its stock Worker gets the
+                # host_weights rehome patched onto load_model for the build:
+                # it has to run before the profiling capture inside LLM().
+                _tp1_rehome = None
+                if _tp <= 1:
+                    try:
+                        import _semip_worker as _tp1_rehome
+                        _tp1_rehome.install_tp1_rehome()
+                    except Exception as exc:  # noqa: BLE001
+                        _tp1_rehome = None
+                        log.warning("  [semip-host] TP1 rehome not installed, "
+                                    "pinned host parameters stay in the image: "
+                                    "%s: %s", type(exc).__name__, exc)
+                try:
+                    llm = LLM(**vllm_config)
+                finally:
+                    if _tp1_rehome is not None:
+                        _tp1_rehome.restore_tp1_rehome()
                 engine = llm.llm_engine
                 info["pid"] = os.getpid()
 

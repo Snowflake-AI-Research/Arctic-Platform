@@ -454,6 +454,12 @@ _NATIVE_ADAPTER_SCOPE_LOCK = threading.Lock()
 def _topology(config: dict) -> dict:
     if config.get("peft_type") not in {"Lora", "LORA"}:
         raise ValueError("shared adapter must be a standard LoRA adapter")
+    from arctic_platform.model.patches.peft import vision_exclusion_prefix
+
+    if vision_exclusion_prefix(config.get("exclude_modules")) is not None:
+        # The frozen vision tower apply_peft keeps adapters off for every model with a media spec: the same on
+        # both sides of a comparison whether or not a config names it, so it is not part of the topology.
+        config = {key: value for key, value in config.items() if key != "exclude_modules"}
     for key in (
         "modules_to_save",
         "use_dora",

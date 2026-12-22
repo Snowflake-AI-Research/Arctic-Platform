@@ -160,7 +160,7 @@ class FakeEngineWorker:
         load_library()
         from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-        worker_type = InferenceWorker.__ray_metadata__.modified_class
+        worker_type = InferenceWorker
         self.worker = worker_type()
         self.worker.state = WorkerLifecycleState.READY
         self.worker.llm = FakeEngine()
@@ -982,7 +982,7 @@ def test_engine_parameters_and_adapter_are_preserved():
     async def check():
         from arctic_platform.inference.server.worker import WorkerLifecycleState
 
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.state = WorkerLifecycleState.READY
         worker.llm = FakeEngine()
         worker._stream_sampling_params = lambda params: params
@@ -1016,7 +1016,7 @@ def test_engine_parameters_and_adapter_are_preserved():
 
 def test_legacy_worker_still_returns_final_output():
     async def check():
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.llm = FakeEngine()
         output = await worker._generate_once(
             "normal", {"n": 1, "max_tokens": 3}, "legacy"
@@ -1032,7 +1032,7 @@ def test_lifecycle_mutation_blocks_new_stream_registration():
         from dataclasses import asdict
         from arctic_platform.inference.server.worker import WorkerLifecycleState
 
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.state = WorkerLifecycleState.READY
         worker.llm = FakeEngine()
         entered = asyncio.Event()
@@ -1062,7 +1062,7 @@ def test_failed_abort_quarantines_worker():
         from dataclasses import asdict
         from arctic_platform.inference.server.worker import WorkerLifecycleState
 
-        worker = InferenceWorker.__ray_metadata__.modified_class()
+        worker = InferenceWorker()
         worker.state = WorkerLifecycleState.READY
         worker.llm = FakeEngine()
         worker._stream_sampling_params = lambda params: params

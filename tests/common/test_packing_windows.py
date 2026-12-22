@@ -176,6 +176,13 @@ def test_splitting_stops_when_no_group_holds_more_than_one_row():
     assert split_groups_to_count([[0, 1]], [4, 4], 3) == [[0], [1]]
 
 
+def test_splitting_never_leaves_an_all_pad_row_in_a_call_of_its_own():
+    from arctic_platform.common.packing import split_groups_to_count
+
+    assert split_groups_to_count([[0, 1, 2]], [0, 5, 5], 3) == [[0, 2], [1]]
+    assert split_groups_to_count([[0, 1]], [0, 5], 2) == [[0, 1]]
+
+
 def test_splitting_refuses_to_lower_a_call_count():
     from arctic_platform.common.packing import split_groups_to_count
 

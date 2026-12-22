@@ -29,6 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
+from arctic_platform.model.implementations.kernels import fused_swiglu
 from arctic_platform.model.implementations.moe.routing_weights import scale_rows
 
 _BLOCK_D = 1024
@@ -62,6 +63,7 @@ def _scored_swiglu_bwd_kernel(
     stride_gh,
     limit,
     HAS_LIMIT: tl.constexpr,
+    CLAMP_BOUNDS_INCLUSIVE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     # gh = grad @ W2, the gradient of the unscored h: dh = s * gh, ds = <gh, h>.
@@ -75,8 +77,12 @@ def _scored_swiglu_bwd_kernel(
         u = tl.load(up_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
         gh = tl.load(gh_ptr + row * stride_gh + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_LIMIT:
-            pass_g = g <= limit
-            pass_u = (u >= -limit) & (u <= limit)
+            if CLAMP_BOUNDS_INCLUSIVE:
+                pass_g = g <= limit
+                pass_u = (u >= -limit) & (u <= limit)
+            else:
+                pass_g = g < limit
+                pass_u = (u > -limit) & (u < limit)
             g = tl.minimum(g, limit)
             u = tl.minimum(tl.maximum(u, -limit), limit)
         sig = tl.sigmoid(g)
@@ -94,14 +100,26 @@ def _scored_swiglu_bwd_kernel(
     tl.store(ds_ptr + row, tl.sum(acc, axis=0))
 
 
-def _down_weight(weight: torch.Tensor, scale: torch.Tensor | None, block_size: int | None) -> torch.Tensor:
+def _down_mm(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor | None,
+    block_size: int | None,
+    offsets: torch.Tensor,
+    transpose: bool,
+) -> torch.Tensor:
+    """Grouped ``a_e @ W2_e.T`` (``transpose``) or ``a_e @ W2_e``, decoding a block-FP8 ``W2`` for the one GEMM."""
+
+    def gemm(w: torch.Tensor) -> torch.Tensor:
+        return torch._grouped_mm(a, w.transpose(-2, -1) if transpose else w, offs=offsets)
+
     if scale is None:
-        return weight.bfloat16()
+        return gemm(weight.bfloat16())
     if block_size is None:
         raise ValueError("block FP8 down-projection decode requires block_size")
-    from arctic_platform.model.implementations.fp8 import _decode_fp8_to_bf16
+    from arctic_platform.model.implementations.fp8 import _decoded_fp8_mm
 
-    return _decode_fp8_to_bf16(weight, scale, block_size)
+    return _decoded_fp8_mm(weight, scale, block_size, gemm)
 
 
 class _ScoredSwiGLUDownFn(torch.autograd.Function):
@@ -124,7 +142,7 @@ class _ScoredSwiGLUDownFn(torch.autograd.Function):
                 HAS_LIMIT=limit is not None,
                 BLOCK_D=_BLOCK_D,
             )
-        y = torch._grouped_mm(h, _down_weight(weight, scale, block_size).transpose(-2, -1), offs=offsets)
+        y = _down_mm(h, weight, scale, block_size, offsets, transpose=True)
         del h
         if rows < y.shape[0]:
             y[rows:].zero_()
@@ -136,9 +154,7 @@ class _ScoredSwiGLUDownFn(torch.autograd.Function):
         weight, scale = ctx.weights
         rows = ctx.rows
         hidden = gate_up.shape[1] // 2
-        grad_h = torch._grouped_mm(
-            grad.contiguous().to(gate_up.dtype), _down_weight(weight, scale, ctx.block_size), offs=offsets
-        )
+        grad_h = _down_mm(grad.contiguous().to(gate_up.dtype), weight, scale, ctx.block_size, offsets, transpose=False)
         d_gate_up = torch.empty_like(gate_up)
         dscores = torch.empty(scores.shape[0], dtype=torch.float32, device=gate_up.device)
         if rows:
@@ -156,6 +172,7 @@ class _ScoredSwiGLUDownFn(torch.autograd.Function):
                 grad_h.stride(0),
                 0.0 if limit is None else float(limit),
                 HAS_LIMIT=limit is not None,
+                CLAMP_BOUNDS_INCLUSIVE=fused_swiglu._CLAMP_BOUNDS_INCLUSIVE,
                 BLOCK_D=_BLOCK_D,
             )
         if rows < gate_up.shape[0]:
