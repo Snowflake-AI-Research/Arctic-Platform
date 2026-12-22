@@ -698,9 +698,9 @@ class _LMHeadLogprobs(torch.autograd.Function):
                 # A row the action mask has kept out of every slice so far is still -inf: shift it by 0, not by
                 # -inf, whose difference with itself is NaN. Every other row shifts by its running max as before.
                 shift = torch.where(torch.isinf(new_max), torch.zeros_like(new_max), new_max)
-                running_sum = running_sum * torch.exp(running_max - shift) + torch.exp(
-                    logits - shift[:, None]
-                ).sum(dim=-1)
+                running_sum = running_sum * torch.exp(running_max - shift) + torch.exp(logits - shift[:, None]).sum(
+                    dim=-1
+                )
                 running_max = new_max
             lse[t0:t1] = running_max + torch.log(running_sum)
 
