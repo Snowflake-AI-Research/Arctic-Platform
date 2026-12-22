@@ -18,6 +18,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils import logging
 
+from arctic_platform.common.packing.layout import require_no_prefix_sharing
 from arctic_platform.common.packing.mrope import IMAGE_TOKEN_TYPE
 from arctic_platform.common.packing.mrope import VIDEO_TOKEN_TYPE
 from arctic_platform.common.packing.mrope import mrope_position_ids
@@ -67,7 +68,8 @@ except ImportError:
 # signature than v3 (qv is the 4th positional arg) -> called by keyword below.
 try:
     from flash_attn.cute import flash_attn_varlen_func as flash_attn_4_varlen_func
-except ImportError:
+# Some flash_attn builds raise AttributeError, not ImportError, while importing ``flash_attn.cute``.
+except (ImportError, AttributeError):
     flash_attn_4_varlen_func = None  # type: ignore
 
 # Flash linear attention imports (for GatedDeltaNet fast path)
@@ -1024,6 +1026,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
 
         use_varlen = self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
         if use_varlen:
+            require_no_prefix_sharing("Qwen3.5-MoE segment boundaries")
             if text_position_ids is None:
                 raise ValueError(
                     "Varlen flash attention requires 2-D text position_ids ([B, S]) or 4-channel M-RoPE "
@@ -1037,6 +1040,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
             and text_position_ids.shape[1] > 1
             and bool((text_position_ids[0, 1:] == 0).any())
         ):
+            require_no_prefix_sharing("Qwen3.5-MoE segment boundaries")
             cu_seqlens, max_seqlen = _cu_seqlens_from_text_positions(text_position_ids)
         else:
             max_seqlen = None
