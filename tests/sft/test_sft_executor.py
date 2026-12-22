@@ -150,7 +150,8 @@ def _planned(request, num_workers=1, budget=None, gas=3, prefix_sharing=False, b
     settings = CallPlanSettings(
         gradient_accumulation_steps=gas, max_tokens_per_mb=budget, prefix_sharing=prefix_sharing
     )
-    shards, _ = _split_batch(request, num_workers, call_plan=settings_for_loss(settings, resolve_loss(request["processing"]["loss_fn"])))
+    plan = settings_for_loss(settings, resolve_loss(request["processing"]["loss_fn"]))
+    shards, _ = _split_batch(request, num_workers, call_plan=plan)
     engines, results, plans = [], [], []
     for shard in shards:
         calls = shard.pop(CALL_PLAN_KEY)
