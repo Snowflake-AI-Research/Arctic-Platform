@@ -21,6 +21,7 @@ planned call through ``execute_calls``. The ranks' summed gradients (what ZeRO r
 the per-token log-probs must match one rank running the whole call, up to bf16 rounding.
 """
 
+import os
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -93,6 +94,8 @@ def _rank_main(rank, size, rendezvous, out_dir):
 
     from arctic_platform.rl.processors import execute_calls
 
+    # DeepSpeed's init picks each rank's device from LOCAL_RANK, not from the current device.
+    os.environ["LOCAL_RANK"] = str(rank)
     torch.cuda.set_device(rank)
     sequence_group = None
     if size > 1:
