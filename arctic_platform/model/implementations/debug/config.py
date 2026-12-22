@@ -130,6 +130,7 @@ _TRAINING_DEBUG_OPTION_KEYS = {
     "full_determinism_must_comply",
     "gradient_norms_per_param",
     "gradient_sample_max_numel",
+    "memory_diagnostics",
     "router_stats_call_stride",
     "router_stats_sample_stride",
     "router_tokens_per_expert",

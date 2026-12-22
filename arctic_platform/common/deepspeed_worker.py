@@ -63,12 +63,14 @@ from arctic_platform.model import build_model
 from arctic_platform.model import ds_worker_dense_model_spec
 from arctic_platform.model import ds_worker_moe_model_spec
 from arctic_platform.model import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.debug import MemoryDiagnosticsMixin
 from arctic_platform.model.debug import configure_fp32_precision
 from arctic_platform.model.debug import configure_full_determinism
 from arctic_platform.model.debug import configure_matmul_precision
 from arctic_platform.model.debug import determinism_worker_env
 from arctic_platform.model.debug import full_determinism_enabled
 from arctic_platform.model.debug import maybe_partial_determinism_support
+from arctic_platform.model.debug import memory_diagnostics_config
 from arctic_platform.model.debug import resolve_seed
 from arctic_platform.model.implementations.debug.gpu_memory import gpu_memory_debug_config
 from arctic_platform.model.implementations.gpu.sp.utils import run_sequence_parallel_grpo
@@ -143,7 +145,7 @@ def _configure_training_debug(job_config: dict, rank: int) -> dict:
 
 
 @ray.remote
-class DeepSpeedWorker:
+class DeepSpeedWorker(MemoryDiagnosticsMixin):
     """Single-GPU worker for DeepSpeed training."""
 
     def __init__(self, rank: int, world_size: int, master_port: int):
@@ -153,6 +155,7 @@ class DeepSpeedWorker:
         self.master_addr = primary_ip()
         self.master_port = master_port
         self.engine = None
+        self.cuda_device = 0
         self._gpu_mem_preallocation = None
         self.sp_size = 1
         self.sp_group = None
@@ -179,6 +182,12 @@ class DeepSpeedWorker:
         )
 
         training_config = _configure_training_debug(job_config, self.rank)
+        debug_config = job_config.get("training_config")
+        self._memory_diagnostics = memory_diagnostics_config(
+            debug_config if debug_config is not None else (job_config.get("ds_worker_config") or {})
+        )
+        self.maybe_log_mem_staged("00_process_start")
+        self.maybe_log_mem_staged("10_cuda_context", force="cuda_context")
 
         # aws-ofi-nccl generates a per-process topology and hands it to NCCL by setting NCCL_TOPO_FILE to a
         # /proc/self/fd/<N> path (an in-memory fd). That handle is only valid in the process that created it: once
@@ -197,6 +206,7 @@ class DeepSpeedWorker:
             os.environ.pop("NCCL_TOPO_FILE", None)
 
         deepspeed.init_distributed()
+        self.maybe_log_mem_staged("20_nccl_init", force="nccl")
 
         model_name = job_config["model_name"]
         ds_config = deepcopy(job_config.get("ds_config") or {})
@@ -257,6 +267,7 @@ class DeepSpeedWorker:
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)
         )
         model = loaded.model
+        self.maybe_log_model_ready()
         from arctic_platform.common.packing import media_spec_for
 
         model_type = getattr(getattr(model, "config", None), "model_type", "")
@@ -299,6 +310,8 @@ class DeepSpeedWorker:
             ds_config = maybe_configure_router_replay_trace(ds_config, model, self.rank)
             self.engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
         self._device = get_accelerator().device_name(self.engine.local_rank)
+        self.cuda_device = torch.cuda.current_device()
+        self.maybe_log_mem_staged("30_ds_initialize")
 
         gpu_id = torch.cuda.current_device()
         gpu_uuid = torch.cuda.get_device_properties(gpu_id).uuid
@@ -867,7 +880,11 @@ class DeepSpeedWorker:
 
     def forward_backward(self, batch: dict) -> dict:
         tname = timers.start("forward_backward")
-        results = self._forward_maybe_backward(batch, backward=True)
+        self.maybe_mem_before_fwd_bwd()
+        try:
+            results = self._forward_maybe_backward(batch, backward=True)
+        finally:
+            self.maybe_mem_after_fwd_bwd()
         timers.stop_and_print_elapsed(tname)
         return results
 
@@ -901,9 +918,12 @@ class DeepSpeedWorker:
         from arctic_platform import sft_profile
 
         with sft_profile.timed("step"):
+            self.maybe_log_cuda_mem("step", "BEFORE")
             self._engine_step()
             if sft_profile.enabled() and torch.cuda.is_available():
                 torch.cuda.synchronize()
+        self.maybe_log_cuda_mem("step", "AFTER")
+        self.maybe_log_host_mem("step_after")
         # Pull grad_norm out of DeepSpeed so it can be logged by the trainer.
         # rename_dict in ray_trainer turns "grad_norm" -> "actor/grad_norm",
         # matching the FSDP baseline path in verl/workers/actor/dp_actor.py.

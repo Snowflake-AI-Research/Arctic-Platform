@@ -92,6 +92,14 @@ at save).
 `DeepSpeedWorker` is a single-GPU Ray actor
 (`arctic_platform.common.deepspeed_worker`).
 
+Opt-in memory probes use `training_config.debug.memory_diagnostics` (or
+`training.ds_worker_config.debug.memory_diagnostics` with `ArcticClientConfig`). Set `log`
+to report GPU and host memory around forward/backward and step; `breakdown` adds
+component estimates when `log` is enabled. `activation_offload` reports offload
+statistics. On-prem also accepts `staged`, `flush`, `host_census`, and the
+`snapshot_path`, `snapshot_rank`, `snapshot_iters`, `snapshot_entries`, and
+`snapshot_stacks` settings. Diagnostics are disabled by default.
+
 **Engine modes**
 
 - **`training`** — full DeepSpeed engine with optimizer (`ds_config` +

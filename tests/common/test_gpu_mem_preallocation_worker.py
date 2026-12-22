@@ -32,7 +32,13 @@ def worker_module():
 @pytest.mark.parametrize(
     "training",
     [
-        {"debug": {"gpu_mem_preallocate_gib": 20, "gradient_norms_per_param": True}},
+        {
+            "debug": {
+                "gpu_mem_preallocate_gib": 20,
+                "gradient_norms_per_param": True,
+                "memory_diagnostics": {"log": True},
+            }
+        },
         {"prime_rl": {"debug": {"gpu_mem_preallocate_gib": 20}}},
     ],
 )
@@ -75,6 +81,7 @@ def test_training_margin_reaches_model_and_survives_engine_initialization(monkey
     )
     assert observed == [{"gpu_mem_preallocate_gib": 20}]
     assert worker._gpu_mem_preallocation is reserve
+    assert worker.memory_diagnostics.log is bool(training.get("debug", {}).get("memory_diagnostics"))
 
 
 @pytest.mark.parametrize("sender_fails", [False, True])

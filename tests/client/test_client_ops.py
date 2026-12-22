@@ -696,6 +696,21 @@ class TestUnifiedConfigDoesNotReadEnv:
 
 
 class TestCortexModelOptions:
+    def test_memory_diagnostics_reach_both_backends_without_mutating_input(self):
+        diagnostics = {"log": True, "breakdown": True}
+        cfg = ArcticClientConfig(
+            model_name="model",
+            training_gpus=1,
+            training={"ds_worker_config": {"debug": {"memory_diagnostics": diagnostics}}},
+        )
+        before = cfg.model_dump()
+        onprem = cfg.to_onprem("training")
+        cortex = cfg._cortex_training_sub_job()
+        assert onprem["ds_worker_config"]["debug"]["memory_diagnostics"] == diagnostics
+        assert cortex["training_config"]["debug"]["memory_diagnostics"] == diagnostics
+        cortex["training_config"]["debug"]["memory_diagnostics"]["log"] = False
+        assert cfg.model_dump() == before
+
     def test_liger_merges_with_forwarded_options_without_mutating_input(self):
         cfg = ArcticClientConfig(
             model_name="model",

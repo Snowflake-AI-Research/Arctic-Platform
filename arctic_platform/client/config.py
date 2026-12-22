@@ -409,6 +409,9 @@ class ArcticClientConfig(BaseModel):
             training["model_provider"] = provider
         if "model_options" in worker:
             training["model_options"] = deepcopy(worker["model_options"])
+        debug = worker.get("debug")
+        if isinstance(debug, dict) and "memory_diagnostics" in debug:
+            training["debug"] = {"memory_diagnostics": deepcopy(debug["memory_diagnostics"])}
         if worker.get("use_liger"):
             options = dict(training.get("model_options") or {})
             options["liger"] = True

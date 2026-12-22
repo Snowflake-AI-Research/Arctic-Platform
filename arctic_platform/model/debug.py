@@ -42,6 +42,9 @@ from arctic_platform.model.implementations.debug.memory import local_peak_memory
 from arctic_platform.model.implementations.debug.memory import peak_memory_across_ranks
 from arctic_platform.model.implementations.debug.memory import step_peak_memory_enabled
 from arctic_platform.model.implementations.debug.memory import training_memory_telemetry_enabled
+from arctic_platform.model.implementations.debug.memory_diagnostics import MemoryDiagnosticsConfig
+from arctic_platform.model.implementations.debug.memory_diagnostics import MemoryDiagnosticsMixin
+from arctic_platform.model.implementations.debug.memory_diagnostics import memory_diagnostics_config
 from arctic_platform.model.implementations.debug.precision import MATMUL_PRECISIONS
 from arctic_platform.model.implementations.debug.precision import configure_fp32_precision
 from arctic_platform.model.implementations.debug.precision import configure_matmul_precision
@@ -58,6 +61,9 @@ __all__ = [
     "peak_memory_across_ranks",
     "step_peak_memory_enabled",
     "training_memory_telemetry_enabled",
+    "MemoryDiagnosticsConfig",
+    "MemoryDiagnosticsMixin",
+    "memory_diagnostics_config",
     "StepSkip",
     "StepSkipDiagnostics",
     "step_skip_metrics",
