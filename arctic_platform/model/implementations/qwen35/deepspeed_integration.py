@@ -223,25 +223,14 @@ def _build_iter_full_hf_weights_with_mtp(model: nn.Module):
         from .mtp_weights import preserved_mtp_names
         from .mtp_weights import validate_preserved_mtp_weights
 
-        preserved = (
-            prepare_preserved_weights_for_export(
+        if include_skipped:
+            preserved = prepare_preserved_weights_for_export(
                 model, iter_preserved_mtp_weights, description="Qwen MTP weights",
                 validate=validate_preserved_mtp_weights, names=preserved_mtp_names,
                 live_names=lambda: ordinary.weight_names(include_skipped=True),
             )
-            if include_skipped else None
-        )
-        names: set[str] = set()
-        collision = False
-        for name, tensor in ordinary(include_skipped=include_skipped):
-            names.add(name)
-            collision = collision or (preserved is not None and name in preserved.names)
-            # Drain ordinary collectives on every rank, but never publish a colliding live tensor.
-            if not collision:
-                yield name, tensor
-            del tensor
-        if preserved is not None:
-            yield from finish_preserved_weight_export(preserved, names, description="Original MTP")
+            yield from finish_preserved_weight_export(preserved, description="Original MTP")
+        yield from ordinary(include_skipped=include_skipped)
 
     def weight_names(*, include_skipped: bool = False):
         from .mtp_weights import preserved_mtp_names

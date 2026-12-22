@@ -63,12 +63,37 @@ def _load_worker_module(monkeypatch):
     return module
 
 
+def _load_engine_builder(monkeypatch):
+    repo_root = Path(__file__).parents[3] / "arctic_platform" / "inference"
+    server_pkg = types.ModuleType("arctic_platform.inference.server")
+    server_pkg.__path__ = [str(repo_root / "server")]
+    monkeypatch.setitem(sys.modules, "arctic_platform.inference.server", server_pkg)
+
+    module_path = repo_root / "server" / "engine_builder.py"
+    spec = importlib.util.spec_from_file_location(
+        "arctic_platform.inference.server.engine_builder", module_path
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _clear_fp32_lm_head(monkeypatch):
+    from arctic_platform.inference.vllm import fp32_lm_head
+
+    monkeypatch.setattr(fp32_lm_head, "_FP32_LM_HEAD_ENABLED", fp32_lm_head._FP32_LM_HEAD_ENABLED)
+    # Record the original state even when the variable was initially absent.
+    monkeypatch.setenv("ARCTIC_FP32_LM_HEAD", "0")
+    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD")
+
+
 def test_create_async_engine_args_accepts_fp32_lm_head(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
-    worker = _load_worker_module(monkeypatch)
+    builder = _load_engine_builder(monkeypatch)
 
-    args = worker._create_async_engine_args(
+    args = builder._create_async_engine_args(
         {
             "model": "Qwen/Qwen3-0.6B",
             "fp32_lm_head": True,
@@ -81,11 +106,11 @@ def test_create_async_engine_args_accepts_fp32_lm_head(monkeypatch):
 
 
 def test_create_async_engine_args_preserves_fp32_when_dropping_other_kwargs(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
-    worker = _load_worker_module(monkeypatch)
+    builder = _load_engine_builder(monkeypatch)
 
-    args = worker._create_async_engine_args(
+    args = builder._create_async_engine_args(
         {
             "model": "Qwen/Qwen3-0.6B",
             "fp32_lm_head": True,
@@ -100,11 +125,11 @@ def test_create_async_engine_args_preserves_fp32_when_dropping_other_kwargs(monk
 
 
 def test_create_async_engine_args_accepts_fp32_lm_head_without_arctic(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
-    worker = _load_worker_module(monkeypatch)
+    builder = _load_engine_builder(monkeypatch)
 
-    args = worker._create_async_engine_args(
+    args = builder._create_async_engine_args(
         {
             "model": "Qwen/Qwen3-0.6B",
             "fp32_lm_head": True,
@@ -126,11 +151,11 @@ def test_create_async_engine_args_accepts_fp32_lm_head_without_arctic(monkeypatc
 
 
 def test_create_async_engine_args_accepts_fp32_lm_head_false_without_arctic(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
-    worker = _load_worker_module(monkeypatch)
+    builder = _load_engine_builder(monkeypatch)
 
-    args = worker._create_async_engine_args(
+    args = builder._create_async_engine_args(
         {
             "model": "Qwen/Qwen3-0.6B",
             "fp32_lm_head": False,
@@ -146,13 +171,13 @@ def test_create_async_engine_args_accepts_fp32_lm_head_false_without_arctic(monk
 
 
 def test_router_replay_cache_size_is_removed_before_vllm_args(monkeypatch):
-    worker = _load_worker_module(monkeypatch)
+    builder = _load_engine_builder(monkeypatch)
     kwargs = {
         "model": "Qwen/Qwen3-0.6B",
         "router_replay_max_cache_bytes": 1234,
     }
 
-    extracted = worker._pop_router_replay_engine_kwargs(kwargs)
+    extracted = builder._pop_router_replay_engine_kwargs(kwargs)
 
     assert extracted == {"router_replay_max_cache_bytes": 1234}
     assert kwargs == {"model": "Qwen/Qwen3-0.6B"}
@@ -390,11 +415,11 @@ def test_tied_lm_head_qwen3_style(fp32_enabled, vllm_cfg):
 
 
 def test_create_async_engine_args_accepts_arctic_args_without_fp32(monkeypatch):
-    monkeypatch.delenv("ARCTIC_FP32_LM_HEAD", raising=False)
+    _clear_fp32_lm_head(monkeypatch)
 
-    worker = _load_worker_module(monkeypatch)
+    builder = _load_engine_builder(monkeypatch)
 
-    args = worker._create_async_engine_args(
+    args = builder._create_async_engine_args(
         {
             "model": "Qwen/Qwen3-0.6B",
             "enable_shift_parallel": True,

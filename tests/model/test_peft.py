@@ -403,3 +403,121 @@ def test_peft_patch_allows_trainables_outside_lora_export(peft_config):
     trainable = [name for name, param in wrapped.named_parameters() if param.requires_grad]
     assert trainable
     assert any("lora_A" not in name and "lora_B" not in name for name in trainable)
+
+
+def _adapter_names(model):
+    return sorted(name for name, _ in model.named_parameters() if "lora_" in name)
+
+
+@pytest.mark.parametrize("exclude_modules", [None, ["v_proj"], r".*\.layers\.0\..*"])
+def test_text_only_adapters_unchanged_by_vision_policy(exclude_modules):
+    config = {"peft_type": "LORA", "r": 4, "target_modules": "all-linear", "exclude_modules": exclude_modules}
+    set_seed(0)
+    expected = get_peft_model(_tiny_qwen(), LoraConfig(**{k: v for k, v in config.items() if k != "peft_type"}))
+    set_seed(0)
+    actual = apply_peft(_tiny_qwen(), config)
+
+    assert _adapter_names(actual) == _adapter_names(expected)
+    assert _adapter_names(actual)
+    assert actual.peft_config["default"].exclude_modules == expected.peft_config["default"].exclude_modules
+
+
+class _TinyVLM(nn.Module):
+    def __init__(self, model_type="qwen4_exp"):
+        super().__init__()
+        self.config = SimpleNamespace(model_type=model_type)
+        self.model = nn.Module()
+        self.model.visual = nn.Module()
+        self.model.visual.proj = nn.Linear(4, 4)
+        self.model.visual.down = nn.Linear(4, 4)
+        self.model.language_model = nn.Module()
+        self.model.language_model.proj = nn.Linear(4, 4)
+        self.model.language_model.down = nn.Linear(4, 4)
+
+
+@pytest.mark.parametrize("exclude_modules", [None, ["down"], {"down", "other"}, r".*\.down"])
+def test_vision_policy_merges_caller_exclusions(exclude_modules):
+    config = {"peft_type": "LORA", "r": 2, "target_modules": ["proj", "down"], "exclude_modules": exclude_modules}
+    model = apply_peft(_TinyVLM(), config)
+
+    adapted = {name.split(".lora_")[0].removeprefix("base_model.model.") for name in _adapter_names(model)}
+    expected = {"model.language_model.proj"}
+    if exclude_modules is None:
+        expected.add("model.language_model.down")
+    assert adapted == expected
+    assert config["exclude_modules"] == exclude_modules
+    if isinstance(exclude_modules, set):
+        assert model.peft_config["default"].exclude_modules.endswith(r"|(?:(?:.*\.)?down)|(?:(?:.*\.)?other)")
+
+
+def test_vision_policy_covers_target_parameters():
+    targets = ["proj.weight", "model.language_model.down.weight"]
+    config = {"peft_type": "LORA", "r": 2, "target_modules": [], "target_parameters": targets}
+    model = apply_peft(_TinyVLM(), config)
+
+    adapted = {name.split(".lora_")[0].removeprefix("base_model.model.") for name in _adapter_names(model)}
+    assert adapted == {"model.language_model.proj", "model.language_model.down"}
+    assert config["target_parameters"] == targets
+
+    with pytest.raises(ValueError, match="only match the frozen vision tower"):
+        apply_peft(_TinyVLM(), {**config, "target_parameters": ["visual.proj.weight"]})
+
+
+def test_a_vision_model_with_no_media_spec_keeps_adapters_on_its_tower():
+    """The policy follows the media spec: a VLM this repo does not train on media keeps main's PEFT behaviour."""
+    config = {"peft_type": "LORA", "r": 2, "target_modules": ["proj", "down"]}
+    model = apply_peft(_TinyVLM(model_type="qwen3_vl"), config)
+
+    adapted = {name.split(".lora_")[0].removeprefix("base_model.model.") for name in _adapter_names(model)}
+    assert adapted == {
+        "model.visual.proj",
+        "model.visual.down",
+        "model.language_model.proj",
+        "model.language_model.down",
+    }
+    assert model.peft_config["default"].exclude_modules is None
+
+
+def test_vera_keeps_its_adapters_off_the_vision_tower():
+    """VeRA has no exclude_modules: the vision tower is kept out of its target_modules instead."""
+    peft = pytest.importorskip("peft")
+    if not hasattr(peft, "VeraConfig"):
+        pytest.skip("this PEFT has no VeRA")
+    config = {"peft_type": "VERA", "r": 2, "target_modules": ["proj", "down"]}
+    model = apply_peft(_TinyVLM(), config)
+
+    adapted = {
+        name.split(".vera_")[0].removeprefix("base_model.model.")
+        for name, _ in model.named_parameters()
+        if ".vera_lambda" in name
+    }
+    assert adapted == {"model.language_model.proj", "model.language_model.down"}
+    assert config["target_modules"] == ["proj", "down"]
+
+    with pytest.raises(ValueError, match='"all-linear" would reach the frozen vision tower'):
+        apply_peft(_TinyVLM(), {**config, "target_modules": "all-linear"})
+
+
+def test_a_caller_exclusion_with_inline_flags_still_compiles():
+    """A caller's regex that opens with global inline flags, as (?i), keeps them for its own part only."""
+    config = {"peft_type": "LORA", "r": 2, "target_modules": ["proj", "down"], "exclude_modules": r"(?i).*\.DOWN"}
+    model = apply_peft(_TinyVLM(), config)
+
+    adapted = {name.split(".lora_")[0].removeprefix("base_model.model.") for name in _adapter_names(model)}
+    assert adapted == {"model.language_model.proj"}
+
+
+def test_the_harness_reads_the_vision_exclusion_as_no_exclusion():
+    """The correctness harness compares an adapter's saved config, which carries apply_peft's vision exclusion,
+    with the config it asked for, which does not: the two describe the same adapter."""
+    from arctic_platform.correctness.harness.lora import _topology
+    from arctic_platform.model.patches.peft import vision_exclusion
+    from arctic_platform.model.patches.peft import vision_exclusion_prefix
+
+    asked = {"peft_type": "LORA", "r": 2, "lora_alpha": 4, "target_modules": ["q_proj", "v_proj"]}
+    saved = {**asked, "exclude_modules": vision_exclusion("model.visual")}
+    assert vision_exclusion_prefix(saved["exclude_modules"]) == "model.visual"
+    assert _topology(saved) == _topology(asked)
+    # Any other exclusion is still one the shared adapter does not support.
+    with pytest.raises(ValueError, match="does not support exclude_modules"):
+        _topology({**saved, "exclude_modules": saved["exclude_modules"] + r"|(?:(?:.*\.)?down)"})

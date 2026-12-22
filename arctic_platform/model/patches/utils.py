@@ -20,9 +20,11 @@ import torch.nn as nn
 
 
 def transformer_layers(model: nn.Module, *, patch_name: str):
-    target = model
-    for part in ("model", "layers"):
-        target = getattr(target, part, None)
-        if target is None:
-            raise ValueError(f"{patch_name} patch requires model.model.layers")
-    return target
+    """Return the language model's transformer layer list for dense causal LMs and VLMs."""
+    from arctic_platform.model.implementations.moe.vlm import get_language_model
+
+    if getattr(model, "model", None) is not None:
+        layers = getattr(get_language_model(model), "layers", None)
+        if layers is not None:
+            return layers
+    raise ValueError(f"{patch_name} patch requires model.model.layers")

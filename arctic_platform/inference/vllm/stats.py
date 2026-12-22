@@ -25,26 +25,15 @@ logger = init_logger(__name__)
 class SpecDecodingStatsPatch(ArcticPatch[SpecDecodingStats]):
     """Patch for SpecDecodingStats to handle additional metrics."""
 
-    _orig_observe_draft = SpecDecodingStats.observe_draft
+    _orig_observe_draft_stats_per_req = SpecDecodingStats.observe_draft_stats_per_req
 
-    def observe_draft(self, num_draft_tokens: int, num_accepted_tokens: int):
-        if num_draft_tokens > self.num_spec_tokens:
-            self.num_accepted_tokens_per_pos.extend(
-                [0] *
-                (num_draft_tokens - len(self.num_accepted_tokens_per_pos)))
-            self.num_spec_tokens = num_draft_tokens
-
-        if num_accepted_tokens > self.num_spec_tokens:
-            self.num_accepted_tokens_per_pos.extend(
-                [0] *
-                (num_accepted_tokens - len(self.num_accepted_tokens_per_pos)))
-            self.num_spec_tokens = num_accepted_tokens
-
-        self.num_drafts += 1
-        self.num_draft_tokens += num_draft_tokens
-        self.num_accepted_tokens += num_accepted_tokens
-        for i in range(num_accepted_tokens):
-            self.num_accepted_tokens_per_pos[i] += 1
+    def observe_draft_stats_per_req(self, num_draft_tokens: int, num_accepted_tokens: int, num_verified_tokens: int):
+        size = max(self.num_spec_tokens, num_draft_tokens, num_accepted_tokens, num_verified_tokens)
+        for counts in (self.num_draft_tokens_per_pos, self.num_accepted_tokens_per_pos,
+                       self.num_verified_tokens_per_pos):
+            counts.extend([0] * (size - len(counts)))
+        self.num_spec_tokens = size
+        return self._orig_observe_draft_stats_per_req(num_draft_tokens, num_accepted_tokens, num_verified_tokens)
 
 
 class SpecDecodingLoggingPatch(ArcticPatch[SpecDecodingLogging]):
