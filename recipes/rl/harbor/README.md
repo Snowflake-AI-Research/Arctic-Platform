@@ -162,13 +162,15 @@ To train a larger model, train a LoRA adapter; Cortex serves it from the samplin
 
 ```bash
 MODEL=Qwen/Qwen3.6-35B-A3B LORA_RANK=32 LORA_ALPHA=32 LORA_TARGET_MODULES=q_proj,k_proj,v_proj,o_proj \
-LR=4e-5 NUM_TRAIN_GPUS=2 NUM_SAMPLING_ENGINES=6 BATCH_SIZE=8 N_ROLLOUTS=4 MAX_TURNS=20 MAX_GENERATE_LENGTH=2048 \
+LR=1e-4 NUM_TRAIN_GPUS=2 NUM_SAMPLING_ENGINES=6 BATCH_SIZE=8 N_ROLLOUTS=4 MAX_TURNS=20 MAX_GENERATE_LENGTH=2048 \
 bash recipes/rl/harbor/run_qwen35_4b.sh trainer.max_training_steps=20
 ```
 
-`trainer.algorithm.policy_loss_type=importance_sampling` takes the policy ratio against the logprobs the sampler returned for each token, which the proxy records, instead of the trainer's own recomputation; it is Tinker's `importance_sampling` loss, and Cortex's `approx_kl` then reports how far the trainer and sampler disagree. A LoRA adapter needs a much higher learning rate than full fine-tuning. On `Qwen/Qwen3.5-4B` with rank 32 and this loss, reward on a fixed set of 8 tasks stayed flat at `LR=1e-5` and fell within two steps at `3.4e-4`, as the policy learned to end its turns early. At `1e-4` it rose from 0.39 to 0.68 over ten steps and then collapsed in one: every rollout ran to the turn limit, all groups scored 0, and with no advantage left there was no gradient to recover with. `3e-5` was stable.
+A LoRA adapter needs a much higher learning rate than full fine-tuning. On `Qwen/Qwen3.5-4B` with rank 32, reward stayed flat at `LR=1e-5` and fell within two steps at `3.4e-4`, as the policy learned to end its turns early. At `1e-4` it rose for ten steps on a fixed set of 8 tasks and then collapsed in one: every rollout ran to the turn limit, all groups scored 0, and with no advantage left there was no gradient to recover with. `5e-5` trained steadily for 40 steps.
 
-Hub runs a limited number of rollouts at once per organization (about 100 for ours), shared by every run in it, so a step of `BATCH_SIZE` $\times$ `N_ROLLOUTS` above that runs in waves. Hub's relay also refuses a run's model calls with `429 Too many pending inference requests` once too many are waiting on the sampling engines, and `pi` gives up on the rollout after three tries. A run evaluating hundreds of tasks at once hits this; `HARBOR_MAX_CONCURRENT_ROLLOUTS=64` holds back whole jobs until their rollouts fit.
+Hub agents such as `pi` don't send `chat_template_kwargs`, so the proxy applies `generator.chat_template_kwargs` to any request that leaves them out. `generator.chat_template_kwargs.enable_thinking=false` turns Qwen's thinking off; on `reasoning-gym` it took `Qwen/Qwen3.5-4B` rollouts from a median of 169 seconds to 93, of which about 45 is the Hub sandbox starting and the agent installing.
+
+Hub runs a limited number of rollouts at once per organization (about 100 for ours), shared by every run in it, so a step of `BATCH_SIZE` $\times$ `N_ROLLOUTS` above that runs in waves. Hub's relay also refuses a run's model calls with `429 Too many pending inference requests` once too many are waiting on the sampling engines, and `pi` gives up on the rollout after three tries, so the rollout scores 0 without the policy having answered. A run therefore keeps at most 64 rollouts in flight, admitting whole jobs as they fit; `HARBOR_MAX_CONCURRENT_ROLLOUTS` changes the cap.
 
 A task's `[agent] timeout_sec` is usually set for a fast API model. A thinking policy sharing its sampling engines with a full step of rollouts can run past it, and the Hub then scores the rollout 0 as an `AgentTimeoutError` whatever the answer would have been. `HARBOR_AGENT_TIMEOUT_MULTIPLIER` scales every task's agent timeout, like `harbor run --agent-timeout-multiplier`; `reasoning-gym` tasks give the agent 120 seconds, and `HARBOR_AGENT_TIMEOUT_MULTIPLIER=5` gives it ten minutes.
 
@@ -202,7 +204,7 @@ Every harness setting, sandbox backend, model, and RL hyperparameter in `recipes
 | **Passes over the training tasks** | `EPOCHS` | `1` | `10` |
 | **Rollout concurrency** | `BATCH_SIZE` $\times$ `N_ROLLOUTS` | `8` $\times$ `8` (`64`/step) | `16` $\times$ `8` (`128`/step) |
 | **Horizon & context length** | `MAX_TURNS` / `MAX_CONTEXT_LENGTH` | `10` / `32768` | `20` / `32768` |
-| **Learning rate & RL loss** | `LR` / Hydra CLI args | `1.0e-6` (`gspo`) | `LR=3e-5 trainer.algorithm.policy_loss_type=importance_sampling` (LoRA) |
+| **Learning rate & RL loss** | `LR` / Hydra CLI args | `1.0e-6` (`gspo`) | `LR=5e-5` (LoRA) |
 | **Attention & weight sync** | `ATTN_IMPLEMENTATION` / `WEIGHT_SYNC_BACKEND` | `flash_attention_3` / `nccl` | `flash_attention_2` (non-Hopper GPUs) |
 
 This release was run end to end on Snowflake sandboxes with `base_image` and on `host`, with the defaults above and with `8` + `8` GPUs at `16` $\times$ `8` rollouts, and with evaluation during training. The launcher also accepts Harbor's other environments (`docker`, `modal`, `daytona`, `e2b`) and other models, but those weren't tested with this recipe.

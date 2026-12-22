@@ -414,6 +414,48 @@ def test_an_agent_that_hangs_up_cancels_its_generation():
         server.stop()
 
 
+def test_the_proxy_fills_in_template_arguments_the_agent_left_out():
+    seen = []
+
+    class Recording(_Tokenizer):
+        def apply_chat_template(self, messages, **kwargs):
+            seen.append({k: v for k, v in kwargs.items() if k == "enable_thinking"})
+            return super().apply_chat_template(messages, **kwargs)
+
+    async def generate(prompt_ids, params, routing_key):
+        return dict(token_ids=[ord("x")], finish_reason="stop")
+
+    server = ChatCompletionsProxy(
+        generate_fn=generate,
+        tokenizer=Recording(),
+        model_name="m",
+        max_model_len=4096,
+        default_max_tokens=64,
+        template_kwargs=dict(enable_thinking=False),
+    )
+    server.start()
+    try:
+        key = server.issue("r1")
+
+        async def ask(body):
+            import aiohttp
+
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{server.url_for('r1')}/chat/completions", json=body, headers=dict(Authorization=f"Bearer {key}")
+                ) as response:
+                    assert response.status == 200
+
+        hi = [dict(role="user", content="hi")]
+        asyncio.run(ask(dict(messages=hi)))
+        assert seen and all(s == dict(enable_thinking=False) for s in seen)
+        seen.clear()
+        asyncio.run(ask(dict(messages=hi, chat_template_kwargs=dict(enable_thinking=True))))
+        assert seen and all(s == dict(enable_thinking=True) for s in seen)
+    finally:
+        server.stop()
+
+
 def test_close_cancels_unfinished_jobs(proxy, tmp_path):
     hub = FakeHub(["hang", "hang"])
     generator = _generator(proxy, hub, tmp_path)
