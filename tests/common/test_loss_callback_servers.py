@@ -311,6 +311,27 @@ def test_ray_forward_runs_loss_callbacks_around_real_split(monkeypatch):
     assert response["batch"]["output"].shape == (4, 2)
 
 
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        (lambda request: request["context"].update(balance_batch="false"), "balance_batch"),
+        (lambda request: request["context"].update(zorro_train_enable=True), "ZoRRo meta is missing"),
+        (lambda request: request.pop("processing"), "processing"),
+        (lambda request: request["processing"].pop("loss_fn"), "loss_fn"),
+    ],
+)
+def test_ray_fwd_bwd_validates_the_request_once_at_the_entry(mutate, match):
+    import arctic_platform.common.ray_server as ray_server
+
+    server = _training_server(ray_server)
+    server.jobs = {1: {"job_type": "training", "sp_size": 1}}
+    # No workers: a request that passed validation would fail on the missing attribute, not on the request.
+    request = _request()
+    mutate(request)
+    with pytest.raises(ValueError, match=match):
+        asyncio.run(server.forward_backward(1, request))
+
+
 @pytest.mark.parametrize("backward", [False, True])
 @pytest.mark.parametrize("media_key", ["pixel_values", "pixel_values_videos", "image_bytes", "video_bytes"])
 @pytest.mark.parametrize("as_microbatches", [False, True])
@@ -321,7 +342,11 @@ def test_ray_training_refuses_undeclared_media_before_dispatch(backward, media_k
     server.jobs = {1: {"job_type": "training", "sp_size": 1}}
     server.training_workers = [object(), object()]
     if as_microbatches:
-        request = {"batch": [{"input_ids": torch.ones(1, 2)}, {media_key: [1]}], "meta": {}, "processing": {}}
+        request = {
+            "batch": [{"input_ids": torch.ones(1, 2)}, {media_key: [1]}],
+            "meta": {},
+            "processing": {"loss_fn": "grpo"},
+        }
     else:
         request = _request()
         request["kwargs"][media_key] = [1]
