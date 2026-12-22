@@ -112,13 +112,13 @@ class Glm5NextOptions(FlashMoeOptions):
     )
 
 
-class Qwen4ExpOptions(FlashMoeOptions):
-    """Validated ``loader_options`` for Qwen3.8-Flash-Next and Qwen4-35B-A3B."""
+class Qwen4MoeOptions(FlashMoeOptions):
+    """Validated ``loader_options`` for Qwen4-35B-A3B."""
 
     vllm_aligned: bool = Field(
         False,
         description=(
-            "Experimental, Qwen4-35B-A3B. Compute dss_compute_logprobs with the kernels the batch-invariant vLLM"
+            "Experimental. Compute dss_compute_logprobs with the kernels the batch-invariant vLLM"
             " sampler runs (VLLM_BATCH_INVARIANT=1, ARCTIC_QWEN4_BATCH_INVARIANT=1, tensor parallelism 1), so trainer"
             " and sampler logprobs are bitwise equal at the same weights; their gradient is the stock model's,"
             " straight-through. Every rank gathers each layer's experts over the expert-parallel group (see"
@@ -136,7 +136,7 @@ class Qwen4ExpOptions(FlashMoeOptions):
 
 
 def _apply_vllm_aligned_qwen4(ctx: LoaderContext, loaded: LoadedModel) -> LoadedModel:
-    options = Qwen4ExpOptions.model_validate(ctx.spec.loader_options)
+    options = Qwen4MoeOptions.model_validate(ctx.spec.loader_options)
     if options.vllm_aligned:
         from arctic_platform.model.implementations.vllm_aligned.qwen4_exp import apply_vllm_aligned_qwen4
 
@@ -288,19 +288,19 @@ def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
 @register_loader(
     "qwen4_exp",
     matches=_matches("qwen4_exp"),
-    options=Qwen4ExpOptions,
+    options=FlashMoeOptions,
     validate_spec=_validate_qwen4_exp,
 )
 def load_qwen4_exp(ctx: LoaderContext) -> LoadedModel:
     from arctic_platform.model.implementations.qwen38.deepspeed_integration import load_qwen4_exp_model
 
-    return _apply_vllm_aligned_qwen4(ctx, _load(ctx, load_qwen4_exp_model))
+    return _load(ctx, load_qwen4_exp_model)
 
 
 @register_loader(
     "qwen4_moe",
     matches=_matches("qwen4_moe"),
-    options=Qwen4ExpOptions,
+    options=Qwen4MoeOptions,
     validate_spec=_validate_qwen4_moe,
 )
 def load_qwen4_moe(ctx: LoaderContext) -> LoadedModel:
