@@ -70,15 +70,25 @@ def _select_config(num_rows: int, num_kv_heads: int, use_prefill_config: bool, n
     return block_n, num_warps, triton.cdiv(num_columns, block_n), num_splits
 
 
+def pin_qsa_kernels() -> None:
+    """QSA's block top-k and sparse attention config as the patched sampler runs them. Not gated: the trainer's
+    ``numerics.vllm_aligned`` forward calls the same kernels."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer
+
+    qsa_indexer._topk = _topk
+    qsa._select_config = _select_config
+
+
 def ensure_qwen4_batch_invariance() -> None:
     global _APPLIED
     if _APPLIED or not qwen4_batch_invariance_requested():
         return
     try:
-        from vllm.models.qwen4_exp.nvidia.ops import qsa
-        from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer
         from vllm.v1.attention.backend import AttentionBackend
         from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
+
+        pin_qsa_kernels()
     except ImportError:
         return
     PleShortConvAttentionBackend.supports_batch_invariance = classmethod(lambda cls: True)
@@ -88,6 +98,4 @@ def ensure_qwen4_batch_invariance() -> None:
         return cls.get_name() in QSA_BACKENDS or default(cls)
 
     AttentionBackend.supports_batch_invariance = classmethod(supports_batch_invariance)
-    qsa_indexer._topk = _topk
-    qsa._select_config = _select_config
     _APPLIED = True

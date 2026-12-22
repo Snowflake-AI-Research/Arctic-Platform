@@ -25,6 +25,8 @@ module calls the same kernels in the same order.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -80,3 +82,152 @@ def combine_and_mix(hidden: torch.Tensor, block_output: torch.Tensor, injection:
 def combine(hidden: torch.Tensor, block_output: torch.Tensor, injection: torch.Tensor | None, hc_count: int):
     """``GatedResidual.combine``: every stream plus the block output times its injection weight."""
     return _hc_ops().hc_combine(hidden, block_output, injection, hc_count)
+
+
+def _qsa_ops() -> SimpleNamespace:
+    import vllm.models.qwen4_exp.nvidia.model  # noqa: F401  (importing nvidia.qsa first is circular)
+    from vllm.models.qwen4_exp.common.qsa_indexer import build_qsa_metadata
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import expand_qsa_block_indices
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import qsa_select_paged_decode
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import qsa_select_paged_prefill
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import qsa_prepare
+
+    from arctic_platform.inference.vllm.qwen4_batch_invariance import pin_qsa_kernels
+
+    pin_qsa_kernels()
+    return SimpleNamespace(
+        build_qsa_metadata=build_qsa_metadata, qsa_sparse_paged_attention=qsa_sparse_paged_attention,
+        expand_qsa_block_indices=expand_qsa_block_indices, qsa_select_paged_decode=qsa_select_paged_decode,
+        qsa_select_paged_prefill=qsa_select_paged_prefill, qsa_prepare=qsa_prepare,
+    )  # fmt: skip
+
+
+# One position per M-RoPE section, stored as int64 after a raw indexer key in its cache row.
+_ROPE_POSITION_COLUMNS = 3 * torch.iinfo(torch.int64).bits // torch.finfo(torch.bfloat16).bits
+
+
+@dataclass(frozen=True)
+class QsaGeometry:
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    index_heads: int
+    index_kv_heads: int
+    index_head_dim: int
+    compress_ratio: int
+    token_topk: int
+    eps: float
+    mrope_section: tuple[int, int, int] | None
+    # vLLM's K/V page; values do not depend on it, the pages only hold the row.
+    page_size: int = 1088
+
+    @property
+    def q_size(self) -> int:
+        return self.num_heads * self.head_dim
+
+    @property
+    def kv_size(self) -> int:
+        return self.num_kv_heads * self.head_dim
+
+
+def qsa_projection_weight(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, index_qk: torch.Tensor) -> torch.Tensor:
+    """vLLM's fused ``qkv_proj``: query with its output gate, key, value, then the indexer's query and key (vLLM keeps
+    the indexer projection separate only under a LoRA config)."""
+    return torch.cat((q, k, v, index_qk))
+
+
+def _qsa_metadata(qsa, query_start_loc, seq_lens, slots, block_table, *, storage_block_size, compress_ratio,
+                  circular_buffer_size, work):  # fmt: skip
+    num_tokens, device = slots.shape[0], slots.device
+    num_reqs = query_start_loc.numel() - 1
+    common = SimpleNamespace(num_actual_tokens=num_tokens, query_start_loc=query_start_loc, seq_lens=seq_lens,
+                             slot_mapping=slots, block_table_tensor=block_table)  # fmt: skip
+    k_work = None
+    if work:
+        rows = (num_tokens + (compress_ratio - 1) * num_reqs) // compress_ratio
+        k_work = torch.empty(rows, 2, dtype=torch.int32, device=device)
+    token_to_req, logical_positions, visible_blocks, slot_mapping = qsa.build_qsa_metadata(
+        common,
+        torch.empty(num_tokens, dtype=torch.int32, device=device),
+        torch.empty(num_tokens, dtype=torch.int64, device=device),
+        torch.empty(num_tokens, dtype=torch.int32, device=device),
+        torch.empty(num_tokens, dtype=torch.int64, device=device),
+        storage_block_size=storage_block_size,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        k_work_metadata_buffer=k_work,
+        request_capacity=num_reqs if work else None,
+    )
+    return SimpleNamespace(token_to_req=token_to_req, logical_positions=logical_positions,
+                           visible_blocks=visible_blocks, slot_mapping=slot_mapping, k_work=k_work)  # fmt: skip
+
+
+def qsa_attention(hidden: torch.Tensor, positions: torch.Tensor, prompt_len: int, weight: torch.Tensor,
+                  q_norm: torch.Tensor, k_norm: torch.Tensor, index_q_norm: torch.Tensor, index_k_norm: torch.Tensor,
+                  o_proj: torch.Tensor, cos_sin_cache: torch.Tensor, geometry: QsaGeometry, *,
+                  intermediates: dict | None = None) -> torch.Tensor:  # fmt: skip
+    """vLLM's QSA layer over one sequence: its first ``prompt_len`` tokens prefilled, the rest decoded one at a time.
+
+    ``positions`` is ``[3, tokens]`` (M-RoPE) or ``[tokens]``; ``weight`` is :func:`qsa_projection_weight`. The row
+    is one request: a single ``qsa_prepare`` writes its K/V, raw indexer keys and compressed keys (vLLM writes them
+    step by step, each a function of its own tokens); prompt tokens select through the prefill kernel, decoded
+    tokens through the decode kernel, each as a one-token request, then one sparse attention call covers every row.
+    """
+    qsa, g = _qsa_ops(), geometry
+    tokens, device = hidden.shape[0], hidden.device
+    projected = ops.linear(hidden, weight)
+    qkv, projected_qk = projected.split((2 * g.q_size + 2 * g.kv_size, projected.shape[1] - 2 * g.q_size - 2 * g.kv_size),
+                                        dim=-1)  # fmt: skip
+    projected_q, raw_keys = projected_qk.split((g.index_heads * g.index_head_dim, g.index_kv_heads * g.index_head_dim),
+                                               dim=-1)  # fmt: skip
+    pages = -(-tokens // g.page_size)
+    block_table = torch.arange(pages, dtype=torch.int32, device=device)[None]
+    query_start_loc = torch.tensor([0, tokens], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([tokens], dtype=torch.int32, device=device)
+    main_slots = torch.arange(tokens, dtype=torch.int64, device=device)
+    raw = _qsa_metadata(qsa, query_start_loc, seq_lens, torch.full_like(main_slots, -1),
+                        torch.zeros(1, 1, dtype=torch.int32, device=device), storage_block_size=g.compress_ratio,
+                        compress_ratio=1, circular_buffer_size=g.compress_ratio, work=False)  # fmt: skip
+    compressed = _qsa_metadata(qsa, query_start_loc, seq_lens, main_slots, block_table,
+                               storage_block_size=g.page_size // g.compress_ratio, compress_ratio=g.compress_ratio,
+                               circular_buffer_size=0, work=True)  # fmt: skip
+    rope_columns = _ROPE_POSITION_COLUMNS if g.mrope_section else 0
+    raw_cache = hidden.new_zeros(1, g.compress_ratio, g.index_kv_heads, g.index_head_dim + rope_columns)
+    compressed_cache = hidden.new_zeros(pages, g.page_size // g.compress_ratio, g.index_kv_heads, g.index_head_dim)
+    kv_cache = hidden.new_zeros(pages, g.page_size, g.num_kv_heads, 2 * g.head_dim)
+    index_q = hidden.new_empty(tokens, g.index_heads, g.index_head_dim)
+    query, gate = qsa.qsa_prepare(
+        projected_q, raw_keys, positions, cos_sin_cache, index_q_norm, index_k_norm, g.eps, index_q, raw_cache,
+        raw.slot_mapping, torch.zeros(1, 1, dtype=torch.int32, device=device), query_start_loc, raw.logical_positions,
+        compressed_cache, compressed.slot_mapping, compressed.k_work, compress_ratio=g.compress_ratio,
+        mrope_section=g.mrope_section, rope_pos_offset=g.index_head_dim if g.mrope_section else None, main_qkv=qkv,
+        main_q_norm_weight=q_norm, main_k_norm_weight=k_norm, main_eps=g.eps, main_kv_cache=kv_cache,
+        main_slot_mapping=main_slots, main_k_scale=1.0, main_v_scale=1.0,
+    )  # fmt: skip
+    visible = compressed.visible_blocks
+    block_indices = torch.empty(tokens, g.token_topk // g.compress_ratio, dtype=torch.int32, device=device)
+    if prompt_len:
+        qsa.qsa_select_paged_prefill(
+            index_q[:prompt_len], compressed_cache, block_table,
+            torch.tensor([0, prompt_len], dtype=torch.int32, device=device), visible[:prompt_len], g.token_topk,
+            g.compress_ratio, prompt_len, block_indices[:prompt_len], prompt_len,
+        )  # fmt: skip
+    if prompt_len < tokens:
+        decoded = tokens - prompt_len
+        qsa.qsa_select_paged_decode(
+            index_q[prompt_len:], compressed_cache, block_table.expand(decoded, -1).contiguous(), visible[prompt_len:],
+            g.token_topk, g.compress_ratio, 1, block_indices[prompt_len:],
+        )  # fmt: skip
+    selected = torch.empty(tokens, g.token_topk + g.compress_ratio, dtype=torch.int32, device=device)
+    qsa.expand_qsa_block_indices(block_indices, compressed.logical_positions, visible, g.compress_ratio, g.token_topk,
+                                 selected)  # fmt: skip
+    out = query.new_empty(tokens, g.num_heads, g.head_dim)
+    key_cache, value_cache = kv_cache.split(g.head_dim, dim=-1)
+    qsa.qsa_sparse_paged_attention(query, key_cache, value_cache, selected, block_table,
+                                   torch.zeros(tokens, dtype=torch.int32, device=device), True, out,
+                                   output_gate=gate)  # fmt: skip
+    if intermediates is not None:
+        intermediates.update(qkv=qkv, projected_qk=projected_qk, query=query, gate=gate, selected=selected,
+                             block_indices=block_indices, attention=out)  # fmt: skip
+    return ops.linear(out.view(tokens, -1), o_proj)
