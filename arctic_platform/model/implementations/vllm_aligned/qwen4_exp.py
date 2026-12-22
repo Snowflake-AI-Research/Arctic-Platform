@@ -84,6 +84,33 @@ def combine(hidden: torch.Tensor, block_output: torch.Tensor, injection: torch.T
     return _hc_ops().hc_combine(hidden, block_output, injection, hc_count)
 
 
+def ple(hidden: torch.Tensor, embeddings: torch.Tensor, kv_weight: torch.Tensor, norm_key: torch.Tensor,
+        norm_query: torch.Tensor, norm_conv: torch.Tensor, eps: float, conv_weight: torch.Tensor,
+        dilation: int) -> torch.Tensor:  # fmt: skip
+    """vLLM's ``Qwen4ExpPLELayer`` over one sequence: ``hidden`` plus the per-layer embedding's output.
+
+    ``embeddings`` are the token's hashed n-gram embedding rows (exact gathers), ``kv_weight`` vLLM's merged
+    cat(key_proj, value_proj). The dilated short convolution runs as one prefill from a zero state.
+    """
+    from vllm.models.qwen4_exp.common.ops.ple import ple_conv
+    from vllm.models.qwen4_exp.common.ops.ple import ple_gate
+
+    kv = ops.linear(embeddings, kv_weight)
+    key, value = kv.split((norm_key.shape[0], kv.shape[1] - norm_key.shape[0]), dim=-1)
+    gated, conv_input = ple_gate(key, value, hidden, norm_key, norm_query, norm_conv, eps)
+    tokens, channels = conv_input.shape
+    device = hidden.device
+    # Slot 0 is vLLM's null block: the kernel skips the convolution of a request in it.
+    conv_state = conv_input.new_zeros(2, channels, (conv_weight.shape[-1] - 1) * dilation)
+    ple_conv(
+        conv_input, gated, conv_state, conv_weight.squeeze(1).to(conv_input.dtype),
+        torch.ones(1, dtype=torch.int32, device=device), hidden, mode="prefill", dilation=dilation,
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32, device=device),
+        has_initial_states=torch.zeros(1, dtype=torch.bool, device=device),
+    )  # fmt: skip
+    return gated
+
+
 def _qsa_ops() -> SimpleNamespace:
     import vllm.models.qwen4_exp.nvidia.model  # noqa: F401  (importing nvidia.qsa first is circular)
     from vllm.models.qwen4_exp.common.qsa_indexer import build_qsa_metadata
