@@ -146,6 +146,8 @@ class HubSettings:
     agent: str = DEFAULT_HUB_AGENT
     max_turns: int = 10
     hub_url: str = HUB_URL
+    # Scales each task's [agent] timeout_sec. Tasks written for API models can time a self-hosted policy out.
+    agent_timeout_multiplier: float | None = None
 
     def __post_init__(self) -> None:
         if ":" in self.agent:
@@ -160,7 +162,11 @@ def job_config(settings: HubSettings, task: str, n: int, ref: str | None = None)
     task_cfg: dict[str, Any] = dict(name=task)
     if ref:
         task_cfg["ref"] = ref
+    timeouts = {}
+    if settings.agent_timeout_multiplier is not None:
+        timeouts["agent_timeout_multiplier"] = settings.agent_timeout_multiplier
     return dict(
+        **timeouts,
         tasks=[task_cfg],
         agents=[
             dict(
