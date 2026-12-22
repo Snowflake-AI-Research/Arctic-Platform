@@ -126,6 +126,8 @@ def _rank_main(rank, size, rendezvous, out_dir):
             model.zero_grad(set_to_none=True)
             batch, _, _ = _shard(PROMPTS, RESPONSES)
             plan = _plan(batch, budget=budget)
+            # The worker moves the shard to its device before the calls run.
+            batch = {key: value.cuda(rank) if torch.is_tensor(value) else value for key, value in batch.items()}
             result = execute_calls(
                 engine,
                 batch,
