@@ -27,6 +27,7 @@ one prompt group store their common prompt once per call.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import Optional
 from typing import Sequence
@@ -63,6 +64,19 @@ class CallPlanSettings:
             raise ValueError(f"prefix_chunk must be positive, got {self.prefix_chunk}")
         if self.max_tokens_per_mb is not None and int(self.max_tokens_per_mb) <= 0:
             raise ValueError(f"max_tokens_per_mb must be positive, got {self.max_tokens_per_mb}")
+
+
+def settings_for_loss(settings: Optional[CallPlanSettings], loss_object) -> Optional[CallPlanSettings]:
+    """``settings`` for a request run with ``loss_object``: a loss that runs its own model calls (SFT) never shares.
+
+    Those calls run the plain HF forward with no :class:`PackedLayout`, and the planner would otherwise share the
+    prompt of any row group whose ``labels`` score only a suffix.
+    """
+    if settings is None or not settings.prefix_sharing:
+        return settings
+    if loss_object is not None and loss_object.model_call_runner() is not None:
+        return dataclasses.replace(settings, prefix_sharing=False)
+    return settings
 
 
 def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], int]:

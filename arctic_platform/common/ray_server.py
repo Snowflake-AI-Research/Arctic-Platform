@@ -967,11 +967,13 @@ class ArcticRLRayServer:
         settings = info["call_plan_settings"]
         return None if settings is None else CallPlanSettings(**settings)
 
-    async def _request_call_plan(self, job_id: int, workers: list[Any], *, sp_size: int = 1):
+    async def _request_call_plan(self, job_id: int, workers: list[Any], loss_object, *, sp_size: int = 1):
         """The settings to plan one request's calls with; ``None`` for a sequence-parallel job."""
+        from arctic_platform.common.call_plan import settings_for_loss
+
         if sp_size > 1:
             return None
-        return await self._call_plan_settings(job_id, workers)
+        return settings_for_loss(await self._call_plan_settings(job_id, workers), loss_object)
 
     async def health(self):
         return {"status": "OK"}
@@ -1079,7 +1081,7 @@ class ArcticRLRayServer:
             workers,
             sp_size=sp_size,
             backward=True,
-            call_plan=await self._request_call_plan(job_id, workers, sp_size=sp_size),
+            call_plan=await self._request_call_plan(job_id, workers, loss_object, sp_size=sp_size),
         )
         _attach_loss_object_to_shards(shards, loss_object)
         # The verl driver's ``update_actor`` only consumes ``metrics`` from the
@@ -1166,7 +1168,7 @@ class ArcticRLRayServer:
             workers,
             sp_size=sp_size,
             backward=False,
-            call_plan=await self._request_call_plan(job_id, workers, sp_size=sp_size),
+            call_plan=await self._request_call_plan(job_id, workers, loss_object, sp_size=sp_size),
         )
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True

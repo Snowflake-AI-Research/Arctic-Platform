@@ -25,10 +25,12 @@ import torch
 from arctic_platform.common.call_plan import CALL_PLAN_KEY
 from arctic_platform.common.call_plan import CallPlanSettings
 from arctic_platform.common.call_plan import plan_request_calls
+from arctic_platform.common.call_plan import settings_for_loss
 from arctic_platform.common.utils.batch import _split_batch
 from arctic_platform.common.utils.batch import combine_metric_microbatches
 from arctic_platform.common.utils.batch import combine_metric_shards
 from arctic_platform.common.utils.batch import split_dict
+from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.sft.processor import run_sft_pipeline
 from arctic_platform.sft.processor import sft_batching_callback
@@ -148,7 +150,7 @@ def _planned(request, num_workers=1, budget=None, gas=3, prefix_sharing=False, b
     settings = CallPlanSettings(
         gradient_accumulation_steps=gas, max_tokens_per_mb=budget, prefix_sharing=prefix_sharing
     )
-    shards, _ = _split_batch(request, num_workers, call_plan=settings)
+    shards, _ = _split_batch(request, num_workers, call_plan=settings_for_loss(settings, resolve_loss(request["processing"]["loss_fn"])))
     engines, results, plans = [], [], []
     for shard in shards:
         calls = shard.pop(CALL_PLAN_KEY)
@@ -400,6 +402,7 @@ def test_the_worker_refuses_sft_off_the_planned_path(batch_kind):
     worker._accumulation_broken = None
     worker._device = torch.device("cpu")
     worker.rank = 0
+    worker.sp_size = 1
     batch = _rows(LENGTHS, PROMPTS)
     meta = {"pad_token_id": PAD}
     if batch_kind == "list":

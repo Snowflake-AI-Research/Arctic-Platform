@@ -563,7 +563,7 @@ def test_a_mask_on_position_0_only_constrains_nothing():
     [
         ("forward_backward", "forward_backward", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries", 1),
         ("forward", "forward_no_grad", None, [_mask(3, [1]), _mask(4, [1]), None], True, "3 entries", 1),
-        ("forward_backward", "forward_backward", "sft", [None, _mask(4, [1])], True, "sft does not support", 1),
+        ("forward_backward", "forward_backward", "sft", [None, _mask(4, [1])], True, "an SFT request.s batch value .action_masks.", 1),
         ("forward_backward", "forward_backward", None, [None, _mask(4, [1])], False, "no chunked LM head", 1),
         ("forward_backward", "forward_backward", None, [None, _mask(4, [1])], True, "sequence parallelism", 2),
         ("forward", "forward_no_grad", None, [None, _mask(4, [1])], True, "sequence parallelism", 2),
