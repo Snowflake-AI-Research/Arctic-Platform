@@ -1849,6 +1849,11 @@ class ReplicaPool:
                             "leaving scheduler and workers paused for operator recovery."
                         )
                 else:
+                    if engines_paused and not can_restore_scheduling:
+                        logger.error(
+                            "Weight sync failed after vLLM generation was paused; "
+                            "leaving scheduler and workers paused for operator recovery."
+                        )
                     try:
                         if engines_paused and can_restore_scheduling:
                             await self._resume_workers()
@@ -1983,6 +1988,11 @@ class ReplicaPool:
                             "leaving scheduler and workers paused for operator recovery."
                         )
                 else:
+                    if engines_paused and not can_restore_scheduling:
+                        logger.error(
+                            f"{fail_label} failed after vLLM generation was paused; "
+                            "leaving scheduler and workers paused for operator recovery."
+                        )
                     try:
                         if engines_paused and can_restore_scheduling:
                             await self._resume_workers()
@@ -2175,6 +2185,25 @@ class ReplicaPool:
             t0 = time.time()
             n = len(self._workers)
 
+            tp = self.tp_size
+            replica_to_group: dict[int, dict[str, Any]] = {}
+            for g in groups:
+                base_port = g["master_port"]
+                for rid in g["replica_ids"]:
+                    replica_to_group[rid] = {
+                        "master_addr": g["master_addr"],
+                        "master_port": base_port + rid * tp,
+                        "world_size": 2,
+                        "rank_offset": 1,
+                    }
+            unassigned = [i for i in range(n) if i not in replica_to_group]
+            if unassigned:
+                raise RuntimeError(
+                    f"Replica {unassigned[0]} not assigned to any group. "
+                    f"Groups cover replicas: "
+                    f"{[g['replica_ids'] for g in groups]}"
+                )
+
             scheduler_was_paused = self._scheduler.paused
             available_workers = [
                 index for index in range(n)
@@ -2208,27 +2237,9 @@ class ReplicaPool:
                         self._scheduler.mark_worker_available(index)
                 raise
 
-            tp = self.tp_size
-            replica_to_group: dict[int, dict[str, Any]] = {}
-            for g in groups:
-                base_port = g["master_port"]
-                for rid in g["replica_ids"]:
-                    replica_to_group[rid] = {
-                        "master_addr": g["master_addr"],
-                        "master_port": base_port + rid * tp,
-                        "world_size": 2,
-                        "rank_offset": 1,
-                    }
-
             tasks = []
             for i, worker in enumerate(self._workers):
-                gcfg = replica_to_group.get(i)
-                if gcfg is None:
-                    raise RuntimeError(
-                        f"Replica {i} not assigned to any group. "
-                        f"Groups cover replicas: "
-                        f"{[g['replica_ids'] for g in groups]}"
-                    )
+                gcfg = replica_to_group[i]
                 tasks.append(
                     worker.sync_spec_weights.remote(
                         gcfg["master_addr"], gcfg["master_port"],

@@ -745,6 +745,23 @@ def test_drain_and_skip_pause_the_engines_around_the_sync(method, strategy, mode
 
 
 @pytest.mark.parametrize("strategy", ["drain", "skip"])
+def test_a_spec_sync_missing_a_replica_fails_before_pausing_anything(strategy):
+    async def scenario():
+        pool, handle = make_pool(replicas=2)
+        groups = [{"group_id": 0, "master_addr": "127.0.0.1", "master_port": 12345, "replica_ids": [0]}]
+        try:
+            with pytest.raises(RuntimeError, match="Replica 1 not assigned"):
+                await pool.sync_spec_weights(groups=groups, strategy=strategy)
+            handle.pause_generation.remote.assert_not_called()
+            assert not pool._scheduler.paused
+            assert pool._scheduler.is_worker_available(1)
+        finally:
+            await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("strategy", ["drain", "skip"])
 def test_a_failed_engine_resume_still_restores_scheduling(strategy):
     async def scenario():
         pool, handle = make_pool()
