@@ -1,0 +1,10 @@
+# Everything this recipe needs on top of the client itself.
+#
+#   uv pip install -e '.[cortex]'
+#   uv pip install -r recipes/rl/harbor_hub/requirements.txt
+
+# Config entrypoint (`dataset=... lora_rank=32` on the command line).
+chz
+
+# The policy's tokenizer and chat template, which render the agent's requests.
+transformers

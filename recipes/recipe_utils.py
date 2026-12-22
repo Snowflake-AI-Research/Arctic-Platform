@@ -74,8 +74,11 @@ def load_backend(config_path: str) -> CortexConfig:
     return CortexConfig(**{key: connection[key] for key in _BACKEND_KEYS if key in connection})
 
 
-def lora_config(rank: int) -> dict[str, Any] | None:
-    """A LoRA adapter config with ``alpha == r``; None for dense fine-tuning."""
+def lora_config(rank: int, target_modules: str | Sequence[str] = LORA_TARGET_MODULES) -> dict[str, Any] | None:
+    """A LoRA adapter config with ``alpha == r``; None for dense fine-tuning.
+
+    ``target_modules`` is a list of module names or a pattern such as ``"all-linear"``.
+    """
     if rank <= 0:
         return None
     return {
@@ -84,7 +87,7 @@ def lora_config(rank: int) -> dict[str, Any] | None:
         "lora_alpha": rank,
         "lora_dropout": 0.0,
         "bias": "none",
-        "target_modules": list(LORA_TARGET_MODULES),
+        "target_modules": target_modules if isinstance(target_modules, str) else list(target_modules),
     }
 
 
@@ -199,18 +202,27 @@ def sequence_from_rollout(
     prompt_tokens: Sequence[int],
     sampled_tokens: Sequence[int],
     advantage: float = 0.0,
+    loss_mask: Sequence[int] | None = None,
 ) -> TrainSequence:
+    """Train on every token after the prompt, or only where ``loss_mask`` is 1.
+
+    A multi-turn rollout's tokens after the prompt also hold tool output and the
+    chat template's turn markers, which its ``loss_mask`` leaves at 0.
+    """
     if len(prompt_tokens) == 0:
         raise ValueError("prompt_tokens must be non-empty")
     if len(sampled_tokens) == 0:
         raise ValueError("sampled_tokens must be non-empty")
+    if loss_mask is not None and len(loss_mask) != len(sampled_tokens):
+        raise ValueError(f"loss_mask ({len(loss_mask)}) must match sampled_tokens ({len(sampled_tokens)})")
 
     tokens = [int(token) for token in prompt_tokens] + [int(token) for token in sampled_tokens]
     n_prompt = len(prompt_tokens)
     labels = [IGNORE_INDEX] * len(tokens)
     for offset in range(len(sampled_tokens)):
-        position = n_prompt - 1 + offset
-        labels[position] = tokens[position + 1]
+        if loss_mask is None or loss_mask[offset]:
+            position = n_prompt - 1 + offset
+            labels[position] = tokens[position + 1]
     return TrainSequence(input_ids=tokens, labels=labels, advantage=advantage)
 
 
@@ -284,6 +296,7 @@ def client_config(
     gpu_memory_utilization: float | None = None,
     job_ready_timeout: float = 3600.0,
     job_id: str | None = None,
+    lora_target_modules: str | Sequence[str] = LORA_TARGET_MODULES,
 ) -> ArcticClientConfig:
     """Assemble the one config both recipes hand to `running_client`.
 
@@ -302,7 +315,7 @@ def client_config(
         sampling_gpus=sampling_gpus,
         backend=backend.model_copy(update={"job_ready_timeout": job_ready_timeout}),
         training=TrainingConfig(
-            peft=lora_config(lora_rank),
+            peft=lora_config(lora_rank, lora_target_modules),
             ds_config=ds_config,
             ds_worker_config=ds_worker_config,
         ),

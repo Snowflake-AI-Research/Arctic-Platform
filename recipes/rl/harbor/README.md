@@ -134,6 +134,8 @@ Each task clones its repository from GitHub inside the sandbox, so `egress_eai` 
 
 ### 3. Tasks on Harbor Hub
 
+To train on a Hub dataset, start with [`recipes/rl/harbor_hub`](../harbor_hub/README.md): one command, without SkyRL. The rest of this section runs the Hub through this recipe's SkyRL trainer instead, alongside its other environments.
+
 With `HARBOR_ENV=hub`, [Harbor Hub](https://hub.harborframework.com) runs the sandboxes, the agent, and the verifier, and Cortex Training still trains and samples the model. Any dataset published on the Hub works without downloading or rebuilding its tasks:
 
 ```bash
