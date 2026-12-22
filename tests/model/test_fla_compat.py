@@ -59,6 +59,31 @@ def test_fla_internal_import_error_is_not_hidden(monkeypatch):
     assert exc.value.name == "triton"
 
 
+@pytest.mark.parametrize("use_previous", [False, True])
+def test_fla_forward_norm_kernel_layouts(monkeypatch, use_previous):
+    gated, l2 = object(), object()
+    calls = []
+    modules = {
+        "fused_norm_gate": SimpleNamespace(layer_norm_gated_fwd_kernel=gated),
+        "l2norm": SimpleNamespace(l2norm_fwd_kernel=l2),
+    }
+
+    def import_module(name):
+        calls.append(name)
+        if ".norm." in name and use_previous:
+            raise ModuleNotFoundError(name=name)
+        return modules[name.rsplit(".", 1)[-1]]
+
+    monkeypatch.setattr(fla_compat.importlib, "import_module", import_module)
+    assert fla_compat.get_norm_fwd_kernels() == (gated, l2)
+    expected = []
+    for module in ("fused_norm_gate", "l2norm"):
+        expected.append(f"fla.modules.norm.{module}")
+        if use_previous:
+            expected.append(f"fla.modules.{module}")
+    assert calls == expected
+
+
 def test_installed_fla_exports_required_kernels():
     pytest.importorskip("fla")
     from arctic_platform.model.implementations.gpu import vllm_rounding

@@ -413,8 +413,8 @@ class PackedLayout:
             # an unshared layout packs as pack_microbatch does whatever order the plan listed the groups in.
             roots.sort(key=lambda root: root[0])
         segments = roots + conts
-        lengths = torch.tensor([end - start for _, start, end, _ in segments], dtype=torch.int32)
-        cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        segment_lengths = torch.tensor([end - start for _, start, end, _ in segments], dtype=torch.int32)
+        cu = F.pad(segment_lengths.cumsum(0, dtype=torch.int32), (1, 0))
         num_tokens = int(cu[-1])
         row_index = torch.full((batch_size, sequence_length), -1, dtype=torch.long)
         src_row = torch.empty(num_tokens, dtype=torch.long)

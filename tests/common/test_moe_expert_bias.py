@@ -306,3 +306,28 @@ def test_the_updated_bias_is_module_state_a_restore_brings_back_and_the_hf_expor
 
     assert restored.model.language_model.layers[3].mlp.expert_bias.tolist() == updated.tolist()
     assert layer[f"{prefix}.mlp.gate.e_score_correction_bias"].tolist() == updated.tolist()
+
+
+def test_a_router_frozen_by_moe_freeze_router_refuses_the_update():
+    from arctic_platform.model.loader import freeze_moe_router
+
+    model = _model()
+    freeze_moe_router(model)
+    before = {name: moe.expert_bias.clone() for name, moe in model.items()}
+
+    with pytest.raises(ValueError, match="moe.freeze_router froze its router"):
+        _installed(model)
+    with pytest.raises(ValueError, match="moe.freeze_router froze its router"):
+        update_expert_bias(model, {name: np.array([9, 1, 1, 1]) for name in model}, RATE)
+    for name, moe in model.items():
+        assert torch.equal(moe.expert_bias, before[name])
+
+
+def test_a_router_left_without_gradients_otherwise_still_takes_the_update():
+    model = _model()
+    for moe in model.values():
+        moe.router.requires_grad_(False)
+
+    _installed(model)
+    updated = update_expert_bias(model, {name: np.array([9, 1, 1, 1]) for name in model}, RATE)
+    assert all(bias.any() for bias in updated.values())

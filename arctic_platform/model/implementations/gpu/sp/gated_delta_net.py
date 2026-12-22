@@ -1081,7 +1081,7 @@ def gated_delta_net_prefix_continuation_check(
     def check(layout: PackedLayout | None) -> str | None:
         return gated_delta_net_prefix_continuation_blocker(layout, kernel_size, causal_convolution, gated_delta_rule)
 
-    check.installed_forward = installed_forward
+    check.installed_forward = installed_forward  # type: ignore[attr-defined]
     return check
 
 
