@@ -29,6 +29,7 @@ BATCHING_CALLBACK_ATTR = "_arctic_batching_callback"
 VALIDATION_CALLBACK_ATTR = "_arctic_validation_callback"
 PACKED_LOSS_REDUCTION_ATTR = "_arctic_packed_loss_reduction"
 MODEL_CALL_COUNT_CALLBACK_ATTR = "_arctic_model_call_count_callback"
+MODEL_FORWARD_CALLBACK_ATTR = "_arctic_model_forward_callback"
 METRICS_CALLBACK_ATTR = "_arctic_metrics_callback"
 MODEL_CALL_RUNNER_ATTR = "_arctic_model_call_runner"
 SUMMED_METRICS_ATTR = "_arctic_summed_metrics"
@@ -114,6 +115,7 @@ def register_loss_fn(
     validation_callback: Callable | None = None,
     packed_loss_reduction: Callable | None = None,
     model_call_count_callback: Callable | None = None,
+    model_forward_callback: Callable | None = None,
     metrics_callback: Callable | None = None,
     model_call_runner: Callable | None = None,
     summed_metrics: Iterable[str] = (),
@@ -126,6 +128,10 @@ def register_loss_fn(
     passes ``[gradient_accumulation_steps()]``, the same on every rank, so its
     check agrees across ranks. ``execute_calls`` passes its schedule's length,
     which ``plan_calls`` makes the same on every shard of a request.
+
+    ``model_forward_callback`` is ``BaseLoss.model_forward_callback`` for a
+    function loss: it amends the model kwargs and names the extra model outputs
+    the loss reads.
 
     ``metrics_callback`` derives objective-owned response metrics after generic
     worker aggregation.
@@ -162,6 +168,10 @@ def register_loss_fn(
             existing = getattr(fn, MODEL_CALL_COUNT_CALLBACK_ATTR, None)
             if existing is not None and existing is not model_call_count_callback:
                 raise ValueError(f"refusing to replace model_call_count_callback on registered {name!r}")
+        if model_forward_callback is not None:
+            existing = getattr(fn, MODEL_FORWARD_CALLBACK_ATTR, None)
+            if existing is not None and existing is not model_forward_callback:
+                raise ValueError(f"refusing to replace model_forward_callback on registered {name!r}")
         if metrics_callback is not None:
             existing = getattr(fn, METRICS_CALLBACK_ATTR, None)
             if existing is not None and existing is not metrics_callback:
@@ -181,6 +191,8 @@ def register_loss_fn(
             setattr(fn, PACKED_LOSS_REDUCTION_ATTR, packed_loss_reduction)
         if model_call_count_callback is not None:
             setattr(fn, MODEL_CALL_COUNT_CALLBACK_ATTR, model_call_count_callback)
+        if model_forward_callback is not None:
+            setattr(fn, MODEL_FORWARD_CALLBACK_ATTR, model_forward_callback)
         if metrics_callback is not None:
             setattr(fn, METRICS_CALLBACK_ATTR, metrics_callback)
         if model_call_runner is not None:

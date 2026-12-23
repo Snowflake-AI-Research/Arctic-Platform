@@ -347,8 +347,6 @@ def test_ray_forward_backward_plans_every_requests_calls(monkeypatch, loss_fn):
         assert all(shard["meta"]["global_num_tokens"] == 6 for shard in shards)
 
 
-
-
 @pytest.mark.parametrize("backward", [False, True])
 @pytest.mark.parametrize("media_key", ["pixel_values", "pixel_values_videos", "image_bytes", "video_bytes"])
 @pytest.mark.parametrize("as_microbatches", [False, True])

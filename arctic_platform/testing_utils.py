@@ -34,6 +34,7 @@
 import asyncio  # noqa
 import contextlib
 import fcntl
+import functools
 import importlib.util
 import inspect
 import json
@@ -201,6 +202,43 @@ def require_deepspeed(test_case):
         return unittest.skip("test requires deepspeed")(test_case)
     else:
         return test_case
+
+
+def is_vllm_available():
+    return importlib.util.find_spec("vllm") is not None
+
+
+def require_vllm(test_case):
+    """
+    Decorator marking a test that requires vLLM. It checks without importing vLLM.
+    """
+    if not is_vllm_available():
+        return unittest.skip("test requires vLLM")(test_case)
+    else:
+        return test_case
+
+
+def require_vllm_module(module):
+    """
+    Decorator marking a test that requires the vLLM module ``module`` (e.g. a model's plugin module).
+
+    The check imports vLLM, so it runs when the test does, not when tests are collected.
+    """
+
+    def decorator(test_case):
+        @functools.wraps(test_case)
+        def wrapper(*args, **kwargs):
+            try:
+                found = importlib.util.find_spec(module) is not None
+            except ImportError:
+                found = False
+            if not found:
+                raise unittest.SkipTest(f"test requires {module}")
+            return test_case(*args, **kwargs)
+
+        return require_vllm(wrapper)
+
+    return decorator
 
 
 def require_flash_attn(test_case):
