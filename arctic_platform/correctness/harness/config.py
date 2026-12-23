@@ -666,7 +666,7 @@ def _load_cortex_recipe(path: Path, raw: dict) -> LoadedConfig:
         if not isinstance(sub, dict):
             raise ValueError(f"{path}: each sub_job_configs entry must be an object")
         role = sub.get("job_type")
-        if not isinstance(role, str) or role not in {"training", "sampling", "log_probability"} or role in roles:
+        if not isinstance(role, str) or role not in {"training", "sampling"} or role in roles:
             raise ValueError(f"{path}: unsupported or duplicate sub-job type: {role!r}")
         roles.add(role)
         if not isinstance(sub.get("model_name"), str) or not sub["model_name"].strip():

@@ -28,8 +28,8 @@ from arctic_platform.rl.processors import LOSS_FNS
 from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors.grouped_distillation import Divergence
 from arctic_platform.rl.processors.grouped_distillation import grouped_divergence
-from arctic_platform.testing_utils import run_token_budget_calls
 from arctic_platform.rl.processors.grpo import _request_grpo_contexts
+from arctic_platform.testing_utils import run_token_budget_calls
 from arctic_platform.testing_utils import set_seed
 
 _B, _S, _V, _M = 2, 6, 40, 4

@@ -65,6 +65,10 @@ DROP_NOTHING = {"ratio_mask_bounds_pos": [1e-6, 1e6], "ratio_mask_bounds_neg": [
 # tokens. |log ratio| = 1 gives gaps of 0.086 and 0.23, both above the 0.05 limit.
 PROB_GAP = {"prob_diff_mask_max_pos": 0.05, "prob_diff_mask_max_neg": 0.05}
 KEPT_PROB_GAP = LOSS_MASK & ~((DELTA > 0) & (ADVANTAGES >= 0)) & ~((DELTA < 0) & (ADVANTAGES < 0))
+# Probability fall: every negative log ratio drops its token, whatever the sign of the advantage (row 1 token 1 has
+# A = +2), and every positive one is kept.
+PROB_FALL = {"prob_fall_mask_max": 0.05}
+KEPT_PROB_FALL = LOSS_MASK & ~(DELTA < 0)
 # Sequence gate: rows 0 and 3 have a mean log ratio (0.3, 0.25) above the 0.1 bound and lose every token; row 2 (0.05)
 # stays inside it. Their mean k3 (0.050, 0.074) is above 0.03 and row 2's (0.005) below, so mean_k3 drops the same rows.
 SEQUENCE_DELTA = torch.tensor(
@@ -310,6 +314,7 @@ class TestRatioRebalance(TestCasePlus):
         teacher_context = {"teacher_log_probs_shifted": torch.full_like(ADVANTAGES, -1.0)}
         cases = {
             "probability gap": (PROB_GAP, KEPT_PROB_GAP, DELTA, None, None, LEVELS),
+            "probability fall": (PROB_FALL, KEPT_PROB_FALL, DELTA, None, None, LEVELS),
             "sequence gate on the mean log ratio": (SEQUENCE_GATES, KEPT_SEQUENCE, SEQUENCE_DELTA, None, None, LEVELS),
             "sequence gate on the mean k3": (SEQUENCE_K3_GATES, KEPT_SEQUENCE, SEQUENCE_DELTA, None, None, LEVELS),
             "ratio_m2_threshold": (M2_THRESHOLD, KEPT_M2, M2_DELTA, None, None, LEVELS),
@@ -345,6 +350,7 @@ class TestRatioRebalance(TestCasePlus):
         teacher_context = {"teacher_log_probs_shifted": torch.full_like(ADVANTAGES, -1.0)}
         cases = (
             (PROB_GAP, DELTA, None),
+            (PROB_FALL, DELTA, None),
             (SEQUENCE_GATES, SEQUENCE_DELTA, None),
             (M2_THRESHOLD, M2_DELTA, None),
             ({**TEACHER, **RATIO_GATES}, DELTA, teacher_context),

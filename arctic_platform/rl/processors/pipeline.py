@@ -115,6 +115,10 @@ _ENGINE_FWD_KEYS = frozenset(
         "image_grid_thw",
         "pixel_values_videos",
         "video_grid_thw",
+        # An SP window of a spec whose items may cross windows (Inkling 2): how many of its first item's tokens sit
+        # before the window (``window_offset_key``). Without it the model takes the item's rows from its first.
+        "image_window_token_offset",
+        "video_window_token_offset",
         "dss_compute_logprobs",
         # Packed/varlen flash-attn aliases (``cu_seqlens`` itself stays blocked).
         "cu_seq_lens_q",

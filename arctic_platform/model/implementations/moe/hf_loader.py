@@ -39,6 +39,7 @@ _DIRECT_HF_MODEL_TYPES = {
     "afmoe",
     "nemotron_h",
     "qwen4_exp",
+    "qwen4_moe",
     "glm5_next",
 }
 

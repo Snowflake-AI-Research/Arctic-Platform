@@ -50,6 +50,8 @@ from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
 
 def shared_expert_mlp_forward(feed_forward: FeedForward, hidden_states: torch.Tensor) -> torch.Tensor:
     """Un-tiled dense shared-expert FFN compute (``w2(silu(w1 x) * w3 x)``), run per token shard by TiledMLP."""
+    if feed_forward.fp32_swiglu_gate_grad:
+        return FeedForward.forward(feed_forward, hidden_states)
     return feed_forward.w2(F.silu(feed_forward.w1(hidden_states)) * feed_forward.w3(hidden_states))
 
 
@@ -272,6 +274,7 @@ def _build_model_config(
         reduce_dtype=options.reduce_dtype,
         moe_use_grouped_mm=options.moe_use_grouped_mm,
         moe_use_sonicmoe=options.moe_use_sonicmoe,
+        fp32_swiglu_gate_grad=options.fp32_swiglu_gate_grad,
         ac=options.ac_config,
         fused_lm_head_token_chunk_size=options.fused_lm_head_token_chunk_size,
         fp32_lm_head=options.fp32_lm_head,

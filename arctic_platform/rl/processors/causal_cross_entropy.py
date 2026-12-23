@@ -25,8 +25,8 @@ import torch
 
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
-from arctic_platform.rl.processors.base_loss import REFUSES_ACTION_MASKS
 from arctic_platform.rl.processors.base_loss import CONTEXT_WINS_LOSS_SCALE
+from arctic_platform.rl.processors.base_loss import REFUSES_ACTION_MASKS
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
 
 from .functional import _resolve_dp_size

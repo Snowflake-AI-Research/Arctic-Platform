@@ -36,6 +36,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from arctic_platform.common.utils import expert_parallel_checkpoint as epc
 from arctic_platform.testing_utils import require_deepspeed
@@ -120,6 +122,52 @@ def test_saved_shard_round_trips_through_weights_only_load(tmp_path, monkeypatch
     for (name, want), (_, got) in zip(saved, restored):
         assert got.data.dtype == dtype
         assert torch.equal(got.data.view(torch.uint8), want.data.view(torch.uint8)), name
+
+
+@pytest.fixture
+def deterministic_empty_fill():
+    """Run under the setting that makes ``torch.empty`` write to every byte it allocates."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.use_deterministic_algorithms(True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+
+
+@pytest.mark.parametrize("dtype", _DTYPES, ids=str)
+def test_save_layout_is_allocation_free_with_deterministic_fill(
+    tmp_path, monkeypatch, dtype, deterministic_empty_fill
+):
+    items = _expert_params(dtype, flat_views=True)
+    real_save = torch.save
+    layouts = []
+
+    def save(layout, *args, **kwargs):
+        assert set(layout) == {name for name, _ in items}
+        for name, p in items:
+            tensor = layout[name]
+            assert isinstance(tensor, FakeTensor), name
+            assert tensor.device.type == "cpu", name
+            assert tensor.untyped_storage().device.type == "meta", name
+            assert tensor.shape == p.shape and tensor.dtype == p.dtype, name
+        layouts.append(tuple(layout))
+        return real_save(layout, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "save", save)
+    _save(monkeypatch, items, tmp_path)
+
+    assert len(layouts) == 1
+    assert torch.are_deterministic_algorithms_enabled()
+    assert torch.utils.deterministic.fill_uninitialized_memory
+    shard = torch.load(_shard_path(tmp_path), mmap=True, weights_only=True)
+    for name, p in items:
+        assert not isinstance(shard[name], FakeTensor), name
+        assert torch.equal(shard[name].view(torch.uint8), p.data.view(torch.uint8)), name
 
 
 @pytest.mark.parametrize("flat_views", [False, True], ids=["standalone", "flat_views"])
@@ -425,19 +473,20 @@ def test_each_record_is_read_alone_and_dropped_from_the_cache_before_the_next(tm
         assert torch.equal(got.data.view(torch.uint8), want.data.view(torch.uint8)), name
 
 
-def test_slot_offsets_on_a_zip64_layout(tmp_path):
+def test_slot_offsets_on_a_zip64_layout(tmp_path, deterministic_empty_fill):
     # Production shards are tens of GiB, so torch.save writes zip64 records: here one record is larger than 4 GiB and
     # the records after it start beyond 4 GiB. Placeholders under ``skip_data`` carry no bytes, so the file is sparse;
     # its directory is removed when the test ends, whatever the outcome.
     gib = 1 << 30
-    layout = {
-        "layers.0.mlp.experts.gate_up_proj": torch.empty(5 * gib // 2, dtype=torch.bfloat16),
-        "layers.0.mlp.experts.down_proj": torch.empty(1024, dtype=torch.bfloat16),
-        "layers.1.mlp.experts.gate_up_proj": torch.empty(gib, dtype=torch.uint8),
-    }
+    with FakeTensorMode():
+        layout = {
+            "layers.0.mlp.experts.gate_up_proj": torch.empty(5 * gib // 2, dtype=torch.bfloat16, device="cpu"),
+            "layers.0.mlp.experts.down_proj": torch.empty(1024, dtype=torch.bfloat16, device="cpu"),
+            "layers.1.mlp.experts.gate_up_proj": torch.empty(gib, dtype=torch.uint8, device="cpu"),
+        }
     with tempfile.TemporaryDirectory(dir=tmp_path) as scratch:
         partial = Path(scratch) / "layout.pt.partial"
-        with torch.serialization.skip_data():
+        with torch.serialization.skip_data(materialize_fake_tensors=True):
             torch.save(layout, partial)
 
         slots = epc._shard_slot_offsets(str(partial))
