@@ -164,3 +164,10 @@ def test_the_model_check_refuses_an_expert_adapter():
     model.experts = Module({"default": object()})
     with pytest.raises(ValueError, match="experts has an adapter"):
         ink._check_adapters(model)
+
+
+def test_the_sampler_blas_setup_needs_the_one_byte_workspace(monkeypatch):
+    monkeypatch.delenv("CUBLASLT_WORKSPACE_SIZE", raising=False)
+    with pytest.raises(RuntimeError, match="CUBLASLT_WORKSPACE_SIZE=1"):
+        with ink.sampler_blas():
+            pass

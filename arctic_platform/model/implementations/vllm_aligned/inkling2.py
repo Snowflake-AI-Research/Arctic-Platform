@@ -30,7 +30,10 @@ the unpadded vocabulary, soft-capped, and the logprobs are vLLM's.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import types
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -75,6 +78,32 @@ def _ops() -> SimpleNamespace:
         select_experts=select_experts, rms_norm=rms_norm, attention_prologue=attention_prologue,
         shift_rel_proj=shift_rel_proj, short_conv=short_conv,
     )  # fmt: skip
+
+
+@contextlib.contextmanager
+def sampler_blas() -> Iterator[None]:
+    """The sampler's GEMM setup while the aligned forward runs: vLLM's batch-invariant mode on Hopper prefers
+    cuBLASLt with a one-byte workspace (no split-K, so a row's bits do not depend on the row count) and turns off
+    reduced-precision reductions. The workspace size is read once, so it has to be in the environment from the start.
+    """
+    if os.environ.get("CUBLASLT_WORKSPACE_SIZE") != "1":
+        raise RuntimeError(
+            "the vLLM-aligned Inkling-2 forward needs CUBLASLT_WORKSPACE_SIZE=1 in the trainer's environment from its"
+            " start, as the sampler runs its GEMMs (DSS sets it with ARCTIC_VLLM_ALIGNED_CUBLASLT=1 in"
+            " vllm_aligned_env)"
+        )
+    matmul = torch.backends.cuda.matmul
+    saved = (torch.backends.cuda.preferred_blas_library(), matmul.allow_bf16_reduced_precision_reduction,
+             matmul.allow_fp16_reduced_precision_reduction)  # fmt: skip
+    torch.backends.cuda.preferred_blas_library(backend="cublaslt")
+    matmul.allow_bf16_reduced_precision_reduction = (False, False)
+    matmul.allow_fp16_reduced_precision_reduction = (False, False)
+    try:
+        yield
+    finally:
+        torch.backends.cuda.preferred_blas_library(backend=saved[0])
+        matmul.allow_bf16_reduced_precision_reduction = saved[1]
+        matmul.allow_fp16_reduced_precision_reduction = saved[2]
 
 
 @dataclass(frozen=True)
@@ -890,7 +919,7 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
                      trained: torch.Tensor, *, temperature: float) -> torch.Tensor:  # fmt: skip
     """The sampler's logprob of each of this shard's ``labels`` tokens, ``[tokens]`` in fp32 (-100 scores 0), without
     a gradient."""
-    with torch.no_grad():
+    with torch.no_grad(), sampler_blas():
         seq = sequence(model, position_ids, trained)
         hidden = sampler_hidden(model, input_ids.reshape(-1), seq)
         flat = labels.reshape(-1)
