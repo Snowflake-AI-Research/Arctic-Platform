@@ -27,7 +27,8 @@ kernels pick their algorithm from the batch:
   uses on ROCm): small batches gather every rank's partial (``all_reduce_batch_invariant``), larger ones
   reduce-scatter (``reduce_scatter_batch_invariant``) and all-gather the sums. NCCL only moves data there, so those
   collectives run on a group without vLLM's batch-invariant NCCL pins (one channel, one thread), which would make
-  them over 10x slower;
+  them over 10x slower. The LM head's logits all-gather only moves data too, and takes that group as well (a decode
+  step's gather: ~8 ms under the pins, ~0.5 ms without);
 * decode attention runs short multi-token queries (up to 64 // heads-per-KV-head tokens: a short prompt's prefill)
   on its split-KV path when the batch's longest query is that short, and on FA4 otherwise; and it picks the split
   count from the number of requests. Here only one-token queries take the split path, with a split count that does
@@ -60,6 +61,7 @@ SCATTER_MIN_ELEMENTS = 4 * 1024 * 1024
 
 _APPLIED = False
 _DATA_GROUP: Any = None
+_DEFAULT_GATHER_LOGITS: Any = None
 
 
 def inkling2_batch_invariance_requested() -> bool:
@@ -189,6 +191,34 @@ def all_reduce(input_: Any) -> Any:
     return out[:rows]
 
 
+def gather_logits(self: Any, logits: Any) -> Any:
+    """``LogitsProcessor._gather_logits``: Inkling-2's vocab shards concatenated in rank order over the unpinned group,
+    other heads as vLLM gathers them."""
+    import torch.distributed as dist
+    from vllm.distributed import get_tp_group
+
+    tp = get_tp_group()
+    if not getattr(self, "gather_unpinned", False) or not self.use_all_gather or tp.world_size == 1:
+        return _DEFAULT_GATHER_LOGITS(self, logits)
+    group = _data_group(tp)
+    if group is tp.device_group:
+        return _DEFAULT_GATHER_LOGITS(self, logits)
+    shards = logits.new_empty((tp.world_size, *logits.shape))
+    dist.all_gather_into_tensor(shards, logits.contiguous(), group=group)
+    return shards.movedim(0, -2).reshape(*logits.shape[:-1], -1)
+
+
+def _marks_its_head(compute_logits: Any) -> Any:
+    """``compute_logits`` marking the model's logits processor (under LoRA, the wrapped one) for ``gather_logits``."""
+
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        processor = self.logits_processor
+        getattr(processor, "base_layer", processor).gather_unpinned = True
+        return compute_logits(self, *args, **kwargs)
+
+    return wrapped
+
+
 def pin_inkling2_kernels() -> None:
     """The kernel choices the patched sampler makes, ungated: the trainer's matching forward calls the same kernels."""
     from vllm.models.inkling2.nvidia import attention as layer_attention
@@ -208,10 +238,11 @@ def pin_inkling2_kernels() -> None:
 
 
 def ensure_inkling2_batch_invariance() -> None:
-    global _APPLIED
+    global _APPLIED, _DEFAULT_GATHER_LOGITS
     if _APPLIED or not inkling2_batch_invariance_requested():
         return
     try:
+        from vllm.model_executor.layers import logits_processor
         from vllm.models.inkling2.nvidia import model as layer_model
         from vllm.models.inkling2.nvidia import moe as layer_moe
         from vllm.models.inkling2.nvidia.ops import allreduce
@@ -222,6 +253,10 @@ def ensure_inkling2_batch_invariance() -> None:
         return
     allreduce.Inkling2AllReduceWorkspace.create = classmethod(lambda cls, *args, **kwargs: None)
     layer_model.tensor_model_parallel_all_reduce = layer_moe.tensor_model_parallel_all_reduce = all_reduce
+    _DEFAULT_GATHER_LOGITS = logits_processor.LogitsProcessor._gather_logits
+    logits_processor.LogitsProcessor._gather_logits = gather_logits
+    model_cls = layer_model.Inkling2ForConditionalGeneration
+    model_cls.compute_logits = _marks_its_head(model_cls.compute_logits)
     default = AttentionBackend.supports_batch_invariance.__func__
 
     def supports_batch_invariance(cls) -> bool:

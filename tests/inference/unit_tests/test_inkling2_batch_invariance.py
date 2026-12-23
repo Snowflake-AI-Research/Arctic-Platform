@@ -75,3 +75,38 @@ def test_the_layers_sum_on_the_custom_all_reduce_when_it_keeps_rank_order(monkey
 def test_the_layers_sum_in_rank_order_over_nccl_without_a_batch_invariant_custom_all_reduce(monkeypatch):
     out, group = _layers_sum(monkeypatch, _Custom(batch_invariant=False))
     assert group == "fixed-order group" and out.unique().tolist() == [0.0]
+
+
+class _Processor:
+    use_all_gather = True
+
+    def __init__(self, marked):
+        if marked:
+            self.gather_unpinned = True
+
+
+def _gather(monkeypatch, marked):
+    torch = pytest.importorskip("torch")
+    distributed = pytest.importorskip("vllm.distributed")
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_group="pinned"))
+    monkeypatch.setattr(inkling2, "_data_group", lambda group: "unpinned")
+    monkeypatch.setattr(inkling2, "_DEFAULT_GATHER_LOGITS", lambda self, logits: "vllm's gather")
+
+    def all_gather_into_tensor(out, x, group):
+        assert group == "unpinned"
+        out[0].copy_(x)
+        out[1].copy_(x + 100)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", all_gather_into_tensor)
+    logits = torch.arange(6.0).view(2, 3)
+    return inkling2.gather_logits(_Processor(marked), logits), logits
+
+
+def test_inkling2_logits_are_the_vocab_shards_in_rank_order(monkeypatch):
+    out, logits = _gather(monkeypatch, marked=True)
+    assert out.tolist() == [row + [x + 100 for x in row] for row in logits.tolist()]
+
+
+def test_other_heads_gather_as_vllm_does(monkeypatch):
+    out, _ = _gather(monkeypatch, marked=False)
+    assert out == "vllm's gather"
