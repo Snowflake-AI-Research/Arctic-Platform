@@ -12,14 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Build the ModelSpec used to load an expert-parallel MoE."""
+"""Build the ModelSpec used to load an expert-parallel MoE.
+
+``moe_model_spec`` translates MoE loader options to a ``ModelSpec``. Service settings use
+``settings_moe_model_spec``; the on-prem worker retains its existing adapter.
+"""
 
 from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
 
+from arctic_platform.common import model_option_aliases as aliases
 from arctic_platform.common.config import resolve_sp_size
+from arctic_platform.common.model_settings import ModelSettings
 from arctic_platform.model.config import ActivationCheckpointConfig
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.config import ParallelismConfig
@@ -117,6 +123,65 @@ def moe_model_spec(
         patches=Patches(peft=peft_config),
         loader_options=config,
     )
+
+
+def settings_moe_loader_options(
+    settings: ModelSettings,
+    *,
+    seq_len: int | None = None,
+    trust_remote_code: bool | None = None,
+    weight_conversion_cache_dir: str | None = None,
+) -> dict[str, Any]:
+    """The expert-parallel loaders' options for a job's typed ``ModelSettings``, as ``moe_model_spec`` takes them.
+
+    On this route an ``ac_config`` block alone turns activation checkpointing on; ``activation_checkpointing`` and
+    the dense-route fields are not read. The ``prime_rl`` block overrides ``ac_config`` and ``seq_len``, and the
+    job-level keys override the block.
+    """
+    options: dict[str, Any] = {"ac_config": deepcopy(settings.ac_config)}
+    if seq_len is not None:
+        options["seq_len"] = seq_len
+    options.update(deepcopy(settings.prime_rl or {}))
+    options["attn"] = settings.resolved_attn_implementation()
+    if trust_remote_code is not None:
+        options["trust_remote_code"] = trust_remote_code
+    if weight_conversion_cache_dir is not None:
+        options["weight_conversion_cache_dir"] = weight_conversion_cache_dir
+    return options
+
+
+def settings_moe_model_spec(
+    settings: ModelSettings,
+    *,
+    model_path: str,
+    sequence_parallel: int,
+    seq_len: int | None = None,
+    trust_remote_code: bool | None = None,
+    weight_conversion_cache_dir: str | None = None,
+    debug: dict | None = None,
+) -> ModelSpec:
+    """``moe_model_spec`` for a job's typed ``ModelSettings`` with ``ep_size > 1``."""
+    ep_size = settings.ep_size or 1
+    if not aliases.moe_route(ep_size):
+        raise ValueError("settings_moe_model_spec requires ep_size > 1")
+    if settings.model_provider != "arctic":
+        raise ValueError("ep_size>1 (expert parallelism) is only supported for the arctic model provider")
+    spec = moe_model_spec(
+        model_name=model_path,
+        ep_size=ep_size,
+        sp_size=sequence_parallel,
+        loader_options=settings_moe_loader_options(
+            settings,
+            seq_len=seq_len,
+            trust_remote_code=trust_remote_code,
+            weight_conversion_cache_dir=weight_conversion_cache_dir,
+        ),
+        tiled_mlp_token_chunk_size=settings.tiled_mlp_token_chunk_size,
+        peft_config=settings.peft_config,
+    )
+    if debug:
+        spec.debug = {**spec.debug, **debug}
+    return spec
 
 
 def ds_worker_moe_model_spec(model_name: str, ds_worker_config: dict) -> ModelSpec:
