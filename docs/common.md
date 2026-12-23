@@ -161,6 +161,28 @@ Forwarded in the `initialize` payload (`JobConfig`):
 
 **Backend execution errors propagate rather than switching kernels.** Device eligibility is checked before layout and package eligibility; CUDA classification and compute capability are cached once per concrete device per process. Compute-capability major 9 means Hopper and major 10 means datacenter Blackwell. Backend execution is logged once per sparse layer. See [the dispatch implementation](../arctic_platform/model/implementations/glm53/context_parallel.py).
 
+### Looped Layers
+
+**`text_config_overrides.layer_loop` runs a block of a model's layers more than once per forward pass.** `{"start": 20, "length": 24, "passes": 2}` runs layers 0 to 43, then layers 20 to 43 again, then the rest. `start` counts the checkpoint's layers from 0. The checkpoint is the stock one; no unrolled copy is uploaded.
+
+**Set the same loop on the trainer and on every sampler.** It goes in the training options (`ds_worker_config` on-prem) and in the sampler's `vllm_config`:
+
+```json
+{
+  "text_config_overrides": {
+    "layer_loop": {"start": 20, "length": 24, "passes": 2}
+  }
+}
+```
+
+- Both engines build the unrolled stack, 88 layers for a 64-layer model here, and number its layers in the order they run.
+- Every pass has its own LoRA adapter and its own KV cache or recurrent state. Weight sync, checkpoints and served adapters name adapters by unrolled layer, so an adapter fits only the loop it was trained with.
+- A looped sampler accepts an adapter trained without the loop, and applies it to the wrong layers without an error. A sampler without the loop refuses a live sync from a looped trainer, but ignores the extra layers of an adapter it loads from a file.
+- The trainer holds the looped weights once. The sampler loads them once per pass.
+- Compute, activation memory and cache grow with the number of unrolled layers. Size `max_seq_len` and the batch for the longer stack.
+
+**Only LoRA training is supported.** A loop without a `peft_config` is refused, because full-weight sync sends a shared weight once and would leave the sampler's later passes on the old weights. The supported family is dense Qwen3.5 (`qwen3_5` and `qwen3_5_text` configs, which includes Qwen3.8-27B); others are refused before their weights load.
+
 ## Weight Conversion Cache
 
 Converted checkpoints are published as complete directories. Node-local caches use a writer lock; shared caches use global rank 0 as the writer.

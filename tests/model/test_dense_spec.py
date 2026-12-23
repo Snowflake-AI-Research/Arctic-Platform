@@ -62,6 +62,36 @@ def test_dense_spec_transfers_setup_into_patches():
     assert spec.patches.tiled_mlp.token_chunk_size == 64
 
 
+def test_text_config_overrides_reach_the_spec():
+    overrides = {"layer_loop": {"start": 20, "length": 24, "passes": 2}}
+    options = {
+        "attn_implementation": "flash_attention_4",
+        "text_config_overrides": overrides,
+        "peft_config": {"peft_type": "Lora", "r": 8, "target_modules": ["q_proj"]},
+    }
+    hosted = dense_model_spec(
+        model_path="Qwen/Qwen3.8-27B",
+        dtype="bfloat16",
+        attn_implementation="flash_attention_4",
+        sequence_parallel=8,
+        liger=False,
+        training_options=options,
+    )
+    on_prem = ds_worker_dense_model_spec("Qwen/Qwen3.8-27B", options, dtype="bfloat16", sequence_parallel=8)
+    assert hosted.text_config_overrides == overrides
+    assert on_prem.text_config_overrides == overrides
+
+
+def test_null_text_config_overrides_mean_none():
+    spec = ds_worker_dense_model_spec(
+        "Qwen/Qwen3-8B",
+        {"attn_implementation": "sdpa", "text_config_overrides": None},
+        dtype="bfloat16",
+        sequence_parallel=1,
+    )
+    assert spec.text_config_overrides == {}
+
+
 def test_dense_offload_omits_a_none_tensor_size_threshold():
     options = _training_options()
     options["ac_config"]["offload_config"]["tensor_size_threshold"] = None
