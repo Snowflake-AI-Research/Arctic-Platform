@@ -47,6 +47,7 @@ from arctic_platform.common.packing import require_bottom_right_causal_flash
 from arctic_platform.common.packing import require_prefix_continuation
 from arctic_platform.common.ray_cluster import primary_ip
 from arctic_platform.common.utils import combine_metric_microbatches
+from arctic_platform.common.utils import dp_sp_world_size
 from arctic_platform.common.utils import log_dp_shard_tokens
 from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import sp_size_from_job_config
