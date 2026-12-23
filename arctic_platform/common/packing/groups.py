@@ -241,7 +241,7 @@ def token_budget_microbatch_groups(
     """Token-budget row groups for one shard, in the order they will be executed.
 
     ``min_groups`` raises the group count to a request-wide schedule, splitting groups rather than adding calls
-    that do no work; a shard with too few rows to reach it comes back short. The last step is
+    that do no work; a shard with too few valid rows to reach it comes back short. The last step is
     ``costliest_first``, so a test that compares this plan to dispatch is comparing execution order, not row
     order.
     """

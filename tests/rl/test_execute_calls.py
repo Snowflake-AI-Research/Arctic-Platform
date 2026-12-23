@@ -275,6 +275,17 @@ def test_sharing_matches_no_sharing():
     _assert_same(on_engine, off_engine)
 
 
+def test_a_call_whose_replayed_routes_unshare_a_group_is_refused_rather_than_run_over_its_budget():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    (call,) = [call for call in _plan(batch, groups, first_weighted) if call.has_sharing][:1]
+    routes = torch.zeros(*batch["input_ids"].shape, 2, 1, dtype=torch.long)
+    pack_call({**batch, "routed_experts": routes}, META, call, "cpu")
+    row = call.groups[0].rows[1]
+    routes[row, batch["attention_mask"][row].nonzero()[0, 0], 0, 0] = 1
+    with pytest.raises(ValueError, match="replayed routed_experts disagree"):
+        pack_call({**batch, "routed_experts": routes}, META, call, "cpu")
+
+
 def test_sharing_without_the_prefix_gather_does_not_match(monkeypatch):
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     _, off = _execute(batch, _plan(batch))
