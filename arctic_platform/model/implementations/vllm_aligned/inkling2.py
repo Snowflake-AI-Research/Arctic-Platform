@@ -222,13 +222,22 @@ class RankAttention:
     v_conv: torch.Tensor
     k_proj: torch.Tensor | None = None
     v_proj: torch.Tensor | None = None
+    # Served LoRA factors: per qkvr slice A and this rank's rows of B; wo_ud's A columns of this rank and B.
+    qkvr_lora: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    wo_lora: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
+QKVR_PROJECTIONS = ("wq_du", "wr_du", "gate_attn", "attn_sink_proj", "wk_dv", "wv_dv")
+LORA_TARGETS = frozenset({*QKVR_PROJECTIONS, "wo_ud"})
 
 
 def rank_attention(weights: dict[str, torch.Tensor], layer: int, rank: int, geometry: Inkling2Geometry,
-                   dtype: torch.dtype = torch.bfloat16) -> RankAttention:  # fmt: skip
+                   dtype: torch.dtype = torch.bfloat16,
+                   lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None) -> RankAttention:  # fmt: skip
     """Sampler rank ``rank``'s attention of ``layer`` from the full weights (the checkpoint's names under ``attn.``):
     its rows of each projection in ``qkvr`` (padded to a multiple of 8 rows), its columns of ``wo_ud``, its heads'
-    clip scales and its KV heads' convolution taps."""
+    clip scales and its KV heads' convolution taps. ``lora`` maps projections (:data:`LORA_TARGETS`) to their full
+    PEFT ``(A, B, scaling)``, sharded as vLLM's merged column-parallel and row-parallel LoRA layers shard them."""
     ops = _ops()
     local = layer in geometry.local_layers
     heads, kv_heads, head_dim, _ = geometry.attention_shape(layer)
@@ -261,7 +270,44 @@ def rank_attention(weights: dict[str, torch.Tensor], layer: int, rank: int, geom
             static = weights[f"{name}_sconv.static_w"][:, rank * kv_size : (rank + 1) * kv_size]
             setattr(out, f"{name}_conv", static.to(dtype).contiguous())
             setattr(out, f"{name}_proj", rows(f"{name}_sconv.weight_proj", kv_heads * geometry.conv_width).contiguous())
+    if lora:
+        _shard_lora(out, lora, rank, split, dtype)
     return out
+
+
+def _shard_lora(out: RankAttention, lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]], rank: int,
+                split: list[int], dtype: torch.dtype) -> None:  # fmt: skip
+    from arctic_platform.model.implementations.vllm_aligned.lora import _served
+
+    unknown = set(lora) - LORA_TARGETS
+    if unknown:
+        raise ValueError(f"vLLM's Inkling-2 serves attention LoRA on {sorted(LORA_TARGETS)}, not {sorted(unknown)}")
+    ranks = {a.shape[0] for a, _, _ in lora.values()}
+    if len(ranks) != 1:
+        raise NotImplementedError("vllm_aligned covers one LoRA rank across a layer's attention")
+    r = ranks.pop()
+    if any(name in lora for name in QKVR_PROJECTIONS):
+        slices = []
+        for name, size in zip(QKVR_PROJECTIONS, split[:6]):
+            if name in lora:
+                a, b = _served(*lora[name], dtype)
+                slices.append((a, b[rank * size : (rank + 1) * size].contiguous()))
+            else:
+                hidden = out.qkvr.shape[1]
+                slices.append((out.qkvr.new_zeros(r, hidden), out.qkvr.new_zeros(size, r)))
+        out.qkvr_lora = slices
+    if "wo_ud" in lora:
+        a, b = _served(*lora["wo_ud"], dtype)
+        width = out.wo_ud.shape[1]
+        out.wo_lora = (a[:, rank * width : (rank + 1) * width].contiguous(), b)
+
+
+def _lora_delta(x: torch.Tensor, served: list[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+    """vLLM's ``add_linear_lora`` delta: the adapters' update into a zeroed bf16 buffer, one column block per slice."""
+    from arctic_platform.model.implementations.vllm_aligned.lora import add_lora_kernel
+
+    zeros = x.new_zeros(x.shape[0], sum(b.shape[0] for _, b in served))
+    return add_lora_kernel(zeros, x.contiguous(), served)
 
 
 @dataclass
@@ -337,13 +383,24 @@ def _project(w: RankAttention, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.
              local: bool) -> list[torch.Tensor]:  # fmt: skip
     """``Inkling2Attention._project``: q, r, gate, sinks, k and v."""
     linear = _ops().linear
+    lora = w.qkvr_lora
     if local:
-        return list(linear(x_q, w.qkvr).split(w.split, dim=-1)[:6])
+        projected = linear(x_q, w.qkvr)
+        if lora is not None:
+            delta = _lora_delta(x_q, lora)
+            projected[:, : delta.shape[1]] += delta
+        return list(projected.split(w.split, dim=-1)[:6])
     q_side, kv_size = sum(w.split[:4]), w.split[4]
     q_side_splits = [*w.split[:4], -q_side % 8]
-    q, r, gate, sinks = linear(x_q, w.qkvr[: sum(q_side_splits)]).split(q_side_splits, dim=-1)[:4]
+    projected = linear(x_q, w.qkvr[: sum(q_side_splits)])
     k = linear(x_k, w.qkvr[q_side : q_side + kv_size])
     v = linear(x_v, w.qkvr[q_side + kv_size : q_side + 2 * kv_size])
+    if lora is not None:
+        delta = _lora_delta(x_q, lora[:4])
+        projected[:, : delta.shape[1]] += delta
+        k += _lora_delta(x_k, lora[4:5])
+        v += _lora_delta(x_v, lora[5:6])
+    q, r, gate, sinks = projected.split(q_side_splits, dim=-1)[:4]
     return [q, r, gate, sinks, k, v]
 
 
@@ -403,7 +460,10 @@ def rank_attention_output(w: RankAttention, inputs: list[torch.Tensor], position
                                      block_table=meta.table, cache_seqlens=meta.seq_lens, cu_seqlens_q=meta.cu,
                                      max_query_len=1, num_actual_tokens=hi - lo, softmax_scale=scale, is_local=local,
                                      num_splits=splits)  # fmt: skip
-    return ops.linear(output, w.wo_ud)
+    out = ops.linear(output, w.wo_ud)
+    if w.wo_lora is not None:
+        out += _lora_delta(output, [w.wo_lora])
+    return out
 
 
 def conv_metadata(spans: list[Span], lo: int, hi: int, device: torch.device) -> SimpleNamespace:
@@ -726,6 +786,14 @@ def _attention_tensors(attn: Any) -> dict[str, torch.Tensor]:
     return out
 
 
+def _attention_lora(attn: Any) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None:
+    """The active PEFT LoRA ``(A, B, scaling)`` of each attention projection that has one."""
+    from arctic_platform.model.implementations.vllm_aligned import lora
+
+    found = {name: lora.adapter(getattr(attn, name)) for name in sorted(LORA_TARGETS)}
+    return {name: factors for name, factors in found.items() if factors is not None} or None
+
+
 def _held_experts(model: Any, index: int, mlp: Any, geometry: Inkling2Geometry) -> Any:
     """This rank's routed experts of layer ``index`` in vLLM's MXFP8 layout, rebuilt when their weights change."""
     from arctic_platform.model.implementations.moe.layers.moe import _maybe_to_local
@@ -744,11 +812,11 @@ def _held_experts(model: Any, index: int, mlp: Any, geometry: Inkling2Geometry) 
 def _layer_weights(model: Any, index: int, seq: Sequence, geometry: Inkling2Geometry) -> LayerWeights:
     lm = model.model
     layer = lm.layers[index]
-    tensors = _attention_tensors(layer.attn)
+    tensors, lora = _attention_tensors(layer.attn), _attention_lora(layer.attn)
     norms = [layer.attn_norm] if layer.is_local else [layer.q_input_norm, layer.k_input_norm, layer.v_input_norm]
     queries = lm.attn_res
     return LayerWeights(
-        attention=[rank_attention(tensors, index, rank, geometry) for rank in seq.sampler_ranks],
+        attention=[rank_attention(tensors, index, rank, geometry, lora=lora) for rank in seq.sampler_ranks],
         attn_norm=torch.stack([norm.weight.to(torch.bfloat16) for norm in norms]),
         attn_query=None if index == 0 else served_query(queries.attn_queries[index - 1], geometry),
         mlp_norm=layer.mlp_norm.weight.to(torch.bfloat16)[None].contiguous(),
@@ -806,11 +874,14 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
         return torch.where(flat == -100, 0.0, logprobs)
 
 
-def _check_no_adapters(model: Any) -> None:
+def _check_adapters(model: Any) -> None:
+    """The sampler serves Inkling-2 LoRA on the attention projections only (its MXFP8 experts take none)."""
     if getattr(model, "_vllm_aligned_adapters_checked", False):
         return
-    if any(hasattr(module, "lora_A") for module in model.modules()):
-        raise ValueError("the vLLM-aligned Inkling-2 forward does not cover LoRA adapters yet")
+    for name, module in model.named_modules():
+        if getattr(module, "lora_A", None) and (".attn." not in f".{name}" or name.rsplit(".", 1)[-1] not in LORA_TARGETS):
+            raise ValueError(f"the vLLM-aligned Inkling-2 forward covers attention LoRA on {sorted(LORA_TARGETS)}; "
+                             f"{name} has an adapter")  # fmt: skip
     model._vllm_aligned_adapters_checked = True
 
 
@@ -836,7 +907,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
         raise ValueError("the vLLM-aligned Inkling-2 logprobs score every position; logits_to_keep is not supported")
     if labels is None or input_ids is None or position_ids is None:
         raise ValueError("dss_compute_logprobs requires input_ids, position_ids and labels")
-    _check_no_adapters(self)
+    _check_adapters(self)
     labels = labels.to(input_ids.device)
     trained = (loss_mask if loss_mask is not None else labels != -100).to(input_ids.device)
     temperature_value = qwen3._scalar_temperature(temperature)
