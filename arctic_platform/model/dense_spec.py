@@ -91,6 +91,7 @@ def dense_model_spec(
     tiled_mlp = {"token_chunk_size": tiled_mlp_token_chunk_size} if tiled_mlp_token_chunk_size is not None else None
     return ModelSpec(
         model_path_or_name=model_path,
+        text_config_overrides=training_options.get("text_config_overrides") or {},
         dtype=dtype,
         attn_implementation=attn_implementation,
         loader="huggingface",
