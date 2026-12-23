@@ -30,11 +30,15 @@ the unpadded vocabulary, soft-capped, and the logprobs are vLLM's.
 
 from __future__ import annotations
 
+import types
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
 import torch
+
+from arctic_platform.model.implementations.vllm_aligned.qwen3_5 import LOSS_MASK_KWARG
+from arctic_platform.model.implementations.vllm_aligned.turn_plan import PLAN_KWARG
 
 SUPPORTED_MODEL_TYPES = frozenset({"inkling2"})
 SAMPLER_TENSOR_PARALLEL = 8
@@ -42,8 +46,6 @@ MXFP8_BLOCK = 32
 _FP8_MAX = 448.0
 _KV_PAGE = 256
 _CONV_PAGE = 4
-# Covers the attention prologue's K/V streams; the kernels read the cache through its strides.
-_CONV_STATE_WIDTH = 16384
 
 
 def _ops() -> SimpleNamespace:
@@ -277,7 +279,8 @@ class _SpanCaches:
 
     def __init__(self, length: int, head_dim: int, device: torch.device) -> None:
         conv_blocks, pages = -(-length // _CONV_PAGE), -(-length // _KV_PAGE)
-        self.conv = torch.zeros(conv_blocks + 1, 1, _CONV_PAGE, _CONV_STATE_WIDTH, dtype=torch.bfloat16, device=device)
+        # K and V take the first two head_dim-wide columns of a conv-state row.
+        self.conv = torch.zeros(conv_blocks + 1, 1, _CONV_PAGE, 2 * head_dim, dtype=torch.bfloat16, device=device)
         kv = torch.zeros(pages + 1, _KV_PAGE, 2 * head_dim, dtype=torch.bfloat16, device=device)
         shape, stride = (pages + 1, _KV_PAGE, 1, head_dim), (_KV_PAGE * 2 * head_dim, 2 * head_dim, head_dim, 1)
         self.key, self.value = kv.as_strided(shape, stride), kv.as_strided(shape, stride, head_dim)
@@ -403,22 +406,26 @@ def rank_attention_output(w: RankAttention, inputs: list[torch.Tensor], position
     return ops.linear(output, w.wo_ud)
 
 
-def conv_metadata(positions: torch.Tensor, spans: list[Span]) -> SimpleNamespace:
-    """The hidden-stream convolutions' metadata: every span as one request of one prefill over fresh caches."""
-    device = positions.device
-    seq_idx = torch.empty(positions.shape[0], dtype=torch.int32, device=device)
+def conv_metadata(spans: list[Span], lo: int, hi: int, device: torch.device) -> SimpleNamespace:
+    """The hidden-stream convolutions' metadata for the packed rows ``[lo, hi)``: each span's rows there as one request
+    of one prefill over fresh caches. A span that began before ``lo`` sees zeros before ``lo``; only rows whose taps
+    all lie in ``[lo, hi)`` or after their span's start come out as the sampler's."""
+    rows = hi - lo
+    seq_idx = torch.empty(rows, dtype=torch.int32, device=device)
     query_start = torch.empty_like(seq_idx)
-    pages = 0
-    for i, span in enumerate(spans):
-        seq_idx[span.start : span.end] = i
-        query_start[span.start : span.end] = span.start
-        pages = max(pages, -(-(span.end - span.start) // _CONV_PAGE))
-    tables = torch.arange(len(spans), dtype=torch.int32, device=device)[:, None] * pages
+    positions = torch.empty(rows, dtype=torch.int64, device=device)
+    inside = [(i, max(span.start, lo), min(span.end, hi)) for i, span in enumerate(spans) if span.start < hi and span.end > lo]
+    pages = max((-(-(b - a) // _CONV_PAGE) for _, a, b in inside), default=1)
+    for k, (_, a, b) in enumerate(inside):
+        seq_idx[a - lo : b - lo] = k
+        query_start[a - lo : b - lo] = a - lo
+        positions[a - lo : b - lo] = torch.arange(b - a, device=device)
+    tables = torch.arange(len(inside), dtype=torch.int32, device=device)[:, None] * pages
     tables = tables + torch.arange(1, pages + 1, dtype=torch.int32, device=device)[None]
     block = tables[seq_idx.long(), torch.div(positions, _CONV_PAGE, rounding_mode="floor")]
     return SimpleNamespace(
         pos=positions, table=tables.contiguous(), seq_idx=seq_idx, query_start=query_start,
-        slots=block.to(torch.int64) * _CONV_PAGE + positions % _CONV_PAGE, blocks=len(spans) * pages + 1,
+        slots=block.to(torch.int64) * _CONV_PAGE + positions % _CONV_PAGE, blocks=len(inside) * pages + 1,
     )  # fmt: skip
 
 
@@ -427,7 +434,7 @@ def hidden_conv(x: torch.Tensor, weight: torch.Tensor, meta: SimpleNamespace, ad
     """``Inkling2ShortConv.forward`` over the packed rows: the static conv of ``x`` (``weight`` ``[hidden, 1, W]``),
     plus ``residual + addend`` accumulated in fp32 when given."""
     ops = _ops()
-    cache = x.new_zeros(meta.blocks, 1, _CONV_PAGE, _CONV_STATE_WIDTH)
+    cache = x.new_zeros(meta.blocks, 1, _CONV_PAGE, x.shape[1])
     taps = weight.squeeze(1).to(x.dtype).contiguous()
     return ops.short_conv(x, taps, cache, meta.pos, meta.table, meta.seq_idx, meta.slots, meta.query_start, 0,
                           x.shape[1], addend, residual, None)  # fmt: skip
@@ -446,6 +453,56 @@ def moe_output(x: torch.Tensor, gate_weight: torch.Tensor, gate_bias: torch.Tens
                                                   bounds)  # fmt: skip
         down = experts(x, ids, gammas, src2dst, geometry.experts, geometry.gate_cap, geometry.up_cap)
         parts.append(ops.combine(down, src2dst, geometry.top_k, x.dtype))
+    return fixed_order_sum(parts)
+
+
+def moe_output_ep(x: torch.Tensor, gate_weight: torch.Tensor, gate_bias: torch.Tensor, held: Any,
+                  geometry: Inkling2Geometry, ep_group: Any = None) -> torch.Tensor:  # fmt: skip
+    """:func:`moe_output` with the experts split contiguously over ``ep_group`` (``held``: this rank's
+    ``HummingExperts``; all of them without a group). Each routed (token, slot) row runs on its expert's rank, which
+    gives it the bits the sampler's rank gives it; the down projections come back and are combined per sampler rank,
+    in slot order, then summed in rank order."""
+    import torch.distributed as dist
+
+    ops = _ops()
+    tokens, top_k, device = x.shape[0], geometry.top_k, x.device
+    every = torch.tensor([0, geometry.experts], dtype=torch.int32, device=device)
+    ids, gammas, _ = ops.select_experts(x, gate_weight, gate_bias, top_k, geometry.route_scale, every)
+    flat = ids.reshape(-1).long()
+    ep = 1 if ep_group is None else dist.get_world_size(ep_group)
+    per_rank = geometry.experts // ep
+    owner = torch.div(flat, per_rank, rounding_mode="floor")
+    slots = torch.argsort(owner, stable=True)
+    rows, weights, local = x[torch.div(slots, top_k, rounding_mode="floor")], gammas[slots], flat[slots] - owner[slots] * per_rank
+    if ep > 1:
+        send = torch.bincount(owner, minlength=ep)
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=ep_group)
+        send_sizes, recv_sizes = send.tolist(), recv.tolist()
+
+        def exchange(t: torch.Tensor) -> torch.Tensor:
+            out = t.new_empty(sum(recv_sizes), *t.shape[1:])
+            dist.all_to_all_single(out, t.contiguous(), recv_sizes, send_sizes, group=ep_group)
+            return out
+
+        rows, weights, local = exchange(rows), exchange(weights), exchange(local)
+    count = rows.shape[0]
+    down = rows.new_empty(count, x.shape[1])
+    if count:
+        down = held(rows, local.to(torch.int32)[:, None].contiguous(), weights.contiguous(),
+                    torch.arange(count, dtype=torch.int32, device=device), geometry.experts, geometry.gate_cap,
+                    geometry.up_cap)  # fmt: skip
+    if ep > 1:
+        back = down.new_empty(len(slots), x.shape[1])
+        dist.all_to_all_single(back, down.contiguous(), send_sizes, recv_sizes, group=ep_group)
+        down = back
+    by_slot = x.new_empty(tokens * top_k, x.shape[1])
+    by_slot[slots] = down
+    group = geometry.experts // geometry.tensor_parallel
+    index = torch.arange(tokens * top_k, dtype=torch.int32, device=device)
+    sampler_rank = torch.div(flat, group, rounding_mode="floor")
+    parts = [ops.combine(by_slot, torch.where(sampler_rank == r, index, -1), top_k, x.dtype)
+             for r in range(geometry.tensor_parallel)]  # fmt: skip
     return fixed_order_sum(parts)
 
 
@@ -480,11 +537,112 @@ class LayerWeights:
     experts: list[Any]
 
 
-def decoder_layer(stack: torch.Tensor, num_blocks: int, layer: int, weights: LayerWeights, positions: torch.Tensor,
-                  tau: torch.Tensor | None, spans: list[Span], conv_meta: SimpleNamespace,
+@dataclass
+class Sequence:
+    """The packed rows one forward covers, and where this rank's rows sit in them.
+
+    Under sequence parallelism a rank holds rows ``[lo, hi)`` of the ``length`` packed rows (equal shards, in rank
+    order) and runs sampler ranks ``sampler_ranks`` of the attention over all of them."""
+
+    spans: list[Span]
+    positions: torch.Tensor
+    tau: torch.Tensor | None
+    lo: int
+    hi: int
+    halo: int
+    conv_meta: SimpleNamespace
+    sampler_ranks: range
+    sp_group: Any = None
+    ep_group: Any = None
+
+    @classmethod
+    def build(cls, spans: list[Span], positions: torch.Tensor, geometry: Inkling2Geometry, *, sp_group: Any = None,
+              ep_group: Any = None) -> Sequence:  # fmt: skip
+        """``positions`` cover every packed row (all shards)."""
+        import torch.distributed as dist
+
+        length = positions.shape[0]
+        sp, rank = (1, 0) if sp_group is None else (dist.get_world_size(sp_group), dist.get_rank(sp_group))
+        if geometry.tensor_parallel % sp or length % sp:
+            raise ValueError(f"sequence parallelism {sp} must divide the sampler's tensor parallelism "
+                             f"{geometry.tensor_parallel} and the {length} packed rows")  # fmt: skip
+        shard, per_rank = length // sp, geometry.tensor_parallel // sp
+        lo, hi = rank * shard, (rank + 1) * shard
+        halo = min(geometry.conv_width - 1, lo)
+        if sp > 1 and shard < geometry.conv_width - 1:
+            raise ValueError(f"a {shard}-row shard is shorter than the convolutions' {geometry.conv_width - 1}-row halo")
+        return cls(
+            spans=spans, positions=positions, tau=tau(positions, geometry), lo=lo, hi=hi, halo=halo,
+            conv_meta=conv_metadata(spans, lo - halo, hi, positions.device),
+            sampler_ranks=range(rank * per_rank, (rank + 1) * per_rank), sp_group=sp_group, ep_group=ep_group,
+        )  # fmt: skip
+
+
+def _group_size(group: Any) -> int:
+    import torch.distributed as dist
+
+    return 1 if group is None else dist.get_world_size(group)
+
+
+def _gather_rows(x: torch.Tensor, group: Any) -> torch.Tensor:
+    """Every sequence-parallel shard's rows of ``x`` (``[rows, ...]``), in rank order."""
+    import torch.distributed as dist
+
+    if _group_size(group) == 1:
+        return x
+    out = x.new_empty(x.shape[0] * _group_size(group), *x.shape[1:])
+    dist.all_gather_into_tensor(out, x.contiguous(), group=group)
+    return out
+
+
+def _reduce_shard(parts: list[torch.Tensor], seq: Sequence) -> torch.Tensor:
+    """This shard's rows of the fixed-order sum of all sampler ranks' partials, from this rank's ranks' partials
+    (``parts``, over every row)."""
+    import torch.distributed as dist
+
+    sp = _group_size(seq.sp_group)
+    if sp == 1:
+        return fixed_order_sum(parts)
+    shard = seq.hi - seq.lo
+    local = torch.stack(parts)  # [ranks here, length, hidden]
+    send = local.unflatten(1, (sp, shard)).transpose(0, 1).contiguous()  # [sp, ranks here, shard, hidden]
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv, send, group=seq.sp_group)
+    return fixed_order_sum(list(recv.flatten(0, 1)))
+
+
+def _with_halo(x: torch.Tensor, seq: Sequence, width: int) -> torch.Tensor:
+    """``x`` (this shard's rows) after the previous shard's last ``seq.halo`` rows; every rank shares its last
+    ``width`` rows."""
+    import torch.distributed as dist
+
+    if _group_size(seq.sp_group) == 1:
+        return x
+    tails = x.new_empty(_group_size(seq.sp_group), width, *x.shape[1:])
+    dist.all_gather_into_tensor(tails, x[-width:].contiguous(), group=seq.sp_group)
+    if seq.halo == 0:
+        return x
+    return torch.cat((tails[dist.get_rank(seq.sp_group) - 1, width - seq.halo :], x))
+
+
+def shard_conv(x: torch.Tensor, weight: torch.Tensor, seq: Sequence, addend: torch.Tensor | None = None,
+               residual: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
+    """:func:`hidden_conv` over this shard's rows, its taps reaching into the previous shard."""
+    halo = seq.halo
+
+    def pad(t: torch.Tensor | None) -> torch.Tensor | None:
+        return t if t is None or halo == 0 else torch.cat((t.new_zeros(halo, *t.shape[1:]), t))
+
+    out = hidden_conv(_with_halo(x, seq, weight.shape[-1] - 1), weight, seq.conv_meta, pad(addend), pad(residual))
+    return out[halo:]
+
+
+def decoder_layer(stack: torch.Tensor, num_blocks: int, layer: int, weights: LayerWeights, seq: Sequence,
                   geometry: Inkling2Geometry) -> int:  # fmt: skip
     """``Inkling2Model.forward``'s layer on the plain all-reduce path, in place on the residual ``stack``
-    ``[blocks + 1, tokens, hidden]``; returns the completed block count."""
+    ``[blocks + 1, shard rows, hidden]``; returns the completed block count. ``weights.attention`` holds the
+    attention of ``seq.sampler_ranks``; ``weights.experts`` this rank's experts (all of them without
+    ``seq.ep_group``)."""
     ops = _ops()
     partial = stack[num_blocks]
     if layer == 0:
@@ -493,15 +651,19 @@ def decoder_layer(stack: torch.Tensor, num_blocks: int, layer: int, weights: Lay
     else:
         assert weights.attn_query is not None
         inputs = list(attn_res(stack[:num_blocks], partial, None, weights.attn_query, weights.attn_norm, geometry))
-    parts = [rank_attention_output(w, inputs, positions, tau, spans, geometry, layer) for w in weights.attention]
-    attn_out = hidden_conv(fixed_order_sum(parts), weights.attn_sconv, conv_meta)
+    inputs = [_gather_rows(x.contiguous(), seq.sp_group) for x in inputs]
+    parts = [rank_attention_output(w, inputs, seq.positions, seq.tau, seq.spans, geometry, layer)
+             for w in weights.attention]  # fmt: skip
+    del inputs
+    attn_out = shard_conv(_reduce_shard(parts, seq), weights.attn_sconv, seq)
     first = layer % geometry.layers_per_block == 0
     if first:
         mlp_in = attn_res(stack[: num_blocks + 1], attn_out, None, weights.mlp_query, weights.mlp_norm, geometry)
     else:
         mlp_in = attn_res(stack[:num_blocks], partial, attn_out, weights.mlp_query, weights.mlp_norm, geometry)
-    routed = moe_output(mlp_in[0].contiguous(), weights.gate_weight, weights.gate_bias, weights.experts, geometry)
-    update = hidden_conv(routed, weights.mlp_sconv, conv_meta, attn_out, None if first else partial)
+    routed = moe_output_ep(mlp_in[0].contiguous(), weights.gate_weight, weights.gate_bias, weights.experts, geometry,
+                           seq.ep_group)  # fmt: skip
+    update = shard_conv(routed, weights.mlp_sconv, seq, attn_out, None if first else partial)
     stack[num_blocks + first].copy_(update)
     return num_blocks + first
 
@@ -544,3 +706,177 @@ def head_logprobs(hidden: torch.Tensor, lm_head: torch.Tensor, labels: torch.Ten
             logits = logits / torch.tensor(temperature, dtype=torch.float32, device=logits.device)
         out[start : start + rows.shape[0]] = compute_token_logprobs(logits, labels[start : start + rows.shape[0], None])[:, 0]
     return out
+
+
+# The trainer's model (``Inkling2ForCausalLMPrimeRL``).
+
+
+def _attention_tensors(attn: Any) -> dict[str, torch.Tensor]:
+    """An ``Inkling2Attention``'s base weights under the checkpoint's names."""
+    out = {f"{name}.weight": getattr(attn, name).weight
+           for name in ("wq_du", "wr_du", "gate_attn", "attn_sink_proj", "wk_dv", "wv_dv", "wo_ud")}  # fmt: skip
+    out.update({"q_l2_clip.scale": attn.q_l2_clip.scale, "rel_l2_clip.scale": attn.rel_l2_clip.scale,
+                "rel_logits_proj.proj": attn.rel_logits_proj.proj})  # fmt: skip
+    for name in ("k", "v"):
+        conv = getattr(attn, f"{name}_sconv")
+        if hasattr(conv, "static_w"):
+            out[f"{name}_sconv.static_w"], out[f"{name}_sconv.weight_proj"] = conv.static_w, conv.weight_proj
+        else:
+            out[f"{name}_sconv.weight"] = conv.weight
+    return out
+
+
+def _held_experts(model: Any, index: int, mlp: Any, geometry: Inkling2Geometry) -> Any:
+    """This rank's routed experts of layer ``index`` in vLLM's MXFP8 layout, rebuilt when their weights change."""
+    from arctic_platform.model.implementations.moe.layers.moe import _maybe_to_local
+
+    experts = mlp.experts
+    w1, w2, w3 = (_maybe_to_local(experts.w1), _maybe_to_local(experts.w2), _maybe_to_local(experts.w3))
+    key = tuple((w.data_ptr(), w._version) for w in (w1, w2, w3))
+    cached = model._vllm_aligned_experts.get(index)
+    if cached is None or cached[0] != key:
+        w13 = torch.stack((w1, w3), dim=2).flatten(1, 2)
+        cached = (key, humming_experts(w13.to(torch.bfloat16), w2.to(torch.bfloat16), geometry))
+        model._vllm_aligned_experts[index] = cached
+    return cached[1]
+
+
+def _layer_weights(model: Any, index: int, seq: Sequence, geometry: Inkling2Geometry) -> LayerWeights:
+    lm = model.model
+    layer = lm.layers[index]
+    tensors = _attention_tensors(layer.attn)
+    norms = [layer.attn_norm] if layer.is_local else [layer.q_input_norm, layer.k_input_norm, layer.v_input_norm]
+    queries = lm.attn_res
+    return LayerWeights(
+        attention=[rank_attention(tensors, index, rank, geometry) for rank in seq.sampler_ranks],
+        attn_norm=torch.stack([norm.weight.to(torch.bfloat16) for norm in norms]),
+        attn_query=None if index == 0 else served_query(queries.attn_queries[index - 1], geometry),
+        mlp_norm=layer.mlp_norm.weight.to(torch.bfloat16)[None].contiguous(),
+        mlp_query=served_query(queries.mlp_queries[index], geometry),
+        attn_sconv=layer.attn_sconv.weight,
+        mlp_sconv=layer.mlp_sconv.weight,
+        gate_weight=layer.mlp.gate.weight.to(torch.bfloat16).contiguous(),
+        gate_bias=layer.mlp.gate.bias.float().contiguous(),
+        experts=_held_experts(model, index, layer.mlp, geometry),
+    )
+
+
+def sampler_hidden(model: Any, token_ids: torch.Tensor, seq: Sequence) -> torch.Tensor:
+    """The final norm's output for this shard's ``token_ids``: the LM head's input as the sampler computes it."""
+    g: Inkling2Geometry = model._vllm_aligned_geometry
+    lm = model.model
+    stack = token_ids.new_empty(-(-g.num_layers // g.layers_per_block) + 1, token_ids.shape[0], g.hidden,
+                                dtype=torch.bfloat16)  # fmt: skip
+    stack[0].copy_(embed(token_ids, lm.embed_tokens.weight, lm.embed_norm.weight, g))
+    num_blocks = 0
+    for index in range(g.num_layers):
+        num_blocks = decoder_layer(stack, num_blocks, index, _layer_weights(model, index, seq, g), seq, g)
+    return final_hidden(stack, num_blocks, served_query(lm.attn_res.output_query, g),
+                        lm.norm.weight.to(torch.bfloat16)[None].contiguous(), g)  # fmt: skip
+
+
+def sequence(model: Any, position_ids: torch.Tensor, trained: torch.Tensor) -> Sequence:
+    """The packed rows of this forward from this shard's ``position_ids`` and ``trained`` positions, gathered over the
+    sequence-parallel group."""
+    from arctic_platform.model.implementations.vllm_aligned import ops
+    from arctic_platform.model.implementations.vllm_aligned.qwen4_exp import sequence_spans
+
+    g: Inkling2Geometry = model._vllm_aligned_geometry
+    sp_group = model.model._sp_group
+    positions = _gather_rows(position_ids.reshape(-1).to(torch.long), sp_group)
+    trained = _gather_rows(trained.reshape(-1).to(torch.bool), sp_group)
+    if int(positions[0]) != 0:
+        raise ValueError("the vLLM-aligned Inkling-2 forward needs every packed sequence from its first token")
+    layout = ops.PackedLayout.build(positions[None], block_size=16)
+    bounds = layout.cu_seqlens.to(torch.long).tolist()
+    spans = [Span(start, end, prefilled) for start, end, prefilled in sequence_spans(bounds, trained, g.prefill_chunk)]
+    return Sequence.build(spans, positions, g, sp_group=sp_group, ep_group=model._vllm_aligned_ep_group)
+
+
+def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Tensor, labels: torch.Tensor,
+                     trained: torch.Tensor, *, temperature: float) -> torch.Tensor:  # fmt: skip
+    """The sampler's logprob of each of this shard's ``labels`` tokens, ``[tokens]`` in fp32 (-100 scores 0), without
+    a gradient."""
+    with torch.no_grad():
+        seq = sequence(model, position_ids, trained)
+        hidden = sampler_hidden(model, input_ids.reshape(-1), seq)
+        flat = labels.reshape(-1)
+        logprobs = head_logprobs(hidden, model.lm_head.weight, flat.clamp(min=0), model._vllm_aligned_geometry,
+                                 temperature=temperature, token_chunk_size=model._vllm_aligned_token_chunk_size)  # fmt: skip
+        return torch.where(flat == -100, 0.0, logprobs)
+
+
+def _check_no_adapters(model: Any) -> None:
+    if getattr(model, "_vllm_aligned_adapters_checked", False):
+        return
+    if any(hasattr(module, "lora_A") for module in model.modules()):
+        raise ValueError("the vLLM-aligned Inkling-2 forward does not cover LoRA adapters yet")
+    model._vllm_aligned_adapters_checked = True
+
+
+def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=None, inputs_embeds=None, labels=None,
+                       use_cache=None, logits_to_keep=0, temperature=None, action_masks=None,
+                       dss_compute_logprobs=False, group_token_ids=None, **kwargs):  # fmt: skip
+    from arctic_platform.model.implementations.vllm_aligned import qwen3
+
+    loss_mask = kwargs.pop(LOSS_MASK_KWARG, None)
+    plan = kwargs.pop(PLAN_KWARG, None)
+    if not dss_compute_logprobs:
+        return self._vllm_aligned_stock_forward(
+            input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids,
+            inputs_embeds=inputs_embeds, labels=labels, use_cache=use_cache, logits_to_keep=logits_to_keep, **kwargs,
+        )  # fmt: skip
+    if inputs_embeds is not None or action_masks is not None or group_token_ids is not None or plan is not None:
+        raise ValueError(
+            "the vLLM-aligned Inkling-2 logprobs take input_ids, without action_masks, group_token_ids or a plan"
+        )
+    if kwargs.get("pixel_values") is not None:
+        raise ValueError("the vLLM-aligned Inkling-2 logprobs cover text only")
+    if not (isinstance(logits_to_keep, int) and logits_to_keep == 0):
+        raise ValueError("the vLLM-aligned Inkling-2 logprobs score every position; logits_to_keep is not supported")
+    if labels is None or input_ids is None or position_ids is None:
+        raise ValueError("dss_compute_logprobs requires input_ids, position_ids and labels")
+    _check_no_adapters(self)
+    labels = labels.to(input_ids.device)
+    trained = (loss_mask if loss_mask is not None else labels != -100).to(input_ids.device)
+    temperature_value = qwen3._scalar_temperature(temperature)
+    logprobs = aligned_logprobs(self, input_ids, position_ids, labels, trained, temperature=temperature_value)
+    if torch.is_grad_enabled():
+        out = self._vllm_aligned_stock_forward(input_ids=input_ids, attention_mask=attention_mask,
+                                               position_ids=position_ids, labels=labels, temperature=temperature,
+                                               dss_compute_logprobs=True, **kwargs)  # fmt: skip
+        reference = out["logprobs"].reshape(-1).float()
+        logprobs = logprobs + (reference - reference.detach())
+    return {"logprobs": logprobs.view(input_ids.shape)}
+
+
+def apply_vllm_aligned_inkling2(model: Any, *, token_chunk_size: int, prefill_chunk: int = 0,
+                                tensor_parallel: int = SAMPLER_TENSOR_PARALLEL, ep_group: Any = None) -> None:  # fmt: skip
+    """Make an ``Inkling2ForCausalLMPrimeRL``'s ``dss_compute_logprobs`` forward compute the batch-invariant vLLM
+    sampler's logprobs (``tensor_parallel`` ranks, MXFP8 experts); their gradient is the stock model's,
+    straight-through. Its sequence-parallel group (``model.model._sp_group``) splits the sampler ranks' attention,
+    ``ep_group`` the routed experts (contiguous blocks per rank).
+
+    ``prefill_chunk`` is the sampler's ``ARCTIC_PREFILL_CHUNK_ALIGN`` with ``max_num_batched_tokens`` set to it: prompts
+    are then prefilled that many tokens at a time from the sequence start, as the sampler's chunked prefill cuts them.
+    """
+    from arctic_platform.model.implementations.vllm_aligned import ops
+
+    if getattr(model, "model", None) is None or getattr(model, "lm_head", None) is None:
+        raise ValueError("the vLLM-aligned forward needs a causal LM with .model and .lm_head")
+    if token_chunk_size < 1:
+        raise ValueError("token_chunk_size must be positive")
+    if prefill_chunk < 0:
+        raise ValueError("prefill_chunk must be non-negative")
+    if model.lm_head.weight.shape[0] % tensor_parallel:
+        raise ValueError(f"the {model.lm_head.weight.shape[0]}-row LM head does not split across {tensor_parallel} ranks")
+    ops.require_batch_invariant_env()
+    model._vllm_aligned_geometry = Inkling2Geometry.from_config(model.config, tensor_parallel=tensor_parallel,
+                                                                prefill_chunk=prefill_chunk)  # fmt: skip
+    model._vllm_aligned_token_chunk_size = int(token_chunk_size)
+    model._vllm_aligned_ep_group = ep_group
+    model._vllm_aligned_experts = {}
+    model._vllm_aligned_stock_forward = model.forward
+    model._vllm_aligned_takes_loss_mask = True
+    model.forward = types.MethodType(_causal_lm_forward, model)
+    model._vllm_aligned = True
