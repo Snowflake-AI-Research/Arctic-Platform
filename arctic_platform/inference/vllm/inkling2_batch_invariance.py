@@ -21,8 +21,12 @@ kernels pick their algorithm from the batch:
 * its fused all-reduce (Lamport, over NVLink multicast) runs in one shot or two by token count, and gates the
   sequence-parallel paths. Without its workspace the layers take the plain all-reduce;
 * that all-reduce (custom or NCCL) picks its algorithm and chunking by message size, so the order a token's partials
-  are summed in changes with the batch. Here Inkling-2's layers sum through vLLM's ``all_reduce_batch_invariant`` (an
-  all-gather, then a fixed-order sum), which vLLM itself only uses on ROCm; other models keep vLLM's all-reduce;
+  are summed in changes with the batch. Here Inkling-2's layers sum each element's rank partials in rank order in
+  fp32 (vLLM's ``_fixed_order_sum_kernel``), which vLLM itself only does on ROCm; other models keep vLLM's
+  all-reduce. Small batches gather every rank's partial (``all_reduce_batch_invariant``), larger ones reduce-scatter
+  (``reduce_scatter_batch_invariant``) and all-gather the sums: the same bits, a quarter of the traffic. NCCL only
+  moves data here, so these collectives run on a group without vLLM's batch-invariant NCCL pins (one channel, one
+  thread), which would make them over 10x slower;
 * decode attention runs short multi-token queries (up to 64 // heads-per-KV-head tokens: a short prompt's prefill)
   on its split-KV path when the batch's longest query is that short, and on FA4 otherwise; and it picks the split
   count from the number of requests. Here only one-token queries take the split path, with a split count that does
@@ -49,8 +53,12 @@ PROLOGUE_BLOCK_T = 4
 # The split merge's small-batch tiling: head_dim in 32-wide blocks, 4 warps.
 COMBINE_BLOCK_D = 32
 COMBINE_WARPS = 4
+# All-reduces of at least this many elements (about 900 tokens of Inkling-2's 4608-wide stream) reduce-scatter and
+# all-gather; smaller ones gather every rank's partial, which is faster for them at TP 8.
+SCATTER_MIN_ELEMENTS = 4 * 1024 * 1024
 
 _APPLIED = False
+_DATA_GROUP: Any = None
 
 
 def inkling2_batch_invariance_requested() -> bool:
@@ -124,16 +132,50 @@ class PinnedCombine:
         return launch
 
 
+def _data_group(tp: Any) -> Any:
+    """The tensor-parallel ranks' NCCL group without vLLM's batch-invariant NCCL pins, or the pinned one when the
+    tensor-parallel group is not the whole world (creating a group is collective over the world)."""
+    global _DATA_GROUP
+    if _DATA_GROUP is None:
+        import torch
+        import torch.distributed as dist
+        from vllm.utils import nccl
+
+        if dist.get_world_size() != tp.world_size:
+            _DATA_GROUP = tp.device_group
+        else:
+            with nccl.unpinned_nccl_env():
+                group = dist.new_group(tp.ranks, backend="nccl")
+                # NCCL builds the communicator at its first collective, which must see the unpinned variables.
+                dist.all_reduce(torch.zeros(1, device=torch.cuda.current_device()), group=group)
+            _DATA_GROUP = group
+    return _DATA_GROUP
+
+
 def all_reduce(input_: Any) -> Any:
-    """The tensor-parallel all-reduce of Inkling-2's layers: all-gather, then a fixed-order sum (floating point)."""
+    """The tensor-parallel all-reduce of Inkling-2's layers: each element's rank partials summed in rank order in fp32
+    (floating point)."""
+    import torch
+    import torch.distributed as dist
     from vllm.distributed import get_tp_group
     from vllm.distributed import tensor_model_parallel_all_reduce
     from vllm.model_executor.determinism.batch_invariant import all_reduce_batch_invariant
+    from vllm.model_executor.determinism.batch_invariant import reduce_scatter_batch_invariant
 
-    group = get_tp_group()
-    if group.world_size == 1 or not input_.is_floating_point():
+    tp = get_tp_group()
+    if tp.world_size == 1 or not input_.is_floating_point():
         return tensor_model_parallel_all_reduce(input_)
-    return all_reduce_batch_invariant(input_, group.device_group)
+    group = _data_group(tp)
+    if input_.numel() < SCATTER_MIN_ELEMENTS:
+        return all_reduce_batch_invariant(input_, group)
+    rows = input_.shape[0]
+    padded = -(-rows // tp.world_size) * tp.world_size
+    x = input_.contiguous()
+    if padded != rows:
+        x = torch.cat((x, x.new_zeros(padded - rows, *x.shape[1:])))
+    out = torch.empty_like(x)
+    dist.all_gather_into_tensor(out, reduce_scatter_batch_invariant(x, group), group=group)
+    return out[:rows]
 
 
 def pin_inkling2_kernels() -> None:
