@@ -30,11 +30,15 @@ from aiohttp import web
 
 from arctic_platform.integrations.harbor.hub import HarborHubGenerator
 from arctic_platform.integrations.harbor.hub import HubError
+from arctic_platform.integrations.harbor.hub import HubGroup
+from arctic_platform.integrations.harbor.hub import HubRunner
 from arctic_platform.integrations.harbor.hub import HubSettings
 from arctic_platform.integrations.harbor.hub import _Slots
+from arctic_platform.integrations.harbor.hub import dataset_tasks
 from arctic_platform.integrations.harbor.hub import job_config
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import relative_target
+from arctic_platform.integrations.harbor.hub import trial_reward
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
 
 TOOL_CALL = '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>'
@@ -72,6 +76,7 @@ class FakeHub:
         self.rollouts: dict[str, dict] = {}
         self.cancelled: list[str] = []
         self.replies: list[str] = []
+        self.manifest_versions: list[str] = []
         self._socket: web.WebSocketResponse | None = None
         self._waiters: dict[str, asyncio.Queue] = {}
         app = web.Application()
@@ -83,6 +88,7 @@ class FakeHub:
         app.router.add_post("/v1/jobs/{job_id}/cancel", self._cancel)
         app.router.add_get("/v1/rollouts", self._list)
         app.router.add_post("/v1/secrets/preflight", self._preflight)
+        app.router.add_get("/v1/packages/{org}/{name}/versions/{version}/manifest", self._manifest)
         self.loop = asyncio.new_event_loop()
         ready = threading.Event()
 
@@ -111,6 +117,8 @@ class FakeHub:
 
     async def _org(self, request: web.Request) -> web.Response:
         self._check(request)
+        if request.match_info["name"] == "missing":
+            return web.json_response(dict(detail="Organization not found"), status=404)
         member = request.match_info["name"] == "labs"
         return web.json_response(dict(id="org-1", viewer_role="member" if member else None))
 
@@ -212,6 +220,16 @@ class FakeHub:
         self._check(request)
         return web.json_response(dict(task_requirements=self.secrets))
 
+    async def _manifest(self, request: web.Request) -> web.Response:
+        self._check(request)
+        if request.match_info["name"] != "terminal-bench-2":
+            return web.json_response(dict(detail="not found"), status=404)
+        self.manifest_versions.append(request.match_info["version"])
+        tasks = [
+            dict(organization_name="terminal-bench", task_name=n, content_hash=n[:3]) for n in ("fix-git", "cobol")
+        ]
+        return web.json_response(dict(tasks=tasks))
+
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
@@ -302,6 +320,48 @@ def test_a_task_twice_in_one_step_saves_both_groups(proxy, tmp_path):
     assert len(list((tmp_path / "step_1" / "train").glob("fix-git_*.json"))) == 4
 
 
+def test_the_runner_grades_each_group_without_skyrl(proxy):
+    hub = FakeHub(["tool", "plain", "tool", "noreward"])
+    settings = HubSettings(model_name="Qwen/Qwen3.5-4B", hub_url=hub.url)
+    runner = HubRunner(proxy, settings, poll_interval_s=0.05, rerun_delays=(0,))
+    try:
+        runner.start()
+        (fix_git,) = runner.submit([HubGroup("terminal-bench/fix-git", 2, "sha256:abc")], "arctic-step1").result(30)
+        (cobol,) = runner.submit([HubGroup("terminal-bench/cobol", 2)], "arctic-step2").result(30)
+    finally:
+        runner.close()
+        hub.stop()
+    assert sorted(grade.reward for _, grade in fix_git) == [0.0, 1.0]
+    assert all(rollout.episodes and not grade.exhausted for rollout, grade in fix_git)
+    # Half of cobol's rollouts were graded, under the 75% a group needs, so both carry the mean and are masked.
+    assert [(grade.reward, grade.exhausted) for _, grade in cobol] == [(1.0, True), (1.0, True)]
+    assert [body["config"]["job_name"] for body in hub.jobs.values()] == ["arctic-step1-fix-git", "arctic-step2-cobol"]
+
+
+def test_a_rollout_is_scored_like_harbor_scores_a_trial():
+    assert trial_reward(dict(reward=0.5, accuracy=1.0)) == 0.5
+    assert trial_reward(dict(score=0.25)) == 0.25
+    assert trial_reward(dict(accuracy=1.0, style=0.0)) is None
+    assert trial_reward({}) is None
+
+
+def test_a_dataset_lists_its_tasks_pinned_to_their_content():
+    hub = FakeHub([])
+    try:
+        assert asyncio.run(dataset_tasks("terminal-bench/terminal-bench-2", hub.url)) == [
+            ("terminal-bench/fix-git", "sha256:fix"),
+            ("terminal-bench/cobol", "sha256:cob"),
+        ]
+        asyncio.run(dataset_tasks("terminal-bench/terminal-bench-2@2.0", hub.url))
+        assert hub.manifest_versions == ["latest", "2.0"]
+        with pytest.raises(HubError, match="no dataset 'terminal-bench/nope'"):
+            asyncio.run(dataset_tasks("terminal-bench/nope", hub.url))
+        with pytest.raises(HubError, match="org/name"):
+            asyncio.run(dataset_tasks("terminal-bench-2", hub.url))
+    finally:
+        hub.stop()
+
+
 def test_a_compacted_rollout_trains_as_one_row(proxy, tmp_path):
     hub = FakeHub(["tool", "compact"])
     generator = _generator(proxy, hub, tmp_path)
@@ -352,6 +412,8 @@ def test_a_group_with_too_few_graded_rollouts_is_not_trained(proxy, tmp_path):
         hub.stop()
     assert all(sum(mask) == 0 for mask in output["loss_masks"][:4])
     assert all(sum(mask) > 0 for mask in output["loss_masks"][4:])
+    saved = [json.loads(path.read_text()) for path in (tmp_path / "step_1" / "train").glob("*fix-git*.json")]
+    assert sorted(payload["total_reward"] for payload in saved) == [0.0, 1.0]
 
 
 def test_a_step_hub_graded_nothing_in_stops_the_run(proxy, tmp_path):
@@ -492,6 +554,10 @@ def test_preflight_names_missing_secrets_and_the_command_to_add_them():
         with pytest.raises(HubError, match="not a member"):
             asyncio.run(
                 preflight(HubSettings(model_name="m", organization="other", hub_url=hub.url), [("a/x", None)], 1)
+            )
+        with pytest.raises(HubError, match="no organization 'missing'"):
+            asyncio.run(
+                preflight(HubSettings(model_name="m", organization="missing", hub_url=hub.url), [("a/x", None)], 1)
             )
     finally:
         hub.stop()
