@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import chz
 from pydantic import ValidationError
 
@@ -117,6 +118,8 @@ class Config:
     # Orders the training tasks. The held-out tasks don't depend on it, so held-out reward compares across runs.
     seed: int = 0
 
+    # Check the settings, the dataset on Hub, and the Cortex connection, then exit without requesting GPUs.
+    dry_run: bool = False
     # Cortex connection JSON (host, pat, database, schema). Default: the ARCTIC_CORTEX_* variables.
     cortex_config: str | None = None
     # Default: ~/harbor-hub-runs/<dataset>-<time>.
@@ -139,6 +142,8 @@ def check(config: Config) -> None:
         )
     if config.eval_dataset and config.num_eval_tasks:
         raise ValueError("hold out num_eval_tasks or name an eval_dataset, not both")
+    if config.max_steps == 0 and not ((config.num_eval_tasks or config.eval_dataset) and config.eval_every):
+        raise ValueError("max_steps=0 only evaluates the base model; set num_eval_tasks or eval_dataset")
 
 
 def split_tasks(tasks: list[Task], num_eval_tasks: int) -> tuple[list[Task], list[Task]]:
@@ -147,7 +152,9 @@ def split_tasks(tasks: list[Task], num_eval_tasks: int) -> tuple[list[Task], lis
     random.Random(0).shuffle(shuffled)
     held_out, train = shuffled[:num_eval_tasks], shuffled[num_eval_tasks:]
     if not train:
-        raise ValueError(f"holding out {num_eval_tasks} eval tasks leaves none of {len(tasks)} to train on")
+        raise ValueError(
+            f"holding out {num_eval_tasks} eval tasks leaves none of {len(tasks)} to train on; lower num_eval_tasks"
+        )
     return train, held_out
 
 
@@ -242,17 +249,36 @@ def build_client_config(config: Config, backend: CortexConfig) -> ArcticClientCo
     )
 
 
+def cortex_connection(path: str | None) -> CortexConfig:
+    """The Cortex connection in the JSON file at ``path``, or else in the ``ARCTIC_CORTEX_*`` variables."""
+    if path:
+        return load_backend(path)
+    try:
+        return CortexConfig()
+    except ValidationError as exc:
+        raise SystemExit(
+            "No Cortex connection. Export ARCTIC_CORTEX_HOST, ARCTIC_CORTEX_DATABASE, ARCTIC_CORTEX_SCHEMA, and "
+            "ARCTIC_CORTEX_PAT, or pass cortex_config=<connection JSON>."
+        ) from exc
+
+
+def check_cortex(backend: CortexConfig) -> str:
+    """Ask Cortex for its running jobs, which needs the connection to work but requests no GPUs."""
+    from arctic_platform.client.requests import list_jobs_request
+    from arctic_platform.client.transports.cortex import CortexTransport
+
+    transport = CortexTransport(backend)
+    try:
+        transport.call(list_jobs_request("RUNNING"))
+    except aiohttp.ClientResponseError as exc:
+        raise SystemExit(f"Not starting: Cortex refused the connection ({exc.status}: {exc.message})") from None
+    finally:
+        transport.shutdown()
+    return f"Cortex accepts the connection to {backend.database}.{backend.schema_}."
+
+
 def cortex_backend(config: Config) -> CortexConfig:
-    if config.cortex_config:
-        backend = load_backend(config.cortex_config)
-    else:
-        try:
-            backend = CortexConfig()
-        except ValidationError as exc:
-            raise SystemExit(
-                "No Cortex connection. Export ARCTIC_CORTEX_HOST, ARCTIC_CORTEX_DATABASE, ARCTIC_CORTEX_SCHEMA, and "
-                "ARCTIC_CORTEX_PAT, or pass cortex_config=<connection JSON>."
-            ) from exc
+    backend = cortex_connection(config.cortex_config)
     if backend.job_comment is None:
         # The comment is how people sharing a Cortex schema tell whose job is whose.
         backend = backend.model_copy(update={"job_comment": f"harbor hub {config.dataset} {config.model_name}"})
@@ -367,7 +393,7 @@ def train(
 
 
 def prepare(config: Config) -> tuple[CortexConfig, HubSettings, list[Task], list[Task]]:
-    """Everything that can fail before GPUs are requested: the settings, both connections, and a Hub dry run."""
+    """Everything that can fail before GPUs are requested: the settings, the dataset, and a Hub dry run."""
     check(config)
     backend = cortex_backend(config)
     settings = HubSettings(
@@ -397,6 +423,10 @@ def main(config: Config) -> None:
         backend, settings, train_tasks, eval_tasks = prepare(config)
     except (HubError, ValueError) as exc:
         raise SystemExit(f"Not starting: {exc}") from None
+    if config.dry_run:
+        logger.info(check_cortex(backend))
+        logger.info("Dry run: would train on %d tasks and evaluate on %d", len(train_tasks), len(eval_tasks))
+        return
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     default_dir = Path.home() / "harbor-hub-runs" / f"{config.dataset.replace('/', '-')}-{stamp}"
@@ -410,6 +440,7 @@ def main(config: Config) -> None:
 
     tokenizer = AutoTokenizer.from_pretrained(config.model_name)
     with running_client(build_client_config(config, backend), ArcticRLClient) as client:
+        (log_dir / "cortex_job").write_text(client.transport.job_id, encoding="utf-8")
         # The proxy samples on its own event loop, through a second client on the same job.
         sampler = AsyncArcticRLClient(client.reconnect_config())
 

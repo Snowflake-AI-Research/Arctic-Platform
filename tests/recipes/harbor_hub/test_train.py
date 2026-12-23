@@ -131,6 +131,7 @@ def test_batches_cover_every_task_before_repeating_one():
         (dict(max_tokens=32768), "max_tokens"),
         (dict(groups_per_batch=64), "128 MiB"),
         (dict(num_eval_tasks=8, eval_dataset="org/other"), "not both"),
+        (dict(max_steps=0), "only evaluates"),
     ],
 )
 def test_settings_that_would_fail_after_provisioning_are_refused(overrides, message):
