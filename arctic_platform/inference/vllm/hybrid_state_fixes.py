@@ -15,13 +15,16 @@
 
 """Fixes for stale recurrent state on GDN/KDA-backed hybrid models.
 
-Remove these patches after both upstream fixes are included in the pinned
-vLLM release:
+Remove the recurrent-state patches after both upstream fixes are included in
+the pinned vLLM release:
 
 * https://github.com/vllm-project/vllm/pull/51508: stale zero-accept
   speculative rows
 * https://github.com/vllm-project/vllm/pull/56524: reallocated Mamba state
   blocks are not zeroed
+
+Without fine-grained cache hits, also stop prefill at the scheduler-aligned
+replay boundary when it differs from the Mamba block boundary.
 
 """
 
@@ -33,10 +36,11 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, get_reusable_prefix_length
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from arctic_platform.inference.patching import ArcticPatch
@@ -226,6 +230,30 @@ class KVBlockZeroerPatch(ArcticPatch[KVBlockZeroer]):
         )
 
 
+class SchedulerPatch(ArcticPatch[Scheduler]):
+
+    _orig_replay_boundary_split = Scheduler._mamba_block_aligned_split
+
+    def _mamba_block_aligned_split(
+        self, request, num_new_tokens: int, num_new_local_computed_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+    ) -> int:
+        num_new_tokens = self._orig_replay_boundary_split(
+            request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens,
+        )
+        if self.mamba_partial_cache_hit or self.block_size <= self.cache_config.block_size:
+            return num_new_tokens
+        start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
+        end = start + num_new_tokens
+        boundary = get_reusable_prefix_length(
+            request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=self.block_size,
+        )
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        if start < boundary < end < prefill_end:
+            return boundary - start
+        return num_new_tokens
+
+
 _PATCHED = False
 
 
@@ -237,4 +265,5 @@ def apply_hybrid_state_fixes() -> None:
     GDNAttentionMetadataBuilderPatch.apply_patch()
     MambaManagerPatch.apply_patch()
     KVBlockZeroerPatch.apply_patch()
+    SchedulerPatch.apply_patch()
     _PATCHED = True

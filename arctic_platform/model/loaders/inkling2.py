@@ -48,6 +48,9 @@ class Inkling2Options(BaseModel):
     fused_cross_entropy: Literal[False] = False
     fp32_lm_head: bool = False
     ac_config: ActivationCheckpointConfig | None = None
+    # What the hf weight export (sync and weights-only save) emits. "mxfp8", the official checkpoint layout, is the
+    # only one vLLM serves (its Inkling 2 loader refuses BF16 experts); "bf16" saves only Arctic can load back.
+    weight_export_layout: Literal["bf16", "mxfp8"] = "mxfp8"
     vllm_aligned: bool = Field(
         False,
         description=(

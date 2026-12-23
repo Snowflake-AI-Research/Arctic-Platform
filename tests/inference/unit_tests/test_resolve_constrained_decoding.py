@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 
 def _new_worker(worker_cls):
     worker = worker_cls.__new__(worker_cls)
@@ -12,6 +14,7 @@ def _new_worker(worker_cls):
     worker._grammar_stop_token_ids = ()
     worker._stream_cleanup_failed = False
     worker._engine_streams = {}
+    worker._engine_step_profile_files = None
     return worker
 
 
@@ -1193,6 +1196,221 @@ def test_worker_returns_reasoning_and_content_token_ids_when_enabled():
     assert result["content"] == "{}"
     assert result["reasoning_token_ids"] == [10, 12, 11]
     assert result["content_token_ids"] == [5, 6]
+
+
+class _VocabTokenizer(_FakeTokenizer):
+
+    def get_vocab(self):
+        return {"<think>": 10, "</think>": 11, "r": 12, "<tool_call>": 13, "</tool_call>": 14}
+
+
+@pytest.mark.parametrize("kind", ["structural_tag", "regex"])
+def test_replay_advances_implicit_end_without_applying_grammar_to_it(monkeypatch, kind):
+    from vllm.reasoning import ReasoningParserManager
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    compiled = _FakeCompiledGrammar(allowed=[{7, 13}, {7}])
+    monkeypatch.setattr(replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, kind, 0))
+    ids = [12, 13, 7]
+    manager = StructuredOutputManager.__new__(StructuredOutputManager)
+    manager.enable_in_reasoning = False
+    manager._get_reasoner = lambda _request: parser
+    request = SimpleNamespace(structured_output_request=SimpleNamespace(reasoning_ended=False))
+    assert manager._get_constraint_bounds(request, ids) == (1, 2)
+
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1], completion_token_ids=ids, text="r<tool_call>ok",
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == [3]
+    assert masks["set_modes_allow"] == [True]
+    assert masks["token_ids"] == [7]
+
+
+@pytest.mark.parametrize(
+    ("ids", "text", "positions", "set_indices", "modes", "offsets", "tokens"),
+    [
+        ([12, 12], "rr", [1, 2], [0, 0], [False], [0, 1], [13]),
+        ([12, 11, 7], "r</think>ok", [1, 2, 3], [0, 0, 1], [False, True], [0, 1, 2], [13, 7]),
+    ],
+)
+def test_replay_masks_invalid_implicit_end_while_reasoning(
+    monkeypatch, ids, text, positions, set_indices, modes, offsets, tokens,
+):
+    from vllm.reasoning import ReasoningParserManager
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    compiled = _FakeCompiledGrammar(allowed=[{7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1], completion_token_ids=ids, text=text,
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == positions
+    assert masks["set_indices"] == set_indices
+    assert masks["set_modes_allow"] == modes
+    assert masks["set_offsets"] == offsets
+    assert masks["token_ids"] == tokens
+
+
+def test_replay_masks_only_the_implicit_end_tokens_the_grammar_rejects(monkeypatch):
+    from vllm.parser.engine.parser_engine import ReasoningEnd
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = SimpleNamespace(
+        implicit_reasoning_end_token_ids=frozenset({13, 14}),
+        find_reasoning_end=lambda _ids: ReasoningEnd(1, True),
+        is_reasoning_end=lambda _ids: False,
+    )
+    compiled = _FakeCompiledGrammar(allowed=[{7, 13}, {7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1], completion_token_ids=[12, 13, 7], text="r<tool_call>ok",
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == [1, 2, 3]
+    assert masks["set_modes_allow"] == [False, True]
+    assert masks["set_offsets"] == [0, 1, 2]
+    assert masks["token_ids"] == [14, 7]
+
+
+def test_replay_rejects_a_sampled_implicit_end_forbidden_by_the_grammar(monkeypatch):
+    from vllm.reasoning import ReasoningParserManager
+
+    replay = _install_fake_replay(monkeypatch)
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    compiled = _FakeCompiledGrammar(allowed=[{7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    with pytest.raises(replay.ActionMaskReplayError, match="forbidden reasoning end id 13"):
+        replay.build_action_masks_for_output(
+            prompt_token_ids=[1], completion_token_ids=[12, 13], text="r<tool_call>",
+            sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+            reasoning_parser=parser, reasoning_ended=False,
+        )
+
+
+def test_replay_finds_a_reasoning_end_split_between_prompt_and_completion(monkeypatch):
+    replay = _install_fake_replay(monkeypatch)
+    parser = SimpleNamespace(
+        find_reasoning_end=lambda _ids: None,
+        is_reasoning_end=lambda _ids: False,
+        is_reasoning_end_streaming=lambda ids, _delta: ids[-2:] == [10, 11],
+    )
+    compiled = _FakeCompiledGrammar(allowed=[{7}])
+    monkeypatch.setattr(
+        replay, "_compiled_grammar", lambda *_: replay._ReplayGrammar(compiled, 16, "structural_tag", 0)
+    )
+    masks = replay.build_action_masks_for_output(
+        prompt_token_ids=[1, 10], completion_token_ids=[11, 7], text="</think>ok",
+        sampling_params=SimpleNamespace(structured_outputs=object()), tokenizer=_FakeTokenizer(),
+        reasoning_parser=parser, reasoning_ended=False,
+    )
+    assert masks["positions"] == [3]
+    assert masks["token_ids"] == [7]
+
+
+@pytest.mark.parametrize(
+    ("token_ids", "text", "reasoning", "content", "reasoning_token_ids", "content_token_ids"),
+    [
+        ([12, 11, 7], "r</think>ok", "r", "ok", [12, 11], [7]),
+        # The text parser drops a later </think>; its id stays in content.
+        ([12, 11, 7, 11, 5, 6], "r</think>ok</think>{}", "r", "ok{}", [12, 11], [7, 11, 5, 6]),
+        # A tool-call start ends reasoning and is content.
+        ([12, 13, 5, 6, 11, 7], "r<tool_call>{}</think>ok", "r", "<tool_call>{}ok", [12], [13, 5, 6, 11, 7]),
+        ([12, 7], "rok", "rok", "", [12, 7], []),
+    ],
+)
+def test_worker_splits_token_ids_at_the_first_reasoning_end(
+    token_ids, text, reasoning, content, reasoning_token_ids, content_token_ids
+):
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.action_mask_replay import _content_token_span
+    from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
+
+    WorkerClass = InferenceWorker
+
+    async def fake_generate_once(*args, **kwargs):
+        choice = SimpleNamespace(text=text, token_ids=token_ids, finish_reason="stop", logprobs=None)
+        return SimpleNamespace(outputs=[choice], prompt_token_ids=[9], num_cached_tokens=0, prompt_logprobs=None)
+
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    worker_instance = _new_worker(WorkerClass)
+    worker_instance.state = WorkerLifecycleState.READY
+    worker_instance._router_replay_tx = None
+    worker_instance._replica_label = None
+    worker_instance._reasoning_parser = parser
+    worker_instance._return_reasoning_content = True
+    worker_instance._generate_once = fake_generate_once
+    worker_instance.llm = SimpleNamespace(get_tokenizer=lambda: _FakeTokenizer())
+
+    result = asyncio.run(worker_instance.generate([9], {"max_tokens": 8}))
+    replay_span = _content_token_span(
+        token_ids, text=text, tokenizer=_FakeTokenizer(), reasoning_parser=parser, reasoning_ended=None
+    )
+
+    assert (result["reasoning"], result["content"]) == (reasoning, content)
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (reasoning_token_ids, content_token_ids)
+    assert replay_span == (len(reasoning_token_ids), len(token_ids))
+
+
+def test_worker_keeps_marker_only_text_and_its_ids_as_content():
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    parser = ReasoningParserManager.get_reasoning_parser("qwen3")(_VocabTokenizer())
+    result = {"text": "</think>", "token_ids": [11]}
+    InferenceWorker._apply_reasoning_parser(
+        SimpleNamespace(_reasoning_parser=parser), result
+    )
+
+    assert (result["reasoning"], result["content"]) == (None, "</think>")
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (None, [11])
+
+
+def test_worker_preserves_multitoken_reasoning_end():
+    from vllm.parser.plamo3 import END_THINK
+    from vllm.reasoning import ReasoningParserManager
+
+    from arctic_platform.inference.server.worker import InferenceWorker
+
+    tokenizer = _VocabTokenizer()
+    tokenizer.encode = lambda text, **kwargs: list(text.encode())
+    parser = ReasoningParserManager.get_reasoning_parser("plamo3")(tokenizer)
+    ids = [12, *tokenizer.encode(END_THINK), 7]
+    result = {"text": f"r{END_THINK}ok", "token_ids": ids}
+    InferenceWorker._apply_reasoning_parser(
+        SimpleNamespace(_reasoning_parser=parser), result
+    )
+
+    assert (result["reasoning_token_ids"], result["content_token_ids"]) == (ids[:-1], [7])
+
+
+def test_parser_content_span_keeps_the_parser_split_when_parser_starts_in_content():
+    from vllm.parser.engine.parser_engine import ReasoningEnd
+
+    from arctic_platform.inference.server.action_mask_replay import parser_content_span
+
+    parser = SimpleNamespace(
+        find_reasoning_end=lambda _ids: ReasoningEnd(1, False),
+        is_reasoning_end=lambda _ids: True,
+        extract_content_ids=lambda ids: ids,
+    )
+
+    assert parser_content_span(parser, [7, 11, 7]) == (0, 3)
 
 
 def test_reasoning_parser_empty_result_treats_text_as_content():

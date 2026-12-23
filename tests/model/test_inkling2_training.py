@@ -27,6 +27,7 @@ import torch.nn.functional as F
 
 from arctic_platform.model import ModelSpec
 from arctic_platform.model import ParallelismConfig
+from arctic_platform.model import requires_hf_weight_sync
 from arctic_platform.model.implementations.inkling2.configuration_inkling2 import Inkling2TextConfig
 from arctic_platform.model.implementations.inkling2.deepspeed_integration import get_model
 from arctic_platform.model.implementations.inkling2.modeling_inkling2 import Inkling2ForCausalLMPrimeRL
@@ -985,6 +986,7 @@ class TestInkling2Training(TestCasePlus):
         self.assertEqual(model.config.inkling2_attention_query_chunk_size, 256)
         self.assertTrue(model.config.use_grouped_mm)
         self.assertIsNone(adapter.vllm_weight_export)
+        self.assertTrue(requires_hf_weight_sync(model))
         adapter.inject_lm_head(model, chunk_size=32, fused_cross_entropy=False, fp32_lm_head=True)
         self.assertEqual(model._inkling2_lm_head_token_chunk_size, 32)
         self.assertTrue(model._inkling2_fp32_lm_head)
