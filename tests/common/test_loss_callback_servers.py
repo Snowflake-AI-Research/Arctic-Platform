@@ -345,8 +345,6 @@ def test_ray_forward_backward_plans_calls_only_for_requests_the_worker_runs_plan
     assert all((CALL_PLAN_KEY in shard) == (loss_fn != "sft") for shard in shards)
 
 
-
-
 @pytest.mark.parametrize("backward", [False, True])
 @pytest.mark.parametrize("media_key", ["pixel_values", "pixel_values_videos", "image_bytes", "video_bytes"])
 @pytest.mark.parametrize("as_microbatches", [False, True])

@@ -27,6 +27,10 @@
    "served_lora_names"
   ],
   [
+   "collective_rpc",
+   "served_expert_lora_support"
+  ],
+  [
    "add_lora",
    "default",
    1,

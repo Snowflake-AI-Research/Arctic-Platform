@@ -29,6 +29,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.model.implementations.gpu.fla_compat import get_norm_fwd_kernels
 from arctic_platform.model.implementations.gpu.fla_compat import get_rms_norm_gated
 
 try:
@@ -38,6 +39,13 @@ try:
 except ImportError:
     FusedRMSNormGated = None  # type: ignore
     fla_rms_norm_gated = None  # type: ignore
+else:
+    import triton
+
+    # Pin one entry from each menu so autotuning cannot change the row reduction order.
+    _gated_fwd, _l2_fwd = get_norm_fwd_kernels()
+    _gated_fwd.fn.configs = [triton.Config({"BT": 16}, num_warps=4)]
+    _l2_fwd.configs = [triton.Config({"BT": 16}, num_warps=4)]
 
 # The transformers GatedDeltaNet output norms whose forward normalizes in fp32, rounds to the input dtype, multiplies by
 # the weight in the input dtype and rounds again; and the GatedDeltaNet layers that hold them as ``norm``.
@@ -46,6 +54,7 @@ _STOCK_GATED_NORMS = (
     ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", "Qwen3_5MoeRMSNormGated"),
     ("transformers.models.qwen3_next.modeling_qwen3_next", "Qwen3NextRMSNormGated"),
     ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpTextRMSNormGated"),
+    ("transformers.models.qwen4_moe.modeling_qwen4_moe", "Qwen4MoeTextRMSNormGated"),
 )
 _STOCK_GATED_DELTA_NETS = (
     ("transformers.models.qwen3_5.modeling_qwen3_5", "Qwen3_5GatedDeltaNet"),
