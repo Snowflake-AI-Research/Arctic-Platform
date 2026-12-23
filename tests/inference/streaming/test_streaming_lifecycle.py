@@ -32,18 +32,24 @@ MUTATIONS = [("sleep", None)] + [
 ]
 
 
-def make_pool():
+def make_handle():
     handle = MagicMock()
     for method in (*WEIGHT_METHODS, "sleep", "wake_up", "pause_generation",
                    "resume_generation", "abort_stream"):
         getattr(handle, method).remote = AsyncMock(return_value={"status": "aborted"})
     handle.generate.remote = RemoteMock(return_value={"text": "legacy", "token_ids": [1]})
+    return handle
+
+
+def make_pool(replicas=1):
+    """A pool of *replicas* mock workers; returns it and the first worker."""
+    handles = [make_handle() for _ in range(replicas)]
     pool = ReplicaPool()
     pool._config = ModelConfig(model="fake")
-    pool._workers = [handle]
-    pool._scheduler = Scheduler([handle], capacity=1024)
+    pool._workers = handles
+    pool._scheduler = Scheduler(handles, capacity=1024)
     pool._reset_prefix_cache_after_weight_sync = AsyncMock(return_value={"status": "ok"})
-    return pool, handle
+    return pool, handles[0]
 
 
 async def mutate(pool, method, strategy):
@@ -706,6 +712,137 @@ def test_pool_refuses_a_media_stream_before_any_worker():
                 pool.stream_generate("media", prompt, {"max_tokens": 1})
             assert pool._scheduler._streams == {}
             handle.start_stream.remote.assert_not_called()
+        finally:
+            await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("method", WEIGHT_METHODS)
+@pytest.mark.parametrize("strategy, mode", [("drain", "wait"), ("skip", "abort"), ("hotswap", None)])
+def test_drain_and_skip_pause_the_engines_around_the_sync(method, strategy, mode):
+    """Calls sent straight to a worker skip the scheduler; only the engine can hold them off."""
+
+    async def scenario():
+        pool, handle = make_pool()
+        try:
+            await mutate(pool, method, strategy)
+            engine_calls = [
+                (name, kwargs.get("mode")) for name, _, kwargs in handle.mock_calls
+                if name in ("pause_generation.remote", f"{method}.remote", "resume_generation.remote")
+            ]
+            sync = (f"{method}.remote", None)
+            if mode is None:
+                assert engine_calls == [sync]
+            else:
+                assert engine_calls == [("pause_generation.remote", mode), sync, ("resume_generation.remote", None)]
+            assert not pool._scheduler.paused
+            assert pool._scheduler.is_worker_available(0)
+        finally:
+            await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("strategy", ["drain", "skip"])
+def test_a_spec_sync_missing_a_replica_fails_before_pausing_anything(strategy):
+    async def scenario():
+        pool, handle = make_pool(replicas=2)
+        groups = [{"group_id": 0, "master_addr": "127.0.0.1", "master_port": 12345, "replica_ids": [0]}]
+        try:
+            with pytest.raises(RuntimeError, match="Replica 1 not assigned"):
+                await pool.sync_spec_weights(groups=groups, strategy=strategy)
+            handle.pause_generation.remote.assert_not_called()
+            assert not pool._scheduler.paused
+            assert pool._scheduler.is_worker_available(1)
+        finally:
+            await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("strategy", ["drain", "skip"])
+def test_a_failed_engine_resume_still_restores_scheduling(strategy):
+    async def scenario():
+        pool, handle = make_pool()
+        handle.resume_generation.remote.side_effect = RuntimeError("engine stuck")
+        try:
+            with pytest.raises(RuntimeError, match="Failed to resume inference workers"):
+                await mutate(pool, "sync_weights", strategy)
+            assert not pool._scheduler.paused
+            assert pool._scheduler.is_worker_available(0)
+        finally:
+            await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("drain", [True, False])
+def test_only_a_drained_prefix_reset_preempts_running_requests(drain):
+    async def scenario():
+        pool, handle = make_pool()
+        handle.reset_prefix_cache.remote = AsyncMock(return_value={"status": "ok", "reset_ok": True})
+        worker = local_worker()
+        worker.llm.reset_prefix_cache = AsyncMock(return_value=True)
+        try:
+            assert (await pool.reset_prefix_cache(drain=drain, timeout_s=1.0))["reset_ok"]
+            handle.reset_prefix_cache.remote.assert_awaited_once_with(1.0, 0.1, reset_running_requests=drain)
+            assert (await worker.reset_prefix_cache(reset_running_requests=drain))["reset_ok"]
+            worker.llm.reset_prefix_cache.assert_awaited_once_with(reset_running_requests=drain)
+        finally:
+            await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+def _watch_abort_streams(pool, fail_on=None):
+    """Record which replicas are schedulable each time scale_down aborts a replica's streams."""
+    scheduler = pool._scheduler
+    original = scheduler.abort_streams
+    seen = []
+
+    async def abort_streams(worker_idx=None):
+        seen.append((worker_idx, [scheduler.is_worker_available(i) for i in range(len(pool._workers))]))
+        if fail_on is not None and worker_idx == fail_on:
+            raise RuntimeError("Streaming cleanup unconfirmed")
+        return await original(worker_idx=worker_idx)
+
+    scheduler.abort_streams = abort_streams
+    return seen
+
+
+def test_scale_down_takes_every_removed_replica_out_of_scheduling_first(monkeypatch):
+    """A caller refetching the schedulable replicas after one is killed must not get another that is going."""
+
+    async def scenario():
+        monkeypatch.setattr("ray.kill", MagicMock())
+        pool, _ = make_pool(replicas=4)
+        seen = _watch_abort_streams(pool)
+        try:
+            await pool.scale_down(1)
+            assert seen[0] == (3, [True, False, False, False])
+            assert pool.num_replicas == 1
+            assert pool._scheduler.is_worker_available(0)
+        finally:
+            await pool._scheduler.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_scale_down_puts_back_the_replicas_it_never_reached(monkeypatch):
+    async def scenario():
+        monkeypatch.setattr("ray.kill", MagicMock())
+        pool, _ = make_pool(replicas=4)
+        # Out of scheduling before the scale-down, so it must stay out.
+        pool._scheduler.mark_worker_unavailable(1)
+        _watch_abort_streams(pool, fail_on=2)
+        try:
+            with pytest.raises(RuntimeError, match="Streaming cleanup unconfirmed"):
+                await pool.scale_down(0)
+            # Replicas 3 and 2 are gone (2 is removed even though its cleanup failed).
+            assert pool.num_replicas == 2
+            assert pool._scheduler.is_worker_available(0)
+            assert not pool._scheduler.is_worker_available(1)
         finally:
             await pool._scheduler.shutdown()
 

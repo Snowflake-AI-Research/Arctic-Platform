@@ -324,7 +324,7 @@ def _two_turns(engine, between=None, skip_reads=False):
     async def collective_rpc(method):
         return [getattr(forced_routes, method)(SimpleNamespace(model_runner=engine.runner))]
 
-    async def reset_prefix_cache():
+    async def reset_prefix_cache(reset_running_requests=False):
         engine.cache.clear()
         return True
 

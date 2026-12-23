@@ -187,6 +187,7 @@ class DummyWorker:
 
     async def reset_prefix_cache(
         self, timeout_s: float = 0.0, retry_interval_s: float = 0.1,
+        reset_running_requests: bool = False,
     ) -> dict[str, Any]:
         return {"status": "ok", "reset_ok": True, "attempts": 1}
 
