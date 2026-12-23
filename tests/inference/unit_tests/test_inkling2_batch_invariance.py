@@ -110,3 +110,25 @@ def test_inkling2_logits_are_the_vocab_shards_in_rank_order(monkeypatch):
 def test_other_heads_gather_as_vllm_does(monkeypatch):
     out, _ = _gather(monkeypatch, marked=False)
     assert out == "vllm's gather"
+
+
+def _config(rows):
+    return {"block_shape": [rows, 256, 64], "warp_shape": [rows, 32, 64], "num_stages": 4, "use_stream_k": False}
+
+
+def test_decode_rows_above_192_take_16_row_expert_tiles():
+    tuning = [[0, 304, _config(8)], [304, 624, _config(16)]]
+    tuned = inkling2.expert_tuning("w2", tuning)
+    assert [(lower, upper) for lower, upper, _ in tuned] == [(0, 192), (192, 304), (304, 624)]
+    assert tuned[0][2] == _config(8) and tuned[2] == tuning[1]
+    wide = tuned[1][2]
+    assert (wide["block_shape"], wide["warp_shape"], wide["num_stages"]) == ([16, 256, 64], [16, 32, 64], 5)
+    assert tuning[0][2] == _config(8)
+
+
+@pytest.mark.parametrize(
+    "name, tuning",
+    [("w13", [[0, 256, _config(8)]]), ("w13", [[0, 304, _config(16)]]), ("gate", [[0, 304, _config(8)]]), ("w2", [])],
+)
+def test_other_expert_tunings_stay_as_vllm_picks_them(name, tuning):
+    assert inkling2.expert_tuning(name, tuning) == tuning
