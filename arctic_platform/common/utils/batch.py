@@ -120,6 +120,13 @@ BATCH_DIM_CONTEXT_KEYS = frozenset(
         "teacher_tail_log_prob",
         "kd_mask",
         "logprob_weights_shifted",
+        # pi0.5 flow matching: one row per sample, not per token.
+        "observation_images",
+        "observation_image_mask",
+        "actions",
+        "action_is_pad",
+        "noise",
+        "timestep",
     }
 )
 

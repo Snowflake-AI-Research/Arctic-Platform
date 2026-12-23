@@ -19,12 +19,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import replace
+from typing import AbstractSet
 from typing import Any
 from typing import Dict
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
+
+from arctic_platform.common.registry import is_declared_per_sample_key
 
 from .groups import batch_position_ids
 from .groups import batch_tensor
@@ -89,7 +92,11 @@ def packed_token_index(
 
 
 def pack_microbatch(
-    data: Dict[str, Any], *, spec: Optional[MediaSpec] = None, spatial_merge_size: Optional[int] = None
+    data: Dict[str, Any],
+    *,
+    spec: Optional[MediaSpec] = None,
+    spatial_merge_size: Optional[int] = None,
+    per_sample_keys: AbstractSet[str] = frozenset(),
 ) -> tuple[Dict[str, Any], PackMetadata]:
     """Pack a row group's valid tokens into a single varlen ``[1, T, ...]`` model call.
 
@@ -101,6 +108,11 @@ def pack_microbatch(
     Media leaves (see ``media.py``), found by the keys of the model's media ``spec``, are checked against the rows
     and passed through unchanged: packing keeps the rows in order, so each item's row id still names its row in
     the packed call. A batch carrying media needs its ``spec`` and ``spatial_merge_size``.
+
+    Per-sample leaves, which hold one entry per row (``[B, ...]``), stay rows: they pass through unpacked even when
+    their leading dimensions happen to read as ``[B, S]`` (pi0.5's action chunks). They are the leaves a registered
+    loss declares (``BaseLoss.per_sample_keys``), so a caller passing the defaults keeps them, and any
+    ``per_sample_keys`` the caller adds.
     """
     data, media = split_media(data, spec=spec)
     attention_mask = batch_tensor(data, "attention_mask", min_dims=2)
@@ -147,6 +159,8 @@ def pack_microbatch(
         # ones would only mislead a model into treating pad-free packing as a single sequence.
         if key == "attention_mask":
             return DROP
+        if key in per_sample_keys or is_declared_per_sample_key(key):
+            return value
         if key in ROW_BROADCAST_KEYS and torch.is_tensor(value) and tuple(value.shape) == (batch_size,):
             return torch.repeat_interleave(value, valid_sequence_lengths.to(value.device)).unsqueeze(0)
         if torch.is_tensor(value) and value.ndim >= 2 and tuple(value.shape[:2]) == (batch_size, sequence_length):
@@ -172,6 +186,7 @@ def pad_packed_microbatch(
     multiple: int,
     *,
     spec: Optional[MediaSpec] = None,
+    per_sample_keys: AbstractSet[str] = frozenset(),
 ) -> tuple[Dict[str, Any], PackMetadata]:
     """Right-pad a packed ``[1, T, ...]`` call so ``T`` is a multiple of ``multiple``.
 
@@ -185,6 +200,9 @@ def pad_packed_microbatch(
     Nested dicts are padded too, and by their own leaf key, because RL ships its per-token tensors inside a
     ``context`` sub-dict. A leaf left at the unpadded width would no longer match the width ``token_shard``
     slices, so it would reach the worker whole while its siblings arrived sharded.
+
+    Per-sample leaves (the declared ones and ``per_sample_keys``, as in ``pack_microbatch``) are left alone whatever
+    their shape.
     """
     if multiple <= 0:
         raise ValueError(f"multiple must be positive, got {multiple}")
@@ -197,6 +215,8 @@ def pad_packed_microbatch(
     packed, media = split_media(packed, spec=spec)
 
     def padded_value(key: str, value: Any) -> Any:
+        if key in per_sample_keys or is_declared_per_sample_key(key):
+            return value
         if is_mrope_position_ids(key, value, current_tokens):
             return F.pad(value, (0, pad_tokens), value=0)
         if torch.is_tensor(value) and value.ndim >= 2 and int(value.shape[1]) == current_tokens:

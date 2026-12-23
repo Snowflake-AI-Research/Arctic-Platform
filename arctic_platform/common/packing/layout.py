@@ -127,6 +127,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from arctic_platform.common.registry import is_declared_per_sample_key
+
 from .errors import MediaBatchError
 from .media_spec import registered_media_keys
 from .pack import IGNORE_INDEX
@@ -580,7 +582,8 @@ def _batch_keys(batch: Dict[str, Any]) -> set[str]:
 def pack_with_layout(
     data: Dict[str, Any], layout: PackedLayout, *, label_shift: int | None = None, loss: bool = False
 ) -> Dict[str, Any]:
-    """Pack ``[B, S, ...]`` leaves with ``layout``; drop ``attention_mask`` like ``pack_microbatch``.
+    """Pack ``[B, S, ...]`` leaves with ``layout``; drop ``attention_mask`` and keep declared per-sample leaves whole
+    (``BaseLoss.per_sample_keys``) like ``pack_microbatch``.
 
     ``ROW_BROADCAST_KEYS`` leaves sent as ``[B]`` become ``[1, T]`` by each packed token's
     ``logical_row``, as ``pack_microbatch`` does; a shared root token takes its source row's
@@ -639,6 +642,9 @@ def pack_with_layout(
             identity.setdefault(key, []).append(value)
         if key == "attention_mask":
             return DROP
+        if is_declared_per_sample_key(key):
+            # One entry per row, as in pack_microbatch: never a token leaf (nor a loss weight), whatever its shape.
+            return value
         if key == "routed_experts" and torch.is_tensor(value):
             routed.append(value)
         if torch.is_tensor(value) and tuple(value.shape[:2]) == (batch_size, sequence_length):
