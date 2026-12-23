@@ -27,6 +27,8 @@ kernels pick their algorithm from the batch:
   on its split-KV path when the batch's longest query is that short, and on FA4 otherwise; and it picks the split
   count from the number of requests. Here only one-token queries take the split path, with a split count that does
   not depend on the batch (one key block per split for local layers, ``num_sms // 8`` for full layers);
+* the merge of those splits switches tiling at 512 tokens x heads (about 86 decoding requests per rank), which sums
+  a token's splits in another order. Here it always takes the small-batch tiling;
 * the key and value short convolutions' input-dependent taps fall back to cuBLAS ``F.linear`` for a projection of 1,
   2 or 4 rows (a rank's share of 8 KV heads x 4 taps at TP 8), whose kernel changes with the number of tokens. Here
   they always take the ordered fp32 K-group linear, the projection zero-padded to a multiple of 8 rows;
@@ -44,6 +46,9 @@ from typing import Any
 ENV_VAR = "ARCTIC_INKLING2_BATCH_INVARIANT"
 BACKENDS = frozenset({"INKLING_SCONV_SWA"})
 PROLOGUE_BLOCK_T = 4
+# The split merge's small-batch tiling: head_dim in 32-wide blocks, 4 warps.
+COMBINE_BLOCK_D = 32
+COMBINE_WARPS = 4
 
 _APPLIED = False
 
@@ -105,6 +110,20 @@ def attn_res(stack: Any, last: Any, addend: Any, queries: Any, norm_weight: Any,
     return out
 
 
+class PinnedCombine:
+    """vLLM's ``_rel_decode_combine_kernel`` launched with the small-batch tiling at every batch size."""
+
+    def __init__(self, kernel: Any) -> None:
+        self.kernel = kernel
+
+    def __getitem__(self, grid: tuple[int, int, int]) -> Any:
+        def launch(*args: Any, **kwargs: Any) -> Any:
+            kwargs.update(BLOCK_D=COMBINE_BLOCK_D, num_warps=COMBINE_WARPS)
+            return self.kernel[(grid[0], grid[1], kwargs["D"] // COMBINE_BLOCK_D)](*args, **kwargs)
+
+        return launch
+
+
 def all_reduce(input_: Any) -> Any:
     """The tensor-parallel all-reduce of Inkling-2's layers: all-gather, then a fixed-order sum (floating point)."""
     from vllm.distributed import get_tp_group
@@ -127,6 +146,8 @@ def pin_inkling2_kernels() -> None:
     from vllm.models.inkling2.nvidia.ops import sconv as ops_sconv
 
     attention.plan_decode_attention = layer_attention.plan_decode_attention = decode_attention_splits
+    if not isinstance(attention._rel_decode_combine_kernel, PinnedCombine):
+        attention._rel_decode_combine_kernel = PinnedCombine(attention._rel_decode_combine_kernel)
     layer_sconv.Inkling2ShortConv.dynamic_taps = dynamic_taps
     ops_attn_res.attn_res = layer_model.attn_res = attn_res
     ops_sconv._prologue_block_t = lambda num_tokens: PROLOGUE_BLOCK_T
