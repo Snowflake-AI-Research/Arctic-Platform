@@ -26,11 +26,15 @@ class VLMModelInfo:
 # Central registry: model_type -> architecture info.
 VLM_REGISTRY: dict[str, VLMModelInfo] = {
     "glm5_next": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
+    # Inkling2's text model is ``model`` and holds the tower beside its layers.
+    "inkling2": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model"),
     "qwen4_exp": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
+    "qwen4_moe": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
     "qwen3_vl": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
     "qwen3_5": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
     "qwen3_5_moe": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
     "qwen3_vl_moe": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
+    "cosmos3_omni": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
 }
 
 # Text-only default
@@ -175,6 +179,42 @@ class DummyVisionForwardMixin:
         return any(parameter.requires_grad for parameter in self.visual.parameters())
 
 
+def has_dummy_vision_forward(model: nn.Module) -> bool:
+    """Whether ``model`` holds a ``DummyVisionForwardMixin`` module, which runs its vision tower on every microbatch."""
+    return any(isinstance(module, DummyVisionForwardMixin) for module in _unwrap_peft_model(model).modules())
+
+
+# Model types whose forward runs the vision tower only on a microbatch that carries media and that hold no
+# DummyVisionForwardMixin: a media job of theirs with a trainable tower is refused.
+_MEDIA_TRAINING_NEEDS_FROZEN_VISION_MODEL_TYPES = frozenset({"cosmos3_omni"})
+
+
+def refuse_media_training_with_trainable_vision_encoder(model: nn.Module) -> None:
+    """Refuse a media job of a ``cosmos3_omni`` model whose vision tower has trainable parameters.
+
+    ``cosmos3_omni`` trains through transformers' own forward, which runs the vision tower only on a microbatch that
+    carries an image or a video. A trainable tower then gets no gradient on a rank whose microbatch is text-only while
+    the towers of other ranks do, and ZeRO's bucketed gradient reduction falls out of step across the ranks. So a
+    full-parameter media job of that type is refused here; a LoRA job passes, since ``apply_peft`` keeps the vision
+    tower frozen (``exclude_vision_encoder``). Every other model, and a model of that type holding a
+    ``DummyVisionForwardMixin`` module, is left as it is.
+    """
+    if not isinstance(model, nn.Module):
+        return
+    base = _unwrap_peft_model(model)
+    model_type = getattr(getattr(base, "config", None), "model_type", None)
+    if model_type not in _MEDIA_TRAINING_NEEDS_FROZEN_VISION_MODEL_TYPES or has_dummy_vision_forward(base):
+        return
+    vision = get_vision_encoder(base)
+    if vision is None or not any(parameter.requires_grad for parameter in vision.parameters()):
+        return
+    raise ValueError(
+        f"full-parameter media training of {model_type} is not supported: its forward runs the vision tower only on "
+        "microbatches with media, so a trainable tower puts ZeRO's gradient reduction out of step across ranks. "
+        "Train it with LoRA (its vision tower stays frozen)."
+    )
+
+
 # A packed text call's row boundaries, as varlen model inputs. A VLM forwards its keyword inputs to the vision tower
 # too, which builds its own boundaries per image and is given them by keyword under flash attention.
 TEXT_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx"})
@@ -189,6 +229,45 @@ def keep_text_varlen_kwargs_out_of(vision_encoder: nn.Module) -> None:
         return args, {key: value for key, value in kwargs.items() if key not in TEXT_VARLEN_KWARGS}
 
     vision_encoder.register_forward_pre_hook(drop_text_boundaries, with_kwargs=True)
+
+
+# Set on every module of a vision tower whose attention stays local: each rank runs its own images whole.
+_LOCAL_ATTENTION_ATTR = "_arctic_local_attention"
+
+
+def keep_attention_local_in(vision_encoder: nn.Module) -> None:
+    """Route the attention calls of ``vision_encoder``'s modules to Transformers' stock kernel.
+
+    DeepSpeed's Ulysses registration replaces the core implementation's entry in ``ALL_ATTENTION_FUNCTIONS`` (its
+    instance mapping) rather than registering a name of its own, so every module that names that implementation, a
+    composite model's vision tower included, would gather heads across the sequence-parallel group and ask for text
+    ``position_ids``. Before each call of the vision tower, the entry its config names becomes a dispatcher that sends
+    that tower's modules to the stock kernel (the class mapping) and every other module to whatever the entry held.
+    """
+    for module in vision_encoder.modules():
+        setattr(module, _LOCAL_ATTENTION_ATTR, True)
+    name = getattr(getattr(vision_encoder, "config", None), "_attn_implementation", None)
+    if not isinstance(name, str):
+        return
+
+    def install(_module, _args, _kwargs):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from transformers.modeling_utils import AttentionInterface
+
+        stock = AttentionInterface._global_mapping.get(name)
+        current = ALL_ATTENTION_FUNCTIONS[name] if name in ALL_ATTENTION_FUNCTIONS else None
+        if stock is None or current is None or current is stock or getattr(current, _LOCAL_ATTENTION_ATTR, False):
+            return None
+
+        def dispatch(module, *args, **kwargs):
+            attention = stock if getattr(module, _LOCAL_ATTENTION_ATTR, False) else current
+            return attention(module, *args, **kwargs)
+
+        setattr(dispatch, _LOCAL_ATTENTION_ATTR, True)
+        ALL_ATTENTION_FUNCTIONS[name] = dispatch
+        return None
+
+    vision_encoder.register_forward_pre_hook(install, with_kwargs=True)
 
 
 # Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.

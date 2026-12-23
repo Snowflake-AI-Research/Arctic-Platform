@@ -112,6 +112,15 @@ def _hf_model_type_for_load(ctx: LoaderContext, config=None) -> str:
     return ctx.hf_model_type
 
 
+def _reject_gemma3_flash_media(_module, args, kwargs) -> None:
+    for name, position in (("pixel_values", 1), ("token_type_ids", 5), ("mm_encoder_outputs", 9)):
+        if kwargs.get(name) is not None or (len(args) > position and args[position] is not None):
+            raise ValueError(
+                "Gemma3 Flash Attention is supported for text-only training; "
+                "use attn_implementation='sdpa' for image inputs or token_type_ids"
+            )
+
+
 @functools.lru_cache(maxsize=1)
 def _get_qwen3_5_vlm_model_class():
     """Stock ``Qwen3_5Model`` mixed with ``DummyVisionForwardMixin`` for ZeRO media-job lockstep."""
@@ -142,6 +151,7 @@ def _attach_vlm_media_support(model) -> None:
     """Attach media runtime hooks (varlen boundary stripping, dummy vision forward) to a loaded HF VLM."""
     from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
     from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+    from arctic_platform.model.implementations.moe.vlm import keep_attention_local_in
     from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
 
     config = getattr(model, "config", None)
@@ -152,6 +162,7 @@ def _attach_vlm_media_support(model) -> None:
     vision = get_vision_encoder(model)
     if vision is not None:
         keep_text_varlen_kwargs_out_of(vision)
+        keep_attention_local_in(vision)
 
     if model_type == "qwen3_5":
         inner = getattr(model, "model", None)
@@ -211,12 +222,24 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
     model_cls = (
         AutoModelForImageTextToText if model_type and media_spec_for(model_type) is not None else AutoModelForCausalLM
     )
+    attn_implementation: str | dict[str, str] | None = ctx.spec.attn_implementation
+    gemma3_text_flash = model_type == "gemma3" and attn_implementation in (
+        "flash_attention_2",
+        "flash_attention_3",
+        "flash_attention_4",
+    )
+    if gemma3_text_flash:
+        # Flash Attention cannot preserve Gemma3's bidirectional image mask.
+        assert isinstance(attn_implementation, str)
+        attn_implementation = {"": "sdpa", "text_config": attn_implementation, "vision_config": "sdpa"}
     model = model_cls.from_pretrained(
         ctx.spec.model_path_or_name,
-        attn_implementation=ctx.spec.attn_implementation,
+        attn_implementation=attn_implementation,
         dtype=ctx.spec.dtype,
         **kwargs,
     )
+    if gemma3_text_flash:
+        model.model.register_forward_pre_hook(_reject_gemma3_flash_media, with_kwargs=True)
     _attach_vlm_media_support(model)
     if model.config.model_type == "qwen3":
         from transformers.loss.loss_utils import ForCausalLMLoss
@@ -232,4 +255,10 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         )
 
         configure_transformers_sequence_parallel_model(model, groups["sp_group"], fp32_beta=options.fp32_parity)
+    else:
+        from arctic_platform.model.implementations.gpu.sp.gated_delta_net import (
+            apply_gated_delta_net_prefix_continuation,
+        )
+
+        apply_gated_delta_net_prefix_continuation(model)
     return LoadedModel(model=model)

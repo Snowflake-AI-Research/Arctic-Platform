@@ -15,7 +15,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from arctic_platform.inference.server.config import ModelConfig
 from arctic_platform.inference.server.scheduler import Scheduler, WORKER_MAX_CONCURRENCY
 from arctic_platform.inference.server.token_prompts import compact_token_tensor, is_token_tensor
-from arctic_platform.inference.server.worker import InferenceWorker
+from arctic_platform.inference.server.worker import InferenceWorker, ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY
 
 logger = logging.getLogger("arctic_platform.inference.server")
 
@@ -35,12 +35,30 @@ def _failed_worker_indices(results: list[Any]) -> list[int]:
     return [i for i, result in enumerate(results) if _worker_result_failed(result)]
 
 
+def _exception_message(error: Exception) -> str:
+    """A worker's exception, its last line (``Type: message``) first.
+
+    A Ray task error's text is the worker's whole traceback with the raise at the end; callers keep only the head of
+    a failure (dss cuts it to 500 characters), so the cause leads and the traceback follows.
+    """
+    text = str(error)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return text
+    return f"{lines[-1]} -- {text}"
+
+
+def _w13_layout_kwargs(w13_layout: str | None) -> dict[str, str]:
+    """``w13_layout`` as a keyword only when the sender declares one, so workers that predate it keep their calls."""
+    return {} if w13_layout is None else {"w13_layout": w13_layout}
+
+
 def _worker_error_messages(results: list[Any], indices: list[int]) -> list[str]:
     messages: list[str] = []
     for idx in indices:
         result = results[idx]
         if isinstance(result, Exception):
-            messages.append(str(result))
+            messages.append(_exception_message(result))
         elif isinstance(result, dict):
             messages.append(str(result.get("message") or result.get("reason") or result))
         else:
@@ -148,11 +166,12 @@ class ReplicaPool:
     requests to them.
 
     Args:
-        worker_cls: Ray actor class for inference workers.
+        worker_cls: Inference worker class, run as a Ray actor. A plain class
+            is wrapped with ``ray.remote``; anything else is used as is.
     """
 
     def __init__(self, worker_cls=InferenceWorker) -> None:
-        self._worker_cls = worker_cls
+        self._worker_cls = ray.remote(worker_cls) if inspect.isclass(worker_cls) else worker_cls
         self._prefix_routing = os.environ.get(
             "ARCTIC_PREFIX_ROUTING_DISABLED", ""
         ).lower() not in ("1", "true", "yes")
@@ -183,6 +202,7 @@ class ReplicaPool:
         # pool stays asleep, so ``sleep`` still has engine memory to free.
         self._weights_staged = False
         self._synced_lora_name: str | None = None
+        self._router_replay_send_while_generating = False
         # Cross-node placement group for a pod-spanning engine, built and
         # owned by the caller (dss-platform) and threaded in via initialize().
         # When set, this pool runs the multi-node path: a single 0-GPU
@@ -580,6 +600,8 @@ class ReplicaPool:
             async with semaphore:
                 started.add(idx)
                 try:
+                    if self._router_replay_send_while_generating:
+                        await _await_maybe(worker.close_router_replay.remote())
                     return await _await_maybe(worker.shutdown.remote())
                 except Exception as exc:
                     logger.warning("Worker %d shutdown failed: %r", idx, exc)
@@ -739,7 +761,12 @@ class ReplicaPool:
                 logger.info("Initializing worker %d/%d (slot %d of %d in its "
                             "pod)", worker_idx + 1, n, slot, count)
                 worker_env = self._worker_env(slot, count, extra_env, replica_idx=worker_idx)
-                refs.append(worker.initialize.remote(engine_kwargs, worker_env, self._model_id))
+                worker_kwargs = engine_kwargs
+                profile = getattr(self._config, "engine_step_profile", None)
+                # First start of replica 0 only: a replacement or added replica is never profiled.
+                if worker_idx == 0 and profile is not None:
+                    worker_kwargs = {**engine_kwargs, "engine_step_profile": profile.model_dump()}
+                refs.append(worker.initialize.remote(worker_kwargs, worker_env, self._model_id))
                 if stagger_s > 0 and offset + 1 < len(batch):
                     await asyncio.sleep(stagger_s)
             await asyncio.gather(*refs)
@@ -819,6 +846,9 @@ class ReplicaPool:
         )
 
         self._config = config
+        self._router_replay_send_while_generating = engine_kwargs.get(
+            ROUTER_REPLAY_SEND_WHILE_GENERATING_ENGINE_KEY, False
+        )
         self._model_id = model_id
         self._engine_pg = placement_group
         self._colocate_pgs = placement_groups
@@ -1317,6 +1347,18 @@ class ReplicaPool:
         worker = await self._scheduler.wait_for_schedulable_worker(timeout)
         return await worker.media_modalities.remote()
 
+    async def weight_export_layout(
+        self, model_id: str | None = None, *, timeout: float = 600.0
+    ) -> str | None:
+        """The export layout a trainer's full-weight sync to this pool should use (see
+        ``InferenceWorker.weight_export_layout``), asked of one schedulable worker as ``media_modalities`` is:
+        every replica serves the same model with the same precision."""
+        self._check_model_id(model_id)
+        if self._scheduler is None:
+            raise RuntimeError("ReplicaPool not initialized")
+        worker = await self._scheduler.wait_for_schedulable_worker(timeout)
+        return await worker.weight_export_layout.remote()
+
     # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
@@ -1528,19 +1570,21 @@ class ReplicaPool:
     ) -> dict[str, Any]:
         if self._workers is None:
             raise RuntimeError("ReplicaPool not initialized")
-        results = await asyncio.gather(
-            *[
-                worker.init_router_replay.remote(
-                    master_addr=master_addr,
-                    master_port=master_port,
-                    rank=rank_offset + idx,
-                    world_size=world_size,
-                    is_server=is_server and idx == 0,
-                )
-                for idx, worker in enumerate(self._workers)
-            ],
-            return_exceptions=True,
-        )
+        # Reinitializing closes the communicator a send may still be using.
+        async with self._lock:
+            results = await asyncio.gather(
+                *[
+                    worker.init_router_replay.remote(
+                        master_addr=master_addr,
+                        master_port=master_port,
+                        rank=rank_offset + idx,
+                        world_size=world_size,
+                        is_server=is_server and idx == 0,
+                    )
+                    for idx, worker in enumerate(self._workers)
+                ],
+                return_exceptions=True,
+            )
         return {
             "n_replicas": len(self._workers),
             "workers": [
@@ -1593,6 +1637,12 @@ class ReplicaPool:
             raise RuntimeError(f"Failed to send router replay: inference workers {dead} died")
         # A scheduler or engine that was already paused stays paused: it
         # belongs to a sleeping pool or a failed weight sync, resume or sleep.
+        if self._router_replay_send_while_generating:
+            # Each engine sends, off its event loop, a snapshot of host-memory captures never written in place.
+            return await asyncio.gather(
+                *[worker.send_router_replay.remote() for worker in self._workers],
+                return_exceptions=True,
+            )
         owns_pause = not scheduler.paused
         scheduler.pause()
         try:
@@ -1650,10 +1700,11 @@ class ReplicaPool:
     async def close_router_replay(self) -> dict[str, Any]:
         if self._workers is None:
             return {"status": "no_workers"}
-        results = await asyncio.gather(
-            *[worker.close_router_replay.remote() for worker in self._workers],
-            return_exceptions=True,
-        )
+        async with self._lock:
+            results = await asyncio.gather(
+                *[worker.close_router_replay.remote() for worker in self._workers],
+                return_exceptions=True,
+            )
         return {
             "n_replicas": len(self._workers),
             "workers": [
@@ -1678,11 +1729,13 @@ class ReplicaPool:
         master_addr: str | None = None,
         master_port: int | None = None,
         world_size: int | None = None,
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         """Receive weights from sender(s) and load into all replicas.
 
         Accepts either ``groups`` or legacy flat fields (``master_addr``,
-        ``master_port``, ``world_size``).  The *strategy* controls how
+        ``master_port``, ``world_size``). ``w13_layout`` is the sender's layout of fused expert gate/up rows (see
+        ``WeightSyncExtension.sync_weights``). The *strategy* controls how
         in-flight requests are handled:
 
           - **pause**: pause scheduler admission, pause vLLM generation,
@@ -1790,6 +1843,7 @@ class ReplicaPool:
                             gcfg["master_addr"], gcfg["master_port"],
                             gcfg["rank_offset"], gcfg["world_size"],
                             bucket_size, engine_only, direct_mode, reverse,
+                            **_w13_layout_kwargs(w13_layout),
                         )
                     )
 
@@ -1982,8 +2036,12 @@ class ReplicaPool:
         engine_only: bool = False,
         model_id: str | None = None,
         weight_format: str = "vllm",
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
-        """Join one NCCL broadcast group (rank 0 = trainer) and load weights into all replicas."""
+        """Join one NCCL broadcast group (rank 0 = trainer) and load weights into all replicas.
+
+        ``w13_layout`` is the sender's layout of fused expert gate/up rows (see
+        ``WeightSyncExtension.sync_weights_broadcast``)."""
         def build_tasks(n, tp, world_size):
             return [
                 worker.sync_weights_broadcast.remote(
@@ -1993,6 +2051,7 @@ class ReplicaPool:
                     bucket_size=bucket_size,
                     engine_only=engine_only,
                     weight_format=weight_format,
+                    **_w13_layout_kwargs(w13_layout),
                 )
                 for i, worker in enumerate(self._workers)
             ]

@@ -18,8 +18,11 @@ for dense Qwen3.5 / Qwen3.8 (``model_type == "qwen3_5"``) loaded via the ``huggi
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
+import torch.nn.functional as F
 import transformers.models.qwen3_5.modeling_qwen3_5 as hf_qwen3_5
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
@@ -34,6 +37,10 @@ from arctic_platform.model import build_model
 from arctic_platform.model.implementations.moe.vlm import TEXT_VARLEN_KWARGS
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 from arctic_platform.model.implementations.moe.vlm import set_media_job
+from arctic_platform.model.implementations.qwen35.model_builder import _patch_qwen3_5_linear_attn_varlen
+from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    torch_chunk_gated_delta_rule,
+)
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loaders.huggingface import load_huggingface
 from arctic_platform.model.patches.utils import transformer_layers
@@ -94,6 +101,85 @@ def _vlm_config(*, spatial_merge_size: int = 1) -> Qwen3_5Config:
         vision_start_token_id=VISION_START_ID,
         vision_end_token_id=VISION_END_ID,
     )
+
+
+@pytest.mark.parametrize("kernel", ["convolution", "recurrence", "hf-recurrence"])
+@pytest.mark.parametrize("value_heads", [2, 4], ids=["equal-heads", "grouped-heads"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_cpu_varlen_gated_delta_net_bypasses_cuda_kernels(monkeypatch, kernel, value_heads, dtype):
+    def cuda_only_kernel(*args, **kwargs):
+        raise AssertionError("CUDA-only kernel must not receive CPU tensors")
+
+    cuda_only_kernel.__module__ = "fla.ops.gated_delta_rule"
+
+    for cls in (
+        hf_qwen3_5.Qwen3_5GatedDeltaNet,
+        hf_qwen3_5.Qwen3_5DecoderLayer,
+        hf_qwen3_5.Qwen3_5TextModel,
+    ):
+        monkeypatch.setattr(cls, "forward", cls.forward)
+    _patch_qwen3_5_linear_attn_varlen()
+    set_seed(0)
+    config = _vlm_config().text_config
+    config.linear_num_value_heads = value_heads
+    actual = hf_qwen3_5.Qwen3_5GatedDeltaNet(config, layer_idx=0).to(dtype)
+    reference = copy.deepcopy(actual)
+    actual.causal_conv1d_fn = cuda_only_kernel if kernel == "convolution" else None
+    actual.chunk_gated_delta_rule = cuda_only_kernel if kernel == "recurrence" else torch_chunk_gated_delta_rule
+    if kernel == "hf-recurrence":
+        actual.chunk_gated_delta_rule = hf_qwen3_5.torch_chunk_gated_delta_rule
+
+    def reference_packed(hidden):
+        batch, length, _ = hidden.shape
+        mixed = reference.in_proj_qkv(hidden).transpose(1, 2)
+        # Match projection order so BF16 hidden-gradient accumulation rounds identically.
+        z = reference.in_proj_z(hidden).reshape(batch, length, -1, reference.head_v_dim)
+        b = reference.in_proj_b(hidden)
+        a = reference.in_proj_a(hidden)
+        mixed = F.silu(
+            torch.cat(
+                [reference.conv1d(mixed[:, :, start:stop])[:, :, : stop - start] for start, stop in ((0, 4), (4, 9))],
+                dim=-1,
+            )
+        ).transpose(1, 2)
+        query, key, value = torch.split(mixed, [reference.key_dim, reference.key_dim, reference.value_dim], dim=-1)
+        replication = reference.num_v_heads // reference.num_k_heads
+        query = query.reshape(batch, length, reference.num_k_heads, reference.head_k_dim)
+        key = key.reshape(batch, length, reference.num_k_heads, reference.head_k_dim)
+        value = value.reshape(batch, length, reference.num_v_heads, reference.head_v_dim)
+        if replication > 1:
+            query = query.repeat_interleave(replication, dim=2)
+            key = key.repeat_interleave(replication, dim=2)
+        beta = b.sigmoid()
+        g = -reference.A_log.float().exp() * F.softplus(a.float() + reference.dt_bias)
+        pieces = [
+            torch_chunk_gated_delta_rule(
+                query[:, start:stop],
+                key[:, start:stop],
+                value[:, start:stop],
+                g=g[:, start:stop],
+                beta=beta[:, start:stop],
+                use_qk_l2norm_in_kernel=True,
+            )[0]
+            for start, stop in ((0, 4), (4, 9))
+        ]
+        core = torch.cat(pieces, dim=1)
+        z = z.reshape(-1, reference.head_v_dim)
+        core = reference.norm(core.reshape(-1, reference.head_v_dim), z)
+        return reference.out_proj(core.reshape(batch, length, -1))
+
+    hidden = torch.randn(1, 9, config.hidden_size, dtype=dtype, requires_grad=True)
+    reference_hidden = hidden.detach().clone().requires_grad_(True)
+    cu_seqlens = torch.tensor([0, 4, 9], dtype=torch.int32)
+
+    output = actual(hidden, cu_seqlens=cu_seqlens)
+    expected = reference_packed(reference_hidden)
+    torch_assert_equal(output, expected)
+    output.square().sum().backward()
+    expected.square().sum().backward()
+    torch_assert_equal(hidden.grad, reference_hidden.grad)
+    for name, parameter in actual.named_parameters():
+        torch_assert_equal(parameter.grad, reference.get_parameter(name).grad)
 
 
 def _save_tiny_vlm(
@@ -284,6 +370,40 @@ def test_load_huggingface_loads_qwen3_5_vlm_with_media_support(tmp_path):
     assert isinstance(model.model, DummyVisionForwardMixin)
     assert getattr(model, "_takes_packed_row_boundaries", False) is True
     assert getattr(model.model.language_model, "_arctic_fp32_parity", False) is True
+
+
+def test_vision_attention_stays_local_when_ulysses_replaces_the_core_kernel(tmp_path):
+    # DeepSpeed's Ulysses registration overrides the core implementation's ALL_ATTENTION_FUNCTIONS entry, and its
+    # wrapper asks every call for text position_ids, which the vision tower never passes.
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    from transformers.modeling_utils import AttentionInterface
+
+    _save_tiny_vlm(tmp_path)
+    spec = ModelSpec(
+        model_path_or_name=str(tmp_path),
+        loader="huggingface",
+        dtype="float32",
+        attn_implementation="sdpa",
+        loader_options={"fp32_parity": False},
+    )
+    model = build_model(spec).model.eval()
+    stock = AttentionInterface._global_mapping["sdpa"]
+    calls = []
+
+    def ulysses_stand_in(module, *args, **kwargs):
+        assert "position_ids" in kwargs, "Ulysses SP requires position_ids in every forward() call"
+        calls.append(type(module).__name__)
+        return stock(module, *args, **kwargs)
+
+    ALL_ATTENTION_FUNCTIONS["sdpa"] = ulysses_stand_in
+    try:
+        for row in _rows(model)[:2]:
+            _direct_logprobs(model, row)
+    finally:
+        del ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+    assert calls
+    assert all("Vision" not in name for name in calls)
 
 
 def test_load_huggingface_keeps_text_only_qwen3_5_text_on_causal_lm(tmp_path):

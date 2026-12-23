@@ -14,7 +14,7 @@ from arctic_platform.inference.server.chat import (
     resolve_chat_model,
     without_tool_parser,
 )
-from arctic_platform.inference.server.worker import _validate_muse_spark_sampling
+from arctic_platform.inference.server.engine_builder import _validate_muse_spark_sampling
 
 
 _MARKERS = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]

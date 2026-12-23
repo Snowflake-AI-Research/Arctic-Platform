@@ -65,13 +65,14 @@ _NON_VLLM_ENGINE_KEYS = frozenset({
     "router_replay_max_cache_bytes",
     "router_replay_cache_device",
     "router_replay_staging_bytes",
+    "router_replay_send_while_generating",
 })
 
 # Values meaning "the operator did not ask for this". A ModelConfig default
 # that vLLM rejects is dropped when it holds one of these; anything else is a
 # real request we cannot honour, so it raises. See _strip_kwargs_vllm_rejects.
 # "{}" is here for forest_cascade_attn_configs, whose documented default means
-# "all backend defaults" and which worker.py itself pops on the non-Arctic path.
+# "all backend defaults" and which engine_builder._prepare pops on the non-Arctic path.
 _UNSET_LIKE = (None, False, 0, "", "{}")
 
 # Root of the derived image cache. The default is a cluster fact rather than a
@@ -2935,14 +2936,14 @@ def _joint_hit(agents: list[Any], paths: _ImagePaths,
 def _is_address_in_use(exc: BaseException) -> bool:
     """Whether ``exc`` is CRIU failing to rebind a port still in ``TIME_WAIT``.
 
-    Two probes, because the failure can arrive in two shapes. ``worker.py``'s
+    Two probes, because the failure can arrive in two shapes. ``engine_builder``'s
     helper walks ``__cause__`` / ``__context__`` / exception groups for a real
     ``OSError``, which covers the chained case; but the ``Instance`` reports a
     worker-side failure as ``RuntimeError("command 'criu_restore' failed: ...")``
     carrying CRIU's stderr as *text*, with nothing to walk. Match the string too.
     """
     with contextlib.suppress(Exception):
-        from arctic_platform.inference.server.worker import _is_address_in_use_error
+        from arctic_platform.inference.server.engine_builder import _is_address_in_use_error
         if _is_address_in_use_error(exc):
             return True
     return "address already in use" in str(exc).lower()

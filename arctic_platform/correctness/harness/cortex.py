@@ -184,7 +184,6 @@ class CortexTrainingConfig(ReviewedClientConfig):
                 not isinstance(self.backend, CortexConfig)
                 or not self.training_gpus
                 or self.sampling_gpus
-                or self.log_prob_gpus
                 or self.source_checkpoint_info is not None
             ):
                 raise ValueError("initial training model directory requires training-only local Cortex")
@@ -234,10 +233,9 @@ class CortexTrainingConfig(ReviewedClientConfig):
                 raise ValueError("explicit inference pipeline parallelism requires a positive integer")
             expected_gpus = self.inference_tensor_parallel_size * pipeline
             if replicas is None:
-                allocations = (self.sampling_gpus, self.log_prob_gpus)
-                if not any(allocations) or any(size not in (0, expected_gpus) for size in allocations):
+                if self.sampling_gpus != expected_gpus:
                     raise ValueError("inference allocation must equal tensor times pipeline parallelism")
-            elif self.sampling_gpus != replicas * expected_gpus or self.log_prob_gpus not in (0, expected_gpus):
+            elif self.sampling_gpus != replicas * expected_gpus:
                 raise ValueError("sampling allocation must equal replicas times tensor times pipeline parallelism")
             tensor = self.sampling.vllm.get("tensor_parallel_size")
             if type(tensor) is not int or tensor != self.inference_tensor_parallel_size:
@@ -669,7 +667,7 @@ def distribute_local_fixture(spec: TestSpec, admission: dict, *, timeout_s: floa
 
 LOCAL_NATIVE_FORWARD_ENV = "ARCTIC_CORRECTNESS_LOCAL_NATIVE_FORWARD"
 LOCAL_CHECKPOINT_BRIDGE_ENV = "ARCTIC_CORRECTNESS_LOCAL_CHECKPOINT_BRIDGE"
-_NATIVE_ROLES = {"training": "training", "sampling": "sampling", "log_prob": "log_probability"}
+_NATIVE_ROLES = {"training": "training", "sampling": "sampling"}
 
 
 class _LocalLoadRoute(_Route):
@@ -832,6 +830,8 @@ class CorrectnessCortexTransport(CortexTransport):
 
         session = await self._local_session()
         # Auth headers go on each request, as in `_send`: the two share one session.
+        # No refresh-and-retry here: this path runs only against the local gateway
+        # (require_local_cortex_gateway), which sends no credentials that can expire.
         headers = {**(kwargs.pop("headers", None) or {}), **self._auth_headers()}
         async with session.request(
             method,
@@ -854,8 +854,6 @@ class CorrectnessCortexTransport(CortexTransport):
         required = []
         if client_config.gpus_for("training") > 0:
             required.append("/forward")
-        if client_config.gpus_for("log_prob") > 0:
-            required.append("/log-probs")
         if self._native_checkpoint_bridge:
             required.extend(("/correctness/save-checkpoint", "/correctness/load-checkpoint"))
         for path in required:
@@ -920,7 +918,7 @@ class CorrectnessCortexTransport(CortexTransport):
         if self.job_id is None or binding is None:
             raise ValueError("local native request must target this client's owned child job")
         role, child = binding
-        allowed = {"training"} if request.op in {"forward", "save", "load-checkpoint"} else {"log_prob", "sampling"}
+        allowed = {"training"} if request.op in {"forward", "save", "load-checkpoint"} else {"sampling"}
         if role not in allowed:
             raise ValueError(f"local native {request.op} cannot target a {role} child job")
         if request.op == "save":

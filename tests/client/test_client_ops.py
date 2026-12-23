@@ -38,6 +38,7 @@ from arctic_platform.client import JobHandles
 from arctic_platform.client import OnPremConfig
 from arctic_platform.client import Request
 from arctic_platform.client import Transport
+from arctic_platform.client import UniversalConversionConfig
 from arctic_platform.client import base as base_module
 from arctic_platform.client import requests as cluster_requests
 from arctic_platform.client import unresolved_ops
@@ -169,6 +170,21 @@ class TestOpMapping:
         assert req.op == "load-checkpoint"
         assert req.job_id == TRAINING
         assert req.body == {"path": "/tmp/x", "step": 2, "checkpoint_id": None, "source_job_id": None}
+
+    def test_load_checkpoint_universal_resize_is_on_prem_only(self, client):
+        _call(client, "load_checkpoint", path="/tmp/x", universal_checkpoint_resize=True)
+        assert _last(client).body["universal_checkpoint_resize"] is True
+        with pytest.raises(ValueError, match="training_config.universal_checkpoint_resize"):
+            _call(client, "load_checkpoint", checkpoint_id="cp_1", universal_checkpoint_resize=True)
+
+    def test_load_checkpoint_sends_the_converter_worker_counts_of_the_config(self, client):
+        _call(client, "load_checkpoint", path="/tmp/x", universal_checkpoint_resize=True)
+        assert "universal_checkpoint_conversion" not in _last(client).body
+        client.config.training.universal_conversion = UniversalConversionConfig(merge_workers=4)
+        _call(client, "load_checkpoint", path="/tmp/x", universal_checkpoint_resize=True)
+        assert _last(client).body["universal_checkpoint_conversion"] == {"merge_workers": 4}
+        _call(client, "load_checkpoint", path="/tmp/x")
+        assert "universal_checkpoint_conversion" not in _last(client).body
 
     def test_generate_targets_sampling_and_unwraps_results(self, client):
         """generate -> sampling job; returns the 'results' list."""
@@ -725,6 +741,31 @@ class TestCortexModelOptions:
         training = cfg._cortex_training_sub_job()["training_config"]
         assert "model_options" not in training
         assert "prime_rl" not in training
+
+
+class TestCortexRejectsLogProb:
+    """Cortex has no log-prob sub-job: the config refuses one before CreateJob would."""
+
+    @pytest.mark.parametrize("fields", [dict(log_prob_gpus=1), dict(log_prob_job_id="job-1:log_probability:0")])
+    def test_log_prob_is_refused(self, fields):
+        from arctic_platform.client import CortexConfig
+
+        with pytest.raises(ValueError, match="Cortex has no log-prob sub-job; set log_prob_gpus=0"):
+            ArcticClientConfig(
+                model_name="m", training_gpus=1, backend=CortexConfig(base_url="https://x", pat="y"), **fields
+            )
+
+    def test_to_cortex_sends_no_log_probability_sub_job(self):
+        from arctic_platform.client import CortexConfig
+
+        cfg = ArcticClientConfig(
+            model_name="m", training_gpus=1, sampling_gpus=1, backend=CortexConfig(base_url="https://x", pat="y")
+        )
+        assert [sub["job_type"] for sub in cfg.to_cortex()] == ["sampling", "training"]
+
+    def test_on_prem_keeps_its_log_prob_engine(self):
+        cfg = ArcticClientConfig(model_name="m", training_gpus=1, log_prob_gpus=1)
+        assert cfg.to_onprem("log_prob")["job_type"] == "log_prob"
 
 
 class TestCortexNoopOffload:

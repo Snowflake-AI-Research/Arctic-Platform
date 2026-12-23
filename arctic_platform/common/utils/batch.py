@@ -14,14 +14,29 @@
 # limitations under the License.
 
 import os
+from collections.abc import Mapping
 from typing import Any
 
 # import itertools
 import torch
 
 from arctic_platform.common.registry import is_declared_summed_metric
+from arctic_platform.common.training_metrics import fold_metric_pairs
 
 from .server_models import resolve_parallelism_degree
+
+
+def contains_media(batch_data: Any) -> bool:
+    """Whether a batch or a list of microbatches contains media leaves."""
+    from arctic_platform.common.packing import MEDIA_BYTES_KEYS
+    from arctic_platform.common.packing import registered_media_keys
+
+    if isinstance(batch_data, list):
+        return any(contains_media(microbatch) for microbatch in batch_data)
+    if not isinstance(batch_data, Mapping):
+        return False
+    keys = registered_media_keys() | set(MEDIA_BYTES_KEYS.values())
+    return any(batch_data.get(key) is not None for key in keys)
 
 
 def dp_sp_world_size(world_size: int, sp_size: int = 1) -> int:
@@ -618,21 +633,7 @@ def combine_metric_shards(shards_list: list[dict]) -> dict:
     out: dict = {}
     # First, fold any paired ``.sum`` / ``.tokens`` keys into their base name
     # as a token-weighted global mean.
-    paired_bases: set[str] = set()
-    for k in numeric_totals:
-        if k.endswith(_METRIC_PAIR_SUM_SUFFIX):
-            base = k[: -len(_METRIC_PAIR_SUM_SUFFIX)]
-            tokens_key = base + _METRIC_PAIR_TOKENS_SUFFIX
-            if tokens_key in numeric_totals:
-                paired_bases.add(base)
-
-    for base in paired_bases:
-        sum_total = numeric_totals[base + _METRIC_PAIR_SUM_SUFFIX]
-        tokens_total = numeric_totals[base + _METRIC_PAIR_TOKENS_SUFFIX]
-        # Empty mini-batch (no valid tokens) is logged as 0.0; downstream
-        # reducers (np.mean / np.sum across the 4 mini-batches in the verl
-        # mini-batch loop) handle that case naturally.
-        out[base] = (sum_total / tokens_total) if tokens_total > 0 else 0.0
+    paired_bases = fold_metric_pairs(shards_list, out)
 
     # Then carry over any non-paired numeric keys as a simple mean across
     # the shards that contributed (matches the common case where a metric

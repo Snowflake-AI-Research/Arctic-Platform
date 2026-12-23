@@ -22,7 +22,6 @@ sys.modules['vllm.v1.engine.exceptions'].EngineDeadError = type('EngineDeadError
 sys.modules['vllm.v1.metrics.loggers'].StatLoggerBase = object
 for name in ('SchedulerStats', 'IterationStats', 'MultiModalCacheStats'):
     setattr(sys.modules['vllm.v1.metrics.stats'], name, object)
-sys.modules['ray'].remote = lambda cls: cls
 package = types.ModuleType('arctic_platform.inference.server')
 package.__path__ = [str(ROOT / 'arctic_platform/inference/server')]
 sys.modules[package.__name__] = package
@@ -33,10 +32,20 @@ NS = types.SimpleNamespace
 
 
 class SamplingCounterContract(unittest.TestCase):
+    def test_scheduler_preemptions_are_counted_even_without_iteration_stats(self):
+        collector = metrics.WorkerMetricsCollector(min_interval_s=60)
+        stats = NS(kv_cache_usage=.5, num_running_reqs=1, num_waiting_reqs=0,
+                   spec_decoding_stats=None, num_preempted_reqs=2)
+        iteration = NS(num_generation_tokens=1, prompt_token_stats=NS(computed=0))
+        collector.push_snapshot(stats, iteration)
+        collector.push_snapshot(stats, None)
+        self.assertEqual(collector.totals()['num_preempted_reqs'], 4)
+        self.assertEqual(len(collector.drain_snapshots()), 1)
+
     def test_iteration_totals_survive_thinning_eviction_and_repeated_drains(self):
         collector = metrics.WorkerMetricsCollector(max_snapshots=1, min_interval_s=1)
         metrics._COLLECTORS[0] = collector
-        actor = worker.InferenceWorker.__new__(worker.InferenceWorker)
+        actor = worker.InferenceWorker()
 
         async def drain():
             return actor.drain_metrics()
@@ -44,12 +53,15 @@ class SamplingCounterContract(unittest.TestCase):
         handle = NS(drain_metrics=NS(remote=drain), set_replica_id=NS(remote=lambda _: None))
         sched = scheduler.Scheduler([handle], capacity=1024)
         stats = NS(kv_cache_usage=.5, num_running_reqs=1, num_waiting_reqs=0,
+                   num_preempted_reqs=1,
                    spec_decoding_stats=NS(num_drafts=2, num_draft_tokens=6, num_accepted_tokens=3))
-        iteration = NS(num_preempted_reqs=1, num_generation_tokens=4,
+        iteration = NS(num_generation_tokens=4,
                        prompt_token_stats=NS(computed=0))
-        with patch.object(metrics.time, 'time', side_effect=[100., 100.1, 102.]):
+        with patch.object(metrics.time, 'time', side_effect=[100., 100.1, 102., 102.1]):
             for _ in range(3):
                 collector.push_snapshot(stats, iteration)
+            collector.push_snapshot(NS(kv_cache_usage=.5, num_running_reqs=1, num_waiting_reqs=0,
+                                       num_preempted_reqs=1, spec_decoding_stats=None), None)
         collector.push_snapshot(None, iteration)
         with patch.dict(sys.modules, psutil=None):
             payload = asyncio.run(sched.drain_metrics())
@@ -67,7 +79,7 @@ class SamplingCounterContract(unittest.TestCase):
 
     def test_drain_reports_the_worker_process_tree_rss_and_node_available_memory(self):
         metrics._COLLECTORS[0] = metrics.WorkerMetricsCollector()
-        actor = worker.InferenceWorker.__new__(worker.InferenceWorker)
+        actor = worker.InferenceWorker()
 
         async def drain():
             return actor.drain_metrics()
@@ -88,6 +100,22 @@ class SamplingCounterContract(unittest.TestCase):
         self.assertGreater(memory['process_tree_rss_bytes'], own + (64 << 20))
         self.assertLess(0, memory['node_available_bytes'])
         self.assertLess(memory['node_available_bytes'], psutil.virtual_memory().total)
+
+    def test_profile_is_included_in_one_replica_drain(self):
+        metrics._COLLECTORS[0] = metrics.WorkerMetricsCollector()
+        actor = worker.InferenceWorker()
+        actor._engine_step_profile_files = {'trace.json': b'trace'}
+
+        async def drain():
+            return actor.drain_metrics()
+
+        sched = scheduler.Scheduler([NS(drain_metrics=NS(remote=drain), set_replica_id=NS(remote=lambda _: None))],
+                                    capacity=1)
+        first = asyncio.run(sched.drain_metrics())['replicas'][0]
+        second = asyncio.run(sched.drain_metrics())['replicas'][0]
+        self.assertEqual(first['engine_step_profile'], {'trace.json': b'trace'})
+        self.assertIn('host_memory', first)
+        self.assertNotIn('engine_step_profile', second)
 
     def test_request_metrics_are_serialized_only_when_vllm_supplies_them(self):
         detail = dict(num_draft_tokens=6, num_accepted_draft_tokens=3,

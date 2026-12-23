@@ -177,15 +177,13 @@ class WorkerMetricsCollector:
         scheduler_stats: SchedulerStats | None,
         iteration_stats: IterationStats | None,
     ) -> None:
-        if iteration_stats is not None:
-            with self._spec_lock:
-                self._totals.num_preempted_reqs += iteration_stats.num_preempted_reqs
         if scheduler_stats is None:
             return
         self.num_waiting_reqs = int(scheduler_stats.num_waiting_reqs)
         spec = scheduler_stats.spec_decoding_stats
-        if spec is not None:
-            with self._spec_lock:
+        with self._spec_lock:
+            self._totals.num_preempted_reqs += scheduler_stats.num_preempted_reqs
+            if spec is not None:
                 self._totals.num_drafts += spec.num_drafts
                 self._totals.num_draft_tokens += spec.num_draft_tokens
                 self._totals.num_accepted_tokens += spec.num_accepted_tokens
