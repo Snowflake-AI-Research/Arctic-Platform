@@ -24,7 +24,7 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from arctic_platform.common.cgroup_memory import read_cgroup_memory
+from arctic_platform.debug.cgroup_memory import read_cgroup_memory
 from arctic_platform.model.debug import MemoryDiagnosticsConfig
 from arctic_platform.model.debug import MemoryDiagnosticsMixin
 from arctic_platform.model.debug import memory_diagnostics_config
@@ -236,8 +236,8 @@ def test_shared_memory_settings_accept_debug_and_override_legacy():
 
 
 def test_onprem_nccl_debug_step_reports_without_updating(monkeypatch):
-    from arctic_platform.common import nccl_diagnostics
     from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+    from arctic_platform.debug import nccl_diagnostics
 
     worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
     worker._nccl_debug_enabled = True
@@ -392,7 +392,7 @@ def test_moe_imbalance_counts_each_compiled_call():
 
 
 def test_shared_fault_dump_bounds_fields_and_omits_tensor_values(monkeypatch):
-    from arctic_platform.common import fault_diagnostics as faults
+    from arctic_platform.debug import fault_diagnostics as faults
 
     monkeypatch.setattr(faults, "_thread_stacks", lambda: "stack")
     monkeypatch.setattr(faults, "_output_tail", lambda fd: "x" * (faults.FIELD_BYTES * 2))
@@ -407,8 +407,8 @@ def test_shared_fault_dump_bounds_fields_and_omits_tensor_values(monkeypatch):
 
 
 def test_onprem_fault_dump_is_opt_in_and_preserves_the_error(monkeypatch, caplog):
-    from arctic_platform.common import fault_diagnostics
     from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+    from arctic_platform.debug import fault_diagnostics
 
     worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
     worker.rank, worker.cuda_device, worker._fault_dumps_posted = 0, 0, 0

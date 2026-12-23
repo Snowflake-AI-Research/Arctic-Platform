@@ -27,7 +27,7 @@ from pydantic import Field
 from pydantic import StrictBool
 from pydantic import StrictInt
 
-from arctic_platform.common.cgroup_memory import read_cgroup_memory
+from arctic_platform.debug.cgroup_memory import read_cgroup_memory
 from arctic_platform.model.implementations.debug.config import training_debug_config
 
 

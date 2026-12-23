@@ -49,7 +49,7 @@ def _exercise_oom():
     import torch
     import torch.distributed as dist
 
-    from arctic_platform.common.nccl_diagnostics import all_reduce_bandwidth_test
+    from arctic_platform.debug.nccl_diagnostics import all_reduce_bandwidth_test
 
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)

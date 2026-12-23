@@ -954,7 +954,7 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
             return
         self._fault_dumps_posted += 1
         try:
-            from arctic_platform.common.fault_diagnostics import build_fault_dump
+            from arctic_platform.debug.fault_diagnostics import build_fault_dump
 
             details = build_fault_dump(exc, request, torch_module=torch, device=self.cuda_device)
             logger.error("rank=%s %s fault dump: %s", self.rank, phase, json.dumps(details))
@@ -979,7 +979,7 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
 
     def step(self) -> dict:
         if getattr(self, "_nccl_debug_enabled", False):
-            from arctic_platform.common.nccl_diagnostics import all_reduce_bandwidth_test
+            from arctic_platform.debug.nccl_diagnostics import all_reduce_bandwidth_test
 
             return {"metrics": {"bandwidth": all_reduce_bandwidth_test(self.world_size)}, "batch": {}}
         from arctic_platform import sft_profile
