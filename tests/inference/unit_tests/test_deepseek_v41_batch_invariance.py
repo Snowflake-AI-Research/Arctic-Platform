@@ -21,6 +21,7 @@ def test_one_set_of_indices_in_any_order_sorts_to_one_row():
 def test_the_patch_applies_only_when_requested(monkeypatch):
     attention = pytest.importorskip("vllm.models.deepseek_v41.attention")
     quantization = pytest.importorskip("vllm.models.deepseek_v41.nvidia.quantization")
+    hopper = pytest.importorskip("vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention")
     from vllm.v1.attention.backend import AttentionBackend
 
     monkeypatch.setattr(deepseek, "_APPLIED", False)
@@ -32,10 +33,12 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
     monkeypatch.setenv(deepseek.ENV_VAR, "1")
     monkeypatch.setattr(attention.DeepseekV4Attention, "_sparse_indexer_and_attn", original)
     monkeypatch.setattr(quantization, "GEMV_MAX_ROWS", quantization.GEMV_MAX_ROWS)
+    monkeypatch.setattr(hopper, "sparse_mla", hopper.sparse_mla)
     monkeypatch.setattr(AttentionBackend, "supports_batch_invariance", AttentionBackend.supports_batch_invariance)
     deepseek.ensure_deepseek_v41_batch_invariance()
     assert attention.DeepseekV4Attention._sparse_indexer_and_attn is deepseek._sparse_indexer_and_attn
     assert quantization.GEMV_MAX_ROWS == 0
+    assert getattr(hopper.sparse_mla, "_arctic_pinned", False)
 
     class SparseSwa(AttentionBackend):
         @staticmethod
@@ -48,3 +51,38 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
             return "SOMETHING_ELSE"
 
     assert SparseSwa.supports_batch_invariance() and not Other.supports_batch_invariance()
+
+
+def _stable_topk(logits, starts, ends, k):
+    logits = torch.tensor(logits)
+    out = torch.full((logits.shape[0], k + 2), 7, dtype=torch.int32)
+    deepseek.stable_topk(
+        logits,
+        None if starts is None else torch.tensor(starts, dtype=torch.int32),
+        torch.tensor(ends, dtype=torch.int32),
+        out,
+        k,
+        row_chunk=1,
+    )
+    return out.tolist()
+
+
+def test_tied_scores_go_to_the_lower_position_and_come_out_ascending():
+    logits = [[0.5, 0.9, 0.5, 0.5, 0.1]]
+    assert _stable_topk(logits, None, [5], 3) == [[0, 1, 2, -1, -1]]
+
+
+def test_rows_select_within_their_range_relative_to_its_start():
+    logits = [[9.0, 0.2, 0.8, 0.5, 0.7]]
+    assert _stable_topk(logits, [1], [5], 2) == [[1, 3, -1, -1]]
+
+
+def test_short_rows_fill_with_minus_one():
+    logits = [[0.3, 0.1, 5.0, 5.0]]
+    assert _stable_topk(logits, None, [2], 3) == [[0, 1, -1, -1, -1]]
+
+
+def test_a_masked_candidate_inside_the_row_outranks_columns_outside_it():
+    inf = float("inf")
+    logits = [[1.0, 2.0, -inf, 0.5, 3.0]]
+    assert _stable_topk(logits, [2], [4], 2) == [[0, 1, -1, -1]]

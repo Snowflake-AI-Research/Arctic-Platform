@@ -16,7 +16,7 @@
 """Opt-in: let vLLM's DeepSeek-V4.1 run under ``VLLM_BATCH_INVARIANT=1`` (Hopper).
 
 vLLM refuses batch-invariant mode for the model's sliding-window and sparse MLA attention backends, and with its
-backends allowed three choices still depend on the batch (vLLM's batch-invariant mode already turns off the
+backends allowed four choices still depend on the batch (vLLM's batch-invariant mode already turns off the
 specialized decode kernels, the token-sharded fused projection and the fused MQA top-k):
 
 * the mHC mixes. Up to 256 tokens they run the CuTe DSL kernels, whose result for a row changes with the row count;
@@ -26,9 +26,12 @@ specialized decode kernels, the token-sharded fused projection and the fused MQA
   with the CuTe DSL kernels);
 * the MXFP8 linear layers: an FP8 GEMV up to 24 rows, a BF16 GEMM on the load-time dequantized weights above. Here
   every row count takes the BF16 GEMM;
-* the order of the sparse indexer's top-k. The selected entries are the same in any batch but come out in another
-  order, and the sparse attention accumulates them in that order. Here each row's indices are sorted ascending, the
-  unused (-1) last.
+* the sparse indexer's top-k. Its kernels (cooperative, persistent or per-row, picked by row count) keep different
+  entries among those tied at the k-th score (a repeated passage gives identical compressed keys), and emit the
+  selected entries in another order, which the sparse attention accumulates them in. Here every top-k keeps the
+  highest scores with ties to the lower position, in ascending position order (``stable_topk``);
+* the decode attention (Hopper's sparse MLA) splits each token's keys over as many CTAs as fill the GPU for the
+  step's number of tokens, then merges the partials. Here every token's keys take ``DECODE_SPLITS`` CTAs.
 
 :func:`pin_deepseek_v41_kernels` applies the kernel choices without the opt-in, for the trainer side to call.
 """
@@ -46,12 +49,53 @@ BACKENDS = frozenset(
 )  # fmt: skip
 # K splits of the mHC pre-norm projection at every token count; one of the counts vLLM compiles at startup.
 MHC_SPLITS = 16
+# CTAs per token of the decode sparse MLA: one finishes its row itself, with no partials to merge.
+DECODE_SPLITS = 1
 
 _APPLIED = False
 
 
 def deepseek_v41_batch_invariance_requested() -> bool:
     return os.environ.get(ENV_VAR, "0") == "1"
+
+
+def stable_topk(logits: Any, row_starts: Any, row_ends: Any, topk_indices: Any, topk_tokens: int,
+                row_chunk: int = 1024) -> None:  # fmt: skip
+    """Row ``r``'s ``topk_tokens`` highest logits among columns ``[row_starts[r], row_ends[r])`` (``row_starts`` None:
+    0), ties to the lower column, written to ``topk_indices[r]`` relative to the row start in ascending order, ``-1``
+    past the row's length. Rows go ``row_chunk`` at a time, bounding the sort's workspace."""
+    import torch
+
+    rows, columns = logits.shape
+    k = min(topk_tokens, columns)
+    column = torch.arange(columns, device=logits.device)
+    position = torch.arange(k, device=logits.device)
+    lowest = torch.finfo(torch.float32).min
+    top = torch.iinfo(torch.int64).max
+    for lo in range(0, rows, row_chunk):
+        hi = min(rows, lo + row_chunk)
+        ends = row_ends[lo:hi].long()[:, None]
+        starts = torch.zeros_like(ends) if row_starts is None else row_starts[lo:hi].long()[:, None]
+        valid = (column >= starts) & (column < ends)
+        # A valid -inf (a masked candidate) still ranks above every column outside the row.
+        scores = logits[lo:hi].float().clamp(min=lowest).masked_fill(~valid, float("-inf"))
+        chosen = torch.sort(scores, dim=1, descending=True, stable=True).indices[:, :k]
+        chosen = torch.where(position < ends - starts, chosen, top).sort(dim=1).values
+        out = topk_indices[lo:hi]
+        out.fill_(-1)
+        out[:, :k] = torch.where(chosen == top, -1, chosen - starts).to(out.dtype)
+
+
+def _forward_prefill(self: Any, logits: Any, row_starts: Any, row_ends: Any, topk_indices: Any,
+                     topk_tokens: int) -> None:  # fmt: skip
+    """``SparseIndexerTopk.forward_prefill`` on ``stable_topk``."""
+    stable_topk(logits, row_starts, row_ends, topk_indices, topk_tokens)
+
+
+def _forward_decode(self: Any, logits: Any, seq_lens: Any, next_n: int, topk_indices: Any, topk_tokens: int,
+                    max_seq_len: int) -> None:  # fmt: skip
+    """``SparseIndexerTopk.forward`` (the decode top-k) on ``stable_topk``."""
+    stable_topk(logits, None, self._row_ends(seq_lens, next_n, logits.shape[0]), topk_indices, topk_tokens)
 
 
 def sort_topk_indices(indices: Any) -> None:
@@ -75,6 +119,20 @@ def _sparse_indexer_and_attn(self: Any, hidden_states: Any, index_q: Any, index_
     self.forward_mqa(q, kv, positions, out)
 
 
+def _pin_decode_splits() -> None:
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper import attention as hopper
+
+    sparse_mla = hopper.sparse_mla
+    if getattr(sparse_mla, "_arctic_pinned", False):
+        return
+
+    def pinned(*args: Any, splits: int | None = None, **kwargs: Any) -> Any:
+        return sparse_mla(*args, splits=DECODE_SPLITS if splits is None else splits, **kwargs)
+
+    pinned._arctic_pinned = True  # type: ignore[attr-defined]
+    hopper.sparse_mla = pinned
+
+
 def pin_deepseek_v41_kernels() -> None:
     """The kernel choices the patched sampler makes, ungated: the trainer's matching forward calls the same kernels."""
     from vllm.model_executor.kernels.mhc import tilelang_kernels
@@ -91,7 +149,12 @@ def pin_deepseek_v41_kernels() -> None:
     warmup.compute_mhc_pre_num_splits = lambda input_size, num_tokens: MHC_SPLITS
     tilelang_kernels.mhc_fused_post_pre_split_config = lambda num_tokens, hidden_size, hc_mult: None
     quantization.GEMV_MAX_ROWS = 0
+    from vllm.model_executor.layers import indexer_topk
+
     attention.DeepseekV4Attention._sparse_indexer_and_attn = _sparse_indexer_and_attn
+    indexer_topk.SparseIndexerTopk.forward_prefill = _forward_prefill
+    indexer_topk.SparseIndexerTopk.forward = _forward_decode
+    _pin_decode_splits()
 
 
 def ensure_deepseek_v41_batch_invariance() -> None:
