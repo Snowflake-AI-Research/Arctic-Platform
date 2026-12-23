@@ -42,10 +42,16 @@ kernels pick their algorithm from the batch:
   D-blocked kernel otherwise, which sum over D in different orders. Here it always runs the blocked kernel;
 * the attention prologue switches to 8-token tiles and a separate q/r launch for chunks of 2048 tokens or more. Here
   every chunk takes 4-token tiles with q/r fused into the K/V launch.
+
+Speed only, same bits: the experts' batch-invariant Humming tuning keeps 8-row tiles up to 304 rows per rank, where
+16-row tiles are 10-19% faster above 192 rows (H200). A tile's row count only changes which rows a block computes, not
+how a row is summed, so the sampler takes 16-row tiles there.
 """
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 from typing import Any
 
@@ -58,6 +64,12 @@ COMBINE_WARPS = 4
 # All-reduces of at least this many elements (about 900 tokens of Inkling-2's 4608-wide stream) reduce-scatter and
 # all-gather; smaller ones gather every rank's partial, which is faster for them at TP 8.
 SCATTER_MIN_ELEMENTS = 4 * 1024 * 1024
+
+# The tuning's first row range on 8-row tiles, the rows above EXPERT_M16_FROM of it that take 16-row tiles, and each
+# projection's pipeline stages there.
+EXPERT_M8_ROWS = 304
+EXPERT_M16_FROM = 192
+EXPERT_M16_STAGES = {"w13": 4, "w2": 5}
 
 _APPLIED = False
 _DATA_GROUP: Any = None
@@ -119,6 +131,41 @@ def attn_res(stack: Any, last: Any, addend: Any, queries: Any, norm_weight: Any,
     )  # fmt: skip
     ops_attn_res._attn_res_kernel[num_q, num_tokens](*args, **meta, BLOCK_D=1024, num_warps=4)
     return out
+
+
+def expert_tuning(name: str, tuning: list) -> list:
+    """A projection's batch-invariant Humming tuning (row ranges ``(lower, upper]`` -> tile config) with 16-row tiles
+    for its first range's rows above ``EXPERT_M16_FROM``; unchanged unless that range is ``(0, EXPERT_M8_ROWS]`` on
+    8-row tiles."""
+    if not tuning or name not in EXPERT_M16_STAGES:
+        return tuning
+    lower, upper, config = tuning[0]
+    if (lower, upper) != (0, EXPERT_M8_ROWS) or config["block_shape"][0] != 8 or config["warp_shape"][0] != 8:
+        return tuning
+    wide = copy.deepcopy(config)
+    wide["block_shape"] = [16, *config["block_shape"][1:]]
+    wide["warp_shape"] = [16, *config["warp_shape"][1:]]
+    wide["num_stages"] = EXPERT_M16_STAGES[name]
+    return [[0, EXPERT_M16_FROM, config], [EXPERT_M16_FROM, EXPERT_M8_ROWS, wide], *tuning[1:]]
+
+
+def _tune_experts() -> None:
+    from vllm.models.inkling2.nvidia.ops import moe_sm90
+
+    init = moe_sm90.HummingExperts.__init__
+    if getattr(init, "_arctic_tuned", False):
+        return
+
+    def tuned_init(self: Any, weights: Any, shapes: Any, nvfp4: bool, *args: Any, **kwargs: Any) -> None:
+        init(self, weights, shapes, nvfp4, *args, **kwargs)
+        if nvfp4:
+            return
+        for name in list(self.tunings):
+            self.tunings[name] = expert_tuning(name, self.tunings[name])
+            self.tuning_strs[name] = json.dumps(self.tunings[name])
+
+    tuned_init._arctic_tuned = True  # type: ignore[attr-defined]
+    moe_sm90.HummingExperts.__init__ = tuned_init
 
 
 class PinnedCombine:
@@ -249,6 +296,7 @@ def ensure_inkling2_batch_invariance() -> None:
         from vllm.v1.attention.backend import AttentionBackend
 
         pin_inkling2_kernels()
+        _tune_experts()
     except ImportError:
         return
     allreduce.Inkling2AllReduceWorkspace.create = classmethod(lambda cls, *args, **kwargs: None)
