@@ -40,13 +40,12 @@ from typing import Any
 
 import torch
 
+from arctic_platform.common.mxfp8 import encode_mxfp8_in_pieces
 from arctic_platform.model.implementations.vllm_aligned.qwen3_5 import LOSS_MASK_KWARG
 from arctic_platform.model.implementations.vllm_aligned.turn_plan import PLAN_KWARG
 
 SUPPORTED_MODEL_TYPES = frozenset({"inkling2"})
 SAMPLER_TENSOR_PARALLEL = 8
-MXFP8_BLOCK = 32
-_FP8_MAX = 448.0
 _KV_PAGE = 256
 _CONV_PAGE = 4
 
@@ -204,28 +203,13 @@ def check_supported_config(config: Any, tensor_parallel: int) -> None:
         raise ValueError("the vLLM-aligned Inkling-2 forward does not cover looped layers")
 
 
-def encode_mxfp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """E4M3 values and UE8M0 block scales (one per :data:`MXFP8_BLOCK` inputs along the last dimension) whose product
-    is ``weight``, for weights decoded from MXFP8: each block takes the smallest power of two that fits its largest
-    magnitude into E4M3, which recovers the checkpoint's values times a power of two, exactly."""
-    blocks = weight.float().unflatten(-1, (-1, MXFP8_BLOCK))
-    amax = blocks.abs().amax(-1, keepdim=True)
-    exponent = torch.ceil(torch.log2(amax / _FP8_MAX)).clamp(-127, 127)
-    exponent = torch.where(amax > 0, exponent, torch.full_like(exponent, -127))
-    values = (blocks * torch.exp2(-exponent)).to(torch.float8_e4m3fn)
-    if not torch.equal(values.float() * torch.exp2(exponent), blocks):
-        raise ValueError(
-            "routed expert weights are not MXFP8 values; the sampler serves the checkpoint's MXFP8 experts"
-        )
-    return values.flatten(-2), (exponent[..., 0] + 127).to(torch.uint8)
-
-
 def humming_experts(w13: torch.Tensor, w2: torch.Tensor, geometry: Inkling2Geometry) -> Any:
     """vLLM's Hopper MXFP8 experts (``HummingExperts``, as ``process_weights_after_loading`` builds them) for the
     experts of ``w13`` ``[E, 2 * intermediate, hidden]`` (gate and up rows interleaved, the checkpoint's layout) and
-    ``w2`` ``[E, hidden, intermediate]``."""
+    ``w2`` ``[E, hidden, intermediate]``, encoded as the MXFP8 weight export encodes them for the sampler. On weights
+    decoded from an MXFP8 checkpoint that encoding is exact, so they also match a sampler still on the checkpoint."""
     ops = _ops()
-    weights = {name: (*encode_mxfp8(w), None) for name, w in (("w13", w13), ("w2", w2))}
+    weights = {name: (*encode_mxfp8_in_pieces(w), None) for name, w in (("w13", w13), ("w2", w2))}
     shapes = ((2 * geometry.intermediate, geometry.hidden), (geometry.hidden, geometry.intermediate))
     return ops.HummingExperts(weights, shapes, False)
 
@@ -857,8 +841,9 @@ def _held_experts(model: Any, index: int, mlp: Any, geometry: Inkling2Geometry) 
     key = tuple((w.data_ptr(), w._version) for w in (w1, w2, w3))
     cached = model._vllm_aligned_experts.get(index)
     if cached is None or cached[0] != key:
+        # Encoded from the held weights, as the MXFP8 weight export encodes them (any training dtype).
         w13 = torch.stack((w1, w3), dim=2).flatten(1, 2)
-        cached = (key, humming_experts(w13.to(torch.bfloat16), w2.to(torch.bfloat16), geometry))
+        cached = (key, humming_experts(w13, w2, geometry))
         model._vllm_aligned_experts[index] = cached
     return cached[1]
 

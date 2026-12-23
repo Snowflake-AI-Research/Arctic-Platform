@@ -24,9 +24,12 @@
 
 ``make-tiny`` writes a small random checkpoint in the official layout (MXFP8 experts) from a real one's tokenizer and
 config, which one node can load for training; ``make-adapter`` a random adapter for ``sample`` and ``score``.
+``make-trained`` moves a checkpoint's experts off the MXFP8 grid as a training step would and writes what the MXFP8
+weight sync serves (the export's encoding), plus the bf16 experts for ``score --experts`` to train with.
 
     python scripts/check_vllm_aligned_inkling2.py make-tiny REAL_MODEL TINY
     python scripts/check_vllm_aligned_inkling2.py make-adapter TINY ADAPTER
+    python scripts/check_vllm_aligned_inkling2.py make-trained TINY TRAINED   # optional: full-weight expert updates
     python scripts/check_vllm_aligned_inkling2.py sample TINY SAMPLES.pt --adapter ADAPTER --text-only
     torchrun --nproc-per-node 8 scripts/check_vllm_aligned_inkling2.py score TINY SAMPLES.pt --adapter ADAPTER
 """
@@ -147,6 +150,29 @@ def make_adapter(model: str, out: str, rank: int) -> None:
     print(f"wrote {len(tensors)} adapter tensors to {out}")
 
 
+def make_trained(model: str, out: str) -> None:
+    import torch
+    from safetensors.torch import load_file
+    from safetensors.torch import save_file
+
+    from arctic_platform.common.mxfp8 import decode_mxfp8
+    from arctic_platform.common.mxfp8 import encode_mxfp8
+
+    shutil.copytree(model, out, dirs_exist_ok=True)
+    tensors = load_file(os.path.join(model, "model.safetensors"))
+    trained, generator = {}, torch.Generator().manual_seed(0)
+    for name in sorted(tensors):
+        if name.endswith(("w13_weight", "w2_weight")) and ".mlp.experts." in name:
+            weight = decode_mxfp8(tensors[name], tensors[name + "_scale"]).to(torch.bfloat16)
+            step = torch.randn(weight.shape, generator=generator) * weight.float().abs().mean() * 0.05
+            weight = (weight.float() + step).to(torch.bfloat16)
+            tensors[name], tensors[name + "_scale"] = encode_mxfp8(weight)
+            trained[name] = weight
+    save_file(tensors, os.path.join(out, "model.safetensors"), metadata={"format": "pt"})
+    save_file(trained, os.path.join(out, "trained_experts.safetensors"))
+    print(f"moved {len(trained)} expert weights off the MXFP8 grid; {out} serves their MXFP8 export")
+
+
 def sample(args: argparse.Namespace) -> None:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import check_vllm_aligned as check
@@ -205,6 +231,8 @@ def score(args: argparse.Namespace) -> None:
                                 attn_implementation="flex_attention", ep_size=world, sp_size=world, sp_group=group,
                                 ep_group=group, options=options).to(device)  # fmt: skip
     inkling2.apply_vllm_aligned_inkling2(model, token_chunk_size=1024, ep_group=group)
+    if args.experts:
+        _load_trained_experts(model, args.experts, rank, world)
     if args.adapter:
         from safetensors.torch import load_file
 
@@ -252,6 +280,25 @@ def score(args: argparse.Namespace) -> None:
     dist.destroy_process_group()
 
 
+def _load_trained_experts(model, path: str, rank: int, world: int) -> None:
+    """This rank's contiguous block of the bf16 experts ``make-trained`` wrote, into the model's w1 / w3 / w2."""
+    import torch
+    from safetensors.torch import load_file
+
+    from arctic_platform.model.implementations.moe.layers.moe import _maybe_to_local
+
+    trained = load_file(path)
+    with torch.no_grad():
+        for index, layer in enumerate(model.model.layers):
+            experts = layer.mlp.experts
+            w1, w2, w3 = (_maybe_to_local(experts.w1), _maybe_to_local(experts.w2), _maybe_to_local(experts.w3))
+            rows = slice(rank * w1.shape[0], (rank + 1) * w1.shape[0])
+            w13 = trained[f"model.llm.layers.{index}.mlp.experts.w13_weight"][rows]
+            w1.copy_(w13[:, 0::2])
+            w3.copy_(w13[:, 1::2])
+            w2.copy_(trained[f"model.llm.layers.{index}.mlp.experts.w2_weight"][rows])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -262,6 +309,9 @@ def main() -> None:
     adapter.add_argument("model")
     adapter.add_argument("out")
     adapter.add_argument("--rank", type=int, default=16)
+    trained = commands.add_parser("make-trained")
+    trained.add_argument("model")
+    trained.add_argument("out")
     sampler = commands.add_parser("sample")
     sampler.add_argument("model")
     sampler.add_argument("out")
@@ -273,11 +323,14 @@ def main() -> None:
     scorer.add_argument("samples")
     scorer.add_argument("--adapter")
     scorer.add_argument("--ep-backend", default="deepep", help="nccl where DeepEP is not installed")
+    scorer.add_argument("--experts", help="make-trained's trained_experts.safetensors: train with those experts")
     args = parser.parse_args()
     if args.command == "make-tiny":
         make_tiny(args.real_model, args.out)
     elif args.command == "make-adapter":
         make_adapter(args.model, args.out, args.rank)
+    elif args.command == "make-trained":
+        make_trained(args.model, args.out)
     elif args.command == "sample":
         sample(args)
     else:

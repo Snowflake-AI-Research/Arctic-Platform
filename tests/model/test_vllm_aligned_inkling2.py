@@ -18,8 +18,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from arctic_platform.common.mxfp8 import decode_mxfp8
+from arctic_platform.common.mxfp8 import encode_mxfp8
 from arctic_platform.model.implementations.inkling2.configuration_inkling2 import Inkling2TextConfig
-from arctic_platform.model.implementations.inkling2.weights import decode_mxfp8
 from arctic_platform.model.implementations.vllm_aligned import inkling2 as ink
 
 
@@ -31,34 +32,17 @@ def _config(**overrides):
     return Inkling2TextConfig(**values)
 
 
-def _mxfp8_weight(*shape):
-    """Weights as AP's loader decodes an MXFP8 checkpoint: E4M3 values times a UE8M0 scale per 32 inputs."""
+@pytest.mark.parametrize("spread", [16.0, 64.0, 400.0])
+def test_the_export_encoding_is_exact_on_checkpoint_weights(spread):
+    """The aligned experts take the MXFP8 export's encoding of the trainer's weights; on weights decoded from the
+    checkpoint it gives back the checkpoint's values, whatever scale the checkpoint chose for a block."""
     torch.manual_seed(0)
-    values = (torch.randn(*shape) * 64).clamp(-448, 448).to(torch.float8_e4m3fn)
-    scales = torch.randint(110, 130, (*shape[:-1], shape[-1] // 32), dtype=torch.uint8)
-    return decode_mxfp8(values, scales).to(torch.bfloat16)
-
-
-def test_mxfp8_reencoding_is_exact():
-    weight = _mxfp8_weight(3, 64, 128)
-    values, scales = ink.encode_mxfp8(weight)
-    assert values.dtype == torch.float8_e4m3fn and scales.dtype == torch.uint8
-    assert scales.shape == (3, 64, 4)
-    assert torch.equal(decode_mxfp8(values, scales).to(torch.bfloat16), weight)
-
-
-def test_an_all_zero_block_reencodes_to_zero():
-    weight = _mxfp8_weight(2, 64)
-    weight[:, :32] = 0
-    values, scales = ink.encode_mxfp8(weight)
-    assert torch.equal(decode_mxfp8(values, scales).to(torch.bfloat16), weight)
-
-
-def test_weights_off_the_mxfp8_grid_are_refused():
-    weight = _mxfp8_weight(2, 64)
-    weight[0, 0] = weight[0, 0] * 1.01 + 1e-3
-    with pytest.raises(ValueError, match="not MXFP8 values"):
-        ink.encode_mxfp8(weight)
+    values = (torch.randn(3, 64, 128) * spread).clamp(-448, 448).to(torch.float8_e4m3fn)
+    scales = torch.randint(110, 130, (3, 64, 4), dtype=torch.uint8)
+    weight = decode_mxfp8(values, scales).to(torch.bfloat16)
+    weight[0, 0, :32] = 0
+    encoded = encode_mxfp8(weight)
+    assert torch.equal(decode_mxfp8(*encoded).to(torch.bfloat16), weight)
 
 
 def test_geometry_splits_heads_and_experts_over_the_sampler_ranks():
