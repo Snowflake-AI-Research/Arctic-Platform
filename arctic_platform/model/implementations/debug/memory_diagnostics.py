@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 import resource
 from typing import Any
 from typing import Mapping
@@ -37,8 +38,12 @@ class MemoryDiagnosticsConfig(BaseModel):
     staged: StrictBool = False
     breakdown: StrictBool = False
     activation_offload: StrictBool = False
+    activation_offload_inventory: StrictBool = False
     flush: StrictBool = False
     host_census: StrictBool = False
+    moe_imbalance: StrictBool = False
+    zero_overflow_scan: StrictBool = False
+    log_path: str | None = None
     snapshot_path: str | None = None
     snapshot_rank: StrictInt = Field(default=0, ge=0)
     snapshot_iters: StrictInt = Field(default=3, ge=1)
@@ -53,6 +58,7 @@ def memory_diagnostics_config(training_config: Mapping[str, Any]) -> MemoryDiagn
 
 
 _DISABLED = MemoryDiagnosticsConfig()
+logger = logging.getLogger(__name__)
 
 
 class MemoryDiagnosticsMixin:
@@ -71,6 +77,12 @@ class MemoryDiagnosticsMixin:
     def _emit_memory_diagnostic(self, message: str) -> None:
         sink = getattr(self, "_memory_diagnostics_sink", None)
         if sink is None:
+            if self.memory_diagnostics.log_path:
+                try:
+                    with open(self.memory_diagnostics.log_path, "a") as handle:
+                        handle.write(message + "\n")
+                except OSError:
+                    logger.warning("could not write memory diagnostics", exc_info=True)
             print(message, flush=True)
         else:
             sink(message)

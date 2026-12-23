@@ -182,6 +182,7 @@ def test_onprem_worker_probes_success_and_failure():
     from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
 
     worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.rank = 0
     events = []
     worker.maybe_mem_before_fwd_bwd = lambda: events.append("before")
     worker.maybe_mem_after_fwd_bwd = lambda: events.append("after")
@@ -214,3 +215,215 @@ def test_cuda_memory_diagnostics_capture_allocations():
     assert any("[cuda-mem] fwd_bwd BEFORE" in x for x in messages)
     assert any("[cuda-mem] fwd_bwd AFTER" in x and "delta_allocated=+" in x for x in messages)
     assert any("[host-mem] fwd_bwd_after" in x for x in messages)
+
+
+def test_shared_memory_settings_accept_debug_and_override_legacy():
+    from arctic_platform.model.debug import nccl_debug_enabled
+    from arctic_platform.model.debug import step_peak_memory_enabled
+    from arctic_platform.model.debug import training_memory_telemetry_enabled
+
+    config = {
+        "step_peak_memory_log": True,
+        "training_memory_telemetry": False,
+        "debug": {"step_peak_memory_log": False, "training_memory_telemetry": True},
+    }
+    assert not step_peak_memory_enabled(config, False)
+    assert training_memory_telemetry_enabled(config, False)
+    with pytest.raises(TypeError):
+        step_peak_memory_enabled({"debug": {"step_peak_memory_log": "false"}}, False)
+    assert nccl_debug_enabled({"debug": {"nccl_debug": True}})
+    assert not nccl_debug_enabled({"nccl_debug": True, "debug": {"nccl_debug": False}})
+
+
+def test_onprem_nccl_debug_step_reports_without_updating(monkeypatch):
+    from arctic_platform.common import nccl_diagnostics
+    from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+
+    worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker._nccl_debug_enabled = True
+    worker.world_size = 2
+    monkeypatch.setattr(nccl_diagnostics, "all_reduce_bandwidth_test", lambda world: f"world={world}")
+    assert worker.step() == {"metrics": {"bandwidth": "world=2"}, "batch": {}}
+    assert worker.forward_backward({}) == {"avg_loss": 0.0, "metrics": {}, "batch": {}}
+
+
+def test_onprem_nccl_debug_initializes_without_loading_a_model(monkeypatch):
+    from arctic_platform.common import deepspeed_worker as mod
+
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.rank, worker.world_size, worker.master_port = 0, 1, 12345
+    monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(mod, "build_model", lambda *args, **kwargs: pytest.fail("model should not load"))
+    assert worker.initialize("localhost", {"job_type": "training", "training_config": {"debug": {"nccl_debug": True}}})
+    assert worker._nccl_debug_enabled
+
+
+def test_zero_overflow_scan_can_be_enabled_and_disabled(monkeypatch):
+    import types
+
+    from arctic_platform.model.implementations.debug.training_diagnostics import configure_zero_overflow_scan
+
+    class Optimizer:
+        @staticmethod
+        def _has_inf_or_nan(_tensor, _index=None):
+            return "original"
+
+    module = types.ModuleType("deepspeed.runtime.zero.stage_1_and_2")
+    module.DeepSpeedZeroOptimizer = Optimizer
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    configure_zero_overflow_scan(True)
+    assert not Optimizer._has_inf_or_nan(torch.tensor([1.0, -2.0]))
+    assert Optimizer._has_inf_or_nan(torch.tensor([float("inf")]))
+    assert Optimizer._has_inf_or_nan(torch.tensor([float("nan")]))
+    assert not Optimizer._has_inf_or_nan(torch.tensor([]))
+    configure_zero_overflow_scan(False)
+    assert Optimizer._has_inf_or_nan(torch.tensor([float("inf")])) == "original"
+
+
+def test_activation_offload_inventory_observes_live_slots():
+    from arctic_platform.model.implementations.debug.training_diagnostics import configure_activation_inventory
+    from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
+
+    model = torch.nn.Linear(2, 2)
+    manager = install_activation_offload(model, keep_last_n=1, use_streams=False, pin_memory_enabled=False)
+    manager._eligible = lambda tensor: True
+    messages = []
+    configure_activation_inventory(model, True, 3, messages.append)
+    first = torch.ones(4)
+    manager.pack(first)
+    manager.pack(torch.ones(4))
+    assert len(messages) == 3
+    assert "rank=3 staged=0 slot=0" in messages[0]
+    assert "rank=3 staged=0 slot=1" in messages[1]
+    assert "rank=3 staged=1 slot=0" in messages[2]
+    assert f"ptr={first.data_ptr():#x}" in messages[2]
+
+
+def test_activation_inventory_failure_does_not_break_offload():
+    from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
+
+    model = torch.nn.Linear(2, 2)
+    manager = install_activation_offload(model, keep_last_n=1, use_streams=False, pin_memory_enabled=False)
+    manager._eligible = lambda tensor: True
+
+    def fail(*args):
+        raise OSError("log is unavailable")
+
+    manager.slot_observer = fail
+    assert manager.pack(torch.ones(4)) == (True, 0)
+    assert manager.pack(torch.ones(4)) == (True, 1)
+    assert manager._slots[0].offloaded
+
+
+def test_deepep_receive_counters_follow_dispatch_and_reset(monkeypatch):
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    from arctic_platform.model.implementations.debug import training_diagnostics as debug
+
+    deep_ep = types.ModuleType("deep_ep")
+    deep_ep.Buffer = object
+    utils = types.ModuleType("deep_ep.utils")
+    utils.EventHandle = utils.EventOverlap = object
+    monkeypatch.setitem(sys.modules, "deep_ep", deep_ep)
+    monkeypatch.setitem(sys.modules, "deep_ep.utils", utils)
+    name = "arctic_platform.model.implementations.moe.distributed._diagnostics_test_deepep"
+    path = Path(__file__).parents[2] / "arctic_platform/model/implementations/moe/distributed/deepep.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    deepep = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, deepep)
+    spec.loader.exec_module(deepep)
+
+    debug.configure_moe_imbalance(True)
+    monkeypatch.setattr(deepep, "_sync_dispatch", lambda handle: None)
+    monkeypatch.setattr(deepep, "permute_tokens", lambda h, i, s, n: (h, s, i, torch.tensor([h.shape[0]])))
+    pending = deepep._PendingDispatchState(
+        hidden_states=torch.ones(3, 2),
+        dispatched_indices=torch.tensor([[0], [0], [0]]),
+        dispatched_scores=torch.ones(3, 1),
+        num_tokens_per_expert=torch.tensor([3]),
+        handle_id=torch.tensor(1),
+        score_before_experts=False,
+    )
+    try:
+        deepep.finalize_dispatch_tokens(pending)
+        deepep.finalize_dispatch_rows(pending)
+        assert (debug._collector.maximum, debug._collector.total, debug._collector.dispatches) == (3, 6, 2)
+        debug.reset_moe_imbalance()
+        assert (debug._collector.maximum, debug._collector.total, debug._collector.dispatches) == (0, 0, 0)
+    finally:
+        debug.configure_moe_imbalance(False)
+
+
+def test_log_path_writes_shared_diagnostics(tmp_path, capsys):
+    worker = MemoryDiagnosticsMixin()
+    path = tmp_path / "memory.log"
+    worker._memory_diagnostics = MemoryDiagnosticsConfig(log_path=str(path))
+    worker._emit_memory_diagnostic("memory line")
+    assert path.read_text() == "memory line\n"
+    assert capsys.readouterr().out == "memory line\n"
+
+
+def test_log_path_failure_keeps_stdout(tmp_path, capsys):
+    worker = MemoryDiagnosticsMixin()
+    worker._memory_diagnostics = MemoryDiagnosticsConfig(log_path=str(tmp_path / "missing" / "memory.log"))
+    worker._emit_memory_diagnostic("memory line")
+    assert capsys.readouterr().out == "memory line\n"
+
+
+def test_moe_imbalance_counts_each_compiled_call():
+    from arctic_platform.model.implementations.debug import training_diagnostics as debug
+
+    debug.configure_moe_imbalance(True)
+
+    @torch.compile(backend="eager")
+    def run(tensor):
+        debug.record_moe_received_tokens(tensor.shape[0])
+        return tensor + 1
+
+    try:
+        run(torch.zeros(3))
+        run(torch.zeros(3))
+        assert (debug._collector.total, debug._collector.dispatches) == (6, 2)
+    finally:
+        debug.configure_moe_imbalance(False)
+
+
+def test_shared_fault_dump_bounds_fields_and_omits_tensor_values(monkeypatch):
+    from arctic_platform.common import fault_diagnostics as faults
+
+    monkeypatch.setattr(faults, "_thread_stacks", lambda: "stack")
+    monkeypatch.setattr(faults, "_output_tail", lambda fd: "x" * (faults.FIELD_BYTES * 2))
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(memory_summary=lambda _device: "summary"))
+    result = faults.build_fault_dump(
+        ValueError("failed"), {"ids": torch.tensor([123456789])}, torch_module=fake_torch, device=0
+    )
+    assert "123456789" not in result["request"]
+    assert "Tensor[1] torch.int64" in result["request"]
+    assert len(result["stdout_tail"]) <= faults.FIELD_BYTES
+    assert result["cuda_memory_summary"] == "summary"
+
+
+def test_onprem_fault_dump_is_opt_in_and_preserves_the_error(monkeypatch, caplog):
+    from arctic_platform.common import fault_diagnostics
+    from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+
+    worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.rank, worker.cuda_device, worker._fault_dumps_posted = 0, 0, 0
+    worker.maybe_mem_before_fwd_bwd = worker.maybe_mem_after_fwd_bwd = lambda: None
+    worker._forward_maybe_backward = lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("forward failed"))
+    captured = []
+    monkeypatch.setattr(
+        fault_diagnostics, "build_fault_dump", lambda exc, request, **kwargs: captured.append(request) or {}
+    )
+    worker._fault_dump_enabled = False
+    with pytest.raises(ValueError, match="forward failed"):
+        worker.forward_backward({"ids": [1, 2]})
+    assert captured == []
+    worker._fault_dump_enabled = True
+    with pytest.raises(ValueError, match="forward failed"):
+        worker.forward_backward({"ids": [1, 2]})
+    assert captured == [{"ids": [1, 2]}]
+    assert "fault dump" in caplog.text

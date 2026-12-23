@@ -701,13 +701,19 @@ class TestCortexModelOptions:
         cfg = ArcticClientConfig(
             model_name="model",
             training_gpus=1,
-            training={"ds_worker_config": {"debug": {"memory_diagnostics": diagnostics}}},
+            training={
+                "ds_worker_config": {
+                    "debug": {"memory_diagnostics": diagnostics, "step_peak_memory_log": True, "nccl_debug": True}
+                }
+            },
         )
         before = cfg.model_dump()
         onprem = cfg.to_onprem("training")
         cortex = cfg._cortex_training_sub_job()
         assert onprem["ds_worker_config"]["debug"]["memory_diagnostics"] == diagnostics
         assert cortex["training_config"]["debug"]["memory_diagnostics"] == diagnostics
+        assert cortex["training_config"]["debug"]["step_peak_memory_log"] is True
+        assert cortex["training_config"]["debug"]["nccl_debug"] is True
         cortex["training_config"]["debug"]["memory_diagnostics"]["log"] = False
         assert cfg.model_dump() == before
 

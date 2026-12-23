@@ -93,12 +93,20 @@ at save).
 (`arctic_platform.common.deepspeed_worker`).
 
 Opt-in memory probes use `training_config.debug.memory_diagnostics` (or
-`training.ds_worker_config.debug.memory_diagnostics` with `ArcticClientConfig`). Set `log`
-to report GPU and host memory around forward/backward and step; `breakdown` adds
-component estimates when `log` is enabled. `activation_offload` reports offload
-statistics. On-prem also accepts `staged`, `flush`, `host_census`, and the
-`snapshot_path`, `snapshot_rank`, `snapshot_iters`, `snapshot_entries`, and
-`snapshot_stacks` settings. Diagnostics are disabled by default.
+`training.ds_worker_config.debug.memory_diagnostics` with `ArcticClientConfig`).
+`log`, `breakdown`, `staged`, `flush`, `host_census`, `activation_offload`,
+`activation_offload_inventory`, `moe_imbalance` and `zero_overflow_scan` enable
+individual probes. `snapshot_path` enables a CUDA allocation snapshot; `snapshot_rank`,
+`snapshot_iters`, `snapshot_entries` and `snapshot_stacks` configure it. `log_path`
+also appends diagnostics to a file. DSS accepts file names and puts them under the
+job's local diagnostics directory; on-prem accepts paths. `breakdown` requires `log`,
+and `flush` requires `staged`. Diagnostics default to off.
+
+`training_config.debug.training_memory_telemetry` logs structured allocator events;
+`debug.step_peak_memory_log` reports per-step peak GPU and host memory. Set
+`debug.nccl_debug` to run the all-reduce bandwidth benchmark instead of optimizer steps.
+`debug.fault_dump` enables bounded worker fault details in on-prem logs; DSS enables
+fault dumps by default and accepts `false` to turn them off.
 
 **Engine modes**
 

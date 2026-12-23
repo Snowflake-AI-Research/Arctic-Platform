@@ -410,8 +410,17 @@ class ArcticClientConfig(BaseModel):
         if "model_options" in worker:
             training["model_options"] = deepcopy(worker["model_options"])
         debug = worker.get("debug")
-        if isinstance(debug, dict) and "memory_diagnostics" in debug:
-            training["debug"] = {"memory_diagnostics": deepcopy(debug["memory_diagnostics"])}
+        if isinstance(debug, dict):
+            debug_keys = (
+                "fault_dump",
+                "memory_diagnostics",
+                "nccl_debug",
+                "step_peak_memory_log",
+                "training_memory_telemetry",
+            )
+            forwarded = {key: deepcopy(debug[key]) for key in debug_keys if key in debug}
+            if forwarded:
+                training["debug"] = forwarded
         if worker.get("use_liger"):
             options = dict(training.get("model_options") or {})
             options["liger"] = True

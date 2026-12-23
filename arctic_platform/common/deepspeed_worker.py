@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import numbers
 import os
@@ -64,14 +65,25 @@ from arctic_platform.model import ds_worker_dense_model_spec
 from arctic_platform.model import ds_worker_moe_model_spec
 from arctic_platform.model import preserve_fp8_params_through_ds_cast
 from arctic_platform.model.debug import MemoryDiagnosticsMixin
+from arctic_platform.model.debug import configure_activation_inventory
 from arctic_platform.model.debug import configure_fp32_precision
 from arctic_platform.model.debug import configure_full_determinism
 from arctic_platform.model.debug import configure_matmul_precision
+from arctic_platform.model.debug import configure_moe_imbalance
+from arctic_platform.model.debug import configure_zero_overflow_scan
+from arctic_platform.model.debug import cuda_memory_snapshot
 from arctic_platform.model.debug import determinism_worker_env
+from arctic_platform.model.debug import fault_dump_enabled
 from arctic_platform.model.debug import full_determinism_enabled
 from arctic_platform.model.debug import maybe_partial_determinism_support
 from arctic_platform.model.debug import memory_diagnostics_config
+from arctic_platform.model.debug import nccl_debug_enabled
+from arctic_platform.model.debug import peak_memory_across_ranks
+from arctic_platform.model.debug import report_moe_imbalance
+from arctic_platform.model.debug import reset_moe_imbalance
 from arctic_platform.model.debug import resolve_seed
+from arctic_platform.model.debug import step_peak_memory_enabled
+from arctic_platform.model.debug import training_memory_telemetry_enabled
 from arctic_platform.model.implementations.debug.gpu_memory import gpu_memory_debug_config
 from arctic_platform.model.implementations.gpu.sp.utils import run_sequence_parallel_grpo
 from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_microbatches
@@ -183,9 +195,15 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
 
         training_config = _configure_training_debug(job_config, self.rank)
         debug_config = job_config.get("training_config")
-        self._memory_diagnostics = memory_diagnostics_config(
-            debug_config if debug_config is not None else (job_config.get("ds_worker_config") or {})
-        )
+        debug_config = debug_config if debug_config is not None else (job_config.get("ds_worker_config") or {})
+        self._memory_diagnostics = memory_diagnostics_config(debug_config)
+        self._fault_dump_enabled = fault_dump_enabled(debug_config)
+        self._fault_dumps_posted = 0
+        self._nccl_debug_enabled = nccl_debug_enabled(debug_config)
+        self._memory_telemetry_enabled = training_memory_telemetry_enabled(debug_config, False)
+        self._step_peak_memory_enabled = step_peak_memory_enabled(debug_config, False)
+        configure_moe_imbalance(self.memory_diagnostics.moe_imbalance)
+        configure_zero_overflow_scan(self.memory_diagnostics.zero_overflow_scan)
         self.maybe_log_mem_staged("00_process_start")
         self.maybe_log_mem_staged("10_cuda_context", force="cuda_context")
 
@@ -207,6 +225,14 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
 
         deepspeed.init_distributed()
         self.maybe_log_mem_staged("20_nccl_init", force="nccl")
+        if self._nccl_debug_enabled:
+            self.cuda_device = torch.cuda.current_device()
+            self._device = f"cuda:{self.cuda_device}"
+            self.cpu_device = torch.device("cpu")
+            self.job_type = job_config.get("job_type")
+            self._has_optimizer = False
+            self._expert_parallel = False
+            return True
 
         model_name = job_config["model_name"]
         ds_config = deepcopy(job_config.get("ds_config") or {})
@@ -267,6 +293,9 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)
         )
         model = loaded.model
+        configure_activation_inventory(
+            model, self.memory_diagnostics.activation_offload_inventory, self.rank, self._emit_memory_diagnostic
+        )
         self.maybe_log_model_ready()
         from arctic_platform.common.packing import media_spec_for
 
@@ -879,16 +908,31 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
             raise ValueError("training job was initialized without media; set ds_worker_config.media_job=True")
 
     def forward_backward(self, batch: dict) -> dict:
+        if getattr(self, "_nccl_debug_enabled", False):
+            return {"avg_loss": 0.0, "metrics": {}, "batch": {}}
         tname = timers.start("forward_backward")
+        request = dict(batch) if getattr(self, "_fault_dump_enabled", False) else {}
+        reset_moe_imbalance()
         self.maybe_mem_before_fwd_bwd()
         try:
             results = self._forward_maybe_backward(batch, backward=True)
+        except BaseException as exc:
+            reset_moe_imbalance()
+            self._log_fault_dump("fwd_bwd_error", exc, request)
+            if getattr(self, "_memory_telemetry_enabled", False):
+                self._log_memory_event("fwd_bwd_error", logging.ERROR)
+            raise
         finally:
             self.maybe_mem_after_fwd_bwd()
+        report_moe_imbalance(self.rank)
+        if getattr(self, "_memory_telemetry_enabled", False):
+            self._log_memory_event("fwd_bwd_end")
         timers.stop_and_print_elapsed(tname)
         return results
 
     def forward_no_grad(self, batch: dict) -> dict:
+        if getattr(self, "_nccl_debug_enabled", False):
+            return {"avg_loss": 0.0, "metrics": {}, "batch": {}}
         tname = timers.start("forward_no_grad")
         results = self._forward_maybe_backward(batch, backward=False)
         timers.stop_and_print_elapsed(tname)
@@ -897,6 +941,25 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
     def _is_bf16_zero_norm_assert(self, exc: BaseException) -> bool:
         """True only for BF16_Optimizer's bare ``assert all_groups_norm > 0.``."""
         return is_bf16_zero_norm_assert(exc, getattr(self.engine, "optimizer", None))
+
+    def _log_memory_event(self, phase: str, level: int = logging.INFO) -> None:
+        logger.log(
+            level,
+            "cuda_memory",
+            extra={"phase": phase, "rank": self.rank, "cuda_memory": cuda_memory_snapshot(torch, self.cuda_device)},
+        )
+
+    def _log_fault_dump(self, phase: str, exc: BaseException, request: dict) -> None:
+        if not getattr(self, "_fault_dump_enabled", False) or self._fault_dumps_posted >= 4:
+            return
+        self._fault_dumps_posted += 1
+        try:
+            from arctic_platform.common.fault_diagnostics import build_fault_dump
+
+            details = build_fault_dump(exc, request, torch_module=torch, device=self.cuda_device)
+            logger.error("rank=%s %s fault dump: %s", self.rank, phase, json.dumps(details))
+        except Exception:
+            logger.exception("rank=%s could not collect a fault dump", self.rank)
 
     def _engine_step(self) -> None:
         """``engine.step()`` with a skip for DeepSpeed BF16_Optimizer's zero-norm assert.
@@ -915,15 +978,29 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
             raise
 
     def step(self) -> dict:
+        if getattr(self, "_nccl_debug_enabled", False):
+            from arctic_platform.common.nccl_diagnostics import all_reduce_bandwidth_test
+
+            return {"metrics": {"bandwidth": all_reduce_bandwidth_test(self.world_size)}, "batch": {}}
         from arctic_platform import sft_profile
 
         with sft_profile.timed("step"):
             self.maybe_log_cuda_mem("step", "BEFORE")
-            self._engine_step()
+            if getattr(self, "_memory_telemetry_enabled", False):
+                self._log_memory_event("step_start")
+            try:
+                self._engine_step()
+            except BaseException as exc:
+                self._log_fault_dump("step_error", exc, {})
+                if getattr(self, "_memory_telemetry_enabled", False):
+                    self._log_memory_event("step_error", logging.ERROR)
+                raise
             if sft_profile.enabled() and torch.cuda.is_available():
                 torch.cuda.synchronize()
         self.maybe_log_cuda_mem("step", "AFTER")
         self.maybe_log_host_mem("step_after")
+        if getattr(self, "_memory_telemetry_enabled", False):
+            self._log_memory_event("step_end")
         # Pull grad_norm out of DeepSpeed so it can be logged by the trainer.
         # rename_dict in ray_trainer turns "grad_norm" -> "actor/grad_norm",
         # matching the FSDP baseline path in verl/workers/actor/dp_actor.py.
@@ -933,6 +1010,11 @@ class DeepSpeedWorker(MemoryDiagnosticsMixin):
         metrics = dict(
             last_lr=self.engine.get_lr()[0],
         )
+        if getattr(self, "_step_peak_memory_enabled", False):
+            memory = peak_memory_across_ranks(torch, self.cuda_device)
+            metrics.update(peak_gpu_memory_bytes=memory["gpu_peak"], peak_cpu_memory_bytes=memory["cpu_peak"])
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats(torch.device("cuda", self.cuda_device))
         if grad_norm is not None:
             metrics["grad_norm"] = grad_norm
         metrics = sft_profile.merge_into_metrics(metrics)
