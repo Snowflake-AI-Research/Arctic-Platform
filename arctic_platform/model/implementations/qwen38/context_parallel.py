@@ -26,6 +26,7 @@ import torch.distributed.nn as dist_nn
 from torch import nn
 from torch.utils.checkpoint import set_checkpoint_early_stop
 
+from arctic_platform.common.packing.layout import get_stashed_layout
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_packed_positions
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import build_gated_delta_net_cp_context
@@ -254,7 +255,9 @@ def _wrap_backbone_forward(backbone: nn.Module, linear_modules: list[nn.Module],
         local_positions = _text_position_ids(position_ids)
         global_cu_seqlens = kwargs.get("cu_seq_lens_q")
         if global_cu_seqlens is None:
-            global_cu_seqlens = cu_seqlens_from_position_ids(gather_packed_positions(local_positions, process_group))
+            global_cu_seqlens = cu_seqlens_from_position_ids(
+                gather_packed_positions(local_positions, process_group), get_stashed_layout(self)
+            )
         global_cu_seqlens = _normalize_packed_cu_seqlens(
             global_cu_seqlens,
             sequence_length=local_positions.shape[-1] * world_size,
