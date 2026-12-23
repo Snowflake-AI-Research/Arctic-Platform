@@ -20,13 +20,14 @@ kernels pick their algorithm from the batch:
 
 * its fused all-reduce (Lamport, over NVLink multicast) runs in one shot or two by token count, and gates the
   sequence-parallel paths. Without its workspace the layers take the plain all-reduce;
-* that all-reduce (custom or NCCL) picks its algorithm and chunking by message size, so the order a token's partials
-  are summed in changes with the batch. Here Inkling-2's layers sum each element's rank partials in rank order in
-  fp32 (vLLM's ``_fixed_order_sum_kernel``), which vLLM itself only does on ROCm; other models keep vLLM's
-  all-reduce. Small batches gather every rank's partial (``all_reduce_batch_invariant``), larger ones reduce-scatter
-  (``reduce_scatter_batch_invariant``) and all-gather the sums: the same bits, a quarter of the traffic. NCCL only
-  moves data here, so these collectives run on a group without vLLM's batch-invariant NCCL pins (one channel, one
-  thread), which would make them over 10x slower;
+* Inkling-2's layers sum each element's rank partials in rank order in fp32, rounding once: the sum the trainer
+  replays. vLLM's custom all-reduce adds that way at every size under batch invariance, and takes the layers' sums
+  where it serves them (GPUs fully connected over NVLink). Elsewhere vLLM would fall back to NCCL, which adds in
+  bf16 in its own order; there the layers sum with vLLM's ``_fixed_order_sum_kernel`` instead (which vLLM itself only
+  uses on ROCm): small batches gather every rank's partial (``all_reduce_batch_invariant``), larger ones
+  reduce-scatter (``reduce_scatter_batch_invariant``) and all-gather the sums. NCCL only moves data there, so those
+  collectives run on a group without vLLM's batch-invariant NCCL pins (one channel, one thread), which would make
+  them over 10x slower;
 * decode attention runs short multi-token queries (up to 64 // heads-per-KV-head tokens: a short prompt's prefill)
   on its split-KV path when the batch's longest query is that short, and on FA4 otherwise; and it picks the split
   count from the number of requests. Here only one-token queries take the split path, with a split count that does
@@ -165,6 +166,16 @@ def all_reduce(input_: Any) -> Any:
     tp = get_tp_group()
     if tp.world_size == 1 or not input_.is_floating_point():
         return tensor_model_parallel_all_reduce(input_)
+    custom = getattr(tp.device_communicator, "ca_comm", None)
+    if (
+        custom is not None
+        and not custom.disabled
+        and getattr(custom, "batch_invariant", False)
+        and custom.should_custom_ar(input_)
+    ):
+        out = custom.custom_all_reduce(input_)
+        if out is not None:
+            return out
     group = _data_group(tp)
     if input_.numel() < SCATTER_MIN_ELEMENTS:
         return all_reduce_batch_invariant(input_, group)
