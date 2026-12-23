@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from arctic_platform.inference.vllm import inkling2_batch_invariance as inkling2
@@ -37,3 +39,39 @@ def test_multi_token_queries_leave_the_split_path():
     pytest.importorskip("vllm.models.inkling2.nvidia.ops.attention")
     assert inkling2.decode_attention_splits(True, 4, 2, 6, 1, 1024) == 0
     assert inkling2.decode_attention_splits(False, 4, 5, 6, 1, 1024) == 0
+
+
+class _Custom:
+    """A custom all-reduce that serves every input and multiplies it by the world size."""
+
+    disabled = False
+
+    def __init__(self, batch_invariant):
+        self.batch_invariant = batch_invariant
+
+    def should_custom_ar(self, x):
+        return True
+
+    def custom_all_reduce(self, x):
+        return x * 8
+
+
+def _layers_sum(monkeypatch, custom):
+    torch = pytest.importorskip("torch")
+    distributed = pytest.importorskip("vllm.distributed")
+    determinism = pytest.importorskip("vllm.model_executor.determinism.batch_invariant")
+    tp = SimpleNamespace(world_size=8, device_communicator=SimpleNamespace(ca_comm=custom))
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(inkling2, "_data_group", lambda group: "fixed-order group")
+    monkeypatch.setattr(determinism, "all_reduce_batch_invariant", lambda x, group: (x * 0, group))
+    return inkling2.all_reduce(torch.ones(2, 16))
+
+
+def test_the_layers_sum_on_the_custom_all_reduce_when_it_keeps_rank_order(monkeypatch):
+    out = _layers_sum(monkeypatch, _Custom(batch_invariant=True))
+    assert out.unique().tolist() == [8.0]
+
+
+def test_the_layers_sum_in_rank_order_over_nccl_without_a_batch_invariant_custom_all_reduce(monkeypatch):
+    out, group = _layers_sum(monkeypatch, _Custom(batch_invariant=False))
+    assert group == "fixed-order group" and out.unique().tolist() == [0.0]
