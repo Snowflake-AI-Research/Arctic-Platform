@@ -16,7 +16,7 @@
 """Opt-in: let vLLM's DeepSeek-V4.1 run under ``VLLM_BATCH_INVARIANT=1`` (Hopper).
 
 vLLM refuses batch-invariant mode for the model's sliding-window and sparse MLA attention backends, and with its
-backends allowed four choices still depend on the batch (vLLM's batch-invariant mode already turns off the
+backends allowed five choices still depend on the batch (vLLM's batch-invariant mode already turns off the
 specialized decode kernels, the token-sharded fused projection and the fused MQA top-k):
 
 * the mHC mixes. Up to 256 tokens they run the CuTe DSL kernels, whose result for a row changes with the row count;
@@ -31,7 +31,10 @@ specialized decode kernels, the token-sharded fused projection and the fused MQA
   selected entries in another order, which the sparse attention accumulates them in. Here every top-k keeps the
   highest scores with ties to the lower position, in ascending position order (``stable_topk``);
 * the decode attention (Hopper's sparse MLA) splits each token's keys over as many CTAs as fill the GPU for the
-  step's number of tokens, then merges the partials. Here every token's keys take ``DECODE_SPLITS`` CTAs.
+  step's number of tokens, then merges the partials. Here every token's keys take ``DECODE_SPLITS`` CTAs;
+* the decoder's bounded replay: in an eager prefill step the layers after the last KV source layer run only on each
+  request's trailing sliding-window rows (from a multiple of 128 tokens), so a prompt whose prefill the step's token
+  budget cuts runs them on other row sets than when prefilled whole. Here they run on every row, as with LoRA.
 
 :func:`pin_deepseek_v41_kernels` applies the kernel choices without the opt-in, for the trainer side to call.
 """
@@ -143,6 +146,7 @@ def pin_deepseek_v41_kernels() -> None:
     from vllm.models.deepseek_v41.nvidia.ops import mhc
 
     model.supports_mhc_overlap = model.supports_ampere_mhc_overlap = lambda vllm_config: False
+    model.DeepseekV4Model._decoder_replay_supported = lambda self, vllm_config, cut: False
     mhc._ampere_mhc = lambda residual, norm_weight: False
     mhc.can_use_mega_mhc = lambda *args, **kwargs: False
     warmup.compute_mhc_num_splits = lambda input_size, num_tokens: MHC_SPLITS

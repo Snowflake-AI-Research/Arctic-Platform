@@ -22,6 +22,7 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
     attention = pytest.importorskip("vllm.models.deepseek_v41.attention")
     quantization = pytest.importorskip("vllm.models.deepseek_v41.nvidia.quantization")
     hopper = pytest.importorskip("vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention")
+    model = pytest.importorskip("vllm.models.deepseek_v41.nvidia.model")
     from vllm.v1.attention.backend import AttentionBackend
 
     monkeypatch.setattr(deepseek, "_APPLIED", False)
@@ -34,11 +35,14 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
     monkeypatch.setattr(attention.DeepseekV4Attention, "_sparse_indexer_and_attn", original)
     monkeypatch.setattr(quantization, "GEMV_MAX_ROWS", quantization.GEMV_MAX_ROWS)
     monkeypatch.setattr(hopper, "sparse_mla", hopper.sparse_mla)
+    monkeypatch.setattr(model.DeepseekV4Model, "_decoder_replay_supported",
+                        model.DeepseekV4Model._decoder_replay_supported)  # fmt: skip
     monkeypatch.setattr(AttentionBackend, "supports_batch_invariance", AttentionBackend.supports_batch_invariance)
     deepseek.ensure_deepseek_v41_batch_invariance()
     assert attention.DeepseekV4Attention._sparse_indexer_and_attn is deepseek._sparse_indexer_and_attn
     assert quantization.GEMV_MAX_ROWS == 0
     assert getattr(hopper.sparse_mla, "_arctic_pinned", False)
+    assert not model.DeepseekV4Model._decoder_replay_supported(None, None, 0)
 
     class SparseSwa(AttentionBackend):
         @staticmethod
