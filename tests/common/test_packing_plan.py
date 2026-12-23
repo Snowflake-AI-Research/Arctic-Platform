@@ -27,6 +27,7 @@ from arctic_platform.common.packing import plan_shard_calls
 from arctic_platform.common.packing import schedule_calls
 from arctic_platform.common.packing import shared_lengths
 from arctic_platform.common.packing import token_budget_microbatch_groups
+from arctic_platform.common.packing.plan import _split_to_count
 
 
 def _batch(lengths):
@@ -185,6 +186,26 @@ def test_plan_rejects_bad_groups():
         plan_shard_calls([10, -1], 100)
     with pytest.raises(ValueError, match="need the prompt groups"):
         plan_shard_calls([10, 10], 100, shared=[5])
+    with pytest.raises(ValueError, match="shared length must be >= 0"):
+        plan_shard_calls([10, 10], 100, prompt_groups=[[0, 1]], shared=[-1])
+
+
+def test_plan_rejects_bad_budgets_and_counts():
+    for budget in (0, -5, 99.5):
+        with pytest.raises(ValueError, match="max_tokens_per_mb must be a positive integer"):
+            plan_shard_calls([10, 10], budget)
+    with pytest.raises(ValueError, match="min_calls must be >= 0"):
+        plan_shard_calls([10, 10], 100, min_calls=-1)
+    with pytest.raises(ValueError, match="one entry per shard"):
+        plan_calls([[10], [10]], 100, shard_prompt_groups=[[[0]]], shard_shared=[[0], [0]])
+    with pytest.raises(ValueError, match="cannot reduce 2"):
+        _split_to_count([[CallGroup(rows=(0,), shared=0)], [CallGroup(rows=(1,), shared=0)]], [10, 10], 1)
+
+
+def test_a_root_longer_than_the_budget_leaves_its_group_unshared():
+    calls = plan_shard_calls([200, 210, 220], 150, prompt_groups=[[0, 1, 2]], shared=[160])
+    assert not any(call.has_sharing for call in calls)
+    assert sorted(row for call in calls for row in call.rows) == [0, 1, 2]
 
 
 def test_all_pad_row_rides_in_a_call_but_is_never_packed_or_shared():

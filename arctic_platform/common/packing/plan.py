@@ -343,6 +343,14 @@ def _costliest_first(
     return sorted((list(call) for call in calls), key=lambda call: (-scaled_cost(call), _first_row(call)))
 
 
+def positive_token_count(value, name: str) -> int:
+    """``value`` as a positive ``int``; refuses a fractional or non-positive count rather than truncating it."""
+    count = int(value)
+    if count != value or count <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return count
+
+
 def plan_shard_calls(
     valid_lengths: Sequence[int],
     max_tokens_per_mb: Optional[int],
@@ -358,11 +366,13 @@ def plan_shard_calls(
     request-wide schedule by splitting; a shard with too little to split comes back short and is padded by
     :func:`schedule_calls`. ``max_tokens_per_mb=None`` plans ``min_calls`` calls of about equal tokens instead.
     """
+    if min_calls < 0:
+        raise ValueError(f"min_calls must be >= 0, got {min_calls}")
     if max_tokens_per_mb is None:
         if min_calls < 1:
             raise ValueError(f"a plan without a token budget needs min_calls >= 1, got {min_calls}")
-    elif max_tokens_per_mb <= 0:
-        raise ValueError(f"max_tokens_per_mb must be positive, got {max_tokens_per_mb}")
+    else:
+        max_tokens_per_mb = positive_token_count(max_tokens_per_mb, "max_tokens_per_mb")
     lengths = [int(length) for length in valid_lengths]
     if not lengths:
         raise ValueError("a shard with no rows has no model call; every shard of a request needs at least one row")
