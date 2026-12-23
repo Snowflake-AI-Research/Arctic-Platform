@@ -195,7 +195,9 @@ def pack_call(
 ) -> PackedCall:
     """Select ``call``'s rows from the shard ``batch`` and pack them with their layout.
 
-    The layout shares the call's planned groups. Its positions replace the batch's, and ``cu_seqlens`` are its
+    The layout shares the call's planned groups; a call that would pack more tokens than its plan billed (a shared
+    group whose replayed routes disagree is unshared by the layout) is refused. Its positions replace the batch's,
+    and ``cu_seqlens`` are its
     attention segments; under sharing those are not loss rows, which is why sharing is token-mean only until the
     loss PR. A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
     the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
@@ -225,6 +227,12 @@ def pack_call(
         routed_experts=routed if torch.is_tensor(routed) else None,
         router_replay=None if torch.is_tensor(routed) else False,
     )
+    if layout.num_tokens > call.tokens:
+        raise ValueError(
+            f"a planned call packs {layout.num_tokens} tokens but its plan billed {call.tokens}: a shared group's "
+            "replayed routed_experts disagree on its prefix, so it was unshared and would run over the token budget; "
+            "turn prefix_sharing off for jobs whose replayed routes differ within a prompt group"
+        )
     packed = pack_with_layout(selected, layout, label_shift=label_shift, loss=loss)
     # The shard can stay on the host while the model runs on ``device``.
     packed["position_ids"] = packed["position_ids"].to(device)

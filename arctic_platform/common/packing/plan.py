@@ -16,8 +16,9 @@
 """Which rows go into which packed model call, with shared prompt prefixes stored once per call.
 
 A plan is a pure function of the rows' valid lengths, their prompt groups and each group's shared length, so
-every rank derives the identical plan from the identical inputs without communicating. Without sharing it is
-:func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`'s plan, except that a row with no
+every rank derives the identical plan from the identical inputs without communicating. Without sharing and with a
+token budget it is :func:`~arctic_platform.common.packing.groups.token_budget_microbatch_groups`'s plan (with no
+budget it is ``min_calls`` token-balanced calls), except that a row with no
 valid tokens never gets a call of its own (see :class:`PlannedCall`): ``token_budget_groups`` gives one to such a
 row when every call is already over the budget, a call with nothing to run. ``groups.py`` keeps that row planner
 for DSS's sequence-parallel dispatch; apart from that row the two place unshared rows alike.
@@ -343,6 +344,14 @@ def _costliest_first(
     return sorted((list(call) for call in calls), key=lambda call: (-scaled_cost(call), _first_row(call)))
 
 
+def positive_token_count(value, name: str) -> int:
+    """``value`` as a positive ``int``; refuses a fractional or non-positive count rather than truncating it."""
+    count = int(value)
+    if count != value or count <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return count
+
+
 def plan_shard_calls(
     valid_lengths: Sequence[int],
     max_tokens_per_mb: Optional[int],
@@ -350,6 +359,7 @@ def plan_shard_calls(
     prompt_groups: Optional[Sequence[Sequence[int]]] = None,
     shared: Optional[Sequence[int]] = None,
     min_calls: int = 0,
+    cost_scale: Optional[int] = None,
 ) -> List[PlannedCall]:
     """One shard's real calls, in execution order, without padding.
 
@@ -357,12 +367,16 @@ def plan_shard_calls(
     (see :func:`shared_lengths`). Omit both for an unshared plan. ``min_calls`` raises the call count to a
     request-wide schedule by splitting; a shard with too little to split comes back short and is padded by
     :func:`schedule_calls`. ``max_tokens_per_mb=None`` plans ``min_calls`` calls of about equal tokens instead.
+    ``cost_scale`` weighs a call's tokens against its attention when ordering calls: the budget by default, else
+    the shard's tokens; :func:`plan_calls` passes one value for every shard so they order calls alike.
     """
+    if min_calls < 0:
+        raise ValueError(f"min_calls must be >= 0, got {min_calls}")
     if max_tokens_per_mb is None:
         if min_calls < 1:
             raise ValueError(f"a plan without a token budget needs min_calls >= 1, got {min_calls}")
-    elif max_tokens_per_mb <= 0:
-        raise ValueError(f"max_tokens_per_mb must be positive, got {max_tokens_per_mb}")
+    else:
+        max_tokens_per_mb = positive_token_count(max_tokens_per_mb, "max_tokens_per_mb")
     lengths = [int(length) for length in valid_lengths]
     if not lengths:
         raise ValueError("a shard with no rows has no model call; every shard of a request needs at least one row")
@@ -378,7 +392,7 @@ def plan_shard_calls(
         calls = _first_fit_decreasing(units, lengths, budget)
     if min_calls > len(calls):
         calls = _split_to_count(calls, lengths, min_calls)
-    calls = _costliest_first(calls, lengths, budget)
+    calls = _costliest_first(calls, lengths, budget if cost_scale is None else cost_scale)
     planned = []
     for index, call in enumerate(calls):
         packed = tuple(unit for unit in call if _unit_tokens(unit, lengths) > 0)
@@ -401,7 +415,7 @@ def schedule_calls(calls: Sequence[PlannedCall], call_count: Optional[int] = Non
     """
     if not calls:
         raise ValueError("a schedule needs at least one call to repeat")
-    count = len(calls) if call_count is None else int(call_count)
+    count = len(calls) if call_count is None else positive_token_count(call_count, "call_count")
     if count < len(calls):
         raise ValueError(f"cannot schedule {len(calls)} call(s) into {count}")
     last = len(calls) - 1
@@ -444,15 +458,24 @@ def plan_calls(
             f"shard_prompt_groups and shard_shared need one entry per shard, got {len(groups_of)} and {len(shared_of)}"
             f" for {n_shards} shards"
         )
+    scale = (
+        None
+        if max_tokens_per_mb is not None
+        else max((sum(map(int, lengths)) for lengths in shard_lengths), default=None)
+    )
     own = [
-        plan_shard_calls(lengths, max_tokens_per_mb, prompt_groups=groups, shared=shared, min_calls=min_calls)
+        plan_shard_calls(
+            lengths, max_tokens_per_mb, prompt_groups=groups, shared=shared, min_calls=min_calls, cost_scale=scale
+        )
         for lengths, groups, shared in zip(shard_lengths, groups_of, shared_of)
     ]
     count = max([min_calls] + [len(calls) for calls in own])
     plans = []
     for lengths, groups, shared, calls in zip(shard_lengths, groups_of, shared_of, own):
         if len(calls) < count:
-            calls = plan_shard_calls(lengths, max_tokens_per_mb, prompt_groups=groups, shared=shared, min_calls=count)
+            calls = plan_shard_calls(
+                lengths, max_tokens_per_mb, prompt_groups=groups, shared=shared, min_calls=count, cost_scale=scale
+            )
         plans.append(schedule_calls(calls, count))
     return plans
 

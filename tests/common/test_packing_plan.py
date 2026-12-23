@@ -27,6 +27,7 @@ from arctic_platform.common.packing import plan_shard_calls
 from arctic_platform.common.packing import schedule_calls
 from arctic_platform.common.packing import shared_lengths
 from arctic_platform.common.packing import token_budget_microbatch_groups
+from arctic_platform.common.packing.plan import _split_to_count
 
 
 def _batch(lengths):
@@ -53,6 +54,73 @@ def test_unshared_plan_is_todays_token_budget_plan(seed):
     assert [list(call.rows) for call in grouped] == want
     unshared_groups = plan_shard_calls(lengths, budget, prompt_groups=[list(range(len(lengths)))], shared=[0])
     assert [list(call.rows) for call in unshared_groups] == token_budget_microbatch_groups(_batch(lengths), budget)
+
+
+def _random_shard(rng):
+    """Rows in consecutive prompt groups, some all-pad, with each group's tokens identical by position."""
+    lengths, groups, reads = [], [], []
+    while not any(lengths):
+        lengths, groups, reads = [], [], []
+        for _ in range(rng.randint(1, 6)):
+            rows = list(range(len(lengths), len(lengths) + rng.randint(1, 4)))
+            groups.append(rows)
+            for _ in rows:
+                length = 0 if rng.random() < 0.15 else rng.randint(1, 300)
+                lengths.append(length)
+                reads.append(rng.randint(0, max(length - 1, 0)))
+    live = [[row for row in rows if lengths[row]] for rows in groups]
+    for rows in live:
+        if len(rows) > 1:
+            cap = min(lengths[row] for row in rows) - 1
+            for row in rows:
+                reads[row] = min(reads[row], cap)
+    chunk = rng.choice([None, 16, 64])
+    shared = shared_lengths(reads, live, chunk=chunk, min_shared=rng.choice([1, 3]))
+    return lengths, groups, shared
+
+
+def _layout_tokens(lengths, groups, call):
+    mask = torch.zeros(len(lengths), max(lengths), dtype=torch.long)
+    ids = torch.zeros_like(mask)
+    for index, rows in enumerate(groups):
+        for row in rows:
+            mask[row, : lengths[row]] = 1
+            ids[row, : lengths[row]] = torch.arange(lengths[row]) + 1000 * (index + 1)
+    rows = torch.tensor(call.rows)
+    local_groups, local_shared = call.local_groups()
+    layout = PackedLayout.build(mask[rows], local_groups, local_shared, input_ids=ids[rows])
+    return layout.num_tokens
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_random_shared_plans_keep_the_planners_invariants(seed):
+    rng = random.Random(seed)
+    shards = [_random_shard(rng) for _ in range(rng.randint(1, 3))]
+    budget = rng.choice([None, 64, 200, 600, 4096])
+    min_calls = rng.randint(1, 5) if budget is None else rng.randint(0, 5)
+    plans = plan_calls(
+        [lengths for lengths, _, _ in shards],
+        budget,
+        shard_prompt_groups=[groups for _, groups, _ in shards],
+        shard_shared=[shared for _, _, shared in shards],
+        min_calls=min_calls,
+    )
+    assert len({len(plan) for plan in plans}) == 1
+    assert len(plans[0]) >= min_calls
+    for (lengths, groups, shared), plan in zip(shards, plans):
+        real = [call for call in plan if not call.is_padding]
+        assert sorted(row for call in real for row in call.all_rows) == list(range(len(lengths)))
+        assert [call.is_boundary for call in plan] == [False] * (len(plan) - 1) + [True]
+        for call in real:
+            assert call.rows and call.tokens > 0
+            assert _layout_tokens(lengths, groups, call) == call.tokens
+            if budget is not None and call.tokens > budget:
+                (group,) = call.groups
+                assert len(group.rows) == 1 and not group.is_shared
+        if budget is None:
+            unshared = plan_shard_calls(lengths, None, min_calls=min_calls)
+            balanced = plan_shard_calls(lengths, None, prompt_groups=groups, shared=shared, min_calls=min_calls)
+            assert max(call.tokens for call in balanced) <= max(call.tokens for call in unshared)
 
 
 def test_shared_group_is_billed_its_unique_tokens():
@@ -185,6 +253,26 @@ def test_plan_rejects_bad_groups():
         plan_shard_calls([10, -1], 100)
     with pytest.raises(ValueError, match="need the prompt groups"):
         plan_shard_calls([10, 10], 100, shared=[5])
+    with pytest.raises(ValueError, match="shared length must be >= 0"):
+        plan_shard_calls([10, 10], 100, prompt_groups=[[0, 1]], shared=[-1])
+
+
+def test_plan_rejects_bad_budgets_and_counts():
+    for budget in (0, -5, 99.5):
+        with pytest.raises(ValueError, match="max_tokens_per_mb must be a positive integer"):
+            plan_shard_calls([10, 10], budget)
+    with pytest.raises(ValueError, match="min_calls must be >= 0"):
+        plan_shard_calls([10, 10], 100, min_calls=-1)
+    with pytest.raises(ValueError, match="one entry per shard"):
+        plan_calls([[10], [10]], 100, shard_prompt_groups=[[[0]]], shard_shared=[[0], [0]])
+    with pytest.raises(ValueError, match="cannot reduce 2"):
+        _split_to_count([[CallGroup(rows=(0,), shared=0)], [CallGroup(rows=(1,), shared=0)]], [10, 10], 1)
+
+
+def test_a_root_longer_than_the_budget_leaves_its_group_unshared():
+    calls = plan_shard_calls([200, 210, 220], 150, prompt_groups=[[0, 1, 2]], shared=[160])
+    assert not any(call.has_sharing for call in calls)
+    assert sorted(row for call in calls for row in call.rows) == [0, 1, 2]
 
 
 def test_all_pad_row_rides_in_a_call_but_is_never_packed_or_shared():
