@@ -226,11 +226,25 @@ def _missing_zorro_meta_keys(meta: dict) -> list[str]:
     return missing
 
 
+def _to_prediction_frame(values):
+    """Move per-token values from the token they score to the column that predicts it.
+
+    SkyRL marks the response token itself; Cortex's ``grpo`` loss weighs ``logprobs[t]`` = log p(input_ids[t+1])
+    with ``loss_mask[t]`` and ``advantages[t]``.
+    """
+    import torch
+
+    shifted = torch.zeros_like(values)
+    shifted[..., :-1] = values[..., 1:]
+    return shifted
+
+
 def to_cortex_fwd_bwd_payload(
     batch: dict,
     *,
     processing: dict | None = None,
     old_log_probs_shifted: torch.Tensor | None = None,
+    marks_scored_tokens: bool = False,
 ) -> dict:
     """Reshape a SkyRL fwd_bwd payload into Cortex's wire shape.
 
@@ -238,11 +252,14 @@ def to_cortex_fwd_bwd_payload(
     π_old to ``logprobs.detach()`` (π_old ≡ π_new), correct for single-epoch
     on-policy. A caller whose ratio is against another policy, such as the
     sampler's, passes ``old_log_probs_shifted`` -- ``[B, S]`` in the frame
-    Cortex scores in, entry ``i`` being the log-prob of token ``i + 1`` -- and
-    it is sent as π_old.
+    Cortex scores in, entry ``i`` being the log-prob of token ``i + 1`` -- as
+    the argument or in the batch, and it is sent as π_old.
 
     Requires ``loss_mask`` or ``response_mask``; falling back to
-    ``attention_mask`` would train on prompt tokens.
+    ``attention_mask`` would train on prompt tokens. The mask and
+    ``advantages`` are taken to be in the frame Cortex scores in, as Tinker's
+    are. SkyRL's mark the scored tokens themselves; with
+    ``marks_scored_tokens`` they are sent one column earlier.
 
     Non-ZoRRo rows are left-aligned on the way out (see :func:`_left_align_batch`).
     Cortex's packer rejects any other layout. ZoRRo rows stay in the client
@@ -285,6 +302,8 @@ def to_cortex_fwd_bwd_payload(
     if advantages is None:
         raise ValueError("cortex fwd_bwd requires 'advantages' [B, S]")
     old_log_probs = tensors.pop("old_log_probs", None)
+    if old_log_probs_shifted is None:
+        old_log_probs_shifted = tensors.pop("old_log_probs_shifted", None)
 
     if meta.get("zorro_train_enable") is True:
         return _to_cortex_zorro_fwd_bwd(
@@ -302,6 +321,8 @@ def to_cortex_fwd_bwd_payload(
     for k in ("position_ids", "labels"):
         if k in tensors:
             forwarded[k] = tensors[k]
+    if marks_scored_tokens:
+        advantages, loss_mask = _to_prediction_frame(advantages), _to_prediction_frame(loss_mask)
     scored = {"advantages": advantages, "loss_mask": loss_mask}
     if old_log_probs_shifted is not None:
         scored["old_log_probs_shifted"] = old_log_probs_shifted.to(torch.float32)
