@@ -27,6 +27,8 @@ one prompt group store their common prompt once per call.
 
 from __future__ import annotations
 
+import functools
+import logging
 from dataclasses import dataclass
 from typing import Optional
 from typing import Sequence
@@ -39,10 +41,14 @@ from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import shared_lengths
 from arctic_platform.common.packing.groups import shard_valid_lengths
 from arctic_platform.common.packing.groups import token_validity_mask
+from arctic_platform.common.packing.layout import carried_media_keys
 from arctic_platform.common.packing.layout import is_loss_weight_key
+from arctic_platform.common.packing.plan import positive_token_count
 from arctic_platform.common.utils.balanced_batch import id_groups
 
 CALL_PLAN_KEY = "_arctic_platform_model_calls"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -57,30 +63,57 @@ class CallPlanSettings:
     min_shared: int = 1
 
     def __post_init__(self):
-        if int(self.gradient_accumulation_steps) < 1:
-            raise ValueError(f"gradient_accumulation_steps must be at least 1, got {self.gradient_accumulation_steps}")
-        if self.prefix_chunk is not None and int(self.prefix_chunk) <= 0:
-            raise ValueError(f"prefix_chunk must be positive, got {self.prefix_chunk}")
-        if self.max_tokens_per_mb is not None and int(self.max_tokens_per_mb) <= 0:
-            raise ValueError(f"max_tokens_per_mb must be positive, got {self.max_tokens_per_mb}")
+        object.__setattr__(
+            self,
+            "gradient_accumulation_steps",
+            positive_token_count(self.gradient_accumulation_steps, "gradient_accumulation_steps"),
+        )
+        if self.prefix_chunk is not None:
+            object.__setattr__(self, "prefix_chunk", positive_token_count(self.prefix_chunk, "prefix_chunk"))
+        if self.max_tokens_per_mb is not None:
+            object.__setattr__(
+                self, "max_tokens_per_mb", positive_token_count(self.max_tokens_per_mb, "max_tokens_per_mb")
+            )
+            if self.gradient_accumulation_steps > 1:
+                logger.warning(
+                    f"gradient_accumulation_steps={self.gradient_accumulation_steps} is not used: "
+                    f"mb_spec.max_tokens_per_mb={self.max_tokens_per_mb} sizes every request's calls instead"
+                )
+        object.__setattr__(self, "min_shared", positive_token_count(self.min_shared, "min_shared"))
 
 
 def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], int]:
-    """``(max_tokens_per_mb, min_calls)`` for one request; a ``None`` budget plans ``min_calls`` calls."""
+    """``(max_tokens_per_mb, min_calls)`` for one request; a ``None`` budget plans ``min_calls`` calls.
+
+    The budget is a whole packed call's unique tokens. Planned calls run on one rank; sequence parallelism, which
+    splits a call across ranks, does not divide or scale it.
+    """
     if settings.max_tokens_per_mb is not None:
-        return int(settings.max_tokens_per_mb), 0
+        return settings.max_tokens_per_mb, 0
     budget = meta.get("max_token_len_per_gpu")
     if budget is None:
-        return None, int(settings.gradient_accumulation_steps)
-    if int(budget) <= 0:
-        raise ValueError(f"max_token_len_per_gpu must be positive, got {budget}")
-    return int(budget), 0
+        return None, settings.gradient_accumulation_steps
+    budget = positive_token_count(budget, "max_token_len_per_gpu")
+    if settings.gradient_accumulation_steps > 1:
+        _warn_accumulation_ignored(settings.gradient_accumulation_steps, budget)
+    return budget, 0
+
+
+# Once per (steps, budget) per process: a request-level setting would otherwise log on every request.
+@functools.lru_cache(maxsize=None)
+def _warn_accumulation_ignored(gradient_accumulation_steps: int, budget: int) -> None:
+    logger.warning(
+        f"gradient_accumulation_steps={gradient_accumulation_steps} is not used: the request sends "
+        f"max_token_len_per_gpu={budget}, which sizes its calls instead; set mb_spec.max_tokens_per_mb to choose "
+        "the budget, or stop sending max_token_len_per_gpu to plan gradient_accumulation_steps calls"
+    )
 
 
 def first_weighted_positions(batch: dict) -> Optional[list[int]]:
     """Each row's first position, in valid-token order, whose output a loss or caller reads; ``None`` if unknown.
 
-    That is the first nonzero cell of any loss mask (:func:`is_loss_weight_key`), which is in the predict-next frame;
+    That is the first cell of any ``[B, S, ...]`` loss mask (:func:`is_loss_weight_key`) with a nonzero entry, which
+    is in the predict-next frame;
     one before the first scored ``labels`` cell, which is right whether the labels are shifted (logit ``t - 1``
     scores ``labels[t]``) or already aligned to their logit, where it shares one token less than it could; and, with
     verl's left-padded ``prompts``, the row's last prompt token (it predicts the first response token). The prompts
@@ -95,8 +128,8 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
     first = None
     for key in sorted(key for key in batch if is_loss_weight_key(key)):
         weights = batch[key]
-        if torch.is_tensor(weights) and tuple(weights.shape) == tuple(valid.shape):
-            weighted = weights.bool() & valid
+        if torch.is_tensor(weights) and tuple(weights.shape[:2]) == tuple(valid.shape):
+            weighted = weights.bool().reshape(*valid.shape, -1).any(-1) & valid
             at = torch.where(weighted, order, lengths[:, None]).min(-1).values
             first = at if first is None else torch.minimum(first, at)
     labels = batch.get("labels")
@@ -168,17 +201,23 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     to one short of its shortest row, so every row keeps a continuation, then rounded down to
     ``settings.prefix_chunk``; below ``settings.min_shared`` it shares nothing. All-pad rows take no part: they leave
     the group's sharing to the rows that have tokens. Rows must agree on ``position_ids``, ``inputs_embeds``
-    and ``routed_experts`` too, since the root is one row's: the worker refuses a shared prefix whose positions or
+    and ``routed_experts`` too, since the root is one row's: the packer refuses a shared prefix whose positions or
     embeddings differ and unshares one whose routes differ, which would pack more than the plan billed. Only keys the
-    shard carries are checked; replayed routes reach the worker after the plan is made, so a group whose routes
-    differ there is unshared and its call can run over the budget.
+    shard carries are checked; replayed routes reach the worker after the plan is made, so the worker refuses a call
+    that packs more tokens than its plan billed rather than run it over the budget.
+
+    A shard with media leaves or multi-axis (M-RoPE) ``position_ids`` shares nothing: a shared root would belong to
+    several rows' images, and no packer shares multi-axis positions.
     """
+    valid = token_validity_mask(batch).bool()
+    positions = batch.get("position_ids")
+    if carried_media_keys(batch) or (torch.is_tensor(positions) and tuple(positions.shape) != tuple(valid.shape)):
+        return None, None
     groups = batch_prompt_groups(batch)
     first = first_weighted_positions(batch)
     input_ids = batch.get("input_ids")
     if groups is None or first is None or not torch.is_tensor(input_ids):
         return None, None
-    valid = token_validity_mask(batch).bool()
     lengths = shard_valid_lengths(batch)
     per_token = [input_ids] + [
         value
@@ -204,7 +243,8 @@ def require_unpacked_request(meta: dict) -> None:
     """Refuse a request that arrives already packed: its model calls are planned and packed from ``[B, S]`` rows."""
     if "cu_seqlens" in meta:
         raise ValueError(
-            "a planned request sends [B, S] rows with an attention_mask and the server packs its model calls; "
+            "a planned request sends [B, S] rows with an attention_mask or position_ids and the server packs its "
+            "model calls; "
             "a pre-packed batch (cu_seqlens on meta) is not accepted"
         )
 

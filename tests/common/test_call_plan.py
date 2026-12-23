@@ -59,14 +59,37 @@ def test_budget_is_the_job_budget_then_the_request_budget_then_gas_calls():
     assert call_budget(CallPlanSettings(max_tokens_per_mb=4096), {"max_token_len_per_gpu": 2048}) == (4096, 0)
     assert call_budget(CallPlanSettings(), {"max_token_len_per_gpu": 2048}) == (2048, 0)
     assert call_budget(CallPlanSettings(gradient_accumulation_steps=3), {}) == (None, 3)
-    with pytest.raises(ValueError, match="max_token_len_per_gpu must be positive"):
+    with pytest.raises(ValueError, match="max_token_len_per_gpu must be a positive integer"):
         call_budget(CallPlanSettings(), {"max_token_len_per_gpu": 0})
-    with pytest.raises(ValueError, match="max_tokens_per_mb must be positive"):
+    with pytest.raises(ValueError, match="max_token_len_per_gpu must be a positive integer"):
+        call_budget(CallPlanSettings(), {"max_token_len_per_gpu": 2048.5})
+    with pytest.raises(ValueError, match="max_tokens_per_mb must be a positive integer"):
         CallPlanSettings(max_tokens_per_mb=0)
-    with pytest.raises(ValueError, match="prefix_chunk must be positive"):
+    with pytest.raises(ValueError, match="max_tokens_per_mb must be a positive integer"):
+        CallPlanSettings(max_tokens_per_mb=4096.5)
+    with pytest.raises(ValueError, match="prefix_chunk must be a positive integer"):
         CallPlanSettings(prefix_sharing=True, prefix_chunk=0)
-    with pytest.raises(ValueError, match="at least 1"):
-        CallPlanSettings(gradient_accumulation_steps=0, max_tokens_per_mb=4096)
+    with pytest.raises(ValueError, match="min_shared must be a positive integer"):
+        CallPlanSettings(prefix_sharing=True, min_shared=0)
+    for steps in (0, 2.5):
+        with pytest.raises(ValueError, match="gradient_accumulation_steps must be a positive integer"):
+            CallPlanSettings(gradient_accumulation_steps=steps, max_tokens_per_mb=4096)
+
+
+def test_a_job_budget_that_overrides_gas_says_so(caplog):
+    with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
+        settings = CallPlanSettings(gradient_accumulation_steps=3, max_tokens_per_mb=2048)
+    assert call_budget(settings, {}) == (2048, 0)
+    assert "gradient_accumulation_steps=3 is not used: mb_spec.max_tokens_per_mb=2048" in caplog.text
+
+
+def test_a_request_budget_that_overrides_gas_says_so(caplog):
+    with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
+        assert call_budget(CallPlanSettings(gradient_accumulation_steps=7), {"max_token_len_per_gpu": 1531}) == (
+            1531,
+            0,
+        )
+    assert "gradient_accumulation_steps=7 is not used" in caplog.text
 
 
 def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell():
@@ -78,6 +101,10 @@ def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell
     # Any [B, S] *_mask is a loss mask, as pack_with_layout reads it.
     assert first_weighted_positions({**batch, "completion_mask": loss_mask}) == [1, 1]
     assert first_weighted_positions({**batch, "attention_mask_copy": loss_mask}) == [2, 1]
+    # A [B, S, K] loss mask counts a cell when any of its entries is nonzero, as the packer checks it.
+    per_vocab = torch.zeros(*loss_mask.shape, 3)
+    per_vocab[0, 1, 2] = 1
+    assert first_weighted_positions({**batch, "loss_mask": per_vocab}) == [1, 1]
     del batch["prompts"]
     assert first_weighted_positions(batch) is None
     # One before the first scored label: right for shifted labels, one token short for aligned ones.
@@ -151,6 +178,19 @@ def test_a_group_shares_only_the_prefix_its_positions_routes_and_embeddings_agre
     else:
         value[1, mask[1].nonzero()[6, 0], 2] = 99
     assert shard_sharing({**batch, key: value}, SHARING) == ([[0, 1], [2]], [6, 0])
+
+
+def test_a_shard_with_media_or_multi_axis_positions_shares_nothing():
+    prompt = list(range(10, 20))
+    batch = _verl_batch([prompt, prompt, [1, 2, 3]], [[30, 31], [40], [50]])
+    assert shard_sharing({**batch, "pixel_values": torch.zeros(4, 8)}, SHARING) == (None, None)
+    mask = batch["attention_mask"]
+    positions = ((mask.cumsum(-1) - 1).clamp(min=0) * mask).expand(3, -1, -1)
+    assert shard_sharing({**batch, "position_ids": positions}, SHARING) == (None, None)
+    (plan,) = plan_request_calls(
+        [{**batch, "pixel_values": torch.zeros(4, 8)}], {"max_token_len_per_gpu": 100}, SHARING
+    )
+    assert not any(call.has_sharing for call in plan)
 
 
 def test_prompts_that_are_not_the_leading_columns_leave_the_row_reading_from_its_start():
