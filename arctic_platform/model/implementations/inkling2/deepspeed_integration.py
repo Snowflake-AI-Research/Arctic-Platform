@@ -91,7 +91,14 @@ def _adapter_for_inkling2(options=None):
 
 def load_inkling2_model(**kwargs):
     options = kwargs["options"]
-    values = options.model_dump(exclude={"attention_query_chunk_size"})
+    values = options.model_dump(
+        exclude={
+            "attention_query_chunk_size",
+            "vllm_aligned",
+            "vllm_aligned_tensor_parallel",
+            "vllm_aligned_prefill_chunk",
+        }
+    )
     kwargs["options"] = Qwen3_5MoeOptions.model_validate({**values, "fused_cross_entropy": False})
     adapter = _adapter_for_inkling2(options)
 

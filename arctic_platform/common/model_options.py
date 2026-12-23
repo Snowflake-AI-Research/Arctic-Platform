@@ -234,7 +234,9 @@ def register(registry: Registry) -> None:
             " kernels, decode-only CUDA graphs without compilation, no prefix caching). The trainer rejects liger,"
             " compile, tiled_mlp, activation offload, PEFT and ZoRRo Train, and allows sequence parallelism for"
             " Qwen3.5 only. Qwen4-35B-A3B (qwen4_moe loader) matches at tensor parallelism 1 with experts gathered"
-            " over the expert-parallel group; its gradient is the stock model's."
+            " over the expert-parallel group; its gradient is the stock model's. Inkling-2 (inkling2 loader) matches"
+            " the tensor-parallel-8 sampler with MXFP8 experts, under sequence and expert parallelism, with LoRA on"
+            " its attention projections; its gradient is the stock model's."
         ),
         remove_when="trainer-sampler bitwise parity is the default forward, or GPU runs show it brings no benefit",
         source="`loader_options.vllm_aligned`",

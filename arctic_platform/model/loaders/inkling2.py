@@ -48,6 +48,28 @@ class Inkling2Options(BaseModel):
     fused_cross_entropy: Literal[False] = False
     fp32_lm_head: bool = False
     ac_config: ActivationCheckpointConfig | None = None
+    vllm_aligned: bool = Field(
+        False,
+        description=(
+            "Experimental. Compute dss_compute_logprobs with the kernels the batch-invariant vLLM sampler runs"
+            " (VLLM_BATCH_INVARIANT=1, ARCTIC_INKLING2_BATCH_INVARIANT=1, MXFP8 experts, Hopper), so trainer and"
+            " sampler logprobs are bitwise equal at the same weights; their gradient is the stock model's,"
+            " straight-through. Each sequence-parallel rank runs its share of the sampler ranks' attention, and each"
+            " routed row runs on its expert's rank (see arctic_platform.model.implementations.vllm_aligned.inkling2)."
+            " Needs fused_lm_head_token_chunk_size; LoRA on the attention projections only."
+        ),
+    )
+    vllm_aligned_tensor_parallel: int = Field(
+        8, gt=0, description="Experimental, with vllm_aligned. The sampler's tensor-parallel size."
+    )
+    vllm_aligned_prefill_chunk: int = Field(
+        0,
+        ge=0,
+        description=(
+            "Experimental, with vllm_aligned. The sampler's ARCTIC_PREFILL_CHUNK_ALIGN, its max_num_batched_tokens"
+            " set to the same size: prompts are then prefilled that many tokens at a time, as the sampler cuts them."
+        ),
+    )
 
     @field_validator("fused_lm_head_token_chunk_size")
     @classmethod
@@ -62,6 +84,14 @@ class Inkling2Options(BaseModel):
         if dict(value).get("fused_cross_entropy", False) is not False:
             raise ValueError("Inkling2 training uses the native LM head")
         return value
+
+    @model_validator(mode="after")
+    def _aligned_needs_chunked_head(self):
+        if self.vllm_aligned and not isinstance(self.fused_lm_head_token_chunk_size, int):
+            raise ValueError(
+                "vllm_aligned needs fused_lm_head_token_chunk_size: the stock gradient's logprobs come from it"
+            )
+        return self
 
 
 def _matches(ctx: LoaderContext) -> bool:
@@ -96,15 +126,26 @@ def load_inkling2(ctx: LoaderContext) -> LoadedModel:
 
         setup_replicated_expert_groups(ctx.spec.parallelism.expert_parallel)
         groups = {**groups, "ep_group": expert_parallel_group(ctx.spec.parallelism.expert_parallel)}
-    return LoadedModel(
-        model=load_inkling2_model(
-            model_name=ctx.spec.model_path_or_name,
-            optimization_dtype=ctx.spec.dtype,
-            attn_implementation=ctx.spec.attn_implementation,
-            ep_size=ctx.spec.parallelism.expert_parallel,
-            sp_size=ctx.spec.parallelism.sequence_parallel,
-            sp_group=groups.get("sp_group"),
-            ep_group=groups.get("ep_group"),
-            options=Inkling2Options.model_validate(ctx.spec.loader_options),
-        )
+    options = Inkling2Options.model_validate(ctx.spec.loader_options)
+    model = load_inkling2_model(
+        model_name=ctx.spec.model_path_or_name,
+        optimization_dtype=ctx.spec.dtype,
+        attn_implementation=ctx.spec.attn_implementation,
+        ep_size=ctx.spec.parallelism.expert_parallel,
+        sp_size=ctx.spec.parallelism.sequence_parallel,
+        sp_group=groups.get("sp_group"),
+        ep_group=groups.get("ep_group"),
+        options=options,
     )
+    if options.vllm_aligned:
+        from arctic_platform.model.implementations.vllm_aligned.inkling2 import apply_vllm_aligned_inkling2
+
+        assert isinstance(options.fused_lm_head_token_chunk_size, int)
+        apply_vllm_aligned_inkling2(
+            model,
+            token_chunk_size=options.fused_lm_head_token_chunk_size,
+            prefill_chunk=options.vllm_aligned_prefill_chunk,
+            tensor_parallel=options.vllm_aligned_tensor_parallel,
+            ep_group=groups.get("ep_group") if ctx.spec.parallelism.expert_parallel > 1 else None,
+        )
+    return LoadedModel(model=model)

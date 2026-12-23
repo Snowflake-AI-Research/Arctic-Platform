@@ -68,7 +68,13 @@ def _ops() -> SimpleNamespace:
     from arctic_platform.inference.vllm import inkling2_batch_invariance as bi
 
     bi.pin_inkling2_kernels()
-    return SimpleNamespace(**{k: v for k, v in locals().items()})
+    return SimpleNamespace(
+        _fixed_order_sum_kernel=_fixed_order_sum_kernel, compute_log_scaling_tau=compute_log_scaling_tau,
+        gate_sink=gate_sink, rel_decode_attention=rel_decode_attention, MODE_OUT_LSE=MODE_OUT_LSE,
+        rel_attention=rel_attention, linear=linear, combine=combine, HummingExperts=HummingExperts,
+        select_experts=select_experts, rms_norm=rms_norm, attention_prologue=attention_prologue,
+        shift_rel_proj=shift_rel_proj, short_conv=short_conv,
+    )  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -153,7 +159,9 @@ def check_supported_config(config: Any, tensor_parallel: int) -> None:
     """Refuse a config the reproduced forward does not cover."""
     model_type = getattr(config, "model_type", None)
     if model_type not in SUPPORTED_MODEL_TYPES:
-        raise ValueError(f"the vLLM-aligned Inkling-2 forward covers {sorted(SUPPORTED_MODEL_TYPES)}, got {model_type!r}")
+        raise ValueError(
+            f"the vLLM-aligned Inkling-2 forward covers {sorted(SUPPORTED_MODEL_TYPES)}, got {model_type!r}"
+        )
     tp = tensor_parallel
     for name in ("num_attention_heads", "num_key_value_heads", "swa_num_attention_heads", "swa_num_key_value_heads",
                  "n_routed_experts"):  # fmt: skip
@@ -177,7 +185,9 @@ def encode_mxfp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     exponent = torch.where(amax > 0, exponent, torch.full_like(exponent, -127))
     values = (blocks * torch.exp2(-exponent)).to(torch.float8_e4m3fn)
     if not torch.equal(values.float() * torch.exp2(exponent), blocks):
-        raise ValueError("routed expert weights are not MXFP8 values; the sampler serves the checkpoint's MXFP8 experts")
+        raise ValueError(
+            "routed expert weights are not MXFP8 values; the sampler serves the checkpoint's MXFP8 experts"
+        )
     return values.flatten(-2), (exponent[..., 0] + 127).to(torch.uint8)
 
 
@@ -269,7 +279,9 @@ def rank_attention(weights: dict[str, torch.Tensor], layer: int, rank: int, geom
         else:
             static = weights[f"{name}_sconv.static_w"][:, rank * kv_size : (rank + 1) * kv_size]
             setattr(out, f"{name}_conv", static.to(dtype).contiguous())
-            setattr(out, f"{name}_proj", rows(f"{name}_sconv.weight_proj", kv_heads * geometry.conv_width).contiguous())
+            setattr(
+                out, f"{name}_proj", rows(f"{name}_sconv.weight_proj", kv_heads * geometry.conv_width).contiguous()
+            )
     if lora:
         _shard_lora(out, lora, rank, split, dtype)
     return out
@@ -429,8 +441,9 @@ def rank_attention_output(w: RankAttention, inputs: list[torch.Tensor], position
 
         def run(lo: int, hi: int, meta: SimpleNamespace) -> tuple[torch.Tensor, torch.Tensor]:
             rows = slice(span.start + lo, span.start + hi)
-            dyn = (None, None) if local else (k_dyn[rows], v_dyn[rows])
-            return _prologue(w, caches, meta, q[rows], rel[rows], k[rows], v[rows], *dyn,
+            k_taps = None if k_dyn is None else k_dyn[rows]
+            v_taps = None if v_dyn is None else v_dyn[rows]
+            return _prologue(w, caches, meta, q[rows], rel[rows], k[rows], v[rows], k_taps, v_taps,
                              None if tau is None else tau[rows], geometry, layer)  # fmt: skip
 
         pos = positions[span.start : span.end]
@@ -474,7 +487,11 @@ def conv_metadata(spans: list[Span], lo: int, hi: int, device: torch.device) -> 
     seq_idx = torch.empty(rows, dtype=torch.int32, device=device)
     query_start = torch.empty_like(seq_idx)
     positions = torch.empty(rows, dtype=torch.int64, device=device)
-    inside = [(i, max(span.start, lo), min(span.end, hi)) for i, span in enumerate(spans) if span.start < hi and span.end > lo]
+    inside = [
+        (i, max(span.start, lo), min(span.end, hi))
+        for i, span in enumerate(spans)
+        if span.start < hi and span.end > lo
+    ]
     pages = max((-(-(b - a) // _CONV_PAGE) for _, a, b in inside), default=1)
     for k, (_, a, b) in enumerate(inside):
         seq_idx[a - lo : b - lo] = k
@@ -533,7 +550,11 @@ def moe_output_ep(x: torch.Tensor, gate_weight: torch.Tensor, gate_bias: torch.T
     per_rank = geometry.experts // ep
     owner = torch.div(flat, per_rank, rounding_mode="floor")
     slots = torch.argsort(owner, stable=True)
-    rows, weights, local = x[torch.div(slots, top_k, rounding_mode="floor")], gammas[slots], flat[slots] - owner[slots] * per_rank
+    rows, weights, local = (
+        x[torch.div(slots, top_k, rounding_mode="floor")],
+        gammas[slots],
+        flat[slots] - owner[slots] * per_rank,
+    )
     if ep > 1:
         send = torch.bincount(owner, minlength=ep)
         recv = torch.empty_like(send)
@@ -630,7 +651,9 @@ class Sequence:
         lo, hi = rank * shard, (rank + 1) * shard
         halo = min(geometry.conv_width - 1, lo)
         if sp > 1 and shard < geometry.conv_width - 1:
-            raise ValueError(f"a {shard}-row shard is shorter than the convolutions' {geometry.conv_width - 1}-row halo")
+            raise ValueError(
+                f"a {shard}-row shard is shorter than the convolutions' {geometry.conv_width - 1}-row halo"
+            )
         return cls(
             spans=spans, positions=positions, tau=tau(positions, geometry), lo=lo, hi=hi, halo=halo,
             conv_meta=conv_metadata(spans, lo - halo, hi, positions.device),
@@ -764,7 +787,9 @@ def head_logprobs(hidden: torch.Tensor, lm_head: torch.Tensor, labels: torch.Ten
         logits.div_(geometry.logit_cap).tanh_().mul_(geometry.logit_cap)
         if temperature != 1.0:
             logits = logits / torch.tensor(temperature, dtype=torch.float32, device=logits.device)
-        out[start : start + rows.shape[0]] = compute_token_logprobs(logits, labels[start : start + rows.shape[0], None])[:, 0]
+        out[start : start + rows.shape[0]] = compute_token_logprobs(
+            logits, labels[start : start + rows.shape[0], None]
+        )[:, 0]
     return out
 
 
@@ -879,7 +904,9 @@ def _check_adapters(model: Any) -> None:
     if getattr(model, "_vllm_aligned_adapters_checked", False):
         return
     for name, module in model.named_modules():
-        if getattr(module, "lora_A", None) and (".attn." not in f".{name}" or name.rsplit(".", 1)[-1] not in LORA_TARGETS):
+        if getattr(module, "lora_A", None) and (
+            ".attn." not in f".{name}" or name.rsplit(".", 1)[-1] not in LORA_TARGETS
+        ):
             raise ValueError(f"the vLLM-aligned Inkling-2 forward covers attention LoRA on {sorted(LORA_TARGETS)}; "
                              f"{name} has an adapter")  # fmt: skip
     model._vllm_aligned_adapters_checked = True
@@ -940,7 +967,9 @@ def apply_vllm_aligned_inkling2(model: Any, *, token_chunk_size: int, prefill_ch
     if prefill_chunk < 0:
         raise ValueError("prefill_chunk must be non-negative")
     if model.lm_head.weight.shape[0] % tensor_parallel:
-        raise ValueError(f"the {model.lm_head.weight.shape[0]}-row LM head does not split across {tensor_parallel} ranks")
+        raise ValueError(
+            f"the {model.lm_head.weight.shape[0]}-row LM head does not split across {tensor_parallel} ranks"
+        )
     ops.require_batch_invariant_env()
     model._vllm_aligned_geometry = Inkling2Geometry.from_config(model.config, tensor_parallel=tensor_parallel,
                                                                 prefill_chunk=prefill_chunk)  # fmt: skip

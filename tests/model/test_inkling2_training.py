@@ -940,6 +940,22 @@ class TestInkling2Training(TestCasePlus):
             Inkling2Options(fused_cross_entropy=True)
         with self.assertRaisesRegex(ValueError, "positive"):
             Inkling2Options(fused_lm_head_token_chunk_size=0)
+        with self.assertRaisesRegex(ValueError, "fused_lm_head_token_chunk_size"):
+            Inkling2Options(vllm_aligned=True)
+        self.assertEqual(
+            Inkling2Options(vllm_aligned=True, fused_lm_head_token_chunk_size=64).vllm_aligned_tensor_parallel, 8
+        )
+
+    def test_aligned_options_stay_with_the_inkling2_loader(self):
+        from unittest import mock
+
+        from arctic_platform.model.implementations.inkling2 import deepspeed_integration
+        from arctic_platform.model.loaders.inkling2 import Inkling2Options
+
+        options = Inkling2Options(vllm_aligned=True, fused_lm_head_token_chunk_size=64, vllm_aligned_prefill_chunk=128)
+        with mock.patch.object(deepspeed_integration, "load_moe_model", return_value="model") as load:
+            self.assertEqual(deepspeed_integration.load_inkling2_model(options=options), "model")
+        self.assertEqual(load.call_args.kwargs["options"].fused_lm_head_token_chunk_size, 64)
 
     def test_worker_accepts_model_options_with_native_head(self):
         from arctic_platform.common.option_registry import SUPPORTS
