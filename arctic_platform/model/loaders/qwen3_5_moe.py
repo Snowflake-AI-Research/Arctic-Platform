@@ -61,6 +61,14 @@ class Qwen3_5MoeOptions(BaseModel):
         False,
         description="Run BF16 routed experts through SonicMoE on the EP receive buffer when that kernel applies.",
     )
+    fp32_swiglu_gate_grad: bool = Field(
+        False,
+        description=(
+            "Widen BF16 SwiGLU gate gradients in the shared MoE implementation. FP8 and SonicMoE are unsupported; "
+            "torch.func transforms require a graph break when used with torch.compile."
+        ),
+    )
+    freeze_moe_router: bool = Field(False, description="Freeze every MoE layer's router (top-k gate).")
     fused_cross_entropy: bool | Literal["liger"] = Field("liger", description="LM-head fused CE backend.")
     fused_lm_head_token_chunk_size: int | Literal["auto", "disabled"] = Field(
         "disabled", description="Chunked LM-head logprobs token size."

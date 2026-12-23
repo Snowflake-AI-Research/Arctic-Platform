@@ -191,7 +191,9 @@ def _forward(model, batch, meta, processing, *, pack: bool, max_tokens_per_mb: i
 
 
 def _run(model, batch, *, pack: bool, max_tokens_per_mb: int = 10240) -> torch.Tensor:
-    result = _forward(model, batch, {"pad_token_id": PAD_TOKEN_ID}, PROCESSING, pack=pack, max_tokens_per_mb=max_tokens_per_mb)
+    result = _forward(
+        model, batch, {"pad_token_id": PAD_TOKEN_ID}, PROCESSING, pack=pack, max_tokens_per_mb=max_tokens_per_mb
+    )
     return torch.as_tensor(result["batch"]["logprobs"])
 
 

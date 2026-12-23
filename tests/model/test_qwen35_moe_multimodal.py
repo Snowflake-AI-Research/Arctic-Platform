@@ -30,10 +30,12 @@ import torch.nn.functional as F
 import transformers
 
 from arctic_platform.common.packing import mrope_position_ids
+from arctic_platform.common.packing import plan_calls
 from arctic_platform.model.implementations.moe.layers.lm_head import inject_prime_lm_head
 from arctic_platform.model.implementations.moe.vlm import set_media_job
 from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe import modeling_qwen3_5_moe
 from arctic_platform.model.implementations.qwen35.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
@@ -681,18 +683,15 @@ def test_run_pipeline_media_rows_match_direct_forward(pack):
         video_grid_thw=rows[1]["video_grid"],
         video_row_ids=torch.tensor([1]),
     )
-    result = run_pipeline(
-        model,
-        (),
-        batch,
-        {"pad_token_id": PAD_TOKEN_ID},
-        {"post": ["compute_logprobs"], "loss_fn": None},
-        "cpu",
-        backward=False,
-        pack=pack,
-        max_tokens_per_mb=10240,
-        return_tensors=True,
-    )
+    meta = {"pad_token_id": PAD_TOKEN_ID}
+    processing = {"post": ["compute_logprobs"], "loss_fn": None}
+    if pack:
+        (calls,) = plan_calls([attention_mask.sum(-1).tolist()], 10240)
+        result = execute_calls(
+            model, batch, meta, processing, calls, backward=False, device="cpu", return_tensors=True
+        )
+    else:
+        result = run_pipeline(model, (), batch, meta, processing, "cpu", backward=False, return_tensors=True)
     out = torch.as_tensor(result["batch"]["logprobs"])
 
     for i, row in enumerate(rows):
@@ -743,8 +742,6 @@ def test_run_pipeline_prepacked_media_matches_direct_forward():
         {"post": ["compute_logprobs"], "loss_fn": None},
         "cpu",
         backward=False,
-        pack=False,
-        max_tokens_per_mb=10240,
         return_tensors=True,
     )
     packed_logprobs = torch.as_tensor(result["batch"]["logprobs"]).squeeze(0).float()
