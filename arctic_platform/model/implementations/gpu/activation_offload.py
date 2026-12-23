@@ -38,6 +38,7 @@ import logging
 import weakref
 from dataclasses import dataclass
 from dataclasses import fields
+from typing import Callable
 from typing import Dict
 from typing import List
 from typing import Optional
@@ -202,6 +203,7 @@ class ActivationOffloadManager:
         self._pinned_cache_stats = _PinnedCacheStats()
         self.pinned_cache = _PinnedStagingCache(self._pinned_cache_stats)
         self.stats = _OffloadStats()
+        self.slot_observer: Optional[Callable[[torch.Tensor, bool, int], None]] = None
 
     def configure(
         self,
@@ -372,6 +374,11 @@ class ActivationOffloadManager:
         slot_id = self._next_id
         self._next_id += 1
         self._slots[slot_id] = _Slot(slot_id, tensor)
+        if self.slot_observer is not None:
+            try:
+                self.slot_observer(tensor, False, slot_id)
+            except Exception:
+                logger.warning("activation-offload slot diagnostic failed", exc_info=True)
         self._append_order(slot_id)
         offload_index = len(self._order) - 1 - self.keep_last_n
         if offload_index >= 0:
@@ -388,6 +395,11 @@ class ActivationOffloadManager:
         if slot.offloaded or slot.gpu is None:
             return
         gpu = slot.gpu
+        if self.slot_observer is not None:
+            try:
+                self.slot_observer(gpu, True, slot.slot_id)
+            except Exception:
+                logger.warning("activation-offload slot diagnostic failed", exc_info=True)
         cpu = self._get_pinned(slot)
         if self.use_streams:
             assert self._offload_stream is not None
@@ -501,6 +513,14 @@ class ActivationOffloadManager:
 
 _INSTALLED_ATTR = "_activation_offload_installed"
 _MANAGER_ATTR = "_activation_offload_manager"
+
+
+def set_activation_offload_observer(model: torch.nn.Module, observer: Optional[Callable]) -> None:
+    """Install a per-slot observer on the model's existing offload managers."""
+    for module in model.modules():
+        manager = getattr(module, _MANAGER_ATTR, None)
+        if manager is not None:
+            manager.slot_observer = observer
 
 
 def install_activation_offload(

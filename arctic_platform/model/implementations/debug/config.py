@@ -125,14 +125,36 @@ def weight_sync_trace_enabled(training_config: Mapping[str, Any]) -> bool:
     return value
 
 
+def nccl_debug_enabled(training_config: Mapping[str, Any]) -> bool:
+    """Resolve the benchmark-only mode from debug or the legacy training field."""
+    value = training_debug_config(training_config).get("nccl_debug")
+    if value is None:
+        value = training_config.get("nccl_debug", False)
+    if not isinstance(value, bool):
+        raise TypeError("nccl_debug in the training debug config must be a bool")
+    return value
+
+
+def fault_dump_enabled(training_config: Mapping[str, Any], default: bool = False) -> bool:
+    value = training_debug_config(training_config).get("fault_dump", default)
+    if not isinstance(value, bool):
+        raise TypeError("fault_dump in the training debug config must be a bool")
+    return value
+
+
 _TRAINING_DEBUG_OPTION_KEYS = {
+    "fault_dump",
     "fp32_precision",
     "full_determinism_must_comply",
     "gradient_norms_per_param",
     "gradient_sample_max_numel",
+    "memory_diagnostics",
+    "nccl_debug",
     "router_stats_call_stride",
     "router_stats_sample_stride",
     "router_tokens_per_expert",
+    "step_peak_memory_log",
+    "training_memory_telemetry",
     "weight_sync_trace",
 }
 
