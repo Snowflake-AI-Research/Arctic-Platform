@@ -69,17 +69,25 @@ def test_budget_is_the_job_budget_then_the_request_budget_then_gas_calls():
         CallPlanSettings(prefix_sharing=True, prefix_chunk=0)
     with pytest.raises(ValueError, match="min_shared must be a positive integer"):
         CallPlanSettings(prefix_sharing=True, min_shared=0)
-    with pytest.raises(ValueError, match="at least 1"):
-        CallPlanSettings(gradient_accumulation_steps=0, max_tokens_per_mb=4096)
+    for steps in (0, 2.5):
+        with pytest.raises(ValueError, match="gradient_accumulation_steps must be a positive integer"):
+            CallPlanSettings(gradient_accumulation_steps=steps, max_tokens_per_mb=4096)
+
+
+def test_a_job_budget_that_overrides_gas_says_so(caplog):
+    with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
+        settings = CallPlanSettings(gradient_accumulation_steps=3, max_tokens_per_mb=2048)
+    assert call_budget(settings, {}) == (2048, 0)
+    assert "gradient_accumulation_steps=3 is not used: mb_spec.max_tokens_per_mb=2048" in caplog.text
 
 
 def test_a_request_budget_that_overrides_gas_says_so(caplog):
     with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
-        assert call_budget(CallPlanSettings(gradient_accumulation_steps=4), {"max_token_len_per_gpu": 1536}) == (
-            1536,
+        assert call_budget(CallPlanSettings(gradient_accumulation_steps=7), {"max_token_len_per_gpu": 1531}) == (
+            1531,
             0,
         )
-    assert "gradient_accumulation_steps=4 is not used" in caplog.text
+    assert "gradient_accumulation_steps=7 is not used" in caplog.text
 
 
 def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell():

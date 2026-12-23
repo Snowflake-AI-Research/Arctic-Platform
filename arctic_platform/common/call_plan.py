@@ -61,28 +61,43 @@ class CallPlanSettings:
     min_shared: int = 1
 
     def __post_init__(self):
-        if int(self.gradient_accumulation_steps) < 1:
-            raise ValueError(f"gradient_accumulation_steps must be at least 1, got {self.gradient_accumulation_steps}")
+        object.__setattr__(
+            self,
+            "gradient_accumulation_steps",
+            positive_token_count(self.gradient_accumulation_steps, "gradient_accumulation_steps"),
+        )
         if self.prefix_chunk is not None:
-            positive_token_count(self.prefix_chunk, "prefix_chunk")
+            object.__setattr__(self, "prefix_chunk", positive_token_count(self.prefix_chunk, "prefix_chunk"))
         if self.max_tokens_per_mb is not None:
-            positive_token_count(self.max_tokens_per_mb, "max_tokens_per_mb")
-        positive_token_count(self.min_shared, "min_shared")
+            object.__setattr__(
+                self, "max_tokens_per_mb", positive_token_count(self.max_tokens_per_mb, "max_tokens_per_mb")
+            )
+            if self.gradient_accumulation_steps > 1:
+                logger.warning(
+                    f"gradient_accumulation_steps={self.gradient_accumulation_steps} is not used: "
+                    f"mb_spec.max_tokens_per_mb={self.max_tokens_per_mb} sizes every request's calls instead"
+                )
+        object.__setattr__(self, "min_shared", positive_token_count(self.min_shared, "min_shared"))
 
 
 def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], int]:
-    """``(max_tokens_per_mb, min_calls)`` for one request; a ``None`` budget plans ``min_calls`` calls."""
+    """``(max_tokens_per_mb, min_calls)`` for one request; a ``None`` budget plans ``min_calls`` calls.
+
+    The budget is a whole packed call's unique tokens. Planned calls run on one rank; sequence parallelism, which
+    splits a call across ranks, does not divide or scale it.
+    """
     if settings.max_tokens_per_mb is not None:
-        return positive_token_count(settings.max_tokens_per_mb, "max_tokens_per_mb"), 0
+        return settings.max_tokens_per_mb, 0
     budget = meta.get("max_token_len_per_gpu")
     if budget is None:
-        return None, int(settings.gradient_accumulation_steps)
+        return None, settings.gradient_accumulation_steps
     budget = positive_token_count(budget, "max_token_len_per_gpu")
-    if int(settings.gradient_accumulation_steps) > 1:
-        _warn_accumulation_ignored(int(settings.gradient_accumulation_steps), budget)
+    if settings.gradient_accumulation_steps > 1:
+        _warn_accumulation_ignored(settings.gradient_accumulation_steps, budget)
     return budget, 0
 
 
+# Once per (steps, budget) per process: a request-level setting would otherwise log on every request.
 @functools.lru_cache(maxsize=None)
 def _warn_accumulation_ignored(gradient_accumulation_steps: int, budget: int) -> None:
     logger.warning(
@@ -226,7 +241,8 @@ def require_unpacked_request(meta: dict) -> None:
     """Refuse a request that arrives already packed: its model calls are planned and packed from ``[B, S]`` rows."""
     if "cu_seqlens" in meta:
         raise ValueError(
-            "a planned request sends [B, S] rows with an attention_mask and the server packs its model calls; "
+            "a planned request sends [B, S] rows with an attention_mask or position_ids and the server packs its "
+            "model calls; "
             "a pre-packed batch (cu_seqlens on meta) is not accepted"
         )
 
