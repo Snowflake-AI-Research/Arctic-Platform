@@ -581,6 +581,11 @@ def _batch_keys(batch: Dict[str, Any]) -> set[str]:
     return keys
 
 
+def carried_media_keys(batch: Dict[str, Any]) -> list[str]:
+    """The registered media leaves (``media_spec.py``) anywhere in ``batch``, sorted."""
+    return sorted(registered_media_keys().intersection(_batch_keys(batch)))
+
+
 def pack_with_layout(
     data: Dict[str, Any], layout: PackedLayout, *, label_shift: int | None = None, loss: bool = False
 ) -> Dict[str, Any]:
@@ -609,7 +614,7 @@ def pack_with_layout(
     (``media_spec.py``): their leading dimension counts patches or images, and a layout does not renumber
     their row ids.
     """
-    sent = sorted(registered_media_keys().intersection(_batch_keys(data)))
+    sent = carried_media_keys(data)
     if sent:
         raise MediaBatchError(f"media leaves {sent} cannot be packed with a PackedLayout; use pack_microbatch")
     if layout.has_sharing and "action_masks" in _batch_keys(data):

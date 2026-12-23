@@ -33,7 +33,8 @@ The contract, in the order the pieces get used:
    ``token_budget_microbatch_groups(batch, max_tokens_per_mb, min_groups)`` applies the pair to a whole batch,
    then ``costliest_first``.
    ``costliest_first`` reorders a plan's calls by estimated cost, so call ``k`` lines up across DP shards.
-   ``plan_calls`` plans a whole request with prompt prefixes shared. Without sharing it is that plan, except that a
+   ``plan_calls`` plans a whole request with prompt prefixes shared. Without sharing and with a token budget it is
+   that plan (with no budget it plans ``min_calls`` token-balanced calls instead), except that a
    row with no valid tokens never gets a call of its own: it rides in another call as ``empty_rows`` and packs
    nothing. With sharing it bills a shared group's unique tokens and copies the root into every call that holds a
    fragment of a split group. Every shard gets the same call count, padded with zero-loss repeats where a shard
