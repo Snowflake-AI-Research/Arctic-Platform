@@ -241,6 +241,11 @@ class ReplicaPool:
         return len(self._workers)
 
     @property
+    def all_replicas_dead(self) -> bool:
+        """Every replica's actor or engine died: the host should fail the deployment, as no request can succeed."""
+        return self._scheduler is not None and self._scheduler.all_workers_dead()
+
+    @property
     def uses_placement_group(self) -> bool:
         return self._engine_pg is not None
 

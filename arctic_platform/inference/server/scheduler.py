@@ -363,6 +363,10 @@ class Scheduler:
         """Indices of the workers whose actor or engine died."""
         return [i for i, ws in enumerate(self._workers) if ws.death is not None]
 
+    def all_workers_dead(self) -> bool:
+        """Every worker's actor or engine died, so nothing here can serve a request again."""
+        return bool(self._workers) and all(ws.death is not None for ws in self._workers)
+
     def mark_worker_unavailable(self, idx: int) -> None:
         self._check_idx(idx)
         self._workers[idx].available = False

@@ -63,6 +63,7 @@ async def test_dead_pool_fails_current_and_later_requests(death):
     results = await asyncio.wait_for(asyncio.gather(*futures, return_exceptions=True), timeout=1)
     assert all(isinstance(result, death) for result in results)
     assert not any(scheduler.is_worker_available(i) for i in range(2))
+    assert scheduler.all_workers_dead()
     with pytest.raises(death):
         scheduler.submit("later", {}).result()
 
@@ -145,6 +146,8 @@ async def test_health_monitor_removes_a_dead_engine_before_generate(monkeypatch)
     pool._scheduler._keys["group"] = 0
     assert await pool.generate([1], {}, routing_key="group") == [{"text": [1], "replica_id": 1}]
     dead.generate.remote.assert_not_called()
+    assert not pool.all_replicas_dead
     pool._scheduler.remove_last_worker()
+    assert pool.all_replicas_dead
     with pytest.raises(EngineDeadError):
         await asyncio.wait_for(pool.generate([1], {}), 1)
