@@ -124,6 +124,12 @@ def test_moe_spec_forwards_new_numerics_options(tmp_path, training_config):
     assert spec.loader_options["row_invariant_projections"] is True
 
 
+def test_freeze_router_option_reaches_moe_spec(tmp_path, training_config):
+    training_config["model_options"]["moe"] = {"freeze_router": True}
+    spec = _spec(_model_path(tmp_path), training_config)
+    assert spec.loader_options["freeze_moe_router"] is True
+
+
 @pytest.mark.parametrize("activation_checkpointing", [True, False])
 def test_ac_config_alone_switches_checkpointing_on_the_moe_route(training_config, activation_checkpointing):
     training_config["activation_checkpointing"] = activation_checkpointing

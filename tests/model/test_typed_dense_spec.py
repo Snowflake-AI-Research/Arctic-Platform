@@ -94,6 +94,11 @@ def test_model_options_reach_the_dense_spec_through_their_fields():
     assert spec.text_config_overrides == {"rope_theta": 1.0}
 
 
+def test_freeze_router_option_reaches_dense_spec():
+    spec = _settings_spec({"model_options": {"moe": {"freeze_router": True}}})
+    assert spec.patches.freeze_moe_router is True
+
+
 def test_attn_impl_overrides_attn_implementation():
     assert _settings_spec({"attn_implementation": "sdpa", "attn_impl": "eager"}).attn_implementation == "eager"
 

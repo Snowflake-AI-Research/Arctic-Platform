@@ -87,6 +87,7 @@ class ModelSettings(BaseModel):
     fp32_residual: StrictBool | None = Field(
         None, description="The huggingface loader's experimental fp32_residual; it requires fp32_parity."
     )
+    freeze_moe_router: StrictBool | None = None
     text_config_overrides: dict[str, Any] | None = Field(
         None,
         description=(

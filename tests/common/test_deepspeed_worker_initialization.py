@@ -86,6 +86,31 @@ def test_onprem_engine_adapter_keeps_the_worker_accumulation_dtype():
     assert resolved["data_types"] == {"grad_accum_dtype": "fp32"}
 
 
+@pytest.mark.parametrize("explicit_gas", [False, True])
+def test_inconsistent_batch_size_is_still_rejected_by_deepspeed(monkeypatch, explicit_gas):
+    from deepspeed.runtime import config as ds_config_module
+
+    monkeypatch.setattr(ds_config_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(ds_config_module.dist, "get_world_size", lambda *args: 4)
+    original = {"train_micro_batch_size_per_gpu": 2, "train_batch_size": 18}
+    if explicit_gas:
+        original["gradient_accumulation_steps"] = 2
+    spec = TrainingEngineSpec.from_deepspeed_config(original, dtype="float32", world_size=4)
+    for config in (original, build_deepspeed_config(spec)):
+        with pytest.raises(AssertionError, match="Check batch related parameters"):
+            ds_config_module.DeepSpeedConfig(config)
+
+
+def test_derived_accumulation_uses_data_parallel_degree():
+    spec = TrainingEngineSpec.from_deepspeed_config(
+        {"train_micro_batch_size_per_gpu": 3, "train_batch_size": 36},
+        dtype="float32",
+        world_size=8,
+        sequence_parallel=2,
+    )
+    assert build_deepspeed_config(spec)["gradient_accumulation_steps"] == 3
+
+
 @pytest.mark.parametrize("media_job", [False, True])
 def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(monkeypatch, tmp_path, media_job):
     pytest.importorskip("ray")

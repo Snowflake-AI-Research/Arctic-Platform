@@ -332,6 +332,7 @@ ALIASES: dict[str, Alias] = {
     "moe.comm_backend": Alias(_string, training=_field("prime_rl.ep_comm_backend")),
     "moe.comm_sms": Alias(_positive_integer, training=_field("prime_rl.deepep_num_sms")),
     "moe.comm_token_chunk": Alias(_positive_integer, training=_field("prime_rl.deepep_token_chunk_size")),
+    "moe.freeze_router": Alias(_boolean, training=_dense_field_or_moe("freeze_moe_router", "freeze_moe_router")),
     "attention.backend": Alias(_string, training=_attention_backend),
     "attention.sparse_mla": Alias(_string, training=_field("prime_rl.sparse_mla_backend")),
     "compile.fullgraph": Alias(_boolean, training=_field("compile.fullgraph")),
@@ -364,6 +365,7 @@ PRIME_RL_BLOCK_KEYS: dict[str, tuple[str, ...]] = {
     "deepep_token_chunk_size": ("moe.comm_token_chunk",),
     "moe_use_grouped_mm": ("moe.grouped_mm",),
     "moe_use_sonicmoe": ("moe.sonicmoe",),
+    "freeze_moe_router": ("moe.freeze_router",),
     "fused_cross_entropy": ("lm_head.cross_entropy",),
     "fused_lm_head_token_chunk_size": ("lm_head.token_chunk_size",),
     "fp32_lm_head": ("lm_head.fp32",),
@@ -383,6 +385,10 @@ PRIME_RL_BLOCK_OTHER: dict[str, str] = {
     "attention_query_chunk_size": (
         "no key: this entry stays the only documented spelling, which the expert-parallel loaders read"
     ),
+    "fp32_swiglu_gate_grad": (
+        "no key: this entry stays the only documented spelling, which supporting expert-parallel loaders read"
+    ),
+    "weight_export_layout": "no key: this entry stays the only documented spelling, which the Inkling 2 loader reads",
     "weight_conversion_cache_dir": (
         "set by the server: an external-checkpoint import always uses its per-job directory; for other "
         "expert-parallel training a value sent here is used, and a future server may ignore or reject it; on the "
