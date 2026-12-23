@@ -35,12 +35,30 @@ def _failed_worker_indices(results: list[Any]) -> list[int]:
     return [i for i, result in enumerate(results) if _worker_result_failed(result)]
 
 
+def _exception_message(error: Exception) -> str:
+    """A worker's exception, its last line (``Type: message``) first.
+
+    A Ray task error's text is the worker's whole traceback with the raise at the end; callers keep only the head of
+    a failure (dss cuts it to 500 characters), so the cause leads and the traceback follows.
+    """
+    text = str(error)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return text
+    return f"{lines[-1]} -- {text}"
+
+
+def _w13_layout_kwargs(w13_layout: str | None) -> dict[str, str]:
+    """``w13_layout`` as a keyword only when the sender declares one, so workers that predate it keep their calls."""
+    return {} if w13_layout is None else {"w13_layout": w13_layout}
+
+
 def _worker_error_messages(results: list[Any], indices: list[int]) -> list[str]:
     messages: list[str] = []
     for idx in indices:
         result = results[idx]
         if isinstance(result, Exception):
-            messages.append(str(result))
+            messages.append(_exception_message(result))
         elif isinstance(result, dict):
             messages.append(str(result.get("message") or result.get("reason") or result))
         else:
@@ -1329,6 +1347,18 @@ class ReplicaPool:
         worker = await self._scheduler.wait_for_schedulable_worker(timeout)
         return await worker.media_modalities.remote()
 
+    async def weight_export_layout(
+        self, model_id: str | None = None, *, timeout: float = 600.0
+    ) -> str | None:
+        """The export layout a trainer's full-weight sync to this pool should use (see
+        ``InferenceWorker.weight_export_layout``), asked of one schedulable worker as ``media_modalities`` is:
+        every replica serves the same model with the same precision."""
+        self._check_model_id(model_id)
+        if self._scheduler is None:
+            raise RuntimeError("ReplicaPool not initialized")
+        worker = await self._scheduler.wait_for_schedulable_worker(timeout)
+        return await worker.weight_export_layout.remote()
+
     # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
@@ -1699,11 +1729,13 @@ class ReplicaPool:
         master_addr: str | None = None,
         master_port: int | None = None,
         world_size: int | None = None,
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         """Receive weights from sender(s) and load into all replicas.
 
         Accepts either ``groups`` or legacy flat fields (``master_addr``,
-        ``master_port``, ``world_size``).  The *strategy* controls how
+        ``master_port``, ``world_size``). ``w13_layout`` is the sender's layout of fused expert gate/up rows (see
+        ``WeightSyncExtension.sync_weights``). The *strategy* controls how
         in-flight requests are handled:
 
           - **pause**: pause scheduler admission, pause vLLM generation,
@@ -1811,6 +1843,7 @@ class ReplicaPool:
                             gcfg["master_addr"], gcfg["master_port"],
                             gcfg["rank_offset"], gcfg["world_size"],
                             bucket_size, engine_only, direct_mode, reverse,
+                            **_w13_layout_kwargs(w13_layout),
                         )
                     )
 
@@ -2003,8 +2036,12 @@ class ReplicaPool:
         engine_only: bool = False,
         model_id: str | None = None,
         weight_format: str = "vllm",
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
-        """Join one NCCL broadcast group (rank 0 = trainer) and load weights into all replicas."""
+        """Join one NCCL broadcast group (rank 0 = trainer) and load weights into all replicas.
+
+        ``w13_layout`` is the sender's layout of fused expert gate/up rows (see
+        ``WeightSyncExtension.sync_weights_broadcast``)."""
         def build_tasks(n, tp, world_size):
             return [
                 worker.sync_weights_broadcast.remote(
@@ -2014,6 +2051,7 @@ class ReplicaPool:
                     bucket_size=bucket_size,
                     engine_only=engine_only,
                     weight_format=weight_format,
+                    **_w13_layout_kwargs(w13_layout),
                 )
                 for i, worker in enumerate(self._workers)
             ]

@@ -27,6 +27,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.common.packing.layout import get_stashed_layout
 from arctic_platform.model.implementations.fp8 import compute_weight
 from arctic_platform.model.implementations.glm52.models.glm_moe_dsa.sparse_mla_attention import (
     fused_sparse_mla_backward_available,
@@ -965,7 +966,7 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
         cu_seqlens = kwargs.get("cu_seq_lens_q")
         if cu_seqlens is None:
             cu_seqlens = (
-                cu_seqlens_from_position_ids(global_position_ids)
+                cu_seqlens_from_position_ids(global_position_ids, get_stashed_layout(self))
                 if global_position_ids is not None
                 else torch.tensor(
                     [0, global_sequence_length],
