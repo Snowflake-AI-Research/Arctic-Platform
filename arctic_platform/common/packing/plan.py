@@ -374,8 +374,13 @@ def plan_shard_calls(
     ``cost_scale`` weighs a call's tokens against its attention when ordering calls: the budget by default, else
     the shard's tokens; :func:`plan_calls` passes one value for every shard so they order calls alike.
     """
-    if isinstance(min_calls, bool) or int(min_calls) != min_calls or min_calls < 0:
+    try:
+        whole = not isinstance(min_calls, bool) and int(min_calls) == min_calls
+    except (TypeError, ValueError, OverflowError):
+        whole = False
+    if not whole or min_calls < 0:
         raise ValueError(f"min_calls must be an integer >= 0, got {min_calls!r}")
+    min_calls = int(min_calls)
     if max_tokens_per_mb is None:
         if min_calls < 1:
             raise ValueError(f"a plan without a token budget needs min_calls >= 1, got {min_calls}")
@@ -511,6 +516,12 @@ def shared_lengths(
         if len(rows) < 2:
             out.append(0)
             continue
+        if row_lengths is not None:
+            # An all-pad row takes no part in sharing (see ``_units``), so it neither caps nor vetoes the group.
+            rows = [row for row in rows if int(row_lengths[row]) > 0]
+            if len(rows) < 2:
+                out.append(0)
+                continue
         first = min(int(first_weighted[row]) for row in rows)
         if row_lengths is not None:
             first = min(first, min(int(row_lengths[row]) for row in rows) - 1)

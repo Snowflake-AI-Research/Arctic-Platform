@@ -241,6 +241,11 @@ def test_a_schedule_refuses_what_would_give_ranks_different_call_counts():
         plan_shard_calls([5, 5], 10, min_calls=2.5)
     with pytest.raises(ValueError, match="max_tokens_per_mb must be a positive integer"):
         plan_shard_calls([5, 5], True)
+    for bad in (None, "2", [2]):
+        with pytest.raises(ValueError, match="min_calls must be an integer"):
+            plan_shard_calls([5, 5], 10, min_calls=bad)
+    # A whole-number float is the integer it equals.
+    assert len(plan_shard_calls([5, 5, 5], None, min_calls=2.0)) == 2
 
 
 def test_shared_lengths_cap_at_one_short_of_the_shortest_row_when_given_the_lengths():
@@ -248,6 +253,9 @@ def test_shared_lengths_cap_at_one_short_of_the_shortest_row_when_given_the_leng
     assert shared_lengths([10, 10], [[0, 1]], row_lengths=[10, 12]) == [9]
     assert shared_lengths([10, 10], [[0, 1]], chunk=4, row_lengths=[10, 12]) == [8]
     assert shared_lengths([1, 1], [[0, 1]], row_lengths=[1, 5]) == [0]
+    # An all-pad row takes no part: it does not veto its group's sharing.
+    assert shared_lengths([10, 10, 0], [[0, 1, 2]], row_lengths=[10, 12, 0]) == [9]
+    assert shared_lengths([10, 0, 0], [[0, 1, 2]], row_lengths=[10, 0, 0]) == [0]
 
 
 def test_shared_lengths_round_to_the_chunk_and_drop_short_prefixes():
