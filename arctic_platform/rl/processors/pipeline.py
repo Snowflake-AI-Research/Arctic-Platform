@@ -135,6 +135,8 @@ _ENGINE_FWD_KEYS = frozenset(
         "vllm_aligned_loss_mask",
         # How a prefix-caching sampler computed each turn of a multi-turn row, for the same model.
         "vllm_aligned_plan",
+        # The sampler's logprobs for the labels, rescored under the trainer's weights (vllm_aligned.rescored).
+        "vllm_aligned_logprobs",
     }
 )
 # Blocked even if listed in ``fwd_meta_keys``. ``labels`` stays on the allowlist

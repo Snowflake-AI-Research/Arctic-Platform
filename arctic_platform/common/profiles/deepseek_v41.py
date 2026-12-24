@@ -15,8 +15,8 @@
 
 """Profile of the ``deepseek_v41`` loader (DeepSeek-V4.1 text).
 
-The loader registers ``GenericMoeOptions``, so it extends the ``generic_moe`` profile and overrides only what
-differs.
+The loader registers ``DeepseekV41Options`` (``GenericMoeOptions`` plus ``vllm_aligned``), so it extends the
+``generic_moe`` profile and overrides only what differs.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ def register(registry: Registry) -> None:
     register_profile(
         "deepseek_v41",
         extends="generic_moe",
+        supports=["numerics.vllm_aligned"],
         not_applicable={
             "attention.sparse_mla": "DeepSeek V4.1 runs its own fused sparse attention kernel, not sparse MLA",
         },

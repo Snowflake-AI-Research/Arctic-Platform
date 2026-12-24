@@ -234,7 +234,9 @@ def register(registry: Registry) -> None:
             " kernels, decode-only CUDA graphs without compilation, no prefix caching). The trainer rejects liger,"
             " compile, tiled_mlp, activation offload, PEFT and ZoRRo Train, and allows sequence parallelism for"
             " Qwen3.5 only. Qwen4-35B-A3B (qwen4_moe loader) matches at tensor parallelism 1 with experts gathered"
-            " over the expert-parallel group; its gradient is the stock model's."
+            " over the expert-parallel group; its gradient is the stock model's. DeepSeek-V4.1 (deepseek_v41 loader)"
+            " takes its values from the sampler, which rescores the batch under the trainer's weights"
+            " (vllm_aligned_logprobs in the batch), with the stock model's gradient."
         ),
         remove_when="trainer-sampler bitwise parity is the default forward, or GPU runs show it brings no benefit",
         source="`loader_options.vllm_aligned`",

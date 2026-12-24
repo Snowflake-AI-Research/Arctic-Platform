@@ -19,6 +19,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from pydantic import Field
+
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
@@ -28,6 +30,21 @@ from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
 
 DEEPSEEK_V41_ATTN_BACKEND = "eager"
 _MODEL_TYPES = frozenset({"deepseek_v41", "deepseek_v41_text"})
+
+
+class DeepseekV41Options(GenericMoeOptions):
+    """Validated ``loader_options`` for the DeepSeek-V4.1 loader."""
+
+    vllm_aligned: bool = Field(
+        False,
+        description=(
+            "Experimental. The training forward's logprobs take the values the batch-invariant DeepSeek-V4.1 sampler"
+            " (arctic_platform.common.vllm_aligned_sampler) gives the same tokens under the same weights, passed in"
+            " the batch as vllm_aligned_logprobs laid out like the labels (rescored on the sampler after a weight"
+            " sync, see arctic_platform.inference.vllm.forced_tokens), with the gradient of the stock forward (see"
+            " arctic_platform.model.implementations.vllm_aligned.rescored)."
+        ),
+    )
 
 
 def _matches(ctx: LoaderContext) -> bool:
@@ -82,7 +99,8 @@ def _load(ctx: LoaderContext) -> LoadedModel:
     groups = ctx.parallel_groups or {}
     if groups.get("ep_group") is None:
         raise ValueError("DeepSeek V4.1 requires parallel_groups['ep_group'] from the runtime")
-    options = Qwen3_5MoeOptions.model_validate(ctx.spec.loader_options)
+    vllm_aligned = DeepseekV41Options.model_validate(ctx.spec.loader_options).vllm_aligned
+    options = Qwen3_5MoeOptions.model_validate({k: v for k, v in ctx.spec.loader_options.items() if k != "vllm_aligned"})
     assert ctx.spec.attn_implementation is not None
     from arctic_platform.model.implementations.deepseek_v41.deepspeed_integration import load_deepseek_v41_model
 
@@ -98,13 +116,17 @@ def _load(ctx: LoaderContext) -> LoadedModel:
         # Packed MXFP4 experts are frozen, so only LoRA trains on them as published.
         dequantize_checkpoint=ctx.spec.patches.peft is None,
     )
+    if vllm_aligned:
+        from arctic_platform.model.implementations.vllm_aligned.rescored import apply_vllm_aligned_rescored
+
+        apply_vllm_aligned_rescored(model)
     return LoadedModel(model=model)
 
 
 @register_loader(
     "deepseek_v41",
     matches=_matches,
-    options=GenericMoeOptions,
+    options=DeepseekV41Options,
     validate_spec=_validate,
 )
 def load_deepseek_v41(ctx: LoaderContext) -> LoadedModel:
