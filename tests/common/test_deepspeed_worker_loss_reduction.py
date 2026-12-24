@@ -805,6 +805,30 @@ def test_a_microbatch_failing_before_its_backward_leaves_the_boundary_flag_set()
     assert worker.engine.boundaries == [False, True]
 
 
+class _FailsOnForward(_BoundaryEngine):
+    def __init__(self, fail_on):
+        super().__init__()
+        self.fail_on = fail_on
+
+    def __call__(self, input_ids, **kwargs):
+        if self.calls == self.fail_on:
+            raise RuntimeError("forward failed")
+        return super().__call__(input_ids, **kwargs)
+
+
+def test_a_later_microbatch_failing_before_its_backward_breaks_the_engine():
+    worker = _worker(_FailsOnForward(fail_on=1))
+    with pytest.raises(RuntimeError, match="forward failed"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
+    # The first microbatch's gradients are in the engine, so the engine is marked broken instead of being reset.
+    assert worker.engine.boundaries == [False, True]
+    assert "partial gradients" in worker._accumulation_broken
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
+
+
 def test_a_layout_the_model_cannot_enter_is_agreed_on_before_any_forward(monkeypatch):
     from arctic_platform.rl.processors import execute as execute_module
 

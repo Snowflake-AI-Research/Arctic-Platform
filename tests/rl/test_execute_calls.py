@@ -704,6 +704,39 @@ def test_a_budget_that_leaves_one_call_runs_an_undeclared_reduction():
         assert engine.backwards == len(plan)
 
 
+def test_an_undeclared_loss_is_refused_when_padding_calls_unbalance_its_shard():
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    undeclared = resolve_loss("verl_grpo")
+    undeclared.capabilities = frozenset()
+
+    def run(plan, loss_object, **kwargs):
+        engine = Engine()
+        execute_calls(
+            engine,
+            verl,
+            meta,
+            VERL_PROCESSING,
+            plan,
+            device="cpu",
+            loss_object=loss_object,
+            budgeted=False,
+            **kwargs,
+        )
+        return engine
+
+    padded = _plan(batch, call_count=3)
+    assert any(call.is_padding for call in padded)
+    # Without a token budget, padding calls beside an undeclared loss weigh this shard's rows against its peers'.
+    with pytest.raises(ValueError, match="fewer rows than gradient_accumulation_steps"):
+        run(padded, undeclared, backward=True)
+    engine = run(padded, undeclared, backward=False)
+    assert engine.backwards == 0
+    # A loss that divides by the request's tokens, and a shard with no padding, are unaffected.
+    assert run(padded, resolve_loss("verl_grpo"), backward=True).backwards == len(padded)
+    assert run(_plan(batch), undeclared, backward=True).backwards == 1
+
+
 def test_a_forward_only_request_runs_an_undeclared_reduction_under_a_budget():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)
