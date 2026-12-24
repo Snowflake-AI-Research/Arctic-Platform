@@ -830,6 +830,31 @@ def test_a_later_microbatch_failing_before_its_backward_breaks_the_engine():
         worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
 
 
+class _OneStepBoundaryEngine(_BoundaryEngine):
+    def gradient_accumulation_steps(self):
+        return 1
+
+
+@pytest.mark.parametrize(
+    "engine, request_",
+    [
+        # The first microbatch's own backward, inside run_pipeline.
+        (lambda: _BoundaryEngine(fail_backward=True), lambda: _microbatch_list_request(_ShadowSFTLoss.name)),
+        # The backward of a declared (here single-microbatch, local-mean) reduction, outside run_pipeline.
+        (lambda: _OneStepBoundaryEngine(fail_backward=True), lambda: _microbatch_list_request(_ShadowSFTLoss.name, 1)),
+    ],
+)
+def test_a_backward_failing_in_the_microbatch_loop_breaks_the_engine(engine, request_):
+    worker = _worker(engine())
+    with pytest.raises(RuntimeError, match="backward failed"):
+        worker.forward_backward(request_())
+    assert "partial gradients" in worker._accumulation_broken
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+    # The watcher leaves the engine's own backward in place.
+    assert "backward" not in vars(worker.engine)
+
+
 def test_a_layout_the_model_cannot_enter_is_agreed_on_before_any_forward(monkeypatch):
     from arctic_platform.rl.processors import execute as execute_module
 
