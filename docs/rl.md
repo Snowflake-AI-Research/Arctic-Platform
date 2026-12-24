@@ -696,8 +696,8 @@ repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
 `meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else
 none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
 The calls accumulate into the next `step()`. A request with
-`zorro_train_enable` and SFT's microbatch lists keep the worker's
-`gradient_accumulation_steps` loop. A request's `max_token_len_per_gpu` therefore sets the number of calls, for a
+`zorro_train_enable`, an SFT loss, or a list of microbatches keeps the worker's
+`gradient_accumulation_steps` loop and ignores the token budget. A request's `max_token_len_per_gpu` therefore sets the number of calls, for a
 `ratio_mask_rebalance` job as for any other.
 
 A loss that neither registers a `packed_loss_reduction` nor declares `NORMALIZES_BY_REQUEST_TOKENS` (it does not
@@ -715,8 +715,10 @@ every sequence mixer supports prefix continuation and the flash kernels align
 causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
 Sharing is token-mean only.
 
-A request that fails after its first backward leaves partial gradients, so the
-worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this).
+A planned request that fails after its first backward leaves partial gradients, so the
+worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
+`gradient_accumulation_steps` loop does not track this. `prefix_sharing` is refused at load with `sp_size > 1`, and
+SFT, microbatch-list and `zorro_train_enable` requests ignore it.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 
