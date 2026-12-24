@@ -32,6 +32,7 @@ from arctic_platform.common.packing.layout import prefix_varlen_args
 from arctic_platform.common.packing.layout import register_native_prefix_attention
 from arctic_platform.common.utils.batch import combine_metric_microbatches
 from arctic_platform.rl.processors import apply_packed_loss_reduction
+from arctic_platform.rl.processors import execute as execute_module
 from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors import resolve_packed_loss_reduction
 from arctic_platform.rl.processors import run_pipeline
@@ -580,7 +581,8 @@ def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing):
     engine = Engine()
     result = execute_calls(engine, verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
     _assert_same(engine, reference)
-    assert sum(losses) == pytest.approx(result["avg_loss"] * len(plan), abs=1e-9)
+    # verl_grpo divides by the request's token count: each call reports its share, the request's loss is their sum.
+    assert sum(losses) == pytest.approx(result["avg_loss"], abs=1e-9)
     want = combine_metric_microbatches(metrics)
     assert result["metrics"].keys() == want.keys()
     for key, value in want.items():
@@ -613,6 +615,114 @@ def test_a_budget_refuses_an_undeclared_reduction_unless_the_loss_normalizes_by_
         execute_calls(engine, verl, meta, VERL_PROCESSING, plan, budgeted=True, **kwargs)
     assert engine.backwards == 0
     execute_calls(Engine(), verl, meta, VERL_PROCESSING, plan, budgeted=False, **kwargs)
+
+
+def test_a_normalizing_loss_reports_the_same_loss_however_many_calls_cut_the_shard():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    whole = _plan(batch)
+    cut = _plan(batch, groups, first_weighted, budget=24)
+    assert len(whole) == 1 and len(cut) > 1
+    one = execute_calls(Engine(), verl, meta, VERL_PROCESSING, whole, backward=True, device="cpu", budgeted=True)
+    many = execute_calls(Engine(), verl, meta, VERL_PROCESSING, cut, backward=True, device="cpu", budgeted=True)
+    assert many["avg_loss"] == pytest.approx(one["avg_loss"], abs=1e-9)
+
+
+def test_a_forward_only_request_runs_an_undeclared_reduction_under_a_budget():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    plan = _plan(batch, groups, first_weighted, budget=24)
+    undeclared = resolve_loss("verl_grpo")
+    undeclared.capabilities = frozenset()
+    result = execute_calls(
+        Engine(),
+        verl,
+        meta,
+        VERL_PROCESSING,
+        plan,
+        backward=False,
+        device="cpu",
+        loss_object=undeclared,
+        budgeted=True,
+    )
+    assert "batch" in result
+
+
+class _PeerRanks:
+    """Stands in for ``torch.distributed`` with one peer that reports a failure on its ``fails_on``-th agreement."""
+
+    ReduceOp = torch.distributed.ReduceOp
+
+    def __init__(self, fails_on=None):
+        self.fails_on, self.calls, self.flags = fails_on, 0, []
+
+    def is_available(self):
+        return True
+
+    def is_initialized(self):
+        return True
+
+    def get_world_size(self):
+        return 2
+
+    def all_reduce(self, tensor, op=None):
+        assert op == self.ReduceOp.MAX
+        self.calls += 1
+        self.flags.append(int(tensor))
+        if self.fails_on == self.calls:
+            tensor.fill_(1)
+
+
+def _two_rank_request():
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    return verl, meta, _plan(batch, groups, first_weighted, budget=24)
+
+
+def test_ranks_agree_before_the_first_forward_so_a_peers_refusal_stops_this_rank_too(monkeypatch):
+    verl, meta, plan = _two_rank_request()
+    peers = _PeerRanks(fails_on=1)
+    monkeypatch.setattr(execute_module, "dist", peers)
+    engine = Engine()
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        execute_calls(engine, verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    assert peers.calls == 1 and engine.backwards == 0
+
+
+def test_a_rank_that_refuses_alone_reports_it_to_its_peers_and_raises_its_own_error(monkeypatch):
+    verl, meta, plan = _two_rank_request()
+    undeclared = resolve_loss("verl_grpo")
+    undeclared.capabilities = frozenset()
+    peers = _PeerRanks()
+    monkeypatch.setattr(execute_module, "dist", peers)
+    engine = Engine()
+    with pytest.raises(ValueError, match="declares no packed reduction"):
+        execute_calls(
+            engine,
+            verl,
+            meta,
+            VERL_PROCESSING,
+            plan,
+            backward=True,
+            device="cpu",
+            loss_object=undeclared,
+            budgeted=True,
+        )
+    assert peers.flags == [1] and engine.backwards == 0
+
+
+def test_ranks_agree_after_every_call_so_a_peers_late_refusal_stops_the_backward(monkeypatch):
+    verl, meta, plan = _two_rank_request()
+    peers = _PeerRanks(fails_on=3)
+    monkeypatch.setattr(execute_module, "dist", peers)
+    engine = Engine()
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        execute_calls(engine, verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    assert peers.calls == 3 and engine.backwards == 1
+    clean = _PeerRanks()
+    monkeypatch.setattr(execute_module, "dist", clean)
+    execute_calls(Engine(), verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    assert clean.calls == 1 + len(plan) and set(clean.flags) == {0}
 
 
 @require_torch_gpu

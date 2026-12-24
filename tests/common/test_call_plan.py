@@ -412,3 +412,12 @@ def test_alignment_is_every_mixers_chunk_and_longest_minimum():
     assert prefix_sharing_alignment(nn.Sequential(_Attention())) == (None, 1)
     model = nn.Sequential(_GatedDeltaNet(64, 4), _Attention(), _GatedDeltaNet(48, 6))
     assert prefix_sharing_alignment(model) == (192, 5)
+
+
+def test_a_fractional_job_budget_is_refused_not_truncated():
+    from arctic_platform.common.deepspeed_worker import _job_max_tokens_per_mb
+
+    budget = _job_max_tokens_per_mb({"training_config": {"mb_spec": {"max_tokens_per_mb": 24.5}}})
+    assert budget == 24.5
+    with pytest.raises(ValueError, match="max_tokens_per_mb"):
+        CallPlanSettings(max_tokens_per_mb=budget)
