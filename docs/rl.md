@@ -706,7 +706,8 @@ A loss that neither registers a `packed_loss_reduction` nor declares `NORMALIZES
 divide by a request-wide token count, as `verl_grpo` and `trl_grpo` do) is refused on a budget-cut `fwd_bwd`
 request that needs more than one call, because its gradient would scale with the call count; the server refuses it
 before dispatch. With no token budget, the same loss is also refused on a `fwd_bwd` shard that has fewer rows than
-`gradient_accumulation_steps` (it runs padding calls, which would weigh its rows unevenly against a fuller shard's).
+`gradient_accumulation_steps` (it runs padding calls, which would weigh its rows unevenly against a fuller shard's); the
+server refuses it before dispatch too.
 A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls' shares of the
 request's loss, so the figure does not change with the call count. Refusals that depend on one shard's data are agreed
 across the ranks, so a rank that refuses never leaves its peers inside a collective.
@@ -720,7 +721,7 @@ Sharing is token-mean only.
 
 A planned request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
-`gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a microbatch after the first fails before its backward. `prefix_sharing` is refused at load with `sp_size > 1`, and
+`gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a failure comes after any microbatch's backward has started (the loop watches the engine's `backward`); a failure before every backward restores the boundary flag instead. `prefix_sharing` is refused at load with `sp_size > 1`, and
 SFT, microbatch-list and `zorro_train_enable` requests ignore it.
 
 ## ZoRRo Inference (Forest Cascade Attention)

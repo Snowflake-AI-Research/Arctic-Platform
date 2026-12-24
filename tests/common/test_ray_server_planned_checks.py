@@ -112,3 +112,13 @@ def test_a_loss_declares_a_packed_reduction_only_when_it_supplies_one():
     assert Declared.__new__(Declared).declares_packed_reduction()
     assert not resolve_loss("verl_grpo").declares_packed_reduction()
     assert _LegacyLossAdapter("bare", lambda *a, **k: None).declares_packed_reduction() is False
+
+
+def test_a_padded_shard_of_an_undeclared_loss_is_refused_without_a_token_budget():
+    no_budget = CallPlanSettings(gradient_accumulation_steps=2)
+    padded = [_shard([_call(0), _call(1)]), _shard([_call(0), _call(0, padding=True)])]
+    with pytest.raises(ValueError, match="fewer rows than gradient_accumulation_steps"):
+        _check_planned_calls(padded, no_budget, _Undeclared(), backward=True)
+    _check_planned_calls(padded, no_budget, _Undeclared(), backward=False)
+    _check_planned_calls(padded, no_budget, _Undeclared({NORMALIZES_BY_REQUEST_TOKENS}), backward=True)
+    _check_planned_calls([_shard([_call(0), _call(1)])], no_budget, _Undeclared(), backward=True)
