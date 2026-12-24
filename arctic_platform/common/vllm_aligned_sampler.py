@@ -31,7 +31,10 @@ worker exists.
 * the Triton GatedDeltaNet prefill with its batch-invariant patches, and no packed recurrent decode;
 * Mamba-2 under batch invariance with its SSD prefill kernels pinned
   (:mod:`arctic_platform.inference.vllm.mamba_batch_invariance`);
-* no speculative decoding: draft tokens verified in one step change how a Mamba or GatedDeltaNet state is updated.
+* no speculative decoding: draft tokens verified in one step change how a Mamba or GatedDeltaNet state is updated;
+* rescoring (:mod:`arctic_platform.inference.vllm.forced_tokens`): a request can be given its output tokens and gets
+  their logprobs, bitwise those the sampler gave them when it sampled them under the same weights, with the engine's
+  logprobs taken from the logits before processors (``logprobs_mode`` ``raw_logprobs``).
 """
 
 from __future__ import annotations
@@ -63,6 +66,10 @@ SAMPLER_ENV = {
     "VLLM_LORA_ENABLE_DUAL_STREAM": "0",
 }
 COMPILATION_CONFIG = {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}
+# The rescoring logits processor (arctic_platform.inference.vllm.forced_tokens), named here without importing vLLM,
+# and the extra_args key of a request's given output tokens.
+FORCED_TOKENS_PROCESSOR = "arctic_platform.inference.vllm.forced_tokens:ForcedTokens"
+FORCED_TOKENS_KEY = "arctic_forced_tokens"
 # Graph modes that replay the eager kernels; "NONE" is the fully eager engine (exact too, slower).
 _EXACT_CUDAGRAPH_MODES = ("FULL_DECODE_ONLY", "NONE")
 
@@ -108,5 +115,13 @@ def apply_vllm_aligned_sampler(vllm_config: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"numerics.vllm_aligned needs compilation_config.{key} in {allowed}, got {given!r}")
         compilation.setdefault(key, value)
     extra["compilation_config"] = compilation
+    # Rescoring (forced_tokens): a request generates the tokens it is given and gets their logprobs, which the
+    # engine takes from the logits before processors in raw_logprobs mode.
+    if str(extra.get("logprobs_mode", "raw_logprobs")) != "raw_logprobs":
+        raise ValueError(f"numerics.vllm_aligned needs logprobs_mode raw_logprobs, got {extra['logprobs_mode']!r}")
+    processors = list(extra.get("logits_processors") or [])
+    if FORCED_TOKENS_PROCESSOR not in processors:
+        processors.append(FORCED_TOKENS_PROCESSOR)
+    extra["logits_processors"] = processors
     config["extra_engine_kwargs"] = extra
     return config

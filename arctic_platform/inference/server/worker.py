@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import ray
 
+from arctic_platform.common.vllm_aligned_sampler import FORCED_TOKENS_KEY
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
 
 from arctic_platform.inference.server.action_mask_replay import parser_content_span
@@ -1068,6 +1069,11 @@ class InferenceWorker(StreamingWorkerMixin):
             )
             if media:
                 add_media_result(result, final_output, request_id)
+            forced = (params.extra_args or {}).get(FORCED_TOKENS_KEY)
+            if forced is not None and list(result.get("token_ids") or []) != list(forced):
+                # vLLM ignores extra_args no processor reads: the engine sampled instead of rescoring.
+                raise RuntimeError("rescoring generated other tokens than given; the engine needs numerics.vllm_aligned "
+                                   "(its ForcedTokens logits processor)")  # fmt: skip
             if self._return_reasoning_content:
                 self._apply_reasoning_parser(result, reasoning_ended=reasoning_ended)
             if return_action_masks:

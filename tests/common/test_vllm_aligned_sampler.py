@@ -16,6 +16,7 @@
 import pytest
 
 from arctic_platform.common.vllm_aligned_sampler import COMPILATION_CONFIG
+from arctic_platform.common.vllm_aligned_sampler import FORCED_TOKENS_PROCESSOR
 from arctic_platform.common.vllm_aligned_sampler import SAMPLER_ENV
 from arctic_platform.common.vllm_aligned_sampler import apply_vllm_aligned_sampler
 
@@ -50,6 +51,14 @@ def test_compatible_caller_settings_are_kept_and_the_input_is_not_mutated():
     )
 
 
+def test_the_rescoring_processor_joins_the_callers_logits_processors_once():
+    config = apply_vllm_aligned_sampler({"extra_engine_kwargs": {"logits_processors": ["pkg.mod:Mine"]}})
+    again = apply_vllm_aligned_sampler(config)
+
+    assert config["extra_engine_kwargs"]["logits_processors"] == ["pkg.mod:Mine", FORCED_TOKENS_PROCESSOR]
+    assert again["extra_engine_kwargs"]["logits_processors"] == ["pkg.mod:Mine", FORCED_TOKENS_PROCESSOR]
+
+
 def test_a_prefill_chunk_alignment_that_is_a_multiple_of_ours_is_kept():
     config = apply_vllm_aligned_sampler({"extra_env": {"ARCTIC_PREFILL_CHUNK_ALIGN": "2048"}})
 
@@ -72,6 +81,7 @@ def test_a_prefill_chunk_alignment_that_is_a_multiple_of_ours_is_kept():
             {"extra_engine_kwargs": {"compilation_config": {"cudagraph_mode": "PIECEWISE"}}},
             "compilation_config.cudagraph_mode",
         ),
+        ({"extra_engine_kwargs": {"logprobs_mode": "processed_logprobs"}}, "logprobs_mode"),
     ],
 )
 def test_a_setting_that_breaks_the_match_is_refused(given, field):
