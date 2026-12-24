@@ -65,7 +65,7 @@ HUGGINGFACE_FIELDS: dict[str, str | None] = {
     "numerics.fp32_parity": "loader_options.fp32_parity",
     "numerics.fp32_residual": "loader_options.fp32_residual",
     "numerics.fp32_routed_weighting": None,
-    "numerics.fp32_vision": None,
+    "numerics.fp32_vision": "loader_options.fp32_vision",
     "numerics.fp32_kda": None,
     "numerics.row_invariant_projections": None,
     "numerics.optimization_dtype": None,
