@@ -410,8 +410,6 @@ def execute_calls(
     outputs: dict[str, list[tuple[tuple[int, ...], torch.Tensor]]] = {}
     for call in calls:
         call_batch = packed[call.source_index]
-        if backward and hasattr(engine, "set_gradient_accumulation_boundary"):
-            engine.set_gradient_accumulation_boundary(call.is_boundary)
         # A padding call's forward counts routes a second time; its counts must not reach the expert-bias update.
         saved_counts = [counter.clone() for counter in counters] if call.is_padding else []
         with using_layout(model, call_batch.layout):
@@ -441,6 +439,10 @@ def execute_calls(
                     scale = 1.0 if reduction is None else reduction.loss_scales[call.source_index]
                 if on_backward_start is not None:
                     on_backward_start()
+                # Set only once the call is past every refusal: a failure before the backward must leave the flag as
+                # the last step left it, or the next ``step()`` would see a non-boundary and skip the update.
+                if hasattr(engine, "set_gradient_accumulation_boundary"):
+                    engine.set_gradient_accumulation_boundary(call.is_boundary)
                 apply_packed_loss_reduction(engine, result.pop("loss_tensor"), scale, backward=True)
         if call.is_padding:
             with torch.no_grad():
