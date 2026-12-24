@@ -10,6 +10,18 @@ def test_topk_rows_come_out_ascending_with_unused_entries_last():
     assert indices.tolist() == [[3, 7, 9, -1, -1], [0, 1, 2, 4, 8]]
 
 
+@pytest.mark.parametrize(
+    ("targets", "expected"),
+    [(None, True), (["wq_a", "wkv", "wq_b", "wo_b"], False), (["wq_a", "experts"], True), (["w2"], True)],
+)
+def test_experts_take_lora_only_when_the_targets_reach_them(targets, expected):
+    class LoRAConfig:
+        target_modules = targets
+
+    assert deepseek.experts_take_lora(LoRAConfig()) is expected
+    assert deepseek.experts_take_lora(None) is False
+
+
 def test_one_set_of_indices_in_any_order_sorts_to_one_row():
     torch.manual_seed(0)
     selected = torch.randperm(1000)[:512].to(torch.int32)
@@ -37,6 +49,9 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
     monkeypatch.setattr(hopper, "sparse_mla", hopper.sparse_mla)
     monkeypatch.setattr(model.DeepseekV4Model, "_decoder_replay_supported",
                         model.DeepseekV4Model._decoder_replay_supported)  # fmt: skip
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+
+    monkeypatch.setattr(FusedMoEConfig, "__post_init__", FusedMoEConfig.__post_init__)
     monkeypatch.setattr(AttentionBackend, "supports_batch_invariance", AttentionBackend.supports_batch_invariance)
     deepseek.ensure_deepseek_v41_batch_invariance()
     assert attention.DeepseekV4Attention._sparse_indexer_and_attn is deepseek._sparse_indexer_and_attn

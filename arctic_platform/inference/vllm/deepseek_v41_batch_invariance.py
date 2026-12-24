@@ -37,6 +37,10 @@ specialized decode kernels, the token-sharded fused projection and the fused MQA
   budget cuts runs them on other row sets than when prefilled whole. Here they run on every row, as with LoRA.
 
 :func:`pin_deepseek_v41_kernels` applies the kernel choices without the opt-in, for the trainer side to call.
+
+With LoRA enabled vLLM asks the expert kernels for LoRA support even when ``lora_target_modules`` names no expert
+module (so no MoE layer takes an adapter), and the batch-invariant MXFP4 expert kernels have none. Here an expert
+layer counts as LoRA-free then, which LoRA on the attention projections only (the served configuration) needs.
 """
 
 from __future__ import annotations
@@ -54,6 +58,10 @@ BACKENDS = frozenset(
 MHC_SPLITS = 16
 # CTAs per token of the decode sparse MLA: one finishes its row itself, with no partials to merge.
 DECODE_SPLITS = 1
+# The attention projections a DeepSeek-V4.1 adapter targets, as published and as vLLM names the modules.
+ATTENTION_LORA_TARGETS = frozenset({"wq_a", "wkv", "wq_b", "wo_b"})
+# LoRA target names that put an adapter on the routed experts.
+EXPERT_LORA_TARGETS = frozenset({"experts", "w1", "w2", "w3", "gate_proj", "up_proj", "down_proj"})
 
 _APPLIED = False
 
@@ -161,6 +169,28 @@ def pin_deepseek_v41_kernels() -> None:
     _pin_decode_splits()
 
 
+def experts_take_lora(lora_config: Any) -> bool:
+    """Whether vLLM wraps the MoE layers for LoRA under ``lora_config`` (None: LoRA off)."""
+    if lora_config is None:
+        return False
+    targets = lora_config.target_modules
+    return targets is None or not EXPERT_LORA_TARGETS.isdisjoint(targets)
+
+
+def _experts_without_lora() -> None:
+    from vllm.config import get_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+
+    original = FusedMoEConfig.__post_init__
+
+    def __post_init__(self: Any) -> None:
+        original(self)
+        if self.is_lora_enabled and not experts_take_lora(get_current_vllm_config().lora_config):
+            self.is_lora_enabled = False
+
+    FusedMoEConfig.__post_init__ = __post_init__
+
+
 def ensure_deepseek_v41_batch_invariance() -> None:
     global _APPLIED
     if _APPLIED or not deepseek_v41_batch_invariance_requested():
@@ -169,6 +199,7 @@ def ensure_deepseek_v41_batch_invariance() -> None:
         from vllm.v1.attention.backend import AttentionBackend
 
         pin_deepseek_v41_kernels()
+        _experts_without_lora()
     except ImportError:
         return
     default = AttentionBackend.supports_batch_invariance.__func__
