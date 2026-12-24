@@ -750,6 +750,94 @@ def test_native_worker_plans_gas_calls_itself_only_without_a_token_budget():
         _worker(_BoundaryEngine()).forward_backward(_rows_request(3, max_token_len_per_gpu=4))
 
 
+def test_a_worker_that_fails_to_plan_its_own_request_agrees_with_its_peers_before_raising(monkeypatch):
+    from arctic_platform.common import deepspeed_worker as worker_module
+    from arctic_platform.rl.processors import execute as execute_module
+
+    class Peers:
+        ReduceOp = torch.distributed.ReduceOp
+        reduced = []
+
+        def is_available(self):
+            return True
+
+        def is_initialized(self):
+            return True
+
+        def get_world_size(self):
+            return 2
+
+        def all_reduce(self, tensor, op=None):
+            self.reduced.append(tensor.item())
+
+    def fail(*args, **kwargs):
+        raise ValueError("cannot plan this shard")
+
+    peers = Peers()
+    monkeypatch.setattr(execute_module, "dist", peers)
+    monkeypatch.setattr(worker_module, "plan_request_calls", fail)
+    worker = _worker(_BoundaryEngine())
+    with pytest.raises(ValueError, match="cannot plan this shard"):
+        worker.forward_backward(_rows_request(3))
+    # One agreement, the one the peers' pre-forward block meets, and it carries the failure.
+    assert peers.reduced == [1.0]
+    assert worker.engine.calls == 0
+
+
+def test_the_microbatch_loop_cuts_a_dict_batch_with_the_medias_row_ownership(monkeypatch):
+    class Cut(Exception):
+        pass
+
+    def spy(batch, steps):
+        raise Cut(steps)
+
+    worker = _worker(_BoundaryEngine())
+    monkeypatch.setattr(worker, "_split_for_gradient_accumulation", spy)
+    request = _rows_request(2, zorro_train_enable=True)
+    with pytest.raises(Cut):
+        worker.forward_backward(request)
+
+
+def test_a_microbatch_failing_before_its_backward_leaves_the_boundary_flag_set():
+    worker = _worker(_BoundaryEngine(fail_forward=True))
+    with pytest.raises(RuntimeError, match="forward failed"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
+    assert worker.engine.boundaries == [False, True]
+
+
+def test_a_layout_the_model_cannot_enter_is_agreed_on_before_any_forward(monkeypatch):
+    from arctic_platform.rl.processors import execute as execute_module
+
+    class Peers:
+        ReduceOp = torch.distributed.ReduceOp
+        reduced = []
+
+        def is_available(self):
+            return True
+
+        def is_initialized(self):
+            return True
+
+        def get_world_size(self):
+            return 2
+
+        def all_reduce(self, tensor, op=None):
+            self.reduced.append(tensor.item())
+
+    class Refuses:
+        def __init__(self, *args):
+            raise ValueError("this model cannot continue the shard's shared roots")
+
+    peers = Peers()
+    monkeypatch.setattr(execute_module, "dist", peers)
+    monkeypatch.setattr(execute_module, "using_layout", Refuses)
+    worker = _worker(_BoundaryEngine())
+    with pytest.raises(ValueError, match="cannot continue"):
+        worker.forward_backward(_rows_request(2))
+    assert peers.reduced == [1.0]
+    assert worker.engine.calls == 0
+
+
 def test_a_pre_packed_request_is_refused_before_any_call_runs():
     from arctic_platform.common.call_plan import CallPlanSettings
     from arctic_platform.common.call_plan import plan_request_calls
