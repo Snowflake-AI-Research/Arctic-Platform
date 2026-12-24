@@ -325,3 +325,48 @@ def test_sp_refuses_prefix_sharing_with_planned_calls(monkeypatch, tmp_path):
     worker.sp_size, worker._expert_parallel = 2, False
     with pytest.raises(ValueError, match="prefix_sharing does not support sequence parallelism"):
         worker._register_planned_sequence_parallel(spec, config)
+
+
+@pytest.mark.parametrize(
+    "ds_worker_config, job_extra, refusal",
+    [
+        ({"prefix_sharing": True, "zorro_train_enable": True}, {}, "prefix_sharing replaces zorro_train_enable"),
+        ({"prefix_sharing": True, "_refuse": "require_prefix_continuation"}, {}, "cannot continue"),
+        ({"prefix_sharing": True, "_refuse": "require_bottom_right_causal_flash"}, {}, "cannot align"),
+        ({}, {"training_config": {"mb_spec": {"max_tokens_per_mb": 4.5}}}, "max_tokens_per_mb"),
+        ({"prefix_sharing": "yes"}, {}, "prefix_sharing must be a bool"),
+    ],
+)
+def test_the_worker_refuses_a_bad_planning_setup_at_load(monkeypatch, ds_worker_config, job_extra, refusal):
+    pytest.importorskip("ray")
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_worker as mod
+
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.rank, worker.world_size, worker.master_port = 0, 1, 12345
+    ds_worker_config = dict(ds_worker_config)
+    refusing = ds_worker_config.pop("_refuse", None)
+
+    def check(name):
+        def refuse(model):
+            raise ValueError(f"the model {refusal}")
+
+        return refuse if name == refusing else lambda model: None
+
+    spec = SimpleNamespace(parallelism=SimpleNamespace(expert_parallel=1, sequence_parallel=1))
+    monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
+    monkeypatch.setattr(mod, "pr0", lambda *args: None)
+    monkeypatch.setattr(mod, "ds_worker_dense_model_spec", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(mod, "build_model", lambda selected: SimpleNamespace(model=torch.nn.Identity()))
+    monkeypatch.setattr(mod, "require_prefix_continuation", check("require_prefix_continuation"))
+    monkeypatch.setattr(mod, "require_bottom_right_causal_flash", check("require_bottom_right_causal_flash"))
+    monkeypatch.setattr(mod, "prefix_sharing_alignment", lambda model: (64, 128))
+    monkeypatch.setattr(worker, "ds_training_config", lambda *args: {"train_micro_batch_size_per_gpu": 1})
+    monkeypatch.setattr(mod, "initialize_training_engine", lambda *a, **k: pytest.fail("the load must fail first"))
+    monkeypatch.setattr(mod, "get_accelerator", lambda: SimpleNamespace(device_name=lambda rank: "cpu"))
+
+    with pytest.raises(ValueError, match=refusal):
+        worker.initialize(
+            "localhost",
+            {"model_name": "unused", "job_type": "train", "ds_worker_config": ds_worker_config, **job_extra},
+        )
