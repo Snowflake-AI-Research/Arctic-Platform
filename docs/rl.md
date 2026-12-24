@@ -547,7 +547,7 @@ The server refuses a masked request before splitting it across workers when the 
 chunked LM head; when the flag or `labels` is missing on any microbatch; when the masks are on `meta` or
 `context`; when a list's length is not the row count, a mask's `seq_len` is not its row's
 valid-token count, or rows disagree on `vocab_size`; when a label is one its mask rejects
-(including any label at or past the mask's `vocab_size`); with `zorro_train_enable` or prefix sharing; on a sequence-parallel job that does not run planned calls; and
+(including any label at or past the mask's `vocab_size`); with `zorro_train_enable`; before dispatch, on a shard whose call plan shares a prefix; on a sequence-parallel job that does not run planned calls; and
 when its loss refuses masks (`causal_cross_entropy`, `sft`, `sft_ce`). Masks that constrain
 nothing (`None` entries, and masks with no position past 0) are dropped from a request in
 which nothing constrains. A set with no tokens still constrains its position (the head masks every token at or

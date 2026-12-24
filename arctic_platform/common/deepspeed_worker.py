@@ -770,8 +770,7 @@ class DeepSpeedWorker:
                 # with its peers, who are at the pre-forward agreement by now.
                 from arctic_platform.rl.processors.execute import _agree_no_failure
 
-                _agree_no_failure(err, self._device)
-                raise
+                _agree_no_failure(err, self._device)  # re-raises ``err``, here and on the ranks that did not fail
         pr0(f"[DeepSpeedWorker] model calls {len(calls)}: {[call.tokens for call in calls]}")
         backward_started = False
 
@@ -827,7 +826,7 @@ class DeepSpeedWorker:
                     f"engine.gradient_accumulation_steps()={grad_accum_steps}"
                 )
         else:
-            micro_batch_data = split_dict(batch_data, grad_accum_steps)
+            micro_batch_data = self._split_for_gradient_accumulation(batch_data, grad_accum_steps)
         num_micro_batches = len(micro_batch_data)
         pipeline_micro_batch_outputs = []
         return_tensors = meta_data.get("worker_return_tensors", False)
@@ -905,17 +904,24 @@ class DeepSpeedWorker:
                     self.engine.set_gradient_accumulation_boundary(i == num_micro_batches - 1)
 
                 pipeline_backward = "loss_only" if backward and loss_reduction is not None else backward
-                micro_batch_output = run_pipeline(
-                    self.engine,
-                    args,
-                    micro_batch,
-                    meta_data,
-                    processing,
-                    device=self._device,
-                    backward=pipeline_backward,
-                    return_tensors=return_tensors,
-                    loss_object=loss_object,
-                )
+                try:
+                    micro_batch_output = run_pipeline(
+                        self.engine,
+                        args,
+                        micro_batch,
+                        meta_data,
+                        processing,
+                        device=self._device,
+                        backward=pipeline_backward,
+                        return_tensors=return_tensors,
+                        loss_object=loss_object,
+                    )
+                except Exception:
+                    # A refusal before the backward must not leave a non-boundary flag behind: the next step()
+                    # would skip the optimizer update without an error.
+                    if backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
+                        self.engine.set_gradient_accumulation_boundary(True)
+                    raise
                 if backward and loss_reduction is not None:
                     apply_packed_loss_reduction(
                         self.engine,
