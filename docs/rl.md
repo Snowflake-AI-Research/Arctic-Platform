@@ -546,7 +546,8 @@ valid-token count, or rows disagree on `vocab_size`; when a label is one its mas
 (including any label at or past the mask's `vocab_size`); with `zorro_train_enable` or prefix sharing; on a sequence-parallel job (`sp_size > 1`); and
 when its loss refuses masks (`causal_cross_entropy`, `sft`, `sft_ce`). Masks that constrain
 nothing (`None` entries, and masks with no position past 0) are dropped from a request in
-which nothing constrains.
+which nothing constrains. A set with no tokens still constrains its position (the head masks every token at or
+past the mask's `vocab_size`), in the training and the inference copies of `action_masks_from_entries` alike.
 
 ## Prompt-deduplicated packets
 
@@ -698,7 +699,15 @@ repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
 none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
 The calls accumulate into the next `step()`. A request with
 `zorro_train_enable` and SFT's microbatch lists keep the worker's
-`gradient_accumulation_steps` loop.
+`gradient_accumulation_steps` loop. A request's `max_token_len_per_gpu` therefore sets the number of calls, for a
+`ratio_mask_rebalance` job as for any other.
+
+A loss that neither registers a `packed_loss_reduction` nor declares `NORMALIZES_BY_REQUEST_TOKENS` (it does not
+divide by a request-wide token count, as `verl_grpo` and `trl_grpo` do) is refused on a budget-cut `fwd_bwd`
+request that needs more than one call, because its gradient would scale with the call count; the server refuses it
+before dispatch. A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls' shares of the
+request's loss, so the figure does not change with the call count. Refusals that depend on one shard's data are agreed
+across the ranks, so a rank that refuses never leaves its peers inside a collective.
 
 `ds_worker_config.prefix_sharing: True` also stores each prompt group's shared prompt once per call. Rows share the
 tokens they agree on before the first position a loss reads, rounded down to
@@ -708,7 +717,7 @@ causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
 Sharing is token-mean only.
 
 A request that fails after its first backward leaves partial gradients, so the
-worker refuses later `fwd_bwd` and `step()` calls; reload the job.
+worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this).
 
 ## ZoRRo Inference (Forest Cascade Attention)
 
