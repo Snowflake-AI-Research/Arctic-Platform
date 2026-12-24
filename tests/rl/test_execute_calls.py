@@ -681,6 +681,29 @@ def test_a_refusal_after_the_first_forward_leaves_the_boundary_flag_alone(monkey
     assert engine.boundaries == [] and engine.backwards == 0
 
 
+def test_a_budget_that_leaves_one_call_runs_an_undeclared_reduction():
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    whole = _plan(batch)
+    assert len([call for call in whole if not call.is_padding]) == 1
+    undeclared = resolve_loss("verl_grpo")
+    undeclared.capabilities = frozenset()
+    for plan in (whole, _plan(batch, call_count=3)):
+        engine = Engine()
+        execute_calls(
+            engine,
+            verl,
+            meta,
+            VERL_PROCESSING,
+            plan,
+            backward=True,
+            device="cpu",
+            loss_object=undeclared,
+            budgeted=True,
+        )
+        assert engine.backwards == len(plan)
+
+
 def test_a_forward_only_request_runs_an_undeclared_reduction_under_a_budget():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)
