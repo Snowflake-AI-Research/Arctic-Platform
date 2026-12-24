@@ -265,8 +265,8 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     shard carries are checked; replayed routes reach the worker after the plan is made, so the executor that runs
     the plan must refuse a call that packs more tokens than its plan billed rather than run it over the budget.
 
-    A shard with media leaves or ``position_ids`` that are not ``[B, S]`` (multi-axis M-RoPE) shares nothing: a shared root would belong to
-    several rows' images, and no packer shares multi-axis positions.
+    A shard with media leaves or ``position_ids`` that are not ``[B, S]`` (multi-axis M-RoPE) shares nothing: a
+    shared root would belong to several rows' images, and no packer shares multi-axis positions.
     """
     batch = _flat(batch)
     valid = token_validity_mask(batch).bool()
