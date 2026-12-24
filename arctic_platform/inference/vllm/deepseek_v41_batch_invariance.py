@@ -49,6 +49,8 @@ import os
 from typing import Any
 
 ENV_VAR = "ARCTIC_DEEPSEEK_V41_BATCH_INVARIANT"
+# "0" keeps vLLM's batch-invariant custom all-reduce (the rank-order sum a trainer-side replica reproduces).
+MULTIMEM_ENV_VAR = "ARCTIC_DEEPSEEK_V41_MULTIMEM_ALL_REDUCE"
 # The model's attention backends on Hopper: vLLM refuses batch invariance for the unvalidated ones.
 BACKENDS = frozenset(
     {"CompressorBackend", "DEEPSEEK_SPARSE_SWA", "DEEPSEEK_V41_CANDIDATE_INDEXER", "DEEPSEEK_V41_INDEXER",
@@ -191,6 +193,75 @@ def _experts_without_lora() -> None:
     FusedMoEConfig.__post_init__ = __post_init__
 
 
+# Set once a DeepSeek-V4.1 model is built in this process: the opt-in's env var reaches every aligned sampler.
+_SERVING = {"deepseek_v41": False}
+
+
+def _multimem_all_reduce(comm: Any, input_: Any) -> Any:
+    """``input_`` summed over the tensor-parallel group by NVLink SHARP's multimem all-reduce, in pieces of the
+    communicator's buffer (it reduces each element on its own, so the pieces give the bits of one call)."""
+    import torch
+
+    flat = input_.reshape(-1)
+    out = torch.empty_like(flat)
+    step = comm.buffer.numel()
+    for start in range(0, flat.numel(), step):
+        piece = flat[start : start + step]
+        count = piece.numel()
+        comm.buffer[:count].copy_(piece)
+        torch.ops.symm_mem.multimem_all_reduce_(comm.buffer[:count], "sum", comm.group.group_name)
+        out[start : start + count].copy_(comm.buffer[:count])
+    return out.view_as(input_)
+
+
+def _serve_multimem_all_reduce() -> None:
+    """A DeepSeek-V4.1 model's floating-point tensor-parallel all-reduces on the multimem kernel at every size.
+
+    Under batch invariance vLLM sends them to its custom all-reduce, a fixed rank-order fp32 sum a trainer can
+    reproduce. The DeepSeek-V4.1 trainer takes its logprobs from the sampler (forced_tokens), so the sampler needs
+    only batch invariance and determinism, which the multimem all-reduce has: a row's bits do not depend on the row
+    count, and a sum repeats bit for bit. It is the stock engine's, about three times faster at decode sizes.
+    """
+    from vllm.distributed.device_communicators import cuda_communicator
+    from vllm.models.deepseek_v41.nvidia import model
+
+    stock_all_reduce = cuda_communicator.CudaCommunicator.all_reduce
+    if getattr(stock_all_reduce, "_arctic_multimem", False):
+        return
+    model_init = model.DeepseekV4Model.__init__
+
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+        _SERVING["deepseek_v41"] = True
+        model_init(self, *args, **kwargs)
+
+    def all_reduce(self: Any, input_: Any) -> Any:
+        if not _SERVING["deepseek_v41"]:
+            return stock_all_reduce(self, input_)
+        comm = self.symm_mem_comm
+        if comm is None and not getattr(self, "_arctic_symm_mem_tried", False) and self.world_size > 1 \
+                and str(getattr(self, "unique_name", "")).split(":")[0] == "tp":  # fmt: skip
+            # Batch invariance sets VLLM_ALLREDUCE_USE_SYMM_MEM=0 before any communicator exists, so the multimem
+            # buffer is made here, at the model's first all-reduce: every rank of the group makes that call, in the
+            # eager warmup before graph capture.
+            from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
+
+            self._arctic_symm_mem_tried = True
+            comm = self.symm_mem_comm = SymmMemCommunicator(group=self.cpu_group, device=self.device)
+        # force_multimem is set once the communicator holds a multicast buffer (batch invariance then disables it).
+        if (
+            comm is not None
+            and hasattr(comm, "force_multimem")
+            and input_.dtype == comm.dtype
+            and comm.world_size in comm._WORLD_SIZES_MULTIMEM.get(comm.device_capability, ())
+        ):
+            return _multimem_all_reduce(comm, input_)
+        return stock_all_reduce(self, input_)
+
+    all_reduce._arctic_multimem = True  # type: ignore[attr-defined]
+    model.DeepseekV4Model.__init__ = __init__
+    cuda_communicator.CudaCommunicator.all_reduce = all_reduce
+
+
 def ensure_deepseek_v41_batch_invariance() -> None:
     global _APPLIED
     if _APPLIED or not deepseek_v41_batch_invariance_requested():
@@ -200,6 +271,8 @@ def ensure_deepseek_v41_batch_invariance() -> None:
 
         pin_deepseek_v41_kernels()
         _experts_without_lora()
+        if os.environ.get(MULTIMEM_ENV_VAR, "1") == "1":
+            _serve_multimem_all_reduce()
     except ImportError:
         return
     default = AttentionBackend.supports_batch_invariance.__func__

@@ -52,12 +52,17 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 
     monkeypatch.setattr(FusedMoEConfig, "__post_init__", FusedMoEConfig.__post_init__)
+    from vllm.distributed.device_communicators import cuda_communicator
+
+    monkeypatch.setattr(cuda_communicator.CudaCommunicator, "all_reduce", cuda_communicator.CudaCommunicator.all_reduce)
+    monkeypatch.setattr(model.DeepseekV4Model, "__init__", model.DeepseekV4Model.__init__)
     monkeypatch.setattr(AttentionBackend, "supports_batch_invariance", AttentionBackend.supports_batch_invariance)
     deepseek.ensure_deepseek_v41_batch_invariance()
     assert attention.DeepseekV4Attention._sparse_indexer_and_attn is deepseek._sparse_indexer_and_attn
     assert quantization.GEMV_MAX_ROWS == 0
     assert getattr(hopper.sparse_mla, "_arctic_pinned", False)
     assert not model.DeepseekV4Model._decoder_replay_supported(None, None, 0)
+    assert getattr(cuda_communicator.CudaCommunicator.all_reduce, "_arctic_multimem", False)
 
     class SparseSwa(AttentionBackend):
         @staticmethod
