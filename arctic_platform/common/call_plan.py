@@ -44,6 +44,7 @@ from arctic_platform.common.packing.layout import SHARED_PREFIX_AGREEMENT_KEYS
 from arctic_platform.common.packing.layout import carried_media_keys
 from arctic_platform.common.packing.layout import is_loss_weight_key
 from arctic_platform.common.packing.plan import positive_token_count
+from arctic_platform.common.training_batch import effective_request_tensor
 from arctic_platform.common.utils.balanced_batch import id_groups
 
 logger = logging.getLogger(__name__)
@@ -155,21 +156,31 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
     if prompts is not None and torch.is_tensor(input_ids) and int(prompts.shape[1]) <= int(valid.shape[1]):
         head = valid[:, : int(prompts.shape[1])]
         leading = ((input_ids[:, : int(prompts.shape[1])] == prompts) | ~head).all(-1)
+        if not bool(leading.all()):
+            _warn_sharing_off(
+                "a row's verl prompts are not the leading columns of its input_ids, so it reads from its start"
+            )
         at = torch.where(leading, (head.sum(-1) - 1).clamp(min=0), torch.zeros_like(lengths))
         first = at if first is None else torch.minimum(first, at)
     return None if first is None else [int(value) for value in first.tolist()]
 
 
 def _flat(batch: dict) -> dict:
-    """``batch`` with an RL request's nested ``context`` tensors beside its top-level ones (which win).
+    """``batch`` with an RL request's nested ``context`` tensors beside its top-level ones.
 
     Row lengths already read through ``context`` (:func:`token_validity_mask`), so every other signal the plan reads
-    must too, or the plan would size rows from one placement and share them on another.
+    must too, or the plan would size rows from one placement and share them on another. Each key takes the value the
+    worker consumes (:func:`effective_request_tensor`): the top-level one, unless that is missing or not a tensor
+    where the context holds one.
     """
     context = batch.get("context")
     if not isinstance(context, dict):
         return batch
-    return {**context, **{key: value for key, value in batch.items() if key != "context"}}
+    flat = {key: value for key, value in batch.items() if key != "context"}
+    for key in context:
+        if key != "context":
+            flat[key] = effective_request_tensor(batch, key)[0]
+    return flat
 
 
 def _prompts(batch: dict) -> Optional[torch.Tensor]:
@@ -230,11 +241,15 @@ def _per_token(batch: dict, key: str, valid: torch.Tensor) -> Optional[torch.Ten
     return None
 
 
-def _sharing_off(reason: str) -> tuple[None, None]:
-    """``(None, None)``, saying once per reason per process why a job with ``prefix_sharing`` on shares nothing."""
+def _warn_sharing_off(reason: str) -> None:
+    """Say once per reason per process why a job with ``prefix_sharing`` on shares less than it could."""
     if reason not in _WARNED_SHARING_OFF:
         _WARNED_SHARING_OFF.add(reason)
-        logger.warning(f"prefix_sharing is on but a request shard shares nothing: {reason}")
+        logger.warning(f"prefix_sharing is on but a request shard shares nothing here: {reason}")
+
+
+def _sharing_off(reason: str) -> tuple[None, None]:
+    _warn_sharing_off(reason)
     return None, None
 
 
@@ -250,7 +265,7 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     shard carries are checked; replayed routes reach the worker after the plan is made, so the executor that runs
     the plan must refuse a call that packs more tokens than its plan billed rather than run it over the budget.
 
-    A shard with media leaves or multi-axis (M-RoPE) ``position_ids`` shares nothing: a shared root would belong to
+    A shard with media leaves or ``position_ids`` that are not ``[B, S]`` (multi-axis M-RoPE) shares nothing: a shared root would belong to
     several rows' images, and no packer shares multi-axis positions.
     """
     batch = _flat(batch)
@@ -259,7 +274,7 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     if carried_media_keys(batch):
         return _sharing_off("the shard carries media leaves")
     if torch.is_tensor(positions) and tuple(positions.shape) != tuple(valid.shape):
-        return _sharing_off("the shard's position_ids are multi-axis")
+        return _sharing_off("the shard's position_ids are not [B, S] (multi-axis M-RoPE or packed)")
     groups = batch_prompt_groups(batch)
     first = first_weighted_positions(batch)
     input_ids = batch.get("input_ids")

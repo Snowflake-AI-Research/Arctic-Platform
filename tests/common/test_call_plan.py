@@ -117,7 +117,7 @@ def test_a_shard_that_shares_nothing_says_why_once(caplog):
     with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
         for _ in range(2):
             assert shard_sharing({**batch, "pixel_values": torch.zeros(4, 8)}, SHARING) == (None, None)
-    assert caplog.text.count("shares nothing: the shard carries media leaves") == 1
+    assert caplog.text.count("the shard carries media leaves") == 1
 
 
 def test_group_ids_or_prompts_that_do_not_match_the_rows_share_nothing():
@@ -135,6 +135,27 @@ def test_a_nested_rl_shard_plans_like_a_flat_one():
     assert shard_sharing(flat, SHARING)[1] == [3]
     assert first_weighted_positions(nested) == first_weighted_positions(flat)
     assert batch_prompt_groups(nested) == batch_prompt_groups(flat)
+
+
+def test_a_top_level_none_does_not_hide_the_nested_tensor():
+    flat = _verl_batch([[1, 2, 3, 4], [1, 2, 3, 4]], [[5, 6], [7, 8]])
+    ids = torch.tensor([0, 0])
+    nested = {"attention_mask": None, "prompt_group_ids": None, "context": {**flat, "prompt_group_ids": ids}}
+    assert shard_sharing(nested, SHARING) == shard_sharing({**flat, "prompt_group_ids": ids}, SHARING)
+    assert batch_prompt_groups(nested) == [[0, 1]]
+
+
+def test_rows_whose_prompts_are_not_leading_say_why(caplog):
+    prompts = torch.tensor([[0, 0, 11, 12, 13]] * 2)
+    batch = {
+        "input_ids": torch.tensor([[11, 12, 13, 30, 31, 0], [11, 12, 13, 40, 0, 0]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]]),
+        "prompts": prompts,
+        "prompt_group_ids": torch.tensor([0, 0]),
+    }
+    with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
+        assert first_weighted_positions(batch) == [0, 0]
+    assert "not the leading columns of its input_ids" in caplog.text
 
 
 def test_a_job_budget_warning_is_not_repeated_for_the_same_settings(caplog):
