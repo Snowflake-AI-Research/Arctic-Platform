@@ -26,7 +26,7 @@ from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.config import ParallelismConfig
 from arctic_platform.model.config import Patches
 
-_LOADER_OPTION_KEYS_IN_TRAINING = ("fp32_parity", "fp32_residual")
+_LOADER_OPTION_KEYS_IN_TRAINING = ("fp32_parity", "fp32_residual", "fp32_vision")
 _ZORRO_TRAIN_KEYS = (
     "response_len",
     "max_token_len",
@@ -123,8 +123,8 @@ def ds_worker_dense_model_spec(
 
     Only the flat config's own names are mapped here: gradient checkpointing is
     ``enable_gradient_checkpointing`` and defaults on, Liger is either
-    ``model_provider="liger"`` or ``use_liger``, ``fp32_parity`` and
-    ``fp32_residual`` are loader options, and ``zorro_train_enable`` selects the
+    ``model_provider="liger"`` or ``use_liger``, ``fp32_parity``,
+    ``fp32_residual`` and ``fp32_vision`` are loader options, and ``zorro_train_enable`` selects the
     ZoRRo Train keys. ``model_options.moe.freeze_router`` folds into
     ``freeze_moe_router``, as on the expert-parallel path, and the two must agree.
     """

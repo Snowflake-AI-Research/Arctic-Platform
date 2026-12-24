@@ -111,6 +111,8 @@ def test_loader_fields_in_training_options_are_rejected():
         _spec(training_options={"fp32_parity": False})
     with pytest.raises(ValueError, match="not in training_options; move fp32_parity, fp32_residual"):
         _spec(training_options={"fp32_parity": False, "fp32_residual": True})
+    with pytest.raises(ValueError, match="not in training_options; move fp32_vision"):
+        _spec(training_options={"fp32_vision": True})
 
 
 def test_loader_options_are_forwarded_whole(monkeypatch):
@@ -174,6 +176,14 @@ def test_ds_worker_config_translates_like_dense_training_options():
     )
 
     assert onprem == dense
+
+
+def test_ds_worker_config_passes_fp32_vision_as_a_loader_option():
+    spec = ds_worker_dense_model_spec(
+        "Qwen/Qwen3-8B", {"attn_implementation": "sdpa", "fp32_vision": True}, dtype="bfloat16", sequence_parallel=1
+    )
+
+    assert spec.loader_options == {"fp32_parity": True, "fp32_residual": False, "fp32_vision": True}
 
 
 def test_ds_worker_config_defaults_gradient_checkpointing_on():
