@@ -38,7 +38,7 @@ def _batch(lengths):
 
 
 @pytest.mark.parametrize("seed", range(20))
-def test_unshared_plan_is_todays_token_budget_plan(seed):
+def test_unshared_plan_matches_token_budget_microbatch_groups(seed):
     rng = random.Random(seed)
     # Rows without valid tokens are left out: the one place the plans differ (see the all-pad tests below).
     lengths = [rng.randint(1, 300) for _ in range(rng.randint(1, 24))]
