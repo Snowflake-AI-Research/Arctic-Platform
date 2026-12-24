@@ -65,6 +65,8 @@ class CallPlanSettings:
     min_shared: int = 1
 
     def __post_init__(self):
+        if not isinstance(self.prefix_sharing, bool):
+            raise ValueError(f"prefix_sharing must be a bool, got {self.prefix_sharing!r}")
         object.__setattr__(
             self,
             "gradient_accumulation_steps",
@@ -173,8 +175,9 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
         head = valid[:, : int(prompts.shape[1])]
         leading = ((input_ids[:, : int(prompts.shape[1])] == prompts) | ~head).all(-1)
         if not bool(leading.all()):
-            _warn_sharing_off(
-                "a row's verl prompts are not the leading columns of its input_ids, so it reads from its start"
+            _warn_once(
+                "a row's verl prompts are not the leading columns of its input_ids, so it reads from its first "
+                "token and its prompt group shares nothing"
             )
         at = torch.where(leading, (head.sum(-1) - 1).clamp(min=0), torch.zeros_like(lengths))
         first = at if first is None else torch.minimum(first, at)
@@ -184,8 +187,9 @@ def first_weighted_positions(batch: dict) -> Optional[list[int]]:
 def _flat(batch: dict) -> dict:
     """``batch`` with an RL request's nested ``context`` tensors beside its top-level ones.
 
-    Row lengths already read through ``context`` (:func:`token_validity_mask`), so every other signal the plan reads
-    must too, or the plan would size rows from one placement and share them on another. Each key takes the value the
+    Row lengths read through ``context`` (:func:`token_validity_mask`), so every other signal the plan reads must too,
+    or the plan would size rows from one placement and share them on another; :func:`plan_request_calls` flattens
+    each shard once, so its lengths and its sharing read the same tensors. Each key takes the value the
     worker consumes (:func:`effective_request_tensor`): the top-level one, unless that is missing or not a tensor
     where the context holds one.
     """
@@ -257,15 +261,16 @@ def _per_token(batch: dict, key: str, valid: torch.Tensor) -> Optional[torch.Ten
     return None
 
 
-def _warn_sharing_off(reason: str) -> None:
-    """Say once per reason per process why a job with ``prefix_sharing`` on shares less than it could."""
-    if reason not in _WARNED_SHARING_OFF:
-        _WARNED_SHARING_OFF.add(reason)
-        logger.warning(f"prefix_sharing is on but a request shard shares nothing here: {reason}")
+def _warn_once(message: str) -> None:
+    """Log ``message`` once per process: planning runs on every request."""
+    if message not in _WARNED_SHARING_OFF:
+        _WARNED_SHARING_OFF.add(message)
+        logger.warning(message)
 
 
 def _sharing_off(reason: str) -> tuple[None, None]:
-    _warn_sharing_off(reason)
+    """``(None, None)``, saying once per reason per process why a job with ``prefix_sharing`` on shares nothing."""
+    _warn_once(f"prefix_sharing is on but a request shard shares nothing: {reason}")
     return None, None
 
 
@@ -310,9 +315,8 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
         if len(live) < 2:
             continue
         agreed = min(_common_prefix([value[row][valid[row]] for row in live]) for value in per_token)
-        cap = min(agreed, min(lengths[row] for row in live) - 1)
         for row in live:
-            reads[row] = min(reads[row], cap)
+            reads[row] = min(reads[row], agreed)
     shared = shared_lengths(
         reads, groups, chunk=settings.prefix_chunk, min_shared=settings.min_shared, row_lengths=lengths
     )
@@ -332,6 +336,7 @@ def require_unpacked_request(meta: dict) -> None:
 def plan_request_calls(shards: Sequence[dict], meta: dict, settings: CallPlanSettings) -> list[list[PlannedCall]]:
     """Every shard's call schedule for one request; ``shards`` are the per-worker ``[B, S]`` batches."""
     require_unpacked_request(meta)
+    shards = [_flat(shard) for shard in shards]
     lengths = [shard_valid_lengths(shard) for shard in shards]
     budget, min_calls = call_budget(settings, meta)
     groups = shared = None
