@@ -47,7 +47,7 @@ def register(registry: Registry) -> None:
     register_profile(
         "qwen4_moe",
         extends="qwen4_exp",
-        unsupported={"numerics.fp32_vision": "the qwen4_moe loader has no fp32_vision option; only qwen4_exp has one"},
+        unsupported={"numerics.fp32_vision": "the qwen4_moe loader has no fp32_vision option"},
         not_applicable={"attention.sparse_mla": "Qwen4-35B-A3B uses QSA attention, not sparse MLA"},
         registry=registry,
     )

@@ -56,6 +56,7 @@ def register(registry: Registry) -> None:
             "lm_head.vocab_chunk_size",
             "numerics.fp32_parity",
             "numerics.fp32_residual",
+            "numerics.fp32_vision",
             "liger",
             "attention.backend",
             "compile.fullgraph",
@@ -75,7 +76,6 @@ def register(registry: Registry) -> None:
             ),
             "numerics.reduce_dtype": "no equivalent option",
             "numerics.fp32_routed_weighting": "no equivalent option; only glm5_next and qwen4_exp have one",
-            "numerics.fp32_vision": "no equivalent option; only qwen4_exp has one",
             "numerics.fp32_kda": "no equivalent option; only glm5_next has one",
             "numerics.optimization_dtype": (
                 "the key has no effect on this route: the job sets the model dtype, not this key"

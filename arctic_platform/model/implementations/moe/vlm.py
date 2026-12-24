@@ -386,6 +386,50 @@ def fp32_vision_precision(device_type: str):
         torch.set_float32_matmul_precision(matmul_precision)
 
 
+# The Transformers vision towers whose vLLM counterpart is Qwen3_VisionTransformer, the one tower ARCTIC_FP32_VISION
+# patches (vLLM's qwen3_vl, qwen3_vl_moe and qwen3_5 models): fp32 on the trainer alone would widen the gap.
+FP32_VISION_TOWERS = frozenset(
+    {"Qwen3VLVisionModel", "Qwen3VLMoeVisionModel", "Qwen3_5VisionModel", "Qwen3_5MoeVisionModel"}
+)
+
+
+def run_frozen_vision_in_fp32(model: nn.Module) -> None:
+    """Run a loaded Transformers VLM's frozen vision tower in fp32, as the sampler's ``ARCTIC_FP32_VISION`` does.
+
+    The Transformers counterpart of ``Qwen4ExpModelPrimeRL``'s ``fp32_vision``: the body that owns the tower and its
+    ``get_image_features`` (videos reach it through ``get_video_features``) casts the tower to fp32 in place at the
+    first media forward, after DeepSpeed's own cast (``cast_frozen_vision_to_fp32``), and runs it with autocast and
+    TF32 off (``fp32_vision_precision``); the caller casts the embeddings to the language model's dtype where it
+    scatters them into ``inputs_embeds``. A model without a vision tower, a tower the sampler's switch does not
+    cover (``FP32_VISION_TOWERS``), a tower that trains, or one ZeRO-3 partitions, is refused.
+    """
+    vision = get_vision_encoder(model)
+    body = next(
+        (
+            m
+            for m in _unwrap_peft_model(model).modules()
+            if getattr(m, "visual", None) is vision and vision is not None
+        ),
+        None,
+    )
+    if body is None or not callable(getattr(body, "get_image_features", None)):
+        raise ValueError(f"fp32_vision needs a vision-language model; {type(model).__name__} has no vision tower")
+    if type(vision).__name__ not in FP32_VISION_TOWERS:
+        raise ValueError(
+            f"fp32_vision runs only the vision towers ARCTIC_FP32_VISION covers on the sampler (vLLM's "
+            f"Qwen3_VisionTransformer: {sorted(FP32_VISION_TOWERS)}); {type(model).__name__}'s is "
+            f"{type(vision).__name__}"
+        )
+    get_image_features = body.get_image_features
+
+    def get_image_features_in_fp32(pixel_values, *args, **kwargs):
+        cast_frozen_vision_to_fp32(vision)
+        with fp32_vision_precision(pixel_values.device.type):
+            return get_image_features(pixel_values, *args, **kwargs)
+
+    body.get_image_features = get_image_features_in_fp32
+
+
 # Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.
 _MEDIA_MODULES: "weakref.WeakKeyDictionary[nn.Module, tuple[DummyVisionForwardMixin, ...]]" = (
     weakref.WeakKeyDictionary()
