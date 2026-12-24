@@ -384,6 +384,15 @@ def test_a_budgeted_split_of_one_shared_group_comes_out_even_too():
     assert sorted(len(call.rows) for call in calls) == [4, 4, 4]
 
 
+def test_a_budgeted_split_with_other_splittable_calls_cuts_one_group_in_two():
+    # Two shared groups of 130 unique tokens in a 140 budget: a third call cuts one of them, not both.
+    groups = [[0, 1, 2, 3], [4, 5, 6, 7]]
+    calls = plan_shard_calls([100] * 8, 140, prompt_groups=groups, shared=[90, 90], min_calls=3)
+    assert sorted(len(call.rows) for call in calls) == [2, 2, 4]
+    assert all(call.tokens <= 140 for call in calls)
+    assert all(group.shared == 90 for call in calls for group in call.groups if len(group.rows) > 1)
+
+
 def test_no_budget_splits_a_shared_group_and_pads_only_when_nothing_is_left_to_split():
     plans = plan_calls(
         [[100, 110, 120, 0], [50]],
