@@ -28,7 +28,6 @@ one prompt group store their common prompt once per call.
 from __future__ import annotations
 
 import dataclasses
-import functools
 import logging
 from dataclasses import dataclass
 from typing import Optional
@@ -42,6 +41,7 @@ from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing import shared_lengths
 from arctic_platform.common.packing.groups import shard_valid_lengths
 from arctic_platform.common.packing.groups import token_validity_mask
+from arctic_platform.common.packing.layout import SHARED_PREFIX_AGREEMENT_KEYS
 from arctic_platform.common.packing.layout import carried_media_keys
 from arctic_platform.common.packing.layout import is_loss_weight_key
 from arctic_platform.common.packing.plan import positive_token_count
@@ -113,9 +113,15 @@ def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], 
     return budget, 0
 
 
-# Once per (steps, budget) per process: a request-level setting would otherwise log on every request.
-@functools.lru_cache(maxsize=None)
+_WARNED_ACCUMULATION: set[int] = set()
+_WARNED_SHARING_OFF: set[str] = set()
+
+
 def _warn_accumulation_ignored(gradient_accumulation_steps: int, budget: int) -> None:
+    """Once per ``gradient_accumulation_steps`` per process (the budget is request data, so it is not a key)."""
+    if gradient_accumulation_steps in _WARNED_ACCUMULATION:
+        return
+    _WARNED_ACCUMULATION.add(gradient_accumulation_steps)
     logger.warning(
         f"gradient_accumulation_steps={gradient_accumulation_steps} is not used: the request sends "
         f"max_token_len_per_gpu={budget}, which sizes its calls instead; set mb_spec.max_tokens_per_mb to choose "
@@ -177,7 +183,8 @@ def batch_prompt_groups(batch: dict) -> Optional[list[list[int]]]:
     """
     prompts = _prompts(batch)
     if prompts is None:
-        return id_groups(batch.get("prompt_group_ids"), int(token_validity_mask(batch).bool().shape[0]))
+        ids = batch.get("prompt_group_ids")
+        return id_groups(ids, int(ids.shape[0]) if torch.is_tensor(ids) and ids.ndim == 1 else 0)
     by_ids = id_groups(batch.get("prompt_group_ids"), int(prompts.shape[0]))
     if by_ids is not None:
         return by_ids
@@ -208,6 +215,14 @@ def _per_token(batch: dict, key: str, valid: torch.Tensor) -> Optional[torch.Ten
     return None
 
 
+def _sharing_off(reason: str) -> tuple[None, None]:
+    """``(None, None)``, saying once per reason per process why a job with ``prefix_sharing`` on shares nothing."""
+    if reason not in _WARNED_SHARING_OFF:
+        _WARNED_SHARING_OFF.add(reason)
+        logger.warning(f"prefix_sharing is on but a request shard shares nothing: {reason}")
+    return None, None
+
+
 def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[list[list[int]]], Optional[list[int]]]:
     """One shard's ``(prompt_groups, shared)`` for :func:`plan_calls`, or ``(None, None)`` to share nothing.
 
@@ -225,18 +240,22 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
     """
     valid = token_validity_mask(batch).bool()
     positions = batch.get("position_ids")
-    if carried_media_keys(batch) or (torch.is_tensor(positions) and tuple(positions.shape) != tuple(valid.shape)):
-        return None, None
+    if carried_media_keys(batch):
+        return _sharing_off("the shard carries media leaves")
+    if torch.is_tensor(positions) and tuple(positions.shape) != tuple(valid.shape):
+        return _sharing_off("the shard's position_ids are multi-axis")
     groups = batch_prompt_groups(batch)
     first = first_weighted_positions(batch)
     input_ids = batch.get("input_ids")
-    if groups is None or first is None or not torch.is_tensor(input_ids):
-        return None, None
+    if groups is None:
+        return _sharing_off("the batch names no prompt groups (prompt_group_ids or verl prompts)")
+    if first is None:
+        return _sharing_off("the batch has no loss mask, labels or verl prompts to say where its loss reads")
+    if not torch.is_tensor(input_ids):
+        return _sharing_off("the batch has no input_ids")
     lengths = shard_valid_lengths(batch)
     per_token = [input_ids] + [
-        value
-        for value in (_per_token(batch, key, valid) for key in ("position_ids", "routed_experts", "inputs_embeds"))
-        if value is not None
+        value for value in (_per_token(batch, key, valid) for key in SHARED_PREFIX_AGREEMENT_KEYS) if value is not None
     ]
     reads = list(first)
     live_groups = []
@@ -249,7 +268,9 @@ def shard_sharing(batch: dict, settings: CallPlanSettings) -> tuple[Optional[lis
         cap = min(agreed, min(lengths[row] for row in live) - 1)
         for row in live:
             reads[row] = min(reads[row], cap)
-    shared = shared_lengths(reads, live_groups, chunk=settings.prefix_chunk, min_shared=settings.min_shared)
+    shared = shared_lengths(
+        reads, live_groups, chunk=settings.prefix_chunk, min_shared=settings.min_shared, row_lengths=lengths
+    )
     return groups, shared
 
 
