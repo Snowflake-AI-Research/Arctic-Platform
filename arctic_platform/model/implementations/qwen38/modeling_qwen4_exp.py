@@ -41,6 +41,8 @@ from arctic_platform.model.implementations.moe.layers.moe import FeedForward
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
+from arctic_platform.model.implementations.moe.vlm import cast_frozen_vision_to_fp32
+from arctic_platform.model.implementations.moe.vlm import fp32_vision_precision
 from arctic_platform.model.implementations.moe.vlm import interpolate_position_embeddings_in_table_dtype
 from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
 
@@ -366,10 +368,23 @@ class Qwen4ExpTextDecoderLayerPrimeRL(Qwen4ExpTextDecoderLayer):
 
 
 class Qwen4ExpModelPrimeRL(DummyVisionForwardMixin, Qwen4ExpModel):
+    # The loader's fp32_vision: run the frozen vision tower in fp32, as the sampler's ARCTIC_FP32_VISION does.
+    fp32_vision: bool = False
+
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, *args, **kwargs):
         if position_ids is not None and (position_ids.ndim == 2 or position_ids.shape[0] in (1, 4)):
             kwargs["ple_position_ids"] = position_ids if position_ids.ndim == 2 else position_ids[0]
         return super().forward(input_ids, attention_mask, position_ids, *args, **kwargs)
+
+    def get_image_features(self, pixel_values, image_grid_thw=None, **kwargs):
+        # Videos come here too: transformers' get_video_features calls get_image_features.
+        if not self.fp32_vision:
+            return super().get_image_features(pixel_values, image_grid_thw, **kwargs)
+        cast_frozen_vision_to_fp32(self.visual)
+        # Autocast would run the tower's matmuls in bf16 again, and TF32 would round its conv and matmuls; the
+        # embeddings go back to the language model's dtype where the caller scatters them into inputs_embeds.
+        with fp32_vision_precision(pixel_values.device.type):
+            return super().get_image_features(pixel_values, image_grid_thw, **kwargs)
 
     def dummy_vision_input(self) -> dict[str, Any]:
         """The vision tower's smallest valid input: one frame of one spatial-merge window of patches."""
