@@ -304,6 +304,73 @@ def test_direct_param_writer_maps_checkpoint_wrapped_layer_keys(monkeypatch):
     ) == "model.layers.0.input_layernorm.weight"
 
 
+def test_direct_param_writer_maps_transformers_fused_expert_names(monkeypatch):
+    """Transformers 5 sends a Qwen3-MoE layer's experts fused (``gate_up_proj``, ``down_proj``), vLLM's layout."""
+    linear_module = types.ModuleType("vllm.model_executor.layers.linear")
+    linear_module.QKVParallelLinear = type("QKVParallelLinear", (nn.Module,), {})
+    linear_module.MergedColumnParallelLinear = type("MergedColumnParallelLinear", (nn.Module,), {})
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor", types.ModuleType("vllm.model_executor"))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers", types.ModuleType("vllm.model_executor.layers"))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.linear", linear_module)
+
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([nn.Module()])
+            layer = self.model.layers[0]
+            layer.mlp = nn.Module()
+            layer.mlp.experts = nn.Module()
+            layer.mlp.experts.w13_weight = nn.Parameter(torch.zeros(4, 6, 3))
+            layer.mlp.experts.w2_weight = nn.Parameter(torch.zeros(4, 3, 3))
+
+    from arctic_platform.inference.server.weight_sync.utils import _DirectParamWriter
+
+    model = Model()
+    writer = _DirectParamWriter(model, torch.device("cpu"))
+
+    experts = model.model.layers[0].mlp.experts
+    assert writer.get_view("model.layers.0.mlp.experts.gate_up_proj").data_ptr() == experts.w13_weight.data_ptr()
+    assert writer.get_view("model.layers.0.mlp.experts.down_proj").data_ptr() == experts.w2_weight.data_ptr()
+    assert writer.get_destination("model.layers.0.mlp.experts.gate_up_proj") == "model.layers.0.mlp.experts.w13_weight"
+    assert writer.get_destination("model.layers.0.mlp.experts.down_proj") == "model.layers.0.mlp.experts.w2_weight"
+
+
+def test_direct_param_writer_maps_fused_expert_names_onto_routed_experts(monkeypatch):
+    """vLLM's FusedMoE may hold the expert weights under ``experts.routed_experts``."""
+    linear_module = types.ModuleType("vllm.model_executor.layers.linear")
+    linear_module.QKVParallelLinear = type("QKVParallelLinear", (nn.Module,), {})
+    linear_module.MergedColumnParallelLinear = type("MergedColumnParallelLinear", (nn.Module,), {})
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor", types.ModuleType("vllm.model_executor"))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers", types.ModuleType("vllm.model_executor.layers"))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.linear", linear_module)
+
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([nn.Module()])
+            layer = self.model.layers[0]
+            layer.mlp = nn.Module()
+            layer.mlp.experts = nn.Module()
+            layer.mlp.experts.routed_experts = nn.Module()
+            layer.mlp.experts.routed_experts.w13_weight = nn.Parameter(torch.zeros(4, 6, 3))
+            layer.mlp.experts.routed_experts.w2_weight = nn.Parameter(torch.zeros(4, 3, 3))
+
+    from arctic_platform.inference.server.weight_sync.utils import _DirectParamWriter
+
+    writer = _DirectParamWriter(Model(), torch.device("cpu"))
+
+    assert writer.get_destination("model.layers.0.mlp.experts.gate_up_proj") == (
+        "model.layers.0.mlp.experts.routed_experts.w13_weight"
+    )
+    assert writer.get_destination("model.layers.0.mlp.experts.down_proj") == (
+        "model.layers.0.mlp.experts.routed_experts.w2_weight"
+    )
+
+
 class _FakeEngine:
     def __init__(self, items):
         self._items = items

@@ -21,6 +21,8 @@ Hugging Face iterator.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 
 from arctic_platform.model.config import ModelSpec
@@ -64,6 +66,43 @@ class FlashMoeOptions(GenericMoeOptions):
 class Glm5NextOptions(FlashMoeOptions):
     """Validated ``loader_options`` for GLM-5.3-Flash."""
 
+    vllm_aligned: bool = Field(
+        False,
+        description=(
+            "Experimental, GLM-5.3-Flash only. Compute dss_compute_logprobs with the kernels the batch-invariant vLLM"
+            " sampler runs (VLLM_BATCH_INVARIANT=1, ARCTIC_GLM5_BATCH_INVARIANT=1, enforce_eager, tensor parallelism"
+            " 1), so trainer and sampler logprobs are bitwise equal at the same weights; the backward recomputes the"
+            " stock layers. Covers prompts prefilled whole, up to index_topk tokens, for now (see"
+            " arctic_platform.model.implementations.vllm_aligned.glm5_next)."
+        ),
+    )
+    vllm_aligned_tensor_parallel: int = Field(
+        1,
+        ge=1,
+        description=(
+            "Experimental, with vllm_aligned. The sampler's tensor-parallel size: the trainer runs each rank's share"
+            " of the split layers on its weight shard and sums the partials as vLLM's batch-invariant all-reduce does."
+        ),
+    )
+    vllm_aligned_backward: Literal["stock", "vllm", "vllm_op"] = Field(
+        "vllm",
+        description=(
+            "Experimental, with vllm_aligned. 'vllm' (default): each sublayer's gradient is taken at the aligned"
+            " forward's exact values, through stock sublayers made to compute vLLM's math (replayed choices, bf16 MLA"
+            " projections, FP8 activation quantization). 'stock': each layer's backward recomputes the stock layer on"
+            " the layer's input (faster; its gradient differs from the other two by 1-3% per layer). 'vllm_op':"
+            " each vLLM kernel's gradient is that of its reference math at the kernel's exact inputs (a reference,"
+            " about 3x the time)."
+        ),
+    )
+    vllm_aligned_prefill_chunk: int = Field(
+        0,
+        ge=0,
+        description=(
+            "Experimental, with vllm_aligned. The sampler's ARCTIC_PREFILL_CHUNK_ALIGN, its max_num_batched_tokens"
+            " set to the same size: prompts are then prefilled that many tokens at a time, as the sampler cuts them."
+        ),
+    )
     fp32_kda: bool = Field(
         False,
         description=(
@@ -73,8 +112,51 @@ class Glm5NextOptions(FlashMoeOptions):
     )
 
 
+class Qwen4MoeOptions(FlashMoeOptions):
+    """Validated ``loader_options`` for Qwen4-35B-A3B."""
+
+    vllm_aligned: bool = Field(
+        False,
+        description=(
+            "Experimental. Compute dss_compute_logprobs with the kernels the batch-invariant vLLM"
+            " sampler runs (VLLM_BATCH_INVARIANT=1, ARCTIC_QWEN4_BATCH_INVARIANT=1, tensor parallelism 1), so trainer"
+            " and sampler logprobs are bitwise equal at the same weights; their gradient is the stock model's,"
+            " straight-through. Every rank gathers each layer's experts over the expert-parallel group (see"
+            " arctic_platform.model.implementations.vllm_aligned.qwen4_exp)."
+        ),
+    )
+    vllm_aligned_prefill_chunk: int = Field(
+        0,
+        ge=0,
+        description=(
+            "Experimental, with vllm_aligned. The sampler's ARCTIC_PREFILL_CHUNK_ALIGN, its max_num_batched_tokens"
+            " set to the same size: prompts are then prefilled that many tokens at a time, as the sampler cuts them."
+        ),
+    )
+
+
+def _apply_vllm_aligned_qwen4(ctx: LoaderContext, loaded: LoadedModel) -> LoadedModel:
+    options = Qwen4MoeOptions.model_validate(ctx.spec.loader_options)
+    if options.vllm_aligned:
+        from arctic_platform.model.implementations.vllm_aligned.qwen4_exp import apply_vllm_aligned_qwen4
+
+        chunk = options.fused_lm_head_token_chunk_size
+        apply_vllm_aligned_qwen4(
+            loaded.model,
+            token_chunk_size=chunk if isinstance(chunk, int) else 1024,
+            lm_head_fp32=options.fp32_lm_head,
+            prefill_chunk=options.vllm_aligned_prefill_chunk,
+            ep_group=(ctx.parallel_groups or {}).get("ep_group"),
+        )
+    return loaded
+
+
 class _FlashLoadOptions(Qwen3_5MoeOptions):
     fp32_routed_weighting: bool = False
+    vllm_aligned: bool = False
+    vllm_aligned_tensor_parallel: int = 1
+    vllm_aligned_backward: str = "vllm"
+    vllm_aligned_prefill_chunk: int = 0
     fp32_kda: bool = False
 
 
@@ -185,7 +267,22 @@ def _load(ctx: LoaderContext, load_model) -> LoadedModel:
 def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
     from arctic_platform.model.implementations.glm53.deepspeed_integration import load_glm5_next_model
 
-    return _load(ctx, load_glm5_next_model)
+    loaded = _load(ctx, load_glm5_next_model)
+    options = _FlashLoadOptions.model_validate(ctx.spec.loader_options)
+    if options.vllm_aligned:
+        from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next
+
+        chunk = options.fused_lm_head_token_chunk_size
+        apply_vllm_aligned_glm5_next(
+            loaded.model,
+            token_chunk_size=chunk if isinstance(chunk, int) else 1024,
+            lm_head_fp32=options.fp32_lm_head,
+            ep_group=(ctx.parallel_groups or {}).get("ep_group"),
+            tensor_parallel=options.vllm_aligned_tensor_parallel,
+            backward=options.vllm_aligned_backward,
+            prefill_chunk=options.vllm_aligned_prefill_chunk,
+        )
+    return loaded
 
 
 @register_loader(
@@ -203,7 +300,7 @@ def load_qwen4_exp(ctx: LoaderContext) -> LoadedModel:
 @register_loader(
     "qwen4_moe",
     matches=_matches("qwen4_moe"),
-    options=FlashMoeOptions,
+    options=Qwen4MoeOptions,
     validate_spec=_validate_qwen4_moe,
 )
 def load_qwen4_moe(ctx: LoaderContext) -> LoadedModel:
@@ -214,4 +311,4 @@ def load_qwen4_moe(ctx: LoaderContext) -> LoadedModel:
         raise RuntimeError("Qwen4-35B-A3B requires Transformers 5.25 or newer")
     from arctic_platform.model.implementations.qwen38.deepspeed_integration import load_qwen4_exp_model
 
-    return _load(ctx, load_qwen4_exp_model)
+    return _apply_vllm_aligned_qwen4(ctx, _load(ctx, load_qwen4_exp_model))

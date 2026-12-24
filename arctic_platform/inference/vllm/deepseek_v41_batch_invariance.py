@@ -1,0 +1,211 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Opt-in: let vLLM's DeepSeek-V4.1 run under ``VLLM_BATCH_INVARIANT=1`` (Hopper).
+
+vLLM refuses batch-invariant mode for the model's sliding-window and sparse MLA attention backends, and with its
+backends allowed five choices still depend on the batch (vLLM's batch-invariant mode already turns off the
+specialized decode kernels, the token-sharded fused projection and the fused MQA top-k):
+
+* the mHC mixes. Up to 256 tokens they run the CuTe DSL kernels, whose result for a row changes with the row count;
+  above, a Mega-mHC kernel or TileLang, whose pre-norm projection splits K by the token count (1, 4 or 16) and whose
+  fused post + pre kernel picks its tiles by token count. Here every step runs TileLang, the separate post kernel and
+  the projection with ``MHC_SPLITS`` K splits, with no mHC side stream (its overlap and the all-reduce it fuses come
+  with the CuTe DSL kernels);
+* the MXFP8 linear layers: an FP8 GEMV up to 24 rows, a BF16 GEMM on the load-time dequantized weights above. Here
+  every row count takes the BF16 GEMM;
+* the sparse indexer's top-k. Its kernels (cooperative, persistent or per-row, picked by row count) keep different
+  entries among those tied at the k-th score (a repeated passage gives identical compressed keys), and emit the
+  selected entries in another order, which the sparse attention accumulates them in. Here every top-k keeps the
+  highest scores with ties to the lower position, in ascending position order (``stable_topk``);
+* the decode attention (Hopper's sparse MLA) splits each token's keys over as many CTAs as fill the GPU for the
+  step's number of tokens, then merges the partials. Here every token's keys take ``DECODE_SPLITS`` CTAs;
+* the decoder's bounded replay: in an eager prefill step the layers after the last KV source layer run only on each
+  request's trailing sliding-window rows (from a multiple of 128 tokens), so a prompt whose prefill the step's token
+  budget cuts runs them on other row sets than when prefilled whole. Here they run on every row, as with LoRA.
+
+:func:`pin_deepseek_v41_kernels` applies the kernel choices without the opt-in, for the trainer side to call.
+
+With LoRA enabled vLLM asks the expert kernels for LoRA support even when ``lora_target_modules`` names no expert
+module (so no MoE layer takes an adapter), and the batch-invariant MXFP4 expert kernels have none. Here an expert
+layer counts as LoRA-free then, which LoRA on the attention projections only (the served configuration) needs.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+ENV_VAR = "ARCTIC_DEEPSEEK_V41_BATCH_INVARIANT"
+# The model's attention backends on Hopper: vLLM refuses batch invariance for the unvalidated ones.
+BACKENDS = frozenset(
+    {"CompressorBackend", "DEEPSEEK_SPARSE_SWA", "DEEPSEEK_V41_CANDIDATE_INDEXER", "DEEPSEEK_V41_INDEXER",
+     "FLASHMLA_SPARSE_DSV41"}
+)  # fmt: skip
+# K splits of the mHC pre-norm projection at every token count; one of the counts vLLM compiles at startup.
+MHC_SPLITS = 16
+# CTAs per token of the decode sparse MLA: one finishes its row itself, with no partials to merge.
+DECODE_SPLITS = 1
+# The attention projections a DeepSeek-V4.1 adapter targets, as published and as vLLM names the modules.
+ATTENTION_LORA_TARGETS = frozenset({"wq_a", "wkv", "wq_b", "wo_b"})
+# LoRA target names that put an adapter on the routed experts.
+EXPERT_LORA_TARGETS = frozenset({"experts", "w1", "w2", "w3", "gate_proj", "up_proj", "down_proj"})
+
+_APPLIED = False
+
+
+def deepseek_v41_batch_invariance_requested() -> bool:
+    return os.environ.get(ENV_VAR, "0") == "1"
+
+
+def stable_topk(logits: Any, row_starts: Any, row_ends: Any, topk_indices: Any, topk_tokens: int,
+                row_chunk: int = 1024) -> None:  # fmt: skip
+    """Row ``r``'s ``topk_tokens`` highest logits among columns ``[row_starts[r], row_ends[r])`` (``row_starts`` None:
+    0), ties to the lower column, written to ``topk_indices[r]`` relative to the row start in ascending order, ``-1``
+    past the row's length. Rows go ``row_chunk`` at a time, bounding the sort's workspace."""
+    import torch
+
+    rows, columns = logits.shape
+    k = min(topk_tokens, columns)
+    column = torch.arange(columns, device=logits.device)
+    position = torch.arange(k, device=logits.device)
+    lowest = torch.finfo(torch.float32).min
+    top = torch.iinfo(torch.int64).max
+    for lo in range(0, rows, row_chunk):
+        hi = min(rows, lo + row_chunk)
+        ends = row_ends[lo:hi].long()[:, None]
+        starts = torch.zeros_like(ends) if row_starts is None else row_starts[lo:hi].long()[:, None]
+        valid = (column >= starts) & (column < ends)
+        # A valid -inf (a masked candidate) still ranks above every column outside the row.
+        scores = logits[lo:hi].float().clamp(min=lowest).masked_fill(~valid, float("-inf"))
+        chosen = torch.sort(scores, dim=1, descending=True, stable=True).indices[:, :k]
+        chosen = torch.where(position < ends - starts, chosen, top).sort(dim=1).values
+        out = topk_indices[lo:hi]
+        out.fill_(-1)
+        out[:, :k] = torch.where(chosen == top, -1, chosen - starts).to(out.dtype)
+
+
+def _forward_prefill(self: Any, logits: Any, row_starts: Any, row_ends: Any, topk_indices: Any,
+                     topk_tokens: int) -> None:  # fmt: skip
+    """``SparseIndexerTopk.forward_prefill`` on ``stable_topk``."""
+    stable_topk(logits, row_starts, row_ends, topk_indices, topk_tokens)
+
+
+def _forward_decode(self: Any, logits: Any, seq_lens: Any, next_n: int, topk_indices: Any, topk_tokens: int,
+                    max_seq_len: int) -> None:  # fmt: skip
+    """``SparseIndexerTopk.forward`` (the decode top-k) on ``stable_topk``."""
+    stable_topk(logits, None, self._row_ends(seq_lens, next_n, logits.shape[0]), topk_indices, topk_tokens)
+
+
+def sort_topk_indices(indices: Any) -> None:
+    """Sort each row of a top-k index buffer in place: ascending, the unused (-1) entries last."""
+    import torch
+
+    top = torch.iinfo(indices.dtype).max
+    ordered = torch.where(indices < 0, top, indices).sort(dim=-1).values
+    indices.copy_(torch.where(ordered == top, -1, ordered))
+
+
+def _sparse_indexer_and_attn(self: Any, hidden_states: Any, index_q: Any, index_q_scale: Any, index_weights: Any,
+                             q: Any, kv: Any, positions: Any, out: Any) -> None:  # fmt: skip
+    """``DeepseekV4Attention._sparse_indexer_and_attn`` with the indexer's top-k rows sorted before the attention."""
+    if self.indexer is not None and index_q is not None:
+        assert index_weights is not None
+        q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
+        self.indexer.indexer_op(hidden_states, q_quant, None, index_weights)
+        if getattr(self, "topk_indices_buffer", None) is not None:
+            sort_topk_indices(self.topk_indices_buffer[: hidden_states.shape[0]])
+    self.forward_mqa(q, kv, positions, out)
+
+
+def _pin_decode_splits() -> None:
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper import attention as hopper
+
+    sparse_mla = hopper.sparse_mla
+    if getattr(sparse_mla, "_arctic_pinned", False):
+        return
+
+    def pinned(*args: Any, splits: int | None = None, **kwargs: Any) -> Any:
+        return sparse_mla(*args, splits=DECODE_SPLITS if splits is None else splits, **kwargs)
+
+    pinned._arctic_pinned = True  # type: ignore[attr-defined]
+    hopper.sparse_mla = pinned
+
+
+def pin_deepseek_v41_kernels() -> None:
+    """The kernel choices the patched sampler makes, ungated: the trainer's matching forward calls the same kernels."""
+    from vllm.model_executor.kernels.mhc import tilelang_kernels
+    from vllm.model_executor.kernels.mhc import warmup
+    from vllm.models.deepseek_v41 import attention
+    from vllm.models.deepseek_v41.nvidia import model
+    from vllm.models.deepseek_v41.nvidia import quantization
+    from vllm.models.deepseek_v41.nvidia.ops import mhc
+
+    model.supports_mhc_overlap = model.supports_ampere_mhc_overlap = lambda vllm_config: False
+    model.DeepseekV4Model._decoder_replay_supported = lambda self, vllm_config, cut: False
+    mhc._ampere_mhc = lambda residual, norm_weight: False
+    mhc.can_use_mega_mhc = lambda *args, **kwargs: False
+    warmup.compute_mhc_num_splits = lambda input_size, num_tokens: MHC_SPLITS
+    warmup.compute_mhc_pre_num_splits = lambda input_size, num_tokens: MHC_SPLITS
+    tilelang_kernels.mhc_fused_post_pre_split_config = lambda num_tokens, hidden_size, hc_mult: None
+    quantization.GEMV_MAX_ROWS = 0
+    from vllm.model_executor.layers import indexer_topk
+
+    attention.DeepseekV4Attention._sparse_indexer_and_attn = _sparse_indexer_and_attn
+    indexer_topk.SparseIndexerTopk.forward_prefill = _forward_prefill
+    indexer_topk.SparseIndexerTopk.forward = _forward_decode
+    _pin_decode_splits()
+
+
+def experts_take_lora(lora_config: Any) -> bool:
+    """Whether vLLM wraps the MoE layers for LoRA under ``lora_config`` (None: LoRA off)."""
+    if lora_config is None:
+        return False
+    targets = lora_config.target_modules
+    return targets is None or not EXPERT_LORA_TARGETS.isdisjoint(targets)
+
+
+def _experts_without_lora() -> None:
+    from vllm.config import get_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+
+    original = FusedMoEConfig.__post_init__
+
+    def __post_init__(self: Any) -> None:
+        original(self)
+        if self.is_lora_enabled and not experts_take_lora(get_current_vllm_config().lora_config):
+            self.is_lora_enabled = False
+
+    FusedMoEConfig.__post_init__ = __post_init__
+
+
+def ensure_deepseek_v41_batch_invariance() -> None:
+    global _APPLIED
+    if _APPLIED or not deepseek_v41_batch_invariance_requested():
+        return
+    try:
+        from vllm.v1.attention.backend import AttentionBackend
+
+        pin_deepseek_v41_kernels()
+        _experts_without_lora()
+    except ImportError:
+        return
+    default = AttentionBackend.supports_batch_invariance.__func__
+
+    def supports_batch_invariance(cls) -> bool:
+        return cls.get_name() in BACKENDS or default(cls)
+
+    AttentionBackend.supports_batch_invariance = classmethod(supports_batch_invariance)
+    _APPLIED = True

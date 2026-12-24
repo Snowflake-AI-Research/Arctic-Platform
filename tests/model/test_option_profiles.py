@@ -36,8 +36,16 @@ from arctic_platform.common.option_registry import profiles
 from arctic_platform.common.option_registry import settle
 from arctic_platform.model import ModelSpec
 from arctic_platform.model import loader as loader_mod
+from arctic_platform.model.implementations.vllm_aligned import ops
 
 HUGGINGFACE = "huggingface"
+
+
+@pytest.fixture(autouse=True)
+def _restore_cublaslt_env(monkeypatch):
+    """Loading with vllm_aligned sets ``ops.CUBLASLT_ENV`` for the process; restore it for the CPU tests after."""
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
+
 
 # Field paths under ``ModelSpec``, or under the loader's options model for a ``loader_options.`` path. None: no option
 # of the loader takes the key. For numerics.optimization_dtype the
@@ -64,6 +72,7 @@ HUGGINGFACE_FIELDS: dict[str, str | None] = {
     "numerics.reduce_dtype": None,
     "numerics.fp32_parity": "loader_options.fp32_parity",
     "numerics.fp32_residual": "loader_options.fp32_residual",
+    "numerics.vllm_aligned": "loader_options.vllm_aligned",
     "numerics.fp32_routed_weighting": None,
     "numerics.fp32_kda": None,
     "numerics.row_invariant_projections": None,
@@ -97,6 +106,7 @@ LOADER_OPTION_FIELDS: dict[str, str | None] = {
     "numerics.reduce_dtype": "reduce_dtype",
     "numerics.fp32_parity": "fp32_parity",
     "numerics.fp32_residual": None,
+    "numerics.vllm_aligned": "vllm_aligned",
     "numerics.fp32_routed_weighting": "fp32_routed_weighting",
     "numerics.fp32_kda": "fp32_kda",
     "numerics.row_invariant_projections": "row_invariant_projections",

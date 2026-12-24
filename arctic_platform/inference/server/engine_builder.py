@@ -457,6 +457,26 @@ def _validate_mla_lora_targets(model_config: Any, peft_config: dict[str, Any] | 
         )
 
 
+def _restrict_deepseek_v41_lora_targets(engine_kwargs: dict[str, Any], peft_config: dict[str, Any] | None) -> None:
+    """Under the DeepSeek-V4.1 batch-invariance opt-in, serve an attention-only adapter with ``lora_target_modules``
+    set to its targets, so vLLM leaves the experts on their batch-invariant kernels, which take no LoRA."""
+    from arctic_platform.inference.vllm.deepseek_v41_batch_invariance import (
+        ATTENTION_LORA_TARGETS,
+        deepseek_v41_batch_invariance_requested,
+    )
+
+    targets = (peft_config or {}).get("target_modules")
+    if (
+        deepseek_v41_batch_invariance_requested()
+        and engine_kwargs.get("enable_lora")
+        and engine_kwargs.get("lora_target_modules") is None
+        and isinstance(targets, list)
+        and targets
+        and set(targets) <= ATTENTION_LORA_TARGETS
+    ):
+        engine_kwargs["lora_target_modules"] = sorted(targets)
+
+
 def _pop_router_replay_engine_kwargs(engine_kwargs: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in (
@@ -642,6 +662,7 @@ def _prepare(engine_kwargs: dict[str, Any], *, extra_env: Mapping[str, str] | No
     if lora_adapter_path:
         with open(os.path.join(lora_adapter_path, "adapter_config.json")) as adapter_file:
             checkpoint_peft_config = json.load(adapter_file)
+    _restrict_deepseek_v41_lora_targets(engine_kwargs, lora_peft_config or checkpoint_peft_config)
 
     # Force-load vLLM general_plugins before constructing AsyncEngineArgs.
     # vLLM normally calls load_general_plugins() in

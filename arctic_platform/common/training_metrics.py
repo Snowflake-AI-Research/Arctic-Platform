@@ -74,6 +74,7 @@ _AGREEMENT_MEAN_STATS = (
     ("signed_delta_sum", "signed_delta_mean_all"),
     ("positive_count", "frac_positive_all"),
     ("lowvar_sum", "lowvar_all/mean"),
+    ("exact_count", "frac_exact_all"),
 )
 _AGREEMENT_EXTREMUM_STATS = (
     ("abs_delta_max", "abs_delta_max_all", max),
@@ -133,14 +134,17 @@ _LOWVAR_STAT_NAMES = (
     "lowvar_sum",
     "lowvar_max",
     "lowvar_min",
+    "exact_count",
 )
 
 
 def _lowvar_logprob_stat_vector(delta, mask):
     """Device-side sums and extrema over ``delta`` where ``mask`` is true.
 
-    The eight scalars stay on the accelerator so a caller can concatenate several
-    populations and pull them to host in one transfer.
+    The nine scalars stay on the accelerator so a caller can concatenate several
+    populations and pull them to host in one transfer. ``exact_count`` counts the tokens whose trainer and
+    sampler logprobs are the same float32 value: a mean of magnitudes cannot tell a last-bit difference on every
+    token from none, and only this count can show that trainer and sampler compute the same numbers.
     """
     import torch
 
@@ -161,6 +165,7 @@ def _lowvar_logprob_stat_vector(delta, mask):
             torch.where(selected, lowvar, zero).sum(),
             torch.where(selected, lowvar, delta.new_full((), float("-inf"))).max(),
             torch.where(selected, lowvar, delta.new_full((), float("inf"))).min(),
+            (selected & (delta == 0)).sum().to(delta.dtype),
         )
     )
 
