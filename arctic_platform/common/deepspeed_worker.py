@@ -114,6 +114,36 @@ def _prefix_sharing_flag(ds_worker_config: dict) -> bool:
     return value
 
 
+class _BackwardWatch:
+    started = False
+
+
+@contextlib.contextmanager
+def _watch_backward(engine):
+    """Yield an object whose ``started`` turns True when ``engine.backward`` is first called inside the block.
+
+    The microbatch loop's backwards run inside ``run_pipeline``, ``run_sft_pipeline`` and
+    ``apply_packed_loss_reduction``; watching the engine tells whether any gradient has started to accumulate
+    wherever the failure came from.
+    """
+    watch = _BackwardWatch()
+    original = engine.backward
+    had_own = "backward" in vars(engine)
+
+    def watched(*args, **kwargs):
+        watch.started = True
+        return original(*args, **kwargs)
+
+    engine.backward = watched
+    try:
+        yield watch
+    finally:
+        if had_own:
+            engine.backward = original
+        else:
+            del engine.backward
+
+
 def _job_max_tokens_per_mb(job_config: dict) -> Any:
     """The job's ``mb_spec.max_tokens_per_mb`` (training config first, then worker config), or ``None``.
 
@@ -719,14 +749,33 @@ class DeepSpeedWorker:
                 )
             raise
 
-    def _run_gas_microbatches(self, tag, args, batch_data, meta_data, processing, backward, loss_object) -> dict:
-        """The ``zorro_train_enable`` and microbatch-list loop: ``gradient_accumulation_steps`` row chunks, one
-        call each."""
+    def _run_gas_microbatches(self, tag, args, batch_data, meta_data, processing, backward, *rest) -> dict:
+        """The SFT, ``zorro_train_enable`` and microbatch-list loop: ``gradient_accumulation_steps`` chunks, one each.
+
+        A failure once any microbatch's backward has started leaves partial gradients, so it breaks the engine as on
+        the planned path; one before every backward leaves it usable, with the boundary flag a step() expects.
+        """
+        if backward:
+            self._agree_not_broken()
+        with _watch_backward(self.engine) as watch:
+            try:
+                return self._microbatch_loop(tag, args, batch_data, meta_data, processing, backward, *rest)
+            except BaseException as err:
+                if backward and watch.started:
+                    self._accumulation_broken = (
+                        f"a forward_backward failed after its gradients started to accumulate ({type(err).__name__}: "
+                        f"{err}); this engine holds partial gradients, so reload the job"
+                    )
+                elif backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
+                    # Nothing has accumulated; a non-boundary flag left behind would make the next step() skip the
+                    # optimizer update without an error.
+                    self.engine.set_gradient_accumulation_boundary(True)
+                raise
+
+    def _microbatch_loop(self, tag, args, batch_data, meta_data, processing, backward, loss_object) -> dict:
         from arctic_platform.rl.processors.execute import reports_call_shares
         from arctic_platform.rl.processors.execute import sum_loss_metric
 
-        if backward:
-            self._agree_not_broken()
         grad_accum_steps = self.engine.gradient_accumulation_steps()
         # A list of microbatches from the client skips concat→split_dict.
         if isinstance(batch_data, list):
@@ -792,32 +841,17 @@ class DeepSpeedWorker:
                 self.engine.set_gradient_accumulation_boundary(i == num_micro_batches - 1)
 
             pipeline_backward = "loss_only" if backward and loss_reduction is not None else backward
-            try:
-                micro_batch_output = run_pipeline(
-                    self.engine,
-                    args,
-                    micro_batch,
-                    meta_data,
-                    processing,
-                    device=self._device,
-                    backward=pipeline_backward,
-                    return_tensors=return_tensors,
-                    loss_object=loss_object,
-                )
-            except Exception as err:
-                if backward and i > 0:
-                    # Earlier microbatches already ran backward: this engine holds partial gradients, and a
-                    # step() on them would apply a partial update without an error.
-                    self._accumulation_broken = (
-                        f"a forward_backward failed on microbatch {i} after earlier microbatches accumulated "
-                        f"gradients ({type(err).__name__}: {err}); this engine holds partial gradients, so reload "
-                        "the job"
-                    )
-                elif backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
-                    # Nothing has accumulated yet; a non-boundary flag left behind would make the next step()
-                    # skip the optimizer update without an error.
-                    self.engine.set_gradient_accumulation_boundary(True)
-                raise
+            micro_batch_output = run_pipeline(
+                self.engine,
+                args,
+                micro_batch,
+                meta_data,
+                processing,
+                device=self._device,
+                backward=pipeline_backward,
+                return_tensors=return_tensors,
+                loss_object=loss_object,
+            )
             if backward and loss_reduction is not None:
                 apply_packed_loss_reduction(
                     self.engine,

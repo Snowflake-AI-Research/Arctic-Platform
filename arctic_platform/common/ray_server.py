@@ -150,12 +150,14 @@ def _check_request_action_masks(request: dict, loss_object: object | None, job_i
 def _check_planned_calls(shards: list[dict], settings, loss_object: object | None, *, backward: bool) -> None:
     """Refuse, before any worker runs, what the workers would refuse from their own shard's plan.
 
-    ``execute_calls`` makes the same two checks per shard, and a rank that refuses alone is a rank its peers wait
+    ``execute_calls`` makes the same checks per shard, and a rank that refuses alone is a rank its peers wait
     for, so the server makes them from the plans it just built. A shard with no plan (SFT, sequence parallel) has
     nothing to check.
 
     * A loss that neither declares a packed reduction nor divides by the request's token count cannot run split by
       a token budget: its gradient would scale with the call count.
+    * With no token budget, that same loss cannot run on a shard whose plan has padding calls (fewer rows than
+      ``gradient_accumulation_steps``): its rows would weigh unevenly against a fuller shard's.
     * Vocabulary ``action_masks`` are not applied under prefix sharing.
     """
     from arctic_platform.common.call_plan import CALL_PLAN_KEY
@@ -176,6 +178,13 @@ def _check_planned_calls(shards: list[dict], settings, loss_object: object | Non
     if loss_object.declares_packed_reduction() or loss_object.has_capability(NORMALIZES_BY_REQUEST_TOKENS):
         return
     if call_budget(settings, shards[0]["meta"])[0] is None:
+        if any(call.is_padding for plan in plans for call in plan or ()):
+            raise ValueError(
+                f"loss_fn {loss_object.name!r} declares no packed reduction, and a shard has fewer rows than"
+                " gradient_accumulation_steps, so it would run padding calls and weigh its rows unevenly against a"
+                " fuller shard's; send at least one row per gradient-accumulation step to every rank, register the"
+                " loss with packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS"
+            )
         return
     if any(sum(not call.is_padding for call in plan or ()) > 1 for plan in plans):
         raise ValueError(
