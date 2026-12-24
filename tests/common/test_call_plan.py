@@ -158,6 +158,19 @@ def test_rows_whose_prompts_are_not_leading_say_why(caplog):
     assert "not the leading columns of its input_ids" in caplog.text
 
 
+def test_prefix_sharing_must_be_a_bool():
+    for bad in ("false", 1, None):
+        with pytest.raises(ValueError, match="prefix_sharing must be a bool"):
+            CallPlanSettings(prefix_sharing=bad)
+
+
+def test_a_nested_request_plans_its_lengths_and_sharing_from_the_same_tensors():
+    flat = _verl_batch([[1, 2, 3, 4], [1, 2, 3, 4]], [[5, 6], [7, 8]])
+    nested = {"attention_mask": None, "context": {**flat, "prompt_group_ids": torch.tensor([0, 0])}}
+    (plan,) = plan_request_calls([nested], {"max_token_len_per_gpu": 100}, SHARING)
+    assert any(call.has_sharing for call in plan)
+
+
 def test_a_job_budget_warning_is_not_repeated_for_the_same_settings(caplog):
     with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
         for _ in range(3):
