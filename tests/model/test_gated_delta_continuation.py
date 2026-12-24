@@ -25,6 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from arctic_platform.common.packing.layout import PackedLayout
+from arctic_platform.common.packing.layout import prefix_sharing_alignment
 from arctic_platform.model.implementations.gpu.sp import gated_delta_net
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import gated_delta_continuation
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import packed_causal_convolution
@@ -437,6 +438,13 @@ def test_sp1_adapter_matches_the_stock_rows_under_sharing(verified_kernels, fuse
         fp32 = name.endswith(("A_log", "in_proj_a.weight", "in_proj_ba.weight"))
         tolerance = dict(rtol=1e-6, atol=1e-8) if fp32 else dict(rtol=1e-9, atol=1e-12)
         torch.testing.assert_close(actual[name], expected[name], **tolerance, msg=name)
+
+
+def test_the_adapter_advertises_the_gdn_chunk_and_conv_seed_to_the_planner():
+    model = FakeHybrid().double()
+    assert prefix_sharing_alignment(model) == (None, 1)
+    assert gated_delta_net.apply_gated_delta_net_prefix_continuation(model) == 1
+    assert prefix_sharing_alignment(model) == (gated_delta_net.GATED_DELTA_CHUNK_SIZE, KERNEL - 1)
 
 
 def test_sp1_adapter_keeps_the_stock_forward_without_a_layout(verified_kernels):

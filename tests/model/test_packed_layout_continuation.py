@@ -47,6 +47,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from arctic_platform.common.packing import PackedLayout
 from arctic_platform.common.packing import layout as layout_module
 from arctic_platform.common.packing import pack_with_layout
+from arctic_platform.common.packing import prefix_sharing_alignment
 from arctic_platform.common.packing import using_layout
 from arctic_platform.common.packing.layout import _hf_prefix_attention_fn
 from arctic_platform.common.packing.layout import unshared_groups
@@ -1031,6 +1032,7 @@ def test_custom_qwen3_5_moe_gated_delta_net_continues_shared_prefixes(gdn_refere
     )
     set_seed(5)
     module = modeling.Qwen3_5MoeGatedDeltaNet(config)
+    assert prefix_sharing_alignment(module) == (64, config.linear_conv_kernel_dim - 1)
     # Qwen3_5MoeRMSNormGated normalizes in float32, which rounds the row and packed runs differently (~1e-8).
     module.norm = _Float64GatedNorm(module.head_v_dim)
     module.double()

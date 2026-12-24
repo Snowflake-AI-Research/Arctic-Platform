@@ -33,6 +33,12 @@ The contract, in the order the pieces get used:
    ``token_budget_microbatch_groups(batch, max_tokens_per_mb, min_groups)`` applies the pair to a whole batch,
    then ``costliest_first``.
    ``costliest_first`` reorders a plan's calls by estimated cost, so call ``k`` lines up across DP shards.
+   ``plan_calls`` plans a whole request with prompt prefixes shared. Without sharing and with a token budget it is
+   that plan (with no budget it plans ``min_calls`` token-balanced calls instead), except that a
+   row with no valid tokens never gets a call of its own: it rides in another call as ``empty_rows`` and packs
+   nothing. With sharing it bills a shared group's unique tokens and copies the root into every call that holds a
+   fragment of a split group. Every shard gets the same call count, padded with zero-loss repeats where a shard
+   runs out of things to split.
 2. ``pack_microbatch(data)`` turns that group's valid tokens into one ``[1, T, ...]`` model call plus a
    ``PackMetadata`` recording where each row lives. Padding is gone: ``T`` is the sum of the rows' real lengths.
 3. ``pad_packed_microbatch(packed, metadata, multiple)`` right-pads ``T`` to a multiple, which a token-axis split
@@ -72,6 +78,7 @@ from .layout import LOSS_WEIGHT_KEYS
 from .layout import PackedLayout
 from .layout import is_loss_weight_key
 from .layout import pack_with_layout
+from .layout import prefix_sharing_alignment
 from .layout import require_identical_prefixes
 from .layout import require_no_prefix_sharing
 from .layout import require_prefix_continuation
@@ -116,6 +123,12 @@ from .pack import packed_token_index
 from .pack import pad_packed_microbatch
 from .pack import sequence_pad_value
 from .pack import unpack_output
+from .plan import CallGroup
+from .plan import PlannedCall
+from .plan import plan_calls
+from .plan import plan_shard_calls
+from .plan import schedule_calls
+from .plan import shared_lengths
 from .walk import DROP
 from .walk import map_batch_values
 from .windows import cu_seqlens_from_position_ids
@@ -126,12 +139,14 @@ from .windows import window_cu_seqlens
 from .windows import window_row_pieces
 
 __all__ = [
+    "CallGroup",
     "DROP",
     "IGNORE_INDEX",
     "LOSS_WEIGHT_KEYS",
     "MicrobatchSplit",
     "PackMetadata",
     "PackedLayout",
+    "PlannedCall",
     "IMAGE_MEDIA",
     "IMAGE_TOKEN_TYPE",
     "MEDIA_BYTES_KEYS",
@@ -163,10 +178,14 @@ __all__ = [
     "pack_with_layout",
     "packed_token_index",
     "pad_packed_microbatch",
+    "plan_calls",
+    "plan_shard_calls",
+    "prefix_sharing_alignment",
     "require_identical_prefixes",
     "require_no_prefix_sharing",
     "require_prefix_continuation",
     "require_router_replay_decision",
+    "schedule_calls",
     "select_rows",
     "register_media_spec",
     "registered_media_keys",
@@ -174,6 +193,7 @@ __all__ = [
     "row_position_ids",
     "select_media_rows",
     "shard_valid_lengths",
+    "shared_lengths",
     "split_groups_to_count",
     "split_media",
     "sequence_pad_value",

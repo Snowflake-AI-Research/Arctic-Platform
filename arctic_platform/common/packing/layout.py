@@ -107,6 +107,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import re
 import sys
 import threading
@@ -153,6 +154,14 @@ _HF_PREFIX_MARK = "_arctic_prefix_attention"
 # Instance attribute: ``check(layout) -> reason | None``. A mixer that continues prefixes itself (the GatedDeltaNet
 # adapter) sets it on each module it installs on; a class attribute does not count.
 PREFIX_CONTINUATION_ATTR = "_arctic_prefix_continuation"
+# Instance attribute: ``(chunk, min_shared)``, the multiple a shared root's length must be and its least length, on a
+# mixer that continues only from whole chunks (GatedDeltaNet). A planner reads it through prefix_sharing_alignment.
+PREFIX_ALIGNMENT_ATTR = "_arctic_prefix_alignment"
+# Per-token batch keys, besides ``input_ids``, that rows sharing a prefix must agree on cell for cell:
+# ``pack_with_layout`` refuses differing positions and embeddings and ``PackedLayout.build`` unshares differing
+# routes. The planner caps a group's shared length at what its rows agree on over these, so a key added here is
+# planned for too.
+SHARED_PREFIX_AGREEMENT_KEYS = ("position_ids", "routed_experts", "inputs_embeds")
 _MISSING = object()
 _ModuleType = TypeVar("_ModuleType", bound=type)
 
@@ -577,6 +586,11 @@ def _batch_keys(batch: Dict[str, Any]) -> set[str]:
     return keys
 
 
+def carried_media_keys(batch: Dict[str, Any]) -> list[str]:
+    """The registered media leaves (``media_spec.py``) anywhere in ``batch``, sorted."""
+    return sorted(registered_media_keys().intersection(_batch_keys(batch)))
+
+
 def pack_with_layout(
     data: Dict[str, Any], layout: PackedLayout, *, label_shift: int | None = None, loss: bool = False
 ) -> Dict[str, Any]:
@@ -605,7 +619,7 @@ def pack_with_layout(
     (``media_spec.py``): their leading dimension counts patches or images, and a layout does not renumber
     their row ids.
     """
-    sent = sorted(registered_media_keys().intersection(_batch_keys(data)))
+    sent = carried_media_keys(data)
     if sent:
         raise MediaBatchError(f"media leaves {sent} cannot be packed with a PackedLayout; use pack_microbatch")
     if layout.has_sharing and "action_masks" in _batch_keys(data):
@@ -1390,6 +1404,21 @@ def _is_sequence_mixer(module: torch.nn.Module) -> bool:
 
 def sequence_mixers(model: torch.nn.Module) -> list[torch.nn.Module]:
     return [module for module in model.modules() if _is_sequence_mixer(module)]
+
+
+def prefix_sharing_alignment(model: torch.nn.Module) -> tuple[int | None, int]:
+    """``(chunk, min_shared)`` every shared root of ``model`` must meet: a multiple of ``chunk`` (``None``: any
+    length) and at least ``min_shared`` tokens. Planning roots this way keeps the mixers' layout checks from firing.
+    """
+    chunk, min_shared = None, 1
+    for module in sequence_mixers(model):
+        alignment = module.__dict__.get(PREFIX_ALIGNMENT_ATTR)
+        if alignment is None:
+            continue
+        module_chunk, module_min = (int(value) for value in alignment)
+        chunk = module_chunk if chunk is None else math.lcm(chunk, module_chunk)
+        min_shared = max(min_shared, module_min)
+    return chunk, min_shared
 
 
 def _prefix_continuation_check(module: torch.nn.Module) -> Callable[[PackedLayout | None], str | None] | None:

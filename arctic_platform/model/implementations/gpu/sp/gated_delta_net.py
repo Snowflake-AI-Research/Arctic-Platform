@@ -30,6 +30,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.common.packing.layout import PREFIX_ALIGNMENT_ATTR
 from arctic_platform.common.packing.layout import PREFIX_CONTINUATION_ATTR
 from arctic_platform.common.packing.layout import PackedLayout
 from arctic_platform.common.packing.layout import get_sharing_layout
@@ -1046,6 +1047,11 @@ def prefix_continuation_kernel_blocker(causal_convolution, gated_delta_rule) -> 
     return None
 
 
+def gated_delta_net_prefix_alignment(kernel_size: int) -> tuple[int, int]:
+    """``(chunk, min_shared)`` a GatedDeltaNet shared root needs: whole chunks, and at least the conv carry."""
+    return GATED_DELTA_CHUNK_SIZE, int(kernel_size) - 1
+
+
 def gated_delta_net_prefix_continuation_blocker(
     layout: PackedLayout | None, kernel_size: int, causal_convolution, gated_delta_rule
 ) -> str | None:
@@ -1053,17 +1059,17 @@ def gated_delta_net_prefix_continuation_blocker(
     reason = prefix_continuation_kernel_blocker(causal_convolution, gated_delta_rule)
     if reason is not None or layout is None or not layout.has_sharing:
         return reason
+    chunk, min_shared = gated_delta_net_prefix_alignment(kernel_size)
     cu = layout.cu_seqlens.tolist()
     for root in sorted(set(layout.parent[layout.num_roots :].tolist())):
         length = cu[root + 1] - cu[root]
-        if length % GATED_DELTA_CHUNK_SIZE:
+        if length % chunk:
             return (
                 f"shared root {root} has {length} tokens; GatedDeltaNet roots must be a multiple of its "
-                f"{GATED_DELTA_CHUNK_SIZE}-token chunk (shared_prefix_length(first_weighted, "
-                f"{GATED_DELTA_CHUNK_SIZE}))"
+                f"{chunk}-token chunk (shared_prefix_length(first_weighted, {chunk}))"
             )
-        if length < kernel_size - 1:
-            return f"shared root {root} has {length} tokens, fewer than the conv carry's {kernel_size - 1}"
+        if length < min_shared:
+            return f"shared root {root} has {length} tokens, fewer than the conv carry's {min_shared}"
     return None
 
 
@@ -1261,6 +1267,7 @@ def _adapt_gated_delta_net_module(
             module, original_causal_convolution, original_gated_delta_rule, forward
         ),
     )
+    setattr(module, PREFIX_ALIGNMENT_ATTR, gated_delta_net_prefix_alignment(module.conv_kernel_size))
 
 
 def _install_global_boundary_wrapper(model: nn.Module, modules: list, process_group) -> None:
