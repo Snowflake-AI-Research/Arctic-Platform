@@ -28,7 +28,7 @@ fixed call count. A loss that divides by the request's token count itself (``ver
 however many calls a token budget cuts. Any other such loss is refused when a token budget cuts the calls, since its
 gradient would then grow with a call count that changes from step to step.
 
-Refusals that depend on one shard's data are agreed across ranks (:func:`_agree_no_failure`): before the first
+Refusals that depend on one shard's data are agreed across ranks (:func:`agree_no_failure`): before the first
 forward, and after each call's forward and loss, so a rank that refuses never leaves its peers in a collective.
 """
 
@@ -300,7 +300,7 @@ def sum_loss_metric(metrics: dict, total: float) -> None:
         metrics["loss"] = total
 
 
-def _agree_no_failure(error: Exception | None, device: torch.device | str) -> None:
+def agree_no_failure(error: Exception | None, device: torch.device | str) -> None:
     """Raise ``error`` on every rank if any rank holds one, so ranks refuse a request together or not at all.
 
     A refusal that depends on one shard's data (replayed routes that unshare a group, a loss that rejects a sharing
@@ -372,7 +372,7 @@ def execute_calls(
         batch, media, media_spec = split_engine_media(engine, batch)
         if has_media(media):
             media = media_with_row_ids(media, n_rows, *media_spec)
-        elif sent := sorted(registered_media_keys().intersection(batch)):
+        elif sent := sorted(key for key in registered_media_keys() if batch.get(key) is not None):
             model_type = getattr(getattr(_model(engine), "config", None), "model_type", None)
             raise ValueError(
                 f"model_type {model_type!r} has no media spec, so packed calls cannot tell which row owns {sent}: "
@@ -421,11 +421,24 @@ def execute_calls(
                     "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide "
                     "token count, or drop the token budget"
                 )
+            if (
+                not loss_object.declares_packed_reduction()
+                and backward
+                and not budgeted
+                and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities
+                and any(call.is_padding for call in calls)
+            ):
+                raise ValueError(
+                    f"loss_fn {loss_fn_name!r} declares no packed reduction, and this shard has fewer rows than "
+                    "gradient_accumulation_steps, so it runs padding calls: its gradient would weigh its rows unevenly "
+                    "against a fuller shard's. Send at least one row per gradient-accumulation step to every rank, "
+                    "register the loss with packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS"
+                )
             for index in range(len(packed)):
                 validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
     except Exception as exc:
         error = exc
-    _agree_no_failure(error, device)
+    agree_no_failure(error, device)
 
     model = _model(engine)
     counters = _routing_counters(model)
@@ -455,7 +468,7 @@ def execute_calls(
                 error = exc
             # A loss can still refuse a call after its forward (a reduction a sharing layout does not support), on
             # the ranks whose call shares; the others must not go on into the backward's collectives without it.
-            _agree_no_failure(error, device)
+            agree_no_failure(error, device)
             if backward:
                 if call.is_padding:
                     scale = 0.0

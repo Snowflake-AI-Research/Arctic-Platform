@@ -1169,11 +1169,13 @@ def _rebalance_ratio_mask_mass(
     ``ratio_mask_rebalance`` therefore needs exactly one model call per worker, which
     ``_grpo_model_call_count_callback`` (grpo.py) checks before any forward. DSS runs the check once, when it
     prepares the request, on the counts of all shards, and its dispatch gives every shard the same request-wide count.
-    The native paths run it on each worker and do not exchange the verdict: the native worker (deepspeed_worker.py)
-    passes the number of gradient-accumulation microbatches it received, and ``execute_calls`` (execute.py) the length
-    of its call schedule, which ``plan_calls`` makes the same on every shard of the request. Under data parallelism
-    every worker must therefore see a count of one: a worker that rejects the request on its own while a peer has
-    passed the check leaves that peer waiting in this collective until the timeout instead of the request failing. A
+    The native paths run it on each worker: the native worker's microbatch loop (deepspeed_worker.py) passes the
+    number of gradient-accumulation microbatches it received and does not exchange the verdict, while ``execute_calls``
+    (execute.py) passes the length of its call schedule, which ``plan_calls`` makes the same on every shard of the
+    request, and agrees on the verdict across ranks before its first forward. Under data parallelism every worker
+    must therefore see a count of one: on the microbatch loop, a worker that rejects the request on its own while a
+    peer has passed the check leaves that peer waiting in this collective until the timeout instead of the request
+    failing. A
     caller that reaches ``cispo_actor_loss_fn`` without that guard, or on only some ranks of the group, hangs instead
     of failing.
     """
