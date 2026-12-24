@@ -120,6 +120,30 @@ def test_a_shard_that_shares_nothing_says_why_once(caplog):
     assert caplog.text.count("shares nothing: the shard carries media leaves") == 1
 
 
+def test_group_ids_or_prompts_that_do_not_match_the_rows_share_nothing():
+    batch = _verl_batch([[1, 2, 3], [1, 2, 3]], [[4], [5]])
+    wrong_ids = {**batch, "prompts": torch.zeros(2, 0, dtype=torch.long), "prompt_group_ids": torch.tensor([0, 0, 1])}
+    assert shard_sharing(wrong_ids, SHARING) == (None, None)
+    short_prompts = {**batch, "prompts": batch["prompts"][:1]}
+    assert batch_prompt_groups(short_prompts) is None
+
+
+def test_a_nested_rl_shard_plans_like_a_flat_one():
+    flat = _verl_batch([[1, 2, 3, 4], [1, 2, 3, 4]], [[5, 6], [7, 8]])
+    nested = {"context": flat}
+    assert shard_sharing(nested, SHARING) == shard_sharing(flat, SHARING)
+    assert shard_sharing(flat, SHARING)[1] == [3]
+    assert first_weighted_positions(nested) == first_weighted_positions(flat)
+    assert batch_prompt_groups(nested) == batch_prompt_groups(flat)
+
+
+def test_a_job_budget_warning_is_not_repeated_for_the_same_settings(caplog):
+    with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
+        for _ in range(3):
+            CallPlanSettings(gradient_accumulation_steps=4, max_tokens_per_mb=512)
+    assert caplog.text.count("gradient_accumulation_steps=4 is not used") == 1
+
+
 def test_a_batch_with_ids_but_no_mask_or_positions_still_gives_its_groups():
     ids = torch.tensor([0, 0, 1])
     assert batch_prompt_groups({"prompt_group_ids": ids}) == [[0, 1], [2]]
