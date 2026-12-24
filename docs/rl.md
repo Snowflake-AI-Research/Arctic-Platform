@@ -717,7 +717,7 @@ Sharing is token-mean only.
 
 A planned request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
-`gradient_accumulation_steps` loop does not track this. `prefix_sharing` is refused at load with `sp_size > 1`, and
+`gradient_accumulation_steps` loop refuses once the flag is set but does not set it. `prefix_sharing` is refused at load with `sp_size > 1`, and
 SFT, microbatch-list and `zorro_train_enable` requests ignore it.
 
 ## ZoRRo Inference (Forest Cascade Attention)

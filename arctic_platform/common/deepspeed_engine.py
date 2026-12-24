@@ -73,7 +73,8 @@ class TrainingEngineSpec(BaseModel):
 
     ``fp32_masters`` and ``zero_bucket_size`` come from the caller's job config.
     ``ds_overrides`` is shallow-merged last, matching a client DeepSpeed
-    override block.
+    override block. It may repeat the spec's batch shape; a different value raises
+    (``_without_batch_shape_repeats``).
     """
 
     model_config = ConfigDict(extra="forbid")
