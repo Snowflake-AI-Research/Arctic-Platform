@@ -1,35 +1,31 @@
-# Post-Train on Harbor Hub Datasets with Cortex Training (`recipes/rl/harbor_hub`)
+# Post-Train on Harbor Hub Datasets with Cortex Training
 
 Go straight from a dataset on [Harbor Hub](https://hub.harborframework.com) to a post-trained model. Harbor Hub runs your agent in each task's sandbox and grades every rollout with the task's own verifier, as `harbor run` would. Cortex Training samples the agent's responses and trains the model on the rewards. One command on your machine runs the loop: no tasks to port, no agent to reimplement, no sandboxes to host.
 
 ## Train Through Harbor Hub
 
-From the root of this repository:
-
 ```bash
-uv venv && source .venv/bin/activate
-uv pip install -e '.[cortex]' -r recipes/rl/harbor_hub/requirements.txt
+pip install "cortex-training[harbor-hub]"
+cortex-training login                  # a profile that signs in with a programmatic access token
+export HARBOR_API_KEY=sk-harbor-...    # https://hub.harborframework.com
 
-export HARBOR_API_KEY=sk-harbor-...   # https://hub.harborframework.com
-# Your Cortex Training connection, or pass cortex_config=<connection JSON with host, pat, database, schema>.
-export ARCTIC_CORTEX_HOST=... ARCTIC_CORTEX_DATABASE=... ARCTIC_CORTEX_SCHEMA=... ARCTIC_CORTEX_PAT=...
-
-python -m recipes.rl.harbor_hub.train \
-  dataset=reasoning-gym/reasoning-gym-easy \
-  num_eval_tasks=96 max_turns=4 groups_per_batch=6 max_steps=20
+echo '{"num_eval_tasks": 96, "max_turns": 4, "groups_per_batch": 6, "max_steps": 20}' > config.json
+ct train --harbor-hub-dataset reasoning-gym/reasoning-gym-easy --config config.json --check
+ct train --harbor-hub-dataset reasoning-gym/reasoning-gym-easy --config config.json --detach
+ct train-report ~/harbor-hub-runs/<run>
 ```
 
-`dataset` is any dataset published on Harbor Hub, as `org/name[@version]`. This command trains `Qwen/Qwen3.5-4B` with a LoRA adapter and evaluates on 96 tasks held out of training. On our run, the share of held-out attempts fully solved rose from 37% to 61% by step 5 and 66% by step 20, in a little over two hours; see [Results](#results).
+`--harbor-hub-dataset` is any dataset published on Harbor Hub, as `org/name[@version]`. Every other setting is in `config.json`; `{}` keeps the defaults, and [Settings](#settings) lists them. This config trains `Qwen/Qwen3.5-4B` with a LoRA adapter and evaluates on 96 tasks held out of training. On our run, the share of held-out attempts fully solved rose from 37% to 61% by step 5 and 66% by step 20, in a little over two hours; see [Results](#results).
 
-Inspect your rollouts in Harbor Hub: the log links each step's Hub jobs, and so does every saved rollout. Rollouts run in your key's personal workspace; to use your team's credits, add `harbor_organization=<org-name>`.
+`--check` takes about 15 seconds and requests no GPUs. It refuses an unknown or invalid setting by name, checks that Hub accepts your key, organization, agent, and every task, names any secret a task needs that you haven't stored on Hub with the `harbor hub secrets add` command that adds it, and checks the Cortex connection and, with `start_from`, the checkpoint. `--detach` runs the same checks, then trains in the background and prints the run directory. The run starts a Cortex job with 2 training and 4 sampling GPUs, which takes a few minutes to place.
 
-Check the run with `python -m recipes.rl.harbor_hub.report <log_path>`, which prints each evaluation's pass rate with its standard error; see [What a Run Writes](#what-a-run-writes).
+`ct train-report <run directory>` shows whether the run is going, its step, its Cortex job and checkpoints, each step's metrics, and each evaluation's pass rate with its standard error, as JSON on stdout and a table on stderr. Inspect your rollouts in Harbor Hub: the log links each step's Hub jobs, and so does every saved rollout. Rollouts run in your key's personal workspace; to use your team's credits, set `"harbor_organization"`.
 
-Before it asks for any GPUs, the run checks that Hub accepts your key, organization, agent, and tasks, and names any secret a task needs that you haven't stored on Hub, with the `harbor hub secrets add` command that adds it. It then starts a Cortex job with 2 training and 4 sampling GPUs, which takes a few minutes to place. `dry_run=true` stops after those checks, and `max_steps=0` only evaluates the base model on the held-out tasks, which shows whether a dataset is neither too hard nor too easy for it before you train.
+Each step runs `group_size` rollouts of each of `groups_per_batch` tasks, one Hub job per task, and trains a LoRA adapter on the rollouts' tokens with Cortex's GRPO loss, weighting each rollout by its reward minus the mean of its task's group. `"num_eval_tasks": 96` holds 96 tasks of the dataset out of training and evaluates on them before the first step, every `eval_every` steps, and after the last. With `"max_steps": 0`, a run only evaluates the model, which shows whether a dataset is neither too hard nor too easy for it before you train.
 
-Each step runs `group_size` rollouts of each of `groups_per_batch` tasks, one Hub job per task, and trains a LoRA adapter on the rollouts' tokens with Cortex's GRPO loss, weighting each rollout by its reward minus the mean of its task's group. `num_eval_tasks=96` holds 96 tasks of the dataset out of training and evaluates on them before the first step, every `eval_every` steps, and after the last.
+To stop a run, press Ctrl-C or `kill <pid>` (the pid is in the run directory). It cancels its Hub jobs and its Cortex job on the way out. A run killed with `kill -9` can't: its Cortex job keeps its GPUs until you run `ct cancel <job id>` with the job `ct train-report` names, or until Cortex reclaims it after 30 idle minutes.
 
-To stop a run, press Ctrl-C or `kill` it. It cancels its Hub jobs and its Cortex job on the way out. A run killed with `kill -9` can't: its Cortex job keeps its GPUs until you cancel it with `python -m recipes.rl.harbor_hub.cancel <job id>`, the job the run logs at the start.
+Without the Cortex Training CLI, install this repository with `pip install -e '.[harbor-hub]'`, export `ARCTIC_CORTEX_HOST`, `ARCTIC_CORTEX_DATABASE`, `ARCTIC_CORTEX_SCHEMA`, and `ARCTIC_CORTEX_PAT`, and run `python -m arctic_platform.integrations.harbor.training` with the same `--harbor-hub-dataset`, `--config`, `--check`, and `--run-dir` arguments; `python -m arctic_platform.integrations.harbor.report <run directory>` prints the report.
 
 ## How It Works
 
@@ -79,43 +75,45 @@ The base model often worked a puzzle out in its reply and stopped without the to
 
 ## Training on Your Own Dataset
 
-- **Pick tasks the model sometimes solves.** GRPO learns from differences within a group, so a task whose rollouts all fail or all pass contributes nothing but cost. A 4B model passed about 3% of Terminal-Bench 2 rollouts and about half of reasoning-gym's; `Qwen/Qwen3.6-35B-A3B` solved 91% of reasoning-gym before training. `max_steps=0` scores the base model on the held-out tasks in about 15 minutes.
-- **Compare within a run.** Two runs of the same base model on the same 96 held-out tasks measured 49% and 37% fully solved. Read gains against the evaluation before the first step of the same run, which `report` does.
+- **Pick tasks the model sometimes solves.** GRPO learns from differences within a group, so a task whose rollouts all fail or all pass contributes nothing but cost. A 4B model passed about 3% of Terminal-Bench 2 rollouts and about half of reasoning-gym's; `Qwen/Qwen3.6-35B-A3B` solved 91% of reasoning-gym before training. `"max_steps": 0` scores the base model on the held-out tasks in about 15 minutes.
+- **Compare within a run.** Two runs of the same base model on the same 96 held-out tasks measured 49% and 37% fully solved. Read gains against the evaluation before the first step of the same run, which `ct train-report` does.
 - **Read the rollouts behind a gain.** Every saved rollout links to its Hub job, with the agent log, trajectory, and verifier output; sorting failures by kind is how the table above was made.
 - **Leave thinking off for short tasks.** In thinking mode, the 4B model's rollouts took a median of 169 seconds; without it, 93 seconds, about 45 of which is Hub starting the sandbox and installing the agent.
-- **Scale timeouts if rollouts time out.** `AgentTimeoutError` in `report` means the policy, sharing its GPUs with a full step, answered too slowly for the task's limit; raise `agent_timeout_multiplier`.
+- **Scale timeouts if rollouts time out.** `AgentTimeoutError` in `ct train-report` means the policy, sharing its GPUs with a full step, answered too slowly for the task's limit; raise `agent_timeout_multiplier`.
 - **Bracket the LoRA learning rate.** On longer terminal tasks with the 4B model at rank 32, 1e-5 to 4e-5 left reward flat for 20 steps, 3.4e-4 halved reward within two steps as the policy learned to end its turns early, and 1e-4 improved for ten steps on a fixed set of 8 tasks, then collapsed in one. On reasoning-gym, 5e-5 held its gain for all 20 steps. Two or three steps show whether a rate is too low or too high; only a longer run shows whether it stays stable.
+
+- **Leave out tasks that can't teach.** `"exclude_tasks"` drops tasks by name from training and evaluation, such as ones whose sandbox never starts. The held-out tasks are drawn before they are removed, so the rest of the held-out set stays the same.
+- **Chain stages.** `"start_from"` starts a run from another run's last checkpoint (its run directory) or from any Cortex checkpoint (`{"job": ..., "checkpoint": ...}`, as in a run's `checkpoints.jsonl`), with a fresh optimizer. `--check` confirms the checkpoint exists and was trained with the same `model_name`, `lora_rank`, and `lora_target_modules`.
 
 ## Coming from Tinker's Harbor Recipe
 
-A [`tinker_cookbook.recipes.harbor_rl.train`](https://github.com/thinking-machines-lab/tinker-cookbook/tree/main/tinker_cookbook/recipes/harbor_rl) command with `harbor_hub=true` runs here once you drop `harbor_hub=true`, since this recipe always runs on Hub, and set the Cortex connection in place of `TINKER_API_KEY`:
+A [`tinker_cookbook.recipes.harbor_rl.train`](https://github.com/thinking-machines-lab/tinker-cookbook/tree/main/tinker_cookbook/recipes/harbor_rl) command with `harbor_hub=true` maps onto a config file: its `name=value` settings become JSON keys, `dataset` becomes `--harbor-hub-dataset`, and the Cortex profile replaces `TINKER_API_KEY`:
 
 ```bash
-python -m recipes.rl.harbor_hub.train \
-  dataset=terminal-bench/terminal-bench-2 \
-  model_name=Qwen/Qwen3.5-4B \
-  groups_per_batch=8 group_size=4
+echo '{"model_name": "Qwen/Qwen3.5-4B", "groups_per_batch": 8, "group_size": 4}' > config.json
+ct train --harbor-hub-dataset terminal-bench/terminal-bench-2 --config config.json --check
 ```
 
-`dataset`, `eval_dataset`, `num_eval_tasks`, `eval_every`, `harbor_organization`, `harbor_agent`, `max_turns`, `max_tokens`, `lora_rank`, `learning_rate`, `seed`, `max_steps`, `save_every`, `log_path`, `wandb_project`, and `wandb_name` mean what they mean there, and the held-out tasks likewise don't depend on `seed`. What differs:
+`eval_dataset`, `num_eval_tasks`, `eval_every`, `harbor_organization`, `harbor_agent`, `max_turns`, `max_tokens`, `lora_rank`, `learning_rate`, `seed`, `max_steps`, `save_every`, `wandb_project`, and `wandb_name` mean what they mean there, and the held-out tasks likewise don't depend on `seed`. What differs:
 
-- `dataset` must be published on Hub, as `org/name[@version]`. Folders of tasks and Harbor registry names (`name@version`) need Tinker's own-server or Modal setups, which have no equivalent here.
+- The dataset must be published on Hub, as `org/name[@version]`. Folders of tasks and Harbor registry names (`name@version`) need Tinker's own-server or Modal setups, which have no equivalent here.
 - Each task is pinned to the version it had when the run started, so a dataset republished mid-run doesn't change what trains.
 - The agent must call the OpenAI Chat Completions API. `pi` does; `claude-code`, which calls Anthropic's Messages API, doesn't.
 - Some defaults differ: `learning_rate=5e-5` (LoRA on Cortex), `group_size=8`, `max_steps=50` rather than one pass over the dataset, and evaluation runs `eval_group_size=2` rollouts per task rather than 1.
-- Settings with no counterpart here, such as `kl_penalty_coef`, `renderer_name`, or `load_checkpoint_path`, are refused before the run starts.
+- `log_path` is `--run-dir`, and `load_checkpoint_path` is `start_from`. Settings with no counterpart here, such as `kl_penalty_coef` or `renderer_name`, are refused by `--check`.
 - Held-out results are `eval/solved` and `eval/reward` in `metrics.jsonl`, in place of `test/env/all/reward/total`, and checkpoints stay in Cortex.
 
 ## Settings
 
-Pass any setting as `name=value`; `--help` lists them with their defaults.
+Set any of these in the config file; `ct train --check` prints all of them with the values the run will use.
 
 | Setting | Default | |
 | :--- | :--- | :--- |
-| `dataset` | — | Hub dataset to train on, `org/name[@version]` |
-| `num_eval_tasks` / `eval_dataset` | `0` / — | Tasks of `dataset` held out for eval, or another dataset to evaluate on |
+| `num_eval_tasks` / `eval_dataset` | `0` / — | Tasks of the dataset held out for eval, or another dataset to evaluate on |
+| `exclude_tasks` | `[]` | Tasks left out of training and evaluation, by `org/name` or `name` |
 | `model_name` | `Qwen/Qwen3.5-4B` | |
-| `lora_rank` / `lora_target_modules` | `32` / `all-linear` | `lora_rank=0` trains the full weights |
+| `start_from` | — | A run directory, or `{"job": ..., "checkpoint": ...}`, to start from instead of `model_name`'s weights |
+| `lora_rank` / `lora_target_modules` | `32` / `all-linear` | `0` trains the full weights |
 | `learning_rate` | `5e-5` | |
 | `groups_per_batch` × `group_size` | `8` × `8` | Rollouts per step |
 | `max_steps` | `50` | Tasks are reshuffled after each pass over them |
@@ -128,19 +126,21 @@ Pass any setting as `name=value`; `--help` lists them with their defaults.
 | `eval_every` / `eval_group_size` | `5` / `2` | Held-out tasks are the same on every run, whatever `seed` |
 | `seed` | `0` | Order of the training tasks |
 | `save_every` | `10` | Steps between Cortex checkpoints; the last step always saves |
-| `log_path` | `~/harbor-hub-runs/<dataset>-<time>` | |
 | `wandb_project` / `wandb_name` | — / — | Send metrics to Weights & Biases |
-| `cortex_config` | — | Cortex connection JSON, in place of the `ARCTIC_CORTEX_*` variables |
 | `max_concurrent_rollouts` | `64` | Rollouts in flight at once |
-| `dry_run` | `false` | Check the settings, the dataset on Hub, and the Cortex connection, then exit |
 
 ## What a Run Writes
 
-`metrics.jsonl` in `log_path` has a line per step: the mean reward and the share of rollouts solved (reward of 1 or more) for training (`train/`) and evaluation (`eval/`), the share Hub graded, the loss, timings, and what Cortex reports for the step under `cortex/`. `wandb_project=...` sends the same metrics to Weights & Biases. `trajectories/step_<n>/{train,eval}/` holds each rollout's last request and reply with its reward and a link to its Hub job, or a `.error` file with the reason Hub gave if it failed. `cortex_job` holds the id of the run's Cortex job, and the run logs where Cortex stored each checkpoint as it saves it.
+The run directory (`--run-dir`, by default `~/harbor-hub-runs/<dataset>-<time>`) holds:
 
-`python -m recipes.rl.harbor_hub.report <log_path>` summarizes a run, live or finished: the training metrics of each step, and for each evaluation the share of attempts solved with its standard error, the change from the first evaluation, and why rollouts failed.
+- `config.json`: the dataset and every setting the run used.
+- `run.log`: the run's log, with each step's summary and links to its Hub jobs. `output.log` has what a `--detach` run printed.
+- `metrics.jsonl`: a line per step with the mean reward and the share of rollouts solved (reward of 1 or more) for training (`train/`) and evaluation (`eval/`), the share Hub graded, the loss, timings, and what Cortex reports under `cortex/`. `wandb_project` sends the same metrics to Weights & Biases.
+- `trajectories/step_<n>/{train,eval}/`: each rollout's last request and reply with its reward and a link to its Hub job, or a `.error` file with the reason Hub gave if it failed.
+- `cortex_job` and `pid`: the run's Cortex job and process.
+- `checkpoints.jsonl`: a line per saved checkpoint, `{"job": ..., "checkpoint": ...}`, which `start_from` takes.
 
-To have a coding agent run experiments for you, point it at [`.agents/skills/harbor-hub-training`](../../../.agents/skills/harbor-hub-training/SKILL.md).
+`ct train-report` reads all of it, while the run goes or after. To have a coding agent run experiments for you, run `cortex-training skills install`: its skill has a guide to Harbor Hub training.
 
 ## How Rollouts Are Trained
 

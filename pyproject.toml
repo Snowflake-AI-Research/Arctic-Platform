@@ -101,6 +101,7 @@ all = [
     "arctic_platform[prime-rl]",
     "arctic_platform[sonicmoe]",
     "arctic_platform[harbor]",
+    "arctic_platform[harbor-hub]",
 ]
 
 dev = [
@@ -259,6 +260,13 @@ harbor = [
     "harbor==0.25.0",
     "pathspec>=1.0.3",
     "snowflake-sandbox-python==0.2.2a5",
+]
+
+# RL on Harbor Hub datasets (arctic_platform/integrations/harbor/training.py, which `ct train` runs): [cortex] plus the
+# tokenizer that renders the agent's requests. Hub runs the sandboxes, so the harbor package isn't needed.
+harbor-hub = [
+    "arctic_platform[cortex]",
+    "transformers",
 ]
 
 [tool.pytest.ini_options]

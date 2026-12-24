@@ -18,10 +18,9 @@ from __future__ import annotations
 
 import json
 
-import chz
+import pytest
 
-from recipes.rl.harbor_hub import report
-from recipes.rl.harbor_hub.train import Config
+from arctic_platform.integrations.harbor import report
 
 
 def _write_eval(directory, rewards_by_task, errors=()):
@@ -44,15 +43,28 @@ def test_attempts_count_full_credit_and_name_why_rollouts_failed(tmp_path):
     assert (p, n) == (0.5, 4) and round(se, 3) == 0.25
 
 
-def test_the_report_compares_each_eval_with_the_first(tmp_path, capsys):
+def test_the_report_compares_each_eval_with_the_first(tmp_path):
     _write_eval(tmp_path / "trajectories" / "step_0" / "eval", {"a": [0.0, 0.0], "b": [1.0, 0.0]})
     _write_eval(tmp_path / "trajectories" / "step_5" / "eval", {"a": [1.0, 0.0], "b": [1.0, 1.0]})
     (tmp_path / "metrics.jsonl").write_text(json.dumps({"step": 0, "eval/solved": 0.25, "time/eval": 60}) + "\n")
-    config = chz.asdict(Config(dataset="org/tasks", max_turns=4, log_path=str(tmp_path)))
-    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "config.json").write_text(
+        json.dumps(dict(dataset="org/tasks", model_name="Qwen/Qwen3.5-4B", max_turns=4))
+    )
     (tmp_path / "cortex_job").write_text("job-1")
-    report.main(tmp_path)
-    out = capsys.readouterr().out
-    assert "org/tasks on Qwen/Qwen3.5-4B; changed from the defaults: max_turns=4\n" in out
-    assert "Step 0 of 50" in out and "Cortex job job-1" in out
-    assert "step_0: pass@1 0.250" in out and "step_5: pass@1 0.750" in out and "change +0.500" in out
+    (tmp_path / "checkpoints.jsonl").write_text(json.dumps(dict(job="job-1", checkpoint="cp_1")) + "\n")
+
+    summary = report.summarize(tmp_path)
+    assert summary["changed_settings"] == {"max_turns": 4}
+    assert (summary["step"], summary["status"], summary["cortex_job"]) == (0, "not started", "job-1")
+    assert [row["pass_at_1"] for row in summary["evals"]] == [0.25, 0.75]
+    assert summary["evals"][1]["change"] == 0.5
+
+    text = report.format_report(summary)
+    assert text.startswith("org/tasks on Qwen/Qwen3.5-4B; changed from the defaults: max_turns=4\n")
+    assert "step   5: pass@1 0.750" in text and "change +0.500" in text
+    assert 'Last checkpoint: {"job": "job-1", "checkpoint": "cp_1"}' in text
+
+
+def test_a_directory_that_is_not_a_run_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="not a Harbor Hub run directory"):
+        report.summarize(tmp_path)

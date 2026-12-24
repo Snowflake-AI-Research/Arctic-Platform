@@ -12,22 +12,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The Harbor Hub training recipe's steps, short of Cortex and Hub."""
+"""Harbor Hub training's steps, short of Cortex and Hub."""
 
 from __future__ import annotations
 
 import concurrent.futures
 import itertools
+import json
 
 import pytest
 
+from arctic_platform.client import CortexConfig
+from arctic_platform.client.training_loop import IGNORE_INDEX
+from arctic_platform.integrations.harbor import training as train
 from arctic_platform.integrations.harbor.hub import HubError
 from arctic_platform.integrations.harbor.hub import HubRollout
 from arctic_platform.integrations.harness.episodes import Episode
 from arctic_platform.integrations.harness.generator import Grade
-from recipes.recipe_utils import IGNORE_INDEX
-
-train = pytest.importorskip("recipes.rl.harbor_hub.train", reason="needs recipes/rl/harbor_hub/requirements.txt")
 
 
 def _episode(prompt, response, extended=False):
@@ -125,16 +126,71 @@ def test_batches_cover_every_task_before_repeating_one():
 
 
 @pytest.mark.parametrize(
-    "overrides, message",
+    "settings, message",
     [
-        (dict(group_size=1), "group_size"),
+        (dict(group_size=1), "group_size: Input should be greater than or equal to 2"),
         (dict(max_tokens=32768), "max_tokens"),
         (dict(groups_per_batch=64), "128 MiB"),
         (dict(num_eval_tasks=8, eval_dataset="org/other"), "not both"),
         (dict(max_steps=0), "only evaluates"),
+        (dict(learning_rat=1e-5), "learning_rat: not a setting; did you mean learning_rate?"),
+        (dict(start_from=dict(job="j")), "start_from"),
     ],
 )
-def test_settings_that_would_fail_after_provisioning_are_refused(overrides, message):
+def test_settings_that_would_fail_after_provisioning_are_refused(tmp_path, settings, message):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(settings))
     with pytest.raises(ValueError, match=message):
-        train.check(train.Config(dataset="org/name", **overrides))
-    train.check(train.Config(dataset="org/name"))
+        train.load_config(path)
+
+
+def test_an_empty_config_keeps_every_default(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text("{}")
+    assert train.load_config(path) == train.HubTrainingConfig()
+    path.write_text("[]")
+    with pytest.raises(ValueError, match="JSON object"):
+        train.load_config(path)
+
+
+def test_excluded_tasks_leave_the_rest_of_the_held_out_set_alone():
+    tasks = [(f"org/task-{i}", f"sha256:{i}") for i in range(10)]
+    _, eval_tasks = train.split_tasks(tasks, 3)
+    dropped = eval_tasks[0][0]
+    # By org/name or by name alone.
+    assert train.without(eval_tasks, [dropped]) == eval_tasks[1:]
+    assert train.without(eval_tasks, [dropped.split("/")[1]]) == eval_tasks[1:]
+    with pytest.raises(ValueError, match="doesn't have: org/nope"):
+        train.without(tasks, ["org/nope"])
+
+
+def test_a_run_directory_starts_the_next_run_from_its_last_checkpoint(tmp_path):
+    lines = [train.Checkpoint(job="j1", checkpoint=c).model_dump_json() for c in ("cp_1", "cp_2")]
+    (tmp_path / "checkpoints.jsonl").write_text("\n".join(lines) + "\n")
+    assert train.resolve_start(str(tmp_path)) == train.Checkpoint(job="j1", checkpoint="cp_2")
+    with pytest.raises(ValueError, match="lists no checkpoints"):
+        train.resolve_start(str(tmp_path / "missing"))
+
+
+def test_a_saved_checkpoint_is_named_by_its_stage_path():
+    saved = dict(stage_path="s3://stage/x/checkpoints/cp_0a1b-2c/global_step1/")
+    assert train.checkpoint_id(saved) == "cp_0a1b-2c"
+    assert train.checkpoint_id(dict(checkpoint_id="cp_9")) == "cp_9"
+    with pytest.raises(ValueError, match="without naming it"):
+        train.checkpoint_id(dict(stage_path="s3://stage/x"))
+
+
+def test_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
+    backend = CortexConfig(base_url="http://localhost:1")
+    fresh = train.build_client_config(train.HubTrainingConfig(), backend)
+    assert "load_optimizer_states" not in fresh.to_cortex()[-1]["training_config"]
+    started = train.HubTrainingConfig(start_from=train.Checkpoint(job="j", checkpoint="cp_1"))
+    training = train.build_client_config(started, backend).to_cortex()[-1]["training_config"]
+    assert training["load_optimizer_states"] is False
+
+
+def test_lora_settings_compare_as_cortex_reports_a_job_s_adapter():
+    # A start_from checkpoint is refused unless its job's peft_config matches these.
+    assert train.HubTrainingConfig().lora == (32, "all-linear")
+    assert train.HubTrainingConfig(lora_rank=8, lora_target_modules="q_proj,v_proj").lora == (8, ["q_proj", "v_proj"])
+    assert train.HubTrainingConfig(lora_rank=0).lora == (0, None)
