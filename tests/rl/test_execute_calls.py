@@ -628,6 +628,49 @@ def test_a_normalizing_loss_reports_the_same_loss_however_many_calls_cut_the_sha
     assert many["avg_loss"] == pytest.approx(one["avg_loss"], abs=1e-9)
 
 
+def test_trl_grpo_reports_the_same_loss_metric_however_many_calls_cut_the_shard():
+    import arctic_platform.integrations.trl.loss  # noqa: F401  registers trl_grpo
+
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    rows = int(batch["input_ids"].shape[0])
+    trl = {
+        "input_ids": batch["input_ids"],
+        "attention_mask": batch["attention_mask"],
+        "position_ids": batch["position_ids"],
+        "loss_mask": batch["loss_mask"],
+        "advantages": batch["advantages"],
+        "old_log_probs": batch["old_log_probs_shifted"],
+    }
+    meta = {
+        **META,
+        "epsilon_low": 0.2,
+        "epsilon_high": 0.2,
+        "batch_num_tokens": int(batch["loss_mask"].sum()),
+        "dp_size": 1,
+    }
+    processing = {"loss_fn": "trl_grpo", "post": ["compute_logprobs"], "config": {}}
+    whole = _plan(batch)
+    cut = _plan(batch, groups, first_weighted, budget=24)
+    assert len(whole) == 1 and len(cut) > 1 and rows > 1
+    one = execute_calls(Engine(), trl, meta, processing, whole, backward=True, device="cpu", budgeted=True)
+    many = execute_calls(Engine(), trl, meta, processing, cut, backward=True, device="cpu", budgeted=True)
+    assert many["avg_loss"] == pytest.approx(one["avg_loss"], abs=1e-9)
+    assert many["metrics"]["loss"] == pytest.approx(one["metrics"]["loss"], abs=1e-9)
+    assert many["metrics"]["loss"] == pytest.approx(many["avg_loss"], abs=1e-9)
+
+
+def test_a_rank_with_a_standing_refusal_stops_every_rank_before_its_first_forward(monkeypatch):
+    verl, meta, plan = _two_rank_request()
+    peers = _PeerRanks()
+    monkeypatch.setattr(execute_module, "dist", peers)
+    engine = Engine()
+    with pytest.raises(RuntimeError, match="holds partial gradients"):
+        execute_calls(
+            engine, verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu", refusal="holds partial gradients"
+        )
+    assert peers.flags == [1] and engine.backwards == 0
+
+
 def test_a_forward_only_request_runs_an_undeclared_reduction_under_a_budget():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)

@@ -296,7 +296,7 @@ def _agree_no_failure(error: Exception | None, device: torch.device | str) -> No
         failed = torch.tensor(0 if error is None else 1, dtype=torch.int32, device=device)
         dist.all_reduce(failed, op=dist.ReduceOp.MAX)
         if failed.item() and error is None:
-            raise RuntimeError("another rank refused this request before its backward; see that rank's error")
+            raise RuntimeError("another rank refused this request; see that rank's error")
     if error is not None:
         raise error
 
@@ -316,6 +316,7 @@ def execute_calls(
     pad_value: float | None = None,
     budgeted: bool = False,
     sequence_group=None,
+    refusal: str | None = None,
 ) -> dict:
     """Run a shard's scheduled calls and return its outputs in shard row order.
 
@@ -323,6 +324,8 @@ def execute_calls(
     rank of a request passes the same number. ``on_backward_start`` runs just before each backward: a failure before
     it (validation, a forward out-of-memory) leaves the accumulation cycle intact, one after it does not.
     ``budgeted`` says a token budget cut the calls, so their count follows the batch rather than a fixed setting.
+    ``refusal`` is a reason this rank cannot run the request (its engine holds partial gradients); it is raised with
+    the pre-forward refusals, so the ranks refuse together.
 
     ``sequence_group`` is this rank's sequence-parallel group when it has more than one rank: every rank of it holds
     the same shard and calls, runs its window of each call (:class:`SequenceWindow`), and returns the whole shard's
@@ -351,6 +354,8 @@ def execute_calls(
     # did: a rank that refused alone would leave its peers inside the forward's and the boundary's collectives.
     error: Exception | None = None
     try:
+        if refusal is not None:
+            raise RuntimeError(refusal)
         sequence_size = dist.get_world_size(sequence_group) if sequence_group is not None else 1
         if sequence_size > 1 and any(call.has_sharing for call in calls):
             raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
@@ -480,4 +485,8 @@ def execute_calls(
         shares = loss_object is not None and NORMALIZES_BY_REQUEST_TOKENS in loss_object.capabilities
         result["avg_loss"] = sum(losses) if shares else sum(losses) / len(losses)
         result["metrics"] = combine_metric_microbatches(metrics)
+        if shares and "loss" in result["metrics"] and "loss.sum" not in result["metrics"]:
+            # An unpaired ``loss`` metric (``trl_grpo``'s) is each call's share too, and the server reports it in
+            # place of ``avg_loss``; averaging the shares would shrink it by the call count.
+            result["metrics"]["loss"] = result["avg_loss"]
     return result

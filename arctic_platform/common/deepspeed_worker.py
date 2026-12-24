@@ -322,8 +322,11 @@ class DeepSpeedWorker:
                 raise ValueError("prefix_sharing replaces zorro_train_enable; set only one of them")
             require_prefix_continuation(model)
             require_bottom_right_causal_flash(model)
+            if self.sp_size > 1:
+                raise ValueError("prefix_sharing is not supported with sp_size > 1 yet")
             prefix_chunk, min_shared = prefix_sharing_alignment(model)
             self._call_plan.update(prefix_sharing=True, prefix_chunk=prefix_chunk, min_shared=min_shared)
+        CallPlanSettings(**self._call_plan)  # a bad budget fails the load, not every later request
 
         if self._has_optimizer:
             engine_spec = TrainingEngineSpec.from_deepspeed_config(
@@ -696,8 +699,6 @@ class DeepSpeedWorker:
         from arctic_platform import sft_profile
         from arctic_platform.rl.processors.base_loss import _pop_loss_object
 
-        if backward and self._accumulation_broken is not None:
-            raise RuntimeError(self._accumulation_broken)
         loss_object = _pop_loss_object(batch)
         calls = batch.pop(CALL_PLAN_KEY, None)
         args, batch_data, meta_data, processing = unpack_batch(batch)
@@ -784,6 +785,7 @@ class DeepSpeedWorker:
                 on_backward_start=on_backward_start,
                 budgeted=budgeted,
                 sequence_group=self.sp_group,
+                refusal=self._accumulation_broken if backward else None,
             )
         except BaseException as err:
             if backward and backward_started:
@@ -802,6 +804,8 @@ class DeepSpeedWorker:
                 f"sequence parallelism (sp_size={self.sp_size}) runs planned calls only; SFT, ZoRRo and "
                 "microbatch-list requests are not supported there yet"
             )
+        if backward and self._accumulation_broken is not None:
+            raise RuntimeError(self._accumulation_broken)
         grad_accum_steps = self.engine.gradient_accumulation_steps()
         # H3: list-of-microbatches from the client skips concat→split_dict.
         if isinstance(batch_data, list):
