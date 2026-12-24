@@ -671,6 +671,16 @@ def test_a_rank_with_a_standing_refusal_stops_every_rank_before_its_first_forwar
     assert peers.flags == [1] and engine.backwards == 0
 
 
+def test_a_refusal_after_the_first_forward_leaves_the_boundary_flag_alone(monkeypatch):
+    verl, meta, plan = _two_rank_request()
+    assert len(plan) > 1
+    monkeypatch.setattr(execute_module, "dist", _PeerRanks(fails_on=2))
+    engine = Engine()
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        execute_calls(engine, verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    assert engine.boundaries == [] and engine.backwards == 0
+
+
 def test_a_forward_only_request_runs_an_undeclared_reduction_under_a_budget():
     batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
     verl, meta = _verl_request(batch)
