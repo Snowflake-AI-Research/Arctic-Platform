@@ -152,6 +152,44 @@ def _check_request_action_masks(
     )
 
 
+def _check_planned_calls(shards: list[dict], settings, loss_object: object | None, *, backward: bool) -> None:
+    """Refuse, before any worker runs, what the workers would refuse from their own shard's plan.
+
+    ``execute_calls`` makes the same two checks per shard, and a rank that refuses alone is a rank its peers wait
+    for, so the server makes them from the plans it just built. A shard with no plan (SFT, sequence parallel) has
+    nothing to check.
+
+    * A loss that neither declares a packed reduction nor divides by the request's token count cannot run split by
+      a token budget: its gradient would scale with the call count.
+    * Vocabulary ``action_masks`` are not applied under prefix sharing.
+    """
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.call_plan import call_budget
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+    from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
+
+    if settings is None:
+        return
+    plans = [shard.get(CALL_PLAN_KEY) for shard in shards]
+    if any(
+        plan and constrains_any_row(shard["batch"].get("action_masks")) and any(call.has_sharing for call in plan)
+        for shard, plan in zip(shards, plans)
+    ):
+        raise ValueError("vocabulary action_masks under prefix sharing are not supported yet; turn prefix sharing off")
+    if not backward or loss_object is None:
+        return
+    if loss_object.declares_packed_reduction() or loss_object.has_capability(NORMALIZES_BY_REQUEST_TOKENS):
+        return
+    if call_budget(settings, shards[0]["meta"])[0] is None:
+        return
+    if any(sum(not call.is_padding for call in plan or ()) > 1 for plan in plans):
+        raise ValueError(
+            f"loss_fn {loss_object.name!r} declares no packed reduction, so its gradient would scale with the number "
+            "of model calls a token budget cuts a shard into; register it with packed_loss_reduction=, or declare "
+            "NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide token count, or drop the token budget"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -1089,13 +1127,11 @@ class ArcticRLRayServer:
         _check_request_action_masks(batch, loss_object, self.jobs[job_id], plans_calls=plans_calls)
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
         sp_size = resolve_parallelism_degree(self.jobs[job_id].get("sp_size"), "sp_size")
+        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
-            batch,
-            workers,
-            sp_size=sp_size,
-            backward=True,
-            call_plan=await self._request_call_plan(job_id, workers, batch, loss_object),
+            batch, workers, sp_size=sp_size, backward=True, call_plan=call_plan
         )
+        _check_planned_calls(shards, call_plan, loss_object, backward=True)
         _attach_loss_object_to_shards(shards, loss_object)
         # The verl driver's ``update_actor`` only consumes ``metrics`` from the
         # fwd_bwd response (see arctic_rl_client.update_actor) -- the per-token
@@ -1177,13 +1213,11 @@ class ArcticRLRayServer:
         plans_calls = await self._call_plan_settings(job_id, workers) is not None
         _check_request_action_masks(batch, loss_object, info, plans_calls=plans_calls)
         sp_size = resolve_parallelism_degree(info.get("sp_size"), "sp_size")
+        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
-            batch,
-            workers,
-            sp_size=sp_size,
-            backward=False,
-            call_plan=await self._request_call_plan(job_id, workers, batch, loss_object),
+            batch, workers, sp_size=sp_size, backward=False, call_plan=call_plan
         )
+        _check_planned_calls(shards, call_plan, loss_object, backward=False)
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True
 

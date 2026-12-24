@@ -25,8 +25,10 @@ import os
 import socket
 import time
 from copy import deepcopy
+from types import MappingProxyType
 from types import SimpleNamespace
 from typing import Any
+from typing import Mapping
 
 import deepspeed
 import ray
@@ -117,12 +119,16 @@ def _prefix_sharing_flag(ds_worker_config: dict) -> bool:
     return value
 
 
-def _job_max_tokens_per_mb(job_config: dict) -> int | None:
-    """The job's ``mb_spec.max_tokens_per_mb`` (training config first, then worker config), or ``None``."""
+def _job_max_tokens_per_mb(job_config: dict) -> Any:
+    """The job's ``mb_spec.max_tokens_per_mb`` (training config first, then worker config), or ``None``.
+
+    Returned as configured: ``CallPlanSettings`` refuses one that is not a whole positive number rather than
+    planning with a truncated budget.
+    """
     for block in (job_config.get("training_config"), job_config.get("ds_worker_config")):
         budget = ((block or {}).get("mb_spec") or {}).get("max_tokens_per_mb")
         if budget is not None:
-            return int(budget)
+            return budget
     return None
 
 
@@ -178,7 +184,7 @@ class DeepSpeedWorker:
     """Single-GPU worker for DeepSpeed training."""
 
     # The job's ``CallPlanSettings`` fields other than the engine's gradient accumulation steps.
-    _call_plan: dict = {}
+    _call_plan: Mapping = MappingProxyType({})
     # Set once a failed request's backward has started: its gradients are partial, so no later backward or step may
     # run on this engine.
     _accumulation_broken: str | None = None
@@ -983,21 +989,18 @@ class DeepSpeedWorker:
         micro_batch_data = []
 
         def prepare_request():
-            nonlocal loss_object, args, batch_data, grad_accum_steps, meta_data, processing
+            nonlocal loss_object, args, batch_data, grad_accum_steps
             pr0(f"_forward_maybe_backward mode: {backward=}")
             if PROFILE:
                 torch.cuda.memory._record_memory_history(max_entries=int(1e12))
             see_memory_usage("_forward_maybe_backward start", force=True)
             loss_object = _pop_loss_object(batch)
             args, batch_data, request_meta, request_processing = unpack_batch(batch)
-            if self.sp_size > 1:
-                # Keep the dictionaries passed to collective admission populated in place.
-                meta_data.update(request_meta)
-                processing.update(request_processing)
-                if args:
-                    raise ValueError("SP model route requires named token inputs, not positional arguments")
-            else:
-                meta_data, processing = request_meta, request_processing
+            # Keep the dictionaries passed to collective admission populated in place.
+            meta_data.update(request_meta)
+            processing.update(request_processing)
+            if args:
+                raise ValueError("SP model route requires named token inputs, not positional arguments")
             with sft_profile.timed("h2d"):
                 if isinstance(batch_data, list):
                     batch_data = [self._move_batch_to_device(mb, self._device) for mb in batch_data]
@@ -1027,25 +1030,20 @@ class DeepSpeedWorker:
             else:
                 micro_batch_data.extend(self._split_for_gradient_accumulation(batch_data, grad_accum_steps))
 
-        sp_info = None
-        if self.sp_size > 1:
-            sp_info = validate_sequence_parallel_microbatches(
-                micro_batch_data,
-                sp_info=self.get_sequence_parallel_info,
-                synchronize=True,
-                device=self._device,
-                meta=meta_data,
-                processing=processing,
-                backward=backward,
-                ep_group=getattr(self, "ep_group", None),
-                sp_group=self.sp_group,
-                request_check=prepare_request,
-            )
-        else:
-            prepare_request()
+        sp_info = validate_sequence_parallel_microbatches(
+            micro_batch_data,
+            sp_info=self.get_sequence_parallel_info,
+            synchronize=True,
+            device=self._device,
+            meta=meta_data,
+            processing=processing,
+            backward=backward,
+            ep_group=getattr(self, "ep_group", None),
+            sp_group=self.sp_group,
+            request_check=prepare_request,
+        )
         num_micro_batches = len(micro_batch_data)
         pipeline_micro_batch_outputs = []
-        return_tensors = meta_data.get("worker_return_tensors", False)
 
         # Resolve before selecting a specialized pipeline so class registry
         # precedence applies equally to SFT and RL names. Do not fill a missing
@@ -1059,7 +1057,7 @@ class DeepSpeedWorker:
 
         def prepare_loss():
             nonlocal loss_object, use_sft_pipeline, loss_reduction
-            if sp_info is not None and backward:
+            if backward:
                 verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
             if loss_object is None and loss_fn is not None:
                 loss_object = resolve_loss(loss_fn)
@@ -1080,21 +1078,18 @@ class DeepSpeedWorker:
 
         pr0(f"mbs {len(micro_batch_data)=} {grad_accum_steps=}")
 
-        if sp_info is not None:
-            validate_sequence_parallel_microbatches(
-                micro_batch_data,
-                sp_info=sp_info,
-                synchronize=True,
-                device=self._device,
-                request_check=prepare_loss,
-                loss_scales=lambda: loss_reduction.loss_scales if loss_reduction is not None else None,
-                sp_group=self.sp_group,
-                meta=meta_data,
-                processing=processing,
-                backward=backward,
-            )
-        else:
-            prepare_loss()
+        validate_sequence_parallel_microbatches(
+            micro_batch_data,
+            sp_info=sp_info,
+            synchronize=True,
+            device=self._device,
+            request_check=prepare_loss,
+            loss_scales=lambda: loss_reduction.loss_scales if loss_reduction is not None else None,
+            sp_group=self.sp_group,
+            meta=meta_data,
+            processing=processing,
+            backward=backward,
+        )
 
         for i, micro_batch in enumerate(micro_batch_data):
 
@@ -1139,7 +1134,7 @@ class DeepSpeedWorker:
                     device=self._device,
                     backward=backward,
                 )
-            elif sp_info is not None:
+            else:
                 if backward:
                     self.engine.set_gradient_accumulation_boundary(i == num_micro_batches - 1)
                 micro_batch_output = run_sequence_parallel_grpo(
@@ -1154,30 +1149,6 @@ class DeepSpeedWorker:
                     loss_object=loss_object,
                     loss_scale=1.0 if loss_reduction is None else loss_reduction.loss_scales[i],
                 )
-            else:
-                from arctic_platform.rl.processors import apply_packed_loss_reduction
-                from arctic_platform.rl.processors import run_pipeline
-
-                pipeline_backward = "loss_only" if backward and loss_reduction is not None else backward
-                micro_batch_output = run_pipeline(
-                    self.engine,
-                    args,
-                    micro_batch,
-                    meta_data,
-                    processing,
-                    device=self._device,
-                    backward=pipeline_backward,
-                    pack=False,
-                    return_tensors=return_tensors,
-                    loss_object=loss_object,
-                )
-                if backward and loss_reduction is not None:
-                    apply_packed_loss_reduction(
-                        self.engine,
-                        micro_batch_output.pop("loss_tensor"),
-                        loss_reduction.loss_scales[i],
-                        backward=True,
-                    )
 
             if i == 0:
                 pr0(f"[DeepSpeedWorker] {tag}: {i=}/{num_micro_batches=} {micro_batch_output.keys()=}")
@@ -1212,33 +1183,12 @@ class DeepSpeedWorker:
                 else:
                     pipeline_outputs[k] = sum(values) / len(values)
 
-        pipeline_outputs = self._move_batch_to_device(pipeline_outputs, self.cpu_device)
-
-        see_memory_usage("_forward_maybe_backward end", force=True)
-        if PROFILE:
-            dir = "/tmp/mem-prof"
-            rank = 0  # torch.distributed.get_rank()
-            from pathlib import Path
-
-            Path(dir).mkdir(exist_ok=True)
-            torch.cuda.memory._dump_snapshot(f"{dir}/rank-{rank}.pickle")
-            exit()
-
-        pr0(f"[DeepSpeedWorker] {tag}: {pipeline_outputs.keys()=}")
-
-        if sft_profile.enabled():
-            metrics = pipeline_outputs.get("metrics")
-            if not isinstance(metrics, dict):
-                metrics = {}
-            metrics = sft_profile.merge_into_metrics(metrics)
-            pipeline_outputs["metrics"] = metrics
-            sft_profile.maybe_print(f"worker rank{self.rank} {tag}", metrics.get("_profile_ms"))
-        if sp_info is not None:
-            if self.get_sequence_parallel_info() != sp_info:
-                raise RuntimeError("SP worker membership changed during model execution")
-            if backward:
-                verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
-            pipeline_outputs["_sequence_parallel_info"] = sp_info
+        pipeline_outputs = self._finish_forward(tag, pipeline_outputs, PROFILE)
+        if self.get_sequence_parallel_info() != sp_info:
+            raise RuntimeError("SP worker membership changed during model execution")
+        if backward:
+            verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
+        pipeline_outputs["_sequence_parallel_info"] = sp_info
         return pipeline_outputs
 
     def _validate_text_only_media(self, batch: dict) -> None:

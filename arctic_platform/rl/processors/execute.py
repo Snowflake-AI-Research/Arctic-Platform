@@ -23,9 +23,13 @@ enters every collective its peers do.
 
 A loss that declares no packed reduction keeps the worker's rule from before planning: every call backpropagates its
 loss unscaled, the reported loss is the calls' mean, and metrics combine as microbatches do. That is right for a
-fixed call count and for a loss that divides by the request's token count itself (``verl_grpo``, ``trl_grpo``,
-which declare ``NORMALIZES_BY_REQUEST_TOKENS``). Any other such loss is refused when a token budget cuts the calls,
-since its gradient would then grow with a call count that changes from step to step.
+fixed call count. A loss that divides by the request's token count itself (``verl_grpo``, ``trl_grpo``, which declare
+``NORMALIZES_BY_REQUEST_TOKENS``) reports each call's share of the request's loss, so its reported loss is their sum,
+however many calls a token budget cuts. Any other such loss is refused when a token budget cuts the calls, since its
+gradient would then grow with a call count that changes from step to step.
+
+Refusals that depend on one shard's data are agreed across ranks (:func:`_agree_no_failure`): before the first
+forward, and after each call's forward and loss, so a rank that refuses never leaves its peers in a collective.
 """
 
 from __future__ import annotations
@@ -280,6 +284,23 @@ def _scatter_rows(
     return batch
 
 
+def _agree_no_failure(error: Exception | None, device: torch.device | str) -> None:
+    """Raise ``error`` on every rank if any rank holds one, so ranks refuse a request together or not at all.
+
+    A refusal that depends on one shard's data (replayed routes that unshare a group, a loss that rejects a sharing
+    layout, a reduction a short shard lacks) would otherwise leave that rank out of the collectives its peers enter.
+    Every rank calls this the same number of times: once before the first forward and once per scheduled call, which
+    :func:`~arctic_platform.common.packing.plan_calls` makes equal on every shard.
+    """
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        failed = torch.tensor(0 if error is None else 1, dtype=torch.int32, device=device)
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+        if failed.item() and error is None:
+            raise RuntimeError("another rank refused this request before its backward; see that rank's error")
+    if error is not None:
+        raise error
+
+
 def execute_calls(
     engine,
     batch: dict,
@@ -326,56 +347,68 @@ def execute_calls(
     if backward and loss_fn_name is None:
         raise ValueError("processing requires 'loss_fn' for a backward pass")
 
-    sequence_size = dist.get_world_size(sequence_group) if sequence_group is not None else 1
-    if sequence_size > 1 and any(call.has_sharing for call in calls):
-        raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
-    batch = dict(batch)
-    row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
-    # Media leaves count patches and items, not rows or tokens: each call takes the media its rows own.
-    batch, media, media_spec = split_engine_media(engine, batch)
-    if has_media(media):
-        media = media_with_row_ids(media, n_rows, *media_spec)
-    elif sent := sorted(registered_media_keys().intersection(batch)):
-        model_type = getattr(getattr(_model(engine), "config", None), "model_type", None)
-        raise ValueError(
-            f"model_type {model_type!r} has no media spec, so packed calls cannot tell which row owns {sent}: "
-            "give the model type a media spec (register_media_spec), or run the request unpacked"
-        )
-    packed: dict[int, PackedCall] = {}
-    for call in calls:
-        if call.source_index not in packed:
-            packed[call.source_index] = pack_call(
-                batch,
-                meta,
-                call,
-                device,
-                row_action_masks=row_masks,
-                loss=loss_object is not None,
-                engine=engine,
-                media=media,
-                media_spec=media_spec,
+    # Everything that can refuse this shard before its first forward runs here, and the ranks then agree on whether any
+    # did: a rank that refused alone would leave its peers inside the forward's and the boundary's collectives.
+    error: Exception | None = None
+    try:
+        sequence_size = dist.get_world_size(sequence_group) if sequence_group is not None else 1
+        if sequence_size > 1 and any(call.has_sharing for call in calls):
+            raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
+        batch = dict(batch)
+        row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
+        # Media leaves count patches and items, not rows or tokens: each call takes the media its rows own.
+        batch, media, media_spec = split_engine_media(engine, batch)
+        if has_media(media):
+            media = media_with_row_ids(media, n_rows, *media_spec)
+        elif sent := sorted(registered_media_keys().intersection(batch)):
+            model_type = getattr(getattr(_model(engine), "config", None), "model_type", None)
+            raise ValueError(
+                f"model_type {model_type!r} has no media spec, so packed calls cannot tell which row owns {sent}: "
+                "give the model type a media spec (register_media_spec), or run the request unpacked"
             )
-    if sorted(packed) != list(range(len(packed))):
-        raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
-    reduction: PackedLossReduction | None = None
-    if loss_object is not None:
-        loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
-        with whole_sequence_loss(sequence_size > 1):
-            reduction = resolve_packed_loss_reduction(
-                processing,
-                [packed[index].context for index in range(len(packed))],
-                require_declared=False,
-                loss_object=loss_object,
-            )
-            if reduction is None and budgeted and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities:
-                raise ValueError(
-                    f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
-                    f"{len(packed)} model calls a token budget cut this shard into; register it with "
-                    "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a "
-                    "request-wide token count, or drop the token budget"
+        packed: dict[int, PackedCall] = {}
+        for call in calls:
+            if call.source_index not in packed:
+                packed[call.source_index] = pack_call(
+                    batch,
+                    meta,
+                    call,
+                    device,
+                    row_action_masks=row_masks,
+                    loss=loss_object is not None,
+                    engine=engine,
+                    media=media,
+                    media_spec=media_spec,
                 )
-            for index in range(len(packed)):
-                validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+        if sorted(packed) != list(range(len(packed))):
+            raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
+        reduction: PackedLossReduction | None = None
+        if loss_object is not None:
+            loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
+            with whole_sequence_loss(sequence_size > 1):
+                reduction = resolve_packed_loss_reduction(
+                    processing,
+                    [packed[index].context for index in range(len(packed))],
+                    require_declared=False,
+                    loss_object=loss_object,
+                )
+                if (
+                    reduction is None
+                    and backward
+                    and budgeted
+                    and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities
+                ):
+                    raise ValueError(
+                        f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the"
+                        f" {len(packed)} model calls a token budget cut this shard into; register it with"
+                        " packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a"
+                        " request-wide token count, or drop the token budget"
+                    )
+                for index in range(len(packed)):
+                    validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+    except Exception as exc:
+        error = exc
+    _agree_no_failure(error, device)
 
     model = _model(engine)
     counters = _routing_counters(model)
@@ -392,19 +425,26 @@ def execute_calls(
         if sequence_size > 1:
             window = SequenceWindow.of_group(sequence_group, call_batch.layout.num_tokens)
         with using_layout(model, call_batch.layout):
-            result = run_pipeline(
-                engine,
-                (),
-                dict(call_batch.model_batch),
-                dict(call_batch.context),
-                processing,
-                str(device),
-                backward="loss_only" if backward else False,
-                return_tensors=True,
-                validate_loss_callback=False,
-                loss_object=loss_object,
-                sequence_window=window,
-            )
+            error = None
+            try:
+                result = run_pipeline(
+                    engine,
+                    (),
+                    dict(call_batch.model_batch),
+                    dict(call_batch.context),
+                    processing,
+                    str(device),
+                    backward="loss_only" if backward else False,
+                    return_tensors=True,
+                    validate_loss_callback=False,
+                    loss_object=loss_object,
+                    sequence_window=window,
+                )
+            except Exception as exc:
+                error = exc
+            # A loss can still refuse a call after its forward (a reduction a sharing layout does not support), on
+            # the ranks whose call shares; the others must not go on into the backward's collectives without it.
+            _agree_no_failure(error, device)
             if backward:
                 if call.is_padding:
                     scale = 0.0
@@ -435,6 +475,9 @@ def execute_calls(
         result["avg_loss"] = combine_packed_losses(losses, reduction)
         result["metrics"] = combine_packed_metrics(metrics, reduction.reporting_weights)
     elif losses:
-        result["avg_loss"] = sum(losses) / len(losses)
+        # A loss that divides by the request's token count reports each call's share of it; the request's loss is
+        # their sum, however many calls a token budget cut. Any other loss reports the calls' mean.
+        shares = loss_object is not None and NORMALIZES_BY_REQUEST_TOKENS in loss_object.capabilities
+        result["avg_loss"] = sum(losses) if shares else sum(losses) / len(losses)
         result["metrics"] = combine_metric_microbatches(metrics)
     return result

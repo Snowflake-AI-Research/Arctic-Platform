@@ -129,6 +129,14 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
         ``logits`` and scalars stay on the window, so derive here any per-token output the loss would read from them.
         """
 
+    def declares_packed_reduction(self) -> bool:
+        """Whether this objective supplies a packed reduction, so it can run split across several model calls.
+
+        Answered without a request, so a dispatcher can refuse a budget-cut request for a loss that does not
+        before any worker runs it.
+        """
+        return type(self).packed_reduction_callback is not BaseLoss.packed_reduction_callback
+
     def packed_reduction_callback(
         self,
         microbatches: Sequence[dict],
@@ -223,6 +231,9 @@ class _LegacyLossAdapter(BaseLoss):
         callback = getattr(self._loss_fn, WINDOW_OUTPUTS_CALLBACK_ATTR, None)
         if callback is not None:
             callback(model_outputs, context, config)
+
+    def declares_packed_reduction(self) -> bool:
+        return getattr(self._loss_fn, PACKED_LOSS_REDUCTION_ATTR, None) is not None
 
     def packed_reduction_callback(
         self,
