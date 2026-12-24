@@ -24,6 +24,7 @@ from typing import Sequence
 
 DIAGNOSTICS = {
     "lm_head_chunking": "Regression with the chunked LM head disabled",
+    "vision_parity": "Trainer vs sampler vision path, stage by stage",
 }
 
 
