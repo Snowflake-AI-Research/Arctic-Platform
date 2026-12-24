@@ -58,8 +58,9 @@ class PlannedCall:
     ``groups`` are in shard-row terms and hold only rows with valid tokens. :attr:`rows` selects those rows, and
     :meth:`local_groups` gives the groups as indices into it, which is what :meth:`PackedLayout.build` takes for the
     selected rows. ``empty_rows`` are the call's rows with no valid tokens: nothing is packed for them (``build``
-    refuses an empty row), so the executor leaves their outputs at the pad value. A padding call repeats
-    ``source_index``'s rows with its loss zeroed, so a shard with less work still enters every collective its peers
+    refuses an empty row), so the executor leaves their outputs at the pad value. A padding call (``is_padding``) is a
+    repeat of ``source_index``'s call with its loss zeroed, not a token-padded call, and it can share like the call it
+    repeats. It lets a shard with less work still enter every collective its peers
     do.
     """
 
@@ -346,8 +347,11 @@ def _costliest_first(
 
 def positive_token_count(value, name: str) -> int:
     """``value`` as a positive ``int``; refuses a fractional or non-positive count rather than truncating it."""
-    count = int(value)
-    if count != value or count <= 0:
+    try:
+        count = int(value)
+    except (TypeError, ValueError, OverflowError):
+        count = None
+    if isinstance(value, bool) or count is None or count != value or count <= 0:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
     return count
 
@@ -370,8 +374,8 @@ def plan_shard_calls(
     ``cost_scale`` weighs a call's tokens against its attention when ordering calls: the budget by default, else
     the shard's tokens; :func:`plan_calls` passes one value for every shard so they order calls alike.
     """
-    if min_calls < 0:
-        raise ValueError(f"min_calls must be >= 0, got {min_calls}")
+    if isinstance(min_calls, bool) or int(min_calls) != min_calls or min_calls < 0:
+        raise ValueError(f"min_calls must be an integer >= 0, got {min_calls!r}")
     if max_tokens_per_mb is None:
         if min_calls < 1:
             raise ValueError(f"a plan without a token budget needs min_calls >= 1, got {min_calls}")
@@ -451,6 +455,8 @@ def plan_calls(
     ``max_tokens_per_mb=None`` gives every shard ``min_calls`` calls of about equal tokens.
     """
     n_shards = len(shard_lengths)
+    if n_shards == 0:
+        raise ValueError("a request needs at least one shard to plan calls for")
     groups_of = [None] * n_shards if shard_prompt_groups is None else shard_prompt_groups
     shared_of = [None] * n_shards if shard_shared is None else shard_shared
     if len(groups_of) != n_shards or len(shared_of) != n_shards:
@@ -486,6 +492,7 @@ def shared_lengths(
     *,
     chunk: Optional[int] = None,
     min_shared: int = 1,
+    row_lengths: Optional[Sequence[int]] = None,
 ) -> List[int]:
     """How many valid tokens each prompt group can store once.
 
@@ -493,6 +500,10 @@ def shared_lengths(
     frame, ``prompt_len - 1``). A group shares the smallest ``first_weighted`` of its rows, rounded down to ``chunk``
     when the model has a GatedDeltaNet (which continues only from whole chunks), and nothing if that is below
     ``min_shared`` (e.g. a conv kernel's ``k - 1``) or the group has one row.
+
+    A row with no loss-weighted cell reads to its end, so its ``first_weighted`` can equal its length. Pass
+    ``row_lengths`` (valid tokens per row) to cap each group one short of its shortest row, as the plan requires;
+    without it the caller must already have.
     """
     out = []
     for rows in prompt_groups:
@@ -500,6 +511,9 @@ def shared_lengths(
         if len(rows) < 2:
             out.append(0)
             continue
-        n = shared_prefix_length(min(int(first_weighted[row]) for row in rows), chunk)
+        first = min(int(first_weighted[row]) for row in rows)
+        if row_lengths is not None:
+            first = min(first, min(int(row_lengths[row]) for row in rows) - 1)
+        n = shared_prefix_length(max(first, 0), chunk)
         out.append(n if n >= max(min_shared, 1) else 0)
     return out

@@ -157,6 +157,11 @@ PREFIX_CONTINUATION_ATTR = "_arctic_prefix_continuation"
 # Instance attribute: ``(chunk, min_shared)``, the multiple a shared root's length must be and its least length, on a
 # mixer that continues only from whole chunks (GatedDeltaNet). A planner reads it through prefix_sharing_alignment.
 PREFIX_ALIGNMENT_ATTR = "_arctic_prefix_alignment"
+# Per-token batch keys, besides ``input_ids``, that rows sharing a prefix must agree on cell for cell:
+# ``pack_with_layout`` refuses differing positions and embeddings and ``PackedLayout.build`` unshares differing
+# routes. The planner caps a group's shared length at what its rows agree on over these, so a key added here is
+# planned for too.
+SHARED_PREFIX_AGREEMENT_KEYS = ("position_ids", "routed_experts", "inputs_embeds")
 _MISSING = object()
 _ModuleType = TypeVar("_ModuleType", bound=type)
 

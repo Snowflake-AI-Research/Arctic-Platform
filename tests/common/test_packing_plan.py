@@ -111,6 +111,9 @@ def test_random_shared_plans_keep_the_planners_invariants(seed):
         real = [call for call in plan if not call.is_padding]
         assert sorted(row for call in real for row in call.all_rows) == list(range(len(lengths)))
         assert [call.is_boundary for call in plan] == [False] * (len(plan) - 1) + [True]
+        if len(real) < len(plan):
+            # Padded only once nothing could split: every real call is one row of tokens.
+            assert all(len(call.rows) == 1 for call in real)
         for call in real:
             assert call.rows and call.tokens > 0
             assert _layout_tokens(lengths, groups, call) == call.tokens
@@ -232,6 +235,19 @@ def test_a_schedule_refuses_what_would_give_ranks_different_call_counts():
         schedule_calls([call, call], 1)
     with pytest.raises(ValueError, match="no rows"):
         plan_calls([[], [5]], 10)
+    with pytest.raises(ValueError, match="at least one shard"):
+        plan_calls([], 10)
+    with pytest.raises(ValueError, match="min_calls must be an integer"):
+        plan_shard_calls([5, 5], 10, min_calls=2.5)
+    with pytest.raises(ValueError, match="max_tokens_per_mb must be a positive integer"):
+        plan_shard_calls([5, 5], True)
+
+
+def test_shared_lengths_cap_at_one_short_of_the_shortest_row_when_given_the_lengths():
+    # Rows that read to their end (first_weighted == length) would otherwise leave no continuation token.
+    assert shared_lengths([10, 10], [[0, 1]], row_lengths=[10, 12]) == [9]
+    assert shared_lengths([10, 10], [[0, 1]], chunk=4, row_lengths=[10, 12]) == [8]
+    assert shared_lengths([1, 1], [[0, 1]], row_lengths=[1, 5]) == [0]
 
 
 def test_shared_lengths_round_to_the_chunk_and_drop_short_prefixes():
@@ -261,7 +277,7 @@ def test_plan_rejects_bad_budgets_and_counts():
     for budget in (0, -5, 99.5):
         with pytest.raises(ValueError, match="max_tokens_per_mb must be a positive integer"):
             plan_shard_calls([10, 10], budget)
-    with pytest.raises(ValueError, match="min_calls must be >= 0"):
+    with pytest.raises(ValueError, match="min_calls must be an integer >= 0"):
         plan_shard_calls([10, 10], 100, min_calls=-1)
     with pytest.raises(ValueError, match="one entry per shard"):
         plan_calls([[10], [10]], 100, shard_prompt_groups=[[[0]]], shard_shared=[[0], [0]])
@@ -371,6 +387,17 @@ def test_no_budget_splits_a_shared_group_and_pads_only_when_nothing_is_left_to_s
     assert [call.is_padding for call in plans[0]] == [False, False, False]
     assert all(call.tokens > 0 for call in plans[0])
     assert [call.is_padding for call in plans[1]] == [False, True, True]
+
+
+def test_no_budget_orders_every_shard_by_one_request_wide_scale():
+    # Calls {100} (100 tokens, attention 10000) and {40, 40, 40} (120 tokens, attention 4800): alone the shard weighs
+    # tokens by its own 220, so the long row goes first; beside a 1000-token shard, tokens weigh more and it goes last.
+    short, wide = [100, 40, 40, 40], [500, 500]
+    (alone,) = plan_calls([short], None, min_calls=2)
+    assert [call.rows for call in alone] == [(0,), (1, 2, 3)]
+    together = plan_calls([short, wide], None, min_calls=2)
+    assert [call.rows for call in together[0]] == [(1, 2, 3), (0,)]
+    assert [call.rows for call in together[1]] == [(0,), (1,)]
 
 
 def test_no_budget_needs_a_call_count():

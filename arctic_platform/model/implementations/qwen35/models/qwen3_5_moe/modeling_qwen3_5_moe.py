@@ -177,9 +177,7 @@ def torch_chunk_gated_delta_rule(
     """Pure-PyTorch fallback for chunk_gated_delta_rule."""
     if cu_seqlens is not None:
         if output_final_state:
-            raise NotImplementedError(
-                "torch_chunk_gated_delta_rule does not support output_final_state with cu_seqlens"
-            )
+            raise NotImplementedError("torch_chunk_gated_delta_rule does not support output_final_state with cu_seqlens")
         cu = cu_seqlens.tolist()
         outputs = []
         for start, stop in zip(cu[:-1], cu[1:], strict=True):
@@ -442,7 +440,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
         if not core_attn_out.is_cuda and FusedRMSNormGated is not None and isinstance(self.norm, FusedRMSNormGated):
-            core_attn_out = rms_norm_gated_fp32(core_attn_out, z, self.norm.weight, self.layer_norm_epsilon, "silu")
+            core_attn_out = rms_norm_gated_fp32(
+                core_attn_out, z, self.norm.weight, self.layer_norm_epsilon, "silu"
+            )
         else:
             core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
@@ -961,7 +961,9 @@ def _split_position_ids(
         return position_ids[0], position_ids[1:]
     if position_ids.ndim == 3 and position_ids.shape[0] == 3:
         return None, position_ids
-    raise ValueError(f"position_ids must have shape [B, S], [3, B, S], or [4, B, S], got {tuple(position_ids.shape)}")
+    raise ValueError(
+        f"position_ids must have shape [B, S], [3, B, S], or [4, B, S], got {tuple(position_ids.shape)}"
+    )
 
 
 def _cu_seqlens_from_text_positions(text_position_ids: torch.LongTensor) -> tuple[torch.Tensor, int]:
@@ -1074,11 +1076,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
             # An unshared stash whose positions are this call's: its segments hold for every attention implementation,
             # including SDPA, whose GatedDeltaNet layers would otherwise get no boundaries.
             layout = layout_for_own_positions(stashed, text_position_ids.reshape(-1))
-        use_varlen = self.config._attn_implementation in (
-            "flash_attention_2",
-            "flash_attention_3",
-            "flash_attention_4",
-        )
+        use_varlen = self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
         if layout is not None:
             # Not position_ids == 0, which would glue a continuation onto the root before it. Under sharing the
             # mixers read the stash themselves; these only fill the decoder's arguments.
@@ -1192,7 +1190,8 @@ class _Qwen3_5MoeVLMModelBase(nn.Module):
         if num_tokens != num_features:
             label = modality.capitalize()
             raise ValueError(
-                f"{label} features and {modality} tokens do not match, tokens: {num_tokens}, features: {num_features}"
+                f"{label} features and {modality} tokens do not match, "
+                f"tokens: {num_tokens}, features: {num_features}"
             )
         expanded_mask = media_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
         return inputs_embeds.masked_scatter(expanded_mask, media_embeds)
