@@ -19,6 +19,7 @@ import pytest
 import torch
 from torch import nn
 
+from arctic_platform.common import call_plan
 from arctic_platform.common.call_plan import CALL_PLAN_KEY
 from arctic_platform.common.call_plan import CallPlanSettings
 from arctic_platform.common.call_plan import batch_prompt_groups
@@ -33,6 +34,13 @@ from arctic_platform.common.packing.layout import PREFIX_ALIGNMENT_ATTR
 from arctic_platform.common.utils.batch import _split_batch
 
 SHARING = CallPlanSettings(prefix_sharing=True)
+
+
+@pytest.fixture(autouse=True)
+def _log_again():
+    """The planner logs each of these once per process; a test that looks for a line needs it to log again."""
+    call_plan._WARNED_ACCUMULATION.clear()
+    call_plan._WARNED_SHARING_OFF.clear()
 
 
 def _verl_batch(prompts, responses):
@@ -90,6 +98,33 @@ def test_a_request_budget_that_overrides_gas_says_so(caplog):
             0,
         )
     assert "gradient_accumulation_steps=7 is not used" in caplog.text
+
+
+def test_a_varying_request_budget_warns_once_per_gas(caplog):
+    settings = CallPlanSettings(gradient_accumulation_steps=5)
+    with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
+        for budget in (1000, 2000, 3000):
+            call_budget(settings, {"max_token_len_per_gpu": budget})
+    assert caplog.text.count("gradient_accumulation_steps=5 is not used") == 1
+
+
+@pytest.mark.parametrize("bad", [True, float("inf"), float("nan"), "abc", [1], {"a": 1}])
+def test_a_budget_that_is_not_an_integer_names_its_field(bad):
+    with pytest.raises(ValueError, match="max_token_len_per_gpu must be a positive integer"):
+        call_budget(CallPlanSettings(), {"max_token_len_per_gpu": bad})
+
+
+def test_a_shard_that_shares_nothing_says_why_once(caplog):
+    batch = _verl_batch([[1, 2, 3], [1, 2, 3]], [[4], [5]])
+    with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
+        for _ in range(2):
+            assert shard_sharing({**batch, "pixel_values": torch.zeros(4, 8)}, SHARING) == (None, None)
+    assert caplog.text.count("shares nothing: the shard carries media leaves") == 1
+
+
+def test_a_batch_with_ids_but_no_mask_or_positions_still_gives_its_groups():
+    ids = torch.tensor([0, 0, 1])
+    assert batch_prompt_groups({"prompt_group_ids": ids}) == [[0, 1], [2]]
 
 
 def test_first_weighted_position_is_the_last_prompt_token_or_the_first_loss_cell():
