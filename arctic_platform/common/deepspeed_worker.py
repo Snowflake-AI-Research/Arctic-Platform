@@ -681,7 +681,15 @@ class DeepSpeedWorker:
         if calls is None:
             if budgeted:
                 raise ValueError("a token-budget request needs the server's call plan on every shard")
-            (calls,) = plan_request_calls([batch_data], meta_data, settings)
+            try:
+                (calls,) = plan_request_calls([batch_data], meta_data, settings)
+            except Exception as err:
+                # The server plans every shard before dispatch; a worker planning for itself must still refuse
+                # with its peers, who are at the pre-forward agreement by now.
+                from arctic_platform.rl.processors.execute import _agree_no_failure
+
+                _agree_no_failure(err, self._device)
+                raise
         pr0(f"[DeepSpeedWorker] model calls {len(calls)}: {[call.tokens for call in calls]}")
         backward_started = False
 
@@ -715,6 +723,9 @@ class DeepSpeedWorker:
     def _run_gas_microbatches(self, tag, args, batch_data, meta_data, processing, backward, loss_object) -> dict:
         """The ``zorro_train_enable`` and microbatch-list loop: ``gradient_accumulation_steps`` row chunks, one
         call each."""
+        from arctic_platform.rl.processors.execute import reports_call_shares
+        from arctic_platform.rl.processors.execute import sum_loss_metric
+
         if backward:
             self._agree_not_broken()
         grad_accum_steps = self.engine.gradient_accumulation_steps()
@@ -833,6 +844,11 @@ class DeepSpeedWorker:
                     pipeline_outputs[k] = combine_packed_losses(values, loss_reduction)
                 else:
                     pipeline_outputs[k] = sum(values) / len(values)
+        if loss_reduction is None and "avg_loss" in pipeline_outputs and reports_call_shares(loss_object):
+            # As on planned calls: each microbatch reports its share of the request's loss, so the loss is their sum.
+            pipeline_outputs["avg_loss"] = sum(r["avg_loss"] for r in pipeline_micro_batch_outputs)
+            if isinstance(pipeline_outputs.get("metrics"), dict):
+                sum_loss_metric(pipeline_outputs["metrics"], pipeline_outputs["avg_loss"])
         return pipeline_outputs
 
     def _finish_forward(self, tag: str, pipeline_outputs: dict, PROFILE: bool) -> dict:
