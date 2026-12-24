@@ -239,6 +239,25 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "numerics.fp32_vision",
+        runs_in="trainer",
+        goal="parity",
+        why=(
+            "Experimental. Qwen3.8-Flash-Next runs its frozen vision tower in fp32, cast in place at the first media"
+            " forward, and returns the embeddings in the training dtype. The trainer's and the sampler's bf16 towers"
+            " round differently (on video ~6.6% of the embedding scale apart, worst token cosine 0.955), while in"
+            " fp32 they agree to cosine 0.9998; the sampler side is ARCTIC_FP32_VISION=1 with"
+            " mm_encoder_attn_backend=TORCH_SDPA (true fp32; TRITON_ATTN runs TF32, and the sampler warns once when its"
+            " tower is not true fp32: under TRITON_ATTN or when VLLM_FLOAT32_MATMUL_PRECISION is not `highest`)."
+            " Refused by name: a trainable or ZeRO-3-partitioned tower, a quantized vision tower (a vision linear with"
+            " a quantization method, or a weight not bf16/fp16/fp32), and, on the sampler, encoder CUDA graphs"
+            " (`cudagraph_mm_encoder`)."
+        ),
+        remove_when="GPU runs show it does not bring video logprobs closer to vLLM, or both towers share a kernel",
+        source="`loader_options.fp32_vision`",
+        registry=registry,
+    )
+    register_option(
         "numerics.fp32_kda",
         runs_in="trainer",
         goal="parity",
