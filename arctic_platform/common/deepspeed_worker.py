@@ -686,9 +686,9 @@ class DeepSpeedWorker:
             except Exception as err:
                 # The server plans every shard before dispatch; a worker planning for itself must still refuse
                 # with its peers, who are at the pre-forward agreement by now.
-                from arctic_platform.rl.processors.execute import _agree_no_failure
+                from arctic_platform.rl.processors.execute import agree_no_failure
 
-                _agree_no_failure(err, self._device)  # re-raises ``err``, here and on the ranks that did not fail
+                agree_no_failure(err, self._device)  # re-raises ``err``, here and on the ranks that did not fail
         pr0(f"[DeepSpeedWorker] model calls {len(calls)}: {[call.tokens for call in calls]}")
         backward_started = False
 
@@ -804,10 +804,18 @@ class DeepSpeedWorker:
                     return_tensors=return_tensors,
                     loss_object=loss_object,
                 )
-            except Exception:
-                # A refusal before the backward must not leave a non-boundary flag behind: the next step()
-                # would skip the optimizer update without an error.
-                if backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
+            except Exception as err:
+                if backward and i > 0:
+                    # Earlier microbatches already ran backward: this engine holds partial gradients, and a
+                    # step() on them would apply a partial update without an error.
+                    self._accumulation_broken = (
+                        f"a forward_backward failed on microbatch {i} after earlier microbatches accumulated "
+                        f"gradients ({type(err).__name__}: {err}); this engine holds partial gradients, so reload "
+                        "the job"
+                    )
+                elif backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
+                    # Nothing has accumulated yet; a non-boundary flag left behind would make the next step()
+                    # skip the optimizer update without an error.
                     self.engine.set_gradient_accumulation_boundary(True)
                 raise
             if backward and loss_reduction is not None:
@@ -1129,10 +1137,10 @@ class DeepSpeedWorker:
 
     def _agree_not_broken(self) -> None:
         """Refuse on every rank when any rank's engine holds partial gradients (see ``_accumulation_broken``)."""
-        from arctic_platform.rl.processors.execute import _agree_no_failure
+        from arctic_platform.rl.processors.execute import agree_no_failure
 
         error = None if self._accumulation_broken is None else RuntimeError(self._accumulation_broken)
-        _agree_no_failure(error, self._device)
+        agree_no_failure(error, self._device)
 
     def step(self) -> dict:
         from arctic_platform import sft_profile

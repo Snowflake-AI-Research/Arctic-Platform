@@ -15,8 +15,9 @@
 
 """A default token budget for test and correctness-harness callers that send an explicit ``mb_spec``.
 
-The server does not read it: with no job or request budget, :func:`arctic_platform.common.call_plan.call_budget`
-plans ``gradient_accumulation_steps`` calls instead.
+A worker reads a job's ``mb_spec`` as its call token budget, so a caller that sends this default in every payload
+(the correctness harness does) plans with that budget; with no job or request budget,
+:func:`arctic_platform.common.call_plan.call_budget` plans ``gradient_accumulation_steps`` calls instead.
 """
 
 DEFAULT_MAX_TOKENS_PER_MB = 10240

@@ -427,14 +427,14 @@ with more than one model call on any worker is rejected before any forward, with
 a message that names `ratio_mask_rebalance` and the per-worker counts. DSS checks
 it once, when it prepares the request, on the counts of all workers, and gives
 every worker the same request-wide count. The native worker and
-`execute_calls` check it on each worker, before their first forward, and do not
-exchange the verdict: the worker passes its number of gradient-accumulation
-microbatches, `execute_calls` the length of its call schedule, which
-`plan_calls` makes the same on every shard of the request. Under data
-parallelism every worker must therefore see a count of one: a worker that
-rejects the request while a peer has passed the check leaves that peer waiting in
-the restoration's world collective until the process-group timeout, instead of
-the request failing. Exact multi-microbatch support requires a request-wide
+`execute_calls` check it on each worker, before their first forward: the worker's
+microbatch loop passes its number of gradient-accumulation microbatches and does
+not exchange the verdict, `execute_calls` the length of its call schedule, which
+`plan_calls` makes the same on every shard of the request, and it agrees on the
+verdict across ranks. Under data parallelism every worker must therefore see a
+count of one: on the microbatch loop, a worker that rejects the request while a
+peer has passed the check leaves that peer waiting in the restoration's world
+collective until the process-group timeout, instead of the request failing. Exact multi-microbatch support requires a request-wide
 statistics prepass. Balancing each microbatch independently is a different
 objective: it restores the request's per-sign mass only when no microbatch loses
 a whole sign, and it concentrates each microbatch's removed mass on that
@@ -706,7 +706,9 @@ therefore sets the number of calls, for a `ratio_mask_rebalance` job as for any 
 A loss that neither registers a `packed_loss_reduction` nor declares `NORMALIZES_BY_REQUEST_TOKENS` (it does not
 divide by a request-wide token count, as `verl_grpo` and `trl_grpo` do) is refused on a budget-cut `fwd_bwd`
 request that needs more than one call, because its gradient would scale with the call count; the server refuses it
-before dispatch. A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls' shares of the
+before dispatch. With no token budget, the same loss is also refused on a `fwd_bwd` shard that has fewer rows than
+`gradient_accumulation_steps` (it runs padding calls, which would weigh its rows unevenly against a fuller shard's).
+A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls' shares of the
 request's loss, so the figure does not change with the call count. Refusals that depend on one shard's data are agreed
 across the ranks, so a rank that refuses never leaves its peers inside a collective.
 
@@ -719,8 +721,9 @@ Sharing is token-mean only.
 
 A planned request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
-`gradient_accumulation_steps` loop refuses once the flag is set but does not set it. `prefix_sharing` is
-refused at load with `sp_size > 1`, and microbatch-list and `zorro_train_enable` requests ignore it.
+`gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a microbatch after the first fails
+before its backward. `prefix_sharing` is refused at load with `sp_size > 1`, and microbatch-list and `zorro_train_enable`
+requests ignore it.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 
