@@ -700,7 +700,7 @@ none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
 The calls accumulate into the next `step()`. A request with
 `zorro_train_enable`, or a microbatch list, keeps the worker's
 `gradient_accumulation_steps` loop; SFT's batching callback concatenates a
-list first, and the worker refuses an SFT request on that loop. A request's `max_token_len_per_gpu`
+list first, and the worker refuses an SFT request on that loop. The loop ignores the token budget. A request's `max_token_len_per_gpu`
 therefore sets the number of calls, for a `ratio_mask_rebalance` job as for any other.
 
 A loss that neither registers a `packed_loss_reduction` nor declares `NORMALIZES_BY_REQUEST_TOKENS` (it does not
@@ -717,8 +717,10 @@ every sequence mixer supports prefix continuation and the flash kernels align
 causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
 Sharing is token-mean only.
 
-A request that fails after its first backward leaves partial gradients, so the
-worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this).
+A planned request that fails after its first backward leaves partial gradients, so the
+worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
+`gradient_accumulation_steps` loop does not track this. `prefix_sharing` is refused at load with `sp_size > 1`, and
+Microbatch-list and `zorro_train_enable` requests ignore it.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 
