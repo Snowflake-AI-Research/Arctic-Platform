@@ -363,7 +363,7 @@ def reconstruct_position_ids_(batch_data: dict) -> None:
     The client may drop ``position_ids`` from the wire payload (they are a derivable
     per-sequence arange) to save serializing/transferring an int64 [B, S] tensor. Here
     we regenerate the exact same values the client would have sent (matching how
-    packing.py recomputes them): position ``p`` for the p-th valid token in each row,
+    the packed layout derives them): position ``p`` for the p-th valid token in each row,
     and 0 at padded positions. Must run before any consumer (reorg/dedup/model).
     """
     attention_mask = batch_data.get("attention_mask")
