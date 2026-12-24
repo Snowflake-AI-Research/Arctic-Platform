@@ -396,6 +396,12 @@ def execute_calls(
                 )
         if sorted(packed) != list(range(len(packed))):
             raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
+        for index in range(len(packed)):
+            # Entering a layout refuses a model that cannot run it (a mixer that cannot continue this shard's shared
+            # roots, a missing router-replay decision, ...); that must be agreed on before any rank's forward.
+            if packed[index].layout is not None:
+                with using_layout(_model(engine), packed[index].layout):
+                    pass
         reduction: PackedLossReduction | None = None
         if loss_object is not None:
             loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
