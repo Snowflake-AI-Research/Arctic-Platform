@@ -804,8 +804,8 @@ class DeepSpeedWorker:
                 f"sequence parallelism (sp_size={self.sp_size}) runs planned calls only; SFT, ZoRRo and "
                 "microbatch-list requests are not supported there yet"
             )
-        if backward and self._accumulation_broken is not None:
-            raise RuntimeError(self._accumulation_broken)
+        if backward:
+            self._agree_not_broken()
         grad_accum_steps = self.engine.gradient_accumulation_steps()
         # H3: list-of-microbatches from the client skips concat→split_dict.
         if isinstance(batch_data, list):
@@ -1237,11 +1237,17 @@ class DeepSpeedWorker:
                 return
             raise
 
+    def _agree_not_broken(self) -> None:
+        """Refuse on every rank when any rank's engine holds partial gradients (see ``_accumulation_broken``)."""
+        from arctic_platform.rl.processors.execute import _agree_no_failure
+
+        error = None if self._accumulation_broken is None else RuntimeError(self._accumulation_broken)
+        _agree_no_failure(error, self._device)
+
     def step(self) -> dict:
         from arctic_platform import sft_profile
 
-        if self._accumulation_broken is not None:
-            raise RuntimeError(self._accumulation_broken)
+        self._agree_not_broken()
         with sft_profile.timed("step"):
             self._engine_step()
             if sft_profile.enabled() and torch.cuda.is_available():
