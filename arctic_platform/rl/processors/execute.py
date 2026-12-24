@@ -284,6 +284,24 @@ def _scatter_rows(
     return batch
 
 
+def reports_call_shares(loss_object: BaseLoss | None) -> bool:
+    """Whether a loss reports each call's share of the request's loss, so the request's loss is their sum.
+
+    A loss that divides by the request's token count itself does (``NORMALIZES_BY_REQUEST_TOKENS``); any other
+    reports a mean over the calls.
+    """
+    return loss_object is not None and NORMALIZES_BY_REQUEST_TOKENS in loss_object.capabilities
+
+
+def sum_loss_metric(metrics: dict, total: float) -> None:
+    """Make an unpaired ``loss`` metric (``trl_grpo``'s) the summed ``total``, in place.
+
+    The server reports it in place of ``avg_loss``; averaging each call's share would shrink it by the call count.
+    """
+    if "loss" in metrics and "loss.sum" not in metrics:
+        metrics["loss"] = total
+
+
 def _agree_no_failure(error: Exception | None, device: torch.device | str) -> None:
     """Raise ``error`` on every rank if any rank holds one, so ranks refuse a request together or not at all.
 
@@ -484,11 +502,9 @@ def execute_calls(
     elif losses:
         # A loss that divides by the request's token count reports each call's share of it; the request's loss is
         # their sum, however many calls a token budget cut. Any other loss reports the calls' mean.
-        shares = loss_object is not None and NORMALIZES_BY_REQUEST_TOKENS in loss_object.capabilities
+        shares = reports_call_shares(loss_object)
         result["avg_loss"] = sum(losses) if shares else sum(losses) / len(losses)
         result["metrics"] = combine_metric_microbatches(metrics)
-        if shares and "loss" in result["metrics"] and "loss.sum" not in result["metrics"]:
-            # An unpaired ``loss`` metric (``trl_grpo``'s) is each call's share too, and the server reports it in
-            # place of ``avg_loss``; averaging the shares would shrink it by the call count.
-            result["metrics"]["loss"] = result["avg_loss"]
+        if shares:
+            sum_loss_metric(result["metrics"], result["avg_loss"])
     return result

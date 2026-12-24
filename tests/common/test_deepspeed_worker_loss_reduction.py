@@ -896,3 +896,55 @@ def test_an_unplanned_sequence_parallel_worker_keeps_the_model_specific_route(mo
     worker._forward_sequence_parallel = lambda batch, backward: routed.append(backward) or {}
     worker.forward_backward(_rows_request(1))
     assert routed == [True]
+
+
+class _SharesLoss(_ShadowSFTLoss):
+    """Reports each call's share of the request's loss, as a loss that divides by the request's token count does."""
+
+    name = "_w10_shares"
+    capabilities = frozenset({"normalizes_by_request_tokens"})
+
+
+def _microbatch_list_request(loss_fn, microbatches=2):
+    request = _rows_request(1)
+    row = request["batch"]
+    request["batch"] = [dict(row) for _ in range(microbatches)]
+    request["processing"] = {"loss_fn": loss_fn, "config": {}}
+    return request
+
+
+def test_the_microbatch_loop_reports_a_share_loss_as_the_sum_of_its_microbatches():
+    from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
+
+    assert _SharesLoss.capabilities == frozenset({NORMALIZES_BY_REQUEST_TOKENS})
+    mean = _worker(_ScoreEngine()).forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))["avg_loss"]
+    total = _worker(_ScoreEngine()).forward_backward(_microbatch_list_request(_SharesLoss.name))["avg_loss"]
+    assert mean != 0 and total == pytest.approx(2 * mean)
+
+
+def test_a_rank_whose_peer_is_broken_refuses_the_step_and_the_microbatch_loop(monkeypatch):
+    from arctic_platform.rl.processors import execute as execute_module
+
+    class Peers:
+        ReduceOp = torch.distributed.ReduceOp
+
+        def is_available(self):
+            return True
+
+        def is_initialized(self):
+            return True
+
+        def get_world_size(self):
+            return 2
+
+        def all_reduce(self, tensor, op=None):
+            tensor.fill_(1)
+
+    monkeypatch.setattr(execute_module, "dist", Peers())
+    worker = _worker(_ScoreEngine())
+    assert worker._accumulation_broken is None
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        worker.step()
+    assert worker.engine.steps == 0
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
