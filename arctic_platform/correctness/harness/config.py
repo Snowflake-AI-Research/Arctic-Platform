@@ -509,7 +509,7 @@ class LoadedConfig:
 
     @property
     def max_tokens_per_mb(self) -> int:
-        """The microbatch token budget this job runs with, resolved by the runtime that owns the default."""
+        """The microbatch token budget the harness plans this job with: the job's ``mb_spec``, else the harness default."""
         from arctic_platform.rl.processors.microbatch import DEFAULT_MAX_TOKENS_PER_MB
 
         return int((self.training.get("mb_spec") or {}).get("max_tokens_per_mb") or DEFAULT_MAX_TOKENS_PER_MB)

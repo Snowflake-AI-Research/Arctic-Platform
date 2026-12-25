@@ -805,6 +805,37 @@ def test_a_microbatch_failing_before_its_backward_leaves_the_boundary_flag_set()
     assert worker.engine.boundaries == [False, True]
 
 
+def _sp_failing_worker(fail_after_backward):
+    worker = _worker(_SPAccumulationEngine())
+    worker.sp_size = 2
+
+    def run(batch, backward):
+        worker.engine.set_gradient_accumulation_boundary(False)
+        if fail_after_backward:
+            worker.engine.backward(worker.engine.parameter * 2)
+        raise RuntimeError("sp failed")
+
+    worker._forward_sequence_parallel = run
+    return worker
+
+
+def test_a_sequence_parallel_failure_before_any_backward_restores_the_boundary_flag():
+    worker = _sp_failing_worker(fail_after_backward=False)
+    with pytest.raises(RuntimeError, match="sp failed"):
+        worker.forward_backward({})
+    assert worker.engine.events == [("boundary", False), ("boundary", True)]
+    assert worker._accumulation_broken is None
+
+
+def test_a_sequence_parallel_failure_after_a_backward_breaks_the_engine():
+    worker = _sp_failing_worker(fail_after_backward=True)
+    with pytest.raises(RuntimeError, match="sp failed"):
+        worker.forward_backward({})
+    assert "partial gradients" in worker._accumulation_broken
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+
+
 class _FailsOnForward(_BoundaryEngine):
     def __init__(self, fail_on):
         super().__init__()
