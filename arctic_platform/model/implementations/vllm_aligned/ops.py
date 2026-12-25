@@ -45,6 +45,11 @@ from dataclasses import dataclass
 import torch
 
 from arctic_platform.inference.vllm.cublaslt_linear import MIN_CUBLASLT_OUTPUT
+from arctic_platform.model.implementations.gpu.action_masks import action_masks_to_lm_head
+from arctic_platform.model.implementations.gpu.action_masks import apply_lm_head_action_masks_
+from arctic_platform.model.implementations.gpu.action_masks import filter_lm_head_action_masks
+from arctic_platform.model.implementations.gpu.action_masks import slice_lm_head_action_masks
+from arctic_platform.model.implementations.gpu.action_masks import validate_action_mask_targets
 
 BATCH_INVARIANT_ENV = "VLLM_BATCH_INVARIANT"
 
@@ -744,8 +749,10 @@ def lm_head_logprobs_kernel(
     vocab_padding: int,
     fp32: bool = False,
     tensor_parallel: int = 1,
+    action_masks=None,
 ) -> torch.Tensor:
-    """The forward of :func:`lm_head_logprobs` without autograd; ``labels`` must be valid token ids."""
+    """The forward of :func:`lm_head_logprobs` without autograd; ``labels`` must be valid token ids and
+    ``action_masks`` in the LM head's form (``action_masks_to_lm_head``)."""
     head = _fp32_logits_linear() if fp32 else _bi_linear
     vocab_size = weight.shape[0]
     padded = _padded_vocab(vocab_size, vocab_padding)
@@ -762,19 +769,28 @@ def lm_head_logprobs_kernel(
         logits = torch.cat([head(hidden[start:stop], shard) for shard in shards], dim=-1)[:, :vocab_size]
         if temperature != 1.0:
             logits = logits.float() / torch.tensor(temperature, dtype=torch.float32, device=logits.device)
+        if action_masks is not None:
+            # The sampler's grammar bitmask: the tokens a constrained position may not take get -inf before the
+            # logprob, as the stock LM head does it (``apply_lm_head_action_masks_``).
+            token_masks = slice_lm_head_action_masks(action_masks, token_start=start, token_end=stop)
+            apply_lm_head_action_masks_(logits, token_masks, token_start=0, vocab_start=0, vocab_end=vocab_size)
+            validate_action_mask_targets(labels[start:stop], token_masks, token_start=start,
+                                         target_logits=logits.gather(1, labels[start:stop, None])[:, 0])  # fmt: skip
         out[start:stop] = _token_logprobs_kernel(logits, labels[start:stop])
     return out
 
 
 class _LMHeadLogprobs(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight, labels, temperature, token_chunk_size, vocab_padding, fp32, tensor_parallel):
+    def forward(ctx, hidden, weight, labels, temperature, token_chunk_size, vocab_padding, fp32, tensor_parallel,
+                action_masks=None):  # fmt: skip
         out = lm_head_logprobs_kernel(hidden, weight, labels, temperature, token_chunk_size, vocab_padding, fp32,
-                                      tensor_parallel)  # fmt: skip
+                                      tensor_parallel, action_masks)  # fmt: skip
         ctx.save_for_backward(hidden, weight, labels)
         ctx.temperature = temperature
         ctx.token_chunk_size = token_chunk_size
         ctx.fp32 = fp32
+        ctx.action_masks = action_masks
         return out
 
     @staticmethod
@@ -787,8 +803,14 @@ class _LMHeadLogprobs(torch.autograd.Function):
         vocab_chunks = [(v, min(v + _LM_HEAD_VOCAB_CHUNK, vocab)) for v in range(0, vocab, _LM_HEAD_VOCAB_CHUNK)]
         grad = grad_out.float()
 
-        def chunk_logits(t0, t1, w):
-            return (hidden[t0:t1].to(compute_dtype) @ w.t()).float().mul_(inv_temperature)
+        token_masks = {t0: slice_lm_head_action_masks(ctx.action_masks, token_start=t0, token_end=t1)
+                       for t0, t1 in token_chunks}  # fmt: skip
+
+        def chunk_logits(t0, t1, w, v0):
+            logits = (hidden[t0:t1].to(compute_dtype) @ w.t()).float().mul_(inv_temperature)
+            apply_lm_head_action_masks_(logits, token_masks[t0], token_start=0, vocab_start=v0,
+                                        vocab_end=v0 + w.shape[0])  # fmt: skip
+            return logits
 
         # Pass 1: each token's logsumexp, one vocabulary slice at a time.
         lse = torch.empty(tokens, dtype=torch.float32, device=hidden.device)
@@ -796,11 +818,14 @@ class _LMHeadLogprobs(torch.autograd.Function):
             running_max = torch.full((t1 - t0,), float("-inf"), dtype=torch.float32, device=hidden.device)
             running_sum = torch.zeros(t1 - t0, dtype=torch.float32, device=hidden.device)
             for v0, v1 in vocab_chunks:
-                logits = chunk_logits(t0, t1, weight[v0:v1].to(compute_dtype))
+                logits = chunk_logits(t0, t1, weight[v0:v1].to(compute_dtype), v0)
                 new_max = torch.maximum(running_max, logits.max(dim=-1).values)
-                running_sum = running_sum * torch.exp(running_max - new_max) + torch.exp(
-                    logits - new_max[:, None]
-                ).sum(dim=-1)
+                # A row the action mask has kept out of every slice so far is still -inf: shift it by 0, not by
+                # -inf, whose difference with itself is NaN. Every other row shifts by its running max as before.
+                shift = torch.where(torch.isinf(new_max), torch.zeros_like(new_max), new_max)
+                running_sum = running_sum * torch.exp(running_max - shift) + torch.exp(logits - shift[:, None]).sum(
+                    dim=-1
+                )
                 running_max = new_max
             lse[t0:t1] = running_max + torch.log(running_sum)
 
@@ -811,7 +836,7 @@ class _LMHeadLogprobs(torch.autograd.Function):
             w = weight[v0:v1].to(compute_dtype)
             grad_w = torch.zeros(w.shape, dtype=torch.float32, device=weight.device)
             for t0, t1 in token_chunks:
-                grad_logits = torch.exp(chunk_logits(t0, t1, w) - lse[t0:t1, None]).mul_(-grad[t0:t1, None])
+                grad_logits = torch.exp(chunk_logits(t0, t1, w, v0) - lse[t0:t1, None]).mul_(-grad[t0:t1, None])
                 local = labels[t0:t1] - v0
                 rows = torch.nonzero((local >= 0) & (local < v1 - v0), as_tuple=True)[0]
                 grad_logits[rows, local[rows]] += grad[t0:t1][rows]
@@ -819,7 +844,7 @@ class _LMHeadLogprobs(torch.autograd.Function):
                 grad_hidden[t0:t1] += (grad_logits @ w).float()
                 grad_w += (grad_logits.t() @ hidden[t0:t1].to(compute_dtype)).float()
             grad_weight[v0:v1] = grad_w.to(weight.dtype)
-        return grad_hidden.to(hidden.dtype), grad_weight, None, None, None, None, None, None
+        return grad_hidden.to(hidden.dtype), grad_weight, None, None, None, None, None, None, None
 
 
 def lm_head_logprobs(
@@ -832,6 +857,7 @@ def lm_head_logprobs(
     vocab_padding: int = 64,
     fp32: bool = False,
     tensor_parallel: int = 1,
+    action_masks: dict | None = None,
 ) -> torch.Tensor:
     """Log-probability of ``labels`` (``[tokens]``) under the logits of ``hidden`` (``[tokens, hidden]``).
 
@@ -844,11 +870,19 @@ def lm_head_logprobs(
     vLLM's batch-invariant persistent matmul, as the sampler's fp32 LM head does in batch-invariant mode
     (:mod:`arctic_platform.inference.vllm.batch_invariant_fp32_logits`), and takes the gradient in fp32. At
     ``tensor_parallel`` > 1 the logits are the ranks' matmuls over their slices of the padded vocabulary, gathered.
+
+    ``action_masks`` (the trainer's packed form, its positions those of ``labels``) are the sampler's grammar
+    constraints, applied as the stock LM head applies them: a constrained position's disallowed tokens get -inf
+    logits before the logprob and its gradient, a label the mask rejects is an error, and the constraints at -100
+    labels are dropped.
     """
     ignored = labels == -100
     safe_labels = labels.masked_fill(ignored, 0).to(torch.long)
+    masks = filter_lm_head_action_masks(action_masks_to_lm_head(action_masks, device=hidden.device), ~ignored)
+    if masks is not None and not masks.has_constraints:
+        masks = None
     logprobs = _LMHeadLogprobs.apply(
         hidden, weight, safe_labels, float(temperature), int(token_chunk_size), int(vocab_padding), bool(fp32),
-        int(tensor_parallel),
+        int(tensor_parallel), masks,
     )  # fmt: skip
     return logprobs.masked_fill(ignored, 0.0)
