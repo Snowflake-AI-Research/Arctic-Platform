@@ -686,7 +686,7 @@ repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
 (`training_config`, then `ds_worker_config`), else the request's
 `meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else
 none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
-The calls accumulate into the next `step()`. A request with
+The calls accumulate into the next `step()`, with no `engine.step()` between them (the microbatch loop steps between microbatches). A request with
 `zorro_train_enable`, an SFT loss, or a list of microbatches keeps the worker's
 `gradient_accumulation_steps` loop and ignores the token budget. A request's `max_token_len_per_gpu` therefore sets the number of calls, for a
 `ratio_mask_rebalance` job as for any other.
@@ -698,7 +698,7 @@ before dispatch. With no token budget, the same loss is also refused on a `fwd_b
 `gradient_accumulation_steps` (it runs padding calls, which would weigh its rows unevenly against a fuller shard's); the
 server refuses it before dispatch too.
 `verl_grpo` runs `token-mean` and `seq-mean-token-sum` on planned calls and refuses `seq-mean-token-mean` and
-`seq-mean-token-sum-norm`, which a packed call cannot compute from its own tokens; a sharing layout supports `token-mean`
+`seq-mean-token-sum-norm`, which a packed call (or a microbatch of the `gradient_accumulation_steps` loop) cannot compute from its own tokens; a sharing layout supports `token-mean`
 only, and a loss that refuses a sharing layout does so before the first forward. `grpo` and `ap_grpo` refuse one for
 ratio masks, ECHO, sequence-level importance sampling or any other aggregation mode; `verl_grpo` for any mode but `token-mean`.
 A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls' shares of the
@@ -716,7 +716,7 @@ Sharing is token-mean only.
 A planned request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
 `gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a failure comes after any microbatch's backward has started (the loop watches the engine's `backward`); a failure before every backward restores the boundary flag instead. `prefix_sharing` is refused at load with `sp_size > 1`, and
-SFT, microbatch-list and `zorro_train_enable` requests ignore it.
+SFT and microbatch-list requests ignore it, and a `zorro_train_enable` request is refused with it.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 

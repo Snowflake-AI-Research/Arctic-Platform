@@ -27,6 +27,7 @@ import time
 from copy import deepcopy
 from types import MappingProxyType
 from typing import Any
+from typing import Callable
 from typing import Mapping
 
 import deepspeed
@@ -116,32 +117,45 @@ def _prefix_sharing_flag(ds_worker_config: dict) -> bool:
 
 class _BackwardWatch:
     started = False
+    boundary_lowered = False
 
 
 @contextlib.contextmanager
 def _watch_backward(engine):
-    """Yield an object whose ``started`` turns True when ``engine.backward`` is first called inside the block.
+    """Yield an object that records, inside the block, the first ``engine.backward`` call and any boundary lowering.
 
-    The microbatch loop's backwards run inside ``run_pipeline``, ``run_sft_pipeline`` and
-    ``apply_packed_loss_reduction``; watching the engine tells whether any gradient has started to accumulate
-    wherever the failure came from.
+    ``started`` turns True when ``engine.backward`` is first called; ``boundary_lowered`` when
+    ``engine.set_gradient_accumulation_boundary(False)`` is. The gradient-accumulation loops run their backwards
+    inside ``run_pipeline``, ``run_sft_pipeline``, ``apply_packed_loss_reduction`` and the sequence-parallel adapter;
+    watching the engine tells whether any gradient has started to accumulate, and whether the boundary flag needs
+    putting back, wherever the failure came from.
     """
     watch = _BackwardWatch()
-    original = engine.backward
-    had_own = "backward" in vars(engine)
+    names = [name for name in ("backward", "set_gradient_accumulation_boundary") if hasattr(engine, name)]
+    originals = {name: getattr(engine, name) for name in names}
+    had_own = {name: name in vars(engine) for name in names}
 
-    def watched(*args, **kwargs):
+    def watched_backward(*args, **kwargs):
         watch.started = True
-        return original(*args, **kwargs)
+        return originals["backward"](*args, **kwargs)
 
-    engine.backward = watched
+    def watched_boundary(value, *args, **kwargs):
+        if not value:
+            watch.boundary_lowered = True
+        return originals["set_gradient_accumulation_boundary"](value, *args, **kwargs)
+
+    if "backward" in names:
+        engine.backward = watched_backward
+    if "set_gradient_accumulation_boundary" in names:
+        engine.set_gradient_accumulation_boundary = watched_boundary
     try:
         yield watch
     finally:
-        if had_own:
-            engine.backward = original
-        else:
-            del engine.backward
+        for name in names:
+            if had_own[name]:
+                setattr(engine, name, originals[name])
+            else:
+                delattr(engine, name)
 
 
 def _job_max_tokens_per_mb(job_config: dict) -> Any:
@@ -664,7 +678,7 @@ class DeepSpeedWorker:
         # torch.autograd.set_detect_anomaly(True)
 
         if self.sp_size > 1:
-            return self._forward_sequence_parallel(batch, backward)
+            return self._guard_accumulation(backward, lambda: self._forward_sequence_parallel(batch, backward))
         pr0(f"_forward_maybe_backward mode: {backward=}")
         PROFILE = False
         # if backward:
@@ -778,18 +792,29 @@ class DeepSpeedWorker:
         A failure once any microbatch's backward has started leaves partial gradients, so it breaks the engine as on
         the planned path; one before every backward leaves it usable, with the boundary flag a step() expects.
         """
+        return self._guard_accumulation(
+            backward, lambda: self._microbatch_loop(tag, args, batch_data, meta_data, processing, backward, *rest)
+        )
+
+    def _guard_accumulation(self, backward: bool, run: Callable[[], dict]) -> dict:
+        """Run a gradient-accumulation request, keeping the engine's accumulation state honest if it fails.
+
+        A failure once any backward has started leaves partial gradients, so it breaks the engine as on the planned
+        path; one before every backward leaves it usable, with the boundary flag a step() expects. Peers' broken
+        engines are refused first, on every rank together.
+        """
         if backward:
             self._agree_not_broken()
         with _watch_backward(self.engine) as watch:
             try:
-                return self._microbatch_loop(tag, args, batch_data, meta_data, processing, backward, *rest)
+                return run()
             except BaseException as err:
                 if backward and watch.started:
                     self._accumulation_broken = (
                         f"a forward_backward failed after its gradients started to accumulate ({type(err).__name__}: "
                         f"{err}); this engine holds partial gradients, so reload the job"
                     )
-                elif backward and hasattr(self.engine, "set_gradient_accumulation_boundary"):
+                elif backward and watch.boundary_lowered:
                     # Nothing has accumulated; a non-boundary flag left behind would make the next step() skip the
                     # optimizer update without an error.
                     self.engine.set_gradient_accumulation_boundary(True)
