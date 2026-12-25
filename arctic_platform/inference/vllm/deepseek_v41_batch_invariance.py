@@ -29,7 +29,8 @@ specialized decode kernels, the token-sharded fused projection and the fused MQA
 * the sparse indexer's top-k. Its kernels (cooperative, persistent or per-row, picked by row count) keep different
   entries among those tied at the k-th score (a repeated passage gives identical compressed keys), and emit the
   selected entries in another order, which the sparse attention accumulates them in. Here every top-k keeps the
-  highest scores with ties to the lower position, in ascending position order (``stable_topk``);
+  highest scores with ties to the lower position, in ascending position order (``stable_topk``; serving with the
+  sampler kernels, vLLM's kernel followed by ``settle_topk_ties``, which gives the same entries);
 * the decode attention (Hopper's sparse MLA) splits each token's keys over as many CTAs as fill the GPU for the
   step's number of tokens, then merges the partials. Here every token's keys take ``DECODE_SPLITS`` CTAs;
 * the decoder's bounded replay: in an eager prefill step the layers after the last KV source layer run only on each
@@ -50,7 +51,7 @@ from typing import Any
 
 ENV_VAR = "ARCTIC_DEEPSEEK_V41_BATCH_INVARIANT"
 # "0" keeps the kernels a trainer-side replica reproduces (vLLM's batch-invariant custom all-reduce, Triton router
-# and grouped wo_a matmuls) instead of the faster batch-invariant ones the rescoring sampler takes.
+# and grouped wo_a matmuls, the sorting top-k) instead of the faster batch-invariant ones the rescoring sampler takes.
 SAMPLER_KERNELS_ENV_VAR = "ARCTIC_DEEPSEEK_V41_SAMPLER_KERNELS"
 # The model's attention backends on Hopper: vLLM refuses batch invariance for the unvalidated ones.
 BACKENDS = frozenset(
@@ -100,16 +101,94 @@ def stable_topk(logits: Any, row_starts: Any, row_ends: Any, topk_indices: Any, 
         out[:, :k] = torch.where(chosen == top, -1, chosen - starts).to(out.dtype)
 
 
+_TIE_KERNEL: dict[str, Any] = {}
+
+
+def _tie_kernel() -> Any:
+    if "kernel" in _TIE_KERNEL:
+        return _TIE_KERNEL["kernel"]
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(logits, logits_stride, starts, ends, indices, indices_stride, width, HAS_STARTS: tl.constexpr,
+               K: tl.constexpr, PADDED_K: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+        row = tl.program_id(0)
+        start = tl.load(starts + row).to(tl.int64) if HAS_STARTS else 0
+        end = tl.minimum(tl.load(ends + row).to(tl.int64), width)
+        lowest = -3.4028234663852886e38
+        row_logits = logits + row * logits_stride
+        row_indices = indices + row * indices_stride
+        slot = tl.arange(0, PADDED_K)
+        chosen = tl.load(row_indices + slot, mask=slot < K, other=-1)
+        # Bounds hold for any exact top-k; they keep warm-up runs on unwritten buffers in range.
+        picked = (chosen >= 0) & (chosen < end - start)
+        value = tl.load(row_logits + start + chosen, mask=picked, other=float("inf")).to(tl.float32)
+        value = tl.maximum(value, lowest)
+        threshold = tl.min(tl.where(picked, value, float("inf")), axis=0)
+        room = tl.sum((picked & (value == threshold)).to(tl.int32), axis=0)
+        kept = 0
+        tied_seen = 0
+        for lo in range(start, end, BLOCK):
+            column = lo + tl.arange(0, BLOCK)
+            inside = column < end
+            x = tl.maximum(tl.load(row_logits + column, mask=inside, other=float("-inf")).to(tl.float32), lowest)
+            tied = inside & (x == threshold)
+            keep = (inside & (x > threshold)) | (tied & (tied_seen + tl.cumsum(tied.to(tl.int32), axis=0) <= room))
+            position = kept + tl.cumsum(keep.to(tl.int32), axis=0) - 1
+            tl.store(row_indices + position, (column - start).to(tl.int32), mask=keep & (position < K))
+            kept += tl.sum(keep.to(tl.int32), axis=0)
+            tied_seen += tl.sum(tied.to(tl.int32), axis=0)
+        tl.store(row_indices + slot, tl.full((PADDED_K,), -1, tl.int32), mask=(slot < K) & (slot >= kept))
+
+    _TIE_KERNEL["kernel"] = kernel
+    return kernel
+
+
+def settle_topk_ties(logits: Any, row_starts: Any, row_ends: Any, topk_indices: Any, topk_tokens: int) -> None:
+    """Turn any exact top-k in ``topk_indices`` (row-relative, ``-1`` past the row's length, in any order, ties at the
+    k-th score kept arbitrarily) into ``stable_topk``'s: the same threshold, ties to the lower column, ascending.
+
+    The k-th score and how many of the chosen sit at it do not depend on which tied entries a kernel kept, so one pass
+    over each row in column order rebuilds the set without sorting."""
+    import triton
+
+    rows, width = logits.shape
+    if rows == 0:
+        return
+    assert logits.stride(1) == 1 and topk_indices.stride(1) == 1 and topk_indices.dtype.itemsize == 4
+    k = min(topk_tokens, topk_indices.shape[1])
+    _tie_kernel()[(rows,)](
+        logits, logits.stride(0), row_ends if row_starts is None else row_starts, row_ends, topk_indices,
+        topk_indices.stride(0), width, HAS_STARTS=row_starts is not None, K=k, PADDED_K=triton.next_power_of_2(k),
+        BLOCK=1024, num_warps=4,
+    )  # fmt: skip
+
+
+# vLLM's top-k methods, kept when the patch replaces them.
+_STOCK_TOPK: dict[str, Any] = {}
+
+
 def _forward_prefill(self: Any, logits: Any, row_starts: Any, row_ends: Any, topk_indices: Any,
                      topk_tokens: int) -> None:  # fmt: skip
-    """``SparseIndexerTopk.forward_prefill`` on ``stable_topk``."""
+    """``SparseIndexerTopk.forward_prefill`` on ``stable_topk`` (serving DeepSeek-V4.1 with the sampler kernels: vLLM's
+    kernel, then ``settle_topk_ties``)."""
+    if _SERVING["deepseek_v41"] and _SAMPLER_KERNELS["on"]:
+        _STOCK_TOPK["prefill"](self, logits, row_starts, row_ends, topk_indices, topk_tokens)
+        settle_topk_ties(logits, row_starts, row_ends, topk_indices, topk_tokens)
+        return
     stable_topk(logits, row_starts, row_ends, topk_indices, topk_tokens)
 
 
 def _forward_decode(self: Any, logits: Any, seq_lens: Any, next_n: int, topk_indices: Any, topk_tokens: int,
                     max_seq_len: int) -> None:  # fmt: skip
-    """``SparseIndexerTopk.forward`` (the decode top-k) on ``stable_topk``."""
-    stable_topk(logits, None, self._row_ends(seq_lens, next_n, logits.shape[0]), topk_indices, topk_tokens)
+    """``SparseIndexerTopk.forward`` (the decode top-k) on ``stable_topk``, or as ``_forward_prefill``."""
+    row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
+    if _SERVING["deepseek_v41"] and _SAMPLER_KERNELS["on"]:
+        _STOCK_TOPK["decode"](self, logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len)
+        settle_topk_ties(logits, None, row_ends, topk_indices, topk_tokens)
+        return
+    stable_topk(logits, None, row_ends, topk_indices, topk_tokens)
 
 
 def sort_topk_indices(indices: Any) -> None:
@@ -167,6 +246,9 @@ def pin_deepseek_v41_kernels() -> None:
     from vllm.model_executor.layers import indexer_topk
 
     attention.DeepseekV4Attention._sparse_indexer_and_attn = _sparse_indexer_and_attn
+    if indexer_topk.SparseIndexerTopk.forward is not _forward_decode:
+        _STOCK_TOPK["prefill"] = indexer_topk.SparseIndexerTopk.forward_prefill
+        _STOCK_TOPK["decode"] = indexer_topk.SparseIndexerTopk.forward
     indexer_topk.SparseIndexerTopk.forward_prefill = _forward_prefill
     indexer_topk.SparseIndexerTopk.forward = _forward_decode
     _pin_decode_splits()
@@ -196,6 +278,7 @@ def _experts_without_lora() -> None:
 
 # Set once a DeepSeek-V4.1 model is built in this process: the opt-in's env var reaches every aligned sampler.
 _SERVING = {"deepseek_v41": False}
+_SAMPLER_KERNELS = {"on": False}
 
 
 def _multimem_all_reduce(comm: Any, input_: Any) -> Any:
@@ -321,6 +404,7 @@ def ensure_deepseek_v41_batch_invariance() -> None:
         pin_deepseek_v41_kernels()
         _experts_without_lora()
         if os.environ.get(SAMPLER_KERNELS_ENV_VAR, "1") == "1":
+            _SAMPLER_KERNELS["on"] = True
             _serve_multimem_all_reduce()
             _serve_cublaslt_matmuls()
     except ImportError:

@@ -61,6 +61,12 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
 
     monkeypatch.setattr(GateLinear, "forward", GateLinear.forward)
     monkeypatch.setattr(o_proj, "deep_gemm_fp8_o_proj", o_proj.deep_gemm_fp8_o_proj)
+    from vllm.model_executor.layers import indexer_topk
+
+    monkeypatch.setattr(indexer_topk.SparseIndexerTopk, "forward", indexer_topk.SparseIndexerTopk.forward)
+    monkeypatch.setattr(indexer_topk.SparseIndexerTopk, "forward_prefill",
+                        indexer_topk.SparseIndexerTopk.forward_prefill)  # fmt: skip
+    monkeypatch.setitem(deepseek._SAMPLER_KERNELS, "on", False)
     monkeypatch.setattr(AttentionBackend, "supports_batch_invariance", AttentionBackend.supports_batch_invariance)
     deepseek.ensure_deepseek_v41_batch_invariance()
     assert attention.DeepseekV4Attention._sparse_indexer_and_attn is deepseek._sparse_indexer_and_attn
@@ -70,6 +76,9 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
     assert getattr(cuda_communicator.CudaCommunicator.all_reduce, "_arctic_multimem", False)
     assert getattr(GateLinear.forward, "_arctic_cublaslt", False)
     assert o_proj.deep_gemm_fp8_o_proj.__module__ == deepseek.__name__
+    assert deepseek._SAMPLER_KERNELS["on"]
+    assert deepseek._STOCK_TOPK["decode"] is not deepseek._forward_decode
+    assert indexer_topk.SparseIndexerTopk.forward is deepseek._forward_decode
 
     class SparseSwa(AttentionBackend):
         @staticmethod
@@ -117,3 +126,45 @@ def test_a_masked_candidate_inside_the_row_outranks_columns_outside_it():
     inf = float("inf")
     logits = [[1.0, 2.0, -inf, 0.5, 3.0]]
     assert _stable_topk(logits, [2], [4], 2) == [[0, 1, -1, -1]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel")
+@pytest.mark.parametrize("with_starts", [False, True])
+def test_settling_any_exact_topk_gives_the_stable_one(with_starts):
+    pytest.importorskip("triton")
+    g = torch.Generator(device="cuda").manual_seed(0)
+    rows, columns, k = 64, 3000, 512
+    logits = (torch.randn(rows, columns, device="cuda", generator=g) * 2).round() / 2
+    logits[torch.rand(rows, columns, device="cuda", generator=g) < 0.02] = float("-inf")
+    ends = torch.randint(0, columns + 1, (rows,), device="cuda", generator=g, dtype=torch.int32)
+    starts = (torch.rand(rows, device="cuda", generator=g) * ends.float()).int() if with_starts else None
+    want = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+    deepseek.stable_topk(logits, starts, ends, want, k)
+
+    begin = torch.zeros_like(ends) if starts is None else starts
+    column = torch.arange(columns, device="cuda")
+    inside = (column >= begin[:, None]) & (column < ends[:, None])
+    scores = logits.clamp(min=torch.finfo(torch.float32).min).masked_fill(~inside, float("-inf")).double()
+    # Another exact top-k: ties broken at random, entries in random order.
+    noise = torch.rand(rows, columns, device="cuda", generator=g, dtype=torch.float64) * 1e-60
+    order = torch.sort(scores + noise, dim=1, descending=True, stable=True).indices[:, :k]
+    length = (ends - begin)[:, None].clamp(max=k)
+    got = torch.where(torch.arange(k, device="cuda") < length, order - begin[:, None], -1)
+    got = got.gather(1, torch.argsort(torch.rand(rows, k, device="cuda", generator=g), dim=1)).int()
+    assert not torch.equal(got, want)
+
+    deepseek.settle_topk_ties(logits, starts, ends, got, k)
+    assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel")
+def test_settling_an_unwritten_buffer_stays_in_bounds():
+    pytest.importorskip("triton")
+    rows, columns, k = 8, 700, 512
+    logits = torch.zeros(rows, columns, device="cuda")
+    ends = torch.full((rows,), columns, dtype=torch.int32, device="cuda")
+    buffer = torch.full((rows, k + 4), 7, dtype=torch.int32, device="cuda")
+    buffer[:, :k] = torch.randint(-(2**31), 2**31 - 1, (rows, k), device="cuda", dtype=torch.int32)
+    deepseek.settle_topk_ties(logits, None, ends, buffer[:, :k], k)
+    torch.cuda.synchronize()
+    assert (buffer[:, :k] >= -1).all() and (buffer[:, :k] < columns).all() and (buffer[:, k:] == 7).all()
