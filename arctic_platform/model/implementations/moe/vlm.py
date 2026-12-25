@@ -5,6 +5,7 @@ Central registry for VLM model families. On the DSS text-only path only
 registry and helpers are kept for parity with prime-rl.
 """
 
+import sys
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -268,6 +269,57 @@ def keep_attention_local_in(vision_encoder: nn.Module) -> None:
         return None
 
     vision_encoder.register_forward_pre_hook(install, with_kwargs=True)
+
+
+# Transformers vision towers that vLLM serves with its Qwen3-VL vision transformer, which resamples the learned
+# position table in the table's dtype. Each calls ``get_vision_interpolation_indices_and_weights`` from its forward
+# with the arguments ``interpolate_position_embeddings_in_table_dtype`` passes; other towers that use the helper pass
+# their own grids and merge sizes.
+_TABLE_DTYPE_INTERPOLATION_TOWERS = frozenset(
+    {
+        "Qwen3VLVisionModel",
+        "Qwen3VLMoeVisionModel",
+        "Qwen3_5VisionModel",
+        "Qwen3_5MoeVisionModel",
+        "Qwen4ExpVisionModel",
+    }
+)
+
+
+def interpolate_position_embeddings_in_table_dtype(vision_encoder: nn.Module) -> None:
+    """Resample ``vision_encoder``'s learned position table in the table's dtype, as vLLM's sampler does.
+
+    Qwen-VL towers resample the table to each image's patch grid with Transformers'
+    ``get_vision_interpolation_indices_and_weights``, whose weights are fp32: the weighted sum then runs in fp32 and
+    is rounded once. vLLM casts the weights to the table's dtype and sums in it, so under bf16 a trained patch got a
+    different position embedding than the sampler gave the same patch. Before each call the tower is given the
+    helper's own indices with the weights cast to the table's dtype, through the ``interp_indices`` /
+    ``interp_weights`` keywords the helper reads, and its forward then does vLLM's products and sum. Towers outside
+    ``_TABLE_DTYPE_INTERPOLATION_TOWERS`` are left as they are.
+    """
+    tower = next((c for c in type(vision_encoder).__mro__ if c.__name__ in _TABLE_DTYPE_INTERPOLATION_TOWERS), None)
+    modeling = sys.modules.get(tower.__module__) if tower is not None else None
+    interpolation = getattr(modeling, "get_vision_interpolation_indices_and_weights", None)
+    if interpolation is None or not isinstance(getattr(vision_encoder, "pos_embed", None), nn.Embedding):
+        return
+
+    def cast_interpolation_weights(module, args, kwargs):
+        if "interp_indices" in kwargs or "interp_weights" in kwargs:
+            return None
+        grid_thw = kwargs.get("grid_thw", args[1] if len(args) > 1 else None)
+        if grid_thw is None:
+            return None
+        indices, weights = interpolation(
+            grid_thw,
+            num_grid_per_side=module.num_grid_per_side,
+            mode=module.interpolation_mode,
+            align_corners=module.interpolation_align_corners,
+            spatial_merge_size=module.config.spatial_merge_size,
+        )
+        weights = weights.to(module.pos_embed.weight.dtype)
+        return args, {**kwargs, "interp_indices": indices, "interp_weights": weights}
+
+    vision_encoder.register_forward_pre_hook(cast_interpolation_weights, with_kwargs=True)
 
 
 # Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.
