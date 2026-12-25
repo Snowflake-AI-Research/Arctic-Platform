@@ -28,7 +28,8 @@ loss unscaled, the reported loss is the calls' mean, and metrics combine as micr
 fixed call count. A loss that divides by the request's token count itself (``verl_grpo``, ``trl_grpo``, ``sft_ce``,
 which declare ``NORMALIZES_BY_REQUEST_TOKENS``) reports each call's share of the request's loss, so its reported loss
 is their sum, however many calls a token budget cuts. Any other such loss is refused when a token budget cuts the
-calls, since its gradient would then grow with a call count that changes from step to step.
+calls, since its gradient would then grow with a call count that changes from step to step, and on an unbudgeted shard
+that runs padding calls, since its rows would weigh unevenly against a fuller shard's.
 
 Refusals that depend on one shard's data are agreed across ranks (:func:`agree_no_failure`): before the first
 forward, and after each call's forward and loss, so a rank that refuses never leaves its peers in a collective.
@@ -204,8 +205,8 @@ def pack_call(
     The layout shares the call's planned groups; a call that would pack more tokens than its plan billed (a shared
     group whose replayed routes disagree is unshared by the layout) is refused. Its positions replace the batch's,
     and ``cu_seqlens`` are its
-    attention segments; under sharing those are not loss rows, which is why sharing is token-mean only until the
-    loss PR. A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
+    attention segments; under sharing those are not loss rows, which is why a loss that totals per sequence refuses a
+    sharing layout. A batch without ``routed_experts`` declares that this call replays no routes. ``row_action_masks`` is
     the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
     batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
     :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).

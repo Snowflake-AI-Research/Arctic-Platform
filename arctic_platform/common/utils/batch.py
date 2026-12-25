@@ -497,6 +497,9 @@ def _split_batch(
     if zorro_train_enable is not None and not isinstance(zorro_train_enable, bool):
         raise ValueError(f"meta zorro_train_enable must be a bool, got {zorro_train_enable!r}")
 
+    if zorro_train_enable is True and call_plan is not None and call_plan.prefix_sharing:
+        raise ValueError("a prefix_sharing job shares prefixes itself; do not send zorro_train_enable")
+
     if isinstance(batch_data, list):
         if not batch_data:
             raise ValueError("batch microbatch list is empty")
@@ -525,9 +528,7 @@ def _split_batch(
     from arctic_platform.common.call_plan import request_prompt_group_ids
     from arctic_platform.common.utils.balanced_batch import assign_balanced_batch
 
-    if meta_data.get("zorro_train_enable") is True:
-        if call_plan is not None and call_plan.prefix_sharing:
-            raise ValueError("a prefix_sharing job shares prefixes itself; do not send zorro_train_enable")
+    if zorro_train_enable is True:
         call_plan = None
     group_ids = batch_data.get("prompt_group_ids")
     if (
