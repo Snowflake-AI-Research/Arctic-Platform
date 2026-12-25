@@ -24,6 +24,14 @@ import torch
 VOCAB, HIDDEN = 100, 8
 
 
+@pytest.fixture(autouse=True)
+def _default_triton_linears(monkeypatch):
+    """These CPU checks patch the Triton-matmul path; a Hugging Face matching load elsewhere sets ``ops.CUBLASLT_ENV``."""
+    from arctic_platform.model.implementations.vllm_aligned import ops
+
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
+
+
 def _cpu_kernels(ops, patch=setattr) -> None:
     patch(ops, "_batch_invariant", lambda: types.SimpleNamespace(linear_batch_invariant=lambda x, w: x @ w.t()))
     patch(ops, "_token_logprobs_kernel",
