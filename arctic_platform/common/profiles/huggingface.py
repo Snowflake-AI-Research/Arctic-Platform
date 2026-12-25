@@ -56,6 +56,7 @@ def register(registry: Registry) -> None:
             "lm_head.vocab_chunk_size",
             "numerics.fp32_parity",
             "numerics.fp32_residual",
+            "numerics.fp32_vision",
             "liger",
             "attention.backend",
             "compile.fullgraph",

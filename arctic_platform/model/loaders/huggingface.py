@@ -70,6 +70,17 @@ class HuggingfaceOptions(BaseModel):
         ),
     )
 
+    fp32_vision: bool = Field(
+        False,
+        description=(
+            "Run the frozen vision tower of a Qwen-VL model (the media model types, e.g. Qwen3.8-27B) in fp32 and"
+            " return its embeddings in the training dtype, to match a sampler started with ARCTIC_FP32_VISION=1. The"
+            " tower is cast in place at the first media forward (twice the tower's bf16 weight memory); a model"
+            " without a vision tower, a tower ARCTIC_FP32_VISION does not cover on the sampler (only Qwen3-VL and"
+            " Qwen3.5 towers), a tower that trains, or one ZeRO-3 partitions, is refused."
+        ),
+    )
+
     @model_validator(mode="after")
     def _fp32_residual_needs_fp32_parity(self) -> HuggingfaceOptions:
         if self.fp32_residual and not self.fp32_parity:
@@ -234,6 +245,9 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         # Flash Attention cannot preserve Gemma3's bidirectional image mask.
         assert isinstance(attn_implementation, str)
         attn_implementation = {"": "sdpa", "text_config": attn_implementation, "vision_config": "sdpa"}
+    elif options.fp32_vision and isinstance(attn_implementation, str) and attn_implementation.startswith("flash_"):
+        # Flash attention takes no fp32 inputs, and fp32_vision runs the vision tower in fp32 with autocast off.
+        attn_implementation = {"": "sdpa", "text_config": attn_implementation, "vision_config": "sdpa"}
     model = model_cls.from_pretrained(
         ctx.spec.model_path_or_name,
         attn_implementation=attn_implementation,
@@ -243,6 +257,10 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
     if gemma3_text_flash:
         model.model.register_forward_pre_hook(_reject_gemma3_flash_media, with_kwargs=True)
     _attach_vlm_media_support(model)
+    if options.fp32_vision:
+        from arctic_platform.model.implementations.moe.vlm import run_frozen_vision_in_fp32
+
+        run_frozen_vision_in_fp32(model)
     if model.config.model_type == "qwen3":
         from transformers.loss.loss_utils import ForCausalLMLoss
 

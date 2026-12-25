@@ -5,6 +5,7 @@ Central registry for VLM model families. On the DSS text-only path only
 registry and helpers are kept for parity with prime-rl.
 """
 
+import contextlib
 import sys
 import weakref
 from collections.abc import Mapping
@@ -320,6 +321,113 @@ def interpolate_position_embeddings_in_table_dtype(vision_encoder: nn.Module) ->
         return args, {**kwargs, "interp_indices": indices, "interp_weights": weights}
 
     vision_encoder.register_forward_pre_hook(cast_interpolation_weights, with_kwargs=True)
+
+
+def cast_frozen_vision_to_fp32(vision_encoder: nn.Module) -> None:
+    """``fp32_vision``'s cast: a frozen vision tower to fp32 in place, once; a trainable or ZeRO-3 tower is refused.
+
+    The one cast both trainer halves use (qwen4_exp's ``Qwen4ExpModelPrimeRL`` and ``run_frozen_vision_in_fp32``). It
+    decides on the parameters themselves, so a tower whose weights were reloaded in bf16 is cast again.
+    """
+    parameters = list(vision_encoder.parameters())
+    trainable = [name for name, parameter in vision_encoder.named_parameters() if parameter.requires_grad]
+    if trainable:
+        raise ValueError(
+            f"fp32_vision runs a frozen vision tower in fp32, but {len(trainable)} of its parameters train "
+            f"(e.g. {trainable[0]!r}); the optimizer holds them in the training dtype"
+        )
+    if any(hasattr(parameter, "ds_id") for parameter in parameters):
+        raise ValueError("fp32_vision cannot cast a vision tower whose parameters ZeRO-3 partitions")
+    refuse_quantized_vision(vision_encoder, "fp32_vision")
+    if all(parameter.dtype == torch.float32 for parameter in parameters):
+        return
+    vision_encoder.float()
+
+
+FLOAT_VISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def refuse_quantized_vision(vision_encoder: nn.Module, switch: str) -> None:
+    """Refuse a quantized vision tower before an fp32 cast: ``.float()`` would widen float8 weights and their scales
+    as if they were values. A tower is quantized when one of its modules carries a quantization method other than the
+    unquantized one, or one of its parameters or buffers is not bf16, fp16 or fp32."""
+    for name, module in vision_encoder.named_modules():
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None and type(quant_method).__name__ != "UnquantizedLinearMethod":
+            raise ValueError(
+                f"{switch} cannot run a quantized vision tower in fp32: {name or type(module).__name__} uses "
+                f"{type(quant_method).__name__}"
+            )
+    tensors = list(vision_encoder.named_parameters()) + [
+        (name, buffer) for name, buffer in vision_encoder.named_buffers() if buffer.is_floating_point()
+    ]
+    for name, tensor in tensors:
+        if tensor.dtype not in FLOAT_VISION_DTYPES:
+            raise ValueError(
+                f"{switch} cannot run a quantized vision tower in fp32: {name} is {tensor.dtype}, not bf16, fp16 or "
+                f"fp32"
+            )
+
+
+@contextlib.contextmanager
+def fp32_vision_precision(device_type: str):
+    """The fp32 vision forward in true fp32: autocast off, and neither cuDNN (the patch-embed ``Conv3d``) nor cuBLAS
+    matmuls in TF32. A training job leaves cuDNN TF32 on (PyTorch's default), while vLLM's fp32 tower runs its patch
+    embedding as a linear at the highest precision; both settings come back as they were after the forward."""
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    matmul_precision = torch.get_float32_matmul_precision()
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
+    try:
+        with torch.autocast(device_type=device_type, enabled=False):
+            yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
+        torch.set_float32_matmul_precision(matmul_precision)
+
+
+# The Transformers vision towers whose vLLM counterpart is Qwen3_VisionTransformer, the one tower ARCTIC_FP32_VISION
+# patches (vLLM's qwen3_vl, qwen3_vl_moe and qwen3_5 models): fp32 on the trainer alone would widen the gap.
+FP32_VISION_TOWERS = frozenset(
+    {"Qwen3VLVisionModel", "Qwen3VLMoeVisionModel", "Qwen3_5VisionModel", "Qwen3_5MoeVisionModel"}
+)
+
+
+def run_frozen_vision_in_fp32(model: nn.Module) -> None:
+    """Run a loaded Transformers VLM's frozen vision tower in fp32, as the sampler's ``ARCTIC_FP32_VISION`` does.
+
+    The Transformers counterpart of ``Qwen4ExpModelPrimeRL``'s ``fp32_vision``: the body that owns the tower and its
+    ``get_image_features`` (videos reach it through ``get_video_features``) casts the tower to fp32 in place at the
+    first media forward, after DeepSpeed's own cast (``cast_frozen_vision_to_fp32``), and runs it with autocast and
+    TF32 off (``fp32_vision_precision``); the caller casts the embeddings to the language model's dtype where it
+    scatters them into ``inputs_embeds``. A model without a vision tower, a tower the sampler's switch does not
+    cover (``FP32_VISION_TOWERS``), a tower that trains, or one ZeRO-3 partitions, is refused.
+    """
+    vision = get_vision_encoder(model)
+    body = next(
+        (
+            m
+            for m in _unwrap_peft_model(model).modules()
+            if getattr(m, "visual", None) is vision and vision is not None
+        ),
+        None,
+    )
+    if body is None or not callable(getattr(body, "get_image_features", None)):
+        raise ValueError(f"fp32_vision needs a vision-language model; {type(model).__name__} has no vision tower")
+    if type(vision).__name__ not in FP32_VISION_TOWERS:
+        raise ValueError(
+            f"fp32_vision runs only the vision towers ARCTIC_FP32_VISION covers on the sampler (vLLM's "
+            f"Qwen3_VisionTransformer: {sorted(FP32_VISION_TOWERS)}); {type(model).__name__}'s is "
+            f"{type(vision).__name__}"
+        )
+    get_image_features = body.get_image_features
+
+    def get_image_features_in_fp32(pixel_values, *args, **kwargs):
+        cast_frozen_vision_to_fp32(vision)
+        with fp32_vision_precision(pixel_values.device.type):
+            return get_image_features(pixel_values, *args, **kwargs)
+
+    body.get_image_features = get_image_features_in_fp32
 
 
 # Each model's DummyVisionForwardMixin modules, found on the first set_media_job call.
