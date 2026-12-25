@@ -454,6 +454,24 @@ def test_finish_loads_checkpoint_lora_only_when_a_path_is_given(monkeypatch):
     assert built.checkpoint_lora.int_id == 1
 
 
+@pytest.mark.parametrize(
+    ("opt_in", "kwargs", "targets", "expected"),
+    [
+        ("1", {"enable_lora": True}, ["wq_b", "wq_a", "wkv", "wo_b"], ["wkv", "wo_b", "wq_a", "wq_b"]),
+        ("0", {"enable_lora": True}, ["wq_a"], None),
+        ("1", {}, ["wq_a"], None),
+        ("1", {"enable_lora": True}, ["q_proj", "v_proj"], None),
+        ("1", {"enable_lora": True}, ["wq_a", "experts"], None),
+        ("1", {"enable_lora": True, "lora_target_modules": ["wkv"]}, ["wq_a"], ["wkv"]),
+    ],
+)
+def test_deepseek_v41_attention_adapters_restrict_the_lora_targets(monkeypatch, opt_in, kwargs, targets, expected):
+    monkeypatch.setenv("ARCTIC_DEEPSEEK_V41_BATCH_INVARIANT", opt_in)
+    engine_kwargs = dict(kwargs)
+    engine_builder._restrict_deepseek_v41_lora_targets(engine_kwargs, {"target_modules": targets})
+    assert engine_kwargs.get("lora_target_modules") == expected
+
+
 class _FakeEngineArgs:
     def __init__(self, seen=None):
         self.seen = seen

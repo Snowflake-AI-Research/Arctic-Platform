@@ -131,6 +131,12 @@ _ENGINE_FWD_KEYS = frozenset(
         "max_length_k",
         # Packed-row ids: without them a hybrid model's GatedDeltaNet convolution runs across packed rows.
         "seq_idx",
+        # The trained positions, for a vLLM-aligned hybrid that has to tell prefilled tokens from decoded ones.
+        "vllm_aligned_loss_mask",
+        # How a prefix-caching sampler computed each turn of a multi-turn row, for the same model.
+        "vllm_aligned_plan",
+        # The sampler's logprobs for the labels, rescored under the trainer's weights (vllm_aligned.rescored).
+        "vllm_aligned_logprobs",
     }
 )
 # Blocked even if listed in ``fwd_meta_keys``. ``labels`` stays on the allowlist

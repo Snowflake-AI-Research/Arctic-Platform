@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import ray
 
+from arctic_platform.common.vllm_aligned_sampler import FORCED_TOKENS_KEY
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
 
 from arctic_platform.inference.server.action_mask_replay import parser_content_span
@@ -51,6 +52,7 @@ from arctic_platform.inference.vllm.dense_prompt_logprobs import (
     stage_sampling_params as _stage_dense_prompt_logprobs,
     take_dense as _take_dense_prompt_logprobs,
 )
+from arctic_platform.inference.vllm.prefill_chunk_report import KEY as PREFILL_CHUNKS_KEY
 from arctic_platform.inference.vllm.router_replay import FORCED_ROUTES_KEY
 
 logger = logging.getLogger("arctic_platform.inference.server")
@@ -303,6 +305,10 @@ def _result_from_output(
     spec = getattr(choice, "spec_decode_metrics", None)
     if spec is not None:
         result["spec_decode_metrics"] = spec.to_dict()
+
+    chunk_report = (getattr(final_output, "kv_transfer_params", None) or {}).get(PREFILL_CHUNKS_KEY)
+    if chunk_report is not None:
+        result["prefill_chunks"] = chunk_report
 
     if final_output.prompt_logprobs is not None:
         # The dense patch leaves tensors here instead of one dict per position;
@@ -1063,6 +1069,11 @@ class InferenceWorker(StreamingWorkerMixin):
             )
             if media:
                 add_media_result(result, final_output, request_id)
+            forced = (params.extra_args or {}).get(FORCED_TOKENS_KEY)
+            if forced is not None and list(result.get("token_ids") or []) != list(forced):
+                # vLLM ignores extra_args no processor reads: the engine sampled instead of rescoring.
+                raise RuntimeError("rescoring generated other tokens than given; the engine needs numerics.vllm_aligned "
+                                   "(its ForcedTokens logits processor)")  # fmt: skip
             if self._return_reasoning_content:
                 self._apply_reasoning_parser(result, reasoning_ended=reasoning_ended)
             if return_action_masks:
