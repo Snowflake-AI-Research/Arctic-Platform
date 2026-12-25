@@ -37,6 +37,7 @@ class _GrammarTokenSpan:
     source: str
     boundary_index: int | None = None
     boundary_token_id: int | None = None
+    constraint_start: int | None = None
 
 
 _TOKENIZER_CONTEXTS: dict[int, tuple[object, object, int]] = {}
@@ -359,6 +360,27 @@ def _find_last_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> in
     return None
 
 
+def parser_content_span(reasoning_parser: Any, token_ids: Sequence[int]) -> tuple[int, int] | None:
+    """Content span of a completion, cut at the FIRST reasoning end, where the text parser also cuts.
+
+    An explicit end token stays in reasoning; an implicit one (a tool-call start) is content. With no end the
+    span is empty: reasoning is still open. A parser with no single-id end, or that starts in content, keeps
+    its own `extract_content_ids` split. None when that yields no content ids.
+    """
+    find_reasoning_end = getattr(reasoning_parser, "find_reasoning_end", None)
+    end = find_reasoning_end(list(token_ids)) if callable(find_reasoning_end) else None
+    if end is not None and not reasoning_parser.is_reasoning_end([]):
+        start = end.offset if end.implicit or end.offset == len(token_ids) else end.offset + 1
+        return start, len(token_ids)
+    extract_content_ids = getattr(reasoning_parser, "extract_content_ids", None)
+    if callable(extract_content_ids):
+        content_ids = [int(token_id) for token_id in extract_content_ids(list(token_ids))]
+        start = _find_last_subsequence(token_ids, content_ids)
+        if start is not None:
+            return start, start + len(content_ids)
+    return None
+
+
 def _encode_text(tokenizer: Any, text: str) -> list[int]:
     encode = getattr(tokenizer, "encode", None)
     if callable(encode):
@@ -439,13 +461,9 @@ def _content_token_span(
     if reasoning_ended is True:
         return 0, len(completion_token_ids)
 
-    extract_content_ids = getattr(reasoning_parser, "extract_content_ids", None)
-    if callable(extract_content_ids):
-        content_ids = [int(token_id) for token_id in extract_content_ids(list(completion_token_ids))]
-        if content_ids:
-            start = _find_last_subsequence(completion_token_ids, content_ids)
-            if start is not None:
-                return start, start + len(content_ids)
+    span = parser_content_span(reasoning_parser, completion_token_ids)
+    if span is not None:
+        return span
 
     _reasoning, content = _extract_reasoning_content(
         reasoning_parser,
@@ -504,18 +522,6 @@ def _grammar_token_span(
         )
         return _GrammarTokenSpan(0, len(completion_token_ids), source)
 
-    # Structural tags model their own begin/content/end transitions. Preserve
-    # the complete parser content span so the trigger token reaches that FSM.
-    if structured_output_kind == "structural_tag":
-        start, end = _content_token_span(
-            completion_token_ids,
-            text=text,
-            tokenizer=tokenizer,
-            reasoning_parser=reasoning_parser,
-            reasoning_ended=reasoning_ended,
-        )
-        return _GrammarTokenSpan(start, end, "structural_tag_content")
-
     initial_reasoning_ended = reasoning_ended
     if initial_reasoning_ended is None:
         is_reasoning_end = getattr(reasoning_parser, "is_reasoning_end", None)
@@ -528,6 +534,23 @@ def _grammar_token_span(
             0,
             len(completion_token_ids),
             "reasoning_ended_in_prompt",
+        )
+
+    find_reasoning_end = getattr(reasoning_parser, "find_reasoning_end", None)
+    end = find_reasoning_end(list(completion_token_ids)) if callable(find_reasoning_end) else None
+    if end is not None:
+        boundary = int(end.offset)
+        if boundary < 0 or boundary > len(completion_token_ids):
+            raise ActionMaskReplayError(f"Invalid reasoning boundary {boundary}")
+        if boundary == len(completion_token_ids):
+            return _GrammarTokenSpan(boundary, boundary, "reasoning_never_ended", constraint_start=boundary)
+        return _GrammarTokenSpan(
+            boundary if end.implicit else boundary + 1,
+            len(completion_token_ids),
+            "parser_reasoning_boundary",
+            boundary_index=boundary,
+            boundary_token_id=int(completion_token_ids[boundary]),
+            constraint_start=boundary + 1,
         )
 
     is_reasoning_end_streaming = getattr(
@@ -543,7 +566,8 @@ def _grammar_token_span(
             reasoning_parser=reasoning_parser,
             reasoning_ended=reasoning_ended,
         )
-        return _GrammarTokenSpan(start, end, "parser_content")
+        source = "structural_tag_content" if structured_output_kind == "structural_tag" else "parser_content"
+        return _GrammarTokenSpan(start, end, source)
 
     all_token_ids = [int(token_id) for token_id in prompt_token_ids]
     for completion_index, token_id in enumerate(completion_token_ids):
@@ -559,6 +583,7 @@ def _grammar_token_span(
                 "streaming_reasoning_boundary",
                 boundary_index=completion_index,
                 boundary_token_id=token_id,
+                constraint_start=completion_index + 1,
             )
 
     # Reasoning never ended, so vLLM never enabled the grammar bitmask.
@@ -661,20 +686,48 @@ def build_action_masks_for_output(
             structured_output_kind=replay_grammar.kind,
         )
     content_start, content_end = grammar_span.start, grammar_span.end
-    if content_start >= content_end:
+    constraint_start = grammar_span.constraint_start
+    if constraint_start is None:
+        constraint_start = content_start
+    implicit_end_ids = ()
+    if not structured_outputs_enabled_in_reasoning and reasoning_parser is not None and constraint_start:
+        implicit_end_ids = tuple(sorted(getattr(reasoning_parser, "implicit_reasoning_end_token_ids", ()) or ()))
+    if content_start >= content_end and not implicit_end_ids:
         return _empty_action_masks(seq_len=seq_len, vocab_size=replay_grammar.vocab_size)
 
     xgr = _xgrammar()
     # Empty means the live sampler is not masking its own stop set either, so
     # replay keeps xgrammar's default (the tokenizer eos alone) to stay
     # consistent with whatever constrained the sample.
-    matcher = xgr.GrammarMatcher(
-        replay_grammar.compiled,
-        override_stop_tokens=sorted(grammar_stop_token_ids) or None,
-    )
-    bitmask = xgr.allocate_token_bitmask(1, replay_grammar.vocab_size)
+    stop_tokens = sorted(grammar_stop_token_ids) or None
+    blocked_ends = []
+    for token_id in implicit_end_ids:
+        token_id = int(token_id)
+        if token_id < 0 or token_id >= replay_grammar.vocab_size:
+            raise ActionMaskReplayError(f"Implicit reasoning end id {token_id} exceeds the grammar vocabulary")
+        probe = xgr.GrammarMatcher(replay_grammar.compiled, override_stop_tokens=stop_tokens)
+        if not probe.accept_token(token_id):
+            blocked_ends.append(token_id)
+
     entries: list[ActionMaskEntry] = []
     prompt_len = len(prompt_token_ids)
+    if blocked_ends:
+        denied = tuple(blocked_ends)
+        for completion_index in range(min(constraint_start, len(completion_ids))):
+            if completion_ids[completion_index] in denied:
+                raise ActionMaskReplayError(
+                    f"Generated forbidden reasoning end id {completion_ids[completion_index]} "
+                    f"at full_sequence_position={prompt_len + completion_index}"
+                )
+            entries.append((prompt_len + completion_index, False, denied))
+
+    if content_start >= content_end:
+        return action_masks_from_entries(seq_len=seq_len, vocab_size=replay_grammar.vocab_size, entries=entries) or (
+            _empty_action_masks(seq_len=seq_len, vocab_size=replay_grammar.vocab_size)
+        )
+
+    matcher = xgr.GrammarMatcher(replay_grammar.compiled, override_stop_tokens=stop_tokens)
+    bitmask = xgr.allocate_token_bitmask(1, replay_grammar.vocab_size)
 
     for completion_index in range(content_start, content_end):
         token_id = completion_ids[completion_index]
@@ -693,15 +746,16 @@ def build_action_masks_for_output(
                 f"Generated token id {token_id} exceeds structured-output vocab_size={replay_grammar.vocab_size} "
                 f"at full_sequence_position={position}; {context}"
             )
-        xgr.reset_token_bitmask(bitmask)
-        matcher.fill_next_token_bitmask(bitmask, 0)
-        entry = action_mask_entry_from_bitmask_words(
-            _bitmask_row_words(bitmask[0]),
-            position=position,
-            vocab_size=replay_grammar.vocab_size,
-        )
-        if entry is not None:
-            entries.append(entry)
+        if completion_index >= constraint_start:
+            xgr.reset_token_bitmask(bitmask)
+            matcher.fill_next_token_bitmask(bitmask, 0)
+            entry = action_mask_entry_from_bitmask_words(
+                _bitmask_row_words(bitmask[0]),
+                position=position,
+                vocab_size=replay_grammar.vocab_size,
+            )
+            if entry is not None:
+                entries.append(entry)
         if not matcher.accept_token(token_id):
             context = _replay_error_context(
                 completion_ids=completion_ids,
