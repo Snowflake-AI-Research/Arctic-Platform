@@ -298,6 +298,45 @@ def _multimem_all_reduce(comm: Any, input_: Any) -> Any:
     return out.view_as(input_)
 
 
+# Signal-pad channels of the copy all-gather's barriers: the top two, clear of the multimem kernel's per-block slots.
+_GATHER_CHANNELS = (-2, -1)
+
+
+def _copy_all_gather(comm: Any, rank: int, input_: Any, dim: int) -> Any:
+    """``input_`` gathered along ``dim`` over the group by plain copies through the multimem communicator's symmetric
+    buffer: every rank writes its shard into every peer's buffer at its own slot, then reads the whole buffer back.
+
+    Batch invariance limits NCCL to one channel and one thread, which leaves its all-gather several times slower; a copy
+    moves the same bits. Pieces of the input go through in turn when the gathered tensor is larger than the buffer.
+    Each piece starts with a barrier, so no rank writes into a peer still reading its buffer from an earlier call."""
+    import torch
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    handle = getattr(comm, "_arctic_handle", None)
+    if handle is None:
+        handle = comm._arctic_handle = symm_mem.rendezvous(comm.buffer, comm.group.group_name)
+    channels = [handle.signal_pad_size // 4 // comm.world_size + c for c in _GATHER_CHANNELS]
+    world = comm.world_size
+    dim = dim % input_.dim()
+    flat = input_.contiguous().reshape(-1).view(torch.uint8)
+    size = flat.numel()
+    out = torch.empty((world, size), dtype=torch.uint8, device=input_.device)
+    step = comm.buffer.numel() * comm.buffer.element_size() // world // 16 * 16
+    for start in range(0, size, step):
+        piece = flat[start : start + step]
+        count = piece.numel()
+        handle.barrier(channel=channels[0])
+        for peer in range(world):
+            handle.get_buffer(peer, (world * count,), torch.uint8)[rank * count : (rank + 1) * count].copy_(piece)
+        handle.barrier(channel=channels[1])
+        out[:, start : start + count].copy_(handle.get_buffer(rank, (world * count,), torch.uint8).view(world, count))
+    gathered = out.view(input_.dtype).view((world, *input_.shape))
+    if dim == 0:
+        return gathered.reshape((world * input_.shape[0], *input_.shape[1:]))
+    shape = (*input_.shape[:dim], world * input_.shape[dim], *input_.shape[dim + 1 :])
+    return gathered.movedim(0, dim).reshape(shape)
+
+
 def _serve_multimem_all_reduce() -> None:
     """A DeepSeek-V4.1 model's floating-point tensor-parallel all-reduces on the multimem kernel at every size.
 
@@ -341,9 +380,19 @@ def _serve_multimem_all_reduce() -> None:
             return _multimem_all_reduce(comm, input_)
         return stock_all_reduce(self, input_)
 
+    stock_all_gather = cuda_communicator.CudaCommunicator.all_gather
+
+    def all_gather(self: Any, input_: Any, dim: int = -1) -> Any:
+        comm = self.symm_mem_comm
+        if _SERVING["deepseek_v41"] and getattr(self, "_arctic_symm_mem_tried", False) and comm is not None \
+                and hasattr(comm, "force_multimem"):  # fmt: skip
+            return _copy_all_gather(comm, self.rank_in_group, input_, dim)
+        return stock_all_gather(self, input_, dim)
+
     all_reduce._arctic_multimem = True  # type: ignore[attr-defined]
     model.DeepseekV4Model.__init__ = __init__
     cuda_communicator.CudaCommunicator.all_reduce = all_reduce
+    cuda_communicator.CudaCommunicator.all_gather = all_gather
 
 
 def _serve_cublaslt_matmuls() -> None:
