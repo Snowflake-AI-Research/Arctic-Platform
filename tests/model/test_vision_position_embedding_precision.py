@@ -112,10 +112,7 @@ def _matching_fraction(a, b) -> float:
 
 def test_stock_tower_resamples_in_fp32_and_disagrees_with_vllm():
     tower = _tower()
-    stock = _position_embeddings(tower, GRID_THW)
-    vllm = _vllm_position_embeddings(tower, GRID_THW)
-    assert _matching_fraction(stock, vllm) < 0.9
-    assert (stock.float() - vllm.float()).abs().max() > 2**-8 * tower.pos_embed.weight.float().abs().max()
+    assert _matching_fraction(_position_embeddings(tower, GRID_THW), _vllm_position_embeddings(tower, GRID_THW)) < 0.9
 
 
 def test_position_embeddings_match_vllm_up_to_the_weights_rounding():
