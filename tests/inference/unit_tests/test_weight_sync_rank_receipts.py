@@ -76,3 +76,18 @@ def test_broadcast_returns_rank_receipts_only_after_a_load(worker, method, extra
 
     ranks = [{"recv_l2_sq": 32.5, "loaded": 3}, {"recv_l2_sq": 30.0, "loaded": 3}]
     assert _worker_load(worker, method, ranks, *args).items() >= {**ranks[0], "rank_recv_l2_sq": [32.5, 30.0]}.items()
+
+
+@pytest.mark.parametrize("method", ["sync_weights", "sync_weights_broadcast"])
+def test_worker_forwards_the_senders_w13_layout_only_when_declared(worker, method):
+    calls = []
+
+    async def collective_rpc(name, args=(), **kwargs):
+        assert name == method
+        calls.append(kwargs)
+        return [{"recv_l2_sq": 1.0, "loaded": 1}]
+
+    worker.llm = SimpleNamespace(collective_rpc=collective_rpc)
+    asyncio.run(getattr(worker, method)("localhost", 12345, 1, 2))
+    asyncio.run(getattr(worker, method)("localhost", 12345, 1, 2, w13_layout="interleaved"))
+    assert calls == [{}, {"kwargs": {"w13_layout": "interleaved"}}]

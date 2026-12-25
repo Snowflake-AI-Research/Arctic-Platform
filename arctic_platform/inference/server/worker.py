@@ -17,6 +17,7 @@ import ray
 
 from arctic_platform.debug.weight_sync import maybe_collect_broadcast_verification
 
+from arctic_platform.inference.server.action_mask_replay import parser_content_span
 from arctic_platform.inference.server.chat import ChatModel
 from arctic_platform.inference.server.engine_builder import (
     _ROUTER_REPLAY_CACHE_DEVICE_ENGINE_KEY,
@@ -171,16 +172,6 @@ def _extract_reasoning_content(parser: Any, text: str, *, reasoning_ended: bool 
     return reasoning, content or ""
 
 
-def _find_last_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int | None:
-    if not needle or len(needle) > len(haystack):
-        return None
-    needle_len = len(needle)
-    for start in range(len(haystack) - needle_len, -1, -1):
-        if list(haystack[start : start + needle_len]) == list(needle):
-            return start
-    return None
-
-
 def _split_reasoning_content_token_ids(
     parser: Any,
     token_ids: Sequence[int],
@@ -195,15 +186,11 @@ def _split_reasoning_content_token_ids(
     if reasoning_ended is True:
         return None, ids
 
-    extract_content_ids = getattr(parser, "extract_content_ids", None)
-    if callable(extract_content_ids):
-        content_ids = [int(token_id) for token_id in extract_content_ids(ids)]
-        if content_ids:
-            start = _find_last_subsequence(ids, content_ids)
-            if start is not None:
-                return ids[:start] or None, ids[start : start + len(content_ids)]
-
-    return None, ids
+    span = parser_content_span(parser, ids)
+    if span is None:
+        return None, ids
+    start, end = span
+    return ids[:start] or None, ids[start:end]
 
 
 def _serialize_logprobs_position(pos_data: dict | None) -> dict[int, dict] | None:
@@ -524,6 +511,19 @@ def _ensure_actor_logging(level: int = logging.INFO) -> str:
         return "attached stdout handler to arctic_platform.inference"
     except Exception as exc:  # noqa: BLE001
         return f"failed: {exc!r}"
+
+
+def _w13_layout_rpc_kwargs(w13_layout: str | None) -> dict[str, Any]:
+    """``collective_rpc`` keywords carrying the sender's ``w13_layout``, only when it declares one."""
+    return {} if w13_layout is None else {"kwargs": {"w13_layout": w13_layout}}
+
+
+def _serves_quantized_inkling2(model_config: Any) -> bool:
+    """Whether the engine's model config is vLLM's Inkling 2 with quantized (NVFP4 / MXFP8) routed experts."""
+    hf_config = getattr(model_config, "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or ()
+    inkling2 = any(name.startswith("Inkling2") for name in architectures)
+    return inkling2 and getattr(model_config, "quantization", None) is not None
 
 
 class InferenceWorker(StreamingWorkerMixin):
@@ -1097,7 +1097,8 @@ class InferenceWorker(StreamingWorkerMixin):
         reasoning_token_ids, content_token_ids = _split_reasoning_content_token_ids(
             self._reasoning_parser,
             result.get("token_ids") or [],
-            reasoning_ended=reasoning_ended,
+            # Text the parser kept whole as content (e.g. a lone </think>) keeps all its ids as content.
+            reasoning_ended=reasoning_ended or (reasoning is None and content == result["text"]),
         )
         result["reasoning"] = reasoning
         result["content"] = content
@@ -1146,6 +1147,29 @@ class InferenceWorker(StreamingWorkerMixin):
 
     def get_state(self) -> str:
         return self.state.value
+
+    async def weight_export_layout(self) -> str | None:
+        """The export layout a trainer should send this worker's full-weight sync in (``WeightSyncExtension.
+        weight_export_layout``): ``"mxfp8"`` for Inkling 2 MXFP8 experts, ``None`` when the model sets none.
+
+        Only a quantized Inkling 2 (from the model config: its architecture and quantization) is asked, of the
+        engine's own workers, which hold the served parameters and so tell MXFP8 experts from NVFP4 ones; every
+        other model answers ``None`` with no RPC. A quantized Inkling 2 whose engine cannot answer raises: a sync
+        into it could not pick its layout."""
+        if self.llm is None:
+            raise RuntimeError("weight_export_layout: the engine is not up")
+        if not _serves_quantized_inkling2(self.llm.model_config):
+            return None
+        rpc = getattr(self.llm, "collective_rpc", None)
+        if rpc is None:
+            raise RuntimeError(
+                "weight_export_layout: this quantized Inkling 2 engine has no collective_rpc, so its expert precision "
+                "(and a full-weight sync's layout) cannot be read"
+            )
+        layouts = set(await rpc("weight_export_layout"))
+        if len(layouts) != 1:
+            raise RuntimeError(f"weight_export_layout: the engine's workers disagree: {sorted(map(str, layouts))}")
+        return layouts.pop()
 
     def media_modalities(self) -> dict[str, int]:
         """``{modality: placeholder token id}`` for each modality this worker's ``generate`` decodes.
@@ -1467,12 +1491,14 @@ class InferenceWorker(StreamingWorkerMixin):
         engine_only: bool = False,
         direct_mode: bool = False,
         reverse: bool = False,
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         """Receive + load weights on all TP workers via a single call."""
         results = await self.llm.collective_rpc(
             "sync_weights",
             args=(master_addr, master_port, rank_offset, world_size,
                   bucket_size, engine_only, direct_mode, reverse),
+            **_w13_layout_rpc_kwargs(w13_layout),
         )
         return _with_rank_recv_l2_sq(results)
 
@@ -1486,6 +1512,7 @@ class InferenceWorker(StreamingWorkerMixin):
         bucket_size: int = 256 * 1024 * 1024,
         engine_only: bool = False,
         weight_format: str = "vllm",
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         """Receive + load weights on all TP workers via NCCL broadcast (rank 0 = trainer).
 
@@ -1500,6 +1527,7 @@ class InferenceWorker(StreamingWorkerMixin):
             "sync_weights_broadcast",
             args=(master_addr, master_port, rank_offset, world_size,
                   bucket_size, engine_only, weight_format),
+            **_w13_layout_rpc_kwargs(w13_layout),
         )
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
         if not results:

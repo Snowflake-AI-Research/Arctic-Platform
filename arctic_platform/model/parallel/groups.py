@@ -17,7 +17,8 @@
 Sequence parallelism of one registers replicated expert groups only. Above one, this module builds the
 DeepSpeed sequence-parallel model-parallel unit and the expert groups for the orthogonal, node-local,
 decoupled, and host-complete layouts. The caller supplies ``gpus_per_node``; this module does not read
-placement from the environment. Hugging Face Ulysses registration is available separately.
+placement from the environment. :func:`register_hf_ulysses` registers DeepSpeed's Hugging Face Ulysses attention
+for sequence parallelism with expert parallelism off; the Liger adapter stays with the caller.
 """
 
 from __future__ import annotations
@@ -177,7 +178,8 @@ def register_hf_ulysses(
     """Register Hugging Face Ulysses attention and return its sequence-parallel groups.
 
     A path resolves to the model's text config. Config holders can be passed directly.
-    Models with per-layer head geometry use the heterogeneous Ulysses adapter.
+    Models with per-layer head geometry use the heterogeneous Ulysses adapter, which prefix sharing refuses; prefix
+    sharing supports the plain ``UlyssesSPAttentionHF`` registration.
     """
     if sp_size <= 1:
         raise ValueError(f"Hugging Face Ulysses needs sp_size > 1, got {sp_size}")
