@@ -28,6 +28,7 @@ from typing import Tuple
 
 import torch
 
+from arctic_platform.common.packing.layout import require_no_prefix_sharing
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
 
@@ -1593,6 +1594,15 @@ def _packed_grpo_validation_context(context: dict) -> dict:
 
 
 def _validate_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -> tuple[dict, torch.Tensor]:
+    loss_agg_mode = config.get("loss_agg_mode", "token-mean")
+    importance_sampling_level = config.get("importance_sampling_level", "token")
+    if loss_agg_mode != "token-mean" or importance_sampling_level != "token":
+        # The loss body refuses these under a sharing layout too, but only after the forward, where a rank that
+        # refuses alone can leave a peer in the loss's own collective; refusing here is agreed with the rest.
+        require_no_prefix_sharing(
+            f"loss_agg_mode={loss_agg_mode!r} with importance_sampling_level={importance_sampling_level!r}",
+            "only token-mean with token-level importance sampling is supported",
+        )
     context = _packed_grpo_validation_context(context)
     _validate_grpo_scale(context, config, variant)
     _validate_loss_denominators(config.get("batch_num_tokens"), config.get("global_batch_size"))

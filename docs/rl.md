@@ -709,9 +709,12 @@ The calls accumulate into the next `step()`. A request with
 A loss that neither registers a `packed_loss_reduction` nor declares `NORMALIZES_BY_REQUEST_TOKENS` (it does not
 divide by a request-wide token count, as `verl_grpo` and `trl_grpo` do) is refused on a budget-cut `fwd_bwd`
 request that needs more than one call, because its gradient would scale with the call count; the server refuses it
-before dispatch. With no token budget, the same loss is also refused on a `fwd_bwd` shard that has fewer rows than
+before dispatch. With no token budget, the same loss is also refused on a `fwd_bwd` shard that has fewer rows with tokens than
 `gradient_accumulation_steps` (it runs padding calls, which would weigh its rows unevenly against a fuller shard's); the
 server refuses it before dispatch too.
+`verl_grpo` runs `token-mean` and `seq-mean-token-sum` on planned calls and refuses `seq-mean-token-mean` and
+`seq-mean-token-sum-norm`, which a packed call cannot compute from its own tokens; a sharing layout supports `token-mean`
+only, and a loss that refuses a sharing layout does so before the first forward.
 A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls' shares of the
 request's loss, so the figure does not change with the call count. Refusals that depend on one shard's data are agreed
 across the ranks, so a rank that refuses never leaves its peers inside a collective.

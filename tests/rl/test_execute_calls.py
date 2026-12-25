@@ -590,7 +590,7 @@ def test_verl_grpo_planned_calls_match_todays_gas_loop(sharing):
 
 
 @pytest.mark.parametrize(
-    "mode, total", [("token-mean", "batch_num_tokens"), ("seq-mean-token-mean", "global_batch_size")]
+    "mode, total", [("token-mean", "batch_num_tokens"), ("seq-mean-token-sum", "global_batch_size")]
 )
 def test_verl_grpo_refuses_a_request_without_the_total_it_divides_by(mode, total):
     batch, _, _ = _shard(PROMPTS, RESPONSES)
@@ -599,6 +599,46 @@ def test_verl_grpo_refuses_a_request_without_the_total_it_divides_by(mode, total
     meta[total] = None
     with pytest.raises(ValueError, match=f"needs the request's {total}"):
         run_pipeline(Engine(), (), dict(verl), meta, VERL_PROCESSING, "cpu", return_tensors=True)
+
+
+class _CountingEngine(Engine):
+    forwards = 0
+
+    def __call__(self, *args, **kwargs):
+        type(self).forwards += 1
+        return super().__call__(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "mode, sharing, refusal",
+    [
+        # A packed call is one [T] row to verl's agg_loss: these two modes would change with how a budget cuts calls.
+        ("seq-mean-token-mean", False, "does not support loss_agg_mode='seq-mean-token-mean'"),
+        ("seq-mean-token-sum-norm", False, "does not support loss_agg_mode='seq-mean-token-sum-norm'"),
+        # A sharing layout supports token-mean only; the refusal comes before the first forward, agreed with the rest.
+        ("seq-mean-token-sum", True, "prefix sharing does not support loss_agg_mode='seq-mean-token-sum'"),
+    ],
+)
+def test_verl_grpo_refuses_what_a_packed_call_cannot_aggregate_before_any_forward(mode, sharing, refusal):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": mode}
+    plan = _plan(batch, groups, first_weighted, budget=24) if sharing else _plan(batch)
+    assert any(call.has_sharing for call in plan) is sharing
+    _CountingEngine.forwards = 0
+    with pytest.raises(ValueError, match=refusal):
+        execute_calls(_CountingEngine(), verl, meta, VERL_PROCESSING, plan, backward=True, device="cpu")
+    assert _CountingEngine.forwards == 0
+
+
+def test_verl_grpo_still_runs_token_mean_and_seq_mean_token_sum_on_packed_calls():
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    for mode in ("token-mean", "seq-mean-token-sum"):
+        verl, meta = _verl_request(batch)
+        meta["actor_config"] = {**meta["actor_config"], "loss_agg_mode": mode}
+        engine = Engine()
+        execute_calls(engine, verl, meta, VERL_PROCESSING, _plan(batch), backward=True, device="cpu")
+        assert engine.backwards == 1
 
 
 def test_a_budget_refuses_an_undeclared_reduction_unless_the_loss_normalizes_by_request_tokens():
@@ -728,7 +768,7 @@ def test_an_undeclared_loss_is_refused_when_padding_calls_unbalance_its_shard():
     padded = _plan(batch, call_count=3)
     assert any(call.is_padding for call in padded)
     # Without a token budget, padding calls beside an undeclared loss weigh this shard's rows against its peers'.
-    with pytest.raises(ValueError, match="fewer rows than gradient_accumulation_steps"):
+    with pytest.raises(ValueError, match="fewer rows with tokens than gradient_accumulation_steps"):
         run(padded, undeclared, backward=True)
     engine = run(padded, undeclared, backward=False)
     assert engine.backwards == 0

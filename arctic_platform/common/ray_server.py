@@ -161,7 +161,7 @@ def _check_planned_calls(shards: list[dict], settings, loss_object: object | Non
 
     * A loss that neither declares a packed reduction nor divides by the request's token count cannot run split by
       a token budget: its gradient would scale with the call count.
-    * With no token budget, that same loss cannot run on a shard whose plan has padding calls (fewer rows than
+    * With no token budget, that same loss cannot run on a shard whose plan has padding calls (fewer rows with tokens than
       ``gradient_accumulation_steps``): its rows would weigh unevenly against a fuller shard's.
     * Vocabulary ``action_masks`` are not applied under prefix sharing.
     """
@@ -185,9 +185,9 @@ def _check_planned_calls(shards: list[dict], settings, loss_object: object | Non
     if call_budget(settings, shards[0]["meta"])[0] is None:
         if any(call.is_padding for plan in plans for call in plan or ()):
             raise ValueError(
-                f"loss_fn {loss_object.name!r} declares no packed reduction, and a shard has fewer rows than"
-                " gradient_accumulation_steps, so it would run padding calls and weigh its rows unevenly against a"
-                " fuller shard's; send at least one row per gradient-accumulation step to every rank, register the"
+                f"loss_fn {loss_object.name!r} declares no packed reduction, and a shard has fewer rows with tokens"
+                " than gradient_accumulation_steps, so it would run padding calls and weigh its rows unevenly against"
+                " a fuller shard's; send at least one row per gradient-accumulation step to every rank, register the"
                 " loss with packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS"
             )
         return
