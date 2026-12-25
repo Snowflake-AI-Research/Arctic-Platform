@@ -699,7 +699,8 @@ before dispatch. With no token budget, the same loss is also refused on a `fwd_b
 server refuses it before dispatch too.
 `verl_grpo` runs `token-mean` and `seq-mean-token-sum` on planned calls and refuses `seq-mean-token-mean` and
 `seq-mean-token-sum-norm`, which a packed call cannot compute from its own tokens; a sharing layout supports `token-mean`
-only, and a loss that refuses a sharing layout does so before the first forward.
+only, and a loss that refuses a sharing layout does so before the first forward. `grpo` and `ap_grpo` refuse one for
+ratio masks, ECHO, sequence-level importance sampling or any other aggregation mode; `verl_grpo` for any mode but `token-mean`.
 A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls' shares of the
 request's loss, so the figure does not change with the call count. Refusals that depend on one shard's data are agreed
 across the ranks, so a rank that refuses never leaves its peers inside a collective.

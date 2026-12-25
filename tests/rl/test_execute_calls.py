@@ -631,6 +631,39 @@ def test_verl_grpo_refuses_what_a_packed_call_cannot_aggregate_before_any_forwar
     assert _CountingEngine.forwards == 0
 
 
+@pytest.mark.parametrize(
+    "config, refusal",
+    [
+        (
+            {"loss_agg_mode": "seq-mean-token-mean"},
+            "prefix sharing does not support loss_agg_mode='seq-mean-token-mean'",
+        ),
+        ({"importance_sampling_level": "sequence"}, "importance_sampling_level='sequence'"),
+        ({"use_cispo_loss": True, "ratio_stats": True}, "prefix sharing does not support ratio masks"),
+        ({"use_cispo_loss": True, "ratio_mask_bounds_pos": [0.5, 2.0]}, "prefix sharing does not support ratio masks"),
+        ({"aux_ce_weight": 0.1}, r"prefix sharing does not support ECHO \(aux_ce_weight\)"),
+    ],
+)
+def test_grpo_refuses_what_a_sharing_layout_cannot_total_before_any_forward(config, refusal):
+    batch, groups, first_weighted = _shard(PROMPTS, RESPONSES)
+    plan = _plan(batch, groups, first_weighted, budget=24)
+    assert any(call.has_sharing for call in plan)
+    processing = {**PROCESSING, "config": {"loss_agg_mode": "token-mean", **config}}
+    _CountingEngine.forwards = 0
+    with pytest.raises(ValueError, match=refusal):
+        execute_calls(_CountingEngine(), batch, META, processing, plan, backward=True, device="cpu")
+    assert _CountingEngine.forwards == 0
+
+
+def test_an_empty_schedule_is_refused_with_the_other_pre_forward_refusals(monkeypatch):
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    peers = _PeerRanks()
+    monkeypatch.setattr(execute_module, "dist", peers)
+    with pytest.raises(ValueError, match="needs at least one call"):
+        execute_calls(Engine(), batch, META, PROCESSING, [], backward=True, device="cpu")
+    assert peers.calls == 1 and peers.flags == [1]
+
+
 def test_verl_grpo_still_runs_token_mean_and_seq_mean_token_sum_on_packed_calls():
     batch, _, _ = _shard(PROMPTS, RESPONSES)
     for mode in ("token-mean", "seq-mean-token-sum"):
