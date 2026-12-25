@@ -202,12 +202,12 @@ def pack_call(
 
     The layout shares the call's planned groups; a call that would pack more tokens than its plan billed (a shared
     group whose replayed routes disagree is unshared by the layout) is refused. Its positions replace the batch's,
-    and ``cu_seqlens`` are its
-    attention segments; under sharing those are not loss rows, which is why a loss that totals per sequence refuses a
-    sharing layout. A batch without ``routed_experts`` declares that this call replays no routes.
-    ``row_action_masks`` is the shard's row-aligned ``action_masks``, taken off ``batch`` (:func:`_take_row_action_masks`); the call's model
-    batch and context get its rows' entries as one mask over the packed call. ``loss`` and ``label_shift`` go to
-    :func:`pack_with_layout`: RL ``labels`` are aligned to the logit that scores them (``compute_logprobs``).
+    and ``cu_seqlens`` are its attention segments; under sharing those are not loss rows, which is why a loss that
+    totals per sequence refuses a sharing layout. A batch without ``routed_experts`` declares that this call replays
+    no routes. ``row_action_masks`` is the shard's row-aligned ``action_masks``, taken off ``batch``
+    (:func:`_take_row_action_masks`); the call's model batch and context get its rows' entries as one mask over the
+    packed call. ``loss`` and ``label_shift`` go to :func:`pack_with_layout`: RL ``labels`` are aligned to the logit
+    that scores them (``compute_logprobs``).
 
     ``media`` is the shard's row-owned media (:func:`~.media.split_engine_media`, taken off ``batch``, with its row
     ids) and ``media_spec`` the spec that places it. The call takes the media its rows own and the spec's M-RoPE
