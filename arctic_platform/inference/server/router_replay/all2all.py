@@ -333,7 +333,7 @@ class _PinnedStager:
         """Slot ``slot``'s device buffer holding the flat uint8 ``sources`` back to back, and the event after its
         last copy. The caller stages into a slot only once the round last sent from it is off the wire."""
         nbytes = sum(src.numel() for src in sources)
-        if self.capacity(slot) < nbytes:
+        if self._slabs[slot] is None or self.capacity(slot) < nbytes:  # an empty first round still needs a buffer
             self.drop(slot)  # the smaller buffer must be gone before the larger one allocates
             self._slabs[slot] = _device_buffer(nbytes, self.device, self.stream, send_stream)
         out = self._slabs[slot][:nbytes]
