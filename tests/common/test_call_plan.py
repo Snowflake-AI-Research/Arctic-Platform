@@ -384,6 +384,10 @@ def test_split_batch_leaves_zorro_requests_unplanned_and_refuses_them_on_a_shari
         _split_batch(_request(batch, balance_batch=False, zorro_train_enable=True), 2, call_plan=SHARING)
     with pytest.raises(ValueError, match="must be a bool"):
         _split_batch(_request(batch, balance_batch=False, zorro_train_enable=1), 2, call_plan=CallPlanSettings())
+    # A list of microbatches takes the worker's loop, which is no way around the refusal.
+    listed = {"batch": [dict(batch)], "meta": {"zorro_train_enable": True}, "processing": {"loss_fn": "ap_grpo"}}
+    with pytest.raises(ValueError, match="zorro_train_enable"):
+        _split_batch(listed, 2, call_plan=SHARING)
 
 
 def test_sharing_job_keeps_each_prompt_group_on_one_shard():
