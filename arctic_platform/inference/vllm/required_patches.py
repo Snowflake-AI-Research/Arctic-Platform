@@ -44,6 +44,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.flashinfer_sparse_mla_plan import ensure_flashinfer_sparse_mla_plan
+    from arctic_platform.inference.vllm.fp32_gdn import ensure_fp32_gdn_patch
     from arctic_platform.inference.vllm.fp32_vision import ensure_fp32_vision_patch
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
@@ -82,6 +83,7 @@ def apply_required_vllm_patches() -> None:
         ensure_kda_spec_single_state_patch,
         ensure_qwen_vl_video_wrapper_fix,
         ensure_fp32_vision_patch,
+        ensure_fp32_gdn_patch,
     )
     for patch in patches:
         patch()

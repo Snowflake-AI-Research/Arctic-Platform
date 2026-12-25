@@ -12,6 +12,7 @@ from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
 from arctic_platform.inference.vllm import flashinfer_sparse_mla_plan
+from arctic_platform.inference.vllm import fp32_gdn
 from arctic_platform.inference.vllm import fp32_vision
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kda_spec_single_state
@@ -129,6 +130,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("qwen_vl_video_wrapper"),
     )
     monkeypatch.setattr(fp32_vision, "ensure_fp32_vision_patch", lambda: calls.append("fp32_vision"))
+    monkeypatch.setattr(fp32_gdn, "ensure_fp32_gdn_patch", lambda: calls.append("fp32_gdn"))
 
     required_patches.apply_required_vllm_patches()
 
@@ -154,6 +156,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "kda_spec_single_state",
         "qwen_vl_video_wrapper",
         "fp32_vision",
+        "fp32_gdn",
     ]
 
 
