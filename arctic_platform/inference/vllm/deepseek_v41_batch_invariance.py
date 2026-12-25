@@ -49,8 +49,9 @@ import os
 from typing import Any
 
 ENV_VAR = "ARCTIC_DEEPSEEK_V41_BATCH_INVARIANT"
-# "0" keeps vLLM's batch-invariant custom all-reduce (the rank-order sum a trainer-side replica reproduces).
-MULTIMEM_ENV_VAR = "ARCTIC_DEEPSEEK_V41_MULTIMEM_ALL_REDUCE"
+# "0" keeps the kernels a trainer-side replica reproduces (vLLM's batch-invariant custom all-reduce, Triton router
+# and grouped wo_a matmuls) instead of the faster batch-invariant ones the rescoring sampler takes.
+SAMPLER_KERNELS_ENV_VAR = "ARCTIC_DEEPSEEK_V41_SAMPLER_KERNELS"
 # The model's attention backends on Hopper: vLLM refuses batch invariance for the unvalidated ones.
 BACKENDS = frozenset(
     {"CompressorBackend", "DEEPSEEK_SPARSE_SWA", "DEEPSEEK_V41_CANDIDATE_INDEXER", "DEEPSEEK_V41_INDEXER",
@@ -220,7 +221,7 @@ def _serve_multimem_all_reduce() -> None:
     Under batch invariance vLLM sends them to its custom all-reduce, a fixed rank-order fp32 sum a trainer can
     reproduce. The DeepSeek-V4.1 trainer takes its logprobs from the sampler (forced_tokens), so the sampler needs
     only batch invariance and determinism, which the multimem all-reduce has: a row's bits do not depend on the row
-    count, and a sum repeats bit for bit. It is the stock engine's, about three times faster at decode sizes.
+    count, and a sum repeats bit for bit. It is the stock engine's.
     """
     from vllm.distributed.device_communicators import cuda_communicator
     from vllm.models.deepseek_v41.nvidia import model
@@ -262,6 +263,54 @@ def _serve_multimem_all_reduce() -> None:
     cuda_communicator.CudaCommunicator.all_reduce = all_reduce
 
 
+def _serve_cublaslt_matmuls() -> None:
+    """A DeepSeek-V4.1 model's router logits and grouped ``wo_a`` on cuBLASLt instead of vLLM's Triton matmuls.
+
+    Batch invariance sends the router's fp32-output matmul (through the router-gate patch) and ``torch.bmm`` (which it
+    overrides) to Triton persistent kernels. With batch invariance's one-byte cuBLASLt workspace (no split-K), cuBLASLt
+    gives every row the same bits at every row count at these shapes ([T, 5120] x [5120, 384] to fp32, [T, 4096] x
+    [4096, 1024]), and is faster; the grouped ``wo_a`` runs one ``torch.mm`` per group (one per rank at TP 8).
+    """
+    import torch
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+    from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
+    from vllm.models.deepseek_v4.nvidia.ops import o_proj
+
+    gate_forward = GateLinear.forward
+    if getattr(gate_forward, "_arctic_cublaslt", False):
+        return
+
+    def forward(self: Any, x: Any) -> Any:
+        if (not _SERVING["deepseek_v41"] or self.out_dtype != torch.float32 or getattr(self, "bias", None) is not None
+                or self.weight.dtype != torch.bfloat16):  # fmt: skip
+            return gate_forward(self, x)
+        return self._return(torch.mm(x.to(torch.bfloat16), self.weight.t(), out_dtype=torch.float32))
+
+    forward._arctic_cublaslt = True  # type: ignore[attr-defined]
+    GateLinear.forward = forward
+
+    o_proj_stock = o_proj.deep_gemm_fp8_o_proj
+
+    def deep_gemm_fp8_o_proj(o: Any, positions: Any, cos_sin_cache: Any, wo_a: Any, wo_b: Any, *, n_groups: int,
+                             heads_per_group: int, nope_dim: int, rope_dim: int, o_lora_rank: int,
+                             einsum_recipe: Any, tma_aligned_scales: bool) -> Any:  # fmt: skip
+        if not _SERVING["deepseek_v41"] or wo_a.weight.dtype != torch.bfloat16 or not torch.is_tensor(o):
+            return o_proj_stock(o, positions, cos_sin_cache, wo_a, wo_b, n_groups=n_groups,
+                                heads_per_group=heads_per_group, nope_dim=nope_dim, rope_dim=rope_dim,
+                                o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
+                                tma_aligned_scales=tma_aligned_scales)  # fmt: skip
+        grouped, _ = fused_inv_rope_fp8_quant(
+            o, positions, cos_sin_cache, n_groups=n_groups, heads_per_group=heads_per_group, nope_dim=nope_dim,
+            rope_dim=rope_dim, quant_group_size=einsum_recipe[2], tma_aligned_scales=tma_aligned_scales,
+            quantize=False,
+        )  # fmt: skip
+        weight = wo_a.weight.view(n_groups, o_lora_rank, -1)
+        z = torch.stack([torch.mm(grouped[:, g], weight[g].t()) for g in range(n_groups)], dim=1)
+        return wo_b(z.flatten(1))
+
+    o_proj.deep_gemm_fp8_o_proj = deep_gemm_fp8_o_proj
+
+
 def ensure_deepseek_v41_batch_invariance() -> None:
     global _APPLIED
     if _APPLIED or not deepseek_v41_batch_invariance_requested():
@@ -271,8 +320,9 @@ def ensure_deepseek_v41_batch_invariance() -> None:
 
         pin_deepseek_v41_kernels()
         _experts_without_lora()
-        if os.environ.get(MULTIMEM_ENV_VAR, "1") == "1":
+        if os.environ.get(SAMPLER_KERNELS_ENV_VAR, "1") == "1":
             _serve_multimem_all_reduce()
+            _serve_cublaslt_matmuls()
     except ImportError:
         return
     default = AttentionBackend.supports_batch_invariance.__func__

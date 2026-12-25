@@ -56,6 +56,11 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
 
     monkeypatch.setattr(cuda_communicator.CudaCommunicator, "all_reduce", cuda_communicator.CudaCommunicator.all_reduce)
     monkeypatch.setattr(model.DeepseekV4Model, "__init__", model.DeepseekV4Model.__init__)
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+    from vllm.models.deepseek_v4.nvidia.ops import o_proj
+
+    monkeypatch.setattr(GateLinear, "forward", GateLinear.forward)
+    monkeypatch.setattr(o_proj, "deep_gemm_fp8_o_proj", o_proj.deep_gemm_fp8_o_proj)
     monkeypatch.setattr(AttentionBackend, "supports_batch_invariance", AttentionBackend.supports_batch_invariance)
     deepseek.ensure_deepseek_v41_batch_invariance()
     assert attention.DeepseekV4Attention._sparse_indexer_and_attn is deepseek._sparse_indexer_and_attn
@@ -63,6 +68,8 @@ def test_the_patch_applies_only_when_requested(monkeypatch):
     assert getattr(hopper.sparse_mla, "_arctic_pinned", False)
     assert not model.DeepseekV4Model._decoder_replay_supported(None, None, 0)
     assert getattr(cuda_communicator.CudaCommunicator.all_reduce, "_arctic_multimem", False)
+    assert getattr(GateLinear.forward, "_arctic_cublaslt", False)
+    assert o_proj.deep_gemm_fp8_o_proj.__module__ == deepseek.__name__
 
     class SparseSwa(AttentionBackend):
         @staticmethod
