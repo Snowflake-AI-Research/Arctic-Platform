@@ -1603,6 +1603,13 @@ def _validate_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -
             f"loss_agg_mode={loss_agg_mode!r} with importance_sampling_level={importance_sampling_level!r}",
             "only token-mean with token-level importance sampling is supported",
         )
+    if RatioMasks.from_config(config) is not None:
+        # Ratio masks and their stats total per sequence, which a shared prefix would count once per row.
+        require_no_prefix_sharing("ratio masks", "per-sequence ratio totals are not defined for shared prefixes")
+    if config.get("aux_ce_weight") is not None:
+        require_no_prefix_sharing(
+            "ECHO (aux_ce_weight)", "per-sequence ECHO totals are not defined for shared prefixes"
+        )
     context = _packed_grpo_validation_context(context)
     _validate_grpo_scale(context, config, variant)
     _validate_loss_denominators(config.get("batch_num_tokens"), config.get("global_batch_size"))
