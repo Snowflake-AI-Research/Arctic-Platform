@@ -180,16 +180,81 @@ class MoEArgs:
     fp8_block_size: int | None = None
     """HF finegrained-FP8 tile size. None means weights are not stored as FP8."""
     swiglu_limit: float | None = None
+    fp32_swiglu_gate_grad: bool = False
+
+
+class _ExpertSwiGLU(torch.autograd.Function):
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(gate, up):
+        silu = F.silu(gate)
+        return silu * up, silu
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        gate, up = inputs
+        _, silu = output
+        ctx.mark_non_differentiable(silu)
+        ctx.save_for_backward(gate, up, silu)
+        ctx.save_for_forward(gate, up)
+
+    @staticmethod
+    def jvp(ctx, gate_tangent, up_tangent):
+        gate, up = ctx.saved_tensors
+        sigmoid = gate.sigmoid()
+        silu_tangent = gate_tangent * sigmoid * (1.0 + gate * (1.0 - sigmoid))
+        gate_term = silu_tangent * up
+        return gate_term + F.silu(gate) * up_tangent, None
+
+    @staticmethod
+    def backward(ctx, grad, _silu_grad):
+        gate, up, silu = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            silu = F.silu(gate)
+        if (
+            not torch.is_grad_enabled()
+            and gate.is_cuda
+            and gate.shape == up.shape
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            from arctic_platform.model.implementations.kernels.fused_swiglu import swiglu_backward
+
+            return swiglu_backward(gate, up, grad, limit=None, silu=silu)
+        grad_gate = torch.ops.aten.silu_backward(grad.float() * up.float(), gate.float())
+        return grad_gate.to(gate.dtype), grad * silu
+
+
+class _CompiledExpertSwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate, up):
+        ctx.save_for_backward(gate, up)
+        return F.silu(gate) * up
+
+    @staticmethod
+    def backward(ctx, grad):
+        gate, up = ctx.saved_tensors
+        grad_gate = torch.ops.aten.silu_backward(grad.float() * up.float(), gate.float())
+        return grad_gate.to(gate.dtype), grad * F.silu(gate)
 
 
 def _apply_swiglu(
     gate: torch.Tensor,
     up: torch.Tensor,
     limit: float | None,
+    fp32_gate_grad: bool = False,
 ) -> torch.Tensor:
     if limit is not None:
         gate = gate.clamp(max=limit)
         up = up.clamp(min=-limit, max=limit)
+    # Keep the rounded SiLU used by the forward and up gradient, but form the gate gradient in FP32.
+    if fp32_gate_grad and gate.dtype == up.dtype == torch.bfloat16:
+        if torch.compiler.is_compiling():
+            if torch._C._are_functorch_transforms_active():
+                raise RuntimeError("fp32_swiglu_gate_grad does not support torch.func transforms under torch.compile")
+            return _CompiledExpertSwiGLU.apply(gate, up)
+        return _ExpertSwiGLU.apply(gate, up)[0]
     return F.silu(gate) * up
 
 
@@ -222,9 +287,10 @@ class FeedForward(nn.Module):
         self.w2 = make_linear(hidden_dim, dim, fp8_block_size=fp8_block_size)
         self.w3 = make_linear(dim, hidden_dim, fp8_block_size=fp8_block_size)
         self.swiglu_limit = swiglu_limit
+        self.fp32_swiglu_gate_grad = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(_apply_swiglu(self.w1(x), self.w3(x), self.swiglu_limit))
+        return self.w2(_apply_swiglu(self.w1(x), self.w3(x), self.swiglu_limit, self.fp32_swiglu_gate_grad))
 
     def init_weights(self, init_std: float = 0.02):
         if self.fp8_block_size is not None:
@@ -245,6 +311,7 @@ class BCFeedForward(nn.Module):
         super().__init__()
         self.fp8_block_size = fp8_block_size
         self.swiglu_limit = swiglu_limit
+        self.fp32_swiglu_gate_grad = False
         if fp8_block_size is not None:
             self.w1 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.float8_e4m3fn))
             self.w2 = nn.Parameter(torch.empty(dim, hidden_dim, dtype=torch.float8_e4m3fn))
@@ -296,11 +363,12 @@ class BCFeedForward(nn.Module):
                 fp8_linear_with_lora_delta(x, w1, s1, self.fp8_block_size, d1),
                 fp8_linear_with_lora_delta(x, w3, s3, self.fp8_block_size, d3),
                 self.swiglu_limit,
+                self.fp32_swiglu_gate_grad,
             )
             return fp8_linear_with_lora_delta(h, w2, s2, self.fp8_block_size, d2)
         gate = torch.matmul(x, self.w1.T)
         up = torch.matmul(x, self.w3.T)
-        return torch.matmul(_apply_swiglu(gate, up, self.swiglu_limit), self.w2.T)
+        return torch.matmul(_apply_swiglu(gate, up, self.swiglu_limit, self.fp32_swiglu_gate_grad), self.w2.T)
 
     def init_weights(self, init_std: float):
         if self.fp8_block_size is not None:
@@ -320,6 +388,7 @@ def _run_experts_for_loop_impl(
     num_tokens_per_expert: torch.Tensor,
     swiglu_limit: float | None = None,
     scores: torch.Tensor | None = None,
+    fp32_swiglu_gate_grad: bool = False,
 ) -> torch.Tensor:
     # NOTE: this would incur a synchronization between device and host
     num_tokens_per_expert = num_tokens_per_expert.tolist()
@@ -338,7 +407,7 @@ def _run_experts_for_loop_impl(
     for expert_idx, x_expert in enumerate(x):
         gate = torch.matmul(x_expert, w1[expert_idx].transpose(-2, -1))
         up = torch.matmul(x_expert, w3[expert_idx].transpose(-2, -1))
-        h = _apply_swiglu(gate, up, swiglu_limit)
+        h = _apply_swiglu(gate, up, swiglu_limit, fp32_swiglu_gate_grad)
         if scores is None:
             h = torch.matmul(h, w2[expert_idx].transpose(-2, -1))
         # h shape (tokens_per_expert(varying), dim)
@@ -391,6 +460,7 @@ def _run_experts_grouped_mm_impl(
     num_tokens_per_expert: torch.Tensor,
     swiglu_limit: float | None = None,
     scores: torch.Tensor | None = None,
+    fp32_swiglu_gate_grad: bool = False,
 ) -> torch.Tensor:
     offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
     # grouped mm between a 2D tensor and a 3D tensor
@@ -399,7 +469,7 @@ def _run_experts_grouped_mm_impl(
 
     gate = torch._grouped_mm(x.bfloat16(), w1.bfloat16().transpose(-2, -1), offs=offsets)
     up = torch._grouped_mm(x.bfloat16(), w3.bfloat16().transpose(-2, -1), offs=offsets)
-    h = _apply_swiglu(gate, up, swiglu_limit)
+    h = _apply_swiglu(gate, up, swiglu_limit, fp32_swiglu_gate_grad)
     if scores is not None:
         return weighted_down_projection(h, w2.bfloat16(), offsets, scores).type_as(x)
     out = torch._grouped_mm(h, w2.bfloat16().transpose(-2, -1), offs=offsets).type_as(x)
@@ -449,6 +519,7 @@ class GroupedExperts(nn.Module):
         self.fp8_block_size = fp8_block_size
         # Set by MoE: BF16 experts weight each row from the down projection's FP32 accumulator.
         self.fp32_routed_weighting = False
+        self.fp32_swiglu_gate_grad = False
         if fp8_block_size is not None:
             self.w1 = nn.Parameter(torch.empty(num_experts, hidden_dim, dim, dtype=torch.float8_e4m3fn))
             self.w2 = nn.Parameter(torch.empty(num_experts, dim, hidden_dim, dtype=torch.float8_e4m3fn))
@@ -593,7 +664,7 @@ class GroupedExperts(nn.Module):
                 lora = self._grouped_lora_fn(x, num_tokens_per_expert, ab, (d1, d2, d3))
                 gate = grouped_fp8_mm(x, w1, s1, num_tokens_per_expert, self.fp8_block_size) + lora(x, "w1", d1)
                 up = grouped_fp8_mm(x, w3, s3, num_tokens_per_expert, self.fp8_block_size) + lora(x, "w3", d3)
-                h = _apply_swiglu(gate, up, self.swiglu_limit)
+                h = _apply_swiglu(gate, up, self.swiglu_limit, self.fp32_swiglu_gate_grad)
                 out = grouped_fp8_mm(h, w2, s2, num_tokens_per_expert, self.fp8_block_size) + lora(h, "w2", d2)
                 return out if scores is None else apply_routing_weights(out, scores)
             counts = num_tokens_per_expert.tolist()
@@ -619,7 +690,7 @@ class GroupedExperts(nn.Module):
                     ab.get("w3"),
                     i,
                 )
-                he = _apply_swiglu(gate, up, self.swiglu_limit)
+                he = _apply_swiglu(gate, up, self.swiglu_limit, self.fp32_swiglu_gate_grad)
                 outs.append(
                     fp8_linear_with_expert_lora(
                         he,
@@ -639,8 +710,12 @@ class GroupedExperts(nn.Module):
         w2 = _maybe_to_local(self.w2)
         w3 = _maybe_to_local(self.w3)
         if self.use_grouped_mm:
-            return _run_experts_grouped_mm_impl(w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores)
-        return _run_experts_for_loop_impl(w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores)
+            return _run_experts_grouped_mm_impl(
+                w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores, self.fp32_swiglu_gate_grad
+            )
+        return _run_experts_for_loop_impl(
+            w1, w2, w3, x, num_tokens_per_expert, self.swiglu_limit, scores, self.fp32_swiglu_gate_grad
+        )
 
     def forward(
         self,
@@ -914,6 +989,9 @@ class MoE(nn.Module):
     def __init__(self, moe_args: MoEArgs, dim: int, hidden_dim: int):
         super().__init__()
 
+        if moe_args.fp32_swiglu_gate_grad and (moe_args.fp8_block_size is not None or moe_args.use_sonicmoe):
+            raise ValueError("fp32_swiglu_gate_grad does not support FP8 experts or SonicMoE")
+
         num_experts = moe_args.num_experts
         self.experts = GroupedExperts(
             dim=dim,
@@ -956,6 +1034,9 @@ class MoE(nn.Module):
             raise ValueError("fp32_routed_weighting weights BF16 experts; FP8 experts weight their BF16 output")
         self.fp32_routed_weighting = moe_args.fp32_routed_weighting
         self.experts.fp32_routed_weighting = moe_args.fp32_routed_weighting
+        self.experts.fp32_swiglu_gate_grad = moe_args.fp32_swiglu_gate_grad
+        if self.shared_expert is not None:
+            self.shared_expert.fp32_swiglu_gate_grad = moe_args.fp32_swiglu_gate_grad
         self.deepep_token_chunk_size: int | None = None
 
         # define fields for auxiliary-loss-free load balancing (https://arxiv.org/abs/2408.15664)
@@ -987,6 +1068,8 @@ class MoE(nn.Module):
         self.deepep_token_chunk_size = chunk_size
 
     def set_use_sonicmoe(self, enabled: bool) -> None:
+        if enabled and getattr(self.experts, "fp32_swiglu_gate_grad", False):
+            raise ValueError("fp32_swiglu_gate_grad does not support SonicMoE")
         self.use_sonicmoe = enabled
 
     def _run_local_routed_experts(
