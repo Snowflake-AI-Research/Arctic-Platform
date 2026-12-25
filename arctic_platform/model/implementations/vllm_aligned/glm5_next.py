@@ -1513,9 +1513,13 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
                      kwargs: dict, plan: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
     """The sampler's logprob of each ``labels`` token (``[tokens]``, fp32): each request's prompt prefilled whole
     through its first ``trained`` position, the tokens after it decoded; with a turn ``plan`` each row replayed
-    request by request as the sampler computed it (:func:`turn_layout`), and ``trained`` not used."""
+    request by request as the sampler computed it (:func:`turn_layout`), and ``trained`` not used. The
+    ``action_masks`` in ``kwargs`` (the sampler's grammar constraints, at the packed positions) mask each constrained
+    position's logits as the stock LM head does."""
     import types
 
+    masks = kwargs.get("action_masks")
+    packed_labels = labels.reshape(-1)
     backbone = model.model.language_model
     config = backbone.config
     if position_ids.dim() == 3:
@@ -1554,10 +1558,16 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     else:
         run_backward = _stock_layer_runner(backbone, input_ids, position_ids, kwargs, ctx.replay)
     hidden = aligned_hidden(backbone, input_ids, config, ctx, run_backward)
+    if turns is not None and masks is not None:
+        # The masks index the packed positions: score each position's output row there (0 where no span outputs).
+        hidden = hidden[turns.output_index.clamp(min=0)]
+        labels = torch.where(turns.output_index >= 0, packed_labels, -100)
+        turns = None
     logprobs = ops.lm_head_logprobs(
         hidden,
         model.lm_head.weight,
         labels.reshape(-1),
+        action_masks=masks,
         tensor_parallel=ctx.tp,
         temperature=temperature,
         token_chunk_size=model._vllm_aligned_token_chunk_size,
