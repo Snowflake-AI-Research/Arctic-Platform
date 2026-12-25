@@ -34,6 +34,7 @@ forward, and after each call's forward and loss, so a rank that refuses never le
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any
 from typing import Callable
@@ -300,6 +301,11 @@ def sum_loss_metric(metrics: dict, total: float) -> None:
         metrics["loss"] = total
 
 
+def _entered(engine, layout: PackedLayout | None):
+    """``using_layout`` on the engine's model for ``layout``, or a no-op context for a call with none."""
+    return contextlib.nullcontext() if layout is None else using_layout(_model(engine), layout)
+
+
 def agree_no_failure(error: Exception | None, device: torch.device | str) -> None:
     """Raise ``error`` on every rank if any rank holds one, so ranks refuse a request together or not at all.
 
@@ -397,9 +403,8 @@ def execute_calls(
         for index in range(len(packed)):
             # Entering a layout refuses a model that cannot run it (a mixer that cannot continue this shard's shared
             # roots, a missing router-replay decision, ...); that must be agreed on before any rank's forward.
-            if packed[index].layout is not None:
-                with using_layout(_model(engine), packed[index].layout):
-                    pass
+            with _entered(engine, packed[index].layout):
+                pass
         reduction: PackedLossReduction | None = None
         if loss_object is not None:
             loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
@@ -429,13 +434,17 @@ def execute_calls(
                 and any(call.is_padding for call in calls)
             ):
                 raise ValueError(
-                    f"loss_fn {loss_fn_name!r} declares no packed reduction, and this shard has fewer rows than "
-                    "gradient_accumulation_steps, so it runs padding calls: its gradient would weigh its rows unevenly "
-                    "against a fuller shard's. Send at least one row per gradient-accumulation step to every rank, "
-                    "register the loss with packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS"
+                    f"loss_fn {loss_fn_name!r} declares no packed reduction, and this shard has fewer rows with tokens"
+                    " than gradient_accumulation_steps, so it runs padding calls: its gradient would weigh its rows"
+                    " unevenly against a fuller shard's. Send at least one row per gradient-accumulation step to"
+                    " every rank, register the loss with packed_loss_reduction=, or declare"
+                    " NORMALIZES_BY_REQUEST_TOKENS"
                 )
             for index in range(len(packed)):
-                validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+                # Inside the call's layout, so a loss that refuses a sharing layout from its validation (rather than
+                # from its body, after the forward) is agreed on with the other pre-forward refusals.
+                with _entered(engine, packed[index].layout):
+                    validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
     except Exception as exc:
         error = exc
     agree_no_failure(error, device)
