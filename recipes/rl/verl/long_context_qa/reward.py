@@ -240,6 +240,7 @@ def is_gt_in_pred(pred, ground_truth, verbose=False):
         ss2 = normalize_text(ground_truth)
         if verbose:
             print(ss1, ss2)
-        return ss2 in ss1 or ss1 in ss2
+        # The empty string is a substring of every answer.
+        return bool(ss1 and ss2) and (ss2 in ss1 or ss1 in ss2)
     except Exception:
         return ground_truth in pred or pred in ground_truth
