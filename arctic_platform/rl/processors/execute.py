@@ -354,26 +354,27 @@ def execute_calls(
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the
     unpadding path answers) at pad cells.
     """
-    if not calls:
-        raise ValueError("execute_calls needs at least one call; plan_calls schedules none only for an empty shard")
-    input_ids = batch_input_ids(batch)
-    if input_ids is None:
-        raise ValueError("execute_calls needs [B, S] input_ids on the shard batch")
-    n_rows = int(input_ids.shape[0])
-    if pad_value is None:
-        pad_value = float(meta.get("pad_token_id", 0) or 0)
-    loss_fn_name = processing.get("loss_fn")
-    if loss_object is None and loss_fn_name is not None:
-        loss_object = resolve_loss(loss_fn_name)
-    if backward and loss_fn_name is None:
-        raise ValueError("processing requires 'loss_fn' for a backward pass")
-
     # Everything that can refuse this shard before its first forward runs here, and the ranks then agree on whether any
     # did: a rank that refused alone would leave its peers inside the forward's and the boundary's collectives.
     error: Exception | None = None
     try:
         if refusal is not None:
             raise RuntimeError(refusal)
+        if not calls:
+            raise ValueError(
+                "execute_calls needs at least one call; plan_calls schedules none only for an empty shard"
+            )
+        input_ids = batch_input_ids(batch)
+        if input_ids is None:
+            raise ValueError("execute_calls needs [B, S] input_ids on the shard batch")
+        n_rows = int(input_ids.shape[0])
+        if pad_value is None:
+            pad_value = float(meta.get("pad_token_id", 0) or 0)
+        loss_fn_name = processing.get("loss_fn")
+        if loss_object is None and loss_fn_name is not None:
+            loss_object = resolve_loss(loss_fn_name)
+        if backward and loss_fn_name is None:
+            raise ValueError("processing requires 'loss_fn' for a backward pass")
         batch = dict(batch)
         row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
         # Media leaves count patches and items, not rows or tokens: each call takes the media its rows own.
@@ -402,11 +403,13 @@ def execute_calls(
                 )
         if sorted(packed) != list(range(len(packed))):
             raise ValueError(f"a schedule's real calls must be its first ones, got sources {sorted(packed)}")
-        for index in range(len(packed)):
+        if loss_object is None:
             # Entering a layout refuses a model that cannot run it (a mixer that cannot continue this shard's shared
-            # roots, a missing router-replay decision, ...); that must be agreed on before any rank's forward.
-            with _entered(engine, packed[index].layout):
-                pass
+            # roots, a missing router-replay decision, ...); that must be agreed on before any rank's forward. With a
+            # loss, the validation below enters each layout.
+            for index in range(len(packed)):
+                with _entered(engine, packed[index].layout):
+                    pass
         reduction: PackedLossReduction | None = None
         if loss_object is not None:
             loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
