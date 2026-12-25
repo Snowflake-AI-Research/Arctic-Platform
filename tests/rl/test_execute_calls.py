@@ -664,6 +664,16 @@ def test_an_empty_schedule_is_refused_with_the_other_pre_forward_refusals(monkey
     assert peers.calls == 1 and peers.flags == [1]
 
 
+def test_verl_grpo_refuses_a_missing_request_total_before_any_forward():
+    batch, _, _ = _shard(PROMPTS, RESPONSES)
+    verl, meta = _verl_request(batch)
+    meta["batch_num_tokens"] = None
+    _CountingEngine.forwards = 0
+    with pytest.raises(ValueError, match="needs the request's batch_num_tokens"):
+        execute_calls(_CountingEngine(), verl, meta, VERL_PROCESSING, _plan(batch), backward=True, device="cpu")
+    assert _CountingEngine.forwards == 0
+
+
 def test_verl_grpo_still_runs_token_mean_and_seq_mean_token_sum_on_packed_calls():
     batch, _, _ = _shard(PROMPTS, RESPONSES)
     for mode in ("token-mean", "seq-mean-token-sum"):
