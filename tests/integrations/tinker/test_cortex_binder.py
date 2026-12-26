@@ -294,12 +294,12 @@ class TestIsolatedSequences:
         return batch, payload, out
 
     def test_no_two_rows_fit_one_micro_batch(self):
-        from arctic_platform.rl.processors.microbatch import _ffd_allocate
+        from arctic_platform.common.packing import token_budget_groups
 
         _, payload, _ = self._run()
         lengths = payload["kwargs"]["attention_mask"].sum(dim=1).tolist()
         assert min(lengths) == self.CAPACITY // 2 + 1
-        groups = _ffd_allocate(lengths, self.CAPACITY, min_groups=1)
+        groups = token_budget_groups(lengths, self.CAPACITY)
         assert sorted(len(g) for g in groups) == [1, 1, 1]
 
     def test_filler_follows_the_real_tokens_and_carries_no_loss(self):

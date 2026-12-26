@@ -150,8 +150,7 @@ class AfmoeSDPAAttention(AfmoeAttentionBase):
         dropout_p: float = 0.0,
     ) -> torch.Tensor:
         if attention_mask is None:
-            # With no mask (packed callers such as ``pad_packed_for_model``), an unshared stash that describes the call
-            # keeps its segments apart; with a mask, the model's mask separates rows.
+            # Packed callers pass no mask; the call's stashed layout keeps its rows' segments apart.
             return dense_causal_attention(
                 type(self).__name__,
                 query_states,

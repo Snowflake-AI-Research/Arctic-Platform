@@ -93,18 +93,19 @@ class _ShadowSFTLoss(BaseLoss):
         model_outputs.pop("objective_score")
 
 
-class _Engine:
+class _Engine(torch.nn.Module):
     global_rank = 0
 
     def __init__(self):
+        super().__init__()
         self.parameter = torch.tensor(-2.0, requires_grad=True)
         self.steps = 0
 
     def gradient_accumulation_steps(self):
         return 2
 
-    def train(self):
-        pass
+    def train(self, mode=True):
+        return self
 
     def __call__(self, input_ids, **_kwargs):
         return {"logprobs": self.parameter.expand_as(input_ids)}
@@ -670,3 +671,379 @@ def test_native_worker_sums_globally_normalized_gas_losses_without_rescaling_gra
     assert response["avg_loss"] == 2.0
     assert worker.engine.parameter.grad.item() == -1.0
     assert worker.engine.steps == 1
+
+
+class _BoundaryEngine(_ScoreEngine):
+    def __init__(self, fail_forward=False, fail_backward=False):
+        super().__init__()
+        self.boundaries = []
+        self.calls = 0
+        self.fail_forward = fail_forward
+        self.fail_backward = fail_backward
+
+    def set_gradient_accumulation_boundary(self, value):
+        self.boundaries.append(value)
+
+    def __call__(self, input_ids, **kwargs):
+        if self.fail_forward:
+            raise RuntimeError("forward failed")
+        self.calls += 1
+        return super().__call__(input_ids, **kwargs)
+
+    def backward(self, loss, scale_wrt_gas=False):
+        if self.fail_backward:
+            raise RuntimeError("backward failed")
+        super().backward(loss, scale_wrt_gas)
+
+
+def _rows_request(rows, **meta):
+    return {
+        "batch": {
+            "input_ids": torch.ones(rows, 2, dtype=torch.long),
+            "attention_mask": torch.ones(rows, 2, dtype=torch.long),
+        },
+        "meta": {"pad_token_id": 0, **meta},
+        "processing": {"loss_fn": _ShadowSFTLoss.name, "config": {}},
+    }
+
+
+def test_native_worker_runs_the_servers_planned_calls_and_leaves_the_step_to_the_caller():
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.packing import plan_calls
+
+    request = _rows_request(3)
+    (request[CALL_PLAN_KEY],) = plan_calls([[2, 2, 2]], 4)
+    worker = _worker(_BoundaryEngine())
+
+    response = worker.forward_backward(request)
+
+    assert worker.engine.calls == 2
+    assert worker.engine.boundaries == [False, True]
+    assert worker.engine.steps == 0
+    # A loss without packed reduction metadata accumulates each call's loss unscaled, as GAS microbatches did.
+    assert response["avg_loss"] == 2.0
+    assert worker.engine.parameter.grad.item() == pytest.approx(-2.0)
+
+
+def test_a_gas_loop_after_a_planned_request_sets_its_own_boundaries():
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.packing import plan_calls
+
+    planned = _rows_request(3)
+    (planned[CALL_PLAN_KEY],) = plan_calls([[2, 2, 2]], 2)
+    worker = _worker(_BoundaryEngine())
+    worker.forward_backward(planned)
+    assert worker.engine.boundaries == [False, False, True]
+
+    microbatches = _rows_request(1)
+    microbatches["batch"] = [dict(microbatches["batch"]), dict(microbatches["batch"])]
+    worker.forward_backward(microbatches)
+    assert worker.engine.boundaries[3:] == [False, True]
+
+
+def test_native_worker_plans_gas_calls_itself_only_without_a_token_budget():
+    worker = _worker(_BoundaryEngine())
+    worker.forward_backward(_rows_request(3))
+    assert worker.engine.calls == worker.engine.gradient_accumulation_steps() == 2
+
+    with pytest.raises(ValueError, match="needs the server's call plan"):
+        _worker(_BoundaryEngine()).forward_backward(_rows_request(3, max_token_len_per_gpu=4))
+
+
+def test_a_worker_that_fails_to_plan_its_own_request_agrees_with_its_peers_before_raising(monkeypatch):
+    from arctic_platform.common import deepspeed_worker as worker_module
+    from arctic_platform.rl.processors import execute as execute_module
+
+    class Peers:
+        ReduceOp = torch.distributed.ReduceOp
+        reduced = []
+
+        def is_available(self):
+            return True
+
+        def is_initialized(self):
+            return True
+
+        def get_world_size(self):
+            return 2
+
+        def all_reduce(self, tensor, op=None):
+            self.reduced.append(tensor.item())
+
+    def fail(*args, **kwargs):
+        raise ValueError("cannot plan this shard")
+
+    peers = Peers()
+    monkeypatch.setattr(execute_module, "dist", peers)
+    monkeypatch.setattr(worker_module, "plan_request_calls", fail)
+    worker = _worker(_BoundaryEngine())
+    with pytest.raises(ValueError, match="cannot plan this shard"):
+        worker.forward_backward(_rows_request(3))
+    # One agreement, the one the peers' pre-forward block meets, and it carries the failure.
+    assert peers.reduced == [1.0]
+    assert worker.engine.calls == 0
+
+
+def test_the_microbatch_loop_cuts_a_dict_batch_with_the_medias_row_ownership(monkeypatch):
+    class Cut(Exception):
+        pass
+
+    def spy(batch, steps):
+        raise Cut(steps)
+
+    worker = _worker(_BoundaryEngine())
+    monkeypatch.setattr(worker, "_split_for_gradient_accumulation", spy)
+    request = _rows_request(2, zorro_train_enable=True)
+    with pytest.raises(Cut):
+        worker.forward_backward(request)
+
+
+def test_a_microbatch_failing_before_its_backward_leaves_the_boundary_flag_set():
+    worker = _worker(_BoundaryEngine(fail_forward=True))
+    with pytest.raises(RuntimeError, match="forward failed"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
+    assert worker.engine.boundaries == [False, True]
+
+
+def _sp_failing_worker(fail_after_backward):
+    worker = _worker(_SPAccumulationEngine())
+    worker.sp_size = 2
+
+    def run(batch, backward):
+        worker.engine.set_gradient_accumulation_boundary(False)
+        if fail_after_backward:
+            worker.engine.backward(worker.engine.parameter * 2)
+        raise RuntimeError("sp failed")
+
+    worker._forward_sequence_parallel = run
+    return worker
+
+
+def test_a_sequence_parallel_failure_before_any_backward_restores_the_boundary_flag():
+    worker = _sp_failing_worker(fail_after_backward=False)
+    with pytest.raises(RuntimeError, match="sp failed"):
+        worker.forward_backward({})
+    assert worker.engine.events == [("boundary", False), ("boundary", True)]
+    assert worker._accumulation_broken is None
+
+
+def test_a_sequence_parallel_failure_after_a_backward_breaks_the_engine():
+    worker = _sp_failing_worker(fail_after_backward=True)
+    with pytest.raises(RuntimeError, match="sp failed"):
+        worker.forward_backward({})
+    assert "partial gradients" in worker._accumulation_broken
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+
+
+class _FailsOnForward(_BoundaryEngine):
+    def __init__(self, fail_on):
+        super().__init__()
+        self.fail_on = fail_on
+
+    def __call__(self, input_ids, **kwargs):
+        if self.calls == self.fail_on:
+            raise RuntimeError("forward failed")
+        return super().__call__(input_ids, **kwargs)
+
+
+def test_a_later_microbatch_failing_before_its_backward_breaks_the_engine():
+    worker = _worker(_FailsOnForward(fail_on=1))
+    with pytest.raises(RuntimeError, match="forward failed"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
+    # The first microbatch's gradients are in the engine, so the engine is marked broken instead of being reset.
+    assert worker.engine.boundaries == [False, True]
+    assert "partial gradients" in worker._accumulation_broken
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))
+
+
+class _OneStepBoundaryEngine(_BoundaryEngine):
+    def gradient_accumulation_steps(self):
+        return 1
+
+
+@pytest.mark.parametrize(
+    "engine, request_",
+    [
+        # The first microbatch's own backward, inside run_pipeline.
+        (lambda: _BoundaryEngine(fail_backward=True), lambda: _microbatch_list_request(_ShadowSFTLoss.name)),
+        # The backward of a declared (here single-microbatch, local-mean) reduction, outside run_pipeline.
+        (lambda: _OneStepBoundaryEngine(fail_backward=True), lambda: _microbatch_list_request(_ShadowSFTLoss.name, 1)),
+    ],
+)
+def test_a_backward_failing_in_the_microbatch_loop_breaks_the_engine(engine, request_):
+    worker = _worker(engine())
+    with pytest.raises(RuntimeError, match="backward failed"):
+        worker.forward_backward(request_())
+    assert "partial gradients" in worker._accumulation_broken
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+    # The watcher leaves the engine's own backward in place.
+    assert "backward" not in vars(worker.engine)
+
+
+def test_a_layout_the_model_cannot_enter_is_agreed_on_before_any_forward(monkeypatch):
+    from arctic_platform.rl.processors import execute as execute_module
+
+    class Peers:
+        ReduceOp = torch.distributed.ReduceOp
+        reduced = []
+
+        def is_available(self):
+            return True
+
+        def is_initialized(self):
+            return True
+
+        def get_world_size(self):
+            return 2
+
+        def all_reduce(self, tensor, op=None):
+            self.reduced.append(tensor.item())
+
+    class Refuses:
+        def __init__(self, *args):
+            raise ValueError("this model cannot continue the shard's shared roots")
+
+    peers = Peers()
+    monkeypatch.setattr(execute_module, "dist", peers)
+    monkeypatch.setattr(execute_module, "using_layout", Refuses)
+    worker = _worker(_BoundaryEngine())
+    with pytest.raises(ValueError, match="cannot continue"):
+        worker.forward_backward(_rows_request(2))
+    assert peers.reduced == [1.0]
+    assert worker.engine.calls == 0
+
+
+def test_a_pre_packed_request_is_refused_before_any_call_runs():
+    from arctic_platform.common.call_plan import CallPlanSettings
+    from arctic_platform.common.call_plan import plan_request_calls
+
+    worker = _worker(_BoundaryEngine())
+    with pytest.raises(ValueError, match="pre-packed"):
+        worker.forward_backward(_rows_request(2, cu_seqlens=torch.tensor([0, 2, 4])))
+    assert worker.engine.calls == 0
+    request = _rows_request(2, cu_seqlens=torch.tensor([0, 2, 4]))
+    with pytest.raises(ValueError, match="pre-packed"):
+        plan_request_calls([request["batch"]], request["meta"], CallPlanSettings())
+
+
+def test_native_worker_refuses_to_continue_after_a_backward_failed():
+    worker = _worker(_BoundaryEngine(fail_backward=True))
+    with pytest.raises(RuntimeError, match="backward failed"):
+        worker.forward_backward(_rows_request(2))
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.step()
+    worker.engine.fail_backward = False
+    with pytest.raises(RuntimeError, match="partial gradients"):
+        worker.forward_backward(_rows_request(2))
+    assert worker.forward_no_grad(_rows_request(2))["batch"] is not None
+
+
+def test_native_worker_failure_before_any_backward_leaves_the_engine_usable():
+    worker = _worker(_BoundaryEngine(fail_forward=True))
+    with pytest.raises(RuntimeError, match="forward failed"):
+        worker.forward_backward(_rows_request(2))
+    worker.engine.fail_forward = False
+    worker.forward_backward(_rows_request(2))
+    assert worker.engine.boundaries[-1] is True
+
+
+def test_worker_reports_the_jobs_planning_settings():
+    from arctic_platform.common.call_plan import CallPlanSettings
+    from arctic_platform.common.deepspeed_worker import _job_max_tokens_per_mb
+    from arctic_platform.common.deepspeed_worker import _prefix_sharing_flag
+
+    assert _job_max_tokens_per_mb({}) is None
+    assert _job_max_tokens_per_mb({"ds_worker_config": {"mb_spec": {"max_tokens_per_mb": 64}}}) == 64
+    assert (
+        _job_max_tokens_per_mb(
+            {"training_config": {"mb_spec": {"max_tokens_per_mb": 32}}, "ds_worker_config": {"mb_spec": {}}}
+        )
+        == 32
+    )
+    assert _prefix_sharing_flag({}) is False
+    with pytest.raises(ValueError, match="must be a bool"):
+        _prefix_sharing_flag({"prefix_sharing": "yes"})
+    worker = _worker(_Engine())
+    assert worker.call_plan_settings() == CallPlanSettings(gradient_accumulation_steps=2)
+    worker._call_plan = {"max_tokens_per_mb": 64, "prefix_sharing": True, "prefix_chunk": 64, "min_shared": 3}
+    assert worker.call_plan_settings() == CallPlanSettings(2, 64, True, 64, 3)
+
+
+def test_server_asks_rank_zero_for_the_settings_once_per_job():
+    import asyncio
+
+    import arctic_platform.common.ray_server as ray_server
+    from arctic_platform.common.call_plan import CallPlanSettings
+
+    asked = []
+
+    class Report:
+        async def remote(self):
+            asked.append(1)
+            return CallPlanSettings(gradient_accumulation_steps=4, prefix_sharing=True)
+
+    server = object.__new__(ray_server.ArcticRLRayServer)
+    server.jobs = {1: {"job_type": "training"}, 2: {"job_type": "training"}}
+    workers = [type("Worker", (), {"call_plan_settings": Report()})()]
+    for _ in range(2):
+        settings = asyncio.run(server._call_plan_settings(1, workers))
+    assert settings == CallPlanSettings(gradient_accumulation_steps=4, prefix_sharing=True)
+    assert asked == [1]
+    assert asyncio.run(server._call_plan_settings(2, [object()])) is None
+
+
+class _SharesLoss(_ShadowSFTLoss):
+    """Reports each call's share of the request's loss, as a loss that divides by the request's token count does."""
+
+    name = "_w10_shares"
+    capabilities = frozenset({"normalizes_by_request_tokens"})
+
+
+def _microbatch_list_request(loss_fn, microbatches=2):
+    request = _rows_request(1)
+    row = request["batch"]
+    request["batch"] = [dict(row) for _ in range(microbatches)]
+    request["processing"] = {"loss_fn": loss_fn, "config": {}}
+    return request
+
+
+def test_the_microbatch_loop_reports_a_share_loss_as_the_sum_of_its_microbatches():
+    from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
+
+    assert _SharesLoss.capabilities == frozenset({NORMALIZES_BY_REQUEST_TOKENS})
+    mean = _worker(_ScoreEngine()).forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))["avg_loss"]
+    total = _worker(_ScoreEngine()).forward_backward(_microbatch_list_request(_SharesLoss.name))["avg_loss"]
+    assert mean != 0 and total == pytest.approx(2 * mean)
+
+
+def test_a_rank_whose_peer_is_broken_refuses_the_step_and_the_microbatch_loop(monkeypatch):
+    from arctic_platform.rl.processors import execute as execute_module
+
+    class Peers:
+        ReduceOp = torch.distributed.ReduceOp
+
+        def is_available(self):
+            return True
+
+        def is_initialized(self):
+            return True
+
+        def get_world_size(self):
+            return 2
+
+        def all_reduce(self, tensor, op=None):
+            tensor.fill_(1)
+
+    monkeypatch.setattr(execute_module, "dist", Peers())
+    worker = _worker(_ScoreEngine())
+    assert worker._accumulation_broken is None
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        worker.step()
+    assert worker.engine.steps == 0
+    with pytest.raises(RuntimeError, match="another rank refused"):
+        worker.forward_backward(_microbatch_list_request(_ShadowSFTLoss.name))

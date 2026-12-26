@@ -40,6 +40,7 @@ from arctic_platform.rl.processors import PackedLossReduction
 from arctic_platform.rl.processors import resolve_loss
 from arctic_platform.rl.processors import resolve_packed_loss_reduction
 from arctic_platform.rl.processors.pipeline import run_pipeline
+from arctic_platform.testing_utils import run_token_budget_calls
 
 
 @pytest.fixture(autouse=True)
@@ -397,7 +398,6 @@ def test_pipeline_invokes_class_callbacks_in_execution_order():
         {"loss_fn": "_ordered_callbacks", "post": [], "config": {}},
         "cpu",
         backward=True,
-        pack=False,
     )
 
     assert events == [
@@ -473,9 +473,8 @@ def test_packed_pipeline_reuses_one_stateful_loss_for_reduction_and_callbacks():
             loss.backward()
 
     engine = Engine()
-    result = run_pipeline(
+    result = run_token_budget_calls(
         engine,
-        (),
         {
             "input_ids": torch.tensor([[1, 2], [3, 4]]),
             "attention_mask": torch.ones(2, 2, dtype=torch.long),
@@ -483,9 +482,6 @@ def test_packed_pipeline_reuses_one_stateful_loss_for_reduction_and_callbacks():
         },
         {"pad_token_id": 0},
         {"loss_fn": StatefulPackedLoss.name, "post": [], "config": {}},
-        "cpu",
-        backward=True,
-        pack=True,
         max_tokens_per_mb=2,
     )
 
@@ -495,12 +491,12 @@ def test_packed_pipeline_reuses_one_stateful_loss_for_reduction_and_callbacks():
     assert events == [
         "reduction",
         "validation",
+        "validation",
         "model_callback",
         "model",
         "loss",
         "output",
         "backward",
-        "validation",
         "model_callback",
         "model",
         "loss",

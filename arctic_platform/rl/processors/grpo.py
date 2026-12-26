@@ -28,6 +28,7 @@ from typing import Tuple
 
 import torch
 
+from arctic_platform.common.packing.layout import require_no_prefix_sharing
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
 
@@ -106,7 +107,7 @@ def _tensor_scalar_stats():
 
 
 def _packed_singleton_to_1d(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    """Squeeze ``pack_sequences``' singleton [1, T] layout to canonical 1-D [T]."""
+    """Squeeze a packed call's singleton [1, T] layout to canonical 1-D [T]."""
     if tensor is not None and tensor.ndim == 2 and tensor.shape[0] == 1:
         return tensor.squeeze(0)
     return tensor
@@ -1124,11 +1125,10 @@ def _grpo_loss(
 
     cu_seqlens = context.get("cu_seqlens")
     if cu_seqlens is not None:
-        # Canonicalize the packed layout ONCE at the loss entry. pack_sequences
-        # emits every per-token tensor as singleton [1, T] and the
-        # already-packed run_pipeline path forwards them unsqueezed, while the
-        # microbatching path delivers 1-D [T] context tensors next to [1, T]
-        # model logprobs. Downstream consumers branch on tensor rank (the
+        # Canonicalize the packed layout ONCE at the loss entry. A packed call
+        # forwards its model inputs as singleton [1, T] and its context
+        # tensors as 1-D [T] or [1, T], next to [1, T] model logprobs.
+        # Downstream consumers branch on tensor rank (the
         # sequence-level ratio path treats 2-D input as padded rows and would
         # silently collapse a packed call into one sequence), so exactly one
         # packed representation — 1-D [T] — may exist past this point.
@@ -1594,6 +1594,22 @@ def _packed_grpo_validation_context(context: dict) -> dict:
 
 
 def _validate_grpo_context(context: dict, config: dict, variant: _GrpoVariant) -> tuple[dict, torch.Tensor]:
+    loss_agg_mode = config.get("loss_agg_mode", "token-mean")
+    importance_sampling_level = config.get("importance_sampling_level", "token")
+    if loss_agg_mode != "token-mean" or importance_sampling_level != "token":
+        # The loss body refuses these under a sharing layout too, but only after the forward, where a rank that
+        # refuses alone can leave a peer in the loss's own collective; refusing here is agreed with the rest.
+        require_no_prefix_sharing(
+            f"loss_agg_mode={loss_agg_mode!r} with importance_sampling_level={importance_sampling_level!r}",
+            "only token-mean with token-level importance sampling is supported",
+        )
+    if RatioMasks.from_config(config) is not None:
+        # Ratio masks and their stats total per sequence, which a shared prefix would count once per row.
+        require_no_prefix_sharing("ratio masks", "per-sequence ratio totals are not defined for shared prefixes")
+    if config.get("aux_ce_weight") is not None:
+        require_no_prefix_sharing(
+            "ECHO (aux_ce_weight)", "per-sequence ECHO totals are not defined for shared prefixes"
+        )
     context = _packed_grpo_validation_context(context)
     _validate_grpo_scale(context, config, variant)
     _validate_loss_denominators(config.get("batch_num_tokens"), config.get("global_batch_size"))

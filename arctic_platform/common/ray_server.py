@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import logging
 import math
@@ -132,6 +133,65 @@ def _weight_norms_agree(training: float, sampling: float) -> bool:
     if not (math.isfinite(training) and math.isfinite(sampling) and training > 0 and sampling > 0):
         return False
     return abs(training - sampling) / max(training, sampling) <= _WEIGHT_NORM_RTOL
+
+
+def _check_request_action_masks(request: dict, loss_object: object | None, job_info: dict) -> None:
+    """Refuse the whole request's ``action_masks`` once, before it is split across the workers."""
+    from arctic_platform.rl.processors.pipeline import check_request_action_masks
+
+    check_request_action_masks(
+        request,
+        loss_object=loss_object,
+        applies_action_masks=job_info.get("applies_action_masks", False),
+        sequence_parallel=resolve_parallelism_degree(job_info.get("sp_size"), "sp_size") > 1,
+    )
+
+
+def _check_planned_calls(shards: list[dict], settings, loss_object: object | None, *, backward: bool) -> None:
+    """Refuse, before any worker runs, what the workers would refuse from their own shard's plan.
+
+    ``execute_calls`` makes the same checks per shard, and a rank that refuses alone is a rank its peers wait
+    for, so the server makes them from the plans it just built. A shard with no plan (SFT, sequence parallel) has
+    nothing to check.
+
+    * A loss that neither declares a packed reduction nor divides by the request's token count cannot run split by
+      a token budget: its gradient would scale with the call count.
+    * With no token budget, that same loss cannot run on a shard whose plan has padding calls (fewer rows with tokens than
+      ``gradient_accumulation_steps``): its rows would weigh unevenly against a fuller shard's.
+    * Vocabulary ``action_masks`` are not applied under prefix sharing.
+    """
+    from arctic_platform.common.call_plan import CALL_PLAN_KEY
+    from arctic_platform.common.call_plan import call_budget
+    from arctic_platform.model.implementations.gpu.action_masks import constrains_any_row
+    from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
+
+    if settings is None:
+        return
+    plans = [shard.get(CALL_PLAN_KEY) for shard in shards]
+    if any(
+        plan and constrains_any_row(shard["batch"].get("action_masks")) and any(call.has_sharing for call in plan)
+        for shard, plan in zip(shards, plans)
+    ):
+        raise ValueError("vocabulary action_masks under prefix sharing are not supported yet; turn prefix sharing off")
+    if not backward or loss_object is None:
+        return
+    if loss_object.declares_packed_reduction() or loss_object.has_capability(NORMALIZES_BY_REQUEST_TOKENS):
+        return
+    if call_budget(settings, shards[0]["meta"])[0] is None:
+        if any(call.is_padding for plan in plans for call in plan or ()):
+            raise ValueError(
+                f"loss_fn {loss_object.name!r} declares no packed reduction, and a shard has fewer rows with tokens"
+                " than gradient_accumulation_steps, so it would run padding calls and weigh its rows unevenly against"
+                " a fuller shard's; send at least one row per gradient-accumulation step to every rank, register the"
+                " loss with packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS"
+            )
+        return
+    if any(sum(not call.is_padding for call in plan or ()) > 1 for plan in plans):
+        raise ValueError(
+            f"loss_fn {loss_object.name!r} declares no packed reduction, so its gradient would scale with the number "
+            "of model calls a token budget cuts a shard into; register it with packed_loss_reduction=, or declare "
+            "NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide token count, or drop the token budget"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +440,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
         # GPU hosts a training rank, a sampling worker, and a log_prob rank.
         # n_bundles = max(training_gpus, sampling_gpus, log_prob_gpus).
 
+        applies_action_masks = False
         if job_type == "training":
             gpus = self.training_gpus
             if gpus == 0:
@@ -399,7 +460,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
                     return _pg_options(bundle_index=rank, fraction_key="training")
                 return dict(num_gpus=1)
 
-            self.training_workers = await spawn_and_initialize_workers(
+            self.training_workers, applies_action_masks = await spawn_and_initialize_workers(
                 gpus, master_port, job_config.model_dump(), actor_options
             )
 
@@ -479,6 +540,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
                     workers.append(w)
                 master_addr = await workers[0].get_ip.remote()
                 await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
+                applies_action_masks = await workers[0].applies_action_masks.remote()
                 self.log_prob_workers = workers
                 self.log_prob_tokenizer = AutoTokenizer.from_pretrained(job_config.model_name)
                 engine = "deepspeed"
@@ -549,6 +611,7 @@ class ArcticRLRayServerState(ArcticRLServerState):
             "checkpoint_path": None,
             "sync_path": None,
             "sp_size": job_config.sp_size,
+            "applies_action_masks": applies_action_masks,
         }
 
         if job_type == "log_prob":
@@ -939,6 +1002,28 @@ class ArcticRLRayServer:
         if info["job_type"] not in expected_types:
             raise ValueError(f"Job {job_id} is not a {', '.join(expected_types)} job")
 
+    async def _call_plan_settings(self, job_id: int, workers: list[Any]):
+        """The job's call-planning settings, asked of rank 0 once; ``None`` for workers that plan nothing."""
+        from arctic_platform.common.call_plan import CallPlanSettings
+
+        info = self.jobs[job_id]
+        if "call_plan_settings" not in info:
+            report = getattr(workers[0], "call_plan_settings", None)
+            settings = None if report is None else await report.remote()
+            info["call_plan_settings"] = None if settings is None else dataclasses.asdict(settings)
+        settings = info["call_plan_settings"]
+        return None if settings is None else CallPlanSettings(**settings)
+
+    async def _request_call_plan(self, job_id: int, workers: list[Any], batch: dict, loss_object, *, sp_size: int = 1):
+        """The settings to plan one request's calls with; ``None`` for an SFT request or a sequence-parallel job."""
+        from arctic_platform.sft.processor import takes_sft_pipeline
+
+        processing = batch.get("processing")
+        loss_fn = processing.get("loss_fn") if isinstance(processing, dict) else None
+        if sp_size > 1 or takes_sft_pipeline(loss_fn, loss_object):
+            return None
+        return await self._call_plan_settings(job_id, workers)
+
     async def health(self):
         return {"status": "OK"}
 
@@ -960,7 +1045,7 @@ class ArcticRLRayServer:
             self.weight_sync_ready = False
             return result
 
-    async def _split_model_batch(self, batch: dict, workers, *, sp_size: int, backward: bool):
+    async def _split_model_batch(self, batch: dict, workers, *, sp_size: int, backward: bool, call_plan=None):
         worker_sp_info = None
         if sp_size > 1:
             _, _, meta, processing = unpack_batch(batch)
@@ -968,7 +1053,9 @@ class ArcticRLRayServer:
             worker_sp_info = await asyncio.gather(*[worker.get_sequence_parallel_info.remote() for worker in workers])
 
         def split_and_validate():
-            shards, reorder = ray_split_batch(batch, len(workers), sp_size=sp_size, worker_sp_info=worker_sp_info)
+            shards, reorder = ray_split_batch(
+                batch, len(workers), sp_size=sp_size, call_plan=call_plan, worker_sp_info=worker_sp_info
+            )
             if worker_sp_info is not None:
                 from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_microbatches
 
@@ -1035,11 +1122,14 @@ class ArcticRLRayServer:
         # timers.stop_and_print_elapsed(tname)
 
         loss_object = prepare_request_loss(batch)
+        _check_request_action_masks(batch, loss_object, self.jobs[job_id])
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
         sp_size = resolve_parallelism_degree(self.jobs[job_id].get("sp_size"), "sp_size")
+        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object, sp_size=sp_size)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
-            batch, workers, sp_size=sp_size, backward=True
+            batch, workers, sp_size=sp_size, backward=True, call_plan=call_plan
         )
+        _check_planned_calls(shards, call_plan, loss_object, backward=True)
         _attach_loss_object_to_shards(shards, loss_object)
         # The verl driver's ``update_actor`` only consumes ``metrics`` from the
         # fwd_bwd response (see arctic_rl_client.update_actor) -- the per-token
@@ -1118,10 +1208,13 @@ class ArcticRLRayServer:
             raise ValueError(f"Job {job_id} ({job_type}) has no DeepSpeed workers")
 
         loss_object = prepare_request_loss(batch)
+        _check_request_action_masks(batch, loss_object, info)
         sp_size = resolve_parallelism_degree(info.get("sp_size"), "sp_size")
+        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object, sp_size=sp_size)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
-            batch, workers, sp_size=sp_size, backward=False
+            batch, workers, sp_size=sp_size, backward=False, call_plan=call_plan
         )
+        _check_planned_calls(shards, call_plan, loss_object, backward=False)
         _attach_loss_object_to_shards(shards, loss_object)
         shards[0]["meta"]["worker_return_tensors"] = True
 
