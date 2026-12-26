@@ -223,6 +223,24 @@ def register(registry: Registry) -> None:
         registry=registry,
     )
     register_option(
+        "numerics.vllm_aligned",
+        runs_in="both",
+        goal="parity",
+        why=(
+            "Experimental. Matching kernels for the dense Qwen2, Qwen3 and Qwen3.5 families: set it on both the"
+            " training and the sampling sub-job, and trainer and sampler logprobs are bitwise equal at the same"
+            " weights. On the trainer it runs a forward whose operators call the sampler's vLLM kernels; on the"
+            " sampler it sets the matching engine (arctic_platform.common.vllm_aligned_sampler: batch-invariant"
+            " kernels, decode-only CUDA graphs without compilation, no prefix caching). The trainer rejects liger,"
+            " compile, tiled_mlp, activation offload, PEFT and ZoRRo Train, and allows sequence parallelism for"
+            " Qwen3.5 only. Qwen4-35B-A3B (qwen4_moe loader) matches at tensor parallelism 1 with experts gathered"
+            " over the expert-parallel group; its gradient is the stock model's."
+        ),
+        remove_when="trainer-sampler bitwise parity is the default forward, or GPU runs show it brings no benefit",
+        source="`loader_options.vllm_aligned`",
+        registry=registry,
+    )
+    register_option(
         "numerics.fp32_routed_weighting",
         runs_in="trainer",
         goal="parity",
