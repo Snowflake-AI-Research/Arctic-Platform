@@ -37,6 +37,7 @@ This holds for one sampler rank: a sampler with tensor parallelism splits and al
 
 from __future__ import annotations
 
+import functools
 import types
 
 import torch
@@ -148,6 +149,15 @@ def _concatenated(*tensors: torch.Tensor | None) -> torch.Tensor | None:
 def _decoder_layer_forward(
     self, hidden_states: torch.Tensor, aligned_layout: ops.PackedLayout | None = None, **kwargs
 ):
+    """:func:`_decoder_layer`, checkpointed when the layer has gradient checkpointing on. transformers checkpoints in
+    the layer class's ``forward``, which this one replaces, so it has to be done here."""
+    if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
+        run = functools.partial(_decoder_layer, self, aligned_layout=aligned_layout)
+        return self._gradient_checkpointing_func(run, hidden_states)
+    return _decoder_layer(self, hidden_states, aligned_layout)
+
+
+def _decoder_layer(self, hidden_states: torch.Tensor, aligned_layout: ops.PackedLayout | None) -> torch.Tensor:
     """One decoder layer on ``[tokens, hidden]``; returns the residual stream after the layer."""
     if aligned_layout is None:
         raise RuntimeError("the vLLM-aligned decoder layer needs the packed layout from the aligned Qwen3 model")
