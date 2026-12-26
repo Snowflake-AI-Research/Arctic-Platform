@@ -1175,9 +1175,8 @@ def _rebalance_ratio_mask_mass(
     request, and agrees on the verdict across ranks before its first forward. Under data parallelism every worker
     must therefore see a count of one: on the microbatch loop, a worker that rejects the request on its own while a
     peer has passed the check leaves that peer waiting in this collective until the timeout instead of the request
-    failing. A
-    caller that reaches ``cispo_actor_loss_fn`` without that guard, or on only some ranks of the group, hangs instead
-    of failing.
+    failing. A caller that reaches ``cispo_actor_loss_fn`` without that guard, or on only some ranks of the group,
+    hangs instead of failing.
     """
     # This worker's pre-mask and kept masses of the two signs, read from the named measurements. What is reduced is the
     # dropped mass (pre - kept) and the kept mass, not pre and kept: on a worker that dropped nothing of a sign the two
