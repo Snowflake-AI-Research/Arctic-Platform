@@ -17,8 +17,9 @@ Docs index: [index.md](index.md) · Shared server: [common.md](common.md) · RL:
                        ▼
 ┌──────────────────────────────────────────────┐
 │  Arctic Platform server (GPUs)               │
-│  DeepSpeed workers → run_sft_pipeline        │
-│                     → sft / sft_ce loss      │
+│  plan calls → DeepSpeed workers              │
+│    → execute_calls → run_sft_pipeline        │
+│    → sft / sft_ce loss                       │
 └──────────────────────────────────────────────┘
 ```
 
@@ -114,53 +115,84 @@ the client must not touch CUDA.
 
 ```python
 {
-    "batch": [                              # GAS microbatches (list; preferred)
+    "batch": [                              # microbatches (list), or one dict
         {
             "input_ids": LongTensor[B, S_i],
-            "attention_mask": LongTensor[B, S_i],  # optional when sample_packing
+            "attention_mask": LongTensor[B, S_i],  # optional; segment ids mark packed documents
             "labels": LongTensor[B, S_i],          # -100 = ignore (prompt / pad)
-            "position_ids": LongTensor[B, S_i],    # required for sample packing
+            "position_ids": LongTensor[B, S_i],    # optional; restarts mark packed documents
         },
-        # ... len(list) == gradient_accumulation_steps
+        # ...
     ],
     "meta": {
         "pad_token_id": int,
-        "gas_microbatches": True,
-        "sample_packing": bool,             # optional
+        "sample_packing": bool,             # optional, accepted and ignored
     },
     "processing": {"loss_fn": "sft"},       # or "sft_ce"
 }
 ```
 
-A legacy single concatenated tensor-dict is still accepted (demos); the Arctic
-Axolotl trainer always sends the list form so the server need not re-pad to a
-common length and `split_dict` the GAS axis back apart.
+SFT requests run like RL requests: the server cuts the request into DP shards
+and plans each shard's packed model calls (token-balanced, or within the job's
+token budget; see [Model calls and prefix sharing](rl.md#model-calls-and-prefix-sharing)),
+and the worker runs them with `execute_calls`. Before that, the
+server's SFT batching callback makes the request one `[B, S]` row per document:
 
-Constraints:
+- A list of microbatches is concatenated; its split does not set the model
+  calls, so `len(batch)` need not equal `gradient_accumulation_steps`. Every
+  microbatch must carry the same tensors besides `attention_mask` and
+  `position_ids`, which each microbatch may omit.
+- Every row's first label is masked. The model never predicts a row's first
+  token; in a packed call it would be predicted from the previous row.
+- A document without targets (`labels == -100` everywhere) adds nothing to
+  the loss and is dropped, except that a row without targets keeps its first
+  document. Every row with tokens so keeps at least one document; an all-pad
+  row is dropped. The request needs at least as many rows left as DP workers.
+- `meta["global_num_tokens"]` becomes the request's target count. A request
+  without targets trains nothing: every call's loss is scaled to 0.
 
-- Each microbatch's `B` must be ≥ `training_gpus` and divisible by it — the
-  server DP-shards **each** microbatch independently.
-- `train_micro_batch_size_per_gpu` in `ds_config` is the **per-rank** size
-  after that shard (`B / training_gpus`).
-- `len(batch)` must equal the server's `gradient_accumulation_steps`.
-- Missing `labels` raises a clear `ValueError`. All-masked labels
-  (`labels == -100`) contribute `(loss.sum=0, loss.tokens=0)` so they cancel
-  cleanly in the global token-mean.
+Missing `labels` raises a clear `ValueError`, and so does a request without
+the `batch` or `kwargs` envelope, `meta["labels_are_shifted"]` (labels must
+follow the HuggingFace convention, `labels[s]` the token at `s`), a batch value that is neither a tensor nor
+`None` (which is skipped), a tensor
+that is neither `[B, S, ...]` nor `[B]`, a label other than -100 on a padding
+cell, and a document whose `position_ids` do not count 0, 1, ... from its first
+token (so a left-padded row must start its `position_ids` at 0 on its first
+real token, not count the padding). So does a loss-weight key (any key
+ending in `_mask` other than `attention_mask`, or one of `LOSS_WEIGHT_KEYS`
+such as `logprob_weights_shifted`) or `prompts`, with which the planner shares
+prompt prefixes across rows. All-masked labels contribute
+`(loss.sum=0, loss.tokens=0)` so they cancel cleanly in the global
+token-mean. Training with `sft` needs a model whose loss honors
+`num_items_in_batch`: a call without targets passes `num_items_in_batch=1` to
+keep the model's zero loss on the graph, and a non-finite loss there is
+refused when training (a forward-only call reports it as 0).
+
+The worker refuses an SFT request that bypasses the planned calls: a
+microbatch list that skipped the batching callback, or `zorro_train_enable`,
+which the batching callback already refuses before dispatch.
+A model call also needs the stamped `global_num_tokens` and `dp_size`.
 
 ### Sample packing
 
-When Axolotl `sample_packing: true` (FA2), each dataloader row is a
-concatenated multi-document sequence with **`position_ids` that reset to 0
-at each document boundary**. The Arctic trainer forwards those
-`position_ids` and sets `meta["sample_packing"]=True`. It does **not**
-synthesize an all-ones `attention_mask` (that would force dense
-cross-segment attention).
+When Axolotl `sample_packing: true`, each dataloader row is a concatenated
+multi-document sequence with **`position_ids` that reset to 0 at each document
+boundary** (or a segment-id `attention_mask`). The Arctic trainer forwards
+those `position_ids` and sets `meta["sample_packing"]=True`; the server cuts
+rows on the restarts (or segment-id changes) whether or not the flag is set. A
+row with neither trains as one document.
 
-On the server, `run_sft_pipeline` passes `position_ids` into the HF causal LM.
-With `flash_attention_2` and `batch_size==1` per DeepSpeed microbatch, HF
-derives varlen `cu_seqlens` from the position-id resets
-(`_is_packed_sequence`) — attention does not run as a single dense rectangle
-across packed documents.
+The batching callback cuts each such row into one row per document, and the
+server packs them into model calls itself, keeping documents apart. The model
+calls pack only real tokens, but the documents travel to the workers as rows
+padded to the request's longest document, so a packed request grows by about
+its documents per row on the server, through Ray and into each rank's
+host-to-device copy. The callback refuses a request that would grow past both
+`MAX_PADDED_GROWTH` (8) times the cells it arrived as and `PADDED_CELLS_FLOOR`
+(2^26) cells; send fewer documents per request, or keep long documents in their
+own requests. The target
+from one document's last token to the next document's first is dropped, as it
+is for any two rows.
 
 ## Loss functions: `sft` vs `sft_ce`
 
@@ -171,44 +203,66 @@ is normalized**.
 ### `sft` — trust HuggingFace's loss (default)
 
 1. Forwards `labels` into the HF causal LM.
-2. Reads `outputs.loss` (HF's internal shift + CE with `ignore_index=-100`).
-3. That scalar is already a **per-shard token-mean**.
-4. Metrics reconstruct `loss.sum = loss × n_valid` so DP / gas aggregation can
-   still form a global token-mean for *logging*.
+2. Reads `outputs.loss` (HF's internal shift + CE with `ignore_index=-100`),
+   a token-mean over one model call.
+3. Its packed reduction scales each call's mean by the call's share of the
+   request's targets (`× dp_size`, which DeepSpeed's averaging undoes), so the
+   gradient is the request's **global token-mean** however the calls are cut.
+4. Metrics reconstruct `loss.sum = loss × n_valid` for the reported
+   token-mean.
 
-Simpler; matches HF Trainer's default objective. This is the path used for
-bit-exact parity against native Axolotl SFT.
+**Behaviour change.** The worker's earlier per-microbatch loop backpropagated
+each microbatch's token mean unscaled and DeepSpeed averaged the ranks, so the
+`sft` gradient was the ranks' mean of the sum of their microbatches' means:
+about `gradient_accumulation_steps` × the token mean, and weighted per rank
+rather than per token. It is now the request's token mean. Adam and AdamW
+normalize the gradient's scale away, so their update barely changes, but
+`grad_norm` is about that factor smaller under `gradient_accumulation_steps > 1`:
+a gradient clipping threshold tuned for the earlier `sft` clips less, and SGD's
+update shrinks by that factor. `sft_ce` already divided by the request's
+target count; it changes only where the callback masks a document's first
+label: the target between sample-packed documents, and a left-padded row's
+first real token, which that loop predicted from a pad cell. A left-padded row
+sent without `position_ids` also now takes positions 0, 1, ... from its first
+real token rather than from its first column; rotary embeddings ignore that
+shift, absolute position embeddings do not.
+
+Both losses also now keep sample-packed documents apart under any setup. The
+earlier loop kept them apart only with `flash_attention_2` and one row per
+DeepSpeed microbatch; a run outside that (more rows per microbatch, another
+attention implementation, or a forwarded mask) let a packed document attend to
+the documents before it, and its gradient changes accordingly.
+
+A direct caller of `sft_ce_loss`, or of `run_sft_pipeline` with `sft_ce`, that
+sets `meta["global_num_tokens"]` must also set `meta["dp_size"]`; a count below
+the call's own targets is refused, and a count of 0 scales the loss to 0 rather
+than to the per-shard mean.
 
 ### `sft_ce` — recompute CE from logits
 
 1. Does **not** pass `labels` to the model (skips HF's CE).
-2. Takes raw `logits`, shifts them, runs
-   `F.cross_entropy(..., reduction="sum")` in fp32.
-3. Normalization is under our control:
-   - If `meta["global_num_tokens"]` (+ `dp_size`) is set → a true **global
-     token-mean** across DP ranks / microbatches, scaled so DeepSpeed's
-     gradient all-reduce (which *averages*) still yields the right grads.
-   - Otherwise → falls back to a per-shard token-mean (same as `sft`).
+2. Takes raw `logits`, shifts them, and sums the targets' negative
+   log-probabilities in fp32 (the shared logprob core, the same as the
+   `compute` / `memory` modes below).
+3. Divides the sum by `meta["global_num_tokens"]` (× `dp_size`), a true
+   **global token-mean** across DP ranks and model calls, scaled so
+   DeepSpeed's gradient all-reduce (which *averages*) still yields the right
+   grads. Each call's loss is its share, so the calls' losses add up
+   (`NORMALIZES_BY_REQUEST_TOKENS`).
 
-The DeepSpeed worker injects `global_num_tokens` / `dp_size` automatically
-for `sft_ce` (cross-rank all-reduce over valid targets) before the loss runs.
-
-Useful when ranks see unequal valid-token counts and you need an exact global
-mean, or when you don't want to trust HF's scalar.
+The server's batching callback stamps `global_num_tokens`.
 
 ### Comparison
 
 | | `sft` | `sft_ce` |
 |---|---|---|
 | Source of loss | HF `outputs.loss` | Explicit CE on logits |
-| Default normalization | Per-shard token-mean | Global token-mean (worker-injected meta); else per-shard |
+| Normalization | Global token-mean (packed reduction) | Global token-mean (in the loss) |
 | Extra cost | None | Softmax / CE over vocab |
 | Select via | `processing={"loss_fn": "sft"}` | `processing={"loss_fn": "sft_ce"}` |
 
-On a single GPU (or equal token counts per rank) they agree numerically up to
-fp details. They diverge when DP ranks see unequal valid-token counts and you
-need a true global mean — that's what `sft_ce` + the worker's
-`global_num_tokens` injection is for.
+Both give the same gradient up to fp details (HF's CE kernel vs the shared
+fp32 logprob core), and both work with a token budget.
 
 Both emit paired `loss.sum` / `loss.tokens` metrics; the HTTP/Ray servers collapse those into a single global token-mean `metrics["loss"]` for the client. `step()` adds optimizer metrics (`grad_norm`); `train_step` / `merge_sft_step_metrics` combine both into one dict (RL `update_actor` does the same).
 

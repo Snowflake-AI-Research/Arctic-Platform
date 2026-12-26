@@ -21,15 +21,14 @@ from __future__ import annotations
 
 import math
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
 from arctic_platform.common.chunked_cross_entropy import chunked_causal_lm_loss
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.sft.processor import LOGIT_LOSS_FNS
-from arctic_platform.sft.processor import SFT_GLOBAL_TOKEN_LOSS_FNS
 from arctic_platform.sft.processor import SFT_LOSS_FNS
-from arctic_platform.sft.processor import count_valid_target_tokens
 from arctic_platform.sft.processor import run_sft_pipeline
 from arctic_platform.sft.processor import sft_ce_loss
 from arctic_platform.sft.processor import sft_loss
@@ -45,8 +44,13 @@ class TestSFTRegistry(TestCasePlus):
         self.assertIn("sft_ce", LOSS_FNS)
         self.assertEqual(SFT_LOSS_FNS, {"sft", "sft_ce"})
         self.assertEqual(LOGIT_LOSS_FNS, {"sft_ce"})
-        # Only sft_ce needs global-token injection; sft uses HF's per-shard mean.
-        self.assertEqual(SFT_GLOBAL_TOKEN_LOSS_FNS, {"sft_ce"})
+
+    def test_sft_losses_run_their_own_model_calls(self):
+        from arctic_platform.rl.processors import resolve_loss
+
+        for name in SFT_LOSS_FNS:
+            self.assertIsNotNone(resolve_loss(name).model_call_runner(), name)
+        self.assertIsNone(resolve_loss("grpo").model_call_runner())
 
 
 class TestSFTLoss(TestCasePlus):
@@ -131,12 +135,10 @@ class TestSFTCELoss(TestCasePlus):
                 "cpu",
             )
 
-    def test_zero_global_tokens_falls_back_without_div_by_zero(self):
-        # All targets masked ⇒ global_num_tokens == 0 across ranks. Scaling must
-        # not divide by zero; it falls back to the per-shard token-mean (result
-        # is a finite 0 here since ce_sum is 0).
+    def test_zero_global_tokens_scales_to_a_zero_on_the_graph(self):
+        # A request without targets trains nothing, but its calls' backward still enters the DP collectives.
         labels = torch.tensor([[-100, -100, -100, -100]])
-        logits = torch.zeros(1, 4, 8)
+        logits = torch.randn(1, 4, 8, requires_grad=True)
         loss, metrics = sft_ce_loss(
             {"logits": logits},
             {"labels": labels},
@@ -145,43 +147,28 @@ class TestSFTCELoss(TestCasePlus):
             "cpu",
         )
         self.assertEqual(metrics["loss.tokens"], 0.0)
-        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(loss.item(), 0.0)
+        self.assertIsNotNone(loss.grad_fn)
 
+    def test_a_count_below_the_calls_targets_is_refused(self):
+        labels = torch.tensor([[-100, 1, 2, 3]])
+        with self.assertRaisesRegex(
+            ValueError, "an sft_ce call has 3 targets but its request's global_num_tokens is 2"
+        ):
+            sft_ce_loss(
+                {"logits": self._perfect_logits(labels)},
+                {"labels": labels},
+                {"global_num_tokens": 2, "dp_size": 1},
+                {},
+                "cpu",
+            )
 
-class TestCountValidTargetTokens(TestCasePlus):
-    """Valid-target accounting the worker all-reduces into ``global_num_tokens``.
-
-    This is the ray-free core of ``_inject_sft_global_token_meta``: it must apply
-    HF's ``labels[:, 1:]`` shift, sum across a list-of-microbatch (gas) shard, and
-    signal "no labels" with ``None`` so the worker skips injection.
-    """
-
-    def test_dict_shard_counts_shifted_valid_targets(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid after [:, 1:] shift
-        self.assertEqual(count_valid_target_tokens({"labels": labels}), 2)
-
-    def test_list_shard_sums_across_microbatches(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid each
-        self.assertEqual(count_valid_target_tokens([{"labels": labels}, {"labels": labels}]), 4)
-
-    def test_missing_labels_returns_none(self):
-        self.assertIsNone(count_valid_target_tokens({"input_ids": torch.zeros(1, 3, dtype=torch.long)}))
-
-    def test_none_labels_value_returns_none(self):
-        # Key present but value None must not crash the shift — treat as no labels.
-        self.assertIsNone(count_valid_target_tokens({"labels": None}))
-
-    def test_list_skips_none_labels_value(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid
-        self.assertEqual(count_valid_target_tokens([{"labels": None}, {"labels": labels}]), 2)
-
-    def test_list_without_labels_returns_none(self):
-        self.assertIsNone(count_valid_target_tokens([{"input_ids": torch.zeros(1, 3, dtype=torch.long)}]))
-
-    def test_list_skips_microbatches_without_labels(self):
-        labels = torch.tensor([[-100, 1, 2, -100]])  # 2 valid
-        mixed = [{"input_ids": torch.zeros(1, 3, dtype=torch.long)}, {"labels": labels}]
-        self.assertEqual(count_valid_target_tokens(mixed), 2)
+    def test_a_count_without_dp_size_is_refused(self):
+        labels = torch.tensor([[-100, 1, 2, 3]])
+        with self.assertRaisesRegex(ValueError, "needs the request's dp_size"):
+            sft_ce_loss(
+                {"logits": self._perfect_logits(labels)}, {"labels": labels}, {"global_num_tokens": 3}, {}, "cpu"
+            )
 
 
 class _StubEngine:
@@ -248,13 +235,14 @@ class TestRunSFTPipeline(TestCasePlus):
         self.assertIn("loss.tokens", out["metrics"])
         self.assertAlmostEqual(out["avg_loss"], 1.5, places=5)
 
-    def test_sft_all_masked_hf_nan_avg_loss_is_zero(self):
+    def test_sft_all_masked_avg_loss_is_zero_when_the_model_honors_num_items(self):
         class NanOnAllMasked(_StubEngine):
             def __call__(self, **kwargs):
                 out = super().__call__(**kwargs)
                 labels = kwargs["labels"]
                 if (labels[:, 1:] != -100).sum() == 0:
-                    out.loss = torch.tensor(float("nan"), requires_grad=True)
+                    num_items = kwargs.get("num_items_in_batch")
+                    out.loss = torch.tensor(0.0 if num_items else float("nan"), requires_grad=True)
                 return out
 
         engine = NanOnAllMasked()
@@ -288,6 +276,23 @@ class TestRunSFTPipeline(TestCasePlus):
         self.assertTrue(torch.isfinite(engine.backward_calls[-1][0]))
         self.assertEqual(engine.backward_calls[-1][0].item(), 0.0)
 
+    def test_sft_all_masked_is_refused_when_the_model_ignores_num_items(self):
+        class NanOnAllMasked(_StubEngine):
+            def __call__(self, **kwargs):
+                out = super().__call__(**kwargs)
+                out.loss = torch.tensor(float("nan"), requires_grad=True)
+                return out
+
+        masked = {
+            "input_ids": torch.arange(8).view(2, 4),
+            "attention_mask": torch.ones(2, 4, dtype=torch.long),
+            "labels": torch.full((2, 4), -100, dtype=torch.long),
+        }
+        with self.assertRaisesRegex(ValueError, "must honor num_items_in_batch"):
+            run_sft_pipeline(
+                NanOnAllMasked(), masked, meta={}, processing={"loss_fn": "sft"}, device="cpu", backward=True
+            )
+
     def test_sft_ce_path_skips_labels_keeps_logits(self):
         engine = _StubEngine()
         out = run_sft_pipeline(
@@ -317,7 +322,7 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
             "labels": torch.tensor([[-100, 1, 2, 3], [-100, 4, 5, -100]]),
         }
 
-    def _run_with_stub(self, mode):
+    def _run_with_stub(self, mode, loss_object=None):
         import arctic_platform.sft.processor as proc
 
         calls = {}
@@ -343,6 +348,7 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
                 },
                 device="cpu",
                 backward=True,
+                loss_object=loss_object,
             )
             return engine, out, calls
         finally:
@@ -364,6 +370,31 @@ class TestSftCeLogitsOptimizationRouting(TestCasePlus):
         self.assertEqual(calls["mode"], "memory")
         self.assertTrue(engine.last_kwargs.get("output_hidden_states"))
         self.assertEqual(engine.last_kwargs.get("logits_to_keep"), 1)
+
+    def test_hidden_ce_runs_with_sft_ces_own_loss_object(self):
+        from arctic_platform.rl.processors.base_loss import resolve_loss
+
+        _engine, _out, calls = self._run_with_stub("memory", loss_object=resolve_loss("sft_ce"))
+        self.assertEqual(calls["mode"], "memory")
+
+    def test_hidden_ce_refuses_a_loss_object_it_would_skip(self):
+        from arctic_platform.registry import RegistryMeta
+        from arctic_platform.rl.processors import BaseLoss
+
+        original = RegistryMeta._registry
+        RegistryMeta._registry = {family: dict(entries) for family, entries in original.items()}
+        self.addCleanup(setattr, RegistryMeta, "_registry", original)
+
+        class OtherLoss(BaseLoss):
+            name = "_other_sft_ce_probe"
+
+            def loss(self, model_outputs, batch, meta, config, device):
+                raise AssertionError("unreachable")
+
+        for mode in ("compute", "memory"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "would skip OtherLoss.loss"):
+                    self._run_with_stub(mode, loss_object=OtherLoss())
 
     def test_none_keeps_full_logits_path(self):
         engine = _StubEngine()
@@ -484,6 +515,69 @@ class TestSftCeMemoryGradientReduction(TestCasePlus):
         for peak_mem_gib, tiles in ((1.0, 1), (1e-12, 3)):
             with self.subTest(tiles=tiles):
                 self._check_gas4_reduction(tied=True, peak_mem_gib=peak_mem_gib, tiles=tiles)
+
+
+class TestSftCeMemoryTileCountUnderZero3(TestCasePlus):
+    """Under ZeRO-3 every tile gathers the lm_head, so ranks must agree on the tile count."""
+
+    def _run(self, *, zero3, peer_tiles):
+        from arctic_platform.sft import processor
+
+        set_seed(0)
+        model = TestSftCeMemoryGradientReduction._TinyLm(tied=False)
+        reference = TestSftCeMemoryGradientReduction._TinyLm(tied=False)
+        reference.load_state_dict(model.state_dict())
+        if zero3:
+            model.lm_head.weight.ds_id = 0
+        inputs = torch.tensor([[0, 1, 2, 3, 4, 5]])
+        labels = torch.tensor([[-100, 1, 2, 3, 4, 5]])
+        local_tiles = []
+        tiles = []
+        tiled = processor.TiledLogProbEntropy
+
+        def all_reduce(tensor, op):
+            self.assertEqual(op, torch.distributed.ReduceOp.MAX)
+            local_tiles.append(int(tensor))
+            tensor.fill_(max(int(tensor), peer_tiles))
+
+        def apply(fn, *args):
+            ran = []
+
+            def counted(*fn_args):
+                ran.append(1)
+                return fn(*fn_args)
+
+            out = tiled.apply(counted, *args)
+            tiles.append(len(ran))
+            return out
+
+        with (
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+            mock.patch.object(torch.distributed, "all_reduce", side_effect=all_reduce),
+            mock.patch.object(processor, "TiledLogProbEntropy", SimpleNamespace(apply=apply)),
+        ):
+            ce_sum, n_valid = processor.sft_ce_sum_from_hidden(
+                model, model.embed_tokens(inputs), labels, mode="memory", peak_mem_gib=1.0
+            )
+        reference_sum, reference_valid = processor.sft_ce_sum_from_hidden(
+            reference, reference.embed_tokens(inputs), labels, mode="compute"
+        )
+        ce_sum.backward()
+        reference_sum.backward()
+        self.assertEqual(n_valid, reference_valid)
+        torch_assert_close(ce_sum, reference_sum, rtol=0, atol=1e-6)
+        for name, param in model.named_parameters():
+            torch_assert_close(param.grad, dict(reference.named_parameters())[name].grad, rtol=0, atol=1e-6, msg=name)
+        return local_tiles, tiles
+
+    def test_a_peer_with_more_tiles_raises_this_ranks_count_and_pads_its_rows(self):
+        # The call has 5 shifted rows: torch.chunk cuts them into 3 pieces for 4 tiles, and 7 tiles exceed them.
+        for peer_tiles in (4, 7):
+            with self.subTest(peer_tiles=peer_tiles):
+                self.assertEqual(self._run(zero3=True, peer_tiles=peer_tiles), ([1], [peer_tiles]))
+
+    def test_tile_count_is_local_without_zero3(self):
+        self.assertEqual(self._run(zero3=False, peer_tiles=7), ([], [1]))
 
 
 @require_torch_gpu

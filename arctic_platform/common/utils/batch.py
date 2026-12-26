@@ -16,6 +16,7 @@
 import os
 from collections.abc import Mapping
 from typing import Any
+from typing import Iterable
 
 # import itertools
 import torch
@@ -469,9 +470,11 @@ def _split_batch(
         planned for the whole request; without it the worker re-splits the
         shard by ``gradient_accumulation_steps``. A ``prefix_sharing`` plan
         keeps each prompt group on one shard where the cut allows.
-      * **list** of microbatch dicts (Arctic SFT trainer, H3): each entry is one
-        GAS microbatch already; DP-shard each microbatch independently so the
-        worker skips concat→``split_dict`` and avoids cross-GAS re-padding.
+      * **list** of microbatch dicts: each entry is one GAS microbatch already,
+        for a loss on the worker's gradient-accumulation loop; DP-shard each
+        microbatch independently so the worker skips concat→``split_dict`` and
+        avoids cross-GAS re-padding. A loss whose batching callback concatenates
+        its list arrives here as a dict.
 
     With actual ``worker_sp_info``, split logical DP rows and replicate each shard
     across its ordered SP group. This is preparation, not native token partition:
@@ -514,7 +517,7 @@ def _split_batch(
         shards = [dict(batch=per_worker[i], meta=meta_data, processing=processing) for i in range(num_workers)]
         return shards, reorder_indices
 
-    # --- legacy concatenated-tensor path ---
+    # --- one [B, S] dict ---
     # position_ids may have been dropped on the wire (client-side optimization);
     # reconstruct them from attention_mask before anything consumes them.
     if meta_data.get("drop_position_ids", False) and "position_ids" not in batch_data:
@@ -597,6 +600,18 @@ _METRIC_PAIR_SUM_SUFFIX = ".sum"
 _METRIC_PAIR_TOKENS_SUFFIX = ".tokens"
 _SUMMED_METRIC_PREFIXES = ("loss_term_",)
 _SUMMED_METRIC_SUFFIXES = ("_sum", "_count")
+
+
+def paired_metric_keys(keys: Iterable[str]) -> set[str]:
+    """The ``{name}.sum`` / ``{name}.tokens`` keys among ``keys`` that come as a pair, both of each pair."""
+    keys = set(keys)
+    paired: set[str] = set()
+    for key in keys:
+        if key.endswith(_METRIC_PAIR_SUM_SUFFIX):
+            tokens_key = key[: -len(_METRIC_PAIR_SUM_SUFFIX)] + _METRIC_PAIR_TOKENS_SUFFIX
+            if tokens_key in keys:
+                paired |= {key, tokens_key}
+    return paired
 
 
 def metric_is_summed(key: str) -> bool:
@@ -745,16 +760,8 @@ def combine_metric_microbatches(per_microbatch_metric_dicts: list[dict]) -> dict
             else:
                 passthrough.setdefault(k, v)
 
-    # Identify paired ``.sum`` / ``.tokens`` keys; those need to be summed
-    # so the server-side combiner can do ``Σ sum / Σ tokens``.
-    paired_keys: set[str] = set()
-    for k in numeric_totals:
-        if k.endswith(_METRIC_PAIR_SUM_SUFFIX):
-            base = k[: -len(_METRIC_PAIR_SUM_SUFFIX)]
-            tokens_key = base + _METRIC_PAIR_TOKENS_SUFFIX
-            if tokens_key in numeric_totals:
-                paired_keys.add(k)
-                paired_keys.add(tokens_key)
+    # Paired keys need to be summed so the server-side combiner can do ``Σ sum / Σ tokens``.
+    paired_keys = paired_metric_keys(numeric_totals)
 
     out: dict = {}
     for k, total in numeric_totals.items():
