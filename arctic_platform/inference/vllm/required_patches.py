@@ -38,18 +38,29 @@ def _package_identity() -> str:
 
 def apply_required_vllm_patches() -> None:
     global _ran_patch_helpers
+    from arctic_platform.inference.vllm.aligned_prefill_chunks import ensure_aligned_prefill_chunks
     from arctic_platform.inference.vllm.config import ensure_dflash_max_position_patch
+    from arctic_platform.inference.vllm.cublaslt_linear import ensure_cublaslt_linear
     from arctic_platform.inference.vllm.qwen_vl_video_wrapper import ensure_qwen_vl_video_wrapper_fix
     from arctic_platform.inference.vllm.decoded_tail_prefix_hit import ensure_decoded_tail_prefix_hit
     from arctic_platform.inference.vllm.dense_prompt_logprobs import ensure_dense_prompt_logprobs_patch
     from arctic_platform.inference.vllm.deepseek_v41_lora import ensure_deepseek_v41_lora
     from arctic_platform.inference.vllm.flashinfer_sparse_mla_plan import ensure_flashinfer_sparse_mla_plan
+    from arctic_platform.inference.vllm.gdn_batch_invariance import ensure_gdn_batch_invariance
+    from arctic_platform.inference.vllm.glm5_batch_invariance import ensure_glm5_batch_invariance
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
     from arctic_platform.inference.vllm.kda_spec_single_state import ensure_kda_spec_single_state_patch
     from arctic_platform.inference.vllm.kv_group_size import ensure_kv_group_size_patch
+    from arctic_platform.inference.vllm.layer_digest import ensure_layer_digest
+    from arctic_platform.inference.vllm.mamba_batch_invariance import ensure_mamba_batch_invariance
+    from arctic_platform.inference.vllm.inkling2_batch_invariance import ensure_inkling2_batch_invariance
+    from arctic_platform.inference.vllm.qwen4_batch_invariance import ensure_qwen4_batch_invariance
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
+    from arctic_platform.inference.vllm.moe_tile_configs import ensure_moe_stock_tile_configs
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
+    from arctic_platform.inference.vllm.non_gated_moe_lora import ensure_non_gated_moe_lora
     from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch
+    from arctic_platform.inference.vllm.prefill_chunk_report import ensure_prefill_chunk_report
     from arctic_platform.inference.vllm.resume_prefill_checkpoint import ensure_resume_prefill_checkpoint
     from arctic_platform.inference.vllm.router_replay import ensure_router_replay_vllm_patches
     from arctic_platform.inference.vllm.sparse_mla_verify_rows import ensure_sparse_mla_verify_rows_skip_mha
@@ -65,6 +76,7 @@ def apply_required_vllm_patches() -> None:
         ensure_xgrammar_stop_mask_fix,
         ensure_spec_decode_grammar_fix,
         ensure_deepseek_v41_lora,
+        ensure_non_gated_moe_lora,
         ensure_dense_prompt_logprobs_patch,
         ensure_flashinfer_sparse_mla_plan,
         apply_hybrid_state_fixes,
@@ -80,6 +92,16 @@ def apply_required_vllm_patches() -> None:
         ensure_resume_prefill_checkpoint,
         ensure_kda_spec_single_state_patch,
         ensure_qwen_vl_video_wrapper_fix,
+        ensure_glm5_batch_invariance,
+        ensure_gdn_batch_invariance,
+        ensure_mamba_batch_invariance,
+        ensure_qwen4_batch_invariance,
+        ensure_inkling2_batch_invariance,
+        ensure_moe_stock_tile_configs,
+        ensure_cublaslt_linear,
+        ensure_aligned_prefill_chunks,
+        ensure_prefill_chunk_report,
+        ensure_layer_digest,
     )
     for patch in patches:
         patch()
