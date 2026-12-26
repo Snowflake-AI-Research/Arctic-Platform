@@ -399,14 +399,15 @@ def test_each_receiver_lands_exactly_what_the_host_cache_held(sim):
 
 
 def _round_events(log):
-    """Per round: the log index of its device buffer's allocation and of the host wait on its sends."""
-    allocs = [i for i, e in enumerate(log) if e[0] == "alloc"]
+    """Per round: the log index of its last copy into the device buffer and of the host wait on its sends."""
+    recorded = {e[2]: i for i, e in enumerate(log) if e[0] == "record"}
+    staged = [recorded[e[2]] for e in log if e[0] == "wait" and e[1] == "send"]
     sent_ids = [e[2] for e in log if e[0] == "record" and e[1] == "send"]
     syncs = {}
     for i, e in enumerate(log):
         if e[0] == "sync":
             syncs.setdefault(e[1], i)  # the first wait on each event
-    return allocs, [syncs.get(event_id) for event_id in sent_ids]
+    return staged, [syncs.get(event_id) for event_id in sent_ids]
 
 
 def test_next_round_is_copied_in_while_the_current_one_is_on_the_wire(sim):
@@ -414,17 +415,33 @@ def test_next_round_is_copied_in_while_the_current_one_is_on_the_wire(sim):
     tx, group, _ = _host_sender(captures, [_receiver_manifest(0, list(captures))], 24)
     group.send(tx)
 
-    allocs, sent_syncs = _round_events(sim.log)
-    assert len(allocs) == len(sent_syncs) >= 3
-    for k in range(len(allocs) - 1):
-        # Round k+1's buffer is allocated and filled before the host waits for round k's sends.
-        assert allocs[k + 1] < sent_syncs[k]
+    staged, sent_syncs = _round_events(sim.log)
+    assert len(staged) == len(sent_syncs) >= 3
+    for k in range(len(staged) - 1):
+        # Round k+1 is staged before the host waits for round k's sends.
+        assert staged[k + 1] < sent_syncs[k]
     starts = [i for i, e in enumerate(sim.log) if e[0] == "group_start"]
     waits = [i for i, e in enumerate(sim.log) if e[0] == "wait" and e[1] == "send"]
     assert len(waits) == len(starts) and all(w < s for w, s in zip(waits, starts, strict=True))
-    assert [e[2] for e in sim.log if e[0] == "alloc"] == ["copy"] * len(allocs)
+    allocs = [e[2] for e in sim.log if e[0] == "alloc"]
+    assert 2 <= len(allocs) <= len(staged) and set(allocs) == {"copy"}  # a slot's buffer can serve several rounds
     assert [e[1] for e in sim.log if e[0] == "record_stream"] == ["send"] * len(allocs)
     assert sim.max_live_device_buffers <= 2
+
+def test_a_sender_whose_first_rounds_are_empty_sends_its_later_round(sim):
+    captures = _captures([2, 2, 2])
+    group = RouterReplayGroup(
+        role="sender", rank=1, world_size=2, pg=_PG([]), nccl=_NCCL(), device=torch.device("cuda:0"), staging_bytes=8
+    )
+    tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
+    tx.put("rr1:0", captures["rr1:0"])
+    op = all2all._TransferOp(sender_rank=1, recv_rank=0, sample_id="rr1:0", shape=(2, 2, 2), dtype=torch.uint8)
+
+    group._send_staged([[], [], [op]], tx.snapshot(), 8)
+
+    assert [len(fuse) for fuse in group.nccl.fuses] == [0, 0, 1]
+    assert torch.equal(group.nccl.fuses[2][0][1], captures["rr1:0"].contiguous().view(torch.uint8))
+    assert group._stager._slabs == [None, None]
 
 
 def test_an_oversize_round_waits_for_the_wire_instead_of_doubling_device_memory(sim):
