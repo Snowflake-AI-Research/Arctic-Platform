@@ -58,6 +58,7 @@ from arctic_platform.rl.utils.batch import detensorize
 from .base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
+from .functional import whole_sequence_loss
 from .media import has_media
 from .media import media_with_row_ids
 from .media import packed_media_kwargs
@@ -71,6 +72,7 @@ from .pipeline import _ENGINE_FWD_KEYS
 from .pipeline import _row_boundary_kwargs
 from .pipeline import run_pipeline
 from .pipeline import validate_packed_call
+from .sequence_window import SequenceWindow
 
 
 @dataclass(frozen=True)
@@ -338,6 +340,7 @@ def execute_calls(
     on_backward_start: Callable[[], None] | None = None,
     pad_value: float | None = None,
     budgeted: bool = False,
+    sequence_group=None,
     refusal: str | None = None,
 ) -> dict:
     """Run a shard's scheduled calls and return its outputs in shard row order.
@@ -348,6 +351,11 @@ def execute_calls(
     ``budgeted`` says a token budget cut the calls, so their count follows the batch rather than a fixed setting.
     ``refusal`` is a reason this rank cannot run the request (its engine holds partial gradients); it is raised with
     the pre-forward refusals, so the ranks refuse together.
+
+    ``sequence_group`` is this rank's sequence-parallel group when it has more than one rank: every rank of it holds
+    the same shard and calls, runs its window of each call (:class:`SequenceWindow`), and returns the whole shard's
+    outputs, loss and metrics; each rank's backward reaches the model through its own window only, and ZeRO sums the
+    group's gradients. Calls that share prefixes are refused there.
 
     Returns ``{"batch", "metrics"}`` and, when a loss ran, ``"avg_loss"``. ``batch`` holds the per-token outputs the
     posts and the loss leave, as ``[B, S, ...]`` with ``pad_value`` (``meta["pad_token_id"]`` by default, as the
@@ -374,6 +382,9 @@ def execute_calls(
             loss_object = resolve_loss(loss_fn_name)
         if backward and loss_fn_name is None:
             raise ValueError("processing requires 'loss_fn' for a backward pass")
+        sequence_size = dist.get_world_size(sequence_group) if sequence_group is not None else 1
+        if sequence_size > 1 and any(call.has_sharing for call in calls):
+            raise ValueError("prefix-sharing calls under sequence parallelism are not supported yet; set sp_size=1")
         batch = dict(batch)
         row_masks = _take_row_action_masks(batch, meta, calls, n_rows)
         # Media leaves count patches and items, not rows or tokens: each call takes the media its rows own.
@@ -412,43 +423,47 @@ def execute_calls(
         reduction: PackedLossReduction | None = None
         if loss_object is not None:
             loss_object.model_call_count_callback([len(calls)], processing.get("config") or {})
-            reduction = resolve_packed_loss_reduction(
-                processing,
-                [packed[index].context for index in range(len(packed))],
-                require_declared=False,
-                loss_object=loss_object,
-            )
-            if (
-                reduction is None
-                and backward
-                and budgeted
-                and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities
-            ):
-                raise ValueError(
-                    f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the "
-                    f"{len(packed)} model calls a token budget cut this shard into; register it with "
-                    "packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a request-wide "
-                    "token count, or drop the token budget"
+            with whole_sequence_loss(sequence_size > 1):
+                reduction = resolve_packed_loss_reduction(
+                    processing,
+                    [packed[index].context for index in range(len(packed))],
+                    require_declared=False,
+                    loss_object=loss_object,
                 )
-            if (
-                not loss_object.declares_packed_reduction()
-                and backward
-                and not budgeted
-                and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities
-                and any(call.is_padding for call in calls)
-            ):
-                raise ValueError(
-                    f"loss_fn {loss_fn_name!r} declares no packed reduction, and this shard has fewer rows with tokens"
-                    " than gradient_accumulation_steps, so it runs padding calls: its gradient would weigh its rows"
-                    " unevenly against a fuller shard's. Send at least one row per gradient-accumulation step to"
-                    " every rank, register the loss with packed_loss_reduction=, or declare"
-                    " NORMALIZES_BY_REQUEST_TOKENS"
-                )
-            for index in range(len(packed)):
-                # Inside the call's layout, so a loss that refuses a sharing layout from its validation (rather than
-                # from its body, after the forward) is agreed on with the other pre-forward refusals.
-                with _entered(engine, packed[index].layout):
-                    validate_packed_call(packed[index].model_batch, packed[index].context, processing, loss_object)
+                if (
+                    reduction is None
+                    and backward
+                    and budgeted
+                    and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities
+                ):
+                    raise ValueError(
+                        f"loss_fn {loss_fn_name!r} declares no packed reduction, so its gradient would scale with the"
+                        f" {len(packed)} model calls a token budget cut this shard into; register it with"
+                        " packed_loss_reduction=, or declare NORMALIZES_BY_REQUEST_TOKENS if it divides by a"
+                        " request-wide token count, or drop the token budget"
+                    )
+                if (
+                    not loss_object.declares_packed_reduction()
+                    and backward
+                    and not budgeted
+                    and NORMALIZES_BY_REQUEST_TOKENS not in loss_object.capabilities
+                    and any(call.is_padding for call in calls)
+                ):
+                    raise ValueError(
+                        f"loss_fn {loss_fn_name!r} declares no packed reduction, and this shard has fewer rows with "
+                        "tokens than gradient_accumulation_steps, so it runs padding calls: its gradient would weigh "
+                        "its rows unevenly against a fuller shard's. Send at least one row per gradient-accumulation "
+                        "step to every rank, register the loss with packed_loss_reduction=, or declare "
+                        "NORMALIZES_BY_REQUEST_TOKENS"
+                    )
+                for index in range(len(packed)):
+                    # Inside the call's layout, so a loss that refuses a sharing layout from its validation
+                    # (rather than from its body, after the forward) is agreed on with the other pre-forward
+                    # refusals.
+                    with _entered(engine, packed[index].layout):
+                        validate_packed_call(
+                            packed[index].model_batch, packed[index].context, processing, loss_object
+                        )
     except Exception as exc:
         error = exc
     agree_no_failure(error, device)
@@ -462,6 +477,9 @@ def execute_calls(
         call_batch = packed[call.source_index]
         # A padding call's forward counts routes a second time; its counts must not reach the expert-bias update.
         saved_counts = [counter.clone() for counter in counters] if call.is_padding else []
+        window = None
+        if sequence_size > 1:
+            window = SequenceWindow.of_group(sequence_group, call_batch.layout.num_tokens)
         with using_layout(model, call_batch.layout):
             error = None
             try:
@@ -476,6 +494,7 @@ def execute_calls(
                     return_tensors=True,
                     validate_loss_callback=False,
                     loss_object=loss_object,
+                    sequence_window=window,
                 )
             except Exception as exc:
                 error = exc

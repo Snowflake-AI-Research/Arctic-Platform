@@ -596,3 +596,10 @@ def test_the_server_refuses_masks_before_any_worker_runs(op, method, loss_fn, ma
     with pytest.raises(ValueError, match=message):
         asyncio.run(getattr(server, op)(1, request))
     assert not calls and not server._training_failed
+
+
+def test_a_sequence_parallel_job_takes_masks_only_when_its_workers_run_planned_calls():
+    request = _request(_batch([_mask(3, [1], token_ids=(6,)), None]))
+    with pytest.raises(ValueError, match="not supported with sequence parallelism"):
+        check_request_action_masks(request, loss_object=None, applies_action_masks=True, sequence_parallel=True)
+    check_request_action_masks(request, loss_object=None, applies_action_masks=True, sequence_parallel=False)

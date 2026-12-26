@@ -26,6 +26,7 @@ import socket
 import time
 from copy import deepcopy
 from types import MappingProxyType
+from types import SimpleNamespace
 from typing import Any
 from typing import Callable
 from typing import Mapping
@@ -106,6 +107,10 @@ else:
 # ---------------------------------------------------------------------------
 # DeepSpeed training actor
 # ---------------------------------------------------------------------------
+
+
+_SP_PLANNED_MODEL_TYPES = frozenset({"qwen3"})
+_SP_PLANNED_ATTN_IMPLEMENTATIONS = frozenset({"flash_attention_2", "flash_attention_3"})
 
 
 def _prefix_sharing_flag(ds_worker_config: dict) -> bool:
@@ -227,6 +232,8 @@ class DeepSpeedWorker:
     # Set once a failed request's backward has started: its gradients are partial, so no later backward or step may
     # run on this engine.
     _accumulation_broken: str | None = None
+    # True when this sequence-parallel job runs the server's planned calls through Ulysses attention.
+    _sp_planned: bool = False
 
     def __init__(self, rank: int, world_size: int, master_port: int):
         self.rank = rank
@@ -335,6 +342,8 @@ class DeepSpeedWorker:
         if not job_config.get("full_determinism", False) and full_determinism_enabled(training_config):
             maybe_partial_determinism_support(model_name, spec.attn_implementation, training_config)
         parallel_groups = self._setup_model_parallel_groups(spec, ds_config, ds_worker_config)
+        if self.sp_size > 1:
+            self._sp_planned = self._register_planned_sequence_parallel(spec, ds_worker_config)
         loaded = (
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)
         )
@@ -405,8 +414,49 @@ class DeepSpeedWorker:
 
         return True
 
-    def call_plan_settings(self) -> CallPlanSettings:
-        """What the server needs to plan this job's model calls; the same on every rank."""
+    def _register_planned_sequence_parallel(self, spec: ModelSpec, ds_worker_config: dict) -> bool:
+        """Register Ulysses attention on this job's SP groups when it can run the server's planned calls.
+
+        Planned calls need a dense Qwen3 through the Hugging Face provider with flash attention, unshared calls and no
+        ZoRRo. Any other sequence-parallel job keeps the model-specific route (``_forward_sequence_parallel``) and the
+        server plans none of its calls. Must run after ``_setup_model_parallel_groups`` and before the model loads.
+        """
+        from transformers import AutoConfig
+
+        from arctic_platform.model.parallel.groups import register_hf_ulysses
+
+        if self._expert_parallel or ds_worker_config.get("model_provider", "huggingface") != "huggingface":
+            return False
+        if spec.patches.liger or spec.attn_implementation not in _SP_PLANNED_ATTN_IMPLEMENTATIONS:
+            return False
+        config = AutoConfig.from_pretrained(spec.model_path_or_name).get_text_config()
+        if config.model_type not in _SP_PLANNED_MODEL_TYPES:
+            return False
+        if ds_worker_config.get("zorro_train_enable", False):
+            return False
+        if _prefix_sharing_flag(ds_worker_config):
+            raise ValueError(
+                f"prefix_sharing does not support sequence parallelism (sp_size={self.sp_size}) yet; "
+                "Ulysses attention cannot continue a shared prefix"
+            )
+        register_hf_ulysses(
+            SimpleNamespace(config=config),
+            core_attn_implementation=spec.attn_implementation,
+            sp_size=self.sp_size,
+            micro_batch_size=1,
+        )
+        return True
+
+    def call_plan_settings(self) -> CallPlanSettings | None:
+        """What the server needs to plan this job's model calls; the same on every rank.
+
+        ``None`` for a sequence-parallel job that does not run planned calls.
+        """
+        if self.sp_size > 1 and not self._sp_planned:
+            return None
+        return self._planned_call_settings()
+
+    def _planned_call_settings(self) -> CallPlanSettings:
         return CallPlanSettings(
             gradient_accumulation_steps=int(self.engine.gradient_accumulation_steps()), **self._call_plan
         )
@@ -677,8 +727,11 @@ class DeepSpeedWorker:
         self._validate_text_only_media(batch)
         # torch.autograd.set_detect_anomaly(True)
 
-        if self.sp_size > 1:
+        if self.sp_size > 1 and not self._sp_planned:
             return self._guard_accumulation(backward, lambda: self._forward_sequence_parallel(batch, backward))
+        sp_info = self.get_sequence_parallel_info() if self.sp_size > 1 else None
+        if sp_info is not None and backward:
+            verify_sequence_parallel_reduction(self.engine, sp_info=sp_info, sp_group=self.sp_group)
         pr0(f"_forward_maybe_backward mode: {backward=}")
         PROFILE = False
         # if backward:
@@ -734,7 +787,13 @@ class DeepSpeedWorker:
             pipeline_outputs = self._run_gas_microbatches(
                 tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
             )
-        return self._finish_forward(tag, pipeline_outputs, PROFILE)
+        outputs = self._finish_forward(tag, pipeline_outputs, PROFILE)
+        if sp_info is not None:
+            if self.get_sequence_parallel_info() != sp_info:
+                raise RuntimeError("SP worker membership changed during model execution")
+            # Every rank of an SP group returns the group's whole result; the server keeps one per group.
+            outputs["_sequence_parallel_info"] = sp_info
+        return outputs
 
     def _execute_planned_calls(
         self, batch_data, meta_data, processing, calls, backward, loss_object, return_tensors
@@ -743,7 +802,7 @@ class DeepSpeedWorker:
         from arctic_platform.rl.processors import execute_calls
 
         require_unpacked_request(meta_data)
-        settings = self.call_plan_settings()
+        settings = self._planned_call_settings()
         budgeted = call_budget(settings, meta_data)[0] is not None
         if calls is None:
             if budgeted:
@@ -776,6 +835,7 @@ class DeepSpeedWorker:
                 return_tensors=return_tensors,
                 on_backward_start=on_backward_start,
                 budgeted=budgeted,
+                sequence_group=self.sp_group,
                 refusal=self._accumulation_broken if backward else None,
             )
         except BaseException as err:
@@ -823,6 +883,11 @@ class DeepSpeedWorker:
     def _microbatch_loop(
         self, tag, args, batch_data, meta_data, processing, backward, loss_object, loss_fn, use_sft_pipeline
     ) -> dict:
+        if self.sp_size > 1:
+            raise ValueError(
+                f"sequence parallelism (sp_size={self.sp_size}) runs planned calls only; SFT, ZoRRo and "
+                "microbatch-list requests are not supported there yet"
+            )
         from arctic_platform.rl.processors.execute import reports_call_shares
         from arctic_platform.rl.processors.execute import sum_loss_metric
 
@@ -1000,7 +1065,8 @@ class DeepSpeedWorker:
     def _forward_sequence_parallel(self, batch: dict, backward: bool) -> dict:
         """The ``sp_size > 1`` request: collective admission, then one SP call per gradient-accumulation chunk.
 
-        Planned model calls do not apply here; the server plans none for a sequence-parallel job.
+        Planned model calls do not apply here; the server plans none for a sequence-parallel job that does not run
+        them (``_sp_planned``).
         """
         # torch.autograd.set_detect_anomaly(True)
 

@@ -1387,3 +1387,32 @@ class TestGatherTrainingRefs(TestCasePlus):
             self.assertEqual(saved, [])
 
         asyncio.run(_run())
+
+
+class PlannedSequenceParallelSplitTests(TestCasePlus):
+    def test_a_planned_request_skips_the_token_mean_grpo_admission(self):
+        async def run():
+            server = _server([])
+
+            async def membership():
+                return {"sp_size": 2, "sp_ranks": [0, 1]}
+
+            workers = [SimpleNamespace(get_sequence_parallel_info=_Remote(membership)) for _ in range(2)]
+            payload = dict(batch={}, meta={}, processing=dict(loss_fn="ap_grpo", post=["compute_entropy"]))
+            with (
+                patch(
+                    "arctic_platform.common.ray_server.ray_split_batch", return_value=([payload, payload], None)
+                ) as split,
+                patch(
+                    "arctic_platform.model.implementations.gpu.sp.utils.validate_sequence_parallel_microbatches"
+                ) as microbatches,
+            ):
+                with self.assertRaises(ValueError):
+                    await server._split_model_batch(payload, workers, sp_size=2, backward=True)
+                _, _, info = await server._split_model_batch(
+                    payload, workers, sp_size=2, backward=True, call_plan=object()
+                )
+            self.assertEqual(split.call_args.kwargs["worker_sp_info"], info)
+            microbatches.assert_not_called()
+
+        asyncio.run(run())

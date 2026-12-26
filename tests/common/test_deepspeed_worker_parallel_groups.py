@@ -177,7 +177,13 @@ def test_worker_initialize_passes_native_groups_and_mpu_without_changing_request
         assert config["bf16"] == {"enabled": True, "bf16_optimizer_states": True}
         return SimpleNamespace(local_rank=0, global_steps=0), None, None
 
+    def register(selected, worker_config):
+        events.append("ulysses")
+        assert selected is spec
+        return False
+
     monkeypatch.setattr(worker, "_setup_model_parallel_groups", setup)
+    monkeypatch.setattr(worker, "_register_planned_sequence_parallel", register)
     monkeypatch.setattr(mod, "build_model", build)
     monkeypatch.setattr(mod, "initialize_training_engine", initialize)
     monkeypatch.setattr(mod, "get_accelerator", lambda: SimpleNamespace(device_name=lambda rank: "cpu"))
@@ -196,7 +202,8 @@ def test_worker_initialize_passes_native_groups_and_mpu_without_changing_request
     original = deepcopy(request)
     assert worker.initialize("localhost", request)
     assert request == original
-    assert events == ["distributed", "groups", "model", "engine"]
+    assert events == ["distributed", "groups", "ulysses", "model", "engine"]
+    assert not worker._sp_planned
 
 
 @pytest.mark.parametrize(

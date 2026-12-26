@@ -327,7 +327,9 @@ call that lacks a denominator normalizes by its own counts, as the loss does, so
 adding calls does not recover the unsplit value (a cut prompt without
 `prompt_token_counts`, for example, is counted once per call). SP shards are
 summed once: only the SP leader reports the group's total and the other ranks
-report 0, as does a worker with no policy tokens. The M2PO ranking is per model
+report 0, as does a worker with no policy tokens. On this package's planned
+calls every SP rank's loss reads the whole call, so every rank reports the
+group's total and the server keeps one rank's result per group. The M2PO ranking is per model
 call, so both M2 mechanisms depend on how rows are placed. `ratio_m2_threshold`
 ranks the tokens of each worker's single model call (see below), so its `kept`,
 its dropped-token count and the k3 sum below are the sums of what each worker's
@@ -382,8 +384,10 @@ teacher term when enabled): `advantage >= 0` counts as positive, so a
 zero-advantage token uses the `_pos` settings. The `seq_stat_bin_*` histogram
 always bins the sequence mean log ratio, even when `seq_mask_stat="mean_k3"`
 selects the gating statistic. `ratio_m2_threshold` requires one packed model call per worker and
-must be positive; it does not support sequence parallelism because M2PO
-ranking needs one complete token set.
+must be positive; it does not support sequence parallelism over token windows
+because M2PO ranking needs one complete token set. Planned calls under
+`sp_size > 1` give the loss the whole call, so it ranks the same tokens as at
+SP=1.
 
 `ratio_mask_rebalance=True` (boolean, default false; `true` activates the ratio
 controls like `ratio_stats=True`, while `false` with no other control is inert)
@@ -543,7 +547,7 @@ The server refuses a masked request before splitting it across workers when the 
 chunked LM head; when the flag or `labels` is missing on any microbatch; when the masks are on `meta` or
 `context`; when a list's length is not the row count, a mask's `seq_len` is not its row's
 valid-token count, or rows disagree on `vocab_size`; when a label is one its mask rejects
-(including any label at or past the mask's `vocab_size`); with `zorro_train_enable`; before dispatch, on a shard whose call plan shares a prefix; on a sequence-parallel job (`sp_size > 1`); and
+(including any label at or past the mask's `vocab_size`); with `zorro_train_enable`; before dispatch, on a shard whose call plan shares a prefix; on a sequence-parallel job that does not run planned calls; and
 when its loss refuses masks (`causal_cross_entropy`, `sft`, `sft_ce`). Masks that constrain
 nothing (`None` entries, and masks with no position past 0) are dropped from a request in
 which nothing constrains. A set with no tokens still constrains its position (the head masks every token at or
@@ -723,10 +727,30 @@ every sequence mixer supports prefix continuation and the flash kernels align
 causal masks bottom-right, and it cannot be combined with `zorro_train_enable`.
 Sharing is token-mean only.
 
+`ds_worker_config.sp_size > 1` runs planned calls under Ulysses sequence
+parallelism for a dense Qwen3 through the Hugging Face provider with flash
+attention. The server sends each DP shard and its plan to every rank of its SP
+group and keeps one result per group. Each rank runs its window of every call
+(the call padded at its end to a multiple of `sp_size`), and the loss runs on
+the per-token outputs gathered back to the whole call, so loss, metrics and
+log-probs are SP=1's up to kernel rounding. Full logits stay on each window,
+so grouped KD builds its candidate buckets from them before the gather, and
+GRPO with no log-prob post scores them there (the response then also carries
+those `logprobs`). A call's vocabulary `action_masks` reach the chunked head
+as each window's share: a constraint goes to the window holding the token
+whose logit it masks. Each call passes its segment
+boundaries to flash attention, so a one-row call runs the varlen kernel where
+SP=1 runs the dense one. `compute_log_probs` and `log_prob` jobs still refuse `sp_size > 1`.
+On a qualifying job the worker refuses `prefix_sharing` at load, and it refuses SFT and microbatch-list requests. A job
+whose model, provider or attention implementation does not qualify (anything but a dense Qwen3 through the
+Hugging Face provider with flash attention, and no Liger or `zorro_train_enable`) plans no calls and keeps the
+model-specific route, which takes token-mean `grpo` requests only and no `action_masks`.
+
 A planned request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
-`gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a failure comes after any microbatch's backward has started (the loop watches the engine's `backward`); a failure before every backward restores the boundary flag instead. `prefix_sharing` is refused at load with `sp_size > 1`, and
-SFT and microbatch-list requests ignore it, and a `zorro_train_enable` request is refused with it.
+`gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a failure comes after any microbatch's
+backward has started (the loop watches the engine's `backward`); a failure before every backward restores the boundary flag
+instead. `prefix_sharing` is refused at load with `sp_size > 1`, and microbatch-list requests ignore it, and a `zorro_train_enable` request is refused with it.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 

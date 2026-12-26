@@ -279,6 +279,55 @@ def test_forward_only_worker_skips_training_engine_initialization(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "model_type, config, registers",
+    [
+        ("qwen3", {"attn_implementation": "flash_attention_2"}, True),
+        ("qwen3", {"attn_implementation": "flash_attention_3"}, True),
+        ("qwen3", {"attn_implementation": "sdpa"}, False),
+        ("qwen3", {"attn_implementation": "flash_attention_2", "model_provider": "liger"}, False),
+        ("qwen3", {"attn_implementation": "flash_attention_2", "use_liger": True}, False),
+        ("qwen3", {"attn_implementation": "flash_attention_2", "zorro_train_enable": True}, False),
+        ("qwen3_5", {"attn_implementation": "flash_attention_2"}, False),
+    ],
+)
+def test_sp_registers_ulysses_only_for_the_jobs_that_run_planned_calls(
+    monkeypatch, tmp_path, model_type, config, registers
+):
+    pytest.importorskip("ray")
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_worker as mod
+    from arctic_platform.model.dense_spec import ds_worker_dense_model_spec
+    from arctic_platform.model.parallel import groups
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type, "num_attention_heads": 8}))
+    spec = ds_worker_dense_model_spec(str(tmp_path), config, dtype="bfloat16", sequence_parallel=2)
+    registered = []
+    monkeypatch.setattr(groups, "register_hf_ulysses", lambda holder, **kwargs: registered.append(kwargs))
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.sp_size, worker._expert_parallel = 2, False
+
+    assert worker._register_planned_sequence_parallel(spec, config) is registers
+    assert [call["core_attn_implementation"] for call in registered] == (
+        [config["attn_implementation"]] if registers else []
+    )
+
+
+def test_sp_refuses_prefix_sharing_with_planned_calls(monkeypatch, tmp_path):
+    pytest.importorskip("ray")
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_worker as mod
+    from arctic_platform.model.dense_spec import ds_worker_dense_model_spec
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    config = {"attn_implementation": "flash_attention_2", "prefix_sharing": True}
+    spec = ds_worker_dense_model_spec(str(tmp_path), config, dtype="bfloat16", sequence_parallel=2)
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.sp_size, worker._expert_parallel = 2, False
+    with pytest.raises(ValueError, match="prefix_sharing does not support sequence parallelism"):
+        worker._register_planned_sequence_parallel(spec, config)
+
+
+@pytest.mark.parametrize(
     "ds_worker_config, job_extra, refusal",
     [
         ({"prefix_sharing": True, "zorro_train_enable": True}, {}, "prefix_sharing replaces zorro_train_enable"),
