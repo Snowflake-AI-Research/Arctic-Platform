@@ -296,6 +296,36 @@ def test_aligned_backward_is_the_gradient_of_the_stock_model(fake_vllm, arch):
         assert _relative_error(parameter.grad, expected) < 1e-4, name
 
 
+@pytest.mark.parametrize("arch", ["qwen3", "qwen2", "qwen3_moe"])
+def test_gradient_checkpointing_reruns_each_layer_once_in_the_backward(fake_vllm, monkeypatch, arch):
+    from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
+
+    model = _tiny_qwen3(arch=arch)
+    apply_vllm_aligned(model, kv_block_size=4, token_chunk_size=5)
+    input_ids, position_ids, labels = _packed(_sequences(model.config.vocab_size))
+    attention, calls = ops.paged_attention, []
+    monkeypatch.setattr(ops, "paged_attention", lambda *args, **kwargs: calls.append(1) or attention(*args, **kwargs))
+
+    def run():
+        calls.clear()
+        model.zero_grad()
+        out = model(input_ids=input_ids, position_ids=position_ids, labels=labels, dss_compute_logprobs=True)
+        forward_calls = len(calls)
+        out["logprobs"].double().sum().backward()
+        return forward_calls, len(calls), out["logprobs"].detach(), [p.grad.clone() for p in model.parameters()]
+
+    num_layers = len(model.model.layers)
+    model.train()
+    forward_calls, total_calls, logprobs, grads = run()
+    assert (forward_calls, total_calls) == (num_layers, num_layers)
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    forward_calls, total_calls, checkpointed_logprobs, checkpointed_grads = run()
+    assert (forward_calls, total_calls) == (num_layers, 2 * num_layers)
+    assert torch.equal(checkpointed_logprobs, logprobs)
+    assert all(torch.equal(a, b) for a, b in zip(checkpointed_grads, grads, strict=True))
+
+
 def test_a_sequence_scores_the_same_alone_and_packed(fake_vllm):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 

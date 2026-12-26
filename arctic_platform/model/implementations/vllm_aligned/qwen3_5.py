@@ -29,8 +29,8 @@ Per decoder layer:
   and the output projection;
 * GatedDeltaNet: the concatenated ``[q, k, v, z]`` and ``[b, a]`` projections, ``causal_conv1d_fn``, then the
   chunked delta rule (``fused_post_conv_prep`` + ``chunk_gated_delta_rule``) over each prompt and the recurrent update
-  (``fused_sigmoid_gating_delta_rule_update``) over each decoded token, ``fused_gdn_gated_rms_norm`` and the output
-  projection;
+  (``fused_sigmoid_gating_delta_rule_update``, whose bits :mod:`.gdn_decode` computes faster) over each decoded token,
+  ``fused_gdn_gated_rms_norm`` and the output projection;
 * MLP: the concatenated gate/up projection, ``silu_and_mul`` and the down projection;
 * a PEFT LoRA adapter on any projection adds its update after the matmul with vLLM's LoRA kernels (``lora``);
 * the sampled token's logprob: Model Runner V2's ``compute_token_logprobs``.
@@ -513,6 +513,33 @@ class _GdnDims:
         return self.num_v_heads * self.head_v_dim
 
 
+def _recurrent_update(fla_ops, step: GdnStep, state: torch.Tensor, **inputs) -> torch.Tensor:
+    """vLLM's ``fused_sigmoid_gating_delta_rule_update`` over the decode runs of ``step``, reading each run's state
+    from its first state index and writing it back through its last; on CUDA through the faster, bitwise-equal
+    :mod:`~arctic_platform.model.implementations.vllm_aligned.gdn_decode`."""
+
+    def vllm_kernel(initial_state: torch.Tensor) -> torch.Tensor:
+        out, _ = fla_ops.fused_sigmoid_gating_delta_rule_update(
+            **inputs,
+            initial_state=initial_state,
+            inplace_final_state=True,
+            cu_seqlens=step.cu_seqlens,
+            ssm_state_indices=step.state_indices,
+            use_qk_l2norm_in_kernel=True,
+        )
+        return out
+
+    if inputs["q"].is_cuda:
+        from arctic_platform.model.implementations.vllm_aligned import gdn_decode
+
+        if gdn_decode.supports(inputs["q"], inputs["v"], state):
+            slots = (step.spans + 1).to(torch.int32)
+            return gdn_decode.decode_replay(
+                **inputs, state=state, cu_seqlens=step.cu_seqlens, slots=slots, vllm_kernel=vllm_kernel
+            )
+    return vllm_kernel(state)
+
+
 def _gated_delta_net_core_kernel(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims: _GdnDims, gdn: GdnLayout):
     """The sampler's conv and delta rule, ``[tokens, value heads, head_v_dim]``; ``mixed_qkv`` keeps its strides."""
     fla_ops = _fla_ops()
@@ -569,20 +596,10 @@ def _gated_delta_net_core_kernel(mixed_qkv, a, b, A_log, dt_bias, conv_weight, d
             query, key, value = _split_qkv(
                 conv_out[step.index], dims.key_dim, dims.value_dim, dims.num_k_heads, dims.num_v_heads
             )
-            out, _ = fla_ops.fused_sigmoid_gating_delta_rule_update(
-                A_log=a_log,
-                a=a[step.index],
-                b=b[step.index],
-                dt_bias=dt_bias,
-                q=query,
-                k=key,
+            out = _recurrent_update(
+                fla_ops, step, state, A_log=a_log, a=a[step.index], b=b[step.index], dt_bias=dt_bias, q=query, k=key,
                 v=value,
-                initial_state=state,
-                inplace_final_state=True,
-                cu_seqlens=step.cu_seqlens,
-                ssm_state_indices=step.state_indices,
-                use_qk_l2norm_in_kernel=True,
-            )
+            )  # fmt: skip
             core[step.index] = out.reshape(-1, dims.num_v_heads, dims.head_v_dim).to(core.dtype)
         if step.export_src is not None and step.export_dst is not None:
             state[step.export_dst + 1] = state[step.export_src + 1]
