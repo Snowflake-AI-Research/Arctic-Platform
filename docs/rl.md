@@ -671,20 +671,9 @@ ArcticRLClientConfig(
 )
 ```
 
-**Enable (verl Hydra)** — nested yaml (not the same string as the flat key):
-
-```yaml
-remote_backend:
-  train:
-    zorro_train:
-      enable: True
-      max_rollouts: ${actor_rollout_ref.rollout.n}
-```
-
-Shell override: `remote_backend.train.zorro_train.enable=True`.
-
-> README shorthand `zorro_train.enable` refers to the **verl yaml** path. The
-> server/client flat key is `ds_worker_config.zorro_train_enable`.
+**verl:** `remote_backend.train.zorro_train.enable=True` does not reach this
+patcher. verl runs it as server prefix sharing
+([Model calls and prefix sharing](#model-calls-and-prefix-sharing)).
 
 ## Model calls and prefix sharing
 
@@ -716,7 +705,8 @@ A `NORMALIZES_BY_REQUEST_TOKENS` loss reports `avg_loss` as the sum of its calls
 request's loss, so the figure does not change with the call count. Refusals that depend on one shard's data are agreed
 across the ranks, so a rank that refuses never leaves its peers inside a collective.
 
-`ds_worker_config.prefix_sharing: True` also stores each prompt group's shared prompt once per call. Rows share the
+`ds_worker_config.prefix_sharing: True` (verl: `remote_backend.train.zorro_train.enable`,
+with `logits.optimization` `none` or `compute`) also stores each prompt group's shared prompt once per call. Rows share the
 tokens they agree on before the first position a loss reads, rounded down to
 the model's GatedDeltaNet chunk. The worker refuses the flag at load unless
 every sequence mixer supports prefix continuation and the flash kernels align
