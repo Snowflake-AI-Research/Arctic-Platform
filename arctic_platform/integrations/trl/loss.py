@@ -19,11 +19,14 @@ from typing import Any
 
 import torch
 
+from arctic_platform.common.registry import declare_loss_capabilities
+from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from arctic_platform.rl.processors.pipeline import register_loss_fn
 from arctic_platform.rl.processors.weighted_logprob import weighted_logprob_sum  # noqa: F401
 
 
 @register_loss_fn("trl_grpo")
+@declare_loss_capabilities(NORMALIZES_BY_REQUEST_TOKENS)
 def trl_grpo(
     model_outputs: dict,
     batch: dict,

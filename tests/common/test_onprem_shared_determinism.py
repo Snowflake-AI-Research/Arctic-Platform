@@ -117,8 +117,12 @@ def test_worker_environment_is_set_before_actor_creation(monkeypatch, config, ex
             async def initialize(*args):
                 return True
 
+            async def applies_action_masks():
+                return False
+
             self.get_ip = SimpleNamespace(remote=ip)
             self.initialize = SimpleNamespace(remote=initialize)
+            self.applies_action_masks = SimpleNamespace(remote=applies_action_masks)
 
     class FakeWorker:
         @staticmethod

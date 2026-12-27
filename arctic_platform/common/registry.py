@@ -33,6 +33,7 @@ MODEL_FORWARD_CALLBACK_ATTR = "_arctic_model_forward_callback"
 METRICS_CALLBACK_ATTR = "_arctic_metrics_callback"
 SUMMED_METRICS_ATTR = "_arctic_summed_metrics"
 LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
+REFUSES_ACTION_MASKS = "refuses_action_masks"
 
 # Metric names a loss fn declared additive via ``register_loss_fn(...,
 # summed_metrics=...)``. Flat union rather than per-loss-fn: the reducers in
@@ -118,8 +119,8 @@ def register_loss_fn(
     execution without exposing objective config to dispatchers. DSS's
     coordinator passes every worker shard's count. The native DeepSpeed worker
     passes ``[gradient_accumulation_steps()]``, the same on every rank, so its
-    check agrees across ranks. ``run_pipeline(pack=True)`` passes only its local
-    token-budget microbatch count, which depends on that rank's data.
+    check agrees across ranks. ``execute_calls`` passes its schedule's length,
+    which ``plan_calls`` makes the same on every shard of a request.
 
     ``model_forward_callback`` is ``BaseLoss.model_forward_callback`` for a
     function loss: it amends the model kwargs and names the extra model outputs

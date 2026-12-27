@@ -15,9 +15,9 @@
 
 """The on-prem server's model-call plan: every DP shard's packed calls for one request, planned together.
 
-Given a request's DP shards, :func:`plan_request_calls` plans each shard's calls with
-:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls.
-:func:`require_unpacked_request` and :func:`request_prompt_group_ids` are the other entry points.
+``_split_batch`` cuts the request into DP shards, then :func:`plan_request_calls` plans each shard's calls with
+:func:`~arctic_platform.common.packing.plan_calls`, so every worker runs the same number of calls, and attaches them
+to the shard under :data:`CALL_PLAN_KEY`. The worker runs them with ``execute_calls``.
 
 A call's token budget is the job's ``mb_spec.max_tokens_per_mb``, else the request's ``max_token_len_per_gpu``,
 else none: each shard then gets ``gradient_accumulation_steps`` token-balanced calls. A client that sends
@@ -46,6 +46,8 @@ from arctic_platform.common.packing.layout import is_loss_weight_key
 from arctic_platform.common.packing.plan import positive_token_count
 from arctic_platform.common.training_batch import effective_request_tensor
 from arctic_platform.common.utils.balanced_batch import id_groups
+
+CALL_PLAN_KEY = "_arctic_platform_model_calls"
 
 logger = logging.getLogger(__name__)
 

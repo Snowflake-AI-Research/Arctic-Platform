@@ -37,6 +37,7 @@ class FakeWorker:
         self.get_ip = _Remote(self._get_ip)
         self.initialize = _Remote(self._initialize)
         self.destroy = _Remote(self._destroy)
+        self.applies_action_masks = _Remote(self._applies_action_masks)
 
     async def _get_ip(self):
         return "127.0.0.1"
@@ -47,6 +48,9 @@ class FakeWorker:
 
     async def _destroy(self):
         self.destroy_calls += 1
+
+    async def _applies_action_masks(self):
+        return True
 
 
 class _WorkerFactory:
@@ -100,6 +104,22 @@ class TestFailedTrainingInitializeCleanup(TestCasePlus):
         self.assertTrue(out["running"])
         self.assertEqual(len(server.training_workers), 1)
         self.assertEqual(len(server.jobs), 1)
+        self.assertTrue(server.jobs[out["job_id"]]["applies_action_masks"])
+
+    def test_ray_log_prob_job_records_whether_its_model_applies_action_masks(self):
+        server = _ray_stub(training_gpus=0)
+        server.log_prob_gpus = 1
+        server.log_prob_workers = []
+        created = []
+        with (
+            patch(
+                "arctic_platform.common.deepspeed_worker.DeepSpeedWorker.options", return_value=_WorkerFactory(created)
+            ),
+            patch("arctic_platform.common.ray_server.AutoTokenizer.from_pretrained"),
+        ):
+            out = asyncio.run(server.initialize({"model_name": "m", "job_type": "log_prob", "ds_config": {}}))
+        self.assertEqual(len(server.log_prob_workers), 1)
+        self.assertTrue(server.jobs[out["job_id"]]["applies_action_masks"])
 
     def test_ray_worker_init_failure_destroys_actors(self):
         server = _ray_stub()

@@ -26,8 +26,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from arctic_platform.common.packing import plan_calls
 from arctic_platform.common.packing.media_spec import INKLING2_PIXEL_ROW_WIDTH
 from arctic_platform.common.packing.media_spec import inkling2_image_ids
+from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.rl.processors.pipeline import run_pipeline
 
 IMAGE_TOKEN_ID = 200054
@@ -81,19 +83,13 @@ def _batch(rows) -> dict:
 
 def _first_call(batch, *, pack: bool) -> dict:
     model = _Inkling2Stub()
+    meta = {"pad_token_id": PAD_TOKEN_ID}
     with pytest.raises(_Stop):
-        run_pipeline(
-            model,
-            (),
-            batch,
-            {"pad_token_id": PAD_TOKEN_ID},
-            PROCESSING,
-            "cpu",
-            backward=False,
-            pack=pack,
-            max_tokens_per_mb=10240,
-            return_tensors=True,
-        )
+        if pack:
+            (calls,) = plan_calls([batch["attention_mask"].sum(-1).tolist()], 10240)
+            execute_calls(model, batch, meta, PROCESSING, calls, backward=False, device="cpu", return_tensors=True)
+        else:
+            run_pipeline(model, (), batch, meta, PROCESSING, "cpu", backward=False, return_tensors=True)
     return model.calls[0]
 
 

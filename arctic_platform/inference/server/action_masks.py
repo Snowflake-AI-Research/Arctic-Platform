@@ -68,9 +68,10 @@ def action_masks_from_entries(*, seq_len: int, vocab_size: int, entries: Iterabl
     for position, mode_allow, raw_ids in sorted(entries, key=lambda item: item[0]):
         if position >= seq_len:
             continue
+        # A set with no tokens still constrains, as in the training copy (``model/implementations/gpu/action_masks``):
+        # the head masks every token at or past the mask's vocab_size. ``action_mask_entry_from_bitmask_words``
+        # returns no entry for an unconstrained position, so replay never builds one.
         ids = tuple(sorted(int(token_id) for token_id in raw_ids))
-        if not ids:
-            continue
         key = (bool(mode_allow), ids)
         set_index = set_keys.get(key)
         if set_index is None:

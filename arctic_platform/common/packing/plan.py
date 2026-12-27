@@ -58,7 +58,7 @@ class PlannedCall:
     ``groups`` are in shard-row terms and hold only rows with valid tokens. :attr:`rows` selects those rows, and
     :meth:`local_groups` gives the groups as indices into it, which is what :meth:`PackedLayout.build` takes for the
     selected rows. ``empty_rows`` are the call's rows with no valid tokens: nothing is packed for them (``build``
-    refuses an empty row), so the executor leaves their outputs at the pad value. A padding call (``is_padding``) is a
+    packs nothing for an empty row), so the executor leaves their outputs at the pad value. A padding call (``is_padding``) is a
     repeat of ``source_index``'s call with its loss zeroed, not a token-padded call, and it can share like the call it
     repeats. It lets a shard with less work still enter every collective its peers
     do.

@@ -43,6 +43,8 @@ from arctic_platform.common.packing import QWEN_VL_MEDIA_SPEC
 from arctic_platform.common.packing import MediaBatchError
 from arctic_platform.common.packing import media_spec as media_spec_module
 from arctic_platform.common.packing import mrope_position_ids
+from arctic_platform.common.packing import plan_calls
+from arctic_platform.rl.processors.execute import execute_calls
 from arctic_platform.rl.processors.pipeline import run_pipeline
 from arctic_platform.testing_utils import set_seed
 from arctic_platform.testing_utils import torch_assert_close
@@ -179,20 +181,19 @@ def _record_model_calls(model):
     return calls, model.register_forward_pre_hook(hook, with_kwargs=True)
 
 
+def _forward(model, batch, meta, processing, *, pack: bool, max_tokens_per_mb: int = 10240) -> dict:
+    """``run_pipeline`` on the padded batch as one unpadded call, or the planned packed calls ``execute_calls`` runs."""
+    if not pack:
+        return run_pipeline(model, (), batch, meta, processing, "cpu", backward=False, return_tensors=True)
+    lengths = batch["attention_mask"].sum(-1).tolist()
+    (calls,) = plan_calls([lengths], max_tokens_per_mb)
+    return execute_calls(model, batch, meta, processing, calls, backward=False, device="cpu", return_tensors=True)
+
+
 def _run(model, batch, *, pack: bool, max_tokens_per_mb: int = 10240) -> torch.Tensor:
-    result = run_pipeline(
-        model,
-        (),
-        batch,
-        {"pad_token_id": PAD_TOKEN_ID},
-        PROCESSING,
-        "cpu",
-        backward=False,
-        pack=pack,
-        max_tokens_per_mb=max_tokens_per_mb,
-        return_tensors=True,
+    result = _forward(
+        model, batch, {"pad_token_id": PAD_TOKEN_ID}, PROCESSING, pack=pack, max_tokens_per_mb=max_tokens_per_mb
     )
-    # The packed path returns lists (``detensorize``) whatever ``return_tensors`` says.
     return torch.as_tensor(result["batch"]["logprobs"])
 
 
@@ -400,9 +401,8 @@ def _first_model_call(model, batch, *, pack: bool) -> dict:
     return calls[0]
 
 
-@pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
 @pytest.mark.parametrize("row_indices", [[0], [0, 3]], ids=["one-row", "two-rows"])
-def test_images_for_a_model_type_with_no_media_spec_pass_through_as_on_main(model, pack, row_indices):
+def test_unpacked_images_for_a_model_type_with_no_media_spec_pass_through_as_on_main(model, row_indices):
     """As before media specs: ``pixel_values`` and ``image_grid_thw`` reach the model as sent, with the token
     inputs and positions a text batch gets; no M-RoPE positions or row ids are added, and the batch's token types
     are not forwarded: main never forwarded ``mm_token_type_ids``; run_pipeline reads it to build positions."""
@@ -412,22 +412,29 @@ def test_images_for_a_model_type_with_no_media_spec_pass_through_as_on_main(mode
     del batch["image_row_ids"]
     mask = batch["attention_mask"].bool()
 
-    call = _first_model_call(other, batch, pack=pack)
+    call = _first_model_call(other, batch, pack=False)
 
-    expected = dict(input_ids=batch["input_ids"][mask][None])
-    if pack:
-        lens = mask.sum(dim=1).tolist()
-        expected.update(position_ids=torch.cat([torch.arange(n) for n in lens])[None], use_cache=False)
-    else:
-        expected.update(attention_mask=torch.ones_like(expected["input_ids"]))
+    expected = dict(input_ids=batch["input_ids"][mask][None], attention_mask=torch.ones(1, int(mask.sum())).long())
     expected.update(pixel_values=batch["pixel_values"], image_grid_thw=batch["image_grid_thw"])
     assert set(call) == set(expected)
     assert "mm_token_type_ids" not in call
     for key, value in expected.items():
-        if torch.is_tensor(value):
-            torch_assert_equal(call[key], value)
-        else:
-            assert call[key] == value
+        torch_assert_equal(call[key], value)
+
+
+def test_packed_calls_refuse_media_for_a_model_type_with_no_media_spec(model):
+    """Without a spec nothing says which row owns an image, so a packed call cannot take the media of its rows."""
+    other = _unspecced_vlm_model()
+    rows = _with_pixels(model, _rows())
+    batch = _padded_batch([rows[0], rows[3]])
+    del batch["image_row_ids"]
+    calls, handle = _record_model_calls(other)
+    try:
+        with pytest.raises(ValueError, match="model_type 'qwen3_vl' has no media spec.*image_grid_thw"):
+            _run(other, batch, pack=True)
+    finally:
+        handle.remove()
+    assert calls == []
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
@@ -592,17 +599,7 @@ def test_media_only_on_meta_does_not_reach_the_model(model):
     meta_media = {key: value for key, value in _padded_batch([rows[0]]).items() if key.startswith(("pixel", "image"))}
     calls, handle = _record_model_calls(model)
     try:
-        run_pipeline(
-            model,
-            (),
-            batch,
-            {"pad_token_id": PAD_TOKEN_ID, **meta_media},
-            PROCESSING,
-            "cpu",
-            backward=False,
-            pack=True,
-            return_tensors=True,
-        )
+        _forward(model, batch, {"pad_token_id": PAD_TOKEN_ID, **meta_media}, PROCESSING, pack=True)
     finally:
         handle.remove()
 
@@ -635,18 +632,7 @@ def _prepacked(model, rows, positions):
 
 
 def _run_prepacked(model, batch, meta):
-    return run_pipeline(
-        model,
-        (),
-        batch,
-        meta,
-        PROCESSING,
-        "cpu",
-        backward=False,
-        pack=False,
-        max_tokens_per_mb=10240,
-        return_tensors=True,
-    )
+    return run_pipeline(model, (), batch, meta, PROCESSING, "cpu", backward=False, return_tensors=True)
 
 
 @pytest.mark.parametrize("positions", ["text", "none"])
@@ -742,18 +728,7 @@ def test_prepacked_window_with_no_image_drops_the_empty_image_leaves(model):
 
 def _run_text_row(model, meta, *, pack: bool):
     batch = _padded_batch([dict(tokens=list(range(10, 20)))])
-    return run_pipeline(
-        model,
-        (),
-        batch,
-        {"pad_token_id": PAD_TOKEN_ID, **meta},
-        {"post": [], "loss_fn": None},
-        "cpu",
-        backward=False,
-        pack=pack,
-        max_tokens_per_mb=10240,
-        return_tensors=True,
-    )
+    return _forward(model, batch, {"pad_token_id": PAD_TOKEN_ID, **meta}, {"post": [], "loss_fn": None}, pack=pack)
 
 
 @pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])

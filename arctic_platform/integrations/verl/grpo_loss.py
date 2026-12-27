@@ -37,6 +37,7 @@ import torch
 
 from arctic_platform.common.packing.layout import require_no_prefix_sharing
 from arctic_platform.common.registry import declare_loss_capabilities
+from arctic_platform.rl.processors.base_loss import NORMALIZES_BY_REQUEST_TOKENS
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
 from arctic_platform.rl.processors.pipeline import register_loss_fn
 
@@ -417,8 +418,34 @@ class VerlPolicyConfig:
         self.loss_mode = policy_loss_config_dict.get("loss_mode", "vanilla")
 
 
-@register_loss_fn("verl_grpo")
-@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS)
+def _require_request_total(loss_agg_mode: str, meta: dict) -> None:
+    # NORMALIZES_BY_REQUEST_TOKENS holds only with the request's totals; agg_loss would fall back to this call's.
+    request_total = "batch_num_tokens" if loss_agg_mode == "token-mean" else "global_batch_size"
+    if meta.get(request_total) is None:
+        raise ValueError(f"verl_grpo with loss_agg_mode={loss_agg_mode!r} needs the request's {request_total} on meta")
+
+
+def _verl_validation_callback(context: dict, config: dict) -> None:
+    """Refuse, before the first forward, a request this loss cannot compute.
+
+    That is an aggregation mode a call's own tokens cannot give (on packed calls and on the gradient-accumulation
+    loop's microbatches alike), or a missing request-wide total.
+    """
+    loss_agg_mode = (context.get("actor_config") or {}).get("loss_agg_mode", "token-mean")
+    _require_request_total(loss_agg_mode, context)
+    if loss_agg_mode != "token-mean":
+        require_no_prefix_sharing(f"loss_agg_mode={loss_agg_mode!r}", "only 'token-mean' is supported")
+    if loss_agg_mode in ("seq-mean-token-mean", "seq-mean-token-sum-norm"):
+        # A packed call's tokens are one [T] row to ``agg_loss``: its per-sequence mean, or its division by the row
+        # width, is then the call's own, not a share of the request's, and the loss changes with how a budget cuts.
+        raise ValueError(
+            f"verl_grpo does not support loss_agg_mode={loss_agg_mode!r} on packed calls or microbatches; use "
+            "'token-mean' or 'seq-mean-token-sum'"
+        )
+
+
+@register_loss_fn("verl_grpo", validation_callback=_verl_validation_callback)
+@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS, NORMALIZES_BY_REQUEST_TOKENS)
 def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, device: str):
     actor_config = meta.get("actor_config", {})
     policy_loss_config = meta.get("policy_loss_config", {})
@@ -445,6 +472,7 @@ def verl_grpo_loss(model_outputs: dict, batch: dict, meta: dict, config: dict, d
     rollout_is_weights = batch.get("rollout_is_weights")
 
     loss_agg_mode = verl_policy_config.loss_agg_mode
+    _require_request_total(loss_agg_mode, global_batch_info)
 
     if meta.get("zorro_train_enable", False):
         log_probs = shift_log_probs_left(log_probs.squeeze(0), batch)

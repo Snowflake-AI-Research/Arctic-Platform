@@ -30,7 +30,6 @@ from arctic_platform.common.packing import media_spec_for
 from arctic_platform.common.packing import media_token_spans
 from arctic_platform.common.packing import registered_media_keys
 from arctic_platform.common.packing import registered_media_kinds
-from arctic_platform.common.packing import select_media_rows
 from arctic_platform.common.packing import split_media
 from arctic_platform.common.packing.media_spec import ONE_D_POSITIONS
 from arctic_platform.common.packing.mrope import is_integer_tensor
@@ -212,36 +211,3 @@ def unpadded_media_kwargs(
     spec, spatial_merge_size = media_spec
     media = media_with_row_ids(media, int(cu_seqlens.numel()) - 1, spec, spatial_merge_size)
     return packed_media_kwargs(media, mm_token_type_ids, cu_seqlens.cpu(), spec, spatial_merge_size)
-
-
-def split_packing_input(
-    engine, batch: dict, meta: dict, n_rows: int
-) -> tuple[dict, dict, tuple[MediaSpec, int] | None]:
-    """The input the microbatch splitter cuts (``meta`` and ``batch``, batch first), the batch's media, and its spec.
-
-    Media leaves count patches and items, not tokens, so the shape-based splitter would hand every microbatch all of
-    them (or mis-slice them): they are kept out of the splitter's input, from ``meta`` too, and each microbatch takes
-    the media its rows own instead (``microbatch_media_kwargs``). Like every model input, media reaches the engine
-    only from batch. With no media, or a model with no media spec, media is split and packed with the rest, as before
-    media specs.
-    """
-    batch_rest, media, media_spec = split_engine_media(engine, batch)
-    if not has_media(media):
-        return {**meta, **batch}, media, media_spec
-    spec, spatial_merge_size = media_spec
-    all_input = {**split_media(meta, spec=spec)[0], **batch_rest}
-    return all_input, media_with_row_ids(media, n_rows, spec, spatial_merge_size), media_spec
-
-
-def microbatch_media_kwargs(
-    media: dict,
-    media_spec: tuple[MediaSpec, int],
-    rows: torch.Tensor,
-    n_rows: int,
-    mm_token_type_ids,
-    cu_seqlens: torch.Tensor,
-) -> dict:
-    """Model inputs for the media of the packed microbatch of ``rows`` (indices into the ``n_rows``-row batch)."""
-    spec, spatial_merge_size = media_spec
-    rows_media = select_media_rows(media, rows, n_rows, spec=spec, spatial_merge_size=spatial_merge_size)
-    return packed_media_kwargs(rows_media, mm_token_type_ids, cu_seqlens, spec, spatial_merge_size)
