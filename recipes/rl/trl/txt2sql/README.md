@@ -8,7 +8,7 @@ backend or native TRL. Three launchers ship in this directory:
 | --- | --- | --- | --- |
 | `run_qwen3_1.7b_bird_grpo_baseline.sh` | Native TRL | 4 trainer + 4 `vllm serve` (DP=4, TP=1) | C1 A/B baseline. Do not edit stock TRL `AsyncRolloutWorker`. |
 | `run_qwen3_1.7b_bird_grpo_arl.sh` | Arctic, no ZoRRo | 4 train + 4 sample | C2. Same generate path as C3. |
-| `run_qwen3_1.7b_bird_grpo_arl_zorro.sh` | Arctic + ZoRRo + load balancer | 4 train + 4 sample | C3. Train GAS=16. |
+| `run_qwen3_1.7b_bird_grpo_arl_zorro.sh` | Arctic + server prefix sharing (`ARCTIC_ZORRO=1`) | 4 train + 4 sample | C3. Train GAS=16. |
 
 Pure GRPO, no frozen reference model. Held-out greedy val (`n=1`, `temperature=0`)
 logs the same keys as the [verl txt2sql recipe](../../verl/txt2sql/):
@@ -21,7 +21,7 @@ Val is **opt-in** (`VAL_EVERY=0` by default) so speed jobs stay clean.
 | File | Role |
 | --- | --- |
 | `run_qwen3_1.7b_bird_grpo_arl.sh` | Arctic, no ZoRRo (C2) |
-| `run_qwen3_1.7b_bird_grpo_arl_zorro.sh` | Arctic + ZoRRo + LB (C3) |
+| `run_qwen3_1.7b_bird_grpo_arl_zorro.sh` | Arctic + prefix sharing (C3) |
 | `run_qwen3_1.7b_bird_grpo_arl.py` | Shared Arctic trainer (owns the Arctic server) |
 | `run_qwen3_1.7b_bird_grpo_baseline.sh` | Native TRL + external `vllm serve` |
 | `run_qwen3_1.7b_bird_grpo_baseline.py` | Native trainer under `accelerate launch` |
@@ -85,7 +85,7 @@ bash run_qwen3_1.7b_bird_grpo_baseline.sh
 # Arctic, no ZoRRo (C2)
 bash run_qwen3_1.7b_bird_grpo_arl.sh
 
-# Arctic + ZoRRo + load balancer (C3)
+# Arctic + server prefix sharing (C3)
 bash run_qwen3_1.7b_bird_grpo_arl_zorro.sh
 ```
 
