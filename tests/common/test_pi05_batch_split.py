@@ -32,7 +32,14 @@ from arctic_platform.rl.processors.microbatch import split_padded_tensor_dict_in
 
 # The pi0.5 flow-matching loss's per-row keys (its PI05_BATCH_DIM_KEYS): one entry per row, not per token.
 PI05_BATCH_DIM_KEYS = frozenset(
-    {"observation_images", "observation_image_mask", "actions", "action_is_pad", "noise", "timestep"}
+    {
+        "pi05_observation_images",
+        "pi05_observation_image_mask",
+        "pi05_actions",
+        "pi05_action_is_pad",
+        "pi05_noise",
+        "pi05_timestep",
+    }
 )
 ROWS = 8
 CHUNK = 3
@@ -49,12 +56,12 @@ def request(rows: int = ROWS) -> dict:
     action_is_pad = torch.zeros(rows, CHUNK, dtype=torch.bool)
     action_is_pad[ids % 2 == 1, -1] = True  # odd rows end their episode one step early
     context = {
-        "observation_images": ids.float()[:, None, None, None, None].expand(rows, 2, 3, 4, 4).clone(),
-        "observation_image_mask": torch.stack([torch.ones(rows, dtype=torch.bool), ids % 3 != 0], dim=1),
-        "actions": ids.float()[:, None, None].expand(rows, CHUNK, 5).clone(),
-        "action_is_pad": action_is_pad,
-        "noise": -ids.float()[:, None, None].expand(rows, CHUNK, 5).clone(),
-        "timestep": ids.float() / 100,
+        "pi05_observation_images": ids.float()[:, None, None, None, None].expand(rows, 2, 3, 4, 4).clone(),
+        "pi05_observation_image_mask": torch.stack([torch.ones(rows, dtype=torch.bool), ids % 3 != 0], dim=1),
+        "pi05_actions": ids.float()[:, None, None].expand(rows, CHUNK, 5).clone(),
+        "pi05_action_is_pad": action_is_pad,
+        "pi05_noise": -ids.float()[:, None, None].expand(rows, CHUNK, 5).clone(),
+        "pi05_timestep": ids.float() / 100,
         "temperature": 1.0,  # a replicated scalar stays on meta
     }
     return {
@@ -70,12 +77,12 @@ def row_ids(shard: dict) -> list[int]:
     assert shard["input_ids"].shape[0] == len(ids)
     for row, row_id in enumerate(ids):
         assert bool((shard["input_ids"][row] == row_id).all())
-        assert bool((shard["observation_images"][row] == row_id).all())
-        assert bool((shard["actions"][row] == row_id).all())
-        assert bool((shard["noise"][row] == -row_id).all())
-        assert float(shard["timestep"][row]) == pytest.approx(row_id / 100)
-        assert shard["observation_image_mask"][row].tolist() == [True, row_id % 3 != 0]
-        assert shard["action_is_pad"][row].tolist() == [False] * (CHUNK - 1) + [row_id % 2 == 1]
+        assert bool((shard["pi05_observation_images"][row] == row_id).all())
+        assert bool((shard["pi05_actions"][row] == row_id).all())
+        assert bool((shard["pi05_noise"][row] == -row_id).all())
+        assert float(shard["pi05_timestep"][row]) == pytest.approx(row_id / 100)
+        assert shard["pi05_observation_image_mask"][row].tolist() == [True, row_id % 3 != 0]
+        assert shard["pi05_action_is_pad"][row].tolist() == [False] * (CHUNK - 1) + [row_id % 2 == 1]
         expected_length = 2 + (row_id * 5) % (SEQ - 1)
         assert int(shard["attention_mask"][row].sum()) == expected_length
     return ids

@@ -53,14 +53,14 @@ ACTION_DIM = 4
 def context_of(batch: dict, *, action_is_pad: torch.Tensor | None = None, explicit_draw: bool = True) -> dict:
     """A request's ``context``: the model kwargs of ``tiny_batch`` under the pi05_flow names."""
     context = {
-        "observation_images": batch["pixel_values"],
-        "observation_image_mask": batch["pixel_attention_mask"],
-        "actions": batch["actions"],
+        "pi05_observation_images": batch["pixel_values"],
+        "pi05_observation_image_mask": batch["pixel_attention_mask"],
+        "pi05_actions": batch["actions"],
     }
     if explicit_draw:
-        context.update(noise=batch["noise"], timestep=batch["timestep"])
+        context.update(pi05_noise=batch["noise"], pi05_timestep=batch["timestep"])
     if action_is_pad is not None:
-        context["action_is_pad"] = action_is_pad
+        context["pi05_action_is_pad"] = action_is_pad
     return context
 
 
@@ -153,16 +153,16 @@ def test_a_step_seed_gives_each_microbatch_its_own_seed():
     "change, config, match",
     [
         ({"state": torch.zeros(3, 32)}, {}, "state"),
-        ({"observation_images": None}, {}, "observation_images"),
-        ({"actions": None}, {}, "actions"),
-        ({"observation_images": torch.zeros(3, 3, 16, 16)}, {}, "observation_images"),
-        ({"observation_image_mask": torch.ones(3, 2)}, {}, "observation_image_mask"),
-        ({"actions": torch.zeros(3, CHUNK_SIZE, MAX_ACTION_DIM, dtype=torch.long)}, {}, "actions"),
-        ({"action_is_pad": torch.zeros(3, CHUNK_SIZE)}, {}, "action_is_pad"),
-        ({"action_is_pad": torch.zeros(3, CHUNK_SIZE + 1, dtype=torch.bool)}, {}, "action_is_pad"),
-        ({"noise": torch.zeros(3, CHUNK_SIZE, 2)}, {}, "noise"),
-        ({"timestep": torch.zeros(3, 1)}, {}, "timestep"),
-        ({"actions": torch.zeros(2, CHUNK_SIZE, MAX_ACTION_DIM), "noise": None}, {}, "rows disagree"),
+        ({"pi05_observation_images": None}, {}, "pi05_observation_images"),
+        ({"pi05_actions": None}, {}, "pi05_actions"),
+        ({"pi05_observation_images": torch.zeros(3, 3, 16, 16)}, {}, "pi05_observation_images"),
+        ({"pi05_observation_image_mask": torch.ones(3, 2)}, {}, "pi05_observation_image_mask"),
+        ({"pi05_actions": torch.zeros(3, CHUNK_SIZE, MAX_ACTION_DIM, dtype=torch.long)}, {}, "pi05_actions"),
+        ({"pi05_action_is_pad": torch.zeros(3, CHUNK_SIZE)}, {}, "pi05_action_is_pad"),
+        ({"pi05_action_is_pad": torch.zeros(3, CHUNK_SIZE + 1, dtype=torch.bool)}, {}, "pi05_action_is_pad"),
+        ({"pi05_noise": torch.zeros(3, CHUNK_SIZE, 2)}, {}, "pi05_noise"),
+        ({"pi05_timestep": torch.zeros(3, 1)}, {}, "pi05_timestep"),
+        ({"pi05_actions": torch.zeros(2, CHUNK_SIZE, MAX_ACTION_DIM), "pi05_noise": None}, {}, "rows disagree"),
         ({"input_ids": torch.zeros(30, dtype=torch.long)}, {}, "input_ids"),
         ({"attention_mask": None}, {}, "attention_mask"),
         ({"attention_mask": torch.ones(3, 2, dtype=torch.long)}, {}, "attention_mask"),
@@ -207,7 +207,7 @@ def test_run_pipeline_refuses_ragged_padded_rows_without_their_mask(model, valid
 
 def test_validation_accepts_a_full_context():
     PI05FlowLoss().validation_callback(
-        {**_valid_context(), "action_is_pad": padded_steps()}, {"action_dim": ACTION_DIM, "seed": 3}
+        {**_valid_context(), "pi05_action_is_pad": padded_steps()}, {"action_dim": ACTION_DIM, "seed": 3}
     )
 
 
@@ -232,7 +232,7 @@ def test_loss_averages_over_the_steps_action_is_pad_keeps():
     action_is_pad = padded_steps()
     loss, metrics = PI05FlowLoss().loss(
         {"logits": predicted, pi05_flow.VELOCITY_TARGET_KEY: target},
-        {"action_is_pad": action_is_pad},
+        {"pi05_action_is_pad": action_is_pad},
         {},
         {"action_dim": ACTION_DIM},
         "cpu",
@@ -253,7 +253,7 @@ def test_a_fully_padded_microbatch_gives_a_connected_zero():
     predicted = torch.randn(2, CHUNK_SIZE, MAX_ACTION_DIM, requires_grad=True)
     loss, metrics = PI05FlowLoss().loss(
         {"logits": predicted, pi05_flow.VELOCITY_TARGET_KEY: torch.randn(2, CHUNK_SIZE, MAX_ACTION_DIM)},
-        {"action_is_pad": torch.ones(2, CHUNK_SIZE, dtype=torch.bool)},
+        {"pi05_action_is_pad": torch.ones(2, CHUNK_SIZE, dtype=torch.bool)},
         {},
         {"action_dim": ACTION_DIM},
         "cpu",
@@ -278,14 +278,14 @@ def test_packed_reduction_weights_microbatches_by_their_kept_elements():
     action_is_pad = padded_steps()
     actions = torch.zeros(3, CHUNK_SIZE, MAX_ACTION_DIM)
     microbatches = [
-        {"actions": actions[:2], "action_is_pad": action_is_pad[:2]},
-        {"actions": actions[2:], "action_is_pad": action_is_pad[2:]},
+        {"pi05_actions": actions[:2], "pi05_action_is_pad": action_is_pad[:2]},
+        {"pi05_actions": actions[2:], "pi05_action_is_pad": action_is_pad[2:]},
     ]
     reduction = PI05FlowLoss().packed_reduction_callback(microbatches, {"action_dim": ACTION_DIM}, "pi05_flow")
     kept = [(CHUNK_SIZE + CHUNK_SIZE - 1) * ACTION_DIM, 1 * ACTION_DIM]
     assert reduction.reporting_weights == tuple(float(count) for count in kept)
     assert reduction.loss_scales == tuple(count / sum(kept) for count in kept)
-    unpadded = PI05FlowLoss().packed_reduction_callback([{"actions": actions}], {"action_dim": 2}, "pi05_flow")
+    unpadded = PI05FlowLoss().packed_reduction_callback([{"pi05_actions": actions}], {"action_dim": 2}, "pi05_flow")
     assert unpadded.reporting_weights == (3.0 * CHUNK_SIZE * 2,)
 
 
@@ -414,8 +414,8 @@ def test_packing_with_the_defaults_keeps_an_action_chunk_as_wide_as_the_prompt_w
     rows, width = batch["input_ids"].shape
     context = {
         **context_of(batch, action_is_pad=torch.zeros(rows, width, dtype=torch.bool)),
-        "actions": torch.randn(rows, width, MAX_ACTION_DIM),
-        "noise": torch.randn(rows, width, MAX_ACTION_DIM),
+        "pi05_actions": torch.randn(rows, width, MAX_ACTION_DIM),
+        "pi05_noise": torch.randn(rows, width, MAX_ACTION_DIM),
     }
     call = packed_call(batch, context)
     for key, value in context.items():

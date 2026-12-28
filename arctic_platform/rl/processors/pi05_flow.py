@@ -18,17 +18,21 @@ Inputs. The prompt (task text, discretized state and image placeholder tokens, a
 processors build it) is ``input_ids`` and ``attention_mask`` on ``kwargs``, right-padded ``[B, S]``. The rest is on
 ``context``, one row per sample:
 
-- ``observation_images`` ``[B, cameras, 3, H, W]``: the processor's ``pixel_values``. Sent under this name because
-  ``pixel_values`` is a media leaf that the data plane only splits by a media spec, which pi0.5 has none of.
-- ``observation_image_mask`` ``[B, cameras]`` bool: the processor's ``pixel_attention_mask``.
-- ``actions`` ``[B, chunk_size, max_action_dim]``: normalized actions, zero-padded past the real action dimension.
-- ``action_is_pad`` ``[B, chunk_size]`` bool, optional: chunk steps past the end of the episode.
-- ``noise`` ``[B, chunk_size, max_action_dim]`` and ``timestep`` ``[B]``, optional: an explicit draw (parity tests).
+- ``pi05_observation_images`` ``[B, cameras, 3, H, W]``: the processor's ``pixel_values``. Sent under its own name
+  because ``pixel_values`` is a media leaf that the data plane only splits by a media spec, which pi0.5 has none of.
+- ``pi05_observation_image_mask`` ``[B, cameras]`` bool: the processor's ``pixel_attention_mask``.
+- ``pi05_actions`` ``[B, chunk_size, max_action_dim]``: normalized actions, zero-padded past the real action
+  dimension.
+- ``pi05_action_is_pad`` ``[B, chunk_size]`` bool, optional: chunk steps past the end of the episode.
+- ``pi05_noise`` ``[B, chunk_size, max_action_dim]`` and ``pi05_timestep`` ``[B]``, optional: an explicit draw
+  (parity tests).
 
 A ``state`` tensor is refused: pi0.5 reads the state from its prompt. The loss declares these keys per-sample
 (``per_sample_keys``), so packing (``pack_microbatch``, ``pad_packed_microbatch``) leaves them as rows even when
 ``chunk_size`` equals the prompt width, and they are in ``BATCH_DIM_CONTEXT_KEYS``, so Arctic's request split
-(``unpack_batch``) moves them with their rows across data-parallel ranks and microbatches.
+(``unpack_batch``) moves them with their rows across data-parallel ranks and microbatches. Both sets are global
+(packing runs before the loss is known), so the keys carry a ``pi05_`` prefix: no other loss's ``actions`` or
+per-token ``noise`` is held as rows. ``CONTEXT_TO_MODEL_KWARGS`` maps them to the model's forward kwargs.
 
 ``config``: ``action_dim`` (required), the real action dimension; ``seed`` (optional), a per-step seed for the
 noise and timestep the model draws when they are not sent. Each microbatch and data-parallel rank draws from its
@@ -36,17 +40,17 @@ own seed derived from it. Without ``seed`` the draw uses the global RNG, as LeRo
 
 Loss. The model returns its predicted velocity (``logits``) and the target ``noise - actions``
 (``velocity_target``). The loss is their squared error over the first ``action_dim`` dimensions and the steps
-``action_is_pad`` does not mark, averaged over those elements. LeRobot 0.4.4's pi0.5 loss
-(``PI05Policy.forward``) slices to the real action dimension and averages; it does not read ``action_is_pad``, so
-without ``action_is_pad`` this is its loss. Transformers' own ``loss`` (an unmasked mean over all
+``pi05_action_is_pad`` does not mark, averaged over those elements. LeRobot 0.4.4's pi0.5 loss
+(``PI05Policy.forward``) slices to the real action dimension and averages; it does not read its batch's ``action_is_pad``, so
+without ``pi05_action_is_pad`` this is its loss. Transformers' own ``loss`` (an unmasked mean over all
 ``chunk_size x max_action_dim``) is ignored. Microbatches of a rank combine weighted by their element counts, and
 data-parallel ranks average by the gradient reduction, as LeRobot's ranks do.
 
 Calls. A padded call is sent as built: the loss declares ``REQUIRES_PADDED_ROWS``, so the pipeline neither packs
 nor unpads it. A packed call (``input_ids`` ``[1, T]`` with ``context["cu_seqlens"]``, as the dss worker sends) is
 rebuilt into right-padded ``[g, L]`` rows before the forward (``rebuild_packed_rows``), ``g`` being the samples'
-row count (``observation_images.shape[0]``); the per-sample keys arrive as ``[g, ...]`` rows either way. Row ``i``'s
-tokens are the leading run of its ``cu_seqlens`` segment whose ``position_ids`` count ``0, 1, 2, ...``: pack padding
+row count (``pi05_observation_images.shape[0]``); the per-sample keys arrive as ``[g, ...]`` rows either way. Row
+``i``'s tokens are the leading run of its ``cu_seqlens`` segment whose ``position_ids`` count ``0, 1, 2, ...``: pack padding
 has position 0 per token (``common/packing/pack.py`` ``pad_packed_microbatch``), so the padding
 ``window_cu_seqlens`` folds into the last row's segment, and tokens past ``cu_seqlens[-1]``, are dropped. A packed call without its
 row plan, with a row plan that does not fit ``g`` rows, or under sequence parallelism is refused
@@ -70,12 +74,12 @@ from .packed_reduction import local_mean_packed_loss_reduction
 NOISE_SEED_KWARG = "noise_seed"
 VELOCITY_TARGET_KEY = "velocity_target"
 
-IMAGES_KEY = "observation_images"
-IMAGE_MASK_KEY = "observation_image_mask"
-ACTIONS_KEY = "actions"
-ACTION_IS_PAD_KEY = "action_is_pad"
-NOISE_KEY = "noise"
-TIMESTEP_KEY = "timestep"
+IMAGES_KEY = "pi05_observation_images"
+IMAGE_MASK_KEY = "pi05_observation_image_mask"
+ACTIONS_KEY = "pi05_actions"
+ACTION_IS_PAD_KEY = "pi05_action_is_pad"
+NOISE_KEY = "pi05_noise"
+TIMESTEP_KEY = "pi05_timestep"
 
 # Context key -> model forward kwarg.
 CONTEXT_TO_MODEL_KWARGS = {
@@ -241,7 +245,7 @@ def _tensor(context: dict, key: str) -> torch.Tensor | None:
 
 
 def _valid_mask(context: dict, actions: torch.Tensor) -> torch.Tensor | None:
-    """``~action_is_pad`` as ``[B, chunk_size]`` bool, or None when every step counts."""
+    """``~pi05_action_is_pad`` as ``[B, chunk_size]`` bool, or None when every step counts."""
     action_is_pad = _tensor(context, ACTION_IS_PAD_KEY)
     if action_is_pad is None:
         return None

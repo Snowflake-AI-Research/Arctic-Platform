@@ -40,13 +40,13 @@ class _PerRowActionsLoss(BaseLoss):
     """A loss whose batch carries per-row action chunks, as pi0.5's does."""
 
     name = "_test_per_row_actions"
-    per_sample_keys = frozenset({"actions", "action_is_pad"})
+    per_sample_keys = frozenset({"pi05_actions", "pi05_action_is_pad"})
 
     def loss(self, model_outputs, batch, meta, config, device):
         raise NotImplementedError
 
 
-def request(key: str = "actions") -> dict:
+def request(key: str = "pi05_actions") -> dict:
     """Rows of 4, 2 and 3 tokens; ``key`` is ``[B, chunk, dim]`` with ``chunk == S``, so it reads as per-token."""
     attention_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0], [1, 1, 1, 0]])
     return {
@@ -55,7 +55,7 @@ def request(key: str = "actions") -> dict:
         "position_ids": (attention_mask.cumsum(-1) - 1).clamp(min=0),
         "context": {
             key: torch.arange(ROWS * SEQ * 2, dtype=torch.float32).reshape(ROWS, SEQ, 2),
-            "action_is_pad": torch.zeros(ROWS, SEQ, dtype=torch.bool),
+            "pi05_action_is_pad": torch.zeros(ROWS, SEQ, dtype=torch.bool),
             "loss_mask": attention_mask.clone(),
         },
     }
@@ -67,12 +67,12 @@ def test_the_defaults_keep_a_registered_loss_per_sample_leaves_whole():
     packed, metadata = pack_microbatch(sent)
     assert metadata.padded_tokens == 9
     assert packed["input_ids"].tolist() == [[0, 1, 2, 3, 4, 5, 8, 9, 10]]
-    for key in ("actions", "action_is_pad"):
+    for key in ("pi05_actions", "pi05_action_is_pad"):
         assert packed["context"][key] is sent["context"][key]
     assert tuple(packed["context"]["loss_mask"].shape) == (1, 9)
     padded, padded_metadata = pad_packed_microbatch(packed, metadata, 4)
     assert padded_metadata.padded_tokens == 12
-    for key in ("actions", "action_is_pad"):
+    for key in ("pi05_actions", "pi05_action_is_pad"):
         assert padded["context"][key] is sent["context"][key]
     assert tuple(padded["context"]["loss_mask"].shape) == (1, 12)
     assert padded["position_ids"][0, 9:].tolist() == [0, 0, 0]
@@ -83,7 +83,7 @@ def test_pack_with_layout_keeps_the_declared_leaves_whole_too():
     groups, shared = unshared_groups(ROWS)
     layout = PackedLayout.build(sent["attention_mask"], groups, shared, sent["position_ids"])
     packed = pack_with_layout(sent, layout, label_shift=0)
-    for key in ("actions", "action_is_pad"):
+    for key in ("pi05_actions", "pi05_action_is_pad"):
         assert packed["context"][key] is sent["context"][key]
     torch_assert_equal(packed["context"]["loss_mask"], pack_microbatch(request())[0]["context"]["loss_mask"])
 
@@ -92,9 +92,9 @@ def test_without_the_declaration_the_defaults_flatten_a_row_leaf(monkeypatch):
     # What the declaration prevents: a [B, S, ...] per-row leaf is taken for per-token.
     monkeypatch.setattr(registry, "DECLARED_PER_SAMPLE_KEYS", set())
     packed, metadata = pack_microbatch(request())
-    assert tuple(packed["context"]["actions"].shape) == (1, 9, 2)
+    assert tuple(packed["context"]["pi05_actions"].shape) == (1, 9, 2)
     padded, _ = pad_packed_microbatch(packed, metadata, 4)
-    assert tuple(padded["context"]["actions"].shape) == (1, 12, 2)
+    assert tuple(padded["context"]["pi05_actions"].shape) == (1, 12, 2)
 
 
 def test_named_per_sample_keys_pass_through_and_the_rest_packs_as_before():
@@ -121,7 +121,7 @@ def test_a_loss_class_declares_per_sample_keys_as_a_frozenset_of_names():
 
         class _ListedKeys(BaseLoss):
             name = "_test_listed_per_sample_keys"
-            per_sample_keys = ["actions"]  # type: ignore[assignment]
+            per_sample_keys = ["pi05_actions"]  # type: ignore[assignment]
 
             def loss(self, model_outputs, batch, meta, config, device):
                 raise NotImplementedError
