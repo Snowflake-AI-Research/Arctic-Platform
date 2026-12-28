@@ -226,8 +226,6 @@ class ChatCompletionsProxy:
             body = await request.json()
         except json.JSONDecodeError:
             return _error(400, "request body is not valid JSON")
-        if body.get("stream"):
-            return _error(400, "streaming is not supported")
         if body.get("n", 1) != 1:
             return _error(400, "only n=1 is supported")
         if "messages" not in body:
@@ -277,26 +275,57 @@ class ChatCompletionsProxy:
         finish_reason = result.get("finish_reason") or "stop"
         if len(tool_calls) > 0 and finish_reason == "stop":
             finish_reason = "tool_calls"
-        return web.json_response(
-            dict(
-                id=f"chatcmpl-{uuid.uuid4().hex}",
-                object="chat.completion",
-                created=int(time.time()),
-                model=body.get("model", self._model_name),
-                choices=[
-                    dict(
-                        index=0,
-                        message=assistant_message,
-                        logprobs=None,
-                        finish_reason=finish_reason,
-                        token_ids=response_ids,
-                    )
-                ],
-                usage=dict(
-                    prompt_tokens=len(prompt_ids),
-                    completion_tokens=len(response_ids),
-                    total_tokens=len(prompt_ids) + len(response_ids),
-                ),
-                prompt_token_ids=prompt_ids,
-            )
+        completion = dict(
+            id=f"chatcmpl-{uuid.uuid4().hex}",
+            object="chat.completion",
+            created=int(time.time()),
+            model=body.get("model", self._model_name),
+            choices=[
+                dict(
+                    index=0,
+                    message=assistant_message,
+                    logprobs=None,
+                    finish_reason=finish_reason,
+                    token_ids=response_ids,
+                )
+            ],
+            usage=dict(
+                prompt_tokens=len(prompt_ids),
+                completion_tokens=len(response_ids),
+                total_tokens=len(prompt_ids) + len(response_ids),
+            ),
+            prompt_token_ids=prompt_ids,
         )
+        if not body.get("stream"):
+            return web.json_response(completion)
+        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+        await response.prepare(request)
+        for chunk in stream_chunks(completion, include_usage):
+            await response.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        await response.write(b"data: [DONE]\n\n")
+        await response.write_eof()
+        return response
+
+
+def stream_chunks(completion: dict[str, Any], include_usage: bool) -> list[dict[str, Any]]:
+    """A finished chat completion as the ``chat.completion.chunk`` events of a streamed one.
+
+    Generation is not incremental, so the whole message is one delta. Agents
+    that only stream (pi, Codex) need the SSE framing, not partial tokens.
+    """
+    choice = completion["choices"][0]
+    message = choice["message"]
+    delta: dict[str, Any] = dict(role="assistant", content=message.get("content") or "")
+    if message.get("tool_calls"):
+        delta["tool_calls"] = [dict(call, index=index) for index, call in enumerate(message["tool_calls"])]
+    head = dict(
+        id=completion["id"], object="chat.completion.chunk", created=completion["created"], model=completion["model"]
+    )
+    chunks = [
+        dict(head, choices=[dict(index=0, delta=delta, logprobs=None, finish_reason=None)]),
+        dict(head, choices=[dict(index=0, delta={}, logprobs=None, finish_reason=choice["finish_reason"])]),
+    ]
+    if include_usage:
+        chunks.append(dict(head, choices=[], usage=completion["usage"]))
+    return chunks

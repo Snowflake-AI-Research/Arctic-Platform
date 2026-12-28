@@ -279,6 +279,8 @@ def training_sequences(episodes: list[Episode], step_wise: bool) -> list[tuple[l
 
     With step-wise off, a re-rendered history that still starts with the first
     prompt stays one sequence. That is the SkyRL default of one row per trajectory.
+    A history the agent replaced, for example with a summary when its context
+    filled, leaves only the chain the rollout finished in.
     """
     chains = split_chains(episodes)
     if len(chains) <= 1 or step_wise:
@@ -288,4 +290,4 @@ def training_sequences(episodes: list[Episode], step_wise: bool) -> list[tuple[l
     if last[: len(first)] == first:
         response = last[len(first) :]
         return [(first, response, sampled_mask(episodes, first, response))]
-    return [sequence_from_chain(chain) for chain in chains]
+    return [sequence_from_chain(chains[-1])]

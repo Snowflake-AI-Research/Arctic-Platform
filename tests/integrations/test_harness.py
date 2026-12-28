@@ -28,6 +28,7 @@ from arctic_platform.integrations.harness.generator import _detail_means
 from arctic_platform.integrations.harness.generator import rows_for_rollout
 from arctic_platform.integrations.harness.generator import trajectory_payload
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
+from arctic_platform.integrations.harness.proxy import stream_chunks
 from arctic_platform.integrations.harness.tool_parser import parse_tool_calls
 
 
@@ -169,6 +170,21 @@ def test_re_rendered_history_that_changed_ids_is_not_trained():
     assert rows[0]["loss_mask"] == [0, 0, 1]
 
 
+def test_a_replaced_history_trains_the_context_the_rollout_finished_in():
+    episodes = [
+        Episode([1, 2], [3], None, {}, False),
+        Episode([1, 2, 3, 4], [5], None, {}, True),
+        Episode([8], [6], None, {}, False),
+        Episode([8, 6, 4], [7], None, {}, True),
+    ]
+    grade = Grade(reward=1.0, reward_detail=dict(reward=1.0), exhausted=False)
+    (row,) = rows_for_rollout(episodes, grade, _Tokenizer(), step_wise=False)
+    assert row["prompt_token_ids"] == [8]
+    assert row["response_ids"] == [6, 4, 7]
+    assert row["loss_mask"] == [1, 0, 1]
+    assert len(rows_for_rollout(episodes, grade, _Tokenizer(), step_wise=True)) == 2
+
+
 def test_a_rollout_with_no_episodes_is_one_masked_token():
     grade = Grade(reward=1.0, reward_detail=dict(reward=1.0), exhausted=False)
     rows = rows_for_rollout([], grade, _Tokenizer(), step_wise=False)
@@ -208,3 +224,23 @@ def test_each_rollout_gets_its_own_url_and_parser():
     proxy.base_url = "http://127.0.0.1:9"
     assert proxy.url_for("step1-train-0") == "http://127.0.0.1:9/r/step1-train-0/v1"
     assert proxy._parse_tool_calls("ls") == ("parsed:ls", [])
+
+
+def test_stream_chunks_carry_the_whole_message_and_usage():
+    completion = dict(
+        id="c",
+        created=1,
+        model="m",
+        choices=[
+            dict(
+                message=dict(role="assistant", content="", tool_calls=[dict(id="t", type="function", function={})]),
+                finish_reason="tool_calls",
+            )
+        ],
+        usage=dict(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+    )
+    first, last, usage = stream_chunks(completion, include_usage=True)
+    assert first["choices"][0]["delta"]["tool_calls"][0]["index"] == 0
+    assert last["choices"][0]["finish_reason"] == "tool_calls"
+    assert usage["usage"]["total_tokens"] == 5 and usage["choices"] == []
+    assert len(stream_chunks(completion, include_usage=False)) == 2
