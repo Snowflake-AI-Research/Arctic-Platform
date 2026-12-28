@@ -15,6 +15,7 @@ from arctic_platform.inference.vllm import flashinfer_sparse_mla_plan
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
+from arctic_platform.inference.vllm import layer_loop
 from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import packed_kv_pages
@@ -128,6 +129,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_qwen_vl_video_wrapper_fix",
         lambda: calls.append("qwen_vl_video_wrapper"),
     )
+    monkeypatch.setattr(
+        layer_loop,
+        "ensure_layer_loop_patch",
+        lambda: calls.append("layer_loop"),
+    )
 
     required_patches.apply_required_vllm_patches()
 
@@ -152,6 +158,7 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "resume_prefill_checkpoint",
         "kda_spec_single_state",
         "qwen_vl_video_wrapper",
+        "layer_loop",
     ]
 
 

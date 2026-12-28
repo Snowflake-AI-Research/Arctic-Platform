@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import os
@@ -29,8 +30,12 @@ from transformers import AutoConfig
 from transformers import AutoModelForCausalLM
 from transformers import AutoModelForImageTextToText
 
+from arctic_platform.common.layer_loop import LAYER_LOOP
+from arctic_platform.common.layer_loop import LayerLoop
 from arctic_platform.common.packing.media_spec import media_spec_for
 from arctic_platform.common.text_config_overrides import apply_text_config_overrides
+from arctic_platform.model.config import ModelSpec
+from arctic_platform.model.layer_loop import unroll_layers
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import register_loader
@@ -194,7 +199,16 @@ def apply_loader_numerics(model, options: HuggingfaceOptions, *, sequence_parall
         apply_fp32_parity(model, sequence_parallel=sequence_parallel, fp32_residual=options.fp32_residual)
 
 
-@register_loader("huggingface", default=True, options=HuggingfaceOptions)
+def _validate_spec(spec: ModelSpec) -> None:
+    if LAYER_LOOP not in spec.text_config_overrides:
+        return
+    LayerLoop.model_validate(spec.text_config_overrides[LAYER_LOOP])
+    # Full-weight sync names a parameter once, so the sampler's later passes would keep the weights they loaded.
+    if spec.patches.peft is None:
+        raise ValueError("layer_loop trains LoRA adapters only: set a peft config")
+
+
+@register_loader("huggingface", default=True, options=HuggingfaceOptions, validate_spec=_validate_spec)
 def load_huggingface(ctx: LoaderContext) -> LoadedModel:
     parallelism = ctx.spec.parallelism
     if parallelism.expert_parallel != 1:
@@ -207,9 +221,16 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         raise ValueError("huggingface sequence parallelism requires parallel_groups['sp_group']")
 
     kwargs = {}
+    layer_loop = None
     if len(ctx.spec.text_config_overrides) > 0:
         config = AutoConfig.from_pretrained(ctx.spec.model_path_or_name)
-        apply_text_config_overrides(config, ctx.spec.text_config_overrides)
+        overrides = dict(ctx.spec.text_config_overrides)
+        if LAYER_LOOP in overrides:
+            # Refuse a loop this model cannot run now. The weights load into the checkpoint's own stack, which is
+            # unrolled afterwards.
+            apply_text_config_overrides(copy.deepcopy(config), overrides)
+            layer_loop = LayerLoop.model_validate(overrides.pop(LAYER_LOOP))
+        apply_text_config_overrides(config, overrides)
         kwargs["config"] = config
 
     options = HuggingfaceOptions.model_validate(ctx.spec.loader_options)
@@ -238,6 +259,8 @@ def load_huggingface(ctx: LoaderContext) -> LoadedModel:
         dtype=ctx.spec.dtype,
         **kwargs,
     )
+    if layer_loop is not None:
+        unroll_layers(model, layer_loop)
     if gemma3_text_flash:
         model.model.register_forward_pre_hook(_reject_gemma3_flash_media, with_kwargs=True)
     _attach_vlm_media_support(model)

@@ -18,6 +18,11 @@ from typing import Any
 from transformers import AutoConfig
 from transformers import PretrainedConfig
 
+from arctic_platform.common.layer_loop import LAYER_LOOP
+from arctic_platform.common.layer_loop import UNROLLED_FIELDS
+from arctic_platform.common.layer_loop import LayerLoop
+from arctic_platform.common.layer_loop import unroll_text_config
+
 
 def _update_nested(target: PretrainedConfig | dict[str, Any], updates: dict[str, Any]) -> None:
     for key, value in updates.items():
@@ -33,7 +38,10 @@ def _update_nested(target: PretrainedConfig | dict[str, Any], updates: dict[str,
 
 
 def apply_text_config_overrides(config: PretrainedConfig, overrides: dict[str, Any]) -> None:
-    _update_nested(config.get_text_config(), overrides)
+    text_config = config.get_text_config()
+    _update_nested(text_config, {key: value for key, value in overrides.items() if key != LAYER_LOOP})
+    if LAYER_LOOP in overrides:
+        unroll_text_config(text_config, LayerLoop.model_validate(overrides[LAYER_LOOP]))
 
 
 def text_config_hf_overrides(model: str, overrides: dict[str, Any]) -> dict[str, Any]:
@@ -41,7 +49,8 @@ def text_config_hf_overrides(model: str, overrides: dict[str, Any]) -> dict[str,
     apply_text_config_overrides(config, overrides)
     text_config = config.get_text_config()
     merged = text_config.to_dict()
-    values = {key: merged[key] for key in overrides}
+    keys = [*overrides, *UNROLLED_FIELDS] if LAYER_LOOP in overrides else overrides
+    values = {key: merged[key] for key in keys}
     if text_config is config:
         return values
     attribute = next(key for key, value in vars(config).items() if value is text_config)
