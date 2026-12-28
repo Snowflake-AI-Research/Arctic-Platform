@@ -7,6 +7,8 @@ from deep_ep.utils import EventHandle
 from deep_ep.utils import EventOverlap
 from torch.distributed import ProcessGroup
 
+from arctic_platform.model.implementations.debug.training_diagnostics import record_moe_received_tokens
+
 from ..routing_weights import apply_routing_weights
 from .combine_replay import CombineReplay
 from .token_permute import permute_tokens
@@ -303,6 +305,7 @@ def finalize_dispatch_tokens(
 
     hidden_states = pending_state.hidden_states
     num_recv_tokens = hidden_states.shape[0]
+    record_moe_received_tokens(num_recv_tokens)
     hidden_states, permuted_scores, permuted_indices, num_tokens_per_expert = permute_tokens(
         hidden_states,
         pending_state.dispatched_indices,
@@ -332,6 +335,7 @@ def finalize_dispatch_rows(
     """The receive buffer as delivered: each token once, its local expert ids (``-1`` elsewhere), its routing
     weights. For expert kernels that gather and reduce the rows themselves (``combine_rows`` sends the result)."""
     _sync_dispatch(pending_state.handle_id)
+    record_moe_received_tokens(pending_state.hidden_states.shape[0])
     return pending_state.hidden_states, pending_state.dispatched_indices, pending_state.dispatched_scores
 
 

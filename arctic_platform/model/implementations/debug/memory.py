@@ -18,6 +18,8 @@ import os
 from typing import Any
 from typing import Mapping
 
+from arctic_platform.model.implementations.debug.config import training_debug_config
+
 _PEAK_MEMORY_FIELDS = ("gpu_peak", "cpu_peak")
 
 
@@ -26,10 +28,36 @@ def _memory_setting_enabled(
     setting_name: str,
     default: bool,
 ) -> bool:
-    value = training_config.get(setting_name)
+    debug = training_debug_config(training_config)
+    value = debug.get(setting_name)
+    if value is not None and not isinstance(value, bool):
+        raise TypeError(f"{setting_name} in the training debug config must be a bool")
+    if value is None:
+        value = training_config.get(setting_name)
     if value is None:
         return bool(default)
     return bool(value)
+
+
+def cuda_memory_snapshot(torch_module: Any, device: int) -> dict[str, Any]:
+    """Return best-effort CUDA allocator state for structured worker logs."""
+    try:
+        if not torch_module.cuda.is_available():
+            return {"cuda_available": False}
+        cuda_device = torch_module.device("cuda", device)
+        free_bytes, total_bytes = torch_module.cuda.mem_get_info(cuda_device)
+        return {
+            "cuda_available": True,
+            "device": int(device),
+            "free_bytes": int(free_bytes),
+            "total_bytes": int(total_bytes),
+            "allocated_bytes": int(torch_module.cuda.memory_allocated(cuda_device)),
+            "reserved_bytes": int(torch_module.cuda.memory_reserved(cuda_device)),
+            "max_allocated_bytes": int(torch_module.cuda.max_memory_allocated(cuda_device)),
+            "max_reserved_bytes": int(torch_module.cuda.max_memory_reserved(cuda_device)),
+        }
+    except BaseException as exc:
+        return {"cuda_available": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def current_host_rss_bytes() -> int:
