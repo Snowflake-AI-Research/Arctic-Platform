@@ -50,6 +50,7 @@ from arctic_platform.model.implementations.moe.layers.moe import FeedForward
 from arctic_platform.model.implementations.moe.layers.moe import MoE
 from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
 from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
+from arctic_platform.model.implementations.moe.vlm import interpolate_position_embeddings_in_table_dtype
 from arctic_platform.model.implementations.moe.vlm import keep_text_varlen_kwargs_out_of
 
 from ..base import PreTrainedModelPrimeRL
@@ -1364,6 +1365,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
         if self._is_vlm:
             self.model = Qwen3_5MoeVLMModel(config)
             keep_text_varlen_kwargs_out_of(self.model.visual)
+            interpolate_position_embeddings_in_table_dtype(self.model.visual)
             text_config = config.text_config
             self._tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
         else:
