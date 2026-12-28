@@ -317,19 +317,26 @@ class _PinnedStager:
     """Copies host tensors onto the NCCL device through two reusable pinned chunks on a side stream.
 
     The host fills one chunk while the other's copy to the device runs; a chunk is refilled only once its
-    previous copy has finished. ``stage`` lays the sources' bytes back to back in one device buffer.
+    previous copy has finished. ``stage`` lays the sources' bytes back to back in one of two device buffers that
+    the rounds of a send reuse, so a send allocates per pipeline slot rather than per round.
     """
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.stream = torch.cuda.Stream(device=device)
         self._chunks = [_pinned_host_buffer(_PINNED_CHUNK_BYTES) for _ in range(2)]
+        self._slabs: list[torch.Tensor | None] = [None, None]  # device staging per pipeline slot
         self._copied: list[Any] = [None, None]  # event after the last device copy out of each chunk
         self._next = 0
 
-    def stage(self, sources: Sequence[torch.Tensor], send_stream: Any) -> tuple[torch.Tensor, Any]:
-        """A device buffer holding the flat uint8 ``sources`` back to back, and the event after its last copy."""
-        out = _device_buffer(sum(src.numel() for src in sources), self.device, self.stream, send_stream)
+    def stage(self, sources: Sequence[torch.Tensor], send_stream: Any, slot: int) -> tuple[torch.Tensor, Any]:
+        """Slot ``slot``'s device buffer holding the flat uint8 ``sources`` back to back, and the event after its
+        last copy. The caller stages into a slot only once the round last sent from it is off the wire."""
+        nbytes = sum(src.numel() for src in sources)
+        if self._slabs[slot] is None or self.capacity(slot) < nbytes:  # an empty first round still needs a buffer
+            self.drop(slot)  # the smaller buffer must be gone before the larger one allocates
+            self._slabs[slot] = _device_buffer(nbytes, self.device, self.stream, send_stream)
+        out = self._slabs[slot][:nbytes]
         at = filled = 0
         for src in sources:
             pos = 0
@@ -347,6 +354,17 @@ class _PinnedStager:
         ready = torch.cuda.Event()
         ready.record(self.stream)
         return out, ready
+
+    def capacity(self, slot: int) -> int:
+        slab = self._slabs[slot]
+        return 0 if slab is None else slab.numel()
+
+    def drop(self, slot: int) -> None:
+        self._slabs[slot] = None
+
+    def release(self) -> None:
+        """Drop both device buffers, so the send's staging memory can go back to the engine."""
+        self._slabs = [None, None]
 
     def _flush(self, n: int, out: torch.Tensor, at: int) -> int:
         with torch.cuda.stream(self.stream):
@@ -983,8 +1001,11 @@ class RouterReplayGroup:
         start = time.perf_counter()
         if self._stager is None:
             self._stager = _PinnedStager(self.device)
-        nbytes = self._send_pipelined(my_rounds, snapshot, budget, free_bytes)
-        # Every staging buffer died with the call above; give the memory back, as the engine on this GPU can grow
+        try:
+            nbytes = self._send_pipelined(my_rounds, snapshot, budget, free_bytes)
+        finally:
+            self._stager.release()  # an aborted send must not keep its staging memory either
+        # Every staging buffer is released; give the memory back, as the engine on this GPU can grow
         # past its plan once it resumes.
         torch.cuda.empty_cache()
         n_sent = sum(len(ops) for ops in my_rounds)
@@ -1010,7 +1031,8 @@ class RouterReplayGroup:
                 raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
             # Each op's chunks are staged back to back, so the op leaves as one contiguous run of bytes.
             sources = [piece.reshape(-1) for op in ops for piece in self._wire_pieces(snapshot, op)]
-            buf, ready = self._stager.stage(sources, send_stream)
+            # Round k reuses round k-2's slot; the previous iteration waited for round k-2 to leave the wire.
+            buf, ready = self._stager.stage(sources, send_stream, slot=k % 2)
             send_stream.wait_event(ready)
             if self._abort_started.is_set() or self._abort_reason is not None:
                 raise RouterReplayExchangeError(self._abort_reason or "router-replay exchange is aborting")
@@ -1022,6 +1044,8 @@ class RouterReplayGroup:
                     self.nccl.send(buf[at:end].view(op.wire_shape), dst=op.recv_rank, stream=send_stream)
                 at = end
             self.nccl.group_end()
+            if k + 2 < len(my_rounds) and sizes[k + 2] > self._stager.capacity(k % 2):
+                self._stager.drop(k % 2)  # round k+2 outgrows this slot: free it behind round k, as before
             del buf  # Queue the allocator's record_stream event before marking this round complete.
             sent = torch.cuda.Event()
             sent.record(send_stream)
@@ -1029,8 +1053,11 @@ class RouterReplayGroup:
                 previous_sent.synchronize()  # round k-1 is off the wire, so the next stage can reuse its memory
             previous_sent = sent
             live_limit = min(2 * budget, free_bytes) if free_bytes is not None else 2 * budget
-            if k + 1 < len(my_rounds) and sizes[k] + sizes[k + 1] > live_limit:
-                sent.synchronize()  # an oversize capture: the two rounds do not fit the budget together
+            held = self._stager.capacity(k % 2)
+            needed = max(self._stager.capacity((k + 1) % 2), sizes[k + 1]) if k + 1 < len(my_rounds) else 0
+            if held + needed > live_limit:
+                sent.synchronize()  # the two slots do not fit the limit together: free round k's first
+                self._stager.drop(k % 2)
         previous_sent.synchronize()
         return sum(sizes)
 
