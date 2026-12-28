@@ -471,6 +471,33 @@ def test_tensor_parallel_check_needs_whole_heads_and_fp8_blocks():
         check_tensor_parallel(config, 8)
     with pytest.raises(ValueError, match="linear_num_heads"):
         check_tensor_parallel(types.SimpleNamespace(**{**vars(config), "linear_num_heads": 6}), 4)
+    check_tensor_parallel(config, 8, fp8=False)  # bf16 weights split anywhere
+    with pytest.raises(ValueError, match="moe_intermediate_size"):
+        check_tensor_parallel(types.SimpleNamespace(**{**vars(config), "moe_intermediate_size": 1540}), 8, fp8=False)
+
+
+def test_bf16_mlp_partials_are_the_ranks_shards_of_the_merged_weights(monkeypatch):
+    import types
+
+    import torch
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    def swiglu(x, limit):
+        gate, up = x.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+
+    monkeypatch.setattr(glm5_next, "_linear", torch.nn.functional.linear)
+    monkeypatch.setattr(glm5_next, "silu_and_mul_with_clamp", swiglu)
+    torch.manual_seed(0)
+    x, gate, up, down = torch.randn(5, 12), torch.randn(40, 12), torch.randn(40, 12), torch.randn(12, 40)
+    whole = swiglu(torch.nn.functional.linear(x, torch.cat([gate, up])), 2.0) @ down.t()
+    ffn = types.SimpleNamespace(w1=gate, w3=up, w2=down)  # no block scales: a bf16 checkpoint
+    partials = glm5_next.shared_expert_partials(ffn, x, 2.0, tp=4)
+    assert len(partials) == 4 and torch.allclose(sum(partials), whole, atol=1e-5)
+    dense = types.SimpleNamespace(gate_proj=types.SimpleNamespace(weight=gate), up_proj=types.SimpleNamespace(weight=up),
+                                  down_proj=types.SimpleNamespace(weight=down), swiglu_limit=2.0)  # fmt: skip
+    assert torch.allclose(glm5_next.dense_mlp(dense, x, tp=2), whole, atol=1e-5)
 
 
 def test_kda_rank_weights_are_vllm_tensor_parallel_shards():
@@ -658,3 +685,12 @@ def test_hc_contract_has_the_batch_invariant_means_bits():
     expected = batch_invariant.mean_batch_invariant(streams, [1])
     assert torch.equal(hc_contract(streams), expected)
     assert not torch.equal(streams.mean(dim=1), expected)  # the case is one that Tensor.mean rounds differently
+
+
+def test_aligned_switches_take_the_aligned_forwards_variables_only():
+    from arctic_platform.model.loaders.flash_moe import Glm5NextOptions
+
+    switches = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "16"}
+    assert Glm5NextOptions.model_validate({"vllm_aligned_env": switches}).vllm_aligned_env == switches
+    with pytest.raises(ValueError, match="NCCL_ALGO"):
+        Glm5NextOptions.model_validate({"vllm_aligned_env": {"NCCL_ALGO": "Ring"}})

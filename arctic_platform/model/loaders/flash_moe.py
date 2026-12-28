@@ -21,9 +21,11 @@ Hugging Face iterator.
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from pydantic import Field
+from pydantic import field_validator
 
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
@@ -38,6 +40,8 @@ from arctic_platform.model.loaders.generic_moe import GenericMoeOptions
 from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
 
 register_qwen4_moe_config()
+
+VLLM_ALIGNED_ENV_PREFIX = "ARCTIC_VLLM_ALIGNED_"
 
 
 class FlashMoeOptions(GenericMoeOptions):
@@ -103,6 +107,22 @@ class Glm5NextOptions(FlashMoeOptions):
             " set to the same size: prompts are then prefilled that many tokens at a time, as the sampler cuts them."
         ),
     )
+    vllm_aligned_env: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Experimental, with vllm_aligned. ARCTIC_VLLM_ALIGNED_* switches of the aligned forward, set in every"
+            " trainer process at load; those that change the bits must match the sampler's."
+        ),
+    )
+
+    @field_validator("vllm_aligned_env")
+    @classmethod
+    def _aligned_switches_only(cls, env: dict[str, str]) -> dict[str, str]:
+        stray = sorted(k for k in env if not k.startswith(VLLM_ALIGNED_ENV_PREFIX))
+        if stray:
+            raise ValueError(f"vllm_aligned_env takes {VLLM_ALIGNED_ENV_PREFIX}* variables only, got {stray}")
+        return env
+
     fp32_kda: bool = Field(
         False,
         description=(
@@ -157,6 +177,7 @@ class _FlashLoadOptions(Qwen3_5MoeOptions):
     vllm_aligned_tensor_parallel: int = 1
     vllm_aligned_backward: str = "vllm"
     vllm_aligned_prefill_chunk: int = 0
+    vllm_aligned_env: dict[str, str] = {}
     fp32_kda: bool = False
 
 
@@ -272,6 +293,7 @@ def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
     if options.vllm_aligned:
         from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next
 
+        os.environ.update(options.vllm_aligned_env)
         chunk = options.fused_lm_head_token_chunk_size
         apply_vllm_aligned_glm5_next(
             loaded.model,

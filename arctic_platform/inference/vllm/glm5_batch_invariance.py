@@ -69,6 +69,20 @@ def pin_kda_kernels() -> int:
     return pinned
 
 
+MHC_SPLITS_ENV = "ARCTIC_GLM5_MHC_SPLITS"
+MHC_SPLIT_BUCKETS = (1, 4, 16)  # the split counts vLLM's hyper-connection kernels compile
+
+
+def fixed_splits(env: str, allowed: tuple[int, ...] | None = None) -> int:
+    """The split count ``env`` asks for (1 by default). For the pre-norm GEMM any constant is batch-invariant: each
+    token's partial sums cover the same ranges of the reduction and are combined in the same order whatever else the
+    step holds."""
+    splits = int(os.environ.get(env, "1"))
+    if splits < 1 or (allowed is not None and splits not in allowed):
+        raise ValueError(f"{env}={splits}: expected {'one of ' + str(allowed) if allowed else 'a positive count'}")
+    return splits
+
+
 def _single_split(flash_attn_varlen_func):
     def call(*args, **kwargs):
         kwargs["num_splits"] = 1
@@ -105,6 +119,17 @@ def _ordered_sum(x: torch.Tensor) -> torch.Tensor:
     return total.unsqueeze(-1)
 
 
+# "1": a single-group biased router runs as one Triton kernel (router_topk); the trainer's MoE calls this function too.
+FUSED_ROUTER_ENV = "ARCTIC_GLM5_FUSED_ROUTER"
+
+
+def _drop_padding(weights: torch.Tensor, ids: torch.Tensor, is_padding: torch.Tensor | None):
+    """Padding rows route nowhere: weight 0 and expert id -1."""
+    if is_padding is None:
+        return weights, ids
+    return weights.masked_fill(is_padding.unsqueeze(1), 0), ids.masked_fill(is_padding.unsqueeze(1), -1)
+
+
 def grouped_topk(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -128,6 +153,13 @@ def grouped_topk(
         scores = gating_output.sigmoid()
     else:
         raise ValueError(f"Unsupported scoring function: {scoring_func}")
+    if os.environ.get(FUSED_ROUTER_ENV) == "1":
+        from arctic_platform.inference.vllm import router_topk
+
+        if router_topk.supported(scores, topk, num_expert_group, topk_group, e_score_correction_bias):
+            weights, ids = router_topk.router_topk(scores, e_score_correction_bias, topk, renormalize,
+                                                   routed_scaling_factor)  # fmt: skip
+            return _drop_padding(weights, ids, is_padding)
     num_token = scores.size(0)
     if e_score_correction_bias is not None:
         original_scores = scores
@@ -153,11 +185,10 @@ def grouped_topk(
         topk_weights = topk_weights / _ordered_sum(topk_weights)
     if routed_scaling_factor != 1.0:
         topk_weights = topk_weights * routed_scaling_factor
-    topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
-    if is_padding is not None:
-        topk_weights = topk_weights.masked_fill(is_padding.unsqueeze(1), 0)
-        topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
-    return topk_weights, topk_ids
+    return _drop_padding(topk_weights.to(torch.float32), topk_ids.to(torch.int32), is_padding)
+
+
+TRITON_TOPK_ENV = "ARCTIC_GLM5_TRITON_TOPK"
 
 
 def deterministic_topk(
@@ -167,7 +198,14 @@ def deterministic_topk(
 
     Every score is made unique by its column, so equal scores go to the later column and the selected set never
     depends on thread scheduling; the selection is written in descending order with ``-1`` for missing entries.
+
+    With ``ARCTIC_GLM5_TRITON_TOPK=1`` the keys are built in one Triton pass and the final sort runs on int32 columns,
+    with the same output (:mod:`arctic_platform.inference.vllm.deterministic_topk`).
     """
+    if os.environ.get(TRITON_TOPK_ENV) == "1" and logits.is_cuda and logits.dim() == 2 and logits.stride(1) == 1:
+        from arctic_platform.inference.vllm import deterministic_topk as triton_topk
+
+        return triton_topk.deterministic_topk_keys(logits, starts, ends, k, out)
     rows, cols = logits.shape
     col = torch.arange(cols, device=logits.device)
     valid = (col[None, :] >= starts[:, None].long()) & (col[None, :] < ends[:, None].long())
@@ -487,8 +525,15 @@ FP8_BLOCK_MOE_CONFIG = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K":
                         "SPLIT_K": 1, "num_warps": 4, "num_stages": 4}  # fmt: skip
 
 
+# With bf16 experts on H200, every tile config tried (BLOCK_SIZE_K 32 to 128) gave the generic config's bits, so this
+# one is chosen for speed: ~20% faster per call than the generic config at GLM-5.3-Flash-BF16's TP 8 expert shard.
+BF16_MOE_CONFIG = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1,
+                   "num_warps": 4, "num_stages": 3}  # fmt: skip
+
+
 def _fixed_fp8_block_moe_config() -> None:
-    """Run the block-FP8 fused MoE kernel with :data:`FP8_BLOCK_MOE_CONFIG` at every batch size.
+    """Run the block-FP8 fused MoE kernel with :data:`FP8_BLOCK_MOE_CONFIG`, and the bf16 one with
+    :data:`BF16_MOE_CONFIG`, at every batch size.
 
     vLLM's batch-invariant mode replaces the tuned configs with one generic config (BLOCK_SIZE_K 32), which with
     128 x 128 weight blocks scales and accumulates four partial products per block.
@@ -500,6 +545,8 @@ def _fixed_fp8_block_moe_config() -> None:
     def get_default_config(M, E, N, K, topk, dtype, block_shape=None):
         if dtype == "fp8_w8a8" and block_shape is not None and list(block_shape) == [128, 128]:
             return dict(FP8_BLOCK_MOE_CONFIG)
+        if dtype is None and block_shape is None:
+            return dict(BF16_MOE_CONFIG)
         return original(M, E, N, K, topk, dtype, block_shape)
 
     fused_moe.get_default_config = get_default_config
@@ -623,6 +670,32 @@ def _elementwise_hc_contract() -> None:
     model.hc_contract = hc_contract
 
 
+PREFILL_INTERVAL_ENV = "ARCTIC_GLM5_PREFILL_INTERVAL"
+
+
+def _prefill_cadence() -> None:
+    """Admit prefills only every ``ARCTIC_GLM5_PREFILL_INTERVAL`` engine steps (vLLM's DP prefill throttle, which the
+    single-engine core never turns on): decodes run every step, and the turns that arrive in between start together.
+
+    A step that prefills runs eager (the sparse-MLA and KDA backends capture only uniform decode batches) and, at
+    TP 8 with ~30 decoding rows, costs ~140 ms of mostly host time against ~20 ms for a decode step, whatever its
+    prefill size; fewer, larger mixed steps spend less of it. vLLM lifts the throttle while waiting requests pile up
+    (``prefill_capacity_bound``). The chunks a turn plan records are whatever ran, so matching is unaffected."""
+    interval = int(os.environ.get(PREFILL_INTERVAL_ENV, "0"))
+    if interval <= 1:
+        return
+    from vllm.v1.engine.core import EngineCore
+
+    original = EngineCore._should_throttle_prefills
+    steps = {"n": 0}
+
+    def _should_throttle_prefills(self):
+        steps["n"] += 1
+        return original(self) or steps["n"] % interval != 0
+
+    EngineCore._should_throttle_prefills = _should_throttle_prefills
+
+
 PROXY_ENV_VAR = "ARCTIC_GLM5_PROXY_LAYERS"
 # Debug, for ablations: comma-separated patches of ``PATCHES`` to leave out. The backend gating always applies.
 SKIP_ENV_VAR = "ARCTIC_GLM5_BI_SKIP"
@@ -680,10 +753,13 @@ def ensure_glm5_batch_invariance() -> None:
 
     if "mhc_split" not in skip:
         # The hyper-connection pre-norm GEMM splits its reduction by the step's token count; callers import these
-        # from both modules at call time.
+        # from both modules at call time. The count is read per call: a trainer may set it after the patches are in.
+        def mhc_splits(*args, **kwargs) -> int:
+            return fixed_splits(MHC_SPLITS_ENV, MHC_SPLIT_BUCKETS)
+
+        mhc_splits()  # a wrong value fails at start-up
         for module in (tilelang_kernels, warmup):
-            module.compute_num_split = lambda *args, **kwargs: 1
-            module.compute_mhc_pre_num_splits = lambda *args, **kwargs: 1
+            module.compute_num_split = module.compute_mhc_pre_num_splits = mhc_splits
     if "mhc_unfused" not in skip:
         # Small steps would take a fused post + pre-norm kernel with its own split; every step takes the split-free
         # path. The fused kernel then has no compile keys, so the kernel warm-up (run with CUDA graphs) must not ask
@@ -710,4 +786,5 @@ def ensure_glm5_batch_invariance() -> None:
         grouped_topk_router.grouped_topk = grouped_topk
     if "kda_pin" not in skip:
         pin_kda_kernels()
+    _prefill_cadence()
     _APPLIED = True

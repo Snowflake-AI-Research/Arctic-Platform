@@ -358,8 +358,10 @@ def test_block_fp8_moe_takes_one_fixed_config_at_every_batch_size(monkeypatch):
     configs = [fused_moe.get_default_config(m, 256, 512, 4096, 8, "fp8_w8a8", [128, 128]) for m in (1, 37, 4096)]
     assert configs == [glm5_batch_invariance.FP8_BLOCK_MOE_CONFIG] * 3
     assert configs[0] is not glm5_batch_invariance.FP8_BLOCK_MOE_CONFIG
-    assert fused_moe.get_default_config(7, 256, 512, 4096, 8, None) == {"BLOCK_SIZE_M": 7}
+    bf16 = [fused_moe.get_default_config(m, 256, 512, 4096, 8, None) for m in (1, 37, 4096)]
+    assert bf16 == [glm5_batch_invariance.BF16_MOE_CONFIG] * 3
     assert fused_moe.get_default_config(7, 256, 512, 4096, 8, "fp8_w8a8", None) == {"BLOCK_SIZE_M": 7}
+    assert fused_moe.get_default_config(7, 256, 512, 4096, 8, "int8_w8a16", None) == {"BLOCK_SIZE_M": 7}
 
 
 def test_prefill_chunks_end_at_whole_kpools(monkeypatch):
@@ -490,3 +492,66 @@ def test_hc_contract_as_elementwise_adds_has_the_batch_invariant_means_bits(monk
     x = (torch.randn(300, 4, 512, device="cuda") * torch.exp2(torch.randint(-30, 10, (300, 4, 512), device="cuda"))).bfloat16()
     assert torch.equal(model.hc_contract(x, 4), batch_invariant.mean_batch_invariant(x, [1]))
     assert not calls  # the start-up comparison passed, so vLLM's mean is not used
+
+
+def test_mhc_split_count_defaults_to_one_and_rejects_what_the_kernels_do_not_compile(monkeypatch):
+    import pytest
+
+    from arctic_platform.inference.vllm.glm5_batch_invariance import MHC_SPLIT_BUCKETS
+    from arctic_platform.inference.vllm.glm5_batch_invariance import fixed_splits
+
+    monkeypatch.delenv("ARCTIC_TEST_SPLITS", raising=False)
+    assert fixed_splits("ARCTIC_TEST_SPLITS", MHC_SPLIT_BUCKETS) == 1
+    monkeypatch.setenv("ARCTIC_TEST_SPLITS", "16")
+    assert fixed_splits("ARCTIC_TEST_SPLITS", MHC_SPLIT_BUCKETS) == 16
+    for bad in ("8", "0"):
+        monkeypatch.setenv("ARCTIC_TEST_SPLITS", bad)
+        with pytest.raises(ValueError):
+            fixed_splits("ARCTIC_TEST_SPLITS", MHC_SPLIT_BUCKETS)
+
+
+def _needs_cuda():
+    import pytest
+    import torch
+
+    pytest.importorskip("vllm")
+    if not torch.cuda.is_available():
+        pytest.skip("Triton and cuBLASLt kernels need a GPU")
+
+
+def test_fused_router_picks_the_compositions_experts_and_weights_and_drops_padding(monkeypatch):
+    import torch
+
+    from arctic_platform.inference.vllm.glm5_batch_invariance import grouped_topk
+
+    _needs_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn(3001, 288, device="cuda", generator=gen)
+    bias = torch.randn(288, device="cuda", generator=gen) * 0.1
+    padding = torch.arange(3001, device="cuda") % 7 == 0
+    kwargs = dict(topk=8, renormalize=True, num_expert_group=1, topk_group=1, scoring_func="sigmoid",
+                  routed_scaling_factor=2.5, e_score_correction_bias=bias, is_padding=padding)  # fmt: skip
+    monkeypatch.delenv("ARCTIC_GLM5_FUSED_ROUTER", raising=False)
+    weights, ids = grouped_topk(None, logits, **kwargs)
+    monkeypatch.setenv("ARCTIC_GLM5_FUSED_ROUTER", "1")
+    fused_weights, fused_ids = grouped_topk(None, logits, **kwargs)
+    assert torch.equal(fused_ids, ids) and torch.equal(fused_weights, weights)
+    assert (fused_ids[padding] == -1).all() and (fused_weights[padding] == 0).all()
+
+
+def test_triton_topk_keys_select_what_the_composition_selects(monkeypatch):
+    import torch
+
+    from arctic_platform.inference.vllm.glm5_batch_invariance import deterministic_topk
+
+    _needs_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = (torch.randn(513, 2050, device="cuda", generator=gen) * 4).round() / 4  # many ties
+    starts = torch.randint(0, 40, (513,), device="cuda", generator=gen)
+    ends = starts + torch.randint(0, 2000, (513,), device="cuda", generator=gen)
+    out = [torch.empty(513, 512, dtype=torch.int32, device="cuda") for _ in range(2)]
+    monkeypatch.delenv("ARCTIC_GLM5_TRITON_TOPK", raising=False)
+    deterministic_topk(logits, starts, ends, 512, out[0])
+    monkeypatch.setenv("ARCTIC_GLM5_TRITON_TOPK", "1")
+    deterministic_topk(logits, starts, ends, 512, out[1])
+    assert torch.equal(out[0], out[1])
