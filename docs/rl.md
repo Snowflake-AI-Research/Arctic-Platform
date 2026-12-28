@@ -20,16 +20,16 @@ rewards, and advantage estimation; Arctic owns the heavy compute.
 ```
 
 Shared server details (CLI, endpoints, metrics, colocation):
-[`common.md`](common.md). Training-only SFT (no sampling) is planned in a
-forthcoming SFT PR.
+[`common.md`](common.md). Training-only SFT (no sampling) is in
+[`sft.md`](sft.md).
 
-## vs planned SFT
+## vs SFT
 
-| | SFT (planned) | RL |
+| | SFT | RL |
 |---|---|---|
 | Jobs | training only | training + sampling (+ optional log_prob) |
-| Client | forthcoming `arctic_platform.sft` | `arctic_platform.rl` factory (async HTTP/Ray) |
-| Loss path | planned `sft` / `sft_ce` | `run_pipeline` (e.g. GRPO) |
+| Client | `arctic_platform.sft` | `arctic_platform.rl` factory (async HTTP/Ray) |
+| Loss path | `sft` / `sft_ce` through `run_sft_pipeline` | `run_pipeline` (e.g. GRPO) |
 | Extra ops | — | `generate`, `log_probs`, `sync_weights`, sleep/wake |
 
 ## Entry points
@@ -688,8 +688,8 @@ Shell override: `remote_backend.train.zorro_train.enable=True`.
 
 ## Model calls and prefix sharing
 
-The on-prem server plans every RL `fwd_bwd` / `fwd_no_grad` request's model
-calls before it dispatches the DP shards (`arctic_platform/common/call_plan.py`).
+The on-prem server plans every `fwd_bwd` / `fwd_no_grad` request's model
+calls, RL and SFT, before it dispatches the DP shards (`arctic_platform/common/call_plan.py`).
 Each shard's rows are packed into calls of at most `max_tokens_per_mb` unique
 tokens (a row longer than the budget gets a call of its own, over it), and
 every shard gets the same number of calls, padded with zero-loss
@@ -698,9 +698,10 @@ repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
 `meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else
 none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
 The calls accumulate into the next `step()`, with no `engine.step()` between them (the microbatch loop steps between microbatches). A request with
-`zorro_train_enable`, an SFT loss, or a list of microbatches keeps the worker's
-`gradient_accumulation_steps` loop and ignores the token budget. A request's `max_token_len_per_gpu` therefore sets the number of calls, for a
-`ratio_mask_rebalance` job as for any other.
+`zorro_train_enable`, or a microbatch list, keeps the worker's
+`gradient_accumulation_steps` loop; SFT's batching callback concatenates a
+list first, and the worker refuses an SFT request on that loop. The loop ignores the token budget. A request's `max_token_len_per_gpu`
+therefore sets the number of calls, for a `ratio_mask_rebalance` job as for any other.
 
 A loss that neither registers a `packed_loss_reduction` nor declares `NORMALIZES_BY_REQUEST_TOKENS` (it does not
 divide by a request-wide token count, as `verl_grpo` and `trl_grpo` do) is refused on a budget-cut `fwd_bwd`
@@ -725,8 +726,9 @@ Sharing is token-mean only.
 
 A planned request that fails after its first backward leaves partial gradients, so the
 worker refuses later `fwd_bwd` and `step()` calls; reload the job (`load_checkpoint` does not clear this). The
-`gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a failure comes after any microbatch's backward has started (the loop watches the engine's `backward`); a failure before every backward restores the boundary flag instead. `prefix_sharing` is refused at load with `sp_size > 1`, and
-SFT and microbatch-list requests ignore it, and a `zorro_train_enable` request is refused with it.
+`gradient_accumulation_steps` loop refuses once the flag is set, and sets it when a failure comes after any microbatch's
+backward has started (the loop watches the engine's `backward`); a failure before every backward restores the boundary flag
+instead. `prefix_sharing` is refused at load with `sp_size > 1`, and microbatch-list requests ignore it, and a `zorro_train_enable` request is refused with it.
 
 ## ZoRRo Inference (Forest Cascade Attention)
 

@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import torch
 
 from arctic_platform.common.utils.batch import metric_is_summed
+from arctic_platform.common.utils.batch import paired_metric_keys
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_complete_router_replay_call
 
@@ -204,7 +205,8 @@ def combine_packed_metrics(
     microbatch_metrics: Sequence[dict],
     reporting_weights: Sequence[float],
 ) -> dict[str, float]:
-    """Sum additive metrics; weighted-mean the rest. No ``{name}`` vs ``{name}.sum`` mix."""
+    """Sum additive metrics and ``{name}.sum`` / ``{name}.tokens`` pairs; weighted-mean the rest. No ``{name}`` vs
+    ``{name}.sum`` mix."""
     n_metrics = len(microbatch_metrics)
     weights = tuple(float(weight) for weight in reporting_weights)
     total_weight = sum(weights)
@@ -218,6 +220,7 @@ def combine_packed_metrics(
             "packed metrics mix a rate key with its sum pair: "
             + ", ".join(f"{key!r} and {key + '.sum'!r}" for key in colliding)
         )
+    paired = paired_metric_keys(all_keys)
     summed: dict[str, float] = {}
     averaged: dict[str, float] = {}
     averaged_weight: dict[str, float] = {}
@@ -226,7 +229,7 @@ def combine_packed_metrics(
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
             number = float(value)
-            if metric_is_summed(key):
+            if key in paired or metric_is_summed(key):
                 summed[key] = summed.get(key, 0.0) + number
             else:
                 averaged[key] = averaged.get(key, 0.0) + number * weight

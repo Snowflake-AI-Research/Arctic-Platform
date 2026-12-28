@@ -1014,15 +1014,13 @@ class ArcticRLRayServer:
         settings = info["call_plan_settings"]
         return None if settings is None else CallPlanSettings(**settings)
 
-    async def _request_call_plan(self, job_id: int, workers: list[Any], batch: dict, loss_object, *, sp_size: int = 1):
-        """The settings to plan one request's calls with; ``None`` for an SFT request or a sequence-parallel job."""
-        from arctic_platform.sft.processor import takes_sft_pipeline
+    async def _request_call_plan(self, job_id: int, workers: list[Any], loss_object, *, sp_size: int = 1):
+        """The settings to plan one request's calls with; ``None`` for a sequence-parallel job."""
+        from arctic_platform.common.call_plan import settings_for_loss
 
-        processing = batch.get("processing")
-        loss_fn = processing.get("loss_fn") if isinstance(processing, dict) else None
-        if sp_size > 1 or takes_sft_pipeline(loss_fn, loss_object):
+        if sp_size > 1:
             return None
-        return await self._call_plan_settings(job_id, workers)
+        return settings_for_loss(await self._call_plan_settings(job_id, workers), loss_object)
 
     async def health(self):
         return {"status": "OK"}
@@ -1125,7 +1123,7 @@ class ArcticRLRayServer:
         _check_request_action_masks(batch, loss_object, self.jobs[job_id])
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
         sp_size = resolve_parallelism_degree(self.jobs[job_id].get("sp_size"), "sp_size")
-        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object, sp_size=sp_size)
+        call_plan = await self._request_call_plan(job_id, workers, loss_object, sp_size=sp_size)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
             batch, workers, sp_size=sp_size, backward=True, call_plan=call_plan
         )
@@ -1210,7 +1208,7 @@ class ArcticRLRayServer:
         loss_object = prepare_request_loss(batch)
         _check_request_action_masks(batch, loss_object, info)
         sp_size = resolve_parallelism_degree(info.get("sp_size"), "sp_size")
-        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object, sp_size=sp_size)
+        call_plan = await self._request_call_plan(job_id, workers, loss_object, sp_size=sp_size)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
             batch, workers, sp_size=sp_size, backward=False, call_plan=call_plan
         )
