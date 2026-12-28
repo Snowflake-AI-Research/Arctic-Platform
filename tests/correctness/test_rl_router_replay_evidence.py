@@ -274,7 +274,11 @@ def test_router_observer_close_failure_cannot_prevent_native_worker_destroy(_con
     monkeypatch.setattr(trace, "close", failed_close)
     # Exercise the installed teardown method without importing the optional Ray training stack.
     source = Path(__file__).resolve().parents[2] / "arctic_platform/common/deepspeed_worker.py"
-    worker_class = next(node for node in ast.parse(source.read_text()).body if isinstance(node, ast.ClassDef))
+    worker_class = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "DeepSpeedWorker"
+    )
     method = next(node for node in worker_class.body if isinstance(node, ast.FunctionDef) and node.name == "destroy")
     namespace = {
         "maybe_finish_router_replay_after_destroy": evidence.maybe_finish_router_replay_after_destroy,
