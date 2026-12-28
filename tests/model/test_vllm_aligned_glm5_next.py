@@ -619,3 +619,18 @@ def test_turn_layout_reads_cached_pages_from_their_writer_and_resumes_its_state(
         (False, [10, 11, 12], [0, 3], [2], [True], [(2, (0, 8))], []),
         (True, [13], [0, 1], [2], [True], [], []),
     ]
+
+
+def test_flashkda_call_names_the_kernels_arguments():
+    """The trainer passes FlashKDA's sequence and state tensors by name; they moved in vLLM 0.35's signature."""
+    import inspect
+    import re
+
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm._flashkda_C")
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    names = {a.name for a in torch.ops._flashkda_C.fwd.default._schema.arguments}
+    call = inspect.getsource(glm5_next._kda_core_kernel).split("_flashkda_C.fwd(", 1)[1].split("# fmt", 1)[0]
+    passed = set(re.findall(r"(\w+)=", call))
+    assert passed == {"cu_seqlens", "initial_state", "final_state"} and passed <= names

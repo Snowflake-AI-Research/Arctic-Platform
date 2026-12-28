@@ -120,6 +120,19 @@ def test_indexer_topk_covers_both_entry_points_of_vllms_selector():
         assert ours == list(inspect.signature(vllm_method).parameters), name
 
 
+def test_shardq_is_off_for_the_sparse_attention_backend(monkeypatch):
+    import pytest
+
+    pytest.importorskip("vllm")
+    from vllm.v1.attention.backends.mla.flashattn_mla_sparse import FlashAttnMLASparseImpl
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    monkeypatch.setattr(FlashAttnMLASparseImpl, "supports_shardq", True)  # raises if vLLM renames the switch
+    glm5_batch_invariance._no_shardq()
+    assert FlashAttnMLASparseImpl.supports_shardq is False
+
+
 def test_indexer_head_weights_use_the_batch_invariant_matmul(monkeypatch):
     import sys
     import types
@@ -433,3 +446,47 @@ def test_kda_prefill_checkpoints_are_off_and_narrowed_to_a_mixed_steps_prefills(
     monkeypatch.setitem(sys.modules, "vllm.models.glm5next.common.kda", module)
     glm5_batch_invariance._no_kda_prefill_checkpoints()
     assert Glm5NextLinearAttention().get_kv_cache_config(None) == Layer(Manager(Spec(0, None)))
+
+
+def test_kda_decode_gets_contiguous_qkv_whatever_the_projection_width(monkeypatch):
+    import pytest
+    import torch
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    kda = pytest.importorskip("vllm.models.glm5next.common.kda")
+    seen = {}
+
+    def kernel(**kwargs):
+        seen.update({name: kwargs[name].stride() for name in ("q", "k", "v")})
+        return kwargs["q"]
+
+    monkeypatch.setattr(kda, "fused_recurrent_kda", kernel)
+    glm5_batch_invariance._contiguous_kda_decode_inputs()
+    heads, dim = 8, 128  # GLM-5.3-Flash at TP 8: the merged projection's rows are 3336 wide, not a multiple of 16
+    merged = torch.randn(5, 3 * heads * dim + heads + 256)
+    q, k, v = (part.view(1, 5, heads, dim) for part in merged[:, : 3 * heads * dim].split(heads * dim, dim=1))
+    assert q.stride(1) == 3336
+    out = kda.fused_recurrent_kda(q=q, k=k, v=v)
+    assert seen == dict.fromkeys(("q", "k", "v"), (5 * heads * dim, heads * dim, dim, 1))
+    assert torch.equal(out, q)
+
+
+def test_hc_contract_as_elementwise_adds_has_the_batch_invariant_means_bits(monkeypatch):
+    import pytest
+    import torch
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    mhc = pytest.importorskip("vllm.model_executor.layers.mhc")
+    model = pytest.importorskip("vllm.models.glm5next.common.model")
+    batch_invariant = pytest.importorskip("vllm.model_executor.determinism.batch_invariant")
+    if not torch.cuda.is_available():
+        pytest.skip("vLLM's batch-invariant mean is a CUDA kernel")
+    calls = []
+    monkeypatch.setattr(mhc, "hc_contract", lambda x, n: calls.append(1))
+    monkeypatch.setattr(model, "hc_contract", mhc.hc_contract)
+    glm5_batch_invariance._elementwise_hc_contract()
+    x = (torch.randn(300, 4, 512, device="cuda") * torch.exp2(torch.randint(-30, 10, (300, 4, 512), device="cuda"))).bfloat16()
+    assert torch.equal(model.hc_contract(x, 4), batch_invariant.mean_batch_invariant(x, [1]))
+    assert not calls  # the start-up comparison passed, so vLLM's mean is not used

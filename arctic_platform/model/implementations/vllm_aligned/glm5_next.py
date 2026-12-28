@@ -276,7 +276,7 @@ def _kda_core_kernel(q, k, v, g, beta, a_log, dt_bias, *, layout: Any, lower_bou
         torch.ops._flashkda_C.fwd(
             q_p.contiguous(), k_p.contiguous(), v_p.contiguous(), g_p.contiguous(), beta_p.unsqueeze(0),
             head_dim**-0.5, out, workspace, a_log, dt_bias.view(-1, head_dim), lower_bound,
-            state, final_state, step.cu.contiguous(), None, None,
+            cu_seqlens=step.cu.contiguous(), initial_state=state, final_state=final_state,
         )  # fmt: skip
         recurrent[slots] = final_state
         return out
@@ -293,8 +293,11 @@ def _kda_core_kernel(q, k, v, g, beta, a_log, dt_bias, *, layout: Any, lower_bou
         rows = step.rows
         if step.decode:
             slots = step.slots[:, None].expand(step.slots.numel(), max(step.max_len, 1)).contiguous()
+            # Contiguous q/k/v, as the sampler passes them (``kda_decode_strides``): the kernel's compiled variant, and
+            # its rounding, depends on whether the token stride is a multiple of 16.
             out, _ = fused_recurrent_kda(
-                q=q[:, rows], k=k[:, rows], v=v[:, rows], g=g[:, rows], beta=beta[rows].unsqueeze(0),
+                q=q[:, rows].contiguous(), k=k[:, rows].contiguous(), v=v[:, rows].contiguous(), g=g[:, rows],
+                beta=beta[rows].unsqueeze(0),
                 initial_state=recurrent, use_qk_l2norm_in_kernel=True, cu_seqlens=step.cu, ssm_state_indices=slots,
                 sigmoid_beta=True, a_log=a_log.reshape(1, 1, heads, 1), g_bias=dt_bias, compute_gate=True,
                 lower_bound=lower_bound,
@@ -598,6 +601,9 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
                                 int(row_pools.max()))  # fmt: skip
     pool_topk = torch.empty((long_rows.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
     deterministic_topk(logits, torch.zeros_like(row_pools), row_pools, topk_tokens // kpool, pool_topk)
+    # The sampler expands its pools in ascending order, -1 last (``sparse_topk_order.sort_topk_ids``).
+    pool_topk = torch.where(pool_topk < 0, torch.iinfo(torch.int32).max, pool_topk).sort(dim=-1).values
+    pool_topk[pool_topk == torch.iinfo(torch.int32).max] = -1
     expanded = kpool_ops.expand_pools_and_append_tail(pool_topk.to(torch.int64),
                                                       (positions[long_rows] + 1).to(torch.int32), kpool)  # fmt: skip
     rows = torch.full((long_rows.numel(), width), -1, dtype=torch.int32, device=x.device)

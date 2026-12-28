@@ -238,6 +238,15 @@ def _stock_decode() -> None:
     model.specialized_decode_config = lambda vllm_config: None
 
 
+def _no_shardq() -> None:
+    """Keep every prefill token on every rank. By default a tensor-parallel step with a prompt longer than
+    ``index_topk`` splits its tokens across the ranks and packs each rank's top-k rows, so the causal rows
+    :func:`fill_causal_rows` writes by token would land on other tokens' rows."""
+    from vllm.v1.attention.backends.mla.flashattn_mla_sparse import FlashAttnMLASparseImpl
+
+    FlashAttnMLASparseImpl.supports_shardq = False
+
+
 def fill_causal_rows(buffer: torch.Tensor, positions: torch.Tensor, topk_tokens: int) -> None:
     """Overwrite the top-k row of every token at a position below ``topk_tokens`` with its causal indices
     (``0..position``, then ``-1``), in place and without a host sync, so a CUDA-graph decode step can capture it."""
@@ -554,12 +563,73 @@ def _sparse_mla_always_mqa() -> None:
     MLAAttention._use_sparse_mha = lambda self, attn_metadata: False
 
 
+def _contiguous_kda_decode_inputs() -> None:
+    """Give the decode step's ``fused_recurrent_kda`` contiguous q/k/v.
+
+    The kernel takes q/k/v as column views of the merged projection, whose token stride is its row width:
+    ``3 * heads * 128 + heads + 256``, 3336 at TP 8. Triton compiles a separate variant for an integer argument that
+    is not a multiple of 16, with another reduction order, so its outputs differ in rounding. A one-token step reports
+    a token stride of ``heads * 128`` instead (any stride is valid for a size-1 dim), so the same request decoded alone
+    and batched took different variants. Contiguous q/k/v give every step, and the trainer, the ``heads * 128`` one.
+    At TP 1 and 4 the row width is a multiple of 16 and this changes no bits."""
+    from vllm.models.glm5next.common import kda as kda_module
+
+    original = kda_module.fused_recurrent_kda
+
+    def fused_recurrent_kda(*args, **kwargs):
+        if not args:
+            kwargs = {**kwargs, **{n: kwargs[n].contiguous() for n in ("q", "k", "v") if torch.is_tensor(kwargs.get(n))}}
+        return original(*args, **kwargs)
+
+    kda_module.fused_recurrent_kda = fused_recurrent_kda
+
+
+def _elementwise_hc_contract() -> None:
+    """``hc_contract`` (the mean of the 4 residual streams after the last layer) as elementwise fp32 adds. vLLM's
+    batch-invariant mean runs one Triton program per output element (6.6 ms at 2,048 tokens, every step); its block
+    sum adds the streams as ``(s0 + s2) + (s1 + s3)``, then divides by 4 and rounds to bf16 once. The same adds give
+    the same bits (checked with magnitudes 2^-40 to 2^12 apart) at 3-30x the speed. The first call outside a CUDA
+    graph capture checks this on such streams and keeps vLLM's mean on any difference."""
+    from vllm.model_executor.determinism import batch_invariant
+    from vllm.model_executor.layers import mhc
+    from vllm.models.glm5next.common import model
+
+    original = mhc.hc_contract
+    state: dict = {"ok": None}
+
+    def fast(x: torch.Tensor) -> torch.Tensor:
+        s = [x[:, i].float() for i in range(4)]
+        return ((0.0 + ((s[0] + s[2]) + (s[1] + s[3]))) / 4).to(x.dtype)
+
+    def check(x: torch.Tensor) -> bool:
+        gen = torch.Generator(device=x.device).manual_seed(0)
+        shape = (2048, 4, x.shape[2])
+        mant = torch.rand(shape, generator=gen, device=x.device) + 1
+        expo = torch.randint(-40, 12, shape, generator=gen, device=x.device).float()
+        sign = torch.randint(0, 2, shape, generator=gen, device=x.device).float() * 2 - 1
+        probe = (sign * mant * torch.exp2(expo)).to(x.dtype)
+        return bool(torch.equal(fast(probe), batch_invariant.mean_batch_invariant(probe, [1])))
+
+    def hc_contract(x: torch.Tensor, n: int) -> torch.Tensor:
+        if x.dim() != 3 or x.shape[1] != 4:
+            return original(x, n)
+        if state["ok"] is None:
+            if torch.cuda.is_current_stream_capturing():
+                return original(x, n)
+            state["ok"] = check(x)
+        return fast(x) if state["ok"] else original(x, n)
+
+    mhc.hc_contract = hc_contract
+    model.hc_contract = hc_contract
+
+
 PROXY_ENV_VAR = "ARCTIC_GLM5_PROXY_LAYERS"
 # Debug, for ablations: comma-separated patches of ``PATCHES`` to leave out. The backend gating always applies.
 SKIP_ENV_VAR = "ARCTIC_GLM5_BI_SKIP"
 PATCHES = ("gdn", "one_split", "mhc_split", "mhc_unfused", "router_gate", "mla_mqa", "fp8_linear", "kda_mixed",
            "indexer_topk", "causal_rows", "indexer_knorm", "indexer_weights", "grouped_topk", "kda_pin",
-           "moe_config", "kpool_chunks", "kda_checkpoints", "stock_decode")  # fmt: skip
+           "moe_config", "kpool_chunks", "kda_checkpoints", "stock_decode", "no_shardq",
+           "kda_decode_strides", "hc_contract")  # fmt: skip
 
 
 def _load_proxy_layers_only(num_layers: int) -> None:
@@ -626,7 +696,9 @@ def ensure_glm5_batch_invariance() -> None:
                         ("indexer_knorm", _eager_indexer_k_norm),
                         ("indexer_weights", _batch_invariant_indexer_head_weights),
                         ("moe_config", _fixed_fp8_block_moe_config), ("kpool_chunks", _kpool_aligned_chunks),
-                        ("kda_checkpoints", _no_kda_prefill_checkpoints), ("stock_decode", _stock_decode)):  # fmt: skip
+                        ("kda_checkpoints", _no_kda_prefill_checkpoints), ("stock_decode", _stock_decode),
+                        ("no_shardq", _no_shardq), ("kda_decode_strides", _contiguous_kda_decode_inputs),
+                        ("hc_contract", _elementwise_hc_contract)):  # fmt: skip
         if name not in skip:
             apply()
     if "grouped_topk" not in skip:
