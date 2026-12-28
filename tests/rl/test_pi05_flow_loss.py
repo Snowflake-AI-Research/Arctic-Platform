@@ -239,8 +239,8 @@ def test_loss_averages_over_the_steps_action_is_pad_keeps():
     )
     kept = ~action_is_pad
     expected = (predicted - target).square()[:, :, :ACTION_DIM][kept].mean()
-    # One fp32 ulp: a masked sum over the count against a mean of the selected elements.
-    torch_assert_close(loss, expected, rtol=0, atol=2.5e-7)
+    # A few fp32 ulps, relative: a masked sum over the count against a mean of the selected elements.
+    torch_assert_close(loss, expected, rtol=1e-6, atol=0)
     assert metrics == {"action_steps_count": int(kept.sum())}
     loss.backward()
     # Padded steps and padded action dimensions get no gradient.
@@ -316,7 +316,8 @@ def test_run_pipeline_keeps_rows_padded_and_computes_the_masked_loss(model, pack
     output = model(**{key: value for key, value in batch.items()})
     predicted, target = output.logits, output[pi05_flow.VELOCITY_TARGET_KEY]
     expected = (predicted - target).square()[:, :, :ACTION_DIM][~action_is_pad].mean()
-    torch_assert_equal(result["loss_tensor"], expected)
+    # A few fp32 ulps, relative: a masked sum over the count against a mean of the selected elements.
+    torch_assert_close(result["loss_tensor"], expected, rtol=1e-6, atol=0)
     assert result["metrics"]["action_steps_count"] == int((~action_is_pad).sum())
     assert not result.get("batch")  # logits, the model's loss and the target are dropped from the response
     # With no action_is_pad, the loss is LeRobot's on the same forward.
