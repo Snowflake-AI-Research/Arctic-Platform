@@ -1096,6 +1096,16 @@ def aligned_layer(layer: Any, streams: torch.Tensor, config: Any, ctx: Any) -> t
     return hc_post(_mlp(layer, x, ctx), streams, post, comb)
 
 
+def hc_contract(streams: torch.Tensor) -> torch.Tensor:
+    """The mean of the 4 residual streams with the bits of the sampler's batch-invariant mean, whose block sum adds
+    them in fp32 as ``(s0 + s2) + (s1 + s3)``. ``Tensor.mean`` adds them in another order, which rounds differently in
+    about one of 10^7 elements."""
+    if streams.shape[1] != 4:
+        raise NotImplementedError(f"the vLLM-aligned stream mean covers 4 streams, got {streams.shape[1]}")
+    s0, s1, s2, s3 = streams.float().unbind(1)
+    return (((s0 + s2) + (s1 + s3)) / 4).to(streams.dtype)
+
+
 def aligned_hidden(backbone: Any, input_ids: torch.Tensor, config: Any, ctx: Any, run_stock: Callable) -> torch.Tensor:
     """The sampler's final hidden states (after ``hc_contract`` and the final RMSNorm) for packed ``input_ids``.
 
@@ -1109,7 +1119,7 @@ def aligned_hidden(backbone: Any, input_ids: torch.Tensor, config: Any, ctx: Any
             lambda s, layer=layer: aligned_layer(layer, s, config, ctx),
             lambda s, layer=layer: run_stock(layer, s),
         )
-    hidden = streams.mean(dim=1)
+    hidden = hc_contract(streams)
     return ops.rms_norm(hidden, backbone.norm.weight, backbone.norm.variance_epsilon, fused=False)
 
 

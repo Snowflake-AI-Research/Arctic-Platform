@@ -634,3 +634,27 @@ def test_flashkda_call_names_the_kernels_arguments():
     call = inspect.getsource(glm5_next._kda_core_kernel).split("_flashkda_C.fwd(", 1)[1].split("# fmt", 1)[0]
     passed = set(re.findall(r"(\w+)=", call))
     assert passed == {"cu_seqlens", "initial_state", "final_state"} and passed <= names
+
+
+def test_hc_contract_adds_the_streams_in_the_samplers_order():
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import hc_contract
+
+    # In fp32, 2^24 absorbs a 1: (s0 + s2) + (s1 + s3) keeps the small streams' sum, s0 + s1 + s2 + s3 loses it.
+    streams = torch.tensor([2.0**24, 1.0, -(2.0**24), 1.0]).view(1, 4, 1).requires_grad_(True)
+    out = hc_contract(streams)
+    assert out.item() == 0.5
+    out.sum().backward()
+    assert torch.equal(streams.grad, torch.full_like(streams, 0.25))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="vLLM's batch-invariant mean is a CUDA kernel")
+def test_hc_contract_has_the_batch_invariant_means_bits():
+    batch_invariant = pytest.importorskip("vllm.model_executor.determinism.batch_invariant")
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import hc_contract
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    scale = torch.exp2(torch.randint(-12, 13, (2048, 4, 1024), device="cuda", generator=gen).float())
+    streams = (torch.randn(scale.shape, device="cuda", generator=gen) * scale).bfloat16()
+    expected = batch_invariant.mean_batch_invariant(streams, [1])
+    assert torch.equal(hc_contract(streams), expected)
+    assert not torch.equal(streams.mean(dim=1), expected)  # the case is one that Tensor.mean rounds differently
