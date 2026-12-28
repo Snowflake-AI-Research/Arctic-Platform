@@ -920,7 +920,10 @@ def _merged_fp8(*linears: Any) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.cat([linear.weight for linear in linears]), torch.cat([linear.weight_scale_inv for linear in linears])
 
 
-def _mlp_partials(x: torch.Tensor, gate: tuple, up: tuple, down: tuple, swiglu_limit: float,
+_Weight = tuple[torch.Tensor, torch.Tensor | None]  # a weight and its FP8 block scales (None: bf16)
+
+
+def _mlp_partials(x: torch.Tensor, gate: _Weight, up: _Weight, down: _Weight, swiglu_limit: float,
                   tp: int) -> list[torch.Tensor]:  # fmt: skip
     """vLLM's ``Glm5NextMLP`` on each tensor-parallel rank, before the all-reduce: its rows of the merged ``gate_up``,
     the clamped SwiGLU, its input columns of ``down``. ``gate``/``up``/``down`` are ``(weight, scale)``: block FP8
@@ -946,15 +949,16 @@ def _mlp_partials(x: torch.Tensor, gate: tuple, up: tuple, down: tuple, swiglu_l
 
 def dense_mlp(mlp: Any, x: torch.Tensor, tp: int = 1) -> torch.Tensor:
     """vLLM's ``Glm5NextMLP``: merged ``gate_up``, the clamped SwiGLU, ``down`` (all-reduced at ``tp`` > 1)."""
-    pieces = [(p.weight, getattr(p, "weight_scale_inv", None)) for p in (mlp.gate_proj, mlp.up_proj, mlp.down_proj)]
-    return tp_sum(_mlp_partials(x, *pieces, mlp.swiglu_limit, tp))
+    gate, up, down = ((p.weight, getattr(p, "weight_scale_inv", None))
+                      for p in (mlp.gate_proj, mlp.up_proj, mlp.down_proj))  # fmt: skip
+    return tp_sum(_mlp_partials(x, gate, up, down, mlp.swiglu_limit, tp))
 
 
 def shared_expert_partials(ffn: Any, x: torch.Tensor, swiglu_limit: float, tp: int = 1) -> list[torch.Tensor]:
     """vLLM's shared-expert ``Glm5NextMLP`` (``reduce_results=False``) on the trainer's ``BCFeedForward`` (``w1`` gate,
     ``w3`` up, ``w2`` down): each tensor-parallel rank's partial."""
-    pieces = [(getattr(ffn, w), getattr(ffn, f"{w}_scale_inv", None)) for w in ("w1", "w3", "w2")]
-    return _mlp_partials(x, *pieces, swiglu_limit, tp)
+    gate, up, down = ((getattr(ffn, w), getattr(ffn, f"{w}_scale_inv", None)) for w in ("w1", "w3", "w2"))
+    return _mlp_partials(x, gate, up, down, swiglu_limit, tp)
 
 
 def shared_expert_mlp(ffn: Any, x: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
