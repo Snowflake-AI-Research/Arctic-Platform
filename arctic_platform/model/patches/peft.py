@@ -138,6 +138,10 @@ def _resolve_peft_config_class(peft_module: Any, peft_config: dict[str, Any]) ->
     return getattr(peft_module, config_class_name)
 
 
+# Vision models this repo trains on text only, so they have no media spec, and whose vision tower PEFT cannot adapt.
+# Gemma 4 names its tower's layers q_proj, up_proj and so on, as in the language model, but they are not ``nn.Linear``.
+_TEXT_ONLY_VISION_MODEL_TYPES = ("gemma4",)
+
 _LEADING_GLOBAL_FLAGS = re.compile(r"\(\?([aiLmsux]+)\)")
 
 
@@ -178,8 +182,9 @@ def exclude_vision_encoder(
     """Return ``peft_config`` so that no adapter lands on the vision encoder.
 
     For a model type with a media spec (``common.packing.media_spec``, the models this repo trains on images and
-    video), adapters train the language model only; the vision tower stays frozen whatever the targets. Text-only
-    models, and vision models with no media spec, get ``peft_config`` back unchanged, as before media specs.
+    video), and for Gemma 4, adapters train the language model only; the vision tower stays frozen whatever the
+    targets. Text-only models, and other vision models with no media spec, get ``peft_config`` back unchanged, as
+    before media specs.
 
     A PEFT type with ``exclude_modules`` (LoRA) gets the vision prefix there. PEFT matches a string
     ``exclude_modules`` as a full-name regex and a list by name suffix, so a caller's exclusion is folded into one
@@ -192,7 +197,7 @@ def exclude_vision_encoder(
     from arctic_platform.common.packing.media_spec import media_spec_for
 
     model_type = getattr(getattr(model, "config", None), "model_type", None)
-    if media_spec_for(model_type or "") is None:
+    if media_spec_for(model_type or "") is None and model_type not in _TEXT_ONLY_VISION_MODEL_TYPES:
         return peft_config
     vision = get_vision_encoder(model)
     if vision is None:
@@ -257,7 +262,7 @@ def apply_peft(
     ``peft_type`` accepts PEFT's canonical registry names (e.g. ``LORA``) and
     legacy config-class names (e.g. ``Lora``). FP8 bases disable PEFT's adapter autocast and cast all trainable
     tensors to ``optimization_dtype`` (default bf16) before optimizer flat buffers are built.
-    A model with a media spec gets no adapters on its vision encoder, whatever the targets (see
+    A model with a media spec, and Gemma 4, get no adapters on their vision encoder, whatever the targets (see
     ``exclude_vision_encoder``).
     Expert integration is installed by the registered patch after PEFT wraps the
     fully transformed model.

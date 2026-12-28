@@ -25,6 +25,7 @@ class VLMModelInfo:
 
 # Central registry: model_type -> architecture info.
 VLM_REGISTRY: dict[str, VLMModelInfo] = {
+    "gemma4": VLMModelInfo(vision_encoder_attr="model.vision_tower", language_model_attr="model.language_model"),
     "glm5_next": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model.language_model"),
     # Inkling2's text model is ``model`` and holds the tower beside its layers.
     "inkling2": VLMModelInfo(vision_encoder_attr="model.visual", language_model_attr="model"),
