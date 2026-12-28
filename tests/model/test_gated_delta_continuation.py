@@ -782,6 +782,9 @@ def _sp2_worker(rank, rendezvous, lengths, shared, fused, stock_numerics):
             fp32 = name.endswith(("A_log", "in_proj_a.weight"))
             tolerance = dict(rtol=1e-6, atol=1e-8) if fp32 else dict(rtol=1e-9, atol=1e-12)
             torch.testing.assert_close(grad, want_grads[name], **tolerance, msg=lambda m: f"{name}: {m}")
+        # Both ranks finish before either tears down: a rank whose gloo peer is still sending when it exits
+        # aborts ("terminate called without an active exception").
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
