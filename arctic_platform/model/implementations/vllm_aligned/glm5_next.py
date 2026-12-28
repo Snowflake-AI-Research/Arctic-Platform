@@ -592,10 +592,12 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     seq_of_token = torch.repeat_interleave(torch.arange(lengths.numel(), device=x.device), lengths)[long_rows]
     ks = pool_starts[seq_of_token].to(torch.int32)
     ke = ks + ((positions[long_rows] + 1) // kpool).to(torch.int32)
+    # One row per query, holding its own pools [ks, ke) from column 0.
+    row_pools = ke - ks
     logits = fp8_fp4_mqa_logits((q_fp8[long_rows], None), (k_pool, k_scale), weights[long_rows], ks, ke,
-                                clean_logits=False)  # fmt: skip
+                                int(row_pools.max()))  # fmt: skip
     pool_topk = torch.empty((long_rows.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
-    deterministic_topk(logits, ks, ke, topk_tokens // kpool, pool_topk)
+    deterministic_topk(logits, torch.zeros_like(row_pools), row_pools, topk_tokens // kpool, pool_topk)
     expanded = kpool_ops.expand_pools_and_append_tail(pool_topk.to(torch.int64),
                                                       (positions[long_rows] + 1).to(torch.int32), kpool)  # fmt: skip
     rows = torch.full((long_rows.numel(), width), -1, dtype=torch.int32, device=x.device)

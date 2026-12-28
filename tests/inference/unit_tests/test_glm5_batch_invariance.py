@@ -81,6 +81,45 @@ def test_deterministic_topk_breaks_ties_by_column_and_orders_descending():
     assert torch.equal(a.sort(dim=-1, descending=True).values, a)
 
 
+def test_indexer_topk_covers_both_entry_points_of_vllms_selector():
+    import inspect
+
+    import pytest
+    import torch
+
+    pytest.importorskip("vllm")
+    from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+    from vllm.models.glm5next.nvidia import sparse_indexer
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    original = sparse_indexer.get_indexer_topk
+    kernel_calls = []
+
+    class Kernel:
+        def forward_prefill(self, logits, row_starts, row_ends, topk_indices, topk_tokens):
+            kernel_calls.append(row_starts)
+            topk_indices.fill_(-1)
+
+    sparse_indexer.get_indexer_topk = lambda backend: Kernel()
+    try:
+        glm5_batch_invariance._deterministic_indexer_topk()
+        topk = sparse_indexer.get_indexer_topk("auto")
+    finally:
+        sparse_indexer.get_indexer_topk = original
+    logits = torch.tensor([[1.0, 3.0, 3.0, 9.0], [2.0, 0.0, 5.0, 5.0]])  # row 0 holds 3 keys: 9.0 is not one
+    ends = torch.tensor([3, 4], dtype=torch.int32)
+    prefill, decode = torch.empty(2, 2, dtype=torch.int32), torch.empty(2, 2, dtype=torch.int32)
+    topk.forward_prefill(logits, None, ends, prefill, 2)
+    topk(logits, ends[:, None], 1, decode, 2, 4)
+    assert prefill.tolist() == decode.tolist() == [[2, 1], [3, 2]]
+    assert kernel_calls == [None]
+    methods = {"forward_prefill": SparseIndexerTopk.forward_prefill, "__call__": SparseIndexerTopk.forward}
+    for name, vllm_method in methods.items():
+        ours = list(inspect.signature(getattr(type(topk), name)).parameters)
+        assert ours == list(inspect.signature(vllm_method).parameters), name
+
+
 def test_indexer_head_weights_use_the_batch_invariant_matmul(monkeypatch):
     import sys
     import types
@@ -369,14 +408,23 @@ def test_kda_prefill_checkpoints_are_off_and_narrowed_to_a_mixed_steps_prefills(
     assert narrowed.offsets == [5, 7] and narrowed.request_rows.tolist() == [2, 3] and narrowed.block_cols is None
     assert glm5_batch_invariance._prefill_checkpoint(None, 2) is None
 
-    @dataclasses.dataclass
+    @dataclasses.dataclass(frozen=True)
     class Spec:
         num_prefill_checkpoint_blocks: int = 1
         prefill_checkpoint_alignment: int | None = 64
 
+    # vLLM 0.35: a layer's config holds its cache manager's config, whose params carry the checkpoint settings.
+    @dataclasses.dataclass(frozen=True)
+    class Manager:
+        params: Spec = Spec()
+
+    @dataclasses.dataclass(frozen=True)
+    class Layer:
+        manager_config: Manager = Manager()
+
     class Glm5NextLinearAttention:
-        def get_kv_cache_spec(self, vllm_config):
-            return Spec()
+        def get_kv_cache_config(self, vllm_config):
+            return Layer()
 
     module = types.ModuleType("vllm.models.glm5next.common.kda")
     module.Glm5NextLinearAttention = Glm5NextLinearAttention
@@ -384,4 +432,4 @@ def test_kda_prefill_checkpoints_are_off_and_narrowed_to_a_mixed_steps_prefills(
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.models.glm5next.common.kda", module)
     glm5_batch_invariance._no_kda_prefill_checkpoints()
-    assert Glm5NextLinearAttention().get_kv_cache_spec(None) == Spec(0, None)
+    assert Glm5NextLinearAttention().get_kv_cache_config(None) == Layer(Manager(Spec(0, None)))

@@ -89,10 +89,10 @@ def _batch_invariant_fp8_block_linear() -> None:
 
     original = linear.choose_scaled_mm_linear_kernel
 
-    def choose(config, possible_kernels, compute_capability=None, force_kernel=None, *, quantization):
+    def choose(config, possible_kernels, compute_capability=None, force_kernel=None, *, quantization, **kwargs):
         if quantization == "fp8_block_w8a8" and force_kernel is None:
             force_kernel = linear.TritonFp8BlockScaledMMKernel
-        return original(config, possible_kernels, compute_capability, force_kernel, quantization=quantization)
+        return original(config, possible_kernels, compute_capability, force_kernel, quantization=quantization, **kwargs)
 
     linear.choose_scaled_mm_linear_kernel = choose
 
@@ -193,24 +193,30 @@ def _deterministic_indexer_topk() -> None:
     from vllm.models.glm5next.nvidia import sparse_indexer
 
     log = logging.getLogger(__name__)
-    original_prefill = torch.ops._C.top_k_per_row_prefill
+    original = sparse_indexer.get_indexer_topk
     checks = {"left": 3}
 
-    def top_k_per_row_prefill(logits, ks, ke, out, num_rows, stride0, stride1, k):
-        reference = None
-        if checks["left"] > 0:  # the kernel's own selection, to confirm the index convention matches
-            checks["left"] -= 1
-            reference = torch.empty_like(out)
-            original_prefill(logits, ks, ke, reference, num_rows, stride0, stride1, k)
-        deterministic_topk(logits[:num_rows], ks[:num_rows], ke[:num_rows], k, out)
-        if reference is not None:
-            same = (reference.sort(dim=-1).values == out.sort(dim=-1).values).all(dim=-1).float().mean().item()
-            log.warning("ARCTIC_GLM5_BATCH_INVARIANT indexer top-k: %.4f of rows select the kernel's set", same)
+    class DeterministicTopk:
+        """The two entry points of vLLM's ``SparseIndexerTopk``. Its rows are compressed: row ``i``'s first key is at
+        column ``row_starts[i]`` (``None``: 0), and the indices written are relative to it."""
 
-    torch.ops._C.top_k_per_row_prefill = top_k_per_row_prefill
+        def __init__(self, backend):
+            self.backend = backend
 
-    def decode_topk(backend):
-        def run(logits, seq_lens, next_n, out, k, max_seq_len):
+        def forward_prefill(self, logits, row_starts, row_ends, topk_indices, topk_tokens):
+            starts = torch.zeros_like(row_ends) if row_starts is None else row_starts
+            reference = None
+            if checks["left"] > 0:  # the kernel's own selection, to confirm the index convention matches
+                checks["left"] -= 1
+                reference = torch.empty_like(topk_indices)
+                original(self.backend).forward_prefill(logits, row_starts, row_ends, reference, topk_tokens)
+            deterministic_topk(logits, starts, row_ends, topk_tokens, topk_indices)
+            if reference is not None:
+                same = reference.sort(dim=-1).values == topk_indices.sort(dim=-1).values
+                log.warning("ARCTIC_GLM5_BATCH_INVARIANT indexer top-k: %.4f of rows select the kernel's set",
+                            same.all(dim=-1).float().mean().item())  # fmt: skip
+
+        def __call__(self, logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len):
             if next_n != 1:
                 raise NotImplementedError("deterministic indexer top-k covers decode without speculative tokens")
             lengths = seq_lens.reshape(-1)[: logits.shape[0]].to(torch.int64)
@@ -219,11 +225,17 @@ def _deterministic_indexer_topk() -> None:
 
                 col = torch.arange(logits.shape[1], device=logits.device)
                 record_numbered("indexer_logits", torch.where(col[None, :] < lengths[:, None], logits, 0))
-            deterministic_topk(logits, torch.zeros_like(lengths), lengths, k, out)
+            deterministic_topk(logits, torch.zeros_like(lengths), lengths, topk_tokens, topk_indices)
 
-        return run
+    sparse_indexer.get_indexer_topk = DeterministicTopk
 
-    sparse_indexer.get_indexer_topk = decode_topk
+
+def _stock_decode() -> None:
+    """Keep every decode step on the model's stock forward. By default vLLM captures steps of up to 64 tokens (TP 4,
+    no LoRA) with other kernels, chosen by token count: on Hopper a fused all-reduce and hyper-connection norm."""
+    from vllm.models.glm5next.common import model
+
+    model.specialized_decode_config = lambda vllm_config: None
 
 
 def fill_causal_rows(buffer: torch.Tensor, positions: torch.Tensor, topk_tokens: int) -> None:
@@ -341,13 +353,15 @@ def _no_kda_prefill_checkpoints() -> None:
 
     from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
 
-    original = Glm5NextLinearAttention.get_kv_cache_spec
+    original = Glm5NextLinearAttention.get_kv_cache_config
 
-    def get_kv_cache_spec(self, vllm_config):
-        return dataclasses.replace(original(self, vllm_config), num_prefill_checkpoint_blocks=0,
-                                   prefill_checkpoint_alignment=None)  # fmt: skip
+    def get_kv_cache_config(self, vllm_config):
+        layer = original(self, vllm_config)
+        params = dataclasses.replace(layer.manager_config.params, num_prefill_checkpoint_blocks=0,
+                                     prefill_checkpoint_alignment=None)  # fmt: skip
+        return dataclasses.replace(layer, manager_config=dataclasses.replace(layer.manager_config, params=params))
 
-    Glm5NextLinearAttention.get_kv_cache_spec = get_kv_cache_spec
+    Glm5NextLinearAttention.get_kv_cache_config = get_kv_cache_config
 
 
 def _split_mixed_kda_steps() -> None:
@@ -366,11 +380,15 @@ def _split_mixed_kda_steps() -> None:
 
     original = Glm5NextLinearAttention._forward
 
-    def _forward(self, qkv_proj_states, g1, beta, core_attn_out):
+    def _forward(self, qkv_proj_states, g1, beta, core_attn_out, g2=None):
+        # vLLM 0.35 passes the output gate ``g2`` too (one row per token), for a decode kernel that applies the norm.
+        def gate(rows):
+            return () if g2 is None else (g2[rows],)
+
         raw = get_forward_context().attn_metadata
         md = raw.get(self.prefix) if isinstance(raw, dict) else None
         if md is None or md.spec_sequence_masks is not None or not (md.num_prefills > 0 and md.num_decodes > 0):
-            return original(self, qkv_proj_states, g1, beta, core_attn_out)
+            return original(self, qkv_proj_states, g1, beta, core_attn_out, *gate(slice(None)))
         d, n = md.num_decode_tokens, md.num_actual_tokens
         decode = dataclasses.replace(
             md,
@@ -401,9 +419,9 @@ def _split_mixed_kda_steps() -> None:
         )
         try:
             raw[self.prefix] = decode
-            original(self, qkv_proj_states[:d], g1[:, :d], beta[:, :d], core_attn_out[:, :d])
+            original(self, qkv_proj_states[:d], g1[:, :d], beta[:, :d], core_attn_out[:, :d], *gate(slice(0, d)))
             raw[self.prefix] = prefill
-            original(self, qkv_proj_states[d:n], g1[:, d:n], beta[:, d:n], core_attn_out[:, d:n])
+            original(self, qkv_proj_states[d:n], g1[:, d:n], beta[:, d:n], core_attn_out[:, d:n], *gate(slice(d, n)))
         finally:
             raw[self.prefix] = md
 
@@ -541,7 +559,7 @@ PROXY_ENV_VAR = "ARCTIC_GLM5_PROXY_LAYERS"
 SKIP_ENV_VAR = "ARCTIC_GLM5_BI_SKIP"
 PATCHES = ("gdn", "one_split", "mhc_split", "mhc_unfused", "router_gate", "mla_mqa", "fp8_linear", "kda_mixed",
            "indexer_topk", "causal_rows", "indexer_knorm", "indexer_weights", "grouped_topk", "kda_pin",
-           "moe_config", "kpool_chunks", "kda_checkpoints")  # fmt: skip
+           "moe_config", "kpool_chunks", "kda_checkpoints", "stock_decode")  # fmt: skip
 
 
 def _load_proxy_layers_only(num_layers: int) -> None:
@@ -608,7 +626,7 @@ def ensure_glm5_batch_invariance() -> None:
                         ("indexer_knorm", _eager_indexer_k_norm),
                         ("indexer_weights", _batch_invariant_indexer_head_weights),
                         ("moe_config", _fixed_fp8_block_moe_config), ("kpool_chunks", _kpool_aligned_chunks),
-                        ("kda_checkpoints", _no_kda_prefill_checkpoints)):  # fmt: skip
+                        ("kda_checkpoints", _no_kda_prefill_checkpoints), ("stock_decode", _stock_decode)):  # fmt: skip
         if name not in skip:
             apply()
     if "grouped_topk" not in skip:
