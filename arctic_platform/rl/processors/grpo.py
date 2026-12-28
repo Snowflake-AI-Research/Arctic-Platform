@@ -304,7 +304,12 @@ def _resolve_moe_balance(config: dict, context: dict) -> float:
                 and (dp > 1 or _get_sequence_parallel_group() is not None)
             ):
                 raise ValueError("moe_balance_loss_coef > 0 with distributed token-mean requires batch_num_tokens")
-            if mode == "seq-mean-token-sum-norm" and dp > 1 and context.get("packed_loss_scale_factor") is None:
+            if (
+                mode == "seq-mean-token-sum-norm"
+                and dp > 1
+                and context.get("packed_loss_scale_factor") is None
+                and config.get("loss_scale_factor") is None
+            ):
                 raise ValueError(
                     "moe_balance_loss_coef > 0 with data-parallel seq-mean-token-sum-norm requires "
                     "the step-global packed_loss_scale_factor"
@@ -953,6 +958,10 @@ _GRPO_CONFIG_DEFAULTS: dict[str, Any] = {
     "dp_size": None,
     "batch_num_tokens": None,
     "global_batch_size": None,
+    # seq-mean-token-sum-norm's divisor (Dr-GRPO's constant). Unset: the packing pipeline's per-call
+    # packed_loss_scale_factor, which differs between calls and so confines the mode to one microbatch. A client
+    # constant is the same for every call of a step, so the sum splits across microbatches and requests.
+    "loss_scale_factor": None,
     "entropy_coeff": 0.0,
     "use_kl_loss": False,
     "kl_loss_coef": 0.001,
@@ -1261,9 +1270,17 @@ def _grpo_loss(
         prompt_group_ids=prompt_group_ids,
         prompt_token_counts=prompt_token_counts,
         sequence_loss_weights=sequence_loss_weights,
-        loss_scale_factor=context.get("packed_loss_scale_factor"),
-        **values,
+        **_with_loss_scale_factor(values, context),
     )
+
+
+def _with_loss_scale_factor(values: dict, context: dict) -> dict:
+    """``values`` with the seq-mean-token-sum-norm divisor resolved: the config constant when given, else the
+    packing pipeline's ``packed_loss_scale_factor``."""
+    resolved = dict(values)
+    if resolved.get("loss_scale_factor") is None:
+        resolved["loss_scale_factor"] = context.get("packed_loss_scale_factor")
+    return resolved
 
 
 # Objective-term contributions and token/sequence counts the ECHO path emits.
@@ -1413,12 +1430,14 @@ def _local_grpo_packed_loss_reduction(
             else local_mean_packed_loss_reduction(weights)
         )
     elif mode == "seq-mean-token-sum-norm":
-        if len(microbatches) > 1:
+        if len(microbatches) > 1 and config.get("loss_scale_factor") is None:
             raise ValueError(
                 "loss_agg_mode='seq-mean-token-sum-norm' does not declare a "
-                "split-invariant packed reduction; use one microbatch"
+                "split-invariant packed reduction; use one microbatch, or give the step-global constant "
+                "config.loss_scale_factor"
             )
-        weights = [_active_sequence_count(microbatches[0], masks[0])]
+        sp_group = _get_sequence_parallel_group()
+        weights = [_active_sequence_count(microbatch, mask, sp_group) for microbatch, mask in zip(microbatches, masks)]
         reduction = (
             additive_packed_loss_reduction(weights)
             if config.get("global_batch_size") is not None
