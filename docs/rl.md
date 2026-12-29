@@ -699,8 +699,9 @@ tokens (a row longer than the budget gets a call of its own, over it), and
 every shard gets the same number of calls, padded with zero-loss
 repeats. The budget is the job's `mb_spec.max_tokens_per_mb`
 (`training_config`, then `ds_worker_config`), else the request's
-`meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`), else
-none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
+`meta["max_token_len_per_gpu"]` (verl sends `ppo_max_token_len_per_gpu`; it is one GPU's share, so
+under sequence parallelism a call may hold `sp_size` times that many tokens, while `mb_spec.max_tokens_per_mb` is a
+whole-call count), else none: each shard then gets `gradient_accumulation_steps` token-balanced calls.
 The calls accumulate into the next `step()`, with no `engine.step()` between them (the microbatch loop steps between microbatches). A request with
 `zorro_train_enable`, an SFT loss, or a list of microbatches keeps the worker's
 `gradient_accumulation_steps` loop and ignores the token budget. A request's `max_token_len_per_gpu` therefore sets the number of calls, for a

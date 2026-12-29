@@ -360,7 +360,10 @@ class DeepSpeedWorker:
 
         zorro_train_enable = ds_worker_config.get("zorro_train_enable", False)
         self.dedup_actor_model_once_patcher = getattr(model, "_arctic_zorro_once_patcher", None)
-        self._call_plan = {"max_tokens_per_mb": _job_max_tokens_per_mb(job_config)}
+        self._call_plan = {
+            "max_tokens_per_mb": _job_max_tokens_per_mb(job_config),
+            "sequence_parallel_size": self.sp_size,
+        }
         if _prefix_sharing_flag(ds_worker_config):
             if zorro_train_enable:
                 raise ValueError("prefix_sharing replaces zorro_train_enable; set only one of them")

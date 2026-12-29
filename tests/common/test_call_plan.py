@@ -84,6 +84,16 @@ def test_budget_is_the_job_budget_then_the_request_budget_then_gas_calls():
             CallPlanSettings(gradient_accumulation_steps=steps, max_tokens_per_mb=4096)
 
 
+def test_a_sequence_parallel_job_scales_the_requests_per_gpu_budget_but_not_its_own():
+    assert call_budget(CallPlanSettings(sequence_parallel_size=2), {"max_token_len_per_gpu": 2048}) == (4096, 0)
+    assert call_budget(CallPlanSettings(sequence_parallel_size=1), {"max_token_len_per_gpu": 2048}) == (2048, 0)
+    assert call_budget(CallPlanSettings(max_tokens_per_mb=4096, sequence_parallel_size=4), {}) == (4096, 0)
+    assert call_budget(CallPlanSettings(sequence_parallel_size=2, gradient_accumulation_steps=3), {}) == (None, 3)
+    for bad in (0, 2.5):
+        with pytest.raises(ValueError, match="sequence_parallel_size must be a positive integer"):
+            CallPlanSettings(sequence_parallel_size=bad)
+
+
 def test_a_job_budget_that_overrides_gas_says_so(caplog):
     with caplog.at_level("WARNING", logger="arctic_platform.common.call_plan"):
         settings = CallPlanSettings(gradient_accumulation_steps=3, max_tokens_per_mb=2048)
