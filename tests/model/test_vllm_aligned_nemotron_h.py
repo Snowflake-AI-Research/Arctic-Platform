@@ -19,7 +19,7 @@ with its formula (the Mamba-2 kernels by a token-at-a-time scan), so the aligned
 match stock transformers Nemotron-H run one sequence at a time. That checks the projection split, the conv layout,
 the prefill/decode split with its state handoff, the gated norm, the router and experts, the attention and the
 residual carry. The gradient test checks that the fp32 recompute of the Mamba-2 layer and the stock experts give the
-stock model's gradient.
+stock model's gradient; on a GPU, mamba-ssm's packed backward is checked against that recompute.
 """
 
 from __future__ import annotations
@@ -300,6 +300,79 @@ def test_chunked_ssd_reference_is_the_scan():
     dt, A = F.softplus(torch.randn(L, H)), -torch.rand(H) - 0.1
     expected, _ = _scan(x, dt, A, B, C, torch.zeros(H), torch.zeros(H, P, N))
     torch.testing.assert_close(nemotron_h._ssd_reference(x, dt, A, B, C, chunk=4), expected, rtol=1e-5, atol=1e-5)
+
+
+def _mamba_core_inputs(device, dtype, conv_bias=True):
+    """A packed row of three sequences for the Mamba-2 core: its tensors, geometry, layout and output gradient."""
+    torch.manual_seed(0)
+    lengths, prompts = (300, 37, 131), (20, 5, 129)
+    g = types.SimpleNamespace(mamba_heads=8, mamba_head_dim=8, n_groups=2, state_size=16, conv_width=4, chunk_size=128,
+                              intermediate=64, conv_dim=128)  # fmt: skip
+    cu = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32, device=device)
+    trained = torch.cat([torch.arange(n) >= p - 1 for n, p in zip(lengths, prompts)]).to(device)
+    lay = nemotron_h.MambaLayout.build(cu, trained, chunk_size=g.chunk_size, conv_width=g.conv_width)
+    tokens = sum(lengths)
+    tensors = [torch.randn(tokens, g.conv_dim), torch.randn(tokens, g.mamba_heads) - 2,
+               0.3 * torch.randn(g.conv_dim, 1, g.conv_width), 0.1 * torch.randn(g.conv_dim) if conv_bias else None,
+               torch.log(torch.arange(1.0, g.mamba_heads + 1)), torch.randn(g.mamba_heads),
+               torch.randn(g.mamba_heads) - 2]  # fmt: skip
+    tensors = [t.to(device, dtype) if t is not None else None for t in tensors]
+    return tensors, g, lay, torch.randn(tokens, g.intermediate).to(device, dtype)
+
+
+def _fake_packed_kernels():
+    """causal-conv1d's and mamba-ssm's packed kernels as formulas, one sequence of ``seq_idx`` at a time."""
+
+    def conv1d(x, weight, bias, activation, seq_idx):
+        assert activation == "silu" and seq_idx.dtype == torch.int32 and x.stride(1) == 1, "channel-last"
+        spans = [x[:, :, (seq_idx[0] == seq).nonzero().flatten()] for seq in seq_idx[0].unique()]
+        return torch.cat([F.silu(F.conv1d(F.pad(span, (weight.shape[1] - 1, 0)), weight[:, None], bias,
+                                          groups=weight.shape[0])) for span in spans], dim=2)  # fmt: skip
+
+    def chunk_scan(x, dt, A, B, C, chunk_size, D, z, dt_bias, seq_idx, dt_softplus):
+        assert z is None and dt_softplus
+        heads = x.shape[2] // B.shape[2]
+        B, C = B.repeat_interleave(heads, dim=2), C.repeat_interleave(heads, dim=2)
+        out = []
+        for seq in seq_idx[0].unique():
+            i = (seq_idx[0] == seq).nonzero().flatten()
+            y = nemotron_h._ssd_reference(x[0, i], F.softplus(dt[0, i] + dt_bias), A, B[0, i], C[0, i], chunk_size)
+            out.append(y + x[0, i] * D[:, None])
+        return torch.cat(out)[None]
+
+    return conv1d, chunk_scan
+
+
+@pytest.mark.parametrize("conv_bias", [True, False])
+def test_packed_mamba_backward_is_the_per_sequence_backward(conv_bias):
+    tensors, g, lay, grad = _mamba_core_inputs("cpu", torch.float32, conv_bias)
+    want = nemotron_h._mamba_core_backward_per_sequence(tensors, grad, g, lay)
+    leaves = [t.clone().requires_grad_(True) if t is not None else None for t in tensors]
+    y = nemotron_h._mamba_core_packed(_fake_packed_kernels(), *leaves, g, lay.seq_cu)
+    y.backward(grad)
+    for leaf, expected in zip(leaves, want):
+        assert (leaf is None) == (expected is None)
+        if leaf is not None:
+            torch.testing.assert_close(leaf.grad, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_mamba_ssm_backward_is_the_per_sequence_backward_on_a_gpu(monkeypatch):
+    pytest.importorskip("mamba_ssm")
+    pytest.importorskip("causal_conv1d")
+    tensors, g, lay, grad = _mamba_core_inputs("cuda", torch.bfloat16)
+    want = nemotron_h._mamba_core_backward_per_sequence(tensors, grad, g, lay)
+
+    def refuse(*args):
+        raise AssertionError("the per-sequence backward ran with mamba-ssm installed")
+
+    monkeypatch.setattr(nemotron_h, "_mamba_core_backward_per_sequence", refuse)
+    monkeypatch.setattr(nemotron_h, "_mamba_core_kernel", lambda xbc, *args: torch.zeros_like(grad))
+    leaves = [t.clone().requires_grad_(True) for t in tensors]
+    nemotron_h._MambaCore.apply(*leaves, g, lay).backward(grad)
+    for name, leaf, expected in zip(("xbc", "dt", "conv_weight", "conv_bias", "A_log", "D", "dt_bias"), leaves, want):
+        error = (leaf.grad.float() - expected.float()).norm() / expected.float().norm()
+        assert leaf.grad.dtype == torch.bfloat16 and error < 1e-2, (name, float(error))
 
 
 def test_aligned_logprobs_match_stock_per_sequence(fake_vllm):

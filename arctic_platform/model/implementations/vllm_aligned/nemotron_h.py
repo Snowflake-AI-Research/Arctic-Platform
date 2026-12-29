@@ -43,6 +43,8 @@ was prefilled, the rest decoded.
 
 from __future__ import annotations
 
+import functools
+import logging
 import math
 import types
 from dataclasses import dataclass
@@ -52,6 +54,8 @@ import torch
 import torch.nn.functional as F
 
 from arctic_platform.model.implementations.vllm_aligned import ops
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_MODEL_TYPES = frozenset({"nemotron_h"})
 LOSS_MASK_KWARG = "vllm_aligned_loss_mask"
@@ -325,8 +329,43 @@ def _mamba_core_reference(xbc, dt, conv_weight, conv_bias, A_log, D, dt_bias, g:
     return y.reshape(-1, g.intermediate)
 
 
+@functools.lru_cache(maxsize=None)
+def _packed_mamba_kernels():
+    """causal-conv1d's and mamba-ssm's differentiable kernels, or ``None`` where either is not installed."""
+    try:
+        from causal_conv1d import causal_conv1d_fn
+        from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+    except (ImportError, OSError) as error:
+        logger.warning("Nemotron-H matching: the Mamba-2 backward runs one sequence at a time, which is slower; it needs"
+                       " the causal-conv1d and mamba-ssm packages (%s)", error)  # fmt: skip
+        return None
+    return causal_conv1d_fn, mamba_chunk_scan_combined
+
+
+def _mamba_core_packed(kernels, xbc, dt, conv_weight, conv_bias, A_log, D, dt_bias, g: _Geometry, seq_cu):
+    """:func:`_mamba_core_reference` for a whole packed row, by the kernels stock transformers trains with. They run on
+    fp32 inputs, and ``seq_idx`` keeps the sequences apart."""
+    causal_conv1d_fn, chunk_scan = kernels
+    H, P, G, N = g.mamba_heads, g.mamba_head_dim, g.n_groups, g.state_size
+    lengths = seq_cu.diff().long()
+    seq_idx = torch.repeat_interleave(torch.arange(lengths.numel(), dtype=torch.int32, device=lengths.device), lengths)
+    seq_idx = seq_idx[None].contiguous()
+    bias = conv_bias.float() if conv_bias is not None else None
+    # Transposed without a copy: the conv kernel takes seq_idx only for channel-last inputs.
+    conv = causal_conv1d_fn(xbc.float()[None].transpose(1, 2), conv_weight.reshape(g.conv_dim, g.conv_width).float(),
+                            bias, activation="silu", seq_idx=seq_idx)  # fmt: skip
+    x, B, C = conv.transpose(1, 2).split((g.intermediate, G * N, G * N), dim=-1)
+    tokens = xbc.shape[0]
+    y = chunk_scan(x.reshape(1, tokens, H, P).contiguous(), dt.float()[None].contiguous(), -torch.exp(A_log.float()),
+                   B.reshape(1, tokens, G, N).contiguous(), C.reshape(1, tokens, G, N).contiguous(),
+                   chunk_size=g.chunk_size, D=D.float(), z=None, dt_bias=dt_bias.float(), seq_idx=seq_idx,
+                   dt_softplus=True)  # fmt: skip
+    return y.reshape(tokens, g.intermediate)
+
+
 class _MambaCore(torch.autograd.Function):
-    """vLLM's prefill + decode kernels forward; the backward recomputes each sequence in fp32 and differentiates."""
+    """vLLM's prefill + decode kernels forward. The backward recomputes the layer in fp32 and differentiates that: the
+    whole packed row at once with mamba-ssm's kernels, or one sequence at a time in torch ops without them."""
 
     @staticmethod
     def forward(ctx, xbc, dt, conv_weight, conv_bias, A_log, D, dt_bias, g, lay):
@@ -336,30 +375,42 @@ class _MambaCore(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        xbc, dt, conv_weight, conv_bias, A_log, D, dt_bias = ctx.saved_tensors
-        g, lay = ctx.g, ctx.lay
-        params = [t.detach().requires_grad_(True) if t is not None else None
-                  for t in (conv_weight, conv_bias, A_log, D, dt_bias)]  # fmt: skip
-        grads = [torch.zeros_like(t, dtype=torch.float32) if t is not None else None for t in params]
-        grad_xbc, grad_dt = torch.zeros_like(xbc), torch.zeros_like(dt)
-        bounds = lay.seq_cu.tolist()
-        for start, end in zip(bounds[:-1], bounds[1:]):
-            with torch.enable_grad():
-                x_s = xbc[start:end].detach().requires_grad_(True)
-                dt_s = dt[start:end].detach().requires_grad_(True)
-                prev = lay.prev_index[start:end] - start
-                prev = torch.where(prev >= 0, prev, torch.full_like(prev, -1))
-                y = _mamba_core_reference(x_s, dt_s, *params, g, prev)
-                inputs = [x_s, dt_s] + [t for t in params if t is not None]
-                outs = torch.autograd.grad(y, inputs, grad_out[start:end].float())
-            grad_xbc[start:end] = outs[0].to(xbc.dtype)
-            grad_dt[start:end] = outs[1].to(dt.dtype)
-            it = iter(outs[2:])
-            for i, t in enumerate(params):
-                if t is not None:
-                    grads[i] += next(it).float()
-        cast = [g_.to(t.dtype) if t is not None else None for g_, t in zip(grads, params)]
-        return (grad_xbc, grad_dt, *cast, None, None)
+        tensors, g, lay = ctx.saved_tensors, ctx.g, ctx.lay
+        kernels = _packed_mamba_kernels() if grad_out.is_cuda else None
+        if kernels is None:
+            return (*_mamba_core_backward_per_sequence(tensors, grad_out, g, lay), None, None)
+        with torch.enable_grad():
+            leaves = [t.detach().requires_grad_(True) if t is not None else None for t in tensors]
+            y = _mamba_core_packed(kernels, *leaves, g, lay.seq_cu)
+            grads = iter(torch.autograd.grad(y, [t for t in leaves if t is not None], grad_out.to(y.dtype)))
+        return (*(next(grads).to(t.dtype) if t is not None else None for t in tensors), None, None)
+
+
+def _mamba_core_backward_per_sequence(tensors, grad_out, g: _Geometry, lay: MambaLayout) -> tuple:
+    xbc, dt, conv_weight, conv_bias, A_log, D, dt_bias = tensors
+    params: list[Any] = [t.detach().requires_grad_(True) if t is not None else None
+                         for t in (conv_weight, conv_bias, A_log, D, dt_bias)]  # fmt: skip
+    grads: list[Any] = [torch.zeros_like(t, dtype=torch.float32) if t is not None else None for t in params]
+    grad_xbc, grad_dt = torch.zeros_like(xbc), torch.zeros_like(dt)
+    weight, bias, a_log, skip, dt_b = params
+    bounds = lay.seq_cu.tolist()
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        with torch.enable_grad():
+            x_s = xbc[start:end].detach().requires_grad_(True)
+            dt_s = dt[start:end].detach().requires_grad_(True)
+            prev = lay.prev_index[start:end] - start
+            prev = torch.where(prev >= 0, prev, torch.full_like(prev, -1))
+            y = _mamba_core_reference(x_s, dt_s, weight, bias, a_log, skip, dt_b, g, prev)
+            inputs = [x_s, dt_s] + [t for t in params if t is not None]
+            outs = torch.autograd.grad(y, inputs, grad_out[start:end].float())
+        grad_xbc[start:end] = outs[0].to(xbc.dtype)
+        grad_dt[start:end] = outs[1].to(dt.dtype)
+        it = iter(outs[2:])
+        for i, t in enumerate(params):
+            if t is not None:
+                grads[i] += next(it).float()
+    cast = [g_.to(t.dtype) if t is not None else None for g_, t in zip(grads, params)]
+    return (grad_xbc, grad_dt, *cast)
 
 
 def _gated_norm_kernel(y: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, groups: int, eps: float):
