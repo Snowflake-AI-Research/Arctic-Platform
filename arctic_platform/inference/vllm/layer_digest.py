@@ -284,7 +284,7 @@ def ensure_layer_digest() -> None:
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
-    from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
+    from vllm.models.glm5next.nvidia.sparse_indexer import SparseAttnIndexerKpool
     from vllm.v1.attention.backends.mla.flashattn_mla_sparse import FlashAttnMLASparseImpl
 
     original_indexer = SparseAttnIndexerKpool.forward_cuda

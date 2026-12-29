@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import pytest
 import torch
 
@@ -471,6 +473,33 @@ def test_tensor_parallel_check_needs_whole_heads_and_fp8_blocks():
         check_tensor_parallel(config, 8)
     with pytest.raises(ValueError, match="linear_num_heads"):
         check_tensor_parallel(types.SimpleNamespace(**{**vars(config), "linear_num_heads": 6}), 4)
+    check_tensor_parallel(config, 8, fp8=False)  # bf16 weights split anywhere
+    with pytest.raises(ValueError, match="moe_intermediate_size"):
+        check_tensor_parallel(types.SimpleNamespace(**{**vars(config), "moe_intermediate_size": 1540}), 8, fp8=False)
+
+
+def test_bf16_mlp_partials_are_the_ranks_shards_of_the_merged_weights(monkeypatch):
+    import types
+
+    import torch
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    def swiglu(x, limit):
+        gate, up = x.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+
+    monkeypatch.setattr(glm5_next, "_linear", torch.nn.functional.linear)
+    monkeypatch.setattr(glm5_next, "silu_and_mul_with_clamp", swiglu)
+    torch.manual_seed(0)
+    x, gate, up, down = torch.randn(5, 12), torch.randn(40, 12), torch.randn(40, 12), torch.randn(12, 40)
+    whole = swiglu(torch.nn.functional.linear(x, torch.cat([gate, up])), 2.0) @ down.t()
+    ffn = types.SimpleNamespace(w1=gate, w3=up, w2=down)  # no block scales: a bf16 checkpoint
+    partials = glm5_next.shared_expert_partials(ffn, x, 2.0, tp=4)
+    assert len(partials) == 4 and torch.allclose(sum(partials), whole, atol=1e-5)
+    dense = types.SimpleNamespace(gate_proj=types.SimpleNamespace(weight=gate), up_proj=types.SimpleNamespace(weight=up),
+                                  down_proj=types.SimpleNamespace(weight=down), swiglu_limit=2.0)  # fmt: skip
+    assert torch.allclose(glm5_next.dense_mlp(dense, x, tp=2), whole, atol=1e-5)
 
 
 def test_kda_rank_weights_are_vllm_tensor_parallel_shards():
@@ -590,6 +619,30 @@ def test_kda_steps_resume_from_the_providers_state_and_run_one_token_chunks_as_d
     ]
 
 
+@pytest.mark.parametrize("decoded", [2, 5, 8])
+def test_a_span_resuming_at_its_providers_decode_run_end_starts_from_the_runs_last_inputs(decoded):
+    """The provider decodes ``decoded`` tokens beside a span decoding 8 (the call's length bucket); a span resuming at
+    the end of that decode run convolves the provider's last inputs, as the exact backward's reference does."""
+    pytest.importorskip("vllm.model_executor.layers.mamba.ops.causal_conv1d")
+    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("vLLM's conv kernels are Triton: run on a GPU or with TRITON_INTERPRET=1")
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_conv_kernel
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_steps_layout
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next_backward import ref_causal_conv_silu
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    end = 4 + decoded
+    spans = [(0, [(False, 0, 4), (True, 4, end)], None),
+             (end, [(False, 0, 4), (True, 4, 12)], None),
+             (end + 12, [(False, 0, 3)], (0, end))]  # fmt: skip
+    layout = _kda_steps_layout(spans, device)
+    torch.manual_seed(0)
+    qkv, weight = torch.randn(end + 15, 6, device=device), torch.randn(6, 4, device=device)
+    cu = torch.tensor([0, end, end + 12, end + 15], device=device)
+    out = _kda_conv_kernel(qkv, weight, layout=layout)
+    assert torch.allclose(out, ref_causal_conv_silu(qkv, weight, cu, layout=layout), atol=1e-5)
+
+
 def test_turn_layout_reads_cached_pages_from_their_writer_and_resumes_its_state():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import plan_block_size
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import turn_layout
@@ -619,3 +672,51 @@ def test_turn_layout_reads_cached_pages_from_their_writer_and_resumes_its_state(
         (False, [10, 11, 12], [0, 3], [2], [True], [(2, (0, 8))], []),
         (True, [13], [0, 1], [2], [True], [], []),
     ]
+
+
+def test_flashkda_call_names_the_kernels_arguments():
+    """The trainer passes FlashKDA's sequence and state tensors by name; they moved in vLLM 0.35's signature."""
+    import inspect
+    import re
+
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm._flashkda_C")
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    names = {a.name for a in torch.ops._flashkda_C.fwd.default._schema.arguments}
+    call = inspect.getsource(glm5_next._kda_core_kernel).split("_flashkda_C.fwd(", 1)[1].split("# fmt", 1)[0]
+    passed = set(re.findall(r"(\w+)=", call))
+    assert passed == {"cu_seqlens", "initial_state", "final_state"} and passed <= names
+
+
+def test_hc_contract_adds_the_streams_in_the_samplers_order():
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import hc_contract
+
+    # In fp32, 2^24 absorbs a 1: (s0 + s2) + (s1 + s3) keeps the small streams' sum, s0 + s1 + s2 + s3 loses it.
+    streams = torch.tensor([2.0**24, 1.0, -(2.0**24), 1.0]).view(1, 4, 1).requires_grad_(True)
+    out = hc_contract(streams)
+    assert out.item() == 0.5
+    out.sum().backward()
+    assert torch.equal(streams.grad, torch.full_like(streams, 0.25))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="vLLM's batch-invariant mean is a CUDA kernel")
+def test_hc_contract_has_the_batch_invariant_means_bits():
+    batch_invariant = pytest.importorskip("vllm.model_executor.determinism.batch_invariant")
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import hc_contract
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    scale = torch.exp2(torch.randint(-12, 13, (2048, 4, 1024), device="cuda", generator=gen).float())
+    streams = (torch.randn(scale.shape, device="cuda", generator=gen) * scale).bfloat16()
+    expected = batch_invariant.mean_batch_invariant(streams, [1])
+    assert torch.equal(hc_contract(streams), expected)
+    assert not torch.equal(streams.mean(dim=1), expected)  # the case is one that Tensor.mean rounds differently
+
+
+def test_aligned_switches_take_the_aligned_forwards_variables_only():
+    from arctic_platform.model.loaders.flash_moe import Glm5NextOptions
+
+    switches = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "16"}
+    assert Glm5NextOptions.model_validate({"vllm_aligned_env": switches}).vllm_aligned_env == switches
+    with pytest.raises(ValueError, match="NCCL_ALGO"):
+        Glm5NextOptions.model_validate({"vllm_aligned_env": {"NCCL_ALGO": "Ring"}})

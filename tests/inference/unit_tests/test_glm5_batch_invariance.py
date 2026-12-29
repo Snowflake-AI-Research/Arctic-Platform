@@ -81,6 +81,58 @@ def test_deterministic_topk_breaks_ties_by_column_and_orders_descending():
     assert torch.equal(a.sort(dim=-1, descending=True).values, a)
 
 
+def test_indexer_topk_covers_both_entry_points_of_vllms_selector():
+    import inspect
+
+    import pytest
+    import torch
+
+    pytest.importorskip("vllm")
+    from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+    from vllm.models.glm5next.nvidia import sparse_indexer
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    original = sparse_indexer.get_indexer_topk
+    kernel_calls = []
+
+    class Kernel:
+        def forward_prefill(self, logits, row_starts, row_ends, topk_indices, topk_tokens):
+            kernel_calls.append(row_starts)
+            topk_indices.fill_(-1)
+
+    sparse_indexer.get_indexer_topk = lambda backend: Kernel()
+    try:
+        glm5_batch_invariance._deterministic_indexer_topk()
+        topk = sparse_indexer.get_indexer_topk("auto")
+    finally:
+        sparse_indexer.get_indexer_topk = original
+    logits = torch.tensor([[1.0, 3.0, 3.0, 9.0], [2.0, 0.0, 5.0, 5.0]])  # row 0 holds 3 keys: 9.0 is not one
+    ends = torch.tensor([3, 4], dtype=torch.int32)
+    prefill, decode = torch.empty(2, 2, dtype=torch.int32), torch.empty(2, 2, dtype=torch.int32)
+    topk.forward_prefill(logits, None, ends, prefill, 2)
+    topk(logits, ends[:, None], 1, decode, 2, 4)
+    assert prefill.tolist() == decode.tolist() == [[2, 1], [3, 2]]
+    assert kernel_calls == [None]
+    methods = {"forward_prefill": SparseIndexerTopk.forward_prefill, "__call__": SparseIndexerTopk.forward}
+    for name, vllm_method in methods.items():
+        ours = list(inspect.signature(getattr(type(topk), name)).parameters)
+        assert ours == list(inspect.signature(vllm_method).parameters), name
+
+
+def test_shardq_is_off_for_the_sparse_attention_backend(monkeypatch):
+    import pytest
+
+    pytest.importorskip("vllm")
+    from vllm.v1.attention.backends.mla.flashattn_mla_sparse import FlashAttnMLASparseImpl
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    monkeypatch.setattr(FlashAttnMLASparseImpl, "supports_shardq", True)  # raises if vLLM renames the switch
+    glm5_batch_invariance._no_shardq()
+    assert FlashAttnMLASparseImpl.supports_shardq is False
+
+
 def test_indexer_head_weights_use_the_batch_invariant_matmul(monkeypatch):
     import sys
     import types
@@ -306,8 +358,10 @@ def test_block_fp8_moe_takes_one_fixed_config_at_every_batch_size(monkeypatch):
     configs = [fused_moe.get_default_config(m, 256, 512, 4096, 8, "fp8_w8a8", [128, 128]) for m in (1, 37, 4096)]
     assert configs == [glm5_batch_invariance.FP8_BLOCK_MOE_CONFIG] * 3
     assert configs[0] is not glm5_batch_invariance.FP8_BLOCK_MOE_CONFIG
-    assert fused_moe.get_default_config(7, 256, 512, 4096, 8, None) == {"BLOCK_SIZE_M": 7}
+    bf16 = [fused_moe.get_default_config(m, 256, 512, 4096, 8, None) for m in (1, 37, 4096)]
+    assert bf16 == [glm5_batch_invariance.BF16_MOE_CONFIG] * 3
     assert fused_moe.get_default_config(7, 256, 512, 4096, 8, "fp8_w8a8", None) == {"BLOCK_SIZE_M": 7}
+    assert fused_moe.get_default_config(7, 256, 512, 4096, 8, "int8_w8a16", None) == {"BLOCK_SIZE_M": 7}
 
 
 def test_prefill_chunks_end_at_whole_kpools(monkeypatch):
@@ -369,14 +423,23 @@ def test_kda_prefill_checkpoints_are_off_and_narrowed_to_a_mixed_steps_prefills(
     assert narrowed.offsets == [5, 7] and narrowed.request_rows.tolist() == [2, 3] and narrowed.block_cols is None
     assert glm5_batch_invariance._prefill_checkpoint(None, 2) is None
 
-    @dataclasses.dataclass
+    @dataclasses.dataclass(frozen=True)
     class Spec:
         num_prefill_checkpoint_blocks: int = 1
         prefill_checkpoint_alignment: int | None = 64
 
+    # vLLM 0.35: a layer's config holds its cache manager's config, whose params carry the checkpoint settings.
+    @dataclasses.dataclass(frozen=True)
+    class Manager:
+        params: Spec = Spec()
+
+    @dataclasses.dataclass(frozen=True)
+    class Layer:
+        manager_config: Manager = Manager()
+
     class Glm5NextLinearAttention:
-        def get_kv_cache_spec(self, vllm_config):
-            return Spec()
+        def get_kv_cache_config(self, vllm_config):
+            return Layer()
 
     module = types.ModuleType("vllm.models.glm5next.common.kda")
     module.Glm5NextLinearAttention = Glm5NextLinearAttention
@@ -384,4 +447,111 @@ def test_kda_prefill_checkpoints_are_off_and_narrowed_to_a_mixed_steps_prefills(
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.models.glm5next.common.kda", module)
     glm5_batch_invariance._no_kda_prefill_checkpoints()
-    assert Glm5NextLinearAttention().get_kv_cache_spec(None) == Spec(0, None)
+    assert Glm5NextLinearAttention().get_kv_cache_config(None) == Layer(Manager(Spec(0, None)))
+
+
+def test_kda_decode_gets_contiguous_qkv_whatever_the_projection_width(monkeypatch):
+    import pytest
+    import torch
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    kda = pytest.importorskip("vllm.models.glm5next.common.kda")
+    seen = {}
+
+    def kernel(**kwargs):
+        seen.update({name: kwargs[name].stride() for name in ("q", "k", "v")})
+        return kwargs["q"]
+
+    monkeypatch.setattr(kda, "fused_recurrent_kda", kernel)
+    glm5_batch_invariance._contiguous_kda_decode_inputs()
+    heads, dim = 8, 128  # GLM-5.3-Flash at TP 8: the merged projection's rows are 3336 wide, not a multiple of 16
+    merged = torch.randn(5, 3 * heads * dim + heads + 256)
+    q, k, v = (part.view(1, 5, heads, dim) for part in merged[:, : 3 * heads * dim].split(heads * dim, dim=1))
+    assert q.stride(1) == 3336
+    out = kda.fused_recurrent_kda(q=q, k=k, v=v)
+    assert seen == dict.fromkeys(("q", "k", "v"), (5 * heads * dim, heads * dim, dim, 1))
+    assert torch.equal(out, q)
+
+
+def test_hc_contract_as_elementwise_adds_has_the_batch_invariant_means_bits(monkeypatch):
+    import pytest
+    import torch
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    mhc = pytest.importorskip("vllm.model_executor.layers.mhc")
+    model = pytest.importorskip("vllm.models.glm5next.common.model")
+    batch_invariant = pytest.importorskip("vllm.model_executor.determinism.batch_invariant")
+    if not torch.cuda.is_available():
+        pytest.skip("vLLM's batch-invariant mean is a CUDA kernel")
+    calls = []
+    monkeypatch.setattr(mhc, "hc_contract", lambda x, n: calls.append(1))
+    monkeypatch.setattr(model, "hc_contract", mhc.hc_contract)
+    glm5_batch_invariance._elementwise_hc_contract()
+    x = (torch.randn(300, 4, 512, device="cuda") * torch.exp2(torch.randint(-30, 10, (300, 4, 512), device="cuda"))).bfloat16()
+    assert torch.equal(model.hc_contract(x, 4), batch_invariant.mean_batch_invariant(x, [1]))
+    assert not calls  # the start-up comparison passed, so vLLM's mean is not used
+
+
+def test_mhc_split_count_defaults_to_one_and_rejects_what_the_kernels_do_not_compile(monkeypatch):
+    import pytest
+
+    from arctic_platform.inference.vllm.glm5_batch_invariance import MHC_SPLIT_BUCKETS
+    from arctic_platform.inference.vllm.glm5_batch_invariance import fixed_splits
+
+    monkeypatch.delenv("ARCTIC_TEST_SPLITS", raising=False)
+    assert fixed_splits("ARCTIC_TEST_SPLITS", MHC_SPLIT_BUCKETS) == 1
+    monkeypatch.setenv("ARCTIC_TEST_SPLITS", "16")
+    assert fixed_splits("ARCTIC_TEST_SPLITS", MHC_SPLIT_BUCKETS) == 16
+    for bad in ("8", "0"):
+        monkeypatch.setenv("ARCTIC_TEST_SPLITS", bad)
+        with pytest.raises(ValueError):
+            fixed_splits("ARCTIC_TEST_SPLITS", MHC_SPLIT_BUCKETS)
+
+
+def _needs_cuda():
+    import pytest
+    import torch
+
+    pytest.importorskip("vllm")
+    if not torch.cuda.is_available():
+        pytest.skip("Triton and cuBLASLt kernels need a GPU")
+
+
+def test_fused_router_picks_the_compositions_experts_and_weights_and_drops_padding(monkeypatch):
+    import torch
+
+    from arctic_platform.inference.vllm.glm5_batch_invariance import grouped_topk
+
+    _needs_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn(3001, 288, device="cuda", generator=gen)
+    bias = torch.randn(288, device="cuda", generator=gen) * 0.1
+    padding = torch.arange(3001, device="cuda") % 7 == 0
+    kwargs = dict(topk=8, renormalize=True, num_expert_group=1, topk_group=1, scoring_func="sigmoid",
+                  routed_scaling_factor=2.5, e_score_correction_bias=bias, is_padding=padding)  # fmt: skip
+    monkeypatch.delenv("ARCTIC_GLM5_FUSED_ROUTER", raising=False)
+    weights, ids = grouped_topk(None, logits, **kwargs)
+    monkeypatch.setenv("ARCTIC_GLM5_FUSED_ROUTER", "1")
+    fused_weights, fused_ids = grouped_topk(None, logits, **kwargs)
+    assert torch.equal(fused_ids, ids) and torch.equal(fused_weights, weights)
+    assert (fused_ids[padding] == -1).all() and (fused_weights[padding] == 0).all()
+
+
+def test_triton_topk_keys_select_what_the_composition_selects(monkeypatch):
+    import torch
+
+    from arctic_platform.inference.vllm.glm5_batch_invariance import deterministic_topk
+
+    _needs_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = (torch.randn(513, 2050, device="cuda", generator=gen) * 4).round() / 4  # many ties
+    starts = torch.randint(0, 40, (513,), device="cuda", generator=gen)
+    ends = starts + torch.randint(0, 2000, (513,), device="cuda", generator=gen)
+    out = [torch.empty(513, 512, dtype=torch.int32, device="cuda") for _ in range(2)]
+    monkeypatch.delenv("ARCTIC_GLM5_TRITON_TOPK", raising=False)
+    deterministic_topk(logits, starts, ends, 512, out[0])
+    monkeypatch.setenv("ARCTIC_GLM5_TRITON_TOPK", "1")
+    deterministic_topk(logits, starts, ends, 512, out[1])
+    assert torch.equal(out[0], out[1])
