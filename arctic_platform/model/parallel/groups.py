@@ -23,6 +23,7 @@ for sequence parallelism with expert parallelism off; the Liger adapter stays wi
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from types import SimpleNamespace
 from typing import Any
@@ -168,6 +169,27 @@ def _register_ulysses(
         ulysses_mod.UlyssesSPAttentionHF = original
 
 
+@contextlib.contextmanager
+def _reuse_initialized_sequence_parallel_groups(sp_size: int):
+    """Let Ulysses registration adopt sequence-parallel groups ``setup_parallel_groups`` already built.
+
+    DeepSpeed's registration builds its own groups and asserts none exist, but a worker creates them first so the
+    expert-parallel topology can see them. While they exist, registration keeps them instead of building a second set.
+    """
+    if sp_mpu._SEQUENCE_PARALLEL_GROUP is None:
+        yield
+        return
+    built = sp_mpu.get_sequence_parallel_world_size()
+    if built != sp_size:
+        raise RuntimeError(f"sequence-parallel groups of size {built} already exist; Ulysses needs sp_size={sp_size}")
+    original = sp_mpu.initialize_sequence_parallel
+    sp_mpu.initialize_sequence_parallel = lambda sequence_parallel_size: None
+    try:
+        yield
+    finally:
+        sp_mpu.initialize_sequence_parallel = original
+
+
 def register_hf_ulysses(
     model_name_or_path: Any,
     *,
@@ -194,13 +216,14 @@ def register_hf_ulysses(
     heterogeneous = bool(getattr(holder, "per_layer_attention", False))
     if heterogeneous:
         _validate_per_layer_kv_heads(holder.config, sp_size)
-    provider_mpu = _register_ulysses(
-        holder,
-        core_attn_implementation=core_attn_implementation,
-        sp_size=sp_size,
-        micro_batch_size=micro_batch_size,
-        heterogeneous=heterogeneous,
-    )
+    with _reuse_initialized_sequence_parallel_groups(sp_size):
+        provider_mpu = _register_ulysses(
+            holder,
+            core_attn_implementation=core_attn_implementation,
+            sp_size=sp_size,
+            micro_batch_size=micro_batch_size,
+            heterogeneous=heterogeneous,
+        )
     if provider_mpu is None:
         raise RuntimeError(
             f"DeepSpeed UlyssesSPAttentionHF registration returned no sequence-parallel MPU for sp_size={sp_size}"

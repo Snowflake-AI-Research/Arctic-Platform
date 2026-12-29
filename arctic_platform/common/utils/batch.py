@@ -487,8 +487,6 @@ def _split_batch(
     if dp_size > 1:
         _refuse_media_split(batch_data)
     meta_data.update(dp_size=dp_size)
-    if call_plan is not None and resolve_parallelism_degree(sp_size, "sp_size") > 1:
-        raise ValueError("planned model calls are not supported with sequence parallelism (sp_size > 1)")
     # The server and worker route on ``is True`` while run_pipeline branches on truthiness, so only a bool agrees.
     zorro_train_enable = meta_data.get("zorro_train_enable")
     if zorro_train_enable is not None and not isinstance(zorro_train_enable, bool):

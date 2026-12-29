@@ -433,6 +433,7 @@ def _cpu_worker(engine):
     worker.rank = 0
     worker.world_size = 1
     worker.sp_size = 1
+    worker.sp_group = None
     worker.engine = engine
     worker._device = torch.device("cpu")
     worker.cpu_device = torch.device("cpu")

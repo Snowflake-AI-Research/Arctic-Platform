@@ -135,15 +135,20 @@ def _weight_norms_agree(training: float, sampling: float) -> bool:
     return abs(training - sampling) / max(training, sampling) <= _WEIGHT_NORM_RTOL
 
 
-def _check_request_action_masks(request: dict, loss_object: object | None, job_info: dict) -> None:
-    """Refuse the whole request's ``action_masks`` once, before it is split across the workers."""
+def _check_request_action_masks(
+    request: dict, loss_object: object | None, job_info: dict, *, plans_calls: bool = False
+) -> None:
+    """Refuse the whole request's ``action_masks`` once, before it is split across the workers.
+
+    A sequence-parallel job takes them only when its workers run planned calls (``plans_calls``).
+    """
     from arctic_platform.rl.processors.pipeline import check_request_action_masks
 
     check_request_action_masks(
         request,
         loss_object=loss_object,
         applies_action_masks=job_info.get("applies_action_masks", False),
-        sequence_parallel=resolve_parallelism_degree(job_info.get("sp_size"), "sp_size") > 1,
+        sequence_parallel=resolve_parallelism_degree(job_info.get("sp_size"), "sp_size") > 1 and not plans_calls,
     )
 
 
@@ -1014,13 +1019,16 @@ class ArcticRLRayServer:
         settings = info["call_plan_settings"]
         return None if settings is None else CallPlanSettings(**settings)
 
-    async def _request_call_plan(self, job_id: int, workers: list[Any], batch: dict, loss_object, *, sp_size: int = 1):
-        """The settings to plan one request's calls with; ``None`` for an SFT request or a sequence-parallel job."""
+    async def _request_call_plan(self, job_id: int, workers: list[Any], batch: dict, loss_object):
+        """The settings to plan one request's calls with; ``None`` for an SFT request or a job that plans none.
+
+        A sequence-parallel job plans only when its workers run planned calls (they report no settings otherwise).
+        """
         from arctic_platform.sft.processor import takes_sft_pipeline
 
         processing = batch.get("processing")
         loss_fn = processing.get("loss_fn") if isinstance(processing, dict) else None
-        if sp_size > 1 or takes_sft_pipeline(loss_fn, loss_object):
+        if takes_sft_pipeline(loss_fn, loss_object):
             return None
         return await self._call_plan_settings(job_id, workers)
 
@@ -1047,16 +1055,18 @@ class ArcticRLRayServer:
 
     async def _split_model_batch(self, batch: dict, workers, *, sp_size: int, backward: bool, call_plan=None):
         worker_sp_info = None
+        planned = call_plan is not None
         if sp_size > 1:
-            _, _, meta, processing = unpack_batch(batch)
-            validate_sequence_parallel_grpo(meta, processing, backward=backward)
+            if not planned:
+                _, _, meta, processing = unpack_batch(batch)
+                validate_sequence_parallel_grpo(meta, processing, backward=backward)
             worker_sp_info = await asyncio.gather(*[worker.get_sequence_parallel_info.remote() for worker in workers])
 
         def split_and_validate():
             shards, reorder = ray_split_batch(
                 batch, len(workers), sp_size=sp_size, call_plan=call_plan, worker_sp_info=worker_sp_info
             )
-            if worker_sp_info is not None:
+            if worker_sp_info is not None and not planned:
                 from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_microbatches
 
                 groups = set()
@@ -1122,10 +1132,11 @@ class ArcticRLRayServer:
         # timers.stop_and_print_elapsed(tname)
 
         loss_object = prepare_request_loss(batch)
-        _check_request_action_masks(batch, loss_object, self.jobs[job_id])
+        plans_calls = await self._call_plan_settings(job_id, workers) is not None
+        _check_request_action_masks(batch, loss_object, self.jobs[job_id], plans_calls=plans_calls)
         tname = timers.start("xyz fwd_bwd: ray_split_batch")
         sp_size = resolve_parallelism_degree(self.jobs[job_id].get("sp_size"), "sp_size")
-        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object, sp_size=sp_size)
+        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
             batch, workers, sp_size=sp_size, backward=True, call_plan=call_plan
         )
@@ -1208,9 +1219,10 @@ class ArcticRLRayServer:
             raise ValueError(f"Job {job_id} ({job_type}) has no DeepSpeed workers")
 
         loss_object = prepare_request_loss(batch)
-        _check_request_action_masks(batch, loss_object, info)
+        plans_calls = await self._call_plan_settings(job_id, workers) is not None
+        _check_request_action_masks(batch, loss_object, info, plans_calls=plans_calls)
         sp_size = resolve_parallelism_degree(info.get("sp_size"), "sp_size")
-        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object, sp_size=sp_size)
+        call_plan = await self._request_call_plan(job_id, workers, batch, loss_object)
         shards, reorder_indices, worker_sp_info = await self._split_model_batch(
             batch, workers, sp_size=sp_size, backward=False, call_plan=call_plan
         )

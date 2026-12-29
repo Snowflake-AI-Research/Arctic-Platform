@@ -62,6 +62,9 @@ class CallPlanSettings:
     # A shared root's length must be a multiple of ``prefix_chunk`` (GatedDeltaNet) and at least ``min_shared``.
     prefix_chunk: Optional[int] = None
     min_shared: int = 1
+    # Ulysses ranks per call: each holds a window of ``1 / sequence_parallel_size`` of a call, so a request's
+    # per-GPU token budget buys that many times as many call tokens.
+    sequence_parallel_size: int = 1
 
     def __post_init__(self):
         if not isinstance(self.prefix_sharing, bool):
@@ -85,6 +88,11 @@ class CallPlanSettings:
                     f"mb_spec.max_tokens_per_mb={self.max_tokens_per_mb} sizes every request's calls instead"
                 )
         object.__setattr__(self, "min_shared", positive_token_count(self.min_shared, "min_shared"))
+        object.__setattr__(
+            self,
+            "sequence_parallel_size",
+            positive_token_count(self.sequence_parallel_size, "sequence_parallel_size"),
+        )
 
     @staticmethod
     def _first_time(key: tuple) -> bool:
@@ -98,8 +106,10 @@ class CallPlanSettings:
 def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], int]:
     """``(max_tokens_per_mb, min_calls)`` for one request; a ``None`` budget plans ``min_calls`` calls.
 
-    The budget is a whole packed call's unique tokens. Planned calls run on one rank; sequence parallelism, which
-    splits a call across ranks, does not divide or scale it.
+    The budget is a whole packed call's unique tokens. The job's ``mb_spec.max_tokens_per_mb`` is taken as that
+    whole-call count. A request's ``max_token_len_per_gpu`` is one GPU's share, as verl's ``ppo_max_token_len_per_gpu``
+    is, so under sequence parallelism a call may hold ``sequence_parallel_size`` times as many tokens: each rank
+    runs a window of ``1 / sequence_parallel_size`` of it.
     """
     if settings.max_tokens_per_mb is not None:
         return settings.max_tokens_per_mb, 0
@@ -109,7 +119,7 @@ def call_budget(settings: CallPlanSettings, meta: dict) -> tuple[Optional[int], 
     budget = positive_token_count(budget, "max_token_len_per_gpu")
     if settings.gradient_accumulation_steps > 1:
         _warn_accumulation_ignored(settings.gradient_accumulation_steps, budget)
-    return budget, 0
+    return budget * settings.sequence_parallel_size, 0
 
 
 _WARNED_ACCUMULATION: set[tuple] = set()

@@ -33,6 +33,7 @@ from arctic_platform.common.registry import MODEL_FORWARD_CALLBACK_ATTR
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import REFUSES_ACTION_MASKS  # noqa: F401  # re-exported
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
+from arctic_platform.common.registry import WINDOW_OUTPUTS_CALLBACK_ATTR
 from arctic_platform.common.registry import resolve_fn
 from arctic_platform.registry import RegistryMeta
 from arctic_platform.registry import RegistryValidationError
@@ -121,6 +122,12 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
         output_keys: list[str],
     ) -> None:
         """Amend model kwargs and name objective-owned model outputs."""
+
+    def window_outputs_callback(self, model_outputs: dict, context: dict, config: dict) -> None:
+        """Amend a sequence-parallel window's model outputs before they are gathered to the whole call.
+
+        ``logits`` and scalars stay on the window, so derive here any per-token output the loss would read from them.
+        """
 
     def declares_packed_reduction(self) -> bool:
         """Whether this objective supplies a packed reduction, so it can run split across several model calls.
@@ -219,6 +226,11 @@ class _LegacyLossAdapter(BaseLoss):
         callback = getattr(self._loss_fn, METRICS_CALLBACK_ATTR, None)
         if callback is not None:
             callback(worker_metrics, metrics)
+
+    def window_outputs_callback(self, model_outputs: dict, context: dict, config: dict) -> None:
+        callback = getattr(self._loss_fn, WINDOW_OUTPUTS_CALLBACK_ATTR, None)
+        if callback is not None:
+            callback(model_outputs, context, config)
 
     def declares_packed_reduction(self) -> bool:
         return getattr(self._loss_fn, PACKED_LOSS_REDUCTION_ATTR, None) is not None
