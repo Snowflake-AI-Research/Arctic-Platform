@@ -242,6 +242,7 @@ def _is_gt_in_pred(pred: Optional[str], ground_truth: Optional[str]) -> bool:
     try:
         a = _normalize_text(pred)
         b = _normalize_text(ground_truth)
-        return b in a or a in b
+        # The empty string is a substring of every answer.
+        return bool(a and b) and (b in a or a in b)
     except Exception:  # noqa: BLE001
         return ground_truth in pred or pred in ground_truth
