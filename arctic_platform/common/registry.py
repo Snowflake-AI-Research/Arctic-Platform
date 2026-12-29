@@ -42,6 +42,13 @@ LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
 # which the loss-fn prefixes already enforce.
 DECLARED_SUMMED_METRICS: Set[str] = set()
 
+# Batch leaves a registered loss class declared per-sample (``BaseLoss.per_sample_keys``): one entry per row,
+# ``[B, ...]``, never per token. A flat union for the same reason: ``pack_microbatch`` and ``pad_packed_microbatch``
+# run where no loss is in hand (dss dispatch packs before any loss callback), and read these names so that a leaf
+# whose leading dimensions happen to read as ``[B, S]`` is not flattened as tokens. The names are reserved for
+# every loss.
+DECLARED_PER_SAMPLE_KEYS: Set[str] = set()
+
 # Built-in public names. ``register_*`` may add more; colliding a public name
 # with a *different* callable raises. ``_``-prefixed names are test-only and
 # may overwrite.
@@ -99,6 +106,11 @@ def register_post_processor(name: str):
 def is_declared_summed_metric(name: str) -> bool:
     """Whether some registered loss fn declared *name* as an additive metric."""
     return name in DECLARED_SUMMED_METRICS
+
+
+def is_declared_per_sample_key(name: str) -> bool:
+    """Whether some registered loss class declared the batch leaf *name* per-sample."""
+    return name in DECLARED_PER_SAMPLE_KEYS
 
 
 def register_loss_fn(
