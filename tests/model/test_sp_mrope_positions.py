@@ -116,6 +116,15 @@ def test_gather_packed_positions_rebuilds_the_call_on_the_token_axis(monkeypatch
     torch_assert_equal(gathered, call.text)
 
 
+def test_gather_packed_positions_on_one_rank_returns_its_window_without_a_collective(monkeypatch, call):
+    from arctic_platform.model.implementations.gpu.sp.collectives import gather_packed_positions
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(dist, "all_gather", lambda *_args, **_kwargs: pytest.fail("one rank has nothing to gather"))
+
+    torch_assert_equal(gather_packed_positions(call.full, object()), call.text)
+
+
 @pytest.mark.parametrize("shape", [(8,), (3, 1, 4), (2, 1, 4), (2, 4, 1, 4), (4, 1, 4, 1)])
 def test_gather_packed_positions_refuses_other_shapes(monkeypatch, shape):
     from arctic_platform.model.implementations.gpu.sp.collectives import gather_packed_positions
