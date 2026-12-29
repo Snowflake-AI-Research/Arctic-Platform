@@ -13,9 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 import torch
 
+from arctic_platform.model.implementations.vllm_aligned import ops
 from arctic_platform.model.implementations.vllm_aligned.glm5_next import _AlignedLayer
+
+
+@pytest.fixture(autouse=True)
+def _default_triton_linears(monkeypatch):
+    """These CPU checks use the Triton-matmul path; a Hugging Face matching load elsewhere sets ``ops.CUBLASLT_ENV``."""
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
 
 
 def test_aligned_layer_returns_the_aligned_value_with_the_stock_gradient():

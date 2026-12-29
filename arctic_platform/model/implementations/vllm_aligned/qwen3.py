@@ -25,6 +25,8 @@ What the sampler does, and what is reproduced here:
 * the first decoder layer's input norm is a norm of one tensor; every later norm, and the final one, is the norm of
   ``fused_add_rms_norm``, whose residual sum is an add rounded to the model dtype, which a plain add reproduces;
 * q and k are normalized per head, then rotated with a cos/sin cache built as vLLM builds it;
+* Qwen2 (``model_type="qwen2"``) is the same sequence without the q/k norms, with the q/k/v biases added inside the
+  matmul's fp32 accumulator, as vLLM's batch-invariant ``aten::linear`` does;
 * attention reads a paged KV cache through the sampler's FlashAttention entry point with ``num_splits=1``;
 * the log-probability of each label comes from the LM-head matmul over vLLM's padded vocabulary and Model Runner
   V2's token-logprob kernel.
@@ -40,9 +42,10 @@ import types
 import torch
 import torch.nn as nn
 
+from arctic_platform.model.implementations.vllm_aligned import moe
 from arctic_platform.model.implementations.vllm_aligned import ops
 
-SUPPORTED_MODEL_TYPES = frozenset({"qwen3"})
+SUPPORTED_MODEL_TYPES = frozenset({"qwen2", "qwen3", "qwen3_moe"})
 
 
 def _text_config(model: nn.Module):
@@ -94,6 +97,7 @@ def check_supported_config(config) -> None:
 
 class _Geometry:
     def __init__(self, config, *, kv_block_size: int, tensor_parallel: int = 1):
+        self.qk_norm = config.model_type != "qwen2"
         self.num_heads = int(config.num_attention_heads)
         self.num_kv_heads = int(config.num_key_value_heads)
         self.head_dim = int(getattr(config, "head_dim", None) or config.hidden_size // self.num_heads)
@@ -105,7 +109,11 @@ class _Geometry:
         self.max_position = int(config.max_position_embeddings)
         self.kv_block_size = int(kv_block_size)
         self.tensor_parallel = int(tensor_parallel)
+        self.top_k = int(getattr(config, "num_experts_per_tok", 0) or 0)
+        self.norm_topk_prob = bool(getattr(config, "norm_topk_prob", False))
         _check_tensor_parallel(config, self.tensor_parallel)
+        if self.top_k and self.tensor_parallel != 1:
+            raise ValueError("the vLLM-aligned Qwen3-MoE forward covers a sampler at tensor parallelism 1")
         self._cos_sin_cache: torch.Tensor | None = None
         self._fa_version: int | None = None
 
@@ -163,12 +171,13 @@ def _decoder_layer(self, hidden_states: torch.Tensor, aligned_layout: ops.Packed
         _concatenated(attn.q_proj.bias, attn.k_proj.bias, attn.v_proj.bias),
     )
     q, k, v = qkv.split((geometry.q_size, geometry.kv_size, geometry.kv_size), dim=-1)
-    q = ops.rms_norm(
-        q.view(num_tokens, geometry.num_heads, geometry.head_dim), attn.q_norm.weight, geometry.eps, fused=False
-    ).view(num_tokens, geometry.q_size)
-    k = ops.rms_norm(
-        k.view(num_tokens, geometry.num_kv_heads, geometry.head_dim), attn.k_norm.weight, geometry.eps, fused=False
-    ).view(num_tokens, geometry.kv_size)
+    if geometry.qk_norm:
+        q = ops.rms_norm(
+            q.view(num_tokens, geometry.num_heads, geometry.head_dim), attn.q_norm.weight, geometry.eps, fused=False
+        ).view(num_tokens, geometry.q_size)
+        k = ops.rms_norm(
+            k.view(num_tokens, geometry.num_kv_heads, geometry.head_dim), attn.k_norm.weight, geometry.eps, fused=False
+        ).view(num_tokens, geometry.kv_size)
     q, k = ops.rotary(
         aligned_layout.positions,
         q,
@@ -191,9 +200,14 @@ def _decoder_layer(self, hidden_states: torch.Tensor, aligned_layout: ops.Packed
     residual = hidden_states + attn_out
 
     x = ops.rms_norm(residual, self.post_attention_layernorm.weight, geometry.eps, fused=True)
+    if hasattr(mlp, "experts"):  # Qwen3-MoE: arctic_platform.model.implementations.vllm_aligned.moe
+        return residual + moe.sparse_moe_block(mlp, x, geometry.top_k, geometry.norm_topk_prob, _dense_mlp)
+    return residual + _dense_mlp(mlp, x, geometry.tensor_parallel)
+
+
+def _dense_mlp(mlp, x: torch.Tensor, tensor_parallel: int = 1) -> torch.Tensor:
     gate_up = ops.linear(x, torch.cat((mlp.gate_proj.weight, mlp.up_proj.weight), dim=0))
-    mlp_out = ops.row_parallel_linear(ops.silu_and_mul(gate_up), mlp.down_proj.weight, geometry.tensor_parallel)
-    return residual + mlp_out
+    return ops.row_parallel_linear(ops.silu_and_mul(gate_up), mlp.down_proj.weight, tensor_parallel)
 
 
 def _model_forward(

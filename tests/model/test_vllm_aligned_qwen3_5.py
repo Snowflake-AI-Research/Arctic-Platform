@@ -82,6 +82,24 @@ class _FakeBatchInvariant:
         return x.mean(dim=dims, keepdim=keepdim)
 
 
+class _FakeFlashInferNorm:
+    """FlashInfer's Gemma norms (``x * (1 + w)``) in fp32; the fused add norms the unrounded sum."""
+
+    @staticmethod
+    def gemma_rmsnorm(x, weight, eps):
+        return _rms(x.float(), weight.float() + 1.0, eps).to(x.dtype)
+
+    @staticmethod
+    def gemma_fused_add_rmsnorm(x, residual, weight, eps):
+        hidden = x.float() + residual.float()
+        residual.copy_(hidden)
+        x.copy_(_rms(hidden, weight.float() + 1.0, eps))
+
+
+def _fake_sigmoid_gate_mul(x, gate):
+    return (x.float() * torch.sigmoid(gate.float())).to(x.dtype)
+
+
 class _FakeFaUtils:
     @staticmethod
     def flash_attn_supports_quant_query_input():
@@ -301,14 +319,23 @@ def _fake_reference_gated_delta_rule(
     return torch.cat(outputs)[None].to(v.dtype), torch.stack(finals) if output_final_state else None
 
 
-def _fake_rmsnorm_fn(x, weight, bias, *, z, eps, group_size, norm_before_gate, activation):
-    assert bias is None and group_size is None and norm_before_gate and activation == "silu"
-    return (_rms(x.float(), weight.float(), eps) * F.silu(z.float())).to(x.dtype)
+def _fake_gated_rms_norm(*, x, z, weight, out, eps, num_v_heads, head_v_dim, norm_before_gate, activation):
+    assert norm_before_gate and activation == "silu"
+    rows = x.view(-1, num_v_heads, head_v_dim).float()
+    gates = z.reshape(-1, num_v_heads, head_v_dim).float()
+    out.copy_((_rms(rows, weight.float(), eps) * F.silu(gates)).reshape(out.shape))
+
+
+@pytest.fixture(autouse=True)
+def _restore_cublaslt_env(monkeypatch):
+    """The loader sets ``ops.CUBLASLT_ENV`` for the process; restore it so later CPU tests keep the Triton matmul."""
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
 
 
 @pytest.fixture
 def fake_vllm(monkeypatch):
     monkeypatch.setattr(ops, "_batch_invariant", lambda: _FakeBatchInvariant)
+    monkeypatch.setattr(ops, "_flashinfer_norm", lambda: _FakeFlashInferNorm)
     monkeypatch.setattr(ops, "_fa_utils", lambda: _FakeFaUtils)
     monkeypatch.setattr(ops, "_silu_and_mul_kernel", _fake_silu_and_mul)
     monkeypatch.setattr(ops, "_trainer_flash_attn_varlen_func", lambda: _fake_trainer_flash_attn)
@@ -317,7 +344,8 @@ def fake_vllm(monkeypatch):
     monkeypatch.setattr(qwen3_5, "_fused_qk_rmsnorm_rope_gate", lambda: _fake_fused_qk_rmsnorm_rope_gate)
     monkeypatch.setattr(qwen3_5, "_causal_conv1d_fn", lambda: _fake_causal_conv1d_fn)
     monkeypatch.setattr(qwen3_5, "_fla_ops", lambda: _FakeFlaOps)
-    monkeypatch.setattr(qwen3_5, "_gated_rms_norm", lambda: _fake_rmsnorm_fn)
+    monkeypatch.setattr(qwen3_5, "_gated_rms_norm", lambda: _fake_gated_rms_norm)
+    monkeypatch.setattr(qwen3_5, "_sigmoid_gate_mul", lambda: _fake_sigmoid_gate_mul)
     monkeypatch.setattr(qwen3_5, "_pin_gdn_kernels", lambda: None)
     monkeypatch.setattr(qwen3_5, "_reference_gated_delta_rule", lambda: _fake_reference_gated_delta_rule)
     monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
@@ -496,6 +524,53 @@ def test_a_resume_must_land_on_a_segment_end():
         qwen3_5.GdnLayout.from_spans(spans, num_tokens=14, conv_width=4, device=torch.device("cpu"))
 
 
+def _fake_trainer_causal_conv1d(x, weight, bias, *, seq_idx, activation):
+    """causal-conv1d's packed conv: a tap reads zero across a change of ``seq_idx``."""
+    assert activation == "silu" and bias is None
+    assert x.stride(1) == 1, "seq_idx needs the channel-last layout"
+    rows, ids = x[0].float(), seq_idx[0]
+    width = weight.shape[1]
+    out = rows * weight[:, width - 1, None].float()
+    for shift in range(1, width):
+        same = F.pad(ids, (shift, 0), value=-1)[:-shift] == ids
+        out = out + F.pad(rows, (shift, 0))[:, :-shift] * same * weight[:, width - 1 - shift, None].float()
+    return F.silu(out).to(x.dtype)[None]
+
+
+def test_the_rebuild_takes_causal_conv1d_for_the_reference_conv_when_no_span_resumes(fake_vllm, monkeypatch):
+    torch.manual_seed(0)
+    dims = qwen3_5._GdnDims(num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8, activation="silu")
+    trained = torch.zeros(20, dtype=torch.bool)
+    trained[[3, 4, 9, 10, 11, 15, 16, 17, 18, 19]] = True
+    gdn = qwen3_5.GdnLayout.build(torch.tensor([0, 5, 12, 20], dtype=torch.int32), trained)
+    conv_dim = 2 * dims.key_dim + dims.value_dim
+    leaves = [
+        torch.randn(20, conv_dim),
+        torch.randn(20, dims.num_v_heads),
+        torch.randn(20, dims.num_v_heads),
+        torch.randn(dims.num_v_heads),
+        torch.randn(dims.num_v_heads),
+        torch.randn(conv_dim, 1, 4),
+    ]
+
+    def rebuild(conv):
+        monkeypatch.setattr(qwen3_5, "_trainer_causal_conv1d", lambda device: conv)
+        inputs = [leaf.clone().requires_grad_(True) for leaf in leaves]
+        core = qwen3_5._gated_delta_net_core_reference(*inputs, dims, gdn)
+        core.square().sum().backward()
+        return core.detach(), [leaf.grad for leaf in inputs]
+
+    reference, reference_grads = rebuild(None)
+    kernel, kernel_grads = rebuild(_fake_trainer_causal_conv1d)
+    torch.testing.assert_close(kernel, reference)
+    for kernel_grad, reference_grad in zip(kernel_grads, reference_grads):
+        torch.testing.assert_close(kernel_grad, reference_grad)
+
+
+def test_the_rebuild_keeps_the_reference_conv_off_cuda():
+    assert qwen3_5._trainer_causal_conv1d(torch.device("cpu")) is None
+
+
 def test_chunked_prefill_keeps_the_stock_function_and_gradient(fake_vllm, monkeypatch):
     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
 
@@ -577,7 +652,8 @@ def _stock_weighted_loss(model, sequences, weights):
     return total
 
 
-def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, monkeypatch):
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, monkeypatch, checkpoint):
     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
 
     # The stock chunked rule's fp32 algorithm moves the tiny A_log/dt_bias gradients by ~0.2%; its recurrent form
@@ -585,6 +661,9 @@ def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, mo
     monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", modeling.torch_recurrent_gated_delta_rule)
     stock = _model()
     aligned = _model()
+    if checkpoint:
+        aligned.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    assert aligned.model.gradient_checkpointing is checkpoint
     _enable_aligned(aligned, monkeypatch)
     torch.manual_seed(3)
     sequences = [torch.randint(0, 97, (n,)) for n in (11, 7, 9)]
@@ -606,6 +685,82 @@ def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, mo
     stock_grads = {name: p.grad for name, p in stock.named_parameters() if p.grad is not None}
     aligned_grads = {name: p.grad for name, p in aligned.named_parameters() if p.grad is not None}
     assert aligned_grads.keys() == stock_grads.keys() and len(stock_grads) > 20
+    worst = {
+        name: float((aligned_grads[name] - grad).abs().max() / grad.abs().max().clamp_min(1e-12))
+        for name, grad in stock_grads.items()
+    }
+    assert max(worst.values()) < 1e-4, sorted(worst.items(), key=lambda kv: -kv[1])[:5]
+
+
+def _fake_moe_topk(x, logits, top_k, renormalize):
+    """vLLM's softmax top-k router, exactly."""
+    weights, ids = torch.topk(torch.softmax(logits.float(), dim=-1), top_k, dim=-1)
+    if renormalize:
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+    return weights, ids.to(torch.int32)
+
+
+def _fake_moe_experts(x, weights, ids, w13, w2, top_k):
+    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots."""
+    out = torch.zeros_like(x)
+    for slot in range(top_k):
+        expert = ids[:, slot].long()
+        gate, up = torch.einsum("th,tih->ti", x, w13[expert]).chunk(2, dim=-1)
+        down = torch.einsum("ti,thi->th", torch.nn.functional.silu(gate) * up, w2[expert])
+        out = out + weights[:, slot : slot + 1].to(x.dtype) * down
+    return out
+
+
+def _moe_model(seed=0):
+    """A tiny Qwen3.5-MoE: the dense test config's mixers, 4 experts (2 per token) and a gated shared expert."""
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+    values = _config().to_dict()
+    for key in ("model_type", "architectures", "transformers_version", "intermediate_size"):
+        values.pop(key, None)
+    values.update(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, shared_expert_intermediate_size=24,
+                  norm_topk_prob=True)  # fmt: skip
+    torch.manual_seed(seed)
+    config = Qwen3_5MoeTextConfig(**values)
+    config._experts_implementation = "eager"
+    model = Qwen3_5MoeForCausalLM(config).float().eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight") and "linear_attn" not in name:
+                param.normal_(0.0, 0.2)
+            elif name.endswith("mlp.gate.weight") or name.endswith("shared_expert_gate.weight"):
+                param.normal_(0.0, 0.3)
+    model.config._attn_implementation = "eager"
+    return model
+
+
+def test_moe_logprobs_and_gradient_are_the_stock_models(fake_vllm, monkeypatch):
+    import transformers.models.qwen3_5_moe.modeling_qwen3_5_moe as modeling
+
+    monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", modeling.torch_recurrent_gated_delta_rule)
+    monkeypatch.setattr(ops, "moe_topk", _fake_moe_topk)
+    monkeypatch.setattr(ops, "moe_experts", _fake_moe_experts)
+    stock = _moe_model()
+    aligned = _moe_model()
+    _enable_aligned(aligned, monkeypatch)
+    torch.manual_seed(3)
+    sequences = [torch.randint(0, 97, (n,)) for n in (11, 7, 9)]
+    weights = [torch.linspace(0.5, 1.5, seq.numel()) for seq in sequences]
+    input_ids, labels, positions, cu_seqlens, loss_mask = _packed(sequences, [0, 0, 0])
+
+    stock_loss = _stock_weighted_loss(stock, sequences, weights)
+    out = aligned(input_ids=input_ids, position_ids=positions, labels=labels, dss_compute_logprobs=True,
+                  cu_seq_lens_q=cu_seqlens, vllm_aligned_loss_mask=loss_mask)["logprobs"][0]  # fmt: skip
+    aligned_loss = (out * torch.cat(weights)).sum()
+    assert abs(float(aligned_loss - stock_loss)) < 1e-4 * abs(float(stock_loss))
+    stock_loss.backward()
+    aligned_loss.backward()
+
+    stock_grads = {name: p.grad for name, p in stock.named_parameters() if p.grad is not None}
+    aligned_grads = {name: p.grad for name, p in aligned.named_parameters() if p.grad is not None}
+    assert aligned_grads.keys() == stock_grads.keys()
+    assert any("shared_expert_gate" in name for name in aligned_grads) and any("experts" in n for n in aligned_grads)
     worst = {
         name: float((aligned_grads[name] - grad).abs().max() / grad.abs().max().clamp_min(1e-12))
         for name, grad in stock_grads.items()
@@ -866,6 +1021,7 @@ def _install_fakes():
     import os
 
     ops._batch_invariant = lambda: _FakeBatchInvariant
+    ops._flashinfer_norm = lambda: _FakeFlashInferNorm
     ops._fa_utils = lambda: _FakeFaUtils
     ops._silu_and_mul_kernel = _fake_silu_and_mul
     ops._trainer_flash_attn_varlen_func = lambda: _fake_trainer_flash_attn
@@ -874,7 +1030,8 @@ def _install_fakes():
     qwen3_5._fused_qk_rmsnorm_rope_gate = lambda: _fake_fused_qk_rmsnorm_rope_gate
     qwen3_5._causal_conv1d_fn = lambda: _fake_causal_conv1d_fn
     qwen3_5._fla_ops = lambda: _FakeFlaOps
-    qwen3_5._gated_rms_norm = lambda: _fake_rmsnorm_fn
+    qwen3_5._gated_rms_norm = lambda: _fake_gated_rms_norm
+    qwen3_5._sigmoid_gate_mul = lambda: _fake_sigmoid_gate_mul
     qwen3_5._pin_gdn_kernels = lambda: None
     qwen3_5._reference_gated_delta_rule = lambda: _fake_reference_gated_delta_rule
     os.environ[ops.BATCH_INVARIANT_ENV] = "1"

@@ -1171,3 +1171,58 @@ def test_vllm_ep_export_frees_each_gather_before_the_next(monkeypatch, rank):
     assert len(gathered) == 12  # 2 layers x 3 expert tensors x 2 buffers
     assert at_allocation == [0] * 12
     assert not any(at_yield) and bool(at_yield) == (rank == 0)
+
+
+def test_hf_weight_sync_splits_fused_experts_into_the_checkpoints_per_expert_tensors(tmp_path):
+    """Transformers 5 stacks Nemotron-H's per-expert checkpoint tensors into ``experts.up_proj`` / ``down_proj``
+    and renames ``backbone.`` to ``model.``: hf weight sync sends the checkpoint's own names and tensors back."""
+    from safetensors.torch import load_file
+    from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
+    from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
+
+    from arctic_platform.model import iter_model_weights
+
+    config = NemotronHConfig(
+        vocab_size=64, hidden_size=16, layers_block_type=["mamba", "moe", "attention"], num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, mamba_num_heads=2, mamba_head_dim=8, n_groups=1, ssm_state_size=4,
+        n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=8, moe_shared_expert_intermediate_size=8,
+        tie_word_embeddings=False,
+    )  # fmt: skip
+    torch.manual_seed(0)
+    NemotronHForCausalLM(config).save_pretrained(tmp_path)
+    model = NemotronHForCausalLM.from_pretrained(tmp_path)
+    saved = {}
+    for shard in tmp_path.glob("*.safetensors"):
+        saved.update(load_file(shard))
+    assert any(".experts.3.up_proj.weight" in name for name in saved)
+
+    sent = dict(iter_model_weights(model, "hf", is_master=True, is_zero3=False, checkpoint_dir=str(tmp_path)))
+
+    # Weight sync streams parameters; the router's score-correction bias is a buffer.
+    assert sent.keys() == {name for name in saved if not name.endswith("e_score_correction_bias")}
+    for name, tensor in sent.items():
+        assert torch.equal(tensor, saved[name]), name
+
+
+def test_hf_weight_sync_keeps_fused_names_when_not_every_fused_parameter_splits(tmp_path):
+    """Qwen3-MoE's checkpoint stores gate_proj and up_proj per expert, which no slice of the fused gate_up_proj
+    names, so its down_proj is not split either: both fused names go out as they always did."""
+    from transformers import Qwen3MoeConfig
+    from transformers import Qwen3MoeForCausalLM
+
+    from arctic_platform.model import iter_model_weights
+
+    config = Qwen3MoeConfig(
+        vocab_size=64, hidden_size=16, intermediate_size=32, moe_intermediate_size=8, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, num_experts=4, num_experts_per_tok=2,
+        tie_word_embeddings=False,
+    )  # fmt: skip
+    torch.manual_seed(0)
+    Qwen3MoeForCausalLM(config).save_pretrained(tmp_path)
+    model = Qwen3MoeForCausalLM.from_pretrained(tmp_path)
+
+    sent = dict(iter_model_weights(model, "hf", is_master=True, is_zero3=False, checkpoint_dir=str(tmp_path)))
+
+    assert "model.layers.0.mlp.experts.gate_up_proj" in sent
+    assert "model.layers.0.mlp.experts.down_proj" in sent
+    assert not any(".experts.0." in name for name in sent)

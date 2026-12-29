@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import os
 
 import pytest
 import torch
@@ -125,10 +126,37 @@ def _fake_silu_and_mul(out, x):
     out.copy_(F.silu(x[..., :half]) * x[..., half:])
 
 
+@pytest.fixture(autouse=True)
+def _restore_cublaslt_env(monkeypatch):
+    """The loader sets ``ops.CUBLASLT_ENV`` for the process; restore it so later CPU tests keep the Triton matmul."""
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)
+
+
+def _fake_moe_topk(x, logits, top_k, renormalize):
+    """vLLM's softmax top-k router, exactly."""
+    weights, ids = torch.topk(torch.softmax(logits.double(), dim=-1), top_k, dim=-1)
+    if renormalize:
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+    return weights, ids.to(torch.int32)
+
+
+def _fake_moe_experts(x, weights, ids, w13, w2, top_k):
+    """vLLM's fused experts, exactly: each slot's expert SwiGLU MLP scaled by its weight, summed over the slots."""
+    out = torch.zeros_like(x)
+    for slot in range(top_k):
+        expert = ids[:, slot].long()
+        gate, up = torch.einsum("th,tih->ti", x, w13[expert]).chunk(2, dim=-1)
+        down = torch.einsum("ti,thi->th", torch.nn.functional.silu(gate) * up, w2[expert])
+        out = out + weights[:, slot : slot + 1].to(x.dtype) * down
+    return out
+
+
 @pytest.fixture
 def fake_vllm(monkeypatch):
     monkeypatch.setattr(ops, "_batch_invariant", lambda: _FakeBatchInvariant)
     monkeypatch.setattr(ops, "_custom_ops", lambda: _FakeCustomOps)
+    monkeypatch.setattr(ops, "moe_topk", _fake_moe_topk)
+    monkeypatch.setattr(ops, "moe_experts", _fake_moe_experts)
     monkeypatch.setattr(ops, "_fa_utils", lambda: _FakeFaUtils)
     monkeypatch.setattr(ops, "_silu_and_mul_kernel", _fake_silu_and_mul)
     monkeypatch.setattr(ops, "_token_logprobs_kernel", _fake_token_logprobs)
@@ -137,28 +165,43 @@ def fake_vllm(monkeypatch):
     _FakeFaUtils.calls.clear()
 
 
-def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_embeddings=False):
+def _tiny_qwen3(*, vocab_size=100, dtype=torch.float64, device="cpu", tie_word_embeddings=False, arch="qwen3"):
+    """A tiny Qwen3; with ``arch="qwen2"`` a tiny Qwen2 (q/k/v biases, made nonzero here, and no q/k norms); with
+    ``arch="qwen3_moe"`` a tiny Qwen3-MoE (4 experts, 2 per token, the router made nonzero here)."""
+    from transformers import Qwen2Config
+    from transformers import Qwen2ForCausalLM
     from transformers import Qwen3Config
     from transformers import Qwen3ForCausalLM
+    from transformers import Qwen3MoeConfig
+    from transformers import Qwen3MoeForCausalLM
 
     torch.manual_seed(0)
-    config = Qwen3Config(
+    dims = dict(
         vocab_size=vocab_size,
         hidden_size=32,
         intermediate_size=48,
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=8,
         max_position_embeddings=64,
         tie_word_embeddings=tie_word_embeddings,
     )
+    if arch == "qwen2":
+        config, model_class = Qwen2Config(**dims), Qwen2ForCausalLM
+    elif arch == "qwen3_moe":
+        moe = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, norm_topk_prob=True)
+        config, model_class = Qwen3MoeConfig(head_dim=8, **moe, **dims), Qwen3MoeForCausalLM
+    else:
+        config, model_class = Qwen3Config(head_dim=8, **dims), Qwen3ForCausalLM
     config._attn_implementation = "eager"
-    model = Qwen3ForCausalLM(config).to(dtype=dtype, device=device)
+    config._experts_implementation = "eager"  # the grouped-mm experts take no float64
+    model = model_class(config).to(dtype=dtype, device=device)
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             if name.endswith("norm.weight"):
                 parameter.add_(0.1 * torch.randn_like(parameter))
+            elif name.endswith("proj.bias") or name.endswith("mlp.gate.weight"):
+                parameter.copy_(0.1 * torch.randn_like(parameter))
     return model
 
 
@@ -193,11 +236,14 @@ def _relative_error(actual, expected):
     return float((actual - expected).abs().max() / expected.abs().max().clamp_min(1e-12))
 
 
-@pytest.mark.parametrize("vocab_size, tie", [(100, False), (128, True)])
-def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm, vocab_size, tie):
+@pytest.mark.parametrize(
+    "vocab_size, tie, arch",
+    [(100, False, "qwen3"), (128, True, "qwen3"), (100, False, "qwen2"), (100, False, "qwen3_moe")],
+)
+def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm, vocab_size, tie, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
-    stock = _tiny_qwen3(vocab_size=vocab_size, tie_word_embeddings=tie)
+    stock = _tiny_qwen3(vocab_size=vocab_size, tie_word_embeddings=tie, arch=arch)
     aligned = copy.deepcopy(stock)
     apply_vllm_aligned(aligned, kv_block_size=4, token_chunk_size=7)
     sequences = _sequences(vocab_size)
@@ -212,10 +258,11 @@ def test_aligned_forward_computes_the_stock_model_on_packed_sequences(fake_vllm,
     assert all(call["scheduler_metadata"] is None for call in _FakeFaUtils.calls)
 
 
-def test_aligned_backward_is_the_gradient_of_the_stock_model(fake_vllm):
+@pytest.mark.parametrize("arch", ["qwen3", "qwen2", "qwen3_moe"])
+def test_aligned_backward_is_the_gradient_of_the_stock_model(fake_vllm, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
-    stock = _tiny_qwen3()
+    stock = _tiny_qwen3(arch=arch)
     aligned = copy.deepcopy(stock)
     apply_vllm_aligned(aligned, kv_block_size=4, token_chunk_size=5)
     sequences = _sequences(stock.config.vocab_size)
@@ -234,10 +281,11 @@ def test_aligned_backward_is_the_gradient_of_the_stock_model(fake_vllm):
         assert _relative_error(parameter.grad, expected) < 1e-4, name
 
 
-def test_gradient_checkpointing_reruns_each_layer_once_in_the_backward(fake_vllm, monkeypatch):
+@pytest.mark.parametrize("arch", ["qwen3", "qwen2", "qwen3_moe"])
+def test_gradient_checkpointing_reruns_each_layer_once_in_the_backward(fake_vllm, monkeypatch, arch):
     from arctic_platform.model.implementations.vllm_aligned.qwen3 import apply_vllm_aligned
 
-    model = _tiny_qwen3()
+    model = _tiny_qwen3(arch=arch)
     apply_vllm_aligned(model, kv_block_size=4, token_chunk_size=5)
     input_ids, position_ids, labels = _packed(_sequences(model.config.vocab_size))
     attention, calls = ops.paged_attention, []
@@ -281,6 +329,34 @@ def test_a_sequence_scores_the_same_alone_and_packed(fake_vllm):
     torch.testing.assert_close(
         packed["logprobs"][0, start : start + len(sequences[1])], alone["logprobs"][0], rtol=1e-12, atol=1e-12
     )
+
+
+class _SavedTensors:
+    def __init__(self, *tensors):
+        self.saved_tensors = tensors
+
+
+@pytest.mark.parametrize("activation", ["silu_and_mul", "relu_squared"])
+def test_the_mlp_activation_backward_in_row_pieces_is_the_whole_one(monkeypatch, activation):
+    torch.manual_seed(0)
+    x = torch.randn(2, 7, 8, dtype=torch.bfloat16)
+    if activation == "silu_and_mul":
+        function, grad = ops._SiluAndMul, torch.randn(2, 7, 4, dtype=torch.bfloat16)
+        reference = lambda x: F.silu(x[..., :4]) * x[..., 4:]  # noqa: E731
+    else:
+        function, grad = ops._ReluSquared, torch.randn(2, 7, 8, dtype=torch.bfloat16)
+        reference = lambda x: F.relu(x) ** 2  # noqa: E731
+
+    monkeypatch.setattr(ops, "_BACKWARD_ROWS", 3)
+    pieces = function.backward(_SavedTensors(x), grad)
+    monkeypatch.setattr(ops, "_BACKWARD_ROWS", 1 << 20)
+    whole = function.backward(_SavedTensors(x), grad)
+    x32 = x.float().requires_grad_(True)
+    reference(x32).backward(grad.float())
+
+    assert pieces.shape == x.shape and pieces.dtype == x.dtype
+    assert torch.equal(pieces, whole)
+    torch.testing.assert_close(pieces.float(), x32.grad, rtol=1e-2, atol=1e-2)
 
 
 def test_packed_layout_gives_each_sequence_its_own_pages():
@@ -374,9 +450,11 @@ def test_the_loader_installs_the_aligned_forward_and_owns_the_lm_head_patch(tmp_
     from arctic_platform.model.loaders.huggingface import load_huggingface
 
     monkeypatch.setenv(ops.BATCH_INVARIANT_ENV, "1")
+    monkeypatch.delenv(ops.CUBLASLT_ENV, raising=False)  # restored after the test: the loader sets it
     path = _saved_tiny_qwen3(tmp_path)
     loaded = load_huggingface(LoaderContext(spec=_spec(path)))
 
+    assert os.environ[ops.CUBLASLT_ENV] == "1"  # the matching sampler's cuBLASLt linears
     assert loaded.applied_patches == frozenset({"lm_head"})
     assert loaded.model._vllm_aligned is True
     assert loaded.model._vllm_aligned_token_chunk_size == 8

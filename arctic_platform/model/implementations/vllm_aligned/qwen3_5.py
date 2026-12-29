@@ -14,21 +14,23 @@
 # limitations under the License.
 """vLLM-aligned logprobs for the dense Qwen3.5 family, the GatedDeltaNet hybrids such as Qwen3.8-27B.
 
-The logprobs the forward returns are computed by the functions vLLM 0.32 runs for ``Qwen3_5ForConditionalGeneration``
-on text, on CUDA, with ``VLLM_BATCH_INVARIANT=1``, the FLASH_ATTN backend,
+The logprobs the forward returns are computed by the functions vLLM 0.35 runs for ``Qwen3_5ForConditionalGeneration``
+on text, on CUDA (its NVIDIA implementation, ``vllm.models.qwen3_5``), with ``VLLM_BATCH_INVARIANT=1``, the FLASH_ATTN
+backend,
 ``additional_config={"gdn_prefill_backend": "triton"}``, ``VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE=0`` and
 :mod:`arctic_platform.inference.vllm.gdn_batch_invariance` enabled (``ARCTIC_GDN_BATCH_INVARIANT=1``); the trainer
 pins the same GDN kernel configs. Tensor parallelism, chunked prefill and prefix caching are reproduced as
 :func:`apply_vllm_aligned_qwen3_5` and :mod:`~arctic_platform.model.implementations.vllm_aligned.turn_plan` describe.
 Per decoder layer:
 
-* norms: ``GemmaRMSNorm`` as vLLM's native IR op, with the residual carried as vLLM carries it;
+* norms: FlashInfer's ``gemma_rmsnorm`` and ``gemma_fused_add_rmsnorm``, with the residual carried as vLLM carries it;
 * full attention: the concatenated q/k/v projection, ``fused_qk_rmsnorm_rope_gate``, FlashAttention over a paged KV
-  cache whose page size is the one vLLM picks for the hybrid (:func:`hybrid_kv_block_size`), ``sigmoid`` gating and
-  the output projection;
+  cache whose page size is the one vLLM picks for the hybrid (:func:`hybrid_kv_block_size`), ``fused_sigmoid_gate_mul``
+  and the output projection;
 * GatedDeltaNet: the concatenated ``[q, k, v, z]`` and ``[b, a]`` projections, ``causal_conv1d_fn``, then the
   chunked delta rule (``fused_post_conv_prep`` + ``chunk_gated_delta_rule``) over each prompt and the recurrent update
-  (``fused_sigmoid_gating_delta_rule_update``) over each decoded token, the gated RMSNorm and the output projection;
+  (``fused_sigmoid_gating_delta_rule_update``, whose bits :mod:`.gdn_decode` computes faster) over each decoded token,
+  ``fused_gdn_gated_rms_norm`` and the output projection;
 * MLP: the concatenated gate/up projection, ``silu_and_mul`` and the down projection;
 * the sampled token's logprob: Model Runner V2's ``compute_token_logprobs``.
 
@@ -43,8 +45,9 @@ that computed it, resuming from the prefix-cache pages and state the sampler reu
 The backward follows the Qwen3 path: each operator's forward is vLLM's kernel, and its backward is the trainer's
 math for the same function at the saved inputs. vLLM's GatedDeltaNet kernels have no backward, so that layer's
 backward recomputes it with the trainer's chunked gated delta rule (``fla``) over whole sequences and
-differentiates that; the prompt/decode split does not change the function, only its rounding. The decoder layers
-after the first are checkpointed in pairs when gradients are enabled.
+differentiates that; the prompt/decode split does not change the function, only its rounding. With activation
+checkpointing the decoder layers after the first are checkpointed in pairs, and the backward's rerun of them computes
+the GatedDeltaNet layers with that chunked rule directly instead of replaying the sampler's decode.
 """
 
 from __future__ import annotations
@@ -52,17 +55,19 @@ from __future__ import annotations
 import math
 import types
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 
 import torch
 
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
+from arctic_platform.model.implementations.vllm_aligned import moe
 from arctic_platform.model.implementations.vllm_aligned import ops
 from arctic_platform.model.implementations.vllm_aligned.turn_plan import PLAN_KWARG
 from arctic_platform.model.implementations.vllm_aligned.turn_plan import build_turn_layout
 
-SUPPORTED_MODEL_TYPES = frozenset({"qwen3_5_text"})
+SUPPORTED_MODEL_TYPES = frozenset({"qwen3_5_text", "qwen3_5_moe_text"})
 LOSS_MASK_KWARG = "vllm_aligned_loss_mask"
 # A checkpoint boundary holds both the hidden stream and the residual, so layers are checkpointed in pairs to keep the
 # saved activations at the size of a stock per-layer checkpoint.
@@ -96,8 +101,10 @@ def _check_tensor_parallel(config, tensor_parallel: int) -> None:
     """Refuse a tensor-parallel size the sampler could not shard this config into."""
     if tensor_parallel < 1:
         raise ValueError("tensor_parallel must be positive")
+    if getattr(config, "num_experts", None) and tensor_parallel != 1:
+        raise ValueError("the vLLM-aligned Qwen3.5-MoE forward covers a sampler at tensor parallelism 1")
     names = ("num_attention_heads", "intermediate_size", "linear_num_key_heads", "linear_num_value_heads")
-    for name in names:
+    for name in names if tensor_parallel > 1 else ():
         if getattr(config, name) % tensor_parallel:
             raise ValueError(f"config.{name}={getattr(config, name)} does not split across {tensor_parallel} ranks")
 
@@ -146,6 +153,8 @@ class _Geometry:
     tensor_parallel: int = 1
     prefill_chunk: int = 0
     conv_width: int = 4
+    top_k: int = 0
+    norm_topk_prob: bool = True
 
     @classmethod
     def from_config(cls, config, *, kv_block_size: int, tensor_parallel: int = 1, prefill_chunk: int = 0) -> _Geometry:
@@ -166,6 +175,8 @@ class _Geometry:
             tensor_parallel=int(tensor_parallel),
             prefill_chunk=int(prefill_chunk),
             conv_width=int(config.linear_conv_kernel_dim),
+            top_k=int(getattr(config, "num_experts_per_tok", 0) or 0),
+            norm_topk_prob=bool(getattr(config, "norm_topk_prob", True)),
         )
 
 
@@ -188,9 +199,15 @@ def _fla_ops():
 
 
 def _gated_rms_norm():
-    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import rmsnorm_fn
+    from vllm.models.qwen3_5.common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 
-    return rmsnorm_fn
+    return fused_gdn_gated_rms_norm
+
+
+def _sigmoid_gate_mul():
+    from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
+
+    return fused_sigmoid_gate_mul
 
 
 def _pin_gdn_kernels() -> None:
@@ -450,6 +467,18 @@ def _reference_gated_delta_rule():
     return chunk_gated_delta_rule
 
 
+def _trainer_causal_conv1d(device: torch.device):
+    """causal-conv1d's differentiable conv, which keeps packed rows apart through ``seq_idx``; ``None`` without it
+    or off CUDA, where it has no kernel."""
+    if device.type != "cuda":
+        return None
+    try:
+        from causal_conv1d import causal_conv1d_fn
+    except ImportError:
+        return None
+    return causal_conv1d_fn
+
+
 def _reference_causal_conv(x: torch.Tensor, weight: torch.Tensor, prev_index: torch.Tensor) -> torch.Tensor:
     """Depthwise causal convolution and SiLU over packed sequences, differentiable.
 
@@ -480,6 +509,33 @@ class _GdnDims:
     @property
     def value_dim(self) -> int:
         return self.num_v_heads * self.head_v_dim
+
+
+def _recurrent_update(fla_ops, step: GdnStep, state: torch.Tensor, **inputs) -> torch.Tensor:
+    """vLLM's ``fused_sigmoid_gating_delta_rule_update`` over the decode runs of ``step``, reading each run's state
+    from its first state index and writing it back through its last; on CUDA through the faster, bitwise-equal
+    :mod:`~arctic_platform.model.implementations.vllm_aligned.gdn_decode`."""
+
+    def vllm_kernel(initial_state: torch.Tensor) -> torch.Tensor:
+        out, _ = fla_ops.fused_sigmoid_gating_delta_rule_update(
+            **inputs,
+            initial_state=initial_state,
+            inplace_final_state=True,
+            cu_seqlens=step.cu_seqlens,
+            ssm_state_indices=step.state_indices,
+            use_qk_l2norm_in_kernel=True,
+        )
+        return out
+
+    if inputs["q"].is_cuda:
+        from arctic_platform.model.implementations.vllm_aligned import gdn_decode
+
+        if gdn_decode.supports(inputs["q"], inputs["v"], state):
+            slots = (step.spans + 1).to(torch.int32)
+            return gdn_decode.decode_replay(
+                **inputs, state=state, cu_seqlens=step.cu_seqlens, slots=slots, vllm_kernel=vllm_kernel
+            )
+    return vllm_kernel(state)
 
 
 def _gated_delta_net_core_kernel(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims: _GdnDims, gdn: GdnLayout):
@@ -538,20 +594,10 @@ def _gated_delta_net_core_kernel(mixed_qkv, a, b, A_log, dt_bias, conv_weight, d
             query, key, value = _split_qkv(
                 conv_out[step.index], dims.key_dim, dims.value_dim, dims.num_k_heads, dims.num_v_heads
             )
-            out, _ = fla_ops.fused_sigmoid_gating_delta_rule_update(
-                A_log=a_log,
-                a=a[step.index],
-                b=b[step.index],
-                dt_bias=dt_bias,
-                q=query,
-                k=key,
+            out = _recurrent_update(
+                fla_ops, step, state, A_log=a_log, a=a[step.index], b=b[step.index], dt_bias=dt_bias, q=query, k=key,
                 v=value,
-                initial_state=state,
-                inplace_final_state=True,
-                cu_seqlens=step.cu_seqlens,
-                ssm_state_indices=step.state_indices,
-                use_qk_l2norm_in_kernel=True,
-            )
+            )  # fmt: skip
             core[step.index] = out.reshape(-1, dims.num_v_heads, dims.head_v_dim).to(core.dtype)
         if step.export_src is not None and step.export_dst is not None:
             state[step.export_dst + 1] = state[step.export_src + 1]
@@ -562,7 +608,18 @@ def _gated_delta_net_core_reference(mixed_qkv, a, b, A_log, dt_bias, conv_weight
     """The same function as :func:`_gated_delta_net_core_kernel`, in the trainer's differentiable kernels."""
     tokens = mixed_qkv.shape[0]
     conv_weight = conv_weight.reshape(conv_weight.shape[0], conv_weight.shape[-1])
-    conv_out = _reference_causal_conv(mixed_qkv.float(), conv_weight.float(), gdn.prev_index).to(mixed_qkv.dtype)
+    conv = None if gdn.resumes else _trainer_causal_conv1d(mixed_qkv.device)
+    if conv is not None:
+        # With no span resuming another, prev_index stops each tap at its sequence's start, as seq_idx does.
+        lengths = gdn.seq_cu[1:] - gdn.seq_cu[:-1]
+        seq_idx = torch.repeat_interleave(
+            torch.arange(gdn.num_seqs, dtype=torch.int32, device=mixed_qkv.device), lengths, output_size=tokens
+        )
+        conv_out = conv(
+            mixed_qkv.contiguous().t()[None], conv_weight, None, seq_idx=seq_idx[None], activation=dims.activation
+        )[0].t()
+    else:
+        conv_out = _reference_causal_conv(mixed_qkv.float(), conv_weight.float(), gdn.prev_index).to(mixed_qkv.dtype)
     query, key, value = conv_out.split([dims.key_dim, dims.key_dim, dims.value_dim], dim=-1)
     groups = dims.num_v_heads // dims.num_k_heads
     query = query.reshape(tokens, dims.num_k_heads, dims.head_k_dim).repeat_interleave(groups, dim=1)
@@ -649,9 +706,13 @@ class _GatedRMSNorm(torch.autograd.Function):
     def forward(ctx, core, z, weight, eps):
         ctx.save_for_backward(core, z, weight)
         ctx.eps = eps
-        return _gated_rms_norm()(
-            core, weight, None, z=z, eps=eps, group_size=None, norm_before_gate=True, activation="silu"
-        )
+        tokens, heads, dim = core.shape
+        out = torch.empty((tokens, heads * dim), dtype=core.dtype, device=core.device)
+        _gated_rms_norm()(
+            x=core.reshape(tokens, heads * dim).contiguous(), z=z.reshape(tokens, heads * dim), weight=weight, out=out,
+            eps=eps, num_v_heads=heads, head_v_dim=dim, norm_before_gate=True, activation="silu",
+        )  # fmt: skip
+        return out.view(tokens, heads, dim)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -660,6 +721,22 @@ class _GatedRMSNorm(torch.autograd.Function):
             out = _gated_rms_norm_reference(*leaves, ctx.eps)
             grads = torch.autograd.grad(out, leaves, grad_out)
         return (*grads, None)
+
+
+class _SigmoidGateMul(torch.autograd.Function):
+    """``x * sigmoid(gate)``, rounded once, as vLLM's ``fused_sigmoid_gate_mul`` gates the attention output."""
+
+    @staticmethod
+    def forward(ctx, x, gate):
+        ctx.save_for_backward(x, gate)
+        return _sigmoid_gate_mul()(x, gate)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, gate = ctx.saved_tensors
+        sigmoid = torch.sigmoid(gate.float())
+        grad = grad_out.float()
+        return (grad * sigmoid).to(x.dtype), (grad * x.float() * sigmoid * (1.0 - sigmoid)).to(gate.dtype)
 
 
 def _qk_norm_rope_gate_reference(q_gate, key, q_weight, k_weight, cos_sin_cache, positions, geometry: _Geometry):
@@ -730,6 +807,8 @@ class _ForwardContext:
     cos_sin_cache: torch.Tensor
     fa_version: int
     sp_group: Any = None
+    # The backward's rerun of checkpointed layers (:func:`_checkpointed_layers`): its values need not be the sampler's.
+    rebuild_only: bool = False
 
 
 def _to_heads(group, x: torch.Tensor) -> torch.Tensor:
@@ -779,7 +858,10 @@ def _gated_delta_net(layer: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> 
         dims = _GdnDims(
             dims.num_k_heads // sp_size, dims.num_v_heads // sp_size, dims.head_k_dim, dims.head_v_dim, dims.activation
         )
-    core = _GatedDeltaNetCore.apply(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
+    if ctx.rebuild_only:
+        core = _gated_delta_net_core_reference(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
+    else:
+        core = _GatedDeltaNetCore.apply(mixed_qkv, a, b, A_log, dt_bias, conv_weight, dims, ctx.gdn)
     core = _to_tokens(group, core)
     normed = _GatedRMSNorm.apply(core, z, layer.norm.weight, layer.layer_norm_epsilon)
     return ops.row_parallel_linear(normed.flatten(-2), layer.out_proj.weight, ctx.geometry.tensor_parallel)
@@ -807,7 +889,7 @@ def _full_attention(attn: Any, hidden: torch.Tensor, ctx: _ForwardContext) -> to
         query, key, value = (_to_heads(ctx.sp_group, x) for x in (query, key, value))
     out = ops.paged_attention(query, key, value, ctx.layout, scale=geometry.head_dim**-0.5, fa_version=ctx.fa_version)
     out = _to_tokens(ctx.sp_group, out).reshape(tokens, q_size)
-    out = out * torch.sigmoid(gate)
+    out = _SigmoidGateMul.apply(out.contiguous(), gate)
     return ops.row_parallel_linear(out, attn.o_proj.weight, geometry.tensor_parallel)
 
 
@@ -829,13 +911,27 @@ def _decoder_layer(layer: Any, hidden: torch.Tensor, residual: torch.Tensor | No
     else:
         mixer_out = _full_attention(layer.self_attn, hidden, ctx)
     hidden, residual = ops.gemma_rms_norm(mixer_out, layer.post_attention_layernorm.weight, eps, residual)
-    return _mlp(layer.mlp, hidden, ctx.geometry.tensor_parallel), residual
+    geometry = ctx.geometry
+    if hasattr(layer.mlp, "experts"):  # Qwen3.5-MoE: arctic_platform.model.implementations.vllm_aligned.moe
+        dense = lambda mlp, x: _mlp(mlp, x, geometry.tensor_parallel)  # noqa: E731
+        return moe.sparse_moe_block(layer.mlp, hidden, geometry.top_k, geometry.norm_topk_prob, dense), residual
+    return _mlp(layer.mlp, hidden, geometry.tensor_parallel), residual
 
 
 def _decoder_layers(layers: list, hidden: torch.Tensor, residual: torch.Tensor, ctx: _ForwardContext):
     for layer in layers:
         hidden, residual = _decoder_layer(layer, hidden, residual, ctx)
     return hidden, residual
+
+
+def _checkpointed_layers(layers: list, hidden: torch.Tensor, residual: torch.Tensor, ctx: _ForwardContext):
+    """:func:`_decoder_layers` under reentrant activation checkpointing, which runs it twice: without gradients for the
+    logprobs, then in the backward with gradients to rebuild the graph the backward differentiates. The rebuild's
+    values need not be the sampler's, so its GatedDeltaNet layers run the trainer's chunked rule over whole sequences
+    rather than replaying the sampler's decode one token at a time, which costs as long as the longest completion."""
+    if torch.is_grad_enabled():
+        ctx = replace(ctx, rebuild_only=True)
+    return _decoder_layers(layers, hidden, residual, ctx)
 
 
 def _cos_sin_cache(backbone: Any, geometry: _Geometry, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -867,8 +963,9 @@ def aligned_logprobs(
 
     ``plan`` is a :mod:`~arctic_platform.model.implementations.vllm_aligned.turn_plan` plan, ``[..., tokens, K,
     3]``: each row is then replayed request by request, and ``trained`` is not used. With gradients enabled the
-    decoder layers after the first are checkpointed in pairs; a recompute reruns the same kernels, so it
-    reproduces the forward exactly.
+    decoder layers after the first are checkpointed in pairs when the backbone has gradient checkpointing on (the
+    job's ``activation_checkpointing``); the backward's rerun computes the GatedDeltaNet layers with the trainer's
+    chunked rule (:func:`_checkpointed_layers`).
     """
     backbone = model.model
     geometry: _Geometry = model._vllm_aligned_geometry
@@ -920,11 +1017,12 @@ def aligned_logprobs(
     )
     layers = list(backbone.layers)
     hidden, residual = _decoder_layer(layers[0], hidden, None, ctx)
+    checkpoint = torch.is_grad_enabled() and getattr(backbone, "gradient_checkpointing", True)
     for start in range(1, len(layers), _LAYERS_PER_CHECKPOINT):
         group = layers[start : start + _LAYERS_PER_CHECKPOINT]
-        if torch.is_grad_enabled():
+        if checkpoint:
             hidden, residual = torch.utils.checkpoint.checkpoint(
-                _decoder_layers, group, hidden, residual, ctx, use_reentrant=False
+                _checkpointed_layers, group, hidden, residual, ctx, use_reentrant=True
             )
         else:
             hidden, residual = _decoder_layers(group, hidden, residual, ctx)

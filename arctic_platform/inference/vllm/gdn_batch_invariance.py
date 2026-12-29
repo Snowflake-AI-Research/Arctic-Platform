@@ -38,6 +38,14 @@ _FLA_AUTOTUNED_MODULES = (
     "wy_fast",
 )
 
+# FLA builds these kernels' config lists at import from a shared-memory query, which fails in a process that has not
+# initialized CUDA yet (vLLM 0.34 imports FLA that way in its engine process), so their first config differs between a
+# sampler and a trainer process. Both lists hold these block sizes; the first config holding them is what both pin.
+_CANONICAL_CONFIGS = {
+    "chunk_fwd_kernel_o": {"BK": 64, "BV": 64},
+    "chunk_local_cumsum_vector_kernel": {"BS": 32},
+}
+
 _PINNED = False
 _APPLIED = False
 
@@ -46,13 +54,21 @@ def gdn_batch_invariance_requested() -> bool:
     return os.environ.get(ENV_VAR, "0") == "1"
 
 
+def _pinned_config(autotuner):
+    want = _CANONICAL_CONFIGS.get(getattr(getattr(autotuner, "base_fn", None), "__name__", None), {})
+    for config in autotuner.configs:
+        if all(config.kwargs.get(key) == value for key, value in want.items()):
+            return config
+    return autotuner.configs[0]
+
+
 def _pin_autotuner(obj, autotuner_cls) -> int:
     pinned = 0
     seen: set[int] = set()
     while obj is not None and id(obj) not in seen:
         seen.add(id(obj))
         if isinstance(obj, autotuner_cls) and len(obj.configs) > 1:
-            obj.configs = obj.configs[:1]
+            obj.configs = [_pinned_config(obj)]
             obj.cache.clear()
             pinned += 1
         obj = getattr(obj, "fn", None)
@@ -60,7 +76,8 @@ def _pin_autotuner(obj, autotuner_cls) -> int:
 
 
 def pin_gdn_kernels() -> int:
-    """Pin FLA autotuners to their first config and gated-norm tiling to one row."""
+    """Pin FLA autotuners to one config each (:data:`_CANONICAL_CONFIGS` or the first) and gated-norm tiling to one
+    row."""
     global _PINNED
     if _PINNED:
         return 0
@@ -79,6 +96,22 @@ def pin_gdn_kernels() -> int:
     layernorm_guard.calc_rows_per_block = lambda M, device: 1
     _PINNED = True
     return pinned
+
+
+def unfuse_qwen3_5_allreduce_norm() -> bool:
+    """Keep the tensor-parallel all-reduce of vLLM's NVIDIA Qwen3.5 out of its norms; returns whether it was fused.
+
+    Above TP 1 that model folds each row-parallel all-reduce into the next norm with FlashInfer's fused kernel, but
+    only for batches within the kernel's workspace token budget, so a token's result would depend on its batch.
+    Unfused, the layers all-reduce as vLLM's other models do, and the trainer's tensor-parallel emulation holds.
+    """
+    try:
+        from vllm.models.qwen3_5.nvidia import model
+    except ImportError:
+        return False
+    fused = getattr(model, "flashinfer_trtllm_fused_allreduce_norm", None) is not None
+    model.flashinfer_trtllm_fused_allreduce_norm = None
+    return fused
 
 
 def _no_fused_prefill_conv(*args, **kwargs) -> bool:
@@ -110,5 +143,6 @@ def ensure_gdn_batch_invariance() -> None:
 
     GDNAttentionBackend.supports_batch_invariance = classmethod(lambda cls: True)
     pin_gdn_kernels()
+    unfuse_qwen3_5_allreduce_norm()
     unfuse_gdn_prefill_conv()
     _APPLIED = True

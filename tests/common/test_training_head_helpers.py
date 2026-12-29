@@ -139,6 +139,19 @@ def test_logprob_statistics_apply_mask_to_source_positions():
     assert stats["trainable_abs_delta_sum"] == 0.875
 
 
+def test_logprob_agreement_counts_the_tokens_whose_logprobs_are_equal():
+    sampler = torch.linspace(-6.0, -0.01, 8).reshape(1, -1)
+    one_ulp_away = torch.nextafter(sampler, torch.zeros_like(sampler))
+    train = torch.where(torch.arange(8) < 6, sampler, one_ulp_away)
+    stats = action_mask_logprob_agreement_sums(
+        train_logprobs=train, vllm_logprobs=sampler, loss_mask=torch.ones(1, 8), action_masks=None
+    )
+    assert stats["trainable_exact_count"] == 6
+    metrics = merge_logprob_agreement_metrics([logprob_agreement_metrics(stats), logprob_agreement_metrics(
+        {"trainable_count": 8, "trainable_exact_count": 0})])  # fmt: skip
+    assert metrics["trainable_logprob_frac_exact_all"] == 6 / 16
+
+
 @require_torch_gpu
 def test_logprob_statistics_match_cpu_on_cuda():
     train = torch.tensor([[0.5, -0.25, 0.125, float("nan")]])

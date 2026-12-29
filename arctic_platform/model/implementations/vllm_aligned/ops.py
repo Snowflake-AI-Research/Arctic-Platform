@@ -44,6 +44,7 @@ from dataclasses import dataclass
 
 import torch
 
+from arctic_platform.inference.vllm.cublaslt_linear import MIN_CUBLASLT_OUTPUT
 from arctic_platform.model.implementations.gpu.action_masks import action_masks_to_lm_head
 from arctic_platform.model.implementations.gpu.action_masks import apply_lm_head_action_masks_
 from arctic_platform.model.implementations.gpu.action_masks import filter_lm_head_action_masks
@@ -79,6 +80,25 @@ def _batch_invariant():
     return batch_invariant
 
 
+# "1": the bf16 linears and LM head on cuBLASLt, as a sampler with ARCTIC_VLLM_CUBLASLT_LINEAR=1 runs them
+# (arctic_platform.inference.vllm.cublaslt_linear). Needs CUBLASLT_WORKSPACE_SIZE=1 from the process's start (no
+# split-K, so the same bits at every row count).
+CUBLASLT_ENV = "ARCTIC_VLLM_ALIGNED_CUBLASLT"
+
+
+def _bi_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+    """The sampler's batch-invariant bf16 linear: vLLM's Triton persistent matmul, or cuBLASLt (:data:`CUBLASLT_ENV`)."""
+    if os.environ.get(CUBLASLT_ENV) == "1" and weight.shape[0] >= MIN_CUBLASLT_OUTPUT:
+        # A narrower output stays on the Triton matmul, as the sampler's cuBLASLt patch keeps it.
+        if os.environ.get("CUBLASLT_WORKSPACE_SIZE") != "1":
+            raise RuntimeError(f"{CUBLASLT_ENV}=1 needs CUBLASLT_WORKSPACE_SIZE=1 in the trainer's environment")
+        torch.backends.cuda.preferred_blas_library(backend="cublaslt")
+        return torch.nn.functional.linear(x, weight, bias)
+    if bias is None:
+        return _batch_invariant().linear_batch_invariant(x, weight)
+    return _batch_invariant().linear_batch_invariant(x, weight, bias)
+
+
 def _custom_ops():
     from vllm import _custom_ops
 
@@ -105,7 +125,7 @@ class _Linear(torch.autograd.Function):
     def forward(ctx, x, weight, bias):
         ctx.save_for_backward(x, weight)
         ctx.has_bias = bias is not None
-        return _batch_invariant().linear_batch_invariant(x, weight, bias)
+        return _bi_linear(x, weight, bias)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -206,27 +226,25 @@ class _RMSNorm(torch.autograd.Function):
         return grad_x, grad_weight, None, None
 
 
+def _flashinfer_norm():
+    import flashinfer.norm
+
+    return flashinfer.norm
+
+
 def gemma_rms_norm_kernel(
     x: torch.Tensor, weight: torch.Tensor, eps: float, residual: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """vLLM's ``GemmaRMSNorm`` (``x * (1 + w)``) without autograd, as its native IR op runs under batch invariance.
-
-    With ``residual``, the input is ``x + residual`` summed in fp32; the returned residual is that sum rounded to
-    the input dtype, while the norm reads the unrounded fp32 sum. The mean is vLLM's batch-invariant Triton mean,
-    which replaces ``aten::mean.dim`` in a batch-invariant sampler.
-    """
-    batch_invariant = _batch_invariant()
-    orig_dtype = x.dtype
-    gemma_weight = weight.float() + 1.0
-    hidden = x.to(torch.float32)
-    new_residual = None
-    if residual is not None:
-        hidden = hidden + residual.to(torch.float32)
-        new_residual = hidden.to(orig_dtype)
-    variance = batch_invariant.mean_batch_invariant(hidden.pow(2), [-1], True)
-    hidden = hidden * torch.rsqrt(variance + eps)
-    hidden = hidden.to(gemma_weight.dtype) * gemma_weight
-    return hidden.to(orig_dtype), new_residual
+    """The Gemma RMSNorm (``x * (1 + w)``) of vLLM's NVIDIA Qwen3.5 model without autograd: FlashInfer's
+    ``gemma_rmsnorm``, or with ``residual`` its ``gemma_fused_add_rmsnorm``, which returns the norm of ``x + residual``
+    and that sum rounded to the input dtype (the residual vLLM carries on)."""
+    norm = _flashinfer_norm()
+    weight = weight.to(x.dtype)
+    if residual is None:
+        return norm.gemma_rmsnorm(x.contiguous(), weight, eps), None
+    hidden, new_residual = x.contiguous().clone(), residual.to(x.dtype).contiguous().clone()
+    norm.gemma_fused_add_rmsnorm(hidden, new_residual, weight, eps)
+    return hidden, new_residual
 
 
 def _rms_norm_backward_fp32(hidden: torch.Tensor, weight: torch.Tensor, eps: float, grad: torch.Tensor):
@@ -288,7 +306,75 @@ def silu_and_mul_kernel(x: torch.Tensor) -> torch.Tensor:
 
 def linear_kernel(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
     """The forward of :func:`linear` without autograd."""
-    return _batch_invariant().linear_batch_invariant(x, weight, bias)
+    return _bi_linear(x, weight, bias)
+
+
+def _fused_topk():
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+
+    return fused_topk
+
+
+def moe_topk(
+    x: torch.Tensor, logits: torch.Tensor, top_k: int, renormalize: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """vLLM's softmax top-k router on ``[tokens, experts]`` logits: fp32 weights and int32 expert ids, each token on
+    its own (``topk_softmax``), the order its fused experts sum the slots in. No autograd."""
+    weights, ids, _ = _fused_topk()(x, logits, top_k, renormalize)
+    return weights, ids
+
+
+def _triton_fused_experts(num_experts: int, top_k: int, hidden: int, intermediate: int, device: torch.device,
+                          activation: str = "silu"):  # fmt: skip
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
+    from vllm.v1.worker.workspace import init_workspace_manager
+    from vllm.v1.worker.workspace import is_workspace_manager_initialized
+
+    if not is_workspace_manager_initialized():  # the fused-MoE kernels take their scratch from vLLM's workspace
+        init_workspace_manager(device)
+    moe_activation = MoEActivation(activation)
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=intermediate,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=moe_activation,
+        in_dtype=torch.bfloat16,
+        device=device,
+        routing_method=RoutingMethodType.Renormalize,
+    )
+    quant_config = FusedMoEQuantConfig.make()
+    prepare = maybe_make_prepare_finalize(
+        moe=moe_config, quant_config=quant_config, allow_new_interface=True, use_monolithic=False
+    )
+    return FusedMoEKernel(prepare, TritonExperts(moe_config, quant_config)), moe_activation
+
+
+def moe_experts(x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor,
+                top_k: int, activation: str = "silu") -> torch.Tensor:  # fmt: skip
+    """vLLM's unquantized routed experts at TP 1: its Triton fused-MoE kernel (``gate``/``up`` rows of ``w13``
+    ``[E, 2I, H]``, ``w2 [E, H, I]``) with the routing weights applied on the output, then ``moe_sum`` over each
+    token's ``top_k`` slots, in bf16. Batch-invariant mode fixes the kernel's tile config. No autograd.
+
+    ``activation`` is vLLM's ``MoEActivation`` value; a non-gated one (``"relu2_no_mul"``, Nemotron-H) takes ``w13``
+    as the up projection alone, ``[E, I, H]``."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    num_experts, rows, hidden = w13.shape
+    intermediate = rows // 2 if MoEActivation(activation).is_gated else rows
+    kernel, moe_activation = _triton_fused_experts(num_experts, top_k, hidden, intermediate, x.device, activation)
+    return kernel.apply(x.contiguous(), w13, w2, weights, ids, activation=moe_activation,
+                        global_num_experts=num_experts, expert_map=None, apply_router_weight_on_input=False)  # fmt: skip
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, fused: bool) -> torch.Tensor:
@@ -352,6 +438,11 @@ def rotary_cos_sin_cache(
     return torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(dtype)
 
 
+# Rows per piece of the MLP activations' fp32 backward: whole, it holds several fp32 copies of the
+# [tokens, 2 x intermediate] activation at once, tens of GiB on a long-context micro-batch.
+_BACKWARD_ROWS = 4096
+
+
 class _SiluAndMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -365,13 +456,47 @@ class _SiluAndMul(torch.autograd.Function):
     def backward(ctx, grad_out):
         (x,) = ctx.saved_tensors
         half = x.shape[-1] // 2
-        gate = x[..., :half].float()
-        up = x[..., half:].float()
-        sigmoid = torch.sigmoid(gate)
-        grad = grad_out.float()
-        grad_gate = grad * up * sigmoid * (1.0 + gate * (1.0 - sigmoid))
-        grad_up = grad * gate * sigmoid
-        return torch.cat((grad_gate, grad_up), dim=-1).to(x.dtype)
+        rows, grads = x.reshape(-1, x.shape[-1]), grad_out.reshape(-1, half)
+        out = torch.empty_like(rows)
+        for start in range(0, rows.shape[0], _BACKWARD_ROWS):
+            piece = slice(start, start + _BACKWARD_ROWS)
+            gate, up = rows[piece, :half].float(), rows[piece, half:].float()
+            sigmoid = torch.sigmoid(gate)
+            grad = grads[piece].float()
+            out[piece, :half] = grad * up * sigmoid * (1.0 + gate * (1.0 - sigmoid))
+            out[piece, half:] = grad * gate * sigmoid
+        return out.view_as(x)
+
+
+class _ReluSquared(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        out = torch.empty_like(x)
+        _custom_ops()  # loads vllm._C, which registers torch.ops._C
+        torch.ops._C.relu_squared(out, x.contiguous())
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (x,) = ctx.saved_tensors
+        rows, grads = x.reshape(-1, x.shape[-1]), grad_out.reshape(-1, x.shape[-1])
+        out = torch.empty_like(rows)
+        for start in range(0, rows.shape[0], _BACKWARD_ROWS):
+            piece = slice(start, start + _BACKWARD_ROWS)
+            out[piece] = grads[piece].float() * 2.0 * torch.relu(rows[piece].float())
+        return out.view_as(x)
+
+
+def relu_squared(x: torch.Tensor) -> torch.Tensor:
+    """``relu(x)**2`` with vLLM's ``ReLUSquaredActivation`` CUDA kernel (Nemotron-H's MLPs)."""
+    return _ReluSquared.apply(x)
+
+
+def mean_last_dim_kernel(x: torch.Tensor) -> torch.Tensor:
+    """``x.mean(-1, keepdim=True)`` as a batch-invariant sampler evaluates it: vLLM's Triton mean, which replaces
+    ``aten::mean.dim`` there. No autograd."""
+    return _batch_invariant().mean_batch_invariant(x, [-1], True)
 
 
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
@@ -628,7 +753,7 @@ def lm_head_logprobs_kernel(
 ) -> torch.Tensor:
     """The forward of :func:`lm_head_logprobs` without autograd; ``labels`` must be valid token ids and
     ``action_masks`` in the LM head's form (``action_masks_to_lm_head``)."""
-    head = _fp32_logits_linear() if fp32 else _batch_invariant().linear_batch_invariant
+    head = _fp32_logits_linear() if fp32 else _bi_linear
     vocab_size = weight.shape[0]
     padded = _padded_vocab(vocab_size, vocab_padding)
     if padded % tensor_parallel:

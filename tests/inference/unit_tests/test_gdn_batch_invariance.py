@@ -62,6 +62,12 @@ def fake_modules(monkeypatch):
     for name in ("vllm.v1", "vllm.v1.attention", "vllm.v1.attention.backends"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.gdn_attn", gdn_attn)
+    qwen3_5_model = types.ModuleType("vllm.models.qwen3_5.nvidia.model")
+    qwen3_5_model.flashinfer_trtllm_fused_allreduce_norm = object()
+    for name in ("vllm.models", "vllm.models.qwen3_5", "vllm.models.qwen3_5.nvidia"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, qwen3_5_model.__name__, qwen3_5_model)
+    sys.modules["vllm.models.qwen3_5.nvidia"].model = qwen3_5_model
     gdn_layer = types.ModuleType("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
     gdn_layer.gdn_prefill_conv_supported = lambda *args: True
     for name in ("vllm.model_executor", "vllm.model_executor.layers", "vllm.model_executor.layers.mamba",
@@ -83,6 +89,19 @@ def test_pin_keeps_one_config_through_wrappers_and_one_row_per_block(fake_module
     assert layernorm_guard.calc_rows_per_block(4096, None) == 1
 
 
+def test_a_kernel_whose_configs_depend_on_the_import_pins_the_block_sizes_both_lists_hold():
+    def chunk_fwd_kernel_o():
+        pass
+
+    config = lambda bk, bv, warps: types.SimpleNamespace(kwargs={"BK": bk, "BV": bv}, num_warps=warps)  # noqa: E731
+    # The list FLA builds when it is imported before CUDA is initialized starts at 32-wide blocks.
+    tuner = _Autotuner([config(32, 32, 2), config(32, 64, 2), config(64, 32, 2), config(64, 64, 2), config(64, 64, 4)],
+                       fn=object())  # fmt: skip
+    tuner.base_fn = chunk_fwd_kernel_o
+    assert gdn_batch_invariance._pin_autotuner(tuner, _Autotuner) == 1
+    assert [(c.kwargs, c.num_warps) for c in tuner.configs] == [({"BK": 64, "BV": 64}, 2)]
+
+
 def test_patch_is_opt_in(fake_modules, monkeypatch):
     kernels, _, backend = fake_modules
     monkeypatch.delenv(gdn_batch_invariance.ENV_VAR, raising=False)
@@ -94,6 +113,13 @@ def test_patch_is_opt_in(fake_modules, monkeypatch):
     gdn_batch_invariance.ensure_gdn_batch_invariance()
     assert backend.supports_batch_invariance() is True
     assert all(kernel.fn.configs == ["a"] for kernel in kernels.values())
+
+
+def test_qwen3_5_keeps_its_tensor_parallel_all_reduce_out_of_the_norms(fake_modules):
+    model = sys.modules["vllm.models.qwen3_5.nvidia.model"]
+    assert gdn_batch_invariance.unfuse_qwen3_5_allreduce_norm() is True
+    assert model.flashinfer_trtllm_fused_allreduce_norm is None
+    assert gdn_batch_invariance.unfuse_qwen3_5_allreduce_norm() is False
 
 
 def test_a_prefill_only_step_keeps_the_conv_apart_from_the_post_conv_prep(fake_modules):

@@ -410,18 +410,34 @@ def _split_mixed_kda_steps() -> None:
     Glm5NextLinearAttention._forward = _forward
 
 
-def _batch_invariant_router_gate() -> None:
+def ensure_batch_invariant_router_gate() -> None:
     """Compute the MoE router's fp32 logits with the batch-invariant matmul.
 
     ``GateLinear`` picks a kernel by token count (a CuteDSL kernel up to 16 tokens, a specialized one up to 32, then
     cuBLAS ``mm(out_dtype=fp32)``, which batch-invariant mode does not replace), so a token's routing scores depend
     on how many tokens share the step.
+
+    A ``force_fp32_compute`` gate (Nemotron-H's) keeps its weight in the model dtype, as on vLLM 0.32 on Hopper:
+    vLLM 0.34 stores that weight in fp32 once batch invariance turns its router kernels off, which would move the
+    logits onto another matmul than the ``vllm_aligned`` trainer's ``linear_fp32_out``.
     """
+    import inspect
+
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 
     from arctic_platform.inference.vllm.batch_invariant_fp32_logits import linear_fp32_out
 
     original = GateLinear.forward
+    if getattr(original, "_arctic_batch_invariant", False):
+        return
+    original_init = GateLinear.__init__
+    init_signature = inspect.signature(original_init)
+
+    def __init__(self, *args, **kwargs):
+        bound = init_signature.bind(self, *args, **kwargs)
+        if "force_fp32_compute" in init_signature.parameters:
+            bound.arguments["force_fp32_compute"] = False
+        original_init(*bound.args, **bound.kwargs)
 
     def forward(self, x):
         if self.out_dtype != torch.float32 or getattr(self, "bias", None) is not None:
@@ -432,6 +448,8 @@ def _batch_invariant_router_gate() -> None:
             output = linear_fp32_out(x.to(self.weight.dtype), self.weight)
         return self._return(output)
 
+    setattr(forward, "_arctic_batch_invariant", True)
+    GateLinear.__init__ = __init__
     GateLinear.forward = forward
 
 
@@ -584,7 +602,7 @@ def ensure_glm5_batch_invariance() -> None:
         # for any.
         tilelang_kernels.mhc_fused_post_pre_split_config = lambda *args, **kwargs: None
         tilelang_kernels.MhcFusedTileLangKernel.get_warmup_keys = lambda self, *args, **kwargs: []
-    for name, apply in (("router_gate", _batch_invariant_router_gate), ("mla_mqa", _sparse_mla_always_mqa),
+    for name, apply in (("router_gate", ensure_batch_invariant_router_gate), ("mla_mqa", _sparse_mla_always_mqa),
                         ("fp8_linear", _batch_invariant_fp8_block_linear), ("kda_mixed", _split_mixed_kda_steps),
                         ("indexer_topk", _deterministic_indexer_topk), ("causal_rows", _causal_indices_per_token),
                         ("indexer_knorm", _eager_indexer_k_norm),

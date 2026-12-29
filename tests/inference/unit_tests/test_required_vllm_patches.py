@@ -19,7 +19,9 @@ from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
 from arctic_platform.inference.vllm import layer_digest
+from arctic_platform.inference.vllm import mamba_batch_invariance
 from arctic_platform.inference.vllm import mamba_completion_refresh
+from arctic_platform.inference.vllm import moe_tile_configs
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import packed_kv_pages
 from arctic_platform.inference.vllm import prefill_chunk_report
@@ -138,6 +140,10 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
     monkeypatch.setattr(
         aligned_prefill_chunks, "ensure_aligned_prefill_chunks", lambda: calls.append("aligned_prefill_chunks")
     )
+    monkeypatch.setattr(
+        mamba_batch_invariance, "ensure_mamba_batch_invariance", lambda: calls.append("mamba_batch_invariance")
+    )
+    monkeypatch.setattr(moe_tile_configs, "ensure_moe_stock_tile_configs", lambda: calls.append("moe_tile_configs"))
     monkeypatch.setattr(prefill_chunk_report, "ensure_prefill_chunk_report", lambda: calls.append("prefill_chunk_report"))
     monkeypatch.setattr(layer_digest, "ensure_layer_digest", lambda: calls.append("layer_digest"))
 
@@ -166,6 +172,8 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "qwen_vl_video_wrapper",
         "glm5_batch_invariance",
         "gdn_batch_invariance",
+        "mamba_batch_invariance",
+        "moe_tile_configs",
         "aligned_prefill_chunks",
         "prefill_chunk_report",
         "layer_digest",
