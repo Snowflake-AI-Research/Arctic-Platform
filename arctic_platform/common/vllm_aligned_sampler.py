@@ -43,6 +43,10 @@ SAMPLER_ENV = {
     "ARCTIC_INFERENCE_ENABLED": "0",
     "ARCTIC_GDN_BATCH_INVARIANT": "1",
     "ARCTIC_MAMBA_BATCH_INVARIANT": "1",
+    "ARCTIC_QWEN4_BATCH_INVARIANT": "1",
+    # GatedDeltaNet decodes with the Triton kernel the trainer replays; a non-interleaved layout (Qwen4) would take the
+    # fused CUDA kernel instead.
+    "VLLM_GDN_DECODE_KERNEL": "triton",
     # Unquantized bf16 fused MoE keeps vLLM's per-batch-size tiles (arctic_platform.inference.vllm.moe_tile_configs).
     "ARCTIC_MOE_STOCK_TILE_CONFIGS": "1",
     "VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE": "0",

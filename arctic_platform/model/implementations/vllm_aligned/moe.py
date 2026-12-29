@@ -36,6 +36,28 @@ from arctic_platform.model.implementations.vllm_aligned import lora
 from arctic_platform.model.implementations.vllm_aligned import ops
 
 
+def full_experts(tensor: torch.Tensor, num_experts: int, ep_group: Any = None) -> torch.Tensor:
+    """All ``num_experts`` experts of an expert-parallel weight: a ``DTensor``'s full value, or the ranks' local
+    slices (contiguous expert blocks, as DeepSpeed holds them) gathered in rank order over ``ep_group``.
+
+    vLLM at TP 1 sums a token's top-k expert outputs in one kernel; splitting that sum over expert-parallel ranks
+    would round differently, so every rank runs all of a token's experts on the gathered weights.
+    """
+    full_tensor = getattr(tensor, "full_tensor", None)
+    if callable(full_tensor):
+        return full_tensor()
+    if tensor.shape[0] == num_experts:
+        return tensor
+    if ep_group is None:
+        raise ValueError(f"the aligned MoE needs the expert-parallel group to gather {num_experts} experts")
+    world = torch.distributed.get_world_size(ep_group)
+    if tensor.shape[0] * world != num_experts:
+        raise ValueError(f"{tensor.shape[0]} local experts on {world} ranks do not make {num_experts}")
+    gathered = tensor.new_empty((num_experts, *tensor.shape[1:]))
+    torch.distributed.all_gather_into_tensor(gathered, tensor.contiguous(), group=ep_group)
+    return gathered
+
+
 def routed_experts(mlp: Any, x: torch.Tensor, top_k: int, norm_topk_prob: bool) -> torch.Tensor:
     experts, factors = lora.expert_adapters(mlp.experts)
     logits = ops.linear(x, mlp.gate.weight)

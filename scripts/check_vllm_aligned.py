@@ -139,15 +139,15 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
     )
     tokenizer = llm.get_tokenizer()
     texts = QUESTIONS + [PASSAGE * PASSAGE_REPEATS + question for question in QUESTIONS]
-    prompts = [
-        tokenizer.encode(
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True
-            ),
-            add_special_tokens=False,
-        )
-        for text in texts
-    ]
+
+    def encode(text: str) -> list[int]:
+        if getattr(tokenizer, "chat_template", None) is None:  # Qwen4's encodes chats natively, without a template
+            return tokenizer.encode(text)
+        chat = tokenizer.apply_chat_template([{"role": "user", "content": text}], tokenize=False,
+                                             add_generation_prompt=True)  # fmt: skip
+        return tokenizer.encode(chat, add_special_tokens=False)
+
+    prompts = [encode(text) for text in texts]
     params = SamplingParams(temperature=1.0, max_tokens=args.max_tokens, logprobs=0, n=args.samples, seed=0)
     lora_request = None
     if args.adapter:
@@ -171,6 +171,35 @@ def sample(model: str, out: str, args: argparse.Namespace) -> None:
         json.dump(rows, f)
 
 
+def _load_ple_shards(loaded, model: str) -> None:
+    """Fill each per-layer embedding's n-gram table from the checkpoint's numbered shards, which transformers' Qwen4
+    loading skips; one shard at a time, the table being tens of GiB."""
+    import re
+
+    import torch
+    from safetensors import safe_open
+
+    with open(os.path.join(model, "model.safetensors.index.json")) as f:
+        weight_map = json.load(f)["weight_map"]
+    pattern = re.compile(r"^(.*\.ple\.ple_embedding\.ngram_embedding)\.shard_(\d+)\.weight$")
+    shards: dict[str, list] = {}
+    for key, file in weight_map.items():
+        match = pattern.match(key)
+        if match:
+            shards.setdefault(match.group(1), []).append((int(match.group(2)), key, file))
+    parameters = dict(loaded.named_parameters())
+    for prefix, pieces in shards.items():
+        table, row = parameters[f"{prefix}.weight"], 0
+        with torch.no_grad():
+            for _, key, file in sorted(pieces):
+                with safe_open(os.path.join(model, file), "pt", device=str(table.device)) as f:
+                    piece = f.get_tensor(key)
+                table[row : row + piece.shape[0]].copy_(piece)
+                row += piece.shape[0]
+        if row != table.shape[0]:
+            raise ValueError(f"{prefix}: the shards hold {row} of {table.shape[0]} rows")
+
+
 def _load_matching_model(model: str, tensor_parallel: int):
     """The Hugging Face model with the matching forward, dispatched as the loader's ``vllm_aligned`` option does."""
     import torch
@@ -180,9 +209,21 @@ def _load_matching_model(model: str, tensor_parallel: int):
     from arctic_platform.model.implementations.vllm_aligned import nemotron_h
     from arctic_platform.model.implementations.vllm_aligned import qwen3
     from arctic_platform.model.implementations.vllm_aligned import qwen3_5
+    from arctic_platform.model.implementations.vllm_aligned import qwen4_exp
 
     config = AutoConfig.from_pretrained(model)
     model_type = getattr(config.get_text_config(), "model_type", None)
+    if model_type in qwen4_exp.SUPPORTED_MODEL_TYPES:
+        # The Auto classes do not map Arctic Platform's registered qwen4_moe config (a Qwen4ExpConfig).
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
+
+        if tensor_parallel != 1:
+            raise ValueError("the vLLM-aligned Qwen4 forward covers tensor parallelism 1")
+        loaded = Qwen4ExpForConditionalGeneration.from_pretrained(model, config=config, dtype=torch.bfloat16,
+                                                                  device_map="cuda:0")  # fmt: skip
+        _load_ple_shards(loaded, model)
+        qwen4_exp.apply_vllm_aligned_qwen4(loaded, token_chunk_size=1024)
+        return loaded.eval()
     loaded = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, device_map="cuda:0")
     if model_type in qwen3_5.SUPPORTED_MODEL_TYPES:
         qwen3_5.apply_vllm_aligned_qwen3_5(loaded, token_chunk_size=1024, tensor_parallel=tensor_parallel)

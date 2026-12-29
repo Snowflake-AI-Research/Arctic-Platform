@@ -19,7 +19,7 @@ The loader registers ``FlashMoeOptions`` (``GenericMoeOptions`` plus ``fp32_pari
 so it extends the ``generic_moe`` profile and overrides only what differs: it supports ``numerics.fp32_parity``,
 which evaluates the QSA rotary embedding, softmax probabilities, P·V product and output gate in fp32, as vLLM does,
 and ``numerics.fp32_routed_weighting``, which weights the BF16 experts' fp32 down-projection accumulator before
-rounding.
+rounding. The ``qwen4_moe`` profile (Qwen4-35B-A3B) also supports ``numerics.vllm_aligned``.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ def register(registry: Registry) -> None:
     register_profile(
         "qwen4_moe",
         extends="qwen4_exp",
+        supports=["numerics.vllm_aligned"],
         not_applicable={"attention.sparse_mla": "Qwen4-35B-A3B uses QSA attention, not sparse MLA"},
         registry=registry,
     )
