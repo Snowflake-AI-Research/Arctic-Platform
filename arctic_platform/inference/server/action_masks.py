@@ -68,9 +68,9 @@ def action_masks_from_entries(*, seq_len: int, vocab_size: int, entries: Iterabl
     for position, mode_allow, raw_ids in sorted(entries, key=lambda item: item[0]):
         if position >= seq_len:
             continue
+        # A set with no tokens still constrains: the training head masks every token at or past the mask's
+        # vocab_size at a constrained position, as the sampler masks the model's padded vocabulary.
         ids = tuple(sorted(int(token_id) for token_id in raw_ids))
-        if not ids:
-            continue
         key = (bool(mode_allow), ids)
         set_index = set_keys.get(key)
         if set_index is None:
@@ -120,12 +120,12 @@ def action_mask_entry_from_bitmask_words(
     *,
     position: int,
     vocab_size: int,
-) -> ActionMaskEntry | None:
+) -> ActionMaskEntry:
     normalized_words = words.astype(np.uint32, copy=True)
     valid_bits = vocab_size % 32
     if valid_bits:
         normalized_words[-1] &= np.uint32((1 << valid_bits) - 1)
+    # A grammar that allows every token below vocab_size yields an empty deny set, kept: the sampler's bitmask spans
+    # the model's vocabulary, so the tokens at or past vocab_size were masked at this position.
     mode_allow, token_ids = _mask_set_from_words(normalized_words.tobytes(), vocab_size=vocab_size)
-    if not token_ids:
-        return None
     return int(position), mode_allow, token_ids
