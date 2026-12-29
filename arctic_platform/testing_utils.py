@@ -34,6 +34,7 @@
 import asyncio  # noqa
 import contextlib
 import fcntl
+import functools
 import importlib.util
 import inspect
 import json
@@ -203,6 +204,43 @@ def require_deepspeed(test_case):
         return test_case
 
 
+def is_vllm_available():
+    return importlib.util.find_spec("vllm") is not None
+
+
+def require_vllm(test_case):
+    """
+    Decorator marking a test that requires vLLM. It checks without importing vLLM.
+    """
+    if not is_vllm_available():
+        return unittest.skip("test requires vLLM")(test_case)
+    else:
+        return test_case
+
+
+def require_vllm_module(module):
+    """
+    Decorator marking a test that requires the vLLM module ``module`` (e.g. a model's plugin module).
+
+    The check imports vLLM, so it runs when the test does, not when tests are collected.
+    """
+
+    def decorator(test_case):
+        @functools.wraps(test_case)
+        def wrapper(*args, **kwargs):
+            try:
+                found = importlib.util.find_spec(module) is not None
+            except ImportError:
+                found = False
+            if not found:
+                raise unittest.SkipTest(f"test requires {module}")
+            return test_case(*args, **kwargs)
+
+        return require_vllm(wrapper)
+
+    return decorator
+
+
 def require_flash_attn(test_case):
     """
     Decorator marking a test that requires Flash Attention.
@@ -264,6 +302,64 @@ def make_tied_lm_head_model(hidden_size: int, vocab_size: int, device: str = "cu
     lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False).to(device)
     lm_head.weight.ds_grad_is_ready = True
     return SimpleNamespace(lm_head=lm_head, config=SimpleNamespace(vocab_size=vocab_size))
+
+
+def flash_attn_varlen_reference(
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q=None,
+    max_seqlen_k=None,
+    causal=False,
+    window_size=(-1, -1),
+    softmax_scale=None,
+    dropout_p=0.0,
+    deterministic=False,
+):
+    """Pure-torch stand-in for ``flash_attn_varlen_func`` on CPU: ``[T, H, D]`` in, ``[Tq, H, D]`` out.
+
+    Follows flash-attn >= 2.1 semantics: the causal mask is aligned bottom-right when a segment has more
+    keys than queries, ``window_size=(left, right)`` bounds keys to ``[i - left, i + right]`` around query
+    ``i``'s aligned position (``right`` is ignored when causal), and fewer K/V heads than Q heads is GQA.
+    Like flash-attn, ``causal`` defaults to ``False``, and a ``max_seqlen_q`` / ``max_seqlen_k`` shorter than a
+    segment is an error rather than silently ignored. Any other kernel argument is a ``TypeError``, and a
+    nonzero ``dropout_p`` raises, so a test cannot pass on a call the reference does not model.
+    ``deterministic`` has no effect: the reference is deterministic.
+    """
+    if dropout_p:
+        raise ValueError(f"flash_attn_varlen_reference does not model dropout, got dropout_p={dropout_p}")
+    scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+    cu_q = [int(x) for x in cu_seqlens_q.tolist()]
+    cu_k = [int(x) for x in cu_seqlens_k.tolist()]
+    for name, bound, cu in (("max_seqlen_q", max_seqlen_q, cu_q), ("max_seqlen_k", max_seqlen_k, cu_k)):
+        longest = max((b - a for a, b in zip(cu, cu[1:])), default=0)
+        if bound is not None and int(bound) < longest:
+            raise ValueError(f"{name}={int(bound)} is shorter than the longest segment ({longest})")
+    left, right = window_size if window_size is not None else (-1, -1)
+    out = []
+    for s in range(len(cu_q) - 1):
+        qs = q[cu_q[s] : cu_q[s + 1]]
+        ks = k[cu_k[s] : cu_k[s + 1]]
+        vs = v[cu_k[s] : cu_k[s + 1]]
+        groups = qs.shape[1] // ks.shape[1]
+        ks = ks.repeat_interleave(groups, dim=1)
+        vs = vs.repeat_interleave(groups, dim=1)
+        len_q, len_k = qs.shape[0], ks.shape[0]
+        query_pos = torch.arange(len_q, device=q.device)[:, None] + (len_k - len_q)
+        key_pos = torch.arange(len_k, device=q.device)[None, :]
+        allowed = torch.ones(len_q, len_k, dtype=torch.bool, device=q.device)
+        if causal:
+            allowed &= key_pos <= query_pos
+        elif right >= 0:
+            allowed &= key_pos <= query_pos + right
+        if left >= 0:
+            allowed &= key_pos >= query_pos - left
+        scores = torch.einsum("qhd,khd->hqk", qs, ks) * scale
+        scores = scores.masked_fill(~allowed, float("-inf"))
+        out.append(torch.einsum("hqk,khd->qhd", scores.softmax(dim=-1), vs))
+    return torch.cat(out, dim=0)
 
 
 def torch_assert_equal(actual, expected, **kwargs):

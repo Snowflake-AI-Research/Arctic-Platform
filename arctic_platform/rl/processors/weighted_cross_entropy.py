@@ -29,6 +29,7 @@ import torch
 
 from arctic_platform.common.registry import declare_loss_capabilities
 from arctic_platform.common.registry import register_loss_fn
+from arctic_platform.rl.processors.base_loss import CONTEXT_WINS_LOSS_SCALE
 from arctic_platform.rl.processors.base_loss import REQUIRES_TOKEN_LOGPROBS
 
 from .causal_cross_entropy import _packed_singleton_to_1d
@@ -141,7 +142,7 @@ def _weighted_cross_entropy_packed_reduction(
     packed_loss_reduction=_weighted_cross_entropy_packed_reduction,
     summed_metrics=(OBJECTIVE_SUM_METRIC, WEIGHTED_TOKEN_COUNT_METRIC),
 )
-@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS)
+@declare_loss_capabilities(REQUIRES_TOKEN_LOGPROBS, CONTEXT_WINS_LOSS_SCALE)
 def weighted_cross_entropy_loss(
     model_outputs: dict,
     batch: dict,

@@ -45,8 +45,10 @@ from arctic_platform.common.utils import merge_dict_shards
 from arctic_platform.common.utils import sp_size_from_job_config
 from arctic_platform.common.utils import split_dict
 from arctic_platform.common.utils import unpack_batch
+from arctic_platform.common.utils.batch import contains_media
 from arctic_platform.common.utils.bf16_zero_norm import is_bf16_zero_norm_assert
 from arctic_platform.common.utils.debug import enable_full_determinism
+from arctic_platform.common.utils.debug import legacy_determinism_worker_env
 from arctic_platform.common.utils.debug import pr0
 from arctic_platform.common.utils.debug import see_memory_usage
 from arctic_platform.common.weight_checksum import tensor_l2_sq
@@ -61,6 +63,13 @@ from arctic_platform.model import build_model
 from arctic_platform.model import ds_worker_dense_model_spec
 from arctic_platform.model import ds_worker_moe_model_spec
 from arctic_platform.model import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.debug import configure_fp32_precision
+from arctic_platform.model.debug import configure_full_determinism
+from arctic_platform.model.debug import configure_matmul_precision
+from arctic_platform.model.debug import determinism_worker_env
+from arctic_platform.model.debug import full_determinism_enabled
+from arctic_platform.model.debug import maybe_partial_determinism_support
+from arctic_platform.model.debug import resolve_seed
 from arctic_platform.model.implementations.debug.gpu_memory import gpu_memory_debug_config
 from arctic_platform.model.implementations.gpu.sp.utils import run_sequence_parallel_grpo
 from arctic_platform.model.implementations.gpu.sp.utils import validate_sequence_parallel_microbatches
@@ -95,10 +104,21 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
     distributed rendezvous master so off-node ranks do not hang on their own localhost. Returns the
     workers and whether their model applies vocabulary action masks; every rank loads the same model.
     """
+    training_config = config_dict.get("training_config") or {}
+    if config_dict.get("full_determinism", False):
+        worker_env = legacy_determinism_worker_env(config_dict.get("seed", 42))
+    elif full_determinism_enabled(training_config):
+        worker_env = determinism_worker_env(training_config, resolve_seed(config_dict.get("seed"), training_config))
+    else:
+        worker_env = {}
     workers = []
     try:
         for rank in range(gpus):
-            workers.append(DeepSpeedWorker.options(**actor_options(rank)).remote(rank, gpus, master_port))
+            options = actor_options(rank)
+            if worker_env:
+                options = deepcopy(options)
+                options.setdefault("runtime_env", {}).setdefault("env_vars", {}).update(worker_env)
+            workers.append(DeepSpeedWorker.options(**options).remote(rank, gpus, master_port))
         master_addr = await workers[0].get_ip.remote()
         await asyncio.gather(*[w.initialize.remote(master_addr, config_dict) for w in workers])
         applies_action_masks = await workers[0].applies_action_masks.remote()
@@ -110,6 +130,22 @@ async def spawn_and_initialize_workers(gpus, master_port, config_dict, actor_opt
 
 # Batch keys the worker reads on the host, so ``_move_batch_to_device`` leaves them there.
 _HOST_BATCH_KEYS = frozenset({"action_masks"})
+
+
+def _configure_training_debug(job_config: dict, rank: int) -> dict:
+    training_config = job_config.get("training_config") or {}
+    if job_config.get("full_determinism", False):
+        enable_full_determinism(seed=job_config.get("seed", 42))
+    elif full_determinism_enabled(training_config):
+        from transformers.trainer_utils import set_seed
+
+        configure_full_determinism(training_config)
+        seed = resolve_seed(job_config.get("seed"), training_config)
+        assert seed is not None
+        set_seed(seed + rank)
+    configure_matmul_precision(training_config)
+    configure_fp32_precision(training_config)
+    return training_config
 
 
 @ray.remote
@@ -148,8 +184,7 @@ class DeepSpeedWorker:
             }
         )
 
-        if job_config.get("full_determinism", False):
-            enable_full_determinism(seed=job_config.get("seed", 42))
+        training_config = _configure_training_debug(job_config, self.rank)
 
         # aws-ofi-nccl generates a per-process topology and hands it to NCCL by setting NCCL_TOPO_FILE to a
         # /proc/self/fd/<N> path (an in-memory fd). That handle is only valid in the process that created it: once
@@ -205,6 +240,7 @@ class DeepSpeedWorker:
         debug_config = job_config.get("training_config")
         debug = gpu_memory_debug_config(debug_config if debug_config is not None else ds_worker_config)
         ep_size = int(ds_worker_config.get("ep_size", 1))
+        self._expert_parallel = ep_size > 1
         if ep_size > 1:
             spec = ds_worker_moe_model_spec(model_name, {**ds_worker_config, "debug": debug})
         else:
@@ -220,11 +256,21 @@ class DeepSpeedWorker:
             )
         if spec.parallelism.sequence_parallel != self.sp_size:
             raise ValueError("worker sp_size disagrees with the resolved ModelSpec")
+        if not job_config.get("full_determinism", False) and full_determinism_enabled(training_config):
+            maybe_partial_determinism_support(model_name, spec.attn_implementation, training_config)
         parallel_groups = self._setup_model_parallel_groups(spec, ds_config, ds_worker_config)
         loaded = (
             build_model(spec, parallel_groups=parallel_groups) if parallel_groups is not None else build_model(spec)
         )
         model = loaded.model
+        from arctic_platform.common.packing import media_spec_for
+
+        model_type = getattr(getattr(model, "config", None), "model_type", "")
+        self._text_only_media_guard = (
+            self._has_optimizer
+            and not bool(ds_worker_config.get("media_job", False))
+            and media_spec_for(model_type) is not None
+        )
         self._gpu_mem_preallocation = getattr(model, "_arctic_gpu_mem_preallocation", None)
 
         zorro_train_enable = ds_worker_config.get("zorro_train_enable", False)
@@ -542,6 +588,7 @@ class DeepSpeedWorker:
         meta_data["dp_size"] = self.world_size
 
     def _forward_maybe_backward(self, batch: dict, backward: bool) -> dict:
+        self._validate_text_only_media(batch)
         # torch.autograd.set_detect_anomaly(True)
 
         PROFILE = False
@@ -821,6 +868,16 @@ class DeepSpeedWorker:
             pipeline_outputs["_sequence_parallel_info"] = sp_info
         return pipeline_outputs
 
+    def _validate_text_only_media(self, batch: dict) -> None:
+        if not getattr(self, "_text_only_media_guard", False):
+            return
+        data = batch.get("kwargs") if "kwargs" in batch else batch.get("batch")
+        present = torch.tensor(int(contains_media(data)), dtype=torch.int32, device=self._device)
+        if self.world_size > 1:
+            dist.all_reduce(present, op=dist.ReduceOp.MAX)
+        if present.item():
+            raise ValueError("training job was initialized without media; set ds_worker_config.media_job=True")
+
     def forward_backward(self, batch: dict) -> dict:
         tname = timers.start("forward_backward")
         results = self._forward_maybe_backward(batch, backward=True)
@@ -877,14 +934,22 @@ class DeepSpeedWorker:
         return dict(metrics=metrics, batch=dict())
 
     def save_checkpoint(self, path: str, export_hf: bool = False) -> dict:
-        """Save DeepSpeed checkpoint; optionally export HF weights to ``{path}/hf/`` (rank 0)."""
+        """Save DeepSpeed checkpoint; optionally export HF weights to ``{path}/hf/`` (rank 0).
+
+        Expert parallelism saves in the format of ``expert_parallel_checkpoint``, which loads at another DP size.
+        """
         from arctic_platform.common.utils.checkpoint import omit_frozen_parameters
 
         # Frozen weights reload from the base model: rank 0's module state cannot hold other ranks' expert shards,
         # and a LoRA base needs no copy.
         exclude_frozen = self._frozen_weights_reload_from_base()
         with omit_frozen_parameters(self.engine.module) if exclude_frozen else contextlib.nullcontext():
-            self.engine.save_checkpoint(path, exclude_frozen_parameters=exclude_frozen)
+            if self._expert_parallel:
+                from arctic_platform.common.utils.expert_parallel_checkpoint import save_expert_parallel_checkpoint
+
+                save_expert_parallel_checkpoint(self.engine, path, exclude_frozen_parameters=exclude_frozen)
+            else:
+                self.engine.save_checkpoint(path, exclude_frozen_parameters=exclude_frozen)
         hf_path = None
         if export_hf:
             hf_path = self.export_hf_checkpoint(path)
@@ -894,18 +959,37 @@ class DeepSpeedWorker:
             "global_step": int(self.engine.global_steps),
         }
 
-    def load_checkpoint(self, path: str) -> int:
-        """Restore DeepSpeed state. Returns restored ``global_steps``, or 0 if none found."""
+    def load_checkpoint(
+        self,
+        path: str,
+        universal_checkpoint_resize: bool = False,
+        extract_workers: int | None = None,
+        merge_workers: int | None = None,
+    ) -> int:
+        """Restore DeepSpeed state. Returns restored ``global_steps``, or 0 if none found.
+
+        With ``universal_checkpoint_resize``, a ZeRO-1/2 checkpoint saved at another DP size is converted to a
+        DeepSpeed universal checkpoint under ``path`` and loaded from there. ``extract_workers`` and
+        ``merge_workers`` fix the worker counts of that conversion (``None``: sized per node).
+        """
         from arctic_platform.common.utils.checkpoint import load_module_state_skipping_ep_shards
         from arctic_platform.common.utils.checkpoint import restore_trainable_ep_shards
+        from arctic_platform.common.utils.expert_parallel_checkpoint import load_deepspeed_checkpoint
+        from arctic_platform.common.utils.universal_checkpoint import load_checkpoint_with_dp_resize
 
         custom_load_fn = None
         if self._frozen_weights_reload_from_base():
             custom_load_fn = load_module_state_skipping_ep_shards
-        load_path, _ = self.engine.load_checkpoint(path, custom_load_fn=custom_load_fn)
+        if universal_checkpoint_resize:
+            # A universal copy takes the weights from its optimizer fragments, so it reads no module state.
+            load_path, _ = load_checkpoint_with_dp_resize(
+                self.engine, path, extract_workers=extract_workers, merge_workers=merge_workers
+            )
+        else:
+            load_path, _ = load_deepspeed_checkpoint(self.engine, path, custom_load_fn=custom_load_fn)
         if load_path is None:
             return 0
-        if custom_load_fn is not None:
+        if custom_load_fn is not None and not universal_checkpoint_resize:
             restore_trainable_ep_shards(self.engine)
         return int(self.engine.global_steps)
 

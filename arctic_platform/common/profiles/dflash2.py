@@ -64,7 +64,10 @@ def register(registry: Registry) -> None:
         },
         not_applicable={
             "attention.sparse_mla": "neither the DFlash2 draft nor the target it reads uses sparse MLA attention",
-            "moe.*": "the loader rejects expert parallelism and has no expert options",
+            "moe.*": (
+                "the loader rejects expert parallelism and has no expert options; the draft it trains is dense and"
+                " the target is frozen whole"
+            ),
         },
         registry=registry,
     )

@@ -27,7 +27,7 @@ _REBIND = os.path.join(_PKG, "ca_graph_rebind.py")
 _CHILD = os.path.join(_PKG, "vllm_child.py")
 _WORKER = os.path.join(_PKG, "_semip_worker.py")
 _ENV = "SEMIP_SUPPRESS_INKLING2_AR_WORKSPACE"
-_ALLREDUCE = "vllm.models.inkling2.ops.allreduce"
+_ALLREDUCE = "vllm.models.inkling2.nvidia.ops.allreduce"
 
 
 def _load(path, name):
@@ -55,7 +55,8 @@ def cgr():
 def fork(monkeypatch):
     """The fork's module tree, with a fresh workspace class per test."""
     workspace = type("Inkling2AllReduceWorkspace", (_Workspace,), {"built": 0})
-    names = ("vllm", "vllm.models", "vllm.models.inkling2", "vllm.models.inkling2.ops", _ALLREDUCE)
+    names = ("vllm", "vllm.models", "vllm.models.inkling2", "vllm.models.inkling2.nvidia",
+             "vllm.models.inkling2.nvidia.ops", _ALLREDUCE)
     mods = {name: types.ModuleType(name) for name in names}
     for parent, child in zip(names, names[1:]):
         setattr(mods[parent], child.rsplit(".", 1)[1], mods[child])
@@ -68,7 +69,7 @@ def fork(monkeypatch):
 def test_the_refusal_makes_create_return_none(cgr, fork, monkeypatch):
     monkeypatch.setenv(_ENV, "1")
     # model.py imports the class by name before the worker builds the model.
-    from vllm.models.inkling2.ops.allreduce import Inkling2AllReduceWorkspace
+    from vllm.models.inkling2.nvidia.ops.allreduce import Inkling2AllReduceWorkspace
     info = cgr.install_inkling2_ar_refusal()
     assert info == {"active": True, "suppress": True, "refused": 0, "err": None}
     assert Inkling2AllReduceWorkspace.create(object(), 4608) is None

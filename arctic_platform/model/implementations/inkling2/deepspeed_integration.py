@@ -40,6 +40,9 @@ def get_model(config, device=torch.device("cpu"), dtype=torch.bfloat16):
     text["use_grouped_mm"] = config.moe_use_grouped_mm and dtype == torch.bfloat16
     text["inkling2_attention_query_chunk_size"] = getattr(config, "attention_query_chunk_size", 2048)
     text["_name_or_path"] = config.name
+    if raw.get("vision_config") is not None:
+        text["vision_config"] = raw["vision_config"]
+        text["image_token_id"] = raw.get("image_token_id", text.get("image_token_id", 200054))
     hf_config = Inkling2TextConfig(**text)
     if hf_config.n_routed_experts % config.ep:
         raise ValueError("Inkling2 expert count must be divisible by expert_parallel")
@@ -74,7 +77,10 @@ def _adapter_for_inkling2(options=None):
     def configured_model(config, **kwargs):
         if options is not None:
             config.attention_query_chunk_size = options.attention_query_chunk_size
-        return get_model(config, **kwargs)
+        model = get_model(config, **kwargs)
+        if options is not None:
+            model.set_weight_export_layout(options.weight_export_layout)
+        return model
 
     return replace(
         _adapter(),
@@ -88,7 +94,7 @@ def _adapter_for_inkling2(options=None):
 
 def load_inkling2_model(**kwargs):
     options = kwargs["options"]
-    values = options.model_dump(exclude={"attention_query_chunk_size"})
+    values = options.model_dump(exclude={"attention_query_chunk_size", "weight_export_layout"})
     kwargs["options"] = Qwen3_5MoeOptions.model_validate({**values, "fused_cross_entropy": False})
     adapter = _adapter_for_inkling2(options)
 

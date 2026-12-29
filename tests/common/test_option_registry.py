@@ -55,6 +55,7 @@ EXPECTED_KEYS = {
     "liger": ("trainer", "speed"),
     "moe.grouped_mm": ("trainer", "speed"),
     "moe.sonicmoe": ("trainer", "speed"),
+    "moe.freeze_router": ("trainer", "parity"),
     "moe.comm_backend": ("trainer", "speed"),
     "moe.comm_sms": ("trainer", "speed"),
     "moe.comm_token_chunk": ("trainer", "speed"),
@@ -80,9 +81,11 @@ EXPECTED_PROFILES = {
     "generic_moe",
     "glm5_next",
     "qwen4_exp",
+    "qwen4_moe",
     "deepseek_v4",
     "deepseek_v41",
     "dflash2",
+    "pi05",
 }
 
 SYNTHETIC_KEYS = ("lm_head.fp32", "moe.grouped_mm", "moe.comm_backend", "liger")

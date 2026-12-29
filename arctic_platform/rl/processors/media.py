@@ -29,8 +29,11 @@ from arctic_platform.common.packing import check_media
 from arctic_platform.common.packing import media_spec_for
 from arctic_platform.common.packing import media_token_spans
 from arctic_platform.common.packing import registered_media_keys
+from arctic_platform.common.packing import registered_media_kinds
 from arctic_platform.common.packing import select_media_rows
 from arctic_platform.common.packing import split_media
+from arctic_platform.common.packing.media_spec import ONE_D_POSITIONS
+from arctic_platform.common.packing.mrope import is_integer_tensor
 
 
 def has_media(media: dict) -> bool:
@@ -48,7 +51,8 @@ def check_prepacked_media(engine, batch: dict, n_rows: int) -> dict:
     ``n_rows`` rows): a grid without its pixels, or pixels that are not what the grid describes, are refused. Row
     ids may be left out, the caller having placed the media. Media also needs the caller's own ``[4, 1, T]`` M-RoPE
     ``position_ids`` over the call's ``T`` tokens (as ``mrope_position_ids`` builds them): text positions would
-    silently mis-place every image and video token. A media kind with no item in the call (``token_shard`` keeps
+    silently mis-place every image and video token. A ``"1d"`` spec (Inkling 2) takes ``[T]`` or ``[1, T]`` integer
+    positions instead, as text gets them. A media kind with no item in the call (``token_shard`` keeps
     empty kinds in a window with none) is left out, as on the unpacked path, so a window with no image or video runs
     the text-only path and its dummy vision forward.
     """
@@ -68,6 +72,19 @@ def check_prepacked_media(engine, batch: dict, n_rows: int) -> dict:
     positions = batch.get("position_ids")
     input_ids = batch.get("input_ids")
     tokens = input_ids.shape[-1] if torch.is_tensor(input_ids) else None
+    if spec.position_kind == ONE_D_POSITIONS:
+        if not (
+            torch.is_tensor(positions)
+            and is_integer_tensor(positions)
+            and (positions.dim() == 1 or (positions.dim() == 2 and positions.shape[0] == 1))
+            and positions.shape[-1] == tokens
+        ):
+            shape = tuple(positions.shape) if torch.is_tensor(positions) else None
+            raise ValueError(
+                f"an already-packed {spec.label} call (cu_seqlens on meta) with media needs 1-D [{tokens}] or "
+                f"[1, {tokens}] integer position_ids (an arange per packed row), got {shape}"
+            )
+        return batch
     if not (
         torch.is_tensor(positions)
         and positions.dim() == 3
@@ -151,7 +168,11 @@ def split_engine_media(engine, batch: dict) -> tuple[dict, dict, tuple[MediaSpec
     untaken = sorted(key for key in media_keys - spec.keys if rest.get(key) is not None)
     if untaken:
         taken = sorted(kind.values_key for kind in spec.kinds)
-        raise ValueError(f"model_type {model_type!r} takes {taken} media, not {untaken}")
+        refused = sorted({kind.name for kind in registered_media_kinds() if set(kind.keys) & set(untaken)})
+        raise ValueError(
+            f"model_type {model_type!r} takes {taken} media, not {untaken}"
+            + (f" (it takes {', '.join(spec.modalities)}, no {', '.join(refused)})" if refused else "")
+        )
     if not has_media(media):
         return dict(batch), {}, None
     return rest, media, (spec, spec.spatial_merge_size(config))

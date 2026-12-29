@@ -20,6 +20,7 @@ from arctic_platform.client import ArcticClientConfig
 from arctic_platform.client import CortexConfig
 from arctic_platform.client import SamplingConfig
 from arctic_platform.client import TrainingConfig
+from arctic_platform.client import UniversalConversionConfig
 from arctic_platform.client.base import _check_weight_format
 from arctic_platform.model import ModelSpec
 from arctic_platform.model import Patches
@@ -142,6 +143,27 @@ class TestPeftConfig(TestCasePlus):
         subs = {sub["job_type"]: sub for sub in config.to_cortex()}
         self.assertEqual(subs["training"]["training_config"]["peft_config"], peft)
         self.assertEqual(subs["sampling"]["inference_config"]["peft_config"], peft)
+
+    def test_cortex_passes_the_converter_worker_counts(self):
+        def training(**training_kwargs):
+            config = ArcticClientConfig(
+                model_name="unused",
+                training_gpus=1,
+                training=TrainingConfig(**training_kwargs),
+                backend=CortexConfig(base_url="http://localhost"),
+            )
+            return config.to_cortex()[0]["training_config"]
+
+        self.assertNotIn("universal_checkpoint_conversion", training())
+        conversion = UniversalConversionConfig(extract_workers=1, merge_workers=4)
+        resize = {"universal_checkpoint_resize": True}
+        sub = training(universal_conversion=conversion, ds_worker_config=resize)
+        self.assertIs(sub["universal_checkpoint_resize"], True)
+        self.assertEqual(sub["universal_checkpoint_conversion"], {"extract_workers": 1, "merge_workers": 4})
+        with self.assertRaisesRegex(ValueError, "ds_worker_config.universal_checkpoint_resize=true"):
+            training(universal_conversion=conversion)
+        with self.assertRaises(ValueError):
+            UniversalConversionConfig(merge_workers=0)
 
     def test_onprem_sync_cannot_fall_back_to_full_weights(self):
         config = ArcticClientConfig(model_name="unused", training=TrainingConfig(peft={"peft_type": "LORA"}))

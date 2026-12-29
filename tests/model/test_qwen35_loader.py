@@ -353,14 +353,14 @@ def test_preserved_sidecar_releases_tensor_before_reading_next(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     preserved = SimpleNamespace(names=frozenset({"mtp.0", "mtp.1"}), weights=weights())
-    iterator = mtp_weights.finish_preserved_weight_export(preserved, set(), description="MTP")
+    iterator = mtp_weights.finish_preserved_weight_export(preserved, description="MTP")
     for _, tensor in iterator:
         del tensor
     gc.collect()
     assert all(reference() is None for reference in references)
 
 
-@pytest.mark.parametrize("family", ["generic", "qwen35", "qwen38"])
+@pytest.mark.parametrize("family", ["generic", "qwen35", "qwen38", "qwen4"])
 def test_configured_mtp_is_exported_by_each_qwen_adapter(tmp_path, monkeypatch, family):
     import torch
     from safetensors.torch import save_file
@@ -371,7 +371,7 @@ def test_configured_mtp_is_exported_by_each_qwen_adapter(tmp_path, monkeypatch, 
 
     model = _mtp_export_model()
     if family != "qwen35":
-        model.config.text_config.model_type = "qwen4_exp_text"
+        model.config.text_config.model_type = "qwen4_moe_text" if family == "qwen4" else "qwen4_exp_text"
     payload = {
         name: torch.tensor([index], dtype=torch.bfloat16)
         for index, name in enumerate(sorted(mtp_weights._configured_names(model)))
@@ -435,7 +435,7 @@ def test_qwen_hf_export_without_include_skipped_never_reads_mtp_sidecar(monkeypa
     assert calls == [("ordinary", False)]
 
 
-def test_qwen_full_hf_export_validates_mtp_first_and_appends_after_ordinary_stream(monkeypatch):
+def test_qwen_full_hf_export_streams_mtp_before_ordinary_stream(monkeypatch):
     import torch
 
     from arctic_platform.model.implementations.qwen35 import deepspeed_integration as qwen
@@ -474,12 +474,12 @@ def test_qwen_full_hf_export_validates_mtp_first_and_appends_after_ordinary_stre
 
     exported = list(qwen._build_iter_full_hf_weights_with_mtp(model)(include_skipped=True))
 
-    assert exported == [("model.weight", ordinary_tensor), ("mtp.fc.weight", mtp_tensor)]
+    assert exported == [("mtp.fc.weight", mtp_tensor), ("model.weight", ordinary_tensor)]
     assert events == [
         ("sidecar-validated",),
+        ("sidecar-start",),
         ("ordinary-start", True),
         ("ordinary-exhausted",),
-        ("sidecar-start",),
     ]
 
 
@@ -723,7 +723,13 @@ def test_missing_prediction_weights_warn_at_capture_without_concealing_incomplet
 
 @pytest.mark.parametrize(
     "model_type,expected",
-    [("qwen3_5_moe_text", "qwen"), ("qwen4_exp_text", "qwen"), ("glm5_next_text", "glm"), ("qwen3_moe", None)],
+    [
+        ("qwen3_5_moe_text", "qwen"),
+        ("qwen4_exp_text", "qwen"),
+        ("qwen4_moe_text", "qwen"),
+        ("glm5_next_text", "glm"),
+        ("qwen3_moe", None),
+    ],
 )
 def test_prediction_capture_dispatches_only_to_matching_family(tmp_path, monkeypatch, model_type, expected):
     from types import SimpleNamespace

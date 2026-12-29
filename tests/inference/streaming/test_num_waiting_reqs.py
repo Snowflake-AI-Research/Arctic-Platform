@@ -17,6 +17,7 @@ def _stats(num_waiting_reqs):
     return SimpleNamespace(
         num_waiting_reqs=num_waiting_reqs,
         num_running_reqs=0,
+        num_preempted_reqs=0,
         kv_cache_usage=0.0,
         spec_decoding_stats=None,
     )

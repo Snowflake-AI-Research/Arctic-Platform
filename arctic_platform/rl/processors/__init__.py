@@ -25,6 +25,7 @@ from arctic_platform.model.implementations.moe.vlm import set_media_job
 
 from .base_loss import REFUSES_ACTION_MASKS
 from .base_loss import REQUIRES_ALIGNED_TOKEN_LOGPROBS
+from .base_loss import REQUIRES_PADDED_ROWS
 from .base_loss import REQUIRES_TOKEN_LOGPROBS
 from .base_loss import BaseLoss
 from .base_loss import prepare_request_loss
@@ -102,6 +103,7 @@ from .packing import _align
 from .packing import pack_sequences
 from .packing import pad_packed_for_model
 from .packing import unpack_sequences
+from .pi05_flow import PI05FlowLoss
 
 # Pipeline registry and runner
 from .pipeline import LOSS_FNS
@@ -149,6 +151,7 @@ __all__ = [
     "BaseLoss",
     "prepare_request_loss",
     "REQUIRES_ALIGNED_TOKEN_LOGPROBS",
+    "REQUIRES_PADDED_ROWS",
     "REQUIRES_TOKEN_LOGPROBS",
     "REFUSES_ACTION_MASKS",
     "resolve_loss",
@@ -227,6 +230,7 @@ __all__ = [
     "cortex_grpo_loss",
     "cortex_grpo_mixed_v1_loss",
     "DFlash2Loss",
+    "PI05FlowLoss",
     "cortex_grpo_echo_v1_loss",
     "weighted_logprob_sum",
     "sft_loss",

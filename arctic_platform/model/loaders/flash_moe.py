@@ -28,11 +28,14 @@ from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
 from arctic_platform.model.implementations.glm53 import SPARSE_MLA_BACKENDS
 from arctic_platform.model.implementations.qwen38 import QWEN38_ATTN_BACKEND
 from arctic_platform.model.implementations.qwen38 import QWEN38_NUM_EXPERTS
+from arctic_platform.model.implementations.qwen38.configuration_qwen4_moe import register_qwen4_moe_config
 from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import register_loader
 from arctic_platform.model.loaders.generic_moe import GenericMoeOptions
 from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
+
+register_qwen4_moe_config()
 
 
 class FlashMoeOptions(GenericMoeOptions):
@@ -79,6 +82,8 @@ def _matches(family: str):
     def matches(ctx: LoaderContext) -> bool:
         if ctx.spec.parallelism.expert_parallel <= 1:
             return False
+        if ctx.hf_model_type == "qwen4_moe":
+            return family == "qwen4_moe"
         return ctx.hf_model_family == family
 
     return matches
@@ -126,24 +131,28 @@ def _validate_glm5_next(spec: ModelSpec) -> None:
         )
 
 
-def _validate_qwen4_exp(spec: ModelSpec) -> None:
+def _validate_qwen4(spec: ModelSpec, family: str, num_experts: int) -> None:
     _validate_common(
         spec,
-        "Qwen3.8-Flash-Next",
+        family,
         default_attention=QWEN38_ATTN_BACKEND,
         allow_sequence_parallel=True,
     )
     if spec.attn_implementation not in (QWEN38_ATTN_BACKEND, "flex_attention"):
         raise ValueError(
-            "Qwen3.8-Flash-Next training requires QSA FlexAttention; "
-            f"got attn_implementation={spec.attn_implementation!r}"
+            f"{family} training requires QSA FlexAttention; got attn_implementation={spec.attn_implementation!r}"
         )
     ep_size = spec.parallelism.expert_parallel
-    if QWEN38_NUM_EXPERTS % ep_size:
-        raise ValueError(
-            f"Qwen3.8-Flash-Next has {QWEN38_NUM_EXPERTS} experts, "
-            f"so ep_size={ep_size} must divide {QWEN38_NUM_EXPERTS}."
-        )
+    if num_experts % ep_size:
+        raise ValueError(f"{family} has {num_experts} experts, so ep_size={ep_size} must divide {num_experts}.")
+
+
+def _validate_qwen4_exp(spec: ModelSpec) -> None:
+    _validate_qwen4(spec, "Qwen3.8-Flash-Next", QWEN38_NUM_EXPERTS)
+
+
+def _validate_qwen4_moe(spec: ModelSpec) -> None:
+    _validate_qwen4(spec, "Qwen4-35B-A3B", 256)
 
 
 def _load(ctx: LoaderContext, load_model) -> LoadedModel:
@@ -186,6 +195,23 @@ def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
     validate_spec=_validate_qwen4_exp,
 )
 def load_qwen4_exp(ctx: LoaderContext) -> LoadedModel:
+    from arctic_platform.model.implementations.qwen38.deepspeed_integration import load_qwen4_exp_model
+
+    return _load(ctx, load_qwen4_exp_model)
+
+
+@register_loader(
+    "qwen4_moe",
+    matches=_matches("qwen4_moe"),
+    options=FlashMoeOptions,
+    validate_spec=_validate_qwen4_moe,
+)
+def load_qwen4_moe(ctx: LoaderContext) -> LoadedModel:
+    from packaging.version import Version
+    from transformers import __version__ as transformers_version
+
+    if Version(transformers_version) < Version("5.25.0"):
+        raise RuntimeError("Qwen4-35B-A3B requires Transformers 5.25 or newer")
     from arctic_platform.model.implementations.qwen38.deepspeed_integration import load_qwen4_exp_model
 
     return _load(ctx, load_qwen4_exp_model)
