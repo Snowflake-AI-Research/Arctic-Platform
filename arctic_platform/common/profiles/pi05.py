@@ -48,6 +48,7 @@ def register(registry: Registry) -> None:
             "numerics.fp32_parity": "this loader has no fp32_parity option",
             "numerics.fp32_residual": "this loader has no fp32_residual option; only huggingface has one",
             "numerics.row_invariant_projections": "this loader does not install the projection pad",
+            "numerics.vllm_aligned": "this loader has no vllm_aligned option",
         },
         not_applicable={
             "lm_head.*": (
