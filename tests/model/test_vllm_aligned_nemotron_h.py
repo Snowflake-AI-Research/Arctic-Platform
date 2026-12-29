@@ -24,6 +24,7 @@ stock model's gradient; on a GPU, mamba-ssm's packed backward is checked against
 
 from __future__ import annotations
 
+import copy
 import itertools
 import types
 
@@ -33,6 +34,7 @@ import torch.nn.functional as F
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
 
+from arctic_platform.model.implementations.vllm_aligned import lora
 from arctic_platform.model.implementations.vllm_aligned import nemotron_h
 from arctic_platform.model.implementations.vllm_aligned import ops
 
@@ -177,13 +179,26 @@ def _fake_grouped_topk(x, logits, bias, g):
     return weights, ids.to(torch.int32)
 
 
-def _fake_moe_experts(x, weights, ids, w13, w2, top_k, activation="silu"):
+def _expert_update(x, a, b):
+    """Each token's ``x @ A.T @ B.T`` with its expert's factors, ``a [tokens, rank, in]`` and ``b [tokens, out, rank]``."""
+    return torch.einsum("tor,tr->to", b, torch.einsum("tri,ti->tr", a, x))
+
+
+def _fake_moe_experts(x, weights, ids, w13, w2, top_k, activation="silu", lora=None):
+    """vLLM's fused relu2 experts, exactly; with ``lora``, each projection's update added after its matmul."""
     assert activation == "relu2_no_mul" and w13.shape[1] == w2.shape[2]
     out = torch.zeros_like(x)
     for slot in range(top_k):
         expert = ids[:, slot].long()
         up = torch.einsum("th,tih->ti", x, w13[expert])
-        out = out + weights[:, slot : slot + 1].to(x.dtype) * torch.einsum("ti,thi->th", F.relu(up) ** 2, w2[expert])
+        if lora is not None:
+            (up_a,), (up_b,), down_a, down_b = lora
+            up = up + _expert_update(x, up_a[expert], up_b[expert])
+        hidden = F.relu(up) ** 2
+        down = torch.einsum("ti,thi->th", hidden, w2[expert])
+        if lora is not None:
+            down = down + _expert_update(hidden, down_a[expert], down_b[expert])
+        out = out + weights[:, slot : slot + 1].to(x.dtype) * down
     return out
 
 
@@ -224,9 +239,9 @@ def _config(**overrides):
     return NemotronHConfig(**values)
 
 
-def _model(seed=0):
+def _model(seed=0, **overrides):
     torch.manual_seed(seed)
-    model = NemotronHForCausalLM(_config()).float().eval()
+    model = NemotronHForCausalLM(_config(**overrides)).float().eval()
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith(("norm.weight", "norm_f.weight", "dt_bias", "D")) or "e_score_correction_bias" in name:
@@ -416,6 +431,96 @@ def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, ch
 def _stock_logprobs_with_grad(model, ids):
     logits = model(input_ids=ids[None]).logits[0].float()
     return torch.log_softmax(logits[:-1], dim=-1).gather(1, ids[1:, None]).squeeze(1)
+
+
+def _fake_add_lora_kernel(y, x, served):
+    """vLLM's LoRA shrink and expand, exactly: each output slice gains ``x @ A.T @ B.T``."""
+    out, offset = y.clone(), 0
+    for a, b in served:
+        out[:, offset : offset + b.shape[0]] += (x @ a.t()) @ b.t()
+        offset += b.shape[0]
+    return out
+
+
+_EXPERTS = ("experts.up_proj", "experts.down_proj")  # PEFT nests down_proj outermost, as vLLM reads it
+
+
+@pytest.mark.parametrize(
+    "targets, checkpoint, parameters",
+    [
+        (sorted(lora.NEMOTRON_H_TARGETS), False, ()),
+        (sorted(lora.NEMOTRON_H_TARGETS), True, ()),
+        (["in_proj", "v_proj"], False, ()),
+        (sorted(lora.NEMOTRON_H_TARGETS), True, _EXPERTS),
+        ([], False, _EXPERTS),
+    ],
+)
+def test_lora_logprobs_and_gradients_are_the_stock_peft_models(
+    fake_vllm, monkeypatch, targets, checkpoint, parameters
+):
+    """With a dense relu2 MLP layer besides the MoE layers, whose shared experts' up/down take the adapter too, and
+    ``parameters`` the routed experts'."""
+    peft = pytest.importorskip("peft")
+    monkeypatch.setattr(lora, "add_lora_kernel", _fake_add_lora_kernel)
+    layers = ["mamba", "moe", "attention", "mlp", "mamba", "moe"]
+    model = _model(layers_block_type=layers, intermediate_size=40)
+    extra = {"target_parameters": list(parameters)} if parameters else {}
+    config = peft.LoraConfig(r=4, lora_alpha=6, target_modules=targets, lora_dropout=0.0, init_lora_weights=False,
+                             **extra)  # fmt: skip
+    torch.manual_seed(7)
+    stock = peft.get_peft_model(model, config)
+    aligned = copy.deepcopy(stock)
+    sequences, prompts = _sequences()
+    expected = [_stock_logprobs_with_grad(stock, seq)[prompt - 1 :] for seq, prompt in zip(sequences, prompts)]
+    sum(logprobs.sum() for logprobs in expected).backward()
+
+    base = aligned.get_base_model()
+    nemotron_h.apply_vllm_aligned_nemotron_h(base, token_chunk_size=8)
+    base.model.gradient_checkpointing = checkpoint
+    input_ids, labels, positions, cu_seqlens = _packed(sequences, prompts)
+    logprobs = base(input_ids, position_ids=positions, labels=labels, dss_compute_logprobs=True,
+                    cu_seq_lens_q=cu_seqlens)["logprobs"][0]  # fmt: skip
+    for seq, prompt, start, want in zip(sequences, prompts, cu_seqlens.tolist(), expected):
+        got = logprobs[start + prompt - 1 : start + seq.numel() - 1]
+        torch.testing.assert_close(got, want.detach(), rtol=1e-4, atol=1e-4)
+    logprobs.sum().backward()
+
+    stock_grads = {name: p.grad for name, p in stock.named_parameters() if p.grad is not None}
+    aligned_grads = {name: p.grad for name, p in aligned.named_parameters() if p.grad is not None}
+    assert aligned_grads.keys() == stock_grads.keys() and all("lora_" in name for name in stock_grads)
+    if "down_proj" in targets:
+        assert any("shared_experts.down_proj" in name for name in stock_grads)
+        assert any("mixer.down_proj" in name for name in stock_grads)
+    assert not parameters or any(".experts." in name for name in stock_grads)
+    for name, want in stock_grads.items():
+        torch.testing.assert_close(aligned_grads[name], want, rtol=2e-3, atol=2e-4, msg=name)
+
+
+def test_lora_targets_are_the_attention_the_mamba_input_projection_and_the_relu2_mlps():
+    adapter = {"peft_type": "LORA", "r": 4}
+    lora.check_peft_config(
+        {**adapter, "target_modules": sorted(lora.NEMOTRON_H_TARGETS)}, lora.NEMOTRON_H_TARGETS, all_linear=False
+    )
+    for refused in (["out_proj"], ["conv1d"], ["in_proj", "gate"], "all-linear"):
+        with pytest.raises(ValueError, match="target_modules among"):
+            lora.check_peft_config({**adapter, "target_modules": refused}, lora.NEMOTRON_H_TARGETS, all_linear=False)
+
+
+def test_a_routed_expert_adapter_covers_both_projections():
+    experts = {"peft_type": "LORA", "r": 4, "target_modules": [], "target_parameters": list(_EXPERTS)}
+    check = dict(all_linear=False, expert_parameters=lora.NEMOTRON_H_EXPERT_PARAMETERS)
+    lora.check_peft_config(experts, lora.NEMOTRON_H_TARGETS, **check)
+    with pytest.raises(ValueError, match="together"):
+        lora.check_peft_config({**experts, "target_parameters": ["experts.up_proj"]}, lora.NEMOTRON_H_TARGETS, **check)
+    with pytest.raises(ValueError, match="routed experts of a MoE model only"):
+        lora.check_peft_config(experts, lora.NEMOTRON_H_TARGETS, all_linear=False)
+
+
+def test_a_routed_expert_adapter_nested_the_other_way_is_refused():
+    """vLLM reads PEFT's outermost wrapper as the down projection."""
+    factors = (torch.zeros(8, 6), torch.zeros(6, 8), 1.0)
+    with pytest.raises(NotImplementedError, match="outermost"):
+        lora.expert_lora({"up_proj": factors, "down_proj": factors}, "up_proj", 2, torch.float32, gated=False)
 
 
 def test_without_dss_compute_logprobs_the_stock_forward_runs(fake_vllm):

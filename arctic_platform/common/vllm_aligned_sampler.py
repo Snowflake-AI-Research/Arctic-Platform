@@ -52,6 +52,9 @@ SAMPLER_ENV = {
     "CUBLASLT_WORKSPACE_SIZE": "1",
     # Any multiple of it is kept as given (_keeps_the_match).
     "ARCTIC_PREFILL_CHUNK_ALIGN": "128",
+    # A LoRA adapter's update added inside vLLM's expand kernel, as the trainer adds it (vllm_aligned.lora); the
+    # dual-stream path adds it to the base output afterwards, which rounds differently.
+    "VLLM_LORA_ENABLE_DUAL_STREAM": "0",
 }
 COMPILATION_CONFIG = {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}
 # Graph modes that replay the eager kernels; "NONE" is the fully eager engine (exact too, slower).

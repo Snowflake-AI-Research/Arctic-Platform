@@ -20,6 +20,9 @@ its shared expert as vLLM's ``Qwen3NextMLP`` with ``expert_gate`` does, ``sigmoi
 MoE runner's ``shared + routed``. The gradient is the stock block's at the experts vLLM chose: its routed experts with
 those experts' gate weights, renormalized as the stock router does, take the place of the kernel's value in the
 backward.
+
+A PEFT ``target_parameters`` adapter on the routed experts is added inside the fused kernel as vLLM's LoRA experts add
+it (``lora.expert_lora``). Its gradient comes the same way, from the stock experts under PEFT's wrappers.
 """
 
 from __future__ import annotations
@@ -29,14 +32,19 @@ from typing import Callable
 
 import torch
 
+from arctic_platform.model.implementations.vllm_aligned import lora
 from arctic_platform.model.implementations.vllm_aligned import ops
 
 
 def routed_experts(mlp: Any, x: torch.Tensor, top_k: int, norm_topk_prob: bool) -> torch.Tensor:
+    experts, factors = lora.expert_adapters(mlp.experts)
     logits = ops.linear(x, mlp.gate.weight)
     with torch.no_grad():
         weights, ids = ops.moe_topk(x, logits, top_k, norm_topk_prob)
-        value = ops.moe_experts(x, weights, ids, mlp.experts.gate_up_proj, mlp.experts.down_proj, top_k)
+        served = None
+        if factors:
+            served = lora.expert_lora(factors, "gate_up_proj", experts.gate_up_proj.shape[0], x.dtype, gated=True)
+        value = ops.moe_experts(x, weights, ids, experts.gate_up_proj, experts.down_proj, top_k, lora=served)
     if not torch.is_grad_enabled():
         return value
     ids = ids.long()

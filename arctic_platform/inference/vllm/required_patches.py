@@ -56,6 +56,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.mamba_completion_refresh import ensure_mamba_completion_refresh
     from arctic_platform.inference.vllm.moe_tile_configs import ensure_moe_stock_tile_configs
     from arctic_platform.inference.vllm.mrope_yarn import ensure_mrope_yarn_fix
+    from arctic_platform.inference.vllm.non_gated_moe_lora import ensure_non_gated_moe_lora
     from arctic_platform.inference.vllm.packed_kv_pages import ensure_packed_kv_pages_patch
     from arctic_platform.inference.vllm.prefill_chunk_report import ensure_prefill_chunk_report
     from arctic_platform.inference.vllm.resume_prefill_checkpoint import ensure_resume_prefill_checkpoint
@@ -73,6 +74,7 @@ def apply_required_vllm_patches() -> None:
         ensure_xgrammar_stop_mask_fix,
         ensure_spec_decode_grammar_fix,
         ensure_deepseek_v41_lora,
+        ensure_non_gated_moe_lora,
         ensure_dense_prompt_logprobs_patch,
         ensure_flashinfer_sparse_mla_plan,
         apply_hybrid_state_fixes,
