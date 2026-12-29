@@ -44,6 +44,7 @@ SAMPLER_ENV = {
     "ARCTIC_GDN_BATCH_INVARIANT": "1",
     "ARCTIC_MAMBA_BATCH_INVARIANT": "1",
     "ARCTIC_QWEN4_BATCH_INVARIANT": "1",
+    "ARCTIC_INKLING2_BATCH_INVARIANT": "1",
     # GatedDeltaNet decodes with the Triton kernel the trainer replays; a non-interleaved layout (Qwen4) would take the
     # fused CUDA kernel instead.
     "VLLM_GDN_DECODE_KERNEL": "triton",
