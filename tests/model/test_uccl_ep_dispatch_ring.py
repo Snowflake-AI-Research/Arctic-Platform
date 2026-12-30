@@ -70,3 +70,16 @@ def test_ep32_efa_dispatch_ring_holds_a_channels_stream(monkeypatch, dtype):
     assert narrow.slots * (narrow.num_sms // 2) >= 1024 * narrow.num_sms
     assert narrow.slots % narrow.send == 0 and narrow.slots // narrow.send <= 16
     dispatch(7168)
+
+
+def test_ep32_efa_combine_ring_spans_at_most_16_tail_updates(monkeypatch):
+    distributed = Path(__file__).resolve().parents[2] / "arctic_platform/model/implementations/moe/distributed"
+    monkeypatch.syspath_prepend(str(distributed))
+    ep = SimpleNamespace(Config=_Config, EventHandle=object)
+    with patch.dict(sys.modules, {"uccl": SimpleNamespace(ep=ep), "uccl.ep": ep}):
+        buffer_type = import_module("uccl_ep").Buffer
+    monkeypatch.setattr(buffer_type, "_is_efa", staticmethod(lambda: True))
+    config = buffer_type.get_combine_config(32)
+    # uccl::Config requires send <= recv / 2; a full ring must stay within the 16 sequence numbers of the EFA tail update.
+    assert config.send <= config.slots // 2
+    assert config.slots % config.send == 0 and config.slots // config.send <= 16
