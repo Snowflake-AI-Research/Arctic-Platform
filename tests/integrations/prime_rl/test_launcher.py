@@ -24,13 +24,16 @@ from __future__ import annotations
 import json
 from threading import Event
 
+import httpx
 import pytest
 from pydantic_config.cli import ConfigFileError
 
+from arctic_platform.client.credentials import StaticPatProvider
 from arctic_platform.integrations.prime_rl import checkpoint
 from arctic_platform.integrations.prime_rl import rl
 from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.config import CortexTeacherConfig
+from arctic_platform.integrations.prime_rl.jobs import CortexJobs
 
 pinned_examples = pytest.mark.skipif(
     SAMPLE_LINE, reason="the examples use the pinned prime-rl's config schema; test_sample_line.py covers this one"
@@ -214,7 +217,13 @@ def test_resume_into_a_new_job(load_config, resume_launch):
     worker, orchestrator = written_configs(config)
     checkpoint_id = "cp_00000014-0000-0000-0000-000000000000"
     assert worker["job_id"] == "JOB_1"
-    assert worker["resume"] == {"step": 20, "checkpoint_id": checkpoint_id, "source_job_id": "OLD"}
+    assert worker["resume"] == {
+        "step": 20,
+        "checkpoint_id": checkpoint_id,
+        "source_job_id": "OLD",
+        "restores_optimizer": True,
+        "probe": None,
+    }
     assert orchestrator["resume"] == {"step": None, "dir": str(checkpoint.snapshot_dir(config.run_dir, 20))}
     assert orchestrator["ckpt"]["interval"] == 10
     assert orchestrator["ckpt"]["wait_for_weights_timeout"] == int(config.cortex.poll_timeout)
@@ -349,3 +358,26 @@ def test_wait_for_training_fails_when_the_worker_exits(tmp_path):
 def test_wait_for_training_times_out(tmp_path):
     with pytest.raises(TimeoutError, match="did not train the last step"):
         rl.wait_for_training(FakeProcesses(exited=False, name="cortex"), tmp_path / rl.TRAINING_FINISHED, timeout=0.0)
+
+
+def test_deleting_a_checkpoint_already_gone_succeeds():
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return httpx.Response({"cp_gone": 404, "cp_held": 409}.get(request.url.path.rsplit("/", 1)[-1], 200))
+
+    jobs = object.__new__(CortexJobs)
+    jobs.prefix = "https://cortex.example/api/v2/databases/D/schemas/S/endpoint"
+    jobs.credentials = StaticPatProvider("pat")
+    jobs.client = httpx.Client(transport=httpx.MockTransport(handler))
+    jobs.delete_checkpoint("JOB", "cp_kept")
+    jobs.delete_checkpoint("JOB", "cp_gone")
+    with pytest.raises(httpx.HTTPStatusError, match="returned 409"):
+        jobs.delete_checkpoint("JOB", "cp_held")
+    prefix = "/api/v2/databases/D/schemas/S/endpoint/JOB/checkpoints"
+    assert requests == [
+        ("DELETE", f"{prefix}/cp_kept"),
+        ("DELETE", f"{prefix}/cp_gone"),
+        ("DELETE", f"{prefix}/cp_held"),
+    ]

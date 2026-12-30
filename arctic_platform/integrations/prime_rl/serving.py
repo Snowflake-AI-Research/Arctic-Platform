@@ -42,8 +42,10 @@ def arctic_client_config(
     max_seq_len: int,
     training_gpus: int = 0,
     sampling_gpus: int,
+    sampling_index: int = 0,
 ) -> ArcticClientConfig:
-    """Attach to the sub-jobs of ``job_id`` that get GPUs here (a job type with 0 GPUs is left out)."""
+    """Attach to the sub-jobs of ``job_id`` that get GPUs here (a job type with 0 GPUs is left out):
+    its training sub-job and its sampling sub-job ``sampling_index``."""
     connection = cortex.connection
     return ArcticClientConfig(
         model_name=model_name,
@@ -63,7 +65,7 @@ def arctic_client_config(
             job_ready_timeout=cortex.job_ready_timeout,
         ),
         training_job_id=sub_job_id(job_id, "training") if training_gpus > 0 else None,
-        sampling_job_id=sub_job_id(job_id, "sampling") if sampling_gpus > 0 else None,
+        sampling_job_id=sub_job_id(job_id, "sampling", sampling_index) if sampling_gpus > 0 else None,
     )
 
 

@@ -263,3 +263,18 @@ def test_router_replay_needs_every_id_and_no_padding():
 def test_without_router_replay_the_payload_has_no_replay_ids():
     payload, _, _ = build(batch=replay_rows(opd_sample(6, 9, seed=3)))
     assert not {"rr_sample_ids", "rr_replay_meta", "rr_discard"} & set(payload)
+
+
+def test_sampler_teacher_kl_per_env_and_row_mean():
+    long, short = opd_sample(6, 9, seed=3), opd_sample(4, 5, seed=4)
+    _, _, stats = build(long, short, rl_sample(5, 7, 0.5, seed=5))
+
+    deltas = []
+    for sample in (long, short):
+        mask = np.asarray(sample.mask[1:])
+        teacher = np.asarray(sample.ref_logprobs[1:], dtype=np.float64)[mask]
+        sampler = np.asarray(sample.logprobs[1:], dtype=np.float32)[mask]
+        deltas.append(teacher - sampler)
+    assert stats["ref_kl_sampler/opd-env"] == pytest.approx(np.concatenate(deltas).mean(), rel=1e-6)
+    assert stats["ref_kl_sampler/rowmean"] == pytest.approx(np.mean([d.mean() for d in deltas]), rel=1e-6)
+    assert "ref_kl_sampler/rl-env" not in stats, "rows without ref_kl tokens carry no teacher score"

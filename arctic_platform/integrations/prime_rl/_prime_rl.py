@@ -23,16 +23,36 @@
   branch and the trainer packs them, a filesystem broadcast is committed by its ``STABLE``
   marker, the orchestrator starts its own env servers, and a run lives in
   ``orchestrator.output_dir``. Its trainer config adds ``trainer.ref_kl``, AdamW ``eps``, the
-  ``custom`` loss and frozen models reachable through several base URLs.
+  ``custom`` loss and frozen models reachable through several base URLs. Its orchestrator resumes
+  with ``ckpt.resume_step`` from ``checkpoints/step_N/orchestrator/``; versions that mark a complete
+  step checkpoint with ``prime_rl.orchestrator.ckpt.DONE_MARKER`` can be resumed by the launcher.
 """
 
 import importlib.util
+import re
+import shutil
 from pathlib import Path
 from typing import Any
 
 import prime_rl.configs.trainer as _trainer_configs
 
 SAMPLE_LINE = importlib.util.find_spec("prime_rl.transport") is not None
+
+
+def _orchestrator_done_marker() -> str | None:
+    if not SAMPLE_LINE:
+        return None
+    try:
+        from prime_rl.orchestrator import ckpt
+    except ImportError:
+        return None
+    return getattr(ckpt, "DONE_MARKER", None)
+
+
+ORCHESTRATOR_DONE_MARKER = _orchestrator_done_marker()
+"""The file the sample line's orchestrator writes last into a step checkpoint, once its files are complete.
+None on the micro-batch line, whose single ``progress.pt`` is atomic, and on versions without it."""
+ATTEMPT_DIR = re.compile(r"^attempt_(\d+)$")
 
 CISPOLossConfig = getattr(_trainer_configs, "CISPOLossConfig", None)
 CustomLossConfig = getattr(_trainer_configs, "CustomLossConfig", None)
@@ -59,6 +79,20 @@ def set_base_url(client: Any, url: str) -> None:
 def run_dir(config: Any) -> Path:
     """Where the orchestrator writes its rollouts, broadcasts, checkpoints and logs."""
     return config.orchestrator.output_dir if SAMPLE_LINE else config.run_dir
+
+
+def keep_previous_logs(log_dir: Path) -> Path | None:
+    """Move a previous launch's logs into ``log_dir/attempt_<k>/`` (k = 1, 2, ...), so a relaunch, which
+    reopens every log, keeps them. Returns the attempt dir, or None when there were none."""
+    previous = [path for path in log_dir.iterdir() if ATTEMPT_DIR.match(path.name) is None] if log_dir.exists() else []
+    if not previous:
+        return None
+    attempts = [int(match.group(1)) for path in log_dir.iterdir() if (match := ATTEMPT_DIR.match(path.name))]
+    attempt_dir = log_dir / f"attempt_{max(attempts, default=0) + 1}"
+    attempt_dir.mkdir()
+    for path in previous:
+        shutil.move(path, attempt_dir / path.name)
+    return attempt_dir
 
 
 def adamw_eps(optim: Any) -> float:

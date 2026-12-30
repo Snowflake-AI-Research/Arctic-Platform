@@ -147,6 +147,16 @@ def test_shutdown_cancels_once(server):
     assert server.cancels == 1
 
 
+def test_close_keeps_the_job(server):
+    client = ArcticClient(_config())
+    client.transport.close()
+    client.transport.close()
+    assert server.cancels == 0
+    assert client.transport._session is None
+    client.shutdown()
+    assert server.cancels == 1
+
+
 @pytest.mark.parametrize("status", ["JOB_STATE_TERMINATED", "TERMINATED", "JOB_STATE_FAILED", "CANCELLED"])
 def test_waiting_on_a_job_that_ended_raises_its_reason(server, monkeypatch, status):
     async def send(self, method: str, url: str, **kwargs):

@@ -338,6 +338,9 @@ class _Route:
     restartable: bool = False
     # `operation_type`s that may answer in the POST reply instead of with a request_id.
     inline_types: frozenset[str] = frozenset()
+    # The URL names only the parent job: on a job with several sub-jobs of the target's type,
+    # SnowAPI rejects the request unless every POST names the sub-job (`?sub_job_id=`).
+    names_sub_job: bool = False
     normalize: Callable[[Any], Any] = _identity
     recover: Callable[[Request, BaseException], dict | None] | None = None
 
@@ -412,11 +415,13 @@ _ROUTES = {
         normalize=_fwd_bwd_result,
     ),
     # SnowAPI requires DSSST1 octet bodies here even though generate carries no tensors.
-    "generate": _Route(method="POST", path="/{job}/generate", encode=_generate, poll=True, normalize=_to_python),
+    "generate": _Route(
+        method="POST", path="/{job}/generate", encode=_generate, poll=True, names_sub_job=True, normalize=_to_python
+    ),
     # Answers {request_id, count} at once; events are read with request-status. A replay
     # would start a second generation nobody reads.
     "generate-stream": _Route(
-        method="POST", path="/{job}/generate-stream", encode=_generate_stream, policy=_NO_REPLAY
+        method="POST", path="/{job}/generate-stream", encode=_generate_stream, policy=_NO_REPLAY, names_sub_job=True
     ),
     # Each poll drains the events it returns from the server.
     "request-status": _Route(
@@ -540,6 +545,9 @@ class CortexTransport(Transport):
         self.jobs = JobHandles()
         self.job_id: str | None = None
         self._roles: list[str] = []
+        self._reconnect = JobHandles()
+        # Handles that share their job with other sub-jobs of the same type.
+        self._shared_sub_jobs: set[str] = set()
         self._owns_job = False
         self._awaiting_job_visibility = False
         self._router_replay_sampling_ids: dict[tuple[str, str], str] = {}
@@ -578,7 +586,7 @@ class CortexTransport(Transport):
 
     def start(self, client_config: ArcticClientConfig) -> JobHandles:
         self._roles = [role for role in JOB_TYPES if client_config.gpus_for(role) > 0]
-        reconnect = JobHandles.from_config(client_config)
+        reconnect = self._reconnect = JobHandles.from_config(client_config)
         if reconnect.any_set:  # reattach; a sub-job token embeds its parent job id
             self.job_id = _parent_id(reconnect.require_any())
         else:
@@ -600,6 +608,21 @@ class CortexTransport(Transport):
             self.jobs.set(role, sub_jobs[_SUB_JOB_KEY[role]])
         return self.jobs
 
+    def _pick_sub_job(self, role: str, listed: list[str]) -> str:
+        """The role's sub-job: the job's only one of its type, else the one the client config names."""
+        if len(listed) == 1:
+            return listed[0]
+        if not listed:
+            return f"{self.job_id}:{_SUB_JOB_KEY[role]}:0"
+        wanted = getattr(self._reconnect, role)
+        if wanted is None or str(wanted) not in listed:
+            raise RuntimeError(
+                f"cortex job {self.job_id} has {len(listed)} {_SUB_JOB_KEY[role]} sub-jobs {listed}; "
+                f"set {role}_job_id to one of them (got {wanted!r})"
+            )
+        self._shared_sub_jobs.add(str(wanted))
+        return str(wanted)
+
     def shutdown(self) -> None:
         import aiohttp
 
@@ -610,6 +633,10 @@ class CortexTransport(Transport):
             self.job_id = None
             self._owns_job = False
             self._awaiting_job_visibility = False
+        self.close()
+
+    def close(self) -> None:
+        """Close the HTTP session and leave the job alone; the next call opens a new session."""
         self._on_loop(self._close_session()).result()
 
     # ── deliver one op ───────────────────────────────────────────────────────
@@ -628,6 +655,9 @@ class CortexTransport(Transport):
         route = route or _route(request.op)
         request = self._router_replay_request(request)
         url, sends = route.prepare(self._prefix, request)
+        if str(request.job_id) in self._shared_sub_jobs and route.names_sub_job:
+            name = {"sub_job_id": str(request.job_id)}
+            sends = [{**send, "params": {**(send.get("params") or {}), **name}} for send in sends]
         return route, self._on_loop(self._deliver(route, request, url, sends))
 
     async def _deliver(self, route: _Route, request: Request, url: str, sends: list[Send]) -> tuple[list[bytes], dict]:
@@ -728,12 +758,14 @@ class CortexTransport(Transport):
         raise TimeoutError(f"cortex job {self.job_id} did not become running within {self.config.job_ready_timeout}s")
 
     def _capture_sub_jobs(self) -> dict[str, str]:
-        sub_jobs: dict[str, str] = {}
+        listed: dict[str, list[str]] = {}
         for sub in self._job().get("sub_jobs", []) or []:
-            sub_jobs[_short(sub.get("job_type"), "job_type_")] = str(sub["sub_job_id"])
-        for role in _SUB_JOB_KEY.values():
-            sub_jobs.setdefault(role, f"{self.job_id}:{role}:0")
-        return sub_jobs
+            listed.setdefault(_short(sub.get("job_type"), "job_type_"), []).append(str(sub["sub_job_id"]))
+        return {
+            key: self._pick_sub_job(role, listed.get(key, []))
+            for role, key in _SUB_JOB_KEY.items()
+            if role in self._roles
+        }
 
     # ── HTTP + auth ──────────────────────────────────────────────────────────
     @property
