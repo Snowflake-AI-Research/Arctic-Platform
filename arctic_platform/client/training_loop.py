@@ -87,7 +87,8 @@ def running_client(config: ArcticClientConfig, client_cls: type[ArcticClient]) -
     """
     attached = config.training_job_id is not None
     client = client_cls(config)
-    logger.info("training job %s is running", client.jobs.training)
+    jobs = (("training", client.jobs.training), ("sampling", client.jobs.sampling))
+    logger.info("%s job %s is running", *next((role, job) for role, job in jobs if job))
     try:
         yield client
     finally:

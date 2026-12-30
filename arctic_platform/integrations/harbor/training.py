@@ -167,7 +167,8 @@ class HubTrainingConfig(BaseModel):
     learning_rate: float = Field(5e-5, gt=0)
     # The GPU type, such as "b300" (default: Cortex's, H200).
     hardware: str | None = None
-    training_gpus: int = Field(2, ge=1)
+    # 0 only for a run that just evaluates the model: max_steps=0 without start_from.
+    training_gpus: int = Field(2, ge=0)
     sampling_gpus: int = Field(4, ge=1)
     # Cortex reclaims a job after this long without a call, which is all the time Hub can queue rollouts without
     # sampling, and how long a driver killed with `kill -9` leaves its GPUs held.
@@ -219,6 +220,8 @@ class HubTrainingConfig(BaseModel):
             raise ValueError("hold out num_eval_tasks or name an eval_dataset, not both")
         if self.max_steps == 0 and not ((self.num_eval_tasks or self.eval_dataset) and self.eval_every):
             raise ValueError("max_steps=0 only evaluates the model; set num_eval_tasks or eval_dataset")
+        if self.training_gpus == 0 and (self.max_steps or self.start_from is not None):
+            raise ValueError("training_gpus=0 can only evaluate the model as it is: max_steps=0, and no start_from")
         return self
 
 
@@ -981,10 +984,10 @@ def _train_on_cortex(
         # The proxy samples on its own event loop, through a second client on the same job.
         sampler = AsyncArcticRLClient(client.reconnect_config())
 
-        replay = RouterReplay(client, tokenizer)
+        replay = RouterReplay(client, tokenizer) if config.training_gpus else None
 
         async def generate(prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None) -> dict:
-            params, sample_id = replay.tag(sampling_params)
+            params, sample_id = replay.tag(sampling_params) if replay else (sampling_params, None)
             (result,) = await sampler.generate([list(prompt_ids)], params, routing_key)
             return dict(result, sample_id=sample_id)
 
@@ -1002,7 +1005,7 @@ def _train_on_cortex(
         try:
             runner.start()
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-            ranks = data_parallel_ranks(client)
+            ranks = data_parallel_ranks(client) if config.training_gpus else 1
             return train(config, client, runner, pad_token_id, plan, run_dir, ranks, replay, progress.step)
         finally:
             runner.close()
